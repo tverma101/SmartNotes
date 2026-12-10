@@ -272,6 +272,34 @@ fn nothing_redraws_when_nothing_happens() {
 }
 
 #[test]
+fn a_pen_pause_schedules_one_read_for_the_changed_line() {
+    let mut d = Desk::demo();
+    d.app.set_read_pause(0.25);
+    d.wait(0.5);
+    assert!(d.app.take_reads().is_empty());
+    let n = d.app.note().unwrap();
+    let l = n.lines(0)[1];
+    let c = d.app.scene.camera;
+    let (x, y) = (c.x + c.zoom * (l.left + l.right) / 2.0, c.y + c.zoom * (l.top + l.bottom) / 2.0);
+    d.drag(Kind::Pen, [x, y], [x + 30.0, y]);
+    d.wait(0.1);
+    assert!(d.app.take_reads().is_empty());
+    // Still writing before the pause resets it instead of queuing twice.
+    d.drag(Kind::Pen, [x + 10.0, y], [x + 40.0, y]);
+    d.wait(0.1);
+    assert!(d.app.take_reads().is_empty());
+    d.wait(0.3);
+    let jobs = d.app.take_reads();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].question, 0);
+    assert_eq!(jobs[0].note, d.app.note().unwrap().id);
+    assert!(d.app.note().unwrap().lines(0).iter().any(|l| l.fingerprint == jobs[0].fingerprint));
+    d.wait(3.0);
+    assert_eq!(d.app.wake(), None);
+    assert!(d.app.take_reads().is_empty());
+}
+
+#[test]
 fn eraser_takes_whole_strokes_and_undo_returns_them() {
     let mut d = Desk::new();
     d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);

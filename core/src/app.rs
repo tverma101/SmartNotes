@@ -558,6 +558,7 @@ pub struct App {
     shelf_unsaved: bool,
     pub(crate) dirty: bool,
     pub(crate) ink_stale: bool,
+    read: crate::read::Scheduler,
 }
 
 impl App {
@@ -644,6 +645,7 @@ impl App {
             shelf_unsaved: false,
             dirty: true,
             ink_stale: true,
+            read: crate::read::Scheduler::new(),
         }
     }
 
@@ -824,6 +826,11 @@ impl App {
     /// Advances animations and lays out the next frame.
     pub fn frame(&mut self, now: f64) -> &mut Scene {
         self.now = now;
+        let note = match self.screen {
+            Screen::Note(i) => Some(&self.notes[i]),
+            _ => None,
+        };
+        self.read.frame(note, now);
         self.play();
         self.hold();
         self.aid_frame();
@@ -889,6 +896,16 @@ impl App {
         &mut self.scene
     }
 
+    /// Read jobs that are due, drained by the shell after a frame.
+    pub fn take_reads(&mut self) -> Vec<crate::read::Job> {
+        self.read.take()
+    }
+
+    /// How long a line must rest before it is read.
+    pub fn set_read_pause(&mut self, seconds: f64) {
+        self.read.set_pause(seconds);
+    }
+
     /// When the next frame is due. None means nothing will change until input.
     pub fn wake(&self) -> Option<f64> {
         let t = self.now;
@@ -926,6 +943,7 @@ impl App {
             // The clock on a recording ticks, and ink comes back as one plays.
             self.recording.map(|(_, s)| s + (t - s).floor() + 1.0),
             self.playing.map(|(_, s)| s + ((t - s) * 4.0).floor() / 4.0 + 0.25),
+            self.read.due(),
         ]
         .into_iter()
         .flatten()
@@ -2162,7 +2180,11 @@ impl App {
     pub(crate) fn ink_changed(&mut self) {
         self.ink_stale = true;
         self.dirty = true;
-        let Screen::Note(i) = self.screen else { return };
+        let Screen::Note(i) = self.screen else {
+            self.read.ink_changed(None, self.now);
+            return;
+        };
+        self.read.ink_changed(Some(&self.notes[i]), self.now);
         self.notes[i].edited = store::now();
         self.touch(i);
         let n = &self.notes[i];
