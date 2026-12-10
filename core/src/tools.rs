@@ -506,6 +506,32 @@ impl App {
         self.ink_changed();
     }
 
+    /// Aligns the baselines of the selected handwritten lines, when the
+    /// grouping and the distances are unambiguous. One undo step, and only
+    /// existing points move: nothing becomes text and nothing is added.
+    pub fn tidy_selection(&mut self) -> bool {
+        let Screen::Note(i) = self.screen else { return false };
+        let Some(s) = &self.selection else { return false };
+        let ids = s.ids.clone();
+        let items: Vec<(usize, &Item)> = ids
+            .iter()
+            .filter_map(|&k| Some((k, self.notes.get(i)?.items.get(k).filter(|it| it.alive)?)))
+            .collect();
+        let moves = crate::clean::tidy(&items);
+        if moves.is_empty() {
+            return false;
+        }
+        let n = &mut self.notes[i];
+        let before = moves.iter().map(|(k, _)| (*k, n.items[*k].clone())).collect();
+        for (k, points) in moves {
+            n.items[k].retrace(points);
+        }
+        n.record(Undo::Swap(before));
+        self.select(ids);
+        self.ink_changed();
+        true
+    }
+
     /// Puts the clipboard's middle at `at`, or moves it by `at`.
     pub(crate) fn paste(&mut self, at: [f32; 2], by: bool) {
         let Some(first) = self.clipboard.first() else { return };

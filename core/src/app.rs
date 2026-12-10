@@ -320,6 +320,8 @@ pub enum Hit {
     Cut,
     Copy,
     Twin,
+    /// Align the baselines of the selected handwriting, as one undo step.
+    Tidy,
     Delete,
     Paste,
     SelectAll,
@@ -1613,6 +1615,11 @@ impl App {
             Hit::Twin => {
                 self.copy_selected();
                 self.paste([28.0, 28.0], true);
+            }
+            Hit::Tidy => {
+                if !self.tidy_selection() {
+                    self.say("Already tidy");
+                }
             }
             Hit::Delete => self.delete_selected(),
             Hit::Paste => self.paste(self.paste_at, false),

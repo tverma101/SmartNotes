@@ -267,6 +267,14 @@ fn wave(x: f32, y: f32) -> Vec<[f32; 2]> {
     (0..40).map(|i| [x + i as f32 * 9.0, y + (i as f32 * 0.5).sin() * 26.0]).collect()
 }
 
+/// A row of generated strokes, each written with its own baseline error.
+fn wobbly_row(a: &mut App) {
+    for (k, dy) in [-3.0, -1.0, 2.0, 1.0].into_iter().enumerate() {
+        let x = 340.0 + 42.0 * k as f32;
+        pen(a, &[[x, 300.0 + dy], [x + 10.0, 326.0 + dy], [x + 18.0, 300.0 + dy]], true);
+    }
+}
+
 fn lasso(a: &mut App) {
     a.open(5);
     a.frame(0.5);
@@ -531,6 +539,19 @@ fn main() {
             lasso(a);
             a.menu_at = [760.0, 300.0];
             a.tap(Hit::Menu(Menu::Recolor));
+        }),
+        ("tidy-before", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            wobbly_row(a);
+        }),
+        ("tidy-after", 3.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            wobbly_row(a);
+            a.tool = Tool::Lasso;
+            pen(a, &[[310.0, 270.0], [500.0, 270.0], [500.0, 360.0], [310.0, 360.0], [310.0, 280.0]], true);
+            a.tap(Hit::Tidy);
         }),
         ("typed-hint", 3.0, |a| {
             a.new_note();

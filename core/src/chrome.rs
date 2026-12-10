@@ -217,6 +217,7 @@ impl App {
         let mut tools = vec![(CUT, Hit::Cut), (COPY, Hit::Copy), (TWIN, Hit::Twin), (TRASH, Hit::Delete)];
         if !plain {
             tools.insert(0, (DROP, Hit::Menu(Menu::Recolor)));
+            tools.insert(1, (TIDY, Hit::Tidy));
         }
         if let Some(k) = equation {
             tools.insert(0, (GRAPH, Hit::GraphIt(k)));
