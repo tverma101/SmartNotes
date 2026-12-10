@@ -10,11 +10,13 @@ use crate::settings::{Set, Theme, Topic};
 use crate::shapes::Shape;
 use crate::lock::Goal;
 use crate::settings::{Saved, MOST_PENS};
+use crate::check::LineState;
 use crate::store::{self, Folder, Shelf, Sort, View};
 use crate::theme::*;
 use crate::tools::{Gap, Live, Selection};
+use crate::words::{self, LEAD};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const HEAD: f32 = 64.0;
@@ -167,6 +169,20 @@ pub enum Sure {
     DropPin,
 }
 
+/// A proven hint on one typed paragraph.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WordHint {
+    pub item: usize,
+    pub para: usize,
+    pub source: String,
+    pub message: String,
+    pub answer: Option<String>,
+    pub top: f32,
+    pub bottom: f32,
+    pub x: f32,
+    pub w: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
     // Library
@@ -254,6 +270,8 @@ pub enum Hit {
     Replay,
     Question(usize),
     Line(usize, usize),
+    /// The red mark on a typed paragraph: `.0` is the text box, `.1` its paragraph.
+    Word(usize, usize),
     Ignore,
     ReadMode,
     Panel,
@@ -535,7 +553,11 @@ pub struct App {
     pub(crate) focus_fade: Ease,
     pub(crate) faded: Option<usize>,
     pub(crate) hint: Option<(usize, usize)>,
+    /// A checker-backed hint on a typed paragraph.
+    pub(crate) word_hint: Option<WordHint>,
     pub(crate) hint_open: Ease,
+    /// Typed paragraphs the writer dismissed.
+    pub(crate) ignored_words: HashSet<(usize, usize)>,
     /// When each question was solved, for its closing animation.
     pub(crate) solved: HashMap<usize, f64>,
     pub(crate) live: Option<(i32, Live)>,
@@ -625,7 +647,9 @@ impl App {
             focus_fade: Ease::at(0.0),
             faded: None,
             hint: None,
+            word_hint: None,
             hint_open: Ease::at(0.0),
+            ignored_words: HashSet::new(),
             solved: HashMap::new(),
             live: None,
             selection: None,
@@ -750,7 +774,9 @@ impl App {
         self.focus = None;
         self.focus_fade = Ease::at(0.0);
         self.hint = None;
+        self.word_hint = None;
         self.hint_open = Ease::at(0.0);
+        self.ignored_words.clear();
         self.player = None;
         self.live = None;
         self.selection = None;
@@ -859,6 +885,10 @@ impl App {
             self.hint = None;
             self.ink_stale = true;
         }
+        if self.word_hint.is_some() && self.hint_open.to == 0.0 && !self.hint_open.moving(now) {
+            self.word_hint = None;
+        }
+        self.refresh_word_hint();
         if let Some((from, to, start)) = self.travel {
             let k = ((now - start) / 0.38).clamp(0.0, 1.0) as f32;
             let e = 1.0 - (1.0 - k).powi(3);
@@ -1470,8 +1500,21 @@ impl App {
                     self.open_hint(q, l);
                 }
             }
+            Hit::Word(k, para) => {
+                let open = self.word_hint.as_ref().is_some_and(|h| h.item == k && h.para == para);
+                if open {
+                    self.word_hint = None;
+                    self.hint_open.go(0.0, self.now, 0.25);
+                } else if !self.ignored_words.contains(&(k, para)) {
+                    self.open_word_hint(k, para);
+                }
+            }
             Hit::Ignore => {
-                if let Some((q, _)) = self.hint {
+                if let Some(h) = self.word_hint.take() {
+                    // Left grey, not marked wrong again: the writer chose to move on.
+                    self.ignored_words.insert((h.item, h.para));
+                    self.hint_open.go(0.0, self.now, 0.25);
+                } else if let Some((q, _)) = self.hint {
                     if let Some(s) = self.notes[i].questions[q].script.as_mut() {
                         s.ignored = true;
                     }
@@ -2206,12 +2249,81 @@ impl App {
         if self.focus.is_some_and(gone) {
             self.look_at(None);
         }
+        self.refresh_word_hint();
     }
 
     fn open_hint(&mut self, q: usize, l: usize) {
+        self.word_hint = None;
         self.hint = Some((q, l));
         self.hint_open = Ease::at(0.0);
         self.hint_open.go(1.0, self.now, 0.32);
+    }
+
+    /// Closes a typed hint once its line is fixed, gone, or no longer proven wrong.
+    fn refresh_word_hint(&mut self) {
+        let Screen::Note(i) = self.screen else { return };
+        let stale = self.word_hint.as_ref().is_some_and(|h| {
+            self.notes[i].items.get(h.item).is_none_or(|item| {
+                !item.alive
+                    || !matches!(&item.body, Body::Words { text, .. }
+                        if words::paragraph(text, h.para) == Some(h.source.as_str())
+                            && words::context(text, h.para).is_some())
+            })
+        });
+        if stale {
+            self.word_hint = None;
+            self.hint_open.go(0.0, self.now, 0.3);
+        }
+    }
+
+    /// Opens a checker-backed hint on a typed paragraph.
+    fn open_word_hint(&mut self, k: usize, para: usize) {
+        let Screen::Note(i) = self.screen else { return };
+        let item = &self.notes[i].items[k];
+        let Body::Words { text, size, look, ticks, .. } = &item.body else { return };
+        let Some((previous, current)) = words::context(text, para) else { return };
+        let Some(found) = crate::hint::hint(previous, current) else { return };
+        let answer = match &found {
+            crate::hint::Hint::Repair(r) => r.apply(current),
+            crate::hint::Hint::Generic => None,
+        };
+        let runs = words::runs(&self.scene.text, text, *size, look, *ticks, item.bounds.w, false);
+        let (Some(first), Some(last)) = (runs.iter().position(|r| r.para == para), runs.iter().rposition(|r| r.para == para)) else { return };
+        let top = item.bounds.y + first as f32 * size * LEAD;
+        let bottom = item.bounds.y + (last + 1) as f32 * size * LEAD;
+        self.hint = None;
+        self.word_hint = Some(WordHint {
+            item: k,
+            para,
+            source: current.to_string(),
+            message: found.message().to_string(),
+            answer,
+            top,
+            bottom,
+            x: item.bounds.x,
+            w: item.bounds.w,
+        });
+        self.hint_open = Ease::at(0.0);
+        self.hint_open.go(1.0, self.now, 0.32);
+    }
+
+    /// The visible hint text, for tests and accessibility.
+    pub fn shown_hint(&self) -> Option<&str> {
+        if let Some(h) = &self.word_hint {
+            let shown = if self.shelf.prefs.answers { h.answer.as_deref().unwrap_or(&h.message) } else { h.message.as_str() };
+            return Some(shown);
+        }
+        self.hint.filter(|_| self.hint_open.to > 0.0).map(|_| "hint")
+    }
+
+    /// A typed paragraph's verdict, with ignored ones greyed.
+    pub fn paragraph_state(&self, k: usize, para: usize) -> Option<LineState> {
+        if self.ignored_words.contains(&(k, para)) {
+            return None;
+        }
+        let Screen::Note(i) = self.screen else { return None };
+        let Body::Words { text, .. } = &self.notes.get(i)?.items.get(k)?.body else { return None };
+        words::checks(text).get(para).cloned().flatten()
     }
 
     // ---- moving around ----

@@ -32,6 +32,21 @@ pub enum Hint {
     Generic,
 }
 
+impl Repair {
+    /// The corrected line: the proven replacement spliced back in.
+    pub fn apply(&self, line: &str) -> Option<String> {
+        let chars: Vec<char> = line.chars().collect();
+        if self.start > self.end || self.end > chars.len() {
+            return None;
+        }
+        let mut out = String::with_capacity(line.len() + self.to.len());
+        out.extend(&chars[..self.start]);
+        out.push_str(&self.to);
+        out.extend(&chars[self.end..]);
+        Some(out)
+    }
+}
+
 impl Hint {
     /// Short, plain text for the card. Specific kinds never guess beyond the
     /// proven repair they point at.

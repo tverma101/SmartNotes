@@ -117,7 +117,7 @@ pub(crate) fn ruling(t: Template) -> Vec<([f32; 2], [f32; 2], bool)> {
 
 /// Sets a text box on the page. Returns where the last line ends.
 #[allow(clippy::too_many_arguments)]
-fn set(l: &mut Layer, t: &mut Text, b: Rect, text: &str, size: f32, look: &Look, ticks: u64, sums: bool, c: Rgba, paper: Rgba) -> (f32, f32) {
+fn set(l: &mut Layer, t: &mut Text, b: Rect, text: &str, size: f32, look: &Look, ticks: u64, sums: bool, c: Rgba, paper: Rgba, muted: &[usize]) -> (f32, f32) {
     let face = words::face(look);
     let mut end = (b.x, b.y);
     let mut ticked = false;
@@ -160,7 +160,7 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, text: &str, size: f32, look: &Look,
         if let Some(s) = r.sum {
             l.text(t, Face::SemiBold, size, x + r.w + size * 0.3, y + size, mix(OK, paper, 0.1), &s);
         }
-        if let Some(state) = &r.state {
+        if let Some(state) = r.state.as_ref().filter(|_| !muted.contains(&r.para)) {
             let (cx, cy) = (x + r.w + size * 0.55, y + size * 0.55);
             match state {
                 LineState::Premise => {}
@@ -235,6 +235,7 @@ impl App {
         if self.hint.is_some() {
             self.draw_hint(id, &gap);
         }
+        self.draw_word_hint();
         self.draw_aid(id, chrome);
         self.draw_chrome(id, chrome);
     }
@@ -252,6 +253,7 @@ impl App {
             },
             None => None,
         };
+        let mut marks = Vec::new();
         for (k, i) in self.notes[id].items.iter().enumerate().filter(|(_, i)| i.alive) {
             let [mx, my] = i.middle();
             let mut b = i.bounds;
@@ -265,9 +267,18 @@ impl App {
                         l.frame(b.grow(10.0), 1.5, alpha(COBALT, 0.05), COBALT);
                     }
                     let sums = self.shelf.prefs.sums;
-                    let end = set(l, &mut self.scene.text, b, text, *size, look, *ticks, sums, c, paper);
+                    let muted: Vec<usize> = (0..text.split('\n').count()).filter(|p| self.ignored_words.contains(&(k, *p))).collect();
+                    let end = set(l, &mut self.scene.text, b, text, *size, look, *ticks, sums, c, paper, &muted);
                     if editing == Some(k) {
                         l.fill(rect(end.0 + 1.0, end.1 + size * 0.15, 2.0, size * 1.05), COBALT);
+                    }
+                    for (n, r) in words::runs(&self.scene.text, text, *size, look, *ticks, b.w, false).into_iter().enumerate() {
+                        let flagged = matches!(r.state, Some(LineState::Wrong { .. } | LineState::Carried { .. }));
+                        if flagged && !muted.contains(&r.para) {
+                            let cx = b.x + r.x + r.w + size * 0.55;
+                            let cy = b.y + n as f32 * size * LEAD + size * 0.55;
+                            marks.push((rect(cx - size * 0.8, cy - size * 0.8, size * 1.6, size * 1.6), Hit::Word(k, r.para)));
+                        }
                     }
                 }
                 Body::Graph(g) => {
@@ -277,6 +288,35 @@ impl App {
                 Body::Ink { .. } | Body::Link { .. } => {}
             }
         }
+        if !self.reading {
+            for (r, h) in marks {
+                let r = self.camera.to_screen(r);
+                self.hit(r, h);
+            }
+        }
+    }
+
+    /// The card under a wrong typed paragraph. Only ever shows a proven hint
+    /// or the plain request to check the step.
+    fn draw_word_hint(&mut self) {
+        let Some(h) = self.word_hint.clone() else { return };
+        let k = self.hint_open.now(self.now);
+        if k <= 0.0 {
+            return;
+        }
+        let text = if self.shelf.prefs.answers { h.answer.as_deref().unwrap_or(&h.message) } else { h.message.as_str() };
+        let (x, y) = (h.x, h.bottom + 6.0);
+        let w = h.w.clamp(180.0, 520.0);
+        let t = &mut self.scene.text;
+        let l = &mut self.scene.over;
+        l.fill(rect(x, y + 4.0, w, 1.0), alpha(LINE, k));
+        let end = l.text(t, Face::Regular, 21.0, x, y + 40.0, alpha(PLUM, k), text);
+        let ix = end + 26.0;
+        let e = l.text(t, Face::Regular, 18.0, ix, y + 40.0, alpha(SOFT, k), "Ignore");
+        l.fill(rect(ix, y + 44.0, e - ix, 1.0), alpha(SOFT, k));
+        let r = rect(ix - 16.0, y + 12.0, e - ix + 32.0, 44.0);
+        let r = self.camera.to_screen(r);
+        self.hit(r, Hit::Ignore);
     }
 
     fn draw_ink(&mut self, id: usize, gap: &Gap, paper: Rgba) {

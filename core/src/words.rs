@@ -27,6 +27,9 @@ pub struct Run {
     pub sum: Option<String>,
     /// The checked state of this typed paragraph, recomputed from the text.
     pub state: Option<LineState>,
+    /// The paragraph this run belongs to, and its state on every wrapped run.
+    pub para: usize,
+    pub para_state: Option<LineState>,
 }
 
 pub fn face(look: &Look) -> Face {
@@ -43,6 +46,31 @@ pub fn indent(look: &Look, size: f32) -> f32 {
 fn equation(para: &str) -> bool {
     let Some((left, right)) = para.trim().split_once('=') else { return false };
     !left.trim().is_empty() && !right.trim().is_empty()
+}
+
+/// One paragraph of a typed box, trimmed.
+pub fn paragraph(text: &str, para: usize) -> Option<&str> {
+    text.split('\n').nth(para).map(str::trim)
+}
+
+/// The proven context for a wrong typed paragraph, if there is one. Prose
+/// breaks the chain, so only the consecutive equation run counts.
+pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
+    let paras: Vec<&str> = text.split('\n').collect();
+    let current = paragraph(text, para)?;
+    if !equation(current) {
+        return None;
+    }
+    let states = checks(text);
+    if !matches!(states.get(para), Some(Some(LineState::Wrong { .. } | LineState::Carried { .. }))) {
+        return None;
+    }
+    let start = paras[..para].iter().rposition(|p| !equation(p)).map_or(0, |i| i + 1);
+    let previous = (start..para).rev().find(|&i| {
+        equation(paras[i])
+            && matches!(states.get(i), Some(Some(LineState::Premise | LineState::Proven | LineState::Recovered)))
+    })?;
+    Some((paras[previous].trim(), current))
 }
 
 /// The checked state of each paragraph. Consecutive equation paragraphs form
@@ -94,8 +122,9 @@ pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32,
                 List::Checks => Mark::Check(k < 64 && ticks >> k & 1 == 1),
             };
             let sum = if sums && i == last { answer(para) } else { None };
-            let state = if i == last { states.get(k).cloned().flatten() } else { None };
-            out.push(Run { text: line, x, w, mark, sum, state });
+            let para_state = states.get(k).cloned().flatten();
+            let state = if i == last { para_state.clone() } else { None };
+            out.push(Run { text: line, x, w, mark, sum, state, para: k, para_state });
         }
     }
     out
