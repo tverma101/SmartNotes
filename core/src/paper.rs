@@ -1,5 +1,5 @@
 //! Draws a note's pages: paper, pictures, words, question frames and ink.
-use crate::app::{App, Field, Hit, Screen, HINT, RUB_SIZES, SIZES};
+use crate::app::{App, Field, Hit, Screen, Tool, HINT, RUB_SIZES, SIZES};
 use crate::draw::{rect, Camera, Face, Layer, Pattern, Rect, Shape as Mark, Text};
 use crate::graph::Drawn;
 use crate::check::LineState;
@@ -262,22 +262,38 @@ impl App {
                 Body::Picture(p) => self.scene.pictures.push((*p, b, [0.0, 0.0, 1.0, 1.0])),
                 Body::Words { text, size, color, look, ticks } => {
                     let c = mix(seen(*color, paper), paper, self.fade(i.question));
+                    let muted: Vec<usize> = (0..text.split('\n').count()).filter(|p| self.ignored(k, *p)).collect();
                     let l = &mut self.scene.mid;
                     if editing == Some(k) {
                         l.frame(b.grow(10.0), 1.5, alpha(COBALT, 0.05), COBALT);
                     }
                     let sums = self.shelf.prefs.sums;
-                    let muted: Vec<usize> = (0..text.split('\n').count()).filter(|p| self.ignored_words.contains(&(k, *p))).collect();
                     let end = set(l, &mut self.scene.text, b, text, *size, look, *ticks, sums, c, paper, &muted);
                     if editing == Some(k) {
                         l.fill(rect(end.0 + 1.0, end.1 + size * 0.15, 2.0, size * 1.05), COBALT);
                     }
+                    let mut rows: Vec<Option<Rect>> = vec![None; text.split('\n').count()];
                     for (n, r) in words::runs(&self.scene.text, text, *size, look, *ticks, b.w, false).into_iter().enumerate() {
-                        let flagged = matches!(r.state, Some(LineState::Wrong { .. } | LineState::Carried { .. }));
+                        let flagged = matches!(r.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. }));
                         if flagged && !muted.contains(&r.para) {
+                            let y = b.y + n as f32 * size * LEAD;
+                            let row = rect(b.x + r.x - size * 0.2, y, r.w.max(size * 0.8) + size * 0.4, size * LEAD);
+                            rows[r.para] = Some(rows[r.para].map_or(row, |old| old.union(&row)));
+                        }
+                        let marked = matches!(r.state, Some(LineState::Wrong { .. } | LineState::Carried { .. }));
+                        if marked && !muted.contains(&r.para) {
                             let cx = b.x + r.x + r.w + size * 0.55;
                             let cy = b.y + n as f32 * size * LEAD + size * 0.55;
                             marks.push((rect(cx - size * 0.8, cy - size * 0.8, size * 1.6, size * 1.6), Hit::Word(k, r.para)));
+                        }
+                    }
+                    // With the Words tool, the wrong paragraph itself opens its
+                    // card; the box while being edited keeps every tap.
+                    if self.tool == Tool::Words && editing != Some(k) {
+                        for (para, row) in rows.into_iter().enumerate() {
+                            if let Some(row) = row {
+                                marks.push((row, Hit::Word(k, para)));
+                            }
                         }
                     }
                 }

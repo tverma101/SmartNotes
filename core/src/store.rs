@@ -4,6 +4,7 @@ use crate::model::{Id, Note};
 use crate::settings::Prefs;
 use crate::theme::Rgba;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -48,6 +49,8 @@ pub struct Shelf {
     pub flipped: bool,
     pub kit: Kit,
     pub prefs: Prefs,
+    /// Typed paragraphs each note's writer chose to leave grey, by content key.
+    pub ignored: HashMap<Id, Vec<u64>>,
 }
 
 pub fn asset(dir: &Path, id: Id) -> PathBuf {

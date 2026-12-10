@@ -844,6 +844,91 @@ fn a_typed_hint_can_be_ignored_back_to_grey() {
 }
 
 #[test]
+fn an_ignored_typed_hint_stays_grey_after_a_restart() {
+    let dir = folder("typed-ignore");
+    let start = || App::load(1200.0, 750.0, 2.0, &dir);
+    let mut d = Desk::of(start(), |a| a.new_note());
+    let id = d.app.note().unwrap().id;
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2x+6=14\n2x=8\nx=5");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    d.app.tap(Hit::Word(0, 2));
+    assert_eq!(d.app.shown_hint(), Some("Check this number."));
+    d.app.tap(Hit::Ignore);
+    // Leaving the note and coming back does not bring the red mark back.
+    d.app.go_home();
+    let back = d.app.notes.iter().position(|n| n.id == id).unwrap();
+    d.app.open(back);
+    assert_eq!(d.app.paragraph_state(0, 2), None);
+    d.wait(2.0);
+    drop(d);
+    // The writer's choice is saved with the note, not just held in memory.
+    let mut app = start();
+    let i = app.notes.iter().position(|n| n.id == id).unwrap();
+    app.open(i);
+    assert_eq!(app.paragraph_state(0, 2), None);
+    app.tap(Hit::Word(0, 2));
+    assert_eq!(app.shown_hint(), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_ignore_never_mutes_a_different_line_after_an_edit() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2x+6=14\n2x=8\nx=5");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.app.tap(Hit::Word(0, 2));
+    d.app.tap(Hit::Ignore);
+    assert_eq!(d.app.paragraph_state(0, 2), None);
+    // Editing the paragraph changes what the ignore was about, so it stops
+    // applying instead of silently muting whichever line now sits there.
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.app.key(' ');
+    d.app.key('1');
+    d.wait(0.5);
+    assert!(d.app.paragraph_state(0, 2).is_some());
+}
+
+#[test]
+fn tapping_a_marked_paragraph_opens_its_hint_and_editing_still_works() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2x+6=14\n2x=8\nx=5");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    let (size, line, b) = {
+        let n = d.app.note().unwrap();
+        let Body::Words { text, size, look, ticks, .. } = &n.items[0].body else { unreachable!() };
+        let line = smartnotes::words::runs(&d.app.scene.text, text, *size, look, *ticks, n.items[0].bounds.w, false)
+            .iter()
+            .position(|r| r.para == 2)
+            .unwrap();
+        (*size, line, n.items[0].bounds)
+    };
+    d.app.tool = Tool::Words;
+    d.wait(0.2);
+    // Well away from the red mark, inside the wrong paragraph itself.
+    let c = d.app.scene.camera;
+    let at = (c.x + c.zoom * (b.x + 12.0), c.y + c.zoom * (b.y + line as f32 * size * smartnotes::words::LEAD + size * 0.55));
+    d.tap(at.0, at.1);
+    assert_eq!(d.app.shown_hint(), Some("Check this number."));
+    // A second tap puts the card out of the way and edits as before.
+    d.tap(at.0, at.1);
+    assert!(d.app.is_typing());
+    d.app.key('\u{8}');
+    d.app.key('4');
+    d.wait(0.5);
+    assert_eq!(d.app.shown_hint(), None);
+    assert_eq!(d.app.paragraph_state(0, 2), Some(LineState::Proven));
+}
+
+#[test]
 fn the_demo_ends_solved_and_can_be_played_again() {
     let mut d = Desk::demo();
     for _ in 0..2 {
