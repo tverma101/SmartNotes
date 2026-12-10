@@ -379,6 +379,8 @@ pub enum StepError {
     NoCounterexample,
     /// A previous unreadable line left no proven line to check against.
     NoContext,
+    /// The reader could not produce a confident, well-formed transcript.
+    Unreadable,
 }
 
 /// Checks whether `current` has the same exact solution set as `previous`.

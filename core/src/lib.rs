@@ -18,6 +18,7 @@ pub mod line_input;
 pub mod lines;
 mod lock;
 pub mod read;
+pub mod reader;
 pub mod math;
 mod menus;
 pub mod model;

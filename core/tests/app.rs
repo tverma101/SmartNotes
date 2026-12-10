@@ -1294,3 +1294,36 @@ fn graphs_are_kept_and_go_in_the_pdf() {
     assert_eq!(start().notes.iter().find(|n| n.id == id).unwrap().items, items);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_reader_transcript_is_proven_but_never_marks_itself() {
+    use smartnotes::line_input::Input;
+    use smartnotes::model::{Item, Note, Point, Question};
+    use smartnotes::reader::{read_question, LineReader, Read};
+    use smartnotes::theme::INK;
+
+    struct Script(std::vec::IntoIter<Read>);
+    impl LineReader for Script {
+        fn read(&mut self, _: &Input) -> Read {
+            self.0.next().expect("one read per line")
+        }
+    }
+
+    let mut n = Note::blank(9, "reader", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None });
+    for i in 0..3 {
+        let y = 40.0 + i as f32 * 90.0;
+        let points = vec![
+            Point { x: 40.0, y, r: 2.0 },
+            Point { x: 140.0, y: y - 4.0, r: 2.0 },
+            Point { x: 240.0, y: y + 3.0, r: 2.0 },
+        ];
+        let mut item = Item::ink(points, Nib::Ball, INK);
+        item.question = Some(0);
+        n.items.push(item);
+    }
+    let mut reader = Script(vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")].into_iter());
+    assert!(matches!(read_question(&n, 0, &mut reader)[2], LineState::Wrong { .. }));
+    let mut reader = Script(vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")].into_iter());
+    assert_eq!(read_question(&n, 0, &mut reader), [LineState::Premise, LineState::Proven, LineState::Proven]);
+}
