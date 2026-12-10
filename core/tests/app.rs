@@ -1,4 +1,5 @@
 use smartnotes::app::*;
+use smartnotes::check::LineState;
 use smartnotes::model::{page_at, Body, Nib, State};
 use smartnotes::shapes::Shape;
 use std::path::PathBuf;
@@ -410,6 +411,43 @@ fn typing_makes_a_text_box_that_can_be_edited_again() {
     assert_eq!(d.words(), ["hello there"]);
     d.app.undo();
     assert_eq!(d.words(), ["hello"]);
+}
+
+#[test]
+fn typed_derivations_are_checked_after_a_restart() {
+    let dir = folder("typed-check");
+    let start = || App::load(1200.0, 750.0, 2.0, &dir);
+    let mut d = Desk::of(start(), |a| a.new_note());
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2x+6=14\n2x=8\nx=5\nx^2=2");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let id = d.app.note().unwrap().id;
+    drop(d);
+    // The verdict is not stored: it comes back from the saved text.
+    let app = start();
+    let n = app.notes.iter().find(|n| n.id == id).unwrap();
+    let (text, size, look, ticks, w) = n
+        .live_items()
+        .find_map(|i| match &i.body {
+            Body::Words { text, size, look, ticks, .. } => Some((text.clone(), *size, *look, *ticks, i.bounds.w)),
+            _ => None,
+        })
+        .unwrap();
+    let states = smartnotes::words::checks(&text);
+    assert_eq!(states.len(), 4);
+    assert_eq!(states[0], Some(LineState::Premise));
+    assert_eq!(states[1], Some(LineState::Proven));
+    assert!(matches!(states[2], Some(LineState::Wrong { .. })));
+    assert!(matches!(states[3], Some(LineState::Unsupported(_))));
+    // What drawing gets is the same recomputed state.
+    let runs = smartnotes::words::runs(&app.scene.text, &text, size, &look, ticks, w, false);
+    let shown: Vec<_> = runs.iter().filter_map(|r| r.state.as_ref()).collect();
+    assert!(shown.iter().any(|s| matches!(s, LineState::Proven)));
+    assert!(shown.iter().any(|s| matches!(s, LineState::Wrong { .. })));
+    assert!(shown.iter().any(|s| matches!(s, LineState::Unsupported(_))));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

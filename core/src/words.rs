@@ -1,4 +1,5 @@
-//! Lays out a text box: lists, sides, and sums.
+//! Lays out a text box: lists, sides, sums, and typed equation checks.
+use crate::check::{check, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::Rational;
 use crate::model::{List, Look, Side};
@@ -24,6 +25,8 @@ pub struct Run {
     pub mark: Mark,
     /// The answer, if it's a sum ending in "=".
     pub sum: Option<String>,
+    /// The checked state of this typed paragraph, recomputed from the text.
+    pub state: Option<LineState>,
 }
 
 pub fn face(look: &Look) -> Face {
@@ -35,9 +38,42 @@ pub fn indent(look: &Look, size: f32) -> f32 {
     if look.list == List::None { 0.0 } else { size * 1.45 }
 }
 
+/// A line that could be part of a typed derivation: both sides of one `=`
+/// are present. A sum ending in `=` is left alone.
+fn equation(para: &str) -> bool {
+    let Some((left, right)) = para.trim().split_once('=') else { return false };
+    !left.trim().is_empty() && !right.trim().is_empty()
+}
+
+/// The checked state of each paragraph. Consecutive equation paragraphs form
+/// a derivation; a prose or sum line breaks the chain.
+pub fn checks(text: &str) -> Vec<Option<LineState>> {
+    let paras: Vec<&str> = text.split('\n').collect();
+    let mut out = vec![None; paras.len()];
+    let mut at = 0;
+    while at < paras.len() {
+        if !equation(paras[at]) {
+            at += 1;
+            continue;
+        }
+        let end = (at..paras.len()).find(|&i| !equation(paras[i])).unwrap_or(paras.len());
+        // One equation is a premise, not a step; leave it and lone graph
+        // equations unmarked.
+        if end - at > 1 {
+            let lines: Vec<&str> = paras[at..end].iter().map(|s| s.trim()).collect();
+            for (i, state) in check(&lines).lines.into_iter().enumerate() {
+                out[at + i] = Some(state);
+            }
+        }
+        at = end;
+    }
+    out
+}
+
 pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32, sums: bool) -> Vec<Run> {
     let (face, from) = (face(look), indent(look, size));
     let room = (room - from).max(size);
+    let states = checks(text);
     let mut out = Vec::new();
     for (k, para) in text.split('\n').enumerate() {
         let lines = t.wrap(face, size, para, room);
@@ -58,7 +94,8 @@ pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32,
                 List::Checks => Mark::Check(k < 64 && ticks >> k & 1 == 1),
             };
             let sum = if sums && i == last { answer(para) } else { None };
-            out.push(Run { text: line, x, w, mark, sum });
+            let state = if i == last { states.get(k).cloned().flatten() } else { None };
+            out.push(Run { text: line, x, w, mark, sum, state });
         }
     }
     out
@@ -190,7 +227,34 @@ pub fn answer(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::answer;
+    use super::{answer, checks};
+    use crate::check::LineState;
+
+    #[test]
+    fn consecutive_equations_get_per_line_states() {
+        let states = checks("2x+6=14\n2x=8\nx=5");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Proven));
+        assert!(matches!(states[2], Some(LineState::Wrong { .. })));
+    }
+
+    #[test]
+    fn prose_and_sums_break_the_typed_chain() {
+        let states = checks("2x+6=14\n2x=8\nthe working below\nx=4");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Proven));
+        assert_eq!(states[2], None);
+        assert_eq!(states[3], None);
+        assert_eq!(checks("12 × 4 =\n2+2="), [None, None]);
+        assert_eq!(checks("y = x^2"), [None]);
+    }
+
+    #[test]
+    fn unsupported_typed_math_is_grey_and_breaks_the_chain() {
+        let states = checks("x^2=2\nx=1.414");
+        assert!(matches!(states[0], Some(LineState::Unsupported(_))));
+        assert_eq!(states[1], Some(LineState::Unsupported(crate::math::StepError::NoContext)));
+    }
 
     #[test]
     fn sums_stay_exact() {

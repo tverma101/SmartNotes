@@ -539,6 +539,13 @@ fn main() {
             pen(a, &[[300.0, 300.0]], true);
             "Photosynthesis\nLight, water and air in. Sugar and oxygen out.".chars().for_each(|c| a.key(c));
         }),
+        ("typedcheck", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "2x+6=14\n2x=8\nx=5\nx^2=2".chars().for_each(|c| a.key(c));
+        }),
         ("rename", 2.0, |a| {
             a.open(1);
             a.tap(Hit::Rename(1));
