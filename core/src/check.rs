@@ -1,0 +1,151 @@
+//! Tracks a written derivation line by line: which line first went wrong,
+//! which later lines are carried by that mistake, and where work recovers.
+//!
+//! The first supported line is context, never automatically correct work.
+//! Nothing here draws or writes a hint.
+
+use crate::math::{check_step, Rational, Step, StepError};
+
+/// One line's state in a derivation. Unsupported and carried lines never
+/// become green.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LineState {
+    /// The first supported line supplies context; it is not proof.
+    Premise,
+    /// This line agrees with the latest proven line.
+    Proven,
+    /// The first line that does not follow the latest proven line.
+    Wrong { counterexample: Rational },
+    /// A later line that still disagrees with the latest proven line, carried
+    /// by the root error at line `root`.
+    Carried { root: usize, counterexample: Rational },
+    /// A line that agrees with the latest proven line after a wrong line.
+    Recovered,
+    /// The line could not be read or proven. It breaks the chain.
+    Unsupported(StepError),
+}
+
+/// The state of every line, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Derivation {
+    pub lines: Vec<LineState>,
+}
+
+/// Checks an ordered derivation. Every line after the first is compared with
+/// the latest proven line, not with the line immediately above it.
+pub fn check(lines: &[&str]) -> Derivation {
+    let mut states = Vec::with_capacity(lines.len());
+    let mut last_proven: Option<&str> = None;
+    let mut root: Option<usize> = None;
+    let mut broken = false;
+    for (i, line) in lines.iter().enumerate() {
+        if i == 0 {
+            match check_step(line, line) {
+                Step::Right => {
+                    states.push(LineState::Premise);
+                    last_proven = Some(line);
+                }
+                Step::Unsupported(e) => {
+                    states.push(LineState::Unsupported(e));
+                    broken = true;
+                }
+                // An identical equation always has the same solutions; this
+                // only happens if the step checker itself is inconsistent.
+                Step::Wrong { .. } => {
+                    states.push(LineState::Unsupported(StepError::NoCounterexample));
+                    broken = true;
+                }
+            }
+            continue;
+        }
+        if broken {
+            states.push(LineState::Unsupported(StepError::NoContext));
+            continue;
+        }
+        let Some(last) = last_proven else {
+            states.push(LineState::Unsupported(StepError::NoContext));
+            continue;
+        };
+        match check_step(last, line) {
+            Step::Right => {
+                states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
+                last_proven = Some(line);
+                root = None;
+            }
+            Step::Wrong { counterexample } => {
+                if let Some(root) = root {
+                    states.push(LineState::Carried { root, counterexample });
+                } else {
+                    states.push(LineState::Wrong { counterexample });
+                    root = Some(i);
+                }
+            }
+            Step::Unsupported(e) => {
+                states.push(LineState::Unsupported(e));
+                last_proven = None;
+                root = None;
+                broken = true;
+            }
+        }
+    }
+    Derivation { lines: states }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrong(x: i128) -> LineState {
+        LineState::Wrong { counterexample: Rational::from_int(x) }
+    }
+    fn carried(root: usize, x: i128) -> LineState {
+        LineState::Carried { root, counterexample: Rational::from_int(x) }
+    }
+
+    #[test]
+    fn a_correct_chain_is_premise_then_proven() {
+        assert_eq!(
+            check(&["2x+6=14", "2x=8", "x=4"]).lines,
+            vec![LineState::Premise, LineState::Proven, LineState::Proven]
+        );
+        assert_eq!(check(&["x=4"]).lines, vec![LineState::Premise]);
+        assert!(check(&[]).lines.is_empty());
+    }
+
+    #[test]
+    fn a_correction_is_judged_against_the_last_proven_line() {
+        assert_eq!(
+            check(&["2x+6=14", "2x=14", "2x=8", "x=4"]).lines,
+            vec![LineState::Premise, wrong(4), LineState::Recovered, LineState::Proven]
+        );
+    }
+
+    #[test]
+    fn continued_wrong_work_is_carried() {
+        assert_eq!(
+            check(&["2x+6=14", "2x=14", "2x=15", "x=4"]).lines,
+            vec![LineState::Premise, wrong(4), carried(1, 4), LineState::Recovered]
+        );
+    }
+
+    #[test]
+    fn a_new_root_error_starts_after_recovery() {
+        assert_eq!(
+            check(&["2x+6=14", "2x=14", "2x=8", "x=9"]).lines,
+            vec![LineState::Premise, wrong(4), LineState::Recovered, wrong(4)]
+        );
+    }
+
+    #[test]
+    fn unsupported_lines_break_the_chain_without_green() {
+        let states = check(&["2x+6=14", "2x=14", "sin(x)=0", "x=4"]).lines;
+        assert_eq!(states[0], LineState::Premise);
+        assert_eq!(states[1], wrong(4));
+        assert!(matches!(states[2], LineState::Unsupported(_)));
+        assert_eq!(states[3], LineState::Unsupported(StepError::NoContext));
+        assert_eq!(
+            check(&["x^2=9", "x=3"]).lines,
+            vec![LineState::Unsupported(StepError::NotLinear), LineState::Unsupported(StepError::NoContext)]
+        );
+    }
+}

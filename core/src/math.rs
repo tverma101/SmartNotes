@@ -344,6 +344,8 @@ pub enum StepError {
     NotLinear,
     Overflow,
     NoCounterexample,
+    /// A previous unreadable line left no proven line to check against.
+    NoContext,
 }
 
 /// Checks whether `current` has the same exact solution set as `previous`.

@@ -1,6 +1,7 @@
 //! SmartNotes: the whole app. Platform shells only feed it input and a surface.
 mod ai;
 pub mod app;
+pub mod check;
 mod chrome;
 pub mod demo;
 mod dock;
