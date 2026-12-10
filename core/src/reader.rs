@@ -398,11 +398,20 @@ mod tests {
     #[test]
     fn an_unsupported_transcript_is_grey_and_breaks_the_chain() {
         let n = note();
-        let mut reader = fixture(&n, &[Read::sure("x^2=2"), Read::sure("x=1.414"), Read::sure("x=2")]);
+        let mut reader = fixture(&n, &[Read::sure("x^0.5=2"), Read::sure("x=2"), Read::sure("x=4")]);
         let states = read_question(&n, 0, &mut reader);
-        assert_eq!(states[0], LineState::Unsupported(StepError::NoRationalRoots));
+        assert!(matches!(states[0], LineState::Unsupported(_)));
         assert_eq!(states[1], LineState::Unsupported(StepError::NoContext));
         assert_eq!(states[2], LineState::Unsupported(StepError::NoContext));
+    }
+
+    #[test]
+    fn a_decided_but_wrong_transcript_is_red_with_exact_evidence() {
+        let n = note();
+        let mut reader = fixture(&n, &[Read::sure("x^2=2"), Read::sure("x=1.414")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise);
+        assert!(matches!(states[1], LineState::Wrong { .. }));
     }
 
     #[test]

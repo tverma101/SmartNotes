@@ -448,7 +448,7 @@ fn typed_derivations_are_checked_after_a_restart() {
     let mut d = Desk::of(start(), |a| a.new_note());
     d.app.tool = Tool::Words;
     d.tap(300.0, 240.0);
-    d.write("2x+6=14\n2x=8\nx=5\nx^2=2");
+    d.write("2x+6=14\n2x=8\nx=5\nx^0.5=2");
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(2.0);
     let id = d.app.note().unwrap().id;
