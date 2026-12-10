@@ -13,6 +13,7 @@ pub mod formula;
 pub mod gpu;
 mod graph;
 pub mod hand;
+pub mod hint;
 mod icons;
 mod library;
 pub mod line_input;

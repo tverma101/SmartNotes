@@ -1,0 +1,250 @@
+//! Small repairs for a line the checker already proved wrong.
+//!
+//! Every candidate is tried against `math::check_step`; only an exact proof can
+//! become a specific hint. No repair is invented, and an unsolved case falls
+//! back to a generic "check this step".
+
+use crate::math::{check_step, Step};
+
+const MAX_EDITS: usize = 512;
+
+/// The kind of edit a hint points at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Sign,
+    Number,
+    Operator,
+}
+
+/// One proven, minimal edit. `start..end` are character offsets in the line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repair {
+    pub kind: Kind,
+    pub start: usize,
+    pub end: usize,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Hint {
+    Repair(Repair),
+    Generic,
+}
+
+impl Hint {
+    /// Short, plain text for the card. Specific kinds never guess beyond the
+    /// proven repair they point at.
+    pub fn message(&self) -> &'static str {
+        match self {
+            Hint::Repair(Repair { kind: Kind::Sign, .. }) => "Check the sign here.",
+            Hint::Repair(Repair { kind: Kind::Number, .. }) => "Check this number.",
+            Hint::Repair(Repair { kind: Kind::Operator, .. }) => "Check this operation.",
+            Hint::Generic => "Check this step.",
+        }
+    }
+}
+
+/// Returns a hint only when `previous -> current` is proven wrong. Every
+/// candidate is bounded and deterministic; a specific repair must be proven.
+pub fn hint(previous: &str, current: &str) -> Option<Hint> {
+    if !matches!(check_step(previous, current), Step::Wrong { .. }) {
+        return None;
+    }
+    let chars: Vec<char> = current.chars().collect();
+    let previous_numbers = numbers(previous);
+    let mut best: Option<(u8, Repair)> = None;
+    for edit in edits(&chars, &previous_numbers) {
+        let line = apply(&chars, &edit);
+        if line == current || check_step(previous, &line) != Step::Right {
+            continue;
+        }
+        let repair = Repair {
+            kind: edit.kind,
+            start: edit.start,
+            end: edit.end,
+            from: chars[edit.start..edit.end].iter().collect(),
+            to: edit.replacement.clone(),
+        };
+        let key = (edit.rank, edit.start, edit.end, repair.to.clone());
+        let better = best
+            .as_ref()
+            .is_none_or(|(rank, old)| key < (*rank, old.start, old.end, old.to.clone()));
+        if better {
+            best = Some((edit.rank, repair));
+        }
+    }
+    Some(best.map_or(Hint::Generic, |(_, repair)| Hint::Repair(repair)))
+}
+
+struct Edit {
+    start: usize,
+    end: usize,
+    replacement: String,
+    kind: Kind,
+    /// Lower is a more plausible small repair.
+    rank: u8,
+}
+
+impl Edit {
+    fn new(start: usize, end: usize, replacement: impl Into<String>, kind: Kind, rank: u8) -> Self {
+        Edit { start, end, replacement: replacement.into(), kind, rank }
+    }
+}
+
+fn apply(chars: &[char], edit: &Edit) -> String {
+    let mut out = String::with_capacity(chars.len() + edit.replacement.len());
+    out.extend(&chars[..edit.start]);
+    out.push_str(&edit.replacement);
+    out.extend(&chars[edit.end..]);
+    out
+}
+
+fn edits(chars: &[char], previous_numbers: &[i128]) -> Vec<Edit> {
+    let mut out = Vec::new();
+    for (i, c) in chars.iter().enumerate() {
+        let replacement = match c {
+            '+' => Some("-"),
+            '-' | '−' | '–' => Some("+"),
+            '*' | '×' => Some("/"),
+            '/' | '÷' => Some("*"),
+            _ => None,
+        };
+        if let Some(r) = replacement {
+            let kind = if "+-−–".contains(*c) { Kind::Sign } else { Kind::Operator };
+            out.push(Edit::new(i, i + 1, r, kind, if kind == Kind::Sign { 0 } else { 1 }));
+        }
+    }
+    for (start, end) in numbers_in(chars) {
+        let text: String = chars[start..end].iter().collect();
+        let Ok(n) = text.parse::<i128>() else { continue };
+        let mut values = Vec::new();
+        for (offset, c) in chars[start..end].iter().enumerate() {
+            let old = c.to_digit(10).unwrap_or(0);
+            for d in 0..=9 {
+                if d != old {
+                    values.push(replace_digit(&text, offset, d));
+                }
+            }
+        }
+        let half = (n % 2 == 0).then_some(n / 2);
+        for (v, rank) in [
+            (n.checked_mul(2), 2),
+            (half, 2),
+            (n.checked_sub(1), 3),
+            (n.checked_add(1), 4),
+            (n.checked_neg(), 5),
+        ] {
+            if let Some(v) = v.filter(|v| *v != n) {
+                out.push(Edit::new(start, end, v.to_string(), Kind::Number, rank));
+            }
+        }
+        for v in previous_numbers.iter().filter(|v| **v != n).take(32) {
+            out.push(Edit::new(start, end, v.to_string(), Kind::Number, 5));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for value in values {
+            if seen.insert(value.clone()) {
+                out.push(Edit::new(start, end, value, Kind::Number, 6));
+            }
+        }
+    }
+    out.truncate(MAX_EDITS);
+    out
+}
+
+/// Replaces one decimal digit in a number token.
+fn replace_digit(text: &str, at: usize, digit: u32) -> String {
+    let mut chars: Vec<char> = text.chars().collect();
+    chars[at] = char::from_digit(digit, 10).unwrap_or('0');
+    chars.into_iter().collect()
+}
+
+fn numbers(s: &str) -> Vec<i128> {
+    let chars: Vec<char> = s.chars().collect();
+    numbers_in(&chars)
+        .into_iter()
+        .filter_map(|(start, end)| chars[start..end].iter().collect::<String>().parse().ok())
+        .collect()
+}
+
+fn numbers_in(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push((start, i));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repair(previous: &str, current: &str) -> Repair {
+        match hint(previous, current) {
+            Some(Hint::Repair(r)) => r,
+            other => panic!("expected a repair, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_flipped_sign_is_pointed_at_exactly() {
+        let r = repair("2x+6=14", "2x-6=14");
+        assert_eq!(r.kind, Kind::Sign);
+        assert_eq!((r.from.as_str(), r.to.as_str()), ("-", "+"));
+        assert_eq!(Hint::Repair(r).message(), "Check the sign here.");
+    }
+
+    #[test]
+    fn a_distribution_slip_is_found_by_the_proof() {
+        let r = repair("2(x+3)=14", "2x+3=14");
+        assert_eq!(r.kind, Kind::Number);
+        assert_eq!((r.from.as_str(), r.to.as_str()), ("3", "6"));
+    }
+
+    #[test]
+    fn a_wrong_operation_is_pointed_at() {
+        let r = repair("2x*3=24", "2x/3=24");
+        assert_eq!(r.kind, Kind::Operator);
+        assert_eq!((r.from.as_str(), r.to.as_str()), ("/", "*"));
+    }
+
+    #[test]
+    fn arithmetic_and_inverse_repairs_are_found() {
+        let r = repair("2x+6=14", "2x+6=15");
+        assert_eq!((r.from.as_str(), r.to.as_str()), ("15", "14"));
+        let r = repair("2x=8", "x=8");
+        assert_eq!((r.from.as_str(), r.to.as_str()), ("8", "4"));
+    }
+
+    #[test]
+    fn no_single_proof_means_a_generic_hint() {
+        assert_eq!(hint("2x+6=14", "2x+7=20"), Some(Hint::Generic));
+        assert_eq!(hint("2x+6=14", "sin(x)=0"), None);
+        assert_eq!(hint("2x+6=14", "2x=8"), None);
+    }
+
+    #[test]
+    fn the_verdict_does_not_change() {
+        let before = check_step("2x+6=14", "2x-6=14");
+        let _ = hint("2x+6=14", "2x-6=14");
+        assert_eq!(before, check_step("2x+6=14", "2x-6=14"));
+        assert_eq!(hint("2x+6=14", "2x-6=14"), hint("2x+6=14", "2x-6=14"));
+    }
+
+    #[test]
+    fn number_spans_and_application_are_stable() {
+        let chars: Vec<char> = "2x+6=14".chars().collect();
+        assert_eq!(numbers_in(&chars), [(0, 1), (3, 4), (5, 7)]);
+        assert_eq!(apply(&chars, &Edit::new(3, 4, "8", Kind::Number, 6)), "2x+8=14");
+    }
+}

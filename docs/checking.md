@@ -63,6 +63,15 @@ For example, `2x+6=14` and `2x+3=14` differ at `x=4`: it satisfies the first
 and not the second. `x²=9` and `x=3` differ at `x=-3`: it satisfies the first
 and not the second because the solution `-3` was lost.
 
+## Hints
+
+A hint is generated only after the checker has already proved a line wrong.
+The generator tries a small, bounded set of repairs to that line, such as
+flipping a sign, correcting a number, or swapping an operation. Every
+candidate is run through the exact checker; an unproven repair is never shown.
+If no repair is proven, the hint is the generic “check this step.” Hints point
+at the repaired span and never change the green, red or grey state.
+
 ## Evidence and versioning
 
 Every verdict is tied to the exact input it was computed from, the reader and
