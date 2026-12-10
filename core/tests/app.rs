@@ -739,6 +739,63 @@ fn tapping_a_wrong_line_opens_its_hint_and_ignore_clears_it() {
 }
 
 #[test]
+fn a_typed_wrong_line_opens_a_proven_hint_and_a_correction_closes_it() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2x+6=14\n2x=8\nx=5");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    let (k, x, y) = {
+        let n = d.app.note().unwrap();
+        let k = (0..n.items.len()).find(|&i| n.items[i].alive && matches!(n.items[i].body, Body::Words { .. })).unwrap();
+        let Body::Words { text, size, look, ticks, .. } = &n.items[k].body else { unreachable!() };
+        let runs = smartnotes::words::runs(&d.app.scene.text, text, *size, look, *ticks, n.items[k].bounds.w, false);
+        let r = runs.iter().find(|r| r.para == 2).unwrap();
+        let line = runs.iter().position(|r| r.para == 2).unwrap();
+        let b = n.items[k].bounds;
+        (k, b.x + r.x + r.w + size * 0.55, b.y + line as f32 * size * smartnotes::words::LEAD + size * 0.55)
+    };
+    let c = d.app.scene.camera;
+    d.tap(c.x + c.zoom * x, c.y + c.zoom * y);
+    assert_eq!(d.app.shown_hint(), Some("Check this number."));
+    assert!(matches!(d.app.paragraph_state(k, 2), Some(LineState::Wrong { .. })));
+    // The answer preference reveals the proven correction, nothing more.
+    d.app.shelf.prefs.answers = true;
+    assert_eq!(d.app.shown_hint(), Some("x=4"));
+    d.app.shelf.prefs.answers = false;
+    // Fixing the line closes the card and clears its mark.
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.app.key('\u{8}');
+    d.app.key('4');
+    d.wait(0.5);
+    assert_eq!(d.app.shown_hint(), None);
+    assert_eq!(d.app.paragraph_state(k, 2), Some(LineState::Proven));
+}
+
+#[test]
+fn a_typed_hint_can_be_ignored_back_to_grey() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2x+6=14\n2x=8\nx=5");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.app.tap(Hit::Word(0, 2));
+    assert_eq!(d.app.shown_hint(), Some("Check this number."));
+    d.app.tap(Hit::Ignore);
+    assert_eq!(d.app.shown_hint(), None);
+    // Greyed, and it stays that way until the writer asks again elsewhere.
+    assert_eq!(d.app.paragraph_state(0, 2), None);
+    d.app.tap(Hit::Word(0, 2));
+    assert_eq!(d.app.shown_hint(), None);
+    // The work is still there, unchanged.
+    let n = d.app.note().unwrap();
+    let Body::Words { text, .. } = &n.items[0].body else { panic!("the typed box is gone") };
+    assert_eq!(text, "2x+6=14\n2x=8\nx=5");
+}
+
+#[test]
 fn the_demo_ends_solved_and_can_be_played_again() {
     let mut d = Desk::demo();
     for _ in 0..2 {

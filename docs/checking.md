@@ -72,6 +72,10 @@ candidate is run through the exact checker; an unproven repair is never shown.
 If no repair is proven, the hint is the generic “check this step.” Hints point
 at the repaired span and never change the green, red or grey state.
 
+A typed derivation offers the same card when its red mark is tapped, with the
+same message and the same optional answer. Editing the line closes or refreshes
+the card; ignoring it mutes that paragraph to grey without touching its text.
+
 ## Evidence and versioning
 
 Every verdict is tied to the exact input it was computed from, the reader and

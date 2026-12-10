@@ -532,6 +532,15 @@ fn main() {
             a.menu_at = [760.0, 300.0];
             a.tap(Hit::Menu(Menu::Recolor));
         }),
+        ("typed-hint", 3.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[300.0, 300.0]], true);
+            "2x+6=14\n2x=8\nx=5".chars().for_each(|c| a.key(c));
+            a.tap(Hit::Tool(Tool::Pen));
+            a.tap(Hit::Word(0, 2));
+        }),
         ("typing", 2.5, |a| {
             a.new_note();
             a.frame(0.5);
