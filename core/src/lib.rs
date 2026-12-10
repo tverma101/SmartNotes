@@ -16,6 +16,7 @@ mod icons;
 mod library;
 pub mod lines;
 mod lock;
+pub mod read;
 pub mod math;
 mod menus;
 pub mod model;
