@@ -4,6 +4,7 @@ pub mod app;
 pub mod bench;
 pub mod check;
 mod chrome;
+pub mod clean;
 pub mod demo;
 mod dock;
 pub mod draw;

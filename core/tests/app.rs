@@ -405,6 +405,54 @@ fn lassoed_ink_moves_grows_recolors_and_comes_back() {
 }
 
 #[test]
+fn tidying_a_line_moves_points_and_undo_restores_them_exactly() {
+    let mut d = Desk::new();
+    let tops = [-2.0, 1.0, -1.0, 2.0];
+    for (k, dy) in tops.iter().enumerate() {
+        let x = 340.0 + 60.0 * k as f32;
+        d.drag(Kind::Pen, [x, 300.0 + dy], [x + 22.0, 334.0 + dy]);
+    }
+    d.app.tool = Tool::Lasso;
+    d.path(Kind::Pen, &[[310.0, 260.0], [600.0, 260.0], [600.0, 380.0], [310.0, 380.0], [310.0, 270.0]]);
+    d.wait(0.6);
+    let before: Vec<_> = d.app.note().unwrap().items.iter().map(|i| (i.bounds, i.points().to_vec())).collect();
+    // The action is on screen, and it moves existing points only.
+    d.press(Hit::Tidy);
+    let n = d.app.note().unwrap();
+    assert_eq!(n.items.len(), before.len());
+    let bottoms: Vec<f32> = n.items.iter().map(|i| i.bounds.bottom()).collect();
+    assert!(bottoms.iter().all(|b| (b - bottoms[0]).abs() < 0.01), "{bottoms:?}");
+    for (i, (_, points)) in before.iter().enumerate() {
+        let now = n.items[i].points();
+        assert_eq!(now.len(), points.len());
+        assert!(now.iter().zip(points).all(|(new, old)| new.x == old.x && new.r == old.r));
+    }
+    // One undo puts every point back exactly, and one redo tidies again.
+    d.app.undo();
+    let undone: Vec<_> = d.app.note().unwrap().items.iter().map(|i| (i.bounds, i.points().to_vec())).collect();
+    assert_eq!(undone, before);
+    d.app.redo();
+    let redone: Vec<f32> = d.app.note().unwrap().items.iter().map(|i| i.bounds.bottom()).collect();
+    assert!(redone.iter().all(|b| (b - redone[0]).abs() < 0.01));
+}
+
+#[test]
+fn tidying_leaves_an_unclear_selection_alone() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [400.0, 300.0], [420.0, 336.0]);
+    d.drag(Kind::Pen, [470.0, 302.0], [492.0, 338.0]);
+    d.app.tool = Tool::Lasso;
+    d.path(Kind::Pen, &[[370.0, 260.0], [540.0, 260.0], [540.0, 380.0], [370.0, 380.0], [370.0, 270.0]]);
+    let before: Vec<_> = d.app.note().unwrap().items.iter().map(|i| i.points().to_vec()).collect();
+    let steps = d.app.note().unwrap().done.len();
+    // Two strokes are not a line: no movement, and no undo step to explain.
+    assert!(!d.app.tidy_selection());
+    assert_eq!(d.app.note().unwrap().done.len(), steps);
+    let after: Vec<_> = d.app.note().unwrap().items.iter().map(|i| i.points().to_vec()).collect();
+    assert_eq!(after, before);
+}
+
+#[test]
 fn copied_ink_pastes_into_another_note() {
     let mut d = Desk::new();
     d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);

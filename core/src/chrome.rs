@@ -201,6 +201,8 @@ impl App {
         let turns = s.ids.iter().all(|&i| matches!(n.items[i].body, Body::Ink { .. }));
         let plain = s.ids.iter().all(|&i| matches!(n.items[i].body, Body::Picture(_) | Body::Link { .. }));
         let equation = s.ids.first().copied().filter(|&k| s.ids.len() == 1 && self.equation(k).is_some());
+        // Only handwriting has a baseline to align; a highlighter does not.
+        let writing = s.ids.iter().any(|&i| n.items[i].is_writing());
         let b = self.camera.to_screen(s.bounds.grow(10.0));
         let (top, floor) = (self.head(), self.floor());
         let l = &mut self.scene.ui;
@@ -217,6 +219,9 @@ impl App {
         let mut tools = vec![(CUT, Hit::Cut), (COPY, Hit::Copy), (TWIN, Hit::Twin), (TRASH, Hit::Delete)];
         if !plain {
             tools.insert(0, (DROP, Hit::Menu(Menu::Recolor)));
+            if writing {
+                tools.insert(1, (TIDY, Hit::Tidy));
+            }
         }
         if let Some(k) = equation {
             tools.insert(0, (GRAPH, Hit::GraphIt(k)));
