@@ -1327,3 +1327,50 @@ fn a_reader_transcript_is_proven_but_never_marks_itself() {
     let mut reader = Script(vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")].into_iter());
     assert_eq!(read_question(&n, 0, &mut reader), [LineState::Premise, LineState::Proven, LineState::Proven]);
 }
+
+#[test]
+fn a_reader_cache_reuses_siblings_and_undo_states() {
+    use smartnotes::model::{Body, Item, Note, Point, Question};
+    use smartnotes::reader::{Cache, Fixture, Read};
+    use smartnotes::theme::INK;
+
+    let mut n = Note::blank(9, "cache", INK);
+    for x in [20.0, 520.0] {
+        n.questions.push(Question { frame: smartnotes::draw::rect(x, 20.0, 300.0, 200.0), alive: true, script: None });
+    }
+    for (q, y) in [(0usize, 50.0), (0, 120.0), (1, 50.0)] {
+        let x = if q == 0 { 40.0 } else { 540.0 };
+        let points = vec![
+            Point { x, y, r: 2.0 },
+            Point { x: x + 100.0, y: y - 4.0, r: 2.0 },
+            Point { x: x + 200.0, y: y + 3.0, r: 2.0 },
+        ];
+        let mut item = Item::ink(points, Nib::Ball, INK);
+        item.question = Some(q);
+        n.items.push(item);
+    }
+    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8")]);
+    assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
+    let mut cache = Cache::new();
+    assert_eq!(cache.read_question(&n, 0, &mut reader), [LineState::Premise, LineState::Proven]);
+    assert_eq!(cache.read_question(&n, 1, &mut reader), [LineState::Premise]);
+    let reads = cache.stats().reads;
+
+    let Body::Ink { points, .. } = &mut n.items[1].body else { panic!("ink") };
+    for p in points {
+        p.x += 20.0;
+    }
+    n.items[1].bounds.x += 20.0;
+    assert!(reader.set_line(&n, 0, 1, Read::sure("x=5")));
+    assert!(matches!(cache.read_question(&n, 0, &mut reader)[1], LineState::Wrong { .. }));
+    assert_eq!(cache.read_question(&n, 1, &mut reader), [LineState::Premise]);
+    assert_eq!(cache.stats().reads, reads + 1);
+
+    let Body::Ink { points, .. } = &mut n.items[1].body else { panic!("ink") };
+    for p in points {
+        p.x -= 20.0;
+    }
+    n.items[1].bounds.x -= 20.0;
+    assert_eq!(cache.read_question(&n, 0, &mut reader), [LineState::Premise, LineState::Proven]);
+    assert_eq!(cache.stats().reads, reads + 1, "undo reread unchanged ink");
+}

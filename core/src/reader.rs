@@ -2,13 +2,23 @@
 //!
 //! A reader returns a transcript and confidence, never a verdict. Only a
 //! confident, well-formed transcript reaches `check::check`; anything else is
-//! grey and breaks the derivation.
+//! grey and breaks the derivation. Read and proof results are cached by
+//! content, so an unchanged line or derivation is never reprocessed.
 
 use crate::check::{check, LineState};
 use crate::line_input::{build, Input};
-use crate::lines;
+use crate::lines::{group, Group};
 use crate::math::StepError;
-use crate::model::{Item, Note};
+use crate::model::{Id, Item, Note};
+use std::collections::{HashMap, VecDeque};
+
+/// Bumped when the proof meaning changes.
+const CHECKER_VERSION: u64 = 1;
+const MAX_QUESTIONS: usize = 64;
+const MAX_READS: usize = 512;
+const MAX_PROOFS: usize = 16;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// A range in a transcript that the reader could not resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +52,11 @@ impl Read {
 
 /// A reader sees one bounded line and returns text it believes it saw.
 pub trait LineReader {
+    /// Results from another version are not reused.
+    fn version(&self) -> u32 {
+        1
+    }
+
     fn read(&mut self, line: &Input) -> Read;
 }
 
@@ -54,44 +69,242 @@ impl LineReader for Unsure {
     }
 }
 
+/// A deterministic reader for fixed generated lines.
+#[derive(Clone, Debug, Default)]
+pub struct Fixture {
+    reads: HashMap<u64, Read>,
+}
+
+impl Fixture {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reads for each grouped line, in order. A missing line stays unsure.
+    pub fn for_lines(note: &Note, q: usize, reads: &[Read]) -> Self {
+        let mut f = Fixture::new();
+        for (i, read) in reads.iter().enumerate() {
+            f.set_line(note, q, i, read.clone());
+        }
+        f
+    }
+
+    /// Sets one grouped line's read by its current position, top to bottom.
+    pub fn set_line(&mut self, note: &Note, q: usize, line: usize, read: Read) -> bool {
+        let (strokes, groups) = question_lines(note, q);
+        let Some(group) = groups.get(line) else { return false };
+        let Ok(input) = build(&strokes, group) else { return false };
+        self.reads.insert(input.fingerprint, read);
+        true
+    }
+
+    pub fn set(&mut self, fingerprint: u64, read: Read) {
+        self.reads.insert(fingerprint, read);
+    }
+}
+
+impl LineReader for Fixture {
+    fn read(&mut self, line: &Input) -> Read {
+        self.reads.get(&line.fingerprint).cloned().unwrap_or_else(Read::unsure)
+    }
+}
+
+/// How much work a cache actually did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub reads: usize,
+    pub proofs: usize,
+}
+
+/// Bounded in-memory results. Keys cover the exact ink, question, reader and
+/// checker versions, so a changed line can never reuse an old mark.
+pub struct Cache {
+    entries: HashMap<(Id, usize), Entry>,
+    order: VecDeque<(Id, usize)>,
+    capacity: usize,
+    stats: Stats,
+}
+
+#[derive(Default)]
+struct Entry {
+    reader: u32,
+    reads: HashMap<u64, Read>,
+    read_order: VecDeque<u64>,
+    proofs: HashMap<u64, Vec<LineState>>,
+    proof_order: VecDeque<u64>,
+}
+
+impl Cache {
+    pub fn new() -> Self {
+        Cache { entries: HashMap::new(), order: VecDeque::new(), capacity: MAX_QUESTIONS, stats: Stats::default() }
+    }
+
+    pub fn set_capacity(&mut self, questions: usize) {
+        self.capacity = questions.max(1);
+        while self.entries.len() > self.capacity {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    pub fn read_question(&mut self, note: &Note, q: usize, reader: &mut dyn LineReader) -> Vec<LineState> {
+        let (strokes, groups) = question_lines(note, q);
+        if groups.is_empty() {
+            return Vec::new();
+        }
+        let inputs: Vec<Result<Input, crate::line_input::Error>> =
+            groups.iter().map(|g| build(&strokes, g)).collect();
+        let version = reader.version();
+        let proof_key = proof_key(note.id, q, &groups, &inputs, version);
+        let (mut reads, mut proofs) = (0, 0);
+        let states = {
+            let entry = self.entry((note.id, q));
+            entry.ready(version);
+            let mut texts = Vec::new();
+            let mut broken = groups.len();
+            for (i, input) in inputs.iter().enumerate() {
+                let Ok(input) = input else {
+                    broken = i;
+                    break;
+                };
+                let read = entry.read(input, reader, &mut reads);
+                let Some(text) = usable(&read) else {
+                    broken = i;
+                    break;
+                };
+                texts.push(text.to_string());
+            }
+            if let Some(states) = entry.proofs.get(&proof_key) {
+                states.clone()
+            } else {
+                proofs += 1;
+                let mut states = if texts.is_empty() {
+                    Vec::new()
+                } else {
+                    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+                    check(&refs).lines
+                };
+                if broken < groups.len() {
+                    states.push(LineState::Unsupported(StepError::Unreadable));
+                    while states.len() < groups.len() {
+                        states.push(LineState::Unsupported(StepError::NoContext));
+                    }
+                }
+                entry.remember(proof_key, &states);
+                states
+            }
+        };
+        self.stats.reads += reads;
+        self.stats.proofs += proofs;
+        states
+    }
+
+    fn entry(&mut self, key: (Id, usize)) -> &mut Entry {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= self.capacity {
+                let Some(old) = self.order.pop_front() else { break };
+                self.entries.remove(&old);
+            }
+            self.entries.insert(key, Entry::default());
+            self.order.push_back(key);
+        }
+        self.entries.get_mut(&key).expect("entry")
+    }
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Entry {
+    fn ready(&mut self, reader: u32) {
+        if self.reader != reader {
+            self.reads.clear();
+            self.read_order.clear();
+            self.proofs.clear();
+            self.proof_order.clear();
+            self.reader = reader;
+        }
+    }
+
+    fn read(&mut self, input: &Input, reader: &mut dyn LineReader, misses: &mut usize) -> Read {
+        if let Some(read) = self.reads.get(&input.fingerprint) {
+            return read.clone();
+        }
+        *misses += 1;
+        let read = reader.read(input);
+        if self.reads.len() >= MAX_READS {
+            if let Some(old) = self.read_order.pop_front() {
+                self.reads.remove(&old);
+            }
+        }
+        self.reads.insert(input.fingerprint, read.clone());
+        self.read_order.push_back(input.fingerprint);
+        read
+    }
+
+    fn remember(&mut self, key: u64, states: &[LineState]) {
+        if self.proofs.len() >= MAX_PROOFS {
+            if let Some(old) = self.proof_order.pop_front() {
+                self.proofs.remove(&old);
+            }
+        }
+        self.proofs.insert(key, states.to_vec());
+        self.proof_order.push_back(key);
+    }
+}
+
 /// Reads and proves every grouped line in a question. A reader's text is only
 /// evidence for the checker; it never carries a right or wrong mark itself.
 pub fn read_question(note: &Note, q: usize, reader: &mut dyn LineReader) -> Vec<LineState> {
+    Cache::new().read_question(note, q, reader)
+}
+
+fn question_lines(note: &Note, q: usize) -> (Vec<&Item>, Vec<Group>) {
     if note.questions.get(q).is_none_or(|q| !q.alive) {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let strokes: Vec<&Item> = note.in_question(q).collect();
-    let groups = lines::group(&strokes);
-    if groups.is_empty() {
-        return Vec::new();
-    }
-    let mut texts = Vec::new();
-    let mut broken = groups.len();
-    for (i, group) in groups.iter().enumerate() {
-        let Ok(input) = build(&strokes, group) else {
-            broken = i;
-            break;
-        };
-        let read = reader.read(&input);
-        let Some(text) = usable(&read) else {
-            broken = i;
-            break;
-        };
-        texts.push(text.to_string());
-    }
-    let mut states = if texts.is_empty() {
-        Vec::new()
-    } else {
-        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        check(&refs).lines
-    };
-    if broken < groups.len() {
-        states.push(LineState::Unsupported(StepError::Unreadable));
-        while states.len() < groups.len() {
-            states.push(LineState::Unsupported(StepError::NoContext));
+    let groups = group(&strokes);
+    (strokes, groups)
+}
+
+fn proof_key(
+    note: Id,
+    q: usize,
+    groups: &[Group],
+    inputs: &[Result<Input, crate::line_input::Error>],
+    reader: u32,
+) -> u64 {
+    let mut h = FNV_OFFSET;
+    put(&mut h, note);
+    put(&mut h, q as u64);
+    put(&mut h, reader as u64);
+    put(&mut h, CHECKER_VERSION);
+    put(&mut h, groups.len() as u64);
+    for (group, input) in groups.iter().zip(inputs) {
+        put(&mut h, group.fingerprint);
+        match input {
+            Ok(input) => {
+                put(&mut h, input.format as u64);
+                put(&mut h, input.fingerprint);
+            }
+            Err(_) => put(&mut h, 0),
         }
     }
-    states
+    h
+}
+
+fn put(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(FNV_PRIME);
 }
 
 fn usable(read: &Read) -> Option<&str> {
@@ -106,57 +319,52 @@ fn usable(read: &Read) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::draw::rect;
-    use crate::model::{Nib, Point, Question};
+    use crate::model::{Body, Nib, Point, Question};
     use crate::theme::INK;
-    use std::collections::HashMap;
-
-    struct Mapped(HashMap<u64, Read>);
-
-    impl LineReader for Mapped {
-        fn read(&mut self, line: &Input) -> Read {
-            self.0.get(&line.fingerprint).cloned().unwrap_or_else(Read::unsure)
-        }
-    }
 
     fn note() -> Note {
         let mut n = Note::blank(9, "reader", INK);
         n.questions.push(Question { frame: rect(20.0, 20.0, 400.0, 300.0), alive: true, script: None });
         for i in 0..3 {
-            let y = 40.0 + i as f32 * 70.0;
-            let points = vec![
-                Point { x: 40.0, y, r: 2.0 },
-                Point { x: 100.0, y: y - 3.0, r: 2.0 },
-                Point { x: 160.0, y: y + 2.0, r: 2.0 },
-            ];
-            let mut item = Item::ink(points, Nib::Ball, INK);
-            item.question = Some(0);
-            n.items.push(item);
+            add_line(&mut n, 0, 40.0 + i as f32 * 70.0);
         }
         n
     }
 
-    fn inputs(note: &Note) -> Vec<Input> {
-        let strokes: Vec<&Item> = note.in_question(0).collect();
-        lines::group(&strokes).iter().map(|g| build(&strokes, g).unwrap()).collect()
+    fn add_line(n: &mut Note, q: usize, y: f32) {
+        let points = vec![
+            Point { x: 40.0, y, r: 2.0 },
+            Point { x: 100.0, y: y - 3.0, r: 2.0 },
+            Point { x: 160.0, y: y + 2.0, r: 2.0 },
+        ];
+        let mut item = Item::ink(points, Nib::Ball, INK);
+        item.question = Some(q);
+        n.items.push(item);
     }
 
-    fn mapped(note: &Note, reads: &[Read]) -> Mapped {
-        let mut map = HashMap::new();
-        for (input, read) in inputs(note).into_iter().zip(reads) {
-            map.insert(input.fingerprint, read.clone());
+    fn fixture(note: &Note, reads: &[Read]) -> Fixture {
+        Fixture::for_lines(note, 0, reads)
+    }
+
+    fn move_line(n: &mut Note, line: usize, dx: f32, dy: f32) {
+        let Body::Ink { points, .. } = &mut n.items[line].body else { panic!("ink") };
+        for p in points {
+            p.x += dx;
+            p.y += dy;
         }
-        Mapped(map)
+        n.items[line].bounds.x += dx;
+        n.items[line].bounds.y += dy;
     }
 
     #[test]
     fn confident_transcripts_are_checked_exactly() {
         let n = note();
-        let mut reader = mapped(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]);
+        let mut reader = fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]);
         assert_eq!(
             read_question(&n, 0, &mut reader),
             [LineState::Premise, LineState::Proven, LineState::Proven]
         );
-        let mut reader = mapped(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")]);
+        let mut reader = fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")]);
         assert!(matches!(read_question(&n, 0, &mut reader)[2], LineState::Wrong { .. }));
     }
 
@@ -164,7 +372,7 @@ mod tests {
     fn unsure_or_malformed_text_stays_grey() {
         let n = note();
         for read in [Read::unsure(), Read::sure("2x=8\nx=4"), Read::sure("  ")] {
-            let mut reader = mapped(&n, &[Read::sure("2x+6=14"), read, Read::sure("x=4")]);
+            let mut reader = fixture(&n, &[Read::sure("2x+6=14"), read, Read::sure("x=4")]);
             let states = read_question(&n, 0, &mut reader);
             assert_eq!(states[0], LineState::Premise);
             assert_eq!(states[1], LineState::Unsupported(StepError::Unreadable));
@@ -184,7 +392,7 @@ mod tests {
     #[test]
     fn an_unsupported_transcript_is_grey_and_breaks_the_chain() {
         let n = note();
-        let mut reader = mapped(&n, &[Read::sure("x^2=2"), Read::sure("x=1.414"), Read::sure("x=2")]);
+        let mut reader = fixture(&n, &[Read::sure("x^2=2"), Read::sure("x=1.414"), Read::sure("x=2")]);
         let states = read_question(&n, 0, &mut reader);
         assert_eq!(states[0], LineState::Unsupported(StepError::NoRationalRoots));
         assert_eq!(states[1], LineState::Unsupported(StepError::NoContext));
@@ -196,8 +404,110 @@ mod tests {
         // The only way to influence a mark is a transcript handed to the
         // checker; the reader cannot construct a LineState.
         let n = note();
-        let mut reader = mapped(&n, &[Read::sure("2x+6=14"), Read::unsure(), Read::sure("x=4")]);
+        let mut reader = fixture(&n, &[Read::sure("2x+6=14"), Read::unsure(), Read::sure("x=4")]);
         let states = read_question(&n, 0, &mut reader);
         assert!(states.iter().all(|s| !matches!(s, LineState::Wrong { .. } | LineState::Carried { .. })));
+    }
+
+    #[test]
+    fn a_changed_line_reuses_siblings_and_undo_restores_exact_states() {
+        let mut n = note();
+        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None });
+        add_line(&mut n, 1, 60.0);
+        let mut reader = fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]);
+        assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
+        let mut cache = Cache::new();
+        let first = cache.read_question(&n, 0, &mut reader);
+        assert_eq!(first, [LineState::Premise, LineState::Proven, LineState::Proven]);
+        assert_eq!(cache.read_question(&n, 1, &mut reader), [LineState::Premise]);
+        assert_eq!(cache.stats(), Stats { reads: 4, proofs: 2 });
+
+        move_line(&mut n, 2, 25.0, 0.0);
+        assert!(reader.set_line(&n, 0, 2, Read::sure("x=5")));
+        let edited = cache.read_question(&n, 0, &mut reader);
+        assert!(matches!(edited[2], LineState::Wrong { .. }));
+        assert_eq!(cache.stats().reads, 5);
+        assert_eq!(cache.read_question(&n, 1, &mut reader), [LineState::Premise]);
+        assert_eq!(cache.stats().reads, 5, "an unrelated question was reread");
+
+        move_line(&mut n, 2, -25.0, 0.0);
+        assert_eq!(cache.read_question(&n, 0, &mut reader), first);
+        assert_eq!(cache.stats().reads, 5, "undo reread unchanged ink");
+        assert_eq!(cache.stats().proofs, 3, "undo did not reuse its proof");
+    }
+
+    #[test]
+    fn erase_and_reorder_never_show_a_stale_state() {
+        let mut n = note();
+        let mut reader = fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")]);
+        let mut cache = Cache::new();
+        let before = cache.read_question(&n, 0, &mut reader);
+        assert!(matches!(before[2], LineState::Wrong { .. }));
+
+        n.items[2].alive = false;
+        assert_eq!(cache.read_question(&n, 0, &mut reader), [LineState::Premise, LineState::Proven]);
+        n.items[2].alive = true;
+        assert_eq!(cache.read_question(&n, 0, &mut reader), before);
+
+        // Move the wrong line to the top; its transcript follows its ink.
+        move_line(&mut n, 2, 0.0, -180.0);
+        assert!(reader.set_line(&n, 0, 0, Read::sure("x=5")));
+        let reordered = cache.read_question(&n, 0, &mut reader);
+        assert_eq!(reordered[0], LineState::Premise);
+        assert!(matches!(reordered[1], LineState::Wrong { .. }), "{reordered:?}");
+        assert_ne!(reordered, before);
+    }
+
+    #[test]
+    fn moving_a_line_misses_and_restart_starts_clean() {
+        let mut n = note();
+        let mut reader = fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]);
+        let mut cache = Cache::new();
+        let states = cache.read_question(&n, 0, &mut reader);
+        assert_eq!(cache.stats().reads, 3);
+        move_line(&mut n, 0, 0.0, 400.0);
+        assert!(reader.set_line(&n, 0, 2, Read::sure("2x+6=14")));
+        cache.read_question(&n, 0, &mut reader);
+        assert_eq!(cache.stats().reads, 4);
+
+        let mut fresh = Cache::new();
+        assert_eq!(fresh.read_question(&n, 0, &mut reader), states);
+        assert_eq!(fresh.stats().reads, 3, "a restart must not claim stored results");
+    }
+
+    #[test]
+    fn eviction_is_only_a_miss() {
+        let mut n = note();
+        let mut reader = fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]);
+        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None });
+        add_line(&mut n, 1, 60.0);
+        assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
+        let mut cache = Cache::new();
+        cache.set_capacity(1);
+        let first = cache.read_question(&n, 0, &mut reader);
+        cache.read_question(&n, 1, &mut reader);
+        assert_eq!(cache.read_question(&n, 0, &mut reader), first);
+        assert_eq!(cache.stats().reads, 7);
+    }
+
+    #[test]
+    fn a_new_reader_version_does_not_reuse_reads() {
+        struct Versioned(Fixture, u32);
+        impl LineReader for Versioned {
+            fn version(&self) -> u32 {
+                self.1
+            }
+            fn read(&mut self, line: &Input) -> Read {
+                self.0.read(line)
+            }
+        }
+        let n = note();
+        let mut cache = Cache::new();
+        let mut one = Versioned(fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]), 1);
+        cache.read_question(&n, 0, &mut one);
+        assert_eq!(cache.stats().reads, 3);
+        let mut two = Versioned(fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]), 2);
+        cache.read_question(&n, 0, &mut two);
+        assert_eq!(cache.stats().reads, 6);
     }
 }
