@@ -1,6 +1,6 @@
-//! Exact one-variable expressions: rational numbers and a parser.
-//!
-//! Nothing here solves or checks an equation, and no value is ever a float.
+//! Exact one-variable expressions: rational numbers, canonical polynomials,
+//! and step checking. No value is ever a float, and unsupported input is a
+//! refusal rather than a guess.
 
 /// An exact fraction, kept reduced with a positive denominator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +80,29 @@ impl Rational {
         }
         if by < 0 { Rational::ONE.over(out) } else { Some(out) }
     }
+
+    /// The exact square root, or None when it is irrational or negative.
+    fn exact_sqrt(self) -> Option<Self> {
+        if self.n < 0 {
+            return None;
+        }
+        let (n, d) = (self.n as u128, self.d as u128);
+        let (rn, rd) = (isqrt(n), isqrt(d));
+        if rn.checked_mul(rn)? != n || rd.checked_mul(rd)? != d {
+            return None;
+        }
+        Rational::new(i128::try_from(rn).ok()?, i128::try_from(rd).ok()?)
+    }
+}
+
+/// Integer square root without floating point, for exact discriminants.
+fn isqrt(n: u128) -> u128 {
+    let (mut lo, mut hi) = (0, 1u128 << 64);
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if mid <= n / mid { lo = mid } else { hi = mid }
+    }
+    lo
 }
 
 /// A parsed expression. Division and subtraction stay visible so a later
@@ -194,14 +217,6 @@ impl Polynomial {
         self.coeffs.is_empty()
     }
 
-    fn at(&self, x: Rational) -> Option<Rational> {
-        let mut v = Rational::ZERO;
-        for c in self.coeffs.iter().rev() {
-            v = v.times(x)?.plus(*c)?;
-        }
-        Some(v)
-    }
-
     fn constant(v: Rational) -> Self {
         Polynomial { coeffs: if v.is_zero() { Vec::new() } else { vec![v] } }
     }
@@ -308,21 +323,38 @@ impl Equation {
         Ok(Equation { poly })
     }
 
-    /// A linear equation has exactly one exact solution; anything else is
-    /// outside this slice and stays grey.
-    fn solution(&self) -> Result<Rational, StepError> {
+    /// Every exact solution, for a linear or factorable quadratic equation.
+    /// Anything else is outside this slice and stays grey.
+    fn solutions(&self) -> Result<Vec<Rational>, StepError> {
         match self.poly.degree() {
             Some(1) => {
                 let (a, b) = (self.poly.coeff(1), self.poly.coeff(0));
-                b.negated().and_then(|b| b.over(a)).ok_or(StepError::Overflow)
+                let root = b.negated().and_then(|b| b.over(a)).ok_or(StepError::Overflow)?;
+                Ok(vec![root])
             }
-            _ => Err(StepError::NotLinear),
+            Some(2) => {
+                let (a, b, c) = (self.poly.coeff(2), self.poly.coeff(1), self.poly.coeff(0));
+                let discriminant = b
+                    .times(b)
+                    .and_then(|b2| a.times(c).and_then(|ac| ac.times(Rational::from_int(4))).and_then(|ac4| b2.minus(ac4)))
+                    .ok_or(StepError::Overflow)?;
+                let root = discriminant.exact_sqrt().ok_or(StepError::NoRationalRoots)?;
+                let two_a = a.times(Rational::from_int(2)).ok_or(StepError::Overflow)?;
+                let negative_b = b.negated().ok_or(StepError::Overflow)?;
+                let one = negative_b.plus(root).and_then(|v| v.over(two_a)).ok_or(StepError::Overflow)?;
+                if root.is_zero() {
+                    return Ok(vec![one]);
+                }
+                let two = negative_b.minus(root).and_then(|v| v.over(two_a)).ok_or(StepError::Overflow)?;
+                Ok(vec![one, two])
+            }
+            _ => Err(StepError::NotLinearOrQuadratic),
         }
     }
+}
 
-    fn holds(&self, x: Rational) -> Result<bool, StepError> {
-        Ok(self.poly.at(x).ok_or(StepError::Overflow)?.is_zero())
-    }
+fn same_solutions(a: &[Rational], b: &[Rational]) -> bool {
+    a.len() == b.len() && a.iter().all(|x| b.contains(x))
 }
 
 /// The result of checking one written line against the previous line.
@@ -341,7 +373,8 @@ pub enum StepError {
     EmptySide,
     Parse(ParseError),
     Canon(CanonError),
-    NotLinear,
+    NotLinearOrQuadratic,
+    NoRationalRoots,
     Overflow,
     NoCounterexample,
     /// A previous unreadable line left no proven line to check against.
@@ -361,16 +394,18 @@ pub fn check_step(previous: &str, current: &str) -> Step {
 fn check(previous: &str, current: &str) -> Result<Step, StepError> {
     let previous = Equation::parse(previous)?;
     let current = Equation::parse(current)?;
-    let (a, b) = (previous.solution()?, current.solution()?);
-    if a == b {
+    let (a, b) = (previous.solutions()?, current.solutions()?);
+    if same_solutions(&a, &b) {
         return Ok(Step::Right);
     }
-    // `a` satisfies the previous line by construction. It must not satisfy
-    // the current one, or this is not a usable counterexample.
-    if previous.holds(a)? == current.holds(a)? {
-        return Err(StepError::NoCounterexample);
-    }
-    Ok(Step::Wrong { counterexample: a })
+    // Prefer a root the previous line has and the current one lost; if the
+    // step added a root instead, that root is the distinguishing value.
+    let counterexample = a
+        .iter()
+        .find(|x| !b.contains(x))
+        .or_else(|| b.iter().find(|x| !a.contains(x)))
+        .ok_or(StepError::NoCounterexample)?;
+    Ok(Step::Wrong { counterexample: *counterexample })
 }
 
 /// Why an expression was not accepted. Every case is a refusal, never a guess.
@@ -829,15 +864,37 @@ mod tests {
     }
 
     #[test]
+    fn quadratic_solution_sets_are_compared_exactly() {
+        assert_eq!(check_step("x^2-5x+6=0", "(x-2)(x-3)=0"), Step::Right);
+        assert_eq!(check_step("(x-2)(x-3)=0", "x^2-5x+6=0"), Step::Right);
+        assert_eq!(check_step("x^2-5x+6=0", "6-5x+x^2=0"), Step::Right);
+        assert_eq!(check_step("x^2-5x+6=0", "-x^2+5x-6=0"), Step::Right);
+        assert_eq!(check_step("(x-2)^2=0", "x=2"), Step::Right);
+        assert_eq!(check_step("x^2=0", "x=0"), Step::Right);
+        assert_eq!(check_step("4x^2-4x+1=0", "(2x-1)^2=0"), Step::Right);
+        assert_eq!(check_step("2x^2-3x+1=0", "(2x-1)(x-1)=0"), Step::Right);
+        assert_eq!(check_step("0.5x^2-1.5x+1=0", "(x-1)(x-2)=0"), Step::Right);
+    }
+
+    #[test]
+    fn lost_or_added_quadratic_roots_are_wrong_with_exact_evidence() {
+        assert_eq!(check_step("x^2=9", "x=3"), Step::Wrong { counterexample: Rational::from_int(-3) });
+        assert_eq!(check_step("x^2=9", "x=-3"), Step::Wrong { counterexample: Rational::from_int(3) });
+        assert_eq!(check_step("x^2-5x+6=0", "x=2"), Step::Wrong { counterexample: Rational::from_int(3) });
+        assert_eq!(check_step("x=3", "x^2=9"), Step::Wrong { counterexample: Rational::from_int(-3) });
+    }
+
+    #[test]
     fn unsupported_steps_stay_unsupported() {
-        assert_eq!(check_step("x^2=9", "x=3"), Step::Unsupported(StepError::NotLinear));
-        assert_eq!(check_step("x^2-5x+6=0", "(x-2)(x-3)=0"), Step::Unsupported(StepError::NotLinear));
+        assert_eq!(check_step("x^3=8", "x=2"), Step::Unsupported(StepError::NotLinearOrQuadratic));
+        assert_eq!(check_step("x^2=2", "x=1.414"), Step::Unsupported(StepError::NoRationalRoots));
+        assert_eq!(check_step("x^2+1=0", "x=1"), Step::Unsupported(StepError::NoRationalRoots));
         assert_eq!(check_step("2x+3", "2x=4"), Step::Unsupported(StepError::NoEquals));
         assert_eq!(check_step("x==3", "x=3"), Step::Unsupported(StepError::ManyEquals));
         assert_eq!(check_step("x=", "x=3"), Step::Unsupported(StepError::EmptySide));
         assert_eq!(check_step("x+y=3", "x=3"), Step::Unsupported(StepError::Parse(ParseError::MultipleVariables)));
         assert_eq!(check_step("1/x=2", "x=1/2"), Step::Unsupported(StepError::Canon(CanonError::DivisorHasVariable)));
-        assert_eq!(check_step("0=0", "0=0"), Step::Unsupported(StepError::NotLinear));
+        assert_eq!(check_step("0=0", "0=0"), Step::Unsupported(StepError::NotLinearOrQuadratic));
     }
 
     #[test]

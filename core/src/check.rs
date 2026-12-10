@@ -144,8 +144,16 @@ mod tests {
         assert!(matches!(states[2], LineState::Unsupported(_)));
         assert_eq!(states[3], LineState::Unsupported(StepError::NoContext));
         assert_eq!(
-            check(&["x^2=9", "x=3"]).lines,
-            vec![LineState::Unsupported(StepError::NotLinear), LineState::Unsupported(StepError::NoContext)]
+            check(&["x^2=2", "x=1.414"]).lines,
+            vec![LineState::Unsupported(StepError::NoRationalRoots), LineState::Unsupported(StepError::NoContext)]
+        );
+    }
+
+    #[test]
+    fn a_lost_quadratic_root_is_wrong_with_exact_evidence() {
+        assert_eq!(
+            check(&["x^2=9", "x=3", "(x-3)(x+3)=0"]).lines,
+            vec![LineState::Premise, wrong(-3), LineState::Recovered]
         );
     }
 }
