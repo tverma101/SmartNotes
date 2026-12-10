@@ -2,7 +2,8 @@
 use crate::app::{App, Field, Hit, Screen, HINT, RUB_SIZES, SIZES};
 use crate::draw::{rect, Camera, Face, Layer, Pattern, Rect, Shape as Mark, Text};
 use crate::graph::Drawn;
-use crate::icons::{icon, CHECK, LOCK};
+use crate::check::LineState;
+use crate::icons::{icon, CHECK, CLOSE, LOCK};
 use crate::model::{page_at, page_rect, Body, Item, Look, Nib, Point, State, Template, PAGE_GAP, PAGE_H, PAGE_W};
 use crate::shapes;
 use crate::theme::*;
@@ -158,6 +159,18 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, text: &str, size: f32, look: &Look,
         }
         if let Some(s) = r.sum {
             l.text(t, Face::SemiBold, size, x + r.w + size * 0.3, y + size, mix(OK, paper, 0.1), &s);
+        }
+        if let Some(state) = &r.state {
+            let (cx, cy) = (x + r.w + size * 0.55, y + size * 0.55);
+            match state {
+                LineState::Premise => {}
+                LineState::Proven | LineState::Recovered => icon(l, CHECK, cx, cy, size * 0.04, mix(OK, paper, 0.1)),
+                LineState::Wrong { .. } | LineState::Carried { .. } => icon(l, CLOSE, cx, cy, size * 0.035, mix(BAD, paper, 0.1)),
+                LineState::Unsupported(_) => {
+                    let w = size * 0.36;
+                    l.fill(rect(cx - w / 2.0, cy - size * 0.03, w, (size * 0.06).max(1.2)), mix(IDLE, paper, 0.1));
+                }
+            }
         }
         end = (wide, y);
     }
