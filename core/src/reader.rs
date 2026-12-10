@@ -307,12 +307,18 @@ fn put(h: &mut u64, v: u64) {
     *h = h.wrapping_mul(FNV_PRIME);
 }
 
-fn usable(read: &Read) -> Option<&str> {
+/// The transcript a reader is allowed to pass to the checker, if any.
+/// Unsure, malformed and partially unreadable reads have none.
+pub fn transcript(read: &Read) -> Option<&str> {
     if read.confidence != Confidence::Sure || read.unreadable.is_some() {
         return None;
     }
     let text = read.text.as_deref()?.trim();
     (!text.is_empty() && !text.contains('\n') && !text.contains('\r')).then_some(text)
+}
+
+fn usable(read: &Read) -> Option<&str> {
+    transcript(read)
 }
 
 #[cfg(test)]
