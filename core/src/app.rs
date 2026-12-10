@@ -16,7 +16,7 @@ use crate::theme::*;
 use crate::tools::{Gap, Live, Selection};
 use crate::words::{self, LEAD};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const HEAD: f32 = 64.0;
@@ -558,8 +558,6 @@ pub struct App {
     /// A checker-backed hint on a typed paragraph.
     pub(crate) word_hint: Option<WordHint>,
     pub(crate) hint_open: Ease,
-    /// Typed paragraphs the writer dismissed.
-    pub(crate) ignored_words: HashSet<(usize, usize)>,
     /// When each question was solved, for its closing animation.
     pub(crate) solved: HashMap<usize, f64>,
     pub(crate) live: Option<(i32, Live)>,
@@ -651,7 +649,6 @@ impl App {
             hint: None,
             word_hint: None,
             hint_open: Ease::at(0.0),
-            ignored_words: HashSet::new(),
             solved: HashMap::new(),
             live: None,
             selection: None,
@@ -778,7 +775,6 @@ impl App {
         self.hint = None;
         self.word_hint = None;
         self.hint_open = Ease::at(0.0);
-        self.ignored_words.clear();
         self.player = None;
         self.live = None;
         self.selection = None;
@@ -1503,18 +1499,25 @@ impl App {
                 }
             }
             Hit::Word(k, para) => {
+                if self.typing.is_some() {
+                    self.stop_typing(true);
+                }
                 let open = self.word_hint.as_ref().is_some_and(|h| h.item == k && h.para == para);
                 if open {
+                    // The card is in the way: put it out and edit the text.
                     self.word_hint = None;
                     self.hint_open.go(0.0, self.now, 0.25);
-                } else if !self.ignored_words.contains(&(k, para)) {
+                    self.tool = Tool::Words;
+                    let b = self.notes[i].items[k].bounds;
+                    self.words_at(b.x + 12.0, b.y + 12.0);
+                } else if !self.ignored(k, para) {
                     self.open_word_hint(k, para);
                 }
             }
             Hit::Ignore => {
                 if let Some(h) = self.word_hint.take() {
                     // Left grey, not marked wrong again: the writer chose to move on.
-                    self.ignored_words.insert((h.item, h.para));
+                    self.ignore_word(h.item, h.para);
                     self.hint_open.go(0.0, self.now, 0.25);
                 } else if let Some((q, _)) = self.hint {
                     if let Some(s) = self.notes[i].questions[q].script.as_mut() {
@@ -1684,6 +1687,9 @@ impl App {
 
     fn destroy(&mut self, i: usize) {
         let n = self.notes.remove(i);
+        if self.shelf.ignored.remove(&n.id).is_some() {
+            self.shelf_changed();
+        }
         if let Some(dir) = &self.store {
             store::remove(dir, &n, &self.notes);
         }
@@ -2325,12 +2331,36 @@ impl App {
 
     /// A typed paragraph's verdict, with ignored ones greyed.
     pub fn paragraph_state(&self, k: usize, para: usize) -> Option<LineState> {
-        if self.ignored_words.contains(&(k, para)) {
+        if self.ignored(k, para) {
             return None;
         }
         let Screen::Note(i) = self.screen else { return None };
         let Body::Words { text, .. } = &self.notes.get(i)?.items.get(k)?.body else { return None };
         words::checks(text).get(para).cloned().flatten()
+    }
+
+    /// The note and content key an ignore would cover, if this is a typed line.
+    fn ignore_spot(&self, k: usize, para: usize) -> Option<(Id, u64)> {
+        let Screen::Note(i) = self.screen else { return None };
+        let n = self.notes.get(i)?;
+        let Body::Words { text, .. } = &n.items.get(k)?.body else { return None };
+        Some((n.id, words::ignore_key(text, para)?))
+    }
+
+    /// Whether the writer chose to leave this paragraph grey. Keys cover the
+    /// line and its place, so an edit retires an ignore instead of moving it.
+    pub(crate) fn ignored(&self, k: usize, para: usize) -> bool {
+        let Some((id, key)) = self.ignore_spot(k, para) else { return false };
+        self.shelf.ignored.get(&id).is_some_and(|keys| keys.contains(&key))
+    }
+
+    fn ignore_word(&mut self, k: usize, para: usize) {
+        let Some((id, key)) = self.ignore_spot(k, para) else { return };
+        let keys = self.shelf.ignored.entry(id).or_default();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+        self.shelf_changed();
     }
 
     // ---- moving around ----

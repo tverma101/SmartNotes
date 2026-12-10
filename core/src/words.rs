@@ -53,6 +53,29 @@ pub fn paragraph(text: &str, para: usize) -> Option<&str> {
     text.split('\n').nth(para).map(str::trim)
 }
 
+/// A stable key for a paragraph the writer chose to ignore. It covers the
+/// paragraph's own text and place, so editing that line retires the ignore
+/// and moving other lines cannot slide it onto different work.
+pub fn ignore_key(text: &str, para: usize) -> Option<u64> {
+    let line = paragraph(text, para)?;
+    if line.is_empty() {
+        return None;
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut put = |part: &str| {
+        for b in part.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // One separator, so "ab" + "c" differs from "a" + "bc".
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    put(line);
+    put(&para.to_string());
+    Some(h)
+}
+
 /// The proven context for a wrong typed paragraph, if there is one. Prose
 /// breaks the chain, so only the consecutive equation run counts.
 pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
@@ -256,7 +279,7 @@ pub fn answer(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, checks};
+    use super::{answer, checks, ignore_key};
     use crate::check::LineState;
 
     #[test]
@@ -283,6 +306,15 @@ mod tests {
         let states = checks("x^2=2\nx=1.414");
         assert!(matches!(states[0], Some(LineState::Unsupported(_))));
         assert_eq!(states[1], Some(LineState::Unsupported(crate::math::StepError::NoContext)));
+    }
+
+    #[test]
+    fn ignore_keys_follow_the_line_and_its_place() {
+        let text = "2x+6=14\n2x=8\nx=5";
+        let key = ignore_key(text, 2).unwrap();
+        assert_eq!(ignore_key(text, 2), Some(key));
+        assert_ne!(ignore_key(text, 1), Some(key));
+        assert_ne!(ignore_key("2x+6=14\n2x=8\nx=4", 2), Some(key));
     }
 
     #[test]

@@ -557,6 +557,10 @@ impl App {
 
     /// Edits the text box here, or starts one.
     pub(crate) fn words_at(&mut self, x: f32, y: f32) {
+        // Editing and a card cannot both own the same paragraph.
+        if self.word_hint.take().is_some() {
+            self.hint_open.go(0.0, self.now, 0.25);
+        }
         let kit = self.shelf.kit;
         let size = WORD_SIZES[kit.words as usize];
         let Some(n) = self.note_mut() else { return };
