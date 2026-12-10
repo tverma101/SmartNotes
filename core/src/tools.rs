@@ -515,7 +515,7 @@ impl App {
         let ids = s.ids.clone();
         let items: Vec<(usize, &Item)> = ids
             .iter()
-            .filter_map(|&k| Some((k, self.notes.get(i)?.items.get(k).filter(|it| it.alive)?)))
+            .filter_map(|&k| Some((k, self.notes.get(i)?.items.get(k).filter(|it| it.alive && it.is_writing())?)))
             .collect();
         let moves = crate::clean::tidy(&items);
         if moves.is_empty() {
