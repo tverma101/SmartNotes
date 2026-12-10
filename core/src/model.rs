@@ -221,7 +221,11 @@ pub enum State {
 pub struct Line {
     pub top: f32,
     pub bottom: f32,
+    pub left: f32,
+    pub right: f32,
     pub state: State,
+    /// Changes when this line's ink changes, not when the view moves.
+    pub fingerprint: u64,
 }
 
 /// A page, with the PDF page or picture behind it if it has one.
@@ -335,19 +339,17 @@ impl Note {
 
     /// Rows of handwriting, top to bottom. A fraction stays one row.
     pub fn lines(&self, q: usize) -> Vec<Line> {
-        let mut rows: Vec<(f32, f32)> = self.in_question(q).map(|s| (s.bounds.y, s.bounds.bottom())).collect();
-        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut lines: Vec<Line> = Vec::new();
-        for (top, bottom) in rows {
-            match lines.last_mut() {
-                Some(l) if top < l.bottom + 10.0 => l.bottom = l.bottom.max(bottom),
-                _ => lines.push(Line { top, bottom, state: State::Unread }),
-            }
-        }
+        let strokes: Vec<&Item> = self.in_question(q).collect();
+        let groups = crate::lines::group(&strokes);
+        let mut lines: Vec<Line> = groups
+            .iter()
+            .map(|g| Line { top: g.top, bottom: g.bottom, left: g.left, right: g.right, state: State::Unread, fingerprint: g.fingerprint })
+            .collect();
         let Some(script) = &self.questions[q].script else { return lines };
-        for (i, l) in lines.iter_mut().enumerate() {
+        for (i, (l, g)) in lines.iter_mut().zip(&groups).enumerate() {
             let (mut count, mut wrong, mut known) = (0, false, true);
-            for s in self.in_question(q).filter(|s| (l.top..=l.bottom).contains(&s.middle()[1])) {
+            for &k in &g.strokes {
+                let s = strokes[k];
                 count += 1;
                 known &= s.reading.is_some_and(|r| r.line as usize == i);
                 wrong |= s.reading.is_some_and(|r| r.wrong);

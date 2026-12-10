@@ -14,6 +14,7 @@ mod graph;
 pub mod hand;
 mod icons;
 mod library;
+pub mod lines;
 mod lock;
 pub mod math;
 mod menus;

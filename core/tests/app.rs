@@ -686,8 +686,8 @@ fn your_own_ink_is_never_marked() {
     assert_eq!(n.state(0), State::Right);
     let l = n.lines(0)[1];
     let c = d.app.scene.camera;
-    let y = c.y + c.zoom * (l.top + l.bottom) / 2.0;
-    d.drag(Kind::Pen, [420.0, y], [460.0, y]);
+    let (x, y) = (c.x + c.zoom * (l.left + l.right) / 2.0, c.y + c.zoom * (l.top + l.bottom) / 2.0);
+    d.drag(Kind::Pen, [x, y], [x + 40.0, y]);
     let n = d.app.note().unwrap();
     assert_eq!(n.lines(0)[1].state, State::Unread);
     assert!(!n.solved(0));
