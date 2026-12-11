@@ -6,32 +6,24 @@
 #[cfg(any(unix, test))]
 use serde_json::Value;
 #[cfg(any(unix, test))]
-use smartnotes::reader::Read;
+use smartnotes::reader::{Read, TextFormat};
 
-/// How a reader's text is read: as written, or as LaTeX-ish math whose
-/// digits may be split by spacing and whose exponents are braced.
-#[cfg(any(unix, test))]
-#[derive(Clone, Copy)]
-enum TextFormat {
-    Plain,
-    Latex,
-}
-
-#[cfg(any(unix, test))]
-impl TextFormat {
-    #[cfg(unix)]
-    fn from_env() -> Option<Self> {
-        match std::env::var("SMARTNOTES_READER_FORMAT") {
-            Err(std::env::VarError::NotPresent) => Some(Self::Plain),
-            Ok(s) if s == "plain" => Some(Self::Plain),
-            Ok(s) if s == "latex" => Some(Self::Latex),
-            _ => None,
-        }
+/// The format the user selected. This is a declaration of what the reader
+/// emits; core alone decides what the notation means and translates it.
+#[cfg(unix)]
+fn format_from_env() -> Option<TextFormat> {
+    match std::env::var("SMARTNOTES_READER_FORMAT") {
+        Err(std::env::VarError::NotPresent) => Some(TextFormat::Exact),
+        Ok(s) if s == "plain" => Some(TextFormat::Exact),
+        Ok(s) if s == "latex" => Some(TextFormat::Latex),
+        _ => None,
     }
 }
 
 /// Decodes one untrusted reply row, failing closed unless every confidence
-/// requirement is present and exact.
+/// requirement is present and exact. The row keeps the declared format and
+/// its text exactly as read; core translates it, so no shell can interpret
+/// the same transcript differently.
 #[cfg(any(unix, test))]
 fn decode_row(row: &Value, format: TextFormat) -> Read {
     let confident = row.get("status").and_then(Value::as_str) == Some("ok")
@@ -48,69 +40,12 @@ fn decode_row(row: &Value, format: TextFormat) -> Read {
     if text.is_empty() {
         return Read::unsure();
     }
-    match format {
-        TextFormat::Plain => Read::sure(text),
-        TextFormat::Latex => Read::sure(bridge_exponents(&join_latex_digits(text))),
-    }
-}
-
-/// Joins ASCII spacing between math digits, as a LaTeX reader emits for a
-/// split number. Spacing anywhere else is kept.
-#[cfg(any(unix, test))]
-fn join_latex_digits(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text.chars().peekable();
-    while let Some(ch) = rest.next() {
-        if matches!(ch, ' ' | '\t') && out.as_bytes().last().is_some_and(u8::is_ascii_digit) {
-            let mut gap = String::from(ch);
-            while rest.peek().is_some_and(|c| matches!(c, ' ' | '\t')) {
-                gap.push(rest.next().unwrap());
-            }
-            if !rest.peek().is_some_and(char::is_ascii_digit) {
-                out.push_str(&gap);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-/// Accepts only `^{digits}`, `^{+digits}` and `^{-digits}`, turning that exact
-/// segment into the parenthesized exponent form understood by core.
-#[cfg(any(unix, test))]
-fn bridge_exponents(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        if bytes[i] == b'^' && bytes.get(i + 1) == Some(&b'{') {
-            let mut end = i + 2;
-            if matches!(bytes.get(end), Some(&b'+') | Some(&b'-')) {
-                end += 1;
-            }
-            let digits = end;
-            while bytes.get(end).is_some_and(|b| b.is_ascii_digit()) {
-                end += 1;
-            }
-            if end > digits && bytes.get(end) == Some(&b'}') {
-                out.push_str("^(");
-                out.push_str(&text[i + 2..end]);
-                out.push(')');
-                i = end + 1;
-                continue;
-            }
-        }
-        let c = text[i..].chars().next().expect("inside text");
-        out.push(c);
-        i += c.len_utf8();
-    }
-    out
+    Read::sure_in(format, text)
 }
 
 #[cfg(unix)]
 mod imp {
-    use super::{decode_row, TextFormat};
+    use super::{decode_row, format_from_env, TextFormat};
     use crate::Event;
     use serde_json::{json, Value};
     use smartnotes::line_input::Input;
@@ -152,7 +87,7 @@ mod imp {
             }
             None => None,
         };
-        Some((command, script, TextFormat::from_env()?))
+        Some((command, script, format_from_env()?))
     }
 
     impl Local {
@@ -446,27 +381,34 @@ mod tests {
 
     #[test]
     fn a_confident_row_with_empty_span_evidence_is_text() {
-        let read = decode_row(&row("2x+6=14"), TextFormat::Plain);
+        let read = decode_row(&row("2x+6=14"), TextFormat::Exact);
         assert_eq!(read.confidence, Confidence::Sure);
         assert_eq!(read.text.as_deref(), Some("2x+6=14"));
     }
 
     #[test]
-    fn only_simple_braced_exponents_are_bridged() {
-        assert_eq!(decode_row(&row("x^{2}=4"), TextFormat::Latex).text.as_deref(), Some("x^(2)=4"));
-        assert_eq!(decode_row(&row("x^{-2}=4"), TextFormat::Latex).text.as_deref(), Some("x^(-2)=4"));
-        assert_eq!(decode_row(&row("x^{+21}=4"), TextFormat::Latex).text.as_deref(), Some("x^(+21)=4"));
-        assert_eq!(decode_row(&row("x^{2a}=4"), TextFormat::Latex).text.as_deref(), Some("x^{2a}=4"));
+    fn the_row_keeps_its_text_and_declared_format_for_core() {
+        use smartnotes::reader::transcript;
+        let read = decode_row(&row("x^{2}=4"), TextFormat::Latex);
+        assert_eq!(read.text.as_deref(), Some("x^{2}=4"), "the shell does not rewrite text");
+        assert_eq!(read.format, TextFormat::Latex);
+        assert_eq!(transcript(&read).as_deref(), Some("x^(2)=4"));
+        // The exact format does not translate: the same words reach the
+        // checker untouched, which then refuses the braced form.
+        let exact = decode_row(&row("x^{2}=4"), TextFormat::Exact);
+        assert_eq!(transcript(&exact).as_deref(), Some("x^{2}=4"));
     }
 
     #[test]
-    fn latex_format_joins_digits_split_by_spacing() {
-        assert_eq!(decode_row(&row("2 x + 6 = 1 4"), TextFormat::Latex).text.as_deref(), Some("2 x + 6 = 14"));
-        assert_eq!(decode_row(&row("2 x + 6 = 1 4"), TextFormat::Plain).text.as_deref(), Some("2 x + 6 = 1 4"));
-        assert_eq!(decode_row(&row("x=1 or x=2"), TextFormat::Latex).text.as_deref(), Some("x=1 or x=2"));
-        assert_eq!(decode_row(&row("x=1 or x=2"), TextFormat::Plain).text.as_deref(), Some("x=1 or x=2"));
+    fn digit_spacing_is_declared_and_checked_by_core() {
+        use smartnotes::reader::transcript;
+        let latex = decode_row(&row("2 x + 6 = 1 4"), TextFormat::Latex);
+        let exact = decode_row(&row("2 x + 6 = 1 4"), TextFormat::Exact);
+        assert_eq!(latex.text.as_deref(), Some("2 x + 6 = 1 4"));
+        assert_eq!(transcript(&latex).as_deref(), Some("2 x + 6 = 14"));
+        assert_eq!(transcript(&exact).as_deref(), Some("2 x + 6 = 1 4"));
         let padded = format!("{}x=4{}", " ".repeat(600), " ".repeat(600));
-        assert_eq!(decode_row(&row(&padded), TextFormat::Plain), Read::unsure());
+        assert_eq!(decode_row(&row(&padded), TextFormat::Exact), Read::unsure());
         assert_eq!(decode_row(&row(&padded), TextFormat::Latex), Read::unsure());
     }
 
@@ -474,11 +416,11 @@ mod tests {
     fn missing_or_weak_confidence_is_unsure() {
         let mut missing = row("x=4");
         missing.as_object_mut().unwrap().remove("symbol_confidence_available");
-        assert_eq!(decode_row(&missing, TextFormat::Plain), Read::unsure());
+        assert_eq!(decode_row(&missing, TextFormat::Exact), Read::unsure());
         for confidence in [json!(false), json!(null), json!("yes")] {
             let mut value = row("x=4");
             value["symbol_confidence_available"] = confidence;
-            assert_eq!(decode_row(&value, TextFormat::Plain), Read::unsure());
+            assert_eq!(decode_row(&value, TextFormat::Exact), Read::unsure());
         }
     }
 
@@ -509,7 +451,7 @@ mod tests {
             row(&long),
             json!(null),
         ] {
-            assert_eq!(decode_row(&value, TextFormat::Plain), Read::unsure());
+            assert_eq!(decode_row(&value, TextFormat::Exact), Read::unsure());
         }
     }
 
@@ -546,7 +488,7 @@ mod tests {
 
         let input = Input { format: FORMAT, width: 2, height: 2, pixels: vec![255; 4], strokes: Vec::new(), fingerprint: 1 };
         let batch = Batch { id: 7, lines: vec![Some(input), None] };
-        let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Plain).unwrap();
+        let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         let reads = worker.read_batch(&batch, &AtomicBool::new(false)).unwrap();
         assert_eq!(reads.len(), 2);
         assert_eq!(reads[0].text.as_deref(), Some("x=4"));
@@ -587,7 +529,7 @@ mod tests {
 
         let input = Input { format: FORMAT, width: 2, height: 2, pixels: vec![255; 4], strokes: Vec::new(), fingerprint: 1 };
         let batch = Batch { id: 7, lines: vec![Some(input)] };
-        let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Plain).unwrap();
+        let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         assert_eq!(worker.read_batch(&batch, &AtomicBool::new(false)), Err(()));
     }
 

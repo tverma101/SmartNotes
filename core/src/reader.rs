@@ -1,16 +1,20 @@
 //! The boundary between a handwriting reader and the exact checker.
 //!
 //! A reader returns a transcript and confidence, never a verdict. Only a
-//! confident, well-formed transcript reaches `check::check`; anything else is
-//! grey and breaks the derivation. Read and proof results are cached by
-//! content, so an unchanged line or derivation is never reprocessed.
+//! confident transcript, translated from its declared format, reaches
+//! `check::check`; anything else is grey and breaks the derivation. Read and
+//! proof results are cached by content, so an unchanged line or derivation is
+//! never reprocessed.
 
 use crate::check::{check, LineState};
 use crate::line_input::{build, Input};
 use crate::lines::{group, Group};
 use crate::math::StepError;
 use crate::model::{Id, Item, Note};
+use crate::transcript::{canonical, VERSION as TRANSCRIPT_VERSION};
 use std::collections::{HashMap, VecDeque};
+
+pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
 const CHECKER_VERSION: u64 = 10;
@@ -38,15 +42,23 @@ pub struct Read {
     pub text: Option<String>,
     pub confidence: Confidence,
     pub unreadable: Option<Span>,
+    /// The notation the reader declared for `text`. Translated by core only.
+    pub format: TextFormat,
 }
 
 impl Read {
+    /// A confident line already in checker notation.
     pub fn sure(text: impl Into<String>) -> Self {
-        Read { text: Some(text.into()), confidence: Confidence::Sure, unreadable: None }
+        Self::sure_in(TextFormat::Exact, text)
+    }
+
+    /// A confident line in the notation its reader declared.
+    pub fn sure_in(format: TextFormat, text: impl Into<String>) -> Self {
+        Read { text: Some(text.into()), confidence: Confidence::Sure, unreadable: None, format }
     }
 
     pub fn unsure() -> Self {
-        Read { text: None, confidence: Confidence::Unsure, unreadable: None }
+        Read { text: None, confidence: Confidence::Unsure, unreadable: None, format: TextFormat::Exact }
     }
 }
 
@@ -55,6 +67,13 @@ pub trait LineReader {
     /// Results from another version are not reused.
     fn version(&self) -> u32 {
         1
+    }
+
+    /// The notation this reader emits for every line. A reader declares one
+    /// format for its lifetime; changing it changes cached results and must
+    /// come with a new `version`.
+    fn format(&self) -> TextFormat {
+        TextFormat::Exact
     }
 
     fn read(&mut self, line: &Input) -> Read;
@@ -70,14 +89,26 @@ impl LineReader for Unsure {
 }
 
 /// A deterministic reader for fixed generated lines.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Fixture {
     reads: HashMap<u64, Read>,
+    format: TextFormat,
+}
+
+impl Default for Fixture {
+    fn default() -> Self {
+        Fixture { reads: HashMap::new(), format: TextFormat::Exact }
+    }
 }
 
 impl Fixture {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Declares the notation this fixture's lines use.
+    pub fn set_format(&mut self, format: TextFormat) {
+        self.format = format;
     }
 
     /// Reads for each grouped line, in order. A missing line stays unsure.
@@ -104,6 +135,10 @@ impl Fixture {
 }
 
 impl LineReader for Fixture {
+    fn format(&self) -> TextFormat {
+        self.format
+    }
+
     fn read(&mut self, line: &Input) -> Read {
         self.reads.get(&line.fingerprint).cloned().unwrap_or_else(Read::unsure)
     }
@@ -147,13 +182,26 @@ pub struct Cache {
     stats: Stats,
 }
 
-#[derive(Default)]
 struct Entry {
     reader: u32,
+    format: TextFormat,
     reads: HashMap<u64, Read>,
     read_order: VecDeque<u64>,
     proofs: HashMap<u64, Vec<LineState>>,
     proof_order: VecDeque<u64>,
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Entry {
+            reader: 1,
+            format: TextFormat::Exact,
+            reads: HashMap::new(),
+            read_order: VecDeque::new(),
+            proofs: HashMap::new(),
+            proof_order: VecDeque::new(),
+        }
+    }
 }
 
 impl Cache {
@@ -186,24 +234,30 @@ impl Cache {
         let inputs: Vec<Result<Input, crate::line_input::Error>> =
             groups.iter().map(|g| build(&strokes, g)).collect();
         let version = reader.version();
-        let proof_key = proof_key(note.id, q, &groups, &inputs, version);
+        let format = reader.format();
         let (mut reads, mut proofs) = (0, 0);
         let (states, texts) = {
             let entry = self.entry((note.id, q));
-            entry.ready(version);
+            entry.ready(version, format);
             let mut texts = Vec::new();
+            let mut formats = Vec::new();
             for input in inputs.iter() {
                 let Ok(input) = input else { break };
                 let read = entry.read(input, reader, &mut reads);
-                let Some(text) = usable(&read) else { break };
-                texts.push(text.to_string());
+                formats.push(read.format);
+                let Some(text) = transcript(&read) else { break };
+                texts.push(text);
             }
-            if let Some(states) = entry.proofs.get(&proof_key) {
+            // The proof depends only on the exact ordered transcripts, their
+            // declared formats, and the reader, transcript and checker
+            // versions: the same ink under another format is another proof.
+            let key = proof_key(note.id, q, version, &formats, &texts);
+            if let Some(states) = entry.proofs.get(&key) {
                 (states.clone(), texts)
             } else {
                 proofs += 1;
                 let states = states_for_texts(&texts, groups.len());
-                entry.remember(proof_key, &states);
+                entry.remember(key, &states);
                 (states, texts)
             }
         };
@@ -232,13 +286,14 @@ impl Default for Cache {
 }
 
 impl Entry {
-    fn ready(&mut self, reader: u32) {
-        if self.reader != reader {
+    fn ready(&mut self, reader: u32, format: TextFormat) {
+        if self.reader != reader || self.format != format {
             self.reads.clear();
             self.read_order.clear();
             self.proofs.clear();
             self.proof_order.clear();
             self.reader = reader;
+            self.format = format;
         }
     }
 
@@ -247,7 +302,10 @@ impl Entry {
             return read.clone();
         }
         *misses += 1;
-        let read = reader.read(input);
+        // The reader's declaration governs its lines; a reader cannot claim a
+        // different notation per line.
+        let mut read = reader.read(input);
+        read.format = self.format;
         if self.reads.len() >= MAX_READS {
             if let Some(old) = self.read_order.pop_front() {
                 self.reads.remove(&old);
@@ -297,7 +355,7 @@ fn states_for_texts(texts: &[String], count: usize) -> Vec<LineState> {
 /// transcripts reach the checker; the first unsure row ends the prefix and
 /// every row after it stays grey.
 pub(crate) fn outcome_from_reads(reads: &[Read]) -> Outcome {
-    let texts: Vec<String> = reads.iter().map_while(transcript).map(str::to_owned).collect();
+    let texts: Vec<String> = reads.iter().map_while(transcript).collect();
     let states = states_for_texts(&texts, reads.len());
     Outcome { states, texts }
 }
@@ -322,27 +380,24 @@ fn question_lines(note: &Note, q: usize) -> (Vec<&Item>, Vec<Group>) {
     (strokes, groups)
 }
 
-fn proof_key(
-    note: Id,
-    q: usize,
-    groups: &[Group],
-    inputs: &[Result<Input, crate::line_input::Error>],
-    reader: u32,
-) -> u64 {
+fn proof_key(note: Id, q: usize, reader: u32, formats: &[TextFormat], texts: &[String]) -> u64 {
     let mut h = FNV_OFFSET;
     put(&mut h, note);
     put(&mut h, q as u64);
     put(&mut h, reader as u64);
+    put(&mut h, TRANSCRIPT_VERSION);
     put(&mut h, CHECKER_VERSION);
-    put(&mut h, groups.len() as u64);
-    for (group, input) in groups.iter().zip(inputs) {
-        put(&mut h, group.fingerprint);
-        match input {
-            Ok(input) => {
-                put(&mut h, input.format as u64);
-                put(&mut h, input.fingerprint);
-            }
-            Err(_) => put(&mut h, 0),
+    put(&mut h, formats.len() as u64);
+    for format in formats {
+        put(&mut h, match format {
+            TextFormat::Exact => 1,
+            TextFormat::Latex => 2,
+        });
+    }
+    for text in texts {
+        put(&mut h, text.len() as u64);
+        for byte in text.bytes() {
+            put(&mut h, byte as u64);
         }
     }
     h
@@ -353,18 +408,14 @@ fn put(h: &mut u64, v: u64) {
     *h = h.wrapping_mul(FNV_PRIME);
 }
 
-/// The transcript a reader is allowed to pass to the checker, if any.
-/// Unsure, malformed and partially unreadable reads have none.
-pub fn transcript(read: &Read) -> Option<&str> {
+/// The checker input a reader's line means, if any. Unsure, malformed and
+/// partially unreadable reads have none, and a line its declared format
+/// cannot translate exactly has none either. A refusal is grey, never a guess.
+pub fn transcript(read: &Read) -> Option<String> {
     if read.confidence != Confidence::Sure || read.unreadable.is_some() {
         return None;
     }
-    let text = read.text.as_deref()?.trim();
-    (!text.is_empty() && !text.contains('\n') && !text.contains('\r')).then_some(text)
-}
-
-fn usable(read: &Read) -> Option<&str> {
-    transcript(read)
+    canonical(read.format, read.text.as_deref()?)
 }
 
 #[cfg(test)]
@@ -580,6 +631,45 @@ mod tests {
         cache.read_question(&n, 1, &mut reader);
         assert_eq!(cache.read_question(&n, 0, &mut reader), first);
         assert_eq!(cache.stats().reads, 7);
+    }
+
+    #[test]
+    fn a_declared_format_change_rereads_and_reproves() {
+        let n = note();
+        let texts = [Read::sure("2^{x+1}=8"), Read::sure("x=2"), Read::sure("x=3")];
+        let mut exact = fixture(&n, &texts);
+        let mut cache = Cache::new();
+        assert!(matches!(
+            cache.read_question(&n, 0, &mut exact)[0],
+            LineState::Unsupported(_)
+        ));
+        assert_eq!(cache.stats().reads, 3);
+
+        // The same reader version under another declared notation is another
+        // read and another proof, not a reuse of the exact-format result.
+        let mut latex = fixture(&n, &texts);
+        latex.set_format(TextFormat::Latex);
+        let states = cache.read_question(&n, 0, &mut latex);
+        assert_eq!(cache.stats().reads, 6, "a format change rereads the ink");
+        assert_eq!(states[0], LineState::Premise, "the translated exponent is a claim");
+        assert_eq!(states[1], LineState::Proven);
+        assert!(matches!(states[2], LineState::Wrong { .. }));
+    }
+
+    #[test]
+    fn a_transport_read_is_translated_by_its_declared_format() {
+        let reads = [Read::sure_in(TextFormat::Latex, "\\frac{1}{2}=0.5"), Read::sure_in(TextFormat::Latex, "0.5=50%")];
+        let outcome = outcome_from_reads(&reads);
+        assert_eq!(outcome.texts, ["(1)/(2)=0.5", "0.5=50%"]);
+        assert_eq!(outcome.states, [LineState::Premise, LineState::Proven]);
+
+        // A line the declared format cannot translate exactly is refused,
+        // and the lines after it stay grey.
+        let reads = [Read::sure_in(TextFormat::Latex, "\\frac12=0.5"), Read::sure_in(TextFormat::Latex, "0.5=50%")];
+        let outcome = outcome_from_reads(&reads);
+        assert_eq!(outcome.states[0], LineState::Unsupported(StepError::Unreadable));
+        assert_eq!(outcome.states[1], LineState::Unsupported(StepError::NoContext));
+        assert!(outcome.texts.is_empty());
     }
 
     #[test]

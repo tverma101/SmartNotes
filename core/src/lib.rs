@@ -34,5 +34,6 @@ pub mod sketch;
 pub mod store;
 mod system;
 pub mod theme;
+mod transcript;
 mod tools;
 pub mod words;

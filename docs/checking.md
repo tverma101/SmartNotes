@@ -644,11 +644,12 @@ the ignored paragraph itself is edited, so it cannot colour a different line.
 
 ## Evidence and versioning
 
-Every verdict is tied to the exact input it was computed from, the reader and
-checker versions, and the ordered context used to prove it. If any of those
-change, the old verdict is stale and the line returns to grey until it is
-checked again. A cache may reuse a result only when all of that identity
-matches.
+Every verdict is tied to the exact input it was computed from, the reader,
+transcript-format and checker versions, and the ordered context used to prove
+it. If any of those change, the old verdict is stale and the line returns to
+grey until it is checked again. A cache may reuse a result only when all of
+that identity matches. A reader that changes the notation it declares changes
+that identity, so its recorded lines are read and proven again.
 
 Verdicts are not notes. They are recomputed or safely cached. Losing a cache
 must never change a note, and a stale green or red mark must never survive a
@@ -656,9 +657,25 @@ change to its input or context.
 
 ## What a reader may return
 
-A reader returns a transcript, a confidence or uncertainty detail, and any
-spans it could not read. It does not return right or wrong. A low-confidence
-transcript is not proof and never becomes a verdict.
+A reader returns a transcript, a confidence or uncertainty detail, the
+notation it declares, and any spans it could not read. It does not return
+right or wrong. A low-confidence transcript is not proof and never becomes a
+verdict.
+
+A transcript is either already in checker notation (`Exact`) or in the
+bounded recognized notation `Latex`, which `core` translates once for every
+shell. Translation preserves grouping and signs: `2^{x+1}` becomes
+`2^(x+1)` and is never read as `2^x+1`; `\frac{a}{b}` becomes `(a)/(b)`;
+`\sqrt{a}` becomes `sqrt(a)`; `\cdot` and `\times` become `*`, `\div`
+becomes `/`, `\le`/`\leq` and `\ge`/`\geq` become `<=`/`>=`, `\ne`/`\neq`
+become `≠` (recognized but not judgeable, so grey), `\pi` becomes `pi`, and
+`\left`/`\right` brackets keep their bracket. Declared `Latex` spacing
+between digits is only formatting and is joined; spacing anywhere else is
+kept, so separate tokens are never merged. An unknown command, a stray or
+unbalanced brace, an argument that is not explicit, or a command where a
+token boundary is not guaranteed refuses the whole line. That line and every
+line after it in the chain stay grey, never guessed. The typed-input grammar
+is unchanged.
 
 ## Examples
 

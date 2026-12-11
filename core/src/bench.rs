@@ -118,8 +118,8 @@ pub fn run(samples: &[Sample], reader: &mut dyn LineReader, name: &str) -> Repor
         elapsed_total = elapsed_total.saturating_add(elapsed);
         let accepted = transcript(&read);
         let text = read.text.clone();
-        let exact = accepted == Some(sample.expected.as_str());
-        let errors = accepted.map(|t| edits(&sample.expected, t));
+        let exact = accepted.as_deref() == Some(sample.expected.as_str());
+        let errors = accepted.as_deref().map(|t| edits(&sample.expected, t));
         scores.samples += 1;
         scores.accepted += usize::from(accepted.is_some());
         scores.rejected += usize::from(accepted.is_none());
