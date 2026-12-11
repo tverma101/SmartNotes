@@ -1237,19 +1237,189 @@ fn wrong_trig_derivatives_report_exact_angle_and_domain_evidence() {
 }
 
 #[test]
+fn mixed_trig_derivatives_follow_exact_product_and_quotient_rules() {
+    let right = |line: &str, domain: DerivativeDomain| {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right { domain }),
+            "{line}"
+        );
+    };
+    right(
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x)",
+        DerivativeDomain::AllReals,
+    );
+    right(
+        "d/dx (sin(x)/x) = (x*cos(x)-sin(x))/x^2",
+        DerivativeDomain::Unlisted,
+    );
+    right("d/dx (sin(x) + x) = cos(x) + 1", DerivativeDomain::AllReals);
+    right(
+        "d/dx (x^2*sin(x)) = 2x*sin(x) + x^2*cos(x)",
+        DerivativeDomain::AllReals,
+    );
+    right(
+        "d/dx (sin(x)/x^2) = (x^2*cos(x)-2*x*sin(x))/x^4",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (x*sin(2x)) = sin(2x) + 2x*cos(2x)",
+        DerivativeDomain::AllReals,
+    );
+    right("d/dx (atan(x)) = 1/(1+x^2)", DerivativeDomain::AllReals);
+    right("d/dx (atan(2x)) = 2/(1+4x^2)", DerivativeDomain::AllReals);
+    right(
+        "d/dx (asin(x)) = 1/sqrt(1-x^2)",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (acos(x)) = -1/sqrt(1-x^2)",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (asin(2x)) = 2/sqrt(1-4x^2)",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (x*atan(x)) = atan(x) + x/(1+x^2)",
+        DerivativeDomain::AllReals,
+    );
+    right(
+        "d/dx (sqrt(x)) = 1/(2sqrt(x))",
+        DerivativeDomain::Unlisted,
+    );
+}
+
+#[test]
+fn wrong_mixed_trig_derivatives_report_exact_evidence_or_stay_grey() {
+    match derivative_claim("d/dx (x*sin(x)) = cos(x)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(*actual, Algebraic::ZERO);
+            assert_eq!(*claimed, Algebraic::ONE);
+        }
+        other => panic!("expected an exact mixed witness at zero: {other:?}"),
+    }
+    match derivative_claim("d/dx (sin(x)/x) = cos(x)/x") {
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::MixedTrigValue { at, .. },
+        }) => assert_eq!(at.turns(), Rational::new(1, 6).unwrap()),
+        other => panic!("expected an exact special-angle witness: {other:?}"),
+    }
+    assert!(matches!(
+        derivative_claim("d/dx (atan(x)) = 1/(1+x)"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::MixedTrigValue { .. }
+        })
+    ));
+    match derivative_claim("d/dx (asin(x)) = 1/sqrt(x^2-1)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Domain { at },
+        }) => assert_eq!(at, Rational::ZERO),
+        other => panic!("expected a domain witness at zero: {other:?}"),
+    }
+    match derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0/x") {
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Domain { at },
+        }) => assert_eq!(at, Rational::ZERO),
+        other => panic!("expected a narrower-domain witness: {other:?}"),
+    }
+    // No exact witness exists in the bounded set, so the line stays grey
+    // even though the symbolic forms differ.
+    assert_eq!(
+        derivative_claim("d/dx (x*atan(x)) = x/(1+x^2)"),
+        Err(StepError::UnprovenTrig)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (e^x*sin(x)) = e^x*sin(x) + e^x*cos(x)"),
+        Err(StepError::UnsupportedDerivative)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (sin(x°)) = cos(x°)"),
+        Err(StepError::UnsupportedDerivative)
+    );
+}
+
+#[test]
+fn inverse_trig_notation_is_unambiguous_in_the_parser() {
+    assert_eq!(
+        parse("sin(x)^-1"),
+        Ok(Expr::Pow(
+            Box::new(Expr::Sin(Box::new(Expr::X))),
+            -1
+        ))
+    );
+    assert_eq!(parse("sin^-1(x)"), Ok(Expr::Asin(Box::new(Expr::X))));
+    assert_eq!(parse("sin⁻¹(x)"), Ok(Expr::Asin(Box::new(Expr::X))));
+    assert_eq!(parse("asin(x)"), Ok(Expr::Asin(Box::new(Expr::X))));
+    assert_eq!(parse("acos(x)"), Ok(Expr::Acos(Box::new(Expr::X))));
+    assert_eq!(parse("arctan(x)"), Ok(Expr::Atan(Box::new(Expr::X))));
+    assert!(is_trig_claim("asin(1/2) = pi/6"));
+    assert!(is_trig_claim("sin⁻¹(1/2) = pi/6"));
+}
+
+#[test]
+fn inverse_trig_values_are_exact_at_special_angles_only() {
+    let angle = |line: &str, turns: Rational| match trig_claim(line) {
+        Ok(TrigCheck::Right(TrigProof::Angle(at))) => assert_eq!(at.turns(), turns, "{line}"),
+        other => panic!("expected an exact inverse angle: {line}: {other:?}"),
+    };
+    angle("asin(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("acos(1/2) = pi/3", Rational::new(1, 3).unwrap());
+    angle("atan(1) = pi/4", Rational::new(1, 4).unwrap());
+    angle("asin(sqrt(3)/2) = pi/3", Rational::new(1, 3).unwrap());
+    angle("acos(0) = pi/2", Rational::new(1, 2).unwrap());
+    angle("asin(-1/2) = -pi/6", Rational::new(-1, 6).unwrap());
+    angle("sin^-1(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("sin⁻¹(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("arcsin(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("atan(0) = 0", Rational::ZERO);
+    match trig_claim("asin(1/2) = pi/3") {
+        Ok(TrigCheck::Wrong {
+            evidence:
+                TrigEvidence::Angle {
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(actual.turns(), Rational::new(1, 6).unwrap());
+            assert_eq!(claimed.turns(), Rational::new(1, 3).unwrap());
+        }
+        other => panic!("expected a wrong exact angle: {other:?}"),
+    }
+    // Non-special values, undefined inputs and a bare radian amount have no
+    // exact proof either way, so they stay grey rather than turning red.
+    for line in [
+        "asin(1/3) = pi/6",
+        "asin(2) = pi/2",
+        "acos(2) = 0",
+        "atan(2) = pi/3",
+        "asin(1/2) = 30",
+        "asin(1/2) = 1/2",
+    ] {
+        assert_eq!(
+            trig_claim(line),
+            Err(StepError::UnsupportedTrig),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn unsupported_derivative_forms_stay_grey() {
     assert_eq!(
         derivative_claim("d/dx (sin(x^2)) = 2*x*cos(x^2)"),
         Err(StepError::UnsupportedDerivative)
     );
-    assert_eq!(
-        derivative_claim("d/dx (sin(x) + x) = cos(x) + 1"),
-        Err(StepError::UnsupportedDerivative)
-    );
-    assert_eq!(
-        derivative_claim("d/dx (sqrt(x)) = 1/(2sqrt(x))"),
-        Err(StepError::UnsupportedDerivative)
-    );
+    // `sin(x) + x` and `sqrt(x)` are proved by the mixed lane now; see
+    // `mixed_trig_derivatives_follow_exact_product_and_quotient_rules`.
     assert!(matches!(
         derivative_claim("d/dx (2^x) = 2^x"),
         Ok(DerivativeCheck::Wrong {
@@ -2555,15 +2725,75 @@ fn antiderivatives_are_checked_by_exact_differentiation() {
             evidence: IntegralEvidence::Antiderivative(_)
         })
     ));
-    // Forms outside the derivative lane stay grey, never red.
-    assert_eq!(
-        integral_claim("int sqrt(x) dx = x"),
-        Err(StepError::UnsupportedIntegral)
-    );
+    // The mixed lane proves this one false at `x = 0`: the derivative of
+    // the claimed `x` is 1 there, while `sqrt(0)` is 0.
+    match integral_claim("int sqrt(x) dx = x") {
+        Ok(IntegralCheck::Wrong {
+            evidence:
+                IntegralEvidence::Antiderivative(DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                }),
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(*actual, Algebraic::ONE);
+            assert_eq!(*claimed, Algebraic::ZERO);
+        }
+        other => panic!("expected exact sqrt evidence: {other:?}"),
+    }
     assert_eq!(
         integral_claim("int x^2 dx ="),
         Err(StepError::IntegralForm)
     );
+}
+
+#[test]
+fn mixed_antiderivatives_are_checked_by_exact_differentiation() {
+    for line in [
+        "int sin(x)^2 dx = x/2 - sin(2x)/4",
+        "int cos(x)^2 dx = x/2 + sin(2x)/4",
+        "int x*sin(x) dx = sin(x) - x*cos(x)",
+        "int 1/(1+x^2) dx = atan(x)",
+        "int 1/sqrt(1-x^2) dx = asin(x)",
+    ] {
+        assert!(
+            matches!(
+                integral_claim(line),
+                Ok(IntegralCheck::Antiderivative { family: false, .. })
+            ),
+            "{line}"
+        );
+    }
+    assert!(matches!(
+        integral_claim("int sin(x)^2 dx = x/2 - sin(2x)/4 + C"),
+        Ok(IntegralCheck::Antiderivative { family: true, .. })
+    ));
+    // A planted coefficient error is red with the exact angle evidence.
+    match integral_claim("int sin(x)^2 dx = x/2 - sin(2x)/3") {
+        Ok(IntegralCheck::Wrong {
+            evidence:
+                IntegralEvidence::Antiderivative(DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                }),
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(
+                *actual,
+                Algebraic::from_rat(Rational::new(-1, 6).unwrap())
+            );
+            assert_eq!(*claimed, Algebraic::ZERO);
+        }
+        other => panic!("expected exact antiderivative evidence: {other:?}"),
+    }
+    assert!(matches!(
+        integral_claim("int x*sin(x) dx = -cos(x)"),
+        Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::Antiderivative(_)
+        })
+    ));
 }
 
 #[test]

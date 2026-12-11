@@ -93,6 +93,9 @@ impl Polynomial {
             | Expr::Sec(_)
             | Expr::Csc(_)
             | Expr::Cot(_)
+            | Expr::Asin(_)
+            | Expr::Acos(_)
+            | Expr::Atan(_)
             | Expr::Pi
             | Expr::E
             | Expr::Angle(_, _) => Err(CanonError::NotPolynomial),
@@ -484,6 +487,9 @@ impl RationalFunction {
             | Expr::Sec(_)
             | Expr::Csc(_)
             | Expr::Cot(_)
+            | Expr::Asin(_)
+            | Expr::Acos(_)
+            | Expr::Atan(_)
             | Expr::Pi
             | Expr::E
             | Expr::Angle(_, _) => {

@@ -14,6 +14,7 @@ lane shares; `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
+`mixed_trig.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
 `taylor.rs` and `units.rs` are the lane rules; `relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
@@ -154,9 +155,10 @@ lanes.
 Exact derivative checking covers one first-derivative claim written as
 `d/dx body = expression`, with `(d/dx)`, `\frac{d}{dx}` and the reader's
 `((d)/(dx))` form also accepted. The body and the claimed side may be
-polynomial or rational expressions in `x`, or trigonometric expressions built
+polynomial or rational expressions in `x`, trigonometric expressions built
 from `sin`, `cos`, `tan`, `sec`, `csc` and `cot` with the arguments documented
-below. The derivative is built symbolically by the power, sum, product and
+below, or a mixed rational-and-trigonometric form from the bounded lane
+documented there. The derivative is built symbolically by the power, sum, product and
 quotient rules. The elementary trigonometric rules are applied symbolically:
 `sin' = cos`, `cos' = -sin`, `tan' = sec²`, `sec' = sec tan`,
 `csc' = -csc cot` and `cot' = -csc²`. A supported linear argument contributes
@@ -234,14 +236,35 @@ non-affine exponent stays grey instead. `2^(x^2)`, `ln(ln(x))`, `x^(1/2)` and
 `ln(sin(x))` are refused, never approximated.
 
 Only the first derivative is supported. Prime and Leibniz notation (`f'(x)`,
-`dy/dx`) need a page-level function definition and stay grey here. Radicals
-and written exponents outside the bounded affine exponential forms above stay
-grey; they still need an exact symbolic rule representation and are never
-approximated from a plot or a sample. Trigonometric derivative arguments are limited to
+`dy/dx`) need a page-level function definition and stay grey here. Written
+exponents outside the bounded affine exponential forms above stay grey; they
+still need an exact symbolic rule representation and are never approximated
+from a plot or a sample. Trigonometric derivative arguments are limited to
 `x`, a small integer multiple such as `2x` or `3x`, and `x` plus a special
 offset such as `x + pi/2`; `sin(x^2)`, `sin(x + 1)` and `cos(x/2)` stay grey.
-An expression that mixes a bare `x` with a trigonometric term, such as
-`x sin(x)`, is outside this bounded lane and stays grey. A derivative claim is
+
+Mixed rational-and-trigonometric derivatives are checked in their own
+bounded lane: rational functions of `x` times polynomials in `sin(x)` and
+`cos(x)`, differentiated by the exact product, quotient and chain rules and
+compared after reduction with `sin² + cos² = 1`. Thus
+`d/dx (x*sin(x)) = sin(x) + x*cos(x)` and
+`d/dx (sin(x)/x) = (x*cos(x)-sin(x))/x^2` are green, keeping the written
+`x != 0` domain, while `d/dx (sin(x)/x) = cos(x)/x` is red at the exact
+special angle where the values differ. One inverse-trigonometric atom over
+a rational argument, and one square-root atom over a polynomial radicand,
+may also appear: `d/dx (atan(x)) = 1/(1+x^2)` is green on all reals,
+`d/dx (asin(x)) = 1/sqrt(1-x^2)` is green with its domain unlisted, and
+`d/dx (sqrt(x)) = 1/(2sqrt(x))` is green. Degrees stay where they were
+written: a trigonometric argument carrying a degree suffix is not silently
+read as radians and stays grey. Two different inverse atoms, two different
+radicands, a quotient radicand, degrees over the supported bounds, or a
+difference no exact witness in the bounded set can separate all stay grey;
+never sampled and never a float. Antiderivatives of these forms follow from
+the same lane by exact differentiation, so
+`int sin(x)^2 dx = x/2 - sin(2x)/4` is green and a wrong coefficient such as
+`sin(2x)/3` is red with the exact point. Mixed identities that merely
+rewrite a bare-`x` product stay grey; only derivatives and antiderivatives
+of mixed forms are judged. A derivative claim is
 self-contained: it is checked even as the first line, it does not supply
 context to an algebra derivation, and it neither breaks nor carries an earlier
 algebra error. A line that mixes a derivative with algebra or a limit is grey
@@ -401,6 +424,18 @@ terminating decimal, as in `sin(pi/6) = 0.5`. An angle outside the special set
 or a decimal claimed against an irrational exact value stays grey; it is never
 rounded and never called wrong. `tan(pi/2)`, `sec(90°)` and the other
 undefined special angles are grey, not red.
+
+Inverse trigonometric values use the principal branches. `asin`, `arcsin`,
+`acos`, `arccos`, `atan` and `arctan` name the inverse functions directly,
+and `sin^-1(`, `cos^-1(`, `tan^-1(` with the superscript `⁻¹` form mean the
+same; `sin(x)^-1` keeps its reciprocal reading because the marker follows
+the argument, not the name. An inverse value is compared only when its
+argument is an exact special sine, cosine or tangent: `asin(1/2) = pi/6`,
+`acos(1/2) = pi/3` and `atan(1) = pi/4` are green, and `asin(1/2) = pi/3` is
+red with the two exact angles. A non-special argument such as `asin(1/3)`,
+an undefined input such as `asin(2)`, or a bare radian amount such as
+`asin(1/2) = 30` has no exact proof either way and stays grey. A bare
+number is never read as radians.
 
 An identity claim rewrites both sides into exact rational functions of
 `sin t` and `cos t` for the same argument. Supported arguments are `x`, a
@@ -713,6 +748,11 @@ is unchanged.
 | `d/dx (tan(x)) = sec(x)^2` | Green, with the unlisted tangent domain |
 | `d/dx (sin(2x)) = cos(2x)` | Red: chain factor is `2`, proven at `x = 0` |
 | `d/dx (sin(x)) = cos(x) + 0/sin(x)` | Red: the claimed side is undefined at `x = 0` |
+| `asin(1/2) = pi/6` | Green, exact principal angle |
+| `asin(2) = pi/2` | Grey: undefined input, never red |
+| `d/dx (x*sin(x)) = sin(x) + x*cos(x)` | Green, exact product rule |
+| `d/dx (sin(x)/x) = cos(x)/x` | Red at an exact special angle |
+| `int sin(x)^2 dx = x/2 - sin(2x)/4` | Green, proven by differentiation |
 | A low-confidence reading of a correct line | Grey |
 | The first line of a derivation | Grey context, not green |
 
