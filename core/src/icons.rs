@@ -76,8 +76,18 @@ pub const SIDE_R: Icon = &[&[[4., 6.], [20., 6.]], &[[10., 12.], [20., 12.]], &[
 
 pub fn icon(l: &mut Layer, icon: Icon, cx: f32, cy: f32, k: f32, c: Rgba) {
     let w = if icon == MORE { 3.0 } else { 1.8 };
+    // Every built-in stroke fits on the stack; longer ones fall back to a Vec.
+    const MAX: usize = 48;
     for s in icon {
-        let p: Vec<_> = s.iter().map(|p| [cx + (p[0] - 12.0) * k, cy + (p[1] - 12.0) * k]).collect();
-        l.path(&p, w, c);
+        if s.len() <= MAX {
+            let mut buf = [[0.0f32; 2]; MAX];
+            for (i, p) in s.iter().enumerate() {
+                buf[i] = [cx + (p[0] - 12.0) * k, cy + (p[1] - 12.0) * k];
+            }
+            l.path(&buf[..s.len()], w, c);
+        } else {
+            let p: Vec<_> = s.iter().map(|p| [cx + (p[0] - 12.0) * k, cy + (p[1] - 12.0) * k]).collect();
+            l.path(&p, w, c);
+        }
     }
 }

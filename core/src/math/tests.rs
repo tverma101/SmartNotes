@@ -78,9 +78,20 @@ fn superscript_and_caret_powers() {
 #[test]
 fn non_integer_powers_fail_closed() {
     assert_eq!(parse("x^0.5"), Err(ParseError::NonIntegerPower));
-    assert_eq!(parse("x^(1/2)"), Err(ParseError::NonIntegerPower));
+    assert_eq!(parse("x^(1/3)"), Err(ParseError::NonIntegerPower));
     assert_eq!(parse("x^y"), Err(ParseError::NonIntegerPower));
     assert_eq!(parse("x^2x"), Err(ParseError::NonIntegerPower));
+}
+
+#[test]
+fn parenthesized_half_powers_desugar_to_square_roots() {
+    assert_eq!(parse("x^(1/2)"), Ok(Expr::Sqrt(Box::new(x()))));
+    assert_eq!(parse("x^(0.5)"), Ok(Expr::Sqrt(Box::new(x()))));
+    assert_eq!(parse("x^(2/2)"), Ok(pow(x(), 1)));
+    assert_eq!(value("4^(1/2)"), Rational::from_int(2));
+    assert_eq!(value("4^(3/2)"), Rational::from_int(8));
+    assert_eq!(value("4^(-1/2)"), Rational::new(1, 2).unwrap());
+    assert_eq!(value("9^(2/4)"), Rational::from_int(3));
 }
 
 #[test]
@@ -120,6 +131,174 @@ fn overflow_and_depth_fail_closed() {
     );
     assert_eq!(Rational::from_int(i128::MAX).plus(Rational::ONE), None);
     assert_eq!(Rational::from_int(1).over(Rational::ZERO), None);
+}
+
+#[test]
+fn flat_chains_fail_closed() {
+    // A flat chain builds a left-deep tree as deep as its term count, so the
+    // node cap refuses it as TooDeep long before any walker could overflow.
+    for chain in [
+        format!("1{}", "+1".repeat(30_000)),
+        format!("x{}", "+1".repeat(30_000)),
+        format!("1{}", "*1".repeat(30_000)),
+        format!("1{}", "+1*2".repeat(15_000)),
+        format!("1{}", "/1".repeat(30_000)),
+    ] {
+        assert_eq!(parse(&chain), Err(ParseError::TooDeep));
+    }
+    // A long line at the depth budget still parses and evaluates, and one
+    // step past it is refused as TooDeep. Minus runs spend from the same
+    // budget as flat terms, and power towers are bounded with nesting.
+    let under = format!("1{}", "+1".repeat(MAX_TREE_DEPTH - 1));
+    assert_eq!(
+        parse(&under).unwrap().constant(),
+        Some(Rational::from_int(MAX_TREE_DEPTH as i128))
+    );
+    let over = format!("1{}", "+1".repeat(MAX_TREE_DEPTH));
+    assert_eq!(parse(&over), Err(ParseError::TooDeep));
+    let wrapped = |adds: usize| format!("{}x{}", "-".repeat(60), "+1".repeat(adds));
+    assert!(parse(&wrapped(MAX_TREE_DEPTH - 61)).is_ok());
+    assert_eq!(
+        parse(&wrapped(MAX_TREE_DEPTH - 60)),
+        Err(ParseError::TooDeep)
+    );
+    let mut tower = "x".to_string();
+    for _ in 0..70 {
+        tower = format!("x^({tower})");
+    }
+    assert_eq!(parse(&tower), Err(ParseError::TooDeep));
+
+    // The numeric and algebra lanes stay grey on an oversized flat line.
+    let numeric = format!("{} = 30001", "1".to_string() + &"+1".repeat(30_000));
+    assert!(matches!(check_step("1 + 1 = 2", &numeric), Step::Unsupported(_)));
+    let algebra = format!("x{} = 30001", "+1".repeat(30_000));
+    assert!(matches!(check_step("x = 1", &algebra), Step::Unsupported(_)));
+
+    // The series lane refuses a term built from 100,001 flat additions.
+    let term = format!("1/2^n{}", "+1/2^n".repeat(100_000));
+    let series = format!("sum_{{n=1}}^inf {term} diverges");
+    assert!(series_claim(&series).is_err());
+}
+
+#[test]
+fn realistic_long_lines_still_prove() {
+    // A degree-16 polynomial written out in full, against its factored form.
+    let coefficients = [
+        1i128, 16, 120, 560, 1820, 4368, 8008, 11440, 12870, 11440, 8008, 4368, 1820, 560, 120, 16,
+        1,
+    ];
+    let mut terms = Vec::new();
+    for (at, coeff) in coefficients.iter().enumerate() {
+        let power = 16 - at;
+        terms.push(match (power, *coeff) {
+            (0, 1) => "1".to_string(),
+            (0, c) => format!("{c}"),
+            (1, 1) => "x".to_string(),
+            (1, c) => format!("{c}x"),
+            (_, 1) => format!("x^{power}"),
+            (_, c) => format!("{c}x^{power}"),
+        });
+    }
+    assert_eq!(check_step("(x+1)^16", &terms.join("+")), Step::Right);
+
+    // A finite series summed to 10,000.
+    assert!(matches!(
+        series_claim("sum_{n=1}^{10000} n = 50005000"),
+        Ok(SeriesCheck::Right(_))
+    ));
+
+    // A 48-term trigonometric line, collected.
+    let terms48 = format!("sin(x){}", "+sin(x)".repeat(47));
+    assert!(matches!(
+        trig_claim(&format!("{terms48} = 48sin(x)")),
+        Ok(TrigCheck::Right(_))
+    ));
+
+    // A worked arithmetic line of a hundred terms.
+    let hundred = format!("1{}", "+1".repeat(99));
+    let worked = format!("{hundred} = 100");
+    assert_eq!(check_step(&worked, &worked), Step::Right);
+    assert_eq!(
+        crate::words::answer(&format!("{hundred}=")).as_deref(),
+        Some("100")
+    );
+}
+
+#[test]
+fn deepest_accepted_line_survives_every_lane_on_a_small_stack() {
+    // The deepest tree the parser accepts, and the same depth reached with
+    // a run of unary minuses in front of it.
+    let flat = format!("x{}", "+1".repeat(MAX_TREE_DEPTH - 1));
+    let wrapped = format!("{}x{}", "-".repeat(60), "+1".repeat(MAX_TREE_DEPTH - 61));
+    let flat_n = format!("n{}", "+1".repeat(MAX_TREE_DEPTH - 1));
+    let equation = format!("{flat}={MAX_TREE_DEPTH}");
+    let inequality = format!("{flat}<{}", MAX_TREE_DEPTH + 1);
+    let numeric = format!("1{}={MAX_TREE_DEPTH}", "+1".repeat(MAX_TREE_DEPTH - 1));
+    let trig_sum = format!("sin(x){}", "+sin(x)".repeat(100));
+    let trig_derivative = format!("sin(x){}", "+sin(x)".repeat(60));
+    let trig_derivative_right = format!("cos(x){}", "+cos(x)".repeat(60));
+    let trig_short = format!("sin(x){}", "+sin(x)".repeat(10));
+    let trig_short_right = format!("cos(x){}", "+cos(x)".repeat(10));
+    let units = format!("1 m{} = {} m", "+1 m".repeat(5_000), 5_001);
+    let givens = format!("given f(x) = {flat}");
+    let deep_minuses = format!("{}1=", "-".repeat(30_000));
+    let deep_tower = format!("1{}=", "^1".repeat(30_000));
+
+    let run = move || {
+        assert!(parse(&flat).is_ok());
+        assert!(parse(&wrapped).is_ok());
+        assert_eq!(
+            crate::check::check(&[&equation, &equation]).lines[1],
+            crate::check::LineState::Proven
+        );
+        assert_eq!(check_step(&equation, &equation), Step::Right);
+        assert_eq!(check_step(&flat, &flat), Step::Right);
+        assert_eq!(check_step(&inequality, &inequality), Step::Right);
+        assert_eq!(check_step(&numeric, &numeric), Step::Right);
+        assert!(derivative_claim(&format!("d/dx ({flat}) = 0")).is_ok());
+        assert!(integral_claim(&format!("int {flat} dx = 0")).is_ok());
+        assert!(limit_claim(&format!("lim_{{x->1}} ({flat}) = 0")).is_ok());
+        assert!(taylor_claim(&format!("maclaurin {flat} degree 2 = 0")).is_ok());
+        assert!(series_claim(&format!("sum_{{n=1}}^3 {flat_n} = 0")).is_ok());
+        assert_eq!(unit_claim(&units), Ok(UnitCheck::Right));
+        // The trig walkers refuse past their own depth bounds, grey rather
+        // than overflowed; inside the bound the claim is judged.
+        assert_eq!(
+            trig_claim(&format!("{trig_sum} = {trig_sum}")),
+            Err(StepError::UnsupportedTrig)
+        );
+        assert_eq!(
+            derivative_claim(&format!(
+                "d/dx ({trig_derivative}) = {trig_derivative_right}"
+            )),
+            Err(StepError::UnsupportedDerivative)
+        );
+        assert!(derivative_claim(&format!("d/dx ({trig_short}) = {trig_short_right}")).is_ok());
+        let states = crate::words::checks(&format!("{flat}\n{flat}"));
+        assert_eq!(states.len(), 2);
+        assert!(states.iter().all(Option::is_some));
+        let scope = GivenScope::new(&[&givens]);
+        assert!(scope.check("f(2) = 3").is_ok());
+        assert_eq!(crate::words::answer(&deep_minuses), None);
+        assert_eq!(crate::words::answer(&deep_tower), None);
+    };
+    let thread = std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(run)
+        .expect("spawn the small-stack lane run");
+    if let Err(error) = thread.join() {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[test]
+fn runs_of_minus_signs_walk_trig_operands_once() {
+    // Each minus sign used to walk its operand twice, doubling the work at
+    // every level, so 30 signs never finished. Now the run is linear.
+    let even = format!("{}sin(x) = sin(x)", "-".repeat(30));
+    let odd = format!("{}sin(x) = sin(x)", "-".repeat(31));
+    assert!(matches!(trig_claim(&even), Ok(TrigCheck::Right(_))));
+    assert!(!matches!(trig_claim(&odd), Ok(TrigCheck::Right(_))));
 }
 
 #[test]
@@ -488,6 +667,76 @@ fn chained_and_disjunctive_inequalities_compare_exact_intervals() {
 }
 
 #[test]
+fn not_equal_relations_compare_exact_complements() {
+    assert_eq!(check_step("x!=2", "x<2 or x>2"), Step::Right);
+    assert_eq!(check_step("x!=2", "x≠2"), Step::Right);
+    assert_eq!(check_step("2!=x", "x!=2"), Step::Right);
+    assert_eq!(check_step("x^2!=4", "x<-2 or -2<x<2 or x>2"), Step::Right);
+    assert_eq!(check_step("2!=3", "3!=4"), Step::Right);
+    assert_eq!(
+        check_step("x!=2", "x!=3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert_eq!(
+        check_step("x!=2", "x<=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert_eq!(
+        check_step("2!=3", "2!=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::ZERO)
+        }
+    );
+    assert_eq!(
+        check_step("x^2!=2", "x<2"),
+        Step::Unsupported(StepError::NoRationalBoundary)
+    );
+    assert!(matches!(
+        check_step("0<x!=2", "0<x<3"),
+        Step::Unsupported(StepError::MixedRelations)
+    ));
+    assert!(matches!(
+        check_step("x^0!=1", "x<0 or x>0"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn equality_chains_and_conjunctions_intersect_exactly() {
+    assert_eq!(check_step("x=2=2", "x=2"), Step::Right);
+    assert_eq!(check_step("2=2=x", "x=2"), Step::Right);
+    assert_eq!(check_step("x=x=2", "x=2"), Step::Right);
+    assert_eq!(check_step("x=2=3", "0=1"), Step::Right);
+    assert_eq!(
+        check_step("x=2=2", "x=3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert_eq!(check_step("x<1 and x>0", "0<x<1"), Step::Right);
+    assert_eq!(check_step("0<x<3 and x<2", "0<x<2"), Step::Right);
+    assert_eq!(
+        check_step("x<1 or x>2 and x<3", "x<1 or 2<x<3"),
+        Step::Right
+    );
+    assert_eq!(check_step("x>0 and x!=1", "0<x<1 or x>1"), Step::Right);
+    assert_eq!(
+        check_step("x<1 and x>0", "x<3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::ZERO)
+        }
+    );
+    assert_eq!(
+        check_step("x<3 and x=2", "x=2"),
+        Step::Unsupported(StepError::MixedRelations)
+    );
+}
+
+#[test]
 fn polynomial_inequalities_compare_exact_intervals() {
     assert_eq!(check_step("x^2<4", "(x-2)(x+2)<0"), Step::Right);
     assert_eq!(check_step("x^2<=4", "-2<=x<=2"), Step::Right);
@@ -538,10 +787,6 @@ fn inexact_or_mixed_inequalities_stay_grey() {
         check_step("sin(x)<0", "x<0"),
         Step::Unsupported(_)
     ));
-    assert!(matches!(
-        check_step("x<1 and x>0", "0<x<1"),
-        Step::Unsupported(_)
-    ));
 }
 
 #[test]
@@ -577,10 +822,6 @@ fn radical_domains_and_irrational_solutions_stay_grey() {
         Step::Unsupported(_)
     ));
     assert!(matches!(
-        check_step("sqrt(x)+1=2", "x=1"),
-        Step::Unsupported(_)
-    ));
-    assert!(matches!(
         check_step("sqrt(-1)=x", "x=0"),
         Step::Unsupported(_)
     ));
@@ -588,6 +829,110 @@ fn radical_domains_and_irrational_solutions_stay_grey() {
         check_step("sqrt(x^0)=1", "0=0"),
         Step::Unsupported(_)
     ));
+}
+
+#[test]
+fn affine_radical_equations_isolate_the_sqrt_term() {
+    assert_eq!(check_step("sqrt(x)+1=2", "x=1"), Step::Right);
+    assert_eq!(
+        check_step("sqrt(x)+1=2", "x=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(1))
+        }
+    );
+    assert_eq!(check_step("2*sqrt(x+1)+1=7", "x=8"), Step::Right);
+    assert_eq!(check_step("sqrt(x)-1=1", "x=4"), Step::Right);
+    assert_eq!(check_step("1+sqrt(x)=3", "x=4"), Step::Right);
+    assert_eq!(check_step("sqrt(x)+1=1", "x=0"), Step::Right);
+    assert_eq!(check_step("sqrt(x)+2=1", "0=1"), Step::Right);
+    assert_eq!(check_step("sqrt(x+1)+1=x", "x=3"), Step::Right);
+    assert_eq!(
+        check_step("sqrt(x+1)+1=x", "x=0"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(3))
+        }
+    );
+    assert_eq!(check_step("sqrt(2x+1)-2=x", "0=1"), Step::Right);
+    assert!(matches!(
+        check_step("sqrt(x)+1=x", "x=1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("sqrt(x^2)+1=2", "x=1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("sqrt(x^0)+1=2", "x=1"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn isolation_edge_shapes_keep_their_domains() {
+    // A polynomial factor times a radical keeps both roots.
+    assert_eq!(check_step("(x-1)*sqrt(x)=0", "x=0 or x=1"), Step::Right);
+    // A reciprocal half power excludes zero, so `x=0` is not its answer.
+    assert!(matches!(
+        check_step("x^(-1/2)=1/2", "x=0"),
+        Step::Wrong { .. }
+    ));
+    // A chain whose first link has a hole at zero is not all of the reals.
+    assert!(matches!(check_step("x/x=1=1", "x=x"), Step::Wrong { .. }));
+    // A division by a power term is a hidden domain, so it stays grey.
+    assert!(matches!(
+        check_step("8/2^x=2", "x=2"),
+        Step::Unsupported(_)
+    ));
+    // Up to six logarithm terms in all are solved; past that stays grey.
+    assert_eq!(
+        check_step("log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)=5", "x=2"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step(
+            "log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)=7",
+            "x=2"
+        ),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn half_power_equations_use_principal_square_roots() {
+    assert_eq!(check_step("x^(1/2)=2", "x=4"), Step::Right);
+    assert_eq!(
+        check_step("x^(1/2)=2", "x=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(4))
+        }
+    );
+    assert_eq!(check_step("x^(1/2)=x", "x=0 or x=1"), Step::Right);
+    assert_eq!(check_step("(x+1)^(1/2)=3", "x=8"), Step::Right);
+    assert_eq!(check_step("x^(3/2)=8", "x=4"), Step::Right);
+    assert_eq!(check_step("x^(-1/2)=1/2", "x=4"), Step::Right);
+    assert_eq!(check_step("x^(1/2)=0", "x=0"), Step::Right);
+    assert_eq!(check_step("x^(1/2)=-2", "0=1"), Step::Right);
+    assert_eq!(
+        check_step("x^(1/2)=-2", "x=4"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(4))
+        }
+    );
+    assert!(matches!(
+        check_step("x^(1/3)=2", "x=8"),
+        Step::Unsupported(StepError::Parse(ParseError::NonIntegerPower))
+    ));
+    // The radical derivative lane reads a half power as a square root, so
+    // the principal-root derivative is exact on its open domain `x > 0`.
+    assert_eq!(
+        derivative_claim("d/dx (x^(1/2)) = 1/(2sqrt(x))"),
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::Unlisted
+        })
+    );
+    // A missing factor of 2 is never green. No exact witness is found
+    // for it, so it stays grey rather than red.
+    assert!(!derivative_claim("d/dx (x^(1/2)) = 1/sqrt(x)").is_ok_and(|c| c.holds()));
 }
 
 #[test]
@@ -627,10 +972,36 @@ fn exponential_syntax_does_not_pull_outer_terms_into_the_exponent() {
         check_step("2^(x+1)+1=8", "x=3/2"),
         Step::Unsupported(_)
     ));
-    assert!(matches!(check_step("2^x-1=3", "x=2"), Step::Unsupported(_)));
-    assert!(matches!(check_step("2^x/2=2", "x=2"), Step::Unsupported(_)));
+    assert_eq!(check_step("2^x-1=3", "x=2"), Step::Right);
+    assert_eq!(check_step("2^x/2=2", "x=2"), Step::Right);
     assert_eq!(check_step("2^(x+1)=8", "x=2"), Step::Right);
     assert_eq!(check_step("2^x=8", "x=3"), Step::Right);
+}
+
+#[test]
+fn affine_exponential_equations_isolate_the_power_term() {
+    assert_eq!(check_step("2^x+1=9", "x=3"), Step::Right);
+    assert_eq!(
+        check_step("2^x+1=9", "x=4"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(3))
+        }
+    );
+    assert_eq!(check_step("2^x-1=7", "x=3"), Step::Right);
+    assert_eq!(check_step("3*2^x+1=25", "x=3"), Step::Right);
+    assert_eq!(check_step("2^(x+1)+1=17", "x=3"), Step::Right);
+    assert_eq!(check_step("2^x+2^(x+1)=12", "x=2"), Step::Right);
+    assert_eq!(
+        check_step("2^x+2^(x+1)=12", "x=3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert!(matches!(check_step("2^x+x=9", "x=2"), Step::Unsupported(_)));
+    assert!(matches!(
+        check_step("2^x+3^x=7", "x=1"),
+        Step::Unsupported(_)
+    ));
 }
 
 #[test]
@@ -684,6 +1055,32 @@ fn logarithmic_equations_respect_domains_and_exact_powers() {
     ));
     assert!(matches!(
         check_step("log_2(x^0)=0", "0=0"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn logarithm_sums_combine_over_one_base() {
+    assert_eq!(check_step("log_2(x+3)+log_2(x-1)=5", "x=5"), Step::Right);
+    assert_eq!(
+        check_step("log_2(x+3)+log_2(x-1)=5", "x=6"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(5))
+        }
+    );
+    assert_eq!(check_step("log_2(x)+1=4", "x=8"), Step::Right);
+    assert_eq!(check_step("log_2(x+1)-log_2(x-1)=1", "x=3"), Step::Right);
+    assert_eq!(check_step("2log_2(x)=6", "x=8"), Step::Right);
+    assert!(matches!(
+        check_step("log_2(x)+log_3(x)=3", "x=4"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("log_2(x)+log_2(x+1)=5", "x=4"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("log_2(x^0)+log_2(x)=1", "x=2"),
         Step::Unsupported(_)
     ));
 }
@@ -1237,19 +1634,334 @@ fn wrong_trig_derivatives_report_exact_angle_and_domain_evidence() {
 }
 
 #[test]
+fn mixed_trig_derivatives_follow_exact_product_and_quotient_rules() {
+    let right = |line: &str, domain: DerivativeDomain| {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right { domain }),
+            "{line}"
+        );
+    };
+    right(
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x)",
+        DerivativeDomain::AllReals,
+    );
+    right(
+        "d/dx (sin(x)/x) = (x*cos(x)-sin(x))/x^2",
+        DerivativeDomain::Unlisted,
+    );
+    right("d/dx (sin(x) + x) = cos(x) + 1", DerivativeDomain::AllReals);
+    right(
+        "d/dx (x^2*sin(x)) = 2x*sin(x) + x^2*cos(x)",
+        DerivativeDomain::AllReals,
+    );
+    right(
+        "d/dx (sin(x)/x^2) = (x^2*cos(x)-2*x*sin(x))/x^4",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (x*sin(2x)) = sin(2x) + 2x*cos(2x)",
+        DerivativeDomain::AllReals,
+    );
+    right("d/dx (atan(x)) = 1/(1+x^2)", DerivativeDomain::AllReals);
+    right("d/dx (atan(2x)) = 2/(1+4x^2)", DerivativeDomain::AllReals);
+    right(
+        "d/dx (asin(x)) = 1/sqrt(1-x^2)",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (acos(x)) = -1/sqrt(1-x^2)",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (asin(2x)) = 2/sqrt(1-4x^2)",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (x*atan(x)) = atan(x) + x/(1+x^2)",
+        DerivativeDomain::AllReals,
+    );
+    right(
+        "d/dx (sqrt(x)) = 1/(2sqrt(x))",
+        DerivativeDomain::Unlisted,
+    );
+}
+
+#[test]
+fn wrong_mixed_trig_derivatives_report_exact_evidence_or_stay_grey() {
+    match derivative_claim("d/dx (x*sin(x)) = cos(x)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(*actual, Algebraic::ZERO);
+            assert_eq!(*claimed, Algebraic::ONE);
+        }
+        other => panic!("expected an exact mixed witness at zero: {other:?}"),
+    }
+    match derivative_claim("d/dx (sin(x)/x) = cos(x)/x") {
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::MixedTrigValue { at, .. },
+        }) => assert_eq!(at.turns(), Rational::new(1, 6).unwrap()),
+        other => panic!("expected an exact special-angle witness: {other:?}"),
+    }
+    assert!(matches!(
+        derivative_claim("d/dx (atan(x)) = 1/(1+x)"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::MixedTrigValue { .. }
+        })
+    ));
+    match derivative_claim("d/dx (asin(x)) = 1/sqrt(x^2-1)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Domain { at },
+        }) => assert_eq!(at, Rational::ZERO),
+        other => panic!("expected a domain witness at zero: {other:?}"),
+    }
+    match derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0/x") {
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Domain { at },
+        }) => assert_eq!(at, Rational::ZERO),
+        other => panic!("expected a narrower-domain witness: {other:?}"),
+    }
+    // No exact witness exists in the bounded set, so the line stays grey
+    // even though the symbolic forms differ.
+    assert_eq!(
+        derivative_claim("d/dx (x*atan(x)) = x/(1+x^2)"),
+        Err(StepError::UnprovenTrig)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (e^x*sin(x)) = e^x*sin(x) + e^x*cos(x)"),
+        Err(StepError::UnsupportedDerivative)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (sin(x°)) = cos(x°)"),
+        Err(StepError::UnsupportedDerivative)
+    );
+}
+
+#[test]
+fn undefined_constant_inverse_trig_terms_never_turn_green() {
+    // `asin(2)` has no real value; a zero factor must not erase it.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2)",
+        "d/dx (sqrt(x)) = 1/(2sqrt(x)) + 0*asin(2)",
+        "d/dx (asin(2)) = 0",
+        "d/dx (x*sin(x) + 0*acos(-3/2)) = sin(x) + x*cos(x)",
+        // Constants reached only after cancellation: the decision is made
+        // on the normalized argument, not the written expression.
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin((x+2)-x)",
+        "d/dx (asin((x+2)-x)) = 0",
+        "d/dx (x*sin(x) + 0*asin((x+2)-x)) = sin(x) + x*cos(x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*acos((x-2)-x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(((x+2)-x)^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(0*x+2)",
+        "d/dx (asin((x+2)-x)^0) = 0",
+    ] {
+        assert!(derivative_claim(line).is_err(), "{line}");
+    }
+    assert!(integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*asin(2)").is_err());
+    assert!(
+        integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*asin((x+2)-x)").is_err()
+    );
+    // Constants inside [-1, 1] are still defined.
+    assert_eq!(
+        derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(1/2)"),
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::AllReals
+        })
+    );
+}
+
+#[test]
+fn always_undefined_radicands_never_turn_green() {
+    // A radicand that is never positive has no open domain, so the atom is
+    // refused at construction on either side, behind any factor.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*acos(2+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(-2-x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2*(2+x^2)/(1+x^2))",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2+x^2)^2",
+        "d/dx (x*sin(x) + 0*asin(2+x^2)) = sin(x) + x*cos(x)",
+        "d/dx (asin(2+x^2)) = 2*x/sqrt(1-(2+x^2)^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*sqrt(-1-x^2)",
+        "d/dx (x*sin(x) + 0*sqrt(-1-x^2)) = sin(x) + x*cos(x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*sqrt(-(x^2)-1)",
+        "d/dx (0*sqrt(-(x-1)^2)) = 0",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*acos(1+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(x^2+1)/1",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(1+x^2/(x^2+1))",
+        // Each side is defined somewhere, but their domains never overlap
+        // on an open interval.
+        "d/dx (0*asin(x) + 0*sqrt(x-2)) = 0",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(x) + 0*sqrt(x-2)",
+    ] {
+        assert!(derivative_claim(line).is_err(), "{line}");
+    }
+    assert!(
+        integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*asin(2+x^2)").is_err()
+    );
+    assert!(
+        integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*sqrt(-1-x^2)").is_err()
+    );
+    assert!(integral_claim("int asin(2+x^2) dx = 0").is_err());
+    // Positive controls stay green: the radicand is positive on an open
+    // interval, and `atan` is defined wherever its argument is.
+    for (line, domain) in [
+        (
+            "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(x^2/(1+x^2))",
+            DerivativeDomain::AllReals,
+        ),
+        (
+            "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*sqrt(1+x^2)",
+            DerivativeDomain::AllReals,
+        ),
+        (
+            "d/dx (sqrt(1+x^2)) = x/sqrt(1+x^2)",
+            DerivativeDomain::Unlisted,
+        ),
+        (
+            "d/dx (atan(2+x^2)) = 2*x/(1+(2+x^2)^2)",
+            DerivativeDomain::AllReals,
+        ),
+        (
+            "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*atan(2+x^2)",
+            DerivativeDomain::AllReals,
+        ),
+        ("d/dx (asin(x)) = 1/sqrt(1-x^2)", DerivativeDomain::Unlisted),
+        (
+            "d/dx (0*asin(x) + 0*sqrt(1-x)) = 0",
+            DerivativeDomain::Unlisted,
+        ),
+    ] {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right { domain }),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn red_witnesses_never_cite_undefined_zero_coefficient_atoms() {
+    // The claimed side is undefined at `x = 0`, so the evidence is a domain
+    // point there, never an invented value at `x = 0`.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*asin(2+x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*sqrt(x-1)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + sin(x) + 0*asin(2+x)",
+    ] {
+        match derivative_claim(line) {
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::Domain { at },
+            }) => assert_eq!(at, Rational::ZERO, "{line}"),
+            other => panic!("expected a domain witness at zero: {line}: {other:?}"),
+        }
+    }
+    // Everywhere-undefined atoms are refused outright, never red either.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*asin(2+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*sqrt(-1-x^2)",
+    ] {
+        assert!(derivative_claim(line).is_err(), "{line}");
+    }
+    // A zero-coefficient atom that is defined at the witness still allows
+    // an exact value witness there.
+    match derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*asin(x)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(*actual, Algebraic::ZERO);
+            assert_eq!(*claimed, Algebraic::ONE);
+        }
+        other => panic!("expected an exact value witness at zero: {other:?}"),
+    }
+}
+
+#[test]
+fn inverse_trig_notation_is_unambiguous_in_the_parser() {
+    assert_eq!(
+        parse("sin(x)^-1"),
+        Ok(Expr::Pow(
+            Box::new(Expr::Sin(Box::new(Expr::X))),
+            -1
+        ))
+    );
+    assert_eq!(parse("sin^-1(x)"), Ok(Expr::Asin(Box::new(Expr::X))));
+    assert_eq!(parse("sin⁻¹(x)"), Ok(Expr::Asin(Box::new(Expr::X))));
+    assert_eq!(parse("asin(x)"), Ok(Expr::Asin(Box::new(Expr::X))));
+    assert_eq!(parse("acos(x)"), Ok(Expr::Acos(Box::new(Expr::X))));
+    assert_eq!(parse("arctan(x)"), Ok(Expr::Atan(Box::new(Expr::X))));
+    assert!(is_trig_claim("asin(1/2) = pi/6"));
+    assert!(is_trig_claim("sin⁻¹(1/2) = pi/6"));
+}
+
+#[test]
+fn inverse_trig_values_are_exact_at_special_angles_only() {
+    let angle = |line: &str, turns: Rational| match trig_claim(line) {
+        Ok(TrigCheck::Right(TrigProof::Angle(at))) => assert_eq!(at.turns(), turns, "{line}"),
+        other => panic!("expected an exact inverse angle: {line}: {other:?}"),
+    };
+    angle("asin(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("acos(1/2) = pi/3", Rational::new(1, 3).unwrap());
+    angle("atan(1) = pi/4", Rational::new(1, 4).unwrap());
+    angle("asin(sqrt(3)/2) = pi/3", Rational::new(1, 3).unwrap());
+    angle("acos(0) = pi/2", Rational::new(1, 2).unwrap());
+    angle("asin(-1/2) = -pi/6", Rational::new(-1, 6).unwrap());
+    angle("sin^-1(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("sin⁻¹(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("arcsin(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("atan(0) = 0", Rational::ZERO);
+    match trig_claim("asin(1/2) = pi/3") {
+        Ok(TrigCheck::Wrong {
+            evidence:
+                TrigEvidence::Angle {
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(actual.turns(), Rational::new(1, 6).unwrap());
+            assert_eq!(claimed.turns(), Rational::new(1, 3).unwrap());
+        }
+        other => panic!("expected a wrong exact angle: {other:?}"),
+    }
+    // Non-special values, undefined inputs and a bare radian amount have no
+    // exact proof either way, so they stay grey rather than turning red.
+    for line in [
+        "asin(1/3) = pi/6",
+        "asin(2) = pi/2",
+        "acos(2) = 0",
+        "atan(2) = pi/3",
+        "asin(1/2) = 30",
+        "asin(1/2) = 1/2",
+    ] {
+        assert_eq!(
+            trig_claim(line),
+            Err(StepError::UnsupportedTrig),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn unsupported_derivative_forms_stay_grey() {
     assert_eq!(
         derivative_claim("d/dx (sin(x^2)) = 2*x*cos(x^2)"),
         Err(StepError::UnsupportedDerivative)
     );
-    assert_eq!(
-        derivative_claim("d/dx (sin(x) + x) = cos(x) + 1"),
-        Err(StepError::UnsupportedDerivative)
-    );
-    assert_eq!(
-        derivative_claim("d/dx (sqrt(x)) = 1/(2sqrt(x))"),
-        Err(StepError::UnsupportedDerivative)
-    );
+    // `sin(x) + x` and `sqrt(x)` are proved by the mixed lane now; see
+    // `mixed_trig_derivatives_follow_exact_product_and_quotient_rules`.
     assert!(matches!(
         derivative_claim("d/dx (2^x) = 2^x"),
         Ok(DerivativeCheck::Wrong {
@@ -2137,6 +2849,7 @@ fn exact_unit_conversions_are_checked_and_unsupported_units_stay_grey() {
     right("100 cm = 1 m");
     right("1 m = 100 cm");
     right("1 m^2 = 10000 cm^2");
+    right("1 m^(2) = 10000 cm^(2)");
     right("1 L = 1000 cm^3");
     right("1 mL = 1 cm^3");
     right("1 m^3 = 1000 L");
@@ -2177,6 +2890,9 @@ fn exact_unit_conversions_are_checked_and_unsupported_units_stay_grey() {
         unit_claim("0 °C = 32 °F"),
         Err(StepError::UnitForm)
     );
+    // Parenthesis nesting far past any written quantity stays grey.
+    let deep = format!("{}1 m{} = 100 cm", "(".repeat(5_000), ")".repeat(5_000));
+    assert_eq!(unit_claim(&deep), Err(StepError::UnitForm));
     assert!(is_unit_claim("100 cm = 1 m"));
     assert!(!is_unit_claim("1 m = 1"));
     assert!(!is_unit_claim("m = 2"));
@@ -2275,6 +2991,448 @@ fn givens_refuse_conflicts_cycles_malformed_and_inexact_definitions() {
     assert!(!is_definition_line("givenchy = 1"));
     assert!(is_given_claim("f(2) = 5"));
     assert!(!is_given_claim("sin(x) = 1"));
+}
+
+#[test]
+fn givens_refuse_oversized_substitution_before_building_it() {
+    // Thousands of `x`s times a long argument is refused on the estimated
+    // substituted length, before the product text is built.
+    let body = format!("given f(x) = {}x", "x+".repeat(2_000));
+    let argument = format!("{}1", "1+".repeat(2_000));
+    let scope = GivenScope::new(&[&body]);
+    assert_eq!(
+        scope.check(&format!("f({argument}) = 1")),
+        Err(StepError::GivenForm)
+    );
+}
+
+#[test]
+fn probability_models_check_moments_exactly() {
+    let bernoulli = ProbabilityScope::new(&["B ~ Bernoulli(1/3)"]);
+    assert_eq!(bernoulli.check("E[B] = 1/3"), Ok(ProbabilityCheck::Right));
+    assert_eq!(bernoulli.check("E[B] = p"), Ok(ProbabilityCheck::Right));
+    assert_eq!(
+        bernoulli.check("E[B] = 2/3"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::new(1, 3).unwrap(),
+                claimed: Rational::new(2, 3).unwrap(),
+            }
+        })
+    );
+    for formula in ["Var(B) = p*(1-p)", "Var(B) = p*q", "Var(B) = p - p^2"] {
+        assert_eq!(bernoulli.check(formula), Ok(ProbabilityCheck::Right), "{formula}");
+    }
+    assert_eq!(
+        bernoulli.check("Var(B) = 1/3"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::new(2, 9).unwrap(),
+                claimed: Rational::new(1, 3).unwrap(),
+            }
+        })
+    );
+    // Bernoulli has no trial count, so an `n` formula is unreadable here.
+    assert_eq!(
+        bernoulli.check("E[B] = n*p"),
+        Err(StepError::UnsupportedProbability)
+    );
+
+    let binomial = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    assert_eq!(binomial.check("E[X] = 5"), Ok(ProbabilityCheck::Right));
+    assert_eq!(binomial.check("E(X) = np"), Ok(ProbabilityCheck::Right));
+    assert_eq!(binomial.check("Var(X) = 5/2"), Ok(ProbabilityCheck::Right));
+    for formula in ["Var(X) = npq", "Var(X) = np(1-p)", "Var(X) = np - np^2"] {
+        assert_eq!(binomial.check(formula), Ok(ProbabilityCheck::Right), "{formula}");
+    }
+    // At p = 1/2 the wrong formula `n*q` has the same value as the mean,
+    // but as a formula in p it is not the mean: exact formula evidence.
+    assert_eq!(
+        binomial.check("E[X] = n*q"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Formula {
+                expected: "np".to_string(),
+                claimed: "n*q".to_string(),
+            }
+        })
+    );
+    assert!(matches!(
+        binomial.check("Var(X) = pq"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values { .. }
+        })
+    ));
+    // A percent probability is still an exact rational.
+    let percent = ProbabilityScope::new(&["X ~ Binomial(4, 50%)"]);
+    assert_eq!(percent.check("E[X] = 2"), Ok(ProbabilityCheck::Right));
+}
+
+#[test]
+fn probability_models_check_mass_and_cumulative_events_exactly() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    for line in [
+        "P(X = 2) = 45/1024",
+        "P(X = 2) = binom(10, 2)*(1/2)^2*(1/2)^8",
+        "P(X = 2) = binom(n, 2)*p^2*(1-p)^(n-2)",
+        "P(X <= 1) = 11/1024",
+        "P(X < 1) = 1/1024",
+        "P(X >= 9) = 11/1024",
+        "P(X > 9) = 1/1024",
+        "P(X >= 1) = 1023/1024",
+        "P(X >= 1) = 1 - P(X = 0)",
+        "P(X <= 8) = 1 - P(X >= 9)",
+        "P(X <= 1) = binom(n, 0)*(1-p)^n + binom(n, 1)*p*(1-p)^(n-1)",
+        "P(X = 11) = 0",
+        "P(X < 0) = 0",
+        "P(X >= 0) = 1",
+    ] {
+        assert_eq!(scope.check(line), Ok(ProbabilityCheck::Right), "{line}");
+    }
+    assert_eq!(
+        scope.check("P(X = 2) = binom(10, 3)*(1/2)^2*(1/2)^8"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::new(45, 1024).unwrap(),
+                claimed: Rational::new(15, 128).unwrap(),
+            }
+        })
+    );
+    assert_eq!(
+        scope.check("P(X <= 1) = 5/512"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::new(11, 1024).unwrap(),
+                claimed: Rational::new(5, 512).unwrap(),
+            }
+        })
+    );
+    // Swapped powers agree numerically at p = 1/2 but are the wrong mass
+    // formula in p, so the exact formula evidence makes the line red.
+    assert!(matches!(
+        scope.check("P(X = 2) = binom(n, 2)*p^8*(1-p)^2"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Formula { .. }
+        })
+    ));
+    assert!(matches!(
+        scope.check("P(X <= 1) = binom(n, 0)*p^n + binom(n, 1)*(1-p)*p^(n-1)"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Formula { .. }
+        })
+    ));
+
+    let bernoulli = ProbabilityScope::new(&["B ~ Bernoulli(1/2)"]);
+    assert_eq!(bernoulli.check("P(B = 1) = p"), Ok(ProbabilityCheck::Right));
+    assert_eq!(bernoulli.check("P(B = 0) = 1-p"), Ok(ProbabilityCheck::Right));
+    assert_eq!(bernoulli.check("P(B >= 1) = p"), Ok(ProbabilityCheck::Right));
+    assert!(matches!(
+        bernoulli.check("P(B = 1) = q"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Formula { .. }
+        })
+    ));
+}
+
+#[test]
+fn probability_edges_zero_and_one_are_exact() {
+    let zero = ProbabilityScope::new(&["X ~ Binomial(5, 0)"]);
+    for line in ["E[X] = 0", "Var(X) = 0", "P(X = 0) = 1", "P(X >= 1) = 0"] {
+        assert_eq!(zero.check(line), Ok(ProbabilityCheck::Right), "{line}");
+    }
+    assert!(matches!(
+        zero.check("P(X = 0) = 0"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual,
+                claimed
+            }
+        }) if actual == Rational::ONE && claimed == Rational::ZERO
+    ));
+
+    let one = ProbabilityScope::new(&["X ~ Binomial(5, 1)"]);
+    for line in ["E[X] = 5", "Var(X) = 0", "P(X = 5) = 1", "P(X < 5) = 0"] {
+        assert_eq!(one.check(line), Ok(ProbabilityCheck::Right), "{line}");
+    }
+}
+
+#[test]
+fn probability_scope_refuses_conflicts_missing_and_unreadable_models() {
+    let conflict = ProbabilityScope::new(&[
+        "X ~ Binomial(10, 1/2)",
+        "X ~ Binomial(9, 1/2)",
+    ]);
+    assert_eq!(conflict.model_error(0), Some(StepError::ConflictingProbability));
+    assert_eq!(conflict.model_error(1), Some(StepError::ConflictingProbability));
+    assert_eq!(
+        conflict.check("E[X] = 5"),
+        Err(StepError::ConflictingProbability)
+    );
+
+    // Repeating the identical model is not a conflict, and a model may be
+    // written after its use in the same box.
+    let repeated = ProbabilityScope::new(&[
+        "E[X] = 5",
+        "X ~ Binomial(10, 1/2)",
+        "X ~ Binomial(10, 1/2)",
+    ]);
+    assert_eq!(repeated.model_error(1), None);
+    assert_eq!(repeated.model_error(2), None);
+    assert_eq!(repeated.check("E[X] = 5"), Ok(ProbabilityCheck::Right));
+
+    // A proposed answer never becomes a model.
+    let answers = ProbabilityScope::new(&["E[X] = 5"]);
+    assert!(!answers.is_model(0));
+    assert_eq!(answers.check("E[X] = 5"), Err(StepError::UnknownProbability));
+    assert_eq!(
+        ProbabilityScope::default().check("P(X = 2) = 1/2"),
+        Err(StepError::UnknownProbability)
+    );
+
+    for (line, error) in [
+        ("X ~ Binomial(10, 3/2)", StepError::ProbabilityRange),
+        ("X ~ Binomial(5/2, 1/2)", StepError::ProbabilityRange),
+        ("X ~ Binomial(-1, 1/2)", StepError::ProbabilityRange),
+        ("X ~ Binomial(65, 1/2)", StepError::ProbabilityRange),
+        ("X ~ Binomial(10)", StepError::ProbabilityForm),
+        ("X ~ Bernoulli(1/2, 1/3)", StepError::ProbabilityForm),
+        ("X ~ Binomial(10, y)", StepError::UnsupportedProbability),
+    ] {
+        let scope = ProbabilityScope::new(&[line]);
+        assert!(scope.is_model(0), "{line}");
+        assert_eq!(scope.model_error(0), Some(error), "{line}");
+        assert_eq!(scope.check("E[X] = 5"), Err(error), "{line}");
+    }
+}
+
+#[test]
+fn probability_claims_refuse_unreadable_expressions_and_overflow_stays_grey() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    for line in [
+        "P(X = 2) = p^",
+        "E[X] = z + 1",
+        "P(X = 3/2) = 1/2",
+        "P(X = 2) = binom(10, 12)",
+    ] {
+        assert_eq!(
+            scope.check(line),
+            Err(StepError::UnsupportedProbability),
+            "{line}"
+        );
+    }
+    // A claim about a variable with no model in this box is unknown here.
+    assert_eq!(
+        scope.check("P(Y = 2) = 1/2"),
+        Err(StepError::UnknownProbability)
+    );
+    assert_eq!(
+        scope.check("P(X = 2) = 45/1024 = 1/2"),
+        Err(StepError::ProbabilityForm)
+    );
+    assert_eq!(
+        scope.check("P(X = 2) = binom(200, 100)*(1/2)^2*(1/2)^8"),
+        Err(StepError::Overflow)
+    );
+    let steep = ProbabilityScope::new(&["X ~ Binomial(64, 63/64)"]);
+    assert_eq!(steep.model_error(0), None);
+    assert_eq!(steep.check("P(X = 64) = 1/2"), Err(StepError::Overflow));
+
+    assert!(is_probability_model_line("X ~ Binomial(10, 1/2)"));
+    assert!(is_probability_model_line("B ~ Bernoulli(1/3)"));
+    assert!(!is_probability_model_line("X ~ Normal(0, 1)"));
+    assert!(!is_probability_model_line("E[X] = 5"));
+    assert!(is_probability_claim("E[X] = 5"));
+    assert!(is_probability_claim("Var(X) = npq"));
+    assert!(is_probability_claim("P(X <= 2) = 11/1024"));
+    assert!(is_probability_claim("P(X = 2) ="));
+    assert!(!is_probability_claim("f(2) = 5"));
+    assert!(!is_probability_claim("x = 2"));
+}
+
+#[test]
+fn probability_rhs_digits_never_fuse_across_tokens() {
+    // A binom coefficient is its own factor: `2binom(5, 0)` is two, not
+    // twenty-one, and the red evidence names the exact claimed value.
+    let twenty_one = ProbabilityScope::new(&["X ~ Binomial(21, 1)"]);
+    assert_eq!(
+        twenty_one.check("E[X] = 2binom(5,0)"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::from_int(21),
+                claimed: Rational::from_int(2),
+            }
+        })
+    );
+    let twenty = ProbabilityScope::new(&["X ~ Binomial(20, 1)"]);
+    assert_eq!(twenty.check("E[X] = 2binom(5,2)"), Ok(ProbabilityCheck::Right));
+    // The same boundary after an exponent: `2^1binom(2, 1)` is four.
+    let four = ProbabilityScope::new(&["X ~ Binomial(4, 1)"]);
+    assert_eq!(four.check("E[X] = 2^1binom(2,1)"), Ok(ProbabilityCheck::Right));
+
+    // Digits separated by a space are two numbers with no operator, which
+    // the shared parser refuses: grey, never one fused number.
+    let half = ProbabilityScope::new(&["X ~ Binomial(20, 1/2)"]);
+    assert_eq!(half.check("E[X] = 1 0"), Err(StepError::UnsupportedProbability));
+    let three = ProbabilityScope::new(&["X ~ Binomial(3, 1/2)"]);
+    assert_eq!(three.check("E[X] = 1 .5"), Err(StepError::UnsupportedProbability));
+    let two = ProbabilityScope::new(&["X ~ Binomial(2, 1/2)"]);
+    assert_eq!(
+        two.check("P(X = 1) = (1/2)^1 0"),
+        Err(StepError::UnsupportedProbability)
+    );
+}
+
+#[test]
+fn expanded_givens_count_against_the_node_cap() {
+    // Each written line is short, but the substituted text is long: the
+    // parser cap applies to the expanded parse, so this stays grey. A
+    // smaller expansion inside the cap still proves.
+    let body = format!("x{}", "+x".repeat(29));
+    let ones = format!("1{}", "+1".repeat(29));
+    let scope = GivenScope::new(&[&format!("given f(x) = {body}")]);
+    assert_eq!(
+        scope.check(&format!("f({ones}) = 900")),
+        Err(StepError::Parse(ParseError::TooDeep))
+    );
+    let small = GivenScope::new(&["given f(x) = x+x+x"]);
+    assert_eq!(small.check("f(1+1+1) = 9"), Ok(Step::Right));
+}
+
+#[test]
+fn probability_deep_nesting_is_refused_without_a_crash() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    let mut nested = "P(X = 0)".to_string();
+    for _ in 0..3000 {
+        nested = format!("P(X = {nested})");
+    }
+    let claim = format!("P(X = 2) = {nested}");
+    assert_eq!(scope.check(&claim), Err(StepError::UnsupportedProbability));
+}
+
+#[test]
+fn probability_undefined_forms_and_symbolic_bounds_stay_grey() {
+    // `0^0` has no value, even where the model makes it look like `1`.
+    let never = ProbabilityScope::new(&["X ~ Binomial(5, 0)"]);
+    assert_eq!(never.check("P(X = 0) = 0^0"), Err(StepError::Undefined));
+    assert_eq!(never.check("E[X] = 0^0"), Err(StepError::Undefined));
+    assert_eq!(never.check("P(X = 0) = 1"), Ok(ProbabilityCheck::Right));
+    let always = ProbabilityScope::new(&["X ~ Binomial(5, 1)"]);
+    assert_eq!(always.check("P(X = 5) = (1-1)^0"), Err(StepError::Undefined));
+    assert!(always.check("P(X = 5) = 1/(1-1)").is_err());
+    let sure = ProbabilityScope::new(&["B ~ Bernoulli(1)"]);
+    assert_eq!(sure.check("E[B] = 0^0"), Err(StepError::Undefined));
+    // An event bound is an exact count, never `p`, `q` or a nested event.
+    let half = ProbabilityScope::new(&["X ~ Binomial(4, 1/2)"]);
+    assert_eq!(half.check("P(X = 2) = 3/8"), Ok(ProbabilityCheck::Right));
+    for line in ["P(X = np) = 3/8", "P(X = 4q) = 3/8", "P(X = 32P(X = 4)) = 1/16"] {
+        assert_eq!(
+            half.check(line),
+            Err(StepError::UnsupportedProbability),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn probability_long_flat_sides_stay_grey_without_a_crash() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(64, 1)"]);
+    let short = format!("E[X] = {}", vec!["1"; 64].join("+"));
+    assert_eq!(scope.check(&short), Ok(ProbabilityCheck::Right));
+    for terms in [2_000, 100_000] {
+        let long = format!("E[X] = {}", vec!["1"; terms].join("+"));
+        assert_eq!(
+            scope.check(&long),
+            Err(StepError::UnsupportedProbability),
+            "{terms} terms"
+        );
+    }
+}
+
+#[test]
+fn probability_p_hidden_in_exponent_or_binom_arg_stays_grey() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    // Both claims equal the mean numerically at p = 1/2, but their `p` is
+    // inside an exponent or a binom argument, so no formula proof exists:
+    // grey, never a numeric-only green.
+    for line in ["E[X] = (1/2)^(2p-1)*5", "E[X] = binom(5,2p)"] {
+        assert_eq!(
+            scope.check(line),
+            Err(StepError::UnsupportedProbability),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn probability_bracket_mismatches_are_refused() {
+    let mismatched = ProbabilityScope::new(&["X ~ Binomial(10, 1/2]"]);
+    assert!(mismatched.is_model(0));
+    assert_eq!(mismatched.model_error(0), Some(StepError::ProbabilityForm));
+    assert_eq!(mismatched.check("E[X] = 5"), Err(StepError::ProbabilityForm));
+
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    for line in [
+        "P(X = 2) = binom(10, 2]*(1/2)^2*(1/2)^8",
+        "P(X = 2) = [45/1024]",
+    ] {
+        assert_eq!(
+            scope.check(line),
+            Err(StepError::UnsupportedProbability),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn probability_zero_trials_and_refused_forms_are_exact() {
+    let zero = ProbabilityScope::new(&["X ~ Binomial(0, 1/2)"]);
+    for line in ["E[X] = 0", "Var(X) = 0", "P(X = 0) = 1", "P(X >= 1) = 0"] {
+        assert_eq!(zero.check(line), Ok(ProbabilityCheck::Right), "{line}");
+    }
+    assert!(matches!(
+        zero.check("P(X = 0) = 0"),
+        Ok(ProbabilityCheck::Wrong { .. })
+    ));
+
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    // `C(n, k)` notation is not claimed: grey rather than guessed.
+    assert_eq!(
+        scope.check("P(X = 2) = C(n, 2)*p^2*(1-p)^(n-2)"),
+        Err(StepError::UnsupportedProbability)
+    );
+    // Symbolic mass beyond the degree-16 comparison cap stays grey; the
+    // numeric claim at the same `n` is still exact.
+    let wide = ProbabilityScope::new(&["X ~ Binomial(20, 1/2)"]);
+    assert_eq!(
+        wide.check("P(X = 2) = binom(n, 2)*p^2*(1-p)^(n-2)"),
+        Err(StepError::UnsupportedProbability)
+    );
+    assert_eq!(
+        wide.check("P(X = 2) = 95/524288"),
+        Ok(ProbabilityCheck::Right)
+    );
+}
+
+#[test]
+fn handwritten_probability_lines_stay_grey() {
+    // The reader path has no probability lane in this slice: transcripts
+    // are never marked right or wrong here, only grey.
+    let outcome = crate::check::check(&["X ~ Binomial(10, 1/2)", "E[X] = 5"]);
+    for state in &outcome.lines {
+        assert!(
+            matches!(
+                state,
+                crate::check::LineState::Unsupported(_) | crate::check::LineState::Premise
+            ),
+            "{state:?}"
+        );
+        assert!(!matches!(
+            state,
+            crate::check::LineState::Proven
+                | crate::check::LineState::Recovered
+                | crate::check::LineState::Wrong { .. }
+                | crate::check::LineState::Probability
+        ));
+    }
 }
 
 #[test]
@@ -2555,15 +3713,75 @@ fn antiderivatives_are_checked_by_exact_differentiation() {
             evidence: IntegralEvidence::Antiderivative(_)
         })
     ));
-    // Forms outside the derivative lane stay grey, never red.
-    assert_eq!(
-        integral_claim("int sqrt(x) dx = x"),
-        Err(StepError::UnsupportedIntegral)
-    );
+    // The mixed lane proves this one false at `x = 0`: the derivative of
+    // the claimed `x` is 1 there, while `sqrt(0)` is 0.
+    match integral_claim("int sqrt(x) dx = x") {
+        Ok(IntegralCheck::Wrong {
+            evidence:
+                IntegralEvidence::Antiderivative(DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                }),
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(*actual, Algebraic::ONE);
+            assert_eq!(*claimed, Algebraic::ZERO);
+        }
+        other => panic!("expected exact sqrt evidence: {other:?}"),
+    }
     assert_eq!(
         integral_claim("int x^2 dx ="),
         Err(StepError::IntegralForm)
     );
+}
+
+#[test]
+fn mixed_antiderivatives_are_checked_by_exact_differentiation() {
+    for line in [
+        "int sin(x)^2 dx = x/2 - sin(2x)/4",
+        "int cos(x)^2 dx = x/2 + sin(2x)/4",
+        "int x*sin(x) dx = sin(x) - x*cos(x)",
+        "int 1/(1+x^2) dx = atan(x)",
+        "int 1/sqrt(1-x^2) dx = asin(x)",
+    ] {
+        assert!(
+            matches!(
+                integral_claim(line),
+                Ok(IntegralCheck::Antiderivative { family: false, .. })
+            ),
+            "{line}"
+        );
+    }
+    assert!(matches!(
+        integral_claim("int sin(x)^2 dx = x/2 - sin(2x)/4 + C"),
+        Ok(IntegralCheck::Antiderivative { family: true, .. })
+    ));
+    // A planted coefficient error is red with the exact angle evidence.
+    match integral_claim("int sin(x)^2 dx = x/2 - sin(2x)/3") {
+        Ok(IntegralCheck::Wrong {
+            evidence:
+                IntegralEvidence::Antiderivative(DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                }),
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(
+                *actual,
+                Algebraic::from_rat(Rational::new(-1, 6).unwrap())
+            );
+            assert_eq!(*claimed, Algebraic::ZERO);
+        }
+        other => panic!("expected exact antiderivative evidence: {other:?}"),
+    }
+    assert!(matches!(
+        integral_claim("int x*sin(x) dx = -cos(x)"),
+        Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::Antiderivative(_)
+        })
+    ));
 }
 
 #[test]
@@ -2894,6 +4112,18 @@ fn geometric_series_have_exact_sums_or_exact_divergence() {
         ),
         ("sum_{n=1}^inf 3*(1/2)^(n-1) = 6", Rational::from_int(6)),
         (
+            "sum_{n=0}^inf (1/2)^(2n) = 4/3",
+            Rational::new(4, 3).unwrap(),
+        ),
+        (
+            "sum_{n=0}^inf (1/2)^(2(n+1)) = 1/3",
+            Rational::new(1, 3).unwrap(),
+        ),
+        (
+            "sum_{n=0}^inf 2^(-2n) = 4/3",
+            Rational::new(4, 3).unwrap(),
+        ),
+        (
             "sum_{n=1}^inf (-1/2)^n = -1/3",
             Rational::new(-1, 3).unwrap(),
         ),
@@ -2913,6 +4143,15 @@ fn geometric_series_have_exact_sums_or_exact_divergence() {
         Ok(SeriesCheck::Wrong {
             evidence: SeriesEvidence::Value {
                 actual: Rational::ONE,
+                claimed: Rational::from_int(2),
+            }
+        })
+    );
+    assert_eq!(
+        series_claim("sum_{n=0}^inf (1/2)^(2n) = 2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Value {
+                actual: Rational::new(4, 3).unwrap(),
                 claimed: Rational::from_int(2),
             }
         })
@@ -2953,14 +4192,23 @@ fn geometric_series_have_exact_sums_or_exact_divergence() {
             }
         })
     ));
-    // An exact ratio is not enough to invent a sum for other families.
+    // The telescoping family has an exact partial-sum value, unlike a
+    // convergence proof alone.
     assert_eq!(
         series_claim("sum_{n=1}^inf 1/(n(n+1)) = 1"),
-        Err(StepError::UnsupportedSeries)
+        Ok(SeriesCheck::Right(SeriesResult::Series {
+            verdict: SeriesVerdict::ConvergesAbsolutely,
+            sum: Some(Rational::ONE),
+        }))
     );
     assert_eq!(
         series_claim("sum_{n=1}^inf 1/2^n = pi"),
         Err(StepError::UnsupportedSeries)
+    );
+    // An exponent edge that cannot be represented exactly stays grey rather
+    // than overflowing the affine exponent arithmetic.
+    assert!(
+        series_claim("sum_{n=0}^inf 2^((-2147483648n)/(-1)) converges").is_err()
     );
 }
 
@@ -3060,6 +4308,236 @@ fn alternating_p_series_separate_absolute_from_conditional() {
 }
 
 #[test]
+fn ratio_test_proves_verdicts_for_rational_times_geometric_terms() {
+    // The exact ratio limit is the geometric factor's magnitude: the
+    // rational factor's shifted ratio tends to 1.
+    for line in [
+        "sum_{n=1}^inf n^2/2^n converges",
+        "sum_{n=1}^inf n^2/2^n converges absolutely",
+        "sum_{n=1}^inf n/2^n converges absolutely",
+        "sum_{n=0}^inf n^2/2^n converges",
+        "sum_{n=1}^inf (n+1)/3^n converges absolutely",
+        "sum_{n=1}^inf n^2*(-1/2)^n converges absolutely",
+        "sum_{n=1}^inf n^2*2^(-2n) converges absolutely",
+        "sum_{n=1}^inf 1/(n*2^n) converges absolutely",
+        // Degree 16 is the cap; the shifted ratio must stay within it.
+        "sum_{n=1}^inf n^16/2^n converges absolutely",
+    ] {
+        assert_eq!(
+            series_claim(line),
+            Ok(SeriesCheck::Right(SeriesResult::Series {
+                verdict: SeriesVerdict::ConvergesAbsolutely,
+                sum: None,
+            })),
+            "{line}"
+        );
+    }
+    for line in [
+        "sum_{n=1}^inf 2^n/n diverges",
+        "sum_{n=1}^inf 3^n/n^2 diverges",
+        "sum_{n=1}^inf (-2)^n/n diverges",
+    ] {
+        assert_eq!(
+            series_claim(line),
+            Ok(SeriesCheck::Right(SeriesResult::Series {
+                verdict: SeriesVerdict::Diverges,
+                sum: None,
+            })),
+            "{line}"
+        );
+    }
+    // Planted-error twins are red with the proven verdict.
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf 2^n/n converges"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::Diverges,
+                claimed: SeriesClaim::Converges
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf 2^n/n converges conditionally"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::Diverges,
+                claimed: SeriesClaim::ConvergesConditionally
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf n^2/2^n diverges"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::ConvergesAbsolutely,
+                claimed: SeriesClaim::Diverges
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf n^2*2^(-2n) diverges"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::ConvergesAbsolutely,
+                claimed: SeriesClaim::Diverges
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf n^2/2^n converges conditionally"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::ConvergesAbsolutely,
+                claimed: SeriesClaim::ConvergesConditionally
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf 2^n/n = 0"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::Diverges,
+                claimed: SeriesClaim::Sum(Rational::ZERO)
+            }
+        })
+    ));
+    // A ratio proof proves the verdict, never the sum.
+    assert_eq!(
+        series_claim("sum_{n=1}^inf n^2/2^n = 6"),
+        Err(StepError::UnsupportedSeriesSum)
+    );
+    // A ratio limit of exactly one, a non-rational factor and an irrational
+    // geometric base stay grey.
+    for line in [
+        "sum_{n=1}^inf 1/(n+1)^2 converges",
+        "sum_{n=1}^inf sqrt(n)/2^n converges",
+        "sum_{n=1}^inf n^2/e^n converges",
+    ] {
+        assert!(
+            series_claim(line).is_err(),
+            "{line} must be grey: {:?}",
+            series_claim(line)
+        );
+    }
+}
+
+#[test]
+fn telescoping_series_have_exact_partial_sum_values() {
+    for (line, sum) in [
+        ("sum_{n=1}^inf 1/(n(n+1)) = 1", Rational::ONE),
+        (
+            "sum_{n=2}^inf 1/(n(n+1)) = 1/2",
+            Rational::new(1, 2).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/((n+1)(n+2)) = 1/2",
+            Rational::new(1, 2).unwrap(),
+        ),
+        ("sum_{n=0}^inf 1/((n+1)(n+2)) = 1", Rational::ONE),
+        ("sum_{n=1}^inf 2/(n(n+1)) = 2", Rational::from_int(2)),
+        (
+            "sum_{n=1}^inf 1/(n(n+2)) = 3/4",
+            Rational::new(3, 4).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/((n+1)(n+3)) = 5/12",
+            Rational::new(5, 12).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/((n+1/2)(n+3/2)) = 2/3",
+            Rational::new(2, 3).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/((n-1/2)(n+1/2)) = 2",
+            Rational::from_int(2),
+        ),
+        (
+            "sum_{n=1}^inf 1/(2(n+1)(n+2)) = 1/4",
+            Rational::new(1, 4).unwrap(),
+        ),
+        (
+            "sum_{n=2}^inf (n-1)/((n-1)n(n+1)) = 1/2",
+            Rational::new(1, 2).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/(n(n+7)) = 363/980",
+            Rational::new(363, 980).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/(n(n+8)) = 761/2240",
+            Rational::new(761, 2240).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/(n(n+16)) = 2436559/11531520",
+            Rational::new(2_436_559, 11_531_520).unwrap(),
+        ),
+        ("sum_{n=1}^inf 1/n - 1/(n+1) = 1", Rational::ONE),
+    ] {
+        assert_eq!(
+            series_claim(line),
+            Ok(SeriesCheck::Right(SeriesResult::Series {
+                verdict: SeriesVerdict::ConvergesAbsolutely,
+                sum: Some(sum),
+            })),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        series_claim("sum_{n=1}^inf 1/(n(n+1)) converges"),
+        Ok(SeriesCheck::Right(SeriesResult::Series {
+            verdict: SeriesVerdict::ConvergesAbsolutely,
+            sum: Some(Rational::ONE),
+        }))
+    );
+    // Wrong-value and wrong-verdict twins are red with exact evidence.
+    assert_eq!(
+        series_claim("sum_{n=1}^inf 1/(n(n+1)) = 3/2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Value {
+                actual: Rational::ONE,
+                claimed: Rational::new(3, 2).unwrap(),
+            }
+        })
+    );
+    assert_eq!(
+        series_claim("sum_{n=1}^inf 1/(n(n+2)) = 1"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Value {
+                actual: Rational::new(3, 4).unwrap(),
+                claimed: Rational::ONE,
+            }
+        })
+    );
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf 1/(n(n+1)) diverges"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::ConvergesAbsolutely,
+                claimed: SeriesClaim::Diverges
+            }
+        })
+    ));
+    // An undefined index, irrational poles and a non-rational value stay grey.
+    assert_eq!(
+        series_claim("sum_{n=1}^inf 1/(n(n+1)) = pi"),
+        Err(StepError::UnsupportedSeries)
+    );
+    for line in [
+        "sum_{n=0}^inf 1/(n(n+1)) = 1",
+        "sum_{n=1}^inf 1/(n(n-1)) = 1",
+        "sum_{n=1}^inf (n-1)/((n-1)n(n+1)) = 1",
+        "sum_{n=1}^inf 1/(n^2+1) converges",
+        "sum_{n=1}^inf 1/(n(n+17)) converges",
+    ] {
+        assert!(
+            series_claim(line).is_err(),
+            "{line} must be grey: {:?}",
+            series_claim(line)
+        );
+    }
+}
+
+#[test]
 fn taylor_polynomials_and_power_series_are_exact_or_grey() {
     for line in [
         "taylor x^2 at 1 degree 2 = 1 + 2(x-1) + (x-1)^2",
@@ -3104,7 +4582,6 @@ fn taylor_polynomials_and_power_series_are_exact_or_grey() {
     // family or an undefined center stays grey rather than becoming red.
     for line in [
         "maclaurin e^x degree 3 = e^x",
-        "maclaurin sin(2x) degree 3 = x - (2x)^3/6",
         "taylor 1/(x-1) at 1 degree 2 = 1 + x + x^2",
         "maclaurin e^x degree 3 = 1 + x + x^2/2 + x^3/6 + R",
         "taylor x^2 at 1 degree 2",
@@ -3193,6 +4670,142 @@ fn taylor_polynomials_and_power_series_are_exact_or_grey() {
 }
 
 #[test]
+fn affine_scaled_maclaurin_and_power_series_are_exact_or_grey() {
+    // An affine argument scales every coefficient by the matching power of
+    // the scale, exactly.
+    for line in [
+        "maclaurin sin(2x) degree 3 = 2x - 4x^3/3",
+        "maclaurin sin(2x) degree 5 = 2x - 4x^3/3 + 4x^5/15",
+        "maclaurin cos(2x) degree 4 = 1 - 2x^2 + 2x^4/3",
+        "maclaurin e^(2x) degree 3 = 1 + 2x + 2x^2 + 4x^3/3",
+        "maclaurin ln(1+2x) degree 3 = 2x - 2x^2 + 8x^3/3",
+        "maclaurin 1/(1-2x) degree 3 = 1 + 2x + 4x^2 + 8x^3",
+        "maclaurin 1/(1+2x) degree 3 = 1 - 2x + 4x^2 - 8x^3",
+        "maclaurin sin(x/2) degree 3 = x/2 - x^3/48",
+        "taylor sin(2x) at 0 degree 3 = 2x - 4x^3/3",
+    ] {
+        assert!(
+            matches!(
+                taylor_claim(line),
+                Ok(SeriesCheck::Right(SeriesResult::Taylor { .. }))
+            ),
+            "{line}"
+        );
+    }
+    // Unscaled coefficients are red with the exact scaled coefficient.
+    assert_eq!(
+        taylor_claim("maclaurin sin(2x) degree 3 = x - (2x)^3/6"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::TaylorCoefficient {
+                power: 1,
+                actual: Rational::from_int(2),
+                claimed: Rational::ONE,
+            }
+        })
+    );
+    assert_eq!(
+        taylor_claim("maclaurin sin(2x) degree 3 = 2x - x^3/6"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::TaylorCoefficient {
+                power: 3,
+                actual: Rational::new(-4, 3).unwrap(),
+                claimed: Rational::new(-1, 6).unwrap(),
+            }
+        })
+    );
+    assert_eq!(
+        taylor_claim("maclaurin ln(1+2x) degree 2 = 2x - x^2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::TaylorCoefficient {
+                power: 2,
+                actual: Rational::from_int(-2),
+                claimed: Rational::from_int(-1),
+            }
+        })
+    );
+    // A shifted argument, a nonlinear argument and a nonzero center for a
+    // scaled family would need a transcendental coefficient: grey.
+    for line in [
+        "maclaurin sin(2x+1) degree 3 = 2x - 4x^3/3",
+        "maclaurin ln(1+x^2) degree 2 = x^2",
+        "maclaurin sin(x^2) degree 3 = 0",
+        "taylor sin(2x) at 1 degree 3 = 2x - 4x^3/3",
+    ] {
+        assert!(
+            taylor_claim(line).is_err(),
+            "{line} must be grey: {:?}",
+            taylor_claim(line)
+        );
+    }
+    // The radius scales by the reciprocal of the argument scale.
+    for line in [
+        "power series for ln(1+2x) has radius 1/2",
+        "power series for 1/(1-2x) has radius 1/2",
+        "power series for 1/(1+2x) has radius 1/2",
+        "power series for sin(2x) has radius infinity",
+        "power series for e^(2x) has radius infinity",
+    ] {
+        assert!(
+            matches!(
+                taylor_claim(line),
+                Ok(SeriesCheck::Right(SeriesResult::PowerSeriesRadius { .. }))
+            ),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        taylor_claim("power series for ln(1+2x) has radius 1"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Radius {
+                actual: RadiusValue::Finite(Rational::new(1, 2).unwrap()),
+                claimed: RadiusValue::Finite(Rational::ONE),
+            }
+        })
+    );
+    assert_eq!(
+        taylor_claim("power series for 1/(1-2x) has radius 2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Radius {
+                actual: RadiusValue::Finite(Rational::new(1, 2).unwrap()),
+                claimed: RadiusValue::Finite(Rational::from_int(2)),
+            }
+        })
+    );
+    for line in [
+        "power series for ln(1+2x) converges conditionally at x = 1/2",
+        "power series for ln(1+2x) diverges at x = -1/2",
+        "power series for 1/(1-2x) diverges at x = 1/2",
+        "power series for 1/(1-2x) diverges at x = -1/2",
+    ] {
+        assert!(
+            matches!(
+                taylor_claim(line),
+                Ok(SeriesCheck::Right(SeriesResult::PowerSeriesEndpoint { .. }))
+            ),
+            "{line}"
+        );
+    }
+    assert!(matches!(
+        taylor_claim("power series for ln(1+2x) converges absolutely at x = 1/2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Endpoint {
+                actual: SeriesVerdict::ConvergesConditionally,
+                ..
+            }
+        })
+    ));
+    assert!(matches!(
+        taylor_claim("power series for 1/(1-2x) converges at x = 1/2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Endpoint {
+                actual: SeriesVerdict::Diverges,
+                ..
+            }
+        })
+    ));
+}
+
+#[test]
 fn the_term_test_and_sequences_use_exact_limits() {
     for line in [
         "sum_{n=1}^inf n/(n+1) diverges",
@@ -3252,4 +4865,467 @@ fn the_term_test_and_sequences_use_exact_limits() {
             series_claim(line)
         );
     }
+}
+
+fn stats_value(line: &str) -> StatsEvidence {
+    match stats_claim(line) {
+        Ok(StatsCheck::Wrong { evidence }) => evidence,
+        other => panic!("{line} must be proven wrong: {other:?}"),
+    }
+}
+
+#[test]
+fn stats_inline_mean_median_mode_and_range() {
+    for line in [
+        "mean of [2, 3, 3, 7, 10] = (2+3+3+7+10)/5 = 5",
+        "median of [2, 3, 3, 7, 10] = 3",
+        "mode of [2, 3, 3, 7, 10] = 3",
+        "range of [2, 3, 3, 7, 10] = 10-2 = 8",
+        "mean of [3, 1, 2] = 2",
+        "median of [7] = 7",
+        "range of [7] = 0",
+        "mean of [-3, 1, 2] = 0",
+        "range of [-3, 1, 2] = 5",
+        "median of [-1, -2, -3] = -2",
+    ] {
+        assert_eq!(stats_claim(line), Ok(StatsCheck::Right), "{line}");
+    }
+    assert_eq!(
+        stats_value("mean of [2, 3, 3, 7, 10] = (2+3+3+7+10)/5 = 4"),
+        StatsEvidence::Value {
+            statistic: StatKind::Mean,
+            actual: Rational::from_int(5),
+            claimed: Rational::from_int(4),
+        }
+    );
+    assert_eq!(
+        stats_value("median of [2, 3, 3, 7, 10] = 4"),
+        StatsEvidence::Value {
+            statistic: StatKind::Median,
+            actual: Rational::from_int(3),
+            claimed: Rational::from_int(4),
+        }
+    );
+    assert_eq!(
+        stats_value("mode of [2, 3, 3, 7, 10] = 2"),
+        StatsEvidence::Value {
+            statistic: StatKind::Mode,
+            actual: Rational::from_int(3),
+            claimed: Rational::from_int(2),
+        }
+    );
+    assert_eq!(
+        stats_value("range of [2, 3, 3, 7, 10] = 9"),
+        StatsEvidence::Value {
+            statistic: StatKind::Range,
+            actual: Rational::from_int(8),
+            claimed: Rational::from_int(9),
+        }
+    );
+}
+
+#[test]
+fn stats_even_median_and_exact_fraction_and_decimal_data() {
+    // An even count averages the two middle values exactly.
+    assert_eq!(
+        stats_claim("median of [4, 6, 7, 9] = (6+7)/2 = 6.5"),
+        Ok(StatsCheck::Right)
+    );
+    assert_eq!(
+        stats_value("median of [4, 6, 7, 9] = 7"),
+        StatsEvidence::Value {
+            statistic: StatKind::Median,
+            actual: Rational::new(13, 2).unwrap(),
+            claimed: Rational::from_int(7),
+        }
+    );
+    // Fractions and terminating decimals are the same exact rationals.
+    assert_eq!(
+        stats_claim("mean of [1/2, 0.5, 1/4] = 5/12"),
+        Ok(StatsCheck::Right)
+    );
+    assert_eq!(
+        stats_claim("mode of [1/2, 0.5, 2] = 0.5"),
+        Ok(StatsCheck::Right)
+    );
+    // A decimal claim is exact, never a tolerance: 0.41 is not 5/12.
+    assert_eq!(
+        stats_value("mean of [1/2, 0.5, 1/4] = 0.41"),
+        StatsEvidence::Value {
+            statistic: StatKind::Mean,
+            actual: Rational::new(5, 12).unwrap(),
+            claimed: Rational::new(41, 100).unwrap(),
+        }
+    );
+    // 0.1 + 0.2 is exactly 3/10 here; no float rounding is involved.
+    assert_eq!(
+        stats_claim("mean of [0.1, 0.2] = 3/20 = 0.15"),
+        Ok(StatsCheck::Right)
+    );
+    assert_eq!(
+        stats_value("mean of [0.1, 0.2] = 0.1500000001"),
+        StatsEvidence::Value {
+            statistic: StatKind::Mean,
+            actual: Rational::new(3, 20).unwrap(),
+            claimed: Rational::new(1500000001, 10000000000).unwrap(),
+        }
+    );
+}
+
+#[test]
+fn stats_mode_needs_one_value_repeated_most() {
+    // Tied modes, all-distinct data and a lone value have no mode to check.
+    for line in [
+        "mode of [1, 2, 2, 3, 3] = 2",
+        "mode of [1, 2, 2, 3, 3] = 3",
+        "mode of [1, 2, 3] = 1",
+        "mode of [7] = 7",
+    ] {
+        assert_eq!(
+            stats_claim(line),
+            Err(StepError::UnsupportedStats),
+            "{line} must stay grey"
+        );
+    }
+    assert_eq!(
+        stats_claim("mode of [5, 5, 5] = 5"),
+        Ok(StatsCheck::Right)
+    );
+}
+
+#[test]
+fn stats_median_of_halves_quartiles_iqr_and_fences() {
+    for line in [
+        "Q1 of [1, 2, 3, 4, 5, 6, 7, 8] = 2.5",
+        "Q3 of [1, 2, 3, 4, 5, 6, 7, 8] = 13/2",
+        "IQR of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 - Q1 = 4",
+        "lower fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q1 - 1.5*IQR = -7/2",
+        "lower fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q1 - 3/2*IQR = -3.5",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + 1.5(IQR) = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + 1.5IQR = 12.5",
+        "Q1 of [1, 2, 3, 4] = 3/2",
+        "Q3 of [1, 2, 3, 4] = 7/2",
+        "IQR of [1, 2, 3, 4] = 2",
+        // With an odd count the overall median is in neither half.
+        "Q1 of [1, 2, 3, 4, 5] = 3/2",
+        "Q3 of [1, 2, 3, 4, 5] = 9/2",
+        "IQR of [1, 2, 3, 4, 5] = 3",
+    ] {
+        assert_eq!(stats_claim(line), Ok(StatsCheck::Right), "{line}");
+    }
+}
+
+#[test]
+fn stats_quartile_convention_differences_stay_grey() {
+    // Values another quartile convention could explain are never red.
+    for line in [
+        "Q1 of [1, 2, 3, 4, 5, 6, 7, 8] = 11/4",
+        "Q3 of [1, 2, 3, 4, 5, 6, 7, 8] = 25/4",
+        "IQR of [1, 2, 3, 4, 5, 6, 7, 8] = 7/2",
+        "lower fence of [1, 2, 3, 4, 5, 6, 7, 8] = -3",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + 1.5*IQR = 23/2",
+        "Q1 of [1, 2, 3, 4, 5] = 2",
+    ] {
+        assert_eq!(
+            stats_claim(line),
+            Err(StepError::UnsupportedStats),
+            "{line} must stay grey"
+        );
+    }
+    // Too few values for halves at all is likewise grey.
+    for line in [
+        "Q1 of [1, 2, 3] = 3/2",
+        "IQR of [1, 2] = 1/2",
+        "upper fence of [9] = 9",
+    ] {
+        assert_eq!(
+            stats_claim(line),
+            Err(StepError::UnsupportedStats),
+            "{line} must stay grey"
+        );
+    }
+}
+
+#[test]
+fn stats_wrong_fence_multiplier_is_red() {
+    assert_eq!(
+        stats_value("upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR = 21/2"),
+        StatsEvidence::FenceMultiplier {
+            statistic: StatKind::UpperFence,
+            expected: Rational::new(3, 2).unwrap(),
+            claimed: Rational::ONE,
+            fence: Rational::new(25, 2).unwrap(),
+        }
+    );
+    assert_eq!(
+        stats_value("upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + 2*IQR = 29/2"),
+        StatsEvidence::FenceMultiplier {
+            statistic: StatKind::UpperFence,
+            expected: Rational::new(3, 2).unwrap(),
+            claimed: Rational::from_int(2),
+            fence: Rational::new(25, 2).unwrap(),
+        }
+    );
+    // The lower fence subtracts the same multiple.
+    assert_eq!(
+        stats_value("lower fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q1 + 1.5*IQR = 17/2"),
+        StatsEvidence::FenceMultiplier {
+            statistic: StatKind::LowerFence,
+            expected: Rational::new(-3, 2).unwrap(),
+            claimed: Rational::new(3, 2).unwrap(),
+            fence: Rational::new(-7, 2).unwrap(),
+        }
+    );
+    assert_eq!(
+        stats_value("lower fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q1 - IQR = 3/2"),
+        StatsEvidence::FenceMultiplier {
+            statistic: StatKind::LowerFence,
+            expected: Rational::new(-3, 2).unwrap(),
+            claimed: Rational::new(-1, 1).unwrap(),
+            fence: Rational::new(-7, 2).unwrap(),
+        }
+    );
+    // The reported multiple is the coefficient of the parsed expression,
+    // wherever it is written.
+    assert_eq!(
+        stats_value("upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR*2 = 29/2"),
+        StatsEvidence::FenceMultiplier {
+            statistic: StatKind::UpperFence,
+            expected: Rational::new(3, 2).unwrap(),
+            claimed: Rational::from_int(2),
+            fence: Rational::new(25, 2).unwrap(),
+        }
+    );
+    assert_eq!(
+        stats_value("upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + (-1.5)*IQR = 1/2"),
+        StatsEvidence::FenceMultiplier {
+            statistic: StatKind::UpperFence,
+            expected: Rational::new(3, 2).unwrap(),
+            claimed: Rational::new(-3, 2).unwrap(),
+            fence: Rational::new(25, 2).unwrap(),
+        }
+    );
+}
+
+#[test]
+fn stats_fence_spellings_of_the_right_multiple_are_green() {
+    // Every exact spelling of the signed 3/2 multiple is the fence.
+    for line in [
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR + IQR/2 = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR*1.5 = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR*3/2 = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + (1.5)*IQR = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + (3/2)*IQR = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 - -1.5*IQR = 25/2",
+        "lower fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q1 + IQR*(-1.5) = -7/2",
+    ] {
+        assert_eq!(stats_claim(line), Ok(StatsCheck::Right), "{line}");
+    }
+    // With IQR = 0 the multiple does not change the fence value.
+    for line in [
+        "upper fence of [5, 5, 5, 5] = Q3 + IQR = 5",
+        "upper fence of [5, 5, 5, 5] = Q3 + 2*IQR = 5",
+        "lower fence of [5, 5, 5, 5] = Q1 - IQR = 5",
+    ] {
+        assert_eq!(stats_claim(line), Ok(StatsCheck::Right), "{line}");
+    }
+}
+
+#[test]
+fn stats_data_size_boundary_and_shared_grammar() {
+    let ones = |count: usize| {
+        format!(
+            "mean of [{}] = 1",
+            vec!["1"; count].join(", ")
+        )
+    };
+    assert_eq!(stats_claim(&ones(512)), Ok(StatsCheck::Right));
+    assert_eq!(stats_claim(&ones(513)), Err(StepError::StatsForm));
+    // Percentages and implicit multiplication are exact shared grammar.
+    for line in [
+        "mean of [50%, 2] = 5/4",
+        "mean of [1, 2, 3] = 200%",
+        "mean of [2(3), 0] = 3",
+    ] {
+        assert_eq!(stats_claim(line), Ok(StatsCheck::Right), "{line}");
+    }
+}
+
+#[test]
+fn stats_malformed_lists_chains_and_contexts_stay_grey() {
+    for line in [
+        "mean of [1, 2,] = 3/2",
+        "mean of [1 2] = 3/2",
+        "mean of [] = 0",
+        "mean of [1, x] = 1",
+        "mean of [1, 2 = 3/2",
+        "mean of [1, 2] ≈ 1.5",
+        "mean of [1, 2] = x",
+        "mean of [1, 2] =",
+        "mean of [1, 2] = 1 < 2",
+        "mean of [0^0, 1] = 1/2",
+        "mean of [1, 2] = 0^0 + 3/2",
+        "mean of [1/(1-1)] = 0",
+    ] {
+        assert_eq!(
+            stats_claim(line),
+            Err(StepError::StatsForm),
+            "{line} must stay grey"
+        );
+    }
+    // A scoped claim without a box scope has no data to check against.
+    assert_eq!(stats_claim("mean = 2"), Err(StepError::StatsContext));
+    // An unreadable link in an otherwise matching chain is grey, while a
+    // readable wrong link is red even when another link cannot be read.
+    assert_eq!(
+        stats_claim("mean of [1, 2, 3] = G = 2"),
+        Err(StepError::StatsForm)
+    );
+    assert_eq!(
+        stats_value("mean of [1, 2, 3] = G = 3"),
+        StatsEvidence::Value {
+            statistic: StatKind::Mean,
+            actual: Rational::from_int(2),
+            claimed: Rational::from_int(3),
+        }
+    );
+    // Overflow is grey, never a wrapped value.
+    assert_eq!(
+        stats_claim("mean of [170141183460469231731687303715884105727, 1] = 0"),
+        Err(StepError::Overflow)
+    );
+    assert_eq!(
+        stats_claim("mean of [999999999999999999999999999999999999999] = 0"),
+        Err(StepError::StatsForm)
+    );
+}
+
+#[test]
+fn stats_claim_shapes_belong_to_one_lane() {
+    for line in [
+        "mean = 2",
+        "Median = 2",
+        "mean of [1, 2] = 3/2",
+        "Q1 = 2",
+        "q3 = 2",
+        "IQR = 4",
+        "lower fence = 0",
+        "upper fence of [1, 2, 3, 4] = 7",
+        "mean of [1,2 = 2",
+        "mean of[1, 2] = 3/2",
+        "median of   [1, 2] = 3/2",
+    ] {
+        assert!(is_stats_claim(line), "{line}");
+    }
+    for line in [
+        "mean",
+        "the mean is 2",
+        "variance of [1, 2] = 1",
+        "2x = 4",
+        "data [1, 2]",
+        "range of motion = 5",
+        "mean of the values is 2",
+        "median of x = 3",
+        "mean of = 2",
+    ] {
+        assert!(!is_stats_claim(line), "{line}");
+    }
+    assert!(is_stats_declaration("data = [1, 2]"));
+    assert!(is_stats_declaration("data=[1,2]"));
+    assert!(is_stats_declaration("data = [1,"));
+    assert!(!is_stats_declaration("database = [1, 2]"));
+    assert!(!is_stats_declaration("mean = 2"));
+}
+
+#[test]
+fn stats_scope_reads_one_list_per_box() {
+    let scope = StatsScope::new(&[
+        "data = [2, 3, 3, 7, 10]",
+        "mean = 5",
+    ]);
+    assert!(scope.is_declaration(0));
+    assert_eq!(scope.declaration_error(0), None);
+    assert_eq!(scope.check("mean = 5"), Ok(StatsCheck::Right));
+    assert_eq!(
+        scope.check("median = 4"),
+        Ok(StatsCheck::Wrong {
+            evidence: StatsEvidence::Value {
+                statistic: StatKind::Median,
+                actual: Rational::from_int(3),
+                claimed: Rational::from_int(4),
+            },
+        })
+    );
+    // The declaration may follow its claims in the same box.
+    let later = StatsScope::new(&["mean = 2", "data = [1, 2, 3]"]);
+    assert_eq!(later.check("mean = 2"), Ok(StatsCheck::Right));
+    // Repeating the same list is one context, in any exact notation.
+    let repeated = StatsScope::new(&["data = [1, 2]", "data = [2/2, 2]"]);
+    assert_eq!(repeated.declaration_error(1), None);
+    assert_eq!(repeated.check("mean = 3/2"), Ok(StatsCheck::Right));
+    // Inline claims carry their own list and ignore a broken scope.
+    let broken = StatsScope::new(&["data = [1,", "data = [9]"]);
+    assert_eq!(
+        broken.check("mean of [1, 2, 3] = 2"),
+        Ok(StatsCheck::Right)
+    );
+}
+
+#[test]
+fn stats_scope_conflicts_and_bad_lists_make_claims_grey() {
+    // No declaration at all.
+    let missing = StatsScope::new(&["mean = 2"]);
+    assert_eq!(missing.check("mean = 2"), Err(StepError::StatsContext));
+    // Two different lists in one box cannot both be the data.
+    let conflict = StatsScope::new(&["data = [1, 2]", "data = [1, 3]"]);
+    assert_eq!(
+        conflict.declaration_error(0),
+        Some(StepError::StatsContext)
+    );
+    assert_eq!(
+        conflict.declaration_error(1),
+        Some(StepError::StatsContext)
+    );
+    assert_eq!(conflict.check("mean = 2"), Err(StepError::StatsContext));
+    // A malformed or empty declaration is grey where written and leaves no
+    // usable context, even beside a valid declaration.
+    for bad in ["data = [1,", "data = []", "data = [1,,2]", "data [1, 2]"] {
+        let scope = StatsScope::new(&[bad]);
+        assert!(scope.is_declaration(0), "{bad}");
+        assert_eq!(
+            scope.declaration_error(0),
+            Some(StepError::StatsForm),
+            "{bad}"
+        );
+        assert_eq!(scope.check("mean = 1"), Err(StepError::StatsContext));
+    }
+    let mixed = StatsScope::new(&["data = [1, 2]", "data = [3,"]);
+    assert_eq!(mixed.check("mean = 3/2"), Err(StepError::StatsContext));
+}
+
+#[test]
+fn stats_lines_route_as_one_self_contained_lane() {
+    assert_eq!(
+        check_step("mean of [1, 2, 3] = 2", "mean of [1, 2, 3] = 2"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("2x+6=14", "mean of [1, 2, 3] = 2"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step("2x+6=14", "mean of [1, 2, 3] = 3"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(
+        check_step("mean of [1, 2, 3] = 2", "2x=8"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+    // The pair checker has no box, so a scoped claim stays grey there.
+    assert_eq!(
+        check_step("2x+6=14", "mean = 2"),
+        Step::Unsupported(StepError::StatsContext)
+    );
+    assert!(is_relation("mean of [1, 2, 3] = 2"));
+    assert!(!is_equation("mean of [1, 2, 3] = 2"));
 }

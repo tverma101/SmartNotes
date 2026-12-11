@@ -69,15 +69,38 @@ Opt in with these environment variables:
   file, passed as a single argument to the command.
 - `SMARTNOTES_READER_FORMAT`: optional. `plain` (the default) declares a
   reader's text as already in checker notation; `latex` declares recognized
-  math notation whose spacing between digits is only formatting and whose
-  braced exponents, explicit `\frac{...}{...}` and `\sqrt{...}` arguments,
-  one-token unbraced exponents (a following digit refuses the line),
-  `\cdot`/`\times`, `\div`, `\le`/`\leq`, `\ge`/`\geq`, `\ne`/`\neq`, `\pi`
-  and `\left`/`\right` brackets are translated exactly. An unknown command,
-  a stray or unbalanced brace, or a command without an explicit argument
-  refuses the whole line, which stays grey. The transport declares the
-  format once and `core` translates every line in the batch with it; a reply
-  row carries no notation of its own, so shells cannot read the same transcript
+  math notation whose spacing between digits is only formatting. The
+  declared vocabulary translates exactly to the typed spelling its checker
+  lane reads: `\frac`/`\dfrac` and `\sqrt` (with a bracketed index spelled
+  `sqrt[n](...)`), braced and one-token unbraced exponents and subscripts
+  (a following digit refuses the line), `\int` bounds as `int_lo^hi`,
+  `\lim` subscripts as `lim_{x->a}` including a one-sided `^+`/`^-`,
+  `\sum` scripts as `sum_{n=a}^{b}`, `\frac{d}{dx}` as the derivative
+  operator, `\sin`/`\cos`/`\tan`/`\sec`/`\csc`/`\cot` (a power before the
+  argument belongs to the function, and `^{-1}` on the first three is the
+  inverse name), `\ln`, `\log_{b}` as `log_(b)`, `\exp`, `\infty` as
+  `inf`, `\pi` and other Greek letters spelled out, relations
+  (`\cdot`/`\times`, `\div`, `\le`/`\leq`, `\ge`/`\geq`, `\ne`/`\neq`,
+  `\approx`, `\to`), `\left`/`\right` brackets including `[...]`,
+  absolute value bars and `\lvert`/`\rvert`, degree signs (`^\circ`,
+  `\degree`), primes (`'`, `\prime`), spacing (`\,`, `\;`, `\!`, `\quad`)
+  as one space, word-only `\mathrm`/`\operatorname`/`\text` wrappers
+  spelled as their bare contents (checker syntax inside a wrapper
+  refuses), and `\begin{array}` rows with `&` as one space and `\\`
+  spelled `;`. Commands with no checker lane yet (`\prod`, `\binom`,
+  `\pm`, `\partial`, `\iint`, `\sqrt[3]{}`, Greek variables) keep that
+  honest spelling, which the checker refuses, so those lines stay grey.
+  Anything ambiguous refuses the whole line instead: a bare function
+  argument the next token would extend (`\sin x^2`, `\sin 2x`), digits run
+  together where LaTeX binds one token, an integer written against a
+  fraction (a mixed number cannot be told from a product), an unknown
+  command, a stray or unbalanced brace, an unbalanced `array`
+  environment, a third script after `\int`/`\sum` bounds, a wrapper
+  holding checker syntax, a line over 4096 bytes, nesting over 64
+  groups deep, or a command without an explicit argument. The line
+  then stays grey. The transport declares the format
+  once and `core` translates every line in the batch with it; a reply row
+  carries no notation of its own, so shells cannot read the same transcript
   differently. Any other value disables the reader.
 
 No weights are bundled. The reader is your own local program and model;

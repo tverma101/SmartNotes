@@ -20,7 +20,6 @@ FEATURES=""
 mkdir -p "$OUT/classes" "$OUT/apk/lib/arm64-v8a"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android30-clang"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
-
 if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then
     CACHE="${SMARTNOTES_CACHE:-$HOME/Library/Caches/smartnotes-build}"
     AAR="$CACHE/onnxruntime-android-1.23.1.aar"
@@ -47,7 +46,7 @@ if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then
 fi
 
 # shellcheck disable=SC2086
-cargo build --release --target aarch64-linux-android -p smartnotes-android $FEATURES
+cargo build --release --locked --target aarch64-linux-android -p smartnotes-android $FEATURES
 cp ../target/aarch64-linux-android/release/libsmartnotes.so "$OUT/apk/lib/arm64-v8a/"
 
 javac -nowarn --release 11 -classpath "$JAR" -d "$OUT/classes" java/com/tverma101/smartnotes/*.java
