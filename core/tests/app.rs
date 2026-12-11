@@ -2197,3 +2197,44 @@ fn a_late_live_read_cannot_mark_revised_ink() {
     assert!(d.app.note().unwrap().line_states.is_empty());
     assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
 }
+
+#[test]
+fn live_reader_batch_waits_for_pause_and_drops_stale_replies() {
+    use smartnotes::reader::Read;
+    let mut d = live_desk();
+    d.app.set_read_pause(0.1);
+    let c = d.app.scene.camera;
+    let (x, y) = (c.x + c.zoom * 40.0, c.y + c.zoom * 280.0);
+    let jitter = c.zoom * 4.0;
+    d.path(Kind::Pen, &[[x, y], [x + 100.0, y - jitter], [x + 200.0, y + jitter]]);
+    assert!(d.app.take_reader_batch().is_none(), "no batch before the pen pause");
+    d.wait(0.3);
+    let batch = d.app.take_reader_batch().expect("one settled question");
+    assert_eq!(batch.lines.len(), 3);
+    assert!(batch.lines.iter().all(|l| l.is_some()));
+    assert!(d.app.take_reader_batch().is_none(), "one batch at a time");
+    let good = vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")];
+    assert!(!d.app.finish_reader_batch(batch.id + 1, good.clone()), "a reply with the wrong id does not discharge the batch");
+    assert!(d.app.take_reader_batch().is_none(), "the batch is still in flight");
+
+    d.app.undo();
+    assert!(!d.app.finish_reader_batch(batch.id, good.clone()), "a reply for undone ink is dropped");
+    assert!(d.app.note().unwrap().line_states.is_empty());
+    assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
+
+    d.wait(0.3);
+    let batch = d.app.take_reader_batch().expect("the unchanged lines are read again");
+    assert_eq!(batch.lines.len(), 2);
+    assert!(d.app.finish_reader_batch(batch.id, good[..2].to_vec()));
+
+    draw_line(&mut d, 380.0);
+    let batch = d.app.take_reader_batch().expect("the edited question is read again");
+    assert_eq!(batch.lines.len(), 3);
+    assert!(d.app.finish_reader_batch(batch.id, vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::unsure()]));
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.lines(0)[1].state, State::Right);
+    assert_eq!(n.lines(0)[2].state, State::Unread, "unsure ink stays grey");
+    assert!(matches!(n.line_states[&0][2], LineState::Unsupported(_)));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}

@@ -124,6 +124,12 @@ impl Scheduler {
         }
     }
 
+    pub(crate) fn retry_question(&mut self, job: &Job) {
+        if let Some(seen) = self.seen.get_mut(&(job.note, job.question)) {
+            seen.clear();
+        }
+    }
+
     /// Existing ink is context, not a new edit: seed it without reading it.
     fn prime(&mut self, n: &Note) {
         for q in n.alive() {
