@@ -4675,3 +4675,143 @@ fn a_live_marker_shows_for_a_line_tail_outside_its_frame() {
         "the live marker past the line end is drawn"
     );
 }
+
+// ---- PERF-1 round-2 review regressions ----
+
+#[test]
+fn ink_between_two_jumps_reappears() {
+    use smartnotes::model::{Item, Note, Page, Point};
+    use smartnotes::theme::INK;
+    let stroke = |y: f32| Item::ink(vec![Point { x: 100.0, y, r: 2.0 }, Point { x: 300.0, y: y + 20.0, r: 2.0 }], Nib::Ball, INK);
+    let mut n = Note::blank(980, "jump ink", INK);
+    n.pages.push(Page::default());
+    n.pages.push(Page::default());
+    n.items.push(stroke(120.0));
+    n.items.push(stroke(1600.0));
+    n.items.push(stroke(3200.0));
+    let mut d = desk_with_note(n);
+    assert!(ink_near(&d.app, 110.0, 160.0), "top stroke is built at fit");
+    assert!(!ink_near(&d.app, 1590.0, 1640.0), "middle stroke starts culled");
+    d.app.scroll(0.0, -2600.0);
+    d.wait(1.0);
+    assert!(ink_near(&d.app, 3190.0, 3240.0), "bottom stroke appears after the jump");
+    assert!(!ink_near(&d.app, 1590.0, 1640.0), "middle stroke is not in view after the jump");
+    d.app.scroll(0.0, 1400.0);
+    d.wait(1.0);
+    assert!(ink_near(&d.app, 1590.0, 1640.0), "middle stroke reappears when scrolled back to, with no edit");
+    assert_eq!(d.app.wake(), None, "settled again after the jumps");
+}
+
+#[test]
+fn visible_ink_matches_the_view_after_random_camera_moves() {
+    use smartnotes::model::{Item, Note, Page, Point};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(981, "camera ink", INK);
+    n.pages.push(Page::default());
+    n.pages.push(Page::default());
+    let bands: Vec<f32> = (0..45).map(|i| 80.0 + i as f32 * 95.0).collect();
+    for (i, &y) in bands.iter().enumerate() {
+        let nib = if i % 5 == 4 { Nib::Marker } else { Nib::Ball };
+        n.items.push(Item::ink(
+            vec![
+                Point { x: 100.0, y, r: 2.0 },
+                Point { x: 220.0, y: y + 10.0, r: 2.0 },
+                Point { x: 340.0, y: y + 4.0, r: 2.0 },
+            ],
+            nib,
+            INK,
+        ));
+    }
+    let mut d = desk_with_note(n);
+    let mut seed: u64 = 0x5eed_1234;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    for step in 0..240 {
+        match next() % 3 {
+            0 => {
+                let dx = (next() % 2401) as f32 - 1200.0;
+                let dy = (next() % 3201) as f32 - 1600.0;
+                d.app.scroll(dx, dy);
+            }
+            1 => {
+                let by = 0.55 + (next() % 140) as f32 / 100.0;
+                d.app.zoom(600.0, 375.0, by);
+            }
+            _ => {
+                let dy = (next() % 801) as f32 - 400.0;
+                d.app.scroll(0.0, dy);
+            }
+        }
+        d.wait(0.05);
+        let cam = d.app.scene.camera;
+        let view = smartnotes::draw::rect(-cam.x / cam.zoom, -cam.y / cam.zoom, d.app.w / cam.zoom, d.app.h / cam.zoom).grow(160.0);
+        let note = d.app.note().unwrap();
+        let expected = |marker: bool| -> Vec<usize> {
+            note.items
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.alive && matches!(&s.body, Body::Ink { nib, .. } if (*nib == Nib::Marker) == marker) && s.bounds.overlaps(&view))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let drawn = |shapes: &[smartnotes::draw::Shape]| -> Vec<usize> {
+            let mut seq: Vec<usize> = Vec::new();
+            for s in shapes {
+                let mid = (s.a[1] + s.a[3]) / 2.0;
+                let mut best = usize::MAX;
+                let mut bd = f32::MAX;
+                for (i, &y) in bands.iter().enumerate() {
+                    let dd = (mid - (y + 5.0)).abs();
+                    if dd < bd {
+                        bd = dd;
+                        best = i;
+                    }
+                }
+                assert!(bd < 30.0, "step {step}: shape at y {mid} belongs to no stroke band");
+                if seq.last() != Some(&best) {
+                    seq.push(best);
+                }
+            }
+            seq
+        };
+        assert_eq!(drawn(&d.app.scene.ink.shapes), expected(false), "step {step}: pen ink is exactly the view's strokes, in item order");
+        assert_eq!(drawn(&d.app.scene.marker.shapes), expected(true), "step {step}: marker ink is exactly the view's strokes, in item order");
+    }
+    assert_eq!(d.app.wake(), None, "settled after the camera moves");
+}
+
+#[test]
+fn revealed_ink_draws_under_later_strokes_it_crosses() {
+    use smartnotes::model::{Item, Note, Point};
+    use smartnotes::theme::{rgb, INK};
+    let red = rgb(0xff0000);
+    let blue = rgb(0x0000ff);
+    let mut n = Note::blank(982, "ink order", INK);
+    n.items.push(Item::ink(vec![Point { x: 100.0, y: 1400.0, r: 3.0 }, Point { x: 300.0, y: 1420.0, r: 3.0 }], Nib::Ball, red));
+    n.items.push(Item::ink(vec![Point { x: 240.0, y: 100.0, r: 3.0 }, Point { x: 260.0, y: 1410.0, r: 3.0 }], Nib::Ball, blue));
+    let mut d = desk_with_note(n);
+    let first = |app: &App, c: smartnotes::theme::Rgba| app.scene.ink.shapes.iter().position(|s| s.fill == c);
+    assert!(first(&d.app, blue).is_some(), "the long stroke is built at fit");
+    assert!(first(&d.app, red).is_none(), "the short stroke starts culled");
+    d.app.scroll(0.0, -800.0);
+    d.wait(1.0);
+    let r = first(&d.app, red).expect("the red stroke is revealed");
+    let b = first(&d.app, blue).expect("the blue stroke is still built");
+    assert!(r < b, "the earlier item draws first: red at shape {r}, blue at shape {b}");
+}
+
+#[test]
+fn out_of_range_question_lookups_do_not_panic() {
+    use smartnotes::model::{Item, Note, Point};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(983, "bounds", INK);
+    n.items.push(Item::ink(vec![Point { x: 100.0, y: 120.0, r: 2.0 }, Point { x: 300.0, y: 140.0, r: 2.0 }], Nib::Ball, INK));
+    let mut d = desk_with_note(n);
+    d.app.look_at(Some(99));
+    d.wait(1.0);
+    assert!(ink_near(&d.app, 110.0, 160.0), "ink still shows after an out-of-range look_at");
+    let mut m = Note::blank(984, "unframe bounds", INK);
+    m.unframe(99);
+}

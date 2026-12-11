@@ -684,7 +684,10 @@ impl Note {
     }
 
     pub fn unframe(&mut self, q: usize) {
-        self.questions[q].alive = false;
+        match self.questions.get_mut(q) {
+            Some(question) => question.alive = false,
+            None => return,
+        }
         self.adopt();
         self.record(Undo::Frame(q));
     }

@@ -285,20 +285,17 @@ impl App {
             || self.focus_fade.moving(self.now)
             || self.ink_view.is_none_or(|(n, _)| n != self.notes[id].id);
         if full_ink {
-            self.draw_ink(id, &gap, paper, false);
+            self.draw_ink(id, &gap, paper);
         } else if let Some((_, built)) = self.ink_view {
-            let covered = built.x <= wide.x
-                && built.y <= wide.y
-                && built.right() >= wide.right()
-                && built.bottom() >= wide.bottom();
-            // Morphing strokes tessellate live every frame, so they always
-            // take the full rebuild; a plain camera move only appends the
-            // strokes the grown view newly reveals.
+            // The built layers hold exactly the strokes of the one view
+            // they were built for, so only an unchanged view can reuse
+            // them. Any camera move rebuilds the now-visible strokes in
+            // item order from the tessellation cache, whatever path the
+            // camera took here; morphing strokes tessellate live, so
+            // they rebuild even when the view stood still.
             let morphing = (0..self.notes[id].items.len()).any(|i| self.aid.morphing(i, self.now).is_some());
-            if morphing {
-                self.draw_ink(id, &gap, paper, false);
-            } else if !covered {
-                self.draw_ink(id, &gap, paper, true);
+            if morphing || built != wide {
+                self.draw_ink(id, &gap, paper);
             }
         }
         self.draw_live(paper);
@@ -427,26 +424,19 @@ impl App {
         self.hit(r, Hit::Ignore);
     }
 
-    /// Rebuilds the finished-ink layers. Without `extend` both layers are
-    /// cleared and every stroke in view is stamped. With it the layers keep
-    /// their shapes and only strokes the current view newly reveals are
-    /// stamped, reusing the tessellation cache, so scrolling or zooming
-    /// into ink that was culled at build time shows it without an edit.
-    fn draw_ink(&mut self, id: usize, gap: &Gap, paper: Rgba, extend: bool) {
+    /// Rebuilds the finished-ink layers for the current view: both layers
+    /// are cleared and every stroke in view is stamped in item order,
+    /// reusing the tessellation cache. The layers therefore hold exactly
+    /// the visible strokes, whatever the camera did to get here.
+    fn draw_ink(&mut self, id: usize, gap: &Gap, paper: Rgba) {
         let s = &mut self.scene;
         let scale = s.camera.zoom * s.density;
         let (mut ink, mut marker) = (std::mem::take(&mut s.ink), std::mem::take(&mut s.marker));
-        if extend {
-            ink.scale = scale;
-            marker.scale = scale;
-        } else {
-            ink.clear(scale, false);
-            marker.clear(scale, false);
-        }
+        ink.clear(scale, false);
+        marker.clear(scale, false);
         let cam = self.camera;
         let [vx, vy] = cam.to_world(0.0, 0.0);
         let view = rect(vx, vy, self.w / cam.zoom, self.h / cam.zoom).grow(160.0);
-        let built = if extend { self.ink_view.map(|(_, r)| r) } else { None };
         let heard = self.playing.and_then(|(k, since)| Some((self.notes[id].clips.get(k)?.id, self.now - since)));
         let note_id = self.notes[id].id;
         for i in 0..self.notes[id].items.len() {
@@ -473,9 +463,6 @@ impl App {
             if !shifted.overlaps(&view) {
                 continue;
             }
-            if extend && built.is_some_and(|b| shifted.overlaps(&b)) {
-                continue;
-            }
             let (layer, c) = if *nib == Nib::Marker {
                 (&mut marker, mix(*color, paper, fade))
             } else {
@@ -500,6 +487,11 @@ impl App {
             let bytes = std::mem::size_of_val(owned.as_slice())
                 + std::mem::size_of_val(fresh.shapes.as_slice())
                 + std::mem::size_of::<CachedInk>();
+            // A replaced entry's old bytes leave the counter before the
+            // new ones are charged, or it drifts up on every edit.
+            if let Some(old) = self.ink_cache.remove(&key) {
+                self.ink_cache_bytes -= old.bytes;
+            }
             if bytes <= MAX_INK_BYTES {
                 while !self.ink_cache.is_empty()
                     && (self.ink_cache.len() >= MAX_INK_ENTRIES || self.ink_cache_bytes + bytes > MAX_INK_BYTES)
@@ -511,7 +503,7 @@ impl App {
                 self.ink_cache.insert(key, CachedInk { points: owned, nib: *nib, color: c, dy, shapes: fresh.shapes, bytes });
             }
         }
-        self.ink_view = Some((note_id, built.map_or(view, |b| b.union(&view))));
+        self.ink_view = Some((note_id, view));
         self.scene.ink = ink;
         self.scene.marker = marker;
         self.scene.ink_rev += 1;
@@ -928,7 +920,7 @@ impl App {
 mod tests {
     use super::{MAX_INK_BYTES, MAX_INK_ENTRIES};
     use crate::app::App;
-    use crate::model::{Item, Nib, Note, Point};
+    use crate::model::{Body, Item, Nib, Note, Point};
     use crate::theme::INK;
 
     #[test]
@@ -956,5 +948,54 @@ mod tests {
         assert!(app.ink_cache_bytes <= MAX_INK_BYTES, "cache holds {} bytes", app.ink_cache_bytes);
         let counted: usize = app.ink_cache.values().map(|c| c.bytes).sum();
         assert_eq!(counted, app.ink_cache_bytes, "the byte counter matches the entries");
+    }
+
+    #[test]
+    fn ink_cache_counter_matches_entries_after_edits_and_eviction() {
+        let mut n = Note::blank(985, "ink counter", INK);
+        for k in 0..40usize {
+            let y = 80.0 + (k % 8) as f32 * 18.0;
+            let x = 60.0 + (k / 8) as f32 * 16.0;
+            let points: Vec<Point> = (0..24).map(|j| Point { x: x + j as f32 * 9.0, y: y + if j % 2 == 0 { 0.0 } else { 12.0 }, r: 2.0 }).collect();
+            n.items.push(Item::ink(points, Nib::Ball, INK));
+        }
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.notes.push(n);
+        let i = app.notes.len() - 1;
+        app.open(i);
+        let mut t = 1.0;
+        let check = |app: &App| {
+            let counted: usize = app.ink_cache.values().map(|c| c.bytes).sum();
+            assert_eq!(counted, app.ink_cache_bytes, "the byte counter matches the live entries");
+            assert!(app.ink_cache_bytes <= MAX_INK_BYTES, "cache holds {} bytes", app.ink_cache_bytes);
+        };
+        let edit_first = |app: &mut App, t: &mut f64| {
+            if let Body::Ink { points, .. } = &mut app.notes[i].items[0].body {
+                points.push(Point { x: 400.0, y: 120.0, r: 2.0 });
+            }
+            app.ink_changed();
+            *t += 1.0;
+            app.frame(*t);
+        };
+        app.frame(t);
+        check(&app);
+        for _ in 0..6 {
+            edit_first(&mut app, &mut t);
+            check(&app);
+        }
+        // Fill past the budget so inserts evict, then edit again so a
+        // replacement happens with a full cache.
+        for k in 0..3000usize {
+            let y = 60.0 + (k % 60) as f32 * 10.0;
+            let x = 40.0 + (k / 60) as f32 * 12.0;
+            let points: Vec<Point> = (0..20).map(|j| Point { x: x + j as f32 * 25.0, y: y + if j % 2 == 0 { 0.0 } else { 30.0 }, r: 2.0 }).collect();
+            app.notes[i].items.push(Item::ink(points, Nib::Ball, INK));
+        }
+        app.ink_changed();
+        t += 1.0;
+        app.frame(t);
+        check(&app);
+        edit_first(&mut app, &mut t);
+        check(&app);
     }
 }

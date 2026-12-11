@@ -710,9 +710,10 @@ pub struct App {
     pub(crate) ink_cache: HashMap<(Id, usize), CachedInk>,
     /// Bytes the ink cache retains; bounded in `draw_ink`, not just entries.
     pub(crate) ink_cache_bytes: usize,
-    /// Note and view rect the scene ink was built for. A camera move that
-    /// leaves it appends only the newly visible strokes instead of
-    /// rebuilding every stroke's shapes into the layer.
+    /// Note and the exact grown view rect the scene ink was built for.
+    /// The layers hold that view's strokes in item order, so a camera
+    /// move that changes the view rebuilds them from the tessellation
+    /// cache instead of trusting a bounding box of past views.
     pub(crate) ink_view: Option<(Id, Rect)>,
     /// Scratch per-question ink extents for one `draw_note` pass.
     pub(crate) q_extent: Vec<Option<Rect>>,
@@ -4077,7 +4078,7 @@ impl App {
         self.focus = q;
         let Some(n) = self.note() else { return };
         let to = match q.or(was) {
-            Some(k) if q.is_some() => {
+            Some(k) if q.is_some() && k < n.questions.len() => {
                 let f = n.questions[k].frame;
                 // The stepper and the tools sit below it.
                 let (head, foot) = (self.head(), self.foot() + 76.0);
