@@ -7,7 +7,7 @@
 use crate::hand;
 use crate::line_input::{build, Input};
 use crate::lines::group;
-use crate::model::{Item, Nib};
+use crate::model::{Item, Nib, Point};
 use crate::reader::{transcript, Confidence, Fixture, LineReader, Read};
 use crate::theme::INK;
 use serde::Serialize;
@@ -175,6 +175,762 @@ fn edits(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// How a Calc I case's ink is produced. `Cannot` cases carry no ink: the
+/// conventional glyph has no hand-glyph support, and a polyline stand-in
+/// would state a different symbol, so the gap is reported, never faked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Render {
+    /// One `hand::write` string; every character has a glyph.
+    Linear,
+    /// Baseline segments plus raised/lowered scripts, stacked fractions,
+    /// and simple drawn symbols (integral, root, infinity, arrow).
+    Built,
+    Cannot(&'static str),
+}
+
+/// The manually authored mathematical decision for one case. The checker
+/// cross-check in the runner is reported beside it, never instead of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Oracle {
+    IdentityTrue,
+    IdentityFalse,
+    ClaimTrue,
+    ClaimFalse,
+    Equation,
+    ArithmeticTrue,
+    ArithmeticFalse,
+    /// No verdict exists without more context (for example `f` undefined).
+    NoVerdict,
+    /// The statement is true, but no checker lane judges it yet.
+    NoLaneTrue,
+}
+
+/// One Calc I diagnostic case: generated ink (when renderable), the LaTeX a
+/// reader should emit, its canonical checker spelling, and the oracle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalcCase {
+    pub name: &'static str,
+    pub category: &'static str,
+    pub render: Render,
+    pub input: Option<Input>,
+    pub expected_latex: &'static str,
+    pub expected_canonical: &'static str,
+    pub oracle: Oracle,
+    /// Human witness or solution note, authored with the case.
+    pub oracle_note: &'static str,
+    /// True when a near-identical counterpart exists in the set, so a
+    /// confident read of the wrong twin is tracked as its own failure.
+    pub hard_negative: bool,
+}
+
+/// Width of one `hand::write` run at `size` under `seed`, in page units.
+fn measure(s: &str, size: f32, seed: u32) -> f32 {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for (_, strokes) in hand::write(s, 0.0, 0.0, size, seed) {
+        for stroke in strokes {
+            for p in stroke {
+                lo = lo.min(p.x);
+                hi = hi.max(p.x);
+            }
+        }
+    }
+    if hi.is_finite() { hi - lo } else { 0.0 }
+}
+
+/// Accumulates one generated line from hand segments and drawn strokes.
+struct Builder {
+    strokes: Vec<Vec<Point>>,
+    seed: u32,
+}
+
+impl Builder {
+    fn new(seed: u32) -> Builder {
+        Builder { strokes: Vec::new(), seed: seed | 1 }
+    }
+
+    fn fresh(&mut self) -> u32 {
+        self.seed = self.seed.wrapping_add(0x9e37_79b9) | 1;
+        self.seed
+    }
+
+    /// Writes `s` with its baseline at `y`; returns the next pen x.
+    fn text(&mut self, s: &str, x: f32, y: f32, size: f32) -> f32 {
+        let seed = self.fresh();
+        self.text_seeded(s, x, y, size, seed)
+    }
+
+    fn text_seeded(&mut self, s: &str, x: f32, y: f32, size: f32, seed: u32) -> f32 {
+        let mut next = x;
+        for (c, strokes) in hand::write(s, x, y, size, seed) {
+            for (i, mut stroke) in strokes.into_iter().enumerate() {
+                // The made-up pen floats i/j dots about a quarter size
+                // above the stem, farther than a hand dot sits; lowered
+                // onto the stem top the line groups as written.
+                if matches!(c, 'i' | 'j') && i == 1 {
+                    for p in &mut stroke {
+                        p.y += 0.27 * size;
+                    }
+                }
+                if !stroke.is_empty() {
+                    next = next.max(stroke.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max));
+                    self.strokes.push(stroke);
+                }
+            }
+        }
+        next + 0.1 * size
+    }
+
+    /// A raised script starting at `x`; returns the next pen x.
+    fn sup(&mut self, s: &str, x: f32, baseline: f32, size: f32) -> f32 {
+        self.text(s, x, baseline - 0.58 * size, size * 0.62)
+    }
+
+    /// A lowered script starting at `x`; returns the next pen x.
+    fn sub(&mut self, s: &str, x: f32, baseline: f32, size: f32) -> f32 {
+        self.text(s, x, baseline + 0.42 * size, size * 0.62)
+    }
+
+    /// One polyline stroke through relative `(rx, ry)` points in a box of
+    /// `size` whose baseline-right corner sits at `(x, y)`.
+    fn drawn(&mut self, rel: &[(f32, f32)], x: f32, y: f32, size: f32, r: f32) {
+        let pts: Vec<Point> = rel
+            .iter()
+            .map(|&(rx, ry)| Point { x: x + rx * size, y: y - (1.0 - ry) * size, r })
+            .collect();
+        self.strokes.push(pts);
+    }
+
+    /// A rightward arrow whose shaft sits `0.38 * size` above baseline.
+    fn arrow(&mut self, x: f32, y: f32, size: f32) -> f32 {
+        let my = y - 0.38 * size;
+        self.strokes.push(vec![
+            Point { x, y: my, r: 1.6 },
+            Point { x: x + 0.85 * size, y: my, r: 1.6 },
+        ]);
+        self.strokes.push(vec![
+            Point { x: x + 0.6 * size, y: my - 0.18 * size, r: 1.6 },
+            Point { x: x + 0.88 * size, y: my, r: 1.6 },
+            Point { x: x + 0.6 * size, y: my + 0.18 * size, r: 1.6 },
+        ]);
+        x + size
+    }
+
+    /// The integral sign: one S stroke with entry and exit hooks.
+    fn integral(&mut self, x: f32, y: f32, size: f32) -> f32 {
+        self.drawn(
+            &[(0.62, 0.0), (0.38, 0.14), (0.28, 0.4), (0.3, 0.62), (0.44, 0.86), (0.64, 1.0)],
+            x,
+            y,
+            size,
+            1.6,
+        );
+        x + 0.72 * size
+    }
+
+    /// Infinity: one lemniscate loop sampled as a single stroke.
+    fn infinity(&mut self, x: f32, y: f32, size: f32) -> f32 {
+        let mut pts = Vec::new();
+        for k in 0..28 {
+            let t = k as f32 / 28.0 * std::f32::consts::TAU;
+            let (sn, cs) = t.sin_cos();
+            pts.push(Point {
+                x: x + (0.32 + 0.3 * sn) * size,
+                y: y - (0.62 - 0.2 * sn * cs) * size,
+                r: 1.6,
+            });
+        }
+        self.strokes.push(pts);
+        x + 0.66 * size
+    }
+
+    /// Height of `s` above its baseline at `size` under `seed`.
+    fn above(s: &str, size: f32, seed: u32) -> f32 {
+        let mut top = 0.0f32;
+        for (_, strokes) in hand::write(s, 0.0, 0.0, size, seed) {
+            for stroke in strokes {
+                for p in stroke {
+                    top = top.min(p.y);
+                }
+            }
+        }
+        -top
+    }
+
+    /// A stacked fraction. `num` and `den` are baseline texts at fraction
+    /// size; returns the next pen x past the bar.
+    fn frac(&mut self, num: &str, den: &str, x: f32, baseline: f32, size: f32) -> f32 {
+        let fs = size * 0.72;
+        let bar_y = baseline - 0.36 * size;
+        let (nseed_w, dseed_w) = (self.seed.wrapping_add(11), self.seed.wrapping_add(23));
+        let nw = measure(num, fs, nseed_w);
+        let dw = measure(den, fs, dseed_w);
+        let w = nw.max(dw) + 0.34 * size;
+        let nx = x + (w - measure(num, fs, nseed_w)) / 2.0;
+        self.text_seeded(num, nx, bar_y - 0.1 * size, fs, nseed_w);
+        let dx = x + (w - measure(den, fs, dseed_w)) / 2.0;
+        // Place the denominator by its measured top, a small gap under
+        // the bar, so short glyphs (x-height letters) stay with the bar.
+        let den_baseline = bar_y + 0.14 * fs + Self::above(den, fs, dseed_w);
+        self.text_seeded(den, dx, den_baseline, fs, dseed_w);
+        self.strokes.push(vec![
+            Point { x, y: bar_y, r: 1.8 },
+            Point { x: x + w, y: bar_y, r: 1.8 },
+        ]);
+        x + w + 0.08 * size
+    }
+
+    fn finish(self, name: &str) -> Input {
+        let items: Vec<Item> = self
+            .strokes
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .map(|points| Item::ink(points, Nib::Ball, INK))
+            .collect();
+        let refs: Vec<&Item> = items.iter().collect();
+        let groups = group(&refs);
+        assert_eq!(groups.len(), 1, "calc case {name} did not write one line");
+        build(&refs, &groups[0]).expect("calc case line input")
+    }
+}
+
+/// The Calc I qualification set: generated ink only, with manually
+/// authored LaTeX, canonical spellings, and mathematical oracles. Ink is
+/// deterministic for a fixed seed, like [`generated`].
+pub fn calc_i() -> Vec<CalcCase> {
+    const X0: f32 = 40.0;
+    const Y0: f32 = 118.0;
+    const S: f32 = 48.0;
+    fn lin(name: &'static str, text: &str, seed: u32) -> Input {
+        let mut b = Builder::new(seed);
+        b.text(text, X0, Y0, S);
+        b.finish(name)
+    }
+    fn case(
+        name: &'static str,
+        category: &'static str,
+        render: Render,
+        input: Option<Input>,
+        expected_latex: &'static str,
+        expected_canonical: &'static str,
+        oracle: Oracle,
+        oracle_note: &'static str,
+        hard_negative: bool,
+    ) -> CalcCase {
+        CalcCase { name, category, render, input, expected_latex, expected_canonical, oracle, oracle_note, hard_negative }
+    }
+    let mut seed = 1000u32;
+    let mut next_seed = move || {
+        seed += 101;
+        seed
+    };
+    let mut cases: Vec<CalcCase> = Vec::new();
+
+    cases.push(case(
+        "alg-frac-slash", "algebra", Render::Linear,
+        Some(lin("alg-frac-slash", "x/2=3", next_seed())),
+        r"\frac{x}{2}=3", "(x)/(2)=3", Oracle::Equation, "x = 6", false,
+    ));
+    cases.push(case(
+        "alg-square", "algebra", Render::Linear,
+        Some(lin("alg-square", "x²=9", next_seed())),
+        r"x^{2}=9", "x^(2)=9", Oracle::Equation, "x = 3 or x = -3", false,
+    ));
+    {
+        let name = "alg-power3";
+        let mut b = Builder::new(next_seed());
+        let cx = b.text("x", X0, Y0, S);
+        let cx = b.sup("3", cx, Y0, S);
+        b.text("=8", cx, Y0, S);
+        cases.push(case(name, "algebra", Render::Built, Some(b.finish(name)), r"x^{3}=8", "x^(3)=8", Oracle::Equation, "x = 2", true));
+    }
+    {
+        let name = "alg-power-neg1";
+        let mut b = Builder::new(next_seed());
+        let cx = b.text("x", X0, Y0, S);
+        let cx = b.sup("−1", cx, Y0, S);
+        b.text("=2", cx, Y0, S);
+        cases.push(case(name, "algebra", Render::Built, Some(b.finish(name)), r"x^{-1}=2", "x^(-1)=2", Oracle::Equation, "x = 1/2", true));
+    }
+    {
+        let name = "alg-frac-stack";
+        let mut b = Builder::new(next_seed());
+        let cx = b.frac("x+1", "2", X0, Y0, S);
+        b.text("=4", cx, Y0, S);
+        cases.push(case(name, "algebra", Render::Built, Some(b.finish(name)), r"\frac{x+1}{2}=4", "(x+1)/(2)=4", Oracle::Equation, "x = 7", false));
+    }
+    cases.push(case(
+        "alg-minus-true", "algebra", Render::Linear,
+        Some(lin("alg-minus-true", "5−3=2", next_seed())),
+        "5-3=2", "5-3=2", Oracle::ArithmeticTrue, "5 - 3 = 2", true,
+    ));
+    cases.push(case(
+        "alg-plus-false", "algebra", Render::Linear,
+        Some(lin("alg-plus-false", "5+3=2", next_seed())),
+        "5+3=2", "5+3=2", Oracle::ArithmeticFalse, "5 + 3 = 8, not 2", true,
+    ));
+    {
+        let name = "pre-sqrt";
+        let mut b = Builder::new(next_seed());
+        b.drawn(&[(0.02, 0.55), (0.24, 0.98), (0.44, 0.3), (0.56, 0.16), (1.02, 0.16)], X0, Y0, S, 1.6);
+        let cx = b.text("x", X0 + 0.6 * S, Y0 - 0.14 * S, S * 0.78);
+        b.text("=3", cx, Y0, S);
+        cases.push(case(name, "precalc", Render::Built, Some(b.finish(name)), r"\sqrt{x}=3", "sqrt(x)=3", Oracle::Equation, "x = 9", false));
+    }
+    cases.push(case(
+        "pre-ln", "precalc", Render::Linear,
+        Some(lin("pre-ln", "ln(x)=1", next_seed())),
+        r"\ln(x)=1", "ln(x)=1", Oracle::Equation, "x = e", false,
+    ));
+    {
+        let name = "pre-log2";
+        let mut b = Builder::new(next_seed());
+        let cx = b.text("log", X0, Y0, S);
+        let cx = b.sub("2", cx, Y0, S);
+        b.text("(x)=3", cx, Y0, S);
+        cases.push(case(name, "precalc", Render::Built, Some(b.finish(name)), r"\log_{2}(x)=3", "log_(2)(x)=3", Oracle::Equation, "x = 8", false));
+    }
+    cases.push(case(
+        "pre-exp", "precalc", Render::Linear,
+        Some(lin("pre-exp", "exp(x)=1", next_seed())),
+        r"\exp(x)=1", "exp(x)=1", Oracle::Equation, "x = 0", false,
+    ));
+    cases.push(case(
+        "trig-sin-eq", "trig", Render::Linear,
+        Some(lin("trig-sin-eq", "sin(x)=0", next_seed())),
+        r"\sin(x)=0", "sin(x)=0", Oracle::Equation, "x = k*pi for integer k", true,
+    ));
+    cases.push(case(
+        "trig-cos-eq", "trig", Render::Linear,
+        Some(lin("trig-cos-eq", "cos(x)=1", next_seed())),
+        r"\cos(x)=1", "cos(x)=1", Oracle::Equation, "x = 2*k*pi for integer k", true,
+    ));
+    {
+        let name = "trig-ident-true";
+        let mut b = Builder::new(next_seed());
+        let cx = b.text("sin", X0, Y0, S);
+        let cx = b.sup("2", cx, Y0, S);
+        let cx = b.text("(x)", cx, Y0, S);
+        let cx = b.text("+", cx, Y0, S);
+        let cx = b.text("cos", cx, Y0, S);
+        let cx = b.sup("2", cx, Y0, S);
+        let cx = b.text("(x)", cx, Y0, S);
+        b.text("=1", cx, Y0, S);
+        cases.push(case(name, "trig", Render::Built, Some(b.finish(name)), r"\sin^{2}(x)+\cos^{2}(x)=1", "sin(x)^(2)+cos(x)^(2)=1", Oracle::IdentityTrue, "sin^2 + cos^2 is 1 for every x", true));
+    }
+    cases.push(case(
+        "trig-ident-false", "trig", Render::Linear,
+        Some(lin("trig-ident-false", "sin(x)+cos(x)=1", next_seed())),
+        r"\sin(x)+\cos(x)=1", "sin(x)+cos(x)=1", Oracle::IdentityFalse, "witness x = pi: 0 + (-1) = -1, not 1", true,
+    ));
+    /// `lim` with a lowered `x`, drawn arrow, and value, then `rest`.
+    fn lim_head(b: &mut Builder, value: &str, rest: &str) -> f32 {
+        let cx = b.text("lim", X0, Y0, S);
+        let cx = b.sub("x", cx, Y0, S);
+        let cx = b.arrow(cx, Y0 + 0.42 * S, S * 0.62) + 0.08 * S;
+        let cx = b.text(value, cx, Y0 + 0.42 * S, S * 0.62);
+        b.text(rest, cx, Y0, S)
+    }
+    {
+        let name = "lim-poly";
+        let mut b = Builder::new(next_seed());
+        lim_head(&mut b, "2", "(3x+1)=7");
+        cases.push(case(name, "limits", Render::Built, Some(b.finish(name)), r"\lim_{x\to2}(3x+1)=7", "lim_{x->2}(3x+1)=7", Oracle::ClaimTrue, "3x+1 at x=2 is 7", true));
+    }
+    {
+        let name = "lim-poly-wrong";
+        let mut b = Builder::new(next_seed());
+        lim_head(&mut b, "2", "(3x+1)=8");
+        cases.push(case(name, "limits", Render::Built, Some(b.finish(name)), r"\lim_{x\to2}(3x+1)=8", "lim_{x->2}(3x+1)=8", Oracle::ClaimFalse, "actual limit is 7, not 8", true));
+    }
+    {
+        let name = "lim-frac";
+        let mut b = Builder::new(next_seed());
+        let cx = b.text("lim", X0, Y0, S);
+        let cx = b.sub("x", cx, Y0, S);
+        let cx = b.arrow(cx, Y0 + 0.42 * S, S * 0.62) + 0.08 * S;
+        let cx = b.text("1", cx, Y0 + 0.42 * S, S * 0.62);
+        let cx = b.frac("x²−1", "x−1", cx, Y0, S);
+        b.text("=2", cx, Y0, S);
+        cases.push(case(name, "limits", Render::Built, Some(b.finish(name)), r"\lim_{x\to1}\frac{x^{2}-1}{x-1}=2", "lim_{x->1}(x^(2)-1)/(x-1)=2", Oracle::ClaimTrue, "(x^2-1)/(x-1) = x+1 near 1, limit 2", false));
+    }
+    {
+        let name = "lim-inf";
+        let mut b = Builder::new(next_seed());
+        let cx = b.text("lim", X0, Y0, S);
+        let cx = b.sub("x", cx, Y0, S);
+        let cx = b.arrow(cx, Y0 + 0.42 * S, S * 0.62) + 0.08 * S;
+        let cx = b.infinity(cx, Y0 + 0.42 * S, S * 0.62) + 0.08 * S;
+        let cx = b.frac("1", "x", cx, Y0, S);
+        b.text("=0", cx, Y0, S);
+        cases.push(case(name, "limits", Render::Built, Some(b.finish(name)), r"\lim_{x\to\infty}\frac{1}{x}=0", "lim_{x->inf}(1)/(x)=0", Oracle::ClaimTrue, "1/x tends to 0 at infinity", false));
+    }
+    {
+        let name = "der-poly";
+        let mut b = Builder::new(next_seed());
+        let cx = b.frac("d", "dx", X0, Y0, S);
+        let cx = b.text("(x", cx, Y0, S);
+        let cx = b.sup("2", cx, Y0, S);
+        let cx = b.text(")", cx, Y0, S);
+        b.text("=2x", cx, Y0, S);
+        cases.push(case(name, "derivatives", Render::Built, Some(b.finish(name)), r"\frac{d}{dx}(x^{2})=2x", "((d)/(dx)) (x^(2))=2x", Oracle::ClaimTrue, "derivative of x^2 is 2x", true));
+    }
+    {
+        let name = "der-poly-wrong";
+        let mut b = Builder::new(next_seed());
+        let cx = b.frac("d", "dx", X0, Y0, S);
+        let cx = b.text("(x", cx, Y0, S);
+        let cx = b.sup("2", cx, Y0, S);
+        let cx = b.text(")", cx, Y0, S);
+        b.text("=x", cx, Y0, S);
+        cases.push(case(name, "derivatives", Render::Built, Some(b.finish(name)), r"\frac{d}{dx}(x^{2})=x", "((d)/(dx)) (x^(2))=x", Oracle::ClaimFalse, "actual derivative is 2x; at x=1 slopes are 2 and 1", true));
+    }
+    {
+        let name = "der-sin";
+        let mut b = Builder::new(next_seed());
+        let cx = b.frac("d", "dx", X0, Y0, S);
+        let cx = b.text("(sin(x))", cx, Y0, S);
+        b.text("=cos(x)", cx, Y0, S);
+        cases.push(case(name, "derivatives", Render::Built, Some(b.finish(name)), r"\frac{d}{dx}(\sin(x))=\cos(x)", "((d)/(dx)) (sin(x))=cos(x)", Oracle::ClaimTrue, "derivative of sin is cos", false));
+    }
+    cases.push(case(
+        "der-prime", "derivatives", Render::Linear,
+        Some(lin("der-prime", "f'(x)=2x", next_seed())),
+        "f'(x)=2x", "f'(x)=2x", Oracle::NoVerdict, "f is undefined, so no verdict exists", false,
+    ));
+    /// Drawn integral with stacked-free bounds, then the integrand tail.
+    fn int_head(b: &mut Builder) -> f32 {
+        let ix = b.integral(X0, Y0, S);
+        let lo = b.sub("0", ix, Y0, S);
+        let hi = b.sup("1", ix, Y0, S);
+        lo.max(hi)
+    }
+    {
+        let name = "int-definite";
+        let mut b = Builder::new(next_seed());
+        let cx = int_head(&mut b);
+        let cx = b.text("x", cx, Y0, S);
+        let cx = b.text("dx", cx, Y0, S);
+        let cx = b.text("=", cx, Y0, S);
+        b.frac("1", "2", cx, Y0, S);
+        cases.push(case(name, "integrals", Render::Built, Some(b.finish(name)), r"\int_{0}^{1}x\,dx=\frac{1}{2}", "int_0^1 x dx=(1)/(2)", Oracle::ClaimTrue, "integral of x from 0 to 1 is 1/2", true));
+    }
+    {
+        let name = "int-definite-wrong";
+        let mut b = Builder::new(next_seed());
+        let cx = int_head(&mut b);
+        let cx = b.text("x", cx, Y0, S);
+        let cx = b.text("dx", cx, Y0, S);
+        b.text("=1", cx, Y0, S);
+        cases.push(case(name, "integrals", Render::Built, Some(b.finish(name)), r"\int_{0}^{1}x\,dx=1", "int_0^1 x dx=1", Oracle::ClaimFalse, "actual value is 1/2, not 1", true));
+    }
+    {
+        let name = "int-antideriv";
+        let mut b = Builder::new(next_seed());
+        let ix = b.integral(X0, Y0, S);
+        let cx = b.text("cos(x)", ix, Y0, S);
+        let cx = b.text("dx", cx, Y0, S);
+        let cx = b.text("=", cx, Y0, S);
+        b.text("sin(x)", cx, Y0, S);
+        cases.push(case(name, "integrals", Render::Built, Some(b.finish(name)), r"\int \cos(x)\,dx=\sin(x)", "int cos(x) dx=sin(x)", Oracle::ClaimTrue, "an antiderivative of cos is sin", false));
+    }
+    cases.push(case(
+        "cannot-partial", "derivatives", Render::Cannot("no partial-sign glyph in hand"),
+        None, r"\frac{\partial}{\partial x}(x^{2})=2x", "(∂)/(∂ x)(x^(2))=2x", Oracle::NoLaneTrue, "derivative of x^2 is 2x; no hand glyph and no checker lane", false,
+    ));
+    cases.push(case(
+        "cannot-prod", "series", Render::Cannot("no product-sign glyph in hand; the pi glyph is a different symbol"),
+        None, r"\prod_{n=1}^{3}n=6", "prod_{n=1}^{3}n=6", Oracle::NoLaneTrue, "1*2*3 = 6; no hand glyph and no checker lane", false,
+    ));
+    cases.push(case(
+        "cannot-iint", "integrals", Render::Cannot("no double-integral glyph in hand"),
+        None, r"\iint_{0}^{1}x\,dx\,dy=\frac{1}{2}", "iint_0^(1)x dx dy=(1)/(2)", Oracle::NoLaneTrue, "double integral of x over the unit square is 1/2; no hand glyph and no checker lane", false,
+    ));
+    cases
+}
+
+/// Diagnostic bars for this qualification pass. They are chosen here, in
+/// the open, so a run either clears them or names the blocker; they are
+/// not product claims about any device.
+pub const QUAL_COVERAGE_MIN: f64 = 0.80;
+pub const QUAL_P95_MAX_NANOS: u64 = 1_000_000_000;
+
+/// One reader observation for one case, as collected by a runner. `raw`
+/// is the recognizer text before translation; `canonical` is that text
+/// under the reader's declared format, when translation accepts it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct CalcObs {
+    pub name: String,
+    pub raw: Option<String>,
+    pub canonical: Option<String>,
+    /// Why the reader stayed grey, when it did (`LowConfidence`,
+    /// `CanonicalRefused` when translation alone refused, and so on).
+    pub why: Option<String>,
+    pub min_p: Option<f64>,
+    pub elapsed_nanos: u64,
+    /// Short checker state label for the canonical text, when checked.
+    pub checker_state: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CalcCaseResult {
+    pub name: String,
+    pub category: String,
+    pub render: String,
+    pub expected_latex: String,
+    pub expected_canonical: String,
+    pub oracle: String,
+    pub oracle_note: String,
+    pub hard_negative: bool,
+    pub raw: Option<String>,
+    pub canonical: Option<String>,
+    pub why: Option<String>,
+    pub min_p: Option<f64>,
+    pub elapsed_nanos: u64,
+    pub exact_raw: bool,
+    pub exact_canonical: bool,
+    pub accepted: bool,
+    pub confident_wrong: bool,
+    pub abstained: bool,
+    pub symbol_errors: Option<usize>,
+    pub checker_state: Option<String>,
+    pub checker_agree: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct CategoryScores {
+    pub ink: usize,
+    pub canonical_exact: usize,
+    pub accepted: usize,
+    pub confident_wrong: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct CalcScores {
+    pub total: usize,
+    pub ink: usize,
+    pub cannot: usize,
+    pub raw_exact: usize,
+    pub canonical_exact: usize,
+    pub canonical_coverage: f64,
+    pub accepted: usize,
+    pub abstained: usize,
+    pub confident_wrong: usize,
+    pub hard_negative_total: usize,
+    pub hard_negative_confident_wrong: usize,
+    pub symbol_errors: usize,
+    pub checker_agree: usize,
+    pub checker_disagree: usize,
+    pub mean_latency_nanos: u64,
+    pub p50_latency_nanos: u64,
+    pub p95_latency_nanos: u64,
+    pub max_latency_nanos: u64,
+    pub abstain_reasons: std::collections::BTreeMap<String, usize>,
+    pub categories: std::collections::BTreeMap<String, CategoryScores>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CalcGates {
+    pub coverage_min: f64,
+    pub p95_max_nanos: u64,
+    pub coverage_pass: bool,
+    pub hard_negative_pass: bool,
+    pub latency_pass: bool,
+    pub go: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CalcReport {
+    pub reader: String,
+    pub bundle_digest_prefix: Option<String>,
+    pub runtime_version: Option<String>,
+    pub scores: CalcScores,
+    pub gates: CalcGates,
+    pub results: Vec<CalcCaseResult>,
+}
+
+fn render_label(render: Render) -> String {
+    match render {
+        Render::Linear => "linear".to_string(),
+        Render::Built => "built".to_string(),
+        Render::Cannot(why) => format!("cannot:{why}"),
+    }
+}
+
+fn oracle_label(oracle: Oracle) -> &'static str {
+    match oracle {
+        Oracle::IdentityTrue => "identity-true",
+        Oracle::IdentityFalse => "identity-false",
+        Oracle::ClaimTrue => "claim-true",
+        Oracle::ClaimFalse => "claim-false",
+        Oracle::Equation => "equation",
+        Oracle::ArithmeticTrue => "arithmetic-true",
+        Oracle::ArithmeticFalse => "arithmetic-false",
+        Oracle::NoVerdict => "no-verdict",
+        Oracle::NoLaneTrue => "no-lane-true",
+    }
+}
+
+/// Whether a checker state label agrees with the manual oracle. Only
+/// meaningful when the canonical text was exact; callers pass `None`
+/// otherwise.
+fn checker_agrees(oracle: Oracle, state: &str) -> bool {
+    let proven = !matches!(state, "premise" | "wrong" | "unsupported" | "other");
+    match oracle {
+        Oracle::IdentityTrue | Oracle::ClaimTrue | Oracle::ArithmeticTrue => proven,
+        Oracle::IdentityFalse | Oracle::ClaimFalse | Oracle::ArithmeticFalse => state == "wrong",
+        Oracle::Equation => state == "premise" || proven,
+        Oracle::NoVerdict | Oracle::NoLaneTrue => state == "unsupported" || state == "premise",
+    }
+}
+
+/// Nearest-rank percentile over ascending samples; empty input is 0.
+pub fn nanos_percentile(sorted: &[u64], pct: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let rank = (pct.clamp(0.0, 1.0) * sorted.len() as f64).ceil() as usize;
+    sorted[rank.max(1).min(sorted.len()) - 1]
+}
+
+/// Scores collected observations against their cases. Pure: a runner
+/// supplies timing and checker labels, this function only counts.
+pub fn score_calc(reader: &str, cases: &[CalcCase], obs: &[CalcObs]) -> CalcReport {
+    let by_name: std::collections::HashMap<&str, &CalcObs> =
+        obs.iter().map(|o| (o.name.as_str(), o)).collect();
+    let mut scores = CalcScores::default();
+    let mut results = Vec::with_capacity(cases.len());
+    let mut latencies: Vec<u64> = Vec::new();
+    for case in cases {
+        scores.total += 1;
+        let (Render::Linear | Render::Built) = case.render else {
+            scores.cannot += 1;
+            results.push(CalcCaseResult {
+                name: case.name.into(),
+                category: case.category.into(),
+                render: render_label(case.render),
+                expected_latex: case.expected_latex.into(),
+                expected_canonical: case.expected_canonical.into(),
+                oracle: oracle_label(case.oracle).into(),
+                oracle_note: case.oracle_note.into(),
+                hard_negative: case.hard_negative,
+                raw: None,
+                canonical: None,
+                why: Some("cannot-render".into()),
+                min_p: None,
+                elapsed_nanos: 0,
+                exact_raw: false,
+                exact_canonical: false,
+                accepted: false,
+                confident_wrong: false,
+                abstained: false,
+                symbol_errors: None,
+                checker_state: None,
+                checker_agree: None,
+            });
+            continue;
+        };
+        scores.ink += 1;
+        if case.hard_negative {
+            scores.hard_negative_total += 1;
+        }
+        let cat = scores.categories.entry(case.category.into()).or_default();
+        cat.ink += 1;
+        let o = by_name.get(case.name).copied();
+        let raw = o.and_then(|o| o.raw.clone());
+        let canonical = o.and_then(|o| o.canonical.clone());
+        let exact_raw = raw.as_deref() == Some(case.expected_latex);
+        let exact_canonical = canonical.as_deref() == Some(case.expected_canonical);
+        let accepted = canonical.is_some();
+        let confident_wrong = accepted && !exact_canonical;
+        let abstained = !accepted;
+        let errors = canonical.as_deref().map(|t| edits(case.expected_canonical, t));
+        scores.raw_exact += usize::from(exact_raw);
+        scores.canonical_exact += usize::from(exact_canonical);
+        scores.accepted += usize::from(accepted);
+        scores.abstained += usize::from(abstained);
+        scores.confident_wrong += usize::from(confident_wrong);
+        if case.hard_negative && confident_wrong {
+            scores.hard_negative_confident_wrong += 1;
+        }
+        scores.symbol_errors += errors.unwrap_or(0);
+        cat.canonical_exact += usize::from(exact_canonical);
+        cat.accepted += usize::from(accepted);
+        cat.confident_wrong += usize::from(confident_wrong);
+        let elapsed = o.map_or(0, |o| o.elapsed_nanos);
+        if o.is_some() {
+            latencies.push(elapsed);
+        }
+        let why = if accepted {
+            None
+        } else {
+            let w = o.and_then(|o| o.why.clone()).unwrap_or_else(|| {
+                if raw.is_some() { "CanonicalRefused".into() } else { "NoText".into() }
+            });
+            *scores.abstain_reasons.entry(w.clone()).or_default() += 1;
+            Some(w)
+        };
+        let checker_state = o.and_then(|o| o.checker_state.clone());
+        let checker_agree = match (&checker_state, exact_canonical) {
+            (Some(state), true) => Some(checker_agrees(case.oracle, state)),
+            _ => None,
+        };
+        match checker_agree {
+            Some(true) => scores.checker_agree += 1,
+            Some(false) => scores.checker_disagree += 1,
+            None => {}
+        }
+        results.push(CalcCaseResult {
+            name: case.name.into(),
+            category: case.category.into(),
+            render: render_label(case.render),
+            expected_latex: case.expected_latex.into(),
+            expected_canonical: case.expected_canonical.into(),
+            oracle: oracle_label(case.oracle).into(),
+            oracle_note: case.oracle_note.into(),
+            hard_negative: case.hard_negative,
+            raw,
+            canonical,
+            why,
+            min_p: o.and_then(|o| o.min_p),
+            elapsed_nanos: elapsed,
+            exact_raw,
+            exact_canonical,
+            accepted,
+            confident_wrong,
+            abstained,
+            symbol_errors: errors,
+            checker_state,
+            checker_agree,
+        });
+    }
+    scores.canonical_coverage = if scores.ink == 0 { 0.0 } else { scores.canonical_exact as f64 / scores.ink as f64 };
+    latencies.sort_unstable();
+    if !latencies.is_empty() {
+        scores.mean_latency_nanos = latencies.iter().sum::<u64>() / latencies.len() as u64;
+        scores.p50_latency_nanos = nanos_percentile(&latencies, 0.50);
+        scores.p95_latency_nanos = nanos_percentile(&latencies, 0.95);
+        scores.max_latency_nanos = *latencies.last().unwrap();
+    }
+    let gates = CalcGates {
+        coverage_min: QUAL_COVERAGE_MIN,
+        p95_max_nanos: QUAL_P95_MAX_NANOS,
+        coverage_pass: scores.canonical_coverage >= QUAL_COVERAGE_MIN,
+        hard_negative_pass: scores.hard_negative_confident_wrong == 0,
+        latency_pass: scores.p95_latency_nanos <= QUAL_P95_MAX_NANOS,
+        go: false,
+    };
+    let go = gates.coverage_pass && gates.hard_negative_pass && gates.latency_pass;
+    CalcReport {
+        reader: reader.into(),
+        bundle_digest_prefix: None,
+        runtime_version: None,
+        scores,
+        gates: CalcGates { go, ..gates },
+        results,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +1018,138 @@ mod tests {
         for key in ["\"exact_accuracy\"", "\"rejected\"", "\"calibration\"", "\"confident_wrong\"", "\"peak_memory_bytes\":null"] {
             assert!(json.contains(key), "{key} missing from {json}");
         }
+    }
+
+    fn state_label(state: &crate::check::LineState) -> &'static str {
+        use crate::check::LineState::*;
+        match state {
+            Premise => "premise",
+            Proven => "proven",
+            Wrong { .. } => "wrong",
+            Carried { .. } => "carried",
+            Recovered => "recovered",
+            Limit { .. } => "limit",
+            Derivative { .. } => "derivative",
+            Trig { .. } => "trig",
+            Unit => "unit",
+            Application => "application",
+            Integral { .. } => "integral",
+            Definite => "definite",
+            Improper { .. } => "improper",
+            Area => "area",
+            Series { .. } => "series",
+            Given => "given",
+            Discrete => "discrete",
+            Probability => "probability",
+            Stats => "stats",
+            Unsupported(_) => "unsupported",
+        }
+    }
+
+    #[test]
+    fn calc_cases_are_deterministic_single_lines() {
+        let cases = calc_i();
+        assert_eq!(cases.len(), 29);
+        assert_eq!(cases.iter().filter(|c| c.input.is_some()).count(), 26);
+        assert_eq!(cases.iter().filter(|c| matches!(c.render, Render::Cannot(_))).count(), 3);
+        assert_eq!(calc_i(), cases);
+        let mut fingerprints: Vec<u64> = Vec::new();
+        for case in &cases {
+            if let Some(input) = &case.input {
+                assert!(!input.pixels.is_empty(), "{}", case.name);
+                assert!(!input.strokes.is_empty(), "{}", case.name);
+                fingerprints.push(input.fingerprint);
+            }
+        }
+        fingerprints.sort_unstable();
+        fingerprints.dedup();
+        assert_eq!(fingerprints.len(), 26, "fingerprints must be unique");
+    }
+
+    #[test]
+    fn calc_linear_texts_use_only_supported_glyphs() {
+        // Mirrors the `lin(...)` calls in `calc_i`; keep the two in step.
+        let linear: &[(&str, &str)] = &[
+            ("alg-frac-slash", "x/2=3"),
+            ("alg-square", "x²=9"),
+            ("alg-minus-true", "5−3=2"),
+            ("alg-plus-false", "5+3=2"),
+            ("pre-ln", "ln(x)=1"),
+            ("pre-exp", "exp(x)=1"),
+            ("trig-sin-eq", "sin(x)=0"),
+            ("trig-cos-eq", "cos(x)=1"),
+            ("trig-ident-false", "sin(x)+cos(x)=1"),
+            ("der-prime", "f'(x)=2x"),
+        ];
+        let cases = calc_i();
+        assert_eq!(cases.iter().filter(|c| c.render == Render::Linear).count(), linear.len());
+        for (name, text) in linear {
+            assert!(cases.iter().any(|c| c.name == *name), "{name} missing");
+            for (c, strokes) in hand::write(text, 0.0, 0.0, 48.0, 5) {
+                assert!(!strokes.is_empty(), "{name}: glyph for {c:?} is unsupported");
+            }
+            assert!(hand::stroke_count(text) > 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn calc_expected_canonical_matches_translation() {
+        use crate::reader::TextFormat;
+        use crate::transcript::canonical;
+        for case in calc_i() {
+            assert_eq!(
+                canonical(TextFormat::Latex, case.expected_latex).as_deref(),
+                Some(case.expected_canonical),
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn calc_manual_oracles_match_checker_where_a_lane_judges() {
+        // Self-contained claims are judged on their own line. Plain
+        // equations and bare arithmetic are context (Premise) by design,
+        // so they are not asserted here; their oracles stay manual.
+        for case in calc_i() {
+            let want = match case.oracle {
+                Oracle::IdentityTrue | Oracle::ClaimTrue => Some(true),
+                Oracle::IdentityFalse | Oracle::ClaimFalse => Some(false),
+                _ => None,
+            };
+            let Some(want_proven) = want else { continue };
+            let derivation = crate::check::check(&[case.expected_canonical]);
+            let label = state_label(&derivation.lines[0]);
+            let proven = !matches!(label, "premise" | "wrong" | "unsupported" | "other");
+            assert_eq!(proven, want_proven, "{}: checker said {label}", case.name);
+        }
+    }
+
+    #[test]
+    fn calc_scoring_counts_coverage_abstention_and_latency() {
+        let cases = calc_i();
+        let ink: Vec<&CalcCase> = cases.iter().filter(|c| c.input.is_some()).take(3).collect();
+        let obs = vec![
+            CalcObs { name: ink[0].name.into(), raw: Some(ink[0].expected_latex.into()), canonical: Some(ink[0].expected_canonical.into()), why: None, min_p: Some(0.99), elapsed_nanos: 100, checker_state: Some("premise".into()) },
+            CalcObs { name: ink[1].name.into(), raw: Some("x^{2}=8".into()), canonical: None, why: Some("LowConfidence".into()), min_p: Some(0.5), elapsed_nanos: 200, checker_state: None },
+            CalcObs { name: ink[2].name.into(), raw: Some("x^{3}=9".into()), canonical: Some("x^(3)=9".into()), why: None, min_p: Some(0.97), elapsed_nanos: 400, checker_state: None },
+        ];
+        let report = score_calc("synthetic", &cases, &obs);
+        // Only the three observed ink cases can score; the rest abstain.
+        assert_eq!(report.scores.ink, 26);
+        assert_eq!(report.scores.cannot, 3);
+        assert_eq!(report.scores.canonical_exact, 1);
+        assert_eq!(report.scores.raw_exact, 1);
+        assert_eq!(report.scores.accepted, 2);
+        assert_eq!(report.scores.confident_wrong, 1);
+        assert_eq!(report.scores.symbol_errors, 1);
+        assert_eq!(report.scores.abstain_reasons.get("LowConfidence"), Some(&1));
+        assert_eq!(report.scores.p50_latency_nanos, 200);
+        assert_eq!(report.scores.p95_latency_nanos, 400);
+        assert_eq!(report.scores.max_latency_nanos, 400);
+        assert!(!report.gates.go);
+        assert_eq!(nanos_percentile(&[], 0.95), 0);
+        assert_eq!(nanos_percentile(&[10, 20, 30, 40], 0.95), 40);
+        assert_eq!(nanos_percentile(&[10, 20, 30, 40], 0.50), 20);
     }
 }
