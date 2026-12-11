@@ -140,8 +140,8 @@ impl Parser {
                     left = Expr::Div(Box::new(left), Box::new(right));
                 }
                 // Implicit multiplication only where it is unambiguous: 2x,
-                // 2(x+1), (x+1)(x-2), 2pi, 2sin(x). A number after a number
-                // stays invalid.
+                // 2(x+1), (x+1)(x-2), 2pi, 2sin(x), 2sqrt(x). A number after a
+                // number stays invalid.
                 _ if self.at_implicit_factor() => {
                     left = Expr::Mul(Box::new(left), Box::new(self.unary()?));
                 }
@@ -196,8 +196,10 @@ impl Parser {
     }
 
     /// An integer exponent stays polynomial; a written one with a variable
-    /// becomes `Exp`. Constant non-integer exponents keep being refused, as
-    /// they were before radicals and logarithms were added.
+    /// becomes `Exp`. A parenthesized constant exponent with denominator two
+    /// desugars through the principal square root; every other constant
+    /// non-integer exponent keeps being refused, as it was before radicals
+    /// and logarithms were added.
     pub(super) fn written_power(&mut self, base: Expr) -> Result<Expr, ParseError> {
         self.space();
         let start = self.at;
@@ -210,10 +212,13 @@ impl Parser {
                     Some('x' | '(') => self.primary()?,
                     _ => return Err(ParseError::NonIntegerPower),
                 };
-                if exponent.constant().is_some() {
-                    return Err(ParseError::NonIntegerPower);
+                match exponent.constant() {
+                    Some(value) if value.denom() == 1 || value.denom() == 2 => {
+                        half_power(base, value)
+                    }
+                    Some(_) => Err(ParseError::NonIntegerPower),
+                    None => Ok(Expr::Exp(Box::new(base), Box::new(exponent))),
                 }
-                Ok(Expr::Exp(Box::new(base), Box::new(exponent)))
             }
             Err(e) => Err(e),
         }
@@ -251,13 +256,40 @@ impl Parser {
                 arg: Box::new(self.call_arg()?),
             });
         }
+        if self.keyword("arcsin") {
+            return Ok(Expr::Asin(Box::new(self.call_arg()?)));
+        }
+        if self.keyword("arccos") {
+            return Ok(Expr::Acos(Box::new(self.call_arg()?)));
+        }
+        if self.keyword("arctan") {
+            return Ok(Expr::Atan(Box::new(self.call_arg()?)));
+        }
+        if self.keyword("asin") {
+            return Ok(Expr::Asin(Box::new(self.call_arg()?)));
+        }
+        if self.keyword("acos") {
+            return Ok(Expr::Acos(Box::new(self.call_arg()?)));
+        }
+        if self.keyword("atan") {
+            return Ok(Expr::Atan(Box::new(self.call_arg()?)));
+        }
         if self.keyword("sin") {
+            if self.inverse_marker() {
+                return Ok(Expr::Asin(Box::new(self.call_arg()?)));
+            }
             return Ok(Expr::Sin(Box::new(self.trig_arg()?)));
         }
         if self.keyword("cos") {
+            if self.inverse_marker() {
+                return Ok(Expr::Acos(Box::new(self.call_arg()?)));
+            }
             return Ok(Expr::Cos(Box::new(self.trig_arg()?)));
         }
         if self.keyword("tan") {
+            if self.inverse_marker() {
+                return Ok(Expr::Atan(Box::new(self.call_arg()?)));
+            }
             return Ok(Expr::Tan(Box::new(self.trig_arg()?)));
         }
         if self.keyword("sec") {
@@ -347,9 +379,33 @@ impl Parser {
     }
 
     pub(super) fn at_trig_name(&self) -> bool {
-        ["sin", "cos", "tan", "sec", "csc", "cot"]
-            .iter()
-            .any(|name| self.word_at(name))
+        [
+            "sin", "cos", "tan", "sec", "csc", "cot", "asin", "acos", "atan", "arcsin",
+            "arccos", "arctan",
+        ]
+        .iter()
+        .any(|name| self.word_at(name))
+    }
+
+    /// The inverse-function marker after a trigonometric name: `^-1`,
+    /// `^(-1)` or the superscript `⁻¹`. It only counts directly after the
+    /// name, so `sin(x)^-1` keeps its reciprocal reading in `power`.
+    pub(super) fn inverse_marker(&mut self) -> bool {
+        self.space();
+        let rest = &self.s[self.at..];
+        let width = if rest.starts_with(&['⁻', '¹']) {
+            2
+        } else if rest.starts_with(&['^', '-', '1']) || rest.starts_with(&['^', '−', '1']) {
+            3
+        } else if rest.starts_with(&['^', '(', '-', '1', ')'])
+            || rest.starts_with(&['^', '(', '−', '1', ')'])
+        {
+            5
+        } else {
+            return false;
+        };
+        self.at += width;
+        true
     }
 
     pub(super) fn at_pi(&self) -> bool {
@@ -368,6 +424,7 @@ impl Parser {
             || self.at_pi()
             || self.at_trig_name()
             || self.at_log_name()
+            || self.word_at("sqrt")
             || self.word_at("e")
     }
 
@@ -525,6 +582,43 @@ impl Parser {
         }
         i32::try_from(n).map_err(|_| ParseError::PowerTooLarge)
     }
+}
+
+/// Desugars a constant exponent with denominator one or two. An integer
+/// exponent stays an integer power with its usual domain; an odd half
+/// exponent is the matching integer power of the principal square root, so
+/// the written domain is exactly the square root's domain.
+pub(super) fn half_power(base: Expr, value: Rational) -> Result<Expr, ParseError> {
+    let (numer, denom) = (value.numer(), value.denom());
+    if denom == 1 {
+        let by = i32::try_from(numer).map_err(|_| ParseError::PowerTooLarge)?;
+        return Ok(Expr::Pow(Box::new(base), by));
+    }
+    let root = Expr::Sqrt(Box::new(base.clone()));
+    if numer == 1 {
+        return Ok(root);
+    }
+    if numer == -1 {
+        return Ok(Expr::Div(
+            Box::new(Expr::Number(Rational::ONE)),
+            Box::new(root),
+        ));
+    }
+    if numer > 1 {
+        let by = i32::try_from((numer - 1) / 2).map_err(|_| ParseError::PowerTooLarge)?;
+        return Ok(Expr::Mul(
+            Box::new(Expr::Pow(Box::new(base), by)),
+            Box::new(root),
+        ));
+    }
+    let by = i32::try_from((-numer - 1) / 2).map_err(|_| ParseError::PowerTooLarge)?;
+    Ok(Expr::Div(
+        Box::new(Expr::Number(Rational::ONE)),
+        Box::new(Expr::Mul(
+            Box::new(Expr::Pow(Box::new(base), by)),
+            Box::new(root),
+        )),
+    ))
 }
 
 pub(super) fn is_superscript(c: char) -> bool {
