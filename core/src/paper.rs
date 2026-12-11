@@ -503,9 +503,14 @@ impl App {
             leg(f.w, &mut |d| l.fill(rect(r - d, y, d, w), g));
         }
 
-        let tab = if printed { rect(r - 46.0, y, 46.0, 34.0) } else { rect(x, y, 54.0, 40.0) };
+        let tab = if printed {
+            let (w, h) = (46.0_f32.min(f.w), 34.0_f32.min(f.h));
+            rect(r - w, y, w, h)
+        } else {
+            rect(x, y, 54.0, 40.0)
+        };
         l.fill(tab, tone(mix(if printed { mix(black, PAPER, 0.25) } else { black }, good, close)));
-        let size = if printed { 17.0 } else { 20.0 };
+        let size = if printed { 17.0_f32.min(tab.h * 0.65) } else { 20.0 };
         l.text_mid(&mut self.scene.text, Face::SemiBold, size, tab.x + tab.w / 2.0, y + tab.h / 2.0 + size * 0.35, if close > 0.5 { PAPER } else { paper }, &number);
 
         if !scripted {
