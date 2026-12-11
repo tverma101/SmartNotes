@@ -2,7 +2,7 @@ use smartnotes::app::*;
 use smartnotes::check::LineState;
 use smartnotes::math::{
     ApplicationEvidence, Counterexample, DerivativeDomain, DerivativeEvidence, ExtremumKind,
-    Rational, TrigEvidence, TrigProof,
+    ProbabilityEvidence, Rational, TrigEvidence, TrigProof,
 };
 use smartnotes::model::{page_at, Body, Nib, State};
 use smartnotes::shapes::Shape;
@@ -818,6 +818,52 @@ fn wrong_trig_derivatives_report_exact_angle_evidence() {
 }
 
 #[test]
+fn typed_inverse_and_mixed_trig_claims_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "asin(1/2) = pi/6\n\
+         d/dx (x*sin(x)) = sin(x) + x*cos(x)\n\
+         d/dx (atan(x)) = 1/(1+x^2)\n\
+         int sin(x)^2 dx = x/2 - sin(2x)/4\n\
+         d/dx (sin(x)/x) = cos(x)/x\n\
+         asin(1/2) = pi/3",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert!(
+        matches!(states[0], Some(LineState::Trig { .. })),
+        "an inverse special value is green: {states:?}"
+    );
+    assert!(
+        matches!(states[1], Some(LineState::Derivative { domain: DerivativeDomain::AllReals })),
+        "a mixed product derivative is green: {states:?}"
+    );
+    assert!(
+        matches!(states[2], Some(LineState::Derivative { domain: DerivativeDomain::AllReals })),
+        "an inverse derivative is green: {states:?}"
+    );
+    assert!(
+        matches!(
+            states[3],
+            Some(LineState::Integral { family: false, .. })
+        ),
+        "a trig antiderivative is green: {states:?}"
+    );
+    assert!(
+        matches!(states[4], Some(LineState::Wrong { .. })),
+        "a wrong mixed derivative twin is red: {states:?}"
+    );
+    assert!(
+        matches!(states[5], Some(LineState::Wrong { .. })),
+        "a wrong inverse angle is red: {states:?}"
+    );
+}
+
+#[test]
 fn typed_bounded_trig_solution_sets_are_checked_exactly() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
@@ -1256,6 +1302,60 @@ fn typed_givens_stay_inside_their_own_text_box() {
         smartnotes::words::checks(&boxes[1]),
         [Some(LineState::Unsupported(
             smartnotes::math::StepError::UnknownGiven
+        ))]
+    );
+}
+
+#[test]
+fn typed_binomial_models_check_exact_probabilities_in_their_own_box() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "X ~ Binomial(10, 1/2)\n\
+         E[X] = np\n\
+         Var(X) = np(1-p)\n\
+         P(X = 2) = binom(n, 2)*p^2*(1-p)^(n-2)\n\
+         P(X <= 1) = 11/1024\n\
+         P(X = 2) = binom(n, 2)*p^8*(1-p)^2\n\
+         E[X] = n*q",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 700.0);
+    d.write("E[X] = 5");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let boxes = d.words();
+    assert_eq!(boxes.len(), 2);
+    let first = smartnotes::words::checks(&boxes[0]);
+    assert_eq!(first[0], None);
+    assert_eq!(first[1], Some(LineState::Probability));
+    assert_eq!(first[2], Some(LineState::Probability));
+    assert_eq!(first[3], Some(LineState::Probability));
+    assert_eq!(first[4], Some(LineState::Probability));
+    let Some(LineState::Wrong { counterexample }) = &first[5] else {
+        panic!("swapped powers must be red with formula evidence: {first:?}");
+    };
+    assert!(matches!(
+        counterexample.probability_evidence(),
+        Some(ProbabilityEvidence::Formula { .. })
+    ));
+    let Some(LineState::Wrong { counterexample }) = &first[6] else {
+        panic!("a coincidental wrong mean formula must be red: {first:?}");
+    };
+    assert_eq!(
+        counterexample.probability_evidence(),
+        Some(&ProbabilityEvidence::Formula {
+            expected: "np".to_string(),
+            claimed: "n*q".to_string(),
+        })
+    );
+    // The second box has no model, so its claim must stay grey.
+    assert_eq!(
+        smartnotes::words::checks(&boxes[1]),
+        [Some(LineState::Unsupported(
+            smartnotes::math::StepError::UnknownProbability
         ))]
     );
 }

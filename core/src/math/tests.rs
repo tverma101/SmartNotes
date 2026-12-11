@@ -754,10 +754,17 @@ fn half_power_equations_use_principal_square_roots() {
         check_step("x^(1/3)=2", "x=8"),
         Step::Unsupported(StepError::Parse(ParseError::NonIntegerPower))
     ));
+    // The radical derivative lane reads a half power as a square root, so
+    // the principal-root derivative is exact on its open domain `x > 0`.
     assert_eq!(
         derivative_claim("d/dx (x^(1/2)) = 1/(2sqrt(x))"),
-        Err(StepError::UnsupportedDerivative)
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::Unlisted
+        })
     );
+    // A missing factor of 2 is never green. No exact witness is found
+    // for it, so it stays grey rather than red.
+    assert!(!derivative_claim("d/dx (x^(1/2)) = 1/sqrt(x)").is_ok_and(|c| c.holds()));
 }
 
 #[test]
@@ -1459,19 +1466,334 @@ fn wrong_trig_derivatives_report_exact_angle_and_domain_evidence() {
 }
 
 #[test]
+fn mixed_trig_derivatives_follow_exact_product_and_quotient_rules() {
+    let right = |line: &str, domain: DerivativeDomain| {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right { domain }),
+            "{line}"
+        );
+    };
+    right(
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x)",
+        DerivativeDomain::AllReals,
+    );
+    right(
+        "d/dx (sin(x)/x) = (x*cos(x)-sin(x))/x^2",
+        DerivativeDomain::Unlisted,
+    );
+    right("d/dx (sin(x) + x) = cos(x) + 1", DerivativeDomain::AllReals);
+    right(
+        "d/dx (x^2*sin(x)) = 2x*sin(x) + x^2*cos(x)",
+        DerivativeDomain::AllReals,
+    );
+    right(
+        "d/dx (sin(x)/x^2) = (x^2*cos(x)-2*x*sin(x))/x^4",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (x*sin(2x)) = sin(2x) + 2x*cos(2x)",
+        DerivativeDomain::AllReals,
+    );
+    right("d/dx (atan(x)) = 1/(1+x^2)", DerivativeDomain::AllReals);
+    right("d/dx (atan(2x)) = 2/(1+4x^2)", DerivativeDomain::AllReals);
+    right(
+        "d/dx (asin(x)) = 1/sqrt(1-x^2)",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (acos(x)) = -1/sqrt(1-x^2)",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (asin(2x)) = 2/sqrt(1-4x^2)",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (x*atan(x)) = atan(x) + x/(1+x^2)",
+        DerivativeDomain::AllReals,
+    );
+    right(
+        "d/dx (sqrt(x)) = 1/(2sqrt(x))",
+        DerivativeDomain::Unlisted,
+    );
+}
+
+#[test]
+fn wrong_mixed_trig_derivatives_report_exact_evidence_or_stay_grey() {
+    match derivative_claim("d/dx (x*sin(x)) = cos(x)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(*actual, Algebraic::ZERO);
+            assert_eq!(*claimed, Algebraic::ONE);
+        }
+        other => panic!("expected an exact mixed witness at zero: {other:?}"),
+    }
+    match derivative_claim("d/dx (sin(x)/x) = cos(x)/x") {
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::MixedTrigValue { at, .. },
+        }) => assert_eq!(at.turns(), Rational::new(1, 6).unwrap()),
+        other => panic!("expected an exact special-angle witness: {other:?}"),
+    }
+    assert!(matches!(
+        derivative_claim("d/dx (atan(x)) = 1/(1+x)"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::MixedTrigValue { .. }
+        })
+    ));
+    match derivative_claim("d/dx (asin(x)) = 1/sqrt(x^2-1)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Domain { at },
+        }) => assert_eq!(at, Rational::ZERO),
+        other => panic!("expected a domain witness at zero: {other:?}"),
+    }
+    match derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0/x") {
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Domain { at },
+        }) => assert_eq!(at, Rational::ZERO),
+        other => panic!("expected a narrower-domain witness: {other:?}"),
+    }
+    // No exact witness exists in the bounded set, so the line stays grey
+    // even though the symbolic forms differ.
+    assert_eq!(
+        derivative_claim("d/dx (x*atan(x)) = x/(1+x^2)"),
+        Err(StepError::UnprovenTrig)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (e^x*sin(x)) = e^x*sin(x) + e^x*cos(x)"),
+        Err(StepError::UnsupportedDerivative)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (sin(x°)) = cos(x°)"),
+        Err(StepError::UnsupportedDerivative)
+    );
+}
+
+#[test]
+fn undefined_constant_inverse_trig_terms_never_turn_green() {
+    // `asin(2)` has no real value; a zero factor must not erase it.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2)",
+        "d/dx (sqrt(x)) = 1/(2sqrt(x)) + 0*asin(2)",
+        "d/dx (asin(2)) = 0",
+        "d/dx (x*sin(x) + 0*acos(-3/2)) = sin(x) + x*cos(x)",
+        // Constants reached only after cancellation: the decision is made
+        // on the normalized argument, not the written expression.
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin((x+2)-x)",
+        "d/dx (asin((x+2)-x)) = 0",
+        "d/dx (x*sin(x) + 0*asin((x+2)-x)) = sin(x) + x*cos(x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*acos((x-2)-x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(((x+2)-x)^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(0*x+2)",
+        "d/dx (asin((x+2)-x)^0) = 0",
+    ] {
+        assert!(derivative_claim(line).is_err(), "{line}");
+    }
+    assert!(integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*asin(2)").is_err());
+    assert!(
+        integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*asin((x+2)-x)").is_err()
+    );
+    // Constants inside [-1, 1] are still defined.
+    assert_eq!(
+        derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(1/2)"),
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::AllReals
+        })
+    );
+}
+
+#[test]
+fn always_undefined_radicands_never_turn_green() {
+    // A radicand that is never positive has no open domain, so the atom is
+    // refused at construction on either side, behind any factor.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*acos(2+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(-2-x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2*(2+x^2)/(1+x^2))",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2+x^2)^2",
+        "d/dx (x*sin(x) + 0*asin(2+x^2)) = sin(x) + x*cos(x)",
+        "d/dx (asin(2+x^2)) = 2*x/sqrt(1-(2+x^2)^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*sqrt(-1-x^2)",
+        "d/dx (x*sin(x) + 0*sqrt(-1-x^2)) = sin(x) + x*cos(x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*sqrt(-(x^2)-1)",
+        "d/dx (0*sqrt(-(x-1)^2)) = 0",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*acos(1+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(x^2+1)/1",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(1+x^2/(x^2+1))",
+        // Each side is defined somewhere, but their domains never overlap
+        // on an open interval.
+        "d/dx (0*asin(x) + 0*sqrt(x-2)) = 0",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(x) + 0*sqrt(x-2)",
+    ] {
+        assert!(derivative_claim(line).is_err(), "{line}");
+    }
+    assert!(
+        integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*asin(2+x^2)").is_err()
+    );
+    assert!(
+        integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*sqrt(-1-x^2)").is_err()
+    );
+    assert!(integral_claim("int asin(2+x^2) dx = 0").is_err());
+    // Positive controls stay green: the radicand is positive on an open
+    // interval, and `atan` is defined wherever its argument is.
+    for (line, domain) in [
+        (
+            "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(x^2/(1+x^2))",
+            DerivativeDomain::AllReals,
+        ),
+        (
+            "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*sqrt(1+x^2)",
+            DerivativeDomain::AllReals,
+        ),
+        (
+            "d/dx (sqrt(1+x^2)) = x/sqrt(1+x^2)",
+            DerivativeDomain::Unlisted,
+        ),
+        (
+            "d/dx (atan(2+x^2)) = 2*x/(1+(2+x^2)^2)",
+            DerivativeDomain::AllReals,
+        ),
+        (
+            "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*atan(2+x^2)",
+            DerivativeDomain::AllReals,
+        ),
+        ("d/dx (asin(x)) = 1/sqrt(1-x^2)", DerivativeDomain::Unlisted),
+        (
+            "d/dx (0*asin(x) + 0*sqrt(1-x)) = 0",
+            DerivativeDomain::Unlisted,
+        ),
+    ] {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right { domain }),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn red_witnesses_never_cite_undefined_zero_coefficient_atoms() {
+    // The claimed side is undefined at `x = 0`, so the evidence is a domain
+    // point there, never an invented value at `x = 0`.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*asin(2+x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*sqrt(x-1)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + sin(x) + 0*asin(2+x)",
+    ] {
+        match derivative_claim(line) {
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::Domain { at },
+            }) => assert_eq!(at, Rational::ZERO, "{line}"),
+            other => panic!("expected a domain witness at zero: {line}: {other:?}"),
+        }
+    }
+    // Everywhere-undefined atoms are refused outright, never red either.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*asin(2+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*sqrt(-1-x^2)",
+    ] {
+        assert!(derivative_claim(line).is_err(), "{line}");
+    }
+    // A zero-coefficient atom that is defined at the witness still allows
+    // an exact value witness there.
+    match derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*asin(x)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(*actual, Algebraic::ZERO);
+            assert_eq!(*claimed, Algebraic::ONE);
+        }
+        other => panic!("expected an exact value witness at zero: {other:?}"),
+    }
+}
+
+#[test]
+fn inverse_trig_notation_is_unambiguous_in_the_parser() {
+    assert_eq!(
+        parse("sin(x)^-1"),
+        Ok(Expr::Pow(
+            Box::new(Expr::Sin(Box::new(Expr::X))),
+            -1
+        ))
+    );
+    assert_eq!(parse("sin^-1(x)"), Ok(Expr::Asin(Box::new(Expr::X))));
+    assert_eq!(parse("sin⁻¹(x)"), Ok(Expr::Asin(Box::new(Expr::X))));
+    assert_eq!(parse("asin(x)"), Ok(Expr::Asin(Box::new(Expr::X))));
+    assert_eq!(parse("acos(x)"), Ok(Expr::Acos(Box::new(Expr::X))));
+    assert_eq!(parse("arctan(x)"), Ok(Expr::Atan(Box::new(Expr::X))));
+    assert!(is_trig_claim("asin(1/2) = pi/6"));
+    assert!(is_trig_claim("sin⁻¹(1/2) = pi/6"));
+}
+
+#[test]
+fn inverse_trig_values_are_exact_at_special_angles_only() {
+    let angle = |line: &str, turns: Rational| match trig_claim(line) {
+        Ok(TrigCheck::Right(TrigProof::Angle(at))) => assert_eq!(at.turns(), turns, "{line}"),
+        other => panic!("expected an exact inverse angle: {line}: {other:?}"),
+    };
+    angle("asin(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("acos(1/2) = pi/3", Rational::new(1, 3).unwrap());
+    angle("atan(1) = pi/4", Rational::new(1, 4).unwrap());
+    angle("asin(sqrt(3)/2) = pi/3", Rational::new(1, 3).unwrap());
+    angle("acos(0) = pi/2", Rational::new(1, 2).unwrap());
+    angle("asin(-1/2) = -pi/6", Rational::new(-1, 6).unwrap());
+    angle("sin^-1(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("sin⁻¹(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("arcsin(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("atan(0) = 0", Rational::ZERO);
+    match trig_claim("asin(1/2) = pi/3") {
+        Ok(TrigCheck::Wrong {
+            evidence:
+                TrigEvidence::Angle {
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(actual.turns(), Rational::new(1, 6).unwrap());
+            assert_eq!(claimed.turns(), Rational::new(1, 3).unwrap());
+        }
+        other => panic!("expected a wrong exact angle: {other:?}"),
+    }
+    // Non-special values, undefined inputs and a bare radian amount have no
+    // exact proof either way, so they stay grey rather than turning red.
+    for line in [
+        "asin(1/3) = pi/6",
+        "asin(2) = pi/2",
+        "acos(2) = 0",
+        "atan(2) = pi/3",
+        "asin(1/2) = 30",
+        "asin(1/2) = 1/2",
+    ] {
+        assert_eq!(
+            trig_claim(line),
+            Err(StepError::UnsupportedTrig),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn unsupported_derivative_forms_stay_grey() {
     assert_eq!(
         derivative_claim("d/dx (sin(x^2)) = 2*x*cos(x^2)"),
         Err(StepError::UnsupportedDerivative)
     );
-    assert_eq!(
-        derivative_claim("d/dx (sin(x) + x) = cos(x) + 1"),
-        Err(StepError::UnsupportedDerivative)
-    );
-    assert_eq!(
-        derivative_claim("d/dx (sqrt(x)) = 1/(2sqrt(x))"),
-        Err(StepError::UnsupportedDerivative)
-    );
+    // `sin(x) + x` and `sqrt(x)` are proved by the mixed lane now; see
+    // `mixed_trig_derivatives_follow_exact_product_and_quotient_rules`.
     assert!(matches!(
         derivative_claim("d/dx (2^x) = 2^x"),
         Ok(DerivativeCheck::Wrong {
@@ -2500,6 +2822,419 @@ fn givens_refuse_conflicts_cycles_malformed_and_inexact_definitions() {
 }
 
 #[test]
+fn probability_models_check_moments_exactly() {
+    let bernoulli = ProbabilityScope::new(&["B ~ Bernoulli(1/3)"]);
+    assert_eq!(bernoulli.check("E[B] = 1/3"), Ok(ProbabilityCheck::Right));
+    assert_eq!(bernoulli.check("E[B] = p"), Ok(ProbabilityCheck::Right));
+    assert_eq!(
+        bernoulli.check("E[B] = 2/3"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::new(1, 3).unwrap(),
+                claimed: Rational::new(2, 3).unwrap(),
+            }
+        })
+    );
+    for formula in ["Var(B) = p*(1-p)", "Var(B) = p*q", "Var(B) = p - p^2"] {
+        assert_eq!(bernoulli.check(formula), Ok(ProbabilityCheck::Right), "{formula}");
+    }
+    assert_eq!(
+        bernoulli.check("Var(B) = 1/3"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::new(2, 9).unwrap(),
+                claimed: Rational::new(1, 3).unwrap(),
+            }
+        })
+    );
+    // Bernoulli has no trial count, so an `n` formula is unreadable here.
+    assert_eq!(
+        bernoulli.check("E[B] = n*p"),
+        Err(StepError::UnsupportedProbability)
+    );
+
+    let binomial = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    assert_eq!(binomial.check("E[X] = 5"), Ok(ProbabilityCheck::Right));
+    assert_eq!(binomial.check("E(X) = np"), Ok(ProbabilityCheck::Right));
+    assert_eq!(binomial.check("Var(X) = 5/2"), Ok(ProbabilityCheck::Right));
+    for formula in ["Var(X) = npq", "Var(X) = np(1-p)", "Var(X) = np - np^2"] {
+        assert_eq!(binomial.check(formula), Ok(ProbabilityCheck::Right), "{formula}");
+    }
+    // At p = 1/2 the wrong formula `n*q` has the same value as the mean,
+    // but as a formula in p it is not the mean: exact formula evidence.
+    assert_eq!(
+        binomial.check("E[X] = n*q"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Formula {
+                expected: "np".to_string(),
+                claimed: "n*q".to_string(),
+            }
+        })
+    );
+    assert!(matches!(
+        binomial.check("Var(X) = pq"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values { .. }
+        })
+    ));
+    // A percent probability is still an exact rational.
+    let percent = ProbabilityScope::new(&["X ~ Binomial(4, 50%)"]);
+    assert_eq!(percent.check("E[X] = 2"), Ok(ProbabilityCheck::Right));
+}
+
+#[test]
+fn probability_models_check_mass_and_cumulative_events_exactly() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    for line in [
+        "P(X = 2) = 45/1024",
+        "P(X = 2) = binom(10, 2)*(1/2)^2*(1/2)^8",
+        "P(X = 2) = binom(n, 2)*p^2*(1-p)^(n-2)",
+        "P(X <= 1) = 11/1024",
+        "P(X < 1) = 1/1024",
+        "P(X >= 9) = 11/1024",
+        "P(X > 9) = 1/1024",
+        "P(X >= 1) = 1023/1024",
+        "P(X >= 1) = 1 - P(X = 0)",
+        "P(X <= 8) = 1 - P(X >= 9)",
+        "P(X <= 1) = binom(n, 0)*(1-p)^n + binom(n, 1)*p*(1-p)^(n-1)",
+        "P(X = 11) = 0",
+        "P(X < 0) = 0",
+        "P(X >= 0) = 1",
+    ] {
+        assert_eq!(scope.check(line), Ok(ProbabilityCheck::Right), "{line}");
+    }
+    assert_eq!(
+        scope.check("P(X = 2) = binom(10, 3)*(1/2)^2*(1/2)^8"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::new(45, 1024).unwrap(),
+                claimed: Rational::new(15, 128).unwrap(),
+            }
+        })
+    );
+    assert_eq!(
+        scope.check("P(X <= 1) = 5/512"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::new(11, 1024).unwrap(),
+                claimed: Rational::new(5, 512).unwrap(),
+            }
+        })
+    );
+    // Swapped powers agree numerically at p = 1/2 but are the wrong mass
+    // formula in p, so the exact formula evidence makes the line red.
+    assert!(matches!(
+        scope.check("P(X = 2) = binom(n, 2)*p^8*(1-p)^2"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Formula { .. }
+        })
+    ));
+    assert!(matches!(
+        scope.check("P(X <= 1) = binom(n, 0)*p^n + binom(n, 1)*(1-p)*p^(n-1)"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Formula { .. }
+        })
+    ));
+
+    let bernoulli = ProbabilityScope::new(&["B ~ Bernoulli(1/2)"]);
+    assert_eq!(bernoulli.check("P(B = 1) = p"), Ok(ProbabilityCheck::Right));
+    assert_eq!(bernoulli.check("P(B = 0) = 1-p"), Ok(ProbabilityCheck::Right));
+    assert_eq!(bernoulli.check("P(B >= 1) = p"), Ok(ProbabilityCheck::Right));
+    assert!(matches!(
+        bernoulli.check("P(B = 1) = q"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Formula { .. }
+        })
+    ));
+}
+
+#[test]
+fn probability_edges_zero_and_one_are_exact() {
+    let zero = ProbabilityScope::new(&["X ~ Binomial(5, 0)"]);
+    for line in ["E[X] = 0", "Var(X) = 0", "P(X = 0) = 1", "P(X >= 1) = 0"] {
+        assert_eq!(zero.check(line), Ok(ProbabilityCheck::Right), "{line}");
+    }
+    assert!(matches!(
+        zero.check("P(X = 0) = 0"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual,
+                claimed
+            }
+        }) if actual == Rational::ONE && claimed == Rational::ZERO
+    ));
+
+    let one = ProbabilityScope::new(&["X ~ Binomial(5, 1)"]);
+    for line in ["E[X] = 5", "Var(X) = 0", "P(X = 5) = 1", "P(X < 5) = 0"] {
+        assert_eq!(one.check(line), Ok(ProbabilityCheck::Right), "{line}");
+    }
+}
+
+#[test]
+fn probability_scope_refuses_conflicts_missing_and_unreadable_models() {
+    let conflict = ProbabilityScope::new(&[
+        "X ~ Binomial(10, 1/2)",
+        "X ~ Binomial(9, 1/2)",
+    ]);
+    assert_eq!(conflict.model_error(0), Some(StepError::ConflictingProbability));
+    assert_eq!(conflict.model_error(1), Some(StepError::ConflictingProbability));
+    assert_eq!(
+        conflict.check("E[X] = 5"),
+        Err(StepError::ConflictingProbability)
+    );
+
+    // Repeating the identical model is not a conflict, and a model may be
+    // written after its use in the same box.
+    let repeated = ProbabilityScope::new(&[
+        "E[X] = 5",
+        "X ~ Binomial(10, 1/2)",
+        "X ~ Binomial(10, 1/2)",
+    ]);
+    assert_eq!(repeated.model_error(1), None);
+    assert_eq!(repeated.model_error(2), None);
+    assert_eq!(repeated.check("E[X] = 5"), Ok(ProbabilityCheck::Right));
+
+    // A proposed answer never becomes a model.
+    let answers = ProbabilityScope::new(&["E[X] = 5"]);
+    assert!(!answers.is_model(0));
+    assert_eq!(answers.check("E[X] = 5"), Err(StepError::UnknownProbability));
+    assert_eq!(
+        ProbabilityScope::default().check("P(X = 2) = 1/2"),
+        Err(StepError::UnknownProbability)
+    );
+
+    for (line, error) in [
+        ("X ~ Binomial(10, 3/2)", StepError::ProbabilityRange),
+        ("X ~ Binomial(5/2, 1/2)", StepError::ProbabilityRange),
+        ("X ~ Binomial(-1, 1/2)", StepError::ProbabilityRange),
+        ("X ~ Binomial(65, 1/2)", StepError::ProbabilityRange),
+        ("X ~ Binomial(10)", StepError::ProbabilityForm),
+        ("X ~ Bernoulli(1/2, 1/3)", StepError::ProbabilityForm),
+        ("X ~ Binomial(10, y)", StepError::UnsupportedProbability),
+    ] {
+        let scope = ProbabilityScope::new(&[line]);
+        assert!(scope.is_model(0), "{line}");
+        assert_eq!(scope.model_error(0), Some(error), "{line}");
+        assert_eq!(scope.check("E[X] = 5"), Err(error), "{line}");
+    }
+}
+
+#[test]
+fn probability_claims_refuse_unreadable_expressions_and_overflow_stays_grey() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    for line in [
+        "P(X = 2) = p^",
+        "E[X] = z + 1",
+        "P(X = 3/2) = 1/2",
+        "P(X = 2) = binom(10, 12)",
+    ] {
+        assert_eq!(
+            scope.check(line),
+            Err(StepError::UnsupportedProbability),
+            "{line}"
+        );
+    }
+    // A claim about a variable with no model in this box is unknown here.
+    assert_eq!(
+        scope.check("P(Y = 2) = 1/2"),
+        Err(StepError::UnknownProbability)
+    );
+    assert_eq!(
+        scope.check("P(X = 2) = 45/1024 = 1/2"),
+        Err(StepError::ProbabilityForm)
+    );
+    assert_eq!(
+        scope.check("P(X = 2) = binom(200, 100)*(1/2)^2*(1/2)^8"),
+        Err(StepError::Overflow)
+    );
+    let steep = ProbabilityScope::new(&["X ~ Binomial(64, 63/64)"]);
+    assert_eq!(steep.model_error(0), None);
+    assert_eq!(steep.check("P(X = 64) = 1/2"), Err(StepError::Overflow));
+
+    assert!(is_probability_model_line("X ~ Binomial(10, 1/2)"));
+    assert!(is_probability_model_line("B ~ Bernoulli(1/3)"));
+    assert!(!is_probability_model_line("X ~ Normal(0, 1)"));
+    assert!(!is_probability_model_line("E[X] = 5"));
+    assert!(is_probability_claim("E[X] = 5"));
+    assert!(is_probability_claim("Var(X) = npq"));
+    assert!(is_probability_claim("P(X <= 2) = 11/1024"));
+    assert!(is_probability_claim("P(X = 2) ="));
+    assert!(!is_probability_claim("f(2) = 5"));
+    assert!(!is_probability_claim("x = 2"));
+}
+
+#[test]
+fn probability_rhs_digits_never_fuse_across_tokens() {
+    // A binom coefficient is its own factor: `2binom(5, 0)` is two, not
+    // twenty-one, and the red evidence names the exact claimed value.
+    let twenty_one = ProbabilityScope::new(&["X ~ Binomial(21, 1)"]);
+    assert_eq!(
+        twenty_one.check("E[X] = 2binom(5,0)"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::from_int(21),
+                claimed: Rational::from_int(2),
+            }
+        })
+    );
+    let twenty = ProbabilityScope::new(&["X ~ Binomial(20, 1)"]);
+    assert_eq!(twenty.check("E[X] = 2binom(5,2)"), Ok(ProbabilityCheck::Right));
+    // The same boundary after an exponent: `2^1binom(2, 1)` is four.
+    let four = ProbabilityScope::new(&["X ~ Binomial(4, 1)"]);
+    assert_eq!(four.check("E[X] = 2^1binom(2,1)"), Ok(ProbabilityCheck::Right));
+
+    // Digits separated by a space are two numbers with no operator, which
+    // the shared parser refuses: grey, never one fused number.
+    let half = ProbabilityScope::new(&["X ~ Binomial(20, 1/2)"]);
+    assert_eq!(half.check("E[X] = 1 0"), Err(StepError::UnsupportedProbability));
+    let three = ProbabilityScope::new(&["X ~ Binomial(3, 1/2)"]);
+    assert_eq!(three.check("E[X] = 1 .5"), Err(StepError::UnsupportedProbability));
+    let two = ProbabilityScope::new(&["X ~ Binomial(2, 1/2)"]);
+    assert_eq!(
+        two.check("P(X = 1) = (1/2)^1 0"),
+        Err(StepError::UnsupportedProbability)
+    );
+}
+
+#[test]
+fn probability_deep_nesting_is_refused_without_a_crash() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    let mut nested = "P(X = 0)".to_string();
+    for _ in 0..3000 {
+        nested = format!("P(X = {nested})");
+    }
+    let claim = format!("P(X = 2) = {nested}");
+    assert_eq!(scope.check(&claim), Err(StepError::UnsupportedProbability));
+}
+
+#[test]
+fn probability_undefined_forms_and_symbolic_bounds_stay_grey() {
+    // `0^0` has no value, even where the model makes it look like `1`.
+    let never = ProbabilityScope::new(&["X ~ Binomial(5, 0)"]);
+    assert_eq!(never.check("P(X = 0) = 0^0"), Err(StepError::Undefined));
+    assert_eq!(never.check("E[X] = 0^0"), Err(StepError::Undefined));
+    assert_eq!(never.check("P(X = 0) = 1"), Ok(ProbabilityCheck::Right));
+    let always = ProbabilityScope::new(&["X ~ Binomial(5, 1)"]);
+    assert_eq!(always.check("P(X = 5) = (1-1)^0"), Err(StepError::Undefined));
+    assert!(always.check("P(X = 5) = 1/(1-1)").is_err());
+    let sure = ProbabilityScope::new(&["B ~ Bernoulli(1)"]);
+    assert_eq!(sure.check("E[B] = 0^0"), Err(StepError::Undefined));
+    // An event bound is an exact count, never `p`, `q` or a nested event.
+    let half = ProbabilityScope::new(&["X ~ Binomial(4, 1/2)"]);
+    assert_eq!(half.check("P(X = 2) = 3/8"), Ok(ProbabilityCheck::Right));
+    for line in ["P(X = np) = 3/8", "P(X = 4q) = 3/8", "P(X = 32P(X = 4)) = 1/16"] {
+        assert_eq!(
+            half.check(line),
+            Err(StepError::UnsupportedProbability),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn probability_long_flat_sides_stay_grey_without_a_crash() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(64, 1)"]);
+    let short = format!("E[X] = {}", vec!["1"; 64].join("+"));
+    assert_eq!(scope.check(&short), Ok(ProbabilityCheck::Right));
+    for terms in [2_000, 100_000] {
+        let long = format!("E[X] = {}", vec!["1"; terms].join("+"));
+        assert_eq!(
+            scope.check(&long),
+            Err(StepError::UnsupportedProbability),
+            "{terms} terms"
+        );
+    }
+}
+
+#[test]
+fn probability_p_hidden_in_exponent_or_binom_arg_stays_grey() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    // Both claims equal the mean numerically at p = 1/2, but their `p` is
+    // inside an exponent or a binom argument, so no formula proof exists:
+    // grey, never a numeric-only green.
+    for line in ["E[X] = (1/2)^(2p-1)*5", "E[X] = binom(5,2p)"] {
+        assert_eq!(
+            scope.check(line),
+            Err(StepError::UnsupportedProbability),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn probability_bracket_mismatches_are_refused() {
+    let mismatched = ProbabilityScope::new(&["X ~ Binomial(10, 1/2]"]);
+    assert!(mismatched.is_model(0));
+    assert_eq!(mismatched.model_error(0), Some(StepError::ProbabilityForm));
+    assert_eq!(mismatched.check("E[X] = 5"), Err(StepError::ProbabilityForm));
+
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    for line in [
+        "P(X = 2) = binom(10, 2]*(1/2)^2*(1/2)^8",
+        "P(X = 2) = [45/1024]",
+    ] {
+        assert_eq!(
+            scope.check(line),
+            Err(StepError::UnsupportedProbability),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn probability_zero_trials_and_refused_forms_are_exact() {
+    let zero = ProbabilityScope::new(&["X ~ Binomial(0, 1/2)"]);
+    for line in ["E[X] = 0", "Var(X) = 0", "P(X = 0) = 1", "P(X >= 1) = 0"] {
+        assert_eq!(zero.check(line), Ok(ProbabilityCheck::Right), "{line}");
+    }
+    assert!(matches!(
+        zero.check("P(X = 0) = 0"),
+        Ok(ProbabilityCheck::Wrong { .. })
+    ));
+
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    // `C(n, k)` notation is not claimed: grey rather than guessed.
+    assert_eq!(
+        scope.check("P(X = 2) = C(n, 2)*p^2*(1-p)^(n-2)"),
+        Err(StepError::UnsupportedProbability)
+    );
+    // Symbolic mass beyond the degree-16 comparison cap stays grey; the
+    // numeric claim at the same `n` is still exact.
+    let wide = ProbabilityScope::new(&["X ~ Binomial(20, 1/2)"]);
+    assert_eq!(
+        wide.check("P(X = 2) = binom(n, 2)*p^2*(1-p)^(n-2)"),
+        Err(StepError::UnsupportedProbability)
+    );
+    assert_eq!(
+        wide.check("P(X = 2) = 95/524288"),
+        Ok(ProbabilityCheck::Right)
+    );
+}
+
+#[test]
+fn handwritten_probability_lines_stay_grey() {
+    // The reader path has no probability lane in this slice: transcripts
+    // are never marked right or wrong here, only grey.
+    let outcome = crate::check::check(&["X ~ Binomial(10, 1/2)", "E[X] = 5"]);
+    for state in &outcome.lines {
+        assert!(
+            matches!(
+                state,
+                crate::check::LineState::Unsupported(_) | crate::check::LineState::Premise
+            ),
+            "{state:?}"
+        );
+        assert!(!matches!(
+            state,
+            crate::check::LineState::Proven
+                | crate::check::LineState::Recovered
+                | crate::check::LineState::Wrong { .. }
+                | crate::check::LineState::Probability
+        ));
+    }
+}
+
+#[test]
 fn rational_inequalities_exclude_written_denominator_zeros() {
     // The cancelled factor still leaves a hole at x = 1, so the true set is
     // (-1, 1) union (1, infinity), not every x > -1.
@@ -2777,15 +3512,75 @@ fn antiderivatives_are_checked_by_exact_differentiation() {
             evidence: IntegralEvidence::Antiderivative(_)
         })
     ));
-    // Forms outside the derivative lane stay grey, never red.
-    assert_eq!(
-        integral_claim("int sqrt(x) dx = x"),
-        Err(StepError::UnsupportedIntegral)
-    );
+    // The mixed lane proves this one false at `x = 0`: the derivative of
+    // the claimed `x` is 1 there, while `sqrt(0)` is 0.
+    match integral_claim("int sqrt(x) dx = x") {
+        Ok(IntegralCheck::Wrong {
+            evidence:
+                IntegralEvidence::Antiderivative(DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                }),
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(*actual, Algebraic::ONE);
+            assert_eq!(*claimed, Algebraic::ZERO);
+        }
+        other => panic!("expected exact sqrt evidence: {other:?}"),
+    }
     assert_eq!(
         integral_claim("int x^2 dx ="),
         Err(StepError::IntegralForm)
     );
+}
+
+#[test]
+fn mixed_antiderivatives_are_checked_by_exact_differentiation() {
+    for line in [
+        "int sin(x)^2 dx = x/2 - sin(2x)/4",
+        "int cos(x)^2 dx = x/2 + sin(2x)/4",
+        "int x*sin(x) dx = sin(x) - x*cos(x)",
+        "int 1/(1+x^2) dx = atan(x)",
+        "int 1/sqrt(1-x^2) dx = asin(x)",
+    ] {
+        assert!(
+            matches!(
+                integral_claim(line),
+                Ok(IntegralCheck::Antiderivative { family: false, .. })
+            ),
+            "{line}"
+        );
+    }
+    assert!(matches!(
+        integral_claim("int sin(x)^2 dx = x/2 - sin(2x)/4 + C"),
+        Ok(IntegralCheck::Antiderivative { family: true, .. })
+    ));
+    // A planted coefficient error is red with the exact angle evidence.
+    match integral_claim("int sin(x)^2 dx = x/2 - sin(2x)/3") {
+        Ok(IntegralCheck::Wrong {
+            evidence:
+                IntegralEvidence::Antiderivative(DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                }),
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(
+                *actual,
+                Algebraic::from_rat(Rational::new(-1, 6).unwrap())
+            );
+            assert_eq!(*claimed, Algebraic::ZERO);
+        }
+        other => panic!("expected exact antiderivative evidence: {other:?}"),
+    }
+    assert!(matches!(
+        integral_claim("int x*sin(x) dx = -cos(x)"),
+        Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::Antiderivative(_)
+        })
+    ));
 }
 
 #[test]

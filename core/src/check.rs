@@ -66,6 +66,9 @@ pub enum LineState {
     /// A claim that uses a function defined by `given` in this typed box was
     /// proven exactly. Givens never cross boxes.
     Given,
+    /// A Bernoulli or binomial claim was proven exactly against a model
+    /// stated in the same typed box.
+    Probability,
     /// A self-contained descriptive-statistics claim was proven exactly
     /// against its inline list or the one `data` list in this box or
     /// question. A `data` declaration itself is context, shown as premise.

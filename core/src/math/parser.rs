@@ -140,8 +140,8 @@ impl Parser {
                     left = Expr::Div(Box::new(left), Box::new(right));
                 }
                 // Implicit multiplication only where it is unambiguous: 2x,
-                // 2(x+1), (x+1)(x-2), 2pi, 2sin(x). A number after a number
-                // stays invalid.
+                // 2(x+1), (x+1)(x-2), 2pi, 2sin(x), 2sqrt(x). A number after a
+                // number stays invalid.
                 _ if self.at_implicit_factor() => {
                     left = Expr::Mul(Box::new(left), Box::new(self.unary()?));
                 }
@@ -256,13 +256,40 @@ impl Parser {
                 arg: Box::new(self.call_arg()?),
             });
         }
+        if self.keyword("arcsin") {
+            return Ok(Expr::Asin(Box::new(self.call_arg()?)));
+        }
+        if self.keyword("arccos") {
+            return Ok(Expr::Acos(Box::new(self.call_arg()?)));
+        }
+        if self.keyword("arctan") {
+            return Ok(Expr::Atan(Box::new(self.call_arg()?)));
+        }
+        if self.keyword("asin") {
+            return Ok(Expr::Asin(Box::new(self.call_arg()?)));
+        }
+        if self.keyword("acos") {
+            return Ok(Expr::Acos(Box::new(self.call_arg()?)));
+        }
+        if self.keyword("atan") {
+            return Ok(Expr::Atan(Box::new(self.call_arg()?)));
+        }
         if self.keyword("sin") {
+            if self.inverse_marker() {
+                return Ok(Expr::Asin(Box::new(self.call_arg()?)));
+            }
             return Ok(Expr::Sin(Box::new(self.trig_arg()?)));
         }
         if self.keyword("cos") {
+            if self.inverse_marker() {
+                return Ok(Expr::Acos(Box::new(self.call_arg()?)));
+            }
             return Ok(Expr::Cos(Box::new(self.trig_arg()?)));
         }
         if self.keyword("tan") {
+            if self.inverse_marker() {
+                return Ok(Expr::Atan(Box::new(self.call_arg()?)));
+            }
             return Ok(Expr::Tan(Box::new(self.trig_arg()?)));
         }
         if self.keyword("sec") {
@@ -348,9 +375,33 @@ impl Parser {
     }
 
     pub(super) fn at_trig_name(&self) -> bool {
-        ["sin", "cos", "tan", "sec", "csc", "cot"]
-            .iter()
-            .any(|name| self.word_at(name))
+        [
+            "sin", "cos", "tan", "sec", "csc", "cot", "asin", "acos", "atan", "arcsin",
+            "arccos", "arctan",
+        ]
+        .iter()
+        .any(|name| self.word_at(name))
+    }
+
+    /// The inverse-function marker after a trigonometric name: `^-1`,
+    /// `^(-1)` or the superscript `⁻¹`. It only counts directly after the
+    /// name, so `sin(x)^-1` keeps its reciprocal reading in `power`.
+    pub(super) fn inverse_marker(&mut self) -> bool {
+        self.space();
+        let rest = &self.s[self.at..];
+        let width = if rest.starts_with(&['⁻', '¹']) {
+            2
+        } else if rest.starts_with(&['^', '-', '1']) || rest.starts_with(&['^', '−', '1']) {
+            3
+        } else if rest.starts_with(&['^', '(', '-', '1', ')'])
+            || rest.starts_with(&['^', '(', '−', '1', ')'])
+        {
+            5
+        } else {
+            return false;
+        };
+        self.at += width;
+        true
     }
 
     pub(super) fn at_pi(&self) -> bool {
@@ -369,6 +420,7 @@ impl Parser {
             || self.at_pi()
             || self.at_trig_name()
             || self.at_log_name()
+            || self.word_at("sqrt")
             || self.word_at("e")
     }
 
