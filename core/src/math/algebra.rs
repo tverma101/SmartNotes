@@ -1241,13 +1241,20 @@ pub(super) fn rational_witness(a: &SolutionList, b: &SolutionList) -> Option<Rat
 /// wherever both are written, and the same written domain. A different domain
 /// with only irrational excluded points is refused, never guessed.
 pub(super) fn check_identity(previous: &str, current: &str) -> Result<Step, StepError> {
-    let left_expr = parse(previous).map_err(StepError::Parse)?;
-    let right_expr = parse(current).map_err(StepError::Parse)?;
+    let left = parse(previous).map_err(StepError::Parse)?;
+    let right = parse(current).map_err(StepError::Parse)?;
+    check_function_expressions(&left, &right)
+}
+
+/// Compares two already-parsed expressions as rational functions over the
+/// reals. This is the shared exact core behind identity rewrites and given
+/// function claims; unsupported forms are refused, never guessed.
+pub(super) fn check_function_expressions(left_expr: &Expr, right_expr: &Expr) -> Result<Step, StepError> {
     if left_expr.has_special() || right_expr.has_special() {
         return Err(StepError::Canon(CanonError::NotPolynomial));
     }
-    let left = RationalFunction::from_expr(&left_expr).map_err(StepError::Canon)?;
-    let right = RationalFunction::from_expr(&right_expr).map_err(StepError::Canon)?;
+    let left = RationalFunction::from_expr(left_expr).map_err(StepError::Canon)?;
+    let right = RationalFunction::from_expr(right_expr).map_err(StepError::Canon)?;
     // Cross-multiplication compares the two rational functions exactly. The
     // written denominators are nonzero wherever their exclusions hold.
     let a = left

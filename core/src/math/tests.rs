@@ -1749,3 +1749,74 @@ fn unsupported_polynomials_fail_closed() {
         Err(CanonError::DivisorHasVariable)
     );
 }
+
+#[test]
+fn givens_check_values_compositions_and_keep_grey_cases_grey() {
+    let scope = GivenScope::new(&[
+        "given f(x) = x^2 + 1",
+        "given g(x) = x + 1",
+        "given r(x) = 1/x",
+    ]);
+    assert_eq!(scope.check("f(2) = 5"), Ok(Step::Right));
+    assert_eq!(scope.check("f(g(2)) = 10"), Ok(Step::Right));
+    assert_eq!(scope.check("f(g(x)) = x^2 + 2x + 2"), Ok(Step::Right));
+    assert_eq!(scope.check("r(2) = 1/2"), Ok(Step::Right));
+    assert!(matches!(
+        scope.check("f(g(x)) = x^2 + 1"),
+        Ok(Step::Wrong { .. })
+    ));
+    // A value at a pole is not a red: the expression has no value there.
+    assert_eq!(
+        scope.check("r(0) = 1"),
+        Err(StepError::Parse(ParseError::DivisionByZero))
+    );
+    // A single call on both sides is an equation to solve, not an identity.
+    assert_eq!(scope.check("f(x) = x"), Err(StepError::UnsupportedGiven));
+    assert_eq!(
+        scope.check("f(x) = x^2 + 1"),
+        Err(StepError::UnsupportedGiven)
+    );
+    // A call with no definition in this box is unknown, never borrowed.
+    assert_eq!(scope.check("h(2) = 5"), Err(StepError::UnknownGiven));
+    assert_eq!(
+        GivenScope::default().check("f(2) = 5"),
+        Err(StepError::UnknownGiven)
+    );
+    // A proposed answer is not a definition.
+    let answers = GivenScope::new(&["f(x) = x^2", "f(2) = 4"]);
+    assert!(!answers.is_definition(0));
+    assert_eq!(answers.check("f(2) = 4"), Err(StepError::UnknownGiven));
+}
+
+#[test]
+fn givens_refuse_conflicts_cycles_malformed_and_inexact_definitions() {
+    let conflict = GivenScope::new(&["given f(x) = x^2", "given f(x) = x^3"]);
+    assert_eq!(conflict.definition_error(0), Some(StepError::ConflictingGiven));
+    assert_eq!(conflict.definition_error(1), Some(StepError::ConflictingGiven));
+    assert_eq!(
+        conflict.check("f(2) = 4"),
+        Err(StepError::ConflictingGiven)
+    );
+
+    let cycle = GivenScope::new(&["given f(x) = g(x)", "given g(x) = f(x)"]);
+    assert_eq!(cycle.definition_error(0), Some(StepError::CircularGiven));
+    assert_eq!(cycle.definition_error(1), Some(StepError::CircularGiven));
+
+    for bad in ["given f(2) = 3", "given f(y) = y", "given f(x) ="] {
+        let scope = GivenScope::new(&[bad]);
+        assert!(scope.is_definition(0), "{bad}");
+        assert_eq!(scope.definition_error(0), Some(StepError::GivenForm), "{bad}");
+    }
+    for inexact in ["given f(x) = sqrt(x)", "given f(x) = sin(x)"] {
+        let scope = GivenScope::new(&[inexact]);
+        assert_eq!(
+            scope.definition_error(0),
+            Some(StepError::UnsupportedGiven),
+            "{inexact}"
+        );
+    }
+    assert!(is_definition_line("given f(x) = x^2"));
+    assert!(!is_definition_line("givenchy = 1"));
+    assert!(is_given_claim("f(2) = 5"));
+    assert!(!is_given_claim("sin(x) = 1"));
+}

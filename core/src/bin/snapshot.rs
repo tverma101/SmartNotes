@@ -644,6 +644,21 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("givens", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "given f(x) = x^2 + 1\n\
+             given g(x) = x + 1\n\
+             f(2) = 5\n\
+             f(g(x)) = x^2 + 2x + 2\n\
+             f(2) = 6\n\
+             f(x) = x\n\
+             f(h(2)) = 5"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("units", 2.0, |a| {
             a.new_note();
             a.frame(0.5);

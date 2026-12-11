@@ -11,8 +11,9 @@ is the facade: it owns the public API and lets sibling modules share exact
 types without reaching into each other's files. `exact.rs` holds rationals,
 expression values and special angles; `parser.rs` is the one grammar every
 lane shares; `algebra.rs` holds polynomials, rational functions, solution sets
-and identity/equation comparison;`inequality.rs`, `trig.rs`, `limit.rs`, `derivative.rs` and `units.rs` are
-the lane rules; `relation.rs` parses a written relation into an equation or
+and identity/equation comparison; `givens.rs` holds question-scoped
+function definitions and their exact claims; `inequality.rs`, `trig.rs`,
+`limit.rs`, `derivative.rs` and `units.rs` are the lane rules; `relation.rs` parses a written relation into an equation or
 inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -94,6 +95,27 @@ bare constant result, as in `x/x` then `1`, is not an identity line and stays
 grey. An expression line is never compared with an equation or inequality:
 mixing the forms leaves the step grey, so one written line is never judged by
 two lanes.
+
+Exact given checking starts with one-letter function definitions written as
+`given f(x) = expression`. The right side must be an exact polynomial or
+rational expression in `x`; radicals, logarithms, written exponents and
+trigonometric definitions stay grey. A given applies only inside its own typed
+box, the unit of one question's typed work. It never crosses into another box,
+so a missing definition is grey there rather than borrowed. Definitions may
+appear before or after their use in the same box, and changing one recomputes
+only that box.
+
+A value claim such as `f(2) = 5` is evaluated exactly at a rational point;
+a wrong value is red with both exact values. A composition claim such as
+`f(g(x)) = x^2 + 2x + 2` is compared as an exact rational function over its
+written domain. Only nested calls make an identity claim: `f(x) = x` is an
+equation to solve, not proof that two functions are identical, so it stays
+grey, as does any claim with `x` on only one side. Equations, restricted
+inverses, and piecewise definitions are not solved or inferred in this slice;
+those forms, missing definitions, conflicting definitions, circular
+definitions, malformed `given` lines, and definitions outside the exact
+polynomial or rational forms all stay grey. A proposed answer is never treated
+as a definition; only a line beginning with `given` declares one.
 
 Exact limit checking covers one-variable polynomial and rational functions
 written as `lim_{x->a} expression = value`, with `->` or `→`, and an optional
@@ -430,6 +452,9 @@ transcript is not proof and never becomes a verdict.
 | `sin(x)^2 + cos(x)^2 = 1` | Green, proven symbolically |
 | `sin(x) = cos(x)` | Red at `x = 0`, an exact differing angle |
 | `sin(x) = 1/2` | Grey: an equation, not an identity claim |
+| `given f(x) = x^2 + 1`, then `f(2) = 5` | Green: exact function value |
+| `given f(x) = x^2`, then `f(x) = x` | Grey: an equation, not an identity claim |
+| `f(2) = 5` in a box with no definition | Grey: no given in this box |
 | `d/dx (tan(x)) = sec(x)^2` | Green, with the unlisted tangent domain |
 | `d/dx (sin(2x)) = cos(2x)` | Red: chain factor is `2`, proven at `x = 0` |
 | `d/dx (sin(x)) = cos(x) + 0/sin(x)` | Red: the claimed side is undefined at `x = 0` |

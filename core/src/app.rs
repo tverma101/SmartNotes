@@ -2886,6 +2886,7 @@ impl App {
                 ),
             },
             LineState::Unit => ("The unit conversion is exact.".into(), None),
+            LineState::Given => ("The given-dependent step is exact.".into(), None),
             LineState::Unsupported(e) => {
                 let text = match e {
                     crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
@@ -2912,6 +2913,11 @@ impl App {
                     crate::math::StepError::UnprovenExpLogDomain => "Grey: the claimed side's written domain cannot be proven to cover the original function.",
                     crate::math::StepError::UnitForm => "Grey: the unit notation is incomplete or uses an unsupported power.",
                     crate::math::StepError::UnsupportedUnit => "Grey: that unit is outside the exact metric allowlist.",
+                    crate::math::StepError::GivenForm => "Grey: write a given as `given f(x) = ...`.",
+                    crate::math::StepError::UnknownGiven => "Grey: this function has no given definition in this box.",
+                    crate::math::StepError::ConflictingGiven => "Grey: two definitions for this function disagree.",
+                    crate::math::StepError::CircularGiven => "Grey: given definitions depend on each other.",
+                    crate::math::StepError::UnsupportedGiven => "Grey: this given is outside the exact polynomial and rational forms.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)
@@ -3074,7 +3080,8 @@ impl App {
             | LineState::Limit { .. }
             | LineState::Derivative { .. }
             | LineState::Trig { .. }
-            | LineState::Unit => LiveMark::Check,
+            | LineState::Unit
+            | LineState::Given => LiveMark::Check,
             LineState::Wrong { .. } => LiveMark::Cross,
             LineState::Carried { .. } => LiveMark::Link,
             LineState::Unsupported(_) => LiveMark::Question,

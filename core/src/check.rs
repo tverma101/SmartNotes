@@ -37,6 +37,9 @@ pub enum LineState {
     /// A self-contained unit conversion or dimensional arithmetic claim was
     /// proven in exact base units.
     Unit,
+    /// A claim that uses a function defined by `given` in this typed box was
+    /// proven exactly. Givens never cross boxes.
+    Given,
     /// The line could not be read or proven. It breaks the chain.
     Unsupported(StepError),
 }
