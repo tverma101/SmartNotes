@@ -78,9 +78,20 @@ fn superscript_and_caret_powers() {
 #[test]
 fn non_integer_powers_fail_closed() {
     assert_eq!(parse("x^0.5"), Err(ParseError::NonIntegerPower));
-    assert_eq!(parse("x^(1/2)"), Err(ParseError::NonIntegerPower));
+    assert_eq!(parse("x^(1/3)"), Err(ParseError::NonIntegerPower));
     assert_eq!(parse("x^y"), Err(ParseError::NonIntegerPower));
     assert_eq!(parse("x^2x"), Err(ParseError::NonIntegerPower));
+}
+
+#[test]
+fn parenthesized_half_powers_desugar_to_square_roots() {
+    assert_eq!(parse("x^(1/2)"), Ok(Expr::Sqrt(Box::new(x()))));
+    assert_eq!(parse("x^(0.5)"), Ok(Expr::Sqrt(Box::new(x()))));
+    assert_eq!(parse("x^(2/2)"), Ok(pow(x(), 1)));
+    assert_eq!(value("4^(1/2)"), Rational::from_int(2));
+    assert_eq!(value("4^(3/2)"), Rational::from_int(8));
+    assert_eq!(value("4^(-1/2)"), Rational::new(1, 2).unwrap());
+    assert_eq!(value("9^(2/4)"), Rational::from_int(3));
 }
 
 #[test]
@@ -488,6 +499,76 @@ fn chained_and_disjunctive_inequalities_compare_exact_intervals() {
 }
 
 #[test]
+fn not_equal_relations_compare_exact_complements() {
+    assert_eq!(check_step("x!=2", "x<2 or x>2"), Step::Right);
+    assert_eq!(check_step("x!=2", "x≠2"), Step::Right);
+    assert_eq!(check_step("2!=x", "x!=2"), Step::Right);
+    assert_eq!(check_step("x^2!=4", "x<-2 or -2<x<2 or x>2"), Step::Right);
+    assert_eq!(check_step("2!=3", "3!=4"), Step::Right);
+    assert_eq!(
+        check_step("x!=2", "x!=3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert_eq!(
+        check_step("x!=2", "x<=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert_eq!(
+        check_step("2!=3", "2!=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::ZERO)
+        }
+    );
+    assert_eq!(
+        check_step("x^2!=2", "x<2"),
+        Step::Unsupported(StepError::NoRationalBoundary)
+    );
+    assert!(matches!(
+        check_step("0<x!=2", "0<x<3"),
+        Step::Unsupported(StepError::MixedRelations)
+    ));
+    assert!(matches!(
+        check_step("x^0!=1", "x<0 or x>0"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn equality_chains_and_conjunctions_intersect_exactly() {
+    assert_eq!(check_step("x=2=2", "x=2"), Step::Right);
+    assert_eq!(check_step("2=2=x", "x=2"), Step::Right);
+    assert_eq!(check_step("x=x=2", "x=2"), Step::Right);
+    assert_eq!(check_step("x=2=3", "0=1"), Step::Right);
+    assert_eq!(
+        check_step("x=2=2", "x=3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert_eq!(check_step("x<1 and x>0", "0<x<1"), Step::Right);
+    assert_eq!(check_step("0<x<3 and x<2", "0<x<2"), Step::Right);
+    assert_eq!(
+        check_step("x<1 or x>2 and x<3", "x<1 or 2<x<3"),
+        Step::Right
+    );
+    assert_eq!(check_step("x>0 and x!=1", "0<x<1 or x>1"), Step::Right);
+    assert_eq!(
+        check_step("x<1 and x>0", "x<3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::ZERO)
+        }
+    );
+    assert_eq!(
+        check_step("x<3 and x=2", "x=2"),
+        Step::Unsupported(StepError::MixedRelations)
+    );
+}
+
+#[test]
 fn polynomial_inequalities_compare_exact_intervals() {
     assert_eq!(check_step("x^2<4", "(x-2)(x+2)<0"), Step::Right);
     assert_eq!(check_step("x^2<=4", "-2<=x<=2"), Step::Right);
@@ -538,10 +619,6 @@ fn inexact_or_mixed_inequalities_stay_grey() {
         check_step("sin(x)<0", "x<0"),
         Step::Unsupported(_)
     ));
-    assert!(matches!(
-        check_step("x<1 and x>0", "0<x<1"),
-        Step::Unsupported(_)
-    ));
 }
 
 #[test]
@@ -577,10 +654,6 @@ fn radical_domains_and_irrational_solutions_stay_grey() {
         Step::Unsupported(_)
     ));
     assert!(matches!(
-        check_step("sqrt(x)+1=2", "x=1"),
-        Step::Unsupported(_)
-    ));
-    assert!(matches!(
         check_step("sqrt(-1)=x", "x=0"),
         Step::Unsupported(_)
     ));
@@ -588,6 +661,103 @@ fn radical_domains_and_irrational_solutions_stay_grey() {
         check_step("sqrt(x^0)=1", "0=0"),
         Step::Unsupported(_)
     ));
+}
+
+#[test]
+fn affine_radical_equations_isolate_the_sqrt_term() {
+    assert_eq!(check_step("sqrt(x)+1=2", "x=1"), Step::Right);
+    assert_eq!(
+        check_step("sqrt(x)+1=2", "x=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(1))
+        }
+    );
+    assert_eq!(check_step("2*sqrt(x+1)+1=7", "x=8"), Step::Right);
+    assert_eq!(check_step("sqrt(x)-1=1", "x=4"), Step::Right);
+    assert_eq!(check_step("1+sqrt(x)=3", "x=4"), Step::Right);
+    assert_eq!(check_step("sqrt(x)+1=1", "x=0"), Step::Right);
+    assert_eq!(check_step("sqrt(x)+2=1", "0=1"), Step::Right);
+    assert_eq!(check_step("sqrt(x+1)+1=x", "x=3"), Step::Right);
+    assert_eq!(
+        check_step("sqrt(x+1)+1=x", "x=0"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(3))
+        }
+    );
+    assert_eq!(check_step("sqrt(2x+1)-2=x", "0=1"), Step::Right);
+    assert!(matches!(
+        check_step("sqrt(x)+1=x", "x=1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("sqrt(x^2)+1=2", "x=1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("sqrt(x^0)+1=2", "x=1"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn isolation_edge_shapes_keep_their_domains() {
+    // A polynomial factor times a radical keeps both roots.
+    assert_eq!(check_step("(x-1)*sqrt(x)=0", "x=0 or x=1"), Step::Right);
+    // A reciprocal half power excludes zero, so `x=0` is not its answer.
+    assert!(matches!(
+        check_step("x^(-1/2)=1/2", "x=0"),
+        Step::Wrong { .. }
+    ));
+    // A chain whose first link has a hole at zero is not all of the reals.
+    assert!(matches!(check_step("x/x=1=1", "x=x"), Step::Wrong { .. }));
+    // A division by a power term is a hidden domain, so it stays grey.
+    assert!(matches!(
+        check_step("8/2^x=2", "x=2"),
+        Step::Unsupported(_)
+    ));
+    // Up to six logarithm terms in all are solved; past that stays grey.
+    assert_eq!(
+        check_step("log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)=5", "x=2"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step(
+            "log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)=7",
+            "x=2"
+        ),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn half_power_equations_use_principal_square_roots() {
+    assert_eq!(check_step("x^(1/2)=2", "x=4"), Step::Right);
+    assert_eq!(
+        check_step("x^(1/2)=2", "x=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(4))
+        }
+    );
+    assert_eq!(check_step("x^(1/2)=x", "x=0 or x=1"), Step::Right);
+    assert_eq!(check_step("(x+1)^(1/2)=3", "x=8"), Step::Right);
+    assert_eq!(check_step("x^(3/2)=8", "x=4"), Step::Right);
+    assert_eq!(check_step("x^(-1/2)=1/2", "x=4"), Step::Right);
+    assert_eq!(check_step("x^(1/2)=0", "x=0"), Step::Right);
+    assert_eq!(check_step("x^(1/2)=-2", "0=1"), Step::Right);
+    assert_eq!(
+        check_step("x^(1/2)=-2", "x=4"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(4))
+        }
+    );
+    assert!(matches!(
+        check_step("x^(1/3)=2", "x=8"),
+        Step::Unsupported(StepError::Parse(ParseError::NonIntegerPower))
+    ));
+    assert_eq!(
+        derivative_claim("d/dx (x^(1/2)) = 1/(2sqrt(x))"),
+        Err(StepError::UnsupportedDerivative)
+    );
 }
 
 #[test]
@@ -627,10 +797,36 @@ fn exponential_syntax_does_not_pull_outer_terms_into_the_exponent() {
         check_step("2^(x+1)+1=8", "x=3/2"),
         Step::Unsupported(_)
     ));
-    assert!(matches!(check_step("2^x-1=3", "x=2"), Step::Unsupported(_)));
-    assert!(matches!(check_step("2^x/2=2", "x=2"), Step::Unsupported(_)));
+    assert_eq!(check_step("2^x-1=3", "x=2"), Step::Right);
+    assert_eq!(check_step("2^x/2=2", "x=2"), Step::Right);
     assert_eq!(check_step("2^(x+1)=8", "x=2"), Step::Right);
     assert_eq!(check_step("2^x=8", "x=3"), Step::Right);
+}
+
+#[test]
+fn affine_exponential_equations_isolate_the_power_term() {
+    assert_eq!(check_step("2^x+1=9", "x=3"), Step::Right);
+    assert_eq!(
+        check_step("2^x+1=9", "x=4"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(3))
+        }
+    );
+    assert_eq!(check_step("2^x-1=7", "x=3"), Step::Right);
+    assert_eq!(check_step("3*2^x+1=25", "x=3"), Step::Right);
+    assert_eq!(check_step("2^(x+1)+1=17", "x=3"), Step::Right);
+    assert_eq!(check_step("2^x+2^(x+1)=12", "x=2"), Step::Right);
+    assert_eq!(
+        check_step("2^x+2^(x+1)=12", "x=3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert!(matches!(check_step("2^x+x=9", "x=2"), Step::Unsupported(_)));
+    assert!(matches!(
+        check_step("2^x+3^x=7", "x=1"),
+        Step::Unsupported(_)
+    ));
 }
 
 #[test]
@@ -684,6 +880,32 @@ fn logarithmic_equations_respect_domains_and_exact_powers() {
     ));
     assert!(matches!(
         check_step("log_2(x^0)=0", "0=0"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn logarithm_sums_combine_over_one_base() {
+    assert_eq!(check_step("log_2(x+3)+log_2(x-1)=5", "x=5"), Step::Right);
+    assert_eq!(
+        check_step("log_2(x+3)+log_2(x-1)=5", "x=6"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(5))
+        }
+    );
+    assert_eq!(check_step("log_2(x)+1=4", "x=8"), Step::Right);
+    assert_eq!(check_step("log_2(x+1)-log_2(x-1)=1", "x=3"), Step::Right);
+    assert_eq!(check_step("2log_2(x)=6", "x=8"), Step::Right);
+    assert!(matches!(
+        check_step("log_2(x)+log_3(x)=3", "x=4"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("log_2(x)+log_2(x+1)=5", "x=4"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("log_2(x^0)+log_2(x)=1", "x=2"),
         Step::Unsupported(_)
     ));
 }
@@ -3648,4 +3870,467 @@ fn the_term_test_and_sequences_use_exact_limits() {
             series_claim(line)
         );
     }
+}
+
+fn stats_value(line: &str) -> StatsEvidence {
+    match stats_claim(line) {
+        Ok(StatsCheck::Wrong { evidence }) => evidence,
+        other => panic!("{line} must be proven wrong: {other:?}"),
+    }
+}
+
+#[test]
+fn stats_inline_mean_median_mode_and_range() {
+    for line in [
+        "mean of [2, 3, 3, 7, 10] = (2+3+3+7+10)/5 = 5",
+        "median of [2, 3, 3, 7, 10] = 3",
+        "mode of [2, 3, 3, 7, 10] = 3",
+        "range of [2, 3, 3, 7, 10] = 10-2 = 8",
+        "mean of [3, 1, 2] = 2",
+        "median of [7] = 7",
+        "range of [7] = 0",
+        "mean of [-3, 1, 2] = 0",
+        "range of [-3, 1, 2] = 5",
+        "median of [-1, -2, -3] = -2",
+    ] {
+        assert_eq!(stats_claim(line), Ok(StatsCheck::Right), "{line}");
+    }
+    assert_eq!(
+        stats_value("mean of [2, 3, 3, 7, 10] = (2+3+3+7+10)/5 = 4"),
+        StatsEvidence::Value {
+            statistic: StatKind::Mean,
+            actual: Rational::from_int(5),
+            claimed: Rational::from_int(4),
+        }
+    );
+    assert_eq!(
+        stats_value("median of [2, 3, 3, 7, 10] = 4"),
+        StatsEvidence::Value {
+            statistic: StatKind::Median,
+            actual: Rational::from_int(3),
+            claimed: Rational::from_int(4),
+        }
+    );
+    assert_eq!(
+        stats_value("mode of [2, 3, 3, 7, 10] = 2"),
+        StatsEvidence::Value {
+            statistic: StatKind::Mode,
+            actual: Rational::from_int(3),
+            claimed: Rational::from_int(2),
+        }
+    );
+    assert_eq!(
+        stats_value("range of [2, 3, 3, 7, 10] = 9"),
+        StatsEvidence::Value {
+            statistic: StatKind::Range,
+            actual: Rational::from_int(8),
+            claimed: Rational::from_int(9),
+        }
+    );
+}
+
+#[test]
+fn stats_even_median_and_exact_fraction_and_decimal_data() {
+    // An even count averages the two middle values exactly.
+    assert_eq!(
+        stats_claim("median of [4, 6, 7, 9] = (6+7)/2 = 6.5"),
+        Ok(StatsCheck::Right)
+    );
+    assert_eq!(
+        stats_value("median of [4, 6, 7, 9] = 7"),
+        StatsEvidence::Value {
+            statistic: StatKind::Median,
+            actual: Rational::new(13, 2).unwrap(),
+            claimed: Rational::from_int(7),
+        }
+    );
+    // Fractions and terminating decimals are the same exact rationals.
+    assert_eq!(
+        stats_claim("mean of [1/2, 0.5, 1/4] = 5/12"),
+        Ok(StatsCheck::Right)
+    );
+    assert_eq!(
+        stats_claim("mode of [1/2, 0.5, 2] = 0.5"),
+        Ok(StatsCheck::Right)
+    );
+    // A decimal claim is exact, never a tolerance: 0.41 is not 5/12.
+    assert_eq!(
+        stats_value("mean of [1/2, 0.5, 1/4] = 0.41"),
+        StatsEvidence::Value {
+            statistic: StatKind::Mean,
+            actual: Rational::new(5, 12).unwrap(),
+            claimed: Rational::new(41, 100).unwrap(),
+        }
+    );
+    // 0.1 + 0.2 is exactly 3/10 here; no float rounding is involved.
+    assert_eq!(
+        stats_claim("mean of [0.1, 0.2] = 3/20 = 0.15"),
+        Ok(StatsCheck::Right)
+    );
+    assert_eq!(
+        stats_value("mean of [0.1, 0.2] = 0.1500000001"),
+        StatsEvidence::Value {
+            statistic: StatKind::Mean,
+            actual: Rational::new(3, 20).unwrap(),
+            claimed: Rational::new(1500000001, 10000000000).unwrap(),
+        }
+    );
+}
+
+#[test]
+fn stats_mode_needs_one_value_repeated_most() {
+    // Tied modes, all-distinct data and a lone value have no mode to check.
+    for line in [
+        "mode of [1, 2, 2, 3, 3] = 2",
+        "mode of [1, 2, 2, 3, 3] = 3",
+        "mode of [1, 2, 3] = 1",
+        "mode of [7] = 7",
+    ] {
+        assert_eq!(
+            stats_claim(line),
+            Err(StepError::UnsupportedStats),
+            "{line} must stay grey"
+        );
+    }
+    assert_eq!(
+        stats_claim("mode of [5, 5, 5] = 5"),
+        Ok(StatsCheck::Right)
+    );
+}
+
+#[test]
+fn stats_median_of_halves_quartiles_iqr_and_fences() {
+    for line in [
+        "Q1 of [1, 2, 3, 4, 5, 6, 7, 8] = 2.5",
+        "Q3 of [1, 2, 3, 4, 5, 6, 7, 8] = 13/2",
+        "IQR of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 - Q1 = 4",
+        "lower fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q1 - 1.5*IQR = -7/2",
+        "lower fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q1 - 3/2*IQR = -3.5",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + 1.5(IQR) = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + 1.5IQR = 12.5",
+        "Q1 of [1, 2, 3, 4] = 3/2",
+        "Q3 of [1, 2, 3, 4] = 7/2",
+        "IQR of [1, 2, 3, 4] = 2",
+        // With an odd count the overall median is in neither half.
+        "Q1 of [1, 2, 3, 4, 5] = 3/2",
+        "Q3 of [1, 2, 3, 4, 5] = 9/2",
+        "IQR of [1, 2, 3, 4, 5] = 3",
+    ] {
+        assert_eq!(stats_claim(line), Ok(StatsCheck::Right), "{line}");
+    }
+}
+
+#[test]
+fn stats_quartile_convention_differences_stay_grey() {
+    // Values another quartile convention could explain are never red.
+    for line in [
+        "Q1 of [1, 2, 3, 4, 5, 6, 7, 8] = 11/4",
+        "Q3 of [1, 2, 3, 4, 5, 6, 7, 8] = 25/4",
+        "IQR of [1, 2, 3, 4, 5, 6, 7, 8] = 7/2",
+        "lower fence of [1, 2, 3, 4, 5, 6, 7, 8] = -3",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + 1.5*IQR = 23/2",
+        "Q1 of [1, 2, 3, 4, 5] = 2",
+    ] {
+        assert_eq!(
+            stats_claim(line),
+            Err(StepError::UnsupportedStats),
+            "{line} must stay grey"
+        );
+    }
+    // Too few values for halves at all is likewise grey.
+    for line in [
+        "Q1 of [1, 2, 3] = 3/2",
+        "IQR of [1, 2] = 1/2",
+        "upper fence of [9] = 9",
+    ] {
+        assert_eq!(
+            stats_claim(line),
+            Err(StepError::UnsupportedStats),
+            "{line} must stay grey"
+        );
+    }
+}
+
+#[test]
+fn stats_wrong_fence_multiplier_is_red() {
+    assert_eq!(
+        stats_value("upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR = 21/2"),
+        StatsEvidence::FenceMultiplier {
+            statistic: StatKind::UpperFence,
+            expected: Rational::new(3, 2).unwrap(),
+            claimed: Rational::ONE,
+            fence: Rational::new(25, 2).unwrap(),
+        }
+    );
+    assert_eq!(
+        stats_value("upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + 2*IQR = 29/2"),
+        StatsEvidence::FenceMultiplier {
+            statistic: StatKind::UpperFence,
+            expected: Rational::new(3, 2).unwrap(),
+            claimed: Rational::from_int(2),
+            fence: Rational::new(25, 2).unwrap(),
+        }
+    );
+    // The lower fence subtracts the same multiple.
+    assert_eq!(
+        stats_value("lower fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q1 + 1.5*IQR = 17/2"),
+        StatsEvidence::FenceMultiplier {
+            statistic: StatKind::LowerFence,
+            expected: Rational::new(-3, 2).unwrap(),
+            claimed: Rational::new(3, 2).unwrap(),
+            fence: Rational::new(-7, 2).unwrap(),
+        }
+    );
+    assert_eq!(
+        stats_value("lower fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q1 - IQR = 3/2"),
+        StatsEvidence::FenceMultiplier {
+            statistic: StatKind::LowerFence,
+            expected: Rational::new(-3, 2).unwrap(),
+            claimed: Rational::new(-1, 1).unwrap(),
+            fence: Rational::new(-7, 2).unwrap(),
+        }
+    );
+    // The reported multiple is the coefficient of the parsed expression,
+    // wherever it is written.
+    assert_eq!(
+        stats_value("upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR*2 = 29/2"),
+        StatsEvidence::FenceMultiplier {
+            statistic: StatKind::UpperFence,
+            expected: Rational::new(3, 2).unwrap(),
+            claimed: Rational::from_int(2),
+            fence: Rational::new(25, 2).unwrap(),
+        }
+    );
+    assert_eq!(
+        stats_value("upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + (-1.5)*IQR = 1/2"),
+        StatsEvidence::FenceMultiplier {
+            statistic: StatKind::UpperFence,
+            expected: Rational::new(3, 2).unwrap(),
+            claimed: Rational::new(-3, 2).unwrap(),
+            fence: Rational::new(25, 2).unwrap(),
+        }
+    );
+}
+
+#[test]
+fn stats_fence_spellings_of_the_right_multiple_are_green() {
+    // Every exact spelling of the signed 3/2 multiple is the fence.
+    for line in [
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR + IQR/2 = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR*1.5 = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR*3/2 = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + (1.5)*IQR = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + (3/2)*IQR = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 - -1.5*IQR = 25/2",
+        "lower fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q1 + IQR*(-1.5) = -7/2",
+    ] {
+        assert_eq!(stats_claim(line), Ok(StatsCheck::Right), "{line}");
+    }
+    // With IQR = 0 the multiple does not change the fence value.
+    for line in [
+        "upper fence of [5, 5, 5, 5] = Q3 + IQR = 5",
+        "upper fence of [5, 5, 5, 5] = Q3 + 2*IQR = 5",
+        "lower fence of [5, 5, 5, 5] = Q1 - IQR = 5",
+    ] {
+        assert_eq!(stats_claim(line), Ok(StatsCheck::Right), "{line}");
+    }
+}
+
+#[test]
+fn stats_data_size_boundary_and_shared_grammar() {
+    let ones = |count: usize| {
+        format!(
+            "mean of [{}] = 1",
+            vec!["1"; count].join(", ")
+        )
+    };
+    assert_eq!(stats_claim(&ones(512)), Ok(StatsCheck::Right));
+    assert_eq!(stats_claim(&ones(513)), Err(StepError::StatsForm));
+    // Percentages and implicit multiplication are exact shared grammar.
+    for line in [
+        "mean of [50%, 2] = 5/4",
+        "mean of [1, 2, 3] = 200%",
+        "mean of [2(3), 0] = 3",
+    ] {
+        assert_eq!(stats_claim(line), Ok(StatsCheck::Right), "{line}");
+    }
+}
+
+#[test]
+fn stats_malformed_lists_chains_and_contexts_stay_grey() {
+    for line in [
+        "mean of [1, 2,] = 3/2",
+        "mean of [1 2] = 3/2",
+        "mean of [] = 0",
+        "mean of [1, x] = 1",
+        "mean of [1, 2 = 3/2",
+        "mean of [1, 2] ≈ 1.5",
+        "mean of [1, 2] = x",
+        "mean of [1, 2] =",
+        "mean of [1, 2] = 1 < 2",
+        "mean of [0^0, 1] = 1/2",
+        "mean of [1, 2] = 0^0 + 3/2",
+        "mean of [1/(1-1)] = 0",
+    ] {
+        assert_eq!(
+            stats_claim(line),
+            Err(StepError::StatsForm),
+            "{line} must stay grey"
+        );
+    }
+    // A scoped claim without a box scope has no data to check against.
+    assert_eq!(stats_claim("mean = 2"), Err(StepError::StatsContext));
+    // An unreadable link in an otherwise matching chain is grey, while a
+    // readable wrong link is red even when another link cannot be read.
+    assert_eq!(
+        stats_claim("mean of [1, 2, 3] = G = 2"),
+        Err(StepError::StatsForm)
+    );
+    assert_eq!(
+        stats_value("mean of [1, 2, 3] = G = 3"),
+        StatsEvidence::Value {
+            statistic: StatKind::Mean,
+            actual: Rational::from_int(2),
+            claimed: Rational::from_int(3),
+        }
+    );
+    // Overflow is grey, never a wrapped value.
+    assert_eq!(
+        stats_claim("mean of [170141183460469231731687303715884105727, 1] = 0"),
+        Err(StepError::Overflow)
+    );
+    assert_eq!(
+        stats_claim("mean of [999999999999999999999999999999999999999] = 0"),
+        Err(StepError::StatsForm)
+    );
+}
+
+#[test]
+fn stats_claim_shapes_belong_to_one_lane() {
+    for line in [
+        "mean = 2",
+        "Median = 2",
+        "mean of [1, 2] = 3/2",
+        "Q1 = 2",
+        "q3 = 2",
+        "IQR = 4",
+        "lower fence = 0",
+        "upper fence of [1, 2, 3, 4] = 7",
+        "mean of [1,2 = 2",
+        "mean of[1, 2] = 3/2",
+        "median of   [1, 2] = 3/2",
+    ] {
+        assert!(is_stats_claim(line), "{line}");
+    }
+    for line in [
+        "mean",
+        "the mean is 2",
+        "variance of [1, 2] = 1",
+        "2x = 4",
+        "data [1, 2]",
+        "range of motion = 5",
+        "mean of the values is 2",
+        "median of x = 3",
+        "mean of = 2",
+    ] {
+        assert!(!is_stats_claim(line), "{line}");
+    }
+    assert!(is_stats_declaration("data = [1, 2]"));
+    assert!(is_stats_declaration("data=[1,2]"));
+    assert!(is_stats_declaration("data = [1,"));
+    assert!(!is_stats_declaration("database = [1, 2]"));
+    assert!(!is_stats_declaration("mean = 2"));
+}
+
+#[test]
+fn stats_scope_reads_one_list_per_box() {
+    let scope = StatsScope::new(&[
+        "data = [2, 3, 3, 7, 10]",
+        "mean = 5",
+    ]);
+    assert!(scope.is_declaration(0));
+    assert_eq!(scope.declaration_error(0), None);
+    assert_eq!(scope.check("mean = 5"), Ok(StatsCheck::Right));
+    assert_eq!(
+        scope.check("median = 4"),
+        Ok(StatsCheck::Wrong {
+            evidence: StatsEvidence::Value {
+                statistic: StatKind::Median,
+                actual: Rational::from_int(3),
+                claimed: Rational::from_int(4),
+            },
+        })
+    );
+    // The declaration may follow its claims in the same box.
+    let later = StatsScope::new(&["mean = 2", "data = [1, 2, 3]"]);
+    assert_eq!(later.check("mean = 2"), Ok(StatsCheck::Right));
+    // Repeating the same list is one context, in any exact notation.
+    let repeated = StatsScope::new(&["data = [1, 2]", "data = [2/2, 2]"]);
+    assert_eq!(repeated.declaration_error(1), None);
+    assert_eq!(repeated.check("mean = 3/2"), Ok(StatsCheck::Right));
+    // Inline claims carry their own list and ignore a broken scope.
+    let broken = StatsScope::new(&["data = [1,", "data = [9]"]);
+    assert_eq!(
+        broken.check("mean of [1, 2, 3] = 2"),
+        Ok(StatsCheck::Right)
+    );
+}
+
+#[test]
+fn stats_scope_conflicts_and_bad_lists_make_claims_grey() {
+    // No declaration at all.
+    let missing = StatsScope::new(&["mean = 2"]);
+    assert_eq!(missing.check("mean = 2"), Err(StepError::StatsContext));
+    // Two different lists in one box cannot both be the data.
+    let conflict = StatsScope::new(&["data = [1, 2]", "data = [1, 3]"]);
+    assert_eq!(
+        conflict.declaration_error(0),
+        Some(StepError::StatsContext)
+    );
+    assert_eq!(
+        conflict.declaration_error(1),
+        Some(StepError::StatsContext)
+    );
+    assert_eq!(conflict.check("mean = 2"), Err(StepError::StatsContext));
+    // A malformed or empty declaration is grey where written and leaves no
+    // usable context, even beside a valid declaration.
+    for bad in ["data = [1,", "data = []", "data = [1,,2]", "data [1, 2]"] {
+        let scope = StatsScope::new(&[bad]);
+        assert!(scope.is_declaration(0), "{bad}");
+        assert_eq!(
+            scope.declaration_error(0),
+            Some(StepError::StatsForm),
+            "{bad}"
+        );
+        assert_eq!(scope.check("mean = 1"), Err(StepError::StatsContext));
+    }
+    let mixed = StatsScope::new(&["data = [1, 2]", "data = [3,"]);
+    assert_eq!(mixed.check("mean = 3/2"), Err(StepError::StatsContext));
+}
+
+#[test]
+fn stats_lines_route_as_one_self_contained_lane() {
+    assert_eq!(
+        check_step("mean of [1, 2, 3] = 2", "mean of [1, 2, 3] = 2"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("2x+6=14", "mean of [1, 2, 3] = 2"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step("2x+6=14", "mean of [1, 2, 3] = 3"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(
+        check_step("mean of [1, 2, 3] = 2", "2x=8"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+    // The pair checker has no box, so a scoped claim stays grey there.
+    assert_eq!(
+        check_step("2x+6=14", "mean = 2"),
+        Step::Unsupported(StepError::StatsContext)
+    );
+    assert!(is_relation("mean of [1, 2, 3] = 2"));
+    assert!(!is_equation("mean of [1, 2, 3] = 2"));
 }

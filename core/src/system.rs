@@ -10,7 +10,9 @@ const MAX_DEPTH: u8 = 32;
 /// Whether a typed line belongs to the system checker: it joins equations with
 /// `and`, or it names a variable other than the one-variable checker's `x`.
 pub(crate) fn shaped(text: &str) -> bool {
-    if has_and(text) {
+    // An `and` of inequalities is a relation line in the equation lane, not
+    // a system; only an `and` joining equations is shaped here.
+    if has_and(text) && !has_inequality_relation(text) {
         return true;
     }
     let bytes = text.as_bytes();
@@ -150,6 +152,15 @@ struct System {
     rows: Vec<Vec<Rational>>,
     pivots: Vec<usize>,
     inconsistent: bool,
+}
+
+fn has_inequality_relation(text: &str) -> bool {
+    text.contains('<')
+        || text.contains('>')
+        || text.contains('≤')
+        || text.contains('≥')
+        || text.contains('≠')
+        || text.contains("!=")
 }
 
 fn has_and(text: &str) -> bool {

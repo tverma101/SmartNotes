@@ -15,7 +15,7 @@ and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
-`taylor.rs` and `units.rs` are the lane rules; `relation.rs` parses a written
+`taylor.rs`, `units.rs` and `stats.rs` are the lane rules; `relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -51,7 +51,8 @@ returns an exact counterexample. If either side is missing, the line stays
 grey.
 
 Unsupported input includes anything the checker cannot represent exactly:
-multiple variables outside a small linear system, non-integer powers, division
+multiple variables outside a small linear system, non-integer powers other
+than the parenthesized half powers below, division
 by zero, malformed input, or math outside the current slice. It stays grey. The
 app does not substitute a floating-point approximation, a model guess, or a
 cloud service for a proof. No floating-point value is ever evidence.
@@ -78,7 +79,9 @@ likewise not classified as a unit claim.
 
 Exact equation checking covers one variable. It compares capped real
 polynomial and rational solution sets, including written exclusions that
-survive cancellation and `or` unions of equations. If the sets differ but no
+survive cancellation and `or` unions of equations. An equality chain such as
+`x = 2 = 2` reads as every adjacent pair holding at once, so it compares as
+`x = 2`, and `x = 2 = 3` has no solution. If the sets differ but no
 exact rational witness can be found, the line stays grey. Wider families are
 not supported here.
 
@@ -500,18 +503,32 @@ solver, mixing a numeric claim with a variable equation, and forms outside this
 arithmetic stay grey. Numeric checking changes verdict meaning, so cached
 reader results use a new checker version.
 
-Exact radical and exponential checking is deliberately bounded. A square root
-may sit on one side against a linear polynomial or constant, or on both sides
-with linear or constant radicands; squaring is followed by an exact domain and
+Exact radical and exponential checking is deliberately bounded. One radical
+term may be isolated against a linear polynomial rest on either side, so
+`sqrt(x) + 1 = 2` compares as `x = 1` and `2*sqrt(x+1) + 1 = 7` as `x = 8`;
+two different radicands square against each other only when the polynomial
+rests already agree. Squaring is followed by an exact domain and
 sign check, so an extraneous root such as `x = 0` in `sqrt(x+1) = x-1` is
-removed. Written exponents must have a positive constant base other than 1 and
+removed. A parenthesized constant exponent with denominator two desugars
+through the principal square root, so `x^(1/2) = 2` compares as `x = 4` and
+`x^(3/2) = 8` as `x = 4`, with the square root's domain kept; an exponent
+that reduces to an integer stays an integer power. A bare decimal exponent
+such as `x^0.5` and every other denominator stay grey. Written exponents must have a positive constant base other than 1 and
 a linear exponent; `2^x = 8` and `4^x = 8` are exact, while `2^x = 3` stays
-grey. A compound exponent is written in parentheses, as in `2^(x+1)`;
+grey. One power term may also carry a constant coefficient and offset, so
+`2^x + 1 = 9` compares as `x = 3` and `2^x - 1 = 7` as `x = 3`; same-base
+powers whose exponents differ by a constant fold exactly, as in
+`2^x + 2^(x+1) = 12`. The offset must cancel to a constant and that constant
+over the coefficient must be an exact rational power of the base, so
+`2^x + 1 = 8` stays grey because 7 is not a power of 2. A compound exponent is written in parentheses, as in `2^(x+1)`;
 arithmetic outside the parentheses is not parsed as part of the exponent,
 and layouts outside the bounded solver stay grey. A logarithm must have a
 positive constant base other than 1 and a linear or quadratic argument; its
 domain is checked at every candidate root, so
-`log_2(x) = log_2(x^2)` keeps only `x = 1`. Irrational values, negative or
+`log_2(x) = log_2(x^2)` keeps only `x = 1`. Same-base logarithm sums and
+differences combine into one product of argument powers, so
+`log_2(x+3) + log_2(x-1) = 5` compares as `x = 5`, with every argument
+required positive at the candidate; mixed bases stay grey. Irrational values, negative or
 undefined domains, written divisions or zero powers of a variable, nested or
 arithmetic radicals, variable bases, and any other shape are refused rather
 than approximated. Because the exact value at
@@ -521,7 +538,13 @@ and whose domains are decidable by rational arithmetic are proven.
 Exact inequality checking covers one variable with rational interval
 boundaries: linear inequalities, chained comparisons such as `1 < x <= 3`,
 `or` unions, and polynomial inequalities whose boundary roots are all rational.
-Strictness and endpoints are compared exactly, so `x < 2` and `x <= 2` differ at
+`!=` and `≠` compare as the exact complement of the equality roots, so
+`x != 2` is `x < 2 or x > 2` and `x^2 != 4` excludes both `2` and `-2`; a
+not-equal boundary that is irrational, such as in `x^2 != 2`, stays grey.
+Top-level `and` intersects supported inequalities, so `x < 1 and x > 0` is
+`0 < x < 1` and `and` binds tighter than `or`. Equality and inequality
+conjuncts never mix in one `and`, and mixed equation/inequality steps stay
+grey. Strictness and endpoints are compared exactly, so `x < 2` and `x <= 2` differ at
 `x = 2`. An inequality with an irrational boundary such as `x^2 < 2` stays grey,
 as do mixed equation/inequality steps and any input outside this slice. Typed
 inequality paragraphs join the same derivation chain as typed equations.
@@ -567,6 +590,43 @@ equations, inequalities, products of variables, non-integer powers, and written
 division by a variable stay grey. A system line joins the same derivation chain
 as typed equations; a one-variable line and a multi-variable line are not
 comparable and stay grey.
+
+Exact descriptive statistics covers mean, median, unique mode, range,
+median-of-halves quartiles Q1 and Q3, the interquartile range, and the
+1.5×IQR fences, over one explicit list of exact rational values.
+Decimals are exact rationals (`0.1` is `1/10`), never floating-point
+measurements, so no tolerance is ever applied. A list may be written
+inline in the claim, `mean of [2, 3, 3, 7, 10] = (2+3+3+7+10)/5 = 5`, or
+declared once per typed box or handwritten question, `data = [2, 3, 3, 7,
+10]` followed by `mean = 5`; then the declaration may sit before or after
+its claims, and is itself unmarked context. Repeating the same exact
+list is one context, but a missing, malformed, conflicting, empty or
+overlong (more than 512 values) list leaves every scoped claim grey, and
+a list never crosses a box or question. Editing the list recomputes only
+its dependents. Every element and every link of the value chain is
+bounded exact arithmetic in the shared parser grammar (fractions,
+decimals, percentages, `+ - * /`, integer powers and implicit
+multiplication); a variable, an `≈` link, another
+relation, or `0^0` anywhere in the list makes the claim grey. In a chain,
+`Q1`, `Q3` and `IQR` tokens stand for their exact values from the same
+list, so `IQR = Q3 - Q1 = 4` and `upper fence = Q3 + 1.5*IQR = 25/2` are
+checked link by link.
+
+The mode exists only when one value occurs most often and more than
+once; tied modes and all-distinct data stay grey. Quartiles need at
+least four values and use median-of-halves (with an odd count the overall
+median is in neither half); too few values stay grey. A wrong mean,
+median, mode or range is red with the exact expected and claimed values.
+A quartile-family value that differs from the median-of-halves result
+stays grey, because another convention could explain it; the one
+quartile-family claim that is red is a fence written with an IQR multiple
+other than the signed `3/2`, with the exact fence reported. Overflow in
+any exact computation stays grey. Statistics lines neither supply nor
+break the algebra chain around them, in typed boxes and handwritten
+questions alike; a handwritten list must still be read confidently, or
+the claims stay grey like any low-confidence reading. Weighted means,
+variance, inferential statistics and any data not written explicitly are
+outside this slice.
 
 ## Context and corrections
 
@@ -704,7 +764,8 @@ with a power before the argument belonging to the function and `^{-1}`
 on `\sin`/`\cos`/`\tan` spelling the inverse name; `\ln` likewise, and
 `\log_{b}` becomes `log_(b)`; `\cdot` and `\times` become `*`, `\div`
 becomes `/`, `\le`/`\leq` and `\ge`/`\geq` become `<=`/`>=`,
-`\ne`/`\neq` become `≠` (recognized but not judgeable, so grey),
+`\ne`/`\neq` become `≠` (judged as not-equal over the supported
+polynomial relations, grey where the boundary is not rational),
 `\approx` becomes `≈`, `\to` becomes `->`, `\infty` becomes `inf`, `\pi`
 becomes `pi`, other Greek letters and `\pm`, `\partial`, `\prod`,
 `\binom` and `\iint` keep spellings no lane judges yet, so they stay
@@ -750,8 +811,21 @@ exponent may be parenthesized (`m^(2)`), as transcripts spell it.
 | `given f(x) = x^2 + 1`, then `f(2) = 5` | Green: exact function value |
 | `given f(x) = x^2`, then `f(x) = x` | Grey: an equation, not an identity claim |
 | `f(2) = 5` in a box with no definition | Grey: no given in this box |
+| `data = [2, 3, 3, 7, 10]`, then `mean = 5` | Green: exact mean of the box list |
+| `mean of [1, 2, 3] = 3` | Red: the exact mean is `2`, not `3` |
+| `Q1 of [1, 2, 3, 4, 5, 6, 7, 8] = 11/4` | Grey: another quartile convention could explain it |
+| `upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR = 21/2` | Red: the fence multiple is `1`, not `3/2` |
+| `mode of [1, 2, 2, 3, 3] = 2` | Grey: tied modes |
 | `(x^2-1)/(x-1) > 0`, then `x > -1` | Red at `x = 1`: the cancelled denominator still excludes it |
 | `1/x < 2`, then `x < 0 or x > 1/2` | Green: exact rational sign intervals |
+| `sqrt(x)+1=2`, then `x=1` | Green: the radical term is isolated |
+| `2^x+1=9`, then `x=3` | Green: the power term is isolated |
+| `2^x+1=8`, then `x=2` | Grey: 7 is not a power of 2 |
+| `log_2(x+3)+log_2(x-1)=5`, then `x=5` | Green: one-base log sum, extraneous root filtered |
+| `x^(1/2)=2`, then `x=4` | Green: half power through the principal square root |
+| `x!=2`, then `x<2 or x>2` | Green: exact complement |
+| `x=2=2`, then `x=2` | Green: equality chain intersects |
+| `x<1 and x>0`, then `0<x<1` | Green: conjunction intersects |
 | `|2x-3| = 5`, then `x = 4 or x = -1` | Green: both absolute-value branches |
 | `|2x-3| = 5`, then `x = 4` | Red at `x = -1`: missing branch |
 | `|x| < -2`, then `x < 0` | Red: a negative strict bound has no solutions |
