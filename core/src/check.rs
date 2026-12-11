@@ -14,9 +14,9 @@ use crate::math::{
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
-    StepError,
-    TrigCheck, TrigProof, UnitCheck,
+    StepError, TrigCheck, TrigProof, UnitCheck, MAX_LINE_BYTES,
 };
+use std::collections::HashMap;
 
 /// One line's state in a derivation. Unsupported and carried lines never
 /// become green.
@@ -87,13 +87,134 @@ pub struct Derivation {
     pub lines: Vec<LineState>,
 }
 
+/// Memoized checker results, keyed by (previous-line context, line text)
+/// and stamped with the reader's `CHECKER_VERSION`, so results never
+/// survive a change in proof meaning. A step result depends only on its
+/// two lines and a self-contained claim only on its own line, so cached
+/// states are identical to freshly computed ones; editing one line
+/// rechecks only the steps that touch it.
+///
+/// Lane contract: a lane whose verdict depends on box scope must never use
+/// this cache. That covers givens, statistics, probability and the coming
+/// discrete definitions: build the scope from the full box, check the claim
+/// fresh and uncached, and keep it out of cached runs (statistics in this
+/// module and givens and probability in `words` already work this way).
+/// Only line-pure lanes, whose verdict is fixed by the line (and previous
+/// line) alone, may cache. Routing splits by scope dependence, not by lane
+/// name, so one lane may cache its pure subcases and stay fresh for its
+/// scoped ones.
+#[derive(Default)]
+pub struct CheckCache {
+    steps: HashMap<u64, (String, String, Step)>,
+    claims: HashMap<u64, (String, LineState)>,
+    hits: usize,
+    misses: usize,
+}
+
+const MAX_CACHED_STEPS: usize = 4096;
+const MAX_CACHED_CLAIMS: usize = 2048;
+
+impl CheckCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Lookups served from the cache.
+    pub fn hits(&self) -> usize {
+        self.hits
+    }
+
+    /// Lookups that ran the checker.
+    pub fn misses(&self) -> usize {
+        self.misses
+    }
+}
+
+fn cache_key(previous: &str, current: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64
+        ^ crate::reader::CHECKER_VERSION.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for part in [previous, current] {
+        for byte in part.bytes() {
+            h ^= byte as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn cached_step(cache: &mut Option<&mut CheckCache>, previous: &str, current: &str) -> Step {
+    let Some(cache) = cache.as_deref_mut() else {
+        return check_step(previous, current);
+    };
+    let key = cache_key(previous, current);
+    let hit = cache
+        .steps
+        .get(&key)
+        .filter(|(p, c, _)| p == previous && c == current)
+        .map(|entry| entry.2.clone());
+    if let Some(step) = hit {
+        cache.hits += 1;
+        return step;
+    }
+    cache.misses += 1;
+    let step = check_step(previous, current);
+    if cache.steps.len() >= MAX_CACHED_STEPS {
+        cache.steps.clear();
+    }
+    cache.steps.insert(key, (previous.to_string(), current.to_string(), step.clone()));
+    step
+}
+
+fn cached_line(
+    cache: &mut Option<&mut CheckCache>,
+    line: &str,
+    make: impl FnOnce(&str) -> LineState,
+) -> LineState {
+    let Some(cache) = cache.as_deref_mut() else {
+        return make(line);
+    };
+    let key = cache_key(line, "");
+    let hit = cache
+        .claims
+        .get(&key)
+        .filter(|(text, _)| text == line)
+        .map(|entry| entry.1.clone());
+    if let Some(state) = hit {
+        cache.hits += 1;
+        return state;
+    }
+    cache.misses += 1;
+    let state = make(line);
+    if cache.claims.len() >= MAX_CACHED_CLAIMS {
+        cache.claims.clear();
+    }
+    cache.claims.insert(key, (line.to_string(), state.clone()));
+    state
+}
+
 /// Checks an ordered derivation. Every line after the first is compared with
 /// the latest proven line, not with the line immediately above it.
 pub fn check(lines: &[&str]) -> Derivation {
+    check_inner(lines, None)
+}
+
+/// Like [`check`], reusing results in `cache` for lines and steps already
+/// seen. The derivation is identical either way.
+pub fn check_with_cache(lines: &[&str], cache: &mut CheckCache) -> Derivation {
+    check_inner(lines, Some(cache))
+}
+
+fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation {
     let mut states = Vec::with_capacity(lines.len());
     let mut last_proven: Option<&str> = None;
     let mut root: Option<usize> = None;
     let mut broken = false;
+    // An over-budget set claim keeps the chain (it is spliced, not a step),
+    // but within budget its own verdict is never `Premise`, so it still
+    // takes the first line's place: algebra after it gets no premise.
+    let mut premise_taken = false;
     // A bounded trig equation is the premise for its own solution set. The
     // exercise is self-contained, so it keeps its own root and leaves the
     // algebra context untouched.
@@ -106,19 +227,47 @@ pub fn check(lines: &[&str]) -> Derivation {
     // exactly as in a typed box, so both paths judge a claim the same way.
     let discrete_scope = DiscreteScope::new(lines);
     for (i, line) in lines.iter().enumerate() {
+        // Past the per-line input budget a line is grey, never parsed, so no
+        // single line can force unbounded checker work. Context lines are
+        // the exception in one respect only: a `data` declaration, a valid
+        // finite-set definition and a scoped set claim are context or
+        // spliced claims, not algebra steps, so they stay transparent to
+        // the chain exactly as within budget, and the next step keeps its
+        // context. A malformed set definition still breaks the chain.
+        // Surrounding spaces are not checker work, so they do not count.
+        if line.trim().len() > MAX_LINE_BYTES {
+            bounded = None;
+            bounded_root = None;
+            states.push(LineState::Unsupported(StepError::Overflow));
+            let context = stats_scope.is_declaration(i)
+                || (discrete_scope.is_definition(i)
+                    && discrete_scope.definition_error(i).is_none());
+            if context {
+                // Within budget a context line is `Premise`: it neither
+                // supplies nor takes the first algebra line's place.
+            } else if is_discrete_set_claim(line) {
+                premise_taken = true;
+            } else {
+                broken = true;
+                last_proven = None;
+                root = None;
+            }
+            continue;
+        }
         // A unit claim is a self-contained exercise. It is judged on its own
         // and neither supplies nor breaks algebra context. It also ends a
         // pending bounded trig equation: the solution must follow it directly.
         if is_unit_claim(line) {
             bounded = None;
             bounded_root = None;
-            match unit_claim(line) {
-                Ok(UnitCheck::Right) => states.push(LineState::Unit),
-                Ok(UnitCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+            let state = cached_line(&mut cache, line, |line| match unit_claim(line) {
+                Ok(UnitCheck::Right) => LineState::Unit,
+                Ok(UnitCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::unit(evidence),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // A limit claim is an exercise in itself, not a step from the line
@@ -127,20 +276,21 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_limit(line) {
             bounded = None;
             bounded_root = None;
-            match limit_claim(line) {
-                Ok(claim) if claim.holds() => states.push(LineState::Limit {
+            let state = cached_line(&mut cache, line, |line| match limit_claim(line) {
+                Ok(claim) if claim.holds() => LineState::Limit {
                     value: claim.actual,
                     continuity: claim.continuity,
-                }),
-                Ok(claim) => states.push(LineState::Wrong {
+                },
+                Ok(claim) => LineState::Wrong {
                     counterexample: Counterexample::limit(
                         claim.actual,
                         claim.claimed,
                         claim.continuity,
                     ),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // A derivative claim is also an exercise in itself. It is checked on
@@ -148,15 +298,14 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_derivative(line) {
             bounded = None;
             bounded_root = None;
-            match derivative_claim(line) {
-                Ok(DerivativeCheck::Right { domain }) => {
-                    states.push(LineState::Derivative { domain })
-                }
-                Ok(DerivativeCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+            let state = cached_line(&mut cache, line, |line| match derivative_claim(line) {
+                Ok(DerivativeCheck::Right { domain }) => LineState::Derivative { domain },
+                Ok(DerivativeCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::derivative(evidence),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // An improper integral is checked before the proper integral lane,
@@ -164,15 +313,14 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_improper_claim(line) {
             bounded = None;
             bounded_root = None;
-            match improper_claim(line) {
-                Ok(ImproperCheck::Right(verdict)) => {
-                    states.push(LineState::Improper { verdict })
-                }
-                Ok(ImproperCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+            let state = cached_line(&mut cache, line, |line| match improper_claim(line) {
+                Ok(ImproperCheck::Right(verdict)) => LineState::Improper { verdict },
+                Ok(ImproperCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::integral(IntegralEvidence::Improper(evidence)),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // An integration claim is self-contained too: an antiderivative is
@@ -181,17 +329,18 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_integral_claim(line) {
             bounded = None;
             bounded_root = None;
-            match integral_claim(line) {
+            let state = cached_line(&mut cache, line, |line| match integral_claim(line) {
                 Ok(IntegralCheck::Antiderivative { family, domain }) => {
-                    states.push(LineState::Integral { family, domain })
+                    LineState::Integral { family, domain }
                 }
-                Ok(IntegralCheck::Definite) => states.push(LineState::Definite),
-                Ok(IntegralCheck::Area) => states.push(LineState::Area),
-                Ok(IntegralCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                Ok(IntegralCheck::Definite) => LineState::Definite,
+                Ok(IntegralCheck::Area) => LineState::Area,
+                Ok(IntegralCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::integral(evidence),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // A Taylor or power-series claim is self-contained too. Its proof is
@@ -200,13 +349,14 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_taylor_claim(line) {
             bounded = None;
             bounded_root = None;
-            match taylor_claim(line) {
-                Ok(SeriesCheck::Right(result)) => states.push(LineState::Series { result }),
-                Ok(SeriesCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+            let state = cached_line(&mut cache, line, |line| match taylor_claim(line) {
+                Ok(SeriesCheck::Right(result)) => LineState::Series { result },
+                Ok(SeriesCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::series(evidence),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // A sequence, finite-sum or series claim is self-contained too. Its
@@ -214,13 +364,14 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_series_claim(line) {
             bounded = None;
             bounded_root = None;
-            match series_claim(line) {
-                Ok(SeriesCheck::Right(result)) => states.push(LineState::Series { result }),
-                Ok(SeriesCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+            let state = cached_line(&mut cache, line, |line| match series_claim(line) {
+                Ok(SeriesCheck::Right(result)) => LineState::Series { result },
+                Ok(SeriesCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::series(evidence),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // A `data` declaration is context for this box or question, not a
@@ -256,13 +407,14 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_application_claim(line) {
             bounded = None;
             bounded_root = None;
-            match application_claim(line) {
-                Ok(ApplicationCheck::Right) => states.push(LineState::Application),
-                Ok(ApplicationCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+            let state = cached_line(&mut cache, line, |line| match application_claim(line) {
+                Ok(ApplicationCheck::Right) => LineState::Application,
+                Ok(ApplicationCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::application(evidence),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // A finite-set definition is context, not a graded claim, exactly
@@ -315,7 +467,7 @@ pub fn check(lines: &[&str]) -> Derivation {
         // premise of its own solution set and neither supplies nor breaks
         // algebra context.
         if is_bounded_trig_equation(line) {
-            match check_step(line, line) {
+            match cached_step(&mut cache, line, line) {
                 Step::Right => {
                     states.push(LineState::Premise);
                     bounded = Some(line);
@@ -342,7 +494,7 @@ pub fn check(lines: &[&str]) -> Derivation {
                 bounded = None;
                 bounded_root = None;
             } else {
-                match check_step(equation, line) {
+                match cached_step(&mut cache, equation, line) {
                     Step::Right => {
                         states.push(if bounded_root.is_some() {
                             LineState::Recovered
@@ -374,25 +526,34 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_trig_claim(line) {
             bounded = None;
             bounded_root = None;
-            match trig_claim(line) {
-                Ok(TrigCheck::Right(proof)) => states.push(LineState::Trig { proof }),
-                Ok(TrigCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+            let state = cached_line(&mut cache, line, |line| match trig_claim(line) {
+                Ok(TrigCheck::Right(proof)) => LineState::Trig { proof },
+                Ok(TrigCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::trig(evidence),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // The first supported algebra line is the premise, wherever it
         // sits: valid definitions and data declarations before it are
         // context lines and do not take its place. A self-contained claim
         // first still leaves following algebra without context, exactly as
-        // a limit first does on the main checker.
+        // a limit first does on the main checker. Transparent over-budget
+        // context lines (grey Overflow above) count as context here too;
+        // an over-budget set claim does not, as within budget.
         if last_proven.is_none()
             && !broken
-            && states.iter().all(|state| matches!(state, LineState::Premise))
+            && !premise_taken
+            && states.iter().all(|state| {
+                matches!(
+                    state,
+                    LineState::Premise | LineState::Unsupported(StepError::Overflow)
+                )
+            })
         {
-            match check_step(line, line) {
+            match cached_step(&mut cache, line, line) {
                 Step::Right => {
                     states.push(LineState::Premise);
                     last_proven = Some(line);
@@ -418,7 +579,7 @@ pub fn check(lines: &[&str]) -> Derivation {
             states.push(LineState::Unsupported(StepError::NoContext));
             continue;
         };
-        match check_step(last, line) {
+        match cached_step(&mut cache, last, line) {
             Step::Right => {
                 states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
                 last_proven = Some(line);
@@ -764,5 +925,203 @@ mod tests {
                 LineState::Proven,
             ]
         );
+    }
+
+    #[test]
+    fn the_cache_rechecks_only_steps_touching_an_edit() {
+        let mut owned: Vec<String> = vec!["x+1=5".to_string()];
+        for i in 1..60 {
+            owned.push(format!("x+{i}={}", i + 4));
+        }
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut cache = CheckCache::new();
+        let first = check_with_cache(&refs, &mut cache);
+        assert_eq!(first, check(&refs));
+        let misses = cache.misses();
+        assert!(misses > 0);
+        // An unchanged page is served entirely from the cache.
+        assert_eq!(check_with_cache(&refs, &mut cache), first);
+        assert_eq!(cache.misses(), misses);
+        assert!(cache.hits() > 0);
+        // Editing one line rechecks only the steps touching it: the step
+        // into the edit, the step past it, and the step after recovery.
+        owned[30] = "x+30=999".to_string();
+        let edited: Vec<&str> = owned.iter().map(String::as_str).collect();
+        assert_eq!(check_with_cache(&edited, &mut cache), check(&edited));
+        assert!(
+            cache.misses() - misses <= 3,
+            "one edit caused {} checker calls",
+            cache.misses() - misses
+        );
+    }
+
+    #[test]
+    fn lines_past_the_input_budget_are_grey() {
+        let long = format!("x{}=1", "+1".repeat(5000));
+        assert!(long.len() > MAX_LINE_BYTES);
+        assert_eq!(
+            check(&[long.as_str()]).lines,
+            vec![LineState::Unsupported(StepError::Overflow)]
+        );
+        assert_eq!(
+            check(&["2x+6=14", long.as_str(), "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Unsupported(StepError::Overflow),
+                LineState::Unsupported(StepError::NoContext),
+            ]
+        );
+    }
+
+    #[test]
+    fn long_lines_within_the_budget_keep_their_verdicts() {
+        // Lines past the old 2048-byte budget keep their verdicts while
+        // they stay shallow enough for the parser caps. The deep flat-sum
+        // forms (the review's 2421-byte limit line and 3008-byte algebra
+        // line) are refused grey by those caps, exactly as on a checker
+        // without the byte budget.
+        let limit = format!("lim_{{x->1}} (x{}+1200) = 1201", " ".repeat(2100));
+        assert!(limit.len() > 2048 && limit.len() <= MAX_LINE_BYTES);
+        assert_eq!(
+            check(&[limit.as_str()]).lines,
+            vec![LineState::Limit {
+                value: LimitValue::Finite(Rational::from_int(1201)),
+                continuity: Continuity::ContinuousAt(Rational::from_int(1)),
+            }]
+        );
+        let algebra = format!("x{}+1500=x+1500", " ".repeat(2100));
+        assert!(algebra.len() > 2048 && algebra.len() <= MAX_LINE_BYTES);
+        let states = check(&["2x+6=14", algebra.as_str(), "x+1500=x+1500"]).lines;
+        assert_eq!(states[0], LineState::Premise);
+        assert!(matches!(states[1], LineState::Wrong { .. }), "{states:?}");
+        assert!(
+            matches!(states[2], LineState::Carried { root: 1, .. }),
+            "the long line must not kill its chain: {states:?}"
+        );
+        // The deep forms past the parser's structural caps stay grey.
+        let deep_limit = format!("lim_{{x->1}} (x{}) = 1201", "+1".repeat(1200));
+        assert!(deep_limit.len() > 2048 && deep_limit.len() <= MAX_LINE_BYTES);
+        assert_eq!(
+            check(&[deep_limit.as_str()]).lines,
+            vec![LineState::Unsupported(StepError::UnsupportedLimit)]
+        );
+        let deep_algebra = format!("x{}=x+1500", "+1".repeat(1500));
+        assert_eq!(deep_algebra.len(), 3008);
+        assert_eq!(
+            check(&["2x+6=14", deep_algebra.as_str(), "x+1500=x+1500"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Unsupported(StepError::Parse(crate::math::ParseError::TooDeep)),
+                LineState::Unsupported(StepError::NoContext),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_over_budget_declaration_keeps_the_algebra_chain() {
+        // A declaration past the byte budget is grey where written, but
+        // like any declaration it is context, not a step: the algebra
+        // chain survives it and this box's statistics still read it.
+        let declaration = format!("data = [2,{}2]", " ".repeat(9000));
+        assert!(declaration.len() > MAX_LINE_BYTES);
+        assert_eq!(
+            check(&["2x+6=14", declaration.as_str(), "mean = 2", "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Unsupported(StepError::Overflow),
+                LineState::Stats,
+                LineState::Proven,
+            ]
+        );
+        // First in the box it is still context: the next algebra line is
+        // the premise, wherever it sits.
+        assert_eq!(
+            check(&[declaration.as_str(), "2x+6=14", "2x=8"]).lines,
+            vec![
+                LineState::Unsupported(StepError::Overflow),
+                LineState::Premise,
+                LineState::Proven,
+            ]
+        );
+    }
+
+    #[test]
+    fn over_budget_discrete_context_keeps_the_algebra_chain() {
+        // A valid finite-set definition and a scoped set claim past the
+        // byte budget are grey where written but stay transparent, in
+        // both paths, exactly as within budget.
+        let pad = " ".repeat(9000);
+        let definition = format!("U = {{1,{pad}2,3}}");
+        assert!(definition.len() > MAX_LINE_BYTES);
+        assert_eq!(
+            check(&["2x+6=14", definition.as_str(), "{1}' = {2,3}", "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Unsupported(StepError::Overflow),
+                LineState::Discrete,
+                LineState::Proven,
+            ]
+        );
+        let claim = format!("{{1}}'{pad}= {{2,3}}");
+        assert!(claim.len() > MAX_LINE_BYTES);
+        assert_eq!(
+            check(&["U = {1,2,3}", "2x+6=14", claim.as_str(), "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Premise,
+                LineState::Unsupported(StepError::Overflow),
+                LineState::Proven,
+            ]
+        );
+    }
+
+    #[test]
+    fn an_over_budget_set_claim_still_takes_the_premise_place() {
+        // A set claim before any algebra leaves that algebra without a
+        // premise. Past the budget it is grey, and the algebra after it
+        // must be judged exactly as after its within-budget twin.
+        let pad = " ".repeat(9000);
+        let long = format!("{{1}}'{pad}= {{2,3}}");
+        assert!(long.len() > MAX_LINE_BYTES);
+        for (over, within) in [
+            (
+                vec![long.as_str(), "2x+6=14", "2x=8"],
+                vec!["{1}' = {2,3}", "2x+6=14", "2x=8"],
+            ),
+            (
+                vec!["U = {1,2,3}", long.as_str(), "2x+6=14", "2x=8"],
+                vec!["U = {1,2,3}", "{1}' = {2,3}", "2x+6=14", "2x=8"],
+            ),
+        ] {
+            let over = check(&over).lines;
+            let within = check(&within).lines;
+            let at = over
+                .iter()
+                .position(|state| *state == LineState::Unsupported(StepError::Overflow))
+                .expect("the long claim is grey");
+            assert_eq!(over[..at], within[..at]);
+            assert_eq!(over[at + 1..], within[at + 1..], "{over:?} vs {within:?}");
+        }
+    }
+
+    #[test]
+    fn surrounding_spaces_do_not_count_toward_the_budget() {
+        // Only checker work counts: a short line padded with spaces is
+        // judged exactly as the bare line, in derivations and in steps.
+        let padded = format!("2x+6=14{}", " ".repeat(9000));
+        assert!(padded.len() > MAX_LINE_BYTES);
+        assert_eq!(
+            check(&[padded.as_str(), "2x=8"]).lines,
+            check(&["2x+6=14", "2x=8"]).lines
+        );
+        assert_eq!(check_step(&padded, "2x=8"), Step::Right);
+    }
+
+    #[test]
+    fn cached_and_fresh_derivations_agree_on_stats() {
+        let lines = ["data = [2, 3, 3, 7, 10]", "mean = 5", "median = 3"];
+        let mut cache = CheckCache::new();
+        assert_eq!(check_with_cache(&lines, &mut cache), check(&lines));
+        assert_eq!(check_with_cache(&lines, &mut cache), check(&lines));
     }
 }
