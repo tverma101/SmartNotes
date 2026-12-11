@@ -90,7 +90,8 @@ pub fn ignore_key(text: &str, para: usize) -> Option<u64> {
 }
 
 /// The proven context for a wrong typed paragraph, if there is one. Prose
-/// breaks the chain, so only the consecutive equation run counts.
+/// breaks the chain, so only the consecutive equation run counts, with
+/// transparent context lines skipped over.
 pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     let paras: Vec<&str> = text.split('\n').collect();
     let current = paragraph(text, para)?;
@@ -101,7 +102,27 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     if !matches!(states.get(para), Some(Some(LineState::Wrong { .. } | LineState::Carried { .. }))) {
         return None;
     }
-    let start = paras[..para].iter().rposition(|p| !equation(p)).map_or(0, |i| i + 1);
+    // Transparent lines carry no algebra context but do not break it: the
+    // same set definitions and claims, discrete claims, givens and data
+    // declarations that `checks` splices around the derivation. The scan
+    // skips them instead of stopping, so a wrong line after one still
+    // finds its proven predecessor.
+    let givens = GivenScope::new(&paras);
+    let discrete = DiscreteScope::new(&paras);
+    let stats = StatsScope::new(&paras);
+    let transparent = |at: usize| -> bool {
+        (discrete.is_definition(at) && discrete.definition_error(at).is_none())
+            || (!discrete.is_definition(at) && is_discrete_claim(paras[at].trim()))
+            || givens.is_definition(at)
+            || (is_given_claim(paras[at].trim())
+                && !is_series_claim(paras[at].trim())
+                && !is_discrete_claim(paras[at].trim()))
+            || stats.is_declaration(at)
+    };
+    let start = (0..para)
+        .rev()
+        .find(|&i| !equation(paras[i]) && !transparent(i))
+        .map_or(0, |i| i + 1);
     let previous = (start..para).rev().find(|&i| {
         equation(paras[i])
             && matches!(states.get(i), Some(Some(LineState::Premise | LineState::Proven | LineState::Recovered)))
@@ -690,9 +711,35 @@ mod tests {
 
     #[test]
     fn non_discrete_lines_keep_their_main_behaviour() {
-        for line in ["f'(x) = 2x", "2^{x+1} = 8", "x^{2} = 4", "x^c = 5", "A = (1,2)"] {
+        for line in [
+            "f'(x) = 2x",
+            "2^{x+1} = 8",
+            "x^{2} = 4",
+            "x^c = 5",
+            "A = (1,2)",
+            "F'(x) = 2x",
+            "P'(x) = 3x^2",
+            "(x+1)' = 2x",
+            "3! != 7",
+        ] {
             assert_eq!(checks(line), vec![None], "{line}");
         }
+        // The derivative keeps its mark: `{d}` is not a set literal.
+        let states = checks("\\frac{d}{dx}(x^2) = 2x");
+        assert!(matches!(states[0], Some(LineState::Derivative { .. })));
+    }
+
+    #[test]
+    fn hint_context_skips_transparent_discrete_lines() {
+        // A wrong algebra line after a discrete claim or a set definition
+        // still finds its proven predecessor for a word hint.
+        let text = "2x+6=14\nC(5,2) = 10\n2x=9";
+        assert_eq!(context(text, 2), Some(("2x+6=14", "2x=9")));
+        let text = "2x+6=14\nU = {1,2,3}\n2x=9";
+        assert_eq!(context(text, 2), Some(("2x+6=14", "2x=9")));
+        // Prose still breaks the scan.
+        let text = "2x+6=14\nsome prose\n2x=9";
+        assert_eq!(context(text, 2), None);
     }
 
     #[test]

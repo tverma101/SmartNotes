@@ -596,7 +596,10 @@ turns on a finite witness space: propositional equivalences, finite-set
 claims, integer congruences, concrete counting values, and polynomial or
 rational Big-O bounds. A claim is self-contained: it is checked even as the
 first line, it does not supply algebra context, and it neither breaks nor is
-carried by an algebra derivation around it. Nothing is sampled and no float
+carried by an algebra derivation around it. A self-contained claim written
+first therefore leaves following algebra without context, exactly as a limit
+first does; a valid set definition written first is context, so the algebra
+line after it is the premise. Nothing is sampled and no float
 is used; a red mark carries a finite witness (a truth-table assignment, one
 element in exactly one set, one integer with differing residues, the two
 exact values, or the two exact ratio degrees), and anything past a bound or
@@ -614,11 +617,12 @@ propositions such as `pq` are refused, and more than 10 variables stay grey
 as past the truth-table bound. `(p ∧ q) ↔ (q ∧ p)` is green; `¬(p ∧ q) ↔
 (¬p ∧ ¬q)` is red at `p = true, q = false`.
 
-Finite sets use integer or single-letter elements in literals such as
+Finite sets use integer or single-lowercase-letter elements in literals such as
 `{1, 2, 3}`, with `∪` (union), `∩` (intersection) and `∖` (difference);
 intersection and difference bind tighter than union and associate to the
 left, and postfix complement is written `A'`, `A^c` or `A^{c}`. Set names
-are single uppercase letters and `∅` (or `{}`) is the empty set. Equality
+are single uppercase letters and `∅` (or `{}`) is the empty set. An uppercase
+letter is a set name, not an element, so `{A} = {A}` stays grey. Equality
 claims are identities: they are green only when the same elements belong to
 both sides for every candidate element and every membership assignment of
 the named sets, so `A ∪ B = B ∪ A` is green and `A ∪ B = A ∩ B` is red with
@@ -646,7 +650,9 @@ though its coefficients are not even. Past 512 a claim is proven only when
 every coefficient of the difference is divisible by the modulus, refuted
 when a residue up to 512 already differs, and otherwise grey; `3x ≡ x (mod
 2)` is green, `2x ≡ x (mod 2)` is red at `1`, and `x/2 ≡ 0 (mod 2)` stays
-grey because the coefficients are not integers.
+grey because the coefficients are not integers. A congruence or Big-O side
+past 512 characters, or nested past 64 brackets, stays grey before it ever
+reaches the shared parser conversion.
 
 Counting claims compare exact values built from integers with `+`, `-`,
 `*`, `/`, integer powers, postfix `!`, `factorial(n)`, `C(n,k)` or
@@ -655,10 +661,11 @@ binds tighter than power, so `5!^2` is `(5!)^2` and `2^3!` is `2^(3!)`;
 operators are never implicit, so write `2*C(5,2)`, not `2C(5,2)`. All
 arguments must be concrete nonnegative integers: symbolic arguments such as
 `C(n,1) = n`, fractional or negative arguments, and division by zero stay
-grey. `C(n,k)` and `P(n,k)` with `k > n` are `0` by the standard convention.
-Arithmetic is checked `i128`; only `k` (for `C(n,k)`, the smaller of `k` and
-`n-k`) and the factorial argument are bounded, at 10000, while `n` itself is
-not: `C(20000,2) = 199990000` is green. A value that overflows stays grey
+grey. `C(n,k)` and `P(n,k)` with `k > n` are `0` by the standard convention,
+and that case is decided before the bound below, so `C(5,20000) = 0` is
+green. Arithmetic is checked `i128`; only `k` (for `C(n,k)`, the smaller of
+`k` and `n-k`) and the factorial argument are bounded, at 10000, while `n`
+itself is not: `C(20000,2) = 199990000` is green. A value that overflows stays grey
 instead of wrapping, so `34!` is grey while `C(5,2) = 10` is green and
 `C(5,2) = 12` is red with both exact values. A second consecutive postfix
 `!`, as in `3!!`, stays grey rather than claiming either the double-factorial

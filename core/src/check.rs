@@ -8,7 +8,7 @@
 use crate::math::{
     application_claim, check_step, derivative_claim, discrete_claim, improper_claim,
     integral_claim, is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution,
-    is_derivative, is_discrete_claim, is_discrete_definition, is_improper_claim, is_integral_claim,
+    is_derivative, is_discrete_claim, is_discrete_set_claim, is_improper_claim, is_integral_claim,
     is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
     limit_claim, series_claim, DiscreteScope, StatsScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
@@ -99,6 +99,9 @@ pub fn check(lines: &[&str]) -> Derivation {
     // One explicit data list may serve every statistics claim in this
     // box or question, before or after the declaration line.
     let stats_scope = StatsScope::new(lines);
+    // Finite-set definitions scope every set claim in this box or question,
+    // exactly as in a typed box, so both paths judge a claim the same way.
+    let discrete_scope = DiscreteScope::new(lines);
     for (i, line) in lines.iter().enumerate() {
         // A unit claim is a self-contained exercise. It is judged on its own
         // and neither supplies nor breaks algebra context. It also ends a
@@ -261,20 +264,38 @@ pub fn check(lines: &[&str]) -> Derivation {
         }
         // A finite-set definition is context, not a graded claim, exactly
         // as in a typed box. A valid definition neither supplies nor breaks
-        // algebra context; a malformed one stays grey in place.
-        if is_discrete_definition(line) {
+        // algebra context; a malformed or conflicting one stays grey in
+        // place and breaks the chain, as a broken group does in `words`.
+        if discrete_scope.is_definition(i) {
             bounded = None;
             bounded_root = None;
-            match discrete_claim(line) {
-                Ok(_) => states.push(LineState::Premise),
+            match discrete_scope.definition_error(i) {
+                None => states.push(LineState::Premise),
+                Some(error) => {
+                    states.push(LineState::Unsupported(error));
+                    last_proven = None;
+                    root = None;
+                }
+            }
+            continue;
+        }
+        // A finite-set claim is judged with this box's definitions and
+        // universe, exactly as in a typed box.
+        if is_discrete_set_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            match discrete_scope.check(line) {
+                Ok(DiscreteCheck::Right) => states.push(LineState::Discrete),
+                Ok(DiscreteCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                    counterexample: Counterexample::discrete(evidence),
+                }),
                 Err(error) => states.push(LineState::Unsupported(error)),
             }
             continue;
         }
-        // A logic, finite-set, congruence, counting or Big-O claim is
-        // self-contained too. It is judged on its own finite witness space
-        // and neither supplies nor breaks algebra context. Scoped set
-        // definitions are applied by the typed-box path in `words`.
+        // A logic, congruence, counting or Big-O claim is self-contained
+        // too. It is judged on its own finite witness space and neither
+        // supplies nor breaks algebra context.
         if is_discrete_claim(line) {
             bounded = None;
             bounded_root = None;
@@ -359,7 +380,15 @@ pub fn check(lines: &[&str]) -> Derivation {
             }
             continue;
         }
-        if i == 0 {
+        // The first supported algebra line is the premise, wherever it
+        // sits: valid definitions and data declarations before it are
+        // context lines and do not take its place. A self-contained claim
+        // first still leaves following algebra without context, exactly as
+        // a limit first does on the main checker.
+        if last_proven.is_none()
+            && !broken
+            && states.iter().all(|state| matches!(state, LineState::Premise))
+        {
             match check_step(line, line) {
                 Step::Right => {
                     states.push(LineState::Premise);
@@ -467,6 +496,44 @@ mod tests {
                 LineState::Proven,
             ]
         );
+    }
+
+    #[test]
+    fn set_definitions_scope_set_claims_in_the_reader_path() {
+        // Scoped claims judge with the box definitions, as in typed boxes.
+        assert_eq!(
+            check(&["A = {1,2}", "A ∪ {3} = {1,2,3}"]).lines,
+            vec![LineState::Premise, LineState::Discrete]
+        );
+        assert_eq!(
+            check(&["U = {1,2,3}", "{1}' = {2,3}"]).lines,
+            vec![LineState::Premise, LineState::Discrete]
+        );
+        // Conflicting definitions stay grey wherever the name is used.
+        let states = check(&["A = {1,2}", "A = {1,3}", "A ∪ {3} = {1,2,3}"]).lines;
+        for state in &states {
+            assert_eq!(
+                *state,
+                LineState::Unsupported(StepError::ConflictingDiscreteSet)
+            );
+        }
+        // A valid definition first is context: the next algebra line is
+        // the premise, wherever it sits.
+        assert_eq!(
+            check(&["U = {1,2,3}", "2x+6=14", "2x=8"]).lines,
+            vec![LineState::Premise, LineState::Premise, LineState::Proven]
+        );
+        // A malformed definition breaks the chain it sits in.
+        let states = check(&["2x+6=14", "U = {1,,2}", "2x=8"]).lines;
+        assert_eq!(states[0], LineState::Premise);
+        assert!(matches!(states[1], LineState::Unsupported(_)));
+        assert_eq!(states[2], LineState::Unsupported(StepError::NoContext));
+        // A self-contained claim first still leaves following algebra
+        // without context, exactly as a limit first does.
+        let states = check(&["C(5,2) = 10", "2x+6=14", "2x=8"]).lines;
+        assert_eq!(states[0], LineState::Discrete);
+        assert_eq!(states[1], LineState::Unsupported(StepError::NoContext));
+        assert_eq!(states[2], LineState::Unsupported(StepError::NoContext));
     }
 
     #[test]

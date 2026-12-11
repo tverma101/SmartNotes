@@ -12,10 +12,38 @@ const MAX_MODULUS: i128 = 1_000_000_000;
 /// Moduli up to this size are decided over every residue class.
 const FULL_RESIDUE_MODULUS: i128 = 512;
 const MAX_DEPTH: usize = 64;
-/// Binary operators in one written chain. Evaluation and dropping recurse
-/// over the tree, so a chain past this many nodes stays grey instead of
-/// recursing without bound.
+/// Binary operators in one written chain. The counting evaluator folds
+/// left-deep spines iteratively, but dropping still recurses over the tree,
+/// so a chain past this many nodes stays grey instead of recursing without
+/// bound.
 const MAX_CHAIN_NODES: usize = 512;
+/// Characters in one congruence or Big-O side before it reaches the shared
+/// parser. Conversion of a left-deep polynomial side recurses per term and
+/// overflows the stack in debug builds well past this length, so a longer
+/// side stays grey here, on its own terms.
+const MAX_POLY_SIDE_CHARS: usize = 512;
+
+/// Bounds one congruence or Big-O side for the shared parser conversion:
+/// total length and bracket nesting alike.
+fn check_poly_side(text: &str) -> Result<(), StepError> {
+    if text.chars().count() > MAX_POLY_SIDE_CHARS {
+        return Err(StepError::DiscreteRange);
+    }
+    let mut depth = 0usize;
+    for c in text.chars() {
+        match c {
+            '(' | '{' | '[' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return Err(StepError::DiscreteRange);
+                }
+            }
+            ')' | '}' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 /// Whether a line belongs to the bounded discrete-math lane. Detection is
 /// deliberately narrow: ordinary algebra, numeric, limit, series, trig and
@@ -115,11 +143,15 @@ pub fn is_discrete_set_claim(input: &str) -> bool {
 }
 
 fn is_set_shape(text: &str) -> bool {
-    if text
-        .chars()
-        .any(|c| matches!(c, '∪' | '∩' | '∖' | '⊆' | '⊂' | '∅'))
-    {
-        return true;
+    let chars: Vec<char> = text.chars().collect();
+    let inside_call = inside_call_parens(&chars);
+    for (at, c) in chars.iter().enumerate() {
+        if inside_call[at] {
+            continue;
+        }
+        if matches!(c, '∪' | '∩' | '∖' | '⊆' | '⊂' | '∅') {
+            return true;
+        }
     }
     if has_complement_postfix(text) {
         return true;
@@ -127,21 +159,128 @@ fn is_set_shape(text: &str) -> bool {
     has_literal_claim(text)
 }
 
+/// Whether each position sits inside the parentheses of a function call,
+/// such as `P(A ∪ B)` or `f({1,2})`. Set triggers there belong to the call,
+/// not to a set claim: the set parser cannot parse calls, so a line whose
+/// only triggers sit inside a call keeps its own lane.
+fn inside_call_parens(chars: &[char]) -> Vec<bool> {
+    let mut out = vec![false; chars.len()];
+    let mut stack: Vec<bool> = Vec::new();
+    for (at, c) in chars.iter().enumerate() {
+        out[at] = stack.iter().any(|call| *call);
+        match c {
+            '(' => {
+                let prev = (0..at).rev().find(|&i| !chars[i].is_whitespace());
+                let call = prev.is_some_and(|i| chars[i].is_ascii_alphabetic());
+                stack.push(call);
+            }
+            ')' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The index of the bracket matching the `)` at `close`, if any.
+fn matching_open_idx(chars: &[char], close: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for at in (0..=close).rev() {
+        match chars[at] {
+            ')' => depth += 1,
+            '(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether the inside of a parenthesised complement operand looks like a
+/// set expression, as in `(A ∪ B)'` or `({1,2})'`. `(x+1)'` does not: a
+/// prime on an ordinary expression stays with its own lane.
+fn paren_contents_set_shaped(chars: &[char], open: usize, close: usize) -> bool {
+    let mut has_brace = false;
+    let mut has_name = false;
+    for at in open + 1..close {
+        match chars[at] {
+            '∪' | '∩' | '∖' | '⊆' | '⊂' | '∅' => return true,
+            '{' => has_brace = true,
+            c if c.is_ascii_uppercase() => has_name = true,
+            _ => {}
+        }
+    }
+    has_brace || has_name
+}
+
 /// A complement written `A'`, `{1}'`, `A^c` or `A^{c}`. The operand must
 /// be set-shaped (an uppercase set name, a literal or a parenthesised set),
 /// so prime notation such as `f'(x)` and powers such as `x^c` or `x^{2}`
-/// stay with their own lanes.
+/// stay with their own lanes. A prime after a name and before `(` is
+/// function-prime notation, and triggers inside a function call's
+/// parentheses do not count.
 fn has_complement_postfix(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
+    let inside_call = inside_call_parens(&chars);
+    let prev_at = |at: usize| (0..at).rev().find(|&i| !chars[i].is_whitespace());
+    let next_at = |at: usize| (at + 1..chars.len()).find(|&i| !chars[i].is_whitespace());
+    // Whether the operand ending just before `at` is a set operand.
+    let operand_is_set = |at: usize| -> bool {
+        let Some((pi, pc)) = prev_at(at).and_then(|i| chars.get(i).map(|c| (i, *c))) else {
+            return false;
+        };
+        match pc {
+            c if c.is_ascii_uppercase() => {
+                // `F'(x)` is a prime on a function call, not a complement.
+                if chars.get(at) == Some(&'\'')
+                    && next_at(at).is_some_and(|n| chars[n] == '(')
+                {
+                    return false;
+                }
+                true
+            }
+            '}' => {
+                // The opening `{` of this literal: a letter before it
+                // (`\frac{d}`) or a limit-style `_`/`^` keeps its lane.
+                let mut depth = 0i32;
+                let mut open = None;
+                for i in (0..=pi).rev() {
+                    match chars[i] {
+                        '}' => depth += 1,
+                        '{' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                open = Some(i);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                open.is_some_and(|oi| {
+                    prev_at(oi).and_then(|i| chars.get(i)).is_none_or(|p| {
+                        !p.is_ascii_alphabetic() && *p != '_' && *p != '^'
+                    })
+                })
+            }
+            ')' => matching_open_idx(&chars, pi)
+                .is_some_and(|open| paren_contents_set_shaped(&chars, open, pi)),
+            _ => false,
+        }
+    };
     for (at, c) in chars.iter().enumerate() {
-        let prev = (0..at).rev().find(|&i| !chars[i].is_whitespace());
-        let prev = prev.and_then(|i| chars.get(i)).copied();
-        let set_operand =
-            prev.is_some_and(|p| p.is_ascii_uppercase() || p == ')' || p == '}');
-        if *c == '\'' && set_operand {
+        if inside_call[at] {
+            continue;
+        }
+        if *c == '\'' && operand_is_set(at) {
             return true;
         }
-        if *c == '^' && set_operand {
+        if *c == '^' && operand_is_set(at) {
             match chars.get(at + 1).copied() {
                 Some('c' | 'C')
                     if !chars
@@ -165,20 +304,22 @@ fn has_complement_postfix(text: &str) -> bool {
 
 /// A finite literal in claim position, as in `{1,2} = {1,2}`. Limit and
 /// series headers put braces after `_` or `^`; those stay with their lanes.
+/// A `{` after a letter, as in `\frac{d}{dx}`, or inside a function
+/// call's parentheses is not a literal claim either.
 fn has_literal_claim(text: &str) -> bool {
     if !text.contains('=') && !text.contains('⊆') {
         return false;
     }
     let chars: Vec<char> = text.chars().collect();
+    let inside_call = inside_call_parens(&chars);
     for (at, c) in chars.iter().enumerate() {
-        if *c != '{' {
+        if *c != '{' || inside_call[at] {
             continue;
         }
         let prev = (0..at).rev().find(|&i| !chars[i].is_whitespace());
-        if prev
-            .and_then(|i| chars.get(i))
-            .is_some_and(|p| *p == '_' || *p == '^')
-        {
+        if prev.and_then(|i| chars.get(i)).is_some_and(|p| {
+            p.is_ascii_alphabetic() || *p == '_' || *p == '^'
+        }) {
             continue;
         }
         let Some(end) = (at + 1..chars.len()).find(|&i| chars[i] == '}') else {
@@ -221,7 +362,15 @@ fn is_counting_shape(text: &str) -> bool {
         let postfix = prev
             .and_then(|i| chars.get(i))
             .is_some_and(|p| p.is_ascii_alphanumeric() || *p == ')' || *p == '}');
-        let inequality = chars.get(at + 1).copied() == Some('=');
+        // `3! = 7` is a factorial equality; `3! != 7` and `3!=7` are
+        // inequalities, whose `!` is not a factorial claim here.
+        let mut next = at + 1;
+        while chars.get(next).is_some_and(|c| c.is_whitespace()) {
+            next += 1;
+        }
+        let inequality = (next == at + 1 && chars.get(next).copied() == Some('='))
+            || (chars.get(next).copied() == Some('!')
+                && chars.get(next + 1).copied() == Some('='));
         if postfix && !inequality {
             return true;
         }
@@ -1139,6 +1288,7 @@ fn has_standalone(text: &str, needle: char) -> bool {
 
 /// One congruence side as an integer polynomial in `x` (written `x` or `n`).
 fn integer_polynomial(text: &str) -> Result<Polynomial, StepError> {
+    check_poly_side(text)?;
     let rewritten = if has_standalone(text, 'n') {
         if has_standalone(text, 'x') {
             return Err(StepError::UnsupportedDiscrete);
@@ -1485,28 +1635,73 @@ fn count_argument(value: Rational) -> Result<i128, StepError> {
 
 fn eval_counting(expr: &CountExpr) -> Result<Rational, StepError> {
     match expr {
-        CountExpr::Number(value) => Ok(*value),
-        CountExpr::Neg(inner) => eval_counting(inner)?
-            .negated()
-            .ok_or(StepError::Overflow),
-        CountExpr::Add(a, b) => eval_counting(a)?
-            .plus(eval_counting(b)?)
-            .ok_or(StepError::Overflow),
-        CountExpr::Sub(a, b) => eval_counting(a)?
-            .minus(eval_counting(b)?)
-            .ok_or(StepError::Overflow),
-        CountExpr::Mul(a, b) => eval_counting(a)?
-            .times(eval_counting(b)?)
-            .ok_or(StepError::Overflow),
-        CountExpr::Div(a, b) => {
-            let divisor = eval_counting(b)?;
-            if divisor.is_zero() {
-                return Err(StepError::UnsupportedDiscrete);
+        CountExpr::Add(..)
+        | CountExpr::Sub(..)
+        | CountExpr::Mul(..)
+        | CountExpr::Div(..) => {
+            // Fold a left-deep spine iteratively. Recursive evaluation of a
+            // just-under-cap chain (400 additions) overflowed the stack in
+            // debug builds; the fold visits operands in the same order.
+            let mut ops: Vec<char> = Vec::new();
+            let mut rights: Vec<&CountExpr> = Vec::new();
+            let mut cur = expr;
+            loop {
+                match cur {
+                    CountExpr::Add(left, right) => {
+                        ops.push('+');
+                        rights.push(right);
+                        cur = left;
+                    }
+                    CountExpr::Sub(left, right) => {
+                        ops.push('-');
+                        rights.push(right);
+                        cur = left;
+                    }
+                    CountExpr::Mul(left, right) => {
+                        ops.push('*');
+                        rights.push(right);
+                        cur = left;
+                    }
+                    CountExpr::Div(left, right) => {
+                        ops.push('/');
+                        rights.push(right);
+                        cur = left;
+                    }
+                    _ => break,
+                }
             }
-            eval_counting(a)?
-                .over(divisor)
-                .ok_or(StepError::Overflow)
+            let mut acc = eval_counting(cur)?;
+            for (op, right) in ops.iter().rev().zip(rights.iter().rev()) {
+                let value = eval_counting(right)?;
+                acc = match op {
+                    '+' => acc.plus(value).ok_or(StepError::Overflow)?,
+                    '-' => acc.minus(value).ok_or(StepError::Overflow)?,
+                    '*' => acc.times(value).ok_or(StepError::Overflow)?,
+                    _ => {
+                        if value.is_zero() {
+                            return Err(StepError::UnsupportedDiscrete);
+                        }
+                        acc.over(value).ok_or(StepError::Overflow)?
+                    }
+                };
+            }
+            Ok(acc)
         }
+        CountExpr::Neg(_) => {
+            let mut depth = 0usize;
+            let mut cur = expr;
+            while let CountExpr::Neg(inner) = cur {
+                depth += 1;
+                cur = inner;
+            }
+            let value = eval_counting(cur)?;
+            if depth % 2 == 1 {
+                value.negated().ok_or(StepError::Overflow)
+            } else {
+                Ok(value)
+            }
+        }
+        CountExpr::Number(value) => Ok(*value),
         CountExpr::Pow(base, exponent) => {
             let exponent = count_argument_signed(eval_counting(exponent)?)?;
             let base = eval_counting(base)?;
@@ -1600,6 +1795,7 @@ fn check_counting(text: &str) -> Result<DiscreteCheck, StepError> {
 
 /// One Big-O side as a rational function in `x` (written `x` or `n`).
 fn big_o_function(text: &str) -> Result<RationalFunction, StepError> {
+    check_poly_side(text)?;
     let rewritten = if has_standalone(text, 'n') {
         if has_standalone(text, 'x') {
             return Err(StepError::UnsupportedDiscrete);

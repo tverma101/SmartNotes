@@ -4654,6 +4654,67 @@ fn discrete_long_operator_chains_stay_grey_without_overflowing() {
 }
 
 #[test]
+fn discrete_long_polynomial_sides_stay_grey_without_overflowing() {
+    // Congruence and Big-O sides convert through the shared polynomial
+    // lane, whose conversion recurses per term. A side past the length
+    // bound is refused before conversion, in every profile.
+    let big_o = format!("{} ∈ O(x)", "x+".repeat(1_001) + "x");
+    assert_eq!(discrete_claim(&big_o), Err(StepError::DiscreteRange));
+    let congruence = format!("{} ≡ 0 (mod 2)", "x+".repeat(10_001) + "x");
+    assert_eq!(
+        discrete_claim(&congruence),
+        Err(StepError::DiscreteRange)
+    );
+    // A short side on the same lanes still judges.
+    assert_eq!(
+        discrete_claim("x+x ≡ 0 (mod 2)"),
+        Ok(DiscreteCheck::Right)
+    );
+    assert!(matches!(
+        discrete_claim("x+x+x ≡ 0 (mod 2)"),
+        Ok(DiscreteCheck::Wrong { .. })
+    ));
+}
+
+#[test]
+fn discrete_counting_chains_near_the_cap_on_a_small_stack() {
+    // Just-under-cap chains once aborted recursive evaluation in debug
+    // builds (400 additions). They now fold iteratively, and just-over-cap
+    // chains refuse at parse. Both run on a 1 MiB stack, the test-profile
+    // thread size that exposes the overflow.
+    fn on_small_stack<F: FnOnce() + Send + 'static>(run: F) {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(run)
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("small-stack thread panicked");
+    }
+    // The review's aborting shape: 400 additions under a factorial term.
+    // The sum is 401, so the exact verdict is red at values 401 and 1.
+    let under_add = format!("{}! = 1", "1+".repeat(400) + "1");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&under_add),
+            Ok(DiscreteCheck::Wrong {
+                evidence: DiscreteEvidence::Values {
+                    left: Rational::from_int(401),
+                    right: Rational::ONE,
+                },
+            })
+        );
+    });
+    let under_mul = format!("{}! = 1", "1*".repeat(400) + "1");
+    on_small_stack(move || {
+        assert_eq!(discrete_claim(&under_mul), Ok(DiscreteCheck::Right));
+    });
+    let over = format!("{}! = 1", "1+".repeat(600) + "1");
+    on_small_stack(move || {
+        assert_eq!(discrete_claim(&over), Err(StepError::DiscreteRange));
+    });
+}
+
+#[test]
 fn discrete_big_o_uses_exact_degree_comparison() {
     for line in [
         "3n^2+2n+1 ∈ O(n^2)",
@@ -4701,9 +4762,23 @@ fn discrete_lines_never_steal_algebra_lines() {
         "x^{2} = 4",
         "x^c = 5",
         "A = (1,2)",
+        "\\frac{d}{dx}(x^2) = 2x",
+        "F'(x) = 2x",
+        "P'(x) = 3x^2",
+        "(x+1)' = 2x",
+        "P(A ∪ B) = 0.7",
+        "P(A ∪ B) = P(A) + P(B) - P(A ∩ B)",
+        "P(A') = 1 - P(A)",
+        "f({1,2}) = 3",
+        "3! != 7",
+        "3! != 6",
     ] {
         assert!(!is_discrete_claim(line), "{line}");
     }
+    // An uppercase letter is a set name, not an element: `{A} = {A}` is a
+    // discrete claim the grammar refuses, so it stays grey.
+    assert!(is_discrete_claim("{A} = {A}"));
+    assert_eq!(discrete_claim("{A} = {A}"), Err(StepError::DiscreteForm));
     // Complement spellings on set-shaped operands stay in this lane.
     for line in ["A^c = B", "A^{c} = B", "{1}^{c} = {2,3}"] {
         assert!(is_discrete_claim(line), "{line}");
