@@ -194,16 +194,24 @@ fn pictures(n: &Note) -> Vec<Id> {
 /// refused press). While a session runs, replaced pictures stay on
 /// disk, because its undo and redo entries may still name them and
 /// deleting one would lose the printed page that undo restores.
+///
+/// A note that would not open is set aside, and nothing can tell which
+/// pictures it names. While any note sits set aside nothing is collected,
+/// so it can still be recovered whole.
 pub fn collect_orphans(dir: &Path, notes: &[Note]) {
     use crate::model::Body;
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let entries: Vec<_> = entries.flatten().collect();
+    if entries.iter().any(|e| e.file_name().to_string_lossy().ends_with(".unreadable")) {
+        return;
+    }
     let kept: Vec<Id> = notes
         .iter()
         .flat_map(|n| {
             n.pages.iter().filter_map(|p| p.back).chain(n.items.iter().filter_map(|i| if let Body::Picture(id) = i.body { Some(id) } else { None }))
         })
         .collect();
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for e in entries.flatten() {
+    for e in entries {
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(id) = name.strip_prefix("asset-").and_then(|s| s.strip_suffix(".png")).and_then(|s| s.parse::<Id>().ok()) else { continue };
         if id < crate::demo::BUILT_IN && !kept.contains(&id) {

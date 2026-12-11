@@ -2086,6 +2086,22 @@ fn a_broken_file_never_loses_the_others() {
 }
 
 #[test]
+fn a_set_aside_note_keeps_its_pictures() {
+    // A note that won't open is set aside, and opening must not collect
+    // the pictures only it names, or it could never be recovered whole.
+    let dir = folder("set-aside-pictures");
+    App::load(1200.0, 750.0, 2.0, &dir);
+    std::fs::write(dir.join("asset-999.png"), b"only the broken note names this").unwrap();
+    std::fs::write(dir.join("note-999.bin"), b"\x01nonsense").unwrap();
+    App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(dir.join("note-999.unreadable").exists());
+    assert!(dir.join("asset-999.png").exists(), "the set-aside note's picture is kept");
+    App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(dir.join("asset-999.png").exists(), "and kept on every later open while it is set aside");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_note_saves_as_a_pdf() {
     let dir = folder("pdf");
     let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.open(1));
@@ -3173,6 +3189,69 @@ fn add_room_opens_space_below_one_question_and_one_undo_takes_it_back() {
     }
     d.app.redo();
     assert_eq!(d.app.note().unwrap().pages.iter().map(|p| p.back).collect::<Vec<_>>(), after);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_grip_never_touches_another_box() {
+    // Every grip, on every note the app starts with, stays clear of every
+    // other question's box, so a stroke in that box is always its ink.
+    let dir = folder("grip-clear");
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    let mut grips = 0;
+    for n in &app.notes {
+        for q in n.alive() {
+            if let Some(grip) = smartnotes::room::grow_handle(n, q) {
+                grips += 1;
+                for o in n.alive().filter(|&o| o != q) {
+                    assert!(!n.questions[o].frame.overlaps(&grip), "grip of {q} over box {o}");
+                }
+            }
+        }
+    }
+    // A generously spaced sheet still shows its grips.
+    let sheet = smartnotes::print::page(
+        &[
+            smartnotes::print::print(65., 200., 24., "1. Solve x + 2 = 3"),
+            smartnotes::print::print(65., 600., 24., "2. Solve x + 1 = 5"),
+        ],
+        &[],
+    );
+    let d = import_generated(&dir, 1000, &sheet, true);
+    let n = d.app.note().unwrap();
+    let q1 = n.alive().next().unwrap();
+    assert!(smartnotes::room::grow_handle(n, q1).is_some(), "{grips} sample grips");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_stroke_on_the_grip_that_does_not_drag_down_says_so() {
+    let dir = folder("grip-sideways");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = smartnotes::print::page(
+        &[
+            smartnotes::print::print(65., 200., 24., "1. Solve x + 2 = 3"),
+            smartnotes::print::print(65., 600., 24., "2. Solve x + 1 = 5"),
+        ],
+        &[],
+    );
+    let mut d = import_generated(&dir, 1000, &sheet, true);
+    d.wait(0.5);
+    let q1 = d.app.note().unwrap().alive().next().unwrap();
+    let f1 = d.app.note().unwrap().questions[q1].frame;
+    let grip = smartnotes::room::grow_handle(d.app.note().unwrap(), q1).expect("a grip");
+    let (cx, cy) = (grip.x + grip.w / 2.0, grip.y + grip.h / 2.0);
+    // Sideways, then up into the box: neither grows it, and neither is
+    // dropped without a word.
+    for (dx, dy) in [(-30.0, 0.0), (0.0, -100.0)] {
+        let (a, b) = (screen(&d, cx, cy), screen(&d, cx + dx, cy + dy));
+        d.drag(Kind::Pen, a, b);
+        let n = d.app.note().unwrap();
+        assert_eq!(n.questions[q1].frame, f1, "the box keeps its size");
+        assert_eq!(n.items.iter().filter(|s| s.alive && s.is_writing()).count(), 0);
+        assert_eq!(d.app.shown_toast(), Some("Drag the grip down to make room."));
+        d.wait(3.0);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

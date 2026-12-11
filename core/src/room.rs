@@ -30,15 +30,10 @@ pub const HANDLE_W: f32 = 48.0;
 pub const HANDLE_H: f32 = 14.0;
 const HANDLE_GAP: f32 = 4.0;
 
-/// How far the grip may reach into the top of the next box below without
-/// covering its print: a found box's print sits at least its edge inside
-/// the frame, so a shallow reach stays on blank box margin.
-const HANDLE_REACH: f32 = 8.0;
-
 /// The grow handle for question `q`, or None when showing one would
 /// cover something: the question must sit on a printed page, the grip
-/// must lie inside that page, and it must not reach into another
-/// question's box beyond a shallow blank margin at its top. "Add room"
+/// must lie inside that page, and it must not touch another question's
+/// box at all, so a stroke in that box is always its ink. "Add room"
 /// still works wherever no grip fits.
 pub fn grow_handle(note: &Note, q: usize) -> Option<Rect> {
     let frame = note.questions.get(q).filter(|x| x.alive)?.frame;
@@ -51,13 +46,7 @@ pub fn grow_handle(note: &Note, q: usize) -> Option<Rect> {
     if grip.x < pr.x || grip.right() > pr.right() || grip.bottom() > pr.bottom() {
         return None;
     }
-    let covered = note.alive().any(|o| {
-        if o == q {
-            return false;
-        }
-        let f = note.questions[o].frame;
-        f.overlaps(&grip) && (f.y < grip.y || grip.bottom() > f.y + HANDLE_REACH)
-    });
+    let covered = note.alive().any(|o| o != q && note.questions[o].frame.overlaps(&grip));
     (!covered).then_some(grip)
 }
 
@@ -338,6 +327,12 @@ impl App {
     pub(crate) fn handle_question(&self, p: &Pointer) -> Option<usize> {
         let n = self.note()?;
         let cam = self.scene.camera;
+        // The touch slop around a grip never reaches into another box: a
+        // stroke that starts inside a box is that box's ink.
+        let in_a_box = n.alive().any(|o| cam.to_screen(n.questions[o].frame).has(p.x, p.y));
+        if in_a_box {
+            return None;
+        }
         n.alive().find(|&q| grow_handle(n, q).is_some_and(|grip| cam.to_screen(grip).grow(4.0).has(p.x, p.y)))
     }
 }

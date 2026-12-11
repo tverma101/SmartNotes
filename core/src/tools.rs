@@ -387,6 +387,10 @@ impl App {
             let extra = (to[1] - from[1]).clamp(0.0, crate::room::ROOM_MAX);
             if extra >= 8.0 {
                 self.add_room(*q, extra);
+            } else {
+                // The grip is not paper, so a stroke there is not ink;
+                // say what it does rather than drop it silently.
+                self.say("Drag the grip down to make room.");
             }
             return;
         }
