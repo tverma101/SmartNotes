@@ -277,6 +277,14 @@ pub enum SeriesVerdict {
     Diverges,
 }
 
+/// An exact radius of convergence. Only a rational radius or the whole real
+/// line is representable; an irrational or unknown radius is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadiusValue {
+    Finite(Rational),
+    Infinite,
+}
+
 /// A proven sequence, finite-sum or series result. A series sum is present
 /// only when the exact value is known; convergence alone does not invent one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,6 +295,12 @@ pub enum SeriesResult {
         verdict: SeriesVerdict,
         sum: Option<Rational>,
     },
+    /// An exact Taylor or Maclaurin polynomial, through the written degree.
+    Taylor { center: Rational, degree: u32 },
+    /// The exact radius of a supported power series.
+    PowerSeriesRadius { radius: RadiusValue },
+    /// Convergence at an endpoint, judged separately from the radius.
+    PowerSeriesEndpoint { at: Rational, verdict: SeriesVerdict },
 }
 
 /// Exact evidence that a sequence, finite sum or series claim is false.
@@ -306,6 +320,23 @@ pub enum SeriesEvidence {
     /// a convergence claim for a divergent series and a divergence claim for
     /// a convergent one.
     Verdict {
+        actual: SeriesVerdict,
+        claimed: SeriesClaim,
+    },
+    /// A Taylor polynomial differs first at one coefficient.
+    TaylorCoefficient {
+        power: usize,
+        actual: Rational,
+        claimed: Rational,
+    },
+    /// The written radius differs from the exact radius.
+    Radius {
+        actual: RadiusValue,
+        claimed: RadiusValue,
+    },
+    /// The endpoint convergence class differs from the written claim.
+    Endpoint {
+        at: Rational,
         actual: SeriesVerdict,
         claimed: SeriesClaim,
     },
@@ -732,4 +763,14 @@ pub enum StepError {
     UnsupportedSeries,
     /// Convergence is proven, but the exact sum is not representable here.
     UnsupportedSeriesSum,
+    /// A Taylor or Maclaurin claim is malformed.
+    TaylorForm,
+    /// The degree is negative or outside the exact work limit.
+    TaylorRange,
+    /// The function, center or claimed polynomial is outside the exact forms.
+    UnsupportedTaylor,
+    /// A power-series claim is malformed.
+    PowerSeriesForm,
+    /// The power series or its endpoint is outside the exact supported forms.
+    UnsupportedPowerSeries,
 }

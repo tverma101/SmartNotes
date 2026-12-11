@@ -8,9 +8,10 @@
 use crate::math::{
     application_claim, check_step, derivative_claim, integral_claim, is_application_claim,
     is_bounded_trig_equation, is_bounded_trig_solution, is_derivative, is_integral_claim, is_limit,
-    is_series_claim, is_trig_claim, is_unit_claim, limit_claim, series_claim, trig_claim, unit_claim,
-    ApplicationCheck, Continuity, Counterexample, DerivativeCheck, DerivativeDomain, IntegralCheck,
-    LimitValue, SeriesCheck, SeriesResult, Step, StepError, TrigCheck, TrigProof, UnitCheck,
+    is_series_claim, is_taylor_claim, is_trig_claim, is_unit_claim, limit_claim, series_claim,
+    taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
+    DerivativeCheck, DerivativeDomain, IntegralCheck, LimitValue, SeriesCheck, SeriesResult, Step,
+    StepError, TrigCheck, TrigProof, UnitCheck,
 };
 
 /// One line's state in a derivation. Unsupported and carried lines never
@@ -149,6 +150,21 @@ pub fn check(lines: &[&str]) -> Derivation {
                 Ok(IntegralCheck::Area) => states.push(LineState::Area),
                 Ok(IntegralCheck::Wrong { evidence }) => states.push(LineState::Wrong {
                     counterexample: Counterexample::integral(evidence),
+                }),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
+        // A Taylor or power-series claim is self-contained too. Its proof is
+        // coefficient-by-coefficient, and an approximation is never treated as
+        // equality with the original function.
+        if is_taylor_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            match taylor_claim(line) {
+                Ok(SeriesCheck::Right(result)) => states.push(LineState::Series { result }),
+                Ok(SeriesCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                    counterexample: Counterexample::series(evidence),
                 }),
                 Err(error) => states.push(LineState::Unsupported(error)),
             }

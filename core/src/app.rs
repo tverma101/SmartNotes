@@ -2736,6 +2736,10 @@ impl App {
                 format!("{}/{}", c.numer(), c.denom())
             }
         };
+        let radius_text = |radius: crate::math::RadiusValue| match radius {
+            crate::math::RadiusValue::Finite(value) => number(value),
+            crate::math::RadiusValue::Infinite => "infinity".to_string(),
+        };
         let application_line = |slope: crate::math::Rational, intercept: crate::math::Rational| {
             let mut line = String::from("y = ");
             if slope.is_zero() {
@@ -2932,6 +2936,45 @@ impl App {
                             _ => format!("the series {actual}"),
                         }
                     }
+                    crate::math::SeriesEvidence::TaylorCoefficient {
+                        power,
+                        actual,
+                        claimed,
+                    } => format!(
+                        "the coefficient of x^{power} is {}, not {}",
+                        number(*actual),
+                        number(*claimed)
+                    ),
+                    crate::math::SeriesEvidence::Radius { actual, claimed } => format!(
+                        "the radius of convergence is {}, not {}",
+                        radius_text(*actual),
+                        radius_text(*claimed)
+                    ),
+                    crate::math::SeriesEvidence::Endpoint { at, actual, claimed } => {
+                        let actual = match actual {
+                            crate::math::SeriesVerdict::ConvergesAbsolutely => {
+                                "converges absolutely"
+                            }
+                            crate::math::SeriesVerdict::ConvergesConditionally => {
+                                "converges conditionally"
+                            }
+                            crate::math::SeriesVerdict::Diverges => "diverges",
+                        };
+                        match claimed {
+                            crate::math::SeriesClaim::ConvergesAbsolutely => format!(
+                                "at x = {}, the series {actual}, not absolutely",
+                                number(*at)
+                            ),
+                            crate::math::SeriesClaim::ConvergesConditionally => format!(
+                                "at x = {}, the series {actual}, not conditionally",
+                                number(*at)
+                            ),
+                            crate::math::SeriesClaim::Diverges => {
+                                format!("at x = {}, the series {actual}, not diverging", number(*at))
+                            }
+                            _ => format!("at x = {}, the series {actual}", number(*at)),
+                        }
+                    }
                 };
             }
             if let Some(evidence) = c.application_evidence() {
@@ -3071,6 +3114,30 @@ impl App {
             LineState::Definite => ("The definite integral is exact.".into(), None),
             LineState::Area => ("The area is exact and positive.".into(), None),
             LineState::Series { result } => match result {
+                SeriesResult::Taylor { center, degree } => (
+                    format!(
+                        "The degree-{} Taylor polynomial centered at {} is exact.",
+                        degree,
+                        number(center)
+                    ),
+                    None,
+                ),
+                SeriesResult::PowerSeriesRadius { radius } => (
+                    format!("The radius of convergence is {}.", radius_text(radius)),
+                    None,
+                ),
+                SeriesResult::PowerSeriesEndpoint { at, verdict } => (
+                    format!(
+                        "At x = {}, the series {}.",
+                        number(at),
+                        match verdict {
+                            SeriesVerdict::ConvergesAbsolutely => "converges absolutely",
+                            SeriesVerdict::ConvergesConditionally => "converges conditionally",
+                            SeriesVerdict::Diverges => "diverges",
+                        }
+                    ),
+                    None,
+                ),
                 SeriesResult::FiniteSum { value } => {
                     (format!("The finite sum is exact: {}.", number(value)), None)
                 }
@@ -3148,6 +3215,11 @@ impl App {
                     crate::math::StepError::SeriesRange => "Grey: the finite summation range is reversed or too long to certify exactly.",
                     crate::math::StepError::UnsupportedSeries => "Grey: this sequence or series is outside the exact geometric, p-series, alternating-p or term-test forms.",
                     crate::math::StepError::UnsupportedSeriesSum => "Grey: convergence is proven, but this series has no exact sum in the checker's forms.",
+                    crate::math::StepError::TaylorForm => "Grey: write a Taylor claim as `taylor f(x) at a degree k = P(x)` or `maclaurin f(x) degree k = P(x)`.",
+                    crate::math::StepError::TaylorRange => "Grey: Taylor degrees here are 0 through 12.",
+                    crate::math::StepError::UnsupportedTaylor => "Grey: this Taylor claim needs an exact polynomial, rational or supported Maclaurin function and a rational center.",
+                    crate::math::StepError::PowerSeriesForm => "Grey: write a power series as `power series for f(x) has radius R` or `power series for f(x) converges|diverges at x = a`.",
+                    crate::math::StepError::UnsupportedPowerSeries => "Grey: this power series or endpoint is outside the exact supported forms.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)
@@ -3194,6 +3266,15 @@ impl App {
                         }
                         Some(crate::math::SeriesEvidence::Value { .. }) => {
                             "Not the series sum"
+                        }
+                        Some(crate::math::SeriesEvidence::TaylorCoefficient { .. }) => {
+                            "Not the Taylor coefficient"
+                        }
+                        Some(crate::math::SeriesEvidence::Radius { .. }) => {
+                            "Not the radius of convergence"
+                        }
+                        Some(crate::math::SeriesEvidence::Endpoint { .. }) => {
+                            "Not the endpoint convergence"
                         }
                         _ => "Not the convergence verdict",
                     };
