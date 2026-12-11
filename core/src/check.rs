@@ -13,8 +13,9 @@ use crate::math::{
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, ImproperCheck, ImproperVerdict, IntegralCheck,
     IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step, StepError,
-    TrigCheck, TrigProof, UnitCheck,
+    TrigCheck, TrigProof, UnitCheck, MAX_LINE_BYTES,
 };
+use std::collections::HashMap;
 
 /// One line's state in a derivation. Unsupported and carried lines never
 /// become green.
@@ -79,9 +80,117 @@ pub struct Derivation {
     pub lines: Vec<LineState>,
 }
 
+/// Memoized checker results, keyed by (previous-line context, line text)
+/// and stamped with the reader's `CHECKER_VERSION`, so results never
+/// survive a change in proof meaning. A step result depends only on its
+/// two lines and a self-contained claim only on its own line (statistics
+/// claims read their box scope, so they are not cached), so cached
+/// states are identical to freshly computed ones; editing one line
+/// rechecks only the steps that touch it.
+#[derive(Default)]
+pub struct CheckCache {
+    steps: HashMap<u64, (String, String, Step)>,
+    claims: HashMap<u64, (String, LineState)>,
+    hits: usize,
+    misses: usize,
+}
+
+const MAX_CACHED_STEPS: usize = 4096;
+const MAX_CACHED_CLAIMS: usize = 2048;
+
+impl CheckCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Lookups served from the cache.
+    pub fn hits(&self) -> usize {
+        self.hits
+    }
+
+    /// Lookups that ran the checker.
+    pub fn misses(&self) -> usize {
+        self.misses
+    }
+}
+
+fn cache_key(previous: &str, current: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64
+        ^ crate::reader::CHECKER_VERSION.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for part in [previous, current] {
+        for byte in part.bytes() {
+            h ^= byte as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn cached_step(cache: &mut Option<&mut CheckCache>, previous: &str, current: &str) -> Step {
+    let Some(cache) = cache.as_deref_mut() else {
+        return check_step(previous, current);
+    };
+    let key = cache_key(previous, current);
+    let hit = cache
+        .steps
+        .get(&key)
+        .filter(|(p, c, _)| p == previous && c == current)
+        .map(|entry| entry.2.clone());
+    if let Some(step) = hit {
+        cache.hits += 1;
+        return step;
+    }
+    cache.misses += 1;
+    let step = check_step(previous, current);
+    if cache.steps.len() >= MAX_CACHED_STEPS {
+        cache.steps.clear();
+    }
+    cache.steps.insert(key, (previous.to_string(), current.to_string(), step.clone()));
+    step
+}
+
+fn cached_line(
+    cache: &mut Option<&mut CheckCache>,
+    line: &str,
+    make: impl FnOnce(&str) -> LineState,
+) -> LineState {
+    let Some(cache) = cache.as_deref_mut() else {
+        return make(line);
+    };
+    let key = cache_key(line, "");
+    let hit = cache
+        .claims
+        .get(&key)
+        .filter(|(text, _)| text == line)
+        .map(|entry| entry.1.clone());
+    if let Some(state) = hit {
+        cache.hits += 1;
+        return state;
+    }
+    cache.misses += 1;
+    let state = make(line);
+    if cache.claims.len() >= MAX_CACHED_CLAIMS {
+        cache.claims.clear();
+    }
+    cache.claims.insert(key, (line.to_string(), state.clone()));
+    state
+}
+
 /// Checks an ordered derivation. Every line after the first is compared with
 /// the latest proven line, not with the line immediately above it.
 pub fn check(lines: &[&str]) -> Derivation {
+    check_inner(lines, None)
+}
+
+/// Like [`check`], reusing results in `cache` for lines and steps already
+/// seen. The derivation is identical either way.
+pub fn check_with_cache(lines: &[&str], cache: &mut CheckCache) -> Derivation {
+    check_inner(lines, Some(cache))
+}
+
+fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation {
     let mut states = Vec::with_capacity(lines.len());
     let mut last_proven: Option<&str> = None;
     let mut root: Option<usize> = None;
@@ -95,19 +204,31 @@ pub fn check(lines: &[&str]) -> Derivation {
     // box or question, before or after the declaration line.
     let stats_scope = StatsScope::new(lines);
     for (i, line) in lines.iter().enumerate() {
+        // Past the per-line input budget a line is grey, never parsed, so no
+        // single line can force unbounded checker work.
+        if line.len() > MAX_LINE_BYTES {
+            bounded = None;
+            bounded_root = None;
+            states.push(LineState::Unsupported(StepError::Overflow));
+            broken = true;
+            last_proven = None;
+            root = None;
+            continue;
+        }
         // A unit claim is a self-contained exercise. It is judged on its own
         // and neither supplies nor breaks algebra context. It also ends a
         // pending bounded trig equation: the solution must follow it directly.
         if is_unit_claim(line) {
             bounded = None;
             bounded_root = None;
-            match unit_claim(line) {
-                Ok(UnitCheck::Right) => states.push(LineState::Unit),
-                Ok(UnitCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+            let state = cached_line(&mut cache, line, |line| match unit_claim(line) {
+                Ok(UnitCheck::Right) => LineState::Unit,
+                Ok(UnitCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::unit(evidence),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // A limit claim is an exercise in itself, not a step from the line
@@ -116,20 +237,21 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_limit(line) {
             bounded = None;
             bounded_root = None;
-            match limit_claim(line) {
-                Ok(claim) if claim.holds() => states.push(LineState::Limit {
+            let state = cached_line(&mut cache, line, |line| match limit_claim(line) {
+                Ok(claim) if claim.holds() => LineState::Limit {
                     value: claim.actual,
                     continuity: claim.continuity,
-                }),
-                Ok(claim) => states.push(LineState::Wrong {
+                },
+                Ok(claim) => LineState::Wrong {
                     counterexample: Counterexample::limit(
                         claim.actual,
                         claim.claimed,
                         claim.continuity,
                     ),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // A derivative claim is also an exercise in itself. It is checked on
@@ -137,15 +259,14 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_derivative(line) {
             bounded = None;
             bounded_root = None;
-            match derivative_claim(line) {
-                Ok(DerivativeCheck::Right { domain }) => {
-                    states.push(LineState::Derivative { domain })
-                }
-                Ok(DerivativeCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+            let state = cached_line(&mut cache, line, |line| match derivative_claim(line) {
+                Ok(DerivativeCheck::Right { domain }) => LineState::Derivative { domain },
+                Ok(DerivativeCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::derivative(evidence),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // An improper integral is checked before the proper integral lane,
@@ -153,15 +274,14 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_improper_claim(line) {
             bounded = None;
             bounded_root = None;
-            match improper_claim(line) {
-                Ok(ImproperCheck::Right(verdict)) => {
-                    states.push(LineState::Improper { verdict })
-                }
-                Ok(ImproperCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+            let state = cached_line(&mut cache, line, |line| match improper_claim(line) {
+                Ok(ImproperCheck::Right(verdict)) => LineState::Improper { verdict },
+                Ok(ImproperCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::integral(IntegralEvidence::Improper(evidence)),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // An integration claim is self-contained too: an antiderivative is
@@ -170,17 +290,18 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_integral_claim(line) {
             bounded = None;
             bounded_root = None;
-            match integral_claim(line) {
+            let state = cached_line(&mut cache, line, |line| match integral_claim(line) {
                 Ok(IntegralCheck::Antiderivative { family, domain }) => {
-                    states.push(LineState::Integral { family, domain })
+                    LineState::Integral { family, domain }
                 }
-                Ok(IntegralCheck::Definite) => states.push(LineState::Definite),
-                Ok(IntegralCheck::Area) => states.push(LineState::Area),
-                Ok(IntegralCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                Ok(IntegralCheck::Definite) => LineState::Definite,
+                Ok(IntegralCheck::Area) => LineState::Area,
+                Ok(IntegralCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::integral(evidence),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // A Taylor or power-series claim is self-contained too. Its proof is
@@ -189,13 +310,14 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_taylor_claim(line) {
             bounded = None;
             bounded_root = None;
-            match taylor_claim(line) {
-                Ok(SeriesCheck::Right(result)) => states.push(LineState::Series { result }),
-                Ok(SeriesCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+            let state = cached_line(&mut cache, line, |line| match taylor_claim(line) {
+                Ok(SeriesCheck::Right(result)) => LineState::Series { result },
+                Ok(SeriesCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::series(evidence),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // A sequence, finite-sum or series claim is self-contained too. Its
@@ -203,13 +325,14 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_series_claim(line) {
             bounded = None;
             bounded_root = None;
-            match series_claim(line) {
-                Ok(SeriesCheck::Right(result)) => states.push(LineState::Series { result }),
-                Ok(SeriesCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+            let state = cached_line(&mut cache, line, |line| match series_claim(line) {
+                Ok(SeriesCheck::Right(result)) => LineState::Series { result },
+                Ok(SeriesCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::series(evidence),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // A `data` declaration is context for this box or question, not a
@@ -245,20 +368,21 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_application_claim(line) {
             bounded = None;
             bounded_root = None;
-            match application_claim(line) {
-                Ok(ApplicationCheck::Right) => states.push(LineState::Application),
-                Ok(ApplicationCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+            let state = cached_line(&mut cache, line, |line| match application_claim(line) {
+                Ok(ApplicationCheck::Right) => LineState::Application,
+                Ok(ApplicationCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::application(evidence),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         // A bounded trig equation is a self-contained exercise too. It is the
         // premise of its own solution set and neither supplies nor breaks
         // algebra context.
         if is_bounded_trig_equation(line) {
-            match check_step(line, line) {
+            match cached_step(&mut cache, line, line) {
                 Step::Right => {
                     states.push(LineState::Premise);
                     bounded = Some(line);
@@ -285,7 +409,7 @@ pub fn check(lines: &[&str]) -> Derivation {
                 bounded = None;
                 bounded_root = None;
             } else {
-                match check_step(equation, line) {
+                match cached_step(&mut cache, equation, line) {
                     Step::Right => {
                         states.push(if bounded_root.is_some() {
                             LineState::Recovered
@@ -317,17 +441,18 @@ pub fn check(lines: &[&str]) -> Derivation {
         if is_trig_claim(line) {
             bounded = None;
             bounded_root = None;
-            match trig_claim(line) {
-                Ok(TrigCheck::Right(proof)) => states.push(LineState::Trig { proof }),
-                Ok(TrigCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+            let state = cached_line(&mut cache, line, |line| match trig_claim(line) {
+                Ok(TrigCheck::Right(proof)) => LineState::Trig { proof },
+                Ok(TrigCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::trig(evidence),
-                }),
-                Err(error) => states.push(LineState::Unsupported(error)),
-            }
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            states.push(state);
             continue;
         }
         if i == 0 {
-            match check_step(line, line) {
+            match cached_step(&mut cache, line, line) {
                 Step::Right => {
                     states.push(LineState::Premise);
                     last_proven = Some(line);
@@ -353,7 +478,7 @@ pub fn check(lines: &[&str]) -> Derivation {
             states.push(LineState::Unsupported(StepError::NoContext));
             continue;
         };
-        match check_step(last, line) {
+        match cached_step(&mut cache, last, line) {
             Step::Right => {
                 states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
                 last_proven = Some(line);
@@ -604,5 +729,55 @@ mod tests {
                 LineState::Proven,
             ]
         );
+    }
+
+    #[test]
+    fn the_cache_rechecks_only_steps_touching_an_edit() {
+        let mut owned: Vec<String> = vec!["x+1=5".to_string()];
+        for i in 1..60 {
+            owned.push(format!("x+{i}={}", i + 4));
+        }
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut cache = CheckCache::new();
+        let first = check_with_cache(&refs, &mut cache);
+        assert_eq!(first, check(&refs));
+        let misses = cache.misses();
+        assert!(misses > 0);
+        // An unchanged page is served entirely from the cache.
+        assert_eq!(check_with_cache(&refs, &mut cache), first);
+        assert_eq!(cache.misses(), misses);
+        assert!(cache.hits() > 0);
+        // Editing one line rechecks only the steps touching it: the step
+        // into the edit, the step past it, and the step after recovery.
+        owned[30] = "x+30=999".to_string();
+        let edited: Vec<&str> = owned.iter().map(String::as_str).collect();
+        assert_eq!(check_with_cache(&edited, &mut cache), check(&edited));
+        assert!(
+            cache.misses() - misses <= 3,
+            "one edit caused {} checker calls",
+            cache.misses() - misses
+        );
+    }
+
+    #[test]
+    fn lines_past_the_input_budget_are_grey() {
+        let long = format!("x{}=1", "+1".repeat(1200));
+        assert!(long.len() > MAX_LINE_BYTES);
+        assert_eq!(
+            check(&[long.as_str()]).lines,
+            vec![LineState::Unsupported(StepError::Overflow)]
+        );
+        assert_eq!(
+            check(&["2x+6=14", long.as_str(), "2x=8"]).lines[1],
+            LineState::Unsupported(StepError::Overflow)
+        );
+    }
+
+    #[test]
+    fn cached_and_fresh_derivations_agree_on_stats() {
+        let lines = ["data = [2, 3, 3, 7, 10]", "mean = 5", "median = 3"];
+        let mut cache = CheckCache::new();
+        assert_eq!(check_with_cache(&lines, &mut cache), check(&lines));
+        assert_eq!(check_with_cache(&lines, &mut cache), check(&lines));
     }
 }

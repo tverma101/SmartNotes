@@ -60,7 +60,7 @@ pub use self::series::{is_series_claim, series_claim};
 pub use self::taylor::{is_taylor_claim, taylor_claim};
 pub use self::check::{
     check_step, is_bounded_trig_equation, is_bounded_trig_solution, is_equation, is_identity,
-    is_relation, is_trig_claim,
+    is_relation, is_trig_claim, MAX_LINE_BYTES,
 };
 pub use self::derivative::{derivative_claim, is_derivative};
 pub use self::evidence::{

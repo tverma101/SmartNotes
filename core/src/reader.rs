@@ -6,7 +6,7 @@
 //! proof results are cached by content, so an unchanged line or derivation is
 //! never reprocessed.
 
-use crate::check::{check, LineState};
+use crate::check::{check_with_cache, CheckCache, LineState};
 use crate::line_input::{build, Input};
 use crate::lines::{group, Group};
 use crate::math::StepError;
@@ -17,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
-const CHECKER_VERSION: u64 = 13;
+pub(crate) const CHECKER_VERSION: u64 = 13;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
@@ -189,6 +189,7 @@ struct Entry {
     read_order: VecDeque<u64>,
     proofs: HashMap<u64, Vec<LineState>>,
     proof_order: VecDeque<u64>,
+    steps: CheckCache,
 }
 
 impl Default for Entry {
@@ -200,6 +201,7 @@ impl Default for Entry {
             read_order: VecDeque::new(),
             proofs: HashMap::new(),
             proof_order: VecDeque::new(),
+            steps: CheckCache::new(),
         }
     }
 }
@@ -255,7 +257,7 @@ impl Cache {
                 (states.clone(), texts)
             } else {
                 proofs += 1;
-                let states = states_for_texts(&texts, groups.len());
+                let states = states_for_texts(&texts, groups.len(), &mut entry.steps);
                 entry.remember(key, &states);
                 (states, texts)
             }
@@ -333,12 +335,12 @@ pub fn read_question(note: &Note, q: usize, reader: &mut dyn LineReader) -> Vec<
 
 /// The checker states for the confident prefix `texts`, padded with grey
 /// through `count` lines when the prefix ends early.
-fn states_for_texts(texts: &[String], count: usize) -> Vec<LineState> {
+fn states_for_texts(texts: &[String], count: usize, cache: &mut CheckCache) -> Vec<LineState> {
     let mut states = if texts.is_empty() {
         Vec::new()
     } else {
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        check(&refs).lines
+        check_with_cache(&refs, cache).lines
     };
     if texts.len() < count {
         states.push(LineState::Unsupported(StepError::Unreadable));
@@ -354,7 +356,7 @@ fn states_for_texts(texts: &[String], count: usize) -> Vec<LineState> {
 /// every row after it stays grey.
 pub(crate) fn outcome_from_reads(reads: &[Read], format: TextFormat) -> Outcome {
     let texts: Vec<String> = reads.iter().map_while(|read| transcript(read, format)).collect();
-    let states = states_for_texts(&texts, reads.len());
+    let states = states_for_texts(&texts, reads.len(), &mut CheckCache::new());
     Outcome { states, texts }
 }
 

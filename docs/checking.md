@@ -53,7 +53,9 @@ grey.
 Unsupported input includes anything the checker cannot represent exactly:
 multiple variables outside a small linear system, non-integer powers other
 than the parenthesized half powers below, division
-by zero, malformed input, or math outside the current slice. It stays grey. The
+by zero, malformed input, a single line longer than 2048 bytes (a work budget,
+so no line can force unbounded checking), or math outside the current slice.
+It stays grey. The
 app does not substitute a floating-point approximation, a model guess, or a
 cloud service for a proof. No floating-point value is ever evidence.
 

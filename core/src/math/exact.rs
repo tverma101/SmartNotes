@@ -13,6 +13,17 @@ impl Rational {
 
     /// A reduced fraction. None for a zero denominator or an overflowing value.
     pub fn new(n: i128, d: i128) -> Option<Self> {
+        // Fast paths with the same refusal results as the gcd path below:
+        // `i128::MIN` has no representable absolute value, so it is refused.
+        if n == 0 {
+            return if d == 0 || d == i128::MIN { None } else { Some(Rational::ZERO) };
+        }
+        if d == 1 {
+            return if n == i128::MIN { None } else { Some(Rational { n, d: 1 }) };
+        }
+        if d == -1 {
+            return n.checked_neg().map(|v| Rational { n: v, d: 1 });
+        }
         let (mut a, mut b) = (n.checked_abs()?, d.checked_abs()?);
         if b == 0 {
             return None;
@@ -48,6 +59,18 @@ impl Rational {
     }
 
     pub fn plus(self, o: Self) -> Option<Self> {
+        // Integer fast path. A sum of `i128::MIN` is refused, matching
+        // `Rational::new`, whose absolute-value step cannot represent it.
+        if self.d == 1 && o.d == 1 {
+            let s = self.n.checked_add(o.n)?;
+            return if s == i128::MIN { None } else { Some(Rational { n: s, d: 1 }) };
+        }
+        if self.n == 0 && self.d == 1 && o.n != i128::MIN {
+            return Some(o);
+        }
+        if o.n == 0 && o.d == 1 && self.n != i128::MIN {
+            return Some(self);
+        }
         Rational::new(
             self.n
                 .checked_mul(o.d)?
@@ -61,12 +84,37 @@ impl Rational {
     }
 
     pub fn times(self, o: Self) -> Option<Self> {
+        if self.n == 0 || o.n == 0 {
+            return match self.d.checked_mul(o.d) {
+                Some(p) if p != i128::MIN => Some(Rational::ZERO),
+                _ => None,
+            };
+        }
+        if o.n == 1 && o.d == 1 && self.n != i128::MIN {
+            return Some(self);
+        }
+        if self.n == 1 && self.d == 1 && o.n != i128::MIN {
+            return Some(o);
+        }
+        if self.d == 1 && o.d == 1 {
+            let p = self.n.checked_mul(o.n)?;
+            return if p == i128::MIN { None } else { Some(Rational { n: p, d: 1 }) };
+        }
         Rational::new(self.n.checked_mul(o.n)?, self.d.checked_mul(o.d)?)
     }
 
     pub fn over(self, o: Self) -> Option<Self> {
         if o.is_zero() {
             return None;
+        }
+        if self.d == 1 && o.d == 1 {
+            return Rational::new(self.n, o.n);
+        }
+        if self.n == 0 {
+            return match self.d.checked_mul(o.n) {
+                Some(p) if p != 0 && p != i128::MIN => Some(Rational::ZERO),
+                _ => None,
+            };
         }
         Rational::new(self.n.checked_mul(o.d)?, self.d.checked_mul(o.n)?)
     }

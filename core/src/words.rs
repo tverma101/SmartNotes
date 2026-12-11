@@ -1,11 +1,12 @@
 //! Lays out a text box: lists, sides, sums, and typed math checks.
-use crate::check::{check, LineState};
+use crate::check::{check_with_cache, CheckCache, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::{
     is_application_claim, is_bounded_trig_equation, is_derivative, is_equation, is_given_claim,
     is_identity, is_integral_claim, is_relation, is_series_claim, is_stats_claim, is_trig_claim,
-    GivenScope, Rational, StatsScope, Step,
+    GivenScope, Rational, StatsScope, Step, MAX_LINE_BYTES,
 };
+use std::cell::RefCell;
 use crate::model::{List, Look, Side};
 
 /// Line height, in letter sizes.
@@ -57,7 +58,15 @@ fn equation(para: &str) -> bool {
 /// in `=` are still left alone.
 fn relation(para: &str) -> bool {
     let line = para.trim();
-    !line.is_empty() && (is_relation(line) || is_identity(line))
+    line.len() <= MAX_LINE_BYTES && !line.is_empty() && (is_relation(line) || is_identity(line))
+}
+
+thread_local! {
+    /// Checker results reused across renders of typed boxes on this thread.
+    static CHECK_STEPS: RefCell<CheckCache> = RefCell::new(CheckCache::new());
+    /// The last checked box text and its states. Rendering asks for the same
+    /// text several times per frame; an unchanged box is never rechecked.
+    static CHECK_MEMO: RefCell<Option<(String, Vec<Option<LineState>>)>> = const { RefCell::new(None) };
 }
 
 /// One paragraph of a typed box, trimmed.
@@ -109,8 +118,27 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
 }
 
 /// The checked state of each paragraph. Consecutive relation paragraphs form
-/// a derivation; a prose or sum line breaks the chain.
+/// a derivation; a prose or sum line breaks the chain. An unchanged text
+/// returns the memoized states; an edited text rechecks only the steps that
+/// touch the edit.
 pub fn checks(text: &str) -> Vec<Option<LineState>> {
+    if text.len() <= 65536 {
+        let hit = CHECK_MEMO.with(|memo| match &*memo.borrow() {
+            Some((held, states)) if held == text => Some(states.clone()),
+            _ => None,
+        });
+        if let Some(states) = hit {
+            return states;
+        }
+    }
+    let out = checks_fresh(text);
+    if text.len() <= 65536 {
+        CHECK_MEMO.with(|memo| *memo.borrow_mut() = Some((text.to_string(), out.clone())));
+    }
+    out
+}
+
+fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     let paras: Vec<&str> = text.split('\n').collect();
     let givens = GivenScope::new(&paras);
     let stats = StatsScope::new(&paras);
@@ -137,7 +165,7 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
         // keeps its own lane even when its term writes implicit products
         // such as `n(n+1)`, which are not function calls.
         let line = paras[at].trim();
-        if is_given_claim(line) && !is_series_claim(line) {
+        if line.len() <= MAX_LINE_BYTES && is_given_claim(line) && !is_series_claim(line) {
             out[at] = Some(match givens.check(line) {
                 Ok(Step::Right) => LineState::Given,
                 Ok(Step::Wrong { counterexample }) => LineState::Wrong { counterexample },
@@ -189,7 +217,8 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
                         .map(|(_, s)| s.trim()),
                 );
             }
-            for (i, state) in check(&lines).lines.into_iter().enumerate() {
+            let checked = CHECK_STEPS.with(|cache| check_with_cache(&lines, &mut cache.borrow_mut()));
+            for (i, state) in checked.lines.into_iter().enumerate() {
                 if i >= segment_len {
                     continue;
                 }
