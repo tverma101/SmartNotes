@@ -8,7 +8,7 @@ A fast handwritten notes app for Android tablets.
 
 | | |
 |---|---|
-| Worksheets | Open a PDF, share one from another app, or photograph a page. Each printed question gets its own box, and boxes never move the print. The library shows how many you've answered |
+| Worksheets | Open a PDF, share one from another app, or photograph a page. Each printed question gets its own box, and boxes never move the print. The library shows how many you've marked done |
 | Write | Ball pen, fountain pen, brush and pencil, in five widths and 18 colours |
 | Highlight | Freehand or ruler-straight |
 | Erase | Whole strokes, or just the part you rub |

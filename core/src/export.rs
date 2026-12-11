@@ -470,7 +470,7 @@ mod tests {
     fn question_frames_are_not_drawn_in_the_default_pdf() {
         let dir = folder("frames");
         let mut n = note_with("answer");
-        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false });
         let bytes = pdf(&n, &Text::default(), false, &dir).unwrap();
         let content = text(&bytes);
         assert!(!content.contains(" re S"), "a question frame reached the PDF: {content}");

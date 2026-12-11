@@ -588,7 +588,8 @@ and not the second because the solution `-3` was lost.
 
 In an open note the app reads only grouped pen ink in a question, after the pen
 pauses. Its states use the same table and colours above; they live with the open
-note, are never saved, and are cleared by an edit, undo/redo or leaving the note.
+note, are never saved, and are cleared by an edit, an ink undo/redo or leaving
+the note. Undoing a worksheet's done mark is not an ink change and keeps them.
 A reply for different ink is dropped. No reader means no handwriting marks, and
 typed text, pictures and worksheet print never enter the reader. A live
 transcript can mark lines but does not close a question as solved.
@@ -600,13 +601,31 @@ the UI thread. The desktop transport is the optional local reader program. The
 Android `reader-fixture` feature is a test-only deterministic worker over
 generated ink; an ordinary Android build has no reader and stays grey.
 
-A small shape beside each live line tells proven, wrong, carried and unsure
-apart without relying on colour. Tapping a line opens a read-only card: a wrong
+A small shape beside each live line tells proven, wrong, carried, unsure,
+pending and unavailable apart without relying on colour. Tapping a line opens a read-only card: a wrong
 line shows its exact counterexample and, when the checker proves one, the same
 bounded repair a typed hint would offer; a carried line names its root, and a
 grey line says whether the reader is missing, the ink unreadable or the math
 unsupported. The card never edits ink, changes a verdict or closes the box, and
 it closes when the line is checked again or the note is left.
+
+## Worksheet progress
+
+Progress is what the writer marked done, not what a checker proved and not a
+count of boxes that contain ink. The question stepper has one reversible
+`Mark done` action; its mark is saved with the note and survives an edit,
+undo/redo, page reorder, leaving the note and reopening. A backup restores it
+too. The library says `N of M marked done` for real worksheets (a scripted
+demo is not one), and a checked tab carries a small tick rather than a colour
+alone.
+
+Checker status is shown separately in the stepper: `Not checked yet` while a
+reader is available but has not answered, `Checking unavailable` when the build
+has no reader, `Work proven` only from exact checker results, `A line is wrong`
+or `Some lines stay grey` otherwise. Pending and unavailable lines carry their
+own shapes beside the ink. No transcript, grey line or intermediate equality
+marks a question done, and marking one done never claims its printed prompt was
+verified. Prompt-role verification remains #56.
 
 ## Hints
 

@@ -226,6 +226,38 @@ pub enum LiveMark {
     Cross,
     Link,
     Question,
+    /// Waiting for a reader that is available.
+    Pending,
+    /// No reader is available on this device.
+    Unavailable,
+}
+
+/// What is known about one box or one written line, separate from whether the
+/// writer marked the box done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckState {
+    NotStarted,
+    Unavailable,
+    Pending,
+    /// The starting line supplies context; it is not proof.
+    Context,
+    Proven,
+    Wrong,
+    Uncertain,
+}
+
+impl CheckState {
+    pub fn words(self) -> &'static str {
+        match self {
+            CheckState::NotStarted => "Not started",
+            CheckState::Unavailable => "Checking unavailable",
+            CheckState::Pending => "Not checked yet",
+            CheckState::Context => "Only the starting line",
+            CheckState::Proven => "Work proven",
+            CheckState::Wrong => "A line is wrong",
+            CheckState::Uncertain => "Some lines stay grey",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -314,6 +346,8 @@ pub enum Hit {
     Redo,
     Replay,
     Question(usize),
+    /// The writer's own done mark on question `.0`.
+    QuestionDone(usize),
     Line(usize, usize),
     /// A live handwritten line: `.0` is the question, `.1` its row.
     LiveStep(usize, usize),
@@ -677,6 +711,79 @@ pub struct App {
     reader_queue: VecDeque<crate::read::Job>,
     reader_flight: Option<(u64, Option<crate::read::Job>, Vec<bool>)>,
     reader_serial: u64,
+}
+
+fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<CheckState> {
+    if l >= note.lines(q).len() {
+        return None;
+    }
+    if note.questions.get(q).is_some_and(|q| q.script.is_some()) {
+        return Some(match note.lines(q)[l].state {
+            State::Right => CheckState::Proven,
+            State::Wrong => CheckState::Wrong,
+            State::Reading => CheckState::Pending,
+            State::Unread => CheckState::Pending,
+        });
+    }
+    if let Some(state) = note.line_states.get(&q).and_then(|s| s.get(l)) {
+        return Some(match state {
+            LineState::Proven
+            | LineState::Recovered
+            | LineState::Limit { .. }
+            | LineState::Derivative { .. }
+            | LineState::Trig { .. }
+            | LineState::Unit
+            | LineState::Application
+            | LineState::Integral { .. }
+            | LineState::Definite
+            | LineState::Improper { .. }
+            | LineState::Area
+            | LineState::Series { .. }
+            | LineState::Given => CheckState::Proven,
+            LineState::Wrong { .. } | LineState::Carried { .. } => CheckState::Wrong,
+            LineState::Unsupported(_) => CheckState::Uncertain,
+            LineState::Premise => CheckState::Context,
+        });
+    }
+    Some(if reader_seen { CheckState::Pending } else { CheckState::Unavailable })
+}
+
+pub(crate) fn check_state(note: &Note, q: usize, reader_seen: bool) -> CheckState {
+    let lines = note.lines(q);
+    if lines.is_empty() {
+        return CheckState::NotStarted;
+    }
+    if note.questions.get(q).is_some_and(|q| q.script.is_some()) {
+        return match note.state(q) {
+            State::Right => CheckState::Proven,
+            State::Wrong => CheckState::Wrong,
+            State::Reading => CheckState::Pending,
+            State::Unread => CheckState::Pending,
+        };
+    }
+    let Some(states) = note.line_states.get(&q) else {
+        return if reader_seen { CheckState::Pending } else { CheckState::Unavailable };
+    };
+    let mut proven = 0;
+    let mut context = 0;
+    let mut unsupported = false;
+    for state in states.iter().take(lines.len()) {
+        match state {
+            LineState::Wrong { .. } | LineState::Carried { .. } => return CheckState::Wrong,
+            LineState::Unsupported(_) => unsupported = true,
+            LineState::Premise => context += 1,
+            _ => proven += 1,
+        }
+    }
+    if unsupported {
+        CheckState::Uncertain
+    } else if proven > 0 {
+        CheckState::Proven
+    } else if context > 0 {
+        CheckState::Context
+    } else {
+        CheckState::Pending
+    }
 }
 
 impl App {
@@ -1769,6 +1876,14 @@ impl App {
                 self.ink_changed();
             }
             Hit::Question(q) => self.look_at(if self.focus == Some(q) { None } else { Some(q) }),
+            Hit::QuestionDone(q) => {
+                let done = !self.notes[i].completed(q);
+                if self.notes[i].set_completed(q, done) {
+                    self.notes[i].edited = store::now();
+                    self.touch(i);
+                    self.say(if done { "Marked done" } else { "Not done" });
+                }
+            }
             Hit::Line(q, l) => {
                 if self.hint == Some((q, l)) && self.hint_open.to == 1.0 {
                     self.hint_open.go(0.0, self.now, 0.25);
@@ -2622,16 +2737,32 @@ impl App {
     pub fn undo(&mut self) {
         self.selection = None;
         self.aid.forget();
+        // A completion mark is metadata, not ink: undoing it must not throw
+        // away the checker's marks on every other line.
+        let mark = self.note().is_some_and(|n| matches!(n.done.last(), Some(Undo::Completed(_))));
         if self.note_mut().is_some_and(|n| n.undo()) {
-            self.ink_changed();
+            if mark {
+                if let Screen::Note(i) = self.screen {
+                    self.touch(i);
+                }
+            } else {
+                self.ink_changed();
+            }
         }
     }
 
     pub fn redo(&mut self) {
         self.selection = None;
         self.aid.forget();
+        let mark = self.note().is_some_and(|n| matches!(n.undone.last(), Some(Undo::Completed(_))));
         if self.note_mut().is_some_and(|n| n.redo()) {
-            self.ink_changed();
+            if mark {
+                if let Screen::Note(i) = self.screen {
+                    self.touch(i);
+                }
+            } else {
+                self.ink_changed();
+            }
         }
     }
 
@@ -3467,29 +3598,49 @@ impl App {
         self.live_tip.as_ref().and_then(|t| t.answer.as_deref())
     }
 
-    /// A shape that tells right, wrong, carried and unsure apart without colour.
+    /// What is known about one box. Never whether the writer marked it done.
+    pub fn question_check(&self, q: usize) -> CheckState {
+        let Screen::Note(i) = self.screen else { return CheckState::NotStarted };
+        check_state(&self.notes[i], q, self.reader_seen)
+    }
+
+    /// What is known about one written line, including whether checking is
+    /// waiting or unavailable. None means there is no such line.
+    pub fn line_check(&self, q: usize, l: usize) -> Option<CheckState> {
+        let Screen::Note(i) = self.screen else { return None };
+        line_check(&self.notes[i], q, l, self.reader_seen)
+    }
+
+    /// A shape that tells right, wrong, carried, pending and unavailable apart
+    /// without colour.
     pub fn live_mark(&self, q: usize, l: usize) -> Option<LiveMark> {
         let Screen::Note(i) = self.screen else { return None };
-        let state = self.notes[i].line_states.get(&q)?.get(l)?;
-        Some(match state {
-            LineState::Proven
-            | LineState::Recovered
-            | LineState::Limit { .. }
-            | LineState::Derivative { .. }
-            | LineState::Trig { .. }
-            | LineState::Unit
-            | LineState::Application
-            | LineState::Integral { .. }
-            | LineState::Definite
-            | LineState::Improper { .. }
-            | LineState::Area
-            | LineState::Series { .. }
-            | LineState::Given => LiveMark::Check,
-            LineState::Wrong { .. } => LiveMark::Cross,
-            LineState::Carried { .. } => LiveMark::Link,
-            LineState::Unsupported(_) => LiveMark::Question,
-            LineState::Premise => return None,
-        })
+        let note = &self.notes[i];
+        if l >= note.lines(q).len() {
+            return None;
+        }
+        if let Some(state) = note.line_states.get(&q).and_then(|s| s.get(l)) {
+            return match state {
+                LineState::Proven
+                | LineState::Recovered
+                | LineState::Limit { .. }
+                | LineState::Derivative { .. }
+                | LineState::Trig { .. }
+                | LineState::Unit
+                | LineState::Application
+                | LineState::Integral { .. }
+                | LineState::Definite
+                | LineState::Improper { .. }
+                | LineState::Area
+                | LineState::Series { .. }
+                | LineState::Given => Some(LiveMark::Check),
+                LineState::Wrong { .. } => Some(LiveMark::Cross),
+                LineState::Carried { .. } => Some(LiveMark::Link),
+                LineState::Unsupported(_) => Some(LiveMark::Question),
+                LineState::Premise => None,
+            };
+        }
+        Some(if self.reader_seen { LiveMark::Pending } else { LiveMark::Unavailable })
     }
 
     /// A typed paragraph's verdict, with ignored ones greyed.

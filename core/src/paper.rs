@@ -592,6 +592,15 @@ impl App {
                 l.path(&[[x - 5.0, y - 5.0], [x + 3.0, y - 5.0], [x + 5.0, y - 2.0], [x + 3.0, y + 2.0], [x, y + 2.0], [x, y + 4.0]], 2.0, c);
                 l.line(x, y + 6.0, x, y + 7.0, 2.0, c);
             }
+            LiveMark::Pending => {
+                for dx in [-5.0, 0.0, 5.0] {
+                    l.line(x + dx, y, x + dx, y + 0.1, 2.2, c);
+                }
+            }
+            LiveMark::Unavailable => {
+                l.round(rect(x - 5.0, y - 5.0, 10.0, 10.0), 5.0, 1.4, alpha(c, 0.0), c);
+                l.line(x - 3.5, y + 3.5, x + 3.5, y - 3.5, 1.4, c);
+            }
         }
     }
 

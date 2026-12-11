@@ -864,6 +864,16 @@ fn main() {
             a.tap(Hit::Menu(Menu::Ai));
         }),
         ("worksheet", 2.0, |a| a.open(6)),
+        ("worksheet-progress", 3.0, |a| {
+            a.open(6);
+            a.tap(Hit::Question(0));
+            a.tap(Hit::QuestionDone(0));
+        }),
+        ("library-progress", 3.0, |a| {
+            a.open(6);
+            a.tap(Hit::QuestionDone(0));
+            a.go_home();
+        }),
         ("sheet2", 2.0, |a| {
             a.open(6);
             a.tap(Hit::GoPage(1));

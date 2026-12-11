@@ -208,6 +208,9 @@ pub struct Question {
     pub frame: Rect,
     pub alive: bool,
     pub script: Option<Script>,
+    /// The writer's own "I'm done with this box", not a checker verdict.
+    #[serde(default)]
+    pub completed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -275,6 +278,8 @@ pub enum Undo {
     /// A drawn stroke and the worksheet frame it grew, kept only in memory.
     WorksheetInk { item: usize, question: usize, frame: Rect },
     Frame(usize),
+    /// The writer's completion mark on one question.
+    Completed(usize),
     All(Box<Content>),
 }
 
@@ -576,7 +581,7 @@ impl Note {
         if self.alive().any(|q| self.questions[q].frame.overlaps(&r)) {
             return None;
         }
-        self.questions.push(Question { frame: r, alive: true, script: None });
+        self.questions.push(Question { frame: r, alive: true, script: None, completed: false });
         let q = self.questions.len() - 1;
         self.adopt();
         self.cover();
@@ -594,7 +599,7 @@ impl Note {
             if self.alive().any(|q| self.questions[q].frame.overlaps(&r)) {
                 continue;
             }
-            self.questions.push(Question { frame: r, alive: true, script: None });
+            self.questions.push(Question { frame: r, alive: true, script: None, completed: false });
             made += 1;
         }
         if made > 0 {
@@ -637,6 +642,33 @@ impl Note {
     /// Whether anything is written in a question yet. Says nothing about right or wrong.
     pub fn answered(&self, q: usize) -> bool {
         self.in_question(q).next().is_some()
+    }
+
+    /// Whether the writer marked this question done. Never inferred from ink,
+    /// a transcript or a checker verdict.
+    pub fn completed(&self, q: usize) -> bool {
+        self.questions.get(q).is_some_and(|q| q.alive && q.completed)
+    }
+
+    pub fn completed_count(&self) -> usize {
+        self.alive().filter(|&q| self.questions[q].completed).count()
+    }
+
+    /// A real worksheet: at least one box, none of them a scripted demo.
+    pub fn worksheet(&self) -> bool {
+        self.alive().next().is_some() && self.alive().all(|q| self.questions[q].script.is_none())
+    }
+
+    /// Sets the writer's own completion mark. Real worksheets only: a scripted
+    /// demo question is not something the writer answered.
+    pub fn set_completed(&mut self, q: usize, done: bool) -> bool {
+        let Some(question) = self.questions.get_mut(q) else { return false };
+        if !question.alive || question.script.is_some() || question.completed == done {
+            return false;
+        }
+        question.completed = done;
+        self.record(Undo::Completed(q));
+        true
     }
 
     pub fn unframe(&mut self, q: usize) {
@@ -694,6 +726,7 @@ impl Note {
                 self.questions[*q].alive ^= true;
                 self.adopt();
             }
+            Undo::Completed(q) => self.questions[*q].completed ^= true,
             Undo::All(c) => {
                 std::mem::swap(&mut self.pages, &mut c.pages);
                 std::mem::swap(&mut self.items, &mut c.items);
