@@ -1,6 +1,6 @@
 use smartnotes::app::*;
 use smartnotes::check::LineState;
-use smartnotes::math::{Counterexample, DerivativeDomain, Rational};
+use smartnotes::math::{Counterexample, DerivativeDomain, Rational, TrigEvidence, TrigProof};
 use smartnotes::model::{page_at, Body, Nib, State};
 use smartnotes::shapes::Shape;
 use std::path::{Path, PathBuf};
@@ -702,15 +702,62 @@ fn typed_derivative_claims_are_checked_exactly() {
 }
 
 #[test]
-fn a_page_mixes_derivative_identity_and_limit_lanes_without_conflicts() {
+fn typed_trig_values_and_identities_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "sin(pi/6) = 1/2\n\
+         sin(pi/6) = sqrt(3)/2\n\
+         sin(x)^2 + cos(x)^2 = 1\n\
+         sin(x)/cos(x) = 1\n\
+         sin(pi/4) = 0.707",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert!(
+        matches!(
+            &states[0],
+            Some(LineState::Trig { proof: TrigProof::Value(value) }) if value.display() == "1/2"
+        ),
+        "a special-angle value is exact: {states:?}"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[1] else {
+        panic!("a false exact value must be red: {states:?}");
+    };
+    assert!(
+        matches!(counterexample.trig_evidence(), Some(TrigEvidence::Value { .. })),
+        "the evidence names both exact values: {counterexample:?}"
+    );
+    assert_eq!(
+        states[2],
+        Some(LineState::Trig {
+            proof: TrigProof::Identity { exclusions: false },
+        })
+    );
+    assert!(
+        matches!(states[3], Some(LineState::Unsupported(_))),
+        "a trig equation is not an identity claim: {states:?}"
+    );
+    assert!(
+        matches!(states[4], Some(LineState::Unsupported(_))),
+        "an irrational approximation stays grey: {states:?}"
+    );
+}
+
+#[test]
+fn a_page_mixes_derivative_identity_limit_and_trig_lanes_without_conflicts() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
     d.tap(300.0, 240.0);
     d.write(
         "(x+1)(x-1)\n\
          x^2-1\n\
-         d/dx (x^2+1) = 2x\n\
-         lim_{x->1} (x^2-1)/(x-1) = 2\n\
+         sin(x)^2 + cos(x)^2 = 1\n\
+         lim_{x->0} sin(x)/x = 1\n\
+         sin(pi/6) = sqrt(3)/2\n\
          d/dx (x^2) = 3x",
     );
     d.app.tap(Hit::Tool(Tool::Pen));
@@ -719,12 +766,25 @@ fn a_page_mixes_derivative_identity_and_limit_lanes_without_conflicts() {
     let states = smartnotes::words::checks(&text);
     assert_eq!(states[0], Some(LineState::Premise));
     assert_eq!(states[1], Some(LineState::Proven));
-    assert!(
-        matches!(states[2], Some(LineState::Derivative { domain: DerivativeDomain::AllReals })),
-        "{states:?}"
+    assert_eq!(
+        states[2],
+        Some(LineState::Trig {
+            proof: TrigProof::Identity { exclusions: false },
+        }),
+        "the trig identity is judged by its own lane: {states:?}"
     );
-    assert!(matches!(states[3], Some(LineState::Limit { .. })), "{states:?}");
+    assert!(
+        matches!(
+            states[3],
+            Some(LineState::Limit {
+                value: smartnotes::math::LimitValue::Finite(Rational::ONE),
+                ..
+            })
+        ),
+        "a limit that contains trig stays in the limit lane: {states:?}"
+    );
     assert!(matches!(states[4], Some(LineState::Wrong { .. })), "{states:?}");
+    assert!(matches!(states[5], Some(LineState::Wrong { .. })), "{states:?}");
     assert!(
         !matches!(states[0], Some(LineState::Wrong { .. }))
             && !matches!(states[1], Some(LineState::Wrong { .. }))
@@ -2660,7 +2720,10 @@ fn a_live_unsupported_line_explains_why_it_is_grey() {
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Question));
     tap_live_line(&mut d, 0, 2);
-    assert!(d.app.shown_live_tip().unwrap().contains("outside the checker"));
+    assert!(
+        d.app.shown_live_tip().unwrap().contains("trigonometric equations are not solved"),
+        "a trig equation explains its grey lane"
+    );
     assert_eq!(d.app.note().unwrap().lines(0)[2].state, State::Unread);
 }
 

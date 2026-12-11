@@ -163,6 +163,14 @@ fn lcm(a: i128, b: i128) -> Option<i128> {
     (a / gcd(a, b)?).checked_mul(b)?.checked_abs()
 }
 
+/// The unit written on a trigonometric angle. Radians are the default when no
+/// unit is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AngleUnit {
+    Radians,
+    Degrees,
+}
+
 /// A parsed expression. Division and subtraction stay visible so a later
 /// checker can reject forms this parser accepts but cannot prove.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,11 +189,22 @@ pub enum Expr {
     Sqrt(Box<Expr>),
     /// A logarithm with a written base, as in `log_2(x)`.
     Log { base: Box<Expr>, arg: Box<Expr> },
+    Sin(Box<Expr>),
+    Cos(Box<Expr>),
+    Tan(Box<Expr>),
+    Sec(Box<Expr>),
+    Csc(Box<Expr>),
+    Cot(Box<Expr>),
+    /// The constant pi. It is exact only inside a supported trig angle.
+    Pi,
+    /// A trig argument with an explicit unit, as in `30°` or `30 deg`.
+    Angle(Box<Expr>, AngleUnit),
 }
 
 impl Expr {
     /// The exact value, when there is no variable. None on overflow or
-    /// division by zero; this is evaluation, not solving.
+    /// division by zero; this is evaluation, not solving. Trig values are
+    /// evaluated by the trig lane, not this generic rational evaluator.
     pub fn constant(&self) -> Option<Rational> {
         match self {
             Expr::Number(v) => Some(*v),
@@ -199,14 +218,30 @@ impl Expr {
             Expr::Exp(a, b) => rational_power(a.constant()?, b.constant()?),
             Expr::Sqrt(a) => a.constant()?.exact_sqrt(),
             Expr::Log { base, arg } => exact_log(base.constant()?, arg.constant()?),
+            Expr::Sin(_)
+            | Expr::Cos(_)
+            | Expr::Tan(_)
+            | Expr::Sec(_)
+            | Expr::Csc(_)
+            | Expr::Cot(_)
+            | Expr::Pi
+            | Expr::Angle(_, _) => None,
         }
     }
 
     fn contains_sqrt(&self) -> bool {
         match self {
             Expr::Sqrt(_) => true,
-            Expr::Number(_) | Expr::X => false,
-            Expr::Neg(a) | Expr::Pow(a, _) => a.contains_sqrt(),
+            Expr::Number(_) | Expr::X | Expr::Pi => false,
+            Expr::Neg(a)
+            | Expr::Pow(a, _)
+            | Expr::Sin(a)
+            | Expr::Cos(a)
+            | Expr::Tan(a)
+            | Expr::Sec(a)
+            | Expr::Csc(a)
+            | Expr::Cot(a)
+            | Expr::Angle(a, _) => a.contains_sqrt(),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
             | Expr::Mul(a, b)
@@ -219,21 +254,41 @@ impl Expr {
     fn contains_written_exponent(&self) -> bool {
         match self {
             Expr::Exp(_, _) => true,
-            Expr::Number(_) | Expr::X | Expr::Sqrt(_) => false,
-            Expr::Neg(a) | Expr::Pow(a, _) => a.contains_written_exponent(),
+            Expr::Number(_) | Expr::X | Expr::Sqrt(_) | Expr::Pi => false,
+            Expr::Neg(a)
+            | Expr::Pow(a, _)
+            | Expr::Sin(a)
+            | Expr::Cos(a)
+            | Expr::Tan(a)
+            | Expr::Sec(a)
+            | Expr::Csc(a)
+            | Expr::Cot(a)
+            | Expr::Angle(a, _) => a.contains_written_exponent(),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
             | Expr::Mul(a, b)
-            | Expr::Div(a, b) => a.contains_written_exponent() || b.contains_written_exponent(),
-            Expr::Log { base, arg } => base.contains_written_exponent() || arg.contains_written_exponent(),
+            | Expr::Div(a, b) => {
+                a.contains_written_exponent() || b.contains_written_exponent()
+            }
+            Expr::Log { base, arg } => {
+                base.contains_written_exponent() || arg.contains_written_exponent()
+            }
         }
     }
 
     fn contains_log(&self) -> bool {
         match self {
             Expr::Log { .. } => true,
-            Expr::Number(_) | Expr::X | Expr::Sqrt(_) => false,
-            Expr::Neg(a) | Expr::Pow(a, _) => a.contains_log(),
+            Expr::Number(_) | Expr::X | Expr::Sqrt(_) | Expr::Pi => false,
+            Expr::Neg(a)
+            | Expr::Pow(a, _)
+            | Expr::Sin(a)
+            | Expr::Cos(a)
+            | Expr::Tan(a)
+            | Expr::Sec(a)
+            | Expr::Csc(a)
+            | Expr::Cot(a)
+            | Expr::Angle(a, _) => a.contains_log(),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
             | Expr::Mul(a, b)
@@ -242,16 +297,74 @@ impl Expr {
         }
     }
 
+    fn contains_trig(&self) -> bool {
+        match self {
+            Expr::Sin(_)
+            | Expr::Cos(_)
+            | Expr::Tan(_)
+            | Expr::Sec(_)
+            | Expr::Csc(_)
+            | Expr::Cot(_) => true,
+            Expr::Number(_) | Expr::X | Expr::Pi => false,
+            Expr::Neg(a)
+            | Expr::Pow(a, _)
+            | Expr::Sqrt(a)
+            | Expr::Angle(a, _) => a.contains_trig(),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Exp(a, b) => a.contains_trig() || b.contains_trig(),
+            Expr::Log { base, arg } => base.contains_trig() || arg.contains_trig(),
+        }
+    }
+
+    fn has_pi(&self) -> bool {
+        match self {
+            Expr::Pi => true,
+            Expr::Number(_) | Expr::X => false,
+            Expr::Neg(a)
+            | Expr::Pow(a, _)
+            | Expr::Sqrt(a)
+            | Expr::Sin(a)
+            | Expr::Cos(a)
+            | Expr::Tan(a)
+            | Expr::Sec(a)
+            | Expr::Csc(a)
+            | Expr::Cot(a)
+            | Expr::Angle(a, _) => a.has_pi(),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Exp(a, b) => a.has_pi() || b.has_pi(),
+            Expr::Log { base, arg } => base.has_pi() || arg.has_pi(),
+        }
+    }
+
     pub(crate) fn has_special(&self) -> bool {
-        self.contains_sqrt() || self.contains_log() || self.contains_written_exponent()
+        self.contains_sqrt()
+            || self.contains_log()
+            || self.contains_written_exponent()
+            || self.contains_trig()
+            || self.has_pi()
     }
 
     /// Whether the expression names the variable `x` at all.
     fn names_x(&self) -> bool {
         match self {
             Expr::X => true,
-            Expr::Number(_) => false,
-            Expr::Neg(a) | Expr::Sqrt(a) | Expr::Pow(a, _) => a.names_x(),
+            Expr::Number(_) | Expr::Pi => false,
+            Expr::Neg(a)
+            | Expr::Sqrt(a)
+            | Expr::Pow(a, _)
+            | Expr::Sin(a)
+            | Expr::Cos(a)
+            | Expr::Tan(a)
+            | Expr::Sec(a)
+            | Expr::Csc(a)
+            | Expr::Cot(a)
+            | Expr::Angle(a, _) => a.names_x(),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
             | Expr::Mul(a, b)
@@ -266,8 +379,13 @@ impl Expr {
     /// model. It refuses instead of dropping those exclusions.
     pub(crate) fn has_hidden_domain(&self) -> bool {
         match self {
-            Expr::Number(_) | Expr::X => false,
-            Expr::Neg(a) | Expr::Sqrt(a) => a.has_hidden_domain(),
+            Expr::Number(_) | Expr::X | Expr::Pi => false,
+            Expr::Neg(a)
+            | Expr::Sqrt(a)
+            | Expr::Sin(a)
+            | Expr::Cos(a)
+            | Expr::Angle(a, _) => a.has_hidden_domain(),
+            Expr::Tan(_) | Expr::Sec(_) | Expr::Csc(_) | Expr::Cot(_) => true,
             Expr::Add(a, b)
             | Expr::Sub(a, b)
             | Expr::Mul(a, b)
@@ -284,6 +402,317 @@ impl Expr {
             Expr::Log { base, arg } => base.has_hidden_domain() || arg.has_hidden_domain(),
         }
     }
+}
+
+/// An exact number in `Q(√2, √3)`: `a + b√2 + c√3 + d√6`. This is the smallest
+/// field that holds every special-angle sine and cosine used by the bounded
+/// trig lane. All arithmetic is exact rational arithmetic, never a float.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Algebraic {
+    c: [Rational; 4],
+}
+
+impl Algebraic {
+    const ZERO: Self = Self { c: [Rational::ZERO; 4] };
+    const ONE: Self = Self { c: [Rational::ONE, Rational::ZERO, Rational::ZERO, Rational::ZERO] };
+
+    fn from_rat(value: Rational) -> Self {
+        Self { c: [value, Rational::ZERO, Rational::ZERO, Rational::ZERO] }
+    }
+
+    fn rational(self) -> Option<Rational> {
+        (self.c[1..].iter().all(|value| value.is_zero())).then_some(self.c[0])
+    }
+
+    fn is_zero(self) -> bool {
+        self.c.iter().all(|value| value.is_zero())
+    }
+
+    fn add(self, o: Self) -> Option<Self> {
+        let mut c = [Rational::ZERO; 4];
+        for (i, slot) in c.iter_mut().enumerate() {
+            *slot = self.c[i].plus(o.c[i])?;
+        }
+        Some(Self { c })
+    }
+
+    fn sub(self, o: Self) -> Option<Self> {
+        self.add(o.neg()?)
+    }
+
+    fn neg(self) -> Option<Self> {
+        let mut c = [Rational::ZERO; 4];
+        for (i, slot) in c.iter_mut().enumerate() {
+            *slot = self.c[i].negated()?;
+        }
+        Some(Self { c })
+    }
+
+    fn mul(self, o: Self) -> Option<Self> {
+        let (a, b) = (self.c, o.c);
+        let two = Rational::from_int(2);
+        let three = Rational::from_int(3);
+        let six = Rational::from_int(6);
+        let c0 = a[0]
+            .times(b[0])?
+            .plus(two.times(a[1].times(b[1])?)?)?
+            .plus(three.times(a[2].times(b[2])?)?)?
+            .plus(six.times(a[3].times(b[3])?)?)?;
+        let c1 = a[0]
+            .times(b[1])?
+            .plus(a[1].times(b[0])?)?
+            .plus(three.times(a[2].times(b[3])?)?)?
+            .plus(three.times(a[3].times(b[2])?)?)?;
+        let c2 = a[0]
+            .times(b[2])?
+            .plus(a[2].times(b[0])?)?
+            .plus(two.times(a[1].times(b[3])?)?)?
+            .plus(two.times(a[3].times(b[1])?)?)?;
+        let c3 = a[0]
+            .times(b[3])?
+            .plus(a[3].times(b[0])?)?
+            .plus(a[1].times(b[2])?)?
+            .plus(a[2].times(b[1])?)?;
+        Some(Self { c: [c0, c1, c2, c3] })
+    }
+
+    fn inverse(self) -> Option<Self> {
+        let (u0, u1, v0, v1) = (self.c[0], self.c[1], self.c[2], self.c[3]);
+        let two = Rational::from_int(2);
+        let three = Rational::from_int(3);
+        let six = Rational::from_int(6);
+        // Norm from Q(√3): (u + v√3)(u - v√3) = u² - 3v², in Q(√2).
+        let p = u0
+            .times(u0)?
+            .plus(two.times(u1.times(u1)?)?)?
+            .minus(three.times(v0.times(v0)?)?)?
+            .minus(six.times(v1.times(v1)?)?)?;
+        let q = two
+            .times(u0.times(u1)?)?
+            .minus(six.times(v0.times(v1)?)?)?;
+        // Norm from Q(√2): p² - 2q², a rational.
+        let den = p.times(p)?.minus(two.times(q.times(q)?)?)?;
+        if den.is_zero() {
+            return None;
+        }
+        let inv = Rational::ONE.over(den)?;
+        let c0 = u0.times(p)?.minus(two.times(u1.times(q)?)?)?.times(inv)?;
+        let c1 = u1.times(p)?.minus(u0.times(q)?)?.times(inv)?;
+        let c2 = v1
+            .times(two.times(q)?)?
+            .minus(v0.times(p)?)?
+            .times(inv)?;
+        let c3 = v0
+            .times(q)?
+            .minus(v1.times(p)?)?
+            .times(inv)?;
+        Some(Self { c: [c0, c1, c2, c3] })
+    }
+
+    fn div(self, o: Self) -> Option<Self> {
+        self.mul(o.inverse()?)
+    }
+
+    fn pow(self, by: i32) -> Option<Self> {
+        if by < 0 {
+            return self.inverse()?.pow(by.checked_neg()?);
+        }
+        let mut n = by as u32;
+        let mut base = self;
+        let mut out = Self::ONE;
+        while n > 0 {
+            if n & 1 == 1 {
+                out = out.mul(base)?;
+            }
+            n >>= 1;
+            if n > 0 {
+                base = base.mul(base)?;
+            }
+        }
+        Some(out)
+    }
+
+    /// The exact square root of a rational in `Q(√2, √3)`, or None when the
+    /// square-free part is outside this field.
+    fn sqrt_rational(value: Rational) -> Option<Self> {
+        let n = value.numer();
+        if n < 0 || value.denom() <= 0 {
+            return None;
+        }
+        let m = u128::try_from(n).ok()?.checked_mul(u128::try_from(value.denom()).ok()?)?;
+        let (mut square, mut rest) = (1u128, m);
+        let mut p = 2u128;
+        while p <= 1000 && p.saturating_mul(p) <= rest {
+            let p2 = p * p;
+            while rest % p2 == 0 {
+                rest /= p2;
+                square = square.checked_mul(p)?;
+            }
+            p += 1;
+        }
+        let coeff = Rational::new(i128::try_from(square).ok()?, value.denom())?;
+        let mut c = [Rational::ZERO; 4];
+        match rest {
+            1 => c[0] = coeff,
+            2 => c[1] = coeff,
+            3 => c[2] = coeff,
+            6 => c[3] = coeff,
+            _ => return None,
+        }
+        Some(Self { c })
+    }
+
+    pub fn display(self) -> String {
+        let terms = [
+            (self.c[0], ""),
+            (self.c[1], "√2"),
+            (self.c[2], "√3"),
+            (self.c[3], "√6"),
+        ];
+        let mut out = String::new();
+        for (value, radical) in terms {
+            if value.is_zero() {
+                continue;
+            }
+            let text = radical_term(value, radical);
+            if out.is_empty() {
+                out = text;
+            } else if let Some(rest) = text.strip_prefix('-') {
+                out.push_str(" - ");
+                out.push_str(rest);
+            } else {
+                out.push_str(" + ");
+                out.push_str(&text);
+            }
+        }
+        if out.is_empty() { "0".into() } else { out }
+    }
+}
+
+fn rational_text(value: Rational) -> String {
+    if value.denom() == 1 {
+        value.numer().to_string()
+    } else {
+        format!("{}/{}", value.numer(), value.denom())
+    }
+}
+
+fn radical_term(value: Rational, radical: &str) -> String {
+    if radical.is_empty() {
+        return rational_text(value);
+    }
+    let negative = value.numer() < 0;
+    let value = if negative { value.negated().unwrap() } else { value };
+    let (n, d) = (value.numer(), value.denom());
+    let body = if n == 1 && d == 1 {
+        radical.to_string()
+    } else if n == 1 {
+        format!("{radical}/{d}")
+    } else if d == 1 {
+        format!("{n}{radical}")
+    } else {
+        format!("{n}{radical}/{d}")
+    };
+    if negative { format!("-{body}") } else { body }
+}
+
+/// One exact angle written as a number of half-turns of pi, plus the unit the
+/// writer used. `turns` is radians divided by pi.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrigAngle {
+    turns: Rational,
+    unit: AngleUnit,
+}
+
+impl TrigAngle {
+    pub fn turns(self) -> Rational {
+        self.turns
+    }
+
+    pub fn unit(self) -> AngleUnit {
+        self.unit
+    }
+
+    pub fn display(self) -> String {
+        match self.unit {
+            AngleUnit::Degrees => {
+                let degrees = self.turns.times(Rational::from_int(180)).unwrap_or(self.turns);
+                format!("{}°", rational_text(degrees))
+            }
+            AngleUnit::Radians => {
+                let negative = self.turns.numer() < 0;
+                let value = if negative { self.turns.negated().unwrap() } else { self.turns };
+                let (n, d) = (value.numer(), value.denom());
+                let body = if d == 1 {
+                    if n == 1 { "π".to_string() } else { format!("{n}π") }
+                } else if n == 1 {
+                    format!("π/{d}")
+                } else {
+                    format!("{n}π/{d}")
+                };
+                if negative { format!("-{body}") } else { body }
+            }
+        }
+    }
+}
+
+/// The exact rational tangent of a special angle, or None when the cosine is
+/// zero and the written function is undefined.
+fn special_sin_cos(turns: Rational) -> Option<(Algebraic, Algebraic)> {
+    let full_turn = Rational::from_int(2);
+    let whole = turns.numer().div_euclid(turns.denom() * 2);
+    let at = turns.minus(full_turn.times(Rational::from_int(whole))?)?;
+    let degree = at.times(Rational::from_int(180))?;
+    let zero = Rational::ZERO;
+    let ninety = Rational::from_int(90);
+    let one_eighty = Rational::from_int(180);
+    let two_seventy = Rational::from_int(270);
+    let three_sixty = Rational::from_int(360);
+    let (sin, cos) = if compare(degree, zero).ok()? == Ordering::Equal {
+        (Algebraic::ZERO, Algebraic::ONE)
+    } else if compare(degree, ninety).ok()? == Ordering::Equal {
+        (Algebraic::ONE, Algebraic::ZERO)
+    } else if compare(degree, one_eighty).ok()? == Ordering::Equal {
+        (Algebraic::ZERO, Algebraic::ONE.neg()?)
+    } else if compare(degree, two_seventy).ok()? == Ordering::Equal {
+        (Algebraic::ONE.neg()?, Algebraic::ZERO)
+    } else {
+        let (quadrant, reference) = if compare(degree, ninety).ok()? == Ordering::Less {
+            (1, degree)
+        } else if compare(degree, one_eighty).ok()? == Ordering::Less {
+            (2, one_eighty.minus(degree)?)
+        } else if compare(degree, two_seventy).ok()? == Ordering::Less {
+            (3, degree.minus(one_eighty)?)
+        } else {
+            if compare(degree, three_sixty).ok()? != Ordering::Less {
+                return None;
+            }
+            (4, three_sixty.minus(degree)?)
+        };
+        let (s, c) = if reference == Rational::from_int(30) {
+            (
+                Algebraic::from_rat(Rational::new(1, 2)?),
+                Algebraic::from_rat(Rational::new(1, 2)?).mul(Algebraic::sqrt_rational(Rational::from_int(3))?)?,
+            )
+        } else if reference == Rational::from_int(45) {
+            let s = Algebraic::sqrt_rational(Rational::new(1, 2)?)?;
+            (s, s)
+        } else if reference == Rational::from_int(60) {
+            (
+                Algebraic::from_rat(Rational::new(1, 2)?).mul(Algebraic::sqrt_rational(Rational::from_int(3))?)?,
+                Algebraic::from_rat(Rational::new(1, 2)?),
+            )
+        } else {
+            return None;
+        };
+        match quadrant {
+            1 => (s, c),
+            2 => (s, c.neg()?),
+            3 => (s.neg()?, c.neg()?),
+            _ => (s.neg()?, c),
+        }
+    };
+    Some((sin, cos))
 }
 
 /// An exact power at a rational exponent, or None when the result is not
@@ -325,6 +754,705 @@ fn exact_log(base: Rational, arg: Rational) -> Option<Rational> {
         return None;
     }
     rational_log(base, arg)
+}
+
+fn scale_linear(
+    (x, p, c): (Rational, Rational, Rational),
+    k: Rational,
+) -> Option<(Rational, Rational, Rational)> {
+    Some((x.times(k)?, p.times(k)?, c.times(k)?))
+}
+
+/// Reads `a*x + p*pi + c` with exact rational coefficients. Every other shape
+/// is refused; that is what keeps the trig lane bounded.
+fn linear_argument(expr: &Expr) -> Option<(Rational, Rational, Rational)> {
+    match expr {
+        Expr::Number(value) => Some((Rational::ZERO, Rational::ZERO, *value)),
+        Expr::X => Some((Rational::ONE, Rational::ZERO, Rational::ZERO)),
+        Expr::Pi => Some((Rational::ZERO, Rational::ONE, Rational::ZERO)),
+        Expr::Neg(inner) => {
+            let (x, p, c) = linear_argument(inner)?;
+            Some((x.negated()?, p.negated()?, c.negated()?))
+        }
+        Expr::Add(a, b) => {
+            let (ax, ap, ac) = linear_argument(a)?;
+            let (bx, bp, bc) = linear_argument(b)?;
+            Some((ax.plus(bx)?, ap.plus(bp)?, ac.plus(bc)?))
+        }
+        Expr::Sub(a, b) => {
+            let (ax, ap, ac) = linear_argument(a)?;
+            let (bx, bp, bc) = linear_argument(b)?;
+            Some((ax.minus(bx)?, ap.minus(bp)?, ac.minus(bc)?))
+        }
+        Expr::Mul(a, b) => {
+            if let Some(k) = rational_constant(a) {
+                return scale_linear(linear_argument(b)?, k);
+            }
+            if let Some(k) = rational_constant(b) {
+                return scale_linear(linear_argument(a)?, k);
+            }
+            None
+        }
+        Expr::Div(a, b) => {
+            let k = rational_constant(b)?;
+            if k.is_zero() {
+                return None;
+            }
+            scale_linear(linear_argument(a)?, Rational::ONE.over(k)?)
+        }
+        Expr::Pow(base, by) => match by {
+            0 => Some((Rational::ZERO, Rational::ZERO, Rational::ONE)),
+            1 => linear_argument(base),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn rational_constant(expr: &Expr) -> Option<Rational> {
+    if expr.has_special() {
+        return None;
+    }
+    expr.constant()
+}
+
+fn const_angle(expr: &Expr) -> Result<TrigAngle, StepError> {
+    match expr {
+        Expr::Angle(inner, AngleUnit::Degrees) => {
+            let degrees = inner.constant().ok_or(StepError::UnsupportedTrig)?;
+            let turns = degrees.over(Rational::from_int(180)).ok_or(StepError::Overflow)?;
+            Ok(TrigAngle { turns, unit: AngleUnit::Degrees })
+        }
+        Expr::Angle(inner, AngleUnit::Radians) => {
+            let (x, p, c) = linear_argument(inner).ok_or(StepError::UnsupportedTrig)?;
+            if !x.is_zero() || !c.is_zero() {
+                return Err(StepError::UnsupportedTrig);
+            }
+            Ok(TrigAngle { turns: p, unit: AngleUnit::Radians })
+        }
+        _ => {
+            let (x, p, c) = linear_argument(expr).ok_or(StepError::UnsupportedTrig)?;
+            if !x.is_zero() || !c.is_zero() {
+                return Err(StepError::UnsupportedTrig);
+            }
+            Ok(TrigAngle { turns: p, unit: AngleUnit::Radians })
+        }
+    }
+}
+
+fn sin_value(turns: Rational) -> Result<Algebraic, StepError> {
+    special_sin_cos(turns)
+        .map(|(sin, _)| sin)
+        .ok_or(StepError::UnsupportedTrig)
+}
+
+fn cos_value(turns: Rational) -> Result<Algebraic, StepError> {
+    special_sin_cos(turns)
+        .map(|(_, cos)| cos)
+        .ok_or(StepError::UnsupportedTrig)
+}
+
+fn tan_value(turns: Rational) -> Result<Algebraic, StepError> {
+    let (sin, cos) = special_sin_cos(turns).ok_or(StepError::UnsupportedTrig)?;
+    if cos.is_zero() {
+        return Err(StepError::Undefined);
+    }
+    sin.div(cos).ok_or(StepError::Overflow)
+}
+
+fn sec_value(turns: Rational) -> Result<Algebraic, StepError> {
+    let cos = cos_value(turns)?;
+    if cos.is_zero() {
+        return Err(StepError::Undefined);
+    }
+    Algebraic::ONE.div(cos).ok_or(StepError::Overflow)
+}
+
+fn csc_value(turns: Rational) -> Result<Algebraic, StepError> {
+    let sin = sin_value(turns)?;
+    if sin.is_zero() {
+        return Err(StepError::Undefined);
+    }
+    Algebraic::ONE.div(sin).ok_or(StepError::Overflow)
+}
+
+fn cot_value(turns: Rational) -> Result<Algebraic, StepError> {
+    let (sin, cos) = special_sin_cos(turns).ok_or(StepError::UnsupportedTrig)?;
+    if sin.is_zero() {
+        return Err(StepError::Undefined);
+    }
+    cos.div(sin).ok_or(StepError::Overflow)
+}
+
+/// The exact value of a constant expression, including trig values at special
+/// angles. `pi` is only accepted inside a trig angle; a bare `pi` has no place
+/// in an exact rational value.
+fn eval_constant(expr: &Expr) -> Result<Algebraic, StepError> {
+    match expr {
+        Expr::Number(value) => Ok(Algebraic::from_rat(*value)),
+        Expr::Neg(inner) => eval_constant(inner)?.neg().ok_or(StepError::Overflow),
+        Expr::Add(a, b) => eval_constant(a)?.add(eval_constant(b)?).ok_or(StepError::Overflow),
+        Expr::Sub(a, b) => eval_constant(a)?.sub(eval_constant(b)?).ok_or(StepError::Overflow),
+        Expr::Mul(a, b) => eval_constant(a)?.mul(eval_constant(b)?).ok_or(StepError::Overflow),
+        Expr::Div(a, b) => {
+            let denominator = eval_constant(b)?;
+            if denominator.is_zero() {
+                return Err(StepError::Undefined);
+            }
+            eval_constant(a)?.div(denominator).ok_or(StepError::Overflow)
+        }
+        Expr::Pow(base, by) => eval_constant(base)?.pow(*by).ok_or(StepError::Overflow),
+        Expr::Sqrt(inner) => {
+            let value = eval_constant(inner)?;
+            let rational = value.rational().ok_or(StepError::UnsupportedTrig)?;
+            Algebraic::sqrt_rational(rational).ok_or(StepError::UnsupportedTrig)
+        }
+        Expr::Sin(arg) => sin_value(const_angle(arg)?.turns),
+        Expr::Cos(arg) => cos_value(const_angle(arg)?.turns),
+        Expr::Tan(arg) => tan_value(const_angle(arg)?.turns),
+        Expr::Sec(arg) => sec_value(const_angle(arg)?.turns),
+        Expr::Csc(arg) => csc_value(const_angle(arg)?.turns),
+        Expr::Cot(arg) => cot_value(const_angle(arg)?.turns),
+        Expr::X
+        | Expr::Exp(_, _)
+        | Expr::Log { .. }
+        | Expr::Pi
+        | Expr::Angle(_, _) => Err(StepError::UnsupportedTrig),
+    }
+}
+
+fn has_trig_word(text: &str) -> bool {
+    ["sin", "cos", "tan", "sec", "csc", "cot"].iter().any(|name| {
+        text.match_indices(name).any(|(at, _)| {
+            let before = text[..at].chars().next_back();
+            let after = text[at + name.len()..].chars().next();
+            !before.is_some_and(char::is_alphabetic) && !after.is_some_and(char::is_alphabetic)
+        })
+    })
+}
+
+/// Whether a line belongs to the self-contained trig lane. Malformed trig
+/// lines still count when they have an equality; they must be refused by this
+/// lane rather than fall through to algebra.
+pub fn is_trig_claim(input: &str) -> bool {
+    !is_limit(input)
+        && !is_derivative(input)
+        && has_trig_word(input)
+        && split_exact_equality(input).is_some()
+}
+
+/// Counts top-level additive terms that contain trig. This distinguishes a
+/// single quotient such as `sin(x)/cos(x)` from a sum such as
+/// `sin(x)^2 + cos(x)^2`, so a trig equation is not mistaken for an identity.
+fn trig_top_terms(expr: &Expr) -> usize {
+    match expr {
+        Expr::Add(a, b) | Expr::Sub(a, b) => trig_top_terms(a) + trig_top_terms(b),
+        Expr::Neg(inner) => trig_top_terms(inner),
+        _ if expr.contains_trig() => 1,
+        _ => 0,
+    }
+}
+
+const MAX_TRIG_TERMS: usize = 48;
+
+fn trim(mut values: Vec<Algebraic>) -> Vec<Algebraic> {
+    while values.last().is_some_and(|value| value.is_zero()) {
+        values.pop();
+    }
+    values
+}
+
+fn poly_add(a: &[Algebraic], b: &[Algebraic]) -> Result<Vec<Algebraic>, StepError> {
+    let n = a.len().max(b.len());
+    if n > MAX_TRIG_TERMS {
+        return Err(StepError::UnsupportedTrig);
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let left = a.get(i).copied().unwrap_or(Algebraic::ZERO);
+        let right = b.get(i).copied().unwrap_or(Algebraic::ZERO);
+        out.push(left.add(right).ok_or(StepError::Overflow)?);
+    }
+    Ok(trim(out))
+}
+
+fn poly_sub(a: &[Algebraic], b: &[Algebraic]) -> Result<Vec<Algebraic>, StepError> {
+    let n = a.len().max(b.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let left = a.get(i).copied().unwrap_or(Algebraic::ZERO);
+        let right = b.get(i).copied().unwrap_or(Algebraic::ZERO);
+        out.push(left.sub(right).ok_or(StepError::Overflow)?);
+    }
+    Ok(trim(out))
+}
+
+fn poly_mul(a: &[Algebraic], b: &[Algebraic]) -> Result<Vec<Algebraic>, StepError> {
+    if a.is_empty() || b.is_empty() {
+        return Ok(Vec::new());
+    }
+    if a.len() + b.len() - 1 > MAX_TRIG_TERMS {
+        return Err(StepError::UnsupportedTrig);
+    }
+    let mut out = vec![Algebraic::ZERO; a.len() + b.len() - 1];
+    for (i, left) in a.iter().enumerate() {
+        for (j, right) in b.iter().enumerate() {
+            let term = left.mul(*right).ok_or(StepError::Overflow)?;
+            out[i + j] = out[i + j].add(term).ok_or(StepError::Overflow)?;
+        }
+    }
+    Ok(trim(out))
+}
+
+fn poly_eval(poly: &[Algebraic], at: Algebraic) -> Result<Algebraic, StepError> {
+    let mut out = Algebraic::ZERO;
+    for coefficient in poly.iter().rev() {
+        out = out.mul(at).ok_or(StepError::Overflow)?;
+        out = out.add(*coefficient).ok_or(StepError::Overflow)?;
+    }
+    Ok(out)
+}
+
+/// A polynomial in `s = sin(x)` and `c = cos(x)`, reduced with `c² = 1 - s²`
+/// so every equivalent polynomial has one canonical `A(s) + c B(s)` form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrigPoly {
+    a: Vec<Algebraic>,
+    b: Vec<Algebraic>,
+}
+
+impl TrigPoly {
+    fn zero() -> Self {
+        Self { a: Vec::new(), b: Vec::new() }
+    }
+
+    fn one() -> Self {
+        Self { a: vec![Algebraic::ONE], b: Vec::new() }
+    }
+
+    fn constant(value: Algebraic) -> Self {
+        Self { a: trim(vec![value]), b: Vec::new() }
+    }
+
+    fn s() -> Self {
+        Self { a: vec![Algebraic::ZERO, Algebraic::ONE], b: Vec::new() }
+    }
+
+    fn c() -> Self {
+        Self { a: Vec::new(), b: vec![Algebraic::ONE] }
+    }
+
+    fn add(&self, o: &Self) -> Result<Self, StepError> {
+        Ok(Self { a: poly_add(&self.a, &o.a)?, b: poly_add(&self.b, &o.b)? })
+    }
+
+    fn sub(&self, o: &Self) -> Result<Self, StepError> {
+        Ok(Self { a: poly_sub(&self.a, &o.a)?, b: poly_sub(&self.b, &o.b)? })
+    }
+
+    fn mul(&self, o: &Self) -> Result<Self, StepError> {
+        let ac = poly_mul(&self.a, &o.a)?;
+        let bd = poly_mul(&self.b, &o.b)?;
+        let mut shifted = vec![Algebraic::ZERO; bd.len() + 2];
+        shifted[2..].copy_from_slice(&bd);
+        let a = poly_sub(&poly_add(&ac, &bd)?, &shifted)?;
+        let ad = poly_mul(&self.a, &o.b)?;
+        let bc = poly_mul(&self.b, &o.a)?;
+        let b = poly_add(&ad, &bc)?;
+        Ok(Self { a, b })
+    }
+
+    fn pow(&self, by: u32) -> Result<Self, StepError> {
+        if by > 16 {
+            return Err(StepError::UnsupportedTrig);
+        }
+        let mut n = by;
+        let mut base = self.clone();
+        let mut out = Self::one();
+        while n > 0 {
+            if n & 1 == 1 {
+                out = out.mul(&base)?;
+            }
+            n >>= 1;
+            if n > 0 {
+                base = base.mul(&base)?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn is_zero(&self) -> bool {
+        self.a.is_empty() && self.b.is_empty()
+    }
+
+    fn is_constant(&self) -> bool {
+        self.b.is_empty() && self.a.len() <= 1
+    }
+
+    fn proportional(&self, o: &Self) -> Result<bool, StepError> {
+        let first = self
+            .a
+            .iter()
+            .position(|value| !value.is_zero())
+            .map(|at| (true, at))
+            .or_else(|| {
+                self.b
+                    .iter()
+                    .position(|value| !value.is_zero())
+                    .map(|at| (false, at))
+            });
+        let Some((in_a, at)) = first else { return Ok(o.is_zero()) };
+        let mine = if in_a { self.a[at] } else { self.b[at] };
+        let theirs = if in_a {
+            o.a.get(at).copied().unwrap_or(Algebraic::ZERO)
+        } else {
+            o.b.get(at).copied().unwrap_or(Algebraic::ZERO)
+        };
+        if theirs.is_zero() {
+            return Ok(false);
+        }
+        let scale = theirs.div(mine).ok_or(StepError::Overflow)?;
+        for i in 0..self.a.len().max(o.a.len()) {
+            let mine = self.a.get(i).copied().unwrap_or(Algebraic::ZERO);
+            let theirs = o.a.get(i).copied().unwrap_or(Algebraic::ZERO);
+            if theirs != scale.mul(mine).ok_or(StepError::Overflow)? {
+                return Ok(false);
+            }
+        }
+        for i in 0..self.b.len().max(o.b.len()) {
+            let mine = self.b.get(i).copied().unwrap_or(Algebraic::ZERO);
+            let theirs = o.b.get(i).copied().unwrap_or(Algebraic::ZERO);
+            if theirs != scale.mul(mine).ok_or(StepError::Overflow)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn evaluate(&self, angle: TrigAngle) -> Result<Algebraic, StepError> {
+        let sin = sin_value(angle.turns)?;
+        let cos = cos_value(angle.turns)?;
+        let a = poly_eval(&self.a, sin)?;
+        let b = poly_eval(&self.b, sin)?;
+        a.add(cos.mul(b).ok_or(StepError::Overflow)?).ok_or(StepError::Overflow)
+    }
+}
+
+/// A rational function of `sin(x)` and `cos(x)`. Its denominator carries the
+/// written domain, so cancelling a factor never silently widens it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RationalTrig {
+    numerator: TrigPoly,
+    denominator: TrigPoly,
+}
+
+impl RationalTrig {
+    fn one() -> Self {
+        Self { numerator: TrigPoly::one(), denominator: TrigPoly::one() }
+    }
+
+    fn constant(value: Algebraic) -> Self {
+        Self { numerator: TrigPoly::constant(value), denominator: TrigPoly::one() }
+    }
+
+    fn from_poly(poly: TrigPoly) -> Self {
+        Self { numerator: poly, denominator: TrigPoly::one() }
+    }
+
+    fn add(&self, o: &Self) -> Result<Self, StepError> {
+        Ok(Self {
+            numerator: self
+                .numerator
+                .mul(&o.denominator)?
+                .add(&o.numerator.mul(&self.denominator)?)?,
+            denominator: self.denominator.mul(&o.denominator)?,
+        })
+    }
+
+    fn sub(&self, o: &Self) -> Result<Self, StepError> {
+        Ok(Self {
+            numerator: self
+                .numerator
+                .mul(&o.denominator)?
+                .sub(&o.numerator.mul(&self.denominator)?)?,
+            denominator: self.denominator.mul(&o.denominator)?,
+        })
+    }
+
+    fn mul(&self, o: &Self) -> Result<Self, StepError> {
+        Ok(Self {
+            numerator: self.numerator.mul(&o.numerator)?,
+            denominator: self.denominator.mul(&o.denominator)?,
+        })
+    }
+
+    fn div(&self, o: &Self) -> Result<Self, StepError> {
+        if o.numerator.is_zero() {
+            return Err(StepError::Undefined);
+        }
+        Ok(Self {
+            numerator: self.numerator.mul(&o.denominator)?,
+            denominator: self.denominator.mul(&o.numerator)?,
+        })
+    }
+
+    fn pow(&self, by: i32) -> Result<Self, StepError> {
+        let n = by.unsigned_abs();
+        if n > 16 {
+            return Err(StepError::UnsupportedTrig);
+        }
+        if by == 0 {
+            let denominator = self.numerator.mul(&self.denominator)?;
+            if denominator.is_zero() {
+                return Err(StepError::Undefined);
+            }
+            return Ok(Self { numerator: TrigPoly::one(), denominator });
+        }
+        if by > 0 {
+            return Ok(Self {
+                numerator: self.numerator.pow(n)?,
+                denominator: self.denominator.pow(n)?,
+            });
+        }
+        if self.numerator.is_zero() {
+            return Err(StepError::Undefined);
+        }
+        Ok(Self {
+            numerator: self.denominator.pow(n)?,
+            denominator: self.numerator.pow(n)?.mul(&self.denominator)?,
+        })
+    }
+
+    fn value_at(&self, angle: TrigAngle) -> Result<Option<Algebraic>, StepError> {
+        let denominator = self.denominator.evaluate(angle)?;
+        if denominator.is_zero() {
+            return Ok(None);
+        }
+        let numerator = self.numerator.evaluate(angle)?;
+        Ok(Some(numerator.div(denominator).ok_or(StepError::Overflow)?))
+    }
+
+    fn has_exclusions(&self) -> bool {
+        !self.denominator.is_constant()
+    }
+}
+
+fn trig_argument(arg: &Expr) -> Result<(i32, Rational), StepError> {
+    let (x, p, c) = linear_argument(arg).ok_or(StepError::UnsupportedTrig)?;
+    if !c.is_zero() || x.denom() != 1 {
+        return Err(StepError::UnsupportedTrig);
+    }
+    let multiple = i32::try_from(x.numer()).map_err(|_| StepError::UnsupportedTrig)?;
+    if multiple.unsigned_abs() > 3 {
+        return Err(StepError::UnsupportedTrig);
+    }
+    Ok((multiple, p))
+}
+
+fn sin_cos_m(multiple: i32, offset: Rational) -> Result<(TrigPoly, TrigPoly), StepError> {
+    let (sinq, cosq) = special_sin_cos(offset).ok_or(StepError::UnsupportedTrig)?;
+    if multiple == 0 {
+        return Ok((TrigPoly::constant(sinq), TrigPoly::constant(cosq)));
+    }
+    let s = TrigPoly::s();
+    let c = TrigPoly::c();
+    let sinq = TrigPoly::constant(sinq);
+    let cosq = TrigPoly::constant(cosq);
+    if multiple < 0 {
+        let n = multiple.unsigned_abs();
+        let (sin_n, cos_n) = sin_cos_m(n as i32, Rational::ZERO)?;
+        let sin = sinq.mul(&cos_n)?.sub(&cosq.mul(&sin_n)?)?;
+        let cos = cosq.mul(&cos_n)?.add(&sinq.mul(&sin_n)?)?;
+        return Ok((sin, cos));
+    }
+    let mut sin = s.mul(&cosq)?.add(&c.mul(&sinq)?)?;
+    let mut cos = c.mul(&cosq)?.sub(&s.mul(&sinq)?)?;
+    for _ in 1..multiple {
+        let next_sin = sin.mul(&c)?.add(&cos.mul(&s)?)?;
+        let next_cos = cos.mul(&c)?.sub(&sin.mul(&s)?)?;
+        sin = next_sin;
+        cos = next_cos;
+    }
+    Ok((sin, cos))
+}
+
+fn trig_sin(arg: &Expr) -> Result<TrigPoly, StepError> {
+    let (multiple, offset) = trig_argument(arg)?;
+    Ok(sin_cos_m(multiple, offset)?.0)
+}
+
+fn trig_cos(arg: &Expr) -> Result<TrigPoly, StepError> {
+    let (multiple, offset) = trig_argument(arg)?;
+    Ok(sin_cos_m(multiple, offset)?.1)
+}
+
+fn trig_rational(expr: &Expr) -> Result<RationalTrig, StepError> {
+    match expr {
+        Expr::Number(value) => Ok(RationalTrig::constant(Algebraic::from_rat(*value))),
+        Expr::X | Expr::Pi | Expr::Angle(_, _) | Expr::Exp(_, _) | Expr::Log { .. } => {
+            Err(StepError::UnsupportedTrig)
+        }
+        Expr::Neg(inner) => Ok(RationalTrig {
+            numerator: TrigPoly::zero().sub(&trig_rational(inner)?.numerator)?,
+            denominator: trig_rational(inner)?.denominator,
+        }),
+        Expr::Add(a, b) => trig_rational(a)?.add(&trig_rational(b)?),
+        Expr::Sub(a, b) => trig_rational(a)?.sub(&trig_rational(b)?),
+        Expr::Mul(a, b) => trig_rational(a)?.mul(&trig_rational(b)?),
+        Expr::Div(a, b) => trig_rational(a)?.div(&trig_rational(b)?),
+        Expr::Pow(base, by) => trig_rational(base)?.pow(*by),
+        Expr::Sqrt(_) => Ok(RationalTrig::constant(eval_constant(expr)?)),
+        Expr::Sin(arg) => Ok(RationalTrig::from_poly(trig_sin(arg)?)),
+        Expr::Cos(arg) => Ok(RationalTrig::from_poly(trig_cos(arg)?)),
+        Expr::Tan(arg) => {
+            let (multiple, offset) = trig_argument(arg)?;
+            let (sin, cos) = sin_cos_m(multiple, offset)?;
+            RationalTrig::from_poly(sin).div(&RationalTrig::from_poly(cos))
+        }
+        Expr::Sec(arg) => {
+            let cos = RationalTrig::from_poly(trig_cos(arg)?);
+            RationalTrig::one().div(&cos)
+        }
+        Expr::Csc(arg) => {
+            let sin = RationalTrig::from_poly(trig_sin(arg)?);
+            RationalTrig::one().div(&sin)
+        }
+        Expr::Cot(arg) => {
+            let sin = RationalTrig::from_poly(trig_sin(arg)?);
+            RationalTrig::from_poly(trig_cos(arg)?).div(&sin)
+        }
+    }
+}
+
+fn trig_witness_angles() -> Vec<TrigAngle> {
+    [
+        (0, 1),
+        (1, 6),
+        (1, 4),
+        (1, 3),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (5, 6),
+        (1, 1),
+        (7, 6),
+        (5, 4),
+        (4, 3),
+        (3, 2),
+        (5, 3),
+        (7, 4),
+        (11, 6),
+    ]
+    .into_iter()
+    .filter_map(|(n, d)| {
+        Some(TrigAngle { turns: Rational::new(n, d)?, unit: AngleUnit::Radians })
+    })
+    .collect()
+}
+
+fn trig_parse_error(error: ParseError) -> StepError {
+    match error {
+        ParseError::Empty | ParseError::UnexpectedEnd | ParseError::Unexpected(_) => {
+            StepError::TrigForm
+        }
+        _ => StepError::UnsupportedTrig,
+    }
+}
+
+fn has_decimal(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .windows(3)
+        .any(|w| w[0].is_ascii_digit() && w[1] == '.' && w[2].is_ascii_digit())
+}
+
+/// Checks one trig value or identity claim. A variable equality is treated as
+/// an identity claim only when both sides carry trig structure, or one side is
+/// a constant and the other has at least two trig terms. That leaves a single
+/// trig term equal to a constant in the grey equation lane instead of calling
+/// an equation false. Every red verdict carries an exact special angle or
+/// exact algebraic value; anything else is refused.
+pub fn trig_claim(input: &str) -> Result<TrigCheck, StepError> {
+    let (left_text, right_text) = split_exact_equality(input).ok_or(StepError::TrigForm)?;
+    let left = parse(left_text).map_err(trig_parse_error)?;
+    let right = parse(right_text).map_err(trig_parse_error)?;
+    if !left.contains_trig() && !right.contains_trig() {
+        return Err(StepError::UnsupportedTrig);
+    }
+    if !left.names_x() && !right.names_x() {
+        let actual = eval_constant(&left)?;
+        let claimed = eval_constant(&right)?;
+        if actual == claimed {
+            return Ok(TrigCheck::Right(TrigProof::Value(actual)));
+        }
+        // A decimal against an irrational exact value is an approximation, not
+        // a proof that the line is wrong. Leave it grey.
+        if (has_decimal(left_text) || has_decimal(right_text))
+            && (actual.rational().is_none() || claimed.rational().is_none())
+        {
+            return Err(StepError::UnsupportedTrig);
+        }
+        return Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::Value { actual, claimed },
+        });
+    }
+    let left_terms = trig_top_terms(&left);
+    let right_terms = trig_top_terms(&right);
+    let left = trig_rational(&left)?;
+    let right = trig_rational(&right)?;
+    if left.denominator.is_zero() || right.denominator.is_zero() {
+        return Err(StepError::Undefined);
+    }
+    let difference = left
+        .numerator
+        .mul(&right.denominator)?
+        .sub(&right.numerator.mul(&left.denominator)?)?;
+    let same = difference.is_zero();
+    let same_domain = left.denominator.proportional(&right.denominator)?;
+    let both_sides = left_terms > 0 && right_terms > 0;
+    let one_sum = (left_terms >= 2 && right_terms == 0)
+        || (left_terms == 0 && right_terms >= 2);
+    // A quotient such as sin(x)/sin(x) is a domain-only rewrite: it is already
+    // an identity away from its written holes. A single trig term against a
+    // different constant is an equation, not an identity claim.
+    let domain_only = (left_terms > 0 || right_terms > 0) && same && !same_domain;
+    if !(both_sides || one_sum || domain_only) {
+        return Err(StepError::TrigEquation);
+    }
+    if same && same_domain {
+        return Ok(TrigCheck::Right(TrigProof::Identity {
+            exclusions: left.has_exclusions(),
+        }));
+    }
+    let mut domain_witness = None;
+    for angle in trig_witness_angles() {
+        let left_value = left.value_at(angle)?;
+        let right_value = right.value_at(angle)?;
+        match (left_value, right_value) {
+            (Some(a), Some(b)) if a != b => {
+                return Ok(TrigCheck::Wrong {
+                    evidence: TrigEvidence::Identity { at: angle, left: a, right: b },
+                });
+            }
+            (Some(a), None) if domain_witness.is_none() => {
+                domain_witness = Some((angle, Some(a), None));
+            }
+            (None, Some(b)) if domain_witness.is_none() => {
+                domain_witness = Some((angle, None, Some(b)));
+            }
+            _ => {}
+        }
+    }
+    if let Some((at, left, right)) = domain_witness {
+        return Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::Domain { at, left, right },
+        });
+    }
+    if same {
+        Err(StepError::UnprovenTrigDomain)
+    } else {
+        Err(StepError::UnprovenTrig)
+    }
 }
 
 /// A one-variable polynomial in canonical form: coefficients from the constant
@@ -401,7 +1529,17 @@ impl Polynomial {
                 }
                 base.pow(by)
             }
-            Expr::Exp(_, _) | Expr::Sqrt(_) | Expr::Log { .. } => Err(CanonError::NotPolynomial),
+            Expr::Exp(_, _)
+            | Expr::Sqrt(_)
+            | Expr::Log { .. }
+            | Expr::Sin(_)
+            | Expr::Cos(_)
+            | Expr::Tan(_)
+            | Expr::Sec(_)
+            | Expr::Csc(_)
+            | Expr::Cot(_)
+            | Expr::Pi
+            | Expr::Angle(_, _) => Err(CanonError::NotPolynomial),
         }
     }
 
@@ -757,7 +1895,17 @@ impl RationalFunction {
             Expr::Mul(a, b) => Self::from_expr(a)?.mul(&Self::from_expr(b)?)?,
             Expr::Div(a, b) => Self::from_expr(a)?.div(&Self::from_expr(b)?)?,
             Expr::Pow(base, by) => Self::from_expr(base)?.pow(*by)?,
-            Expr::Exp(_, _) | Expr::Sqrt(_) | Expr::Log { .. } => {
+            Expr::Exp(_, _)
+            | Expr::Sqrt(_)
+            | Expr::Log { .. }
+            | Expr::Sin(_)
+            | Expr::Cos(_)
+            | Expr::Tan(_)
+            | Expr::Sec(_)
+            | Expr::Csc(_)
+            | Expr::Cot(_)
+            | Expr::Pi
+            | Expr::Angle(_, _) => {
                 return Err(CanonError::NotPolynomial);
             }
         })
@@ -1910,6 +3058,9 @@ pub fn is_relation(input: &str) -> bool {
     if is_limit(input) || is_derivative(input) {
         return true;
     }
+    if is_trig_claim(input) {
+        return true;
+    }
     if crate::system::shaped(input) {
         return crate::system::parses(input);
     }
@@ -1928,7 +3079,10 @@ pub fn is_relation(input: &str) -> bool {
 /// numbers do not become math steps.
 pub fn is_identity(input: &str) -> bool {
     let s = input.trim();
-    if s.is_empty() || s.chars().any(|c| matches!(c, '=' | '≈' | '<' | '>' | '≤' | '≥' | '≠')) {
+    if s.is_empty()
+        || has_trig_word(s)
+        || s.chars().any(|c| matches!(c, '=' | '≈' | '<' | '>' | '≤' | '≥' | '≠'))
+    {
         return false;
     }
     parse(s).is_ok_and(|expr| expr.names_x())
@@ -1937,7 +3091,7 @@ pub fn is_identity(input: &str) -> bool {
 /// Whether a paragraph is one or more complete equations, with no inequality.
 /// This keeps equation-only hints away from inequality lines.
 pub fn is_equation(input: &str) -> bool {
-    if is_limit(input) || is_derivative(input) || crate::system::shaped(input) {
+    if is_limit(input) || is_derivative(input) || is_trig_claim(input) || crate::system::shaped(input) {
         return false;
     }
     let Ok(pieces) = split_disjunction(input) else { return false };
@@ -2028,6 +3182,38 @@ impl DerivativeCheck {
     }
 }
 
+/// What a proven trig claim established. A value is an exact algebraic number;
+/// an identity is reported with whether its written domain excludes points.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrigProof {
+    Value(Algebraic),
+    Identity { exclusions: bool },
+}
+
+/// Exact evidence that a trig claim is false.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrigEvidence {
+    /// A constant trig expression has one exact value, not the written one.
+    Value { actual: Algebraic, claimed: Algebraic },
+    /// At an exact special angle, both sides are defined but differ.
+    Identity { at: TrigAngle, left: Algebraic, right: Algebraic },
+    /// At an exact special angle, exactly one written side is defined.
+    Domain { at: TrigAngle, left: Option<Algebraic>, right: Option<Algebraic> },
+}
+
+impl TrigEvidence {
+    pub fn is_identity(&self) -> bool {
+        matches!(self, TrigEvidence::Identity { .. } | TrigEvidence::Domain { .. })
+    }
+}
+
+/// The exact verdict for one trig claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrigCheck {
+    Right(TrigProof),
+    Wrong { evidence: TrigEvidence },
+}
+
 /// Exact values that satisfy one line but not the other. A one-variable line
 /// names `x`; a linear system names every variable in sorted order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2043,6 +3229,8 @@ pub struct Counterexample {
     limit: Option<Box<LimitEvidence>>,
     /// Exact evidence for a false derivative claim.
     derivative: Option<Box<DerivativeEvidence>>,
+    /// Exact evidence for a false trig value or identity claim.
+    trig: Option<Box<TrigEvidence>>,
 }
 
 impl Counterexample {
@@ -2054,11 +3242,20 @@ impl Counterexample {
             identity: false,
             limit: None,
             derivative: None,
+            trig: None,
         }
     }
 
     pub fn point(values: Vec<(char, Rational)>) -> Self {
-        Counterexample { values, sides: None, domain: None, identity: false, limit: None, derivative: None }
+        Counterexample {
+            values,
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+            trig: None,
+        }
     }
 
     /// Exact evidence for a numeric claim that does not name a variable.
@@ -2070,6 +3267,7 @@ impl Counterexample {
             identity: false,
             limit: None,
             derivative: None,
+            trig: None,
         }
     }
 
@@ -2082,6 +3280,7 @@ impl Counterexample {
             identity: true,
             limit: None,
             derivative: None,
+            trig: None,
         }
     }
 
@@ -2094,6 +3293,7 @@ impl Counterexample {
             identity: true,
             limit: None,
             derivative: None,
+            trig: None,
         }
     }
 
@@ -2106,6 +3306,7 @@ impl Counterexample {
             identity: false,
             limit: Some(Box::new(LimitEvidence { actual, claimed, continuity })),
             derivative: None,
+            trig: None,
         }
     }
 
@@ -2118,6 +3319,20 @@ impl Counterexample {
             identity: false,
             limit: None,
             derivative: Some(Box::new(evidence)),
+            trig: None,
+        }
+    }
+
+    /// Exact evidence for a false trig value or identity claim.
+    pub fn trig(evidence: TrigEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+            trig: Some(Box::new(evidence)),
         }
     }
 
@@ -2152,6 +3367,11 @@ impl Counterexample {
     /// Exact evidence for a false derivative claim.
     pub fn derivative_evidence(&self) -> Option<DerivativeEvidence> {
         self.derivative.as_deref().copied()
+    }
+
+    /// Exact evidence for a false trig value or identity claim.
+    pub fn trig_evidence(&self) -> Option<&TrigEvidence> {
+        self.trig.as_deref()
     }
 }
 
@@ -2214,6 +3434,16 @@ pub enum StepError {
     DerivativeVariable,
     /// The derivative's expression or shape is outside the exact rational forms.
     UnsupportedDerivative,
+    /// Trig notation is incomplete or mixes relation forms.
+    TrigForm,
+    /// A trig value, angle or identity is outside the exact bounded forms.
+    UnsupportedTrig,
+    /// A variable trig equality is an equation, not an identity claim.
+    TrigEquation,
+    /// No exact special-angle witness could be found for a false identity.
+    UnprovenTrig,
+    /// The two written trig sides cannot be proven to share a domain.
+    UnprovenTrigDomain,
 }
 
 /// Checks whether `current` has the same exact solution set as `previous`.
@@ -2247,6 +3477,18 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             Ok(DerivativeCheck::Right { .. }) => Step::Right,
             Ok(DerivativeCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::derivative(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    if is_trig_claim(previous) || is_trig_claim(current) {
+        if !is_trig_claim(current) {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match trig_claim(current) {
+            Ok(TrigCheck::Right(_)) => Step::Right,
+            Ok(TrigCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::trig(evidence),
             },
             Err(error) => Step::Unsupported(error),
         };
@@ -2891,8 +4133,9 @@ impl Parser {
                     left = Expr::Div(Box::new(left), Box::new(right));
                 }
                 // Implicit multiplication only where it is unambiguous: 2x,
-                // 2(x+1), (x+1)(x-2). A number after a number stays invalid.
-                Some('x') | Some('(') => {
+                // 2(x+1), (x+1)(x-2), 2pi, 2sin(x). A number after a number
+                // stays invalid.
+                _ if self.at_implicit_factor() => {
                     left = Expr::Mul(Box::new(left), Box::new(self.unary()?));
                 }
                 _ => return Ok(left),
@@ -2989,6 +4232,36 @@ impl Parser {
             let base = self.primary()?;
             return Ok(Expr::Log { base: Box::new(base), arg: Box::new(self.call_arg()?) });
         }
+        if self.keyword("sin") {
+            return Ok(Expr::Sin(Box::new(self.trig_arg()?)));
+        }
+        if self.keyword("cos") {
+            return Ok(Expr::Cos(Box::new(self.trig_arg()?)));
+        }
+        if self.keyword("tan") {
+            return Ok(Expr::Tan(Box::new(self.trig_arg()?)));
+        }
+        if self.keyword("sec") {
+            return Ok(Expr::Sec(Box::new(self.trig_arg()?)));
+        }
+        if self.keyword("csc") {
+            return Ok(Expr::Csc(Box::new(self.trig_arg()?)));
+        }
+        if self.keyword("cot") {
+            return Ok(Expr::Cot(Box::new(self.trig_arg()?)));
+        }
+        if self.keyword("pi") {
+            return Ok(Expr::Pi);
+        }
+        if self.eat("π").is_some() {
+            return Ok(Expr::Pi);
+        }
+        if self.eat("\\").is_some() {
+            if self.keyword("pi") {
+                return Ok(Expr::Pi);
+            }
+            return Err(ParseError::Unexpected('\\'));
+        }
         if self.eat("x").is_some() {
             self.saw_x = true;
             return Ok(Expr::X);
@@ -3006,15 +4279,102 @@ impl Parser {
     }
 
     fn keyword(&mut self, word: &str) -> bool {
+        if !self.word_at(word) {
+            return false;
+        }
+        self.at += word.chars().count();
+        true
+    }
+
+    fn word_at(&self, word: &str) -> bool {
         let chars: Vec<char> = word.chars().collect();
         if !self.s[self.at..].starts_with(&chars) {
             return false;
         }
-        if self.s.get(self.at + chars.len()).is_some_and(|c| c.is_ascii_alphanumeric()) {
+        !self.s.get(self.at + chars.len()).is_some_and(|c| c.is_ascii_alphanumeric())
+    }
+
+    fn keyword_ci(&mut self, word: &str) -> bool {
+        let chars: Vec<char> = word.chars().collect();
+        if self.s.len() < self.at + chars.len() {
+            return false;
+        }
+        let same = self.s[self.at..self.at + chars.len()]
+            .iter()
+            .zip(chars.iter())
+            .all(|(left, right)| left.eq_ignore_ascii_case(right));
+        if !same {
+            return false;
+        }
+        if self
+            .s
+            .get(self.at + chars.len())
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
             return false;
         }
         self.at += chars.len();
         true
+    }
+
+    fn at_trig_name(&self) -> bool {
+        ["sin", "cos", "tan", "sec", "csc", "cot"]
+            .iter()
+            .any(|name| self.word_at(name))
+    }
+
+    fn at_pi(&self) -> bool {
+        self.word_at("pi")
+            || self.peek() == Some('π')
+            || (self.peek() == Some('\\')
+                && self.s[self.at..].starts_with(&['\\', 'p', 'i'])
+                && !self
+                    .s
+                    .get(self.at + 3)
+                    .is_some_and(|c| c.is_ascii_alphanumeric()))
+    }
+
+    fn at_implicit_factor(&self) -> bool {
+        self.peek().is_some_and(|c| c == 'x' || c == '(')
+            || self.at_pi()
+            || self.at_trig_name()
+    }
+
+    fn trig_arg(&mut self) -> Result<Expr, ParseError> {
+        self.space();
+        if self.eat("(").is_none() {
+            return Err(match self.peek() {
+                Some(c) => ParseError::Unexpected(c),
+                None => ParseError::UnexpectedEnd,
+            });
+        }
+        let value = self.expr()?;
+        self.space();
+        let unit = if self.eat("°").is_some()
+            || self.keyword_ci("degrees")
+            || self.keyword_ci("degree")
+            || self.keyword_ci("deg")
+        {
+            Some(AngleUnit::Degrees)
+        } else if self.keyword_ci("radians")
+            || self.keyword_ci("radian")
+            || self.keyword_ci("rad")
+        {
+            Some(AngleUnit::Radians)
+        } else {
+            None
+        };
+        self.space();
+        if self.eat(")").is_none() {
+            return Err(match self.peek() {
+                Some(c) => ParseError::Unexpected(c),
+                None => ParseError::UnexpectedEnd,
+            });
+        }
+        Ok(match unit {
+            Some(unit) => Expr::Angle(Box::new(value), unit),
+            None => value,
+        })
     }
 
     fn call_arg(&mut self) -> Result<Expr, ParseError> {
@@ -4165,6 +5525,191 @@ mod tests {
         );
         assert_eq!(
             check_step("d/dx (x^2) = 2x", "lim_{x->1} (x+1) = 2"),
+            Step::Unsupported(StepError::MixedForms)
+        );
+    }
+
+    fn right_value(line: &str) -> Algebraic {
+        match trig_claim(line) {
+            Ok(TrigCheck::Right(TrigProof::Value(value))) => value,
+            other => panic!("expected an exact value for {line}: {other:?}"),
+        }
+    }
+
+    fn right_identity(line: &str) -> bool {
+        matches!(
+            trig_claim(line),
+            Ok(TrigCheck::Right(TrigProof::Identity { .. }))
+        )
+    }
+
+    #[test]
+    fn trig_values_and_identities_are_checked_exactly() {
+        assert_eq!(check_step("sin(pi/6) = 1/2", "sin(pi/6) = 1/2"), Step::Right);
+        assert_eq!(
+            check_step("sin(x)^2 + cos(x)^2 = 1", "sin(x)^2 + cos(x)^2 = 1"),
+            Step::Right
+        );
+    }
+
+    #[test]
+    fn exact_trig_values_cover_special_angles_and_both_units() {
+        let half = Algebraic::from_rat(Rational::new(1, 2).unwrap());
+        assert_eq!(right_value("sin(pi/6) = 1/2"), half);
+        assert_eq!(right_value("cos(pi/3) = 1/2"), half);
+        assert_eq!(right_value("sin(30°) = 1/2"), half);
+        assert_eq!(right_value("cos(120°) = -1/2"), half.neg().unwrap());
+        assert_eq!(right_value("sin(150°) = 1/2"), half);
+        assert_eq!(right_value("sin(7pi/6) = -1/2"), half.neg().unwrap());
+        assert_eq!(right_value("sin(390°) = 1/2"), half);
+        assert_eq!(right_value("sin(-pi/6) = -1/2"), half.neg().unwrap());
+        assert_eq!(right_value("tan(45°) = 1"), Algebraic::ONE);
+        assert_eq!(right_value("tan(135°) = -1"), Algebraic::ONE.neg().unwrap());
+        assert_eq!(right_value("sec(60°) = 2"), Algebraic::from_rat(Rational::from_int(2)));
+        assert_eq!(right_value("csc(30°) = 2"), Algebraic::from_rat(Rational::from_int(2)));
+        assert_eq!(right_value("cot(45°) = 1"), Algebraic::ONE);
+        assert_eq!(
+            right_value("sin(pi/4) = sqrt(2)/2"),
+            Algebraic::sqrt_rational(Rational::new(1, 2).unwrap()).unwrap()
+        );
+        assert_eq!(
+            right_value("cos(pi/6) = sqrt(3)/2"),
+            Algebraic::sqrt_rational(Rational::new(3, 4).unwrap()).unwrap()
+        );
+        assert_eq!(right_value("sin(pi/6) = 0.5"), half);
+        assert_eq!(right_value("sin(30°) + cos(60°) = 1"), Algebraic::ONE);
+        assert_eq!(right_value("sin(30°)^2 + cos(30°)^2 = 1"), Algebraic::ONE);
+    }
+
+    #[test]
+    fn trig_values_refuse_approximations_and_undefined_angles() {
+        assert_eq!(trig_claim("sin(pi/4) = 0.707"), Err(StepError::UnsupportedTrig));
+        assert_eq!(trig_claim("sin(15°) = 0.2588"), Err(StepError::UnsupportedTrig));
+        assert_eq!(trig_claim("sin(30) = 1/2"), Err(StepError::UnsupportedTrig));
+        assert_eq!(trig_claim("sin(pi/8) = 1/2"), Err(StepError::UnsupportedTrig));
+        assert_eq!(trig_claim("tan(90°) = 0"), Err(StepError::Undefined));
+        assert_eq!(trig_claim("tan(pi/2) = 0"), Err(StepError::Undefined));
+        assert_eq!(trig_claim("sec(90°) = 1"), Err(StepError::Undefined));
+        assert_eq!(trig_claim("csc(0°) = 1"), Err(StepError::Undefined));
+        assert_eq!(trig_claim("cot(0°) = 1"), Err(StepError::Undefined));
+        assert_eq!(trig_claim("sin(pi/6) ≈ 0.5"), Err(StepError::TrigForm));
+    }
+
+    #[test]
+    fn bounded_trig_identities_are_proved_symbolically() {
+        for line in [
+            "sin(x)^2 + cos(x)^2 = 1",
+            "1 - cos(x)^2 = sin(x)^2",
+            "tan(x) = sin(x)/cos(x)",
+            "sec(x) = 1/cos(x)",
+            "csc(x) = 1/sin(x)",
+            "cot(x) = cos(x)/sin(x)",
+            "sin(2x) = 2sin(x)cos(x)",
+            "cos(2x) = cos(x)^2 - sin(x)^2",
+            "sin(x + pi/2) = cos(x)",
+            "cos(x + pi) = -cos(x)",
+            "1 + tan(x)^2 = sec(x)^2",
+        ] {
+            assert!(right_identity(line), "expected an exact identity: {line}");
+        }
+    }
+
+    #[test]
+    fn false_trig_claims_carry_exact_evidence() {
+        match trig_claim("sin(pi/6) = sqrt(3)/2") {
+            Ok(TrigCheck::Wrong {
+                evidence: TrigEvidence::Value { actual, claimed },
+            }) => {
+                assert_eq!(actual, Algebraic::from_rat(Rational::new(1, 2).unwrap()));
+                assert_eq!(
+                    claimed,
+                    Algebraic::sqrt_rational(Rational::new(3, 4).unwrap()).unwrap()
+                );
+            }
+            other => panic!("expected a wrong exact value: {other:?}"),
+        }
+        match trig_claim("sin(x)^2 + cos(x)^2 = 2") {
+            Ok(TrigCheck::Wrong {
+                evidence: TrigEvidence::Identity { at, left, right },
+            }) => {
+                assert_eq!(at.turns(), Rational::ZERO);
+                assert_eq!(left, Algebraic::ONE);
+                assert_eq!(right, Algebraic::from_rat(Rational::from_int(2)));
+            }
+            other => panic!("expected a wrong identity: {other:?}"),
+        }
+        match trig_claim("sin(x + pi/2) = -cos(x)") {
+            Ok(TrigCheck::Wrong {
+                evidence: TrigEvidence::Identity { at, left, right },
+            }) => {
+                assert_eq!(at.turns(), Rational::ZERO);
+                assert_eq!(left, Algebraic::ONE);
+                assert_eq!(right, Algebraic::ONE.neg().unwrap());
+            }
+            other => panic!("expected a sign witness: {other:?}"),
+        }
+        match trig_claim("tan(x)cos(x) = sin(x)") {
+            Ok(TrigCheck::Wrong {
+                evidence: TrigEvidence::Domain { at, left, right },
+            }) => {
+                assert_eq!(at.turns(), Rational::new(1, 2).unwrap());
+                assert_eq!(left, None);
+                assert_eq!(right, Some(Algebraic::ONE));
+            }
+            other => panic!("expected a domain witness: {other:?}"),
+        }
+        match trig_claim("sin(x)/sin(x) = 1") {
+            Ok(TrigCheck::Wrong {
+                evidence: TrigEvidence::Domain { at, left, right },
+            }) => {
+                assert_eq!(at.turns(), Rational::ZERO);
+                assert_eq!(left, None);
+                assert_eq!(right, Some(Algebraic::ONE));
+            }
+            other => panic!("expected a cancellation witness: {other:?}"),
+        }
+        assert!(matches!(
+            trig_claim("sin(x) = cos(x)"),
+            Ok(TrigCheck::Wrong {
+                evidence: TrigEvidence::Identity { at, .. }
+            }) if at.turns() == Rational::ZERO
+        ));
+    }
+
+    #[test]
+    fn trig_equations_and_unsupported_forms_stay_grey() {
+        assert_eq!(trig_claim("sin(x) = 0"), Err(StepError::TrigEquation));
+        assert_eq!(trig_claim("sin(x) = 1/2"), Err(StepError::TrigEquation));
+        assert_eq!(trig_claim("tan(x) = 1"), Err(StepError::TrigEquation));
+        assert_eq!(trig_claim("sin(x)^2 = 1/2"), Err(StepError::TrigEquation));
+        assert_eq!(trig_claim("sin(x^2) = cos(x^2)"), Err(StepError::UnsupportedTrig));
+        assert_eq!(trig_claim("sin(4x) = sin(2x)"), Err(StepError::UnsupportedTrig));
+        assert_eq!(trig_claim("sin(x + 1) = cos(x)"), Err(StepError::UnsupportedTrig));
+        assert_eq!(trig_claim("sin(x + pi/8) = cos(x)"), Err(StepError::UnsupportedTrig));
+        assert_eq!(trig_claim("cos(x/2) = cos(x)/2"), Err(StepError::UnsupportedTrig));
+        assert_eq!(trig_claim("sin(x)^2 + cos(x)^2 = x"), Err(StepError::UnsupportedTrig));
+    }
+
+    #[test]
+    fn trig_claims_do_not_share_a_lane_with_algebra_limits_or_derivatives() {
+        assert!(is_trig_claim("sin(pi/6) = 1/2"));
+        assert!(is_relation("sin(pi/6) = 1/2"));
+        assert!(!is_equation("sin(pi/6) = 1/2"));
+        assert!(!is_identity("sin(x)"));
+        assert_eq!(
+            check_step("2x+6=14", "sin(pi/6) = 1/2"),
+            Step::Right
+        );
+        assert_eq!(
+            check_step("sin(pi/6) = 1/2", "2x=8"),
+            Step::Unsupported(StepError::MixedForms)
+        );
+        assert_eq!(
+            check_step("lim_{x->0} sin(x)/x = 1", "sin(pi/6) = 1/2"),
+            Step::Unsupported(StepError::MixedForms)
+        );
+        assert_eq!(
+            check_step("d/dx (sin(x)) = cos(x)", "sin(pi/6) = 1/2"),
             Step::Unsupported(StepError::MixedForms)
         );
     }

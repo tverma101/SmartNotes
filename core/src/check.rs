@@ -6,8 +6,9 @@
 //! instead. Nothing here draws or writes a hint.
 
 use crate::math::{
-    check_step, derivative_claim, is_derivative, is_limit, limit_claim, Continuity,
-    Counterexample, DerivativeCheck, DerivativeDomain, LimitValue, Step, StepError,
+    check_step, derivative_claim, is_derivative, is_limit, is_trig_claim, limit_claim, trig_claim,
+    Continuity, Counterexample, DerivativeCheck, DerivativeDomain, LimitValue, Step, StepError,
+    TrigCheck, TrigProof,
 };
 
 /// One line's state in a derivation. Unsupported and carried lines never
@@ -31,6 +32,8 @@ pub enum LineState {
     /// A self-contained derivative claim was proven on the original
     /// function's written domain.
     Derivative { domain: DerivativeDomain },
+    /// A self-contained trig value or identity was proven exactly.
+    Trig { proof: TrigProof },
     /// The line could not be read or proven. It breaks the chain.
     Unsupported(StepError),
 }
@@ -78,6 +81,18 @@ pub fn check(lines: &[&str]) -> Derivation {
                 }
                 Ok(DerivativeCheck::Wrong { evidence }) => states.push(LineState::Wrong {
                     counterexample: Counterexample::derivative(evidence),
+                }),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
+        // A trig value or identity is also a self-contained exercise. It is
+        // judged on its own and neither supplies nor breaks algebra context.
+        if is_trig_claim(line) {
+            match trig_claim(line) {
+                Ok(TrigCheck::Right(proof)) => states.push(LineState::Trig { proof }),
+                Ok(TrigCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                    counterexample: Counterexample::trig(evidence),
                 }),
                 Err(error) => states.push(LineState::Unsupported(error)),
             }
@@ -203,7 +218,7 @@ mod tests {
 
     #[test]
     fn unsupported_lines_break_the_chain_without_green() {
-        let states = check(&["2x+6=14", "2x=14", "sin(x)=0", "x=4"]).lines;
+        let states = check(&["2x+6=14", "2x=14", "2x+=8", "x=4"]).lines;
         assert_eq!(states[0], LineState::Premise);
         assert_eq!(states[1], wrong(4));
         assert!(matches!(states[2], LineState::Unsupported(_)));
@@ -249,6 +264,36 @@ mod tests {
                         Continuity::NotContinuousAt(Rational::from_int(1)),
                     ),
                 },
+                LineState::Proven,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lone_trig_claim_is_checked_and_does_not_supply_context() {
+        assert!(matches!(
+            check(&["sin(pi/6) = 1/2"]).lines.as_slice(),
+            [LineState::Trig { .. }]
+        ));
+        assert!(matches!(
+            check(&["sin(pi/6) = sqrt(3)/2"]).lines.as_slice(),
+            [LineState::Wrong { .. }]
+        ));
+        assert_eq!(
+            check(&["2x+6=14", "sin(x)^2 + cos(x)^2 = 1", "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Trig { proof: TrigProof::Identity { exclusions: false } },
+                LineState::Proven,
+            ]
+        );
+        // A trig equation is grey, but as a self-contained claim it neither
+        // breaks nor supplies the algebra chain around it.
+        assert_eq!(
+            check(&["2x+6=14", "sin(x)=0", "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Unsupported(StepError::TrigEquation),
                 LineState::Proven,
             ]
         );

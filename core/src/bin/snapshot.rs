@@ -618,6 +618,19 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("trig", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "sin(pi/6) = 1/2\n\
+             sin(pi/6) = sqrt(3)/2\n\
+             sin(x)^2 + cos(x)^2 = 1\n\
+             sin(x)/cos(x) = 1\n\
+             sin(pi/4) = 0.707"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("rename", 2.0, |a| {
             a.open(1);
             a.tap(Hit::Rename(1));
