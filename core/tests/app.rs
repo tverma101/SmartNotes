@@ -4502,3 +4502,18 @@ fn a_typeset_page_idles_without_waking() {
     d.wait(1.0);
     assert_eq!(d.app.wake(), None, "and stays idle");
 }
+
+/// An undo entry for a question a later whole-note swap has shrunk away
+/// must not panic: the toggle is simply skipped.
+#[test]
+fn undo_of_a_missing_question_is_a_noop() {
+    use smartnotes::model::Undo;
+    use smartnotes::theme::INK;
+    let mut n = smartnotes::model::Note::blank(7, "undo test", INK);
+    n.done.push(Undo::Formatted(3));
+    n.done.push(Undo::Completed(3));
+    assert!(n.undo(), "the formatted undo is consumed");
+    assert!(n.undo(), "the completed undo is consumed");
+    assert!(n.redo(), "redo of a missing question is consumed too");
+    assert!(n.redo());
+}

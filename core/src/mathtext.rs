@@ -129,11 +129,24 @@ enum Cls {
     Text,
     Unit,
     Big,
+    /// A `lim` or derivative operator whose scope is the rest of the
+    /// stretch: a following fraction belongs to its body, never to it, so
+    /// the `/` numerator pop stops here, exactly as the checker scopes it.
+    Prefix,
 }
 
 struct Item {
     node: Node,
     cls: Cls,
+}
+
+/// Which script is being bound, for the checker's binding rules.
+#[derive(Clone, Copy, PartialEq)]
+enum ScriptKind {
+    Sup,
+    Sub,
+    /// The base of `log_N(...)`, the one multi-digit subscript allowed.
+    LogSub,
 }
 
 enum Node {
@@ -155,6 +168,8 @@ fn gap(prev: &Cls, cur: &Cls, scale: f32) -> f32 {
     match (prev, cur) {
         (_, Punct) | (Tight, _) => 0.0,
         (Punct, _) => 2.0 * mu,
+        (_, Prefix) => 4.0 * mu,
+        (Prefix, _) => 2.0 * mu,
         (_, Bin) | (Bin, _) => 4.0 * mu,
         (_, Rel) | (Rel, _) => 5.0 * mu,
         (Text, Text) => 5.0 * mu,
@@ -491,7 +506,9 @@ impl Parser {
 
     /// One run of items until a stop. Fractions stack the factors since the
     /// last operator over the next factor, which is how the checker reads
-    /// `2x/3`, `1/2x` and `(x^2-1)/(x-1)`.
+    /// `2x/3`, `1/2x` and `(x^2-1)/(x-1)`. A `lim`, derivative or big
+    /// operator stops the pop: the checker scopes those over the whole
+    /// following stretch, so the fraction belongs to their body.
     fn parse_seq(&mut self, stops: &[char]) -> Option<Node> {
         self.enter()?;
         let out = self.seq(stops);
@@ -567,7 +584,10 @@ impl Parser {
                 '/' if !operand => {
                     self.at += 1;
                     let mut num = Vec::new();
-                    while matches!(items.last().map(|i| &i.cls), Some(Cls::Ord | Cls::Tight)) {
+                    // Units pop with their number, as the unit lane reads
+                    // `60 km/h` as (60 km)/h. Prefix and big operators stop
+                    // the pop, so their body keeps the fraction.
+                    while matches!(items.last().map(|i| &i.cls), Some(Cls::Ord | Cls::Tight | Cls::Unit)) {
                         let it = items.pop()?;
                         let tight = it.cls == Cls::Tight;
                         num.push(it);
@@ -684,8 +704,10 @@ impl Parser {
     }
 
     fn factor_inner(&mut self) -> Option<(Node, Cls)> {
-        if let Some(node) = self.derivative() {
-            return self.postfix(node, Cls::Ord);
+        // A derivative operator scopes over the whole following stretch,
+        // like `lim`: it is a prefix, never part of a numerator.
+        if let Some(node) = self.derivative().or_else(|| self.frac_derivative()) {
+            return self.postfix(node, Cls::Prefix);
         }
         let (node, cls) = self.primary()?;
         self.postfix(node, cls)
@@ -698,16 +720,24 @@ impl Parser {
             let Some(c) = self.peek() else { break };
             match c {
                 '^' => {
+                    // A second superscript on one base is a stack the
+                    // checker refuses (`x^2^3`); refuse the layout too.
+                    if matches!(&base, Node::Script { sup: Some(_), .. }) {
+                        return None;
+                    }
                     self.at += 1;
-                    let sup = self.script()?;
+                    let sup = self.script(ScriptKind::Sup)?;
                     base = match base {
                         Node::Script { base: b, sup: None, sub } => Node::Script { base: b, sup: Some(Box::new(sup)), sub },
                         other => Node::Script { base: Box::new(other), sup: Some(Box::new(sup)), sub: None },
                     };
                 }
                 '_' => {
+                    if matches!(&base, Node::Script { sub: Some(_), .. }) {
+                        return None;
+                    }
                     self.at += 1;
-                    let sub = self.script()?;
+                    let sub = self.script(ScriptKind::Sub)?;
                     base = match base {
                         Node::Script { base: b, sup, sub: None } => Node::Script { base: b, sup, sub: Some(Box::new(sub)) },
                         other => Node::Script { base: Box::new(other), sup: None, sub: Some(Box::new(sub)) },
@@ -737,6 +767,9 @@ impl Parser {
                     ]);
                 }
                 c if superscript_digit(c).is_some() => {
+                    if matches!(&base, Node::Script { sup: Some(_), .. }) {
+                        return None;
+                    }
                     let mut digits = Vec::new();
                     while let Some(d) = self.peek().and_then(superscript_digit) {
                         digits.push(d);
@@ -748,6 +781,9 @@ impl Parser {
                     };
                 }
                 c if subscript_digit(c).is_some() => {
+                    if matches!(&base, Node::Script { sub: Some(_), .. }) {
+                        return None;
+                    }
                     let mut digits = Vec::new();
                     while let Some(d) = self.peek().and_then(subscript_digit) {
                         digits.push(d);
@@ -768,8 +804,13 @@ impl Parser {
     }
 
     /// `d/dx`, `dy/dx` and friends as one small stacked fraction, the way
-    /// they are written. Only the exact `d…/d…` shape counts.
+    /// they are written. Only the exact `d…/d…` shape counts, with the
+    /// parenthesised `(d/dx)` spelling the checker also admits.
     fn derivative(&mut self) -> Option<Node> {
+        if self.starts("(d/dx)") {
+            self.at += 6;
+            return Some(Node::Frac(Box::new(run_str("d")), Box::new(run_str("dx"))));
+        }
         if self.peek() != Some('d') {
             return None;
         }
@@ -790,9 +831,55 @@ impl Parser {
         Some(Node::Frac(Box::new(run(&num)), Box::new(run_str(&format!("d{var}")))))
     }
 
+    /// `\frac{d}{dx}` as the same small stacked fraction. Only that exact
+    /// shape counts, and only at a derivative boundary, as the checker
+    /// admits it; anything else leaves the cursor untouched.
+    fn frac_derivative(&mut self) -> Option<Node> {
+        if !self.starts("\\frac") {
+            return None;
+        }
+        let save = self.at;
+        let attempt = (|| -> Option<Node> {
+            self.at += 6;
+            self.space();
+            let braced = self.eat('{');
+            if self.bump()? != 'd' {
+                return None;
+            }
+            if braced && !self.eat('}') {
+                return None;
+            }
+            self.space();
+            let braced = self.eat('{');
+            if self.bump()? != 'd' {
+                return None;
+            }
+            let var = self.bump()?;
+            if !var.is_ascii_alphabetic() {
+                return None;
+            }
+            if braced && !self.eat('}') {
+                return None;
+            }
+            let boundary = match self.peek() {
+                None => true,
+                Some(c) => c.is_whitespace() || "([{=".contains(c),
+            };
+            boundary.then(|| Node::Frac(Box::new(run_str("d")), Box::new(run_str(&format!("d{var}")))))
+        })();
+        if attempt.is_none() {
+            self.at = save;
+        }
+        attempt
+    }
+
     /// What a `^` or `_` binds: a braced or parenthesised stretch, a signed
-    /// or plain number, one letter, a symbol, or one primary.
-    fn script(&mut self) -> Option<Node> {
+    /// or plain number, one letter, a symbol, or one primary. An unbraced
+    /// number binds exactly as the checker's exponent does: a letter, `(`
+    /// or `^` touching it makes the checker refuse (`2^3x`), so the layout
+    /// refuses too instead of showing `(2³)·x`. A multi-digit unbraced
+    /// subscript (`x_12`) is likewise refused; `log_10` keeps its base.
+    fn script(&mut self, kind: ScriptKind) -> Option<Node> {
         self.space();
         match self.peek()? {
             '{' => {
@@ -813,21 +900,47 @@ impl Parser {
             }
             '+' => {
                 self.at += 1;
-                Some(Node::Seq(vec![Item { node: run_str("+"), cls: Cls::Tight }, Item { node: self.script_token()?, cls: Cls::Ord }]))
+                let (node, number) = self.script_token()?;
+                self.check_script(kind, &number)?;
+                Some(Node::Seq(vec![Item { node: run_str("+"), cls: Cls::Tight }, Item { node, cls: Cls::Ord }]))
             }
             '-' | '−' | '–' => {
                 self.at += 1;
-                Some(Node::Seq(vec![Item { node: run_str("−"), cls: Cls::Tight }, Item { node: self.script_token()?, cls: Cls::Ord }]))
+                let (node, number) = self.script_token()?;
+                self.check_script(kind, &number)?;
+                Some(Node::Seq(vec![Item { node: run_str("−"), cls: Cls::Tight }, Item { node, cls: Cls::Ord }]))
             }
-            _ => self.script_token(),
+            _ => {
+                let (node, number) = self.script_token()?;
+                self.check_script(kind, &number)?;
+                Some(node)
+            }
         }
     }
 
-    fn script_token(&mut self) -> Option<Node> {
+    /// The checker-side binding check on one unbraced number script.
+    fn check_script(&self, kind: ScriptKind, number: &Option<String>) -> Option<()> {
+        let Some(text) = number.as_ref() else { return Some(()) };
+        match kind {
+            ScriptKind::Sup => match self.peek() {
+                Some(c) if c.is_alphabetic() || matches!(c, '(' | '^' | '.') => None,
+                _ => Some(()),
+            },
+            ScriptKind::Sub => {
+                let digits = text.chars().filter(|c| c.is_ascii_digit()).count();
+                (digits <= 1).then_some(())
+            }
+            ScriptKind::LogSub => Some(()),
+        }
+    }
+
+    /// One script token with its number text when it is a number, so the
+    /// caller can apply the checker's binding rules.
+    fn script_token(&mut self) -> Option<(Node, Option<String>)> {
         match self.peek()? {
             c if c.is_ascii_digit() || c == '.' => {
                 let n = self.number()?;
-                Some(run_str(&n))
+                Some((run_str(&n), Some(n)))
             }
             c if superscript_digit(c).is_some() || subscript_digit(c).is_some() => {
                 let mut digits = Vec::new();
@@ -840,28 +953,29 @@ impl Parser {
                         None => break,
                     }
                 }
-                Some(run(&digits))
+                let text: String = digits.iter().collect();
+                Some((run(&digits), Some(text)))
             }
             'π' => {
                 self.at += 1;
-                Some(run_str("π"))
+                Some((run_str("π"), None))
             }
             '∞' => {
                 self.at += 1;
-                Some(run_str("∞"))
+                Some((run_str("∞"), None))
             }
             c if c.is_ascii_alphabetic() => {
                 let w = self.word();
                 match w.as_str() {
-                    "pi" => Some(run_str("π")),
-                    "inf" | "infinity" => Some(run_str("∞")),
-                    _ if w.chars().count() == 1 => Some(run_str(&w)),
+                    "pi" => Some((run_str("π"), None)),
+                    "inf" | "infinity" => Some((run_str("∞"), None)),
+                    _ if w.chars().count() == 1 => Some((run_str(&w), None)),
                     _ => None,
                 }
             }
             _ => {
                 let (node, _) = self.primary()?;
-                Some(node)
+                Some((node, None))
             }
         }
     }
@@ -943,7 +1057,17 @@ impl Parser {
                 let Node::Delim { body, .. } = self.delimited('[', ']')? else { return None };
                 *body
             }
-            _ => self.factor()?.0,
+            _ => {
+                let (node, _) = self.factor()?;
+                // `√xy` would read as √(xy) over one maximal-munch word;
+                // the checker abstains on a bare root, so keep the ink.
+                if let Node::Run(chars) = &node {
+                    if chars.len() > 1 && chars.iter().all(|c| c.is_ascii_alphabetic()) {
+                        return None;
+                    }
+                }
+                node
+            }
         };
         Some(Node::Sqrt { body: Box::new(body), index: index.map(Box::new) })
     }
@@ -970,11 +1094,11 @@ impl Parser {
         self.space();
         if self.peek() == Some('^') && name != "log" {
             self.at += 1;
-            let sup = self.script()?;
+            let sup = self.script(ScriptKind::Sup)?;
             node = Node::Script { base: Box::new(node), sup: Some(Box::new(sup)), sub: None };
         } else if self.peek() == Some('_') && name == "log" {
             self.at += 1;
-            let sub = self.script()?;
+            let sub = self.script(ScriptKind::LogSub)?;
             node = Node::Script { base: Box::new(node), sup: None, sub: Some(Box::new(sub)) };
         } else {
             self.at = save;
@@ -1101,12 +1225,14 @@ impl Parser {
                 let save = self.at;
                 self.space();
                 if self.eat('_') {
-                    let sub = self.script()?;
+                    let sub = self.script(ScriptKind::Sub)?;
                     node = Node::Under { base: Box::new(node), sub: Box::new(sub) };
                 } else {
                     self.at = save;
                 }
-                Some((node, Cls::Ord))
+                // The checker scopes `lim` over the whole following claim,
+                // so a fraction after it is its body, never its numerator.
+                Some((node, Cls::Prefix))
             }
             "pi" => Some((run_str("π"), Cls::Ord)),
             "inf" | "infinity" => Some((run_str("∞"), Cls::Ord)),
@@ -1389,5 +1515,281 @@ mod tests {
         ] {
             assert!(layout(s, &t).is_none(), "{s:?} must refuse");
         }
+    }
+
+    // ---- agreement with the checker's own parse ----
+
+    use crate::math::{parse as checker_parse, Expr};
+
+    fn run_text(node: &Node) -> Option<String> {
+        if let Node::Run(chars) = node {
+            Some(chars.iter().collect())
+        } else {
+            None
+        }
+    }
+
+    fn number_sexp(text: &str) -> Option<String> {
+        match checker_parse(text) {
+            Ok(Expr::Number(r)) => Some(format!("{}/{}", r.numer(), r.denom())),
+            _ => None,
+        }
+    }
+
+    /// A superscript that is one signed number, as the checker reads `x^-2`.
+    fn script_number_sexp(node: &Node) -> Option<String> {
+        match node {
+            Node::Run(_) => run_text(node).and_then(|t| number_sexp(&t)),
+            Node::Seq(items) if items.len() == 2 && matches!(items[0].cls, Cls::Tight) => {
+                let sign = run_text(&items[0].node)?;
+                let n = number_sexp(&run_text(&items[1].node)?)?;
+                Some(match sign.as_str() {
+                    "−" => format!("-{n}"),
+                    _ => n,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn func_name(node: &Node) -> Option<String> {
+        const FUNCS: [&str; 9] = ["sin", "cos", "tan", "sec", "csc", "cot", "ln", "exp", "log"];
+        match node {
+            Node::Run(_) => {
+                let t = run_text(node)?;
+                FUNCS.contains(&t.as_str()).then_some(t)
+            }
+            Node::Script { base, sup: None, sub: Some(s) } if run_text(base).as_deref() == Some("log") => Some(format!("log {}", mt_sexp(s))),
+            _ => None,
+        }
+    }
+
+    fn mt_sexp(node: &Node) -> String {
+        match node {
+            Node::Run(_) => {
+                let t = run_text(node).unwrap();
+                number_sexp(&t).unwrap_or(t)
+            }
+            Node::Seq(items) => mt_seq_sexp(items),
+            Node::Frac(n, d) => format!("(/ {} {})", mt_sexp(n), mt_sexp(d)),
+            Node::Sqrt { body, index } => match index {
+                None => format!("(√ {})", mt_sexp(body)),
+                Some(i) => format!("(√[{}] {})", mt_sexp(i), mt_sexp(body)),
+            },
+            Node::Script { base, sup, sub } => {
+                let b = mt_sexp(base);
+                match (sup, sub) {
+                    (Some(s), None) => format!("(^ {b} {})", script_number_sexp(s).unwrap_or_else(|| mt_sexp(s))),
+                    (None, Some(s)) => format!("(_ {b} {})", mt_sexp(s)),
+                    (Some(s), Some(u)) => format!("(^/_ {b} {} {})", mt_sexp(s), mt_sexp(u)),
+                    (None, None) => b,
+                }
+            }
+            Node::Under { base, sub } => format!("(under {} {})", mt_sexp(base), mt_sexp(sub)),
+            Node::Delim { body, .. } => mt_sexp(body),
+        }
+    }
+
+    fn mt_seq_sexp(items: &[Item]) -> String {
+        if items.len() == 2 {
+            if let Some(name) = func_name(&items[0].node) {
+                return format!("({name} {})", mt_sexp(&items[1].node));
+            }
+        }
+        // Collect operands with the operator before each, then fold by
+        // precedence (· and / above + and − above relations), each level
+        // left-associative, as the checker parses them.
+        let mut terms: Vec<(Option<String>, String)> = Vec::new();
+        let mut pending: Option<String> = None;
+        let mut at = 0;
+        while at < items.len() {
+            let it = &items[at];
+            match it.cls {
+                Cls::Tight => {
+                    let operand = items.get(at + 1).map_or_default(|n| mt_sexp(&n.node));
+                    let wrapped = if run_text(&it.node).as_deref() == Some("−") {
+                        format!("(− {operand})")
+                    } else {
+                        operand
+                    };
+                    let op = pending.take().or_else(|| (!terms.is_empty()).then(|| "·".to_string()));
+                    terms.push((op, wrapped));
+                    at += 2;
+                }
+                Cls::Bin | Cls::Rel => {
+                    let glyph = run_text(&it.node).unwrap_or_default();
+                    pending = Some(match glyph.as_str() {
+                        "×" | "·" => "·".to_string(),
+                        "÷" => "/".to_string(),
+                        other => other.to_string(),
+                    });
+                    at += 1;
+                }
+                _ => {
+                    let op = pending.take().or_else(|| (!terms.is_empty()).then(|| "·".to_string()));
+                    terms.push((op, mt_sexp(&it.node)));
+                    at += 1;
+                }
+            }
+        }
+        fn fold(terms: Vec<(Option<String>, String)>, tight: &[&str]) -> Vec<(Option<String>, String)> {
+            let mut out: Vec<(Option<String>, String)> = Vec::new();
+            for (op, operand) in terms {
+                if op.as_deref().is_some_and(|o| tight.contains(&o)) {
+                    let (prev_op, prev) = out.pop().unwrap_or_default();
+                    out.push((prev_op, format!("({} {prev} {operand})", op.unwrap())));
+                } else {
+                    out.push((op, operand));
+                }
+            }
+            out
+        }
+        let terms = fold(terms, &["·", "/"]);
+        let terms = fold(terms, &["+", "−"]);
+        let terms = fold(terms, &["=", "≤", "≥", "≠", "<", ">", "→", ":="]);
+        terms.into_iter().next().map_or_default(|(_, s)| s)
+    }
+
+    fn ck_sexp(e: &Expr) -> String {
+        match e {
+            Expr::Number(r) => format!("{}/{}", r.numer(), r.denom()),
+            Expr::X => "x".into(),
+            Expr::Neg(a) => format!("(− {})", ck_sexp(a)),
+            Expr::Add(a, b) => format!("(+ {} {})", ck_sexp(a), ck_sexp(b)),
+            Expr::Sub(a, b) => format!("(− {} {})", ck_sexp(a), ck_sexp(b)),
+            Expr::Mul(a, b) => format!("(· {} {})", ck_sexp(a), ck_sexp(b)),
+            Expr::Div(a, b) => format!("(/ {} {})", ck_sexp(a), ck_sexp(b)),
+            Expr::Pow(b, i) => format!("(^ {} {i}/1)", ck_sexp(b)),
+            Expr::Exp(b, x) => format!("(^ {} {})", ck_sexp(b), ck_sexp(x)),
+            Expr::Sqrt(a) => format!("(√ {})", ck_sexp(a)),
+            Expr::Log { base, arg } => format!("(log {} {})", ck_sexp(base), ck_sexp(arg)),
+            Expr::Sin(a) => format!("(sin {})", ck_sexp(a)),
+            Expr::Cos(a) => format!("(cos {})", ck_sexp(a)),
+            Expr::Tan(a) => format!("(tan {})", ck_sexp(a)),
+            Expr::Sec(a) => format!("(sec {})", ck_sexp(a)),
+            Expr::Csc(a) => format!("(csc {})", ck_sexp(a)),
+            Expr::Cot(a) => format!("(cot {})", ck_sexp(a)),
+            Expr::Asin(a) => format!("(asin {})", ck_sexp(a)),
+            Expr::Acos(a) => format!("(acos {})", ck_sexp(a)),
+            Expr::Atan(a) => format!("(atan {})", ck_sexp(a)),
+            Expr::Pi => "π".into(),
+            Expr::E => "e".into(),
+            Expr::Angle(a, _) => format!("(angle {})", ck_sexp(a)),
+        }
+    }
+
+    fn parse_mt(text: &str) -> Node {
+        let mut p = Parser { s: text.chars().collect(), at: 0, depth: 0 };
+        let node = p.parse_seq(&[]).unwrap_or_else(|| panic!("{text:?} should parse"));
+        p.space();
+        assert_eq!(p.at, p.s.len(), "{text:?} has a leftover tail");
+        node
+    }
+
+    /// The layout tree must group exactly as the checker's parse tree does:
+    /// the typeset line may never say something the checker did not judge.
+    #[test]
+    fn layout_agrees_with_checker_parse() {
+        for text in [
+            "2x/3",
+            "1/2x",
+            "1/2(x+1)",
+            "x/2^2",
+            "8/4/2",
+            "-x^2",
+            "x^-2",
+            "x^(-2)",
+            "(1/2)^2",
+            "sin(x)/x",
+            "cos(x)^2",
+            "2^3 x",
+            "2^x",
+            "e^x",
+            "e^(2x)",
+            "x^12",
+            "sqrt(x+1)",
+            "log_2(x)",
+            "2(x+1)",
+            "(x+1)(x-2)",
+            "x^2+2x+1",
+            "3x^-2",
+            "1/(x+1)",
+            "(x^2-1)/(x-1)",
+            "2pi",
+        ] {
+            let expr = checker_parse(text).unwrap_or_else(|e| panic!("checker refuses {text:?}: {e:?}"));
+            assert_eq!(mt_sexp(&parse_mt(text)), ck_sexp(&expr), "{text:?}");
+        }
+    }
+
+    /// Shapes the checker refuses or abstains on must stay ink, never gain
+    /// a typeset reading of their own.
+    #[test]
+    fn checker_refusals_stay_ink() {
+        let t = Text::default();
+        for s in ["2^3x", "e^2x", "x^2y", "2^-2x", "x_12", "x^2^3", "√xy"] {
+            assert!(checker_parse(s).is_err(), "the checker now parses {s:?}; move it to the agreement corpus");
+            assert!(layout(s, &t).is_none(), "{s:?} must refuse");
+        }
+        // The spaced exponent and the log base the checker does parse lay out.
+        lay("2^3 x");
+        lay("log_10(x)");
+    }
+
+    #[test]
+    fn lim_and_derivative_scope_over_the_fraction() {
+        let l = lay("lim_{x->0} sin(x)/x=1");
+        assert_eq!(l.rules.len(), 1);
+        let bar = &l.rules[0];
+        let head: String = l.glyphs[..3].iter().map(|g| g.ch).collect();
+        assert_eq!(head, "lim");
+        for g in &l.glyphs[..3] {
+            assert!(g.x < bar.x1 && g.y > bar.y1, "lim stays out of the numerator: {g:?} bar {bar:?}");
+        }
+        for ch in ['s', 'n'] {
+            let g = glyph(&l, ch);
+            assert!(g.y < bar.y1 && g.x >= bar.x1 && g.x < bar.x2, "{ch} in the numerator: {g:?}");
+        }
+
+        let l = lay("lim_(x->0) (x^2-1)/(x-1)=2");
+        assert_eq!(l.rules.len(), 1);
+        let bar = &l.rules[0];
+        for g in &l.glyphs[..3] {
+            assert!(g.x < bar.x1 && g.y > bar.y1, "lim stays out of the numerator: {g:?} bar {bar:?}");
+        }
+
+        for text in ["d/dx sin(x)/x", "\\frac{d}{dx} sin(x)/x", "(d/dx) sin(x)/x"] {
+            let l = lay(text);
+            assert_eq!(l.rules.len(), 2, "{text:?}: the derivative bar and the body bar");
+            let outer = &l.rules[1];
+            let g = glyph(&l, 's');
+            assert!(g.y < outer.y1 && g.x >= outer.x1 && g.x < outer.x2, "{text:?}: sin in the outer numerator: {g:?}");
+        }
+
+        let l = lay("int_0^1 x^2/3 dx");
+        assert_eq!(l.rules.len(), 1);
+        let g = l.glyphs.iter().find(|g| g.ch == '∫').unwrap();
+        assert!(g.x < l.rules[0].x1, "the integral sign stays out of the numerator: {g:?}");
+
+        let l = lay("sum_{n=1}^inf 1/2^n = 1");
+        assert_eq!(l.rules.len(), 1);
+        assert!(
+            l.glyphs.iter().filter(|g| g.ch == '1').any(|g| g.y < l.rules[0].y1),
+            "the summand keeps its fraction: {:?}",
+            l.glyphs
+        );
+    }
+
+    #[test]
+    fn prefixed_compound_units_stack() {
+        let l = lay("60 km/h = 50 m/s");
+        assert_eq!(l.rules.len(), 2);
+        let bar = &l.rules[0];
+        for ch in ['6', '0', 'k'] {
+            let g = glyph(&l, ch);
+            assert!(g.y < bar.y1 && g.x >= bar.x1 && g.x < bar.x2, "{ch} over the bar: {g:?} bar {bar:?}");
+        }
+        let g = l.glyphs.iter().find(|g| g.ch == 'm').unwrap();
+        assert!(g.y < bar.y1 && g.x >= bar.x1 && g.x < bar.x2, "km over the bar: {g:?}");
     }
 }

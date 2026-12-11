@@ -367,14 +367,24 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
     Ok(p.bytes)
 }
 
-/// Whether a line's verdict is worth a mark on the clean copy.
-fn clean_mark(state: &crate::check::LineState) -> Option<bool> {
+/// A line's verdict mark on the clean copy, matching the screen exactly:
+/// green means proven right only, red means wrong or carried by a wrong
+/// line, grey dashes an unsure line, and a premise takes no mark at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanMark {
+    Right,
+    Wrong,
+    Grey,
+}
+
+fn clean_mark(state: &crate::check::LineState) -> Option<CleanMark> {
     use crate::check::LineState::*;
-    match state {
-        Proven | Premise | Recovered | Given | Unit | Application | Probability | Stats | Integral { .. } | Definite | Improper { .. } | Area | Series { .. } | Limit { .. } | Derivative { .. } | Trig { .. } => Some(true),
-        Wrong { .. } => Some(false),
-        Carried { .. } | Unsupported(_) => None,
-    }
+    Some(match state {
+        Proven | Recovered | Given | Unit | Application | Probability | Stats | Integral { .. } | Definite | Improper { .. } | Area | Series { .. } | Limit { .. } | Derivative { .. } | Trig { .. } => CleanMark::Right,
+        Wrong { .. } | Carried { .. } => CleanMark::Wrong,
+        Unsupported(_) => CleanMark::Grey,
+        Premise => return None,
+    })
 }
 
 /// One typeset question as a clean PDF: the worksheet crop first when the
@@ -385,7 +395,7 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
     let frame = n.questions.get(q)?.frame;
     let texts = n.line_texts.get(&q)?;
     let states = n.line_states.get(&q);
-    let mut rows: Vec<(crate::mathtext::Layout, Option<bool>)> = Vec::new();
+    let mut rows: Vec<(crate::mathtext::Layout, Option<CleanMark>)> = Vec::new();
     for (l, t) in texts.iter().enumerate() {
         let Some(lay) = crate::mathtext::layout(t, text) else { continue };
         let mark = states.and_then(|s| s.get(l)).and_then(clean_mark);
@@ -462,14 +472,20 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
             }
             out.push_str(" Tj ET\n");
         }
-        if let Some(right) = mark {
+        if let Some(mark) = mark {
             let (mx, my) = (W - MARGIN - 16.0, baseline - (lay.ascent - lay.descent) / 2.0 * em);
-            let c = if *right { OK } else { BAD };
-            let _ = write!(out, "{} RG 2.2 w", rgb_of(c));
-            if *right {
-                let _ = writeln!(out, " {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S", mx, my + 2.0, mx + 4.0, my + 7.0, mx + 12.0, my - 4.0);
-            } else {
-                let _ = writeln!(out, " {:.2} {:.2} m {:.2} {:.2} l S {:.2} {:.2} m {:.2} {:.2} l S", mx, my - 5.0, mx + 11.0, my + 6.0, mx, my + 6.0, mx + 11.0, my - 5.0);
+            match mark {
+                CleanMark::Right => {
+                    let _ = write!(out, "{} RG 2.2 w", rgb_of(OK));
+                    let _ = writeln!(out, " {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S", mx, my + 2.0, mx + 4.0, my + 7.0, mx + 12.0, my - 4.0);
+                }
+                CleanMark::Wrong => {
+                    let _ = write!(out, "{} RG 2.2 w", rgb_of(BAD));
+                    let _ = writeln!(out, " {:.2} {:.2} m {:.2} {:.2} l S {:.2} {:.2} m {:.2} {:.2} l S", mx, my - 5.0, mx + 11.0, my + 6.0, mx, my + 6.0, mx + 11.0, my - 5.0);
+                }
+                CleanMark::Grey => {
+                    let _ = writeln!(out, "{} RG 2.2 w {:.2} {:.2} m {:.2} {:.2} l S", rgb_of(seen(IDLE, PAPER)), mx, my + 1.0, mx + 11.0, my + 1.0);
+                }
             }
         }
         cursor += row;
@@ -605,8 +621,16 @@ mod tests {
         use crate::math::{Counterexample, Rational};
         let mut n = Note::blank(4, "clean copy", INK);
         n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false });
-        n.line_texts.insert(0, vec!["1/2".into(), "sqrt(x+1)=2".into(), "(bad".into()]);
-        n.line_states.insert(0, vec![LineState::Premise, LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(1)) }, LineState::Unsupported(crate::math::StepError::NoEquals)]);
+        n.line_texts.insert(0, vec!["1/2".into(), "sqrt(x+1)=2".into(), "x+1".into(), "x=2".into()]);
+        n.line_states.insert(
+            0,
+            vec![
+                LineState::Premise,
+                LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(1)) },
+                LineState::Unsupported(crate::math::StepError::NoEquals),
+                LineState::Proven,
+            ],
+        );
         n
     }
 
@@ -621,9 +645,56 @@ mod tests {
         assert!(content.contains(" l S"), "the fraction bar is a drawn rule: {content}");
         assert!(!content.contains("(?)"), "a glyph became a question mark: {content}");
         assert!(!content.contains("/I"), "no picture belongs in a plain clean copy: {content}");
-        // The fraction bar, the root's vinculum, one check and one cross.
-        assert_eq!(content.matches(" RG ").count(), 4, "bar, vinculum, check and cross strokes: {content}");
+        // The fraction bar, the root's vinculum, one cross, one grey dash
+        // and one check. The premise line takes no mark, as on screen.
+        assert_eq!(content.matches(" RG ").count(), 5, "bar, vinculum, cross, dash and check strokes: {content}");
+        assert_eq!(content.matches(&format!("{} RG", rgb_of(OK))).count(), 1, "one green check: {content}");
+        assert_eq!(content.matches(&format!("{} RG", rgb_of(BAD))).count(), 1, "one red cross: {content}");
+        assert_eq!(content.matches(&format!("{} RG", rgb_of(seen(IDLE, PAPER)))).count(), 1, "one grey dash: {content}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every line state maps to the mark the screen shows for it: green
+    /// only for proven lines, red for wrong and carried, grey for unsure,
+    /// and nothing for a premise.
+    #[test]
+    fn clean_marks_match_the_screen_state_by_state() {
+        use crate::check::LineState;
+        use crate::math::{
+            Continuity, Counterexample, DerivativeDomain, ImproperVerdict, LimitValue, Rational, SeriesResult, StepError, TrigProof,
+        };
+        let one = Rational::from_int(1);
+        let wrong = Counterexample::x(one);
+        let cases: Vec<(LineState, Option<CleanMark>)> = vec![
+            (LineState::Premise, None),
+            (LineState::Proven, Some(CleanMark::Right)),
+            (LineState::Wrong { counterexample: wrong.clone() }, Some(CleanMark::Wrong)),
+            (LineState::Carried { root: 0, counterexample: wrong }, Some(CleanMark::Wrong)),
+            (LineState::Recovered, Some(CleanMark::Right)),
+            (
+                LineState::Limit { value: LimitValue::Finite(one), continuity: Continuity::ContinuousAt(Rational::ZERO) },
+                Some(CleanMark::Right),
+            ),
+            (LineState::Derivative { domain: DerivativeDomain::AllReals }, Some(CleanMark::Right)),
+            (LineState::Trig { proof: TrigProof::Identity { exclusions: false } }, Some(CleanMark::Right)),
+            (LineState::Unit, Some(CleanMark::Right)),
+            (LineState::Application, Some(CleanMark::Right)),
+            (
+                LineState::Integral { family: false, domain: DerivativeDomain::AllReals },
+                Some(CleanMark::Right),
+            ),
+            (LineState::Definite, Some(CleanMark::Right)),
+            (LineState::Improper { verdict: ImproperVerdict::Diverges }, Some(CleanMark::Right)),
+            (LineState::Area, Some(CleanMark::Right)),
+            (LineState::Series { result: SeriesResult::FiniteSum { value: one } }, Some(CleanMark::Right)),
+            (LineState::Given, Some(CleanMark::Right)),
+            (LineState::Probability, Some(CleanMark::Right)),
+            (LineState::Stats, Some(CleanMark::Right)),
+            (LineState::Unsupported(StepError::NoEquals), Some(CleanMark::Grey)),
+        ];
+        for (state, want) in &cases {
+            assert_eq!(clean_mark(state).as_ref(), want.as_ref(), "{state:?}");
+        }
     }
 
     #[test]

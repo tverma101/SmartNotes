@@ -608,6 +608,10 @@ struct Touches {
 /// each was laid out from.
 type TypesetCache = std::collections::HashMap<(Id, usize, usize), (String, Option<std::rc::Rc<crate::mathtext::Layout>>)>;
 
+/// Most typeset layouts kept; past this the cache starts over, so a long
+/// session (or many notes) cannot grow it without bound.
+const MAX_TYPESET: usize = 512;
+
 pub struct App {
     pub w: f32,
     pub h: f32,
@@ -3756,6 +3760,9 @@ impl App {
             }
         }
         let lay = crate::mathtext::layout(&text, &self.scene.text).map(std::rc::Rc::new);
+        if self.typeset_cache.len() >= MAX_TYPESET && !self.typeset_cache.contains_key(&(id, q, l)) {
+            self.typeset_cache.clear();
+        }
         self.typeset_cache.insert((id, q, l), (text, lay.clone()));
         lay
     }
@@ -3792,13 +3799,16 @@ impl App {
         let tx = self.export_sender();
         self.exports_pending += 1;
         let made = std::thread::Builder::new().spawn(move || {
-            let done = match crate::export::clean_copy_question(&note, q, &text, &dir) {
+            // A panicked worker still answers, so the pending count always
+            // falls and wake() can settle again instead of polling forever.
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match crate::export::clean_copy_question(&note, q, &text, &dir) {
                 Some(pdf) => match std::fs::write(&path, &pdf) {
                     Ok(()) => ExportDone::Ready(path, name),
                     Err(_) => ExportDone::Failed,
                 },
                 None => ExportDone::Nothing,
-            };
+            }))
+            .unwrap_or(ExportDone::Failed);
             let _ = tx.send(done);
         });
         if made.is_err() {
@@ -3819,8 +3829,16 @@ impl App {
     fn drain_exports(&mut self) {
         let Some(rx) = &self.export_rx else { return };
         let mut done = Vec::new();
-        while let Ok(d) = rx.try_recv() {
-            done.push(d);
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(d) => done.push(d),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
         }
         for d in done {
             self.exports_pending = self.exports_pending.saturating_sub(1);
@@ -3829,6 +3847,14 @@ impl App {
                 ExportDone::Nothing => self.say("Nothing here is read yet"),
                 ExportDone::Failed => self.say("Couldn't make the PDF"),
             }
+        }
+        if disconnected {
+            // Every worker is gone without answering. Retire the pending
+            // count so wake() stops polling, and let the next export open
+            // a fresh channel.
+            self.exports_pending = 0;
+            self.export_tx = None;
+            self.export_rx = None;
         }
     }
 
@@ -4164,5 +4190,55 @@ impl App {
             }
         }
         self.player = Some(p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Note, Question};
+    use std::path::PathBuf;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("smartnotes-app-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn typeset_cache_is_bounded() {
+        let dir = folder("cache-bound");
+        let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+        let mut note = Note::blank(91, "cache test", crate::theme::INK);
+        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false });
+        note.line_texts.insert(0, (0..MAX_TYPESET + 40).map(|n| format!("x+{n}")).collect());
+        app.notes.push(note);
+        let i = app.notes.len() - 1;
+        for l in 0..MAX_TYPESET + 40 {
+            assert!(app.typeset_line(i, 0, l).is_some(), "line {l} lays out");
+        }
+        assert!(
+            app.typeset_cache.len() <= MAX_TYPESET,
+            "cache grew to {} entries",
+            app.typeset_cache.len()
+        );
+        // A layout past the bound still resolves after the restart.
+        assert!(app.typeset_line(i, 0, 0).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_dead_export_channel_clears_pending() {
+        let dir = folder("export-dead");
+        let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        app.export_rx = Some(rx);
+        app.exports_pending = 2;
+        app.drain_exports();
+        assert_eq!(app.exports_pending, 0, "a vanished worker must not strand the count");
+        assert!(app.export_rx.is_none(), "the dead channel is dropped");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

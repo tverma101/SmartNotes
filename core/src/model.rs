@@ -751,8 +751,18 @@ impl Note {
                 self.questions[*q].alive ^= true;
                 self.adopt();
             }
-            Undo::Completed(q) => self.questions[*q].completed ^= true,
-            Undo::Formatted(q) => self.questions[*q].formatted ^= true,
+            // An undo stack can hold a question index a later swap has
+            // since shrunk away; toggling a missing question is a no-op.
+            Undo::Completed(q) => {
+                if let Some(question) = self.questions.get_mut(*q) {
+                    question.completed ^= true;
+                }
+            }
+            Undo::Formatted(q) => {
+                if let Some(question) = self.questions.get_mut(*q) {
+                    question.formatted ^= true;
+                }
+            }
             Undo::All(c) => {
                 std::mem::swap(&mut self.pages, &mut c.pages);
                 std::mem::swap(&mut self.items, &mut c.items);
