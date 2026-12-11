@@ -1,9 +1,11 @@
 //! Deterministic benchmark for the exact checker.
 //!
 //! Runs a corpus built from every lane's test inputs (right and planted-wrong
-//! steps), plus adversarial lines, and reports per-lane median, p99 and max
-//! cold and warm checker time with allocation counts from a counting
-//! allocator that lives only in this example.
+//! steps), plus scoped statistics and probability boxes, linear systems,
+//! typed-box cases, multi-line derivations, near- and over-budget lines,
+//! inverse-trigonometric lines and adversarial lines, and reports per-lane
+//! median, p99 and max cold and warm checker time with allocation counts
+//! from a counting allocator that lives only in this example.
 //!
 //! Modes:
 //! - (default) benchmark; `cold` is the first call for a line in this
@@ -42,18 +44,32 @@ fn allocs() -> u64 {
     ALLOCS.load(Ordering::Relaxed)
 }
 
+/// One corpus case: either a derivation (`lines`, checked with `check`) or
+/// a whole typed box (`text`, checked with `words::checks`).
 struct Case {
     lane: &'static str,
-    prev: Option<String>,
-    line: String,
+    lines: Vec<String>,
+    text: Option<String>,
 }
 
 fn pair(lane: &'static str, prev: &str, line: &str) -> Case {
-    Case { lane, prev: Some(prev.to_string()), line: line.to_string() }
+    Case { lane, lines: vec![prev.to_string(), line.to_string()], text: None }
 }
 
 fn single(lane: &'static str, line: &str) -> Case {
-    Case { lane, prev: None, line: line.to_string() }
+    Case { lane, lines: vec![line.to_string()], text: None }
+}
+
+fn derivation(lane: &'static str, lines: &[&str]) -> Case {
+    Case { lane, lines: lines.iter().map(|s| s.to_string()).collect(), text: None }
+}
+
+fn boxed(lane: &'static str, text: &str) -> Case {
+    Case { lane, lines: Vec::new(), text: Some(text.to_string()) }
+}
+
+fn boxed_owned(lane: &'static str, text: String) -> Case {
+    Case { lane, lines: Vec::new(), text: Some(text) }
 }
 
 fn corpus() -> Vec<Case> {
@@ -224,6 +240,96 @@ fn corpus() -> Vec<Case> {
     ] {
         v.push(single("application", line));
     }
+    // Descriptive statistics: inline claims and box-scoped declarations.
+    for line in [
+        "mean of [1, 2, 3] = 2", "median of [1, 2, 3] = 2",
+        "mean of [2, 3, 3, 7, 10] = 5", "mode of [2, 3, 3, 7, 10] = 3",
+        "mean of [1, 2, 3] = 3", "median of [1, 2, 3] = 1",
+        "mean of [2, 3, 3, 7, 10] = 4",
+    ] {
+        v.push(single("stats", line));
+    }
+    v.push(derivation("stats", &["data = [2, 3, 3, 7, 10]", "mean = 5", "median = 3", "mode = 3"]));
+    v.push(derivation("stats", &["data = [2, 3, 3, 7, 10]", "mean = 5", "median = 4", "mode = 2"]));
+    v.push(derivation("stats", &["mean = 5"]));
+    // Probability claims are typed-box work: the model lines live in the box.
+    v.push(boxed(
+        "probability",
+        "X ~ Binomial(10, 1/2)\nE[X] = np\nVar(X) = 5/2\nP(X = 2) = 45/1024\nP(X = 2) = 1/2\nP(X >= 1) = 1 - P(X = 0)",
+    ));
+    v.push(boxed(
+        "probability",
+        "X ~ Bernoulli(1/2)\nE[X] = 1/2\nVar(X) = 1/4\nP(X = 1) = 1/2\nP(X = 1) = 1/3",
+    ));
+    v.push(boxed("probability", "E[X] = 5"));
+    v.push(boxed(
+        "probability",
+        "X ~ Binomial(10, 1/2)\nX ~ Binomial(10, 1/3)\nE[X] = 5",
+    ));
+    // Small linear systems as steps.
+    for (a, b) in [
+        ("x+y=3 and x-y=1", "x=2 and y=1"), ("x+y=3", "y=3-x"),
+        ("x+y=3", "2x+2y=6"), ("x+y+z=6 and x-y=0 and z=2", "x=2 and y=2 and z=2"),
+        ("x+y=3 and x-y=1", "x=2 and y=2"), ("x+y=3", "x=2 and y=1"),
+        ("x+y=3", "x=3"), ("x+y=3 and x+y=4", "x=2 and y=1"),
+    ] {
+        v.push(pair("system", a, b));
+    }
+    // Inverse-trigonometric and mixed calculus lines.
+    for line in [
+        "d/dx (atan(x)) = 1/(1+x^2)", "d/dx (atan(2x)) = 2/(1+4x^2)",
+        "d/dx (asin(x)) = 1/sqrt(1-x^2)", "d/dx (acos(x)) = -1/sqrt(1-x^2)",
+        "d/dx (asin(2x)) = 2/sqrt(1-4x^2)",
+        "d/dx (x*atan(x)) = atan(x) + x/(1+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x)", "d/dx (sqrt(x)) = 1/(2sqrt(x))",
+        "d/dx (atan(x)) = 1/(1+x)", "d/dx (x*sin(x)) = cos(x)",
+        "d/dx (asin(x)) = 1/sqrt(x^2-1)",
+    ] {
+        v.push(single("inverse_trig", line));
+    }
+    // Multi-line derivations: carried errors and recovery past two lines.
+    v.push(derivation("derivation", &["2x+6=14", "2x=8", "x=4", "x=4"]));
+    v.push(derivation("derivation", &["2x+6=14", "2x=14", "2x=15", "2x=8", "x=4"]));
+    v.push(derivation(
+        "derivation",
+        &["x+9=10", "x=1", "x=1", "x=1", "x=1", "x=1", "x=1", "x=1", "x=1", "x=2"],
+    ));
+    v.push(derivation(
+        "derivation",
+        &["1/2+1/4=3/4", "3/4=0.75", "0.75=75%", "75%=3/4", "3/4=0.75", "0.75=0.5"],
+    ));
+    v.push(derivation(
+        "derivation",
+        &["2x+6=14", "2x=8", "the working below", "x=4", "x=4"],
+    ));
+    // Typed boxes through the words lane.
+    v.push(boxed("words", "2x+6=14\n2x=8\nx=5"));
+    v.push(boxed("words", "2x+6=14\n2x=8\nthe working below\nx=4"));
+    v.push(boxed("words", "given f(x) = x^2 + 1\nf(2) = 5\nf(2) = 6"));
+    v.push(boxed("words", "data = [2, 3, 3, 7, 10]\nmean = 5\nmedian = 4"));
+    v.push(boxed("words", "lim_{x->1} (x+1) = 2\n2x+6=14\n2x=8"));
+    // Lines near and over the byte budget. The over-budget rows are the one
+    // intentional difference from an uncapped checker: grey Overflow there.
+    let limit_long = format!("lim_{{x->1}} (x{}) = 1201", "+1".repeat(1200));
+    v.push(single("budget", &limit_long));
+    let algebra_long = format!("x{}=x+1500", "+1".repeat(1500));
+    v.push(pair("budget", "2x+6=14", &algebra_long));
+    v.push(derivation("budget", &["2x+6=14", algebra_long.as_str(), "x+1500=x+1500"]));
+    v.push(boxed_owned(
+        "budget",
+        format!("2x+6=14\n{algebra_long}\nx+1500=x+1500"),
+    ));
+    let near = format!("x{}=x+13000000", "+10000".repeat(1300));
+    assert!(near.len() <= 8192, "near-budget line grew: {}", near.len());
+    v.push(pair("budget", &near, "x+13000000=x+13000000"));
+    let over = format!("x{}=x+15000000", "+10000".repeat(1500));
+    assert!(over.len() > 8192, "over-budget line shrank: {}", over.len());
+    v.push(pair("budget", &over, "x+15000000=x+15000000"));
+    v.push(single(
+        "budget",
+        &format!("lim_{{x->1}} (x{}) = 1800001", "+1000".repeat(1800)),
+    ));
+    v.push(boxed_owned("budget", format!("2x+6=14\n{over}\n2x=8")));
     generated(&mut v);
     adversarial(&mut v);
     v
@@ -314,11 +420,42 @@ fn edited_page() -> String {
 }
 
 fn verdict(c: &Case) -> String {
-    let states = match &c.prev {
-        Some(prev) => check(&[prev.as_str(), c.line.as_str()]).lines,
-        None => check(&[c.line.as_str()]).lines,
-    };
-    format!("{states:?}")
+    if let Some(text) = &c.text {
+        return format!("{:?}", smartnotes::words::checks(text));
+    }
+    let refs: Vec<&str> = c.lines.iter().map(String::as_str).collect();
+    format!("{:?}", check(&refs).lines)
+}
+
+/// The two input columns of a verdict-table row. A typed box puts its whole
+/// text in the line column; a derivation puts its first line in the prev
+/// column and the rest, joined by newlines, in the line column.
+fn display(c: &Case) -> (String, String) {
+    if let Some(text) = &c.text {
+        return ("-".to_string(), text.clone());
+    }
+    if c.lines.len() <= 1 {
+        ("-".to_string(), c.lines.first().cloned().unwrap_or_default())
+    } else {
+        (c.lines[0].clone(), c.lines[1..].join("\n"))
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\t', " ").replace('\n', "\\n")
+}
+
+fn row(c: &Case) -> String {
+    let (prev, line) = display(c);
+    format!("{}\t{}\t{}\t{}", c.lane, esc(&prev), esc(&line), verdict(c))
+}
+
+fn head_line(c: &Case) -> String {
+    if let Some(text) = &c.text {
+        text.lines().next().unwrap_or_default().to_string()
+    } else {
+        c.lines.last().cloned().unwrap_or_default()
+    }
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -352,10 +489,7 @@ struct Row {
 }
 
 fn refs(c: &Case) -> Vec<&str> {
-    match &c.prev {
-        Some(prev) => vec![prev.as_str(), c.line.as_str()],
-        None => vec![c.line.as_str()],
-    }
+    c.lines.iter().map(String::as_str).collect()
 }
 
 fn main() {
@@ -364,8 +498,7 @@ fn main() {
     assert!(cases.len() >= 300, "corpus shrank: {}", cases.len());
     if args.iter().any(|a| a == "--dump") {
         for c in &cases {
-            let prev = c.prev.as_deref().unwrap_or("-");
-            println!("{}\t{}\t{}\t{}", c.lane, prev.replace('\t', " "), c.line.replace('\t', " "), verdict(c));
+            println!("{}", row(c));
         }
         return;
     }
@@ -374,8 +507,7 @@ fn main() {
         let table = std::fs::read_to_string(path).expect("read verdict table");
         let mut bad = 0;
         for (i, c) in cases.iter().enumerate() {
-            let prev = c.prev.as_deref().unwrap_or("-");
-            let want = format!("{}\t{}\t{}\t{}", c.lane, prev.replace('\t', " "), c.line.replace('\t', " "), verdict(c));
+            let want = row(c);
             let got = table.lines().nth(i).unwrap_or("<missing>");
             if got != want {
                 bad += 1;
@@ -397,25 +529,43 @@ fn bench(cases: &[Case]) {
     let mut cache = CheckCache::new();
     let mut rows: Vec<Row> = Vec::with_capacity(cases.len());
     for c in cases {
-        let refs = refs(c);
-        let a0 = allocs();
-        let t = Instant::now();
-        check(&refs);
-        let cold_us = t.elapsed().as_secs_f64() * 1e6;
-        let cold_allocs = (allocs() - a0) as f64;
-        let mut times = Vec::with_capacity(REPS - 1);
-        let a1 = allocs();
-        for _ in 0..REPS - 1 {
+        let (cold_us, cold_allocs, warm_us, warm_allocs) = if let Some(text) = &c.text {
+            let a0 = allocs();
             let t = Instant::now();
-            check_with_cache(&refs, &mut cache);
-            times.push(t.elapsed().as_secs_f64() * 1e6);
-        }
-        let warm_allocs = (allocs() - a1) as f64 / (REPS - 1) as f64;
+            smartnotes::words::checks(text);
+            let cold_us = t.elapsed().as_secs_f64() * 1e6;
+            let cold_allocs = (allocs() - a0) as f64;
+            let mut times = Vec::with_capacity(REPS - 1);
+            let a1 = allocs();
+            for _ in 0..REPS - 1 {
+                let t = Instant::now();
+                smartnotes::words::checks(text);
+                times.push(t.elapsed().as_secs_f64() * 1e6);
+            }
+            let warm_allocs = (allocs() - a1) as f64 / (REPS - 1) as f64;
+            (cold_us, cold_allocs, median(times), warm_allocs)
+        } else {
+            let refs = refs(c);
+            let a0 = allocs();
+            let t = Instant::now();
+            check(&refs);
+            let cold_us = t.elapsed().as_secs_f64() * 1e6;
+            let cold_allocs = (allocs() - a0) as f64;
+            let mut times = Vec::with_capacity(REPS - 1);
+            let a1 = allocs();
+            for _ in 0..REPS - 1 {
+                let t = Instant::now();
+                check_with_cache(&refs, &mut cache);
+                times.push(t.elapsed().as_secs_f64() * 1e6);
+            }
+            let warm_allocs = (allocs() - a1) as f64 / (REPS - 1) as f64;
+            (cold_us, cold_allocs, median(times), warm_allocs)
+        };
         rows.push(Row {
             lane: c.lane,
-            line: c.line.clone(),
+            line: head_line(c),
             cold_us,
-            warm_us: median(times),
+            warm_us,
             cold_allocs,
             warm_allocs,
         });

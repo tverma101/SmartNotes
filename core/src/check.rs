@@ -791,26 +791,34 @@ mod tests {
 
     #[test]
     fn long_lines_within_the_budget_keep_their_verdicts() {
-        // The 2421-byte limit line and the 3008-byte algebra line the old
-        // 2048-byte budget used to grey out are proven again.
-        let limit = format!("lim_{{x->1}} (x{}) = 1201", "+1".repeat(1200));
-        assert!(limit.len() > 2048 && limit.len() <= MAX_LINE_BYTES);
-        assert_eq!(
-            check(&[limit.as_str()]).lines,
-            vec![LineState::Limit {
-                value: LimitValue::Finite(Rational::from_int(1201)),
-                continuity: Continuity::ContinuousAt(Rational::from_int(1)),
-            }]
-        );
-        let algebra = format!("x{}=x+1500", "+1".repeat(1500));
-        assert_eq!(algebra.len(), 3008);
-        let states = check(&["2x+6=14", algebra.as_str(), "x+1500=x+1500"]).lines;
-        assert_eq!(states[0], LineState::Premise);
-        assert!(matches!(states[1], LineState::Wrong { .. }), "{states:?}");
-        assert!(
-            matches!(states[2], LineState::Carried { root: 1, .. }),
-            "the long line must not kill its chain: {states:?}"
-        );
+        // Lines past the old 2048-byte budget (the review's 2421-byte limit
+        // line and 3008-byte algebra line) are proven again. Deep flat-sum
+        // trees need more than a test thread's default stack.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let limit = format!("lim_{{x->1}} (x{}) = 1201", "+1".repeat(1200));
+                assert!(limit.len() > 2048 && limit.len() <= MAX_LINE_BYTES);
+                assert_eq!(
+                    check(&[limit.as_str()]).lines,
+                    vec![LineState::Limit {
+                        value: LimitValue::Finite(Rational::from_int(1201)),
+                        continuity: Continuity::ContinuousAt(Rational::from_int(1)),
+                    }]
+                );
+                let algebra = format!("x{}=x+1500", "+1".repeat(1500));
+                assert_eq!(algebra.len(), 3008);
+                let states = check(&["2x+6=14", algebra.as_str(), "x+1500=x+1500"]).lines;
+                assert_eq!(states[0], LineState::Premise);
+                assert!(matches!(states[1], LineState::Wrong { .. }), "{states:?}");
+                assert!(
+                    matches!(states[2], LineState::Carried { root: 1, .. }),
+                    "the long line must not kill its chain: {states:?}"
+                );
+            })
+            .expect("spawn deep-check thread")
+            .join()
+            .expect("deep-check thread panicked");
     }
 
     #[test]

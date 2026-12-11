@@ -11,7 +11,7 @@ use crate::line_input::{build, Input};
 use crate::lines::{group, Group};
 use crate::math::StepError;
 use crate::model::{Id, Item, Note};
-use crate::transcript::canonical;
+use crate::transcript::{canonical, VERSION as TRANSCRIPT_VERSION};
 use std::collections::{HashMap, VecDeque};
 
 pub use crate::transcript::TextFormat;
@@ -189,6 +189,7 @@ pub struct Cache {
 struct ProofKey {
     reader: u32,
     format: u8,
+    transcript: u64,
     checker: u64,
     texts: Vec<String>,
 }
@@ -398,6 +399,7 @@ fn proof_key(reader: u32, format: TextFormat, texts: &[String]) -> ProofKey {
             TextFormat::Exact => 1,
             TextFormat::Latex => 2,
         },
+        transcript: TRANSCRIPT_VERSION,
         checker: CHECKER_VERSION,
         texts: texts.to_vec(),
     }

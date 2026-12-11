@@ -721,47 +721,62 @@ mod tests {
     #[test]
     fn a_long_typed_line_keeps_its_chain() {
         // The 3008-byte line that used to flatten the box to all-unmarked.
-        let algebra = format!("x{}=x+1500", "+1".repeat(1500));
-        assert_eq!(algebra.len(), 3008);
-        let states = checks(&format!("2x+6=14\n{algebra}\nx+1500=x+1500"));
-        assert_eq!(states[0], Some(LineState::Premise), "{states:?}");
-        assert!(matches!(states[1], Some(LineState::Wrong { .. })), "{states:?}");
-        assert!(
-            matches!(states[2], Some(LineState::Carried { root: 1, .. })),
-            "{states:?}"
-        );
+        // Deep flat-sum trees need more than a test thread's default stack.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let algebra = format!("x{}=x+1500", "+1".repeat(1500));
+                assert_eq!(algebra.len(), 3008);
+                let states = checks(&format!("2x+6=14\n{algebra}\nx+1500=x+1500"));
+                assert_eq!(states[0], Some(LineState::Premise), "{states:?}");
+                assert!(matches!(states[1], Some(LineState::Wrong { .. })), "{states:?}");
+                assert!(
+                    matches!(states[2], Some(LineState::Carried { root: 1, .. })),
+                    "{states:?}"
+                );
+            })
+            .expect("spawn deep-check thread")
+            .join()
+            .expect("deep-check thread panicked");
     }
 
     #[test]
     fn an_over_budget_typed_line_is_overflow_grey_and_keeps_its_neighbours() {
-        let long = format!("x{}=x+5000", "+1".repeat(5000));
-        assert!(long.len() > crate::math::MAX_LINE_BYTES);
-        let states = checks(&format!("2x+6=14\n{long}\n2x=8"));
-        assert_eq!(states[0], Some(LineState::Premise), "{states:?}");
-        assert_eq!(
-            states[1],
-            Some(LineState::Unsupported(crate::math::StepError::Overflow)),
-            "an over-budget line must be grey, never unmarked: {states:?}"
-        );
-        // The successor loses context, as after any unsupported line.
-        assert_eq!(
-            states[2],
-            Some(LineState::Unsupported(crate::math::StepError::NoContext)),
-            "{states:?}"
-        );
-        // A lone over-budget relation is grey too, not unmarked.
-        assert_eq!(
-            checks(&long)[0],
-            Some(LineState::Unsupported(crate::math::StepError::Overflow))
-        );
-        // An over-budget given claim is grey, never unmarked.
-        let given = format!("f(2)=4{}", "+0".repeat(5000));
-        let states = checks(&format!("given f(x) = x^2\n{given}"));
-        assert_eq!(
-            states[1],
-            Some(LineState::Unsupported(crate::math::StepError::Overflow)),
-            "{states:?}"
-        );
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let long = format!("x{}=x+15000000", "+10000".repeat(1500));
+                assert!(long.len() > crate::math::MAX_LINE_BYTES);
+                let states = checks(&format!("2x+6=14\n{long}\n2x=8"));
+                assert_eq!(states[0], Some(LineState::Premise), "{states:?}");
+                assert_eq!(
+                    states[1],
+                    Some(LineState::Unsupported(crate::math::StepError::Overflow)),
+                    "an over-budget line must be grey, never unmarked: {states:?}"
+                );
+                // The successor loses context, as after any unsupported line.
+                assert_eq!(
+                    states[2],
+                    Some(LineState::Unsupported(crate::math::StepError::NoContext)),
+                    "{states:?}"
+                );
+                // A lone over-budget relation is grey too, not unmarked.
+                assert_eq!(
+                    checks(&long)[0],
+                    Some(LineState::Unsupported(crate::math::StepError::Overflow))
+                );
+                // An over-budget given claim is grey, never unmarked.
+                let given = format!("f(2)=4{}", "+0".repeat(5000));
+                let states = checks(&format!("given f(x) = x^2\n{given}"));
+                assert_eq!(
+                    states[1],
+                    Some(LineState::Unsupported(crate::math::StepError::Overflow)),
+                    "{states:?}"
+                );
+            })
+            .expect("spawn deep-check thread")
+            .join()
+            .expect("deep-check thread panicked");
     }
 
     #[test]
