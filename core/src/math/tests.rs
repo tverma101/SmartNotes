@@ -134,6 +134,174 @@ fn overflow_and_depth_fail_closed() {
 }
 
 #[test]
+fn flat_chains_fail_closed() {
+    // A flat chain builds a left-deep tree as deep as its term count, so the
+    // node cap refuses it as TooDeep long before any walker could overflow.
+    for chain in [
+        format!("1{}", "+1".repeat(30_000)),
+        format!("x{}", "+1".repeat(30_000)),
+        format!("1{}", "*1".repeat(30_000)),
+        format!("1{}", "+1*2".repeat(15_000)),
+        format!("1{}", "/1".repeat(30_000)),
+    ] {
+        assert_eq!(parse(&chain), Err(ParseError::TooDeep));
+    }
+    // A long line at the depth budget still parses and evaluates, and one
+    // step past it is refused as TooDeep. Minus runs spend from the same
+    // budget as flat terms, and power towers are bounded with nesting.
+    let under = format!("1{}", "+1".repeat(MAX_TREE_DEPTH - 1));
+    assert_eq!(
+        parse(&under).unwrap().constant(),
+        Some(Rational::from_int(MAX_TREE_DEPTH as i128))
+    );
+    let over = format!("1{}", "+1".repeat(MAX_TREE_DEPTH));
+    assert_eq!(parse(&over), Err(ParseError::TooDeep));
+    let wrapped = |adds: usize| format!("{}x{}", "-".repeat(60), "+1".repeat(adds));
+    assert!(parse(&wrapped(MAX_TREE_DEPTH - 61)).is_ok());
+    assert_eq!(
+        parse(&wrapped(MAX_TREE_DEPTH - 60)),
+        Err(ParseError::TooDeep)
+    );
+    let mut tower = "x".to_string();
+    for _ in 0..70 {
+        tower = format!("x^({tower})");
+    }
+    assert_eq!(parse(&tower), Err(ParseError::TooDeep));
+
+    // The numeric and algebra lanes stay grey on an oversized flat line.
+    let numeric = format!("{} = 30001", "1".to_string() + &"+1".repeat(30_000));
+    assert!(matches!(check_step("1 + 1 = 2", &numeric), Step::Unsupported(_)));
+    let algebra = format!("x{} = 30001", "+1".repeat(30_000));
+    assert!(matches!(check_step("x = 1", &algebra), Step::Unsupported(_)));
+
+    // The series lane refuses a term built from 100,001 flat additions.
+    let term = format!("1/2^n{}", "+1/2^n".repeat(100_000));
+    let series = format!("sum_{{n=1}}^inf {term} diverges");
+    assert!(series_claim(&series).is_err());
+}
+
+#[test]
+fn realistic_long_lines_still_prove() {
+    // A degree-16 polynomial written out in full, against its factored form.
+    let coefficients = [
+        1i128, 16, 120, 560, 1820, 4368, 8008, 11440, 12870, 11440, 8008, 4368, 1820, 560, 120, 16,
+        1,
+    ];
+    let mut terms = Vec::new();
+    for (at, coeff) in coefficients.iter().enumerate() {
+        let power = 16 - at;
+        terms.push(match (power, *coeff) {
+            (0, 1) => "1".to_string(),
+            (0, c) => format!("{c}"),
+            (1, 1) => "x".to_string(),
+            (1, c) => format!("{c}x"),
+            (_, 1) => format!("x^{power}"),
+            (_, c) => format!("{c}x^{power}"),
+        });
+    }
+    assert_eq!(check_step("(x+1)^16", &terms.join("+")), Step::Right);
+
+    // A finite series summed to 10,000.
+    assert!(matches!(
+        series_claim("sum_{n=1}^{10000} n = 50005000"),
+        Ok(SeriesCheck::Right(_))
+    ));
+
+    // A 48-term trigonometric line, collected.
+    let terms48 = format!("sin(x){}", "+sin(x)".repeat(47));
+    assert!(matches!(
+        trig_claim(&format!("{terms48} = 48sin(x)")),
+        Ok(TrigCheck::Right(_))
+    ));
+
+    // A worked arithmetic line of a hundred terms.
+    let hundred = format!("1{}", "+1".repeat(99));
+    let worked = format!("{hundred} = 100");
+    assert_eq!(check_step(&worked, &worked), Step::Right);
+    assert_eq!(
+        crate::words::answer(&format!("{hundred}=")).as_deref(),
+        Some("100")
+    );
+}
+
+#[test]
+fn deepest_accepted_line_survives_every_lane_on_a_small_stack() {
+    // The deepest tree the parser accepts, and the same depth reached with
+    // a run of unary minuses in front of it.
+    let flat = format!("x{}", "+1".repeat(MAX_TREE_DEPTH - 1));
+    let wrapped = format!("{}x{}", "-".repeat(60), "+1".repeat(MAX_TREE_DEPTH - 61));
+    let flat_n = format!("n{}", "+1".repeat(MAX_TREE_DEPTH - 1));
+    let equation = format!("{flat}={MAX_TREE_DEPTH}");
+    let inequality = format!("{flat}<{}", MAX_TREE_DEPTH + 1);
+    let numeric = format!("1{}={MAX_TREE_DEPTH}", "+1".repeat(MAX_TREE_DEPTH - 1));
+    let trig_sum = format!("sin(x){}", "+sin(x)".repeat(100));
+    let trig_derivative = format!("sin(x){}", "+sin(x)".repeat(60));
+    let trig_derivative_right = format!("cos(x){}", "+cos(x)".repeat(60));
+    let trig_short = format!("sin(x){}", "+sin(x)".repeat(10));
+    let trig_short_right = format!("cos(x){}", "+cos(x)".repeat(10));
+    let units = format!("1 m{} = {} m", "+1 m".repeat(5_000), 5_001);
+    let givens = format!("given f(x) = {flat}");
+    let deep_minuses = format!("{}1=", "-".repeat(30_000));
+    let deep_tower = format!("1{}=", "^1".repeat(30_000));
+
+    let run = move || {
+        assert!(parse(&flat).is_ok());
+        assert!(parse(&wrapped).is_ok());
+        assert_eq!(
+            crate::check::check(&[&equation, &equation]).lines[1],
+            crate::check::LineState::Proven
+        );
+        assert_eq!(check_step(&equation, &equation), Step::Right);
+        assert_eq!(check_step(&flat, &flat), Step::Right);
+        assert_eq!(check_step(&inequality, &inequality), Step::Right);
+        assert_eq!(check_step(&numeric, &numeric), Step::Right);
+        assert!(derivative_claim(&format!("d/dx ({flat}) = 0")).is_ok());
+        assert!(integral_claim(&format!("int {flat} dx = 0")).is_ok());
+        assert!(limit_claim(&format!("lim_{{x->1}} ({flat}) = 0")).is_ok());
+        assert!(taylor_claim(&format!("maclaurin {flat} degree 2 = 0")).is_ok());
+        assert!(series_claim(&format!("sum_{{n=1}}^3 {flat_n} = 0")).is_ok());
+        assert_eq!(unit_claim(&units), Ok(UnitCheck::Right));
+        // The trig walkers refuse past their own depth bounds, grey rather
+        // than overflowed; inside the bound the claim is judged.
+        assert_eq!(
+            trig_claim(&format!("{trig_sum} = {trig_sum}")),
+            Err(StepError::UnsupportedTrig)
+        );
+        assert_eq!(
+            derivative_claim(&format!(
+                "d/dx ({trig_derivative}) = {trig_derivative_right}"
+            )),
+            Err(StepError::UnsupportedDerivative)
+        );
+        assert!(derivative_claim(&format!("d/dx ({trig_short}) = {trig_short_right}")).is_ok());
+        let states = crate::words::checks(&format!("{flat}\n{flat}"));
+        assert_eq!(states.len(), 2);
+        assert!(states.iter().all(Option::is_some));
+        let scope = GivenScope::new(&[&givens]);
+        assert!(scope.check("f(2) = 3").is_ok());
+        assert_eq!(crate::words::answer(&deep_minuses), None);
+        assert_eq!(crate::words::answer(&deep_tower), None);
+    };
+    let thread = std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(run)
+        .expect("spawn the small-stack lane run");
+    if let Err(error) = thread.join() {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[test]
+fn runs_of_minus_signs_walk_trig_operands_once() {
+    // Each minus sign used to walk its operand twice, doubling the work at
+    // every level, so 30 signs never finished. Now the run is linear.
+    let even = format!("{}sin(x) = sin(x)", "-".repeat(30));
+    let odd = format!("{}sin(x) = sin(x)", "-".repeat(31));
+    assert!(matches!(trig_claim(&even), Ok(TrigCheck::Right(_))));
+    assert!(!matches!(trig_claim(&odd), Ok(TrigCheck::Right(_))));
+}
+
+#[test]
 fn whitespace_and_operator_spellings() {
     assert_eq!(value(" 2 × ( 3 − 1 ) ÷ 2 "), Rational::from_int(2));
     assert_eq!(parse("x² − 9"), Ok(sub(pow(x(), 2), n(9, 1))));
@@ -2829,6 +2997,9 @@ fn exact_unit_conversions_are_checked_and_unsupported_units_stay_grey() {
         unit_claim("0 °C = 32 °F"),
         Err(StepError::UnitForm)
     );
+    // Parenthesis nesting far past any written quantity stays grey.
+    let deep = format!("{}1 m{} = 100 cm", "(".repeat(5_000), ")".repeat(5_000));
+    assert_eq!(unit_claim(&deep), Err(StepError::UnitForm));
     assert!(is_unit_claim("100 cm = 1 m"));
     assert!(!is_unit_claim("1 m = 1"));
     assert!(!is_unit_claim("m = 2"));
@@ -2927,6 +3098,19 @@ fn givens_refuse_conflicts_cycles_malformed_and_inexact_definitions() {
     assert!(!is_definition_line("givenchy = 1"));
     assert!(is_given_claim("f(2) = 5"));
     assert!(!is_given_claim("sin(x) = 1"));
+}
+
+#[test]
+fn givens_refuse_oversized_substitution_before_building_it() {
+    // Thousands of `x`s times a long argument is refused on the estimated
+    // substituted length, before the product text is built.
+    let body = format!("given f(x) = {}x", "x+".repeat(2_000));
+    let argument = format!("{}1", "1+".repeat(2_000));
+    let scope = GivenScope::new(&[&body]);
+    assert_eq!(
+        scope.check(&format!("f({argument}) = 1")),
+        Err(StepError::GivenForm)
+    );
 }
 
 #[test]
@@ -3202,6 +3386,22 @@ fn probability_rhs_digits_never_fuse_across_tokens() {
         two.check("P(X = 1) = (1/2)^1 0"),
         Err(StepError::UnsupportedProbability)
     );
+}
+
+#[test]
+fn expanded_givens_count_against_the_node_cap() {
+    // Each written line is short, but the substituted text is long: the
+    // parser cap applies to the expanded parse, so this stays grey. A
+    // smaller expansion inside the cap still proves.
+    let body = format!("x{}", "+x".repeat(29));
+    let ones = format!("1{}", "+1".repeat(29));
+    let scope = GivenScope::new(&[&format!("given f(x) = {body}")]);
+    assert_eq!(
+        scope.check(&format!("f({ones}) = 900")),
+        Err(StepError::Parse(ParseError::TooDeep))
+    );
+    let small = GivenScope::new(&["given f(x) = x+x+x"]);
+    assert_eq!(small.check("f(1+1+1) = 9"), Ok(Step::Right));
 }
 
 #[test]

@@ -481,7 +481,23 @@ pub(super) fn trig_cos(arg: &Expr) -> Result<TrigPoly, StepError> {
     Ok(sin_cos_m(multiple, offset)?.1)
 }
 
+/// Deepest expression the recursive trig walkers may take. Their frames are
+/// the largest in the checker in the test profile (measured overflowing a
+/// 1 MiB thread near depth 108 for `trig_rational` and 64 for `trig_form`,
+/// against about depth 218 for the algebra lanes), so each entry refuses
+/// past its own bound instead of shrinking the shared parser budget that
+/// every other lane uses.
+const MAX_TRIG_RATIONAL_DEPTH: usize = 80;
+const MAX_TRIG_FORM_DEPTH: usize = 48;
+
 pub(super) fn trig_rational(expr: &Expr) -> Result<RationalTrig, StepError> {
+    if depth_over(expr, MAX_TRIG_RATIONAL_DEPTH) {
+        return Err(StepError::UnsupportedTrig);
+    }
+    trig_rational_inner(expr)
+}
+
+pub(super) fn trig_rational_inner(expr: &Expr) -> Result<RationalTrig, StepError> {
     match expr {
         Expr::Number(value) => Ok(RationalTrig::constant(Algebraic::from_rat(*value))),
         Expr::X
@@ -493,15 +509,20 @@ pub(super) fn trig_rational(expr: &Expr) -> Result<RationalTrig, StepError> {
         | Expr::Asin(_)
         | Expr::Acos(_)
         | Expr::Atan(_) => Err(StepError::UnsupportedTrig),
-        Expr::Neg(inner) => Ok(RationalTrig {
-            numerator: TrigPoly::zero().sub(&trig_rational(inner)?.numerator)?,
-            denominator: trig_rational(inner)?.denominator,
-        }),
-        Expr::Add(a, b) => trig_rational(a)?.add(&trig_rational(b)?),
-        Expr::Sub(a, b) => trig_rational(a)?.sub(&trig_rational(b)?),
-        Expr::Mul(a, b) => trig_rational(a)?.mul(&trig_rational(b)?),
-        Expr::Div(a, b) => trig_rational(a)?.div(&trig_rational(b)?),
-        Expr::Pow(base, by) => trig_rational(base)?.pow(*by),
+        // Walk the operand once: two walks per minus sign doubled the work
+        // at every level, so a run of minus signs never finished.
+        Expr::Neg(inner) => {
+            let inner = trig_rational_inner(inner)?;
+            Ok(RationalTrig {
+                numerator: TrigPoly::zero().sub(&inner.numerator)?,
+                denominator: inner.denominator,
+            })
+        }
+        Expr::Add(a, b) => trig_rational_inner(a)?.add(&trig_rational_inner(b)?),
+        Expr::Sub(a, b) => trig_rational_inner(a)?.sub(&trig_rational_inner(b)?),
+        Expr::Mul(a, b) => trig_rational_inner(a)?.mul(&trig_rational_inner(b)?),
+        Expr::Div(a, b) => trig_rational_inner(a)?.div(&trig_rational_inner(b)?),
+        Expr::Pow(base, by) => trig_rational_inner(base)?.pow(*by),
         Expr::Sqrt(_) => Ok(RationalTrig::constant(eval_constant(expr)?)),
         Expr::Sin(arg) => Ok(RationalTrig::from_poly(trig_sin(arg)?)),
         Expr::Cos(arg) => Ok(RationalTrig::from_poly(trig_cos(arg)?)),
@@ -579,6 +600,13 @@ pub(super) struct TrigForm {
 }
 
 pub(super) fn trig_form(expr: &Expr) -> Result<TrigForm, StepError> {
+    if depth_over(expr, MAX_TRIG_FORM_DEPTH) {
+        return Err(StepError::UnsupportedTrig);
+    }
+    trig_form_inner(expr)
+}
+
+pub(super) fn trig_form_inner(expr: &Expr) -> Result<TrigForm, StepError> {
     match expr {
         Expr::Number(_) | Expr::Sqrt(_) => Ok(TrigForm {
             value: trig_rational(expr)?,
@@ -595,7 +623,7 @@ pub(super) fn trig_form(expr: &Expr) -> Result<TrigForm, StepError> {
         | Expr::Acos(_)
         | Expr::Atan(_) => Err(StepError::UnsupportedTrig),
         Expr::Neg(inner) => {
-            let form = trig_form(inner)?;
+            let form = trig_form_inner(inner)?;
             Ok(TrigForm {
                 value: form.value.neg()?,
                 poles: form.poles,
@@ -603,8 +631,8 @@ pub(super) fn trig_form(expr: &Expr) -> Result<TrigForm, StepError> {
             })
         }
         Expr::Add(a, b) | Expr::Sub(a, b) => {
-            let left = trig_form(a)?;
-            let right = trig_form(b)?;
+            let left = trig_form_inner(a)?;
+            let right = trig_form_inner(b)?;
             let value = if matches!(expr, Expr::Add(_, _)) {
                 left.value.add(&right.value)?
             } else {
@@ -622,8 +650,8 @@ pub(super) fn trig_form(expr: &Expr) -> Result<TrigForm, StepError> {
             })
         }
         Expr::Mul(a, b) => {
-            let left = trig_form(a)?;
-            let right = trig_form(b)?;
+            let left = trig_form_inner(a)?;
+            let right = trig_form_inner(b)?;
             Ok(TrigForm {
                 value: left.value.mul(&right.value)?,
                 poles: merge_factors(left.poles, right.poles),
@@ -631,8 +659,8 @@ pub(super) fn trig_form(expr: &Expr) -> Result<TrigForm, StepError> {
             })
         }
         Expr::Div(a, b) => {
-            let left = trig_form(a)?;
-            let right = trig_form(b)?;
+            let left = trig_form_inner(a)?;
+            let right = trig_form_inner(b)?;
             let value = left.value.div(&right.value)?;
             Ok(TrigForm {
                 value,
@@ -643,7 +671,7 @@ pub(super) fn trig_form(expr: &Expr) -> Result<TrigForm, StepError> {
             })
         }
         Expr::Pow(base, by) => {
-            let form = trig_form(base)?;
+            let form = trig_form_inner(base)?;
             let value = form.value.pow(*by)?;
             let base_zeros = form.zeros;
             let poles = if *by <= 0 {
