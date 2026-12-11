@@ -8,8 +8,33 @@ pub fn is_integral_claim(input: &str) -> bool {
     text.starts_with('∫')
         || text.starts_with("area under ")
         || text.strip_prefix("int").is_some_and(|rest| {
-            rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with('_')
+            rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || rest.starts_with('_')
+                || has_attached_bounds(rest)
         })
+}
+
+/// Characters that can appear in an immediately attached numeric bound, as
+/// in `∫0^1 f dx`. A letter stops the run, so an integrand such as `2x^2`
+/// is never mistaken for bounds.
+fn is_bound_char(ch: char) -> bool {
+    ch.is_ascii_digit() || matches!(ch, '.' | '+' | '-' | '−' | '/' | '^' | '(' | ')')
+}
+
+/// The longest numeric-bound run at the start of `rest`.
+fn bound_run(rest: &str) -> &str {
+    let end = rest
+        .char_indices()
+        .find(|(_, ch)| !is_bound_char(*ch))
+        .map(|(index, _)| index)
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// Whether `rest` starts with an attached bound token containing `^`.
+fn has_attached_bounds(rest: &str) -> bool {
+    bound_run(rest).contains('^')
 }
 
 /// The body before a trailing `dx`.
@@ -18,16 +43,64 @@ fn strip_dx(side: &str) -> Option<&str> {
     (!body.is_empty()).then_some(body)
 }
 
-/// A definite integral written `int_a^b f dx` or `∫_a^b f dx`.
+/// A definite integral written `int_a^b f dx` or `∫_a^b f dx`, or with
+/// immediate attached numeric bounds `∫0^1 f dx` / `int0^1 f dx`. The
+/// attached form is accepted only when the bound token is numeric, has
+/// exactly one `^`, and is separated from the integrand by whitespace;
+/// anything looser is ambiguous and is refused in `integral_claim`.
 fn definite_left(side: &str) -> Option<(&str, &str, &str)> {
-    let rest = side
-        .trim_start()
+    let trimmed = side.trim_start();
+    if let Some(rest) = trimmed
         .strip_prefix("int_")
-        .or_else(|| side.trim_start().strip_prefix("∫_"))?;
-    let (bounds, body) = rest.split_once(char::is_whitespace)?;
-    let (lo, hi) = bounds.split_once('^')?;
-    let body = strip_dx(body)?;
-    Some((lo.trim(), hi.trim(), body))
+        .or_else(|| trimmed.strip_prefix("∫_"))
+    {
+        let (bounds, body) = rest.split_once(char::is_whitespace)?;
+        let (lo, hi) = bounds.split_once('^')?;
+        let body = strip_dx(body)?;
+        return Some((lo.trim(), hi.trim(), body));
+    }
+    let rest = trimmed
+        .strip_prefix("int")
+        .or_else(|| trimmed.strip_prefix('∫'))?;
+    let run = bound_run(rest);
+    if run.matches('^').count() != 1 {
+        return None;
+    }
+    let (lo, hi) = run.split_once('^')?;
+    if lo.is_empty() || hi.is_empty() {
+        return None;
+    }
+    let after = &rest[run.len()..];
+    if !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let body = strip_dx(after.trim_start())?;
+    Some((lo, hi, body))
+}
+
+/// Whether the left side starts with an attached bound run that
+/// `definite_left` refused: a glued integrand (`∫0^1x^2 dx`), a second
+/// `^`, or a non-numeric bound (`∫0^pi x dx`). Such a line must stay grey
+/// rather than fall through to the antiderivative lane, where `0^1 x^2`
+/// would be read as the zero integrand and any constant would pass.
+fn attached_bounds_malformed(side: &str) -> bool {
+    let trimmed = side.trim_start();
+    let Some(rest) = trimmed
+        .strip_prefix("int")
+        .or_else(|| trimmed.strip_prefix('∫'))
+    else {
+        return false;
+    };
+    if rest.starts_with('_') {
+        return false;
+    }
+    let run = bound_run(rest);
+    if !run.contains('^') {
+        return false;
+    }
+    // A clean attached definite was already accepted by `definite_left`, so
+    // any remaining bound run is malformed or ambiguous.
+    true
 }
 
 /// An antiderivative written `int f dx` or `∫ f dx`.
@@ -274,6 +347,17 @@ fn check_antiderivative(body: &str, claimed: &str) -> Result<IntegralCheck, Step
     let derivative = format!("d/dx ({primitive}) = {integrand}");
     match derivative_claim(&derivative) {
         Ok(DerivativeCheck::Right { domain }) => {
+            // An explicit `+ C` claims one global family. That is only the
+            // proven claim when the primitive holds on all reals: on a
+            // disconnected domain (`-1/x + C` for `1/x^2`) each interval
+            // carries its own constant, and on an unlisted domain (the
+            // reciprocal primitive `ln(x) + C`, proven only where `x > 0`)
+            // one constant across the integrand's whole domain is not
+            // established. The same primitive without `+ C` stays green on
+            // its written domain; the overbroad family claim stays grey.
+            if family && domain != DerivativeDomain::AllReals {
+                return Err(StepError::UnsupportedIntegral);
+            }
             Ok(IntegralCheck::Antiderivative { family, domain })
         }
         Ok(DerivativeCheck::Wrong { evidence }) => match evidence {
@@ -366,6 +450,9 @@ pub fn integral_claim(input: &str) -> Result<IntegralCheck, StepError> {
     }
     if let Some((lo, hi, body)) = definite_left(left) {
         return check_definite(body, lo, hi, right);
+    }
+    if attached_bounds_malformed(left) {
+        return Err(StepError::IntegralForm);
     }
     if let Some(body) = antiderivative_left(left) {
         return check_antiderivative(body, right);

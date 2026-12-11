@@ -414,11 +414,18 @@ Exact integration checking covers three written claims. An antiderivative is
 `int f dx = F` or `∫ f dx = F`; it is proven by differentiating `F` exactly
 and comparing the result with `f`. A constant offset therefore never makes a
 correct answer wrong. A trailing `+ C` (or `+ c`) is recorded as the whole
-family; a `C` anywhere else stays grey rather than being silently dropped. A
-primitive defined on only part of the integrand's domain, such as `ln(x)` for
-`1/x`, is accepted on the primitive's written domain; a global family such as
-`ln|x|` stays grey. A definite integral is `int_a^b f dx = value` with exact
-rational bounds and value: the primitive is exact only when the integrand's
+family only when the primitive is proven on all reals; a `C` anywhere else
+stays grey rather than being silently dropped. On a partial, disconnected or
+unlisted domain the same `+ C` is an overbroad family claim and stays grey,
+because each interval carries its own constant: `ln(x) + C` for `1/x` is
+proven only where `x > 0`, and `-1/x + C` for `1/x^2` spans two intervals.
+The same primitive without `+ C` is accepted on its written domain; a global
+family such as `ln|x|` stays grey. A definite integral is
+`int_a^b f dx = value` with exact rational bounds and value, or the same
+bounds written immediately attached with whitespace before the integrand,
+as in `∫0^1 f dx`: glued or otherwise ambiguous attached bounds stay grey
+rather than being read as an antiderivative integrand. The primitive is
+exact only when the integrand's
 denominator is a monomial and no term needs a logarithm, and the checked value
 is `F(b) - F(a)`, so reversed bounds are signed and equal bounds are zero. An
 area claim is `area under f from a to b = value`; it is the positive area,

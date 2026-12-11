@@ -3856,6 +3856,32 @@ fn antiderivatives_are_checked_by_exact_differentiation() {
         integral_claim("int 0 dx = 5"),
         Ok(IntegralCheck::Antiderivative { family: false, .. })
     ));
+    // An explicit `+ C` over a partial, disconnected or unlisted domain is
+    // an overbroad family claim and stays grey: `ln(x)` for `1/x` is proven
+    // only where `x > 0`, and `-1/x` for `1/x^2` lives on two intervals with
+    // independent constants. The same primitives without `+ C` stay green
+    // above, on their written domain.
+    for line in [
+        "int 1/x dx = ln(x) + C",
+        "int 1/x dx = ln(x) + c",
+        "int 1/(x+1) dx = ln(x+1) + C",
+        "int 2/x dx = 2ln(x) + C",
+        "int 1/x^2 dx = -1/x + C",
+        "int sec(x)^2 dx = tan(x) + C",
+    ] {
+        assert_eq!(
+            integral_claim(line),
+            Err(StepError::UnsupportedIntegral),
+            "{line}"
+        );
+    }
+    // A wrong primitive is still red when it carries the `+ C`.
+    assert!(matches!(
+        integral_claim("int 1/x dx = x + C"),
+        Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::Antiderivative(_)
+        })
+    ));
     // A constant that is not a trailing `+ C` is not silently dropped.
     assert_eq!(
         integral_claim("int x^2 dx = x^3/3 + C + 1"),
@@ -4000,6 +4026,74 @@ fn definite_integrals_use_an_exact_primitive_and_endpoints() {
         assert_eq!(
             integral_claim(line),
             Err(StepError::UnsupportedIntegral),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn attached_definite_bounds_are_not_antiderivatives() {
+    // Immediate numeric bounds are a definite integral, never the zero
+    // integrand `0^1 x^2`: the audited `= 5` claim is red with the exact
+    // value, and the true value is green.
+    for line in [
+        "∫0^1 x^2 dx = 1/3",
+        "∫-1^1 x^3 dx = 0",
+        "∫1/2^3/2 x dx = 1",
+        "int0^1 x^2 dx = 1/3",
+    ] {
+        assert!(is_integral_claim(line), "{line}");
+        assert_eq!(integral_claim(line), Ok(IntegralCheck::Definite), "{line}");
+    }
+    for line in ["∫0^1 x^2 dx = 5", "int0^1 x^2 dx = 5"] {
+        assert_eq!(
+            integral_claim(line),
+            Ok(IntegralCheck::Wrong {
+                evidence: IntegralEvidence::Value {
+                    actual: Rational::new(1, 3).unwrap(),
+                    claimed: Rational::from_int(5),
+                }
+            }),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        check_step("∫0^1 x^2 dx = 5", "∫0^1 x^2 dx = 5"),
+        Step::Wrong {
+            counterexample: Counterexample::integral(IntegralEvidence::Value {
+                actual: Rational::new(1, 3).unwrap(),
+                claimed: Rational::from_int(5),
+            })
+        }
+    );
+    assert_eq!(
+        check_step("∫0^1 x^2 dx = 1/3", "∫0^1 x^2 dx = 1/3"),
+        Step::Right
+    );
+    // Ambiguous attached bounds stay grey instead of falling through to the
+    // antiderivative lane: a glued integrand, a second `^`, a non-numeric
+    // bound, or bounds with no integrand.
+    for line in [
+        "∫0^1x^2 dx = 5",
+        "∫0^1^2 x^2 dx = 1/3",
+        "∫0^pi x dx = 0",
+        "∫0^1 dx = 5",
+    ] {
+        assert_eq!(integral_claim(line), Err(StepError::IntegralForm), "{line}");
+    }
+    // Ordinary antiderivatives whose integrand starts with a number or a
+    // power are unaffected.
+    for line in [
+        "∫x^2 dx = x^3/3",
+        "∫2x^2 dx = 2x^3/3",
+        "∫2x dx = x^2",
+        "∫(x+1)^2 dx = (x+1)^3/3",
+    ] {
+        assert!(
+            matches!(
+                integral_claim(line),
+                Ok(IntegralCheck::Antiderivative { family: false, .. })
+            ),
             "{line}"
         );
     }
