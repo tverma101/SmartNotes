@@ -8,8 +8,7 @@
 use crate::app::{App, Pointer, Screen};
 use crate::draw::{rect, Rect};
 use crate::find;
-use crate::model::{page_at, page_rect, Body, Id, Page, PAGE_H, PAGE_W};
-use std::path::Path;
+use crate::model::{page_at, page_rect, Note, Page, PAGE_H, PAGE_W};
 use crate::store::{self, Bitmap};
 
 /// Blank working space laid under a question's print when a worksheet
@@ -23,6 +22,44 @@ pub const ROOM_MAX: f32 = 600.0;
 const MARGIN: f32 = 12.0;
 /// Paper between one question's band and the next on the same page.
 const BETWEEN: f32 = 24.0;
+/// The visible grip under a box's bottom edge that grows it by hand,
+/// in page units: just below the edge, at the right margin, outside the
+/// writing area. Only a drag starting on the grip grows the box; a pen
+/// stroke anywhere else, on or near the edge included, is always ink.
+pub const HANDLE_W: f32 = 48.0;
+pub const HANDLE_H: f32 = 14.0;
+const HANDLE_GAP: f32 = 4.0;
+
+/// How far the grip may reach into the top of the next box below without
+/// covering its print: a found box's print sits at least its edge inside
+/// the frame, so a shallow reach stays on blank box margin.
+const HANDLE_REACH: f32 = 8.0;
+
+/// The grow handle for question `q`, or None when showing one would
+/// cover something: the question must sit on a printed page, the grip
+/// must lie inside that page, and it must not reach into another
+/// question's box beyond a shallow blank margin at its top. "Add room"
+/// still works wherever no grip fits.
+pub fn grow_handle(note: &Note, q: usize) -> Option<Rect> {
+    let frame = note.questions.get(q).filter(|x| x.alive)?.frame;
+    let page = page_at(frame.y);
+    if !note.pages.get(page).is_some_and(|p| p.back.is_some()) {
+        return None;
+    }
+    let pr = page_rect(page);
+    let grip = rect(frame.right() - HANDLE_W, frame.bottom() + HANDLE_GAP, HANDLE_W, HANDLE_H);
+    if grip.x < pr.x || grip.right() > pr.right() || grip.bottom() > pr.bottom() {
+        return None;
+    }
+    let covered = note.alive().any(|o| {
+        if o == q {
+            return false;
+        }
+        let f = note.questions[o].frame;
+        f.overlaps(&grip) && (f.y < grip.y || grip.bottom() > f.y + HANDLE_REACH)
+    });
+    (!covered).then_some(grip)
+}
 
 /// One horizontal band of a source page, and where it lands: rows
 /// `src_top..src_bottom` of the source, pasted unchanged at `dst_top` on
@@ -171,7 +208,6 @@ impl App {
             }
             canvases.push(id);
         }
-        let replaced = self.notes[i].pages[page].back;
         let n = &mut self.notes[i];
         n.pages[page].back = Some(canvases[0]);
         for (j, id) in canvases.iter().enumerate().skip(1) {
@@ -181,9 +217,9 @@ impl App {
         for band in &bands {
             boxes += n.box_found(page + band.dst_page, &[band.frame]);
         }
-        if let Some(old) = replaced {
-            self.discard_if_unused(&dir, old);
-        }
+        // The replaced sheet picture stays on disk: an undo entry in this
+        // session may still reference it. Orphaned pictures are collected
+        // when the notes are next opened, once no history can name them.
         Some(Laid { pages: dst_pages, boxes })
     }
 
@@ -222,11 +258,13 @@ impl App {
                 return false;
             }
             // The split sends every row below PAGE_H - extra to the next
-            // canvas. A question below the cut whose print crosses that
-            // line would be torn in two: its box and ink stay here while
-            // part of its print lands on the next page. Refuse, leaving
-            // everything exactly as it was. (The model likewise refuses
-            // when a clamped box would strand its ink.)
+            // canvas. A question below the cut whose box stays on this
+            // page while some of its print crosses that line would be
+            // torn in two. Refuse, leaving everything exactly as it was.
+            // A question whose whole box sits below the line flows whole
+            // instead: `insert_space` lands it on the next page by exactly
+            // the split's offset, box, print and ink together. (The model
+            // likewise refuses when a clamped box would strand its ink.)
             let boundary = PAGE_H - extra;
             let torn = self.notes[i].alive().any(|o| {
                 if o == q {
@@ -235,6 +273,7 @@ impl App {
                 let g = self.notes[i].questions[o].frame;
                 page_at(g.y) == page
                     && g.y >= cut
+                    && g.y - pr.y < boundary
                     && find::print_bottom_in(&b, g.x, g.right(), g.y - pr.y, g.bottom() - pr.y)
                         .is_some_and(|bottom| bottom > boundary)
             });
@@ -277,13 +316,12 @@ impl App {
                 None => stray = Some(next_id),
             }
         }
-        if let Some(dir) = self.store_dir() {
-            if let Some(id) = stray {
-                store::discard_picture(&dir, id);
-            }
-            if let Some(old) = back {
-                self.discard_if_unused(&dir, old);
-            }
+        // Only the never-referenced overflow strip is discarded here. The
+        // replaced page picture stays on disk while this session's undo
+        // or redo entries can still name it; orphaned pictures are
+        // collected when the notes are next opened.
+        if let (Some(dir), Some(id)) = (self.store_dir(), stray) {
+            store::discard_picture(&dir, id);
         }
         let n = &mut self.notes[i];
         n.changed_since(before);
@@ -293,51 +331,14 @@ impl App {
         true
     }
 
-    /// Whether any note's page or picture item still references `id`.
-    /// A page may be shared (arrange copies a back id), so every note
-    /// counts, not just the one being changed.
-    fn picture_in_use(&self, id: Id) -> bool {
-        self.notes.iter().any(|n| {
-            n.pages.iter().any(|p| p.back == Some(id))
-                || n.items.iter().any(|s| matches!(s.body, Body::Picture(p) if p == id))
-        })
-    }
-
-    /// Deletes a replaced page picture once nothing references it, so
-    /// swapped-out sheets do not accumulate on disk without bound. Built-in
-    /// pages have no file and are never touched.
-    fn discard_if_unused(&self, dir: &Path, id: Id) {
-        if id < crate::demo::BUILT_IN && !self.picture_in_use(id) {
-            store::discard_picture(dir, id);
-        }
-    }
-
-    /// The question whose bottom edge the pointer is on, for growing its
-    /// box by hand: on the edge line, within the box's width, on a
-    /// printed page.
-    pub(crate) fn edge_question(&self, p: &Pointer) -> Option<usize> {
+    /// The question whose visible grow handle the pointer is on. Only a
+    /// drag starting on that grip grows a box; every other pen stroke,
+    /// starting on, inside or just below a box's bottom edge included,
+    /// is ink.
+    pub(crate) fn handle_question(&self, p: &Pointer) -> Option<usize> {
         let n = self.note()?;
         let cam = self.scene.camera;
-        let mut best: Option<(f32, usize)> = None;
-        for (i, q) in n.questions.iter().enumerate() {
-            if !q.alive {
-                continue;
-            }
-            let f = q.frame;
-            let page = page_at(f.y);
-            if !n.pages.get(page).is_some_and(|x| x.back.is_some()) {
-                continue;
-            }
-            let on = cam.to_screen(f);
-            let y_edge = on.y + on.h;
-            if (p.y - y_edge).abs() <= 16.0 && p.x >= on.x - 10.0 && p.x <= on.right() + 10.0 {
-                let d = (p.y - y_edge).abs();
-                if best.is_none_or(|(b, _)| d < b) {
-                    best = Some((d, i));
-                }
-            }
-        }
-        best.map(|(_, i)| i)
+        n.alive().find(|&q| grow_handle(n, q).is_some_and(|grip| cam.to_screen(grip).grow(4.0).has(p.x, p.y)))
     }
 }
 

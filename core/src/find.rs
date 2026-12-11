@@ -35,17 +35,20 @@ struct Run {
     words: usize,
 }
 
-/// The paper's own luminance: the level nine pixels in ten sit at or below.
-fn paper_level(page: &Bitmap) -> u32 {
-    let (w, h) = (page.w as usize, page.h as usize);
-    let light = |i: usize| {
-        let p = &page.rgba[i * 4..i * 4 + 4];
-        let (l, a) = ((p[0] as u32 * 3 + p[1] as u32 * 6 + p[2] as u32) / 10, p[3] as u32);
-        l * a / 255 + 255 - a
-    };
-    let mut seen = [0u32; 256];
-    (0..w * h).step_by(7).for_each(|i| seen[light(i) as usize] += 1);
+/// One pixel's luminance, with transparency read as paper showing through.
+fn luminance(page: &Bitmap, i: usize) -> u32 {
+    let p = &page.rgba[i * 4..i * 4 + 4];
+    let (l, a) = ((p[0] as u32 * 3 + p[1] as u32 * 6 + p[2] as u32) / 10, p[3] as u32);
+    l * a / 255 + 255 - a
+}
+
+/// The 90th percentile of a sampled luminance histogram: the level nine
+/// samples in ten sit at or below.
+fn percentile(seen: &[u32; 256]) -> u32 {
     let (total, mut sum) = (seen.iter().sum::<u32>(), 0);
+    if total == 0 {
+        return 255;
+    }
     for (l, n) in seen.iter().enumerate() {
         sum += n;
         if sum * 10 >= total * 9 {
@@ -55,20 +58,23 @@ fn paper_level(page: &Bitmap) -> u32 {
     255
 }
 
+/// The paper's own luminance: the level nine pixels in ten sit at or below.
+fn paper_level(page: &Bitmap) -> u32 {
+    let (w, h) = (page.w as usize, page.h as usize);
+    let mut seen = [0u32; 256];
+    (0..w * h).step_by(7).for_each(|i| seen[luminance(page, i) as usize] += 1);
+    percentile(&seen)
+}
+
 /// Where the page is darker than `limit`, one cell at a time.
 fn grid(page: &Bitmap, limit: u32) -> (Vec<bool>, usize, usize) {
     let (gw, gh) = ((PAGE_W / CELL).round() as usize, (PAGE_H / CELL).round() as usize);
     let (w, h) = (page.w as usize, page.h as usize);
-    let light = |i: usize| {
-        let p = &page.rgba[i * 4..i * 4 + 4];
-        let (l, a) = ((p[0] as u32 * 3 + p[1] as u32 * 6 + p[2] as u32) / 10, p[3] as u32);
-        l * a / 255 + 255 - a
-    };
     let mut out = vec![false; gw * gh];
     for y in 0..h {
         let gy = y * gh / h;
         for x in 0..w {
-            if light(y * w + x) < limit {
+            if luminance(page, y * w + x) < limit {
                 out[gy * gw + x * gw / w] = true;
             }
         }
@@ -82,11 +88,63 @@ fn ink(page: &Bitmap) -> (Vec<bool>, usize, usize) {
     grid(page, paper_level(page) * 6 / 10)
 }
 
-/// Where anything that is not near-paper white sits, one cell at a time.
+/// Tiles across and down the page for the strict test's local paper
+/// level. A tile is well under a fifth of the page across, so paper that
+/// darkens across a photographed page stays near its own tile's level,
+/// while a figure smaller than a few tiles still stands out against the
+/// paper in and around its tile.
+const TILES_X: usize = 6;
+const TILES_Y: usize = 8;
+
+/// Where anything that is not near-paper sits, one cell at a time.
 /// Cutting a picture needs this stricter test: a light figure the print
-/// finder cannot see must still block a cut through it.
+/// finder cannot see must still block a cut through it. "Near paper" is
+/// judged locally, against a rolling tile estimate with the tiles around
+/// it, not one level for the whole page: uneven light, a shadow or a
+/// grey scan darkens blank paper in one place, and a single global level
+/// would call that paper ink everywhere and stop every cut. A cell is
+/// not near paper when it is well below its own tile's paper level, or
+/// well below the brightest paper level in the tiles touching it (kept
+/// looser, so a plain gradient, whose neighbouring tiles are only a
+/// little brighter, cannot trip it, but a light figure filling its tile
+/// still can). A figure larger than the whole neighbourhood reads as
+/// paper, which is the limit of any local test.
 fn strict(page: &Bitmap) -> (Vec<bool>, usize, usize) {
-    grid(page, paper_level(page) * 85 / 100)
+    let (gw, gh) = ((PAGE_W / CELL).round() as usize, (PAGE_H / CELL).round() as usize);
+    let (w, h) = (page.w as usize, page.h as usize);
+    if w == 0 || h == 0 {
+        return (vec![false; gw * gh], gw, gh);
+    }
+    let tile = |x: usize, y: usize| (y * TILES_Y / h).min(TILES_Y - 1) * TILES_X + (x * TILES_X / w).min(TILES_X - 1);
+    let global = paper_level(page);
+    let mut hist = vec![[0u32; 256]; TILES_X * TILES_Y];
+    for i in (0..w * h).step_by(7) {
+        hist[tile(i % w, i / w)][luminance(page, i) as usize] += 1;
+    }
+    let levels: Vec<u32> = hist.iter().map(|seen| if seen.iter().sum::<u32>() == 0 { global } else { percentile(seen) }).collect();
+    let mut limits = [0u32; TILES_X * TILES_Y];
+    for ty in 0..TILES_Y {
+        for tx in 0..TILES_X {
+            let own = levels[ty * TILES_X + tx];
+            let mut near = own;
+            for y in ty.saturating_sub(1)..=(ty + 1).min(TILES_Y - 1) {
+                for x in tx.saturating_sub(1)..=(tx + 1).min(TILES_X - 1) {
+                    near = near.max(levels[y * TILES_X + x]);
+                }
+            }
+            limits[ty * TILES_X + tx] = (own * 85 / 100).max(near * 78 / 100);
+        }
+    }
+    let mut out = vec![false; gw * gh];
+    for y in 0..h {
+        let gy = y * gh / h;
+        for x in 0..w {
+            if luminance(page, y * w + x) < limits[tile(x, y)] {
+                out[gy * gw + x * gw / w] = true;
+            }
+        }
+    }
+    (out, gw, gh)
 }
 
 /// Each patch of touching print.

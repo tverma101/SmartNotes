@@ -400,7 +400,7 @@ impl App {
         let kit = self.shelf.kit;
         // Room being opened under a box, worked out before the scene is borrowed.
         let grow = match &self.live {
-            Some((_, Live::Grow { q, from, to, sure: true, .. })) => self.note().and_then(|n| n.questions.get(*q)).map(|qq| {
+            Some((_, Live::Grow { q, from, to })) => self.note().and_then(|n| n.questions.get(*q)).map(|qq| {
                 let f = qq.frame;
                 let extra = (to[1] - from[1]).clamp(0.0, crate::room::ROOM_MAX).min(crate::room::room_left(f));
                 (rect(f.x, f.y, f.w, f.h + extra), rect(f.x, f.bottom(), f.w, extra))
@@ -417,7 +417,7 @@ impl App {
                 }
             }
             Some(Live::Frame { from, to }) => s.live.frame(App::framed(*from, *to), 2.0, alpha(seen(INK, paper), 0.08), seen(INK, paper)),
-            Some(Live::Grow { sure: true, .. }) => {
+            Some(Live::Grow { .. }) => {
                 if let Some((frame, strip)) = grow {
                     s.live.fill(strip, alpha(COBALT, 0.10));
                     s.live.frame(frame, 2.0, alpha(COBALT, 0.08), COBALT);
@@ -541,6 +541,22 @@ impl App {
         l.fill(tab, tone(mix(if printed { mix(black, PAPER, 0.25) } else { black }, good, close)));
         let size = if printed { 17.0_f32.min(tab.h * 0.65) } else { 20.0 };
         l.text_mid(&mut self.scene.text, Face::SemiBold, size, tab.x + tab.w / 2.0, y + tab.h / 2.0 + size * 0.35, if close > 0.5 { PAPER } else { paper }, &number);
+
+        // The visible way to grow this box by hand: a neutral grip just
+        // below its bottom edge at the right margin, outside the writing
+        // area. Only a drag starting on it grows the box; pen strokes
+        // anywhere else are ink. Shown only where it covers no other
+        // question's box, and never in reading mode.
+        if printed && !self.reading {
+            if let Some(mut grip) = crate::room::grow_handle(n, q) {
+                grip.y += f.y - n.questions[q].frame.y;
+                l.round(grip, 7.0, 1.5, tone(mix(black, PAPER, 0.25)), tone(edge));
+                let (cx, cy) = (grip.x + grip.w / 2.0, grip.y + grip.h / 2.0);
+                for dy in [-3.5, 0.0, 3.5] {
+                    l.line(cx - 11.0, cy + dy, cx + 11.0, cy + dy, 2.0, tone(PAPER));
+                }
+            }
+        }
 
         if !scripted {
             for (i, line) in lines.iter().enumerate() {

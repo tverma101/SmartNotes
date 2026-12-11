@@ -908,7 +908,13 @@ impl App {
     pub fn load(w: f32, h: f32, density: f32, dir: &Path) -> Self {
         let mut app = App::blank(w, h, density);
         match store::load(dir) {
-            Ok(Some((shelf, notes))) => (app.shelf, app.notes) = (shelf, notes),
+            Ok(Some((shelf, notes))) => {
+                (app.shelf, app.notes) = (shelf, notes);
+                // Opening is the one safe moment to collect orphaned
+                // picture files: no undo history survives it, so the
+                // saved pages are every reference there is.
+                store::collect_orphans(dir, &app.notes);
+            }
             Ok(None) => {
                 (app.shelf, app.notes) = demo::samples();
                 app.notes.iter_mut().for_each(|n| n.unsaved = true);
@@ -1889,16 +1895,20 @@ impl App {
             Hit::Replay => self.replay(),
             Hit::FindQuestions => {
                 let old = self.notes[i].keep();
-                let found = self.box_questions(i, 0);
+                let (found, unlaid) = self.box_questions(i, 0);
                 if found > 0 {
                     self.notes[i].changed_since(old);
                     self.ink_changed();
                 }
-                self.say(&match found {
-                    0 => "No new questions found".to_string(),
-                    1 => "Boxed 1 question".to_string(),
-                    k => format!("Boxed {k} questions"),
-                });
+                if unlaid {
+                    self.say("This page couldn't be laid out with room");
+                } else {
+                    self.say(&match found {
+                        0 => "No new questions found".to_string(),
+                        1 => "Boxed 1 question".to_string(),
+                        k => format!("Boxed {k} questions"),
+                    });
+                }
             }
             Hit::Question(q) if self.tool == Tool::Eraser && self.focus.is_none() => {
                 self.notes[i].unframe(q);
@@ -2649,7 +2659,7 @@ impl App {
             n.name = name.into();
         }
         // Part of the same undo step as the pages.
-        let found = if self.shelf.prefs.find { self.box_questions(i, from) } else { 0 };
+        let (found, unlaid) = if self.shelf.prefs.find { self.box_questions(i, from) } else { (0, false) };
         if self.screen == Screen::Note(i) {
             self.ink_changed();
             self.go_page(from);
@@ -2657,10 +2667,14 @@ impl App {
             self.notes[i].edited = store::now();
             self.touch(i);
         }
-        match found {
-            0 => {}
-            1 => self.say("Boxed 1 question"),
-            k => self.say(&format!("Boxed {k} questions")),
+        if unlaid {
+            self.say("This page couldn't be laid out with room");
+        } else {
+            match found {
+                0 => {}
+                1 => self.say("Boxed 1 question"),
+                k => self.say(&format!("Boxed {k} questions")),
+            }
         }
         true
     }
@@ -2687,9 +2701,14 @@ impl App {
     }
 
     /// Boxes the questions printed on note `i`'s pages, from page `from` on.
-    /// Makes no undo step.
-    fn box_questions(&mut self, i: usize, from: usize) -> usize {
+    /// Makes no undo step. The flag says a page holding questions was left
+    /// as it was because no safe layout with room opened for it: no blank
+    /// band to cut in, questions in columns, or a band taller than a page.
+    /// The caller tells the writer, instead of leaving the page unlaid in
+    /// silence.
+    fn box_questions(&mut self, i: usize, from: usize) -> (usize, bool) {
         let mut made = 0;
+        let mut unlaid = false;
         let mut k = from;
         while k < self.notes[i].pages.len() {
             let back = self.notes[i].pages[k].back;
@@ -2707,6 +2726,7 @@ impl App {
                         k += laid.pages;
                     }
                     None => {
+                        unlaid |= !found.is_empty() && crate::room::plan_found(&found, &occ, crate::room::ROOM_UNDER).is_none();
                         let frames: Vec<_> = found.iter().map(|f| f.frame).collect();
                         made += self.notes[i].box_found(k, &frames);
                         k += 1;
@@ -2721,7 +2741,7 @@ impl App {
         if made > 0 && self.screen == Screen::Note(i) {
             self.focus = None;
         }
-        made
+        (made, unlaid)
     }
 
     /// Another app handed over a PDF. It comes in as a new worksheet; the

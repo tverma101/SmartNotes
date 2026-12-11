@@ -599,7 +599,17 @@ impl Note {
         // How far each box on this page moves, and how many fresh pages the
         // overflow needs. A box moves with its print: when only its tail
         // would cross the page edge it stays and is clamped at the edge,
-        // and only a box pushed wholly past the edge flows to a new page.
+        // and a box pushed wholly past the edge flows whole onto the next
+        // page. On a printed page the caller splits the picture at the
+        // same line, sending every row below PAGE_H - extra to the top of
+        // the next canvas, so a flowed box must land by extra + PAGE_GAP:
+        // its page-relative top there is its old top minus PAGE_H - extra,
+        // which keeps its print (and its ink, shifted by the same dy) at
+        // the same offset inside the box. Extra is at most a few hundred
+        // units, so nothing here flows past one page boundary.
+        if extra >= PAGE_H {
+            return None;
+        }
         let mut frame_dy = vec![0.0f32; self.questions.len()];
         let mut clamped = vec![false; self.questions.len()];
         let mut slots: i64 = 0;
@@ -611,16 +621,12 @@ impl Note {
             if page_at(f.y) != page || f.y < cut {
                 continue;
             }
-            let (mut dy, mut slot_top) = (extra, pr.y);
-            while f.y + dy >= slot_top + PAGE_H {
-                dy -= STRIDE;
-                slot_top += STRIDE;
+            let flows = f.y - pr.y + extra >= PAGE_H;
+            let dy = if flows { extra + PAGE_GAP } else { extra };
+            if flows {
+                slots = slots.max(1);
             }
-            if f.y + dy < slot_top {
-                dy += slot_top - (f.y + dy);
-            }
-            slots = slots.max(((slot_top - pr.y) / STRIDE).round() as i64);
-            clamped[i] = f.bottom() + dy > slot_top + PAGE_H - 4.0;
+            clamped[i] = !flows && f.bottom() + dy > pr.bottom() - 4.0;
             // A clamped box keeps its print only while its ink still fits
             // inside the clamped edge. Ink left outside the box, or past
             // the page, would be stranded between pages, so refuse the
@@ -630,7 +636,7 @@ impl Note {
                 && self.items.iter().any(|s| {
                     s.alive
                         && s.question == Some(i)
-                        && s.bounds.bottom() + dy > slot_top + PAGE_H - 4.0
+                        && s.bounds.bottom() + dy > pr.bottom() - 4.0
                 })
             {
                 return None;
@@ -646,7 +652,10 @@ impl Note {
             if page_at(mid) == page && mid >= cut {
                 let over = page_at(mid + extra).saturating_sub(page) as i64;
                 slots = slots.max(over);
-                loose_dy[k] = extra - STRIDE * over as f32;
+                // Crossing onto the next page lands by the same offset as
+                // a flowed box, so loose ink stays over the print it sits
+                // on; staying moves by plain extra.
+                loose_dy[k] = if over == 0 { extra } else { extra + PAGE_GAP };
             }
         }
         let inserted = (slots.max(0) as usize).max(if force_page { 1 } else { 0 });

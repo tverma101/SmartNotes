@@ -186,6 +186,32 @@ fn pictures(n: &Note) -> Vec<Id> {
     n.pages.iter().filter_map(|p| p.back).chain(on).filter(|&id| id < crate::demo::BUILT_IN).collect()
 }
 
+/// Deletes picture files in `dir` that no page or picture item of any
+/// note in `notes` references. This runs only when the notes are opened:
+/// undo history does not survive reopening, so at that point the saved
+/// pages are the only references anything can still hold, and a file no
+/// saved page names is a true orphan (a replaced sheet, a canvas from a
+/// refused press). While a session runs, replaced pictures stay on
+/// disk, because its undo and redo entries may still name them and
+/// deleting one would lose the printed page that undo restores.
+pub fn collect_orphans(dir: &Path, notes: &[Note]) {
+    use crate::model::Body;
+    let kept: Vec<Id> = notes
+        .iter()
+        .flat_map(|n| {
+            n.pages.iter().filter_map(|p| p.back).chain(n.items.iter().filter_map(|i| if let Body::Picture(id) = i.body { Some(id) } else { None }))
+        })
+        .collect();
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_prefix("asset-").and_then(|s| s.strip_suffix(".png")).and_then(|s| s.parse::<Id>().ok()) else { continue };
+        if id < crate::demo::BUILT_IN && !kept.contains(&id) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
 fn clip(dir: &Path, id: Id) -> PathBuf {
     dir.join(format!("clip-{id}.m4a"))
 }
