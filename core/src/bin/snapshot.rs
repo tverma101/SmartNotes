@@ -898,6 +898,8 @@ fn main() {
         }),
         ("worksheet", 2.0, |a| a.open(6)),
         ("worksheet-progress", 3.0, |a| {
+            // Every file action on, so the bar shows its full set.
+            a.can = ALL;
             a.open(6);
             a.tap(Hit::Question(0));
             a.tap(Hit::QuestionDone(0));
