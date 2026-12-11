@@ -8,7 +8,9 @@ A fast handwritten notes app for Android tablets.
 
 | | |
 |---|---|
-| Worksheets | Open a PDF, share one from another app, or photograph a page. Each printed question gets its own box, and boxes never move the print. The library shows how many you've marked done |
+| Worksheets | Open a PDF, share one from another app, or photograph a page. Box the questions and add working room where the page has a safe blank cut. The library shows how many you've marked done |
+| Check handwritten math | Enable an experimental offline reader to check supported work in a question box. Uncertain lines stay grey |
+| Format checked work | Show recognized math in typeset form and export a clean copy of a question |
 | Write | Ball pen, fountain pen, brush and pencil, in five widths and 18 colours |
 | Highlight | Freehand or ruler-straight |
 | Erase | Whole strokes, or just the part you rub |
@@ -26,7 +28,9 @@ A fast handwritten notes app for Android tablets.
 | Back up | All your notes in one file, and back again without doubling up |
 | Settings | Light, dark or match the tablet, what the pen's button does, steadier lines, paper for new notes, and more |
 
-Notes save themselves on the tablet. Nothing is sent anywhere.
+Notes save on the device. Handwriting recognition and checking run offline. With an
+explanation provider enabled, you can choose to send the relevant checked steps
+and the exact counterexample for an explanation. Ink and page images stay on the device.
 
 Your pens stand in a tray at the foot of the page, with the one in use pulled
 up and its sizes and colours beside it. They slide away while you write and
@@ -34,9 +38,6 @@ come back when you stop. Box your questions and tap a number to work on one at a
 
 ## Not yet
 
-- **Checking written math.** You can box a question, but its marks in the sample note
-  are a scripted demo. The app can't read handwriting, so your own lines stay
-  grey. Only graphs get checked. [The plan](docs/backend.md).
 - **Searching handwriting.** Search finds note names and typed words.
 - Syncing between devices.
 
@@ -71,6 +72,10 @@ cargo run --release --bin desktop
 
 Desktop PDF open and save need a native file dialog; opening also needs
 Poppler's `pdfinfo` and `pdftoppm` on `PATH`. See [the backend notes](docs/backend.md).
+
+Handwritten lines stay grey until a compatible reader is configured. Follow the
+experimental setup for a local bundle and runtime.
+[Offline reader setup](docs/backend.md#reader-wiring-experimental)
 
 ## How it's made
 
