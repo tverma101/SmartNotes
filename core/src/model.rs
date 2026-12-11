@@ -324,6 +324,11 @@ pub struct Note {
     /// Confident transcript lines behind the reader results. Never saved.
     #[serde(skip)]
     pub line_texts: HashMap<usize, Vec<String>>,
+    /// The exact ink each verdict above was made for, per question. A
+    /// verdict stays only while its question's live signature still
+    /// matches, so editing one question never drops an unchanged sibling.
+    #[serde(skip)]
+    pub line_sigs: HashMap<usize, crate::read::Sig>,
 }
 
 pub fn page_at(y: f32) -> usize {
@@ -996,7 +1001,43 @@ impl Note {
         n.items.retain(|i| i.alive);
         n.line_states.clear();
         n.line_texts.clear();
+        n.line_sigs.clear();
         n
+    }
+
+    /// Boxing may renumber the questions: carry each verdict to the box
+    /// now holding the same ink, matched by signature rather than index.
+    /// Verdicts whose ink moved or vanished are dropped.
+    pub fn remap_verdicts(&mut self, before: &[Option<crate::read::Sig>]) {
+        if self.line_sigs.is_empty() {
+            return;
+        }
+        let after: Vec<Option<crate::read::Sig>> = (0..self.questions.len())
+            .map(|q| self.questions[q].alive.then(|| crate::read::signature(self, q)))
+            .collect();
+        let mut used = vec![false; after.len()];
+        let mut states: HashMap<usize, Vec<LineState>> = HashMap::new();
+        let mut texts: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut sigs: HashMap<usize, crate::read::Sig> = HashMap::new();
+        for (old_q, sig) in std::mem::take(&mut self.line_sigs) {
+            if !before.get(old_q).is_some_and(|b| b.as_ref() == Some(&sig)) {
+                continue;
+            }
+            let Some(new_q) = after.iter().enumerate().find(|(q, a)| !used[*q] && a.as_ref() == Some(&sig)).map(|(q, _)| q) else {
+                continue;
+            };
+            used[new_q] = true;
+            if let Some(s) = self.line_states.remove(&old_q) {
+                states.insert(new_q, s);
+            }
+            if let Some(t) = self.line_texts.remove(&old_q) {
+                texts.insert(new_q, t);
+            }
+            sigs.insert(new_q, sig);
+        }
+        self.line_states = states;
+        self.line_texts = texts;
+        self.line_sigs = sigs;
     }
 
     /// Whether a search finds it. A locked note keeps what's in it to itself.
