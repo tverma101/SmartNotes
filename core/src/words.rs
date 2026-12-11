@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn unsupported_typed_math_is_grey_and_breaks_the_chain() {
-        let states = checks("x^2=2\nx=1.414");
+        let states = checks("x^0.5=2\nx=2");
         assert!(matches!(states[0], Some(LineState::Unsupported(_))));
         assert_eq!(states[1], Some(LineState::Unsupported(crate::math::StepError::NoContext)));
     }

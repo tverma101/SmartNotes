@@ -1,5 +1,6 @@
 use smartnotes::app::*;
 use smartnotes::check::LineState;
+use smartnotes::math::Rational;
 use smartnotes::model::{page_at, Body, Nib, State};
 use smartnotes::shapes::Shape;
 use std::path::PathBuf;
@@ -496,7 +497,7 @@ fn typed_derivations_are_checked_after_a_restart() {
     let mut d = Desk::of(start(), |a| a.new_note());
     d.app.tool = Tool::Words;
     d.tap(300.0, 240.0);
-    d.write("2x+6=14\n2x=8\nx=5\nx^2=2");
+    d.write("(x^2-1)/(x-1)=2\n0=1\nx=1\nx^0.5=2");
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(2.0);
     let id = d.app.note().unwrap().id;
@@ -515,7 +516,7 @@ fn typed_derivations_are_checked_after_a_restart() {
     assert_eq!(states.len(), 4);
     assert_eq!(states[0], Some(LineState::Premise));
     assert_eq!(states[1], Some(LineState::Proven));
-    assert!(matches!(states[2], Some(LineState::Wrong { .. })));
+    assert_eq!(states[2], Some(LineState::Wrong { counterexample: Rational::from_int(1) }));
     assert!(matches!(states[3], Some(LineState::Unsupported(_))));
     // What drawing gets is the same recomputed state.
     let runs = smartnotes::words::runs(&app.scene.text, &text, size, &look, ticks, w, false);
