@@ -459,21 +459,39 @@ fn judge(
         return Err(StepError::UnsupportedStats);
     };
     if matches!(statistic, StatKind::LowerFence | StatKind::UpperFence) {
-        if let Some(claimed) = fence_multiplier(links) {
-            let wanted = if statistic == StatKind::LowerFence {
-                three_halves().negated().ok_or(StepError::Overflow)?
-            } else {
-                three_halves()
-            };
-            if claimed != wanted {
-                return Ok(StatsCheck::Wrong {
-                    evidence: StatsEvidence::FenceMultiplier {
-                        statistic,
-                        expected: wanted,
-                        claimed,
-                        fence: expected,
-                    },
-                });
+        // The multiple matters only when the spread is nonzero: with
+        // `IQR = 0` every multiple names the same fence, so the value
+        // alone decides below. A wrong multiple is red only when it is
+        // derived exactly from the parsed expression and that link's
+        // value differs from the exact fence.
+        if let Some(spread) = summary.iqr {
+            if !spread.is_zero() {
+                let (base, wanted) = match statistic {
+                    StatKind::LowerFence => (
+                        summary.q1.ok_or(StepError::UnsupportedStats)?,
+                        three_halves().negated().ok_or(StepError::Overflow)?,
+                    ),
+                    _ => (
+                        summary.q3.ok_or(StepError::UnsupportedStats)?,
+                        three_halves(),
+                    ),
+                };
+                for link in links {
+                    if let Some(claimed) = fence_coefficient(link, &summary, base) {
+                        if claimed != wanted
+                            && evaluate_link(link, &summary).is_some_and(|value| value != expected)
+                        {
+                            return Ok(StatsCheck::Wrong {
+                                evidence: StatsEvidence::FenceMultiplier {
+                                    statistic,
+                                    expected: wanted,
+                                    claimed,
+                                    fence: expected,
+                                },
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -576,54 +594,137 @@ fn word_at(chars: &[char], at: usize, token: &str) -> bool {
     after >= chars.len() || !chars[after].is_ascii_alphanumeric()
 }
 
-/// The signed multiple of `IQR` a fence chain uses, read from the first
-/// link that mentions `IQR`. A bare `IQR` term has multiple one; the sign
-/// is the sign of its term. None when no link mentions `IQR`, or the one
-/// that does cannot be read as a single coefficient.
-fn fence_multiplier(links: &[String]) -> Option<Rational> {
-    for link in links {
-        let chars: Vec<char> = link.chars().collect();
-        let Some(start) = (0..chars.len()).find(|&at| word_at(&chars, at, "iqr")) else {
-            continue;
-        };
-        let mut end = start;
-        while end > 0 && (chars[end - 1].is_whitespace() || matches!(chars[end - 1], '*' | '(')) {
-            end -= 1;
-        }
-        if end > 0 && (chars[end - 1].is_ascii_digit() || chars[end - 1] == '.') {
-            let mut begin = end;
-            while begin > 0
-                && (chars[begin - 1].is_ascii_digit() || matches!(chars[begin - 1], '.' | '/'))
-            {
-                begin -= 1;
-            }
-            // A coefficient buried in a product is not one written
-            // multiple; leave the claim grey on this basis.
-            let mut before = begin;
-            while before > 0 && chars[before - 1].is_whitespace() {
-                before -= 1;
-            }
-            if before > 0 && chars[before - 1] == '*' {
-                return None;
-            }
-            let text: String = chars[begin..end].iter().collect();
-            if !text.chars().any(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            let magnitude = parse(&text).ok()?.constant()?;
-            let negative = before > 0 && chars[before - 1] == '-';
-            return Some(if negative {
-                magnitude.negated()?
-            } else {
-                magnitude
-            });
-        }
-        let negative = end > 0 && chars[end - 1] == '-';
-        return Some(if negative {
-            Rational::from_int(-1)
-        } else {
-            Rational::ONE
-        });
+/// The exact multiple of `IQR` in one fence link, derived from the
+/// parsed expression. `IQR` is held as a symbol (the parser's `x`) while
+/// `Q1` and `Q3` take their exact values, so the link must reduce to one
+/// exact linear form whose constant term is the fence base (`Q1` or
+/// `Q3`). None when the link does not mention `IQR`, or cannot be reduced
+/// exactly; such a link never earns a fence-multiple verdict.
+fn fence_coefficient(link: &str, summary: &Summary, base: Rational) -> Option<Rational> {
+    let chars: Vec<char> = link.chars().collect();
+    if !(0..chars.len()).any(|at| word_at(&chars, at, "iqr")) {
+        return None;
     }
-    None
+    // A written `x` would be read as the symbol, so refuse it here; the
+    // value check below still judges the link on its own terms.
+    if chars.iter().any(|c| c.eq_ignore_ascii_case(&'x')) {
+        return None;
+    }
+    let substituted = substitute_symbol(&chars, summary)?;
+    let expr = parse(&substituted).ok()?;
+    if has_zero_pow_zero(&expr) {
+        return None;
+    }
+    let form = linear_form(&expr)?;
+    (form.constant == base).then_some(form.coeff)
+}
+
+/// Replaces `IQR` with the symbol `x` and `Q1`/`Q3` with their exact
+/// values. None when a token has no exact value in this data.
+fn substitute_symbol(chars: &[char], summary: &Summary) -> Option<String> {
+    let mut out = String::new();
+    let mut at = 0;
+    while at < chars.len() {
+        if word_at(chars, at, "iqr") {
+            summary.iqr?;
+            out.push('x');
+            at += 3;
+            continue;
+        }
+        if let Some((token, value)) = token_value(chars, at, summary) {
+            out.push_str(&format!("({}/{})", value.numer(), value.denom()));
+            at += token;
+            continue;
+        }
+        if find_token(chars, at).is_some() {
+            return None;
+        }
+        out.push(chars[at]);
+        at += 1;
+    }
+    Some(out)
+}
+
+/// An exact linear form `coeff * x + constant` over the rationals.
+struct Linear {
+    coeff: Rational,
+    constant: Rational,
+}
+
+impl Linear {
+    fn constant(value: Rational) -> Self {
+        Linear {
+            coeff: Rational::ZERO,
+            constant: value,
+        }
+    }
+
+    fn scaled(self, by: Rational) -> Option<Self> {
+        Some(Linear {
+            coeff: self.coeff.times(by)?,
+            constant: self.constant.times(by)?,
+        })
+    }
+}
+
+/// Reduces one parsed expression to an exact linear form in `x`, or None
+/// when it is not linear in `x` over the rationals. Only arithmetic on
+/// numbers and `x` is reduced; anything else stays grey on this basis.
+fn linear_form(expr: &Expr) -> Option<Linear> {
+    match expr {
+        Expr::Number(value) => Some(Linear::constant(*value)),
+        Expr::X => Some(Linear {
+            coeff: Rational::ONE,
+            constant: Rational::ZERO,
+        }),
+        Expr::Neg(inner) => {
+            let form = linear_form(inner)?;
+            Some(Linear {
+                coeff: form.coeff.negated()?,
+                constant: form.constant.negated()?,
+            })
+        }
+        Expr::Add(a, b) => {
+            let (left, right) = (linear_form(a)?, linear_form(b)?);
+            Some(Linear {
+                coeff: left.coeff.plus(right.coeff)?,
+                constant: left.constant.plus(right.constant)?,
+            })
+        }
+        Expr::Sub(a, b) => {
+            let (left, right) = (linear_form(a)?, linear_form(b)?);
+            Some(Linear {
+                coeff: left.coeff.minus(right.coeff)?,
+                constant: left.constant.minus(right.constant)?,
+            })
+        }
+        Expr::Mul(a, b) => {
+            let (left, right) = (linear_form(a)?, linear_form(b)?);
+            if left.coeff.is_zero() {
+                right.scaled(left.constant)
+            } else if right.coeff.is_zero() {
+                left.scaled(right.constant)
+            } else {
+                None
+            }
+        }
+        Expr::Div(a, b) => {
+            let (left, right) = (linear_form(a)?, linear_form(b)?);
+            if !right.coeff.is_zero() || right.constant.is_zero() {
+                return None;
+            }
+            left.scaled(Rational::ONE.over(right.constant)?)
+        }
+        Expr::Pow(base, by) => {
+            let form = linear_form(base)?;
+            if *by == 1 {
+                Some(form)
+            } else if form.coeff.is_zero() {
+                Some(Linear::constant(form.constant.pow(*by)?))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }

@@ -560,7 +560,8 @@ overlong (more than 512 values) list leaves every scoped claim grey, and
 a list never crosses a box or question. Editing the list recomputes only
 its dependents. Every element and every link of the value chain is
 bounded exact arithmetic in the shared parser grammar (fractions,
-decimals, `+ - * /` and integer powers); a variable, an `≈` link, another
+decimals, percentages, `+ - * /`, integer powers and implicit
+multiplication); a variable, an `≈` link, another
 relation, or `0^0` anywhere in the list makes the claim grey. In a chain,
 `Q1`, `Q3` and `IQR` tokens stand for their exact values from the same
 list, so `IQR = Q3 - Q1 = 4` and `upper fence = Q3 + 1.5*IQR = 25/2` are

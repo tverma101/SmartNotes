@@ -3472,6 +3472,70 @@ fn stats_wrong_fence_multiplier_is_red() {
             fence: Rational::new(-7, 2).unwrap(),
         }
     );
+    // The reported multiple is the coefficient of the parsed expression,
+    // wherever it is written.
+    assert_eq!(
+        stats_value("upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR*2 = 29/2"),
+        StatsEvidence::FenceMultiplier {
+            statistic: StatKind::UpperFence,
+            expected: Rational::new(3, 2).unwrap(),
+            claimed: Rational::from_int(2),
+            fence: Rational::new(25, 2).unwrap(),
+        }
+    );
+    assert_eq!(
+        stats_value("upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + (-1.5)*IQR = 1/2"),
+        StatsEvidence::FenceMultiplier {
+            statistic: StatKind::UpperFence,
+            expected: Rational::new(3, 2).unwrap(),
+            claimed: Rational::new(-3, 2).unwrap(),
+            fence: Rational::new(25, 2).unwrap(),
+        }
+    );
+}
+
+#[test]
+fn stats_fence_spellings_of_the_right_multiple_are_green() {
+    // Every exact spelling of the signed 3/2 multiple is the fence.
+    for line in [
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR + IQR/2 = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR*1.5 = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR*3/2 = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + (1.5)*IQR = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + (3/2)*IQR = 25/2",
+        "upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 - -1.5*IQR = 25/2",
+        "lower fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q1 + IQR*(-1.5) = -7/2",
+    ] {
+        assert_eq!(stats_claim(line), Ok(StatsCheck::Right), "{line}");
+    }
+    // With IQR = 0 the multiple does not change the fence value.
+    for line in [
+        "upper fence of [5, 5, 5, 5] = Q3 + IQR = 5",
+        "upper fence of [5, 5, 5, 5] = Q3 + 2*IQR = 5",
+        "lower fence of [5, 5, 5, 5] = Q1 - IQR = 5",
+    ] {
+        assert_eq!(stats_claim(line), Ok(StatsCheck::Right), "{line}");
+    }
+}
+
+#[test]
+fn stats_data_size_boundary_and_shared_grammar() {
+    let ones = |count: usize| {
+        format!(
+            "mean of [{}] = 1",
+            vec!["1"; count].join(", ")
+        )
+    };
+    assert_eq!(stats_claim(&ones(512)), Ok(StatsCheck::Right));
+    assert_eq!(stats_claim(&ones(513)), Err(StepError::StatsForm));
+    // Percentages and implicit multiplication are exact shared grammar.
+    for line in [
+        "mean of [50%, 2] = 5/4",
+        "mean of [1, 2, 3] = 200%",
+        "mean of [2(3), 0] = 3",
+    ] {
+        assert_eq!(stats_claim(line), Ok(StatsCheck::Right), "{line}");
+    }
 }
 
 #[test]
