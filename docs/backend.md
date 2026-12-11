@@ -43,9 +43,10 @@ Opt in with these environment variables:
   `\cdot`/`\times`, `\div`, `\le`/`\leq`, `\ge`/`\geq`, `\ne`/`\neq`, `\pi`
   and `\left`/`\right` brackets are translated exactly. An unknown command,
   a stray or unbalanced brace, or a command without an explicit argument
-  refuses the whole line, which stays grey. The shell only declares the
-  format; `core` performs the one shared translation, so shells cannot read
-  the same transcript differently. Any other value disables the reader.
+  refuses the whole line, which stays grey. The transport declares the
+  format once and `core` translates every line in the batch with it; a reply
+  row carries no notation of its own, so shells cannot read the same transcript
+  differently. Any other value disables the reader.
 
 No weights are bundled. The reader is your own local program and model;
 this pilot only wires it to generated and handwritten lines so its output

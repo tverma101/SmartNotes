@@ -709,8 +709,17 @@ pub struct App {
     read: crate::read::Scheduler,
     read_cache: crate::reader::Cache,
     reader_queue: VecDeque<crate::read::Job>,
-    reader_flight: Option<(u64, Option<crate::read::Job>, Vec<bool>)>,
+    reader_flight: Option<ReaderFlight>,
     reader_serial: u64,
+}
+
+/// One batch handed to a shell transport, with the one notation its reader
+/// declared when it was taken. Every reply row is translated with it.
+struct ReaderFlight {
+    id: u64,
+    job: Option<crate::read::Job>,
+    missing: Vec<bool>,
+    format: crate::reader::TextFormat,
 }
 
 fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<CheckState> {
@@ -1214,17 +1223,22 @@ impl App {
                 self.read.retry_question(&job);
             }
         }
-        if let Some((_, job, _)) = &mut self.reader_flight {
-            if let Some(job) = job.take().filter(|_| retry) {
+        if let Some(flight) = &mut self.reader_flight {
+            if let Some(job) = flight.job.take().filter(|_| retry) {
                 self.read.retry_question(&job);
             }
         }
     }
 
-    /// Takes one settled question for a reader outside core, if any is
-    /// waiting. One batch is out at a time; the shell calls again after
-    /// finishing it. Queued and in-flight work never schedules a wake.
+    /// Takes one settled question for a caller that answers with exact-format
+    /// transcripts. A shell transport goes through `pump_reader`, which uses
+    /// the one format its sink declares. Queued and in-flight work never
+    /// schedules a wake.
     pub fn take_reader_batch(&mut self) -> Option<crate::reader::Batch> {
+        self.take_reader_batch_in(crate::reader::TextFormat::Exact)
+    }
+
+    fn take_reader_batch_in(&mut self, format: crate::reader::TextFormat) -> Option<crate::reader::Batch> {
         self.reader_seen = true;
         let current = match self.screen {
             Screen::Note(i) => Some(self.notes[i].id),
@@ -1267,7 +1281,7 @@ impl App {
             let missing: Vec<bool> = lines.iter().map(|l| l.is_none()).collect();
             self.reader_serial = self.reader_serial.wrapping_add(1);
             let id = self.reader_serial;
-            self.reader_flight = Some((id, Some(job), missing));
+            self.reader_flight = Some(ReaderFlight { id, job: Some(job), missing, format });
             return Some(crate::reader::Batch { id, lines });
         }
     }
@@ -1276,7 +1290,8 @@ impl App {
     /// A refused batch is retired as unsure so the next one can be taken;
     /// the transport never chooses a verdict, only whether it can accept work.
     pub fn pump_reader(&mut self, sink: &dyn crate::reader::BatchSink) {
-        while let Some(batch) = self.take_reader_batch() {
+        let format = sink.format();
+        while let Some(batch) = self.take_reader_batch_in(format) {
             let id = batch.id;
             if sink.send(batch) {
                 break;
@@ -1289,10 +1304,10 @@ impl App {
     /// on exactly the ink it was taken for, can mark lines, and core's
     /// checker decides every verdict from the transcripts.
     pub fn finish_reader_batch(&mut self, id: u64, mut reads: Vec<crate::reader::Read>) -> bool {
-        if self.reader_flight.as_ref().is_none_or(|(f, _, _)| *f != id) {
+        if self.reader_flight.as_ref().is_none_or(|flight| flight.id != id) {
             return false;
         }
-        let (_, job, missing) = self.reader_flight.take().expect("the batch in flight");
+        let ReaderFlight { job, missing, format, .. } = self.reader_flight.take().expect("the batch in flight");
         let Some(job) = job else { return false };
         if reads.len() != missing.len() {
             reads = vec![crate::reader::Read::unsure(); missing.len()];
@@ -1303,7 +1318,7 @@ impl App {
                 }
             }
         }
-        let crate::reader::Outcome { states, texts } = crate::reader::outcome_from_reads(&reads);
+        let crate::reader::Outcome { states, texts } = crate::reader::outcome_from_reads(&reads, format);
         if self.apply_read(&job, states) {
             if let Screen::Note(i) = self.screen {
                 self.notes[i].line_texts.insert(job.question, texts);

@@ -42,23 +42,16 @@ pub struct Read {
     pub text: Option<String>,
     pub confidence: Confidence,
     pub unreadable: Option<Span>,
-    /// The notation the reader declared for `text`. Translated by core only.
-    pub format: TextFormat,
 }
 
 impl Read {
-    /// A confident line already in checker notation.
+    /// A confident line, in the notation its transport declared.
     pub fn sure(text: impl Into<String>) -> Self {
-        Self::sure_in(TextFormat::Exact, text)
-    }
-
-    /// A confident line in the notation its reader declared.
-    pub fn sure_in(format: TextFormat, text: impl Into<String>) -> Self {
-        Read { text: Some(text.into()), confidence: Confidence::Sure, unreadable: None, format }
+        Read { text: Some(text.into()), confidence: Confidence::Sure, unreadable: None }
     }
 
     pub fn unsure() -> Self {
-        Read { text: None, confidence: Confidence::Unsure, unreadable: None, format: TextFormat::Exact }
+        Read { text: None, confidence: Confidence::Unsure, unreadable: None }
     }
 }
 
@@ -170,6 +163,13 @@ pub struct Batch {
 /// false answer means this transport cannot take the batch now, and core
 /// retires it as unsure instead of wedging the read loop.
 pub trait BatchSink {
+    /// The notation this transport's reader emits for every line. A
+    /// transport declares one format for its lifetime; core alone translates
+    /// it, so no row can carry a competing declaration.
+    fn format(&self) -> TextFormat {
+        TextFormat::Exact
+    }
+
     fn send(&self, batch: Batch) -> bool;
 }
 
@@ -240,18 +240,17 @@ impl Cache {
             let entry = self.entry((note.id, q));
             entry.ready(version, format);
             let mut texts = Vec::new();
-            let mut formats = Vec::new();
             for input in inputs.iter() {
                 let Ok(input) = input else { break };
                 let read = entry.read(input, reader, &mut reads);
-                formats.push(read.format);
-                let Some(text) = transcript(&read) else { break };
+                let Some(text) = transcript(&read, format) else { break };
                 texts.push(text);
             }
-            // The proof depends only on the exact ordered transcripts, their
-            // declared formats, and the reader, transcript and checker
-            // versions: the same ink under another format is another proof.
-            let key = proof_key(note.id, q, version, &formats, &texts);
+            // The proof depends only on the exact ordered transcripts, the
+            // reader's one declared format, and the reader, transcript and
+            // checker versions: the same ink under another format is another
+            // proof.
+            let key = proof_key(note.id, q, version, format, &texts);
             if let Some(states) = entry.proofs.get(&key) {
                 (states.clone(), texts)
             } else {
@@ -302,10 +301,9 @@ impl Entry {
             return read.clone();
         }
         *misses += 1;
-        // The reader's declaration governs its lines; a reader cannot claim a
-        // different notation per line.
-        let mut read = reader.read(input);
-        read.format = self.format;
+        // The reader's one declaration governs every line; a read carries
+        // text and confidence only.
+        let read = reader.read(input);
         if self.reads.len() >= MAX_READS {
             if let Some(old) = self.read_order.pop_front() {
                 self.reads.remove(&old);
@@ -354,8 +352,8 @@ fn states_for_texts(texts: &[String], count: usize) -> Vec<LineState> {
 /// The outcome for reads returned from outside core. Only confident
 /// transcripts reach the checker; the first unsure row ends the prefix and
 /// every row after it stays grey.
-pub(crate) fn outcome_from_reads(reads: &[Read]) -> Outcome {
-    let texts: Vec<String> = reads.iter().map_while(transcript).collect();
+pub(crate) fn outcome_from_reads(reads: &[Read], format: TextFormat) -> Outcome {
+    let texts: Vec<String> = reads.iter().map_while(|read| transcript(read, format)).collect();
     let states = states_for_texts(&texts, reads.len());
     Outcome { states, texts }
 }
@@ -380,20 +378,17 @@ fn question_lines(note: &Note, q: usize) -> (Vec<&Item>, Vec<Group>) {
     (strokes, groups)
 }
 
-fn proof_key(note: Id, q: usize, reader: u32, formats: &[TextFormat], texts: &[String]) -> u64 {
+fn proof_key(note: Id, q: usize, reader: u32, format: TextFormat, texts: &[String]) -> u64 {
     let mut h = FNV_OFFSET;
     put(&mut h, note);
     put(&mut h, q as u64);
     put(&mut h, reader as u64);
     put(&mut h, TRANSCRIPT_VERSION);
     put(&mut h, CHECKER_VERSION);
-    put(&mut h, formats.len() as u64);
-    for format in formats {
-        put(&mut h, match format {
-            TextFormat::Exact => 1,
-            TextFormat::Latex => 2,
-        });
-    }
+    put(&mut h, match format {
+        TextFormat::Exact => 1,
+        TextFormat::Latex => 2,
+    });
     for text in texts {
         put(&mut h, text.len() as u64);
         for byte in text.bytes() {
@@ -411,11 +406,11 @@ fn put(h: &mut u64, v: u64) {
 /// The checker input a reader's line means, if any. Unsure, malformed and
 /// partially unreadable reads have none, and a line its declared format
 /// cannot translate exactly has none either. A refusal is grey, never a guess.
-pub fn transcript(read: &Read) -> Option<String> {
+pub fn transcript(read: &Read, format: TextFormat) -> Option<String> {
     if read.confidence != Confidence::Sure || read.unreadable.is_some() {
         return None;
     }
-    canonical(read.format, read.text.as_deref()?)
+    canonical(format, read.text.as_deref()?)
 }
 
 #[cfg(test)]
@@ -658,15 +653,15 @@ mod tests {
 
     #[test]
     fn a_transport_read_is_translated_by_its_declared_format() {
-        let reads = [Read::sure_in(TextFormat::Latex, "\\frac{1}{2}=0.5"), Read::sure_in(TextFormat::Latex, "0.5=50%")];
-        let outcome = outcome_from_reads(&reads);
+        let reads = [Read::sure("\\frac{1}{2}=0.5"), Read::sure("0.5=50%")];
+        let outcome = outcome_from_reads(&reads, TextFormat::Latex);
         assert_eq!(outcome.texts, ["(1)/(2)=0.5", "0.5=50%"]);
         assert_eq!(outcome.states, [LineState::Premise, LineState::Proven]);
 
         // A line the declared format cannot translate exactly is refused,
         // and the lines after it stay grey.
-        let reads = [Read::sure_in(TextFormat::Latex, "\\frac12=0.5"), Read::sure_in(TextFormat::Latex, "0.5=50%")];
-        let outcome = outcome_from_reads(&reads);
+        let reads = [Read::sure("\\frac12=0.5"), Read::sure("0.5=50%")];
+        let outcome = outcome_from_reads(&reads, TextFormat::Latex);
         assert_eq!(outcome.states[0], LineState::Unsupported(StepError::Unreadable));
         assert_eq!(outcome.states[1], LineState::Unsupported(StepError::NoContext));
         assert!(outcome.texts.is_empty());

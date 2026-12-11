@@ -21,11 +21,11 @@ fn format_from_env() -> Option<TextFormat> {
 }
 
 /// Decodes one untrusted reply row, failing closed unless every confidence
-/// requirement is present and exact. The row keeps the declared format and
-/// its text exactly as read; core translates it, so no shell can interpret
-/// the same transcript differently.
+/// requirement is present and exact. The row keeps its text exactly as read;
+/// the transport declares one format and core translates it, so no shell can
+/// interpret the same transcript differently.
 #[cfg(any(unix, test))]
-fn decode_row(row: &Value, format: TextFormat) -> Read {
+fn decode_row(row: &Value) -> Read {
     let confident = row.get("status").and_then(Value::as_str) == Some("ok")
         && row.get("symbol_confidence_available").and_then(Value::as_bool) == Some(true)
         && row.get("uncertain_spans").and_then(Value::as_array).is_some_and(|spans| spans.is_empty());
@@ -40,7 +40,7 @@ fn decode_row(row: &Value, format: TextFormat) -> Read {
     if text.is_empty() {
         return Read::unsure();
     }
-    Read::sure_in(format, text)
+    Read::sure(text)
 }
 
 #[cfg(unix)]
@@ -70,6 +70,7 @@ mod imp {
         requests: Option<SyncSender<Batch>>,
         stop: Arc<AtomicBool>,
         thread: Option<thread::JoinHandle<()>>,
+        format: TextFormat,
     }
 
     pub(super) fn config() -> Option<(PathBuf, Option<PathBuf>, TextFormat)> {
@@ -97,7 +98,7 @@ mod imp {
             let (requests, jobs) = sync_channel(1);
             let supervisor_stop = stop.clone();
             let thread = thread::Builder::new().name("smartnotes-reader".into()).spawn(move || supervise(command, script, format, jobs, proxy, supervisor_stop)).ok()?;
-            Some(Local { requests: Some(requests), stop, thread: Some(thread) })
+            Some(Local { requests: Some(requests), stop, thread: Some(thread), format })
         }
 
         pub(crate) fn send(&self, batch: Batch) -> bool {
@@ -106,6 +107,10 @@ mod imp {
     }
 
     impl smartnotes::reader::BatchSink for Local {
+        fn format(&self) -> TextFormat {
+            self.format
+        }
+
         fn send(&self, batch: Batch) -> bool {
             Local::send(self, batch)
         }
@@ -230,8 +235,8 @@ mod imp {
                 }
                 let mut stop = false;
                 for ((row, _), result) in jobs.iter().zip(results) {
-                    let read = decode_row(result, self.format);
-                    stop |= transcript(&read).is_none();
+                    let read = decode_row(result);
+                    stop |= transcript(&read, self.format).is_none();
                     reads[*row] = read;
                 }
                 if stop || incomplete {
@@ -381,46 +386,42 @@ mod tests {
 
     #[test]
     fn a_confident_row_with_empty_span_evidence_is_text() {
-        let read = decode_row(&row("2x+6=14"), TextFormat::Exact);
+        let read = decode_row(&row("2x+6=14"));
         assert_eq!(read.confidence, Confidence::Sure);
         assert_eq!(read.text.as_deref(), Some("2x+6=14"));
     }
 
     #[test]
-    fn the_row_keeps_its_text_and_declared_format_for_core() {
+    fn the_row_keeps_its_text_for_core() {
         use smartnotes::reader::transcript;
-        let read = decode_row(&row("x^{2}=4"), TextFormat::Latex);
+        let read = decode_row(&row("x^{2}=4"));
         assert_eq!(read.text.as_deref(), Some("x^{2}=4"), "the shell does not rewrite text");
-        assert_eq!(read.format, TextFormat::Latex);
-        assert_eq!(transcript(&read).as_deref(), Some("x^(2)=4"));
+        assert_eq!(transcript(&read, TextFormat::Latex).as_deref(), Some("x^(2)=4"));
         // The exact format does not translate: the same words reach the
         // checker untouched, which then refuses the braced form.
-        let exact = decode_row(&row("x^{2}=4"), TextFormat::Exact);
-        assert_eq!(transcript(&exact).as_deref(), Some("x^{2}=4"));
+        assert_eq!(transcript(&read, TextFormat::Exact).as_deref(), Some("x^{2}=4"));
     }
 
     #[test]
     fn digit_spacing_is_declared_and_checked_by_core() {
         use smartnotes::reader::transcript;
-        let latex = decode_row(&row("2 x + 6 = 1 4"), TextFormat::Latex);
-        let exact = decode_row(&row("2 x + 6 = 1 4"), TextFormat::Exact);
-        assert_eq!(latex.text.as_deref(), Some("2 x + 6 = 1 4"));
-        assert_eq!(transcript(&latex).as_deref(), Some("2 x + 6 = 14"));
-        assert_eq!(transcript(&exact).as_deref(), Some("2 x + 6 = 1 4"));
+        let read = decode_row(&row("2 x + 6 = 1 4"));
+        assert_eq!(read.text.as_deref(), Some("2 x + 6 = 1 4"));
+        assert_eq!(transcript(&read, TextFormat::Latex).as_deref(), Some("2 x + 6 = 14"));
+        assert_eq!(transcript(&read, TextFormat::Exact).as_deref(), Some("2 x + 6 = 1 4"));
         let padded = format!("{}x=4{}", " ".repeat(600), " ".repeat(600));
-        assert_eq!(decode_row(&row(&padded), TextFormat::Exact), Read::unsure());
-        assert_eq!(decode_row(&row(&padded), TextFormat::Latex), Read::unsure());
+        assert_eq!(decode_row(&row(&padded)), Read::unsure());
     }
 
     #[test]
     fn missing_or_weak_confidence_is_unsure() {
         let mut missing = row("x=4");
         missing.as_object_mut().unwrap().remove("symbol_confidence_available");
-        assert_eq!(decode_row(&missing, TextFormat::Exact), Read::unsure());
+        assert_eq!(decode_row(&missing), Read::unsure());
         for confidence in [json!(false), json!(null), json!("yes")] {
             let mut value = row("x=4");
             value["symbol_confidence_available"] = confidence;
-            assert_eq!(decode_row(&value, TextFormat::Exact), Read::unsure());
+            assert_eq!(decode_row(&value), Read::unsure());
         }
     }
 
@@ -451,7 +452,7 @@ mod tests {
             row(&long),
             json!(null),
         ] {
-            assert_eq!(decode_row(&value, TextFormat::Exact), Read::unsure());
+            assert_eq!(decode_row(&value), Read::unsure());
         }
     }
 
@@ -570,7 +571,7 @@ mod tests {
         let pending = app.take_reader_batch().expect("one settled question");
         assert_eq!(pending.lines.len(), expected.len());
         let reads = worker.read_batch(&pending, &AtomicBool::new(false)).expect("the local reader responded");
-        let seen: Vec<_> = reads.iter().map(|r| transcript(r).map(|s| s.chars().filter(|c| !c.is_whitespace()).collect::<String>())).collect();
+        let seen: Vec<_> = reads.iter().map(|r| transcript(r, format).map(|s| s.chars().filter(|c| !c.is_whitespace()).collect::<String>())).collect();
         let wanted = expected.map(|s| Some(s.to_owned()));
         assert_eq!(seen[..3], wanted[..3]);
         assert!(seen[3].as_deref().is_none_or(|s| s == "4"));
