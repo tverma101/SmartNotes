@@ -3348,7 +3348,10 @@ fn a_grip_never_touches_another_box() {
             }
         }
     }
+    std::fs::remove_dir_all(&dir).unwrap();
     // A generously spaced sheet still shows its grips.
+    let dir = folder("grip-clear-sheet");
+    std::fs::create_dir_all(&dir).unwrap();
     let sheet = smartnotes::print::page(
         &[
             smartnotes::print::print(65., 200., 24., "1. Solve x + 2 = 3"),
@@ -3356,7 +3359,8 @@ fn a_grip_never_touches_another_box() {
         ],
         &[],
     );
-    let d = import_generated(&dir, 1000, &sheet, true);
+    let mut d = import_generated(&dir, 1000, &sheet, true);
+    d.wait(0.5);
     let n = d.app.note().unwrap();
     let q1 = n.alive().next().unwrap();
     assert!(smartnotes::room::grow_handle(n, q1).is_some(), "{grips} sample grips");
