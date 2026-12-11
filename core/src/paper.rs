@@ -176,6 +176,7 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, text: &str, size: f32, look: &Look,
                 | LineState::Improper { .. }
                 | LineState::Area
                 | LineState::Series { .. }
+                | LineState::Discrete
                 | LineState::Given
                 | LineState::Probability
                 | LineState::Stats => icon(l, CHECK, cx, cy, size * 0.04, mix(OK, paper, 0.1)),

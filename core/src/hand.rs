@@ -86,6 +86,11 @@ fn curve(p: &[[f32; 2]], seed: &mut u32) -> Vec<[f32; 2]> {
     out
 }
 
+/// How many strokes `write` would make for `s`, without making them.
+pub fn stroke_count(s: &str) -> usize {
+    s.chars().map(|c| glyph(c).1.len()).sum()
+}
+
 /// Writes `s` with its baseline at `y`, letters `size` tall. Returns, per
 /// character, its strokes.
 pub fn write(s: &str, x: f32, y: f32, size: f32, seed: u32) -> Vec<(char, Vec<Vec<Point>>)> {
