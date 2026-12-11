@@ -246,9 +246,9 @@ impl Expr {
         self.contains_sqrt() || self.contains_log() || self.contains_written_exponent()
     }
 
-    /// A written division or a zero/negative power of a variable excludes
-    /// points that the special solver does not model. It refuses instead of
-    /// dropping those exclusions.
+    /// A written division, or a nonpositive power whose base is not a proven
+    /// nonzero constant, excludes points that the special solver does not
+    /// model. It refuses instead of dropping those exclusions.
     fn has_hidden_domain(&self) -> bool {
         match self {
             Expr::Number(_) | Expr::X => false,
@@ -263,7 +263,8 @@ impl Expr {
                     || b.has_hidden_domain()
             }
             Expr::Pow(base, by) => {
-                (*by <= 0 && base.constant().is_none()) || base.has_hidden_domain()
+                (*by <= 0 && !base.constant().is_some_and(|value| !value.is_zero()))
+                    || base.has_hidden_domain()
             }
             Expr::Log { base, arg } => base.has_hidden_domain() || arg.has_hidden_domain(),
         }
@@ -2128,10 +2129,10 @@ impl Parser {
             Err(ParseError::NonIntegerPower) => {
                 self.at = start;
                 self.space();
-                if !matches!(self.peek(), Some('x') | Some('(')) {
-                    return Err(ParseError::NonIntegerPower);
-                }
-                let exponent = self.expr()?;
+                let exponent = match self.peek() {
+                    Some('x' | '(') => self.primary()?,
+                    _ => return Err(ParseError::NonIntegerPower),
+                };
                 if exponent.constant().is_some() {
                     return Err(ParseError::NonIntegerPower);
                 }
@@ -2629,6 +2630,24 @@ mod tests {
         assert!(matches!(check_step("(-2)^x=4", "x=2"), Step::Unsupported(_)));
         assert!(matches!(check_step("2^(x^2)=4", "x=2"), Step::Unsupported(_)));
         assert!(matches!(check_step("2^(x^0)=2", "0=0"), Step::Unsupported(_)));
+    }
+
+    #[test]
+    fn exponential_syntax_does_not_pull_outer_terms_into_the_exponent() {
+        assert!(matches!(check_step("2^x+1=8", "x=2"), Step::Unsupported(_)));
+        assert!(matches!(check_step("2^(x+1)+1=8", "x=3/2"), Step::Unsupported(_)));
+        assert!(matches!(check_step("2^x-1=3", "x=2"), Step::Unsupported(_)));
+        assert!(matches!(check_step("2^x/2=2", "x=2"), Step::Unsupported(_)));
+        assert_eq!(check_step("2^(x+1)=8", "x=2"), Step::Right);
+        assert_eq!(check_step("2^x=8", "x=3"), Step::Right);
+    }
+
+    #[test]
+    fn special_equations_do_not_treat_zero_to_zero_as_one() {
+        assert!(matches!(check_step("sqrt(0^0)=x", "x=1"), Step::Unsupported(_)));
+        assert!(matches!(check_step("2^(x+0^0)=8", "x=2"), Step::Unsupported(_)));
+        assert!(matches!(check_step("log_2(0^0)=0", "0=0"), Step::Unsupported(_)));
+        assert_eq!(check_step("sqrt(2^0)=x", "x=1"), Step::Right);
     }
 
     #[test]

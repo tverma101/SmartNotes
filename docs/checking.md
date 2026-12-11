@@ -51,8 +51,11 @@ with linear or constant radicands; squaring is followed by an exact domain and
 sign check, so an extraneous root such as `x = 0` in `sqrt(x+1) = x-1` is
 removed. Written exponents must have a positive constant base other than 1 and
 a linear exponent; `2^x = 8` and `4^x = 8` are exact, while `2^x = 3` stays
-grey. A logarithm must have a positive constant base other than 1 and a linear
-or quadratic argument; its domain is checked at every candidate root, so
+grey. A compound exponent is written in parentheses, as in `2^(x+1)`;
+arithmetic outside the parentheses is not parsed as part of the exponent,
+and layouts outside the bounded solver stay grey. A logarithm must have a
+positive constant base other than 1 and a linear or quadratic argument; its
+domain is checked at every candidate root, so
 `log_2(x) = log_2(x^2)` keeps only `x = 1`. Irrational values, negative or
 undefined domains, written divisions or zero powers of a variable, nested or
 arithmetic radicals, variable bases, and any other shape are refused rather
