@@ -146,6 +146,26 @@ pub enum TrigCheck {
     Wrong { evidence: TrigEvidence },
 }
 
+/// Exact evidence that a unit claim is false. The strings are canonical
+/// quantities in base units, so the evidence carries the dimension and value
+/// without turning either into a decimal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnitEvidence {
+    /// Both sides have the same dimensions but different exact values.
+    Values { actual: String, claimed: String },
+    /// The two sides have different exact dimensions.
+    Dimensions { actual: String, claimed: String },
+    /// One written side tried to add or subtract incompatible dimensions.
+    Expression { left: String, right: String },
+}
+
+/// The exact verdict for one unit conversion or dimensional arithmetic claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnitCheck {
+    Right,
+    Wrong { evidence: UnitEvidence },
+}
+
 /// Exact values that satisfy one line but not the other. A one-variable line
 /// names `x`; a linear system names every variable in sorted order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +183,8 @@ pub struct Counterexample {
     pub(super) derivative: Option<Box<DerivativeEvidence>>,
     /// Exact evidence for a false trig value or identity claim.
     pub(super) trig: Option<Box<TrigEvidence>>,
+    /// Exact evidence for a false unit conversion or dimensional claim.
+    pub(super) unit: Option<Box<UnitEvidence>>,
 }
 
 impl Counterexample {
@@ -175,6 +197,7 @@ impl Counterexample {
             limit: None,
             derivative: None,
             trig: None,
+            unit: None,
         }
     }
 
@@ -187,6 +210,7 @@ impl Counterexample {
             limit: None,
             derivative: None,
             trig: None,
+            unit: None,
         }
     }
 
@@ -200,6 +224,7 @@ impl Counterexample {
             limit: None,
             derivative: None,
             trig: None,
+            unit: None,
         }
     }
 
@@ -213,6 +238,7 @@ impl Counterexample {
             limit: None,
             derivative: None,
             trig: None,
+            unit: None,
         }
     }
 
@@ -226,6 +252,7 @@ impl Counterexample {
             limit: None,
             derivative: None,
             trig: None,
+            unit: None,
         }
     }
 
@@ -243,6 +270,7 @@ impl Counterexample {
             })),
             derivative: None,
             trig: None,
+            unit: None,
         }
     }
 
@@ -256,6 +284,7 @@ impl Counterexample {
             limit: None,
             derivative: Some(Box::new(evidence)),
             trig: None,
+            unit: None,
         }
     }
 
@@ -269,6 +298,21 @@ impl Counterexample {
             limit: None,
             derivative: None,
             trig: Some(Box::new(evidence)),
+            unit: None,
+        }
+    }
+
+    /// Exact evidence for a false unit conversion or dimensional claim.
+    pub fn unit(evidence: UnitEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+            trig: None,
+            unit: Some(Box::new(evidence)),
         }
     }
 
@@ -310,6 +354,11 @@ impl Counterexample {
     /// Exact evidence for a false trig value or identity claim.
     pub fn trig_evidence(&self) -> Option<&TrigEvidence> {
         self.trig.as_deref()
+    }
+
+    /// Exact evidence for a false unit conversion or dimensional claim.
+    pub fn unit_evidence(&self) -> Option<&UnitEvidence> {
+        self.unit.as_deref()
     }
 }
 
@@ -387,4 +436,8 @@ pub enum StepError {
     /// The claimed exponential or logarithmic side cannot be proven to share
     /// the original function's written domain.
     UnprovenExpLogDomain,
+    /// Unit notation is incomplete or has an unsupported power or operation.
+    UnitForm,
+    /// A unit symbol is unknown, ambiguous or outside the metric allowlist.
+    UnsupportedUnit,
 }

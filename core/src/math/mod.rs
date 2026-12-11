@@ -4,11 +4,12 @@
 //!
 //! The implementation is split by checker lane so each rule family can be
 //! read and tested on its own: `exact` holds numbers and expression values,
-//! `parser` the one grammar every lane shares, `algebra`, `trig`, `limit` and
-//! `derivative` the lane rules, `relation` equation/inequality parsing,
-//! `evidence` the reported reasons, and `check` the lane classification and
-//! dispatch that keeps a line in exactly one lane. Sibling modules reach
-//! each other through this facade; only the public items below leave `math`.
+//! `parser` the one grammar every lane shares, `algebra`, `trig`, `limit`,
+//! `derivative` and `units` the lane rules, `relation` equation/inequality
+//! parsing, `evidence` the reported reasons, and `check` the lane
+//! classification and dispatch that keeps a line in exactly one lane. Sibling
+//! modules reach each other through this facade; only the public items below
+//! leave `math`.
 
 use std::cmp::Ordering;
 
@@ -23,6 +24,7 @@ mod limit;
 mod parser;
 mod relation;
 mod trig;
+mod units;
 
 #[cfg(test)]
 mod tests;
@@ -43,9 +45,10 @@ pub use self::check::{check_step, is_equation, is_identity, is_relation, is_trig
 pub use self::derivative::{derivative_claim, is_derivative};
 pub use self::evidence::{
     Continuity, Counterexample, DerivativeCheck, DerivativeDomain, DerivativeEvidence, LimitClaim,
-    LimitValue, Step, StepError, TrigCheck, TrigEvidence, TrigProof,
+    LimitValue, Step, StepError, TrigCheck, TrigEvidence, TrigProof, UnitCheck, UnitEvidence,
 };
 pub use self::exact::{Algebraic, AngleUnit, Expr, Rational, TrigAngle};
 pub use self::limit::{is_limit, limit_claim};
 pub use self::parser::{parse, ParseError};
 pub use self::trig::trig_claim;
+pub use self::units::{is_unit_claim, unit_claim};
