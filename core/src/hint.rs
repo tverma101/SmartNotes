@@ -4,7 +4,7 @@
 //! become a specific hint. No repair is invented, and an unsolved case falls
 //! back to a generic "check this step".
 
-use crate::math::{check_step, Step};
+use crate::math::{check_step, is_discrete_claim, Step};
 
 const MAX_EDITS: usize = 512;
 
@@ -63,6 +63,11 @@ impl Hint {
 /// Returns a hint only when `previous -> current` is proven wrong. Every
 /// candidate is bounded and deterministic; a specific repair must be proven.
 pub fn hint(previous: &str, current: &str) -> Option<Hint> {
+    // Discrete claims carry their own exact witness and take no repair
+    // hint, exactly as the main card already suppresses them.
+    if is_discrete_claim(previous) || is_discrete_claim(current) {
+        return None;
+    }
     if !matches!(check_step(previous, current), Step::Wrong { .. }) {
         return None;
     }
@@ -239,6 +244,12 @@ mod tests {
         assert_eq!((r.from.as_str(), r.to.as_str()), ("15", "14"));
         let r = repair("2x=8", "x=8");
         assert_eq!((r.from.as_str(), r.to.as_str()), ("8", "4"));
+    }
+
+    #[test]
+    fn discrete_claims_take_no_repair_hint() {
+        assert_eq!(hint("2x+6=14", "C(5,2) = 12"), None);
+        assert_eq!(hint("C(5,2) = 12", "C(5,2) = 10"), None);
     }
 
     #[test]
