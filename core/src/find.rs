@@ -35,37 +35,116 @@ struct Run {
     words: usize,
 }
 
-/// Where the print is, one cell at a time.
-fn ink(page: &Bitmap) -> (Vec<bool>, usize, usize) {
-    let (gw, gh) = ((PAGE_W / CELL).round() as usize, (PAGE_H / CELL).round() as usize);
-    let (w, h) = (page.w as usize, page.h as usize);
-    let light = |i: usize| {
-        let p = &page.rgba[i * 4..i * 4 + 4];
-        let (l, a) = ((p[0] as u32 * 3 + p[1] as u32 * 6 + p[2] as u32) / 10, p[3] as u32);
-        l * a / 255 + 255 - a
-    };
-    // Photos are greyer than white, so print is anything well below the paper.
-    let mut seen = [0u32; 256];
-    (0..w * h).step_by(7).for_each(|i| seen[light(i) as usize] += 1);
-    let (total, mut sum, mut paper) = (seen.iter().sum::<u32>(), 0, 255);
+/// One pixel's luminance, with transparency read as paper showing through.
+fn luminance(page: &Bitmap, i: usize) -> u32 {
+    let p = &page.rgba[i * 4..i * 4 + 4];
+    let (l, a) = ((p[0] as u32 * 3 + p[1] as u32 * 6 + p[2] as u32) / 10, p[3] as u32);
+    l * a / 255 + 255 - a
+}
+
+/// The 90th percentile of a sampled luminance histogram: the level nine
+/// samples in ten sit at or below.
+fn percentile(seen: &[u32; 256]) -> u32 {
+    let (total, mut sum) = (seen.iter().sum::<u32>(), 0);
+    if total == 0 {
+        return 255;
+    }
     for (l, n) in seen.iter().enumerate() {
         sum += n;
         if sum * 10 >= total * 9 {
-            paper = l as u32;
-            break;
+            return l as u32;
         }
     }
-    let dark = paper * 6 / 10;
-    let mut grid = vec![false; gw * gh];
+    255
+}
+
+/// The paper's own luminance: the level nine pixels in ten sit at or below.
+fn paper_level(page: &Bitmap) -> u32 {
+    let (w, h) = (page.w as usize, page.h as usize);
+    let mut seen = [0u32; 256];
+    (0..w * h).step_by(7).for_each(|i| seen[luminance(page, i) as usize] += 1);
+    percentile(&seen)
+}
+
+/// Where the page is darker than `limit`, one cell at a time.
+fn grid(page: &Bitmap, limit: u32) -> (Vec<bool>, usize, usize) {
+    let (gw, gh) = ((PAGE_W / CELL).round() as usize, (PAGE_H / CELL).round() as usize);
+    let (w, h) = (page.w as usize, page.h as usize);
+    let mut out = vec![false; gw * gh];
     for y in 0..h {
         let gy = y * gh / h;
         for x in 0..w {
-            if light(y * w + x) < dark {
-                grid[gy * gw + x * gw / w] = true;
+            if luminance(page, y * w + x) < limit {
+                out[gy * gw + x * gw / w] = true;
             }
         }
     }
-    (grid, gw, gh)
+    (out, gw, gh)
+}
+
+/// Where the print is, one cell at a time. Photos are greyer than white, so
+/// print is anything well below the paper.
+fn ink(page: &Bitmap) -> (Vec<bool>, usize, usize) {
+    grid(page, paper_level(page) * 6 / 10)
+}
+
+/// Tiles across and down the page for the strict test's local paper
+/// level. A tile is well under a fifth of the page across, so paper that
+/// darkens across a photographed page stays near its own tile's level,
+/// while a figure smaller than a few tiles still stands out against the
+/// paper in and around its tile.
+const TILES_X: usize = 6;
+const TILES_Y: usize = 8;
+
+/// Where anything that is not near-paper sits, one cell at a time.
+/// Cutting a picture needs this stricter test: a light figure the print
+/// finder cannot see must still block a cut through it. "Near paper" is
+/// judged locally, against a rolling tile estimate with the tiles around
+/// it, not one level for the whole page: uneven light, a shadow or a
+/// grey scan darkens blank paper in one place, and a single global level
+/// would call that paper ink everywhere and stop every cut. A cell is
+/// not near paper when it is well below its own tile's paper level, or
+/// well below the brightest paper level in the tiles touching it (kept
+/// looser, so a plain gradient, whose neighbouring tiles are only a
+/// little brighter, cannot trip it, but a light figure filling its tile
+/// still can). A figure larger than the whole neighbourhood reads as
+/// paper, which is the limit of any local test.
+fn strict(page: &Bitmap) -> (Vec<bool>, usize, usize) {
+    let (gw, gh) = ((PAGE_W / CELL).round() as usize, (PAGE_H / CELL).round() as usize);
+    let (w, h) = (page.w as usize, page.h as usize);
+    if w == 0 || h == 0 {
+        return (vec![false; gw * gh], gw, gh);
+    }
+    let tile = |x: usize, y: usize| (y * TILES_Y / h).min(TILES_Y - 1) * TILES_X + (x * TILES_X / w).min(TILES_X - 1);
+    let global = paper_level(page);
+    let mut hist = vec![[0u32; 256]; TILES_X * TILES_Y];
+    for i in (0..w * h).step_by(7) {
+        hist[tile(i % w, i / w)][luminance(page, i) as usize] += 1;
+    }
+    let levels: Vec<u32> = hist.iter().map(|seen| if seen.iter().sum::<u32>() == 0 { global } else { percentile(seen) }).collect();
+    let mut limits = [0u32; TILES_X * TILES_Y];
+    for ty in 0..TILES_Y {
+        for tx in 0..TILES_X {
+            let own = levels[ty * TILES_X + tx];
+            let mut near = own;
+            for y in ty.saturating_sub(1)..=(ty + 1).min(TILES_Y - 1) {
+                for x in tx.saturating_sub(1)..=(tx + 1).min(TILES_X - 1) {
+                    near = near.max(levels[y * TILES_X + x]);
+                }
+            }
+            limits[ty * TILES_X + tx] = (own * 85 / 100).max(near * 78 / 100);
+        }
+    }
+    let mut out = vec![false; gw * gh];
+    for y in 0..h {
+        let gy = y * gh / h;
+        for x in 0..w {
+            if luminance(page, y * w + x) < limits[tile(x, y)] {
+                out[gy * gw + x * gw / w] = true;
+            }
+        }
+    }
+    (out, gw, gh)
 }
 
 /// Each patch of touching print.
@@ -164,13 +243,38 @@ fn middle(mut v: Vec<f32>) -> f32 {
     v.get(v.len() / 2).copied().unwrap_or(30.0)
 }
 
+/// A question found on a page, with where its print actually sits inside
+/// the box. The box also holds the blank below the print.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Found {
+    pub frame: Rect,
+    pub print: Rect,
+}
+
 /// The boxes for the questions on one page, in the page's own units.
 /// `first` says it's the first page, where a title sits above the questions.
 pub fn questions(page: &Bitmap, first: bool) -> Vec<Rect> {
+    found(page, first).into_iter().map(|f| f.frame).collect()
+}
+
+/// The same questions, each with where its print sits inside its box.
+pub fn found(page: &Bitmap, first: bool) -> Vec<Found> {
+    survey(page, first).0
+}
+
+/// One pass over a page's print: the questions found there, each with
+/// where its print sits, and whether each row across the whole width
+/// holds anything that is not near-paper white. Laying a page out with
+/// room reads both from this single pass instead of scanning the picture
+/// twice; the row test is the strict one, because a cut may only pass
+/// through blank paper, never through a light figure.
+pub fn survey(page: &Bitmap, first: bool) -> (Vec<Found>, Vec<bool>) {
     let (grid, gw, gh) = ink(page);
+    let (strict_grid, _, _) = strict(page);
+    let occ: Vec<bool> = (0..gh).map(|r| strict_grid[r * gw..(r + 1) * gw].iter().any(|d| *d)).collect();
     let runs = runs(blobs(&grid, gw, gh));
     if runs.is_empty() {
-        return Vec::new();
+        return (Vec::new(), occ);
     }
     // Dots over an i don't count on their own.
     let rough = middle(runs.iter().map(|r| r.b.h()).collect());
@@ -184,7 +288,7 @@ pub fn questions(page: &Bitmap, first: bool) -> Vec<Rect> {
 
     let starts = numbered(&body, tall);
     if starts.is_empty() {
-        return blocks(&body, first, tall, right, floor);
+        return (with_print(blocks(&body, first, tall, right, floor), &grid, gw, gh), occ);
     }
     // Each question runs across to the next column, or to the edge, and down
     // to the next question below it.
@@ -221,7 +325,83 @@ pub fn questions(page: &Bitmap, first: bool) -> Vec<Rect> {
             out.push(rect(l, top, r - l, next - top));
         }
     }
-    out
+    (with_print(out, &grid, gw, gh), occ)
+}
+
+/// Where the print inside each box sits, read off the same grid the boxes
+/// came from. A box holding no print keeps the box itself as its print.
+fn with_print(frames: Vec<Rect>, grid: &[bool], gw: usize, gh: usize) -> Vec<Found> {
+    frames
+        .into_iter()
+        .map(|frame| {
+            let (c0, c1) = (cell(frame.x, gw), cell(frame.right(), gw));
+            let (r0, r1) = (cell(frame.y, gh), cell(frame.bottom(), gh));
+            let (mut lo_x, mut lo_y, mut hi_x, mut hi_y) = (usize::MAX, usize::MAX, 0usize, 0usize);
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    if grid[r * gw + c] {
+                        (lo_x, lo_y, hi_x, hi_y) = (lo_x.min(c), lo_y.min(r), hi_x.max(c), hi_y.max(r));
+                    }
+                }
+            }
+            let print = if lo_x == usize::MAX {
+                frame
+            } else {
+                rect(lo_x as f32 * CELL, lo_y as f32 * CELL, (hi_x + 1) as f32 * CELL - lo_x as f32 * CELL, (hi_y + 1) as f32 * CELL - lo_y as f32 * CELL)
+            };
+            Found { frame, print }
+        })
+        .collect()
+}
+
+fn cell(v: f32, n: usize) -> usize {
+    ((v / CELL).floor() as i64).clamp(0, n as i64) as usize
+}
+
+/// Whether each row of grid cells, across the whole width, holds anything
+/// that is not near-paper white. This strict test is the one cuts use.
+pub fn occupancy(page: &Bitmap) -> Vec<bool> {
+    let (grid, gw, gh) = strict(page);
+    (0..gh).map(|r| grid[r * gw..(r + 1) * gw].iter().any(|d| *d)).collect()
+}
+
+/// The bottom of what is not near-paper white inside x0..x1, y0..y1 (page
+/// units, page-relative), or None when that span holds only blank paper.
+pub fn print_bottom_in(page: &Bitmap, x0: f32, x1: f32, y0: f32, y1: f32) -> Option<f32> {
+    let (grid, gw, gh) = strict(page);
+    let (c0, c1) = (cell(x0, gw), cell(x1, gw));
+    let (r0, r1) = (cell(y0, gh), cell(y1, gh));
+    (r0..r1)
+        .rev()
+        .find(|&r| grid[r * gw + c0..r * gw + c1].iter().any(|d| *d))
+        .map(|r| (r + 1) as f32 * CELL)
+}
+
+/// Whether the paper just around `y` (page units) is blank across the
+/// whole width, so a picture may be cut there without touching print.
+pub fn blank_at(page: &Bitmap, y: f32) -> bool {
+    blank_rows(&occupancy(page), y - 6.0, y + 6.0)
+}
+
+fn blank_rows(occ: &[bool], top: f32, bottom: f32) -> bool {
+    let (a, b) = (cell(top, occ.len()), cell(bottom, occ.len()).max(cell(top, occ.len()) + 1));
+    occ[a..b.min(occ.len())].iter().all(|d| !d)
+}
+
+/// The middle of the widest stretch of blank rows between `top` and
+/// `bottom` (page units), when that stretch is at least 18 units tall.
+/// `occ` is the strict `occupancy` for the page, so a cut there passes
+/// only through near-paper blank, never through print or a light figure.
+pub fn blank_cut(occ: &[bool], top: f32, bottom: f32) -> Option<f32> {
+    let (a, b) = (cell(top, occ.len()), cell(bottom, occ.len()));
+    let (mut best, mut run) = ((0usize, 0usize), 0usize);
+    for (r, dark) in occ.iter().enumerate().take(b).skip(a) {
+        run = if *dark { 0 } else { run + 1 };
+        if run > best.1 {
+            best = (r + 1 - run, run);
+        }
+    }
+    (best.1 as f32 * CELL >= 18.0).then(|| (best.0 + best.1 / 2) as f32 * CELL)
 }
 
 /// The lines that start with a number, as (column, line). Numbers are narrow
