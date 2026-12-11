@@ -15,7 +15,9 @@ depth (128), with flat chains, minus runs, powers and nesting all spending
 from the one depth budget, so a flat chain of tens of thousands of terms
 stays grey instead of building a tree too deep to walk on a small stack.
 The recursive trig walkers refuse shallower trees still (depth 80 and 48),
-because their stack frames are the largest in the checker; `algebra.rs` holds polynomials, rational functions, solution sets
+because their stack frames are the largest in the checker. The mixed trig
+walker instead walks its tree on a heap stack, so it takes the full parser
+depth on a 1 MiB thread in every profile. `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
