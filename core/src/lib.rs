@@ -23,6 +23,8 @@ pub mod lines;
 mod lock;
 pub mod read;
 pub mod reader;
+#[cfg(feature = "onnx-reader")]
+pub mod reader_onnx;
 pub mod room;
 pub mod math;
 mod mathtext;

@@ -795,6 +795,8 @@ pub struct App {
     pub(crate) live_tip: Option<LiveTip>,
     /// Whether this session has a reader at all; without one, live lines stay grey.
     pub(crate) reader_seen: bool,
+    /// Shell-reported reader state for the AI page, such as a missing bundle.
+    pub(crate) reader_note: Option<String>,
     pub(crate) hint_open: Ease,
     /// When each question was solved, for its closing animation.
     pub(crate) solved: HashMap<usize, f64>,
@@ -808,6 +810,9 @@ pub struct App {
     pub(crate) playing: Option<(usize, f64)>,
     pub(crate) minis: HashMap<(Id, usize), (u32, u32, Vec<Mark>)>,
     pub(crate) pressed: Option<(i32, Hit, f32, f32)>,
+    /// Path of a press inside an unjudged line, kept until it is clear
+    /// whether the press is a tap or the start of a stroke.
+    pressed_path: Vec<[f32; 2]>,
     held: Option<(i32, f32, f32, f64)>,
     touches: Touches,
     fling: Option<([f32; 2], f64)>,
@@ -1024,6 +1029,7 @@ impl App {
             word_hint: None,
             live_tip: None,
             reader_seen: false,
+            reader_note: None,
             hint_open: Ease::at(0.0),
             solved: HashMap::new(),
             live: None,
@@ -1034,6 +1040,7 @@ impl App {
             playing: None,
             minis: HashMap::new(),
             pressed: None,
+            pressed_path: Vec::new(),
             held: None,
             touches: Touches::default(),
             fling: None,
@@ -1417,6 +1424,15 @@ impl App {
         }
     }
 
+    /// Records what the shell's reader is doing, for the AI page. Setting
+    /// the same note again changes nothing and schedules no wake.
+    pub fn set_reader_note(&mut self, note: Option<String>) {
+        if self.reader_note != note {
+            self.reader_note = note;
+            self.dirty = true;
+        }
+    }
+
     /// Takes one settled question for a caller that answers with exact-format
     /// transcripts. A shell transport goes through `pump_reader`, which uses
     /// the one format its sink declares. Queued and in-flight work never
@@ -1678,9 +1694,39 @@ impl App {
                 if let Some((_, h @ (Hit::Hue | Hit::Shade | Hit::Weight), ..)) = self.pressed.filter(|h| h.0 == p.id) {
                     return self.slide_on(h, p.x, p.y);
                 }
+                // A stroke that starts inside a line with no verdict yet is
+                // writing, not a tap that wandered: while the press could
+                // still become either, keep its path, so once it moves like
+                // a stroke it can begin where the pointer came down. A tap
+                // that stays put still opens the line's feedback.
+                let ink = matches!(self.tool, Tool::Pen | Tool::Marker | Tool::Eraser)
+                    || (self.tool == Tool::Shape && self.shelf.kit.shape == Shape::Any);
+                let write = ink
+                    && !self.reading
+                    && (p.kind != Kind::Finger || self.shelf.kit.finger)
+                    && matches!(self.pressed, Some((id, Hit::LiveStep(q, l), _, _)) if id == p.id && !self.line_judged(q, l));
+                if write {
+                    self.pressed_path.push([p.x, p.y]);
+                }
                 if self.pressed.is_some_and(|(id, _, x, y)| id == p.id && far(x, y, 18.0)) {
+                    let at = self.pressed.map(|(_, _, x, y)| (x, y));
                     self.pressed = None;
                     self.dirty = true;
+                    if write {
+                        if let Some((x, y)) = at {
+                            let mut start = *p;
+                            start.x = x;
+                            start.y = y;
+                            self.begin(&start);
+                            for [x, y] in std::mem::take(&mut self.pressed_path) {
+                                let mut pt = *p;
+                                pt.x = x;
+                                pt.y = y;
+                                pt.phase = Phase::Move;
+                                self.extend(&pt);
+                            }
+                        }
+                    }
                 }
                 if self.held.is_some_and(|(id, x, y, _)| id == p.id && far(x, y, 10.0)) {
                     self.held = None;
@@ -1736,6 +1782,7 @@ impl App {
         }
         self.player = None;
         self.fling = None;
+        self.pressed_path.clear();
         self.dirty = true;
         let hit = self.hits.iter().rev().find(|(a, _)| a.has(p.x, p.y)).map(|(_, h)| *h);
         if let Some(h) = hit {
@@ -4550,8 +4597,12 @@ impl App {
         line_check(&self.notes[i], q, l, self.reader_seen)
     }
 
-    /// A shape that tells right, wrong, carried, pending and unavailable apart
-    /// without colour.
+    /// Whether the checker has left a verdict on this line of work.
+    fn line_judged(&self, q: usize, l: usize) -> bool {
+        let Screen::Note(i) = self.screen else { return false };
+        self.notes[i].line_states.get(&q).and_then(|s| s.get(l)).is_some()
+    }
+
     /// The confident transcript of one handwritten line, if it has been read.
     pub(crate) fn line_transcript(&self, i: usize, q: usize, l: usize) -> Option<String> {
         self.notes[i].line_texts.get(&q).and_then(|t| t.get(l)).cloned()
@@ -4707,6 +4758,8 @@ impl App {
         }
     }
 
+    /// A shape that tells right, wrong, carried, pending and unavailable apart
+    /// without colour.
     pub fn live_mark(&self, q: usize, l: usize) -> Option<LiveMark> {
         let Screen::Note(i) = self.screen else { return None };
         let note = &self.notes[i];

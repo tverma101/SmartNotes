@@ -4956,6 +4956,20 @@ fn a_wrong_live_step_explains_its_exact_witness() {
 }
 
 #[test]
+fn a_second_stroke_begins_inside_a_fresh_line() {
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let before = d.ink();
+    // No frame has run between the strokes beyond the draw itself, and the
+    // fresh line has no verdict: a pen stroke starting inside its bounds
+    // is writing, not a tap on feedback that is not there yet.
+    let c = d.app.scene.camera;
+    let (x, y) = (c.x + c.zoom * 80.0, c.y + c.zoom * 285.0);
+    d.path(Kind::Pen, &[[x, y], [x + c.zoom * 30.0, y + c.zoom * 25.0]]);
+    assert_eq!(d.ink(), before + 1, "the second stroke lands inside the fresh line");
+}
+
+#[test]
 fn a_wrong_live_system_explains_its_exact_point() {
     use smartnotes::reader::{Fixture, Read};
     let mut d = live_desk();
@@ -5571,6 +5585,370 @@ fn a_transport_without_a_declaration_stays_exact() {
         LineState::Unsupported(smartnotes::math::StepError::Unreadable)
     );
     assert!(n.line_texts[&0].is_empty());
+}
+
+/// Two writable questions, two seeded lines each. A line drawn later is the
+/// third line of its question and the only one that schedules a read.
+fn two_question_live_note() -> smartnotes::model::Note {
+    use smartnotes::model::{Item, Note, Point, Question};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(902, "live two", INK);
+    for top in [20.0, 300.0] {
+        n.questions.push(Question {
+            frame: smartnotes::draw::rect(20.0, top, 700.0, 250.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+        });
+    }
+    for (q, y) in [(0, 60.0), (0, 130.0), (1, 340.0), (1, 410.0)] {
+        let points = vec![
+            Point { x: 40.0, y, r: 2.0 },
+            Point { x: 140.0, y: y - 4.0, r: 2.0 },
+            Point { x: 240.0, y: y + 3.0, r: 2.0 },
+        ];
+        let mut item = Item::ink(points, Nib::Ball, INK);
+        item.question = Some(q);
+        n.items.push(item);
+    }
+    n
+}
+
+fn two_question_live_desk() -> Desk {
+    Desk::with(|a| {
+        a.notes.push(two_question_live_note());
+        a.open(a.notes.len() - 1);
+    })
+}
+
+#[test]
+fn worksheet_questions_keep_their_own_scopes_through_batches() {
+    use smartnotes::reader::Read;
+    let mut d = two_question_live_desk();
+    draw_line(&mut d, 200.0);
+    draw_line(&mut d, 480.0);
+    let n = d.app.note().unwrap();
+    assert_eq!((n.lines(0).len(), n.lines(1).len()), (3, 3));
+    assert_eq!(d.app.question_check(0), CheckState::Unavailable);
+    assert_eq!(d.app.question_check(1), CheckState::Unavailable);
+
+    // The first settled question is read first, one batch at a time.
+    let first = d.app.take_reader_batch().expect("the first settled question");
+    assert_eq!(first.lines.len(), 3);
+    assert!(d.app.take_reader_batch().is_none(), "one batch at a time");
+    assert!(d.app.finish_reader_batch(
+        first.id,
+        vec![
+            Read::sure("data = [2, 3, 3, 7, 10]"),
+            Read::sure("mean = 5"),
+            Read::sure("mode = 3"),
+        ],
+    ));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states[&0][1], LineState::Stats);
+    assert_eq!(n.line_states[&0][2], LineState::Stats);
+    assert_eq!(d.app.question_check(0), CheckState::Proven);
+    assert_eq!(d.app.line_check(0, 1), Some(CheckState::Proven));
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+    assert!(!n.completed(0), "proof is not the writer marking it done");
+    assert_eq!(d.app.question_check(1), CheckState::Pending, "the second question waits its turn");
+
+    // The same claim in the other question has no data list there, so it
+    // stays grey instead of borrowing the first question's scope.
+    let second = d.app.take_reader_batch().expect("the second settled question");
+    assert!(d.app.finish_reader_batch(
+        second.id,
+        vec![Read::sure("mean = 5"), Read::sure("mean = 5"), Read::sure("mean = 5")],
+    ));
+    let n = d.app.note().unwrap();
+    assert_eq!(
+        n.line_states[&1][0],
+        LineState::Unsupported(smartnotes::math::StepError::StatsContext)
+    );
+    assert!(!n.line_states[&1].iter().any(|s| matches!(s, LineState::Stats | LineState::Wrong { .. } | LineState::Proven)));
+    assert_eq!(d.app.question_check(1), CheckState::Uncertain);
+    assert_eq!(d.app.live_mark(1, 0), Some(LiveMark::Question));
+    assert_eq!(d.app.question_check(0), CheckState::Proven, "the first question is untouched");
+    assert_eq!(n.line_states[&0][1], LineState::Stats);
+    assert!(!n.completed(1));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_partly_unreadable_batch_row_stays_grey_and_breaks_the_chain() {
+    use smartnotes::reader::{Read, Span};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    assert_eq!(d.app.question_check(0), CheckState::Unavailable);
+    assert_eq!(d.app.line_check(0, 1), Some(CheckState::Unavailable));
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Unavailable));
+
+    let batch = d.app.take_reader_batch().expect("one settled question");
+    assert_eq!(d.app.question_check(0), CheckState::Pending);
+    assert_eq!(d.app.line_check(0, 1), Some(CheckState::Pending));
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Pending));
+
+    let mut partly = Read::sure("2x=8");
+    partly.unreadable = Some(Span { from: 0, to: 3 });
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![Read::sure("2x+6=14"), partly, Read::sure("x=4")],
+    ));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states[&0][0], LineState::Premise);
+    assert_eq!(
+        n.line_states[&0][1],
+        LineState::Unsupported(smartnotes::math::StepError::Unreadable)
+    );
+    assert_eq!(
+        n.line_states[&0][2],
+        LineState::Unsupported(smartnotes::math::StepError::NoContext)
+    );
+    assert_eq!(n.line_texts[&0], ["2x+6=14"], "only the confident prefix is kept");
+    assert_eq!(d.app.question_check(0), CheckState::Uncertain);
+    assert_eq!(d.app.line_check(0, 1), Some(CheckState::Uncertain));
+    assert_eq!(d.app.live_mark(0, 0), None);
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Question));
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Question));
+    assert!(n.lines(0).iter().all(|l| l.state == State::Unread), "grey, never red or green");
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn wrong_length_and_malformed_batch_rows_stay_grey() {
+    use smartnotes::reader::Read;
+    // A reply that is not one row per line retires to an all-grey batch
+    // rather than shifting rows onto the wrong lines.
+    for reads in [
+        vec![Read::sure("2x+6=14"), Read::sure("2x=8")],
+        vec![
+            Read::sure("2x+6=14"),
+            Read::sure("2x=8"),
+            Read::sure("x=5"),
+            Read::sure("x=4"),
+        ],
+    ] {
+        let mut d = live_desk();
+        draw_line(&mut d, 280.0);
+        let batch = d.app.take_reader_batch().expect("one settled question");
+        assert_eq!(batch.lines.len(), 3);
+        assert!(d.app.finish_reader_batch(batch.id, reads));
+        let n = d.app.note().unwrap();
+        assert_eq!(
+            n.line_states[&0][0],
+            LineState::Unsupported(smartnotes::math::StepError::Unreadable)
+        );
+        assert_eq!(
+            n.line_states[&0][1],
+            LineState::Unsupported(smartnotes::math::StepError::NoContext)
+        );
+        assert!(!n.line_states[&0].iter().any(|s| matches!(s, LineState::Wrong { .. } | LineState::Proven)));
+        assert!(n.line_texts[&0].is_empty());
+        assert_eq!(d.app.question_check(0), CheckState::Uncertain);
+    }
+
+    // A confident row whose text holds two lines is malformed for one line:
+    // grey from that row on, with the confident prefix kept.
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let batch = d.app.take_reader_batch().expect("one settled question");
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![Read::sure("2x+6=14"), Read::sure("2x=8\nx=4"), Read::sure("x=4")],
+    ));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states[&0][0], LineState::Premise);
+    assert_eq!(
+        n.line_states[&0][1],
+        LineState::Unsupported(smartnotes::math::StepError::Unreadable)
+    );
+    assert_eq!(
+        n.line_states[&0][2],
+        LineState::Unsupported(smartnotes::math::StepError::NoContext)
+    );
+    assert_eq!(n.line_texts[&0], ["2x+6=14"]);
+    assert_eq!(d.app.question_check(0), CheckState::Uncertain);
+}
+
+#[test]
+fn a_batch_out_over_a_worksheet_move_is_dropped_and_the_new_ink_is_read() {
+    use smartnotes::reader::Read;
+    let mut d = two_question_live_desk();
+    draw_line(&mut d, 480.0);
+    let batch = d.app.take_reader_batch().expect("the settled second question");
+    assert_eq!(batch.lines.len(), 3);
+    let (frame_y, ink_item, ink_y) = {
+        let n = d.app.note().unwrap();
+        let item = n.items.iter().position(|s| s.question == Some(1)).expect("second question ink");
+        (n.questions[1].frame.y, item, n.items[item].bounds.y)
+    };
+
+    // Opening room under the first question moves the second box and its
+    // ink down with it, so the batch out is for ink that is no longer there.
+    d.app.tap(Hit::Question(0));
+    d.wait(1.0);
+    d.press(Hit::QuestionRoom(0));
+    {
+        let n = d.app.note().unwrap();
+        assert!(
+            (n.questions[1].frame.y - frame_y - smartnotes::room::ROOM_STEP).abs() < 1.0,
+            "the second box moved with the room"
+        );
+        assert!(
+            (n.items[ink_item].bounds.y - ink_y - smartnotes::room::ROOM_STEP).abs() < 1.0,
+            "its ink moved with its box"
+        );
+        assert_eq!(n.items[ink_item].question, Some(1), "the ink stays with its question");
+    }
+    assert!(!d.app.finish_reader_batch(
+        batch.id,
+        vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+    ), "a reply for the ink before the move is dropped");
+    let n = d.app.note().unwrap();
+    assert!(n.line_states.is_empty());
+    assert!(n.lines(1).iter().all(|l| l.state == State::Unread));
+    assert_eq!(d.app.question_check(0), CheckState::Pending, "its seeded ink simply waits");
+
+    d.wait(0.3);
+    let again = d.app.take_reader_batch().expect("the moved question is read again");
+    assert_eq!(again.lines.len(), 3);
+    assert!(d.app.finish_reader_batch(
+        again.id,
+        vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+    ));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states[&1][0], LineState::Premise);
+    assert_eq!(n.line_states[&1][1], LineState::Proven);
+    assert_eq!(n.line_states[&1][2], LineState::Proven);
+    assert_eq!(d.app.question_check(1), CheckState::Proven);
+    assert_eq!(d.app.question_check(0), CheckState::Pending);
+    assert_eq!(n.line_states.get(&0), None);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_stroke_growing_its_worksheet_card_is_read_as_that_questions_ink() {
+    use smartnotes::reader::Read;
+    let mut d = two_question_live_desk();
+    d.app.set_read_pause(0.1);
+    let (frame1, bottom) = {
+        let n = d.app.note().unwrap();
+        (n.questions[1].frame, n.questions[0].frame.bottom())
+    };
+    // Starts inside the first card and crosses only its bottom edge, into
+    // the gap before the second card.
+    let (a, b, c) = (screen(&d, 60.0, 240.0), screen(&d, 220.0, 262.0), screen(&d, 220.0, 285.0));
+    d.path(Kind::Pen, &[a, b, c]);
+    d.wait(0.3);
+    let grown_item = {
+        let n = d.app.note().unwrap();
+        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
+        assert_eq!(n.items[item].question, Some(0), "the stroke keeps the question it starts in");
+        let f = n.questions[0].frame;
+        assert!(f.bottom() > bottom, "the card grows for its stroke");
+        assert!(
+            f.x <= n.items[item].bounds.x && f.y <= n.items[item].bounds.y
+                && n.items[item].bounds.bottom() <= f.bottom(),
+            "the grown card contains the whole stroke"
+        );
+        // On a blank page the box below is pushed down, ink and all, and
+        // the cards still do not overlap.
+        let pushed = n.questions[1].frame;
+        assert!(pushed.y > frame1.y, "the neighbour is pushed down");
+        assert!(!f.overlaps(&pushed), "the grown card covers no neighbour");
+        assert!(n.items.iter().filter(|s| s.question == Some(1)).all(|s| {
+            pushed.x <= s.bounds.x && pushed.y <= s.bounds.y && s.bounds.bottom() <= pushed.bottom()
+        }), "the pushed ink stays inside its box");
+        assert_eq!((n.lines(0).len(), n.lines(1).len()), (3, 2));
+        item
+    };
+    assert_eq!(d.app.note().unwrap().items[grown_item].question, Some(0));
+
+    let batch = d.app.take_reader_batch().expect("the grown card's question");
+    assert_eq!(batch.lines.len(), 3);
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+    ));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states[&0][2], LineState::Proven, "the growing stroke is the third line");
+    assert_eq!(d.app.question_check(0), CheckState::Proven);
+    assert_eq!(n.line_states.get(&1), None, "the neighbour was never read");
+    assert_eq!(d.app.live_mark(1, 0), Some(LiveMark::Pending));
+    assert_eq!(d.app.question_check(1), CheckState::Pending);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn read_due_checks_each_settled_question_on_its_own() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = two_question_live_desk();
+    draw_line(&mut d, 200.0);
+    draw_line(&mut d, 480.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]);
+    for (line, text) in [(0, "2x+6=14"), (1, "2x=8"), (2, "x=5")] {
+        assert!(reader.set_line(&n, 1, line, Read::sure(text)));
+    }
+    assert!(d.app.read_due(&mut reader), "both settled questions were due");
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states[&0][2], LineState::Proven);
+    assert!(matches!(n.line_states[&1][2], LineState::Wrong { .. }));
+    assert_eq!(d.app.question_check(0), CheckState::Proven);
+    assert_eq!(d.app.question_check(1), CheckState::Wrong);
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Check));
+    assert_eq!(d.app.live_mark(1, 2), Some(LiveMark::Cross));
+    assert!(!n.completed(0) && !n.completed(1));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_refused_batch_retires_grey_and_the_next_question_still_pumps() {
+    use smartnotes::reader::{Batch, BatchSink, Read};
+    use std::cell::{Cell, RefCell};
+
+    struct Sink {
+        batch: RefCell<Option<Batch>>,
+        sends: Cell<usize>,
+    }
+    impl BatchSink for Sink {
+        fn send(&self, batch: Batch) -> bool {
+            self.sends.set(self.sends.get() + 1);
+            *self.batch.borrow_mut() = Some(batch);
+            self.sends.get() > 1
+        }
+    }
+
+    let mut d = two_question_live_desk();
+    draw_line(&mut d, 200.0);
+    draw_line(&mut d, 480.0);
+    let sink = Sink { batch: RefCell::new(None), sends: Cell::new(0) };
+    d.app.pump_reader(&sink);
+    assert_eq!(sink.sends.get(), 2, "the refusal moved straight to the next question");
+    // The refused first question is retired grey, never left pending or red.
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states[&0].len(), 3);
+    assert!(n.line_states[&0].iter().all(|s| matches!(s, LineState::Unsupported(_))));
+    assert_eq!(d.app.question_check(0), CheckState::Uncertain);
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Question));
+
+    let batch = sink.batch.borrow_mut().take().expect("the accepted batch");
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+    ));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states[&1][2], LineState::Proven);
+    assert_eq!(d.app.question_check(1), CheckState::Proven);
+    assert_eq!(d.app.question_check(0), CheckState::Uncertain, "the refusal did not move");
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
 }
 
 #[test]

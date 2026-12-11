@@ -58,6 +58,9 @@ impl App {
         ]);
         self.group(c, "Typing", vec![line("Work out sums", "Type 12 × 4 = in a text box", End::Switch(Set::Sums))]);
         self.draw_questions(c);
+        if let Some(note) = self.reader_note.clone() {
+            self.group(c, "Line reader", vec![line("Status", "", End::Word(note))]);
+        }
         // Online explaining is opt-in and bring-your-own-key: core holds the
         // address and model here, the shell holds the key in its secure
         // store. Nothing is sent until the writer taps Explain on a step the
