@@ -91,7 +91,42 @@ A limit claim is a self-contained assertion, not a rewrite step. It is checked
 even when it is the first line, it does not supply context to an algebra
 derivation, and it neither breaks nor carries an earlier algebra error. A line
 that mixes a limit with an algebra relation is grey rather than judged by two
-lanes. Exact numeric derivations cover arithmetic without a variable: integers,
+lanes.
+
+Exact derivative checking covers one first-derivative claim written as
+`d/dx body = expression`, with `(d/dx)`, `\frac{d}{dx}` and the reader's
+`((d)/(dx))` form also accepted. The body and the claimed side must be
+polynomial or rational expressions in `x`; the derivative is built
+symbolically by the power, sum, product and quotient rules, and the two sides
+are compared as exact rational functions. No value is sampled and no float is
+ever evidence. `d/dx (x^2+1) = 2x` is green; `d/dx (x^2) = 3x` is red with the
+exact point and values (`at x = 1, the derivative is 2, not 3`), as are sign
+and chain-factor mistakes.
+
+The claim is proven on the original written function's domain, not on the
+whole real line. Written divisions keep their exclusions, so
+`d/dx ((x^2-1)/(x-1)) = 1` is green only on `x != 1`, and
+`d/dx (1/x) = -1/x^2` is green only on `x != 0`. The claimed side must be
+defined everywhere the original function is; otherwise the claim is red with
+the exact point, as in `d/dx (x) = x/x`, which is undefined at `x = 0`. A
+claimed side that is restricted at a point the original function also excludes
+is not a mismatch. If the original domain has irrational excluded points, the
+derivative can still be proven, but the domain is reported as unlisted rather
+than guessed into a rational list; if the only mismatch is an irrational point
+where the claimed side is undefined, the line stays grey because no exact
+rational point can witness the error.
+
+Only the first derivative is supported. Prime and Leibniz notation (`f'(x)`,
+`dy/dx`) need a page-level function definition and stay grey here. Radicals,
+logarithms, written exponents and all trigonometric forms stay grey until a
+verified special-function rule is part of the checker; they are never
+approximated from a plot or a sample. A derivative claim is self-contained:
+it is checked even as the first line, it does not supply context to an algebra
+derivation, and it neither breaks nor carries an earlier algebra error. A line
+that mixes a derivative with algebra or a limit is grey rather than judged by
+two lanes.
+
+Exact numeric derivations cover arithmetic without a variable: integers,
 fractions, terminating decimals, percentages and ratios. A line such as
 `1/2 + 1/4 = 3/4` is compared by its exact value, not by solving an equation
 with no variable; `=` is exact equality. Ratios compare as exact fractions, so
@@ -160,8 +195,9 @@ comparable and stay grey.
 
 The first line of an algebra derivation is a premise, not correct work. It
 supplies context; it does not earn a green mark by itself. A self-contained
-limit claim is the exception: it is a complete assertion with its own exact
-value, so it is checked even as a lone line and does not become context.
+limit or derivative claim is the exception: it is a complete assertion with
+its own exact value, so it is checked even as a lone line and does not become
+context.
 
 Each following line is checked against the latest proven line. When a line is
 proven wrong, later lines are compared with that last proven line, not with the
@@ -178,8 +214,11 @@ satisfies one line but not the other, written as an exact rational. For a
 system the evidence is an exact point, naming every variable. For a limit the
 evidence is the exact actual limit (a rational, signed infinity or `DNE`)
 against the written claim, plus whether the expression was defined at the
-point. "It looks different" is not evidence. If no exact evidence is
-available, the line is grey.
+point. For a derivative the evidence is either an exact point where the
+original function is defined and the two sides have different rational values,
+or an exact point where the claimed side is undefined but the original
+function is defined. "It looks different" is not evidence. If no exact
+evidence is available, the line is grey.
 
 For example, `2x+6=14` and `2x+3=14` differ at `x=4`: it satisfies the first
 and not the second. `x²=9` and `x=3` differ at `x=-3`: it satisfies the first

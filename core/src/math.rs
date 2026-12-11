@@ -1907,7 +1907,7 @@ fn parse_relation_line(input: &str) -> Result<LineSet, StepError> {
 /// Whether a typed paragraph is a complete relation that belongs in a
 /// derivation chain. A sum such as `12 × 4 =` has an empty side and is not.
 pub fn is_relation(input: &str) -> bool {
-    if is_limit(input) {
+    if is_limit(input) || is_derivative(input) {
         return true;
     }
     if crate::system::shaped(input) {
@@ -1937,7 +1937,7 @@ pub fn is_identity(input: &str) -> bool {
 /// Whether a paragraph is one or more complete equations, with no inequality.
 /// This keeps equation-only hints away from inequality lines.
 pub fn is_equation(input: &str) -> bool {
-    if is_limit(input) || crate::system::shaped(input) {
+    if is_limit(input) || is_derivative(input) || crate::system::shaped(input) {
         return false;
     }
     let Ok(pieces) = split_disjunction(input) else { return false };
@@ -1993,6 +1993,41 @@ struct LimitEvidence {
     continuity: Continuity,
 }
 
+/// The written domain on which a derivative claim was proven. `Excludes` is
+/// the exact sorted list of rational points where the original function is
+/// undefined; `Unlisted` means some restriction has real but irrational roots,
+/// so the domain is known but cannot be written as a finite rational list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DerivativeDomain {
+    AllReals,
+    Excludes(Vec<Rational>),
+    Unlisted,
+}
+
+/// Exact evidence that a derivative claim is false.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DerivativeEvidence {
+    /// The original function is defined at `at`, but the derivative and the
+    /// written side have different exact values there.
+    Value { at: Rational, actual: Rational, claimed: Rational },
+    /// The written side is undefined at `at`, where the original function is
+    /// defined and therefore differentiable.
+    Domain { at: Rational },
+}
+
+/// The exact verdict for one derivative claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DerivativeCheck {
+    Right { domain: DerivativeDomain },
+    Wrong { evidence: DerivativeEvidence },
+}
+
+impl DerivativeCheck {
+    pub fn holds(&self) -> bool {
+        matches!(self, DerivativeCheck::Right { .. })
+    }
+}
+
 /// Exact values that satisfy one line but not the other. A one-variable line
 /// names `x`; a linear system names every variable in sorted order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2006,30 +2041,60 @@ pub struct Counterexample {
     identity: bool,
     /// Exact evidence for a false limit claim.
     limit: Option<Box<LimitEvidence>>,
+    /// Exact evidence for a false derivative claim.
+    derivative: Option<Box<DerivativeEvidence>>,
 }
 
 impl Counterexample {
     pub fn x(value: Rational) -> Self {
-        Counterexample { values: vec![('x', value)], sides: None, domain: None, identity: false, limit: None }
+        Counterexample {
+            values: vec![('x', value)],
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+        }
     }
 
     pub fn point(values: Vec<(char, Rational)>) -> Self {
-        Counterexample { values, sides: None, domain: None, identity: false, limit: None }
+        Counterexample { values, sides: None, domain: None, identity: false, limit: None, derivative: None }
     }
 
     /// Exact evidence for a numeric claim that does not name a variable.
     pub fn numbers(left: Rational, right: Rational) -> Self {
-        Counterexample { values: Vec::new(), sides: Some((left, right)), domain: None, identity: false, limit: None }
+        Counterexample {
+            values: Vec::new(),
+            sides: Some((left, right)),
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+        }
     }
 
     /// A rational point where two rewritten expressions have different values.
     pub fn identity(value: Rational) -> Self {
-        Counterexample { values: vec![('x', value)], sides: None, domain: None, identity: true, limit: None }
+        Counterexample {
+            values: vec![('x', value)],
+            sides: None,
+            domain: None,
+            identity: true,
+            limit: None,
+            derivative: None,
+        }
     }
 
     /// A rational point that only one of two rewritten expressions can use.
     pub fn domain(value: Rational) -> Self {
-        Counterexample { values: Vec::new(), sides: None, domain: Some(value), identity: true, limit: None }
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: Some(value),
+            identity: true,
+            limit: None,
+            derivative: None,
+        }
     }
 
     /// Exact evidence for a false limit claim.
@@ -2040,6 +2105,19 @@ impl Counterexample {
             domain: None,
             identity: false,
             limit: Some(Box::new(LimitEvidence { actual, claimed, continuity })),
+            derivative: None,
+        }
+    }
+
+    /// Exact evidence for a false derivative claim.
+    pub fn derivative(evidence: DerivativeEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: Some(Box::new(evidence)),
         }
     }
 
@@ -2069,6 +2147,11 @@ impl Counterexample {
     /// Continuity at the approach point of a false limit claim.
     pub fn limit_continuity(&self) -> Option<Continuity> {
         self.limit.as_ref().map(|evidence| evidence.continuity)
+    }
+
+    /// Exact evidence for a false derivative claim.
+    pub fn derivative_evidence(&self) -> Option<DerivativeEvidence> {
+        self.derivative.as_deref().copied()
     }
 }
 
@@ -2125,6 +2208,12 @@ pub enum StepError {
     LimitValue,
     /// The limit's expression or shape is outside the exact rational forms.
     UnsupportedLimit,
+    /// Derivative notation is incomplete or contains an unsupported relation.
+    DerivativeForm,
+    /// A derivative names a variable other than `x`.
+    DerivativeVariable,
+    /// The derivative's expression or shape is outside the exact rational forms.
+    UnsupportedDerivative,
 }
 
 /// Checks whether `current` has the same exact solution set as `previous`.
@@ -2135,7 +2224,7 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     // from the previous line. The previous line is only used to refuse a line
     // that mixes a limit with algebra, so two lanes never judge one line.
     if is_limit(previous) || is_limit(current) {
-        if !is_limit(current) {
+        if !is_limit(current) || is_derivative(previous) {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match limit_claim(current) {
@@ -2146,6 +2235,18 @@ pub fn check_step(previous: &str, current: &str) -> Step {
                     claim.claimed,
                     claim.continuity,
                 ),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    if is_derivative(previous) || is_derivative(current) {
+        if !is_derivative(current) {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match derivative_claim(current) {
+            Ok(DerivativeCheck::Right { .. }) => Step::Right,
+            Ok(DerivativeCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::derivative(evidence),
             },
             Err(error) => Step::Unsupported(error),
         };
@@ -2378,7 +2479,7 @@ pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
     if claim.is_empty() {
         return Err(StepError::LimitForm);
     }
-    let (body, written) = split_limit_equality(claim)?;
+    let (body, written) = split_exact_equality(claim).ok_or(StepError::LimitForm)?;
     let claimed = parse_limit_value(written)?;
     let (actual, continuity) = if let Some(value) = special_limit(body, point) {
         (value, Continuity::NotContinuousAt(Rational::ZERO))
@@ -2460,38 +2561,39 @@ fn parse_limit_point(text: &str) -> Result<LimitPoint, StepError> {
     }
 }
 
-fn split_limit_equality(text: &str) -> Result<(&str, &str), StepError> {
+/// Splits one exact `left = right` claim at the top level. Relation signs,
+/// repeated equals, unbalanced brackets and empty sides are refused; callers
+/// choose the lane-specific error for that refusal.
+fn split_exact_equality(text: &str) -> Option<(&str, &str)> {
     let mut depth = 0i32;
     let mut equals = None;
     for (at, c) in text.char_indices() {
         match c {
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
-            '<' | '>' | '≈' | '≤' | '≥' | '≠' if depth == 0 => {
-                return Err(StepError::LimitForm);
-            }
+            '<' | '>' | '≈' | '≤' | '≥' | '≠' if depth == 0 => return None,
             '=' if depth == 0 => {
                 if equals.is_some() {
-                    return Err(StepError::LimitForm);
+                    return None;
                 }
                 equals = Some(at);
             }
             _ => {}
         }
         if depth < 0 {
-            return Err(StepError::LimitForm);
+            return None;
         }
     }
     if depth != 0 {
-        return Err(StepError::LimitForm);
+        return None;
     }
-    let at = equals.ok_or(StepError::LimitForm)?;
+    let at = equals?;
     let left = text[..at].trim();
     let right = text[at + 1..].trim();
     if left.is_empty() || right.is_empty() {
-        return Err(StepError::LimitForm);
+        return None;
     }
-    Ok((left, right))
+    Some((left, right))
 }
 
 fn parse_limit_value(text: &str) -> Result<LimitValue, StepError> {
@@ -3035,6 +3137,242 @@ fn superscript_digit(c: char) -> Option<u32> {
         '⁹' => 9,
         _ => return None,
     })
+}
+
+/// Whether a line starts with derivative notation. Malformed derivative lines
+/// still count: they must be refused by the derivative lane rather than fall
+/// through to an algebra lane that could judge them differently.
+pub fn is_derivative(input: &str) -> bool {
+    derivative_parts(input).is_some()
+}
+
+/// The derivative operator and the variable it differentiates with respect to.
+/// Only the first derivative is admitted. `d/dx`, `(d/dx)`, `\frac{d}{dx}` and
+/// the reader's `((d)/(dx))` form are the written spellings.
+fn derivative_parts(input: &str) -> Option<(char, &str)> {
+    let text = input.trim_start();
+    for prefix in ["((d)/(dx))", "((d)/(d x))", "\\frac{d}{dx}", "\\frac{d}{d x}", "(d/dx)"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return derivative_boundary(rest).then(|| ('x', rest.trim_start()));
+        }
+    }
+    let rest = text.strip_prefix("d/d")?;
+    let variable = rest.chars().next()?;
+    if !variable.is_ascii_alphabetic() {
+        return None;
+    }
+    let body = &rest[variable.len_utf8()..];
+    derivative_boundary(body).then(|| (variable, body.trim_start()))
+}
+
+fn derivative_boundary(rest: &str) -> bool {
+    rest.chars().next().is_none_or(|c| c.is_whitespace() || "([{=".contains(c))
+}
+
+fn derivative_parse_error(error: ParseError) -> StepError {
+    match error {
+        ParseError::UnsupportedVariable(_) | ParseError::MultipleVariables | ParseError::NonIntegerPower => {
+            StepError::UnsupportedDerivative
+        }
+        _ => StepError::DerivativeForm,
+    }
+}
+
+fn derivative_canon_error(error: CanonError) -> StepError {
+    match error {
+        CanonError::NotPolynomial => StepError::UnsupportedDerivative,
+        other => StepError::Canon(other),
+    }
+}
+
+/// Checks one first-derivative claim exactly. The original function must be a
+/// polynomial or rational function; its derivative is computed symbolically by
+/// the power, sum, product and quotient rules. The written side is compared as
+/// the same rational function, and the written side must be defined everywhere
+/// the original function is. Every other form is refused, never approximated.
+pub fn derivative_claim(input: &str) -> Result<DerivativeCheck, StepError> {
+    let (left, right) = split_exact_equality(input).ok_or(StepError::DerivativeForm)?;
+    let (variable, body) = derivative_parts(left).ok_or(StepError::DerivativeForm)?;
+    if variable != 'x' {
+        return Err(StepError::DerivativeVariable);
+    }
+    if body.is_empty() {
+        return Err(StepError::DerivativeForm);
+    }
+    let expression = parse(body).map_err(derivative_parse_error)?;
+    if expression.has_special() {
+        return Err(StepError::UnsupportedDerivative);
+    }
+    let function = RationalFunction::from_expr(&expression).map_err(derivative_canon_error)?;
+    let written = parse(right).map_err(derivative_parse_error)?;
+    if written.has_special() {
+        return Err(StepError::UnsupportedDerivative);
+    }
+    let claimed = RationalFunction::from_expr(&written).map_err(derivative_canon_error)?;
+    let derivative = function.derivative().map_err(StepError::Canon)?;
+    let domain = derivative_domain(&function);
+    let a = derivative
+        .numerator
+        .mul(&claimed.denominator)
+        .map_err(StepError::Canon)?;
+    let b = claimed
+        .numerator
+        .mul(&derivative.denominator)
+        .map_err(StepError::Canon)?;
+    let difference = a.sub(&b).map_err(StepError::Canon)?;
+    if !difference.is_zero() {
+        let at = identity_point(&difference, &derivative, &claimed)?;
+        let actual = exact_value(&derivative, at).ok_or(StepError::Undefined)?;
+        let shown = exact_value(&claimed, at).ok_or(StepError::Undefined)?;
+        return Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Value { at, actual, claimed: shown },
+        });
+    }
+    if let Some(at) = derivative_missing_domain(&derivative, &claimed)? {
+        return Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Domain { at },
+        });
+    }
+    Ok(DerivativeCheck::Right { domain })
+}
+
+impl RationalFunction {
+    /// The first derivative by the exact quotient rule. The derivative has the
+    /// same written exclusions as the original function, so a hole is never
+    /// silently widened by differentiation.
+    fn derivative(&self) -> Result<Self, CanonError> {
+        let numerator = self
+            .numerator
+            .derivative()?
+            .mul(&self.denominator)?
+            .sub(&self.numerator.mul(&self.denominator.derivative()?)?)?;
+        let denominator = self.denominator.mul(&self.denominator)?;
+        Ok(RationalFunction {
+            numerator,
+            denominator,
+            exclusions: self.exclusions.clone(),
+        })
+    }
+}
+
+fn exact_value(function: &RationalFunction, at: Rational) -> Option<Rational> {
+    let numerator = function.numerator.evaluate(at)?;
+    let denominator = function.denominator.evaluate(at)?;
+    if denominator.is_zero() {
+        return None;
+    }
+    numerator.over(denominator)
+}
+
+fn domain_restrictions(function: &RationalFunction) -> Vec<&Polynomial> {
+    let mut restrictions = Vec::new();
+    if function.denominator.degree().unwrap_or(0) > 0 {
+        restrictions.push(&function.denominator);
+    }
+    for exclusion in &function.exclusions {
+        if exclusion.degree().unwrap_or(0) > 0 {
+            restrictions.push(exclusion);
+        }
+    }
+    restrictions
+}
+
+/// The original function's written domain, when it can be listed exactly with
+/// rational points. A restriction with any irrational real root is `Unlisted`:
+/// the domain is still tracked for the proof, but not guessed into a list.
+fn derivative_domain(function: &RationalFunction) -> DerivativeDomain {
+    let mut points = Vec::new();
+    let mut unlisted = false;
+    for restriction in domain_restrictions(function) {
+        let squarefree = match restriction.squarefree() {
+            Ok(poly) => poly,
+            Err(_) => {
+                unlisted = true;
+                continue;
+            }
+        };
+        let real = match squarefree.real_roots() {
+            Ok(count) => count,
+            Err(_) => {
+                unlisted = true;
+                continue;
+            }
+        };
+        let mut roots = match rational_roots(&squarefree) {
+            Ok(roots) => roots,
+            Err(_) => {
+                unlisted = true;
+                continue;
+            }
+        };
+        if real > roots.len() {
+            unlisted = true;
+        }
+        points.append(&mut roots);
+    }
+    if unlisted {
+        return DerivativeDomain::Unlisted;
+    }
+    if points.is_empty() {
+        return DerivativeDomain::AllReals;
+    }
+    if sort_rationals(&mut points).is_err() {
+        return DerivativeDomain::Unlisted;
+    }
+    points.dedup();
+    DerivativeDomain::Excludes(points)
+}
+
+/// A rational point where the written side is undefined but the original
+/// function is defined. If the only such points are irrational, refuse rather
+/// than claim the written side is correct.
+fn derivative_missing_domain(
+    derivative: &RationalFunction,
+    claimed: &RationalFunction,
+) -> Result<Option<Rational>, StepError> {
+    let domain = domain_restrictions(derivative);
+    let mut uncertain = false;
+    for restriction in domain_restrictions(claimed) {
+        if covers_real_roots(restriction, &domain)? {
+            continue;
+        }
+        match missing_point(restriction, derivative) {
+            Ok(Some(at)) => return Ok(Some(at)),
+            Ok(None) => {}
+            Err(StepError::NoRationalRoots) => uncertain = true,
+            Err(error) => return Err(error),
+        }
+    }
+    if uncertain {
+        Err(StepError::NoRationalRoots)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Whether every real root of `restriction` is also excluded by the original
+/// function's written domain. Exact gcds remove covered roots; a nonconstant
+/// remainder with no real roots adds no missing point.
+fn covers_real_roots(
+    restriction: &Polynomial,
+    domain: &[&Polynomial],
+) -> Result<bool, StepError> {
+    let mut remaining = restriction.squarefree().map_err(StepError::Canon)?;
+    if remaining.degree().unwrap_or(0) < 1 {
+        return Ok(true);
+    }
+    for known in domain {
+        let known = known.squarefree().map_err(StepError::Canon)?;
+        let common = remaining.gcd_poly(&known).map_err(StepError::Canon)?;
+        if common.degree().unwrap_or(0) < 1 {
+            continue;
+        }
+        remaining = remaining.div_exact(&common).map_err(StepError::Canon)?;
+        if remaining.degree().unwrap_or(0) < 1 {
+            return Ok(true);
+        }
+    }
+    Ok(remaining.real_roots().map_err(StepError::Canon)? == 0)
 }
 
 #[cfg(test)]
@@ -3697,6 +4035,137 @@ mod tests {
                     Continuity::ContinuousAt(Rational::from_int(1)),
                 ),
             }
+        );
+    }
+
+    #[test]
+    fn derivative_claims_follow_the_exact_power_product_and_quotient_rules() {
+        let right = |line: &str, domain: DerivativeDomain| {
+            assert_eq!(derivative_claim(line), Ok(DerivativeCheck::Right { domain }), "{line}");
+        };
+        right("d/dx (x^2+1) = 2x", DerivativeDomain::AllReals);
+        right("d/dx(x^3) = 3x^2", DerivativeDomain::AllReals);
+        right("d/dx x^2 = 2x", DerivativeDomain::AllReals);
+        right("d/dx (x(x+1)) = 2x+1", DerivativeDomain::AllReals);
+        right("d/dx ((2x+1)^2) = 4(2x+1)", DerivativeDomain::AllReals);
+        right("d/dx ((x^2+1)^3) = 6x(x^2+1)^2", DerivativeDomain::AllReals);
+        right(
+            "d/dx ((x^2+1)/(x-1)) = (x^2-2x-1)/(x-1)^2",
+            DerivativeDomain::Excludes(vec![Rational::from_int(1)]),
+        );
+        right(
+            "d/dx (x^0) = 0",
+            DerivativeDomain::Excludes(vec![Rational::ZERO]),
+        );
+        right(
+            "d/dx (x/x) = 0",
+            DerivativeDomain::Excludes(vec![Rational::ZERO]),
+        );
+        right(
+            "d/dx ((x^2-1)/(x-1)) = 1",
+            DerivativeDomain::Excludes(vec![Rational::from_int(1)]),
+        );
+        right(
+            "d/dx (1/x) = -1/x^2",
+            DerivativeDomain::Excludes(vec![Rational::ZERO]),
+        );
+        right(
+            "d/dx ((x^2-1)/(x-1)) = 1 + 0/(x-1)",
+            DerivativeDomain::Excludes(vec![Rational::from_int(1)]),
+        );
+        right("d/dx (1/(x^2-2)) = -2x/(x^2-2)^2", DerivativeDomain::Unlisted);
+        assert!(derivative_claim("\\frac{d}{dx}(x^2) = 2x").unwrap().holds());
+        assert!(derivative_claim("(d/dx)(x^2) = 2x").unwrap().holds());
+        assert!(derivative_claim("((d)/(dx))(x^2) = 2x").unwrap().holds());
+    }
+
+    #[test]
+    fn wrong_derivatives_report_an_exact_point_value_or_domain() {
+        assert_eq!(
+            derivative_claim("d/dx (x^2) = 3x"),
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::Value {
+                    at: Rational::from_int(1),
+                    actual: Rational::from_int(2),
+                    claimed: Rational::from_int(3),
+                },
+            })
+        );
+        assert_eq!(
+            derivative_claim("d/dx ((2x+1)^2) = 2(2x+1)"),
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::Value {
+                    at: Rational::ZERO,
+                    actual: Rational::from_int(4),
+                    claimed: Rational::from_int(2),
+                },
+            })
+        );
+        assert_eq!(
+            derivative_claim("d/dx (-x^2) = 2x"),
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::Value {
+                    at: Rational::from_int(1),
+                    actual: Rational::from_int(-2),
+                    claimed: Rational::from_int(2),
+                },
+            })
+        );
+        assert_eq!(
+            derivative_claim("d/dx (x) = x/x"),
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::Domain { at: Rational::ZERO },
+            })
+        );
+        assert_eq!(
+            derivative_claim("d/dx (x^2) = 2x + 0/(x-1)"),
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::Domain { at: Rational::from_int(1) },
+            })
+        );
+    }
+
+    #[test]
+    fn unsupported_derivative_forms_stay_grey() {
+        assert_eq!(
+            derivative_claim("d/dx (sin(x)) = cos(x)"),
+            Err(StepError::UnsupportedDerivative)
+        );
+        assert_eq!(
+            derivative_claim("d/dx (sqrt(x)) = 1/(2sqrt(x))"),
+            Err(StepError::UnsupportedDerivative)
+        );
+        assert_eq!(
+            derivative_claim("d/dx (2^x) = 2^x"),
+            Err(StepError::UnsupportedDerivative)
+        );
+        assert_eq!(derivative_claim("d/dt (t^2) = 2t"), Err(StepError::DerivativeVariable));
+        assert_eq!(derivative_claim("d/dx (x^2)"), Err(StepError::DerivativeForm));
+        assert_eq!(derivative_claim("d/dx = 2"), Err(StepError::DerivativeForm));
+        assert_eq!(derivative_claim("d/dx (x^2) = 2x = 4x"), Err(StepError::DerivativeForm));
+        assert_eq!(
+            derivative_claim("d/dx (1/(x^2-2)) = (-2x*(x^2-3))/((x^2-2)^2*(x^2-3))"),
+            Err(StepError::NoRationalRoots)
+        );
+    }
+
+    #[test]
+    fn derivative_claims_do_not_share_a_lane_with_algebra_or_limits() {
+        assert_eq!(
+            check_step("2x+6=14", "d/dx (x^2) = 2x"),
+            Step::Right
+        );
+        assert_eq!(
+            check_step("d/dx (x^2) = 2x", "2x=8"),
+            Step::Unsupported(StepError::MixedForms)
+        );
+        assert_eq!(
+            check_step("lim_{x->1} (x+1) = 2", "d/dx (x^2) = 2x"),
+            Step::Unsupported(StepError::MixedForms)
+        );
+        assert_eq!(
+            check_step("d/dx (x^2) = 2x", "lim_{x->1} (x+1) = 2"),
+            Step::Unsupported(StepError::MixedForms)
         );
     }
 
