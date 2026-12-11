@@ -3913,7 +3913,7 @@ fn an_ambiguous_latex_fraction_stays_grey() {
     use smartnotes::reader::{Cache, TextFormat};
 
     let n = three_line_note();
-    for line in ["\\frac12 x=3", "\\frac{1}{2", "\\alpha=1"] {
+    for line in ["\\frac12 x=3", "\\frac{1}{2", "\\sin x^2=1"] {
         let mut reader = format_reader(TextFormat::Latex, &[line, "x=6", "x=7"]);
         let outcome = Cache::new().read_question_with_text(&n, 0, &mut reader);
         assert_eq!(outcome.states[0], LineState::Unsupported(smartnotes::math::StepError::Unreadable), "{line}");

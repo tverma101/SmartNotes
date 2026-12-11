@@ -377,6 +377,11 @@ impl Parser {
     }
 
     fn exponent(&mut self) -> Result<i32, Fault> {
+        // A parenthesized exponent, as a transcript spells `m^(2)`.
+        let parenthesized = matches!(self.peek(), Some(Token::Open));
+        if parenthesized {
+            self.at += 1;
+        }
         let sign = match self.peek() {
             Some(Token::Plus) => {
                 self.at += 1;
@@ -391,6 +396,9 @@ impl Parser {
         let Some(Token::Number(value)) = self.take() else {
             return Err(form());
         };
+        if parenthesized && !matches!(self.take(), Some(Token::Close)) {
+            return Err(form());
+        }
         if value.denom() != 1 {
             return Err(form());
         }
