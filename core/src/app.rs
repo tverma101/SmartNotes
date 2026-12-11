@@ -3546,7 +3546,7 @@ impl App {
                     crate::math::StepError::UnsupportedPowerSeries => "Grey: this power series or endpoint is outside the exact supported forms.",
                     crate::math::StepError::DiscreteForm => "Grey: write a discrete claim with its full form, such as `(p ∧ q) ↔ (q ∧ p)`, `{1,2} ⊆ {1,2,3}`, `17 ≡ 5 (mod 6)`, `C(5,2) = 10` or `n ∈ O(n^2)`.",
                     crate::math::StepError::UnsupportedDiscrete => "Grey: this discrete form is outside the exact bounded checks, so no verdict is invented for it.",
-                    crate::math::StepError::DiscreteRange => "Grey: this discrete claim is past the exact bounded check (at most 10 logic variables, 64 set elements, a counting argument up to 10000, or a 512-character polynomial side).",
+                    crate::math::StepError::DiscreteRange => "Grey: this discrete claim is past the exact bounded check (at most 10 logic variables, 64 set elements, a counting argument up to 10000, or a 128-character polynomial side or modulus).",
                     crate::math::StepError::ConflictingDiscreteSet => "Grey: two definitions of this set in one box disagree.",
                     crate::math::StepError::ProbabilityForm => "Grey: write a model as `X ~ Binomial(n, p)` or `X ~ Bernoulli(p)`, and a claim as `E[X] = ...`, `Var(X) = ...` or `P(X = k) = ...`.",
                     crate::math::StepError::UnsupportedProbability => "Grey: this probability claim is outside the exact Bernoulli and bounded binomial forms.",

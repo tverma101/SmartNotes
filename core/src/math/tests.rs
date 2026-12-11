@@ -5673,6 +5673,101 @@ fn discrete_long_polynomial_sides_stay_grey_without_overflowing() {
 }
 
 #[test]
+fn discrete_polynomial_sides_and_moduli_near_the_cap_on_a_small_stack() {
+    // The 128-character side bound keeps the recursive polynomial and
+    // rational-function conversions at about 64 written operators: a flat
+    // side spends two characters per operator, so 64 terms (127 chars)
+    // judge and 65 terms (129 chars) stay grey. Both conversions judge
+    // flat chains at 128 terms on this stack size, so the bound keeps
+    // clear headroom under the observed overflow. The modulus spends
+    // from the same bound. All of this runs on a 1 MiB stack.
+    fn on_small_stack<F: FnOnce() + Send + 'static>(run: F) {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(run)
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("small-stack thread panicked");
+    }
+    let big_o_add_under = format!("{} ∈ O(x)", "x+".repeat(63) + "x");
+    on_small_stack(move || {
+        assert_eq!(discrete_claim(&big_o_add_under), Ok(DiscreteCheck::Right));
+    });
+    let big_o_add_over = format!("{} ∈ O(x)", "x+".repeat(64) + "x");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&big_o_add_over),
+            Err(StepError::DiscreteRange)
+        );
+    });
+    // The review's aborting shape at the old bound: a 511-character,
+    // 256-term Big-O side.
+    let big_o_reported = format!("{} ∈ O(x)", "x+".repeat(255) + "x");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&big_o_reported),
+            Err(StepError::DiscreteRange)
+        );
+    });
+    let big_o_mul_under = format!("{} ∈ O(1)", "1*".repeat(63) + "1");
+    on_small_stack(move || {
+        assert_eq!(discrete_claim(&big_o_mul_under), Ok(DiscreteCheck::Right));
+    });
+    let big_o_mul_over = format!("{} ∈ O(x)", "x*".repeat(64) + "x");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&big_o_mul_over),
+            Err(StepError::DiscreteRange)
+        );
+    });
+    let cong_side_under = format!("{} ≡ 0 (mod 2)", "x+".repeat(63) + "x");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&cong_side_under),
+            Ok(DiscreteCheck::Right)
+        );
+    });
+    let cong_side_over = format!("{} ≡ 0 (mod 2)", "x+".repeat(64) + "x");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&cong_side_over),
+            Err(StepError::DiscreteRange)
+        );
+    });
+    let modulus_under = format!("x ≡ 0 (mod {})", "1+".repeat(63) + "1");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&modulus_under),
+            Ok(DiscreteCheck::Wrong {
+                evidence: DiscreteEvidence::Congruence {
+                    at: 1,
+                    modulus: 64,
+                    left: 1,
+                    right: 0,
+                },
+            })
+        );
+    });
+    let modulus_over = format!("x ≡ 0 (mod {})", "1+".repeat(64) + "1");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&modulus_over),
+            Err(StepError::DiscreteRange)
+        );
+    });
+    // The review's unbounded modulus: 1,000 additions reaching the shared
+    // parser would abort the process in debug and, at 50,000 additions
+    // in release; here it is refused by its own length first.
+    let modulus_huge = format!("x ≡ 0 (mod {})", "1+".repeat(1000) + "1");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&modulus_huge),
+            Err(StepError::DiscreteRange)
+        );
+    });
+}
+
+#[test]
 fn discrete_counting_chains_near_the_cap_on_a_small_stack() {
     // Just-under-cap chains once aborted recursive evaluation in debug
     // builds (400 additions). They now fold iteratively, and just-over-cap
@@ -5707,6 +5802,23 @@ fn discrete_counting_chains_near_the_cap_on_a_small_stack() {
     let over = format!("{}! = 1", "1+".repeat(600) + "1");
     on_small_stack(move || {
         assert_eq!(discrete_claim(&over), Err(StepError::DiscreteRange));
+    });
+    // The exact node-cap boundary: 512 terms judge, 513 stay grey.
+    let at_cap = format!("{}! = 1", "1+".repeat(511) + "1");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&at_cap),
+            Ok(DiscreteCheck::Wrong {
+                evidence: DiscreteEvidence::Values {
+                    left: Rational::from_int(512),
+                    right: Rational::ONE,
+                },
+            })
+        );
+    });
+    let past_cap = format!("{}! = 1", "1+".repeat(512) + "1");
+    on_small_stack(move || {
+        assert_eq!(discrete_claim(&past_cap), Err(StepError::DiscreteRange));
     });
 }
 
@@ -5770,9 +5882,22 @@ fn discrete_lines_never_steal_algebra_lines() {
         "3! != 6",
         "P(X = 2) = binom(10, 2)*(1/2)^2*(1/2)^8",
         "E[X] = 2binom(5,2)",
+        "\\frac{1}{2}=0.5",
+        "\\frac{x}{2}=1",
+        "\\frac{1}{x}=2",
+        "2 + \\frac{1}{2} = 1.5",
+        "\\binom{5}{2}=10",
+        "mean of [{}] = 1",
+        "E[X] = {}",
     ] {
         assert!(!is_discrete_claim(line), "{line}");
     }
+    // The scoped set-claim entry path mirrors the same exclusions, so a
+    // reader line cannot be claimed as a set claim either.
+    for line in ["mean of [{}] = 1", "E[X] = {}", "\\frac{1}{2}=0.5"] {
+        assert!(!is_discrete_set_claim(line), "{line}");
+    }
+    assert!(is_discrete_set_claim("{1} = {1}"));
     // An uppercase letter is a set name, not an element: `{A} = {A}` is a
     // discrete claim the grammar refuses, so it stays grey.
     assert!(is_discrete_claim("{A} = {A}"));

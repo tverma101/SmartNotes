@@ -788,6 +788,22 @@ mod tests {
         // The derivative keeps its mark: `{d}` is not a set literal.
         let states = checks("\\frac{d}{dx}(x^2) = 2x");
         assert!(matches!(states[0], Some(LineState::Derivative { .. })));
+        // A second LaTeX brace group is not a set literal either: the
+        // `{2}` of `\frac{1}{2}` follows the group `{1}`.
+        for line in [
+            "\\frac{1}{2}=0.5",
+            "\\frac{x}{2}=1",
+            "\\frac{1}{x}=2",
+            "2 + \\frac{1}{2} = 1.5",
+            "\\binom{5}{2}=10",
+        ] {
+            assert_eq!(checks(line), vec![None], "{line}");
+        }
+        // An inline statistics list keeps the statistics lane's grey.
+        assert_eq!(
+            checks("mean of [{}] = 1"),
+            vec![Some(LineState::Unsupported(crate::math::StepError::StatsForm))]
+        );
     }
 
     #[test]

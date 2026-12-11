@@ -751,8 +751,9 @@ every coefficient of the difference is divisible by the modulus, refuted
 when a residue up to 512 already differs, and otherwise grey; `3x ≡ x (mod
 2)` is green, `2x ≡ x (mod 2)` is red at `1`, and `x/2 ≡ 0 (mod 2)` stays
 grey because the coefficients are not integers. A congruence or Big-O side
-past 512 characters, or nested past 64 brackets, stays grey before it ever
-reaches the shared parser conversion.
+or modulus past 128 characters, or nested past 64 brackets, stays grey
+before it ever reaches the shared parser conversion, whose recursion per
+written operator would otherwise overflow the stack on a hostile line.
 
 Counting claims compare exact values built from integers with `+`, `-`,
 `*`, `/`, integer powers, postfix `!`, `factorial(n)`, `C(n,k)` or

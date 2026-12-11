@@ -17,11 +17,17 @@ const MAX_DEPTH: usize = 64;
 /// so a chain past this many nodes stays grey instead of recursing without
 /// bound.
 const MAX_CHAIN_NODES: usize = 512;
-/// Characters in one congruence or Big-O side before it reaches the shared
-/// parser. Conversion of a left-deep polynomial side recurses per term and
-/// overflows the stack in debug builds well past this length, so a longer
-/// side stays grey here, on its own terms.
-const MAX_POLY_SIDE_CHARS: usize = 512;
+/// Characters in one congruence or Big-O side, and in a congruence
+/// modulus, before any of it reaches the shared parser. Conversion through
+/// `Polynomial::from_expr` and `RationalFunction::from_expr` recurses per
+/// written operator, and a flat side written cheapest (`x+`, `x*`, `1+`)
+/// spends two characters per operator, so 128 characters bounds the
+/// conversion recursion to about 64 levels: measured on a 1 MiB thread in
+/// the test profile, flat addition, multiplication and division chains
+/// judge exactly at 128 terms (both conversions), while the review found
+/// aborts from 240 Big-O terms before the shared parser depth cap. A
+/// longer side or modulus stays grey here, on its own terms.
+const MAX_POLY_SIDE_CHARS: usize = 128;
 
 /// Bounds one congruence or Big-O side for the shared parser conversion:
 /// total length and bracket nesting alike.
@@ -56,6 +62,11 @@ pub fn is_discrete_claim(input: &str) -> bool {
     // A probability claim keeps the probability lane even when its
     // formula writes `binom(5,2)` or `C(5,2)`, modeled or not.
     if super::probability::is_claim(text) {
+        return false;
+    }
+    // A statistics claim keeps the statistics lane even when its inline
+    // data list writes braces, as in `mean of [{}] = 1`.
+    if super::stats::is_stats_claim(text) {
         return false;
     }
     big_o_parts(text).is_some()
@@ -142,9 +153,16 @@ pub fn is_discrete_definition(input: &str) -> bool {
 }
 
 /// Whether a line is a finite-set claim that may use definitions from its
-/// own typed box.
+/// own typed box. This is an entry path of its own in both the typed and
+/// reader checkers, so it mirrors the lane exclusions of
+/// `is_discrete_claim`: a probability claim such as `E[X] = {}` and a
+/// statistics claim such as `mean of [{}] = 1` keep their own lanes.
 pub fn is_discrete_set_claim(input: &str) -> bool {
-    is_set_shape(input.trim())
+    let text = input.trim();
+    if super::probability::is_claim(text) || super::stats::is_stats_claim(text) {
+        return false;
+    }
+    is_set_shape(text)
 }
 
 fn is_set_shape(text: &str) -> bool {
@@ -206,16 +224,27 @@ fn matching_open_idx(chars: &[char], close: usize) -> Option<usize> {
     None
 }
 
+/// Whether the brace group opening at `open` can be a set literal. A
+/// group that follows a LaTeX command or another group, as in
+/// `\frac{1}{2}` or `\binom{5}{2}`, or a limit-style `_`/`^`, is never a
+/// set literal: its preceding character is a letter, `}`, `_` or `^`.
+fn brace_is_literal(chars: &[char], open: usize) -> bool {
+    let prev = (0..open).rev().find(|&i| !chars[i].is_whitespace());
+    prev.and_then(|i| chars.get(i)).is_none_or(|p| {
+        !p.is_ascii_alphabetic() && *p != '}' && *p != '_' && *p != '^'
+    })
+}
+
 /// Whether the inside of a parenthesised complement operand looks like a
 /// set expression, as in `(A ∪ B)'` or `({1,2})'`. `(x+1)'` does not: a
 /// prime on an ordinary expression stays with its own lane.
 fn paren_contents_set_shaped(chars: &[char], open: usize, close: usize) -> bool {
     let mut has_brace = false;
     let mut has_name = false;
-    for c in &chars[open + 1..close] {
-        match c {
+    for at in open + 1..close {
+        match chars[at] {
             '∪' | '∩' | '∖' | '⊆' | '⊂' | '∅' => return true,
-            '{' => has_brace = true,
+            '{' if brace_is_literal(chars, at) => has_brace = true,
             c if c.is_ascii_uppercase() => has_name = true,
             _ => {}
         }
@@ -261,11 +290,7 @@ fn has_complement_postfix(text: &str) -> bool {
                         _ => {}
                     }
                 }
-                open.is_some_and(|oi| {
-                    prev_at(oi).and_then(|i| chars.get(i)).is_none_or(|p| {
-                        !p.is_ascii_alphabetic() && *p != '_' && *p != '^'
-                    })
-                })
+                open.is_some_and(|oi| brace_is_literal(&chars, oi))
             }
             ')' => matching_open_idx(&chars, pi)
                 .is_some_and(|open| paren_contents_set_shaped(&chars, open, pi)),
@@ -303,8 +328,9 @@ fn has_complement_postfix(text: &str) -> bool {
 
 /// A finite literal in claim position, as in `{1,2} = {1,2}`. Limit and
 /// series headers put braces after `_` or `^`; those stay with their lanes.
-/// A `{` after a letter, as in `\frac{d}{dx}`, or inside a function
-/// call's parentheses is not a literal claim either.
+/// A `{` after a letter, as in `\frac{d}{dx}`, after another group, as in
+/// the second group of `\frac{1}{2}` or `\binom{5}{2}`, or inside a
+/// function call's parentheses is not a literal claim either.
 fn has_literal_claim(text: &str) -> bool {
     if !text.contains('=') && !text.contains('⊆') {
         return false;
@@ -315,10 +341,7 @@ fn has_literal_claim(text: &str) -> bool {
         if *c != '{' || inside_call[at] {
             continue;
         }
-        let prev = (0..at).rev().find(|&i| !chars[i].is_whitespace());
-        if prev.and_then(|i| chars.get(i)).is_some_and(|p| {
-            p.is_ascii_alphabetic() || *p == '_' || *p == '^'
-        }) {
+        if !brace_is_literal(&chars, at) {
             continue;
         }
         let Some(end) = (at + 1..chars.len()).find(|&i| chars[i] == '}') else {
@@ -1339,6 +1362,9 @@ fn check_congruence(text: &str) -> Result<DiscreteCheck, StepError> {
     if modulus_text.is_empty() {
         return Err(StepError::DiscreteForm);
     }
+    // The modulus reaches the shared parser too, so it spends from the
+    // same side bound as the congruence sides themselves.
+    check_poly_side(modulus_text)?;
     let body = &trimmed[..open];
     let Some((left_text, right_text)) = body.split_once('≡') else {
         return Err(StepError::DiscreteForm);

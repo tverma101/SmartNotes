@@ -540,6 +540,20 @@ mod tests {
     }
 
     #[test]
+    fn probability_shape_with_braces_keeps_the_reader_lane() {
+        // `E[X] = {}` is a probability-shaped line, not a set claim: the
+        // scoped set-claim entry path excludes it exactly as the typed
+        // path does, so the reader keeps its main-lane grey.
+        assert_eq!(
+            check(&["E[X] = {}"]).lines,
+            vec![LineState::Unsupported(StepError::Parse(
+                crate::math::ParseError::UnsupportedVariable('E')
+            ))]
+        );
+        assert!(!is_discrete_set_claim("E[X] = {}"));
+    }
+
+    #[test]
     fn a_new_root_error_starts_after_recovery() {
         assert_eq!(
             check(&["2x+6=14", "2x=14", "2x=8", "x=9"]).lines,
