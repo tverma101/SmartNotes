@@ -108,9 +108,34 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     Some((paras[previous].trim(), current))
 }
 
+thread_local! {
+    /// Recent paragraphs and their checked states. `checks` is a pure
+    /// function of the text, but laying out a page asks for it again every
+    /// frame, so unchanged text is answered from here instead of rechecked.
+    static CHECKED: std::cell::RefCell<std::collections::HashMap<String, Vec<Option<LineState>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The checked state of each paragraph, from a small cache when the same
+/// text was checked moments ago.
+pub fn checks(text: &str) -> Vec<Option<LineState>> {
+    if let Some(hit) = CHECKED.with(|c| c.borrow().get(text).cloned()) {
+        return hit;
+    }
+    let out = checked(text);
+    CHECKED.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(text.to_string(), out.clone());
+    });
+    out
+}
+
 /// The checked state of each paragraph. Consecutive relation paragraphs form
 /// a derivation; a prose or sum line breaks the chain.
-pub fn checks(text: &str) -> Vec<Option<LineState>> {
+fn checked(text: &str) -> Vec<Option<LineState>> {
     let paras: Vec<&str> = text.split('\n').collect();
     let givens = GivenScope::new(&paras);
     let mut out = vec![None; paras.len()];

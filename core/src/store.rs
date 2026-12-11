@@ -100,7 +100,8 @@ pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>)>> {
     let mut notes = Vec::new();
     for e in fs::read_dir(dir)?.flatten() {
         let path = e.path();
-        let name = e.file_name().to_string_lossy().into_owned();
+        let file_name = e.file_name();
+        let Some(name) = file_name.to_str() else { continue };
         if name.starts_with("note-") && name.ends_with(".bin") {
             match read_note(&path) {
                 Some(n) => notes.push(n),
@@ -122,9 +123,54 @@ pub fn save_shelf(dir: &Path, s: &Shelf) -> io::Result<()> {
     write(&dir.join(SHELF), &serde_json::to_vec_pretty(s).map_err(io::Error::other)?)
 }
 
+/// A note as it is saved: live items only. Serializing through this view
+/// writes the same bytes as cloning a tidied note would, without holding
+/// two copies of a large notebook in memory at once.
+struct Save<'a>(&'a Note);
+
+/// Live items, in order, as a sequence.
+struct Alive<'a>(&'a [crate::model::Item]);
+
+impl Serialize for Alive<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let count = self.0.iter().filter(|i| i.alive).count();
+        let mut seq = serializer.serialize_seq(Some(count))?;
+        for item in self.0.iter().filter(|i| i.alive) {
+            seq.serialize_element(item)?;
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for Save<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        let n = self.0;
+        let mut s = serializer.serialize_struct("Note", 17)?;
+        s.serialize_field("id", &n.id)?;
+        s.serialize_field("name", &n.name)?;
+        s.serialize_field("color", &n.color)?;
+        s.serialize_field("folder", &n.folder)?;
+        s.serialize_field("starred", &n.starred)?;
+        s.serialize_field("edited", &n.edited)?;
+        s.serialize_field("made", &n.made)?;
+        s.serialize_field("tags", &n.tags)?;
+        s.serialize_field("locked", &n.locked)?;
+        s.serialize_field("trashed", &n.trashed)?;
+        s.serialize_field("template", &n.template)?;
+        s.serialize_field("tint", &n.tint)?;
+        s.serialize_field("demo", &n.demo)?;
+        s.serialize_field("pages", &n.pages)?;
+        s.serialize_field("items", &Alive(&n.items))?;
+        s.serialize_field("questions", &n.questions)?;
+        s.serialize_field("clips", &n.clips)?;
+        s.end()
+    }
+}
+
 pub fn save_note(dir: &Path, n: &Note) -> io::Result<()> {
-    let mut bytes = vec![VERSION];
-    bytes.extend(postcard::to_stdvec(&n.tidy()).map_err(io::Error::other)?);
+    let bytes = postcard::to_extend(&Save(n), vec![VERSION]).map_err(io::Error::other)?;
     write(&note_file(dir, n.id), &bytes)
 }
 
@@ -559,4 +605,31 @@ pub fn date(t: u64) -> String {
 
 pub fn length(seconds: u32) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Item, Nib, Point};
+
+    /// The clone-free save must write exactly what the tidied clone wrote,
+    /// dead items and all the skipped fields included.
+    #[test]
+    fn saved_bytes_match_the_tidied_note() {
+        let ink = |x: f32, alive: bool| {
+            let mut i = Item::ink(vec![Point { x, y: 1.0, r: 2.0 }, Point { x: x + 1.0, y: 2.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
+            i.alive = alive;
+            i
+        };
+        let mut n = Note::blank(3, "t", crate::theme::INK);
+        n.items.push(ink(0.0, true));
+        n.items.push(ink(5.0, false));
+        n.items.push(ink(9.0, true));
+        n.rev = 7;
+        n.unsaved = true;
+        let got = postcard::to_extend(&Save(&n), vec![VERSION]).unwrap();
+        let mut want = vec![VERSION];
+        want.extend(postcard::to_stdvec(&n.tidy()).unwrap());
+        assert_eq!(got, want);
+    }
 }
