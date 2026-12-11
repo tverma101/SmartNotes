@@ -749,7 +749,8 @@ fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<Chec
             | LineState::Area
             | LineState::Series { .. }
             | LineState::Discrete
-            | LineState::Given => CheckState::Proven,
+            | LineState::Given
+            | LineState::Stats => CheckState::Proven,
             LineState::Wrong { .. } | LineState::Carried { .. } => CheckState::Wrong,
             LineState::Unsupported(_) => CheckState::Uncertain,
             LineState::Premise => CheckState::Context,
@@ -3154,6 +3155,33 @@ impl App {
                     }
                 };
             }
+            if let Some(evidence) = c.stats_evidence() {
+                return match evidence {
+                    crate::math::StatsEvidence::Value {
+                        statistic,
+                        actual,
+                        claimed,
+                    } => format!(
+                        "the {} is {}, not {}",
+                        statistic.label(),
+                        number(*actual),
+                        number(*claimed)
+                    ),
+                    crate::math::StatsEvidence::FenceMultiplier {
+                        statistic,
+                        expected,
+                        claimed,
+                        fence,
+                    } => format!(
+                        "the {} uses {} times the IQR, not {}; the {} is {}",
+                        statistic.label(),
+                        number(*claimed),
+                        number(*expected),
+                        statistic.label(),
+                        number(*fence)
+                    ),
+                };
+            }
             if let Some(evidence) = c.application_evidence() {
                 return match evidence {
                     ApplicationEvidence::Tangent {
@@ -3427,6 +3455,7 @@ impl App {
                 ),
             },
             LineState::Given => ("The given-dependent step is exact.".into(), None),
+            LineState::Stats => ("The descriptive statistic is exact.".into(), None),
             LineState::Unsupported(e) => {
                 let text = match e {
                     crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
@@ -3484,6 +3513,9 @@ impl App {
                     crate::math::StepError::UnsupportedDiscrete => "Grey: this discrete form is outside the exact bounded checks, so no verdict is invented for it.",
                     crate::math::StepError::DiscreteRange => "Grey: this discrete claim is past the exact bounded check (at most 10 logic variables, 64 set elements, or a counting argument up to 10000).",
                     crate::math::StepError::ConflictingDiscreteSet => "Grey: two definitions of this set in one box disagree.",
+                    crate::math::StepError::StatsForm => "Grey: write a descriptive statistic as `mean = value` or `mean of [1, 2, 3] = value` with exact values.",
+                    crate::math::StepError::StatsContext => "Grey: this box needs one readable `data = [...]` list for that statistic.",
+                    crate::math::StepError::UnsupportedStats => "Grey: the data do not determine that statistic exactly.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)
@@ -3498,6 +3530,7 @@ impl App {
                 let integral_claim = counterexample.integral_evidence().is_some();
                 let series_claim = counterexample.series_evidence().is_some();
                 let discrete_claim = counterexample.discrete_evidence().is_some();
+                let stats_claim = counterexample.stats_evidence().is_some();
                 let trig_identity = counterexample
                     .trig_evidence()
                     .is_some_and(TrigEvidence::is_identity);
@@ -3565,6 +3598,8 @@ impl App {
                     format!("Not the trigonometric value: {}.", witness(&counterexample))
                 } else if discrete_claim {
                     format!("Not so: {}.", witness(&counterexample))
+                } else if stats_claim {
+                    format!("Not the descriptive statistic: {}.", witness(&counterexample))
                 } else if counterexample.is_identity() {
                     format!("Not identical: {}.", witness(&counterexample))
                 } else if numeric {
@@ -3581,7 +3616,7 @@ impl App {
                     .and_then(|k| texts.and_then(|t| t.get(k)))
                     .map(String::as_str);
                 let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || series_claim || discrete_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || series_claim || discrete_claim || stats_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current.and_then(|c| repair.apply(c));
@@ -3726,7 +3761,8 @@ impl App {
                 | LineState::Area
                 | LineState::Series { .. }
                 | LineState::Discrete
-                | LineState::Given => Some(LiveMark::Check),
+                | LineState::Given
+                | LineState::Stats => Some(LiveMark::Check),
                 LineState::Wrong { .. } => Some(LiveMark::Cross),
                 LineState::Carried { .. } => Some(LiveMark::Link),
                 LineState::Unsupported(_) => Some(LiveMark::Question),

@@ -6,8 +6,8 @@
 //! read and tested on its own: `exact` holds numbers and expression values,
 //! `parser` the one grammar every lane shares, `algebra`, `inequality`,
 //! `rational_abs`, `trig`, `trig_solutions`, `limit`, `derivative`, `exp_log`,
-//! `applications`, `integrals`, `improper`, `series`, `taylor`, `discrete`
-//! and `units` are the lane rules, `relation` equation/inequality parsing, `evidence` the
+//! `applications`, `integrals`, `improper`, `series`, `taylor`, `discrete`,
+//! `units` and `stats` are the lane rules, `relation` equation/inequality parsing, `evidence` the
 //! reported reasons, and `check` the lane
 //! classification and dispatch that keeps a line in exactly one lane. Sibling
 //! modules reach each other through this facade; only the public items below
@@ -32,6 +32,7 @@ mod parser;
 mod rational_abs;
 mod relation;
 mod series;
+mod stats;
 mod taylor;
 mod trig;
 mod trig_solutions;
@@ -72,9 +73,10 @@ pub use self::evidence::{
     DerivativeDomain, DerivativeEvidence, DiscreteCheck, DiscreteElement, DiscreteEvidence,
     ExtremumKind, ImproperCheck, ImproperClaim, ImproperEvidence, ImproperVerdict, IntegralCheck,
     IntegralEvidence, LimitClaim, LimitValue, RadiusValue, SequenceClaim, SeriesCheck,
-    SeriesClaim, SeriesEvidence, SeriesResult, SeriesVerdict, Step, StepError, TrigCheck,
-    TrigEvidence, TrigProof, UnitCheck, UnitEvidence,
+    SeriesClaim, SeriesEvidence, SeriesResult, SeriesVerdict, StatKind, StatsCheck, StatsEvidence,
+    Step, StepError, TrigCheck, TrigEvidence, TrigProof, UnitCheck, UnitEvidence,
 };
+pub use self::stats::{is_stats_claim, is_stats_declaration, stats_claim, StatsScope};
 pub use self::exact::{Algebraic, AngleUnit, Expr, Rational, TrigAngle};
 pub use self::givens::{is_claim as is_given_claim, is_definition_line, GivenScope};
 pub use self::limit::{is_limit, limit_claim};

@@ -15,7 +15,7 @@ and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
-`taylor.rs`, `discrete.rs` and `units.rs` are the lane rules; `relation.rs` parses a written
+`taylor.rs`, `discrete.rs`, `units.rs` and `stats.rs` are the lane rules; `relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -51,7 +51,8 @@ returns an exact counterexample. If either side is missing, the line stays
 grey.
 
 Unsupported input includes anything the checker cannot represent exactly:
-multiple variables outside a small linear system, non-integer powers, division
+multiple variables outside a small linear system, non-integer powers other
+than the parenthesized half powers below, division
 by zero, malformed input, or math outside the current slice. It stays grey. The
 app does not substitute a floating-point approximation, a model guess, or a
 cloud service for a proof. No floating-point value is ever evidence.
@@ -78,7 +79,9 @@ likewise not classified as a unit claim.
 
 Exact equation checking covers one variable. It compares capped real
 polynomial and rational solution sets, including written exclusions that
-survive cancellation and `or` unions of equations. If the sets differ but no
+survive cancellation and `or` unions of equations. An equality chain such as
+`x = 2 = 2` reads as every adjacent pair holding at once, so it compares as
+`x = 2`, and `x = 2 = 3` has no solution. If the sets differ but no
 exact rational witness can be found, the line stays grey. Wider families are
 not supported here.
 
@@ -347,19 +350,33 @@ non-rational claimed value stays grey. A series sum is
 or `diverges`. Provable verdicts come from that geometric family, the p-series
 `1/n^p` with integer `p >= 1` (convergent for `p > 1`, divergent for `p = 1`),
 the canonical alternating p-series `(-1)^(n+1)/n^p` or `(-1)^n/n^p`
-(conditionally convergent for `p = 1`, absolutely convergent for `p > 1`), or
-the term test, which can prove only divergence from an exact
-nonzero or infinite limit. A sequence claim is `sequence f converges to value`,
-`sequence f converges` or `sequence f diverges`, using the exact rational or
-geometric limit. A valid convergence proof never supplies a guessed sum: when
-convergence is proven but the exact sum is not representable, as for `1/n^2`
-or the alternating `1/n`, the line stays grey. Partial sums are never evidence.
-Shifted denominators such as `1/(n+1)^2`, comparison, integral and ratio tests,
-general rational terms with a zero term limit, unknown closed forms, and
-irrational or unrepresentable values stay grey. A finite hole at an index at
-or after the start makes the written series undefined and grey rather than
-silently judged on its tail. These claims are self-contained and no line is
-judged by two lanes.
+(conditionally convergent for `p = 1`, absolutely convergent for `p > 1`),
+the exact ratio test, or the term test, which can prove only divergence from
+an exact nonzero or infinite limit. The ratio test covers a rational function
+times a geometric factor with a rational ratio, such as `n^2/2^n` or
+`2^n/n`: the shifted ratio `a_{n+1}/a_n` is formed by exact polynomial
+shifting and its limit at infinity is taken exactly, so below 1 proves
+absolute convergence and above 1 proves divergence. A ratio limit of exactly
+1 proves nothing and stays grey unless another rule above proves the verdict,
+so a shifted p-series such as `1/(n+1)^2` stays grey. The telescoping family
+`c/((n+d)(n+d+k))` for an exact rational shift `d` and a positive integer
+step `k` at most 16 is proven by exact partial-sum algebra: with
+`G(n) = (c/k)(1/(n+d) + ... + 1/(n+d+k-1))` the identity
+`a_n = G(n) - G(n+1)` is verified exactly, the endpoint limit of `G` is 0,
+and the sum is `G(a)`, as in `sum_{n=1}^inf 1/(n(n+1)) = 1`. A sequence claim
+is `sequence f converges to value`, `sequence f converges` or
+`sequence f diverges`, using the exact rational or geometric limit. A valid
+convergence proof never supplies a guessed sum: when convergence is proven
+but the exact sum is not representable, as for `1/n^2`, `n^2/2^n` or the
+alternating `1/n`, the line stays grey. Partial sums are never evidence.
+Within the supported rational-times-geometric family a root test adds no
+coverage: the `n`-th root of an eventually nonzero rational factor tends to
+1, so the exact root limit is the same geometric magnitude. Comparison,
+integral and other root tests, general rational terms with a zero term
+limit, unknown closed forms, and irrational or unrepresentable values stay
+grey. A finite hole at an index at or after the start makes the
+written series undefined and grey rather than silently judged on its tail.
+These claims are self-contained and no line is judged by two lanes.
 
 Exact Taylor and power-series checking covers finite Taylor/Maclaurin
 polynomials and a bounded set of power series. A Taylor claim is
@@ -369,26 +386,34 @@ degree an integer from 0 through 12, and every coefficient is computed from
 the exact derivatives of the written function, never from a sampled value.
 Supported functions are polynomials and rational functions at a rational
 center where they are defined, and the documented Maclaurin families `e^x`,
-`sin(x)`, `cos(x)` and `ln(1+x)` at center 0. The claimed polynomial is
+`sin(x)`, `cos(x)`, `ln(1+x)`, `1/(1-x)` and `1/(1+x)` at center 0, each also
+at an affine-scaled argument with a nonzero exact rational scale: `e^(2x)`,
+`sin(2x)`, `cos(x/2)`, `ln(1+2x)` and `1/(1-2x)` scale the power-`p`
+coefficient by the scale's `p`-th power exactly, so
+`maclaurin sin(2x) degree 3 = 2x - 4x^3/3` is proven. The claimed polynomial is
 expanded and compared coefficient by coefficient; a wrong coefficient, an
 omitted factorial or a changed center is red with the exact coefficient. A
 Taylor line asserts only the finite polynomial, not equality with the original
 function; an equality-with-function, remainder or error-bound claim stays
 grey. A nonzero center for an exponential, trigonometric or logarithmic family
-would need an exact transcendental value, so it stays grey, as do unsupported
-functions, irrational centers and undefined centers.
+would need an exact transcendental value, so it stays grey, as do a shifted
+argument such as `sin(2x+1)`, an unsupported function, an irrational center
+and an undefined center.
 
 A power-series radius is written `power series for f(x) has radius R`.
-Supported radii are exact: a polynomial or `e^x`, `sin(x)` or `cos(x)` has
-infinite radius, while `ln(1+x)`, `1/(1-x)` and `1/(1+x)` have radius 1. The
-radius is checked separately from endpoint behavior. An endpoint is written
+Supported radii are exact: a polynomial or `e^(ax)`, `sin(ax)` or `cos(ax)`
+has infinite radius for any nonzero rational scale `a`, while `ln(1+ax)`,
+`1/(1-ax)` and `1/(1+ax)` have radius `1/|a|`, so
+`power series for ln(1+2x) has radius 1/2` is proven. The radius is checked
+separately from endpoint behavior. An endpoint is written
 `power series for f(x) converges at x = a`, `converges absolutely`,
 `converges conditionally` or `diverges at x = a`, and is judged only at the
-finite boundary (`x = 1` or `x = -1` here). For `ln(1+x)`, `x = 1` is
-conditionally convergent and `x = -1` is divergent; the geometric series
-diverge at both endpoints. An entire series has no finite endpoint, so such a
-claim is grey. Unknown radii, endpoints or functions stay grey; no decimal is
-substituted for an exact radius or endpoint.
+finite boundary (`x = 1/a` or `x = -1/a` for a scaled family, `x = 1` or
+`x = -1` at unit scale). For `ln(1+ax)`, `x = 1/a` is conditionally convergent
+and `x = -1/a` is divergent; the geometric series diverge at both endpoints.
+An entire series has no finite endpoint, so such a claim is grey. Unknown
+radii, endpoints or functions stay grey; no decimal is substituted for an
+exact radius or endpoint.
 
 Exact trigonometric checking covers values and identities of `sin`, `cos`,
 `tan`, `sec`, `csc` and `cot`. A value claim such as `sin(pi/6) = 1/2` is
@@ -478,18 +503,32 @@ solver, mixing a numeric claim with a variable equation, and forms outside this
 arithmetic stay grey. Numeric checking changes verdict meaning, so cached
 reader results use a new checker version.
 
-Exact radical and exponential checking is deliberately bounded. A square root
-may sit on one side against a linear polynomial or constant, or on both sides
-with linear or constant radicands; squaring is followed by an exact domain and
+Exact radical and exponential checking is deliberately bounded. One radical
+term may be isolated against a linear polynomial rest on either side, so
+`sqrt(x) + 1 = 2` compares as `x = 1` and `2*sqrt(x+1) + 1 = 7` as `x = 8`;
+two different radicands square against each other only when the polynomial
+rests already agree. Squaring is followed by an exact domain and
 sign check, so an extraneous root such as `x = 0` in `sqrt(x+1) = x-1` is
-removed. Written exponents must have a positive constant base other than 1 and
+removed. A parenthesized constant exponent with denominator two desugars
+through the principal square root, so `x^(1/2) = 2` compares as `x = 4` and
+`x^(3/2) = 8` as `x = 4`, with the square root's domain kept; an exponent
+that reduces to an integer stays an integer power. A bare decimal exponent
+such as `x^0.5` and every other denominator stay grey. Written exponents must have a positive constant base other than 1 and
 a linear exponent; `2^x = 8` and `4^x = 8` are exact, while `2^x = 3` stays
-grey. A compound exponent is written in parentheses, as in `2^(x+1)`;
+grey. One power term may also carry a constant coefficient and offset, so
+`2^x + 1 = 9` compares as `x = 3` and `2^x - 1 = 7` as `x = 3`; same-base
+powers whose exponents differ by a constant fold exactly, as in
+`2^x + 2^(x+1) = 12`. The offset must cancel to a constant and that constant
+over the coefficient must be an exact rational power of the base, so
+`2^x + 1 = 8` stays grey because 7 is not a power of 2. A compound exponent is written in parentheses, as in `2^(x+1)`;
 arithmetic outside the parentheses is not parsed as part of the exponent,
 and layouts outside the bounded solver stay grey. A logarithm must have a
 positive constant base other than 1 and a linear or quadratic argument; its
 domain is checked at every candidate root, so
-`log_2(x) = log_2(x^2)` keeps only `x = 1`. Irrational values, negative or
+`log_2(x) = log_2(x^2)` keeps only `x = 1`. Same-base logarithm sums and
+differences combine into one product of argument powers, so
+`log_2(x+3) + log_2(x-1) = 5` compares as `x = 5`, with every argument
+required positive at the candidate; mixed bases stay grey. Irrational values, negative or
 undefined domains, written divisions or zero powers of a variable, nested or
 arithmetic radicals, variable bases, and any other shape are refused rather
 than approximated. Because the exact value at
@@ -499,7 +538,13 @@ and whose domains are decidable by rational arithmetic are proven.
 Exact inequality checking covers one variable with rational interval
 boundaries: linear inequalities, chained comparisons such as `1 < x <= 3`,
 `or` unions, and polynomial inequalities whose boundary roots are all rational.
-Strictness and endpoints are compared exactly, so `x < 2` and `x <= 2` differ at
+`!=` and `≠` compare as the exact complement of the equality roots, so
+`x != 2` is `x < 2 or x > 2` and `x^2 != 4` excludes both `2` and `-2`; a
+not-equal boundary that is irrational, such as in `x^2 != 2`, stays grey.
+Top-level `and` intersects supported inequalities, so `x < 1 and x > 0` is
+`0 < x < 1` and `and` binds tighter than `or`. Equality and inequality
+conjuncts never mix in one `and`, and mixed equation/inequality steps stay
+grey. Strictness and endpoints are compared exactly, so `x < 2` and `x <= 2` differ at
 `x = 2`. An inequality with an irrational boundary such as `x^2 < 2` stays grey,
 as do mixed equation/inequality steps and any input outside this slice. Typed
 inequality paragraphs join the same derivation chain as typed equations.
@@ -632,6 +677,42 @@ O(n^5)` or `sqrt(n) ∈ O(n)` stay grey, as does a bound in a different
 variable. Finite numeric sums such as `sum_{n=1}^5 n = 15` remain with the
 series lane above; symbolic closed forms over a variable bound stay grey
 in this bounded slice rather than being guessed.
+Exact descriptive statistics covers mean, median, unique mode, range,
+median-of-halves quartiles Q1 and Q3, the interquartile range, and the
+1.5×IQR fences, over one explicit list of exact rational values.
+Decimals are exact rationals (`0.1` is `1/10`), never floating-point
+measurements, so no tolerance is ever applied. A list may be written
+inline in the claim, `mean of [2, 3, 3, 7, 10] = (2+3+3+7+10)/5 = 5`, or
+declared once per typed box or handwritten question, `data = [2, 3, 3, 7,
+10]` followed by `mean = 5`; then the declaration may sit before or after
+its claims, and is itself unmarked context. Repeating the same exact
+list is one context, but a missing, malformed, conflicting, empty or
+overlong (more than 512 values) list leaves every scoped claim grey, and
+a list never crosses a box or question. Editing the list recomputes only
+its dependents. Every element and every link of the value chain is
+bounded exact arithmetic in the shared parser grammar (fractions,
+decimals, percentages, `+ - * /`, integer powers and implicit
+multiplication); a variable, an `≈` link, another
+relation, or `0^0` anywhere in the list makes the claim grey. In a chain,
+`Q1`, `Q3` and `IQR` tokens stand for their exact values from the same
+list, so `IQR = Q3 - Q1 = 4` and `upper fence = Q3 + 1.5*IQR = 25/2` are
+checked link by link.
+
+The mode exists only when one value occurs most often and more than
+once; tied modes and all-distinct data stay grey. Quartiles need at
+least four values and use median-of-halves (with an odd count the overall
+median is in neither half); too few values stay grey. A wrong mean,
+median, mode or range is red with the exact expected and claimed values.
+A quartile-family value that differs from the median-of-halves result
+stays grey, because another convention could explain it; the one
+quartile-family claim that is red is a fence written with an IQR multiple
+other than the signed `3/2`, with the exact fence reported. Overflow in
+any exact computation stays grey. Statistics lines neither supply nor
+break the algebra chain around them, in typed boxes and handwritten
+questions alike; a handwritten list must still be read confidently, or
+the claims stay grey like any low-confidence reading. Weighted means,
+variance, inferential statistics and any data not written explicitly are
+outside this slice.
 
 ## Context and corrections
 
@@ -766,7 +847,8 @@ written token, so `2^3` and `2^x` stay exact while `2^12`, `2^1 2` and
 becomes `(a)/(b)`;
 `\sqrt{a}` becomes `sqrt(a)`; `\cdot` and `\times` become `*`, `\div`
 becomes `/`, `\le`/`\leq` and `\ge`/`\geq` become `<=`/`>=`, `\ne`/`\neq`
-become `≠` (recognized but not judgeable, so grey), `\pi` becomes `pi`, and
+become `≠` (judged as not-equal over the supported polynomial relations,
+grey where the boundary is not rational), `\pi` becomes `pi`, and
 `\left`/`\right` brackets keep their bracket. Declared `Latex` spacing
 between digits is only formatting and is joined; spacing anywhere else is
 kept, so separate tokens are never merged. An unknown command, a stray or
@@ -794,8 +876,21 @@ is unchanged.
 | `given f(x) = x^2 + 1`, then `f(2) = 5` | Green: exact function value |
 | `given f(x) = x^2`, then `f(x) = x` | Grey: an equation, not an identity claim |
 | `f(2) = 5` in a box with no definition | Grey: no given in this box |
+| `data = [2, 3, 3, 7, 10]`, then `mean = 5` | Green: exact mean of the box list |
+| `mean of [1, 2, 3] = 3` | Red: the exact mean is `2`, not `3` |
+| `Q1 of [1, 2, 3, 4, 5, 6, 7, 8] = 11/4` | Grey: another quartile convention could explain it |
+| `upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR = 21/2` | Red: the fence multiple is `1`, not `3/2` |
+| `mode of [1, 2, 2, 3, 3] = 2` | Grey: tied modes |
 | `(x^2-1)/(x-1) > 0`, then `x > -1` | Red at `x = 1`: the cancelled denominator still excludes it |
 | `1/x < 2`, then `x < 0 or x > 1/2` | Green: exact rational sign intervals |
+| `sqrt(x)+1=2`, then `x=1` | Green: the radical term is isolated |
+| `2^x+1=9`, then `x=3` | Green: the power term is isolated |
+| `2^x+1=8`, then `x=2` | Grey: 7 is not a power of 2 |
+| `log_2(x+3)+log_2(x-1)=5`, then `x=5` | Green: one-base log sum, extraneous root filtered |
+| `x^(1/2)=2`, then `x=4` | Green: half power through the principal square root |
+| `x!=2`, then `x<2 or x>2` | Green: exact complement |
+| `x=2=2`, then `x=2` | Green: equality chain intersects |
+| `x<1 and x>0`, then `0<x<1` | Green: conjunction intersects |
 | `|2x-3| = 5`, then `x = 4 or x = -1` | Green: both absolute-value branches |
 | `|2x-3| = 5`, then `x = 4` | Red at `x = -1`: missing branch |
 | `|x| < -2`, then `x < 0` | Red: a negative strict bound has no solutions |
@@ -812,6 +907,11 @@ is unchanged.
 | `17 ≡ 5 (mod 6)` | Green: residues are equal |
 | `C(5,2) = 10` | Green: exact count |
 | `n^3 ∈ O(n^2)` | Red: degree `3` over degree `2` grows without bound |
+| `sum_{n=1}^inf n^2/2^n converges` | Green: exact ratio limit `1/2`, no sum claimed |
+| `sum_{n=1}^inf 2^n/n converges` | Red: exact ratio limit `2` proves divergence |
+| `sum_{n=1}^inf 1/(n(n+1)) = 1` | Green: exact telescoping partial sums |
+| `maclaurin sin(2x) degree 3 = 2x - 4x^3/3` | Green: scaled coefficients are exact |
+| `power series for ln(1+2x) has radius 1/2` | Green: the radius scales by `1/2` |
 | A low-confidence reading of a correct line | Grey |
 | The first line of a derivation | Grey context, not green |
 

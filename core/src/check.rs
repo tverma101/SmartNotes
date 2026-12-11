@@ -9,11 +9,12 @@ use crate::math::{
     application_claim, check_step, derivative_claim, discrete_claim, improper_claim,
     integral_claim, is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution,
     is_derivative, is_discrete_claim, is_discrete_definition, is_improper_claim, is_integral_claim,
-    is_limit, is_series_claim, is_taylor_claim, is_trig_claim, is_unit_claim, limit_claim,
-    series_claim,
+    is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
+    limit_claim, series_claim, DiscreteScope, StatsScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
-    IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, Step, StepError,
+    IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
+    StepError,
     TrigCheck, TrigProof, UnitCheck,
 };
 
@@ -69,6 +70,10 @@ pub enum LineState {
     /// A self-contained logic, finite-set, congruence, counting or Big-O
     /// claim was proven exactly within its documented bounds.
     Discrete,
+    /// A self-contained descriptive-statistics claim was proven exactly
+    /// against its inline list or the one `data` list in this box or
+    /// question. A `data` declaration itself is context, shown as premise.
+    Stats,
     /// The line could not be read or proven. It breaks the chain.
     Unsupported(StepError),
 }
@@ -91,6 +96,9 @@ pub fn check(lines: &[&str]) -> Derivation {
     // algebra context untouched.
     let mut bounded: Option<&str> = None;
     let mut bounded_root: Option<usize> = None;
+    // One explicit data list may serve every statistics claim in this
+    // box or question, before or after the declaration line.
+    let stats_scope = StatsScope::new(lines);
     for (i, line) in lines.iter().enumerate() {
         // A unit claim is a self-contained exercise. It is judged on its own
         // and neither supplies nor breaks algebra context. It also ends a
@@ -204,6 +212,34 @@ pub fn check(lines: &[&str]) -> Derivation {
                 Ok(SeriesCheck::Right(result)) => states.push(LineState::Series { result }),
                 Ok(SeriesCheck::Wrong { evidence }) => states.push(LineState::Wrong {
                     counterexample: Counterexample::series(evidence),
+                }),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
+        // A `data` declaration is context for this box or question, not a
+        // graded claim. A valid one is premise-shaped context; a malformed
+        // or conflicting one is grey where written. Either way it leaves
+        // the algebra chain untouched.
+        if stats_scope.is_declaration(i) {
+            bounded = None;
+            bounded_root = None;
+            states.push(match stats_scope.declaration_error(i) {
+                Some(error) => LineState::Unsupported(error),
+                None => LineState::Premise,
+            });
+            continue;
+        }
+        // A descriptive-statistics claim is self-contained too. An inline
+        // claim carries its own list; a scoped claim reads this box's one
+        // list from the scope above.
+        if is_stats_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            match stats_scope.check(line) {
+                Ok(StatsCheck::Right) => states.push(LineState::Stats),
+                Ok(StatsCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                    counterexample: Counterexample::stats(evidence),
                 }),
                 Err(error) => states.push(LineState::Unsupported(error)),
             }
@@ -596,6 +632,53 @@ mod tests {
         assert_eq!(
             check(&["x^2=9", "x=3", "(x-3)(x+3)=0"]).lines,
             vec![LineState::Premise, wrong(-3), LineState::Recovered]
+        );
+    }
+
+    #[test]
+    fn a_scoped_stats_claim_uses_the_questions_data_list() {
+        let states = check(&[
+            "data = [2, 3, 3, 7, 10]",
+            "mean = 5",
+            "median = 4",
+            "mode = 3",
+        ])
+        .lines;
+        assert_eq!(states[0], LineState::Premise);
+        assert_eq!(states[1], LineState::Stats);
+        let LineState::Wrong { counterexample } = &states[2] else {
+            panic!("a wrong median must be red: {states:?}");
+        };
+        assert_eq!(
+            counterexample.stats_evidence(),
+            Some(&crate::math::StatsEvidence::Value {
+                statistic: crate::math::StatKind::Median,
+                actual: Rational::from_int(3),
+                claimed: Rational::from_int(4),
+            })
+        );
+        assert_eq!(states[3], LineState::Stats);
+        // Without a data declaration the same claim stays grey.
+        assert_eq!(
+            check(&["mean = 5"]).lines,
+            vec![LineState::Unsupported(StepError::StatsContext)]
+        );
+        assert!(matches!(
+            check(&["mean of [1, 2, 3] = 3"]).lines.as_slice(),
+            [LineState::Wrong { .. }]
+        ));
+    }
+
+    #[test]
+    fn a_stats_line_neither_supplies_nor_breaks_algebra_context() {
+        assert_eq!(
+            check(&["2x+6=14", "data = [1, 2, 3]", "mean = 2", "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Premise,
+                LineState::Stats,
+                LineState::Proven,
+            ]
         );
     }
 }
