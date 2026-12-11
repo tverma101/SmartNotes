@@ -316,10 +316,25 @@ impl Builder {
         x + size
     }
 
-    /// The integral sign: one S stroke with entry and exit hooks.
+    /// The integral sign: one S stroke with entry and exit hooks. The top
+    /// hook ends right, the stroke sweeps left, inflects, bulges right low,
+    /// and the bottom hook ends left, as a hand-drawn integral does. (An
+    /// earlier stand-in ran from upper right to lower right through a left
+    /// bulge only, which is a parenthesis curve, not an integral.)
     fn integral(&mut self, x: f32, y: f32, size: f32) -> f32 {
         self.drawn(
-            &[(0.62, 0.0), (0.38, 0.14), (0.28, 0.4), (0.3, 0.62), (0.44, 0.86), (0.64, 1.0)],
+            &[
+                (0.66, 0.0),
+                (0.5, 0.05),
+                (0.36, 0.16),
+                (0.28, 0.34),
+                (0.3, 0.52),
+                (0.42, 0.68),
+                (0.58, 0.8),
+                (0.62, 0.9),
+                (0.5, 0.98),
+                (0.34, 1.0),
+            ],
             x,
             y,
             size,

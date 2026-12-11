@@ -7,7 +7,7 @@
 use crate::lines::Group;
 use crate::model::Item;
 
-pub const FORMAT: u16 = 1;
+pub const FORMAT: u16 = 2;
 pub const WIDTH: usize = 160;
 pub const HEIGHT: usize = 64;
 const PAD: usize = 4;
@@ -128,8 +128,14 @@ fn segment(pixels: &mut [u8], a: ([f32; 2], f32), b: ([f32; 2], f32)) {
     let (p, q, r) = (a.0, b.0, a.1.max(b.1));
     let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
     let length = (dx * dx + dy * dy).max(1e-6);
-    let (x0, x1) = span(p[0].min(q[0]), r, WIDTH);
-    let (y0, y1) = span(p[1].min(q[1]), r, HEIGHT);
+    // The scan box must cover both endpoints inflated by the radius. Scanning
+    // only around the (min-x, min-y) corner would clip a long sparse segment (a
+    // fraction bar drawn as two points, a fast stroke) to discs at its
+    // ends, which is exactly how a bar could vanish and misread.
+    let x0 = span_lo(p[0].min(q[0]), r, WIDTH);
+    let x1 = span_hi(p[0].max(q[0]), r, WIDTH);
+    let y0 = span_lo(p[1].min(q[1]), r, HEIGHT);
+    let y1 = span_hi(p[1].max(q[1]), r, HEIGHT);
     let r2 = r * r;
     for y in y0..=y1 {
         for x in x0..=x1 {
@@ -145,9 +151,15 @@ fn segment(pixels: &mut [u8], a: ([f32; 2], f32), b: ([f32; 2], f32)) {
 
 /// Pixel bounds of a shape, kept inside the bitmap.
 fn span(v: f32, r: f32, limit: usize) -> (usize, usize) {
-    let a = (v - r).floor().max(0.0) as usize;
-    let b = (v + r).ceil().min((limit - 1) as f32).max(0.0) as usize;
-    (a.min(limit - 1), b)
+    (span_lo(v, r, limit), span_hi(v, r, limit))
+}
+
+fn span_lo(v: f32, r: f32, limit: usize) -> usize {
+    ((v - r).floor().max(0.0) as usize).min(limit - 1)
+}
+
+fn span_hi(v: f32, r: f32, limit: usize) -> usize {
+    ((v + r).ceil().min((limit - 1) as f32).max(0.0)) as usize
 }
 
 fn put(h: &mut u64, v: u64) {
@@ -200,6 +212,37 @@ mod tests {
         let input = one(&items).unwrap();
         assert_eq!(input.strokes.len(), 5);
         assert!(input.pixels.iter().filter(|p| **p == 0).count() > 40);
+    }
+
+    #[test]
+    fn a_sparse_long_segment_is_a_continuous_bar() {
+        // A fraction bar or a fast stroke may be sampled as two distant
+        // points. The raster must join them, not leave endpoint discs.
+        let items = [
+            stroke(50.0, 8.0, 40.0, 14.0),
+            stroke(20.0, 26.0, 100.0, 2.0),
+            stroke(50.0, 32.0, 40.0, 14.0),
+        ];
+        let input = one(&items).unwrap();
+        assert_eq!(input.strokes.len(), 3, "fraction must stay one line");
+        let bar_row = (0..HEIGHT)
+            .filter(|&y| input.pixels[y * WIDTH + 80] == 0)
+            .map(|y| (y, (0..WIDTH).filter(|&x| input.pixels[y * WIDTH + x] == 0).count()))
+            .max_by_key(|&(_, n)| n)
+            .expect("bar row");
+        assert!(bar_row.1 > 100, "bar inked {} columns on row {}", bar_row.1, bar_row.0);
+        assert_eq!(input.pixels[bar_row.0 * WIDTH + 80], 0, "bar middle must be ink");
+    }
+
+    #[test]
+    fn a_sparse_diagonal_segment_is_continuous() {
+        let items = [stroke(20.0, 10.0, 100.0, 44.0)];
+        let input = one(&items).unwrap();
+        // Every raster row between the ends carries ink near the diagonal.
+        for y in 6..58 {
+            let row_ink = (0..WIDTH).any(|x| input.pixels[y * WIDTH + x] == 0);
+            assert!(row_ink, "row {y} of the diagonal is empty");
+        }
     }
 
     #[test]
