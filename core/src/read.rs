@@ -18,6 +18,19 @@ pub struct Job {
     pub left: f32,
     pub right: f32,
     pub fingerprint: u64,
+    /// Every line in the question when the job was made, so a reply cannot
+    /// outlive a change to a sibling.
+    pub stamp: u64,
+}
+
+/// The exact line set a reader would see for a question.
+pub fn stamp(note: &Note, q: usize) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325;
+    for line in note.lines(q) {
+        h ^= line.fingerprint;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 pub struct Scheduler {
@@ -93,6 +106,7 @@ impl Scheduler {
         for q in n.alive() {
             let key = (n.id, q);
             let seen = self.seen.entry(key).or_default();
+            let stamp = stamp(n, q);
             for line in n.lines(q) {
                 if seen.insert(line.fingerprint) {
                     self.jobs.push(Job {
@@ -103,6 +117,7 @@ impl Scheduler {
                         left: line.left,
                         right: line.right,
                         fingerprint: line.fingerprint,
+                        stamp,
                     });
                 }
             }

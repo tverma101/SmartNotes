@@ -419,6 +419,7 @@ impl App {
             f.h += gap.by;
         }
         let lines = n.lines(q);
+        let scripted = n.questions[q].script.is_some();
         let number = n.number(q).to_string();
         let fade = self.fade(Some(q));
         // On a printed page the print matters most: a light box, its number out of the way.
@@ -509,8 +510,10 @@ impl App {
         if chrome > 0.5 && !self.reading {
             let c: Camera = self.camera;
             self.hit(c.to_screen(tab), Hit::Question(q));
-            for (r, i) in targets {
-                self.hit(c.to_screen(r), Hit::Line(q, i));
+            if scripted {
+                for (r, i) in targets {
+                    self.hit(c.to_screen(r), Hit::Line(q, i));
+                }
             }
         }
     }

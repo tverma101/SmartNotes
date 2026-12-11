@@ -1669,3 +1669,133 @@ fn a_reader_cache_reuses_siblings_and_undo_states() {
     assert_eq!(cache.read_question(&n, 0, &mut reader), [LineState::Premise, LineState::Proven]);
     assert_eq!(cache.stats().reads, reads + 1, "undo reread unchanged ink");
 }
+
+fn live_note() -> smartnotes::model::Note {
+    use smartnotes::model::{Item, Note, Point, Question};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(901, "live", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None });
+    for y in [80.0, 180.0] {
+        let points = vec![
+            Point { x: 40.0, y, r: 2.0 },
+            Point { x: 140.0, y: y - 4.0, r: 2.0 },
+            Point { x: 240.0, y: y + 3.0, r: 2.0 },
+        ];
+        let mut item = Item::ink(points, Nib::Ball, INK);
+        item.question = Some(0);
+        n.items.push(item);
+    }
+    let mut typed = Item::new(
+        Body::Words { text: "x=4".into(), size: 20.0, color: INK, look: Default::default(), ticks: 0 },
+        smartnotes::draw::rect(320.0, 60.0, 220.0, 40.0),
+    );
+    typed.question = Some(0);
+    n.items.push(typed);
+    n
+}
+
+fn live_desk() -> Desk {
+    Desk::with(|a| {
+        a.notes.push(live_note());
+        a.open(a.notes.len() - 1);
+    })
+}
+
+fn draw_line(d: &mut Desk, page_y: f32) {
+    d.app.set_read_pause(0.1);
+    let c = d.app.scene.camera;
+    let (x, y) = (c.x + c.zoom * 40.0, c.y + c.zoom * page_y);
+    let jitter = c.zoom * 4.0;
+    d.path(Kind::Pen, &[[x, y], [x + 100.0, y - jitter], [x + 200.0, y + jitter]]);
+    d.wait(0.3);
+}
+
+#[test]
+fn a_pen_pause_checks_a_wrong_live_step() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    draw_line(&mut d, 380.0);
+    assert_eq!(d.app.note().unwrap().lines(0).len(), 4);
+    assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread), "no reader, no marks");
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5"), Read::sure("x=4")]);
+    assert!(d.app.read_due(&mut reader));
+    let n = d.app.note().unwrap().clone();
+    let lines = n.lines(0);
+    assert_eq!(lines[0].state, State::Unread);
+    assert_eq!(lines[1].state, State::Right);
+    assert_eq!(lines[2].state, State::Wrong);
+    assert_eq!(lines[3].state, State::Right, "a recovered line is not carried by the wrong one");
+    assert!(matches!(n.line_states[&0][2], LineState::Wrong { .. }), "the exact witness stays with the line");
+    assert!(matches!(n.line_states[&0][3], LineState::Recovered));
+    assert_eq!(n.state(0), State::Wrong);
+    assert!(!n.solved(0), "a live transcript does not solve the question");
+    assert!(!serde_json::to_string(&n).unwrap().contains("line_states"), "live verdicts are not saved");
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+
+    // An edit removes marks until the new ink has been read.
+    d.app.undo();
+    assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
+    assert!(d.app.note().unwrap().line_states.is_empty());
+    d.app.redo();
+    assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
+    assert!(d.app.note().unwrap().line_states.is_empty());
+}
+
+#[test]
+fn leaving_a_live_note_clears_its_marks() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")]);
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.note().unwrap().state(0), State::Wrong);
+    let index = d.app.notes.len() - 1;
+    d.app.go_home();
+    d.app.open(index);
+    assert!(d.app.note().unwrap().line_states.is_empty());
+    assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
+}
+
+#[test]
+fn a_live_uncertain_step_breaks_the_chain_in_grey() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::unsure(), Read::sure("x=5")]);
+    assert!(d.app.read_due(&mut reader));
+    let n = d.app.note().unwrap().clone();
+    assert!(n.line_states[&0].iter().all(|s| matches!(s, LineState::Premise | LineState::Unsupported(_))));
+    assert!(n.lines(0).iter().all(|l| l.state == State::Unread), "uncertain ink is grey, never red or green");
+}
+
+#[test]
+fn a_late_live_read_cannot_mark_revised_ink() {
+    use smartnotes::reader::{read_question, Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let jobs = d.app.take_reads();
+    assert_eq!(jobs.len(), 1);
+    let job = jobs[0].clone();
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")]);
+    let states = read_question(&n, 0, &mut reader);
+    let mut elsewhere = job.clone();
+    elsewhere.note += 1;
+    assert!(!d.app.apply_read(&elsewhere, states.clone()), "a reply for another note is dropped");
+
+    let index = d.app.notes.len() - 1;
+    let item = d.app.notes[index].items.iter_mut().filter(|i| i.is_writing()).nth(2).expect("third line");
+    let Body::Ink { points, .. } = &mut item.body else { panic!("ink") };
+    for p in points {
+        p.x += 5.0;
+    }
+    item.bounds.x += 5.0;
+    assert!(!d.app.apply_read(&job, states), "a reply for the old ink is ignored");
+    assert!(d.app.note().unwrap().line_states.is_empty());
+    assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
+}

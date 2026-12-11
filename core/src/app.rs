@@ -584,6 +584,7 @@ pub struct App {
     pub(crate) dirty: bool,
     pub(crate) ink_stale: bool,
     read: crate::read::Scheduler,
+    read_cache: crate::reader::Cache,
 }
 
 impl App {
@@ -672,6 +673,7 @@ impl App {
             dirty: true,
             ink_stale: true,
             read: crate::read::Scheduler::new(),
+            read_cache: crate::reader::Cache::new(),
         }
     }
 
@@ -770,6 +772,9 @@ impl App {
     }
 
     fn leave(&mut self) {
+        if let Screen::Note(i) = self.screen {
+            self.notes[i].line_states.clear();
+        }
         self.stop_typing(true);
         self.stop_recording();
         self.stop_playing();
@@ -930,6 +935,52 @@ impl App {
     /// Read jobs that are due, drained by the shell after a frame.
     pub fn take_reads(&mut self) -> Vec<crate::read::Job> {
         self.read.take()
+    }
+
+    /// Checks the open note's changed lines with this reader. The shell can
+    /// pass a local reader here; without one, no handwriting is marked.
+    pub fn read_due(&mut self, reader: &mut dyn crate::reader::LineReader) -> bool {
+        let jobs = self.read.take();
+        let Screen::Note(i) = self.screen else { return false };
+        let id = self.notes[i].id;
+        let mut questions = Vec::new();
+        for job in jobs.iter().filter(|j| j.note == id) {
+            if !questions.contains(&job.question) {
+                questions.push(job.question);
+            }
+        }
+        let mut read = false;
+        for q in questions {
+            let note = &self.notes[i];
+            let Some(question) = note.questions.get(q) else { continue };
+            if !question.alive || question.script.is_some() {
+                continue;
+            }
+            let stamp = crate::read::stamp(note, q);
+            let Some(job) = jobs.iter().find(|j| j.note == id && j.question == q && j.stamp == stamp).cloned() else { continue };
+            let states = self.read_cache.read_question(note, q, reader);
+            read |= self.apply_read(&job, states);
+        }
+        read
+    }
+
+    /// Uses a reader's states only if they were made for exactly the ink on
+    /// screen now. A late reply for another note or an older derivation is
+    /// dropped rather than drawn.
+    pub fn apply_read(&mut self, job: &crate::read::Job, states: Vec<LineState>) -> bool {
+        let Screen::Note(i) = self.screen else { return false };
+        let note = &self.notes[i];
+        if note.id != job.note {
+            return false;
+        }
+        let Some(question) = note.questions.get(job.question) else { return false };
+        if !question.alive || question.script.is_some() || note.lines(job.question).len() != states.len() || crate::read::stamp(note, job.question) != job.stamp {
+            return false;
+        }
+        self.notes[i].line_states.insert(job.question, states);
+        self.ink_stale = true;
+        self.dirty = true;
+        true
     }
 
     /// How long a line must rest before it is read.
@@ -2282,6 +2333,9 @@ impl App {
     pub(crate) fn ink_changed(&mut self) {
         self.ink_stale = true;
         self.dirty = true;
+        if let Screen::Note(i) = self.screen {
+            self.notes[i].line_states.clear();
+        }
         let Screen::Note(i) = self.screen else {
             self.read.ink_changed(None, self.now);
             return;
@@ -2312,6 +2366,9 @@ impl App {
     }
 
     fn open_hint(&mut self, q: usize, l: usize) {
+        if self.note().is_none_or(|n| n.questions.get(q).is_none_or(|q| q.script.is_none())) {
+            return;
+        }
         self.word_hint = None;
         self.hint = Some((q, l));
         self.hint_open = Ease::at(0.0);

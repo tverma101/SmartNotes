@@ -1,7 +1,9 @@
 //! A note and everything on its pages. Nothing here draws.
+use crate::check::LineState;
 use crate::draw::{rect, Rect};
 use crate::theme::Rgba;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 pub const PAGE_W: f32 = 1128.0;
 pub const PAGE_H: f32 = 1500.0;
@@ -28,8 +30,8 @@ pub enum Nib {
     Marker,
 }
 
-/// What a checker said about a stroke's line. Only demo strokes carry one so
-/// far; your own ink has none and is never called right or wrong.
+/// A demo stroke's line, kept with the stroke so a scripted scene replays.
+/// Live reader results belong to the note instead.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reading {
     pub line: u8,
@@ -303,6 +305,9 @@ pub struct Note {
     pub rev: u32,
     #[serde(skip)]
     pub unsaved: bool,
+    /// Reader results for the open note, per question. Never saved.
+    #[serde(skip)]
+    pub line_states: HashMap<usize, Vec<LineState>>,
 }
 
 pub fn page_at(y: f32) -> usize {
@@ -345,7 +350,18 @@ impl Note {
             .iter()
             .map(|g| Line { top: g.top, bottom: g.bottom, left: g.left, right: g.right, state: State::Unread, fingerprint: g.fingerprint })
             .collect();
-        let Some(script) = &self.questions[q].script else { return lines };
+        let Some(script) = &self.questions[q].script else {
+            if let Some(states) = self.line_states.get(&q) {
+                for (line, state) in lines.iter_mut().zip(states) {
+                    line.state = match state {
+                        LineState::Proven | LineState::Recovered => State::Right,
+                        LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
+                        LineState::Premise | LineState::Unsupported(_) => State::Unread,
+                    };
+                }
+            }
+            return lines;
+        };
         for (i, (l, g)) in lines.iter_mut().zip(&groups).enumerate() {
             let (mut count, mut wrong, mut known) = (0, false, true);
             for &k in &g.strokes {
@@ -602,6 +618,7 @@ impl Note {
     pub fn tidy(&self) -> Note {
         let mut n = self.clone();
         n.items.retain(|i| i.alive);
+        n.line_states.clear();
         n
     }
 

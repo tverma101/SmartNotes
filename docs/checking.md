@@ -63,6 +63,15 @@ For example, `2x+6=14` and `2x+3=14` differ at `x=4`: it satisfies the first
 and not the second. `x²=9` and `x=3` differ at `x=-3`: it satisfies the first
 and not the second because the solution `-3` was lost.
 
+## Live checking
+
+In an open note the app reads only grouped pen ink in a question, after the pen
+pauses. Its states use the same table and colours above; they live with the open
+note, are never saved, and are cleared by an edit, undo/redo or leaving the note.
+A reply for different ink is dropped. No reader means no handwriting marks, and
+typed text, pictures and worksheet print never enter the reader. A live
+transcript can mark lines but does not close a question as solved.
+
 ## Hints
 
 A hint is generated only after the checker has already proved a line wrong.
