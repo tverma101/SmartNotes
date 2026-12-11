@@ -6,14 +6,15 @@
 //! instead. Nothing here draws or writes a hint.
 
 use crate::math::{
-    application_claim, check_step, derivative_claim, improper_claim, integral_claim,
-    is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution, is_derivative,
-    is_improper_claim, is_integral_claim, is_limit, is_series_claim, is_stats_claim,
-    is_taylor_claim, is_trig_claim, is_unit_claim, limit_claim, series_claim, StatsScope,
+    application_claim, check_step, derivative_claim, discrete_claim, improper_claim,
+    integral_claim, is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution,
+    is_derivative, is_discrete_claim, is_discrete_set_claim, is_improper_claim, is_integral_claim,
+    is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
+    limit_claim, series_claim, DiscreteScope, StatsScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
-    DerivativeCheck, DerivativeDomain, ImproperCheck, ImproperVerdict, IntegralCheck,
-    IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step, StepError,
-    TrigCheck, TrigProof, UnitCheck, MAX_LINE_BYTES,
+    DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
+    IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
+    StepError, TrigCheck, TrigProof, UnitCheck, MAX_LINE_BYTES,
 };
 use std::collections::HashMap;
 
@@ -66,6 +67,9 @@ pub enum LineState {
     /// A claim that uses a function defined by `given` in this typed box was
     /// proven exactly. Givens never cross boxes.
     Given,
+    /// A self-contained logic, finite-set, congruence, counting or Big-O
+    /// claim was proven exactly within its documented bounds.
+    Discrete,
     /// A Bernoulli or binomial claim was proven exactly against a model
     /// stated in the same typed box.
     Probability,
@@ -215,17 +219,26 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
     // One explicit data list may serve every statistics claim in this
     // box or question, before or after the declaration line.
     let stats_scope = StatsScope::new(lines);
+    // Finite-set definitions scope every set claim in this box or question,
+    // exactly as in a typed box, so both paths judge a claim the same way.
+    let discrete_scope = DiscreteScope::new(lines);
     for (i, line) in lines.iter().enumerate() {
         // Past the per-line input budget a line is grey, never parsed, so no
-        // single line can force unbounded checker work. A `data`
-        // declaration is the exception in one respect only: like every
-        // declaration it is context, not a step, so it stays transparent
-        // to the algebra chain and the next step keeps its context.
+        // single line can force unbounded checker work. Context lines are
+        // the exception in one respect only: a `data` declaration, a valid
+        // finite-set definition and a scoped set claim are context or
+        // spliced claims, not algebra steps, so they stay transparent to
+        // the chain exactly as within budget, and the next step keeps its
+        // context. A malformed set definition still breaks the chain.
         if line.len() > MAX_LINE_BYTES {
             bounded = None;
             bounded_root = None;
             states.push(LineState::Unsupported(StepError::Overflow));
-            if !stats_scope.is_declaration(i) {
+            let transparent = stats_scope.is_declaration(i)
+                || is_discrete_set_claim(line)
+                || (discrete_scope.is_definition(i)
+                    && discrete_scope.definition_error(i).is_none());
+            if !transparent {
                 broken = true;
                 last_proven = None;
                 root = None;
@@ -395,6 +408,52 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
             states.push(state);
             continue;
         }
+        // A finite-set definition is context, not a graded claim, exactly
+        // as in a typed box. A valid definition neither supplies nor breaks
+        // algebra context; a malformed or conflicting one stays grey in
+        // place and breaks the chain, as a broken group does in `words`.
+        if discrete_scope.is_definition(i) {
+            bounded = None;
+            bounded_root = None;
+            match discrete_scope.definition_error(i) {
+                None => states.push(LineState::Premise),
+                Some(error) => {
+                    states.push(LineState::Unsupported(error));
+                    last_proven = None;
+                    root = None;
+                }
+            }
+            continue;
+        }
+        // A finite-set claim is judged with this box's definitions and
+        // universe, exactly as in a typed box.
+        if is_discrete_set_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            match discrete_scope.check(line) {
+                Ok(DiscreteCheck::Right) => states.push(LineState::Discrete),
+                Ok(DiscreteCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                    counterexample: Counterexample::discrete(evidence),
+                }),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
+        // A logic, congruence, counting or Big-O claim is self-contained
+        // too. It is judged on its own finite witness space and neither
+        // supplies nor breaks algebra context.
+        if is_discrete_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            match discrete_claim(line) {
+                Ok(DiscreteCheck::Right) => states.push(LineState::Discrete),
+                Ok(DiscreteCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                    counterexample: Counterexample::discrete(evidence),
+                }),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
         // A bounded trig equation is a self-contained exercise too. It is the
         // premise of its own solution set and neither supplies nor breaks
         // algebra context.
@@ -468,7 +527,21 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
             states.push(state);
             continue;
         }
-        if i == 0 {
+        // The first supported algebra line is the premise, wherever it
+        // sits: valid definitions and data declarations before it are
+        // context lines and do not take its place. A self-contained claim
+        // first still leaves following algebra without context, exactly as
+        // a limit first does on the main checker. Transparent over-budget
+        // context lines (grey Overflow above) count as context here too.
+        if last_proven.is_none()
+            && !broken
+            && states.iter().all(|state| {
+                matches!(
+                    state,
+                    LineState::Premise | LineState::Unsupported(StepError::Overflow)
+                )
+            })
+        {
             match cached_step(&mut cache, line, line) {
                 Step::Right => {
                     states.push(LineState::Premise);
@@ -576,6 +649,58 @@ mod tests {
                 LineState::Proven,
             ]
         );
+    }
+
+    #[test]
+    fn set_definitions_scope_set_claims_in_the_reader_path() {
+        // Scoped claims judge with the box definitions, as in typed boxes.
+        assert_eq!(
+            check(&["A = {1,2}", "A ∪ {3} = {1,2,3}"]).lines,
+            vec![LineState::Premise, LineState::Discrete]
+        );
+        assert_eq!(
+            check(&["U = {1,2,3}", "{1}' = {2,3}"]).lines,
+            vec![LineState::Premise, LineState::Discrete]
+        );
+        // Conflicting definitions stay grey wherever the name is used.
+        let states = check(&["A = {1,2}", "A = {1,3}", "A ∪ {3} = {1,2,3}"]).lines;
+        for state in &states {
+            assert_eq!(
+                *state,
+                LineState::Unsupported(StepError::ConflictingDiscreteSet)
+            );
+        }
+        // A valid definition first is context: the next algebra line is
+        // the premise, wherever it sits.
+        assert_eq!(
+            check(&["U = {1,2,3}", "2x+6=14", "2x=8"]).lines,
+            vec![LineState::Premise, LineState::Premise, LineState::Proven]
+        );
+        // A malformed definition breaks the chain it sits in.
+        let states = check(&["2x+6=14", "U = {1,,2}", "2x=8"]).lines;
+        assert_eq!(states[0], LineState::Premise);
+        assert!(matches!(states[1], LineState::Unsupported(_)));
+        assert_eq!(states[2], LineState::Unsupported(StepError::NoContext));
+        // A self-contained claim first still leaves following algebra
+        // without context, exactly as a limit first does.
+        let states = check(&["C(5,2) = 10", "2x+6=14", "2x=8"]).lines;
+        assert_eq!(states[0], LineState::Discrete);
+        assert_eq!(states[1], LineState::Unsupported(StepError::NoContext));
+        assert_eq!(states[2], LineState::Unsupported(StepError::NoContext));
+    }
+
+    #[test]
+    fn probability_shape_with_braces_keeps_the_reader_lane() {
+        // `E[X] = {}` is a probability-shaped line, not a set claim: the
+        // scoped set-claim entry path excludes it exactly as the typed
+        // path does, so the reader keeps its main-lane grey.
+        assert_eq!(
+            check(&["E[X] = {}"]).lines,
+            vec![LineState::Unsupported(StepError::Parse(
+                crate::math::ParseError::UnsupportedVariable('E')
+            ))]
+        );
+        assert!(!is_discrete_set_claim("E[X] = {}"));
     }
 
     #[test]
@@ -690,6 +815,49 @@ mod tests {
                 },
                 LineState::Proven,
             ]
+        );
+    }
+
+    #[test]
+    fn a_lone_discrete_claim_is_checked_and_does_not_supply_context() {
+        assert_eq!(check(&["5! = 120"]).lines, vec![LineState::Discrete]);
+        assert!(matches!(
+            check(&["5! = 24"]).lines.as_slice(),
+            [LineState::Wrong { .. }]
+        ));
+        // A complement with no universe in scope is grey here; the typed
+        // box path supplies definitions from the same box.
+        assert_eq!(
+            check(&["{1}' = {2,3}"]).lines,
+            vec![LineState::Unsupported(StepError::UnsupportedDiscrete)]
+        );
+        assert_eq!(
+            check(&["2x+6=14", "C(5,2) = 10", "2x=8"]).lines,
+            vec![LineState::Premise, LineState::Discrete, LineState::Proven]
+        );
+        assert_eq!(
+            check(&["2x+6=14", "C(5,2) = 12", "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Wrong {
+                    counterexample: Counterexample::discrete(crate::math::DiscreteEvidence::Values {
+                        left: Rational::from_int(10),
+                        right: Rational::from_int(12),
+                    }),
+                },
+                LineState::Proven,
+            ]
+        );
+        // A set definition is context in this path too, never a green
+        // verdict; a malformed definition stays grey in place.
+        assert_eq!(check(&["A = {1,2}"]).lines, vec![LineState::Premise]);
+        assert_eq!(
+            check(&["2x+6=14", "A = {1,2}", "2x=8"]).lines,
+            vec![LineState::Premise, LineState::Premise, LineState::Proven]
+        );
+        assert_eq!(
+            check(&["U = {1,,2}"]).lines,
+            vec![LineState::Unsupported(StepError::DiscreteForm)]
         );
     }
 
