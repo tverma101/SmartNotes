@@ -34,6 +34,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.time.LocalDate;
 import java.util.TimeZone;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class Main extends Activity {
     /** The window on screen. Replies from Rust outlive any one of them. */
@@ -109,12 +110,15 @@ public final class Main extends Activity {
      * bundle; Java only passes the paths and the library. An absent
      * bundle simply leaves every line grey.
      */
-    private volatile boolean provisioning;
+    // Static and atomic: recreating this Activity must not start a
+    // second import while the first still runs. Core serializes the
+    // transaction again on its own lock; this guard also keeps the
+    // process-wide SMARTNOTES_READER_* settings from interleaving.
+    private static final AtomicBoolean provisioning = new AtomicBoolean(false);
 
     private void provisionReader() {
         File lib = new File(getApplicationInfo().nativeLibraryDir, "libonnxruntime.so");
-        if (!lib.isFile() || provisioning) return;
-        provisioning = true;
+        if (!lib.isFile() || !provisioning.compareAndSet(false, true)) return;
         new Thread(() -> {
             try {
                 File ext = getExternalFilesDir(null);
@@ -144,7 +148,7 @@ public final class Main extends Activity {
             } catch (Exception e) {
                 android.util.Log.w("SmartNotes", "reader provisioning failed", e);
             } finally {
-                provisioning = false;
+                provisioning.set(false);
             }
         }, "reader-provision").start();
     }

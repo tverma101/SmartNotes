@@ -71,7 +71,15 @@ copy against the pinned digests and manifest, and only then swaps it
 into internal storage, so a partial, corrupt or foreign import is refused
 whole and the last working bundle stays installed; completing or fixing
 the push and relaunching still imports it, and notes beside the bundle
-are never touched. Sessions load lazily on the first read. With no
+are never touched. Provisioning is serialized in core, so overlapping
+launches queue instead of sharing staging paths. An offered path that
+resolves onto the installed, staging or set-aside bundle (by symlink,
+`..` or nesting) is refused before anything is touched, and bundle
+files past their byte caps are refused before and during staging and
+loading, so an oversized push cannot exhaust storage or memory. If
+recovery cannot finish validating a set-aside bundle, that bundle is
+preserved untouched for the next launch rather than swept. Sessions
+load lazily on the first read. With no
 working bundle installed, an absent or refused import keeps every line
 grey and says so on the AI page. Sessions are created once and reused, inference runs off
 the UI thread, and an idle app still draws nothing.
