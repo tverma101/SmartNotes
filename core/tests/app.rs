@@ -9069,3 +9069,102 @@ fn a_wrong_step_on_an_imported_worksheet_can_ask_online() {
     assert_eq!(d.app.wake(), None, "idle after the worksheet explanation");
     let _ = std::fs::remove_dir_all(&dirpath);
 }
+
+#[test]
+fn a_question_grabbed_away_and_back_while_queued_is_still_checked() {
+    use smartnotes::reader::Read;
+
+    let mut d = Desk::new();
+    d.app.reader_available();
+    d.app.tool = Tool::Question;
+    let (a, b) = (screen(&d, 200.0, 100.0), screen(&d, 900.0, 300.0));
+    d.drag(Kind::Pen, a, b);
+    let (a, b) = (screen(&d, 200.0, 400.0), screen(&d, 900.0, 600.0));
+    d.drag(Kind::Pen, a, b);
+    d.app.tool = Tool::Pen;
+    let (s1, s2) = (screen(&d, 300.0, 200.0), screen(&d, 420.0, 212.0));
+    d.path(Kind::Pen, &[s1, s2]);
+    let (s3, s4) = (screen(&d, 300.0, 500.0), screen(&d, 420.0, 512.0));
+    d.path(Kind::Pen, &[s3, s4]);
+    d.wait(2.0);
+    let first = d.app.take_reader_batch().expect("the first question is read");
+    assert_eq!(first.lines.len(), 1);
+
+    // Grab the second question's line while its job waits behind the
+    // first batch, move it away, let the queue look at it, then put it
+    // back exactly where it was.
+    d.app.tool = Tool::Lasso;
+    let loop_pts: Vec<[f32; 2]> =
+        [[260.0, 460.0], [480.0, 460.0], [480.0, 560.0], [260.0, 560.0], [260.0, 470.0]].iter().map(|p| screen(&d, p[0], p[1])).collect();
+    d.path(Kind::Pen, &loop_pts);
+    d.wait(0.6);
+    let before = d.app.note().unwrap().clone();
+    let q = before.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
+    let grab = screen(&d, 360.0, 490.0);
+    let away = screen(&d, 360.0, 560.0);
+    d.send(1, Kind::Pen, Phase::Down, grab[0], grab[1]);
+    for i in 1..=10 {
+        let k = i as f32 / 10.0;
+        d.send(1, Kind::Pen, Phase::Move, grab[0], grab[1] + (away[1] - grab[1]) * k);
+    }
+    d.app.frame(d.t);
+    assert_ne!(d.app.note().unwrap().items[q].bounds, before.items[q].bounds, "the grab moves the line");
+    assert!(d.app.finish_reader_batch(first.id, vec![Read::sure("x=4")]));
+    assert!(d.app.take_reader_batch().is_none(), "moved ink is not read mid-grab");
+    for i in 1..=10 {
+        let k = i as f32 / 10.0;
+        d.send(1, Kind::Pen, Phase::Move, grab[0], away[1] + (grab[1] - away[1]) * k);
+    }
+    d.send(1, Kind::Pen, Phase::Up, grab[0], grab[1]);
+    d.app.frame(d.t);
+    assert_eq!(d.app.note().unwrap().items[q].bounds, before.items[q].bounds, "the line is back where it was");
+
+    d.wait(2.0);
+    let again = d.app.take_reader_batch().expect("the question is read once it rests");
+    assert!(d.app.finish_reader_batch(again.id, vec![Read::sure("x=4"); again.lines.len()]));
+    let n = d.app.note().unwrap();
+    let question = n.items[q].question.expect("the line stays boxed");
+    assert!(n.line_states.contains_key(&question), "the grabbed question is checked");
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_reply_that_lands_mid_grab_is_dropped_and_the_question_is_read_again() {
+    use smartnotes::reader::Read;
+
+    let mut d = Desk::new();
+    d.app.reader_available();
+    d.app.tool = Tool::Question;
+    let (a, b) = (screen(&d, 200.0, 400.0), screen(&d, 900.0, 600.0));
+    d.drag(Kind::Pen, a, b);
+    d.app.tool = Tool::Pen;
+    let (s1, s2) = (screen(&d, 300.0, 500.0), screen(&d, 420.0, 512.0));
+    d.path(Kind::Pen, &[s1, s2]);
+    d.wait(2.0);
+    let out = d.app.take_reader_batch().expect("the question is read");
+
+    d.app.tool = Tool::Lasso;
+    let loop_pts: Vec<[f32; 2]> =
+        [[260.0, 460.0], [480.0, 460.0], [480.0, 560.0], [260.0, 560.0], [260.0, 470.0]].iter().map(|p| screen(&d, p[0], p[1])).collect();
+    d.path(Kind::Pen, &loop_pts);
+    d.wait(0.6);
+    let before = d.app.note().unwrap().clone();
+    let q = before.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
+    let (grab, away) = (screen(&d, 360.0, 490.0), screen(&d, 360.0, 560.0));
+    d.send(1, Kind::Pen, Phase::Down, grab[0], grab[1]);
+    d.send(1, Kind::Pen, Phase::Move, away[0], away[1]);
+    d.app.frame(d.t);
+    assert!(!d.app.finish_reader_batch(out.id, vec![Read::sure("x=4")]), "a reply for moved ink is dropped");
+    d.send(1, Kind::Pen, Phase::Move, grab[0], grab[1]);
+    d.send(1, Kind::Pen, Phase::Up, grab[0], grab[1]);
+    d.app.frame(d.t);
+    assert_eq!(d.app.note().unwrap().items[q].bounds, before.items[q].bounds);
+    assert!(d.app.note().unwrap().line_states.is_empty(), "nothing is marked from the dropped reply");
+
+    d.wait(2.0);
+    let again = d.app.take_reader_batch().expect("the question is read again once it rests");
+    assert!(d.app.finish_reader_batch(again.id, vec![Read::sure("x=4"); again.lines.len()]));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}

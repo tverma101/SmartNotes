@@ -1701,6 +1701,11 @@ impl App {
                 continue;
             }
             if crate::read::stamp(note, job.question) != job.stamp {
+                // The ink moved after this job was queued, for example mid
+                // grab. Its lines were already marked seen, so read the
+                // question again once it rests, even if the ink comes back
+                // to exactly where it was and no edit is recorded.
+                self.requeue_reader_job(&job);
                 continue;
             }
             let Some(lines) = crate::reader::inputs(note, job.question, 64) else { continue };
@@ -1751,8 +1756,22 @@ impl App {
             }
             true
         } else {
+            self.requeue_reader_job(&job);
             false
         }
+    }
+
+    /// A job dropped because its question's ink no longer matches is read
+    /// again after the pause. Only a live, unscripted question on the open
+    /// note is retried; other notes recheck when they are next opened.
+    fn requeue_reader_job(&mut self, job: &crate::read::Job) {
+        let Screen::Note(i) = self.screen else { return };
+        let note = &self.notes[i];
+        if note.id != job.note || !note.questions.get(job.question).is_some_and(|q| q.alive && q.script.is_none()) {
+            return;
+        }
+        self.read.retry_question(job);
+        self.read.ink_changed(Some(note), self.now);
     }
 
     /// How long a line must rest before it is read.
