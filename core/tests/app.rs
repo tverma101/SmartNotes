@@ -7026,6 +7026,454 @@ fn explainer_handoff_sweep_only_takes_exact_handoff_names() {
     let _ = std::fs::remove_dir_all(&dirpath);
 }
 
+// ---- PERF-1 round-1 review regressions ----
+
+fn ink_near(app: &App, y0: f32, y1: f32) -> bool {
+    app.scene.ink.shapes.iter().any(|s| s.a[1] >= y0 && s.a[1] <= y1)
+}
+
+fn desk_with_note(n: smartnotes::model::Note) -> Desk {
+    let n = std::cell::RefCell::new(Some(n));
+    Desk::with(|a| {
+        a.notes.push(n.borrow_mut().take().expect("one note"));
+        a.open(a.notes.len() - 1);
+    })
+}
+
+#[test]
+fn ink_revealed_by_scrolling_shows_without_an_edit() {
+    use smartnotes::model::{Item, Note, Point};
+    use smartnotes::theme::INK;
+    let stroke = |y: f32| Item::ink(vec![Point { x: 100.0, y, r: 2.0 }, Point { x: 300.0, y: y + 20.0, r: 2.0 }], Nib::Ball, INK);
+    let mut n = Note::blank(971, "scroll ink", INK);
+    n.items.push(stroke(120.0));
+    n.items.push(stroke(1400.0));
+    let mut d = desk_with_note(n);
+    assert!(ink_near(&d.app, 110.0, 160.0), "near stroke is built at fit");
+    assert!(!ink_near(&d.app, 1390.0, 1450.0), "far stroke starts culled");
+    d.app.scroll(0.0, -800.0);
+    d.wait(1.0);
+    assert!(ink_near(&d.app, 1390.0, 1450.0), "far stroke appears after scrolling, with no ink edit");
+    assert_eq!(d.app.wake(), None, "settled again after the scroll");
+}
+
+#[test]
+fn ink_revealed_by_zooming_out_shows_without_an_edit() {
+    use smartnotes::model::{Item, Note, Point};
+    use smartnotes::theme::INK;
+    let stroke = |y: f32| Item::ink(vec![Point { x: 100.0, y, r: 2.0 }, Point { x: 300.0, y: y + 20.0, r: 2.0 }], Nib::Ball, INK);
+    let mut n = Note::blank(972, "zoom ink", INK);
+    n.items.push(stroke(120.0));
+    n.items.push(stroke(1150.0));
+    let mut d = desk_with_note(n);
+    assert!(ink_near(&d.app, 110.0, 160.0), "near stroke is built at fit");
+    assert!(!ink_near(&d.app, 1140.0, 1200.0), "far stroke starts culled");
+    d.app.zoom(600.0, 375.0, 0.5);
+    d.wait(1.0);
+    assert!(ink_near(&d.app, 1140.0, 1200.0), "far stroke appears after zooming out, with no ink edit");
+    assert_eq!(d.app.wake(), None, "settled again after the zoom");
+}
+
+#[test]
+fn ink_revealed_by_travel_shows_without_an_edit() {
+    use smartnotes::model::{Item, Note, Point, Question};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(973, "travel ink", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 1300.0, 600.0, 190.0), alive: true, script: None, completed: false, formatted: false });
+    let mut item = Item::ink(vec![Point { x: 100.0, y: 1400.0, r: 2.0 }, Point { x: 300.0, y: 1420.0, r: 2.0 }], Nib::Ball, INK);
+    item.question = Some(0);
+    n.items.push(item);
+    let mut d = desk_with_note(n);
+    assert!(!ink_near(&d.app, 1390.0, 1450.0), "far stroke starts culled at fit");
+    d.app.look_at(Some(0));
+    d.wait(2.0);
+    assert!(ink_near(&d.app, 1390.0, 1450.0), "far stroke appears after travelling to it, with no ink edit");
+    assert_eq!(d.app.wake(), None, "settled again after travel");
+}
+
+#[test]
+fn a_dangling_question_index_neither_panics_nor_loses_ink() {
+    use smartnotes::model::{Item, Note, Point, Question};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(974, "dangling", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false });
+    let mut lost = Item::ink(vec![Point { x: 100.0, y: 80.0, r: 2.0 }, Point { x: 300.0, y: 95.0, r: 2.0 }], Nib::Ball, INK);
+    lost.question = Some(99);
+    n.items.push(lost);
+    let mut kept = Item::ink(vec![Point { x: 100.0, y: 180.0, r: 2.0 }, Point { x: 300.0, y: 195.0, r: 2.0 }], Nib::Ball, INK);
+    kept.question = Some(0);
+    n.items.push(kept);
+    // Opening frames the header, whose answered scan used to panic here.
+    let mut d = desk_with_note(n);
+    d.wait(0.5);
+    let note = d.app.note().unwrap();
+    assert_eq!(note.live_items().count(), 2, "both strokes survive");
+    assert!(ink_near(&d.app, 70.0, 110.0), "the dangling stroke's ink still shows");
+}
+
+#[test]
+fn loading_unassigns_a_dangling_question_but_keeps_the_ink() {
+    use smartnotes::model::{Item, Note, Point, Question};
+    use smartnotes::theme::INK;
+    let dir = folder("dangling-question");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut n = Note::blank(975, "dangling load", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false });
+    let mut item = Item::ink(vec![Point { x: 100.0, y: 80.0, r: 2.0 }, Point { x: 300.0, y: 95.0, r: 2.0 }], Nib::Ball, INK);
+    item.question = Some(99);
+    n.items.push(item);
+    smartnotes::store::save_note(&dir, &n).unwrap();
+    let (_, notes) = smartnotes::store::load(&dir).unwrap().unwrap();
+    assert_eq!(notes.len(), 1);
+    let item = &notes[0].items[0];
+    assert_eq!(item.question, None, "a question that is not there becomes unassigned");
+    assert_eq!(item.points().len(), 2, "the ink itself is kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_words_box_shows_lines_that_overflow_its_bounds() {
+    use smartnotes::model::{Item, Note};
+    use smartnotes::theme::INK;
+    let text = (0..40).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+    let item = Item::new(
+        Body::Words { text, size: 24.0, color: INK, look: Default::default(), ticks: 0 },
+        smartnotes::draw::rect(100.0, -700.0, 400.0, 32.0),
+    );
+    let mut n = Note::blank(976, "overflow words", INK);
+    n.items.push(item);
+    let d = desk_with_note(n);
+    let shown = d.app.scene.mid.shapes.iter().filter(|s| s.a[0] >= 90.0 && s.a[0] <= 510.0 && s.a[1] >= 0.0 && s.a[1] <= 650.0).count();
+    assert!(shown > 10, "in-view overflowed lines are drawn ({shown} shapes)");
+}
+
+#[test]
+fn a_live_marker_shows_for_a_line_tail_outside_its_frame() {
+    use smartnotes::model::{Item, Note, Point, Question};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(977, "tail marker", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 520.0, 400.0), alive: true, script: None, completed: false, formatted: false });
+    let mut item = Item::ink(vec![Point { x: 40.0, y: 100.0, r: 2.0 }, Point { x: 850.0, y: 110.0, r: 2.0 }], Nib::Ball, INK);
+    item.question = Some(0);
+    n.items.push(item);
+    let mut d = desk_with_note(n);
+    // Look at the right side of the page: the frame (right edge 540) is
+    // off-screen, but the stroke runs to 850 and its marker sits at 868.
+    d.app.zoom(1100.0, 375.0, 3.5);
+    d.wait(1.0);
+    assert!(
+        d.app.scene.over.shapes.iter().any(|s| s.a[0] > 840.0),
+        "the live marker past the line end is drawn"
+    );
+}
+
+// ---- PERF-1 round-2 review regressions ----
+
+#[test]
+fn ink_between_two_jumps_reappears() {
+    use smartnotes::model::{Item, Note, Page, Point};
+    use smartnotes::theme::INK;
+    let stroke = |y: f32| Item::ink(vec![Point { x: 100.0, y, r: 2.0 }, Point { x: 300.0, y: y + 20.0, r: 2.0 }], Nib::Ball, INK);
+    let mut n = Note::blank(980, "jump ink", INK);
+    n.pages.push(Page::default());
+    n.pages.push(Page::default());
+    n.items.push(stroke(120.0));
+    n.items.push(stroke(1600.0));
+    n.items.push(stroke(3200.0));
+    let mut d = desk_with_note(n);
+    assert!(ink_near(&d.app, 110.0, 160.0), "top stroke is built at fit");
+    assert!(!ink_near(&d.app, 1590.0, 1640.0), "middle stroke starts culled");
+    d.app.scroll(0.0, -2600.0);
+    d.wait(1.0);
+    assert!(ink_near(&d.app, 3190.0, 3240.0), "bottom stroke appears after the jump");
+    assert!(!ink_near(&d.app, 1590.0, 1640.0), "middle stroke is not in view after the jump");
+    d.app.scroll(0.0, 1400.0);
+    d.wait(1.0);
+    assert!(ink_near(&d.app, 1590.0, 1640.0), "middle stroke reappears when scrolled back to, with no edit");
+    assert_eq!(d.app.wake(), None, "settled again after the jumps");
+}
+
+#[test]
+fn visible_ink_matches_the_view_after_random_camera_moves() {
+    use smartnotes::model::{Item, Note, Page, Point};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(981, "camera ink", INK);
+    n.pages.push(Page::default());
+    n.pages.push(Page::default());
+    let bands: Vec<f32> = (0..45).map(|i| 80.0 + i as f32 * 95.0).collect();
+    for (i, &y) in bands.iter().enumerate() {
+        let nib = if i % 5 == 4 { Nib::Marker } else { Nib::Ball };
+        n.items.push(Item::ink(
+            vec![
+                Point { x: 100.0, y, r: 2.0 },
+                Point { x: 220.0, y: y + 10.0, r: 2.0 },
+                Point { x: 340.0, y: y + 4.0, r: 2.0 },
+            ],
+            nib,
+            INK,
+        ));
+    }
+    let mut d = desk_with_note(n);
+    let mut seed: u64 = 0x5eed_1234;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    for step in 0..240 {
+        match next() % 3 {
+            0 => {
+                let dx = (next() % 2401) as f32 - 1200.0;
+                let dy = (next() % 3201) as f32 - 1600.0;
+                d.app.scroll(dx, dy);
+            }
+            1 => {
+                let by = 0.55 + (next() % 140) as f32 / 100.0;
+                d.app.zoom(600.0, 375.0, by);
+            }
+            _ => {
+                let dy = (next() % 801) as f32 - 400.0;
+                d.app.scroll(0.0, dy);
+            }
+        }
+        d.wait(0.05);
+        let cam = d.app.scene.camera;
+        let view = smartnotes::draw::rect(-cam.x / cam.zoom, -cam.y / cam.zoom, d.app.w / cam.zoom, d.app.h / cam.zoom).grow(160.0);
+        let note = d.app.note().unwrap();
+        let expected = |marker: bool| -> Vec<usize> {
+            note.items
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.alive && matches!(&s.body, Body::Ink { nib, .. } if (*nib == Nib::Marker) == marker) && s.bounds.overlaps(&view))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let drawn = |shapes: &[smartnotes::draw::Shape]| -> Vec<usize> {
+            let mut seq: Vec<usize> = Vec::new();
+            for s in shapes {
+                let mid = (s.a[1] + s.a[3]) / 2.0;
+                let mut best = usize::MAX;
+                let mut bd = f32::MAX;
+                for (i, &y) in bands.iter().enumerate() {
+                    let dd = (mid - (y + 5.0)).abs();
+                    if dd < bd {
+                        bd = dd;
+                        best = i;
+                    }
+                }
+                assert!(bd < 30.0, "step {step}: shape at y {mid} belongs to no stroke band");
+                if seq.last() != Some(&best) {
+                    seq.push(best);
+                }
+            }
+            seq
+        };
+        assert_eq!(drawn(&d.app.scene.ink.shapes), expected(false), "step {step}: pen ink is exactly the view's strokes, in item order");
+        assert_eq!(drawn(&d.app.scene.marker.shapes), expected(true), "step {step}: marker ink is exactly the view's strokes, in item order");
+    }
+    assert_eq!(d.app.wake(), None, "settled after the camera moves");
+}
+
+#[test]
+fn revealed_ink_draws_under_later_strokes_it_crosses() {
+    use smartnotes::model::{Item, Note, Point};
+    use smartnotes::theme::{rgb, INK};
+    let red = rgb(0xff0000);
+    let blue = rgb(0x0000ff);
+    let mut n = Note::blank(982, "ink order", INK);
+    n.items.push(Item::ink(vec![Point { x: 100.0, y: 1400.0, r: 3.0 }, Point { x: 300.0, y: 1420.0, r: 3.0 }], Nib::Ball, red));
+    n.items.push(Item::ink(vec![Point { x: 240.0, y: 100.0, r: 3.0 }, Point { x: 260.0, y: 1410.0, r: 3.0 }], Nib::Ball, blue));
+    let mut d = desk_with_note(n);
+    let first = |app: &App, c: smartnotes::theme::Rgba| app.scene.ink.shapes.iter().position(|s| s.fill == c);
+    assert!(first(&d.app, blue).is_some(), "the long stroke is built at fit");
+    assert!(first(&d.app, red).is_none(), "the short stroke starts culled");
+    d.app.scroll(0.0, -800.0);
+    d.wait(1.0);
+    let r = first(&d.app, red).expect("the red stroke is revealed");
+    let b = first(&d.app, blue).expect("the blue stroke is still built");
+    assert!(r < b, "the earlier item draws first: red at shape {r}, blue at shape {b}");
+}
+
+#[test]
+fn out_of_range_question_lookups_do_not_panic() {
+    use smartnotes::model::{Item, Note, Point};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(983, "bounds", INK);
+    n.items.push(Item::ink(vec![Point { x: 100.0, y: 120.0, r: 2.0 }, Point { x: 300.0, y: 140.0, r: 2.0 }], Nib::Ball, INK));
+    let mut d = desk_with_note(n);
+    d.app.look_at(Some(99));
+    d.wait(1.0);
+    assert!(ink_near(&d.app, 110.0, 160.0), "ink still shows after an out-of-range look_at");
+    let mut m = Note::blank(984, "unframe bounds", INK);
+    m.unframe(99);
+}
+
+// ---- PERF-1 round-3 probes: edits, morphs, playback and rest ----
+
+type InkShape = ([f32; 4], [f32; 4], smartnotes::theme::Rgba, smartnotes::theme::Rgba, u32, u32);
+
+fn settled_ink(app: &App) -> Vec<InkShape> {
+    app.scene.ink.shapes.iter().map(|s| (s.a, s.b, s.fill, s.edge, s.kind, s.pad)).collect()
+}
+
+/// Settled means no wake is due and a further frame neither rebuilds the
+/// finished ink nor schedules another.
+fn assert_resting(d: &mut Desk) {
+    assert_eq!(d.app.wake(), None, "nothing is due once settled");
+    let rev = d.app.scene.ink_rev;
+    d.t += 1.0;
+    d.app.frame(d.t);
+    assert_eq!(d.app.scene.ink_rev, rev, "settled ink is not rebuilt");
+    assert_eq!(d.app.wake(), None, "still nothing due after the extra frame");
+}
+
+#[test]
+fn erasing_and_undoing_redraws_settled_ink_at_the_same_view() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
+    d.drag(Kind::Pen, [400.0, 500.0], [500.0, 500.0]);
+    d.wait(3.0);
+    let both = settled_ink(&d.app);
+    assert!(!both.is_empty(), "both strokes were drawn");
+    assert_resting(&mut d);
+    d.drag(Kind::Eraser, [450.0, 280.0], [450.0, 320.0]);
+    d.wait(3.0);
+    let one = settled_ink(&d.app);
+    assert!(one.len() < both.len(), "the erased stroke leaves the ink layer");
+    assert_resting(&mut d);
+    d.app.undo();
+    d.wait(3.0);
+    assert_eq!(settled_ink(&d.app), both, "undo redraws the erased stroke exactly");
+    assert_resting(&mut d);
+    d.app.redo();
+    d.wait(3.0);
+    assert_eq!(settled_ink(&d.app), one, "redo erases it again exactly");
+    // Cutting the remaining stroke in two retessellates its item in place;
+    // undoing the cut restores the one-stroke ink exactly.
+    d.app.tap(Hit::Rub(true));
+    d.drag(Kind::Eraser, [450.0, 480.0], [450.0, 520.0]);
+    d.wait(3.0);
+    assert_eq!(d.ink(), 2, "the cut stroke is two items");
+    let cut = settled_ink(&d.app);
+    assert_ne!(cut, one, "the cut changes the drawn ink");
+    assert_resting(&mut d);
+    d.app.undo();
+    d.wait(3.0);
+    assert_eq!(settled_ink(&d.app), one, "undoing the cut restores the stroke");
+    d.app.redo();
+    d.wait(3.0);
+    assert_eq!(settled_ink(&d.app), cut, "redoing the cut redraws the two pieces");
+    assert_resting(&mut d);
+}
+
+#[test]
+fn a_tidied_stroke_settles_on_the_ink_it_was_tidied_to() {
+    let mut d = Desk::new();
+    d.send(1, Kind::Pen, Phase::Down, 300.0, 300.0);
+    for i in 1..=30 {
+        let wobble = (i as f32 * 0.5).sin() * 5.0;
+        d.send(1, Kind::Pen, Phase::Move, 300.0 + i as f32 * 8.0, 300.0 + i as f32 * 3.0 + wobble);
+    }
+    d.send(1, Kind::Pen, Phase::Move, 540.0, 390.0);
+    d.wait(0.8);
+    d.send(1, Kind::Pen, Phase::Up, 540.0, 390.0);
+    // Pause, tidy morph and offer all finish inside this wait.
+    d.wait(2.5);
+    let settled = settled_ink(&d.app);
+    assert!(!settled.is_empty(), "the tidied stroke is drawn");
+    assert_resting(&mut d);
+    // A same-size resize forces a full ink rebuild at the same view. What
+    // the morph left behind must already be that ink, not a near-final
+    // frame of the animation.
+    d.app.resize(1200.0, 750.0, 2.0);
+    d.wait(1.0);
+    assert_eq!(settled_ink(&d.app), settled, "the settled ink is the final tidied ink");
+    assert_resting(&mut d);
+}
+
+#[test]
+fn playback_fades_later_ink_then_restores_it_at_the_end() {
+    use smartnotes::model::{Clip, Item, Note, Point};
+    use smartnotes::theme::INK;
+    let clip = 9901;
+    let mut n = Note::blank(990, "playback ink", INK);
+    n.clips.push(Clip { id: clip, seconds: 5 });
+    let mut first = Item::ink(vec![Point { x: 100.0, y: 120.0, r: 2.0 }, Point { x: 300.0, y: 140.0, r: 2.0 }], Nib::Ball, INK);
+    first.heard = Some((clip, 0.0));
+    let mut second = Item::ink(vec![Point { x: 100.0, y: 200.0, r: 2.0 }, Point { x: 300.0, y: 220.0, r: 2.0 }], Nib::Ball, INK);
+    second.heard = Some((clip, 3.0));
+    n.items.push(first);
+    n.items.push(second);
+    let mut d = desk_with_note(n);
+    let full = settled_ink(&d.app);
+    assert!(!full.is_empty() && full.iter().all(|s| s.2 == INK), "both strokes start at full strength");
+    assert_resting(&mut d);
+    d.app.tap(Hit::Clip(0));
+    d.wait(0.5);
+    assert!(settled_ink(&d.app).iter().any(|s| s.2 != INK), "ink not yet heard is faint while playing");
+    d.app.played();
+    d.wait(1.0);
+    assert_eq!(settled_ink(&d.app), full, "the end of playback restores every stroke");
+    assert_resting(&mut d);
+}
+
+#[test]
+fn moving_and_recolouring_a_stroke_redraws_it_and_undo_restores_it() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
+    d.drag(Kind::Pen, [900.0, 300.0], [1000.0, 300.0]);
+    d.wait(3.0);
+    let original = settled_ink(&d.app);
+    assert!(!original.is_empty(), "both strokes were drawn");
+    d.app.tool = Tool::Lasso;
+    d.path(Kind::Pen, &[[360.0, 250.0], [560.0, 250.0], [560.0, 350.0], [360.0, 350.0], [360.0, 260.0]]);
+    d.wait(3.0);
+    d.drag(Kind::Pen, [450.0, 300.0], [450.0, 500.0]);
+    d.wait(3.0);
+    let moved = settled_ink(&d.app);
+    assert_ne!(moved, original, "the moved stroke is redrawn where it went");
+    assert_resting(&mut d);
+    d.app.tap(Hit::Menu(Menu::Recolor));
+    d.app.tap(Hit::Color(6));
+    d.wait(3.0);
+    let recoloured = settled_ink(&d.app);
+    let colour = smartnotes::theme::PALETTE[6];
+    assert!(recoloured.iter().any(|s| s.2 == colour), "the stroke takes the new colour");
+    assert_ne!(recoloured, moved, "the recolour changes the drawn ink");
+    assert_resting(&mut d);
+    d.app.undo();
+    d.app.undo();
+    d.wait(3.0);
+    assert_eq!(settled_ink(&d.app), original, "two undos redraw the stroke as it was");
+    d.app.redo();
+    d.app.redo();
+    d.wait(3.0);
+    assert_eq!(settled_ink(&d.app), recoloured, "two redos redraw the moved recoloured stroke");
+    assert_resting(&mut d);
+}
+
+#[test]
+fn pasted_ink_draws_in_the_note_it_lands_in() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
+    d.wait(3.0);
+    let copied = settled_ink(&d.app);
+    assert!(!copied.is_empty(), "the stroke was drawn");
+    d.app.tool = Tool::Lasso;
+    d.tap(450.0, 300.0);
+    d.app.tap(Hit::Copy);
+    d.app.new_note();
+    d.wait(1.0);
+    assert_eq!(d.ink(), 0);
+    assert!(settled_ink(&d.app).is_empty(), "the new note starts blank");
+    d.app.tap(Hit::Paste);
+    d.wait(3.0);
+    assert_eq!(d.ink(), 1);
+    let pasted = settled_ink(&d.app);
+    assert!(!pasted.is_empty(), "the pasted stroke is drawn in its new note");
+    assert_eq!(pasted.iter().map(|s| s.2).collect::<Vec<_>>(), copied.iter().map(|s| s.2).collect::<Vec<_>>(), "in the same colour");
+    assert_resting(&mut d);
+}
+
 #[test]
 fn a_correct_or_grey_step_cannot_ask_for_an_online_explanation() {
     use smartnotes::reader::Read;
