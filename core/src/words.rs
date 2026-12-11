@@ -1,13 +1,14 @@
 //! Lays out a text box: lists, sides, sums, and typed math checks.
-use crate::check::{check, LineState};
+use crate::check::{check_with_cache, CheckCache, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::{
     is_application_claim, is_bounded_trig_equation, is_derivative, is_discrete_claim,
     is_discrete_set_claim, is_equation, is_given_claim, is_identity, is_integral_claim,
     is_probability_claim, is_relation, is_series_claim, is_stats_claim, is_trig_claim,
     Counterexample, DiscreteCheck, DiscreteScope, GivenScope, ProbabilityCheck,
-    ProbabilityScope, Rational, StatsScope, Step,
+    ProbabilityScope, Rational, StatsScope, Step, StepError, MAX_LINE_BYTES,
 };
+use std::cell::RefCell;
 use crate::model::{List, Look, Side};
 
 /// Line height, in letter sizes.
@@ -56,10 +57,26 @@ fn equation(para: &str) -> bool {
 
 /// A typed derivation line: a complete equation or inequality, with no empty
 /// side, or one expression that can be rewritten as an identity. Sums ending
-/// in `=` are still left alone.
+/// in `=` are still left alone. Length is deliberately ignored here: an
+/// over-budget line still counts as a relation, so it stays inside its run
+/// and its neighbours keep their marks. The checker marks the long line
+/// itself `Overflow`, exactly as in a derivation.
 fn relation(para: &str) -> bool {
     let line = para.trim();
     !line.is_empty() && (is_relation(line) || is_identity(line))
+}
+
+/// Whether a paragraph is past the per-line input budget.
+fn over_budget(para: &str) -> bool {
+    para.trim().len() > MAX_LINE_BYTES
+}
+
+thread_local! {
+    /// Checker results reused across renders of typed boxes on this thread.
+    static CHECK_STEPS: RefCell<CheckCache> = RefCell::new(CheckCache::new());
+    /// The last checked box text and its states. Rendering asks for the same
+    /// text several times per frame; an unchanged box is never rechecked.
+    static CHECK_MEMO: RefCell<Option<(String, Vec<Option<LineState>>)>> = const { RefCell::new(None) };
 }
 
 /// One paragraph of a typed box, trimmed.
@@ -132,8 +149,27 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
 }
 
 /// The checked state of each paragraph. Consecutive relation paragraphs form
-/// a derivation; a prose or sum line breaks the chain.
+/// a derivation; a prose or sum line breaks the chain. An unchanged text
+/// returns the memoized states; an edited text rechecks only the steps that
+/// touch the edit.
 pub fn checks(text: &str) -> Vec<Option<LineState>> {
+    if text.len() <= 65536 {
+        let hit = CHECK_MEMO.with(|memo| match &*memo.borrow() {
+            Some((held, states)) if held == text => Some(states.clone()),
+            _ => None,
+        });
+        if let Some(states) = hit {
+            return states;
+        }
+    }
+    let out = checks_fresh(text);
+    if text.len() <= 65536 {
+        CHECK_MEMO.with(|memo| *memo.borrow_mut() = Some((text.to_string(), out.clone())));
+    }
+    out
+}
+
+fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     let paras: Vec<&str> = text.split('\n').collect();
     let givens = GivenScope::new(&paras);
     let discrete = DiscreteScope::new(&paras);
@@ -147,14 +183,22 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
     // breaks the chain.
     for at in 0..paras.len() {
         if discrete.is_definition(at) {
-            out[at] = discrete.definition_error(at).map(LineState::Unsupported);
+            out[at] = if over_budget(paras[at]) {
+                Some(LineState::Unsupported(StepError::Overflow))
+            } else {
+                discrete.definition_error(at).map(LineState::Unsupported)
+            };
         } else if is_discrete_set_claim(paras[at]) {
-            out[at] = Some(match discrete.check(paras[at].trim()) {
-                Ok(DiscreteCheck::Right) => LineState::Discrete,
-                Ok(DiscreteCheck::Wrong { evidence }) => LineState::Wrong {
-                    counterexample: Counterexample::discrete(evidence),
-                },
-                Err(error) => LineState::Unsupported(error),
+            out[at] = Some(if over_budget(paras[at]) {
+                LineState::Unsupported(StepError::Overflow)
+            } else {
+                match discrete.check(paras[at].trim()) {
+                    Ok(DiscreteCheck::Right) => LineState::Discrete,
+                    Ok(DiscreteCheck::Wrong { evidence }) => LineState::Wrong {
+                        counterexample: Counterexample::discrete(evidence),
+                    },
+                    Err(error) => LineState::Unsupported(error),
+                }
             });
         }
     }
@@ -170,7 +214,11 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
         // claim. A malformed, out-of-range or conflicting model is grey
         // where it is written.
         if probs.is_model(at) {
-            out[at] = probs.model_error(at).map(LineState::Unsupported);
+            out[at] = if over_budget(paras[at]) {
+                Some(LineState::Unsupported(StepError::Overflow))
+            } else {
+                probs.model_error(at).map(LineState::Unsupported)
+            };
             at += 1;
             continue;
         }
@@ -179,12 +227,16 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
         // `E(x)` or `P(x)` call with no model belongs to the givens lane.
         let line = paras[at].trim();
         if probs.claims_line(line) {
-            out[at] = Some(match probs.check(line) {
-                Ok(ProbabilityCheck::Right) => LineState::Probability,
-                Ok(ProbabilityCheck::Wrong { evidence }) => LineState::Wrong {
-                    counterexample: crate::math::Counterexample::probability(evidence),
-                },
-                Err(error) => LineState::Unsupported(error),
+            out[at] = Some(if over_budget(line) {
+                LineState::Unsupported(StepError::Overflow)
+            } else {
+                match probs.check(line) {
+                    Ok(ProbabilityCheck::Right) => LineState::Probability,
+                    Ok(ProbabilityCheck::Wrong { evidence }) => LineState::Wrong {
+                        counterexample: crate::math::Counterexample::probability(evidence),
+                    },
+                    Err(error) => LineState::Unsupported(error),
+                }
             });
             at += 1;
             continue;
@@ -192,7 +244,11 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
         // A given is context for its own box, not a graded claim. A malformed,
         // conflicting or circular declaration is grey where it is written.
         if givens.is_definition(at) {
-            out[at] = givens.definition_error(at).map(LineState::Unsupported);
+            out[at] = if over_budget(paras[at]) {
+                Some(LineState::Unsupported(StepError::Overflow))
+            } else {
+                givens.definition_error(at).map(LineState::Unsupported)
+            };
             at += 1;
             continue;
         }
@@ -204,30 +260,11 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
         // claim, exactly like a given. A malformed or conflicting list is
         // grey where it is written.
         if stats.is_declaration(at) {
-            out[at] = stats.declaration_error(at).map(LineState::Unsupported);
-            at += 1;
-            continue;
-        }
-        // A probability model is context for its own box, not a graded
-        // claim. A malformed, out-of-range or conflicting model is grey
-        // where it is written.
-        if probs.is_model(at) {
-            out[at] = probs.model_error(at).map(LineState::Unsupported);
-            at += 1;
-            continue;
-        }
-        // A probability claim this box has a model for is checked before
-        // any other lane sees the line, so it is never judged twice. A bare
-        // `E(x)` or `P(x)` call with no model belongs to the givens lane.
-        let line = paras[at].trim();
-        if probs.claims_line(line) {
-            out[at] = Some(match probs.check(line) {
-                Ok(ProbabilityCheck::Right) => LineState::Probability,
-                Ok(ProbabilityCheck::Wrong { evidence }) => LineState::Wrong {
-                    counterexample: Counterexample::probability(evidence),
-                },
-                Err(error) => LineState::Unsupported(error),
-            });
+            out[at] = if over_budget(paras[at]) {
+                Some(LineState::Unsupported(StepError::Overflow))
+            } else {
+                stats.declaration_error(at).map(LineState::Unsupported)
+            };
             at += 1;
             continue;
         }
@@ -238,10 +275,14 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
         // claim keeps its lane first, so a counting call such as `C(5,2)`
         // is never read as a given-function call.
         if is_given_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) {
-            out[at] = Some(match givens.check(line) {
-                Ok(Step::Right) => LineState::Given,
-                Ok(Step::Wrong { counterexample }) => LineState::Wrong { counterexample },
-                Ok(Step::Unsupported(error)) | Err(error) => LineState::Unsupported(error),
+            out[at] = Some(if over_budget(line) {
+                LineState::Unsupported(StepError::Overflow)
+            } else {
+                match givens.check(line) {
+                    Ok(Step::Right) => LineState::Given,
+                    Ok(Step::Wrong { counterexample }) => LineState::Wrong { counterexample },
+                    Ok(Step::Unsupported(error)) | Err(error) => LineState::Unsupported(error),
+                }
             });
             at += 1;
             continue;
@@ -272,7 +313,7 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
         // equations unmarked. A lone limit, derivative, application,
         // trigonometric claim, bounded trigonometric equation,
         // descriptive-statistics claim or discrete claim is complete, so it
-        // is checked on its own.
+        // is checked on its own. A lone over-budget relation is grey too.
         if group.len() > 1
             || crate::math::is_limit(paras[group[0]])
             || is_derivative(paras[group[0]])
@@ -283,6 +324,7 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
             || is_trig_claim(paras[group[0]])
             || is_bounded_trig_equation(paras[group[0]])
             || is_discrete_claim(paras[group[0]])
+            || over_budget(paras[group[0]])
         {
             let mut lines: Vec<&str> = group.iter().map(|&i| paras[i].trim()).collect();
             // A scoped statistics claim reads its list from the whole box,
@@ -299,14 +341,18 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
                         .map(|(_, s)| s.trim()),
                 );
             }
-            for (slot, state) in check(&lines).lines.into_iter().enumerate() {
+            let checked = CHECK_STEPS.with(|cache| check_with_cache(&lines, &mut cache.borrow_mut()));
+            for (slot, state) in checked.lines.into_iter().enumerate() {
                 if slot >= segment_len {
                     continue;
                 }
                 let i = group[slot];
                 // A declaration inside the run keeps the bare-context
                 // state it gets on its own line, not a derivation mark.
-                out[i] = if stats.is_declaration(i) {
+                // An over-budget line keeps its `Overflow` grey either way.
+                out[i] = if over_budget(paras[i]) {
+                    Some(LineState::Unsupported(StepError::Overflow))
+                } else if stats.is_declaration(i) {
                     stats.declaration_error(i).map(LineState::Unsupported)
                 } else {
                     Some(state)
@@ -824,6 +870,133 @@ mod tests {
         let states = checks("x^0.5=2\nx=2");
         assert!(matches!(states[0], Some(LineState::Unsupported(_))));
         assert_eq!(states[1], Some(LineState::Unsupported(crate::math::StepError::NoContext)));
+    }
+
+    #[test]
+    fn a_long_typed_line_keeps_its_chain() {
+        // A shallow line past the old 2048-byte budget keeps its verdicts
+        // and its chain. The deep flat-sum form is refused grey by the
+        // parser caps, exactly as in a derivation.
+        let algebra = format!("x{}+1500=x+1500", " ".repeat(2100));
+        assert!(algebra.len() > 2048 && algebra.len() <= crate::math::MAX_LINE_BYTES);
+        let states = checks(&format!("2x+6=14\n{algebra}\nx+1500=x+1500"));
+        assert_eq!(states[0], Some(LineState::Premise), "{states:?}");
+        assert!(matches!(states[1], Some(LineState::Wrong { .. })), "{states:?}");
+        assert!(
+            matches!(states[2], Some(LineState::Carried { root: 1, .. })),
+            "{states:?}"
+        );
+        let deep = format!("x{}=x+1500", "+1".repeat(1500));
+        assert_eq!(deep.len(), 3008);
+        let states = checks(&format!("2x+6=14\n{deep}\nx+1500=x+1500"));
+        assert_eq!(
+            states,
+            vec![
+                Some(LineState::Premise),
+                Some(LineState::Unsupported(crate::math::StepError::Parse(
+                    crate::math::ParseError::TooDeep
+                ))),
+                Some(LineState::Unsupported(crate::math::StepError::NoContext)),
+            ],
+            "{states:?}"
+        );
+    }
+
+    #[test]
+    fn an_over_budget_typed_declaration_keeps_the_chain() {
+        // A declaration past the byte budget is grey where written, but
+        // like any declaration it is context, not a step: the typed box
+        // keeps its chain and its statistics claim across it.
+        let declaration = format!("data = [2,{}2]", " ".repeat(9000));
+        assert!(declaration.len() > crate::math::MAX_LINE_BYTES);
+        let states = checks(&format!("2x+6=14\n{declaration}\nmean = 2\n2x=8"));
+        assert_eq!(
+            states,
+            vec![
+                Some(LineState::Premise),
+                Some(LineState::Unsupported(crate::math::StepError::Overflow)),
+                Some(LineState::Stats),
+                Some(LineState::Proven),
+            ],
+            "{states:?}"
+        );
+    }
+
+    #[test]
+    fn over_budget_discrete_lines_are_overflow_grey() {
+        // Discrete lines past the byte budget are grey Overflow, never
+        // unmarked and never proven from scope. A valid definition and a
+        // scoped set claim stay transparent to the chain; a pure discrete
+        // claim breaks it, as any over-budget line does.
+        let pad = " ".repeat(9000);
+        let definition = format!("U = {{1,{pad}2,3}}");
+        assert!(definition.len() > crate::math::MAX_LINE_BYTES);
+        let states = checks(&format!("2x+6=14\n{definition}\n{{1}}' = {{2,3}}\n2x=8"));
+        assert_eq!(
+            states,
+            vec![
+                Some(LineState::Premise),
+                Some(LineState::Unsupported(crate::math::StepError::Overflow)),
+                Some(LineState::Discrete),
+                Some(LineState::Proven),
+            ],
+            "{states:?}"
+        );
+        let counting = format!("C(5,2){pad}= 10");
+        assert!(counting.len() > crate::math::MAX_LINE_BYTES);
+        let states = checks(&format!("2x+6=14\n{counting}\n2x=8"));
+        assert_eq!(
+            states,
+            vec![
+                Some(LineState::Premise),
+                Some(LineState::Unsupported(crate::math::StepError::Overflow)),
+                Some(LineState::Unsupported(crate::math::StepError::NoContext)),
+            ],
+            "{states:?}"
+        );
+        assert_eq!(
+            checks(&counting)[0],
+            Some(LineState::Unsupported(crate::math::StepError::Overflow))
+        );
+    }
+
+    #[test]
+    fn an_over_budget_typed_line_is_overflow_grey_and_keeps_its_neighbours() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let long = format!("x{}=x+15000000", "+10000".repeat(1500));
+                assert!(long.len() > crate::math::MAX_LINE_BYTES);
+                let states = checks(&format!("2x+6=14\n{long}\n2x=8"));
+                assert_eq!(states[0], Some(LineState::Premise), "{states:?}");
+                assert_eq!(
+                    states[1],
+                    Some(LineState::Unsupported(crate::math::StepError::Overflow)),
+                    "an over-budget line must be grey, never unmarked: {states:?}"
+                );
+                // The successor loses context, as after any unsupported line.
+                assert_eq!(
+                    states[2],
+                    Some(LineState::Unsupported(crate::math::StepError::NoContext)),
+                    "{states:?}"
+                );
+                // A lone over-budget relation is grey too, not unmarked.
+                assert_eq!(
+                    checks(&long)[0],
+                    Some(LineState::Unsupported(crate::math::StepError::Overflow))
+                );
+                // An over-budget given claim is grey, never unmarked.
+                let given = format!("f(2)=4{}", "+0".repeat(5000));
+                let states = checks(&format!("given f(x) = x^2\n{given}"));
+                assert_eq!(
+                    states[1],
+                    Some(LineState::Unsupported(crate::math::StepError::Overflow)),
+                    "{states:?}"
+                );
+            })
+            .expect("spawn deep-check thread")
+            .join()
+            .expect("deep-check thread panicked");
     }
 
     #[test]
