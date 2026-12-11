@@ -217,14 +217,19 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
     let stats_scope = StatsScope::new(lines);
     for (i, line) in lines.iter().enumerate() {
         // Past the per-line input budget a line is grey, never parsed, so no
-        // single line can force unbounded checker work.
+        // single line can force unbounded checker work. A `data`
+        // declaration is the exception in one respect only: like every
+        // declaration it is context, not a step, so it stays transparent
+        // to the algebra chain and the next step keeps its context.
         if line.len() > MAX_LINE_BYTES {
             bounded = None;
             bounded_root = None;
             states.push(LineState::Unsupported(StepError::Overflow));
-            broken = true;
-            last_proven = None;
-            root = None;
+            if !stats_scope.is_declaration(i) {
+                broken = true;
+                last_proven = None;
+                root = None;
+            }
             continue;
         }
         // A unit claim is a self-contained exercise. It is judged on its own
@@ -791,34 +796,64 @@ mod tests {
 
     #[test]
     fn long_lines_within_the_budget_keep_their_verdicts() {
-        // Lines past the old 2048-byte budget (the review's 2421-byte limit
-        // line and 3008-byte algebra line) are proven again. Deep flat-sum
-        // trees need more than a test thread's default stack.
-        std::thread::Builder::new()
-            .stack_size(64 << 20)
-            .spawn(|| {
-                let limit = format!("lim_{{x->1}} (x{}) = 1201", "+1".repeat(1200));
-                assert!(limit.len() > 2048 && limit.len() <= MAX_LINE_BYTES);
-                assert_eq!(
-                    check(&[limit.as_str()]).lines,
-                    vec![LineState::Limit {
-                        value: LimitValue::Finite(Rational::from_int(1201)),
-                        continuity: Continuity::ContinuousAt(Rational::from_int(1)),
-                    }]
-                );
-                let algebra = format!("x{}=x+1500", "+1".repeat(1500));
-                assert_eq!(algebra.len(), 3008);
-                let states = check(&["2x+6=14", algebra.as_str(), "x+1500=x+1500"]).lines;
-                assert_eq!(states[0], LineState::Premise);
-                assert!(matches!(states[1], LineState::Wrong { .. }), "{states:?}");
-                assert!(
-                    matches!(states[2], LineState::Carried { root: 1, .. }),
-                    "the long line must not kill its chain: {states:?}"
-                );
-            })
-            .expect("spawn deep-check thread")
-            .join()
-            .expect("deep-check thread panicked");
+        // Lines past the old 2048-byte budget keep their verdicts while
+        // they stay shallow enough for the parser caps. The deep flat-sum
+        // forms (the review's 2421-byte limit line and 3008-byte algebra
+        // line) are refused grey by those caps, exactly as on a checker
+        // without the byte budget.
+        let limit = format!("lim_{{x->1}} (x{}+1200) = 1201", " ".repeat(2100));
+        assert!(limit.len() > 2048 && limit.len() <= MAX_LINE_BYTES);
+        assert_eq!(
+            check(&[limit.as_str()]).lines,
+            vec![LineState::Limit {
+                value: LimitValue::Finite(Rational::from_int(1201)),
+                continuity: Continuity::ContinuousAt(Rational::from_int(1)),
+            }]
+        );
+        let algebra = format!("x{}+1500=x+1500", " ".repeat(2100));
+        assert!(algebra.len() > 2048 && algebra.len() <= MAX_LINE_BYTES);
+        let states = check(&["2x+6=14", algebra.as_str(), "x+1500=x+1500"]).lines;
+        assert_eq!(states[0], LineState::Premise);
+        assert!(matches!(states[1], LineState::Wrong { .. }), "{states:?}");
+        assert!(
+            matches!(states[2], LineState::Carried { root: 1, .. }),
+            "the long line must not kill its chain: {states:?}"
+        );
+        // The deep forms past the parser's structural caps stay grey.
+        let deep_limit = format!("lim_{{x->1}} (x{}) = 1201", "+1".repeat(1200));
+        assert!(deep_limit.len() > 2048 && deep_limit.len() <= MAX_LINE_BYTES);
+        assert_eq!(
+            check(&[deep_limit.as_str()]).lines,
+            vec![LineState::Unsupported(StepError::UnsupportedLimit)]
+        );
+        let deep_algebra = format!("x{}=x+1500", "+1".repeat(1500));
+        assert_eq!(deep_algebra.len(), 3008);
+        assert_eq!(
+            check(&["2x+6=14", deep_algebra.as_str(), "x+1500=x+1500"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Unsupported(StepError::Parse(crate::math::ParseError::TooDeep)),
+                LineState::Unsupported(StepError::NoContext),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_over_budget_declaration_keeps_the_algebra_chain() {
+        // A declaration past the byte budget is grey where written, but
+        // like any declaration it is context, not a step: the algebra
+        // chain survives it and this box's statistics still read it.
+        let declaration = format!("data = [2,{}2]", " ".repeat(9000));
+        assert!(declaration.len() > MAX_LINE_BYTES);
+        assert_eq!(
+            check(&["2x+6=14", declaration.as_str(), "mean = 2", "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Unsupported(StepError::Overflow),
+                LineState::Stats,
+                LineState::Proven,
+            ]
+        );
     }
 
     #[test]

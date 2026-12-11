@@ -69,7 +69,12 @@ than that is grey as `Overflow` in every path: the derivation checker, the
 step checker behind hints, and typed boxes. In a typed box the long line
 still counts as a relation, so it stays inside its run: lines before it keep
 their marks, the long line itself is grey, and the line after it loses its
-context, exactly as after any other unsupported line. The budget is a cheap
+context, exactly as after any other unsupported line. A long `data`
+declaration is the exception: it is grey where written, but like any
+declaration it is context rather than a step, so the algebra chain around
+it survives. Grey context lines past the budget still supply their box
+scope — a model, a declaration or a given definition — so claims reading
+them are still judged, and every proof stays exact. The budget is a cheap
 pre-filter above the reader's 4096-byte cap, so no realistic line hits it.
 It is not a proof limit: parser and algebra caps refuse oversized forms
 separately. Verdicts match an uncapped checker for every line within the
