@@ -211,6 +211,10 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
     let mut last_proven: Option<&str> = None;
     let mut root: Option<usize> = None;
     let mut broken = false;
+    // An over-budget set claim keeps the chain (it is spliced, not a step),
+    // but within budget its own verdict is never `Premise`, so it still
+    // takes the first line's place: algebra after it gets no premise.
+    let mut premise_taken = false;
     // A bounded trig equation is the premise for its own solution set. The
     // exercise is self-contained, so it keeps its own root and leaves the
     // algebra context untouched.
@@ -230,15 +234,20 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
         // spliced claims, not algebra steps, so they stay transparent to
         // the chain exactly as within budget, and the next step keeps its
         // context. A malformed set definition still breaks the chain.
-        if line.len() > MAX_LINE_BYTES {
+        // Surrounding spaces are not checker work, so they do not count.
+        if line.trim().len() > MAX_LINE_BYTES {
             bounded = None;
             bounded_root = None;
             states.push(LineState::Unsupported(StepError::Overflow));
-            let transparent = stats_scope.is_declaration(i)
-                || is_discrete_set_claim(line)
+            let context = stats_scope.is_declaration(i)
                 || (discrete_scope.is_definition(i)
                     && discrete_scope.definition_error(i).is_none());
-            if !transparent {
+            if context {
+                // Within budget a context line is `Premise`: it neither
+                // supplies nor takes the first algebra line's place.
+            } else if is_discrete_set_claim(line) {
+                premise_taken = true;
+            } else {
                 broken = true;
                 last_proven = None;
                 root = None;
@@ -532,9 +541,11 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
         // context lines and do not take its place. A self-contained claim
         // first still leaves following algebra without context, exactly as
         // a limit first does on the main checker. Transparent over-budget
-        // context lines (grey Overflow above) count as context here too.
+        // context lines (grey Overflow above) count as context here too;
+        // an over-budget set claim does not, as within budget.
         if last_proven.is_none()
             && !broken
+            && !premise_taken
             && states.iter().all(|state| {
                 matches!(
                     state,
@@ -1062,6 +1073,48 @@ mod tests {
                 LineState::Proven,
             ]
         );
+    }
+
+    #[test]
+    fn an_over_budget_set_claim_still_takes_the_premise_place() {
+        // A set claim before any algebra leaves that algebra without a
+        // premise. Past the budget it is grey, and the algebra after it
+        // must be judged exactly as after its within-budget twin.
+        let pad = " ".repeat(9000);
+        let long = format!("{{1}}'{pad}= {{2,3}}");
+        assert!(long.len() > MAX_LINE_BYTES);
+        for (over, within) in [
+            (
+                vec![long.as_str(), "2x+6=14", "2x=8"],
+                vec!["{1}' = {2,3}", "2x+6=14", "2x=8"],
+            ),
+            (
+                vec!["U = {1,2,3}", long.as_str(), "2x+6=14", "2x=8"],
+                vec!["U = {1,2,3}", "{1}' = {2,3}", "2x+6=14", "2x=8"],
+            ),
+        ] {
+            let over = check(&over).lines;
+            let within = check(&within).lines;
+            let at = over
+                .iter()
+                .position(|state| *state == LineState::Unsupported(StepError::Overflow))
+                .expect("the long claim is grey");
+            assert_eq!(over[..at], within[..at]);
+            assert_eq!(over[at + 1..], within[at + 1..], "{over:?} vs {within:?}");
+        }
+    }
+
+    #[test]
+    fn surrounding_spaces_do_not_count_toward_the_budget() {
+        // Only checker work counts: a short line padded with spaces is
+        // judged exactly as the bare line, in derivations and in steps.
+        let padded = format!("2x+6=14{}", " ".repeat(9000));
+        assert!(padded.len() > MAX_LINE_BYTES);
+        assert_eq!(
+            check(&[padded.as_str(), "2x=8"]).lines,
+            check(&["2x+6=14", "2x=8"]).lines
+        );
+        assert_eq!(check_step(&padded, "2x=8"), Step::Right);
     }
 
     #[test]

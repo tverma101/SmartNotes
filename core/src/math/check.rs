@@ -96,7 +96,8 @@ pub fn is_trig_claim(input: &str) -> bool {
         && split_exact_equality(input).is_some()
 }
 
-/// Hard input budget for one line, in bytes. Past it a line is grey
+/// Hard input budget for one line, in bytes, not counting leading and
+/// trailing spaces. Past it a line is grey
 /// (`Overflow`) rather than proven, so no single line can force unbounded
 /// checker work. This is only a cheap pre-filter before lane proofs; the
 /// parser and algebra keep their own structural caps. The budget sits above
@@ -109,7 +110,7 @@ pub const MAX_LINE_BYTES: usize = 8192;
 /// `previous` is context, not proof that it is correct; a Right result says
 /// nothing about the first line of a derivation on its own.
 pub fn check_step(previous: &str, current: &str) -> Step {
-    if previous.len() > MAX_LINE_BYTES || current.len() > MAX_LINE_BYTES {
+    if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
     }
     // An improper integral is self-contained and is routed before the proper
