@@ -1,10 +1,12 @@
 //! Desktop shell, for working on the app without a tablet.
 //! Mouse draws, right button pans, trackpad scrolls and pinches, Cmd/Ctrl+Z undoes.
 //! Notes are kept in SMARTNOTES_DIR, or ~/.smartnotes.
+mod explainer;
 mod files;
 mod reader;
 
 use smartnotes::app::{App, Ask, Can, Kind, PdfProblem, Phase, Pointer, SaveProblem};
+use smartnotes::explainer::ExplainerReply;
 use smartnotes::gpu::Screen;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +27,8 @@ enum Event {
     ReaderNote(String),
     PdfOpened { id: u64, result: Result<files::Opened, PdfProblem> },
     PdfSaved { result: Result<(), SaveProblem> },
+    ExplainDone(u64, ExplainerReply),
+    ExplainerSaved(bool),
 }
 
 struct Shell {
@@ -32,6 +36,7 @@ struct Shell {
     clock: Instant,
     out: Option<(Screen, Arc<Window>)>,
     reader: Option<reader::Reader>,
+    explainer: explainer::Explainer,
     dir: PathBuf,
     proxy: EventLoopProxy<Event>,
     at: (f32, f32),
@@ -53,6 +58,10 @@ impl Shell {
     fn send_reads(&mut self) {
         let Some(reader) = &self.reader else { return };
         self.app.pump_reader(reader);
+    }
+    /// Hands a consented explanation to the explainer worker, off the UI thread.
+    fn send_explains(&mut self) {
+        self.app.pump_explainer(&self.explainer);
     }
     /// Answers the file requests the app makes. Dialogs run here; page
     /// rendering and copying run on a worker thread.
@@ -82,6 +91,11 @@ impl Shell {
                     let result = files::save_pdf(&source, &destination);
                     let _ = proxy.send_event(Event::PdfSaved { result });
                 });
+            }
+            Ask::ExplainerSave(save) => {
+                // One queued worker applies saves in order, so a quick
+                // second save can never land before the first.
+                explainer::apply_save_queued(self.dir.clone(), save, self.proxy.clone());
             }
             _ => {}
         }
@@ -135,8 +149,15 @@ impl ApplicationHandler<Event> for Shell {
                 Ok(()) => self.app.export_saved(),
                 Err(problem) => self.app.export_failed(problem),
             },
+            Event::ExplainDone(id, reply) => {
+                self.app.finish_explainer(id, reply);
+            }
+            Event::ExplainerSaved(ok) => {
+                self.app.explainer_saved(ok);
+            }
         }
         self.send_reads();
+        self.send_explains();
         self.settle(el);
     }
 
@@ -162,6 +183,7 @@ impl ApplicationHandler<Event> for Shell {
                     self.answer(ask);
                 }
                 self.send_reads();
+                self.send_explains();
             }
             WindowEvent::Resized(s) => {
                 if let Some((screen, w)) = &mut self.out {
@@ -226,14 +248,17 @@ fn main() {
     let event_loop = EventLoop::<Event>::with_user_event().build().expect("an event loop");
     let proxy = event_loop.create_proxy();
     let (reader, reader_note) = reader::Reader::from_env(proxy.clone());
+    let explainer = explainer::start(proxy.clone());
     let mut app = App::load(1200.0, 750.0, 2.0, &dir);
     app.set_reader_note(reader_note);
+    app.apply_explainer_settings(explainer::load_settings(&dir));
     app.can = Can { pdfs: true, export: true, ..Can::default() };
     let mut shell = Shell {
         app,
         clock: Instant::now(),
         out: None,
         reader,
+        explainer,
         dir,
         proxy,
         at: (0.0, 0.0),
