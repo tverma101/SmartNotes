@@ -1,10 +1,9 @@
 # Calc I reader qualification (synthetic diagnostic)
 
 Status: **NO-GO** for Calc I coverage on generated ink. The pinned reader
-reads short linear algebra and plain trig lines, abstains on most limits,
-derivatives and integrals, and confidently misreads stacked fractions at
-the start of a line. Desktop CPU latency passes its bar; that is not
-tablet evidence.
+reads some short algebra and trig lines and abstains on the calculus cases.
+The initial run accepted two misread stacked fractions. The leading-minus
+guard now refuses both on this set. The latency figures are for desktop CPU.
 
 This is a diagnostic over generated ink only. It is not an accuracy claim
 about real handwriting, and it proves nothing about licensing: the bundle
@@ -141,6 +140,35 @@ Revisit when a new bundle or ink set, run through this same runner,
 clears all three gates — in particular zero hard-negative
 confident-wrong reads — and when a device lane is authorized for
 tablet latency.
+
+## Leading-minus guard
+
+After this diagnostic, the ONNX reader gained a refuse-only layout guard
+for blocker 2 (`core/src/reader_onnx.rs`, `Why::UnsupportedLeadingMinus`).
+It fires only when every part of the conflict is present: an otherwise
+accepted transcript opens with `-\frac`, and the line ink has a wide flat
+fraction bar as its leftmost stroke — no stroke materially left of the
+bar and none entirely left of it — with tall ink overlapping the bar
+above and below and only a small bar overhang past that stacked ink. A
+genuine leading minus is a separate stroke left of the bar and cannot
+satisfy this; inconclusive geometry (no strokes, a bar that is not
+line-initial, stacked ink missing on either side) leaves the decode
+untouched. The guard never edits the transcript or the probabilities and
+runs only after the confidence gate has accepted the line, so its worst
+failure is a grey line, never a changed verdict.
+
+Unit tests replay the two diagnostic transcripts over the exact
+diagnostic ink (`alg-frac-stack`, `der-poly`). They also cover a genuine
+separate minus stroke, a minus without a fraction, a fraction without a
+minus, and inconclusive geometry.
+
+Two new desktop CPU runs with the pinned bundle and runtime agreed on
+every case's transcript and decision. Both stacked fraction errors now
+abstain as `UnsupportedLeadingMinus`. Exact matches stayed at 7/26, with
+19 abstentions and zero accepted misreads (zero of 14 hard negatives).
+Limits, derivatives, and integrals stayed at 0/11 exact. The p95 times were
+60.5 and 105.0 ms. Both real-bundle algebra smoke tests passed. The
+diagnostic remains **NO-GO** on coverage.
 
 ## Reproduce
 

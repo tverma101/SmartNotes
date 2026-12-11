@@ -232,6 +232,12 @@ pub enum Why {
     /// The caller cancelled the decode between steps because the ink
     /// changed; the partial decode is discarded.
     Cancelled,
+    /// The transcript claims a leading minus before a stacked fraction,
+    /// but the ink's leftmost stroke is the fraction bar itself, with
+    /// tall ink above and below it and no minus stroke to its left.
+    /// The line stays grey; the decoded text and probabilities are kept
+    /// as evidence.
+    UnsupportedLeadingMinus,
 }
 
 /// One symbol of the transcript whose probability fell below the bound.
@@ -400,6 +406,7 @@ impl<S: StepSession> OnnxReader<S> {
             }
             Ok(b) => b,
         };
+        let first_span = spans.first().copied();
         for (span, prob) in spans {
             if prob < bound {
                 out.uncertain.push(Uncertain { span, prob });
@@ -411,6 +418,13 @@ impl<S: StepSession> OnnxReader<S> {
                 Some(p) if p < bound => out.why = Some(Why::LowConfidence),
                 _ => {}
             }
+        }
+        // Refuse-only layout guard, last: it may only demote a line the
+        // confidence gate just accepted, never rescue or edit one.
+        if out.why.is_none() && leading_minus_fraction_conflict(input, &text) {
+            out.why = Some(Why::UnsupportedLeadingMinus);
+            let (span, prob) = first_span.unwrap_or((Span { from: 0, to: 1 }, out.min_prob.unwrap_or(1.0)));
+            out.uncertain.push(Uncertain { span, prob });
         }
         out
     }
@@ -589,6 +603,91 @@ fn detokenize(ids: &[i32], probs: &[f64], table: &[String]) -> (String, Vec<(Spa
         prev = Some(mapped.to_string());
     }
     (text, spans)
+}
+
+/// Whether a claimed leading minus conflicts with observed ink: the
+/// transcript opens with `-\\frac`, and some stroke is a wide flat
+/// fraction bar at the very start of the line — no stroke extends
+/// materially left of it and none hides entirely left of it — with tall
+/// ink overlapping the bar both above and below, and with the bar
+/// overhanging that stacked ink by little, so no merged minus stroke
+/// can hide in the bar. A genuine leading minus is a separate stroke
+/// left of the bar and fails here, as does every geometry this check
+/// cannot prove (no strokes, non-finite points, ink missing above or
+/// below, a bar that is not line-initial). Stroke coordinates share
+/// the bitmap's pixel space, so thresholds scale with the input width;
+/// the scan is bounded like the line builder's own point cap.
+fn leading_minus_fraction_conflict(input: &Input, text: &str) -> bool {
+    if !text.starts_with("-\\frac") {
+        return false;
+    }
+    let unit = input.width as f32 / 160.0;
+    if !(unit.is_finite() && unit > 0.0) || input.strokes.is_empty() || input.strokes.len() > 512 {
+        return false;
+    }
+    let mut boxes: Vec<[f32; 4]> = Vec::with_capacity(input.strokes.len());
+    let mut total = 0usize;
+    for stroke in &input.strokes {
+        total += stroke.points.len();
+        if total > 8192 {
+            return false;
+        }
+        let mut bx = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for point in &stroke.points {
+            if !point[0].is_finite() || !point[1].is_finite() {
+                return false;
+            }
+            bx[0] = bx[0].min(point[0]);
+            bx[1] = bx[1].min(point[1]);
+            bx[2] = bx[2].max(point[0]);
+            bx[3] = bx[3].max(point[1]);
+        }
+        if !stroke.points.is_empty() {
+            boxes.push(bx);
+        }
+    }
+    let (tall_min_h, line_tol, left_gap) = (5.0 * unit, 4.0 * unit, 2.0 * unit);
+    for (i, bar) in boxes.iter().enumerate() {
+        let bar_w = bar[2] - bar[0];
+        let bar_h = bar[3] - bar[1];
+        if bar_w < 10.0 * unit || bar_h > (2.0 * unit).max(0.08 * bar_w) {
+            continue;
+        }
+        // Line-initial: nothing materially left of the bar, and no
+        // stroke entirely left of it (a separate minus fails both).
+        if boxes.iter().any(|b| b[0] < bar[0] - line_tol || b[2] < bar[0] - left_gap) {
+            continue;
+        }
+        let (mut above, mut below) = (false, false);
+        let (mut ux0, mut ux1) = (f32::INFINITY, f32::NEG_INFINITY);
+        for (j, b) in boxes.iter().enumerate() {
+            if j == i {
+                continue;
+            }
+            let stroke_w = b[2] - b[0];
+            let overlap = b[2].min(bar[2]) - b[0].max(bar[0]);
+            let stacked = b[3] - b[1] >= tall_min_h && overlap >= 2.0 * unit && overlap >= 0.3 * stroke_w;
+            if stacked && b[3] < bar[1] {
+                above = true;
+                ux0 = ux0.min(b[0]);
+                ux1 = ux1.max(b[2]);
+            } else if stacked && b[1] > bar[3] {
+                below = true;
+                ux0 = ux0.min(b[0]);
+                ux1 = ux1.max(b[2]);
+            }
+        }
+        if !above || !below {
+            continue;
+        }
+        // A merged minus would stretch the bar far past the stacked ink.
+        let slack = 0.35 * bar_w + 2.0 * unit;
+        if bar[0] < ux0 - slack || bar[2] > ux1 + slack {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 /// Turns a grayscale line into the normalized `[H, W]` plane: crop to ink,
@@ -933,7 +1032,7 @@ mod tests {
         for (i, slot) in t.iter_mut().enumerate().skip(4) {
             *slot = format!("t{i}");
         }
-        for (id, s) in [(11, "+"), (16, "0"), (17, "1"), (18, "2"), (19, "3"), (20, "4"), (21, "5"), (24, "8"), (29, "="), (678, "x"), (279, "\\frac"), (317, "\\infin")] {
+        for (id, s) in [(11, "+"), (12, "-"), (13, "{"), (14, "}"), (15, "^"), (16, "0"), (17, "1"), (18, "2"), (19, "3"), (20, "4"), (21, "5"), (22, "("), (23, ")"), (24, "8"), (25, "d"), (29, "="), (678, "x"), (279, "\\frac"), (317, "\\infin")] {
             t[id] = s.to_string();
         }
         t
@@ -1157,5 +1256,122 @@ mod tests {
         assert_eq!(Bundle::load(&dir).unwrap_err(), BundleError::Mismatch("config.json"));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(Bundle::load(Path::new("/nonexistent-smartnotes-bundle")).unwrap_err(), BundleError::Missing("config.json"));
+    }
+
+    /// Token script for `text` at full confidence, plus the EOS stop.
+    fn sure_script(ids: &[i32]) -> Vec<(i32, f64)> {
+        let mut script: Vec<(i32, f64)> = ids.iter().map(|&id| (id, 0.99)).collect();
+        script.push((EOS as i32, 0.99));
+        script
+    }
+
+    /// `-\\frac{x+1}{2}=4` in the test table above.
+    fn minus_frac_script() -> Vec<(i32, f64)> {
+        sure_script(&[12, 279, 13, 678, 11, 17, 14, 13, 18, 14, 29, 20])
+    }
+
+    fn stroke_input(strokes: Vec<Vec<[f32; 2]>>) -> Input {
+        let mut input = ink_input();
+        input.strokes = strokes.into_iter().map(|points| crate::line_input::Stroke { points }).collect();
+        input
+    }
+
+    /// A line-initial stacked fraction: tall numerator ink above a wide
+    /// flat bar, tall denominator ink below it, nothing to its left.
+    fn line_initial_frac_strokes() -> Vec<Vec<[f32; 2]>> {
+        vec![
+            vec![[32.0, 14.0], [64.0, 14.0], [64.0, 29.0], [32.0, 29.0]],
+            vec![[24.0, 33.0], [82.0, 33.0]],
+            vec![[47.0, 37.0], [61.0, 37.0], [61.0, 52.0], [47.0, 52.0]],
+            vec![[88.0, 26.0], [108.0, 26.0]],
+            vec![[88.0, 35.0], [108.0, 35.0]],
+            vec![[116.0, 12.0], [136.0, 34.0]],
+        ]
+    }
+
+    #[test]
+    fn leading_minus_on_line_initial_fraction_stays_grey() {
+        // The diagnostic pattern: a confident `-\\frac...` claim over ink
+        // whose leftmost stroke is the fraction bar. The guard refuses
+        // the line without touching the evidence: text and minimum
+        // probability stay exactly as decoded.
+        let mut r = reader(minus_frac_script());
+        let input = stroke_input(line_initial_frac_strokes());
+        let d = r.read_detailed(&input);
+        assert_eq!(d.why, Some(Why::UnsupportedLeadingMinus), "{d:?}");
+        assert_eq!(d.text.as_deref(), Some("-\\frac{x+1}{2}=4"));
+        assert!(d.min_prob.unwrap() > 0.98, "confidence untouched: {d:?}");
+        assert_eq!(d.uncertain.len(), 1);
+        assert_eq!(&d.text.clone().unwrap()[d.uncertain[0].span.from..d.uncertain[0].span.to], "-");
+        assert_eq!(d.read().confidence, Confidence::Unsure);
+        assert!(crate::reader::transcript(&d.read(), TextFormat::Latex).is_none());
+    }
+
+    #[test]
+    fn diagnostic_fraction_ink_with_leading_minus_stays_grey() {
+        // The two confident-wrong lines from the frozen Calc I
+        // diagnostic, replayed through a scripted session emitting the
+        // exact diagnostic transcripts over the exact diagnostic ink.
+        let cases = crate::bench::calc_i();
+        let alg = cases.iter().find(|c| c.name == "alg-frac-stack").unwrap();
+        let mut r = reader(minus_frac_script());
+        let d = r.read_detailed(alg.input.as_ref().unwrap());
+        assert_eq!(d.why, Some(Why::UnsupportedLeadingMinus), "{d:?}");
+        assert_eq!(d.text.as_deref(), Some("-\\frac{x+1}{2}=4"));
+        let der = cases.iter().find(|c| c.name == "der-poly").unwrap();
+        let der_script = sure_script(&[12, 279, 13, 25, 14, 13, 25, 678, 14, 22, 678, 15, 13, 18, 14, 23, 29, 18, 678]);
+        let mut r = reader(der_script);
+        let d = r.read_detailed(der.input.as_ref().unwrap());
+        assert_eq!(d.why, Some(Why::UnsupportedLeadingMinus), "{d:?}");
+        assert_eq!(d.text.as_deref(), Some("-\\frac{d}{dx}(x^{2})=2x"));
+    }
+
+    #[test]
+    fn authentic_minus_before_fraction_stays_sure() {
+        // A genuine leading minus is its own stroke left of the bar, so
+        // the bar is not line-initial and the guard must not fire.
+        let mut strokes = vec![vec![[10.0, 33.0], [28.0, 33.0]]];
+        strokes.extend(line_initial_frac_strokes());
+        let mut r = reader(minus_frac_script());
+        let d = r.read_detailed(&stroke_input(strokes));
+        assert_eq!(d.why, None, "{d:?}");
+        assert_eq!(d.read().text.as_deref(), Some("-\\frac{x+1}{2}=4"));
+        assert_eq!(d.read().confidence, Confidence::Sure);
+    }
+
+    #[test]
+    fn leading_minus_without_fraction_and_fraction_without_minus_stay_sure() {
+        // The guard needs both halves of the conflict: a claimed leading
+        // minus and an observed line-initial stacked fraction.
+        let mut r = reader(sure_script(&[12, 18, 678, 29, 24]));
+        let d = r.read_detailed(&stroke_input(line_initial_frac_strokes()));
+        assert_eq!(d.why, None, "{d:?}");
+        assert_eq!(d.text.as_deref(), Some("-2x=8"));
+        let mut r = reader(sure_script(&[279, 13, 678, 11, 17, 14, 13, 18, 14, 29, 20]));
+        let d = r.read_detailed(&stroke_input(line_initial_frac_strokes()));
+        assert_eq!(d.why, None, "{d:?}");
+        assert_eq!(d.text.as_deref(), Some("\\frac{x+1}{2}=4"));
+    }
+
+    #[test]
+    fn inconclusive_fraction_geometry_preserves_the_read() {
+        // No stroke geometry at all: nothing can be proved.
+        let mut r = reader(minus_frac_script());
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, None, "{d:?}");
+        // Ink below the bar missing: not a stacked fraction.
+        let strokes = vec![
+            vec![[32.0, 14.0], [64.0, 29.0]],
+            vec![[24.0, 33.0], [82.0, 33.0]],
+        ];
+        let mut r = reader(minus_frac_script());
+        let d = r.read_detailed(&stroke_input(strokes));
+        assert_eq!(d.why, None, "{d:?}");
+        // Ink left of the bar: the fraction is not line-initial.
+        let mut strokes = vec![vec![[4.0, 12.0], [14.0, 52.0]]];
+        strokes.extend(line_initial_frac_strokes());
+        let mut r = reader(minus_frac_script());
+        let d = r.read_detailed(&stroke_input(strokes));
+        assert_eq!(d.why, None, "{d:?}");
     }
 }
