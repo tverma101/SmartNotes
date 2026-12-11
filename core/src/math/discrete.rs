@@ -212,8 +212,8 @@ fn matching_open_idx(chars: &[char], close: usize) -> Option<usize> {
 fn paren_contents_set_shaped(chars: &[char], open: usize, close: usize) -> bool {
     let mut has_brace = false;
     let mut has_name = false;
-    for at in open + 1..close {
-        match chars[at] {
+    for c in &chars[open + 1..close] {
+        match c {
             '∪' | '∩' | '∖' | '⊆' | '⊂' | '∅' => return true,
             '{' => has_brace = true,
             c if c.is_ascii_uppercase() => has_name = true,
@@ -240,15 +240,9 @@ fn has_complement_postfix(text: &str) -> bool {
             return false;
         };
         match pc {
-            c if c.is_ascii_uppercase() => {
-                // `F'(x)` is a prime on a function call, not a complement.
-                if chars.get(at) == Some(&'\'')
-                    && next_at(at).is_some_and(|n| chars[n] == '(')
-                {
-                    return false;
-                }
-                true
-            }
+            // `F'(x)` is a prime on a function call, not a complement.
+            c if c.is_ascii_uppercase() => !(chars.get(at) == Some(&'\'')
+                && next_at(at).is_some_and(|n| chars[n] == '(')),
             '}' => {
                 // The opening `{` of this literal: a letter before it
                 // (`\frac{d}`) or a limit-style `_`/`^` keeps its lane.
