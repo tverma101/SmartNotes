@@ -142,6 +142,33 @@ clears all three gates — in particular zero hard-negative
 confident-wrong reads — and when a device lane is authorized for
 tablet latency.
 
+## Leading-minus guard (follow-up, not re-measured)
+
+After this diagnostic, the ONNX reader gained a refuse-only layout guard
+for blocker 2 (`core/src/reader_onnx.rs`, `Why::UnsupportedLeadingMinus`).
+It fires only when every part of the conflict is present: an otherwise
+accepted transcript opens with `-\frac`, and the line ink has a wide flat
+fraction bar as its leftmost stroke — no stroke materially left of the
+bar and none entirely left of it — with tall ink overlapping the bar
+above and below and only a small bar overhang past that stacked ink. A
+genuine leading minus is a separate stroke left of the bar and cannot
+satisfy this; inconclusive geometry (no strokes, a bar that is not
+line-initial, stacked ink missing on either side) leaves the decode
+untouched. The guard never edits the transcript or the probabilities and
+runs only after the confidence gate has accepted the line, so its worst
+failure is a grey line, never a changed verdict.
+
+Unit tests replay the two diagnostic transcripts over the exact
+diagnostic ink (`alg-frac-stack`, `der-poly`) through a scripted session
+and refuse both, keep an authentic separate-stroke minus before a stacked
+fraction sure, and preserve one-sided controls (minus without fraction,
+fraction without minus) plus inconclusive geometries. The pinned bundle
+was not present in the workspace that made this change, so the runner
+above was not re-run with the guard; on unchanged transcripts the two
+lines would move from confident-wrong to abstentions
+(`UnsupportedLeadingMinus`), leaving coverage and the overall NO-GO
+verdict unchanged. Re-run the runner where the bundle lives to confirm.
+
 ## Reproduce
 
 Set `SMARTNOTES_ONNX_BUNDLE` to a verified local bundle directory and
