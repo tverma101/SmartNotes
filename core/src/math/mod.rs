@@ -6,8 +6,8 @@
 //! read and tested on its own: `exact` holds numbers and expression values,
 //! `parser` the one grammar every lane shares, `algebra`, `inequality`,
 //! `rational_abs`, `trig`, `trig_solutions`, `limit`, `derivative`, `exp_log`,
-//! `applications`, `integrals`, `improper`, `series`, `taylor` and `units` are
-//! `probability` Bernoulli and binomial models, the lane rules, `relation`
+//! `applications`, `integrals`, `improper`, `series`, `taylor`, `units` and
+//! `probability` are the lane rules, `relation`
 //! equation/inequality parsing, `evidence` the
 //! reported reasons, and `check` the lane
 //! classification and dispatch that keeps a line in exactly one lane. Sibling

@@ -150,11 +150,14 @@ claim that is symbolic in `p` must also be the right formula in `p`: swapped
 powers or a wrong moment formula are red with the expected formula even when
 they coincide numerically at the stated probability, as `n*q` does for the
 mean at `p = 1/2`. Symbolic forms that mix nested events with parameters, and
-forms beyond the exact polynomial degree the shared parser certifies, stay
-grey when their value coincides rather than being guessed right. Overflow in
-any exact coefficient, power or sum stays grey. Probability lines are claimed
-by this lane before any other, so no line is judged twice; like givens, they
-do not supply context to an algebra chain.
+forms beyond the degree-16 cap on exact symbolic comparison in `algebra.rs`
+(symbolic mass only to `n <= 16`; numeric mass is unaffected), stay grey when
+their value coincides rather than being guessed right. Overflow in
+any exact coefficient, power or sum stays grey. Probability lines for a
+variable with a model in the box are claimed by this lane before any other, so
+no line is judged twice; a bare `E(x)` or `P(x)` call with no model for its
+variable belongs to the givens lane instead. Like givens, they do not supply
+context to an algebra chain.
 
 Exact limit checking covers one-variable polynomial and rational functions
 written as `lim_{x->a} expression = value`, with `->` or `→`, and an optional

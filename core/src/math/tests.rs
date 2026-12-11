@@ -2520,6 +2520,138 @@ fn probability_claims_refuse_unreadable_expressions_and_overflow_stays_grey() {
 }
 
 #[test]
+fn probability_rhs_digits_never_fuse_across_tokens() {
+    // A binom coefficient is its own factor: `2binom(5, 0)` is two, not
+    // twenty-one, and the red evidence names the exact claimed value.
+    let twenty_one = ProbabilityScope::new(&["X ~ Binomial(21, 1)"]);
+    assert_eq!(
+        twenty_one.check("E[X] = 2binom(5,0)"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::from_int(21),
+                claimed: Rational::from_int(2),
+            }
+        })
+    );
+    let twenty = ProbabilityScope::new(&["X ~ Binomial(20, 1)"]);
+    assert_eq!(twenty.check("E[X] = 2binom(5,2)"), Ok(ProbabilityCheck::Right));
+    // The same boundary after an exponent: `2^1binom(2, 1)` is four.
+    let four = ProbabilityScope::new(&["X ~ Binomial(4, 1)"]);
+    assert_eq!(four.check("E[X] = 2^1binom(2,1)"), Ok(ProbabilityCheck::Right));
+
+    // Digits separated by a space are two numbers with no operator, which
+    // the shared parser refuses: grey, never one fused number.
+    let half = ProbabilityScope::new(&["X ~ Binomial(20, 1/2)"]);
+    assert_eq!(half.check("E[X] = 1 0"), Err(StepError::UnsupportedProbability));
+    let three = ProbabilityScope::new(&["X ~ Binomial(3, 1/2)"]);
+    assert_eq!(three.check("E[X] = 1 .5"), Err(StepError::UnsupportedProbability));
+    let two = ProbabilityScope::new(&["X ~ Binomial(2, 1/2)"]);
+    assert_eq!(
+        two.check("P(X = 1) = (1/2)^1 0"),
+        Err(StepError::UnsupportedProbability)
+    );
+}
+
+#[test]
+fn probability_deep_nesting_is_refused_without_a_crash() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    let mut nested = "P(X = 0)".to_string();
+    for _ in 0..3000 {
+        nested = format!("P(X = {nested})");
+    }
+    let claim = format!("P(X = 2) = {nested}");
+    assert_eq!(scope.check(&claim), Err(StepError::UnsupportedProbability));
+}
+
+#[test]
+fn probability_p_hidden_in_exponent_or_binom_arg_stays_grey() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    // Both claims equal the mean numerically at p = 1/2, but their `p` is
+    // inside an exponent or a binom argument, so no formula proof exists:
+    // grey, never a numeric-only green.
+    for line in ["E[X] = (1/2)^(2p-1)*5", "E[X] = binom(5,2p)"] {
+        assert_eq!(
+            scope.check(line),
+            Err(StepError::UnsupportedProbability),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn probability_bracket_mismatches_are_refused() {
+    let mismatched = ProbabilityScope::new(&["X ~ Binomial(10, 1/2]"]);
+    assert!(mismatched.is_model(0));
+    assert_eq!(mismatched.model_error(0), Some(StepError::ProbabilityForm));
+    assert_eq!(mismatched.check("E[X] = 5"), Err(StepError::ProbabilityForm));
+
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    for line in [
+        "P(X = 2) = binom(10, 2]*(1/2)^2*(1/2)^8",
+        "P(X = 2) = [45/1024]",
+    ] {
+        assert_eq!(
+            scope.check(line),
+            Err(StepError::UnsupportedProbability),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn probability_zero_trials_and_refused_forms_are_exact() {
+    let zero = ProbabilityScope::new(&["X ~ Binomial(0, 1/2)"]);
+    for line in ["E[X] = 0", "Var(X) = 0", "P(X = 0) = 1", "P(X >= 1) = 0"] {
+        assert_eq!(zero.check(line), Ok(ProbabilityCheck::Right), "{line}");
+    }
+    assert!(matches!(
+        zero.check("P(X = 0) = 0"),
+        Ok(ProbabilityCheck::Wrong { .. })
+    ));
+
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    // `C(n, k)` notation is not claimed: grey rather than guessed.
+    assert_eq!(
+        scope.check("P(X = 2) = C(n, 2)*p^2*(1-p)^(n-2)"),
+        Err(StepError::UnsupportedProbability)
+    );
+    // Symbolic mass beyond the degree-16 comparison cap stays grey; the
+    // numeric claim at the same `n` is still exact.
+    let wide = ProbabilityScope::new(&["X ~ Binomial(20, 1/2)"]);
+    assert_eq!(
+        wide.check("P(X = 2) = binom(n, 2)*p^2*(1-p)^(n-2)"),
+        Err(StepError::UnsupportedProbability)
+    );
+    assert_eq!(
+        wide.check("P(X = 2) = 95/524288"),
+        Ok(ProbabilityCheck::Right)
+    );
+}
+
+#[test]
+fn handwritten_probability_lines_stay_grey() {
+    // The reader path has no probability lane in this slice: transcripts
+    // are never marked right or wrong here, only grey.
+    let outcome = crate::check::check(&["X ~ Binomial(10, 1/2)", "E[X] = 5"]);
+    for state in &outcome.lines {
+        assert!(
+            matches!(
+                state,
+                crate::check::LineState::Unsupported(_) | crate::check::LineState::Premise
+            ),
+            "{state:?}"
+        );
+        assert!(!matches!(
+            state,
+            crate::check::LineState::Proven
+                | crate::check::LineState::Recovered
+                | crate::check::LineState::Wrong { .. }
+                | crate::check::LineState::Probability
+        ));
+    }
+}
+
+#[test]
 fn rational_inequalities_exclude_written_denominator_zeros() {
     // The cancelled factor still leaves a hole at x = 1, so the true set is
     // (-1, 1) union (1, infinity), not every x > -1.

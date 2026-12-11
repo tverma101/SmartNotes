@@ -125,10 +125,11 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
-        // A probability claim is checked against this box's models before
-        // any other lane sees the line, so it is never judged twice.
+        // A probability claim this box has a model for is checked before
+        // any other lane sees the line, so it is never judged twice. A bare
+        // `E(x)` or `P(x)` call with no model belongs to the givens lane.
         let line = paras[at].trim();
-        if is_probability_claim(line) {
+        if probs.claims_line(line) {
             out[at] = Some(match probs.check(line) {
                 Ok(ProbabilityCheck::Right) => LineState::Probability,
                 Ok(ProbabilityCheck::Wrong { evidence }) => LineState::Wrong {
@@ -659,6 +660,23 @@ mod tests {
         assert_eq!(mixed[0], None);
         assert_eq!(mixed[2], Some(LineState::Probability));
         assert_eq!(mixed[3], None);
+    }
+
+    #[test]
+    fn bare_e_and_p_calls_without_a_model_belong_to_givens() {
+        // `E(x)` and `P(x)` as given functions are givens claims, not
+        // probability claims, when no model for `x` is declared.
+        let states = checks("given E(x) = 5\nE(x) = 5");
+        assert_eq!(states[0], None);
+        assert_eq!(states[1], Some(LineState::Given));
+        let states = checks("given P(x) = 5\nP(x) = 5");
+        assert_eq!(states[1], Some(LineState::Given));
+        let states = checks("given E(x) = 5\nE(x) = 6");
+        assert!(matches!(states[1], Some(LineState::Wrong { .. })));
+
+        // With a model for the variable, `E(X)` is a probability claim.
+        let states = checks("X ~ Binomial(10, 1/2)\nE(X) = np");
+        assert_eq!(states[1], Some(LineState::Probability));
     }
 
     #[test]

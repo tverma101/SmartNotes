@@ -129,6 +129,30 @@ impl ProbabilityScope {
         self.issues.get(at).copied().flatten()
     }
 
+    /// Whether this scope should claim this line at all. A claim for a
+    /// variable with a model (or a refused model) is always claimed here.
+    /// Without one, a bare `E(x)` or `P(x)` call is left to the givens lane,
+    /// which reads it as a function call; every other probability form
+    /// (`E[X]`, `Var(X)`, an event such as `P(X = 2)`) still needs this lane
+    /// and stays grey here rather than being judged as a given.
+    pub fn claims_line(&self, line: &str) -> bool {
+        let Ok(located) = locate_claim(line) else {
+            return false;
+        };
+        if self.models.contains_key(&located.var) || self.bad.contains_key(&located.var) {
+            return true;
+        }
+        match located.kind {
+            ClaimKind::Event(inner) => {
+                let inner = inner.trim();
+                !(inner.chars().count() == 1
+                    && inner.chars().next().is_some_and(|c| c.is_ascii_alphabetic()))
+            }
+            ClaimKind::Moment(Moment::Mean) => claim_opens_with_bracket(line),
+            ClaimKind::Moment(Moment::Variance) => true,
+        }
+    }
+
     fn model_for(&self, var: char) -> Result<Model, StepError> {
         if let Some(error) = self.bad.get(&var) {
             return Err(*error);
@@ -154,7 +178,7 @@ impl ProbabilityScope {
                 (expected, Some(formal), display)
             }
             ClaimKind::Event(text) => {
-                let event = parse_event(&text, model)?;
+                let event = parse_event(&text, model, 0)?;
                 let expected = event_probability(model, event)?;
                 (
                     expected,
@@ -310,6 +334,15 @@ fn single_var(chars: &[char], open: usize, close: usize) -> Result<char, StepErr
     }
 }
 
+fn claim_opens_with_bracket(line: &str) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    let mut at = skip_ws(&chars, 0);
+    while chars.get(at).is_some_and(|c| c.is_ascii_alphabetic()) {
+        at += 1;
+    }
+    chars.get(skip_ws(&chars, at)) == Some(&'[')
+}
+
 fn word_at(chars: &[char], at: usize, word: &str) -> bool {
     let len = word.chars().count();
     chars.len() >= at + len
@@ -397,7 +430,10 @@ fn rational_arg(text: &str) -> Option<Rational> {
     parse(text.trim()).ok()?.constant()
 }
 
-fn parse_event(inner: &str, model: Model) -> Result<Event, StepError> {
+fn parse_event(inner: &str, model: Model, depth: usize) -> Result<Event, StepError> {
+    if depth > MAX_DEPTH {
+        return Err(StepError::UnsupportedProbability);
+    }
     let chars: Vec<char> = inner.chars().collect();
     let at = skip_ws(&chars, 0);
     let var = chars.get(at).copied().ok_or(StepError::UnsupportedProbability)?;
@@ -420,7 +456,7 @@ fn parse_event(inner: &str, model: Model) -> Result<Event, StepError> {
     if rest.trim().is_empty() {
         return Err(StepError::UnsupportedProbability);
     }
-    let prepared = prepare_rhs(rest.trim(), model, 0)?;
+    let prepared = prepare_rhs(rest.trim(), model, depth)?;
     let value = prepared.value()?;
     if value.denom() != 1 {
         return Err(StepError::UnsupportedProbability);
@@ -601,6 +637,18 @@ impl Prepared {
     }
 }
 
+/// Pushes an exact binom coefficient as its own factor, so a digit or an
+/// exponent immediately before it can never fuse with its digits.
+fn push_coefficient(out: &mut String, coefficient: i128) {
+    let previous = out.chars().rev().find(|c| !c.is_whitespace());
+    match previous {
+        None | Some('(' | '+' | '-' | '*' | '/' | '%' | '^') => {
+            out.push_str(&format!("({coefficient})"));
+        }
+        _ => out.push_str(&format!("*({coefficient})")),
+    }
+}
+
 fn rational_literal(value: Rational) -> String {
     if value.denom() == 1 {
         format!("({})", value.numer())
@@ -628,6 +676,10 @@ fn prepare_rhs(text: &str, model: Model, depth: usize) -> Result<Prepared, StepE
         let c = chars[at];
         match c {
             c if c.is_whitespace() => {
+                // Whitespace stays as a separator: digits on either side
+                // must never fuse into one number.
+                concrete.push(' ');
+                formal.push(' ');
                 at += 1;
             }
             '0'..='9' | '.' => {
@@ -639,16 +691,19 @@ fn prepare_rhs(text: &str, model: Model, depth: usize) -> Result<Prepared, StepE
                 concrete.push_str(&token);
                 formal.push_str(&token);
             }
-            '(' | '[' | '{' => {
+            '(' => {
                 concrete.push('(');
                 formal.push('(');
                 at += 1;
             }
-            ')' | ']' | '}' => {
+            ')' => {
                 concrete.push(')');
                 formal.push(')');
                 at += 1;
             }
+            // Only parentheses group here, as in the shared parser; square
+            // and curly brackets are refused rather than normalised.
+            '[' | '{' | ']' | '}' => return Err(StepError::UnsupportedProbability),
             '+' => {
                 concrete.push('+');
                 formal.push('+');
@@ -693,11 +748,10 @@ fn prepare_rhs(text: &str, model: Model, depth: usize) -> Result<Prepared, StepE
                 if sub.has_pq {
                     formal_ok = false;
                 }
+                has_pq |= sub.has_pq;
                 has_nested |= sub.has_nested;
-                concrete.push('^');
-                concrete.push_str(&exponent.to_string());
-                formal.push('^');
-                formal.push_str(&exponent.to_string());
+                concrete.push_str(&format!("^({exponent})"));
+                formal.push_str(&format!("^({exponent})"));
                 at = next;
             }
             c if c.is_ascii_alphabetic() => {
@@ -728,12 +782,13 @@ fn prepare_rhs(text: &str, model: Model, depth: usize) -> Result<Prepared, StepE
                         if sub.has_pq {
                             formal_ok = false;
                         }
+                        has_pq |= sub.has_pq;
                         has_nested |= sub.has_nested;
                         *slot = value.numer();
                     }
-                    let coefficient = binom_checked(values[0], values[1])?.to_string();
-                    concrete.push_str(&coefficient);
-                    formal.push_str(&coefficient);
+                    let coefficient = binom_checked(values[0], values[1])?;
+                    push_coefficient(&mut concrete, coefficient);
+                    push_coefficient(&mut formal, coefficient);
                     at = close + 1;
                 } else if word == "P" {
                     let open = skip_ws(&chars, at);
@@ -743,7 +798,7 @@ fn prepare_rhs(text: &str, model: Model, depth: usize) -> Result<Prepared, StepE
                     let close = matching_any(&chars, open)
                         .ok_or(StepError::UnsupportedProbability)?;
                     let inner: String = chars[open + 1..close].iter().collect();
-                    let event = parse_event(&inner, model)?;
+                    let event = parse_event(&inner, model, depth + 1)?;
                     let probability = event_probability(model, event)?;
                     let literal = rational_literal(probability);
                     concrete.push_str(&literal);
@@ -860,20 +915,20 @@ fn bracket_at(chars: &[char], at: usize, open: char, close: char) -> Option<usiz
 }
 
 fn matching_any(chars: &[char], open: usize) -> Option<usize> {
-    let mut depth = 0i32;
+    let mut stack: Vec<char> = Vec::new();
     for (index, c) in chars.iter().enumerate().skip(open) {
         match c {
-            '(' | '[' | '{' => depth += 1,
+            '(' | '[' | '{' => stack.push(*c),
             ')' | ']' | '}' => {
-                depth -= 1;
-                if depth == 0 {
+                let opener = stack.pop()?;
+                if !matches!((opener, c), ('(', ')') | ('[', ']') | ('{', '}')) {
+                    return None;
+                }
+                if stack.is_empty() {
                     return Some(index);
                 }
             }
             _ => {}
-        }
-        if depth < 0 {
-            return None;
         }
     }
     None
