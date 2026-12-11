@@ -674,7 +674,13 @@ fn main() {
              x = 3\n\
              Quadratic absolute:\n\
              |x^2-1| = 3\n\
-             x = 2"
+             x = 2\n\
+             Interval absolute:\n\
+             |x| = x\n\
+             x >= 0\n\
+             Negative branch:\n\
+             |x| = -x\n\
+             x < 0"
                 .chars()
                 .for_each(|c| a.key(c));
         }),

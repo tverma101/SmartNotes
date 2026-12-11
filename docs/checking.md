@@ -343,13 +343,18 @@ and inclusive endpoints are preserved, repeated roots are handled by the same
 sign chart, and `or` unions and chained comparisons use the existing exact
 interval machinery.
 
-Absolute values are checked for one linear expression with a constant bound.
+Absolute values are checked for one linear expression with a linear bound.
 `|2x-3| = 5` is solved as both branches, `2x-3 = 5` and `2x-3 = -5`, and a
 missing branch such as `x = 4` is red with `x = -1` as the exact witness.
 `|x-1| < 2` becomes the exact interval `-1 < x < 3`; `|x| > 2` becomes
 `x < -2 or x > 2`; a negative bound correctly yields no solutions or all reals
-depending on the relation. Nested or multiple absolute values, a quadratic
-inside the bars, and a variable right-hand bound such as `|x| = x` stay grey.
+depending on the relation. When a branch is an identity, the solution is the
+exact condition where the bound is non-negative: `|x| = x` is `x >= 0`,
+`|x-1| = 1-x` is `x <= 1`, and `|x| = -2x + 1` is the single point `x = 1/3`
+because the other branch's condition fails there. The endpoint belongs to a
+closed half-line, so `|x| = x` against `x > 0` is red at `x = 0`. Nested or
+multiple absolute values, a quadratic inside the bars, a variable denominator
+on either side, and bounds containing unsupported special functions stay grey.
 Absolute-value and rational lines are reconciled with ordinary solution-set
 and interval lines through the same exact representations, so a correct
 solution written as plain equations is still compared, while an equation and
@@ -482,7 +487,8 @@ transcript is not proof and never becomes a verdict.
 | `|2x-3| = 5`, then `x = 4 or x = -1` | Green: both absolute-value branches |
 | `|2x-3| = 5`, then `x = 4` | Red at `x = -1`: missing branch |
 | `|x| < -2`, then `x < 0` | Red: a negative strict bound has no solutions |
-| `|x| = x` | Grey: variable bound, not a constant |
+| `|x| = x`, then `x >= 0` | Green: the identity branch is an exact half-line |
+| `|x| = x`, then `x > 0` | Red at `x = 0`: the boundary belongs to the solution |
 | `d/dx (tan(x)) = sec(x)^2` | Green, with the unlisted tangent domain |
 | `d/dx (sin(2x)) = cos(2x)` | Red: chain factor is `2`, proven at `x = 0` |
 | `d/dx (sin(x)) = cos(x) + 0/sin(x)` | Red: the claimed side is undefined at `x = 0` |
