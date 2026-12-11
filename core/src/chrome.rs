@@ -144,13 +144,14 @@ impl App {
         let Some(k) = all.iter().position(|&o| o == q) else { return };
         let check = check_state(note, q, self.reader_seen);
         let done = note.completed(q);
+        let shown_typeset = note.formatted(q);
         let real = note.questions[q].script.is_none();
         let c = match check {
             CheckState::Proven => self.mark(State::Right),
             CheckState::Wrong => self.mark(State::Wrong),
             _ => IDLE,
         };
-        let width = 480.0_f32.min(self.w - 24.0);
+        let width = 660.0_f32.min(self.w - 24.0);
         let b = rect((self.w - width) / 2.0, self.floor() - 76.0 * chrome, width, 60.0);
         self.hit(b, Hit::Chrome);
         let l = &mut self.scene.ui;
@@ -168,7 +169,25 @@ impl App {
             }
             l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, mark.x + if done { 56.0 } else { 48.0 }, mark.y + 20.0, if done { CARD } else { TEXT }, if done { "Done" } else { "Mark done" });
             l.fill(rect(b.right() - 144.0, b.y + 16.0, 1.0, 28.0), LINE);
-            self.hit(mark, Hit::QuestionDone(q));
+            // Typeset instead of ink, and a clean copy of this question.
+            // Narrow bars keep the plain stepper; the menu still offers both.
+            if width >= 560.0 {
+                let format = rect(b.right() - 472.0, b.y + 11.0, 88.0, 38.0);
+                l.round(format, 10.0, 0.0, if shown_typeset { PICK } else { SOFT }, if shown_typeset { PICK } else { SOFT });
+                l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, format.x + 44.0, format.y + 20.0, if shown_typeset { CARD } else { TEXT }, "Format");
+                let copy = (self.can.export).then(|| rect(b.right() - 376.0, b.y + 11.0, 112.0, 38.0));
+                if let Some(copy) = copy {
+                    l.round(copy, 10.0, 0.0, SOFT, SOFT);
+                    l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, copy.x + 56.0, copy.y + 20.0, TEXT, "Clean copy");
+                }
+                self.hit(format, Hit::Format(q));
+                if let Some(copy) = copy {
+                    self.hit(copy, Hit::CleanCopy(q));
+                }
+                self.hit(mark, Hit::QuestionDone(q));
+            } else {
+                self.hit(mark, Hit::QuestionDone(q));
+            }
         }
         for (x, glyph, to) in [(b.right() - 140.0, PREV, prev), (b.right() - 92.0, NEXT, next), (b.right() - 44.0, CLOSE, Some(q))] {
             let c = rect(x, b.y + 4.0, 44.0, 52.0);

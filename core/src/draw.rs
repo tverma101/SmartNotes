@@ -220,6 +220,7 @@ struct Glyph {
     advance: f32,
 }
 
+#[derive(Clone)]
 pub struct Text {
     fonts: [fontdue::Font; 2],
     glyphs: HashMap<(Face, char, u16), Glyph>,
@@ -252,6 +253,18 @@ impl Default for Text {
 }
 
 impl Text {
+    /// Advance width, ink above the baseline and ink below it for one glyph,
+    /// in em units (one unit is the font size). None when the font has no
+    /// such glyph, so callers can refuse instead of drawing a stand-in.
+    pub(crate) fn glyph_em(&self, face: Face, ch: char) -> Option<(f32, f32, f32)> {
+        let f = &self.fonts[face as usize];
+        if f.lookup_glyph_index(ch) == 0 {
+            return None;
+        }
+        let m = f.metrics(ch, 512.0);
+        Some((m.advance_width / 512.0, (m.bounds.ymin + m.bounds.height) / 512.0, -m.bounds.ymin / 512.0))
+    }
+
     fn kern(&self, face: Face, a: char, b: char, px: f32) -> f32 {
         self.fonts[face as usize].horizontal_kern(a, b, px).unwrap_or(0.0)
     }

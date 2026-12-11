@@ -2379,7 +2379,7 @@ fn the_bar_below_steps_through_questions() {
     d.wait(1.0);
     // Next, next again, then nowhere further to go.
     for at in [1, 2, 2] {
-        d.tap(770.0, 614.0);
+        d.tap(860.0, 614.0);
         assert_eq!(d.app.focus, Some(all[at]));
         // Its own writing is in full colour.
         let f = d.app.note().unwrap().questions[all[at]].frame;
@@ -2387,9 +2387,9 @@ fn the_bar_below_steps_through_questions() {
         assert!(ink.peek().is_some());
         assert!(ink.all(|s| s.fill == smartnotes::theme::INK));
     }
-    d.tap(722.0, 614.0);
+    d.tap(812.0, 614.0);
     assert_eq!(d.app.focus, Some(all[1]));
-    d.tap(818.0, 614.0);
+    d.tap(908.0, 614.0);
     assert_eq!(d.app.focus, None);
 }
 
@@ -3415,7 +3415,7 @@ fn a_reader_transcript_is_proven_but_never_marks_itself() {
     }
 
     let mut n = Note::blank(9, "reader", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false });
     for i in 0..3 {
         let y = 40.0 + i as f32 * 90.0;
         let points = vec![
@@ -3441,7 +3441,7 @@ fn a_reader_cache_reuses_siblings_and_undo_states() {
 
     let mut n = Note::blank(9, "cache", INK);
     for x in [20.0, 520.0] {
-        n.questions.push(Question { frame: smartnotes::draw::rect(x, 20.0, 300.0, 200.0), alive: true, script: None, completed: false });
+        n.questions.push(Question { frame: smartnotes::draw::rect(x, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false });
     }
     for (q, y) in [(0usize, 50.0), (0, 120.0), (1, 50.0)] {
         let x = if q == 0 { 40.0 } else { 540.0 };
@@ -3484,7 +3484,7 @@ fn live_note() -> smartnotes::model::Note {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(901, "live", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false });
     for y in [80.0, 180.0] {
         let points = vec![
             Point { x: 40.0, y, r: 2.0 },
@@ -4019,7 +4019,7 @@ fn three_line_note() -> smartnotes::model::Note {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(11, "formats", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false });
     for i in 0..3 {
         let y = 40.0 + i as f32 * 90.0;
         let points = vec![
@@ -4317,4 +4317,142 @@ fn typed_stats_edits_and_conventions_recompute_exactly() {
     assert_eq!(mixed[0], Some(LineState::Premise));
     assert_eq!(mixed[2], Some(LineState::Stats));
     assert_eq!(mixed[3], Some(LineState::Proven));
+}
+
+fn read_four_lines(d: &mut Desk) {
+    use smartnotes::reader::{Fixture, Read};
+    draw_line(d, 280.0);
+    draw_line(d, 380.0);
+    let n = d.app.note().unwrap().clone();
+    // Confident transcripts lead; the shaky read ends the run, and the
+    // checker keeps a line's transcript only up to that point.
+    let mut reader = Fixture::for_lines(&n, 0, &[
+        Read::sure("1/2+x^2=3"),
+        Read::sure("sqrt(x)=y"),
+        Read::sure("x=2"),
+        Read::unsure(),
+    ]);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.5);
+}
+
+fn ink_kinds(d: &Desk) -> (usize, usize) {
+    let shapes = &d.app.scene.ink.shapes;
+    (
+        shapes.iter().filter(|s| s.kind == 1).count(),
+        shapes.iter().filter(|s| s.kind == 2).count(),
+    )
+}
+
+#[test]
+fn format_typesets_read_lines_and_keeps_the_ink() {
+    let mut d = live_desk();
+    read_four_lines(&mut d);
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_texts[&0][0], "1/2+x^2=3");
+    assert_eq!(n.line_texts[&0].len(), 3, "the shaky read ends the confident run");
+    let bodies: Vec<String> = n.items.iter().map(|i| format!("{:?}", i.body)).collect();
+    let states = n.line_states[&0].clone();
+    let (paths_before, glyphs_before) = ink_kinds(&d);
+    assert_eq!(glyphs_before, 0, "handwriting has no typeset glyphs");
+
+    d.app.tap(Hit::Format(0));
+    d.wait(0.3);
+    let n = d.app.note().unwrap();
+    assert!(n.formatted(0));
+    assert_eq!(n.line_states[&0], states, "formatting never changes a verdict");
+    assert_eq!(n.items.iter().map(|i| format!("{:?}", i.body)).collect::<Vec<_>>(), bodies, "the ink is kept");
+    let (paths_after, glyphs_after) = ink_kinds(&d);
+    assert!(glyphs_after > 0, "read lines show as typeset glyphs");
+    assert!(paths_after < paths_before, "typeset lines leave their ink capsules behind");
+
+    d.app.tap(Hit::Format(0));
+    d.wait(0.3);
+    let n = d.app.note().unwrap();
+    assert!(!n.formatted(0));
+    assert_eq!(ink_kinds(&d), (paths_before, glyphs_before), "toggling back restores the ink layer exactly");
+}
+
+#[test]
+fn format_undones_redones_and_refuses_unread_work() {
+    let mut d = live_desk();
+    read_four_lines(&mut d);
+    d.app.tap(Hit::Format(0));
+    assert!(d.app.note().unwrap().formatted(0));
+    d.app.undo();
+    assert!(!d.app.note().unwrap().formatted(0), "undo restores the handwriting");
+    d.app.redo();
+    assert!(d.app.note().unwrap().formatted(0), "redo typesets again");
+
+    let mut fresh = live_desk();
+    draw_line(&mut fresh, 280.0);
+    fresh.app.tap(Hit::Format(0));
+    assert!(!fresh.app.note().unwrap().formatted(0), "nothing read, nothing formatted");
+}
+
+#[test]
+fn the_format_choice_saves_with_the_note() {
+    let dir = folder("format-save");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut n = live_note();
+    assert!(n.set_formatted(0, true));
+    smartnotes::store::save_note(&dir, &n).unwrap();
+    let (_, notes) = smartnotes::store::load(&dir).unwrap().expect("the saved note loads");
+    let reopened = notes.iter().find(|x| x.id == 901).expect("the note is there");
+    assert!(reopened.questions[0].formatted, "the choice is kept on disk");
+    assert_eq!(reopened.items.len(), n.items.len(), "the ink travels with it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clean_copy_writes_a_typeset_pdf_and_refuses_unread_work() {
+    let dir = folder("clean-copy-app");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(smartnotes::app::App::load(1200.0, 750.0, 2.0, &dir), |a| {
+        a.notes.push(live_note());
+        a.open(a.notes.len() - 1);
+    });
+    d.app.tap(Hit::CleanCopy(0));
+    d.wait(0.5);
+    let exported = |dir: &Path| -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "pdf"))
+            .collect();
+        v.sort();
+        v
+    };
+    assert!(exported(&dir).is_empty(), "unread work exports nothing");
+
+    read_four_lines(&mut d);
+    d.app.tap(Hit::CleanCopy(0));
+    // The copy is made off the drawing path; frames pick it up when ready.
+    for _ in 0..100 {
+        if !exported(&dir).is_empty() {
+            break;
+        }
+        d.wait(0.05);
+    }
+    let pdfs = exported(&dir);
+    assert_eq!(pdfs.len(), 1, "one clean copy is written");
+    let bytes = std::fs::read(&pdfs[0]).expect("the clean copy is written");
+    assert!(bytes.starts_with(b"%PDF"), "it is a PDF");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_typeset_page_idles_without_waking() {
+    let mut d = live_desk();
+    read_four_lines(&mut d);
+    d.app.tap(Hit::Format(0));
+    for _ in 0..40 {
+        if d.app.wake().is_none() {
+            break;
+        }
+        d.wait(0.25);
+    }
+    assert_eq!(d.app.wake(), None, "a settled typeset page draws nothing at t={}", d.t);
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None, "and stays idle");
 }

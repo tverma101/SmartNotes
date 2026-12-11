@@ -321,6 +321,11 @@ impl App {
                 }
                 if self.can.export {
                     v.push(row(EXPORT, "Save as PDF", Hit::Export));
+                    if let (Some(q), Screen::Note(i)) = (self.focus, self.screen) {
+                        if self.notes[i].questions.get(q).is_some_and(|q| q.script.is_none()) {
+                            v.push(row(EXPORT, "Clean copy of question", Hit::CleanCopy(q)));
+                        }
+                    }
                 }
                 if self.can.shot {
                     v.push(row(PICTURE, "Save page as picture", Hit::SavePicture));

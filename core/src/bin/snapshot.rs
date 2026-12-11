@@ -339,6 +339,39 @@ fn plotted(a: &mut App, s: &str) {
 
 const ALL: Can = Can { pictures: true, pdfs: true, audio: true, export: true, share: true, shot: true, print: true, camera: true, dark: true, awake: true, backup: true, owner: true };
 
+/// A note whose lines were confidently read, shown typeset over its ink.
+fn formatted_note() -> smartnotes::model::Note {
+    use smartnotes::check::LineState;
+    use smartnotes::draw::rect;
+    use smartnotes::math::{Counterexample, Rational, StepError};
+    use smartnotes::model::{Item, Nib, Question};
+    use smartnotes::theme::INK;
+    let mut n = smartnotes::model::Note::blank(990, "formatted", INK);
+    n.questions.push(Question { frame: rect(40.0, 60.0, 900.0, 560.0), alive: true, script: None, completed: false, formatted: true });
+    for (text, y) in [("12+3=15", 130.0), ("x=4", 220.0), ("y=2", 310.0), ("z=9", 400.0)] {
+        for (_, strokes) in hand::write(text, 90.0, y, 34.0, 7) {
+            for points in strokes {
+                let mut item = Item::ink(points, Nib::Ball, INK);
+                item.question = Some(0);
+                n.items.push(item);
+            }
+        }
+    }
+    n.line_texts.insert(0, vec![
+        "1/2+x^2=3".into(),
+        "sqrt(x+1)=2".into(),
+        "lim_(x->0) sin(x)/x=1".into(),
+        "int_0^1 x^2 dx=1/3".into(),
+    ]);
+    n.line_states.insert(0, vec![
+        LineState::Premise,
+        LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(1)) },
+        LineState::Unsupported(StepError::NoEquals),
+        LineState::Proven,
+    ]);
+    n
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let out = args.next().unwrap_or_else(|| "target/snapshots".into());
@@ -886,6 +919,10 @@ fn main() {
             a.can = ALL;
             a.tap(Hit::New);
         }),
+        ("formatted", 2.0, |a| {
+            a.notes.push(formatted_note());
+            a.open(a.notes.len() - 1);
+        }),
     ];
     for (name, at, set) in scenes {
         if !only.is_empty() && !only.iter().any(|o| o == name) {
@@ -897,5 +934,29 @@ fn main() {
         set(&mut app);
         run(&mut app, 0.0, *at);
         studio.shoot(&mut app, *at, &Path::new(&out).join(format!("{name}.png")));
+    }
+    if only.iter().any(|o| o == "clean-copy") {
+        // Through the app itself: the copy is made off the drawing path and
+        // lands in the folder over the next frames.
+        let dir = Path::new(&out);
+        let mut app = App::load(w, h, d, dir);
+        app.notes.push(formatted_note());
+        app.open(app.notes.len() - 1);
+        let _ = std::fs::remove_file(dir.join("export-1.pdf"));
+        let _ = std::fs::remove_file(dir.join("clean-copy.pdf"));
+        app.tap(Hit::CleanCopy(0));
+        let landed = |dir: &Path| {
+            std::fs::read(dir.join("export-1.pdf")).is_ok_and(|b| b.starts_with(b"%PDF"))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut step = 0;
+        while !landed(dir) && std::time::Instant::now() < deadline {
+            app.frame(step as f64 / 60.0);
+            step += 1;
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let path = dir.join("clean-copy.pdf");
+        std::fs::rename(dir.join("export-1.pdf"), &path).expect("the clean copy landed");
+        println!("{}", path.display());
     }
 }

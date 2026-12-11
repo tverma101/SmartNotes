@@ -49,7 +49,7 @@ impl Draft {
     fn ask(mut self, f: [f32; 4], lines: &[&str], written: usize) -> Self {
         let frame = rect(f[0], f[1], f[2], f[3]);
         let script = Script { lines: lines.iter().map(|l| count(l)).collect(), hint: String::new(), answer: String::new(), ignored: false };
-        self.0.questions.push(Question { frame, alive: true, script: Some(script), completed: false });
+        self.0.questions.push(Question { frame, alive: true, script: Some(script), completed: false, formatted: false });
         for (i, l) in lines.iter().take(written).enumerate() {
             self = self.put(strokes(l, f[0] + 84.0, f[1] + 92.0 + i as f32 * STEP, i, None));
         }
@@ -296,7 +296,7 @@ pub fn worksheet() -> Note {
     let mut d = Draft::new(7, "Linear equations worksheet", COBALT, Some(MATH)).paper(Template::Blank, 0);
     d.0.pages = (0..2).map(|k| Page { back: Some(BUILT_IN + k), starred: false }).collect();
     for [p, x, y, w, h] in SHEET {
-        d.0.questions.push(Question { frame: rect(x, y + p * STRIDE, w, h), alive: true, script: None, completed: false });
+        d.0.questions.push(Question { frame: rect(x, y + p * STRIDE, w, h), alive: true, script: None, completed: false, formatted: false });
     }
     let mut n = d.hand("3x = 15", 150.0, 350.0, 40.0, INK).hand("x = 5", 150.0, 430.0, 40.0, INK).0;
     (n.edited, n.starred) = (now(), true);

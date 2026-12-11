@@ -348,6 +348,10 @@ pub enum Hit {
     Question(usize),
     /// The writer's own done mark on question `.0`.
     QuestionDone(usize),
+    /// Show question `.0` typeset instead of ink, or the ink again.
+    Format(usize),
+    /// Export question `.0` as a clean typeset PDF.
+    CleanCopy(usize),
     Line(usize, usize),
     /// A live handwritten line: `.0` is the question, `.1` its row.
     LiveStep(usize, usize),
@@ -600,6 +604,10 @@ struct Touches {
     last: f64,
 }
 
+/// Typeset layouts held by note, question and line, with the transcript
+/// each was laid out from.
+type TypesetCache = std::collections::HashMap<(Id, usize, usize), (String, Option<std::rc::Rc<crate::mathtext::Layout>>)>;
+
 pub struct App {
     pub w: f32,
     pub h: f32,
@@ -706,11 +714,25 @@ pub struct App {
     shelf_unsaved: bool,
     pub(crate) dirty: bool,
     pub(crate) ink_stale: bool,
+    /// Typeset layouts by note, question and line, keyed with the transcript
+    /// they were laid out from so a re-read line is laid out again.
+    typeset_cache: TypesetCache,
+    /// Clean copies being made off the drawing path, and their results.
+    exports_pending: usize,
+    export_tx: Option<std::sync::mpsc::Sender<ExportDone>>,
+    export_rx: Option<std::sync::mpsc::Receiver<ExportDone>>,
     read: crate::read::Scheduler,
     read_cache: crate::reader::Cache,
     reader_queue: VecDeque<crate::read::Job>,
     reader_flight: Option<ReaderFlight>,
     reader_serial: u64,
+}
+
+/// A clean copy made on a side thread, reported back to the next frame.
+enum ExportDone {
+    Ready(PathBuf, String),
+    Nothing,
+    Failed,
 }
 
 /// One batch handed to a shell transport, with the one notation its reader
@@ -886,6 +908,10 @@ impl App {
             shelf_unsaved: false,
             dirty: true,
             ink_stale: true,
+            typeset_cache: Default::default(),
+            exports_pending: 0,
+            export_tx: None,
+            export_rx: None,
             read: crate::read::Scheduler::new(),
             read_cache: crate::reader::Cache::new(),
             reader_queue: VecDeque::new(),
@@ -1084,6 +1110,7 @@ impl App {
             _ => None,
         };
         self.read.frame(note, now);
+        self.drain_exports();
         self.play();
         self.hold();
         self.aid_frame();
@@ -1371,6 +1398,7 @@ impl App {
             self.save_at,
             self.aid.wake(),
             // The clock on a recording ticks, and ink comes back as one plays.
+            (self.exports_pending > 0).then_some(t + 0.05),
             self.recording.map(|(_, s)| s + (t - s).floor() + 1.0),
             self.playing.map(|(_, s)| s + ((t - s) * 4.0).floor() / 4.0 + 0.25),
             self.read.due(),
@@ -1901,6 +1929,8 @@ impl App {
                     self.say(if done { "Marked done" } else { "Not done" });
                 }
             }
+            Hit::Format(q) => self.toggle_format(i, q),
+            Hit::CleanCopy(q) => self.clean_copy(i, q),
             Hit::Line(q, l) => {
                 if self.hint == Some((q, l)) && self.hint_open.to == 1.0 {
                     self.hint_open.go(0.0, self.now, 0.25);
@@ -2755,10 +2785,12 @@ impl App {
         self.selection = None;
         self.aid.forget();
         // A completion mark is metadata, not ink: undoing it must not throw
-        // away the checker's marks on every other line.
-        let mark = self.note().is_some_and(|n| matches!(n.done.last(), Some(Undo::Completed(_))));
+        // away the checker's marks on every other line. The typeset choice
+        // is the same kind of mark, and needs the ink redrawn either way.
+        let mark = self.note().is_some_and(|n| matches!(n.done.last(), Some(Undo::Completed(_) | Undo::Formatted(_))));
         if self.note_mut().is_some_and(|n| n.undo()) {
             if mark {
+                self.ink_stale = true;
                 if let Screen::Note(i) = self.screen {
                     self.touch(i);
                 }
@@ -2771,9 +2803,10 @@ impl App {
     pub fn redo(&mut self) {
         self.selection = None;
         self.aid.forget();
-        let mark = self.note().is_some_and(|n| matches!(n.undone.last(), Some(Undo::Completed(_))));
+        let mark = self.note().is_some_and(|n| matches!(n.undone.last(), Some(Undo::Completed(_) | Undo::Formatted(_))));
         if self.note_mut().is_some_and(|n| n.redo()) {
             if mark {
+                self.ink_stale = true;
                 if let Screen::Note(i) = self.screen {
                     self.touch(i);
                 }
@@ -3687,6 +3720,99 @@ impl App {
 
     /// A shape that tells right, wrong, carried, pending and unavailable apart
     /// without colour.
+    /// The confident transcript of one handwritten line, if it has been read.
+    pub(crate) fn line_transcript(&self, i: usize, q: usize, l: usize) -> Option<String> {
+        self.notes[i].line_texts.get(&q).and_then(|t| t.get(l)).cloned()
+    }
+
+    /// The typeset layout of one line's transcript, laid out once per
+    /// transcript and kept. None when the line was never confidently read
+    /// or its transcript cannot be laid out.
+    pub(crate) fn typeset_line(&mut self, i: usize, q: usize, l: usize) -> Option<std::rc::Rc<crate::mathtext::Layout>> {
+        let text = self.line_transcript(i, q, l)?;
+        let id = self.notes[i].id;
+        if let Some((held, lay)) = self.typeset_cache.get(&(id, q, l)) {
+            if *held == text {
+                return lay.clone();
+            }
+        }
+        let lay = crate::mathtext::layout(&text, &self.scene.text).map(std::rc::Rc::new);
+        self.typeset_cache.insert((id, q, l), (text, lay.clone()));
+        lay
+    }
+
+    /// Whether any line of a question can be shown typeset.
+    pub(crate) fn any_typeset(&mut self, i: usize, q: usize) -> bool {
+        let lines = self.notes[i].lines(q).len();
+        (0..lines).any(|l| self.typeset_line(i, q, l).is_some())
+    }
+
+    fn toggle_format(&mut self, i: usize, q: usize) {
+        let on = !self.notes[i].formatted(q);
+        if on && !self.any_typeset(i, q) {
+            self.say("Nothing here is read yet");
+            return;
+        }
+        if self.notes[i].set_formatted(q, on) {
+            self.notes[i].edited = store::now();
+            self.touch(i);
+            self.ink_stale = true;
+            self.say(if on { "Typeset" } else { "Handwriting" });
+        }
+    }
+
+    /// Makes one question's clean copy on a side thread, so drawing never
+    /// waits on it. The result lands in `drain_exports` on a later frame.
+    fn clean_copy(&mut self, i: usize, q: usize) {
+        let Some(dir) = self.store.clone() else { return };
+        self.exports = self.exports.wrapping_add(1);
+        let path = dir.join(format!("export-{}.pdf", self.exports));
+        let name = format!("{} question {}", self.notes[i].name, self.notes[i].number(q));
+        let note = self.notes[i].clone();
+        let text = self.scene.text.clone();
+        let tx = self.export_sender();
+        self.exports_pending += 1;
+        let made = std::thread::Builder::new().spawn(move || {
+            let done = match crate::export::clean_copy_question(&note, q, &text, &dir) {
+                Some(pdf) => match std::fs::write(&path, &pdf) {
+                    Ok(()) => ExportDone::Ready(path, name),
+                    Err(_) => ExportDone::Failed,
+                },
+                None => ExportDone::Nothing,
+            };
+            let _ = tx.send(done);
+        });
+        if made.is_err() {
+            self.exports_pending -= 1;
+            self.say("Couldn't make the PDF");
+        }
+    }
+
+    fn export_sender(&mut self) -> std::sync::mpsc::Sender<ExportDone> {
+        if self.export_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.export_tx = Some(tx);
+            self.export_rx = Some(rx);
+        }
+        self.export_tx.clone().expect("the export channel exists")
+    }
+
+    fn drain_exports(&mut self) {
+        let Some(rx) = &self.export_rx else { return };
+        let mut done = Vec::new();
+        while let Ok(d) = rx.try_recv() {
+            done.push(d);
+        }
+        for d in done {
+            self.exports_pending = self.exports_pending.saturating_sub(1);
+            match d {
+                ExportDone::Ready(path, name) => self.asks.push(Ask::Export(path, name)),
+                ExportDone::Nothing => self.say("Nothing here is read yet"),
+                ExportDone::Failed => self.say("Couldn't make the PDF"),
+            }
+        }
+    }
+
     pub fn live_mark(&self, q: usize, l: usize) -> Option<LiveMark> {
         let Screen::Note(i) = self.screen else { return None };
         let note = &self.notes[i];

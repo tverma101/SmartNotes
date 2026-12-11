@@ -549,7 +549,7 @@ mod tests {
         app.new_note();
         let Screen::Note(i) = app.screen else { panic!("a note is open") };
         let n = &mut app.notes[i];
-        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false });
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false });
         let expected = ["2x+6=14", "x=4", "x=5", "4"];
         for (row, text) in expected.iter().enumerate() {
             let y = 100.0 + row as f32 * 100.0;

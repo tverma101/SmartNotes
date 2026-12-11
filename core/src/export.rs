@@ -367,6 +367,128 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
     Ok(p.bytes)
 }
 
+/// Whether a line's verdict is worth a mark on the clean copy.
+fn clean_mark(state: &crate::check::LineState) -> Option<bool> {
+    use crate::check::LineState::*;
+    match state {
+        Proven | Premise | Recovered | Given | Unit | Application | Probability | Stats | Integral { .. } | Definite | Improper { .. } | Area | Series { .. } | Limit { .. } | Derivative { .. } | Trig { .. } => Some(true),
+        Wrong { .. } => Some(false),
+        Carried { .. } | Unsupported(_) => None,
+    }
+}
+
+/// One typeset question as a clean PDF: the worksheet crop first when the
+/// question sits on a printed page, then each readable line typeset as
+/// vector text with its verdict mark. None when no line can be typeset.
+pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Option<Vec<u8>> {
+    use crate::model::page_at;
+    let frame = n.questions.get(q)?.frame;
+    let texts = n.line_texts.get(&q)?;
+    let states = n.line_states.get(&q);
+    let mut rows: Vec<(crate::mathtext::Layout, Option<bool>)> = Vec::new();
+    for (l, t) in texts.iter().enumerate() {
+        let Some(lay) = crate::mathtext::layout(t, text) else { continue };
+        let mark = states.and_then(|s| s.get(l)).and_then(clean_mark);
+        rows.push((lay, mark));
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let mut p = Pdf { bytes: b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec(), offsets: Vec::new() };
+    p.add("<</Type/Catalog/Pages 2 0 R>>", None);
+    p.offsets.push(0);
+    p.add("<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>", None);
+    p.add("<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold/Encoding/WinAnsiEncoding>>", None);
+    p.add("<</BM/Multiply>>", None);
+    p.add("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", None);
+
+    const W: f32 = 612.0;
+    const H: f32 = 792.0;
+    const MARGIN: f32 = 40.0;
+    let mut pages: Vec<usize> = Vec::new();
+    let mut used: Vec<usize> = Vec::new();
+    let mut out = format!("q 1 0 0 -1 0 {H} cm 1 J 1 j\n");
+    let mut cursor = MARGIN;
+    let new_page = |p: &mut Pdf, out: &mut String, pages: &mut Vec<usize>, used: &mut Vec<usize>| {
+        out.push_str("Q\n");
+        let content = p.add("", Some(out.as_bytes()));
+        let mut x = String::new();
+        for o in used.drain(..) {
+            let _ = write!(x, "/I{o} {o} 0 R");
+        }
+        pages.push(p.add(
+            &format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 {W} {H}]/Contents {content} 0 R/Resources<</Font<</F1 3 0 R/F2 4 0 R/F3 6 0 R>>/ExtGState<</M 5 0 R>>/XObject<<{x}>>>>>>"),
+            None,
+        ));
+    };
+
+    // The printed question itself, cropped to its box, above the typesetting.
+    let k = page_at(frame.y + frame.h / 2.0);
+    if let Some(back) = n.pages.get(k).and_then(|pg| pg.back) {
+        if let Some(b) = store::picture(dir, back) {
+            let flat: Vec<u8> = b.rgba.chunks(4).flat_map(|c| [0, 1, 2].map(|i| (c[i] as u32 * c[3] as u32 / 255 + 255 - c[3] as u32) as u8)).collect();
+            let obj = p.add(&format!("/Type/XObject/Subtype/Image/Width {}/Height {}/ColorSpace/DeviceRGB/BitsPerComponent 8", b.w, b.h), Some(&flat));
+            let s = ((W - 2.0 * MARGIN) / frame.w).min(300.0 / frame.h).max(0.05);
+            let (iw, ih) = (PAGE_W * s, PAGE_H * s);
+            let (ox, oy) = (MARGIN - frame.x * s, cursor - (frame.y - page_rect(k).y) * s);
+            let _ = writeln!(out, "q {} {} {} {} re W n q {:.2} 0 0 {:.2} {:.2} {:.2} cm /I{obj} Do Q Q", MARGIN, cursor, frame.w * s, frame.h * s, iw, -ih, ox, oy + ih);
+            used.push(obj);
+            cursor += frame.h * s + 22.0;
+        }
+    }
+
+    for (lay, mark) in &rows {
+        let em = (26.0f32).min((W - 2.0 * MARGIN - 30.0) / lay.width.max(0.01)).max(8.0);
+        let row = (lay.ascent + lay.descent) * em + 16.0;
+        if cursor + row > H - MARGIN && cursor > MARGIN {
+            new_page(&mut p, &mut out, &mut pages, &mut used);
+            out.push_str(&format!("q 1 0 0 -1 0 {H} cm 1 J 1 j\n"));
+            cursor = MARGIN;
+        }
+        let baseline = cursor + lay.ascent * em;
+        for r in &lay.rules {
+            let _ = writeln!(out, "{} RG {:.2} w {:.2} {:.2} m {:.2} {:.2} l S", rgb_of(seen(INK, PAPER)), r.thick * em, MARGIN + r.x1 * em, baseline + r.y1 * em, MARGIN + r.x2 * em, baseline + r.y2 * em);
+        }
+        for g in &lay.glyphs {
+            let (font, shown) = match symbol_code(g.ch) {
+                Some(code) => ("F3", char::from(code).to_string()),
+                None => ("F1", if g.ch == '′' { "'".to_string() } else { g.ch.to_string() }),
+            };
+            let _ = write!(out, "{} rg BT 1 0 0 -1 {:.2} {:.2} Tm /{font} {:.2} Tf ", rgb_of(seen(INK, PAPER)), MARGIN + g.x * em, baseline + g.y * em, em * g.scale);
+            if font == "F3" {
+                symbols(&mut out, &shown);
+            } else {
+                words(&mut out, &shown);
+            }
+            out.push_str(" Tj ET\n");
+        }
+        if let Some(right) = mark {
+            let (mx, my) = (W - MARGIN - 16.0, baseline - (lay.ascent - lay.descent) / 2.0 * em);
+            let c = if *right { OK } else { BAD };
+            let _ = write!(out, "{} RG 2.2 w", rgb_of(c));
+            if *right {
+                let _ = writeln!(out, " {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S", mx, my + 2.0, mx + 4.0, my + 7.0, mx + 12.0, my - 4.0);
+            } else {
+                let _ = writeln!(out, " {:.2} {:.2} m {:.2} {:.2} l S {:.2} {:.2} m {:.2} {:.2} l S", mx, my - 5.0, mx + 11.0, my + 6.0, mx, my + 6.0, mx + 11.0, my - 5.0);
+            }
+        }
+        cursor += row;
+    }
+    new_page(&mut p, &mut out, &mut pages, &mut used);
+
+    p.offsets[1] = p.bytes.len();
+    let kids: String = pages.iter().map(|o| format!("{o} 0 R ")).collect();
+    p.bytes.extend(format!("2 0 obj\n<</Type/Pages/Count {}/Kids[{kids}]>>\nendobj\n", pages.len()).bytes());
+    let at = p.bytes.len();
+    let mut tail = format!("xref\n0 {}\n0000000000 65535 f \n", p.offsets.len() + 1);
+    for o in &p.offsets {
+        let _ = writeln!(tail, "{o:010} 00000 n ");
+    }
+    let _ = write!(tail, "trailer\n<</Size {}/Root 1 0 R>>\nstartxref\n{at}\n%%EOF\n", p.offsets.len() + 1);
+    p.bytes.extend(tail.bytes());
+    Some(p.bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,11 +592,64 @@ mod tests {
     fn question_frames_are_not_drawn_in_the_default_pdf() {
         let dir = folder("frames");
         let mut n = note_with("answer");
-        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false });
         let bytes = pdf(&n, &Text::default(), false, &dir).unwrap();
         let content = text(&bytes);
         assert!(!content.contains(" re S"), "a question frame reached the PDF: {content}");
         assert!(!content.contains("(1.) Tj"), "a question number reached the PDF: {content}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn clean_note() -> Note {
+        use crate::check::LineState;
+        use crate::math::{Counterexample, Rational};
+        let mut n = Note::blank(4, "clean copy", INK);
+        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false });
+        n.line_texts.insert(0, vec!["1/2".into(), "sqrt(x+1)=2".into(), "(bad".into()]);
+        n.line_states.insert(0, vec![LineState::Premise, LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(1)) }, LineState::Unsupported(crate::math::StepError::NoEquals)]);
+        n
+    }
+
+    #[test]
+    fn clean_copy_typesets_lines_as_vector_text() {
+        let dir = folder("clean-copy");
+        let bytes = clean_copy_question(&clean_note(), 0, &Text::default(), &dir).expect("a clean copy");
+        assert!(bytes.starts_with(b"%PDF"), "not a PDF: {bytes:?}");
+        let content = text(&bytes);
+        assert!(content.contains("/F3"), "the root uses the symbol font: {content}");
+        assert!(content.contains("\\326"), "the root glyph reached the PDF: {content}");
+        assert!(content.contains(" l S"), "the fraction bar is a drawn rule: {content}");
+        assert!(!content.contains("(?)"), "a glyph became a question mark: {content}");
+        assert!(!content.contains("/I"), "no picture belongs in a plain clean copy: {content}");
+        // The fraction bar, the root's vinculum, one check and one cross.
+        assert_eq!(content.matches(" RG ").count(), 4, "bar, vinculum, check and cross strokes: {content}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clean_copy_refuses_when_nothing_read() {
+        let dir = folder("clean-copy-none");
+        let mut n = clean_note();
+        n.line_texts.clear();
+        assert!(clean_copy_question(&n, 0, &Text::default(), &dir).is_none());
+        n.line_texts.insert(0, vec!["(bad".into()]);
+        assert!(clean_copy_question(&n, 0, &Text::default(), &dir).is_none(), "an unlayoutable line alone exports nothing");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clean_copy_puts_the_worksheet_crop_first() {
+        let dir = folder("clean-copy-crop");
+        let sheet = crate::store::Bitmap { w: 150, h: 200, rgba: [255, 255, 255, 255].repeat(150 * 200) };
+        crate::store::save_picture(&dir, 7, &crate::store::on_page(&sheet)).unwrap();
+        let mut n = clean_note();
+        n.pages[0].back = Some(7);
+        let bytes = clean_copy_question(&n, 0, &Text::default(), &dir).expect("a clean copy");
+        let content = text(&bytes);
+        let clip = content.find(" re W n").expect("the crop is clipped to the question");
+        let text = content.find(" Tj").expect("typeset text follows");
+        assert!(clip < text, "the crop comes before the typeset lines: {content}");
+        assert!(content.contains("/I"), "the worksheet picture is drawn: {content}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

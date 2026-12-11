@@ -1,0 +1,1393 @@
+//! Typeset math for one read line: the checker's transcript language laid
+//! out the way TeX sets it, with the app's own fonts.
+//!
+//! Parsing is presentation only. It accepts the spellings the checker and
+//! the transcript translator produce (and a few whole-word claims: givens,
+//! applications, units), lays fractions, scripts, roots and big operators
+//! out in two dimensions, and refuses anything it cannot lay out exactly.
+//! A refused line keeps its ink; formatting never changes a verdict.
+//!
+//! Coordinates are in em (one unit is the line's font size), x right, y
+//! down, the baseline at y = 0. Drawing scales them by the size matched to
+//! the handwriting.
+
+use crate::draw::{Face, Layer, Text};
+use crate::theme::Rgba;
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Glyph {
+    pub ch: char,
+    /// Left edge in em, and the baseline in em (negative is above it).
+    pub x: f32,
+    pub y: f32,
+    /// Size as a share of the line's font size.
+    pub scale: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Rule {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    /// Stroke thickness in em.
+    pub thick: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Layout {
+    pub glyphs: Vec<Glyph>,
+    pub rules: Vec<Rule>,
+    pub width: f32,
+    /// Ink above and below the baseline, in em.
+    pub ascent: f32,
+    pub descent: f32,
+}
+
+/// Lays out one transcript line, or None when any part cannot be laid out
+/// with the bundled fonts (an unknown command, a missing glyph, unbalanced
+/// brackets, an empty stretch). Bounded: long or deeply nested lines fail.
+pub(crate) fn layout(text: &str, fonts: &Text) -> Option<Layout> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > MAX_CHARS || text.contains(['\n', '\r']) {
+        return None;
+    }
+    let mut p = Parser { s: text.chars().collect(), at: 0, depth: 0 };
+    let node = p.parse_seq(&[])?;
+    p.space();
+    if p.at != p.s.len() {
+        return None;
+    }
+    let mut f = Fonts { t: fonts, cache: HashMap::new() };
+    let m = measure(&node, &mut f, 1.0)?;
+    let mut out = Layout { width: m.w, ascent: m.asc, descent: m.desc, ..Default::default() };
+    place(&node, &mut f, 1.0, 0.0, 0.0, &mut out)?;
+    if out.glyphs.is_empty() || !out.width.is_finite() || out.width <= 0.0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Draws a layout with its left edge at `x` and its baseline at `baseline`,
+/// scaled so one em is `em` points.
+pub(crate) fn draw(layer: &mut Layer, fonts: &mut Text, lay: &Layout, em: f32, x: f32, baseline: f32, color: Rgba) {
+    let mut buf = [0u8; 4];
+    for g in &lay.glyphs {
+        let it = g.ch.encode_utf8(&mut buf);
+        layer.text(fonts, Face::Regular, em * g.scale, x + g.x * em, baseline + g.y * em, color, it);
+    }
+    for r in &lay.rules {
+        layer.path(&[[x + r.x1 * em, baseline + r.y1 * em], [x + r.x2 * em, baseline + r.y2 * em]], r.thick * em, color);
+    }
+}
+
+const MAX_CHARS: usize = 240;
+const MAX_DEPTH: usize = 20;
+/// Numerator and denominator size inside a stacked fraction.
+const FRAC_SCALE: f32 = 0.85;
+/// Script size beside a base.
+const SCRIPT_SCALE: f32 = 0.7;
+/// The math axis height above the baseline, in em.
+const AXIS: f32 = 0.25;
+
+struct Fonts<'a> {
+    t: &'a Text,
+    cache: HashMap<char, Option<(f32, f32, f32)>>,
+}
+
+impl Fonts<'_> {
+    /// Advance, ink above the baseline and ink below it, at one em.
+    fn glyph(&mut self, ch: char) -> Option<(f32, f32, f32)> {
+        *self.cache.entry(ch).or_insert_with(|| self.t.glyph_em(Face::Regular, ch))
+    }
+    fn adv(&mut self, ch: char, scale: f32) -> Option<f32> {
+        Some(self.glyph(ch)?.0 * scale)
+    }
+    /// Full ink height of a glyph at `scale`.
+    fn tall(&mut self, ch: char, scale: f32) -> Option<f32> {
+        let g = self.glyph(ch)?;
+        Some((g.1 + g.2) * scale)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct M {
+    w: f32,
+    asc: f32,
+    desc: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cls {
+    Ord,
+    Bin,
+    /// A unary sign or a tight postfix with no space before it.
+    Tight,
+    Rel,
+    Punct,
+    Text,
+    Unit,
+    Big,
+}
+
+struct Item {
+    node: Node,
+    cls: Cls,
+}
+
+enum Node {
+    /// Glyphs in a row at the node's scale: numbers, words, operators.
+    Run(Vec<char>),
+    Seq(Vec<Item>),
+    Frac(Box<Node>, Box<Node>),
+    Sqrt { body: Box<Node>, index: Option<Box<Node>> },
+    Script { base: Box<Node>, sup: Option<Box<Node>>, sub: Option<Box<Node>> },
+    /// A base with a centered subscript below it, as under `lim`.
+    Under { base: Box<Node>, sub: Box<Node> },
+    Delim { open: Option<char>, body: Box<Node>, close: Option<char> },
+}
+
+/// Space before an item, in em at the sequence's scale.
+fn gap(prev: &Cls, cur: &Cls, scale: f32) -> f32 {
+    use Cls::*;
+    let mu = scale / 18.0;
+    match (prev, cur) {
+        (_, Punct) | (Tight, _) => 0.0,
+        (Punct, _) => 2.0 * mu,
+        (_, Bin) | (Bin, _) => 4.0 * mu,
+        (_, Rel) | (Rel, _) => 5.0 * mu,
+        (Text, Text) => 5.0 * mu,
+        (_, Text) => 4.0 * mu,
+        (Text, _) => 4.0 * mu,
+        (_, Unit) => 3.0 * mu,
+        (Unit, _) => 1.0 * mu,
+        (_, Big) => 3.0 * mu,
+        (Big, _) => 2.0 * mu,
+        _ => 0.5 * mu,
+    }
+}
+
+fn measure(node: &Node, f: &mut Fonts, scale: f32) -> Option<M> {
+    match node {
+        Node::Run(chars) => {
+            let (mut w, mut asc, mut desc) = (0.0, 0.0f32, 0.0f32);
+            for &ch in chars {
+                let g = f.glyph(ch)?;
+                w += g.0 * scale;
+                asc = asc.max(g.1 * scale);
+                desc = desc.max(g.2 * scale);
+            }
+            Some(M { w, asc, desc })
+        }
+        Node::Seq(items) => {
+            let (mut w, mut asc, mut desc, mut prev) = (0.0, 0.0f32, 0.0f32, None::<&Cls>);
+            for it in items {
+                if let Some(p) = prev {
+                    w += gap(p, &it.cls, scale);
+                }
+                let m = measure(&it.node, f, scale)?;
+                w += m.w;
+                asc = asc.max(m.asc);
+                desc = desc.max(m.desc);
+                prev = Some(&it.cls);
+            }
+            Some(M { w, asc, desc })
+        }
+        Node::Frac(num, den) => {
+            let cs = scale * FRAC_SCALE;
+            let n = measure(num, f, cs)?;
+            let d = measure(den, f, cs)?;
+            let side = 0.14 * scale;
+            let w = n.w.max(d.w) + 2.0 * side;
+            let asc = AXIS * scale + 0.10 * scale + n.desc + n.asc;
+            let desc = d.asc + 0.10 * scale + d.desc - AXIS * scale;
+            Some(M { w, asc, desc: desc.max(0.0) })
+        }
+        Node::Sqrt { body, index } => {
+            let b = measure(body, f, scale)?;
+            let want = b.asc + b.desc + 0.18 * scale;
+            let tall1 = f.tall('√', 1.0)?;
+            let gs = (want / tall1).max(scale);
+            let w = f.adv('√', gs)? + b.w + 0.06 * scale;
+            let root = f.glyph('√')?;
+            let mut asc = (root.1 * gs).max(b.asc + 0.12 * scale);
+            if let Some(i) = index {
+                let im = measure(i, f, scale * 0.62)?;
+                asc = asc.max(im.asc + im.desc + 0.30 * scale);
+            }
+            Some(M { w, asc, desc: b.desc.max(root.2 * gs) })
+        }
+        Node::Script { base, sup, sub } => {
+            let b = measure(base, f, scale)?;
+            let ss = scale * SCRIPT_SCALE;
+            let (mut asc, mut desc, mut extra) = (b.asc, b.desc, 0.0f32);
+            if let Some(s) = sup {
+                let m = measure(s, f, ss)?;
+                extra = extra.max(m.w);
+                asc = asc.max(sup_raise(scale) + m.asc);
+            }
+            if let Some(s) = sub {
+                let m = measure(s, f, ss)?;
+                extra = extra.max(m.w);
+                desc = desc.max(sub_drop(scale) + m.desc);
+            }
+            Some(M { w: b.w + extra + if extra > 0.0 { 0.03 * scale } else { 0.0 }, asc, desc })
+        }
+        Node::Under { base, sub } => {
+            let b = measure(base, f, scale)?;
+            let s = measure(sub, f, scale * SCRIPT_SCALE)?;
+            let w = b.w.max(s.w + 0.10 * scale);
+            let desc = b.desc + 0.06 * scale + s.asc + s.desc;
+            Some(M { w, asc: b.asc, desc })
+        }
+        Node::Delim { open, body, close } => {
+            let b = measure(body, f, scale)?;
+            let mut w = b.w;
+            let (mut asc, mut desc) = (b.asc, b.desc);
+            for ch in [open, close].into_iter().flatten() {
+                let g = delim_scale(f, *ch, scale, b.asc + b.desc)?;
+                w += f.adv(*ch, g)?;
+                let gi = f.glyph(*ch)?;
+                asc = asc.max(gi.1 * g);
+                desc = desc.max(gi.2 * g);
+            }
+            Some(M { w, asc, desc })
+        }
+    }
+}
+
+/// How far a superscript's baseline sits above the base baseline.
+fn sup_raise(scale: f32) -> f32 {
+    0.44 * scale
+}
+
+/// How far a subscript's baseline sits below the base baseline.
+fn sub_drop(scale: f32) -> f32 {
+    0.20 * scale
+}
+
+/// The smallest delimiter size whose ink covers `need` of height.
+fn delim_scale(f: &mut Fonts, ch: char, scale: f32, need: f32) -> Option<f32> {
+    for step in [1.0, 1.35, 1.8, 2.5, 3.4, 4.6] {
+        let g = scale * step;
+        if f.tall(ch, g)? >= need * 0.92 {
+            return Some(g);
+        }
+    }
+    Some(scale * 4.6)
+}
+
+fn run_glyphs(chars: &[char], f: &mut Fonts, scale: f32, x: f32, y: f32, out: &mut Layout) -> Option<f32> {
+    let mut pen = x;
+    for &ch in chars {
+        let g = f.glyph(ch)?;
+        out.glyphs.push(Glyph { ch, x: pen, y, scale });
+        pen += g.0 * scale;
+    }
+    Some(pen)
+}
+
+fn place(node: &Node, f: &mut Fonts, scale: f32, x: f32, y: f32, out: &mut Layout) -> Option<()> {
+    match node {
+        Node::Run(chars) => {
+            run_glyphs(chars, f, scale, x, y, out)?;
+        }
+        Node::Seq(items) => {
+            let (mut pen, mut prev) = (x, None::<&Cls>);
+            for it in items {
+                if let Some(p) = prev {
+                    pen += gap(p, &it.cls, scale);
+                }
+                place(&it.node, f, scale, pen, y, out)?;
+                pen += measure(&it.node, f, scale)?.w;
+                prev = Some(&it.cls);
+            }
+        }
+        Node::Frac(num, den) => {
+            let cs = scale * FRAC_SCALE;
+            let n = measure(num, f, cs)?;
+            let d = measure(den, f, cs)?;
+            let m = measure(node, f, scale)?;
+            let side = 0.14 * scale;
+            let num_y = y - AXIS * scale - 0.10 * scale - n.desc;
+            let den_y = y - AXIS * scale + 0.10 * scale + d.asc;
+            place(num, f, cs, x + (m.w - n.w) / 2.0, num_y, out)?;
+            place(den, f, cs, x + (m.w - d.w) / 2.0, den_y, out)?;
+            out.rules.push(Rule { x1: x + side * 0.4, y1: y - AXIS * scale, x2: x + m.w - side * 0.4, y2: y - AXIS * scale, thick: 0.05 * scale });
+        }
+        Node::Sqrt { body, index } => {
+            let b = measure(body, f, scale)?;
+            let want = b.asc + b.desc + 0.18 * scale;
+            let tall1 = f.tall('√', 1.0)?;
+            let gs = (want / tall1).max(scale);
+            let root_w = f.adv('√', gs)?;
+            if let Some(i) = index {
+                let im = measure(i, f, scale * 0.62)?;
+                place(i, f, scale * 0.62, x + root_w * 0.30, y - (b.asc + 0.12 * scale) * 0.55 - im.desc, out)?;
+            }
+            out.glyphs.push(Glyph { ch: '√', x, y, scale: gs });
+            let bx = x + root_w + 0.04 * scale;
+            place(body, f, scale, bx, y, out)?;
+            let top = y - b.asc - 0.10 * scale;
+            out.rules.push(Rule { x1: x + root_w * 0.52, y1: top, x2: bx + b.w + 0.04 * scale, y2: top, thick: 0.05 * scale });
+        }
+        Node::Script { base, sup, sub } => {
+            let b = measure(base, f, scale)?;
+            place(base, f, scale, x, y, out)?;
+            let ss = scale * SCRIPT_SCALE;
+            let sx = x + b.w + 0.03 * scale;
+            if let Some(s) = sup {
+                place(s, f, ss, sx, y - sup_raise(scale), out)?;
+            }
+            if let Some(s) = sub {
+                place(s, f, ss, sx, y + sub_drop(scale), out)?;
+            }
+        }
+        Node::Under { base, sub } => {
+            let b = measure(base, f, scale)?;
+            let s = measure(sub, f, scale * SCRIPT_SCALE)?;
+            let m = measure(node, f, scale)?;
+            place(base, f, scale, x + (m.w - b.w) / 2.0, y, out)?;
+            let sy = y + b.desc + 0.06 * scale + s.asc;
+            place(sub, f, scale * SCRIPT_SCALE, x + (m.w - s.w) / 2.0, sy, out)?;
+        }
+        Node::Delim { open, body, close } => {
+            let b = measure(body, f, scale)?;
+            let mut pen = x;
+            if let Some(ch) = open {
+                let g = delim_scale(f, *ch, scale, b.asc + b.desc)?;
+                out.glyphs.push(Glyph { ch: *ch, x: pen, y, scale: g });
+                pen += f.adv(*ch, g)?;
+            }
+            place(body, f, scale, pen, y, out)?;
+            pen += b.w;
+            if let Some(ch) = close {
+                let g = delim_scale(f, *ch, scale, b.asc + b.desc)?;
+                out.glyphs.push(Glyph { ch: *ch, x: pen, y, scale: g });
+            }
+        }
+    }
+    Some(())
+}
+
+// ---- parsing the transcript into a layout tree ----
+
+struct Parser {
+    s: Vec<char>,
+    at: usize,
+    depth: usize,
+}
+
+fn run(chars: &[char]) -> Node {
+    Node::Run(chars.to_vec())
+}
+
+fn run_str(s: &str) -> Node {
+    Node::Run(s.chars().collect())
+}
+
+fn superscript_digit(c: char) -> Option<char> {
+    Some(match c {
+        '⁰' => '0',
+        '¹' => '1',
+        '²' => '2',
+        '³' => '3',
+        '⁴' => '4',
+        '⁵' => '5',
+        '⁶' => '6',
+        '⁷' => '7',
+        '⁸' => '8',
+        '⁹' => '9',
+        _ => return None,
+    })
+}
+
+fn subscript_digit(c: char) -> Option<char> {
+    Some(match c {
+        '₀' => '0',
+        '₁' => '1',
+        '₂' => '2',
+        '₃' => '3',
+        '₄' => '4',
+        '₅' => '5',
+        '₆' => '6',
+        '₇' => '7',
+        '₈' => '8',
+        '₉' => '9',
+        _ => return None,
+    })
+}
+
+impl Parser {
+    fn peek(&self) -> Option<char> {
+        self.s.get(self.at).copied()
+    }
+
+    fn peek_at(&self, k: usize) -> Option<char> {
+        self.s.get(self.at + k).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.at += 1;
+        Some(c)
+    }
+
+    fn eat(&mut self, c: char) -> bool {
+        if self.peek() == Some(c) {
+            self.at += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\t')) {
+            self.at += 1;
+        }
+    }
+
+    fn starts(&self, word: &str) -> bool {
+        for (at, w) in (self.at..).zip(word.chars()) {
+            if self.s.get(at) != Some(&w) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn word(&mut self) -> String {
+        let mut w = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_ascii_alphabetic() {
+                w.push(c);
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+        w
+    }
+
+    /// Whether the next thing stops a sequence: the end, a listed bracket,
+    /// or a `\right` closing a `\left` group.
+    fn stopped(&self, stops: &[char]) -> bool {
+        match self.peek() {
+            None => true,
+            Some(c) => stops.contains(&c) || (c == '\\' && self.starts("\\right")),
+        }
+    }
+
+    fn enter(&mut self) -> Option<()> {
+        self.depth += 1;
+        (self.depth <= MAX_DEPTH).then_some(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    /// One run of items until a stop. Fractions stack the factors since the
+    /// last operator over the next factor, which is how the checker reads
+    /// `2x/3`, `1/2x` and `(x^2-1)/(x-1)`.
+    fn parse_seq(&mut self, stops: &[char]) -> Option<Node> {
+        self.enter()?;
+        let out = self.seq(stops);
+        self.leave();
+        out
+    }
+
+    fn seq(&mut self, stops: &[char]) -> Option<Node> {
+        let mut items: Vec<Item> = Vec::new();
+        let mut operand = true;
+        loop {
+            self.space();
+            if self.stopped(stops) {
+                break;
+            }
+            let c = self.peek()?;
+            // Operators written as commands bind between factors.
+            if c == '\\' {
+                if let Some((node, cls)) = self.command_op()? {
+                    items.push(Item { node, cls });
+                    operand = matches!(cls, Cls::Bin | Cls::Rel);
+                    continue;
+                }
+            }
+            if operand {
+                if matches!(c, '×' | '*' | '·' | '÷') {
+                    return None;
+                }
+                if c == '+' {
+                    self.at += 1;
+                    items.push(Item { node: run_str("+"), cls: Cls::Tight });
+                    continue;
+                }
+                if matches!(c, '-' | '−' | '–') {
+                    self.at += 1;
+                    items.push(Item { node: run_str("−"), cls: Cls::Tight });
+                    continue;
+                }
+                if self.relation().is_some() {
+                    return None;
+                }
+            } else if let Some(rel) = self.relation() {
+                items.push(Item { node: run_str(rel), cls: Cls::Rel });
+                operand = true;
+                continue;
+            }
+            match c {
+                '+' if !operand => {
+                    self.at += 1;
+                    items.push(Item { node: run_str("+"), cls: Cls::Bin });
+                    operand = true;
+                }
+                '-' | '−' | '–' if !operand => {
+                    self.at += 1;
+                    items.push(Item { node: run_str("−"), cls: Cls::Bin });
+                    operand = true;
+                }
+                '×' | '*' => {
+                    self.at += 1;
+                    items.push(Item { node: run_str("×"), cls: Cls::Bin });
+                    operand = true;
+                }
+                '·' => {
+                    self.at += 1;
+                    items.push(Item { node: run_str("·"), cls: Cls::Bin });
+                    operand = true;
+                }
+                '÷' => {
+                    self.at += 1;
+                    items.push(Item { node: run_str("÷"), cls: Cls::Bin });
+                    operand = true;
+                }
+                '/' if !operand => {
+                    self.at += 1;
+                    let mut num = Vec::new();
+                    while matches!(items.last().map(|i| &i.cls), Some(Cls::Ord | Cls::Tight)) {
+                        let it = items.pop()?;
+                        let tight = it.cls == Cls::Tight;
+                        num.push(it);
+                        if tight {
+                            break;
+                        }
+                    }
+                    if num.is_empty() {
+                        return None;
+                    }
+                    num.reverse();
+                    let (den, _) = self.factor()?;
+                    items.push(Item { node: Node::Frac(Box::new(Node::Seq(num)), Box::new(den)), cls: Cls::Ord });
+                    operand = false;
+                }
+                ',' | ';' => {
+                    self.at += 1;
+                    items.push(Item { node: run(&[c]), cls: Cls::Punct });
+                    operand = true;
+                }
+                ':' => {
+                    self.at += 1;
+                    items.push(Item { node: run_str(":"), cls: Cls::Punct });
+                    operand = true;
+                }
+                ')' | ']' | '}' => return None,
+                _ => {
+                    let (node, cls) = self.factor()?;
+                    items.push(Item { node, cls });
+                    operand = false;
+                }
+            }
+        }
+        if items.is_empty() {
+            return None;
+        }
+        Some(Node::Seq(items))
+    }
+
+    /// A relation at the cursor, in any spelling the transcripts use.
+    fn relation(&mut self) -> Option<&'static str> {
+        let two = match (self.peek()?, self.peek_at(1)) {
+            ('<', Some('=')) => Some("≤"),
+            ('>', Some('=')) => Some("≥"),
+            ('!', Some('=')) => Some("≠"),
+            ('-', Some('>')) => Some("→"),
+            (':', Some('=')) => Some(":="),
+            _ => None,
+        };
+        if let Some(r) = two {
+            self.at += 2;
+            return Some(r);
+        }
+        Some(match self.peek()? {
+            '=' => {
+                self.at += 1;
+                "="
+            }
+            '<' => {
+                self.at += 1;
+                "<"
+            }
+            '>' => {
+                self.at += 1;
+                ">"
+            }
+            '≤' => {
+                self.at += 1;
+                "≤"
+            }
+            '≥' => {
+                self.at += 1;
+                "≥"
+            }
+            '≠' => {
+                self.at += 1;
+                "≠"
+            }
+            '→' => {
+                self.at += 1;
+                "→"
+            }
+            _ => return None,
+        })
+    }
+
+    /// `\cdot`, `\times` and friends between factors, or None to let the
+    /// factor parser treat the command as a primary.
+    fn command_op(&mut self) -> Option<Option<(Node, Cls)>> {
+        let save = self.at;
+        self.at += 1;
+        let name = self.word();
+        let out = match name.as_str() {
+            "cdot" => Some((run_str("·"), Cls::Bin)),
+            "times" => Some((run_str("×"), Cls::Bin)),
+            "div" => Some((run_str("÷"), Cls::Bin)),
+            "le" | "leq" => Some((run_str("≤"), Cls::Rel)),
+            "ge" | "geq" => Some((run_str("≥"), Cls::Rel)),
+            "ne" | "neq" => Some((run_str("≠"), Cls::Rel)),
+            _ => None,
+        };
+        if out.is_none() {
+            self.at = save;
+        }
+        Some(out)
+    }
+
+    /// One factor with its powers, scripts, primes and tight postfix marks.
+    fn factor(&mut self) -> Option<(Node, Cls)> {
+        self.enter()?;
+        let out = self.factor_inner();
+        self.leave();
+        out
+    }
+
+    fn factor_inner(&mut self) -> Option<(Node, Cls)> {
+        if let Some(node) = self.derivative() {
+            return self.postfix(node, Cls::Ord);
+        }
+        let (node, cls) = self.primary()?;
+        self.postfix(node, cls)
+    }
+
+    fn postfix(&mut self, mut base: Node, cls: Cls) -> Option<(Node, Cls)> {
+        loop {
+            let save = self.at;
+            self.space();
+            let Some(c) = self.peek() else { break };
+            match c {
+                '^' => {
+                    self.at += 1;
+                    let sup = self.script()?;
+                    base = match base {
+                        Node::Script { base: b, sup: None, sub } => Node::Script { base: b, sup: Some(Box::new(sup)), sub },
+                        other => Node::Script { base: Box::new(other), sup: Some(Box::new(sup)), sub: None },
+                    };
+                }
+                '_' => {
+                    self.at += 1;
+                    let sub = self.script()?;
+                    base = match base {
+                        Node::Script { base: b, sup, sub: None } => Node::Script { base: b, sup, sub: Some(Box::new(sub)) },
+                        other => Node::Script { base: Box::new(other), sup: None, sub: Some(Box::new(sub)) },
+                    };
+                }
+                '\'' | '′' => {
+                    let mut primes = Vec::new();
+                    while matches!(self.peek(), Some('\'' | '′')) {
+                        primes.push('′');
+                        self.at += 1;
+                    }
+                    base = Node::Script { base: Box::new(base), sup: Some(Box::new(run(&primes))), sub: None };
+                }
+                '%' | '°' => {
+                    let c = self.bump()?;
+                    base = Node::Seq(vec![
+                        Item { node: base, cls: Cls::Ord },
+                        Item { node: run(&[c]), cls: Cls::Tight },
+                    ]);
+                }
+                // A factorial mark, unless it begins `!=`.
+                '!' if self.peek_at(1) != Some('=') => {
+                    self.at += 1;
+                    base = Node::Seq(vec![
+                        Item { node: base, cls: Cls::Ord },
+                        Item { node: run_str("!"), cls: Cls::Tight },
+                    ]);
+                }
+                c if superscript_digit(c).is_some() => {
+                    let mut digits = Vec::new();
+                    while let Some(d) = self.peek().and_then(superscript_digit) {
+                        digits.push(d);
+                        self.at += 1;
+                    }
+                    base = match base {
+                        Node::Script { base: b, sup: None, sub } => Node::Script { base: b, sup: Some(Box::new(run(&digits))), sub },
+                        other => Node::Script { base: Box::new(other), sup: Some(Box::new(run(&digits))), sub: None },
+                    };
+                }
+                c if subscript_digit(c).is_some() => {
+                    let mut digits = Vec::new();
+                    while let Some(d) = self.peek().and_then(subscript_digit) {
+                        digits.push(d);
+                        self.at += 1;
+                    }
+                    base = match base {
+                        Node::Script { base: b, sup, sub: None } => Node::Script { base: b, sup, sub: Some(Box::new(run(&digits))) },
+                        other => Node::Script { base: Box::new(other), sup: None, sub: Some(Box::new(run(&digits))) },
+                    };
+                }
+                _ => {
+                    self.at = save;
+                    break;
+                }
+            }
+        }
+        Some((base, cls))
+    }
+
+    /// `d/dx`, `dy/dx` and friends as one small stacked fraction, the way
+    /// they are written. Only the exact `d…/d…` shape counts.
+    fn derivative(&mut self) -> Option<Node> {
+        if self.peek() != Some('d') {
+            return None;
+        }
+        let mut at = self.at + 1;
+        let mut num = vec!['d'];
+        if matches!(self.s.get(at), Some(c) if c.is_ascii_alphabetic()) && self.s.get(at + 1) == Some(&'/') {
+            num.push(self.s[at]);
+            at += 1;
+        }
+        if self.s.get(at) != Some(&'/') || self.s.get(at + 1) != Some(&'d') {
+            return None;
+        }
+        let var = *self.s.get(at + 2)?;
+        if !var.is_ascii_alphabetic() || self.s.get(at + 3).is_some_and(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        self.at = at + 3;
+        Some(Node::Frac(Box::new(run(&num)), Box::new(run_str(&format!("d{var}")))))
+    }
+
+    /// What a `^` or `_` binds: a braced or parenthesised stretch, a signed
+    /// or plain number, one letter, a symbol, or one primary.
+    fn script(&mut self) -> Option<Node> {
+        self.space();
+        match self.peek()? {
+            '{' => {
+                self.at += 1;
+                let body = self.parse_seq(&['}'])?;
+                if !self.eat('}') {
+                    return None;
+                }
+                Some(body)
+            }
+            '(' => {
+                self.at += 1;
+                let body = self.parse_seq(&[')'])?;
+                if !self.eat(')') {
+                    return None;
+                }
+                Some(body)
+            }
+            '+' => {
+                self.at += 1;
+                Some(Node::Seq(vec![Item { node: run_str("+"), cls: Cls::Tight }, Item { node: self.script_token()?, cls: Cls::Ord }]))
+            }
+            '-' | '−' | '–' => {
+                self.at += 1;
+                Some(Node::Seq(vec![Item { node: run_str("−"), cls: Cls::Tight }, Item { node: self.script_token()?, cls: Cls::Ord }]))
+            }
+            _ => self.script_token(),
+        }
+    }
+
+    fn script_token(&mut self) -> Option<Node> {
+        match self.peek()? {
+            c if c.is_ascii_digit() || c == '.' => {
+                let n = self.number()?;
+                Some(run_str(&n))
+            }
+            c if superscript_digit(c).is_some() || subscript_digit(c).is_some() => {
+                let mut digits = Vec::new();
+                while let Some(c) = self.peek() {
+                    match superscript_digit(c).or_else(|| subscript_digit(c)) {
+                        Some(d) => {
+                            digits.push(d);
+                            self.at += 1;
+                        }
+                        None => break,
+                    }
+                }
+                Some(run(&digits))
+            }
+            'π' => {
+                self.at += 1;
+                Some(run_str("π"))
+            }
+            '∞' => {
+                self.at += 1;
+                Some(run_str("∞"))
+            }
+            c if c.is_ascii_alphabetic() => {
+                let w = self.word();
+                match w.as_str() {
+                    "pi" => Some(run_str("π")),
+                    "inf" | "infinity" => Some(run_str("∞")),
+                    _ if w.chars().count() == 1 => Some(run_str(&w)),
+                    _ => None,
+                }
+            }
+            _ => {
+                let (node, _) = self.primary()?;
+                Some(node)
+            }
+        }
+    }
+
+    /// Digits with at most one dot, as the checker reads a number.
+    fn number(&mut self) -> Option<String> {
+        let mut out = String::new();
+        let mut dot = false;
+        let mut digits = 0;
+        let mut after_dot = 0;
+        while let Some(c) = self.peek() {
+            match c {
+                '0'..='9' => {
+                    out.push(c);
+                    digits += 1;
+                    if dot {
+                        after_dot += 1;
+                    }
+                    self.at += 1;
+                }
+                '.' if !dot => {
+                    dot = true;
+                    out.push(c);
+                    self.at += 1;
+                }
+                _ => break,
+            }
+        }
+        if digits == 0 || (dot && after_dot == 0) {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    /// A bracketed stretch with its delimiters sized to the inside. A
+    /// `\left…\right` pair counts, and its close may be the bare bracket.
+    fn delimited(&mut self, open: char, close: char) -> Option<Node> {
+        self.at += 1;
+        let body = self.parse_seq(&[close])?;
+        if self.starts("\\right") {
+            self.at += "\\right".chars().count();
+            self.space();
+        }
+        if !self.eat(close) {
+            return None;
+        }
+        Some(Node::Delim { open: Some(open), body: Box::new(body), close: Some(close) })
+    }
+
+    /// The `√` after any index, over a group or one factor.
+    fn radical(&mut self, index: Option<Node>) -> Option<Node> {
+        self.enter()?;
+        let out = self.radical_inner(index);
+        self.leave();
+        out
+    }
+
+    fn radical_inner(&mut self, index: Option<Node>) -> Option<Node> {
+        self.space();
+        let body = match self.peek()? {
+            '(' => {
+                self.at += 1;
+                let body = self.parse_seq(&[')'])?;
+                if !self.eat(')') {
+                    return None;
+                }
+                body
+            }
+            '{' => {
+                self.at += 1;
+                let body = self.parse_seq(&['}'])?;
+                if !self.eat('}') {
+                    return None;
+                }
+                body
+            }
+            '[' => {
+                let Node::Delim { body, .. } = self.delimited('[', ']')? else { return None };
+                *body
+            }
+            _ => self.factor()?.0,
+        };
+        Some(Node::Sqrt { body: Box::new(body), index: index.map(Box::new) })
+    }
+
+    /// A bracketed root index, as in `sqrt[3](x)` or `√[3](x)`.
+    fn root_index(&mut self) -> Option<Option<Node>> {
+        let save = self.at;
+        self.space();
+        if !self.eat('[') {
+            self.at = save;
+            return Some(None);
+        }
+        let index = self.parse_seq(&[']'])?;
+        if !self.eat(']') {
+            return None;
+        }
+        Some(Some(index))
+    }
+
+    /// A function name with its argument group, when one follows directly.
+    fn function(&mut self, name: &str, cls: Cls) -> Option<(Node, Cls)> {
+        let mut node = run_str(name);
+        let save = self.at;
+        self.space();
+        if self.peek() == Some('^') && name != "log" {
+            self.at += 1;
+            let sup = self.script()?;
+            node = Node::Script { base: Box::new(node), sup: Some(Box::new(sup)), sub: None };
+        } else if self.peek() == Some('_') && name == "log" {
+            self.at += 1;
+            let sub = self.script()?;
+            node = Node::Script { base: Box::new(node), sup: None, sub: Some(Box::new(sub)) };
+        } else {
+            self.at = save;
+        }
+        self.space();
+        if self.peek() == Some('(') {
+            let (arg, _) = self.primary()?;
+            node = Node::Seq(vec![Item { node, cls: Cls::Ord }, Item { node: arg, cls: Cls::Ord }]);
+        }
+        Some((node, cls))
+    }
+
+    fn primary(&mut self) -> Option<(Node, Cls)> {
+        self.enter()?;
+        let out = self.primary_inner();
+        self.leave();
+        out
+    }
+
+    fn primary_inner(&mut self) -> Option<(Node, Cls)> {
+        self.space();
+        match self.peek()? {
+            '(' => Some((self.delimited('(', ')')?, Cls::Ord)),
+            '[' => Some((self.delimited('[', ']')?, Cls::Ord)),
+            '{' => {
+                self.at += 1;
+                let body = self.parse_seq(&['}'])?;
+                if !self.eat('}') {
+                    return None;
+                }
+                Some((body, Cls::Ord))
+            }
+            '|' => {
+                let inner = self.delimited('|', '|')?;
+                Some((inner, Cls::Ord))
+            }
+            '√' => {
+                self.at += 1;
+                let index = self.root_index()?;
+                Some((self.radical(index)?, Cls::Ord))
+            }
+            c if superscript_digit(c).is_some() => {
+                // A leading superscript only belongs to a root index: ³√x.
+                let mut digits = Vec::new();
+                while let Some(d) = self.peek().and_then(superscript_digit) {
+                    digits.push(d);
+                    self.at += 1;
+                }
+                if self.peek() != Some('√') {
+                    return None;
+                }
+                self.at += 1;
+                Some((self.radical(Some(run(&digits)))?, Cls::Ord))
+            }
+            c if c.is_ascii_digit() || c == '.' => {
+                let n = self.number()?;
+                Some((run_str(&n), Cls::Ord))
+            }
+            '\\' => self.backslash(),
+            'π' => {
+                self.at += 1;
+                Some((run_str("π"), Cls::Ord))
+            }
+            '∞' => {
+                self.at += 1;
+                Some((run_str("∞"), Cls::Ord))
+            }
+            '∫' => {
+                self.at += 1;
+                Some((run_str("∫"), Cls::Big))
+            }
+            '∑' => {
+                self.at += 1;
+                Some((run_str("∑"), Cls::Big))
+            }
+            c if c.is_ascii_alphabetic() => {
+                let w = self.word();
+                self.named(&w)
+            }
+            c if c.is_alphabetic() => {
+                self.at += 1;
+                Some((run(&[c]), Cls::Ord))
+            }
+            _ => None,
+        }
+    }
+
+    /// A word in a transcript: a function, a symbol, a unit, one variable,
+    /// or a stretch of upright text (the claims spelled out in words).
+    fn named(&mut self, w: &str) -> Option<(Node, Cls)> {
+        match w {
+            "sin" | "cos" | "tan" | "sec" | "csc" | "cot" | "ln" | "exp" | "log" => self.function(w, Cls::Ord),
+            "sqrt" => {
+                let index = self.root_index()?;
+                self.space();
+                match self.peek()? {
+                    '(' | '{' => {
+                        let close = if self.peek() == Some('(') { ')' } else { '}' };
+                        self.at += 1;
+                        let body = self.parse_seq(&[close])?;
+                        if !self.eat(close) {
+                            return None;
+                        }
+                        Some((Node::Sqrt { body: Box::new(body), index: index.map(Box::new) }, Cls::Ord))
+                    }
+                    _ => None,
+                }
+            }
+            "abs" => {
+                self.space();
+                if !self.eat('(') {
+                    return None;
+                }
+                let body = self.parse_seq(&[')'])?;
+                if !self.eat(')') {
+                    return None;
+                }
+                Some((Node::Delim { open: Some('|'), body: Box::new(body), close: Some('|') }, Cls::Ord))
+            }
+            "int" => Some((run_str("∫"), Cls::Big)),
+            "sum" => Some((run_str("∑"), Cls::Big)),
+            "lim" => {
+                let mut node = run_str("lim");
+                let save = self.at;
+                self.space();
+                if self.eat('_') {
+                    let sub = self.script()?;
+                    node = Node::Under { base: Box::new(node), sub: Box::new(sub) };
+                } else {
+                    self.at = save;
+                }
+                Some((node, Cls::Ord))
+            }
+            "pi" => Some((run_str("π"), Cls::Ord)),
+            "inf" | "infinity" => Some((run_str("∞"), Cls::Ord)),
+            "deg" | "degree" | "degrees" => Some((run_str("°"), Cls::Tight)),
+            "rad" | "radian" | "radians" => Some((run_str("rad"), Cls::Unit)),
+            "cm" | "mm" | "km" | "dm" | "nm" | "ms" | "kg" | "mg" | "ml" | "min" | "hz" | "khz" | "mhz" | "pa" | "kpa" | "mpa" | "kj" | "kw" => Some((run_str(w), Cls::Unit)),
+            _ if w.chars().count() == 1 => Some((run_str(w), Cls::Ord)),
+            _ => Some((run_str(w), Cls::Text)),
+        }
+    }
+
+    /// One `\command` primary. Operators were already taken by the sequence;
+    /// what remains is fractions, roots, symbols and big operators.
+    fn backslash(&mut self) -> Option<(Node, Cls)> {
+        self.at += 1;
+        let name = self.word();
+        match name.as_str() {
+            "frac" | "dfrac" | "tfrac" => {
+                let num = self.tex_arg()?;
+                let den = self.tex_arg()?;
+                Some((Node::Frac(Box::new(num), Box::new(den)), Cls::Ord))
+            }
+            "sqrt" => {
+                let index = self.root_index()?;
+                let body = self.tex_arg()?;
+                Some((Node::Sqrt { body: Box::new(body), index: index.map(Box::new) }, Cls::Ord))
+            }
+            "pi" => Some((run_str("π"), Cls::Ord)),
+            "infty" => Some((run_str("∞"), Cls::Ord)),
+            "int" => Some((run_str("∫"), Cls::Big)),
+            "sum" => Some((run_str("∑"), Cls::Big)),
+            "lim" => self.named("lim"),
+            "sin" | "cos" | "tan" | "sec" | "csc" | "cot" | "ln" | "exp" | "log" => self.function(&name, Cls::Ord),
+            "left" => {
+                self.space();
+                match self.bump()? {
+                    '(' => Some((self.delimited('(', ')')?, Cls::Ord)),
+                    '[' => Some((self.delimited('[', ']')?, Cls::Ord)),
+                    '|' => Some((self.delimited('|', '|')?, Cls::Ord)),
+                    '{' => {
+                        let body = self.parse_seq(&['}'])?;
+                        if self.starts("\\right") {
+                            self.at += "\\right".chars().count();
+                            self.space();
+                        }
+                        if !self.eat('}') {
+                            return None;
+                        }
+                        Some((body, Cls::Ord))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// A command argument: a braced stretch or one written token.
+    fn tex_arg(&mut self) -> Option<Node> {
+        self.space();
+        match self.peek()? {
+            '{' => {
+                self.at += 1;
+                let body = self.parse_seq(&['}'])?;
+                if !self.eat('}') {
+                    return None;
+                }
+                Some(body)
+            }
+            c if c.is_ascii_digit() || c == '.' => Some(run_str(&self.number()?)),
+            'π' => {
+                self.at += 1;
+                Some(run_str("π"))
+            }
+            c if c.is_ascii_alphabetic() => {
+                let w = self.word();
+                match w.as_str() {
+                    "pi" => Some(run_str("π")),
+                    "inf" | "infinity" => Some(run_str("∞")),
+                    _ if w.chars().count() == 1 => Some(run_str(&w)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lay(text: &str) -> Layout {
+        let t = Text::default();
+        layout(text, &t).unwrap_or_else(|| panic!("{text:?} should lay out"))
+    }
+
+    fn chars(l: &Layout) -> String {
+        l.glyphs.iter().map(|g| g.ch).collect()
+    }
+
+    fn glyph(l: &Layout, ch: char) -> &Glyph {
+        l.glyphs.iter().find(|g| g.ch == ch).unwrap()
+    }
+
+    #[test]
+    fn numbers_and_variables_lay_out() {
+        let l = lay("2x+6=14");
+        assert_eq!(chars(&l), "2x+6=14");
+        assert!(l.width > 0.0 && l.ascent > 0.4 && l.descent >= 0.0);
+        assert_eq!(chars(&lay("1.5y")), "1.5y");
+        assert_eq!(chars(&lay("−3")), "−3");
+        assert_eq!(chars(&lay("-3")), "−3");
+    }
+
+    #[test]
+    fn operators_and_relations() {
+        assert_eq!(chars(&lay("a×b÷c·d")), "a×b÷c·d");
+        assert_eq!(chars(&lay("a*b")), "a×b");
+        assert_eq!(chars(&lay("x≤3")), "x≤3");
+        assert_eq!(chars(&lay("x>=3")), "x≥3");
+        assert_eq!(chars(&lay("x≠3")), "x≠3");
+        assert_eq!(chars(&lay("x!=3")), "x≠3");
+        assert_eq!(chars(&lay("-1<x<1")), "−1<x<1");
+    }
+
+    #[test]
+    fn fractions_stack() {
+        let l = lay("1/2");
+        assert_eq!(l.rules.len(), 1);
+        assert!(glyph(&l, '1').y < -0.2, "numerator above the axis: {:?}", glyph(&l, '1'));
+        assert!(glyph(&l, '2').y > 0.1, "denominator below it: {:?}", glyph(&l, '2'));
+        assert!(l.ascent > 0.5 && l.descent > 0.2);
+        let l = lay("(x^2-1)/(x-1)");
+        assert_eq!(l.rules.len(), 1);
+        assert!(chars(&l).contains("(x−1)"), "{}", chars(&l));
+        // The numerator is every factor since the last operator.
+        let l = lay("2x/3+1");
+        assert_eq!(l.rules.len(), 1);
+        let bar = &l.rules[0];
+        for ch in ['2', 'x'] {
+            let g = glyph(&l, ch);
+            assert!(g.y < bar.y1 && g.x >= bar.x1 && g.x < bar.x2, "{ch} over the bar: {g:?} bar {bar:?}");
+        }
+        let g = glyph(&l, '3');
+        assert!(g.y > bar.y1 && g.x >= bar.x1 && g.x < bar.x2, "3 under the bar: {g:?}");
+        assert_eq!(lay("1/2x").rules.len(), 1);
+        assert!(lay("1/2").width < lay("(x^2-1)/(x-1)").width);
+    }
+
+    #[test]
+    fn powers_and_subscripts() {
+        let l = lay("x^2");
+        assert!(glyph(&l, '2').y < glyph(&l, 'x').y - 0.2);
+        assert!(glyph(&l, '2').scale < 1.0);
+        let l = lay("x^(2x)");
+        assert!(l.glyphs.iter().any(|g| g.ch == 'x' && g.y < 0.0), "the second x rides in the power");
+        let l = lay("x_1");
+        assert!(glyph(&l, '1').y > glyph(&l, 'x').y + 0.1);
+        let l = lay("x_{n+1}");
+        assert!(chars(&l).contains("n+1"), "{}", chars(&l));
+        let l = lay("x²");
+        assert!(glyph(&l, '2').y < 0.0, "written superscript stays raised");
+        assert_eq!(chars(&lay("e^(2x)")), "e2x");
+    }
+
+    #[test]
+    fn roots_carry_a_vinculum() {
+        let l = lay("sqrt(x+1)");
+        assert_eq!(l.rules.len(), 1);
+        assert!(chars(&l).contains('√'), "{}", chars(&l));
+        assert!(glyph(&l, 'x').x > glyph(&l, '√').x);
+        let l = lay("sqrt[3](x)");
+        assert!(glyph(&l, '3').scale < 0.8, "index is small: {:?}", glyph(&l, '3'));
+        assert!(glyph(&l, '3').y < 0.0);
+        let l = lay("³√x");
+        assert!(glyph(&l, '3').y < 0.0);
+        let l = lay("√(x^2)");
+        assert!(l.ascent > 0.6);
+    }
+
+    #[test]
+    fn brackets_and_bars_size_to_the_inside() {
+        let l = lay("|x-1|=2");
+        assert_eq!(chars(&l), "|x−1|=2");
+        let plain = glyph(&lay("(x)"), '(').scale;
+        let tall = glyph(&lay("((x^2)/(x))"), '(').scale;
+        assert!(tall > plain, "taller inside, taller brackets: {plain} {tall}");
+        assert_eq!(chars(&lay("[0,2]")), "[0,2]");
+        assert_eq!(chars(&lay("{x}")), "x");
+        assert_eq!(chars(&lay("abs(x)")), "|x|");
+    }
+
+    #[test]
+    fn symbols_and_words() {
+        assert_eq!(chars(&lay("sin(pi/6)")), "sin(π6)");
+        assert_eq!(chars(&lay("sin(π/6)")), "sin(π6)");
+        assert_eq!(chars(&lay("log_10(x)")), "log10(x)");
+        assert!(glyph(&lay("log_10(x)"), '1').y > 0.1, "base sits low");
+        assert_eq!(chars(&lay("ln(2)")), "ln(2)");
+        assert_eq!(chars(&lay("exp(x)")), "exp(x)");
+        assert_eq!(chars(&lay("90°")), "90°");
+        assert_eq!(chars(&lay("90 deg")), "90°");
+        assert_eq!(chars(&lay("100 cm = 1 m")), "100cm=1m");
+        assert_eq!(chars(&lay("x = 5 or x = 6")), "x=5orx=6");
+        assert_eq!(chars(&lay("given f(x)=x^2+1")), "givenf(x)=x2+1");
+    }
+
+    #[test]
+    fn calculus_shapes() {
+        let l = lay("d/dx (x^2)=2x");
+        assert_eq!(l.rules.len(), 1, "d/dx is one small fraction");
+        assert!(glyph(&l, 'd').y < -0.1);
+        let l = lay("int_0^1 x^2 dx");
+        assert!(chars(&l).contains('∫'), "{}", chars(&l));
+        assert!(glyph(&l, '0').y > 0.0 && glyph(&l, '1').y < 0.0, "bounds: {:?}", l.glyphs);
+        let l = lay("int x^2 dx = x^3/3 + C");
+        assert!(chars(&l).contains('∫'));
+        let l = lay("lim_{x->1} (x^2-1)/(x-1) = 2");
+        assert!(l.descent > 0.35, "the x→1 sits below lim: {:?}", l.descent);
+        assert!(chars(&l).contains('→'), "{}", chars(&l));
+        let l = lay("sum_{n=1}^inf 1/2^n = 1");
+        assert!(chars(&l).contains('∑') && chars(&l).contains('∞'), "{}", chars(&l));
+        let l = lay("f'(x)");
+        assert!(glyph(&l, '′').y < 0.0, "prime rides high");
+        assert_eq!(chars(&lay("x''")), "x′′");
+    }
+
+    #[test]
+    fn tex_spellings() {
+        let l = lay("\\frac{1}{2}=0.5");
+        assert_eq!(l.rules.len(), 1);
+        assert_eq!(chars(&lay("\\sqrt{9}=3")), "√9=3");
+        // Glyph order is emission order; the index sits in the root's notch.
+        let l = lay("\\sqrt[3]{x}");
+        assert!(glyph(&l, '3').scale < 0.8, "index is small");
+        assert!(glyph(&l, '√').x < glyph(&l, '3').x && glyph(&l, '3').x < glyph(&l, 'x').x, "index between root and radicand");
+        assert_eq!(chars(&lay("2\\times x")), "2×x");
+        assert_eq!(chars(&lay("\\pi")), "π");
+        assert_eq!(lay("\\frac{d}{dx} (x^2)").rules.len(), 1);
+    }
+
+    #[test]
+    fn whole_claims_lay_out() {
+        for s in [
+            "tangent of x^2 at x = 3 is y = 6x - 8",
+            "area under x^2 from 0 to 1 = 1/3",
+            "x^2 - 4x + 3 on [0, 2] has maximum 3 at x = 0",
+            "sin(x) = 1/2 for 0 <= x <= 2pi",
+            "sequence 1/n converges to 0",
+            "power series for e^x has radius infinity",
+            "1 m^2 = 10000 cm^2",
+            "0.75 = 75%",
+            "x + y = 3, x - y = 1",
+            "lim_{x->0} sin(x)/x = 1",
+            "d/dx (sin(x)) = cos(x)",
+        ] {
+            lay(s);
+        }
+    }
+
+    #[test]
+    fn what_cannot_lay_out_stays_ink() {
+        let t = Text::default();
+        for s in [
+            "",
+            "   ",
+            "(x+1",
+            "x+1)",
+            "/2",
+            "x/",
+            "x^^2",
+            "sqrt",
+            "sqrt(x",
+            "\\alpha",
+            "θ=1",
+            "x = = 3",
+            "((x)",
+            "x + * 2",
+        ] {
+            assert!(layout(s, &t).is_none(), "{s:?} must refuse");
+        }
+    }
+}

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const SHELF: &str = "library.json";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -71,6 +71,8 @@ fn read_note(path: &Path) -> Option<Note> {
     let bytes = fs::read(path).ok()?;
     match bytes.split_first()? {
         (&VERSION, rest) => postcard::from_bytes(rest).ok(),
+        // Version 3 notes had no typeset choice on their questions.
+        (3, rest) => postcard::from_bytes::<v3::Note>(rest).ok().map(Note::from),
         // Version 2 notes had no completion mark on their questions.
         (2, rest) => postcard::from_bytes::<v2::Note>(rest).ok().map(Note::from),
         (1, rest) => postcard::from_bytes::<old::Note>(rest).ok().map(Note::from),
@@ -212,6 +214,69 @@ pub fn room(dir: &Path) -> u64 {
     fs::read_dir(dir).map_or(0, |d| d.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
 }
 
+/// How a note was kept in version 3, before each question saved whether it
+/// is shown typeset or as ink.
+mod v3 {
+    use crate::draw::Rect;
+    use crate::model::{self, Clip, Id, Script, Template};
+    use crate::theme::Rgba;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct Question {
+        frame: Rect,
+        alive: bool,
+        script: Option<Script>,
+        completed: bool,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Note {
+        id: Id,
+        name: String,
+        color: Rgba,
+        folder: Option<Id>,
+        starred: bool,
+        edited: u64,
+        made: u64,
+        tags: Vec<String>,
+        locked: bool,
+        trashed: Option<u64>,
+        template: Template,
+        tint: u8,
+        demo: bool,
+        pages: Vec<model::Page>,
+        items: Vec<model::Item>,
+        questions: Vec<Question>,
+        clips: Vec<Clip>,
+    }
+
+    impl From<Note> for model::Note {
+        fn from(n: Note) -> Self {
+            model::Note {
+                id: n.id,
+                name: n.name,
+                color: n.color,
+                folder: n.folder,
+                starred: n.starred,
+                edited: n.edited,
+                made: n.made,
+                tags: n.tags,
+                locked: n.locked,
+                trashed: n.trashed,
+                template: n.template,
+                tint: n.tint,
+                demo: n.demo,
+                pages: n.pages,
+                items: n.items,
+                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: q.completed, formatted: false }).collect(),
+                clips: n.clips,
+                ..Default::default()
+            }
+        }
+    }
+}
+
 /// How a question was kept before version 3, when completion was added.
 mod v2 {
     use crate::draw::Rect;
@@ -265,7 +330,7 @@ mod v2 {
                 demo: n.demo,
                 pages: n.pages,
                 items: n.items,
-                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: false }).collect(),
+                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: false, formatted: false }).collect(),
                 clips: n.clips,
                 ..Default::default()
             }
@@ -360,7 +425,7 @@ mod old {
                 demo: n.demo,
                 pages: n.pages.into_iter().map(|p| model::Page { back: p.back, starred: false }).collect(),
                 items: n.items.into_iter().map(item).collect(),
-                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script.map(script), completed: false }).collect(),
+                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script.map(script), completed: false, formatted: false }).collect(),
                 clips: n.clips,
                 ..Default::default()
             }
@@ -559,4 +624,96 @@ pub fn date(t: u64) -> String {
 
 pub fn length(seconds: u32) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::draw::Rect;
+    use crate::model::{Clip, Item, Page, Question, Script, Template};
+
+    // The version 3 note shape, as files written before formatting existed.
+    #[derive(Serialize)]
+    struct OldQuestion {
+        frame: Rect,
+        alive: bool,
+        script: Option<Script>,
+        completed: bool,
+    }
+
+    #[derive(Serialize)]
+    struct OldNote {
+        id: Id,
+        name: String,
+        color: Rgba,
+        folder: Option<Id>,
+        starred: bool,
+        edited: u64,
+        made: u64,
+        tags: Vec<String>,
+        locked: bool,
+        trashed: Option<u64>,
+        template: Template,
+        tint: u8,
+        demo: bool,
+        pages: Vec<Page>,
+        items: Vec<Item>,
+        questions: Vec<OldQuestion>,
+        clips: Vec<Clip>,
+    }
+
+    fn temp_folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("smartnotes-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn version_three_notes_open_with_formatting_off() {
+        let old = OldNote {
+            id: 77,
+            name: "old note".into(),
+            color: crate::theme::INK,
+            folder: None,
+            starred: false,
+            edited: 3,
+            made: 2,
+            tags: vec!["school".into()],
+            locked: false,
+            trashed: None,
+            template: Template::Blank,
+            tint: 0,
+            demo: false,
+            pages: vec![Page { back: None, starred: true }],
+            items: vec![],
+            questions: vec![OldQuestion { frame: Rect { x: 10.0, y: 20.0, w: 300.0, h: 120.0 }, alive: true, script: None, completed: true }],
+            clips: vec![],
+        };
+        let mut bytes = vec![3u8];
+        bytes.extend(postcard::to_stdvec(&old).unwrap());
+        let dir = temp_folder("v3-note");
+        let path = dir.join("77.note");
+        fs::write(&path, &bytes).unwrap();
+        let n = read_note(&path).expect("a version 3 note opens");
+        assert_eq!(n.name, "old note");
+        assert!(n.pages[0].starred);
+        assert_eq!(n.tags, ["school"]);
+        assert!(n.questions[0].completed);
+        assert!(!n.questions[0].formatted, "old notes start as handwriting");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_format_choice_round_trips() {
+        let dir = temp_folder("v4-note");
+        let mut n = Note::blank(78, "new note", crate::theme::INK);
+        n.questions.push(Question { frame: Rect { x: 10.0, y: 20.0, w: 300.0, h: 120.0 }, alive: true, script: None, completed: false, formatted: true });
+        save_note(&dir, &n).unwrap();
+        let path = note_file(&dir, 78);
+        assert_eq!(fs::read(&path).unwrap()[0], VERSION);
+        let back = read_note(&path).expect("the saved note reopens");
+        assert!(back.questions[0].formatted, "the choice is kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
