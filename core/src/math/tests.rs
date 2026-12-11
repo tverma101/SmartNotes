@@ -78,9 +78,20 @@ fn superscript_and_caret_powers() {
 #[test]
 fn non_integer_powers_fail_closed() {
     assert_eq!(parse("x^0.5"), Err(ParseError::NonIntegerPower));
-    assert_eq!(parse("x^(1/2)"), Err(ParseError::NonIntegerPower));
+    assert_eq!(parse("x^(1/3)"), Err(ParseError::NonIntegerPower));
     assert_eq!(parse("x^y"), Err(ParseError::NonIntegerPower));
     assert_eq!(parse("x^2x"), Err(ParseError::NonIntegerPower));
+}
+
+#[test]
+fn parenthesized_half_powers_desugar_to_square_roots() {
+    assert_eq!(parse("x^(1/2)"), Ok(Expr::Sqrt(Box::new(x()))));
+    assert_eq!(parse("x^(0.5)"), Ok(Expr::Sqrt(Box::new(x()))));
+    assert_eq!(parse("x^(2/2)"), Ok(pow(x(), 1)));
+    assert_eq!(value("4^(1/2)"), Rational::from_int(2));
+    assert_eq!(value("4^(3/2)"), Rational::from_int(8));
+    assert_eq!(value("4^(-1/2)"), Rational::new(1, 2).unwrap());
+    assert_eq!(value("9^(2/4)"), Rational::from_int(3));
 }
 
 #[test]
@@ -488,6 +499,76 @@ fn chained_and_disjunctive_inequalities_compare_exact_intervals() {
 }
 
 #[test]
+fn not_equal_relations_compare_exact_complements() {
+    assert_eq!(check_step("x!=2", "x<2 or x>2"), Step::Right);
+    assert_eq!(check_step("x!=2", "x≠2"), Step::Right);
+    assert_eq!(check_step("2!=x", "x!=2"), Step::Right);
+    assert_eq!(check_step("x^2!=4", "x<-2 or -2<x<2 or x>2"), Step::Right);
+    assert_eq!(check_step("2!=3", "3!=4"), Step::Right);
+    assert_eq!(
+        check_step("x!=2", "x!=3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert_eq!(
+        check_step("x!=2", "x<=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert_eq!(
+        check_step("2!=3", "2!=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::ZERO)
+        }
+    );
+    assert_eq!(
+        check_step("x^2!=2", "x<2"),
+        Step::Unsupported(StepError::NoRationalBoundary)
+    );
+    assert!(matches!(
+        check_step("0<x!=2", "0<x<3"),
+        Step::Unsupported(StepError::MixedRelations)
+    ));
+    assert!(matches!(
+        check_step("x^0!=1", "x<0 or x>0"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn equality_chains_and_conjunctions_intersect_exactly() {
+    assert_eq!(check_step("x=2=2", "x=2"), Step::Right);
+    assert_eq!(check_step("2=2=x", "x=2"), Step::Right);
+    assert_eq!(check_step("x=x=2", "x=2"), Step::Right);
+    assert_eq!(check_step("x=2=3", "0=1"), Step::Right);
+    assert_eq!(
+        check_step("x=2=2", "x=3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert_eq!(check_step("x<1 and x>0", "0<x<1"), Step::Right);
+    assert_eq!(check_step("0<x<3 and x<2", "0<x<2"), Step::Right);
+    assert_eq!(
+        check_step("x<1 or x>2 and x<3", "x<1 or 2<x<3"),
+        Step::Right
+    );
+    assert_eq!(check_step("x>0 and x!=1", "0<x<1 or x>1"), Step::Right);
+    assert_eq!(
+        check_step("x<1 and x>0", "x<3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::ZERO)
+        }
+    );
+    assert_eq!(
+        check_step("x<3 and x=2", "x=2"),
+        Step::Unsupported(StepError::MixedRelations)
+    );
+}
+
+#[test]
 fn polynomial_inequalities_compare_exact_intervals() {
     assert_eq!(check_step("x^2<4", "(x-2)(x+2)<0"), Step::Right);
     assert_eq!(check_step("x^2<=4", "-2<=x<=2"), Step::Right);
@@ -538,10 +619,6 @@ fn inexact_or_mixed_inequalities_stay_grey() {
         check_step("sin(x)<0", "x<0"),
         Step::Unsupported(_)
     ));
-    assert!(matches!(
-        check_step("x<1 and x>0", "0<x<1"),
-        Step::Unsupported(_)
-    ));
 }
 
 #[test]
@@ -577,10 +654,6 @@ fn radical_domains_and_irrational_solutions_stay_grey() {
         Step::Unsupported(_)
     ));
     assert!(matches!(
-        check_step("sqrt(x)+1=2", "x=1"),
-        Step::Unsupported(_)
-    ));
-    assert!(matches!(
         check_step("sqrt(-1)=x", "x=0"),
         Step::Unsupported(_)
     ));
@@ -588,6 +661,103 @@ fn radical_domains_and_irrational_solutions_stay_grey() {
         check_step("sqrt(x^0)=1", "0=0"),
         Step::Unsupported(_)
     ));
+}
+
+#[test]
+fn affine_radical_equations_isolate_the_sqrt_term() {
+    assert_eq!(check_step("sqrt(x)+1=2", "x=1"), Step::Right);
+    assert_eq!(
+        check_step("sqrt(x)+1=2", "x=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(1))
+        }
+    );
+    assert_eq!(check_step("2*sqrt(x+1)+1=7", "x=8"), Step::Right);
+    assert_eq!(check_step("sqrt(x)-1=1", "x=4"), Step::Right);
+    assert_eq!(check_step("1+sqrt(x)=3", "x=4"), Step::Right);
+    assert_eq!(check_step("sqrt(x)+1=1", "x=0"), Step::Right);
+    assert_eq!(check_step("sqrt(x)+2=1", "0=1"), Step::Right);
+    assert_eq!(check_step("sqrt(x+1)+1=x", "x=3"), Step::Right);
+    assert_eq!(
+        check_step("sqrt(x+1)+1=x", "x=0"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(3))
+        }
+    );
+    assert_eq!(check_step("sqrt(2x+1)-2=x", "0=1"), Step::Right);
+    assert!(matches!(
+        check_step("sqrt(x)+1=x", "x=1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("sqrt(x^2)+1=2", "x=1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("sqrt(x^0)+1=2", "x=1"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn isolation_edge_shapes_keep_their_domains() {
+    // A polynomial factor times a radical keeps both roots.
+    assert_eq!(check_step("(x-1)*sqrt(x)=0", "x=0 or x=1"), Step::Right);
+    // A reciprocal half power excludes zero, so `x=0` is not its answer.
+    assert!(matches!(
+        check_step("x^(-1/2)=1/2", "x=0"),
+        Step::Wrong { .. }
+    ));
+    // A chain whose first link has a hole at zero is not all of the reals.
+    assert!(matches!(check_step("x/x=1=1", "x=x"), Step::Wrong { .. }));
+    // A division by a power term is a hidden domain, so it stays grey.
+    assert!(matches!(
+        check_step("8/2^x=2", "x=2"),
+        Step::Unsupported(_)
+    ));
+    // Up to six logarithm terms in all are solved; past that stays grey.
+    assert_eq!(
+        check_step("log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)=5", "x=2"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step(
+            "log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)=7",
+            "x=2"
+        ),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn half_power_equations_use_principal_square_roots() {
+    assert_eq!(check_step("x^(1/2)=2", "x=4"), Step::Right);
+    assert_eq!(
+        check_step("x^(1/2)=2", "x=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(4))
+        }
+    );
+    assert_eq!(check_step("x^(1/2)=x", "x=0 or x=1"), Step::Right);
+    assert_eq!(check_step("(x+1)^(1/2)=3", "x=8"), Step::Right);
+    assert_eq!(check_step("x^(3/2)=8", "x=4"), Step::Right);
+    assert_eq!(check_step("x^(-1/2)=1/2", "x=4"), Step::Right);
+    assert_eq!(check_step("x^(1/2)=0", "x=0"), Step::Right);
+    assert_eq!(check_step("x^(1/2)=-2", "0=1"), Step::Right);
+    assert_eq!(
+        check_step("x^(1/2)=-2", "x=4"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(4))
+        }
+    );
+    assert!(matches!(
+        check_step("x^(1/3)=2", "x=8"),
+        Step::Unsupported(StepError::Parse(ParseError::NonIntegerPower))
+    ));
+    assert_eq!(
+        derivative_claim("d/dx (x^(1/2)) = 1/(2sqrt(x))"),
+        Err(StepError::UnsupportedDerivative)
+    );
 }
 
 #[test]
@@ -627,10 +797,36 @@ fn exponential_syntax_does_not_pull_outer_terms_into_the_exponent() {
         check_step("2^(x+1)+1=8", "x=3/2"),
         Step::Unsupported(_)
     ));
-    assert!(matches!(check_step("2^x-1=3", "x=2"), Step::Unsupported(_)));
-    assert!(matches!(check_step("2^x/2=2", "x=2"), Step::Unsupported(_)));
+    assert_eq!(check_step("2^x-1=3", "x=2"), Step::Right);
+    assert_eq!(check_step("2^x/2=2", "x=2"), Step::Right);
     assert_eq!(check_step("2^(x+1)=8", "x=2"), Step::Right);
     assert_eq!(check_step("2^x=8", "x=3"), Step::Right);
+}
+
+#[test]
+fn affine_exponential_equations_isolate_the_power_term() {
+    assert_eq!(check_step("2^x+1=9", "x=3"), Step::Right);
+    assert_eq!(
+        check_step("2^x+1=9", "x=4"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(3))
+        }
+    );
+    assert_eq!(check_step("2^x-1=7", "x=3"), Step::Right);
+    assert_eq!(check_step("3*2^x+1=25", "x=3"), Step::Right);
+    assert_eq!(check_step("2^(x+1)+1=17", "x=3"), Step::Right);
+    assert_eq!(check_step("2^x+2^(x+1)=12", "x=2"), Step::Right);
+    assert_eq!(
+        check_step("2^x+2^(x+1)=12", "x=3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert!(matches!(check_step("2^x+x=9", "x=2"), Step::Unsupported(_)));
+    assert!(matches!(
+        check_step("2^x+3^x=7", "x=1"),
+        Step::Unsupported(_)
+    ));
 }
 
 #[test]
@@ -684,6 +880,32 @@ fn logarithmic_equations_respect_domains_and_exact_powers() {
     ));
     assert!(matches!(
         check_step("log_2(x^0)=0", "0=0"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn logarithm_sums_combine_over_one_base() {
+    assert_eq!(check_step("log_2(x+3)+log_2(x-1)=5", "x=5"), Step::Right);
+    assert_eq!(
+        check_step("log_2(x+3)+log_2(x-1)=5", "x=6"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(5))
+        }
+    );
+    assert_eq!(check_step("log_2(x)+1=4", "x=8"), Step::Right);
+    assert_eq!(check_step("log_2(x+1)-log_2(x-1)=1", "x=3"), Step::Right);
+    assert_eq!(check_step("2log_2(x)=6", "x=8"), Step::Right);
+    assert!(matches!(
+        check_step("log_2(x)+log_3(x)=3", "x=4"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("log_2(x)+log_2(x+1)=5", "x=4"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("log_2(x^0)+log_2(x)=1", "x=2"),
         Step::Unsupported(_)
     ));
 }
