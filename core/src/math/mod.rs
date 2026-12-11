@@ -5,8 +5,8 @@
 //! The implementation is split by checker lane so each rule family can be
 //! read and tested on its own: `exact` holds numbers and expression values,
 //! `parser` the one grammar every lane shares, `algebra`, `inequality`,
-//! `rational_abs`, `trig`, `trig_solutions`, `limit`, `derivative`, `exp_log`
-//! and `units` the lane rules,
+//! `rational_abs`, `trig`, `trig_solutions`, `limit`, `derivative`, `exp_log`,
+//! `applications` and `units` the lane rules,
 //! `relation` equation/inequality
 //! parsing, `evidence` the reported reasons, and `check` the lane
 //! classification and dispatch that keeps a line in exactly one lane. Sibling
@@ -16,6 +16,7 @@
 use std::cmp::Ordering;
 
 mod algebra;
+mod applications;
 mod check;
 mod derivative;
 mod evidence;
@@ -38,6 +39,7 @@ mod tests;
 // The glob re-exports stay inside `math`; only the `pub use` list below is
 // reachable from the rest of the crate.
 pub(in crate::math) use self::algebra::*;
+pub(in crate::math) use self::derivative::exact_value;
 pub(in crate::math) use self::exact::*;
 pub(in crate::math) use self::exp_log::exp_log_derivative_claim;
 pub(in crate::math) use self::inequality::*;
@@ -46,14 +48,16 @@ pub(in crate::math) use self::relation::*;
 pub(in crate::math) use self::trig::*;
 
 pub use self::algebra::{equivalent, CanonError, Polynomial};
+pub use self::applications::{application_claim, is_application_claim};
 pub use self::check::{
     check_step, is_bounded_trig_equation, is_bounded_trig_solution, is_equation, is_identity,
     is_relation, is_trig_claim,
 };
 pub use self::derivative::{derivative_claim, is_derivative};
 pub use self::evidence::{
-    Continuity, Counterexample, DerivativeCheck, DerivativeDomain, DerivativeEvidence, LimitClaim,
-    LimitValue, Step, StepError, TrigCheck, TrigEvidence, TrigProof, UnitCheck, UnitEvidence,
+    ApplicationCheck, ApplicationEvidence, Continuity, Counterexample, DerivativeCheck,
+    DerivativeDomain, DerivativeEvidence, ExtremumKind, LimitClaim, LimitValue, Step, StepError,
+    TrigCheck, TrigEvidence, TrigProof, UnitCheck, UnitEvidence,
 };
 pub use self::exact::{Algebraic, AngleUnit, Expr, Rational, TrigAngle};
 pub use self::givens::{is_claim as is_given_claim, is_definition_line, GivenScope};

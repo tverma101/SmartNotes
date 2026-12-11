@@ -14,7 +14,7 @@ lane shares; `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
-`exp_log.rs` and `units.rs` are the lane rules; `relation.rs` parses a written
+`exp_log.rs`, `applications.rs` and `units.rs` are the lane rules; `relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -245,6 +245,47 @@ self-contained: it is checked even as the first line, it does not supply
 context to an algebra derivation, and it neither breaks nor carries an earlier
 algebra error. A line that mixes a derivative with algebra or a limit is grey
 rather than judged by two lanes.
+
+Bounded calculus applications are checked exactly on explicit functions and
+intervals. A tangent claim is written `tangent of f at x = a is y = mx + b`
+(or `tangent to`). The function must be a polynomial or rational function in
+`x`, `a` must be in its written domain, and the claimed right side must be
+linear. The derivative is taken symbolically and evaluated exactly at `a`; a
+wrong line is red with the exact slope and intercept. A point where the
+function or its derivative is undefined, including a written hole or pole, is
+grey rather than a zero slope.
+
+A monotonicity claim is written `<f> increases on <inequality>` or
+`decreases on <inequality>`, with the interval as exact rational inequalities
+(`x > 2`, `2 < x < 5`, `x < 0 or x > 0`) or `all real x`. The derivative's
+sign regions are built from exact rational roots of its numerator, denominator
+and every written exclusion; a real root that is irrational refuses the claim,
+so no interval is guessed. A critical endpoint may be written open or closed.
+A claim that includes a point with the wrong sign, or spans a domain hole, is
+red with that exact point; a claim that omits part of the complete region is
+red with an exact missing point. A function whose derivative is identically
+zero is grey: strict and non-strict monotonicity cannot be distinguished.
+
+Local extrema are written `<f> has a minimum|maximum at x = a` (optionally
+`local`). The derivative must be exactly zero at `a`; a nonzero derivative is
+red with its exact slope. The sign on each side is decided by the multiplicity
+of the root, not by sampling: an odd multiplicity changes sign and gives the
+claimed extremum, an even multiplicity is red as no extremum. A point where
+the function or its derivative is undefined is grey.
+
+Absolute extrema are written `<f> on [a, b] has maximum|minimum value at
+x = c` with exact rational endpoints. The checker requires the function to be
+defined on the whole closed interval, enumerates the endpoints and every
+exact critical point inside it, evaluates exactly, and compares the claimed
+value and point. A pole, a degenerate interval, or a real critical point with
+an irrational coordinate refuses the claim; a wrong value is red with the
+exact extremum, and a right value at a point that does not attain it is red
+with the exact value there. A claimed point outside `[a, b]` is red even when
+the function happens to take the same value there. Word problems, objective functions that are not
+written, non-differentiable pieces, radicals and trigonometric or exponential
+functions are outside this lane and stay grey. These claims are
+self-contained: they are checked even as the first line, they neither supply
+nor break algebra context, and no line is judged by two lanes.
 
 Exact trigonometric checking covers values and identities of `sin`, `cos`,
 `tan`, `sec`, `csc` and `cot`. A value claim such as `sin(pi/6) = 1/2` is

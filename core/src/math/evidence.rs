@@ -177,6 +177,53 @@ pub enum UnitCheck {
     Wrong { evidence: UnitEvidence },
 }
 
+/// Which absolute or local extremum a claim names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtremumKind {
+    Maximum,
+    Minimum,
+}
+
+/// Exact evidence that a bounded calculus application claim is false. The
+/// reported points and values are exact; nothing here is a decimal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplicationEvidence {
+    /// A tangent claim differs from the exact tangent. The actual tangent at
+    /// `at` is `y = slope*x + intercept`.
+    Tangent {
+        at: Rational,
+        slope: Rational,
+        intercept: Rational,
+    },
+    /// A monotonic claim omits an exact point where the function has the
+    /// claimed direction.
+    MonotonicMissing { at: Rational, increases: bool },
+    /// A monotonic claim includes an exact point where the function does not
+    /// have the claimed direction, or where it is undefined.
+    MonotonicExtra { at: Rational, increases: bool },
+    /// A local-extremum claim names a point whose derivative is not zero.
+    NotCritical { at: Rational, slope: Rational },
+    /// The derivative is zero at `at`, but it does not change sign there.
+    NoExtremum { at: Rational },
+    /// The exact absolute extremum on the stated interval is `value`.
+    ExtremumValue {
+        kind: ExtremumKind,
+        value: Rational,
+    },
+    /// The claimed absolute extremum value is right, but the claimed point
+    /// does not attain it.
+    ExtremumPoint { at: Rational, value: Rational },
+    /// The claimed absolute extremum point is outside the stated interval.
+    ExtremumOutside { at: Rational },
+}
+
+/// The exact verdict for one tangent, monotonic or extremum claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplicationCheck {
+    Right,
+    Wrong { evidence: ApplicationEvidence },
+}
+
 /// Exact values that satisfy one line but not the other. A one-variable line
 /// names `x`; a linear system names every variable in sorted order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,6 +243,8 @@ pub struct Counterexample {
     pub(super) trig: Option<Box<TrigEvidence>>,
     /// Exact evidence for a false unit conversion or dimensional claim.
     pub(super) unit: Option<Box<UnitEvidence>>,
+    /// Exact evidence for a false tangent, monotonic or extremum claim.
+    pub(super) application: Option<Box<ApplicationEvidence>>,
 }
 
 impl Counterexample {
@@ -209,6 +258,7 @@ impl Counterexample {
             derivative: None,
             trig: None,
             unit: None,
+            application: None,
         }
     }
 
@@ -222,6 +272,7 @@ impl Counterexample {
             derivative: None,
             trig: None,
             unit: None,
+            application: None,
         }
     }
 
@@ -236,6 +287,7 @@ impl Counterexample {
             derivative: None,
             trig: None,
             unit: None,
+            application: None,
         }
     }
 
@@ -250,6 +302,7 @@ impl Counterexample {
             derivative: None,
             trig: None,
             unit: None,
+            application: None,
         }
     }
 
@@ -264,6 +317,7 @@ impl Counterexample {
             derivative: None,
             trig: None,
             unit: None,
+            application: None,
         }
     }
 
@@ -282,6 +336,7 @@ impl Counterexample {
             derivative: None,
             trig: None,
             unit: None,
+            application: None,
         }
     }
 
@@ -296,6 +351,7 @@ impl Counterexample {
             derivative: Some(Box::new(evidence)),
             trig: None,
             unit: None,
+            application: None,
         }
     }
 
@@ -310,6 +366,7 @@ impl Counterexample {
             derivative: None,
             trig: Some(Box::new(evidence)),
             unit: None,
+            application: None,
         }
     }
 
@@ -324,6 +381,22 @@ impl Counterexample {
             derivative: None,
             trig: None,
             unit: Some(Box::new(evidence)),
+            application: None,
+        }
+    }
+
+    /// Exact evidence for a false tangent, monotonic or extremum claim.
+    pub fn application(evidence: ApplicationEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+            trig: None,
+            unit: None,
+            application: Some(Box::new(evidence)),
         }
     }
 
@@ -370,6 +443,11 @@ impl Counterexample {
     /// Exact evidence for a false unit conversion or dimensional claim.
     pub fn unit_evidence(&self) -> Option<&UnitEvidence> {
         self.unit.as_deref()
+    }
+
+    /// Exact evidence for a false tangent, monotonic or extremum claim.
+    pub fn application_evidence(&self) -> Option<&ApplicationEvidence> {
+        self.application.as_deref()
     }
 }
 
@@ -466,4 +544,10 @@ pub enum StepError {
     /// An absolute-value relation is outside a linear argument with a constant
     /// bound.
     UnsupportedAbs,
+    /// A tangent, monotonic or extremum claim is incomplete or names another
+    /// kind of relation.
+    ApplicationForm,
+    /// The function, interval or critical points are outside the exact forms
+    /// this bounded calculus lane can represent.
+    UnsupportedApplication,
 }
