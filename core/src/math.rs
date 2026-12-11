@@ -246,6 +246,21 @@ impl Expr {
         self.contains_sqrt() || self.contains_log() || self.contains_written_exponent()
     }
 
+    /// Whether the expression names the variable `x` at all.
+    fn names_x(&self) -> bool {
+        match self {
+            Expr::X => true,
+            Expr::Number(_) => false,
+            Expr::Neg(a) | Expr::Sqrt(a) | Expr::Pow(a, _) => a.names_x(),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Exp(a, b) => a.names_x() || b.names_x(),
+            Expr::Log { base, arg } => base.names_x() || arg.names_x(),
+        }
+    }
+
     /// A written division, or a nonpositive power whose base is not a proven
     /// nonzero constant, excludes points that the special solver does not
     /// model. It refuses instead of dropping those exclusions.
@@ -1905,6 +1920,17 @@ pub fn is_relation(input: &str) -> bool {
     })
 }
 
+/// Whether a typed paragraph is one expression, with no relation, that can be
+/// compared as an identity rewrite. It must name `x`, so prose and bare
+/// numbers do not become math steps.
+pub fn is_identity(input: &str) -> bool {
+    let s = input.trim();
+    if s.is_empty() || s.chars().any(|c| matches!(c, '=' | '≈' | '<' | '>' | '≤' | '≥' | '≠')) {
+        return false;
+    }
+    parse(s).is_ok_and(|expr| expr.names_x())
+}
+
 /// Whether a paragraph is one or more complete equations, with no inequality.
 /// This keeps equation-only hints away from inequality lines.
 pub fn is_equation(input: &str) -> bool {
@@ -1925,20 +1951,34 @@ pub struct Counterexample {
     values: Vec<(char, Rational)>,
     /// Two exact numeric sides that differ, for arithmetic claims.
     sides: Option<(Rational, Rational)>,
+    /// A point the two written expressions cannot both use.
+    domain: Option<Rational>,
+    /// This evidence is for an identity rewrite, not an equation's solutions.
+    identity: bool,
 }
 
 impl Counterexample {
     pub fn x(value: Rational) -> Self {
-        Counterexample { values: vec![('x', value)], sides: None }
+        Counterexample { values: vec![('x', value)], sides: None, domain: None, identity: false }
     }
 
     pub fn point(values: Vec<(char, Rational)>) -> Self {
-        Counterexample { values, sides: None }
+        Counterexample { values, sides: None, domain: None, identity: false }
     }
 
     /// Exact evidence for a numeric claim that does not name a variable.
     pub fn numbers(left: Rational, right: Rational) -> Self {
-        Counterexample { values: Vec::new(), sides: Some((left, right)) }
+        Counterexample { values: Vec::new(), sides: Some((left, right)), domain: None, identity: false }
+    }
+
+    /// A rational point where two rewritten expressions have different values.
+    pub fn identity(value: Rational) -> Self {
+        Counterexample { values: vec![('x', value)], sides: None, domain: None, identity: true }
+    }
+
+    /// A rational point that only one of two rewritten expressions can use.
+    pub fn domain(value: Rational) -> Self {
+        Counterexample { values: Vec::new(), sides: None, domain: Some(value), identity: true }
     }
 
     pub fn values(&self) -> &[(char, Rational)] {
@@ -1947,6 +1987,16 @@ impl Counterexample {
 
     pub fn number_pair(&self) -> Option<(Rational, Rational)> {
         self.sides
+    }
+
+    /// Where a rewrite changed the written domain.
+    pub fn domain_point(&self) -> Option<Rational> {
+        self.domain
+    }
+
+    /// Whether this is evidence about an identity rewrite.
+    pub fn is_identity(&self) -> bool {
+        self.identity
     }
 }
 
@@ -1991,6 +2041,8 @@ pub enum StepError {
     Undefined,
     /// A numeric line mixes forms that cannot be compared exactly.
     NumericForm,
+    /// An identity rewrite was compared with an equation or inequality.
+    MixedForms,
 }
 
 /// Checks whether `current` has the same exact solution set as `previous`.
@@ -2006,6 +2058,13 @@ pub fn check_step(previous: &str, current: &str) -> Step {
 fn check(previous: &str, current: &str) -> Result<Step, StepError> {
     if crate::system::shaped(previous) || crate::system::shaped(current) {
         return crate::system::check(previous, current);
+    }
+    let (left_identity, right_identity) = (is_identity(previous), is_identity(current));
+    if left_identity || right_identity {
+        if !(left_identity && right_identity) {
+            return Err(StepError::MixedForms);
+        }
+        return check_identity(previous, current);
     }
     let (left_numeric, right_numeric) = (crate::numeric::is_relation(previous), crate::numeric::is_relation(current));
     if left_numeric || right_numeric {
@@ -2035,6 +2094,118 @@ fn check(previous: &str, current: &str) -> Result<Step, StepError> {
         }
         _ => Err(StepError::MixedRelations),
     }
+}
+
+/// Compares two expressions as functions over the reals: the same value
+/// wherever both are written, and the same written domain. A different domain
+/// with only irrational excluded points is refused, never guessed.
+fn check_identity(previous: &str, current: &str) -> Result<Step, StepError> {
+    let left_expr = parse(previous).map_err(StepError::Parse)?;
+    let right_expr = parse(current).map_err(StepError::Parse)?;
+    if left_expr.has_special() || right_expr.has_special() {
+        return Err(StepError::Canon(CanonError::NotPolynomial));
+    }
+    let left = RationalFunction::from_expr(&left_expr).map_err(StepError::Canon)?;
+    let right = RationalFunction::from_expr(&right_expr).map_err(StepError::Canon)?;
+    // Cross-multiplication compares the two rational functions exactly. The
+    // written denominators are nonzero wherever their exclusions hold.
+    let a = left.numerator.mul(&right.denominator).map_err(StepError::Canon)?;
+    let b = right.numerator.mul(&left.denominator).map_err(StepError::Canon)?;
+    let difference = a.sub(&b).map_err(StepError::Canon)?;
+    if !difference.is_zero() {
+        let at = identity_point(&difference, &left, &right)?;
+        return Ok(Step::Wrong { counterexample: Counterexample::identity(at) });
+    }
+    match domain_witness(&left, &right)? {
+        Some(at) => Ok(Step::Wrong { counterexample: Counterexample::domain(at) }),
+        None => Ok(Step::Right),
+    }
+}
+
+/// A rational point where both sides are defined and their exact values
+/// differ. One such point is proof; a capped search that finds none refuses.
+fn identity_point(
+    difference: &Polynomial,
+    left: &RationalFunction,
+    right: &RationalFunction,
+) -> Result<Rational, StepError> {
+    let exclusions = exclusion_degrees(left)?
+        .checked_add(exclusion_degrees(right)?)
+        .ok_or(StepError::Overflow)?;
+    let degree = difference
+        .degree()
+        .unwrap_or(0)
+        .checked_add(exclusions)
+        .and_then(|d| d.checked_add(2))
+        .ok_or(StepError::Overflow)?;
+    for k in 0..=degree {
+        let at = Rational::from_int(if k == 0 {
+            0
+        } else if k % 2 == 1 {
+            (k as i128 + 1) / 2
+        } else {
+            -(k as i128 / 2)
+        });
+        if !defined_at(left, at) || !defined_at(right, at) {
+            continue;
+        }
+        let Some(value) = difference.evaluate(at) else { continue };
+        if !value.is_zero() {
+            return Ok(at);
+        }
+    }
+    Err(StepError::NoCounterexample)
+}
+
+fn exclusion_degrees(function: &RationalFunction) -> Result<usize, StepError> {
+    let mut total = 0usize;
+    for poly in &function.exclusions {
+        total = total.checked_add(poly.degree().unwrap_or(0)).ok_or(StepError::Overflow)?;
+    }
+    Ok(total)
+}
+
+fn defined_at(function: &RationalFunction, at: Rational) -> bool {
+    if function.denominator.evaluate(at).is_none_or(|value| value.is_zero()) {
+        return false;
+    }
+    function
+        .exclusions
+        .iter()
+        .all(|poly| poly.evaluate(at).is_some_and(|value| !value.is_zero()))
+}
+
+/// A rational point that one written expression excludes and the other can
+/// use. When the difference is real but has no rational point, refuse.
+fn domain_witness(left: &RationalFunction, right: &RationalFunction) -> Result<Option<Rational>, StepError> {
+    for poly in &left.exclusions {
+        if let Some(at) = missing_point(poly, right)? {
+            return Ok(Some(at));
+        }
+    }
+    for poly in &right.exclusions {
+        if let Some(at) = missing_point(poly, left)? {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
+fn missing_point(poly: &Polynomial, other: &RationalFunction) -> Result<Option<Rational>, StepError> {
+    let squarefree = poly.squarefree().map_err(StepError::Canon)?;
+    let mut roots = rational_roots(&squarefree).map_err(StepError::Canon)?;
+    sort_rationals(&mut roots)?;
+    roots.dedup();
+    for at in &roots {
+        if defined_at(other, *at) {
+            return Ok(Some(*at));
+        }
+    }
+    let real = squarefree.real_roots().map_err(StepError::Canon)?;
+    if real > roots.len() {
+        return Err(StepError::NoRationalRoots);
+    }
+    Ok(None)
 }
 
 /// Why an expression was not accepted. Every case is a refusal, never a guess.
@@ -2545,6 +2716,52 @@ mod tests {
     }
 
     #[test]
+    fn polynomial_rewrites_are_exact_identities() {
+        assert_eq!(check_step("(x+1)(x-1)", "x^2-1"), Step::Right);
+        assert_eq!(check_step("x^2-1", "(x-1)(x+1)"), Step::Right);
+        assert_eq!(check_step("(x+1)^2", "x^2+2x+1"), Step::Right);
+        assert_eq!(check_step("3x+2x", "5x"), Step::Right);
+        assert_eq!(
+            check_step("x^2-1", "x^2+1"),
+            Step::Wrong { counterexample: Counterexample::identity(Rational::from_int(0)) }
+        );
+        assert_eq!(
+            check_step("(x+1)^2", "x^2+1"),
+            Step::Wrong { counterexample: Counterexample::identity(Rational::from_int(1)) }
+        );
+    }
+
+    #[test]
+    fn rational_rewrites_preserve_written_exclusions() {
+        assert_eq!(check_step("1/x", "x/x^2"), Step::Right);
+        assert_eq!(check_step("1/x + 1/(x+1)", "(2x+1)/(x(x+1))"), Step::Right);
+        assert_eq!(
+            check_step("(x^2-1)/(x-1)", "x+1"),
+            Step::Wrong { counterexample: Counterexample::domain(Rational::from_int(1)) }
+        );
+        assert_eq!(
+            check_step("x^2/x", "x"),
+            Step::Wrong { counterexample: Counterexample::domain(Rational::from_int(0)) }
+        );
+        // A difference whose only points are irrational cannot be named exactly.
+        assert_eq!(
+            check_step("(x^2-2)/(x^2-2)", "1 + 0x"),
+            Step::Unsupported(StepError::NoRationalRoots)
+        );
+        // A bare constant is not an identity line; the step stays grey.
+        assert_eq!(check_step("x/x", "1"), Step::Unsupported(StepError::MixedForms));
+    }
+
+    #[test]
+    fn identity_lines_stay_out_of_the_relation_lanes() {
+        assert!(matches!(check_step("x^2-1", "x^2=1"), Step::Unsupported(StepError::MixedForms)));
+        assert!(matches!(check_step("x^2=1", "x^2-1"), Step::Unsupported(StepError::MixedForms)));
+        assert_eq!(check_step("x^2-1", "x^2-1"), Step::Right);
+        assert!(matches!(check_step("sqrt(x^2)", "x"), Step::Unsupported(_)));
+        assert!(matches!(check_step("2^x", "x^2"), Step::Unsupported(_)));
+    }
+
+    #[test]
     fn wrong_steps_come_with_exact_counterexamples() {
         assert_eq!(
             check_step("2(x+3)=14", "2x+3=14"),
@@ -2617,7 +2834,9 @@ mod tests {
         assert_eq!(check_step("x^2+1=0", "x=1"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(1)) });
         assert_eq!(check_step("1/x=2", "x=1/2"), Step::Right);
         assert_eq!(check_step("0=0", "0=0"), Step::Right);
-        assert_eq!(check_step("2x+3", "2x=4"), Step::Unsupported(StepError::NoEquals));
+        // An expression and an equation are different written claims.
+        assert_eq!(check_step("2x+3", "2x=4"), Step::Unsupported(StepError::MixedForms));
+        assert_eq!(check_step("2x+3", "2x+3"), Step::Right);
         assert_eq!(check_step("x==3", "x=3"), Step::Unsupported(StepError::ManyEquals));
         assert_eq!(check_step("x=", "x=3"), Step::Unsupported(StepError::EmptySide));
         assert_eq!(check_step("x+y=3", "x=3"), Step::Unsupported(StepError::VariableMismatch));

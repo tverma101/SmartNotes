@@ -13,7 +13,7 @@ use crate::model::{Id, Item, Note};
 use std::collections::{HashMap, VecDeque};
 
 /// Bumped when the proof meaning changes.
-const CHECKER_VERSION: u64 = 7;
+const CHECKER_VERSION: u64 = 8;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
@@ -433,6 +433,24 @@ mod tests {
                 if counterexample.number_pair() == Some((Rational::new(1, 2).unwrap(), Rational::new(3, 5).unwrap()))
         ));
         assert_eq!(states[2], LineState::Recovered);
+    }
+
+    #[test]
+    fn confident_identity_transcripts_are_checked_exactly() {
+        let n = note();
+        let mut reader = fixture(
+            &n,
+            &[Read::sure("(x+1)(x-1)"), Read::sure("x^2-1"), Read::sure("(x+1)^2")],
+        );
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise);
+        assert_eq!(states[1], LineState::Proven);
+        assert!(matches!(
+            &states[2],
+            LineState::Wrong { counterexample }
+                if counterexample.is_identity()
+                    && counterexample.values().first() == Some(&('x', Rational::from_int(0)))
+        ));
     }
 
     #[test]

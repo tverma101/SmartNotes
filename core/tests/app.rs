@@ -589,6 +589,35 @@ fn typed_linear_systems_are_checked_as_solution_sets() {
 }
 
 #[test]
+fn typed_identity_rewrites_are_checked_and_marked() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("(x+1)(x-1)\nx^2-1\n(x+1)^2");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert_eq!(states[0], Some(LineState::Premise));
+    assert_eq!(states[1], Some(LineState::Proven));
+    assert!(matches!(states[2], Some(LineState::Wrong { .. })));
+    // What drawing gets carries the same marks.
+    let n = d.app.note().unwrap();
+    let (size, look, ticks, w) = n
+        .live_items()
+        .find(|i| matches!(i.body, Body::Words { .. }))
+        .map(|i| {
+            let Body::Words { size, look, ticks, .. } = &i.body else { unreachable!() };
+            (*size, *look, *ticks, i.bounds.w)
+        })
+        .unwrap();
+    let runs = smartnotes::words::runs(&d.app.scene.text, &text, size, &look, ticks, w, false);
+    let seen: Vec<_> = runs.iter().filter_map(|r| r.state.as_ref()).collect();
+    assert!(seen.iter().any(|s| matches!(s, LineState::Proven)));
+    assert!(seen.iter().any(|s| matches!(s, LineState::Wrong { .. })));
+}
+
+#[test]
 fn typed_numeric_work_is_checked_exactly_and_names_both_sides() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
@@ -2391,6 +2420,27 @@ fn a_wrong_live_system_explains_its_exact_point() {
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("x = 2, y = 1"), "the exact point witness is shown: {tip}");
     assert!(!d.app.note().unwrap().solved(0), "feedback never closes the box");
+}
+
+#[test]
+fn a_wrong_live_identity_explains_the_differing_point() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[Read::sure("(x+1)(x-1)"), Read::sure("x^2-1"), Read::sure("(x+1)^2")],
+    );
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
+    tap_live_line(&mut d, 0, 2);
+    let tip = d.app.shown_live_tip().unwrap();
+    assert!(tip.contains("Not identical"), "identity wording: {tip}");
+    assert!(tip.contains("x = 0"), "the exact differing point: {tip}");
+    assert!(!d.app.note().unwrap().solved(0), "a rewrite never closes the box");
 }
 
 #[test]

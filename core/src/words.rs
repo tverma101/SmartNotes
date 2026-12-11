@@ -1,7 +1,7 @@
 //! Lays out a text box: lists, sides, sums, and typed math checks.
 use crate::check::{check, LineState};
 use crate::draw::{Face, Rect, Text};
-use crate::math::{is_equation, is_relation, Rational};
+use crate::math::{is_equation, is_identity, is_relation, Rational};
 use crate::model::{List, Look, Side};
 
 /// Line height, in letter sizes.
@@ -49,10 +49,11 @@ fn equation(para: &str) -> bool {
 }
 
 /// A typed derivation line: a complete equation or inequality, with no empty
-/// side. Sums ending in `=` are still left alone.
+/// side, or one expression that can be rewritten as an identity. Sums ending
+/// in `=` are still left alone.
 fn relation(para: &str) -> bool {
     let line = para.trim();
-    !line.is_empty() && is_relation(line)
+    !line.is_empty() && (is_relation(line) || is_identity(line))
 }
 
 /// One paragraph of a typed box, trimmed.
@@ -355,6 +356,24 @@ mod tests {
         let states = checks("2:3 = 4:6\n4:6 = 6:9");
         assert_eq!(states[0], Some(LineState::Premise));
         assert_eq!(states[1], Some(LineState::Proven));
+    }
+
+    #[test]
+    fn typed_identity_rewrites_join_the_checked_chain() {
+        let states = checks("(x+1)(x-1)\nx^2-1\nx^2+1");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Proven));
+        assert!(matches!(states[2], Some(LineState::Wrong { .. })));
+        let states = checks("(x^2-1)/(x-1)\nx+1");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert!(matches!(states[1], Some(LineState::Wrong { .. })));
+    }
+
+    #[test]
+    fn identity_and_relation_lines_are_not_judged_by_two_lanes() {
+        let states = checks("(x+1)(x-1)\nx^2-1=0");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Unsupported(crate::math::StepError::MixedForms)));
     }
 
     #[test]
