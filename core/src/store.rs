@@ -101,7 +101,12 @@ pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>)>> {
     for e in fs::read_dir(dir)?.flatten() {
         let path = e.path();
         let file_name = e.file_name();
-        let Some(name) = file_name.to_str() else { continue };
+        // A name that is not valid UTF-8 still gets the lossy test main
+        // gave it, so an unreadable note is set aside below, never skipped.
+        let name = match file_name.to_str() {
+            Some(s) => std::borrow::Cow::Borrowed(s),
+            None => file_name.to_string_lossy(),
+        };
         if name.starts_with("note-") && name.ends_with(".bin") {
             match read_note(&path) {
                 Some(n) => notes.push(n),
@@ -631,5 +636,29 @@ mod tests {
         let mut want = vec![VERSION];
         want.extend(postcard::to_stdvec(&n.tidy()).unwrap());
         assert_eq!(got, want);
+    }
+
+    /// A note file whose name is not valid UTF-8 is matched by its lossy
+    /// name and, unreadable, set aside with its bytes intact — never
+    /// skipped forever (main's behaviour). Filesystems that refuse such
+    /// names outright (APFS) end the test at creation instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_note_name_is_set_aside() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("smartnotes-nonutf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(OsStr::from_bytes(b"note-\xff.bin"));
+        if fs::write(&path, b"garbage").is_err() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let aside = path.with_extension("unreadable");
+        assert!(load(&dir).unwrap().is_none(), "nothing readable was loaded");
+        assert!(!path.exists(), "the unreadable file is set aside, not left in place");
+        assert_eq!(fs::read(&aside).unwrap(), b"garbage");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -33,3 +33,8 @@ wgpu = { version = "31", default-features = false, features = ["vulkan"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 wgpu = { version = "31", default-features = false, features = ["vulkan"] }
+
+# Any other target keeps the backends main enabled, so it gets a renderer
+# instead of compiling with none.
+[target.'cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux", target_os = "android")))'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["metal", "vulkan", "dx12"] }
