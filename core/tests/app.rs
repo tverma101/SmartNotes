@@ -33,8 +33,23 @@ impl Desk {
     fn wait(&mut self, s: f64) {
         let end = self.t + s;
         while self.t < end {
-            self.t += 1.0 / 60.0;
+            self.t = (self.t + 1.0 / 60.0).min(end);
             self.app.frame(self.t);
+            // Once settled, nothing changes until the next timed event the
+            // app itself reports, so jump straight to it (or to the end)
+            // instead of drawing idle frames nobody looks at. Animations
+            // still step frame by frame while `wake` says they are moving.
+            match self.app.wake() {
+                None => {
+                    self.t = end;
+                    self.app.frame(self.t);
+                }
+                Some(when) if when > self.t => {
+                    self.t = when.min(end);
+                    self.app.frame(self.t);
+                }
+                _ => {}
+            }
         }
     }
     fn send(&mut self, id: i32, kind: Kind, phase: Phase, x: f32, y: f32) {
