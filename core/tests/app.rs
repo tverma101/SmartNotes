@@ -2382,6 +2382,120 @@ fn framing_existing_ink_checks_it_after_the_pause_and_after_redo() {
 }
 
 #[test]
+fn finding_questions_checks_the_ink_they_adopt() {
+    use smartnotes::reader::Read;
+
+    let mut d = Desk::new();
+    d.app.reader_available();
+    d.app.tap(Hit::Set(smartnotes::settings::Set::Find));
+    d.app.pages_ready(smartnotes::demo::BUILT_IN, 1, "");
+    // Handwriting with no box around it is not read yet.
+    for y in [260.0, 350.0, 440.0, 530.0, 620.0, 710.0, 800.0, 890.0, 980.0, 1070.0, 1160.0, 1250.0] {
+        let (a, b) = (screen(&d, 300.0, y), screen(&d, 420.0, y + 8.0));
+        d.path(Kind::Pen, &[a, b]);
+    }
+    d.wait(2.0);
+    assert!(d.app.take_reader_batch().is_none(), "unboxed ink is not read");
+
+    d.app.tap(Hit::FindQuestions);
+    d.wait(2.0);
+    let adopted: Vec<usize> = {
+        let n = d.app.note().unwrap();
+        n.alive().filter(|&q| !n.lines(q).is_empty()).collect()
+    };
+    assert!(!adopted.is_empty(), "the found boxes adopt some of the ink");
+
+    // The adopted ink is read once the pause settles, question by question.
+    let mut batches = 0;
+    while let Some(batch) = d.app.take_reader_batch() {
+        batches += 1;
+        assert!(!batch.lines.is_empty() && batch.lines.iter().all(Option::is_some), "adopted lines reach the reader");
+        let reads = vec![Read::sure("x=4"); batch.lines.len()];
+        assert!(d.app.finish_reader_batch(batch.id, reads));
+    }
+    assert!(batches >= 1, "adopted ink is checked, not primed as seen");
+    let n = d.app.note().unwrap();
+    for q in adopted {
+        assert!(n.line_states.contains_key(&q), "the adopted question {q} was checked");
+    }
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn boxing_around_a_checked_question_keeps_its_marks_on_its_ink() {
+    use smartnotes::reader::Read;
+
+    let mut d = Desk::new();
+    d.app.reader_available();
+    d.app.tap(Hit::Set(smartnotes::settings::Set::Find));
+    d.app.pages_ready(smartnotes::demo::BUILT_IN, 1, "");
+    d.app.tool = Tool::Question;
+    let (a, b) = (screen(&d, 300.0, 1000.0), screen(&d, 800.0, 1250.0));
+    d.drag(Kind::Pen, a, b);
+    d.app.tool = Tool::Pen;
+    let (s1, s2) = (screen(&d, 400.0, 1060.0), screen(&d, 520.0, 1072.0));
+    d.path(Kind::Pen, &[s1, s2]);
+    let (s3, s4) = (screen(&d, 400.0, 1130.0), screen(&d, 520.0, 1142.0));
+    d.path(Kind::Pen, &[s3, s4]);
+    d.wait(2.0);
+    let batch = d.app.take_reader_batch().expect("the boxed question is read");
+    assert!(d.app.finish_reader_batch(batch.id, vec![Read::sure("2x=8"), Read::sure("x=4")]));
+    let stroke_item = {
+        let n = d.app.note().unwrap();
+        assert_eq!(n.lines(0)[1].state, State::Right);
+        n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke")
+    };
+
+    // Boxing the printed questions reorders the boxes; the checked
+    // question keeps its marks, now under its new number.
+    d.app.tap(Hit::FindQuestions);
+    d.wait(2.0);
+    let n = d.app.note().unwrap();
+    let moved = n.items[stroke_item].question.expect("the stroke stays boxed");
+    assert_eq!(n.lines(moved)[1].state, State::Right, "marks follow the ink");
+    assert!(n.line_states.contains_key(&moved), "verdicts survive the reorder");
+    assert!(d.app.take_reader_batch().is_none(), "unchanged ink is not reread");
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_batch_out_over_a_boxing_reorder_still_lands_on_its_ink() {
+    use smartnotes::reader::Read;
+
+    let mut d = Desk::new();
+    d.app.reader_available();
+    d.app.tap(Hit::Set(smartnotes::settings::Set::Find));
+    d.app.pages_ready(smartnotes::demo::BUILT_IN, 1, "");
+    d.app.tool = Tool::Question;
+    let (a, b) = (screen(&d, 300.0, 1000.0), screen(&d, 800.0, 1250.0));
+    d.drag(Kind::Pen, a, b);
+    d.app.tool = Tool::Pen;
+    let (s1, s2) = (screen(&d, 400.0, 1060.0), screen(&d, 520.0, 1072.0));
+    d.path(Kind::Pen, &[s1, s2]);
+    let (s3, s4) = (screen(&d, 400.0, 1130.0), screen(&d, 520.0, 1142.0));
+    d.path(Kind::Pen, &[s3, s4]);
+    d.wait(2.0);
+    let batch = d.app.take_reader_batch().expect("the boxed question is read");
+    let stroke_item = {
+        let n = d.app.note().unwrap();
+        n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke")
+    };
+
+    // Boxing the printed questions renumbers the manual box while its
+    // batch is still out. The reply belongs to the ink, not the number
+    // the box had when the batch left.
+    d.app.tap(Hit::FindQuestions);
+    assert!(d.app.finish_reader_batch(batch.id, vec![Read::sure("2x=8"), Read::sure("x=4")]), "the reply lands on its ink");
+    let n = d.app.note().unwrap();
+    let moved = n.items[stroke_item].question.expect("the stroke stays boxed");
+    assert_eq!(n.lines(moved)[1].state, State::Right);
+    d.wait(3.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn frames_grow_and_push_the_next_one_down() {
     let mut d = Desk::new();
     d.app.tool = Tool::Question;
@@ -6044,6 +6158,37 @@ fn a_pen_pause_checks_a_wrong_live_step() {
 }
 
 #[test]
+fn redoing_a_checked_stroke_checks_it_again() {
+    use smartnotes::reader::Read;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let batch = d.app.take_reader_batch().expect("the settled line is read");
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")],
+    ));
+    assert!(matches!(d.app.note().unwrap().line_states[&0][2], LineState::Wrong { .. }));
+
+    d.app.undo();
+    assert!(d.app.note().unwrap().line_states.is_empty());
+    d.app.redo();
+    assert!(d.app.note().unwrap().line_states.is_empty(), "marks wait for the recheck");
+
+    // The redone stroke is the same ink it was, but its marks were cleared
+    // with the undo, so the pause must schedule it again.
+    d.wait(0.5);
+    let batch = d.app.take_reader_batch().expect("the redone stroke is read again");
+    assert_eq!(batch.lines.len(), 3);
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")],
+    ));
+    assert!(matches!(d.app.note().unwrap().line_states[&0][2], LineState::Wrong { .. }));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn leaving_a_live_note_clears_its_marks() {
     use smartnotes::reader::{Fixture, Read};
     let mut d = live_desk();
@@ -6849,6 +6994,44 @@ fn worksheet_questions_keep_their_own_scopes_through_batches() {
     assert_eq!(d.app.question_check(0), CheckState::Proven, "the first question is untouched");
     assert_eq!(n.line_states[&0][1], LineState::Stats);
     assert!(!n.completed(1));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn editing_one_question_keeps_an_unchanged_siblings_marks() {
+    use smartnotes::reader::Read;
+    let mut d = two_question_live_desk();
+    draw_line(&mut d, 200.0);
+    draw_line(&mut d, 480.0);
+    for _ in 0..2 {
+        let batch = d.app.take_reader_batch().expect("each settled question is read");
+        assert!(d.app.finish_reader_batch(
+            batch.id,
+            vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+        ));
+    }
+    let sibling = d.app.note().unwrap().line_states[&1].clone();
+    assert_eq!(sibling[2], LineState::Proven);
+
+    // A new line in the first question clears only its own marks.
+    draw_line(&mut d, 232.0);
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states.get(&1), Some(&sibling), "the unchanged sibling keeps its verdicts");
+    assert_eq!(d.app.question_check(1), CheckState::Proven);
+    assert_eq!(n.line_states.get(&0), None, "the edited question waits to be read again");
+
+    let batch = d.app.take_reader_batch().expect("the edited question is read again");
+    assert_eq!(batch.lines.len(), 4);
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5"), Read::sure("x=4")],
+    ));
+    let n = d.app.note().unwrap();
+    assert!(matches!(n.line_states[&0][2], LineState::Wrong { .. }));
+    assert_eq!(n.line_states[&0][3], LineState::Recovered);
+    assert_eq!(n.line_states.get(&1), Some(&sibling), "the sibling was never disturbed");
+    assert!(d.app.take_reader_batch().is_none(), "the settled sibling is not reread");
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
 }

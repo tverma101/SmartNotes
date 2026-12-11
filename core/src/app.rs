@@ -1069,6 +1069,55 @@ pub(crate) fn check_state(note: &Note, q: usize, reader_seen: bool) -> CheckStat
     }
 }
 
+/// Drops verdicts whose ink is no longer exactly as it was when they were
+/// made. An unchanged sibling keeps its marks; the edited question waits
+/// for the scheduler to read its live ink again.
+fn prune_verdicts(n: &mut Note) -> Vec<usize> {
+    if n.line_sigs.is_empty() {
+        n.line_states.clear();
+        n.line_texts.clear();
+        return Vec::new();
+    }
+    let had: Vec<usize> = n.line_sigs.keys().copied().collect();
+    let keep: Vec<usize> = n
+        .line_sigs
+        .iter()
+        .filter(|(&q, sig)| {
+            n.questions.get(q).is_some_and(|question| question.alive) && &crate::read::signature(n, q) == *sig
+        })
+        .map(|(&q, _)| q)
+        .collect();
+    n.line_states.retain(|q, _| keep.contains(q));
+    n.line_texts.retain(|q, _| keep.contains(q));
+    n.line_sigs.retain(|q, _| keep.contains(q));
+    had.into_iter().filter(|q| !keep.contains(q)).collect()
+}
+
+/// Points queued and in-flight reader jobs at the box now holding the ink
+/// they were taken for, matched by stamp and the job line's bounds. A job
+/// whose ink moved with the boxing stays honest; one whose ink changed is
+/// left for the stamp checks to drop.
+fn retarget_jobs(queue: &mut std::collections::VecDeque<crate::read::Job>, flight: &mut Option<ReaderFlight>, note: &Note) {
+    let retarget = |job: &mut crate::read::Job| {
+        if note.id != job.note {
+            return;
+        }
+        for q in note.alive() {
+            let sig = crate::read::signature(note, q);
+            if sig.0 == job.stamp && sig.1.contains(&(job.top, job.bottom, job.left, job.right)) {
+                job.question = q;
+                return;
+            }
+        }
+    };
+    for job in queue.iter_mut() {
+        retarget(job);
+    }
+    if let Some(job) = flight.as_mut().and_then(|f| f.job.as_mut()) {
+        retarget(job);
+    }
+}
+
 impl App {
     /// With sample notes and nothing saved.
     pub fn new(w: f32, h: f32, density: f32) -> Self {
@@ -1307,6 +1356,7 @@ impl App {
         if let Screen::Note(i) = self.screen {
             self.notes[i].line_states.clear();
             self.notes[i].line_texts.clear();
+            self.notes[i].line_sigs.clear();
         }
         self.stop_typing(true);
         self.stop_recording();
@@ -1527,7 +1577,9 @@ impl App {
         if !question.alive || question.script.is_some() || note.lines(job.question).len() != states.len() || crate::read::stamp(note, job.question) != job.stamp {
             return false;
         }
+        let sig = crate::read::signature(note, job.question);
         self.notes[i].line_states.insert(job.question, states);
+        self.notes[i].line_sigs.insert(job.question, sig);
         self.notes[i].line_texts.remove(&job.question);
         self.live_tip = None;
         self.ink_stale = true;
@@ -1535,19 +1587,55 @@ impl App {
         true
     }
 
-    /// Drops waiting reader work. A batch already out keeps its id until its
-    /// reply lands, so only one batch is ever outstanding; the reply finds
-    /// its job gone and is dropped. On an edit the dropped jobs' lines
-    /// become eligible again, since the scheduler already marked them seen.
-    /// On navigation the next open schedules a fresh check.
+    /// Drops waiting reader work whose ink is no longer on screen. A batch
+    /// already out keeps its id until its reply lands, so only one batch is
+    /// ever outstanding; a dropped job's lines become eligible again, since
+    /// the scheduler already marked them seen. Work for ink that is still
+    /// exactly as it was stays queued or in flight, so editing one question
+    /// never strands or rereads a settled sibling. On navigation the next
+    /// open schedules a fresh check.
     fn invalidate_reader(&mut self, retry: bool) {
-        for job in self.reader_queue.drain(..) {
-            if retry {
+        if !retry {
+            self.reader_queue.clear();
+            if let Some(flight) = &mut self.reader_flight {
+                flight.job = None;
+            }
+            return;
+        }
+        let redo: Vec<(crate::model::Id, usize)> = {
+            let current = self.note();
+            let mut redo = Vec::new();
+            let consider = |job: &crate::read::Job, redo: &mut Vec<(crate::model::Id, usize)>| {
+                let stale = current.is_none_or(|n| {
+                    n.id != job.note
+                        || !n.questions.get(job.question).is_some_and(|q| q.alive && q.script.is_none())
+                        || crate::read::stamp(n, job.question) != job.stamp
+                });
+                if stale {
+                    redo.push((job.note, job.question));
+                }
+            };
+            for job in &self.reader_queue {
+                consider(job, &mut redo);
+            }
+            if let Some(job) = self.reader_flight.as_ref().and_then(|f| f.job.as_ref()) {
+                consider(job, &mut redo);
+            }
+            redo
+        };
+        let mut at = 0;
+        while at < self.reader_queue.len() {
+            let job = &self.reader_queue[at];
+            if redo.contains(&(job.note, job.question)) {
+                let job = self.reader_queue.remove(at).expect("queued job");
                 self.read.retry_question(&job);
+            } else {
+                at += 1;
             }
         }
         if let Some(flight) = &mut self.reader_flight {
-            if let Some(job) = flight.job.take().filter(|_| retry) {
+            if flight.job.as_ref().is_some_and(|job| redo.contains(&(job.note, job.question))) {
+                let job = flight.job.take().expect("the batch in flight");
                 self.read.retry_question(&job);
             }
         }
@@ -3097,6 +3185,12 @@ impl App {
     /// The caller tells the writer, instead of leaving the page unlaid in
     /// silence.
     fn box_questions(&mut self, i: usize, from: usize) -> (usize, bool) {
+        // Boxing renumbers the questions, so remember each box's ink first:
+        // verdicts and seen lines follow their ink to the new numbers, and
+        // boxes holding newly adopted ink start unseen instead of primed.
+        let before: Vec<Option<crate::read::Sig>> = (0..self.notes[i].questions.len())
+            .map(|q| self.notes[i].questions[q].alive.then(|| crate::read::signature(&self.notes[i], q)))
+            .collect();
         let mut made = 0;
         let mut unlaid = false;
         let mut k = from;
@@ -3128,8 +3222,14 @@ impl App {
                 k += 1;
             }
         }
-        if made > 0 && self.screen == Screen::Note(i) {
-            self.focus = None;
+        if made > 0 {
+            self.notes[i].remap_verdicts(&before);
+            let note = &self.notes[i];
+            self.read.remap(note, &before);
+            retarget_jobs(&mut self.reader_queue, &mut self.reader_flight, note);
+            if self.screen == Screen::Note(i) {
+                self.focus = None;
+            }
         }
         (made, unlaid)
     }
@@ -3301,8 +3401,10 @@ impl App {
         self.ink_stale = true;
         self.dirty = true;
         if let Screen::Note(i) = self.screen {
-            self.notes[i].line_states.clear();
-            self.notes[i].line_texts.clear();
+            let dropped = prune_verdicts(&mut self.notes[i]);
+            for q in dropped {
+                self.read.invalidate_question(self.notes[i].id, q);
+            }
         }
         self.live_tip = None;
         self.invalidate_reader(true);

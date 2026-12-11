@@ -944,8 +944,8 @@ and not the second because the solution `-3` was lost.
 
 In an open note the app reads only grouped pen ink in a question, after the pen
 pauses. Its states use the same table and colours above; they live with the open
-note, are never saved, and are cleared by an edit, an ink undo/redo or leaving
-the note. Opening a note with a reader available schedules a fresh check of
+note, are never saved, and an edit clears only the edited question's, never an
+unchanged sibling's; leaving the note clears them all. Opening a note with a reader available schedules a fresh check of
 its handwritten questions. Undoing a worksheet's done mark keeps the marks.
 A reply for different ink is dropped. No reader means no handwriting marks, and
 typed text, pictures and worksheet print never enter the reader. A live

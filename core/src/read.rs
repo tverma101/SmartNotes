@@ -5,7 +5,7 @@
 //! version produces one job. No reader, network or persistent result lives
 //! here.
 
-use crate::model::{Id, Note};
+use crate::model::{Id, Line, Note};
 use std::collections::{HashMap, HashSet};
 
 /// A line ready to be read. The fingerprint identifies the exact ink.
@@ -25,12 +25,29 @@ pub struct Job {
 
 /// The exact line set a reader would see for a question.
 pub fn stamp(note: &Note, q: usize) -> u64 {
+    stamp_of(&note.lines(q))
+}
+
+fn stamp_of(lines: &[Line]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325;
-    for line in note.lines(q) {
+    for line in lines {
         h ^= line.fingerprint;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+/// The exact identity of a question's ink: its stamp and where each line
+/// sits. Two questions keep the same verdicts only while both still match,
+/// so a renumbered box can be recognised by its ink rather than its index.
+pub(crate) type Sig = (u64, Vec<(f32, f32, f32, f32)>);
+
+pub(crate) fn signature(note: &Note, q: usize) -> Sig {
+    sig_of(&note.lines(q))
+}
+
+fn sig_of(lines: &[Line]) -> Sig {
+    (stamp_of(lines), lines.iter().map(|l| (l.top, l.bottom, l.left, l.right)).collect())
 }
 
 pub struct Scheduler {
@@ -38,6 +55,10 @@ pub struct Scheduler {
     due: Option<(Id, f64)>,
     open: Option<Id>,
     seen: HashMap<(Id, usize), HashSet<u64>>,
+    /// The ink each question was last primed or emitted for. An edit makes
+    /// the live signature differ, which is how an undo excursion that
+    /// returns to the same ink still schedules a fresh read.
+    emitted: HashMap<(Id, usize), Sig>,
     jobs: Vec<Job>,
 }
 
@@ -49,7 +70,7 @@ impl Default for Scheduler {
 
 impl Scheduler {
     pub fn new() -> Self {
-        Scheduler { pause: 0.8, due: None, open: None, seen: HashMap::new(), jobs: Vec::new() }
+        Scheduler { pause: 0.8, due: None, open: None, seen: HashMap::new(), emitted: HashMap::new(), jobs: Vec::new() }
     }
 
     /// How long the pen must rest before a line is read.
@@ -72,6 +93,7 @@ impl Scheduler {
         self.open = Some(note.id);
         self.jobs.clear();
         self.seen.retain(|(id, _), _| *id != note.id);
+        self.emitted.retain(|(id, _), _| *id != note.id);
         let mut has_ink = false;
         for item in note.live_items().filter(|item| item.is_writing()) {
             if let Some(q) = item.question.filter(|&q| note.questions.get(q).is_some_and(|question| question.alive && question.script.is_none())) {
@@ -96,6 +118,21 @@ impl Scheduler {
             self.jobs.clear();
         }
         self.cancel_stale(n);
+        // A question whose ink moved forgets the fingerprints that are no
+        // longer on the page, so an undo excursion cannot strand a later
+        // redo on a fingerprint scheduled before the excursion. Lines that
+        // never moved stay seen, and unchanged siblings are untouched. The
+        // app also invalidates questions whose verdicts it dropped.
+        for q in n.alive() {
+            let key = (n.id, q);
+            let lines = n.lines(q);
+            if !self.emitted.get(&key).is_some_and(|e| *e == sig_of(&lines)) {
+                let current: HashSet<u64> = lines.iter().map(|l| l.fingerprint).collect();
+                self.seen.entry(key).or_default().retain(|fp| current.contains(fp));
+            } else {
+                self.seen.entry(key).or_default();
+            }
+        }
         self.due = Some((n.id, now + self.pause));
     }
 
@@ -120,9 +157,10 @@ impl Scheduler {
         self.due = None;
         for q in n.alive() {
             let key = (n.id, q);
+            let lines = n.lines(q);
+            let sig = sig_of(&lines);
             let seen = self.seen.entry(key).or_default();
-            let stamp = stamp(n, q);
-            for line in n.lines(q) {
+            for line in &lines {
                 if seen.insert(line.fingerprint) {
                     self.jobs.push(Job {
                         note: n.id,
@@ -132,11 +170,19 @@ impl Scheduler {
                         left: line.left,
                         right: line.right,
                         fingerprint: line.fingerprint,
-                        stamp,
+                        stamp: sig.0,
                     });
                 }
             }
+            self.emitted.insert(key, sig);
         }
+    }
+
+    /// The question's verdicts were dropped because its ink changed: forget
+    /// its seen lines entirely so the pause re-reads the whole question.
+    pub(crate) fn invalidate_question(&mut self, note: Id, question: usize) {
+        self.seen.entry((note, question)).or_default().clear();
+        self.emitted.remove(&(note, question));
     }
 
     pub(crate) fn retry_question(&mut self, job: &Job) {
@@ -148,12 +194,52 @@ impl Scheduler {
     /// A newly framed question may already contain ink that was outside it.
     pub(crate) fn reframe(&mut self, note: Id, question: usize) {
         self.seen.entry((note, question)).or_default().clear();
+        self.emitted.remove(&(note, question));
+    }
+
+    /// Boxing can renumber every question. Carry each seen set to the box
+    /// now holding the same ink, and start boxes whose ink is new with
+    /// nothing seen, so their adopted writing is read instead of primed.
+    pub(crate) fn remap(&mut self, note: &Note, before: &[Option<Sig>]) {
+        let after: Vec<Option<Sig>> = (0..note.questions.len())
+            .map(|q| note.questions[q].alive.then(|| signature(note, q)))
+            .collect();
+        let mut used = vec![false; before.len()];
+        let mut seen: HashMap<(Id, usize), HashSet<u64>> = HashMap::new();
+        let mut emitted: HashMap<(Id, usize), Sig> = HashMap::new();
+        for (new_q, sig) in after.iter().enumerate() {
+            let Some(sig) = sig else { continue };
+            let old = before.iter().enumerate().find(|(old_q, b)| !used[*old_q] && b.as_ref() == Some(sig)).map(|(old_q, _)| old_q);
+            match old {
+                Some(old_q) => {
+                    used[old_q] = true;
+                    if let Some(s) = self.seen.remove(&(note.id, old_q)) {
+                        seen.insert((note.id, new_q), s);
+                    }
+                    if let Some(e) = self.emitted.remove(&(note.id, old_q)) {
+                        emitted.insert((note.id, new_q), e);
+                    }
+                }
+                None => {
+                    seen.insert((note.id, new_q), HashSet::new());
+                }
+            }
+        }
+        self.seen.retain(|(id, _), _| *id != note.id);
+        self.emitted.retain(|(id, _), _| *id != note.id);
+        self.seen.extend(seen);
+        self.emitted.extend(emitted);
     }
 
     /// Existing ink is context, not a new edit: seed it without reading it.
     fn prime(&mut self, n: &Note) {
         for q in n.alive() {
-            self.seen.entry((n.id, q)).or_insert_with(|| n.lines(q).iter().map(|l| l.fingerprint).collect());
+            let key = (n.id, q);
+            if let std::collections::hash_map::Entry::Vacant(e) = self.seen.entry(key) {
+                let lines = n.lines(q);
+                e.insert(lines.iter().map(|l| l.fingerprint).collect());
+                self.emitted.insert(key, sig_of(&lines));
+            }
         }
     }
 
@@ -248,6 +334,55 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_ne!(jobs[0].fingerprint, old);
         assert_eq!(jobs[0].fingerprint, n.lines(0)[0].fingerprint);
+    }
+
+    #[test]
+    fn undo_and_redo_back_to_the_same_ink_emits_again() {
+        let mut n = blank();
+        let mut s = Scheduler::new();
+        s.set_pause(0.2);
+        s.frame(Some(&n), 0.0);
+        move_ink(&mut n, 10.0);
+        s.ink_changed(Some(&n), 0.1);
+        s.frame(Some(&n), 0.35);
+        let first = s.take();
+        assert_eq!(first.len(), 1);
+        let fingerprint = first[0].fingerprint;
+        // Undo takes the ink back to a state that was seen before; redo
+        // restores the checked ink exactly. Neither may be treated as
+        // already read just because its fingerprint was scheduled once.
+        move_ink(&mut n, -10.0);
+        s.ink_changed(Some(&n), 0.4);
+        s.frame(Some(&n), 0.65);
+        let _ = s.take();
+        move_ink(&mut n, 10.0);
+        s.ink_changed(Some(&n), 0.7);
+        s.frame(Some(&n), 0.95);
+        let jobs = s.take();
+        assert_eq!(jobs.len(), 1, "the redone ink is scheduled again");
+        assert_eq!(jobs[0].fingerprint, fingerprint);
+    }
+
+    #[test]
+    fn an_edit_emits_only_the_changed_question() {
+        let mut n = blank();
+        n.questions.push(Question { frame: rect(20.0, 300.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false });
+        let mut second = stroke(40.0, 350.0);
+        second.question = Some(1);
+        n.items.push(second);
+        let mut s = Scheduler::new();
+        s.set_pause(0.2);
+        s.frame(Some(&n), 0.0);
+        let Body::Ink { points, .. } = &mut n.items[1].body else { panic!("ink") };
+        for p in points {
+            p.x += 10.0;
+        }
+        n.items[1].bounds.x += 10.0;
+        s.ink_changed(Some(&n), 0.1);
+        s.frame(Some(&n), 0.35);
+        let jobs = s.take();
+        assert_eq!(jobs.len(), 1, "the settled sibling is not reread");
+        assert_eq!(jobs[0].question, 1);
     }
 
     #[test]
