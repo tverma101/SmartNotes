@@ -3201,8 +3201,10 @@ impl App {
     /// retires any reply still in flight for the old provider.
     pub fn apply_explainer_settings(&mut self, settings: ExplainerSettings) {
         self.explainer = settings;
-        self.explainer_gen += 1;
-        self.explain_cache.clear();
+        // The applied settings replace the old ones in fact, not only in
+        // the copy: cached words, a shown explanation or consent card,
+        // and any queued or in-flight request for the old provider go.
+        self.revoke_explainer_cache();
         self.explain_endpoint = None;
         self.explain_model = None;
         self.explain_key.clear();
@@ -3212,12 +3214,17 @@ impl App {
         self.dirty = true;
     }
 
-    /// Turning online explaining off in fact: forget every cached answer
-    /// and retire any reply still in flight, so removing the key, changing
-    /// the destination or revoking consent leaves nothing behind to show.
+    /// Turning online explaining off in fact: forget every cached answer,
+    /// take down anything on screen, and retire the flight and any queued
+    /// request, so removing the key, changing the destination or revoking
+    /// consent leaves nothing behind to show and nothing still to send.
+    /// A reply the shell already took can still land, but with no flight
+    /// left it is dropped without touching a newer tip.
     fn revoke_explainer_cache(&mut self) {
         self.explain_cache.clear();
         self.explainer_gen += 1;
+        self.explain_flight = None;
+        self.explain_request = None;
         if let Some(tip) = &mut self.live_tip {
             tip.explain = None;
         }
@@ -3613,16 +3620,18 @@ impl App {
             }
             app.dirty = true;
         };
-        if flight.generation != self.explainer_gen {
-            clear(self);
-            return false;
-        }
         let waiting = matches!(
             &self.live_tip,
             Some(tip) if tip.q == flight.q && tip.line == flight.line
                 && matches!(&tip.explain, Some(ExplainUi::Waiting { fingerprint, .. }) if *fingerprint == flight.fingerprint)
         );
         if !waiting {
+            // The tip has moved on (or a newer one is up): this reply is
+            // stale and must not clear what replaced it.
+            return false;
+        }
+        if flight.generation != self.explainer_gen {
+            clear(self);
             return false;
         }
         let Some(i) = self.notes.iter().position(|n| n.id == flight.note) else {

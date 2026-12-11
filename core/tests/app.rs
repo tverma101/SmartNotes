@@ -6402,15 +6402,22 @@ impl ExplainerSink for HttpSink {
 /// A live wrong step (2x+6=14, 2x=8, x=5) with the tip open and explainer
 /// settings pointed at the mock.
 fn explainer_desk(port: u16, key_saved: bool) -> Desk {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Read;
+    explainer_desk_reads(
+        port,
+        key_saved,
+        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")],
+    )
+}
+
+/// The same desk, but the reader's transcripts are the caller's: proven,
+/// grey and replaced steps are made by choosing different reads.
+fn explainer_desk_reads(port: u16, key_saved: bool, reads: &[smartnotes::reader::Read]) -> Desk {
+    use smartnotes::reader::Fixture;
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     let n = d.app.note().unwrap().clone();
-    let mut reader = Fixture::for_lines(
-        &n,
-        0,
-        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")],
-    );
+    let mut reader = Fixture::for_lines(&n, 0, reads);
     assert!(d.app.read_due(&mut reader));
     d.app.apply_explainer_settings(ExplainerSettings {
         base_url: format!("http://127.0.0.1:{port}"),
@@ -7016,5 +7023,241 @@ fn explainer_handoff_sweep_only_takes_exact_handoff_names() {
     for name in ["note-3.bin", "library.json", "explain-abc.json", "explain-.json", "explain-1.txt", "explain-1-result.txt", "my-explain-1.json"] {
         assert!(dirpath.join(name).exists(), "{name} is not a handoff file and stays");
     }
+    let _ = std::fs::remove_dir_all(&dirpath);
+}
+
+#[test]
+fn a_correct_or_grey_step_cannot_ask_for_an_online_explanation() {
+    use smartnotes::reader::Read;
+    // A step the checker proved (x=4 follows), and a step left grey by an
+    // unsure read above it. Neither may offer Explain at all: no button is
+    // drawn, and even a direct tap of the hit sends and shows nothing.
+    let cases: Vec<(Vec<Read>, CheckState)> = vec![
+        (
+            vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+            CheckState::Proven,
+        ),
+        (
+            vec![Read::sure("2x+6=14"), Read::unsure(), Read::sure("x=5")],
+            CheckState::Uncertain,
+        ),
+    ];
+    for (reads, verdict) in cases {
+        let (port, seen) = mock_explainer(vec![ok_answer("must never be asked for")]);
+        let mut d = explainer_desk_reads(port, true, &reads);
+        let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+        assert_eq!(d.app.line_check(0, 2), Some(verdict));
+        assert!(d.app.shown_live_tip().is_some(), "the local tip still opens");
+        assert_eq!(d.app.place(Hit::ExplainOnline), None, "no Explain button is drawn");
+        assert_eq!(d.app.shown_explanation(), None);
+
+        d.app.tap(Hit::ExplainOnline);
+        assert_eq!(d.app.explain_consent(), None, "no consent card for a step not proved wrong");
+        d.app.tap(Hit::ExplainSend);
+        d.app.pump_explainer(&sink);
+        assert!(!d.app.explain_waiting());
+        assert_eq!(d.app.shown_explanation(), None);
+        assert_eq!(d.app.shown_explanation_error(), None);
+        assert!(seen.lock().unwrap().is_empty(), "nothing sent for a correct or grey step");
+        assert!(sink.bodies.lock().unwrap().is_empty());
+        assert_eq!(d.app.line_check(0, 2), Some(verdict), "the verdict never moved");
+        d.wait(2.0);
+        assert_eq!(d.app.wake(), None, "idle afterwards");
+    }
+}
+
+#[test]
+fn a_replaced_transcript_takes_its_explanation_with_it() {
+    use smartnotes::reader::{Fixture, Read};
+    let (port, seen) = mock_explainer(vec![ok_answer("words for the wrong step")]);
+    let mut d = explainer_desk(port, true);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    assert!(ask_online(&mut d, &sink));
+    assert_eq!(d.app.shown_explanation(), Some("words for the wrong step"));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    // Close the tip, undo the third line and write it again, then read
+    // the box afresh: the third line now reads x=4, the step the checker
+    // proves. The old words belong to a step that is no longer on the
+    // page, cached or not.
+    tap_live_line(&mut d, 0, 2);
+    assert_eq!(d.app.shown_explanation(), None, "closing the tip takes the words with it");
+    d.app.tap(Hit::Undo);
+    d.wait(0.3);
+    let pts = [
+        screen(&d, 80.0, 280.0),
+        screen(&d, 160.0, 276.0),
+        screen(&d, 240.0, 284.0),
+    ];
+    d.path(Kind::Pen, &pts);
+    assert_eq!(d.app.shown_explanation(), None, "the edit closes the old tip");
+    d.wait(0.3);
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.lines(0).len(), 3);
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+    );
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
+
+    tap_live_line(&mut d, 0, 2);
+    assert!(d.app.shown_live_tip().is_some());
+    assert_eq!(d.app.shown_explanation(), None, "replaced transcripts show no stale explanation");
+    assert_eq!(d.app.place(Hit::ExplainOnline), None);
+    d.app.tap(Hit::ExplainOnline);
+    assert_eq!(d.app.explain_consent(), None);
+    assert_eq!(d.app.shown_explanation(), None);
+    d.app.pump_explainer(&sink);
+    assert_eq!(seen.lock().unwrap().len(), 1, "no second call for the replaced step");
+    assert_eq!(sink.bodies.lock().unwrap().len(), 1);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn applying_explainer_settings_takes_the_shown_explanation_with_it() {
+    let (port, _seen) = mock_explainer(vec![ok_answer("words for the first provider")]);
+    let mut d = explainer_desk(port, true);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    assert!(ask_online(&mut d, &sink));
+    assert_eq!(d.app.shown_explanation(), Some("words for the first provider"));
+
+    // The shell applies different provider settings: the words the old
+    // provider wrote must not stay on screen as if they were current.
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://other.example.com".into(),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    assert_eq!(d.app.shown_explanation(), None, "the old provider's words go with its settings");
+    assert_eq!(d.app.explain_consent(), None, "no old consent card either");
+    assert!(!d.app.explain_waiting());
+
+    // Asking again starts from a fresh consent card for the new address,
+    // never from the cached words.
+    d.app.tap(Hit::ExplainOnline);
+    assert_eq!(d.app.shown_explanation(), None);
+    let (host, _preview) = d.app.explain_consent().expect("fresh consent for the new provider");
+    assert_eq!(host, "https://other.example.com/v1/chat/completions");
+    d.app.tap(Hit::ExplainCancel);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_queued_request_is_not_sent_after_the_key_is_removed() {
+    let (port, seen) = mock_explainer(vec![ok_answer("never sent")]);
+    let mut d = explainer_desk(port, true);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    d.app.tap(Hit::ExplainOnline);
+    assert!(d.app.explain_consent().is_some(), "consent shows first");
+    d.app.tap(Hit::ExplainSend);
+    assert!(d.app.explain_waiting(), "consented and queued, not yet handed over");
+
+    // Removing the key revokes online explaining before the shell pumps:
+    // the queued request must not reach the network at all.
+    d.app.tap(Hit::ExplainerRemoveKey);
+    d.app.pump_explainer(&sink);
+    assert!(seen.lock().unwrap().is_empty(), "a revoked queued request is never sent");
+    assert!(sink.bodies.lock().unwrap().is_empty());
+    assert!(!d.app.explain_waiting());
+    assert_eq!(d.app.shown_explanation(), None);
+
+    d.app.explainer_saved(true);
+    assert!(!d.app.explainer_settings().key_saved);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong), "the verdict never moved");
+    d.wait(3.0);
+    assert_eq!(d.app.wake(), None, "no flight deadline is left to wake for");
+}
+
+#[test]
+fn a_late_reply_does_not_wipe_a_newer_consent_card() {
+    let (port, _seen) = mock_explainer(vec![ok_answer("stale words")]);
+    let mut d = explainer_desk(port, true);
+    d.app.tap(Hit::ExplainOnline);
+    d.app.tap(Hit::ExplainSend);
+    assert!(d.app.explain_waiting(), "the first ask is in flight");
+
+    // Re-saving the same destination bumps the generation without
+    // revoking anything, so the flight survives. The user closes the
+    // tip, reopens it and asks again: a fresh consent card is up.
+    tap_live_line(&mut d, 0, 2);
+    tap_live_line(&mut d, 0, 2);
+    d.app.tap(Hit::ExplainOnline);
+    assert!(d.app.explain_consent().is_some(), "a fresh consent card");
+    d.app.tap(Hit::ExplainerSaveSettings);
+    d.app.explainer_saved(true);
+
+    let stale = ExplainerReply {
+        status: 200,
+        retry_after: None,
+        body: ok_answer("stale words").body,
+        transport: Transport::None,
+    };
+    assert!(!d.app.finish_explainer(1, stale));
+    assert!(d.app.explain_consent().is_some(), "the stale reply leaves the new card standing");
+    assert_eq!(d.app.shown_explanation(), None);
+}
+
+#[test]
+fn a_wrong_step_on_an_imported_worksheet_can_ask_online() {
+    use smartnotes::reader::{Fixture, Read};
+    let dirpath = folder("explainer-worksheet");
+    std::fs::create_dir_all(&dirpath).unwrap();
+    let sheet = smartnotes::print::page(
+        &[
+            smartnotes::print::print(65., 200., 24., "1. Solve 2x + 6 = 14"),
+            smartnotes::print::print(65., 430., 24., "2. Solve x + 1 = 5"),
+        ],
+        &[],
+    );
+    let mut d = import_generated(&dirpath, 1000, &sheet, true);
+    d.wait(0.5);
+    d.app.set_read_pause(0.1);
+    let q = d.app.note().unwrap().alive().next().expect("a boxed question");
+    assert!(d.app.note().unwrap().worksheet(), "a real imported worksheet");
+    let f = d.app.note().unwrap().questions[q].frame;
+    for k in [0.3f32, 0.5, 0.7] {
+        let y = f.y + f.h * k;
+        let pts = [
+            screen(&d, f.x + 30.0, y),
+            screen(&d, f.x + 95.0, y - 4.0),
+            screen(&d, f.x + 160.0, y + 4.0),
+        ];
+        d.path(Kind::Pen, &pts);
+    }
+    d.wait(0.3);
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.lines(q).len(), 3, "three written lines in the box");
+    let mut reader = Fixture::for_lines(
+        &n,
+        q,
+        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")],
+    );
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.line_check(q, 2), Some(CheckState::Wrong));
+
+    let (port, seen) = mock_explainer(vec![ok_answer("Because 2x=8 gives x=4, not 5.")]);
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: format!("http://127.0.0.1:{port}"),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    tap_live_line(&mut d, q, 2);
+    assert!(d.app.shown_live_tip().is_some());
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    assert!(ask_online(&mut d, &sink));
+    assert_eq!(
+        d.app.shown_explanation(),
+        Some("Because 2x=8 gives x=4, not 5.")
+    );
+    assert_eq!(d.app.line_check(q, 2), Some(CheckState::Wrong));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "idle after the worksheet explanation");
     let _ = std::fs::remove_dir_all(&dirpath);
 }
