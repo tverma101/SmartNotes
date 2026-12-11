@@ -308,6 +308,9 @@ pub struct Note {
     /// Reader results for the open note, per question. Never saved.
     #[serde(skip)]
     pub line_states: HashMap<usize, Vec<LineState>>,
+    /// Confident transcript lines behind the reader results. Never saved.
+    #[serde(skip)]
+    pub line_texts: HashMap<usize, Vec<String>>,
 }
 
 pub fn page_at(y: f32) -> usize {
@@ -619,6 +622,7 @@ impl Note {
         let mut n = self.clone();
         n.items.retain(|i| i.alive);
         n.line_states.clear();
+        n.line_texts.clear();
         n
     }
 
