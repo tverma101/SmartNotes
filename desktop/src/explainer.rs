@@ -3,10 +3,14 @@
 //! One worker thread performs the bounded HTTPS call off the UI thread and
 //! brings the reply bytes back; core built the request and parses the reply.
 //! The API key comes from SMARTNOTES_EXPLAIN_KEY or, on macOS, the login
-//! keychain (generic password, service "SmartNotes explainer"). It is never
-//! written to a note file or a backup. The provider address and model sit in
-//! a small settings file beside the notes folder, outside it, so a backup of
-//! the notes never carries them either.
+//! keychain through the Security framework API (generic password, service
+//! "SmartNotes explainer") — never through a child process, so the key is
+//! never in any process arguments. An environment key is never persisted
+//! or removed by a save; it follows whatever provider address is
+//! configured. The key is never written to a note file or a backup. The
+//! provider address and model sit in a small settings file beside the
+//! notes folder, outside it, so a backup of the notes never carries them
+//! either.
 
 use smartnotes::app::ExplainerSave;
 use smartnotes::explainer::{
@@ -34,6 +38,7 @@ impl ExplainerSink for Explainer {
 pub(crate) fn start(proxy: EventLoopProxy<Event>) -> Explainer {
     let (tx, rx) = sync_channel::<ExplainerRequest>(1);
     std::thread::spawn(move || {
+        let store = platform_store();
         // One client for the worker's life, rebuilt only if the call budget
         // itself changes (core sends one budget, so in practice never).
         // Building an agent per request would throw the connection pool and
@@ -50,7 +55,7 @@ pub(crate) fn start(proxy: EventLoopProxy<Event>) -> Explainer {
                     agent
                 }
             };
-            let reply = perform_on(&agent, &request, resolve_key().as_deref());
+            let reply = perform_on(&agent, &request, resolve_key(&*store).as_deref());
             let _ = proxy.send_event(Event::ExplainDone(request.id, reply));
         }
     });
@@ -160,15 +165,51 @@ fn parse_retry_after(headers: &ureq::http::HeaderMap) -> Option<u64> {
         .map(|seconds| seconds.min(2))
 }
 
-/// The key for the next call: the environment wins, then the macOS keychain.
-fn resolve_key() -> Option<String> {
-    if let Ok(key) = std::env::var("SMARTNOTES_EXPLAIN_KEY") {
-        let key = key.trim();
-        if !key.is_empty() {
-            return Some(key.to_string());
+/// Where a saved key lives. On macOS this is the login keychain through
+/// the Security framework API, in-process: no child process ever carries
+/// the key in its arguments or environment. Tests use a fake store and
+/// never touch the real keychain.
+trait KeyStore {
+    fn find(&self) -> Option<String>;
+    fn store(&self, key: &str) -> bool;
+    fn delete(&self) -> bool;
+}
+
+#[cfg(target_os = "macos")]
+struct FrameworkKeychain {
+    service: String,
+    account: String,
+}
+
+#[cfg(target_os = "macos")]
+impl KeyStore for FrameworkKeychain {
+    fn find(&self) -> Option<String> {
+        use security_framework::passwords::get_generic_password;
+        match get_generic_password(&self.service, &self.account) {
+            Ok(bytes) => {
+                let key = String::from_utf8_lossy(&bytes).trim().to_string();
+                (!key.is_empty()).then_some(key)
+            }
+            Err(_) => None,
         }
     }
-    keychain_find()
+
+    fn store(&self, key: &str) -> bool {
+        use security_framework::passwords::set_generic_password;
+        if set_generic_password(&self.service, &self.account, key.as_bytes()).is_ok() {
+            return true;
+        }
+        // An existing item may refuse an add; replace it, then set again.
+        let _ = self.delete();
+        set_generic_password(&self.service, &self.account, key.as_bytes()).is_ok()
+    }
+
+    fn delete(&self) -> bool {
+        use security_framework::passwords::delete_generic_password;
+        let _ = delete_generic_password(&self.service, &self.account);
+        // "No such item" is the wanted end state either way.
+        self.find().is_none()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -176,63 +217,76 @@ fn account() -> String {
     std::env::var("USER").unwrap_or_else(|_| "smartnotes".into())
 }
 
-#[cfg(target_os = "macos")]
-fn keychain_find() -> Option<String> {
-    let out = std::process::Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-a", &account(), "-s", SERVICE, "-w"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+/// No secure store on this system: the environment variable is the way.
+#[cfg(not(target_os = "macos"))]
+struct NoKeychain;
+
+#[cfg(not(target_os = "macos"))]
+impl KeyStore for NoKeychain {
+    fn find(&self) -> Option<String> {
+        None
     }
-    let key = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!key.is_empty()).then_some(key)
+
+    fn store(&self, _key: &str) -> bool {
+        false
+    }
+
+    fn delete(&self) -> bool {
+        true
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn keychain_find() -> Option<String> {
-    None
+fn platform_store() -> Box<dyn KeyStore + Send> {
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(FrameworkKeychain {
+            service: SERVICE.to_string(),
+            account: account(),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Box::new(NoKeychain)
+    }
 }
 
-#[cfg(target_os = "macos")]
-fn store_key(key: &str) -> bool {
-    std::process::Command::new("/usr/bin/security")
-        .args(["add-generic-password", "-U", "-a", &account(), "-s", SERVICE, "-w", key])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+const ENV_KEY: &str = "SMARTNOTES_EXPLAIN_KEY";
+
+fn env_key() -> Option<String> {
+    std::env::var(ENV_KEY).ok()
 }
 
-#[cfg(not(target_os = "macos"))]
-fn store_key(_key: &str) -> bool {
-    // No secure store on this system: the environment variable is the way.
-    false
+fn env_key_present() -> bool {
+    pick_key(env_key(), None).is_some()
 }
 
-#[cfg(target_os = "macos")]
-fn delete_key() -> bool {
-    let status = std::process::Command::new("/usr/bin/security")
-        .args(["delete-generic-password", "-a", &account(), "-s", SERVICE])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    // Exit 44 means there was no such item, which is the wanted end state.
-    matches!(status, Ok(s) if s.success() || s.code() == Some(44))
+/// The key for the next call: a non-blank environment value wins, then the
+/// stored key. Pure, so the precedence is testable without the environment.
+fn pick_key(env: Option<String>, stored: Option<String>) -> Option<String> {
+    if let Some(key) = env {
+        let key = key.trim().to_string();
+        if !key.is_empty() {
+            return Some(key);
+        }
+    }
+    stored.filter(|key| !key.trim().is_empty())
 }
 
-#[cfg(not(target_os = "macos"))]
-fn delete_key() -> bool {
-    true
+/// The key for the next call from this toolchain's environment and store.
+fn resolve_key(store: &dyn KeyStore) -> Option<String> {
+    pick_key(env_key(), store.find())
 }
 
 // ---- provider settings, beside the notes folder and outside backups ----
 
+/// What the settings file beside the notes folder may hold: the address
+/// and model only. Whether a key is saved is never trusted from this file;
+/// it is re-verified against the store on every load. (Files written by
+/// older builds carried a `key_saved` flag; serde ignores it now.)
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct FileSettings {
     base_url: String,
     model: String,
-    key_saved: bool,
 }
 
 /// `~/.smartnotes` keeps its settings in `~/.smartnotes-explainer.json`, a
@@ -248,27 +302,34 @@ fn settings_path(dir: &Path) -> PathBuf {
     }
 }
 
-pub(crate) fn load_settings(dir: &Path) -> ExplainerSettings {
+fn read_file_settings(dir: &Path) -> FileSettings {
     let Ok(text) = std::fs::read_to_string(settings_path(dir)) else {
-        return ExplainerSettings::default();
+        return FileSettings::default();
     };
-    let Ok(file) = serde_json::from_str::<FileSettings>(&text) else {
-        return ExplainerSettings::default();
-    };
+    serde_json::from_str::<FileSettings>(&text).unwrap_or_default()
+}
+
+/// Settings for core, with `key_saved` re-verified from the store and the
+/// environment flag read fresh. Nothing in the file is trusted for either.
+fn settings_from(file: FileSettings, stored_present: bool, env_present: bool) -> ExplainerSettings {
     ExplainerSettings {
         base_url: file.base_url,
         model: file.model,
-        key_saved: file.key_saved,
+        key_saved: stored_present,
+        key_from_environment: env_present,
     }
 }
 
-fn store_settings(dir: &Path, settings: &ExplainerSettings) {
-    let file = FileSettings {
-        base_url: settings.base_url.clone(),
-        model: settings.model.clone(),
-        key_saved: settings.key_saved,
-    };
-    if let Ok(text) = serde_json::to_string(&file) {
+fn load_settings_with(dir: &Path, store: &dyn KeyStore, env_present: bool) -> ExplainerSettings {
+    settings_from(read_file_settings(dir), store.find().is_some(), env_present)
+}
+
+pub(crate) fn load_settings(dir: &Path) -> ExplainerSettings {
+    load_settings_with(dir, &*platform_store(), env_key_present())
+}
+
+fn store_settings(dir: &Path, settings: &FileSettings) {
+    if let Ok(text) = serde_json::to_string(settings) {
         let path = settings_path(dir);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -279,21 +340,22 @@ fn store_settings(dir: &Path, settings: &ExplainerSettings) {
 
 /// Apply one core save: persist the address and model, and put the key in
 /// (or take it out of) the secure store. True only when everything took.
+/// Removal touches only the store; an environment key is never removed.
 pub(crate) fn apply_save(dir: &Path, save: &ExplainerSave) -> bool {
-    let mut settings = load_settings(dir);
+    apply_save_with(dir, save, &*platform_store())
+}
+
+fn apply_save_with(dir: &Path, save: &ExplainerSave, store: &dyn KeyStore) -> bool {
+    let mut settings = read_file_settings(dir);
     settings.base_url = save.base_url.clone();
     settings.model = save.model.clone();
     let mut ok = true;
     if save.remove_key {
-        ok = delete_key();
-        if ok {
-            settings.key_saved = false;
-        }
+        ok = store.delete();
     }
     if let Some(key) = &save.key {
-        let stored = store_key(key);
+        let stored = store.store(key);
         ok = stored && ok;
-        settings.key_saved = stored;
     }
     store_settings(dir, &settings);
     ok
@@ -429,6 +491,80 @@ mod tests {
         let (base, _seen) = serve(vec![Answer { status: 200, retry_after: None, body: ok_body(), delay_ms: 2500 }]);
         let reply = perform(&request(&base, 1), Some("test-key-123"));
         assert_eq!(reply.transport, Transport::Timeout);
+    }
+
+    /// An in-memory stand-in: these tests never touch the real keychain.
+    struct FakeStore {
+        key: std::sync::Mutex<Option<String>>,
+    }
+
+    impl KeyStore for FakeStore {
+        fn find(&self) -> Option<String> {
+            self.key.lock().unwrap().clone()
+        }
+        fn store(&self, key: &str) -> bool {
+            *self.key.lock().unwrap() = Some(key.to_string());
+            true
+        }
+        fn delete(&self) -> bool {
+            *self.key.lock().unwrap() = None;
+            true
+        }
+    }
+
+    #[test]
+    fn environment_key_wins_over_the_saved_one() {
+        let stored = || Some("saved-key".to_string());
+        assert_eq!(pick_key(Some("env-key".into()), stored()).as_deref(), Some("env-key"));
+        assert_eq!(pick_key(Some("  ".into()), stored()).as_deref(), Some("saved-key"));
+        assert_eq!(pick_key(None, stored()).as_deref(), Some("saved-key"));
+        assert_eq!(pick_key(Some("env-key".into()), None).as_deref(), Some("env-key"));
+        assert_eq!(pick_key(None, None), None);
+        assert_eq!(pick_key(Some(" ".into()), Some(" ".into())), None);
+        // Trimming matches what a saved key means.
+        assert_eq!(pick_key(Some(" env-key ".into()), None).as_deref(), Some("env-key"));
+    }
+
+    #[test]
+    fn a_save_round_trips_through_the_store_and_never_the_file() {
+        let dir = std::env::temp_dir().join(format!("smartnotes-explainer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = FakeStore { key: std::sync::Mutex::new(None) };
+
+        // A hand-edited flag file must not invent a saved key.
+        let path = settings_path(&dir);
+        std::fs::write(&path, r#"{"base_url":"https://api.example.com","model":"demo-model","key_saved":true}"#).unwrap();
+        let loaded = load_settings_with(&dir, &store, false);
+        assert!(!loaded.key_saved, "key_saved is re-verified, not trusted");
+        assert!(!loaded.key_from_environment);
+
+        let save = ExplainerSave {
+            base_url: "https://api.example.com".into(),
+            model: "demo-model".into(),
+            key: Some("test-key-123".into()),
+            remove_key: false,
+        };
+        assert!(apply_save_with(&dir, &save, &store));
+        assert_eq!(store.find().as_deref(), Some("test-key-123"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("api.example.com"));
+        assert!(!text.contains("test-key-123"), "the key never lands in the settings file: {text}");
+        assert!(!text.contains("key_saved"), "no trusted flag is written: {text}");
+
+        let loaded = load_settings_with(&dir, &store, true);
+        assert!(loaded.key_saved);
+        assert!(loaded.key_from_environment);
+
+        // Removal takes the saved key out; the environment flag is untouched.
+        let remove = ExplainerSave { key: None, remove_key: true, ..save.clone() };
+        assert!(apply_save_with(&dir, &remove, &store));
+        assert_eq!(store.find(), None);
+        let loaded = load_settings_with(&dir, &store, true);
+        assert!(!loaded.key_saved);
+        assert!(loaded.key_from_environment, "an environment key is never removed by a save");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -7,11 +7,7 @@ import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.util.Log;
 
-import org.json.JSONObject;
-
-import java.io.File;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.security.KeyStore;
 
 import javax.crypto.Cipher;
@@ -122,25 +118,17 @@ final class ExplainerKeys {
     }
 
     /**
-     * Applies one settings save Rust handed over in a file: the address and
-     * model become the saved settings, a key is encrypted (or removed), and
-     * the file holding the plain key is deleted at once.
+     * Applies one settings save Rust handed over in memory over JNI: the
+     * address and model become the saved settings, and a key is encrypted
+     * (or removed). The plain key arrives as a String argument and never
+     * touches disk, so process death cannot leave it behind.
      */
-    static synchronized void applySaveFile(Context c, long id) {
+    static synchronized boolean applySave(Context c, String baseUrl, String model,
+                                            String key, boolean removeKey) {
         boolean ok = true;
-        File file = new File(c.getFilesDir(), "explain-save.json");
-        try {
-            JSONObject save = new JSONObject(new String(
-                    Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
-            saveSettings(c, save.optString("base_url"), save.optString("model"));
-            if (save.optBoolean("remove_key")) ok = clearKey(c);
-            if (save.has("key")) ok = saveKey(c, save.optString("key")) && ok;
-        } catch (Exception e) {
-            Log.w(TAG, "could not apply the explainer settings");
-            ok = false;
-        } finally {
-            file.delete();
-        }
-        Pad.done(Pad.EXPLAIN_SAVE, id, ok ? 1 : 0);
+        saveSettings(c, baseUrl, model);
+        if (removeKey) ok = clearKey(c);
+        if (key != null) ok = saveKey(c, key) && ok;
+        return ok;
     }
 }

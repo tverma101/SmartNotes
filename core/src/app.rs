@@ -230,9 +230,12 @@ pub(crate) struct LiveTip {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ExplainUi {
     /// Nothing sent yet: the destination and payload wait for the writer.
+    /// `host` carries the full destination URL (scheme, host, port and
+    /// path), exactly as it will be called.
     Consent {
         ctx: ExplainContext,
         host: String,
+        model: String,
         preview: String,
         fingerprint: u64,
     },
@@ -3071,9 +3074,13 @@ impl App {
     }
 
     /// What the AI page shows for the key field. The key is never shown.
+    /// A key from the environment wins over a saved one, because the shell
+    /// resolves it first; it is never persisted or removed by a save.
     pub(crate) fn explain_key_word(&self) -> String {
         if !self.explain_key.is_empty() {
             "Typed - not saved yet".into()
+        } else if self.explainer.key_from_environment {
+            "from environment".into()
         } else if self.explainer.key_saved {
             "Saved".into()
         } else {
@@ -3119,10 +3126,15 @@ impl App {
                 }
             }
         };
-        let origin_changed = self
-            .explainer
-            .origin()
-            .is_some_and(|old| old != endpoint.origin());
+        // A missing or unparseable old address has no origin to match, so
+        // it counts as changed: the saved key comes out on any change
+        // rather than being kept for an unknown destination. A key from
+        // the environment is never removed; it follows the configured
+        // address and is shown as such.
+        // Removal takes only the shell's saved key out of its store; a key
+        // from the environment is untouched by it and keeps following the
+        // configured address.
+        let origin_changed = self.explainer.origin() != Some(endpoint.origin());
         let remove_key = origin_changed && self.explainer.key_saved;
         self.explainer.base_url = endpoint_raw.trim().to_string();
         self.explainer.model = model;
@@ -3209,8 +3221,8 @@ impl App {
         })
     }
 
-    /// Open the consent card: the destination host and exactly the text that
-    /// would be sent. Nothing leaves the device from here.
+    /// Open the consent card: the full destination, the model and exactly
+    /// the text that would be sent. Nothing leaves the device from here.
     fn open_explain_consent(&mut self) {
         let Screen::Note(i) = self.screen else { return };
         let Some(tip) = &self.live_tip else { return };
@@ -3226,17 +3238,13 @@ impl App {
             return;
         }
         let explain = match explainer::build(&self.explainer, &ctx) {
-            Ok(built) => {
-                let host = explainer::parse_endpoint(&self.explainer.base_url)
-                    .map(|e| e.host_label())
-                    .unwrap_or_default();
-                ExplainUi::Consent {
-                    ctx,
-                    host,
-                    preview: built.preview,
-                    fingerprint,
-                }
-            }
+            Ok(built) => ExplainUi::Consent {
+                host: built.url.clone(),
+                model: self.explainer.model.trim().to_string(),
+                ctx,
+                preview: built.preview,
+                fingerprint,
+            },
             Err(_) => ExplainUi::Failed(ExplainerError::NotSetUp),
         };
         if let Some(tip) = &mut self.live_tip {
@@ -3269,7 +3277,7 @@ impl App {
             }
             app.dirty = true;
         };
-        if !self.explainer.key_saved {
+        if !self.explainer.has_key() {
             return refuse(self, Some(ExplainUi::Failed(ExplainerError::NoKey)));
         }
         let Some(now) = self.explain_context_for(i, q, l) else {
@@ -3393,7 +3401,7 @@ impl App {
         }
     }
 
-    /// The consent card's host and exact payload, if it is showing.
+    /// The consent card's destination and exact payload, if it is showing.
     pub fn explain_consent(&self) -> Option<(&str, &str)> {
         match self.live_tip.as_ref().and_then(|t| t.explain.as_ref()) {
             Some(ExplainUi::Consent { host, preview, .. }) => Some((host, preview)),

@@ -53,6 +53,9 @@ public final class Main extends Activity {
         getWindow().setAttributes(p);
         getWindow().setDecorFitsSystemWindows(false);
         try {
+            // Older builds handed the explainer key over as a plaintext
+            // file; remove any leftover from an interrupted handoff.
+            new File(getFilesDir(), "explain-save.json").delete();
             Os.setenv("SMARTNOTES_DIR", getFilesDir().getPath(), true);
             int minutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000;
             Os.setenv("SMARTNOTES_TZ", Integer.toString(minutes), true);
@@ -71,6 +74,7 @@ public final class Main extends Activity {
         }
         top = this;
         pad = new Pad(this);
+        Pad.setContext(this);
         frame = new FrameLayout(this);
         frame.addView(pad);
         // The clock stays in view; the page runs under the gesture bar.
@@ -194,9 +198,8 @@ public final class Main extends Activity {
             case Pad.EXPLAIN:
                 new Thread(() -> ExplainerHttp.post(this, id), "explainer").start();
                 break;
-            case Pad.EXPLAIN_SAVE:
-                new Thread(() -> ExplainerKeys.applySaveFile(this, id), "explainer-save").start();
-                break;
+            // Explainer saves no longer come this way: Rust hands them to
+            // ExplainerKeys over JNI in memory (see Pad.setContext).
         }
     }
 

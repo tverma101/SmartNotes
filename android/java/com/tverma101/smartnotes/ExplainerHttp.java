@@ -88,7 +88,7 @@ final class ExplainerHttp {
                 }
                 int status = conn.getResponseCode();
                 InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-                byte[] data = readCapped(in);
+                byte[] data = readCapped(in, conn, deadline);
                 long retryAfter = retryAfter(conn.getHeaderField("Retry-After"));
                 result.put("status", status);
                 result.put("body", new String(data, StandardCharsets.UTF_8));
@@ -113,14 +113,27 @@ final class ExplainerHttp {
         }
     }
 
-    private static byte[] readCapped(InputStream in) throws Exception {
+    /**
+     * Reads at most the cap, but never past the whole-call deadline: a
+     * slow trickle of single bytes must not outlive the budget, so the
+     * socket timeout is re-armed to the time left before every read and
+     * the deadline is checked again after each one.
+     */
+    private static byte[] readCapped(InputStream in, HttpURLConnection conn, long deadline)
+            throws Exception {
         if (in == null) return new byte[0];
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         try (InputStream stream = in) {
             while (out.size() <= MAX_BYTES) {
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) throw new SocketTimeoutException("deadline");
+                conn.setReadTimeout((int) Math.min(Integer.MAX_VALUE, Math.max(1, remaining)));
                 int n = stream.read(buf);
                 if (n < 0) break;
+                if (System.currentTimeMillis() >= deadline) {
+                    throw new SocketTimeoutException("deadline");
+                }
                 out.write(buf, 0, n);
             }
         }

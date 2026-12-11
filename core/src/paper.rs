@@ -607,18 +607,33 @@ impl App {
                     yy += 4.0;
                     button(self, x, yy + 18.0, "Explain online", false, Hit::ExplainOnline);
                 }
-                Some(ExplainUi::Consent { host, preview, .. }) => {
+                Some(ExplainUi::Consent { host, model, preview, .. }) => {
                     let t = &mut self.scene.text;
                     let l = &mut self.scene.over;
                     let rows: Vec<String> =
                         preview.split('\n').flat_map(|part| t.wrap(Face::Regular, 16.0, part, w)).collect();
+                    // The full destination (scheme, host, port and path),
+                    // wrapped like the payload, so the card names exactly
+                    // where Send will post.
+                    let dest = t.wrap(Face::SemiBold, 18.0, &format!("Send this to {host}?"), w);
                     // The preview can run past the lines below; clear the
                     // ink under it so what will be sent stays readable.
-                    let bottom = yy + 14.0 + 32.0 + 21.0 * rows.len() as f32 + 16.0 + 30.0 + 8.0;
+                    let bottom = yy
+                        + 14.0
+                        + 21.0 * dest.len() as f32
+                        + 21.0
+                        + 21.0 * rows.len() as f32
+                        + 16.0
+                        + 30.0
+                        + 8.0;
                     l.fill(rect(x - 8.0, yy + 10.0, w + 16.0, bottom - yy - 10.0), alpha(paper, k));
                     yy += 14.0;
-                    l.text(t, Face::SemiBold, 18.0, x, yy + 22.0, alpha(TEXT, k), &format!("Send this to {host}?"));
-                    yy += 32.0;
+                    for line in &dest {
+                        yy += 21.0;
+                        l.text(t, Face::SemiBold, 18.0, x, yy, alpha(TEXT, k), line.trim_end());
+                    }
+                    yy += 21.0;
+                    l.text(t, Face::Regular, 16.0, x, yy, alpha(TEXT, k), &format!("Model: {model}"));
                     for line in &rows {
                         yy += 21.0;
                         l.text(t, Face::Regular, 16.0, x, yy, alpha(TEXT, k), line.trim_end());

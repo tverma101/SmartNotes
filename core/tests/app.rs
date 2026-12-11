@@ -4575,6 +4575,7 @@ fn explainer_desk(port: u16, key_saved: bool) -> Desk {
         base_url: format!("http://127.0.0.1:{port}"),
         model: "demo-model".into(),
         key_saved,
+        key_from_environment: false,
     });
     tap_live_line(&mut d, 0, 2);
     assert!(d.app.shown_live_tip().is_some());
@@ -4615,7 +4616,7 @@ fn an_online_explanation_needs_consent_and_never_moves_the_verdict() {
     // Consent shows the destination and the exact payload; nothing is sent.
     d.app.tap(Hit::ExplainOnline);
     let (host, preview) = d.app.explain_consent().expect("consent card");
-    assert!(host.contains("127.0.0.1"), "{host}");
+    assert_eq!(host, format!("http://127.0.0.1:{port}/v1/chat/completions"), "card names the full destination");
     assert!(preview.contains("Previous step (already checked): 2x=8"), "{preview}");
     assert!(preview.contains("This step: x=5"), "{preview}");
     assert!(preview.contains("Exact witness:"), "{preview}");
@@ -4766,6 +4767,7 @@ fn a_late_explainer_reply_is_dropped_after_settings_or_ink_change() {
         base_url: "https://other.example.com".into(),
         model: "demo-model".into(),
         key_saved: true,
+        key_from_environment: false,
     });
     assert!(!d.app.finish_explainer(id, reply), "reply for the old provider is stale");
     assert_eq!(d.app.shown_explanation(), None);
@@ -4874,10 +4876,97 @@ fn explainer_settings_save_through_the_shell_and_stay_out_of_notes() {
         base_url: "https://other.example.com".into(),
         model: "demo-model".into(),
         key_saved: true,
+        key_from_environment: false,
     });
     d.app.tap(Hit::ExplainerRemoveKey);
     d.app.explainer_saved(true);
     assert!(!d.app.explainer_settings().key_saved);
 
     let _ = std::fs::remove_dir_all(&dirpath);
+}
+
+#[test]
+fn an_unparseable_old_address_still_removes_the_saved_key_on_change() {
+    use smartnotes::app::Ask;
+    use smartnotes::settings::Topic;
+    let dirpath = folder("explainer-unparseable-origin");
+    let app = App::load(1200.0, 750.0, 2.0, &dirpath);
+    let mut d = Desk::of(app, |_| {});
+    // Whatever was saved before no longer parses; the key must still come
+    // out when the address changes, never kept for an unknown destination.
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "garbage-address".into(),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    d.app.tap(Hit::ExplainerEndpoint);
+    for _ in 0..40 {
+        d.app.key('\u{8}');
+    }
+    d.write("https://api.example.com");
+    d.app.key('\n');
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let asks = std::mem::take(&mut d.app.asks);
+    let save = asks.iter().find_map(|a| match a {
+        Ask::ExplainerSave(s) => Some(s.clone()),
+        _ => None,
+    });
+    let save = save.expect("settings go to the shell");
+    assert!(save.remove_key, "unparseable old origin still drops the saved key");
+    assert_eq!(save.key, None);
+    let _ = std::fs::remove_dir_all(&dirpath);
+}
+
+#[test]
+fn an_environment_key_sends_and_a_save_never_removes_it() {
+    use smartnotes::app::Ask;
+    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::settings::Topic;
+    let (port, _seen) = mock_explainer(vec![ok_answer("Because 2x=8 gives x=4.")]);
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")],
+    );
+    assert!(d.app.read_due(&mut reader));
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: format!("http://127.0.0.1:{port}"),
+        model: "demo-model".into(),
+        key_saved: false,
+        key_from_environment: true,
+    });
+    tap_live_line(&mut d, 0, 2);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    assert!(ask_online(&mut d, &sink), "an environment key may send");
+    assert_eq!(d.app.shown_explanation(), Some("Because 2x=8 gives x=4."));
+
+    // Changing the address asks the shell to remove nothing: there is no
+    // saved key, and the environment key is never persisted or removed.
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    d.app.tap(Hit::ExplainerEndpoint);
+    for _ in 0..40 {
+        d.app.key('\u{8}');
+    }
+    d.write("https://other.example.com");
+    d.app.key('\n');
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let asks = std::mem::take(&mut d.app.asks);
+    let save = asks.iter().find_map(|a| match a {
+        Ask::ExplainerSave(s) => Some(s.clone()),
+        _ => None,
+    });
+    let save = save.expect("settings go to the shell");
+    assert!(!save.remove_key, "an environment key is never removed by a save");
+    assert_eq!(save.key, None);
+    assert!(d.app.explainer_settings().key_from_environment);
+    assert!(d.app.explainer_settings().has_key());
 }

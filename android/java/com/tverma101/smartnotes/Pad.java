@@ -44,6 +44,8 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     static native void cancelled(int what, long id);
     /** An online explainer reply is ready in its result file. */
     static native void explained(long id);
+    /** Rust keeps this context to hand explainer saves over JNI in memory. */
+    static native void setContext(Context c);
     static native long next();
 
     // Both directions. lib.rs has the same numbers.

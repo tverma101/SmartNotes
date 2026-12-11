@@ -4,7 +4,7 @@
 #![cfg(target_os = "android")]
 #![allow(non_snake_case)]
 
-use app::app::{App, Ask, Can, Kind, Phase, Pointer};
+use app::app::{App, Ask, Can, ExplainerSave, Kind, Phase, Pointer};
 use app::explainer::{ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink, Transport};
 use app::gpu::Screen;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle};
@@ -143,24 +143,74 @@ fn pass_on(asks: Vec<Ask>) {
             Ask::StopRecording => (STOP_RECORDING, 0),
             Ask::Play(id) => (PLAY, id),
             Ask::StopPlaying => (STOP_PLAYING, 0),
-            // The key rides along in a file Java encrypts at once, then deletes.
+            // The key goes to Java in memory over JNI on its own thread;
+            // plaintext never touches disk, so process death in the
+            // handoff cannot leave it behind.
             Ask::ExplainerSave(save) => {
-                let _ = std::fs::write(
-                    dir().join("explain-save.json"),
-                    serde_json::json!({
-                        "base_url": save.base_url,
-                        "model": save.model,
-                        "key": save.key,
-                        "remove_key": save.remove_key,
-                    })
-                    .to_string(),
-                );
-                (EXPLAIN_SAVE, 1)
+                explain_save_thread(save);
+                continue;
             }
         };
         out.push(what | (id as i64) << 8);
     }
     ASKED.notify_one();
+}
+
+/// The JVM and the activity context, kept so a settings save can be handed
+/// to Java in memory over JNI. Set from JNI_OnLoad and Pad.setContext.
+static JVM: OnceLock<jni::JavaVM> = OnceLock::new();
+static CONTEXT: OnceLock<jni::objects::GlobalRef> = OnceLock::new();
+static KEYS_CLASS: OnceLock<jni::objects::GlobalRef> = OnceLock::new();
+
+/// Hands one explainer save to Java's Keystore store on a side thread, so
+/// the render thread never waits on crypto or disk. The key crosses as a
+/// Java String argument; the Rust copy is wiped right after the call.
+fn explain_save_thread(mut save: ExplainerSave) {
+    let spawned = std::thread::Builder::new().name("explainer-save".into()).spawn(move || {
+        let ok = explain_save_now(&save);
+        if let Some(key) = &mut save.key {
+            // Best effort: overwrite the bytes before the String drops.
+            unsafe { key.as_mut_vec() }.fill(0);
+        }
+        send(Msg::Done { what: EXPLAIN_SAVE as c_int, id: 1, count: ok as u64 });
+    });
+    if spawned.is_err() {
+        send(Msg::Done { what: EXPLAIN_SAVE as c_int, id: 1, count: 0 });
+    }
+}
+
+fn explain_save_now(save: &ExplainerSave) -> bool {
+    let (Some(vm), Some(context), Some(class)) = (JVM.get(), CONTEXT.get(), KEYS_CLASS.get()) else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else { return false };
+    let key = match &save.key {
+        Some(key) => match env.new_string(key) {
+            Ok(s) => Some(s),
+            Err(_) => return false,
+        },
+        None => None,
+    };
+    let (Ok(base_url), Ok(model)) = (env.new_string(&save.base_url), env.new_string(&save.model)) else {
+        return false;
+    };
+    let key_null = jni::objects::JObject::null();
+    let key_value = match &key {
+        Some(s) => jni::objects::JValue::Object(s),
+        None => jni::objects::JValue::Object(&key_null),
+    };
+    let jclass: &jni::objects::JClass = <&jni::objects::JClass>::from(class.as_obj());
+    let args = [
+        jni::objects::JValue::Object(context.as_obj()),
+        jni::objects::JValue::Object(&base_url),
+        jni::objects::JValue::Object(&model),
+        key_value,
+        jni::objects::JValue::Bool(save.remove_key as jni::sys::jboolean),
+    ];
+    match env.call_static_method(jclass, "applySave", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Z", &args) {
+        Ok(out) => out.z().unwrap_or(false),
+        Err(_) => false,
+    }
 }
 
 static APP: OnceLock<Sender<Msg>> = OnceLock::new();
@@ -214,6 +264,9 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     match &mut app {
                         Some(a) => a.resize(dw, dh, density),
                         None => {
+                            // Older builds left a plaintext key file here
+                            // when the process died mid-handoff; clear it.
+                            let _ = std::fs::remove_file(dir().join("explain-save.json"));
                             let mut a = App::load(dw, dh, density, &dir());
                             let yes = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
                             a.can = Can {
@@ -233,7 +286,11 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                             a.apply_explainer_settings(ExplainerSettings {
                                 base_url: std::env::var("SMARTNOTES_EXPLAIN_URL").unwrap_or_default(),
                                 model: std::env::var("SMARTNOTES_EXPLAIN_MODEL").unwrap_or_default(),
+                                // Main.java re-verifies this from the Keystore
+                                // store on every start; it is never trusted
+                                // from a file.
                                 key_saved: yes("SMARTNOTES_EXPLAIN_KEY_SAVED"),
+                                key_from_environment: false,
                             });
                             a.set_night(night);
                             if std::mem::take(&mut waiting) {
@@ -428,6 +485,36 @@ fn show(instance: &wgpu::Instance, window: &Window, w: u32, h: u32) -> Result<Sc
         })
     };
     Screen::new(instance, surface.map_err(|e| e.to_string())?, w, h)
+}
+
+#[no_mangle]
+pub extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) -> jni::sys::jint {
+    match unsafe { jni::JavaVM::from_raw(vm) } {
+        Ok(vm) => {
+            let _ = JVM.set(vm);
+            jni::sys::JNI_VERSION_1_6
+        }
+        Err(_) => jni::sys::JNI_ERR,
+    }
+}
+
+/// Keeps the activity context and the ExplainerKeys class alive for later
+/// JNI calls from Rust threads. Runs on a Java thread, where FindClass
+/// sees the app classloader.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_setContext(
+    mut env: jni::JNIEnv,
+    _: jni::objects::JObject,
+    context: jni::objects::JObject,
+) {
+    if let Ok(global) = env.new_global_ref(&context) {
+        let _ = CONTEXT.set(global);
+    }
+    if let Ok(class) = env.find_class("com/tverma101/smartnotes/ExplainerKeys") {
+        if let Ok(global) = env.new_global_ref(&*class) {
+            let _ = KEYS_CLASS.set(global);
+        }
+    }
 }
 
 // ---- called from Java (Pad.java) ----

@@ -317,6 +317,7 @@ fn wrong_line(a: &mut App) {
         base_url: "https://api.example.com".into(),
         model: "demo-model".into(),
         key_saved: true,
+        key_from_environment: false,
     });
     a.tap(Hit::LiveStep(0, 2));
 }
@@ -979,6 +980,7 @@ fn main() {
                 base_url: "https://api.example.com".into(),
                 model: "demo-model".into(),
                 key_saved: true,
+                key_from_environment: false,
             });
             a.tap(Hit::Settings(Topic::Ai));
             a.frame(0.5);

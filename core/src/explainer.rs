@@ -35,11 +35,21 @@ pub struct ExplainerSettings {
     pub base_url: String,
     pub model: String,
     pub key_saved: bool,
+    /// The shell found its key in the environment instead of its store.
+    /// Such a key is never persisted or removed by a settings save; it
+    /// follows whatever provider address is configured.
+    pub key_from_environment: bool,
 }
 
 impl ExplainerSettings {
     pub fn configured(&self) -> bool {
         !self.base_url.trim().is_empty() && !self.model.trim().is_empty()
+    }
+
+    /// Whether any key may be used: one saved in the shell's store, or one
+    /// the shell takes from the environment.
+    pub fn has_key(&self) -> bool {
+        self.key_saved || self.key_from_environment
     }
 
     /// The endpoint origin, when the saved address still validates.
@@ -336,51 +346,55 @@ pub fn build(settings: &ExplainerSettings, ctx: &ExplainContext) -> Result<Built
     })
 }
 
-/// Stable hash of everything a reply depends on: provider, model and the
-/// checker context. A changed note, line, transcript or settings value gives
-/// a different hash, which is how late replies are recognised as stale.
-/// Refactor note: `fingerprint` guards the flight; `cache_key` below decides
-/// reuse, and deliberately has the smaller shape the cache promise needs.
+/// The full normalized destination for these settings: scheme, host, port
+/// and path, with the completions suffix applied. An address that does not
+/// validate falls back to its trimmed text so distinct strings stay
+/// distinct. Changing only the path is a settings change.
+fn endpoint_url(settings: &ExplainerSettings) -> String {
+    parse_endpoint(&settings.base_url)
+        .map(|e| e.completions_url())
+        .unwrap_or_else(|_| settings.base_url.trim().to_string())
+}
+
+fn mix_hash(hash: &mut u64, text: &str) {
+    for b in text.bytes() {
+        *hash ^= b as u64;
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+/// Stable hash of everything a reply depends on: the full destination,
+/// model and the checker context. A changed note, line, transcript or
+/// settings value (including only the URL path) gives a different hash,
+/// which is how late replies are recognised as stale.
 pub fn fingerprint(settings: &ExplainerSettings, ctx: &ExplainContext) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mix = |hash: &mut u64, text: &str| {
-        for b in text.bytes() {
-            *hash ^= b as u64;
-            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        *hash ^= 0xff;
-        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    mix(&mut hash, &settings.origin().unwrap_or_default());
-    mix(&mut hash, settings.model.trim());
-    mix(&mut hash, ctx.previous.as_deref().unwrap_or(""));
-    mix(&mut hash, &ctx.current);
-    mix(&mut hash, &ctx.witness);
-    mix(&mut hash, ctx.lane);
+    mix_hash(&mut hash, &endpoint_url(settings));
+    mix_hash(&mut hash, settings.model.trim());
+    mix_hash(&mut hash, ctx.previous.as_deref().unwrap_or(""));
+    mix_hash(&mut hash, &ctx.current);
+    mix_hash(&mut hash, &ctx.witness);
+    mix_hash(&mut hash, ctx.lane);
     hash
 }
 
-/// The cache key for one explanation: the step's text, the checker's
-/// verdict evidence for it, the checker version that produced that
-/// evidence, and the provider identity. Asking again about the same proved
-/// step therefore costs no call, while a checker change (new version), a
-/// changed step or verdict, or a different provider misses cleanly.
+/// The cache key for one explanation: everything that was sent — the
+/// previous and current steps, the checker's verdict evidence, the lane,
+/// the checker version that produced that evidence, the model and the
+/// full destination. Asking again about the same proved step therefore
+/// costs no call, while a checker change (new version), a changed step
+/// or verdict, a changed context, or a different provider misses cleanly.
 pub fn cache_key(settings: &ExplainerSettings, ctx: &ExplainContext) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mix = |hash: &mut u64, text: &str| {
-        for b in text.bytes() {
-            *hash ^= b as u64;
-            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        *hash ^= 0xff;
-        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    mix(&mut hash, &ctx.current);
-    mix(&mut hash, &ctx.witness);
-    mix(&mut hash, ctx.lane);
-    mix(&mut hash, &crate::reader::CHECKER_VERSION.to_string());
-    mix(&mut hash, &settings.origin().unwrap_or_default());
-    mix(&mut hash, settings.model.trim());
+    mix_hash(&mut hash, ctx.previous.as_deref().unwrap_or(""));
+    mix_hash(&mut hash, &ctx.current);
+    mix_hash(&mut hash, &ctx.witness);
+    mix_hash(&mut hash, ctx.lane);
+    mix_hash(&mut hash, &crate::reader::CHECKER_VERSION.to_string());
+    mix_hash(&mut hash, &endpoint_url(settings));
+    mix_hash(&mut hash, settings.model.trim());
     hash
 }
 
@@ -497,11 +511,33 @@ pub fn parse_reply(reply: &ExplainerReply) -> Result<String, ExplainerError> {
     };
     // Reasoning models may prepend hidden thinking ending in </think>;
     // only the text after the last close tag is the answer.
-    let text = content.rsplit("</think>").next().unwrap_or("").trim();
+    let after_think = content.rsplit("</think>").next().unwrap_or("");
+    // Defence in depth before drawing: drop C0 and C1 controls (newline
+    // stays) and the bidi override and isolate characters, so remote text
+    // cannot steer glyph order or smuggle terminal-style escapes.
+    let cleaned = strip_controls(after_think);
+    let text = cleaned.trim();
     if text.is_empty() {
         return Err(ExplainerError::Malformed);
     }
     Ok(text.chars().take(MAX_COMPLETION_CHARS).collect())
+}
+
+/// Remove C0 and C1 controls except newline, plus the bidi override and
+/// isolate characters (U+202A-U+202E and U+2066-U+2069).
+fn strip_controls(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            if *c == '\n' {
+                return true;
+            }
+            let v = *c as u32;
+            if v < 0x20 || (0x7f..=0x9f).contains(&v) {
+                return false;
+            }
+            !(0x202a..=0x202e).contains(&v) && !(0x2066..=0x2069).contains(&v)
+        })
+        .collect()
 }
 
 fn completion_text(value: &serde_json::Value) -> Option<String> {
@@ -556,6 +592,7 @@ mod tests {
             base_url: "https://api.example.com".into(),
             model: "demo-model".into(),
             key_saved: true,
+            key_from_environment: false,
         }
     }
 
@@ -636,6 +673,38 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_covers_the_full_url_path() {
+        let ctx = context();
+        let base = fingerprint(&settings(), &ctx);
+        let mut alt_path = settings();
+        alt_path.base_url = "https://api.example.com/alt/v1".into();
+        assert_ne!(base, fingerprint(&alt_path, &ctx), "path-only change is a settings change");
+        let mut alt_port = settings();
+        alt_port.base_url = "https://api.example.com:8443".into();
+        assert_ne!(base, fingerprint(&alt_port, &ctx));
+        assert_eq!(base, fingerprint(&settings(), &ctx), "same settings, same hash");
+    }
+
+    #[test]
+    fn reply_controls_and_bidi_are_stripped() {
+        let reply = |content: &str| ExplainerReply {
+            status: 200,
+            retry_after: None,
+            body: serde_json::json!({"choices":[{"message":{"content": content}}]})
+                .to_string()
+                .into_bytes(),
+            transport: Transport::None,
+        };
+        // U+202E override, ESC[31m, a C1 control (U+0085), a tab, and a
+        // bidi isolate (U+2066) around otherwise plain words; newline stays.
+        let dirty = "keep\u{202e} this\u{1b}[31m red\u{85}tab\tend\nsecond \u{2066}line\u{2069}";
+        let shown = parse_reply(&reply(dirty)).unwrap();
+        assert_eq!(shown, "keep this[31m redtabend\nsecond line");
+        // A reply of nothing but controls and bidi marks shows nothing.
+        assert_eq!(parse_reply(&reply("\u{202e}\u{07}")), Err(ExplainerError::Malformed));
+    }
+
+    #[test]
     fn cache_key_tracks_text_verdict_version_and_provider() {
         let ctx = context();
         let key = cache_key(&settings(), &ctx);
@@ -649,6 +718,16 @@ mod tests {
         let mut other = settings();
         other.model = "other-model".into();
         assert_ne!(key, cache_key(&other, &ctx));
+        // The previous step was sent too, so it belongs to the key.
+        let mut changed = ctx.clone();
+        changed.previous = Some("3x=9".into());
+        assert_ne!(key, cache_key(&settings(), &changed), "previous step is part of what was sent");
+        let mut changed = ctx.clone();
+        changed.previous = None;
+        assert_ne!(key, cache_key(&settings(), &changed));
+        let mut other = settings();
+        other.base_url = "https://api.example.com/alt/v1".into();
+        assert_ne!(key, cache_key(&other, &ctx), "path is part of the destination");
     }
 
     #[test]
