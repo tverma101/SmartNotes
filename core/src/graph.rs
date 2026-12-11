@@ -73,6 +73,11 @@ impl Aid {
     pub fn starting(&mut self) {
         (self.tidy_at, self.offer) = (None, None);
     }
+    /// Fingers are moving the open graph.
+    pub(crate) fn holding(&self) -> bool {
+        !self.fingers.is_empty()
+    }
+
     pub fn lifting(&self) -> bool {
         self.lift.is_some()
     }

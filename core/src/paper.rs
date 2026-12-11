@@ -587,7 +587,11 @@ impl App {
                 let extra = (to[1] - from[1]).clamp(0.0, crate::room::ROOM_MAX).min(crate::room::room_left(f));
                 (rect(f.x, f.y, f.w, f.h + extra), rect(f.x, f.bottom(), f.w, extra))
             }),
-            _ => None,
+            // Fingers claiming the same opening: the box follows them 1:1.
+            _ => self.pinch_opening().and_then(|(q, extra)| self.note().and_then(|n| n.questions.get(q)).map(|qq| {
+                let f = qq.frame;
+                (rect(f.x, f.y, f.w, f.h + extra), rect(f.x, f.bottom(), f.w, extra))
+            })),
         };
         let s = &mut self.scene;
         match self.live.as_ref().map(|l| &l.1) {
@@ -618,7 +622,12 @@ impl App {
                 s.over.path(path, 1.8 / z, COBALT);
                 s.over.path(&[path[path.len() - 1], path[0]], 0.8 / z, alpha(COBALT, 0.5));
             }
-            _ => {}
+            _ => {
+                if let Some((frame, strip)) = grow {
+                    s.live.fill(strip, alpha(COBALT, 0.10));
+                    s.live.frame(frame, 2.0, alpha(COBALT, 0.08), COBALT);
+                }
+            }
         }
     }
 

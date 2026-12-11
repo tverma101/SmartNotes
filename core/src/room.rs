@@ -18,6 +18,8 @@ pub const ROOM_UNDER: f32 = 220.0;
 pub const ROOM_STEP: f32 = 180.0;
 /// The most space one drag of a box's bottom edge opens.
 pub const ROOM_MAX: f32 = 600.0;
+/// The least space one opening of room is worth making.
+pub(crate) const ROOM_MIN: f32 = 24.0;
 /// Paper left under a page-filling band.
 const MARGIN: f32 = 12.0;
 /// Paper between one question's band and the next on the same page.
@@ -216,35 +218,32 @@ impl App {
     /// everything below its box down (and its printed bands with it) as
     /// one undo step. On a printed page the cut must sit in blank paper
     /// across the whole width, and the box itself must stay on its page.
-    pub(crate) fn add_room(&mut self, q: usize, want: f32) -> bool {
-        let Screen::Note(i) = self.screen else { return false };
-        let Some(f) = self.notes[i].questions.get(q).filter(|x| x.alive).map(|x| x.frame) else { return false };
+    /// Whether up to `want` units of room can open under question `q`, and
+    /// how much would open. On a printed page the cut at the box's bottom
+    /// must sit in blank paper across the whole width, the box must stay
+    /// on its page, and no lower question's print may be torn by the
+    /// split. The refusal is the reason `add_room` shows; nothing is
+    /// changed, so a caller deciding whether a gesture may be claimed
+    /// can ask first and stay silent.
+    pub(crate) fn room_check(&mut self, q: usize, want: f32) -> Result<f32, &'static str> {
+        let Screen::Note(i) = self.screen else { return Err("That space is taken by another question") };
+        let Some(f) = self.notes[i].questions.get(q).filter(|x| x.alive).map(|x| x.frame) else {
+            return Err("That space is taken by another question");
+        };
         let page = page_at(f.y);
         let pr = page_rect(page);
         let extra = want.min(ROOM_MAX).min(pr.bottom() - 8.0 - f.bottom());
-        if extra < 24.0 {
-            self.say("No room below this question on this page");
-            return false;
+        if extra < ROOM_MIN {
+            return Err("No room below this question on this page");
         }
-        let cut = f.bottom();
-        let back = self.notes[i].pages.get(page).and_then(|p| p.back);
-        let mut canvases = None;
-        // A fresh page is owed only when something actually flows onto it:
-        // print rows the split pushes off this page. A box clamped at the
-        // page edge (its print and ink still inside it) needs none.
-        let mut overflow_page = false;
-        if let Some(back) = back {
-            let Some(dir) = self.store_dir() else {
-                self.say("That page won't save");
-                return false;
-            };
-            let Some(b) = self.picture(back) else {
-                self.say("That page won't open");
-                return false;
-            };
+        if let Some(back) = self.notes[i].pages.get(page).and_then(|p| p.back) {
+            if self.store_dir().is_none() {
+                return Err("That page won't save");
+            }
+            let Some(b) = self.picture(back) else { return Err("That page won't open") };
+            let cut = f.bottom();
             if !find::blank_at(&b, cut - pr.y) {
-                self.say("Another question is in the way there");
-                return false;
+                return Err("Another question is in the way there");
             }
             // The split sends every row below PAGE_H - extra to the next
             // canvas. A question below the cut whose box stays on this
@@ -267,9 +266,37 @@ impl App {
                         .is_some_and(|bottom| bottom > boundary)
             });
             if torn {
-                self.say("That space is taken by another question");
+                return Err("That space is taken by another question");
+            }
+        }
+        Ok(extra)
+    }
+
+    pub(crate) fn add_room(&mut self, q: usize, want: f32) -> bool {
+        let Screen::Note(i) = self.screen else { return false };
+        let Some(f) = self.notes[i].questions.get(q).filter(|x| x.alive).map(|x| x.frame) else { return false };
+        let extra = match self.room_check(q, want) {
+            Ok(extra) => extra,
+            Err(why) => {
+                self.say(why);
                 return false;
             }
+        };
+        let page = page_at(f.y);
+        let pr = page_rect(page);
+        let cut = f.bottom();
+        let back = self.notes[i].pages.get(page).and_then(|p| p.back);
+        let mut canvases = None;
+        // A fresh page is owed only when something actually flows onto it:
+        // print rows the split pushes off this page. A box clamped at the
+        // page edge (its print and ink still inside it) needs none.
+        let mut overflow_page = false;
+        if let Some(back) = back {
+            let (Some(dir), Some(b)) = (self.store_dir(), self.picture(back)) else {
+                self.say("That page won't save");
+                return false;
+            };
+            let boundary = PAGE_H - extra;
             overflow_page = find::print_bottom_in(&b, 0.0, PAGE_W, boundary, PAGE_H).is_some();
             let (here, next) = split(&b, cut - pr.y, extra);
             let (here_id, next_id) = (self.new_id(), self.new_id());
@@ -340,4 +367,101 @@ impl App {
 /// The room a box can still grow by before it would leave its page.
 pub(crate) fn room_left(frame: Rect) -> f32 {
     (page_rect(page_at(frame.y)).bottom() - 8.0 - frame.bottom()).max(0.0)
+}
+
+/// How far the fingers must part before a two-finger gesture is decided,
+/// in dp: inside this, the gesture is held undecided and does nothing.
+pub(crate) const PINCH_SLOP: f32 = 8.0;
+/// An undecided two-finger gesture is handed back after this long.
+pub(crate) const PINCH_TIMEOUT: f64 = 0.160;
+/// A spread at least this fast, in dp per second of finger separation,
+/// settles the opening by its direction rather than by how far it got.
+pub(crate) const PINCH_FLING: f32 = 500.0;
+
+/// Who owns a two-finger gesture so far.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Pinch {
+    Undecided,
+    Claim,
+    Reject,
+}
+
+/// Decides ownership from how the finger separation changed since the
+/// second finger came down: a mostly vertical spread claims the gesture
+/// for opening room under a worksheet question. A pinch shut, or a
+/// mostly sideways change, is ordinary zoom and is rejected here; inside
+/// the slop nothing is decided yet.
+pub(crate) fn pinch_decide(span_dx: f32, span_dy: f32) -> Pinch {
+    let (ax, ay) = (span_dx.abs(), span_dy.abs());
+    if ay < PINCH_SLOP && ax < PINCH_SLOP {
+        return Pinch::Undecided;
+    }
+    if span_dy >= PINCH_SLOP && ay >= ax * 1.5 {
+        Pinch::Claim
+    } else {
+        Pinch::Reject
+    }
+}
+
+/// Whether a released spread opens the room: a flick wins over position,
+/// otherwise the spread must have got at least half of `travel` (the
+/// space one press of Add room opens). Either way the room that opens is
+/// the space spread so far, never more, so nothing jumps on release.
+pub(crate) fn pinch_settles_open(extra: f32, travel: f32, velocity: f32) -> bool {
+    if extra < ROOM_MIN {
+        return false;
+    }
+    if velocity.abs() >= PINCH_FLING {
+        return velocity > 0.0;
+    }
+    travel > 0.0 && extra >= travel * 0.5
+}
+
+impl App {
+    /// The question whose bottom edge two fingers at screen `a` and `b`
+    /// straddle, or None for ordinary zoom: the page must be a printed
+    /// worksheet page, no graph may be under the fingers, no pen stroke
+    /// or text box may be in progress, both fingers must sit within the
+    /// box's span (a finger's width past either side), one above the
+    /// edge and one at or below it, and the full opening must be safe to
+    /// make. The edge nearest the fingers' midpoint wins.
+    pub(crate) fn pinch_target(&mut self, a: [f32; 2], b: [f32; 2]) -> Option<usize> {
+        if self.reading
+            || self.focus.is_some()
+            || self.typing.is_some()
+            || self.live.is_some()
+            || self.pressed.is_some()
+            || self.aid.holding()
+            || self.aid.lifting()
+        {
+            return None;
+        }
+        let Screen::Note(i) = self.screen else { return None };
+        let cam = self.camera;
+        let (wa, wb) = (cam.to_world(a[0], a[1]), cam.to_world(b[0], b[1]));
+        let margin = 24.0 / cam.zoom.max(0.05);
+        let (lo, hi) = (wa[1].min(wb[1]), wa[1].max(wb[1]));
+        let mid_y = (wa[1] + wb[1]) / 2.0;
+        let questions: Vec<usize> = self.notes[i].alive().collect();
+        let mut best: Option<(f32, usize)> = None;
+        for q in questions {
+            let f = self.notes[i].questions[q].frame;
+            let page = page_at(f.y);
+            if !self.notes[i].pages.get(page).is_some_and(|p| p.back.is_some()) {
+                continue;
+            }
+            let inside = |x: f32| x >= f.x - margin && x <= f.right() + margin;
+            if !inside(wa[0]) || !inside(wb[0]) || !(lo < f.bottom() && hi >= f.bottom()) {
+                continue;
+            }
+            if self.room_check(q, ROOM_MAX).is_err() {
+                continue;
+            }
+            let d = (mid_y - f.bottom()).abs();
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, q));
+            }
+        }
+        best.map(|(_, q)| q)
+    }
 }
