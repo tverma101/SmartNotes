@@ -85,26 +85,63 @@ impl Rational {
 
     /// The exact square root, or None when it is irrational or negative.
     fn exact_sqrt(self) -> Option<Self> {
-        if self.n < 0 {
+        self.exact_root(2)
+    }
+
+    /// The exact `k`th root, or None when it is irrational or negative under
+    /// an even root. Binary search, never a float.
+    fn exact_root(self, k: u32) -> Option<Self> {
+        if k == 0 {
             return None;
         }
-        let (n, d) = (self.n as u128, self.d as u128);
-        let (rn, rd) = (isqrt(n), isqrt(d));
-        if rn.checked_mul(rn)? != n || rd.checked_mul(rd)? != d {
+        let (n, d) = (self.n, self.d);
+        if n < 0 && k.is_multiple_of(2) {
             return None;
         }
-        Rational::new(i128::try_from(rn).ok()?, i128::try_from(rd).ok()?)
+        let rn = integer_root(n.unsigned_abs(), k)?;
+        let rd = integer_root(d as u128, k)?;
+        Rational::new(
+            i128::try_from(rn).ok()?.checked_mul(n.signum())?,
+            i128::try_from(rd).ok()?,
+        )
     }
 }
 
-/// Integer square root without floating point, for exact discriminants.
-fn isqrt(n: u128) -> u128 {
-    let (mut lo, mut hi) = (0, 1u128 << 64);
+/// The exact `k`th root of a nonnegative integer, or None when it is not a
+/// perfect power of that degree.
+fn integer_root(n: u128, k: u32) -> Option<u128> {
+    if k == 1 {
+        return Some(n);
+    }
+    let mut lo = 0u128;
+    let mut hi = (1u128 << 64).min(n.saturating_add(1));
     while lo + 1 < hi {
         let mid = (lo + hi) / 2;
-        if mid <= n / mid { lo = mid } else { hi = mid }
+        match pow_u128(mid, k) {
+            Some(power) if power <= n => lo = mid,
+            _ => hi = mid,
+        }
     }
-    lo
+    if pow_u128(lo, k) == Some(n) {
+        Some(lo)
+    } else {
+        None
+    }
+}
+
+fn pow_u128(base: u128, mut by: u32) -> Option<u128> {
+    let mut out = 1u128;
+    let mut square = base;
+    while by > 0 {
+        if by & 1 == 1 {
+            out = out.checked_mul(square)?;
+        }
+        by >>= 1;
+        if by > 0 {
+            square = square.checked_mul(square)?;
+        }
+    }
+    Some(out)
 }
 
 /// Greatest common divisor, always nonnegative. None when it cannot be
@@ -138,6 +175,12 @@ pub enum Expr {
     Mul(Box<Expr>, Box<Expr>),
     Div(Box<Expr>, Box<Expr>),
     Pow(Box<Expr>, i32),
+    /// A power whose exponent is written, as in `2^x`.
+    Exp(Box<Expr>, Box<Expr>),
+    /// A principal square root.
+    Sqrt(Box<Expr>),
+    /// A logarithm with a written base, as in `log_2(x)`.
+    Log { base: Box<Expr>, arg: Box<Expr> },
 }
 
 impl Expr {
@@ -153,8 +196,96 @@ impl Expr {
             Expr::Mul(a, b) => a.constant()?.times(b.constant()?),
             Expr::Div(a, b) => a.constant()?.over(b.constant()?),
             Expr::Pow(a, by) => a.constant()?.pow(*by),
+            Expr::Exp(a, b) => rational_power(a.constant()?, b.constant()?),
+            Expr::Sqrt(a) => a.constant()?.exact_sqrt(),
+            Expr::Log { base, arg } => exact_log(base.constant()?, arg.constant()?),
         }
     }
+
+    fn contains_sqrt(&self) -> bool {
+        match self {
+            Expr::Sqrt(_) => true,
+            Expr::Number(_) | Expr::X => false,
+            Expr::Neg(a) | Expr::Pow(a, _) => a.contains_sqrt(),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Exp(a, b) => a.contains_sqrt() || b.contains_sqrt(),
+            Expr::Log { base, arg } => base.contains_sqrt() || arg.contains_sqrt(),
+        }
+    }
+
+    fn contains_written_exponent(&self) -> bool {
+        match self {
+            Expr::Exp(_, _) => true,
+            Expr::Number(_) | Expr::X | Expr::Sqrt(_) => false,
+            Expr::Neg(a) | Expr::Pow(a, _) => a.contains_written_exponent(),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b) => a.contains_written_exponent() || b.contains_written_exponent(),
+            Expr::Log { base, arg } => base.contains_written_exponent() || arg.contains_written_exponent(),
+        }
+    }
+
+    fn contains_log(&self) -> bool {
+        match self {
+            Expr::Log { .. } => true,
+            Expr::Number(_) | Expr::X | Expr::Sqrt(_) => false,
+            Expr::Neg(a) | Expr::Pow(a, _) => a.contains_log(),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Exp(a, b) => a.contains_log() || b.contains_log(),
+        }
+    }
+
+    fn has_special(&self) -> bool {
+        self.contains_sqrt() || self.contains_log() || self.contains_written_exponent()
+    }
+}
+
+/// An exact power at a rational exponent, or None when the result is not
+/// rational. Negative bases are only allowed under an odd root.
+fn rational_power(base: Rational, exponent: Rational) -> Option<Rational> {
+    let by = exponent.numer();
+    let by = i32::try_from(by).ok()?;
+    if exponent.denom() == 1 {
+        return base.pow(by);
+    }
+    let root = u32::try_from(exponent.denom()).ok()?;
+    base.exact_root(root)?.pow(by)
+}
+
+/// A rational logarithm, or None when the value is not an exact power of the
+/// base. The search is bounded; beyond it the caller abstains.
+fn rational_log(base: Rational, value: Rational) -> Option<Rational> {
+    if base.numer() <= 0 || value.numer() <= 0 || base == Rational::ONE {
+        return None;
+    }
+    for q in 1i128..=8 {
+        for p in -64i128..=64 {
+            let left = base.pow(i32::try_from(p).ok()?);
+            let right = value.pow(i32::try_from(q).ok()?);
+            if let (Some(left), Some(right)) = (left, right) {
+                if left == right {
+                    return Rational::new(p, q);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A written logarithm whose exact rational value exists, and whose base and
+/// argument are in their domains.
+fn exact_log(base: Rational, arg: Rational) -> Option<Rational> {
+    if base.numer() <= 0 || base == Rational::ONE || arg.numer() <= 0 {
+        return None;
+    }
+    rational_log(base, arg)
 }
 
 /// A one-variable polynomial in canonical form: coefficients from the constant
@@ -182,6 +313,8 @@ pub enum CanonError {
     NotSquarefree,
     /// The rational-root search space is too large to enumerate.
     RootSearchLimit,
+    /// The expression contains a root, logarithm, or written exponent.
+    NotPolynomial,
 }
 
 const MAX_DEGREE: usize = 16;
@@ -229,6 +362,7 @@ impl Polynomial {
                 }
                 base.pow(by)
             }
+            Expr::Exp(_, _) | Expr::Sqrt(_) | Expr::Log { .. } => Err(CanonError::NotPolynomial),
         }
     }
 
@@ -584,6 +718,9 @@ impl RationalFunction {
             Expr::Mul(a, b) => Self::from_expr(a)?.mul(&Self::from_expr(b)?)?,
             Expr::Div(a, b) => Self::from_expr(a)?.div(&Self::from_expr(b)?)?,
             Expr::Pow(base, by) => Self::from_expr(base)?.pow(*by)?,
+            Expr::Exp(_, _) | Expr::Sqrt(_) | Expr::Log { .. } => {
+                return Err(CanonError::NotPolynomial);
+            }
         })
     }
 
@@ -721,6 +858,9 @@ fn solve_equation(input: &str) -> Result<Solutions, StepError> {
     }
     let left = parse(left).map_err(StepError::Parse)?;
     let right = parse(right).map_err(StepError::Parse)?;
+    if left.has_special() || right.has_special() {
+        return solve_special(&left, &right);
+    }
     let delta = RationalFunction::from_expr(&left)
         .map_err(StepError::Canon)?
         .add(&RationalFunction::from_expr(&right).map_err(StepError::Canon)?, true)
@@ -779,6 +919,281 @@ fn solve_list(input: &str) -> Result<SolutionList, StepError> {
         }
     }
     Ok(list)
+}
+
+fn all_solutions() -> Solutions {
+    Solutions { everything: true, roots: Polynomial::constant(Rational::ONE) }
+}
+
+fn no_solutions() -> Solutions {
+    Solutions { everything: false, roots: Polynomial::constant(Rational::ONE) }
+}
+
+/// The exact rational roots of one polynomial, or every value when the
+/// polynomial is identically zero. A real root that is not rational is not
+/// approximated: the caller abstains.
+#[derive(Clone, Debug)]
+enum RootSet {
+    All,
+    Finite(Vec<Rational>),
+}
+
+fn rational_root_set(poly: &Polynomial) -> Result<RootSet, StepError> {
+    if poly.is_zero() {
+        return Ok(RootSet::All);
+    }
+    let mut roots = rational_roots(poly).map_err(StepError::Canon)?;
+    sort_rationals(&mut roots)?;
+    roots.dedup();
+    let real = poly.squarefree().map_err(StepError::Canon)?.real_roots().map_err(StepError::Canon)?;
+    if real != roots.len() {
+        return Err(StepError::NoRationalRoots);
+    }
+    Ok(RootSet::Finite(roots))
+}
+
+fn polynomial_from_roots(roots: &[Rational]) -> Result<Polynomial, StepError> {
+    let x = Polynomial::variable();
+    let mut out = Polynomial::constant(Rational::ONE);
+    for root in roots {
+        out = out
+            .mul(&x.sub(&Polynomial::constant(*root)).map_err(StepError::Canon)?)
+            .map_err(StepError::Canon)?;
+    }
+    Ok(out)
+}
+
+fn solutions_from_polynomial(poly: Polynomial) -> Result<Solutions, StepError> {
+    match rational_root_set(&poly)? {
+        RootSet::All => Ok(all_solutions()),
+        RootSet::Finite(roots) => Ok(Solutions { everything: false, roots: polynomial_from_roots(&roots)? }),
+    }
+}
+
+fn solutions_with_filter(
+    set: RootSet,
+    keep: impl Fn(Rational) -> Result<bool, StepError>,
+) -> Result<Solutions, StepError> {
+    let RootSet::Finite(roots) = set else {
+        return Err(StepError::NotLinearOrQuadratic);
+    };
+    let mut kept = Vec::new();
+    for root in roots {
+        if keep(root)? {
+            kept.push(root);
+        }
+    }
+    Ok(Solutions { everything: false, roots: polynomial_from_roots(&kept)? })
+}
+
+fn nonnegative(poly: &Polynomial, at: Rational) -> Result<bool, StepError> {
+    let value = poly.evaluate(at).ok_or(StepError::Overflow)?;
+    Ok(value.numer() >= 0)
+}
+
+fn positive(poly: &Polynomial, at: Rational) -> Result<bool, StepError> {
+    let value = poly.evaluate(at).ok_or(StepError::Overflow)?;
+    Ok(value.numer() > 0)
+}
+
+fn small_polynomial(poly: &Polynomial) -> bool {
+    poly.degree().unwrap_or(0) <= 1
+}
+
+/// A square root with a constant scale, as in `sqrt(x)` or `-2 sqrt(x+1)`.
+#[derive(Clone, Debug)]
+struct RadicalForm {
+    scale: Rational,
+    radicand: Polynomial,
+}
+
+fn radical_form(expr: &Expr) -> Option<RadicalForm> {
+    match expr {
+        Expr::Sqrt(inner) => Some(RadicalForm {
+            scale: Rational::ONE,
+            radicand: Polynomial::from_expr(inner).ok()?,
+        }),
+        Expr::Neg(inner) => {
+            let form = radical_form(inner)?;
+            Some(RadicalForm { scale: form.scale.negated()?, radicand: form.radicand })
+        }
+        Expr::Mul(a, b) => match (&**a, &**b) {
+            (Expr::Number(scale), other) | (other, Expr::Number(scale)) => {
+                let form = radical_form(other)?;
+                Some(RadicalForm { scale: scale.times(form.scale)?, radicand: form.radicand })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A root equation is bounded to one linear or constant radicand on each side.
+/// Two radicals, or one radical against a linear polynomial, are solved by
+/// squaring; every candidate is checked in the original domain exactly.
+fn solve_radical(left: &Expr, right: &Expr) -> Result<Solutions, StepError> {
+    let l = radical_form(left);
+    let r = radical_form(right);
+    match (l, r) {
+        (Some(l), Some(r)) => {
+            if !small_polynomial(&l.radicand) || !small_polynomial(&r.radicand) {
+                return Err(StepError::NotLinearOrQuadratic);
+            }
+            if l.scale.numer().signum() != r.scale.numer().signum() || l.scale.is_zero() || r.scale.is_zero() {
+                return Err(StepError::NotLinearOrQuadratic);
+            }
+            if l.radicand.is_constant() && l.radicand.coeff(0).numer() < 0
+                || r.radicand.is_constant() && r.radicand.coeff(0).numer() < 0
+            {
+                return Err(StepError::NotLinearOrQuadratic);
+            }
+            let left_square = l
+                .radicand
+                .mul(&Polynomial::constant(l.scale.times(l.scale).ok_or(StepError::Overflow)?))
+                .map_err(StepError::Canon)?;
+            let right_square = r
+                .radicand
+                .mul(&Polynomial::constant(r.scale.times(r.scale).ok_or(StepError::Overflow)?))
+                .map_err(StepError::Canon)?;
+            let delta = left_square.sub(&right_square).map_err(StepError::Canon)?;
+            solutions_with_filter(rational_root_set(&delta)?, |at| {
+                Ok(nonnegative(&l.radicand, at)? && nonnegative(&r.radicand, at)?)
+            })
+        }
+        (Some(form), None) => solve_one_radical(form, right),
+        (None, Some(form)) => solve_one_radical(form, left),
+        (None, None) => Err(StepError::NotLinearOrQuadratic),
+    }
+}
+
+fn solve_one_radical(form: RadicalForm, other: &Expr) -> Result<Solutions, StepError> {
+    if !small_polynomial(&form.radicand) || form.scale.is_zero() {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    if form.radicand.is_constant() && form.radicand.coeff(0).numer() < 0 {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    let other = Polynomial::from_expr(other).map_err(StepError::Canon)?;
+    if !small_polynomial(&other) {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    let scaled = form
+        .radicand
+        .mul(&Polynomial::constant(form.scale.times(form.scale).ok_or(StepError::Overflow)?))
+        .map_err(StepError::Canon)?;
+    let squared = other.mul(&other).map_err(StepError::Canon)?;
+    let delta = scaled.sub(&squared).map_err(StepError::Canon)?;
+    solutions_with_filter(rational_root_set(&delta)?, |at| {
+        let side = other.evaluate(at).ok_or(StepError::Overflow)?;
+        Ok(nonnegative(&form.radicand, at)?
+            && form.scale.times(side).ok_or(StepError::Overflow)?.numer() >= 0)
+    })
+}
+
+/// A power with a written exponent and a positive constant base other than 1.
+fn exponent_form(expr: &Expr) -> Option<(Rational, Polynomial)> {
+    let Expr::Exp(base, exponent) = expr else { return None };
+    let base = base.constant()?;
+    if base.numer() <= 0 || base == Rational::ONE {
+        return None;
+    }
+    let exponent = Polynomial::from_expr(exponent).ok()?;
+    if !small_polynomial(&exponent) {
+        return None;
+    }
+    Some((base, exponent))
+}
+
+fn solve_for_written_exponent(base: Rational, value: Rational, exponent: Polynomial) -> Result<Solutions, StepError> {
+    if value.numer() <= 0 {
+        return Ok(no_solutions());
+    }
+    let power = rational_log(base, value).ok_or(StepError::NoRationalRoots)?;
+    let delta = exponent.sub(&Polynomial::constant(power)).map_err(StepError::Canon)?;
+    solutions_from_polynomial(delta)
+}
+
+fn solve_exponent(left: &Expr, right: &Expr) -> Result<Solutions, StepError> {
+    match (exponent_form(left), exponent_form(right)) {
+        (Some((a, exponent)), None) | (None, Some((a, exponent))) => {
+            let value = if exponent_form(left).is_some() { right } else { left }
+                .constant()
+                .ok_or(StepError::NotLinearOrQuadratic)?;
+            solve_for_written_exponent(a, value, exponent)
+        }
+        (Some((a, exponent)), Some((b, other))) if a == b => {
+            let delta = exponent.sub(&other).map_err(StepError::Canon)?;
+            solutions_from_polynomial(delta)
+        }
+        _ => Err(StepError::NotLinearOrQuadratic),
+    }
+}
+
+/// A logarithm with a positive constant base other than 1, and a polynomial
+/// argument of degree at most two.
+fn logarithm_form(expr: &Expr) -> Option<(Rational, Polynomial)> {
+    let Expr::Log { base, arg } = expr else { return None };
+    let base = base.constant()?;
+    if base.numer() <= 0 || base == Rational::ONE {
+        return None;
+    }
+    let arg = Polynomial::from_expr(arg).ok()?;
+    if arg.degree().unwrap_or(0) > 2 {
+        return None;
+    }
+    Some((base, arg))
+}
+
+fn solve_logarithm(left: &Expr, right: &Expr) -> Result<Solutions, StepError> {
+    match (logarithm_form(left), logarithm_form(right)) {
+        (Some((base, arg)), None) | (None, Some((base, arg))) => {
+            let value = if logarithm_form(left).is_some() { right } else { left }
+                .constant()
+                .ok_or(StepError::NotLinearOrQuadratic)?;
+            let power = rational_power(base, value).ok_or(StepError::NoRationalRoots)?;
+            let delta = arg.sub(&Polynomial::constant(power)).map_err(StepError::Canon)?;
+            solutions_with_filter(rational_root_set(&delta)?, |at| positive(&arg, at))
+        }
+        (Some((a, arg)), Some((b, other))) if a == b => {
+            let delta = arg.sub(&other).map_err(StepError::Canon)?;
+            solutions_with_filter(rational_root_set(&delta)?, |at| {
+                Ok(positive(&arg, at)? && positive(&other, at)?)
+            })
+        }
+        _ => Err(StepError::NotLinearOrQuadratic),
+    }
+}
+
+/// Equations with roots, logs, or written exponents are solved only in the
+/// bounded shapes above. A constant side against a plain polynomial keeps the
+/// existing exact polynomial path.
+fn solve_special(left: &Expr, right: &Expr) -> Result<Solutions, StepError> {
+    if let (Some(a), Some(b)) = (left.constant(), right.constant()) {
+        return Ok(if a == b { all_solutions() } else { no_solutions() });
+    }
+    if let Some(value) = left.constant() {
+        if !right.has_special() {
+            let poly = Polynomial::from_expr(right).map_err(StepError::Canon)?;
+            let delta = poly.sub(&Polynomial::constant(value)).map_err(StepError::Canon)?;
+            return solutions_from_polynomial(delta);
+        }
+    }
+    if let Some(value) = right.constant() {
+        if !left.has_special() {
+            let poly = Polynomial::from_expr(left).map_err(StepError::Canon)?;
+            let delta = poly.sub(&Polynomial::constant(value)).map_err(StepError::Canon)?;
+            return solutions_from_polynomial(delta);
+        }
+    }
+    let sqrt = left.contains_sqrt() || right.contains_sqrt();
+    let log = left.contains_log() || right.contains_log();
+    let exponent = left.contains_written_exponent() || right.contains_written_exponent();
+    match (sqrt, log, exponent) {
+        (true, false, false) => solve_radical(left, right),
+        (false, true, false) => solve_logarithm(left, right),
+        (false, false, true) => solve_exponent(left, right),
+        _ => Err(StepError::NotLinearOrQuadratic),
+    }
 }
 
 fn same_real_roots(a: &Polynomial, b: &Polynomial) -> Result<bool, StepError> {
@@ -1668,12 +2083,36 @@ impl Parser {
         let base = self.primary()?;
         self.space();
         if self.eat("^").is_some() {
-            return Ok(Expr::Pow(Box::new(base), self.exponent()?));
+            return self.written_power(base);
         }
         if self.peek().is_some_and(is_superscript) {
             return Ok(Expr::Pow(Box::new(base), self.superscript()?));
         }
         Ok(base)
+    }
+
+    /// An integer exponent stays polynomial; a written one with a variable
+    /// becomes `Exp`. Constant non-integer exponents keep being refused, as
+    /// they were before radicals and logarithms were added.
+    fn written_power(&mut self, base: Expr) -> Result<Expr, ParseError> {
+        self.space();
+        let start = self.at;
+        match self.exponent() {
+            Ok(by) => Ok(Expr::Pow(Box::new(base), by)),
+            Err(ParseError::NonIntegerPower) => {
+                self.at = start;
+                self.space();
+                if !matches!(self.peek(), Some('x') | Some('(')) {
+                    return Err(ParseError::NonIntegerPower);
+                }
+                let exponent = self.expr()?;
+                if exponent.constant().is_some() {
+                    return Err(ParseError::NonIntegerPower);
+                }
+                Ok(Expr::Exp(Box::new(base), Box::new(exponent)))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn primary(&mut self) -> Result<Expr, ParseError> {
@@ -1689,6 +2128,16 @@ impl Parser {
             }
             return Ok(out);
         }
+        if self.keyword("sqrt") {
+            return Ok(Expr::Sqrt(Box::new(self.call_arg()?)));
+        }
+        if self.keyword("log") {
+            if self.eat("_").is_none() {
+                return Err(ParseError::UnsupportedVariable('l'));
+            }
+            let base = self.primary()?;
+            return Ok(Expr::Log { base: Box::new(base), arg: Box::new(self.call_arg()?) });
+        }
         if self.eat("x").is_some() {
             self.saw_x = true;
             return Ok(Expr::X);
@@ -1703,6 +2152,37 @@ impl Parser {
             Some(c) => ParseError::Unexpected(c),
             None => ParseError::UnexpectedEnd,
         })
+    }
+
+    fn keyword(&mut self, word: &str) -> bool {
+        let chars: Vec<char> = word.chars().collect();
+        if !self.s[self.at..].starts_with(&chars) {
+            return false;
+        }
+        if self.s.get(self.at + chars.len()).is_some_and(|c| c.is_ascii_alphanumeric()) {
+            return false;
+        }
+        self.at += chars.len();
+        true
+    }
+
+    fn call_arg(&mut self) -> Result<Expr, ParseError> {
+        self.space();
+        if self.eat("(").is_none() {
+            return Err(match self.peek() {
+                Some(c) => ParseError::Unexpected(c),
+                None => ParseError::UnexpectedEnd,
+            });
+        }
+        let out = self.expr()?;
+        self.space();
+        if self.eat(")").is_none() {
+            return Err(match self.peek() {
+                Some(c) => ParseError::Unexpected(c),
+                None => ParseError::UnexpectedEnd,
+            });
+        }
+        Ok(out)
     }
 
     fn number(&mut self) -> Result<Expr, ParseError> {
@@ -2078,6 +2558,69 @@ mod tests {
         assert!(matches!(check_step("sin(x)<0", "x<0"), Step::Unsupported(_)));
         assert!(matches!(check_step("x<1 and x>0", "0<x<1"), Step::Unsupported(_)));
         assert!(matches!(check_step("x^0<=1", "0<=0"), Step::Unsupported(_)));
+    }
+
+    #[test]
+    fn radical_equations_filter_extraneous_roots() {
+        assert_eq!(check_step("sqrt(x+1)=x-1", "x=3"), Step::Right);
+        assert_eq!(
+            check_step("sqrt(x+1)=x-1", "x=0"),
+            Step::Wrong { counterexample: Rational::from_int(3) }
+        );
+        assert_eq!(check_step("sqrt(x)=x", "x=0 or x=1"), Step::Right);
+        assert_eq!(check_step("sqrt(x)=-1", "0=1"), Step::Right);
+        assert_eq!(check_step("sqrt(x)=sqrt(x-1)", "0=1"), Step::Right);
+        assert_eq!(check_step("sqrt(x+1)=sqrt(2x-1)", "x=2"), Step::Right);
+        assert_eq!(check_step("sqrt(x)=sqrt(2)", "x=2"), Step::Right);
+        assert_eq!(check_step("sqrt(4)=2", "0=0"), Step::Right);
+        assert_eq!(check_step("sqrt(4)=-2", "0=1"), Step::Right);
+    }
+
+    #[test]
+    fn radical_domains_and_irrational_solutions_stay_grey() {
+        assert!(matches!(check_step("sqrt(x)=x-1", "x=3"), Step::Unsupported(_)));
+        assert!(matches!(check_step("sqrt(2)=x", "x=2"), Step::Unsupported(_)));
+        assert!(matches!(check_step("sqrt(x^2)=x", "x=1"), Step::Unsupported(_)));
+        assert!(matches!(check_step("sqrt(x)+1=2", "x=1"), Step::Unsupported(_)));
+        assert!(matches!(check_step("sqrt(-1)=x", "x=0"), Step::Unsupported(_)));
+    }
+
+    #[test]
+    fn exponential_equations_are_exact_and_bounded() {
+        assert_eq!(check_step("2^x=8", "x=3"), Step::Right);
+        assert_eq!(check_step("2^(x+1)=8", "x=2"), Step::Right);
+        assert_eq!(check_step("4^x=8", "x=3/2"), Step::Right);
+        assert_eq!(check_step("(1/2)^x=8", "x=-3"), Step::Right);
+        assert_eq!(check_step("2^x=1/8", "x=-3"), Step::Right);
+        assert_eq!(check_step("2^x=-1", "0=1"), Step::Right);
+        assert_eq!(
+            check_step("2^x=8", "x=4"),
+            Step::Wrong { counterexample: Rational::from_int(3) }
+        );
+        assert!(matches!(check_step("2^x=3", "x=2"), Step::Unsupported(_)));
+        assert!(matches!(check_step("1^x=1", "x=0"), Step::Unsupported(_)));
+        assert!(matches!(check_step("(-2)^x=4", "x=2"), Step::Unsupported(_)));
+        assert!(matches!(check_step("2^(x^2)=4", "x=2"), Step::Unsupported(_)));
+    }
+
+    #[test]
+    fn logarithmic_equations_respect_domains_and_exact_powers() {
+        assert_eq!(check_step("log_2(x)=3", "x=8"), Step::Right);
+        assert_eq!(check_step("log_2(x+1)=3", "x=7"), Step::Right);
+        assert_eq!(check_step("log_2(x)=-1", "x=1/2"), Step::Right);
+        assert_eq!(check_step("log_2(x^2)=4", "x=-4 or x=4"), Step::Right);
+        assert_eq!(check_step("log_2(8)=x", "x=3"), Step::Right);
+        assert_eq!(check_step("log_2(4)=3", "0=1"), Step::Right);
+        assert_eq!(check_step("log_2(8)=3", "0=0"), Step::Right);
+        assert_eq!(check_step("log_2(x)=log_2(x^2)", "x=1"), Step::Right);
+        assert_eq!(
+            check_step("log_2(x)=3", "x=9"),
+            Step::Wrong { counterexample: Rational::from_int(8) }
+        );
+        assert!(matches!(check_step("log_2(x)=1/2", "x=1"), Step::Unsupported(_)));
+        assert!(matches!(check_step("log_2(x^2)=3", "x=2"), Step::Unsupported(_)));
+        assert!(matches!(check_step("log_2(0)=x", "x=0"), Step::Unsupported(_)));
+        assert!(matches!(check_step("log_1(x)=0", "x=1"), Step::Unsupported(_)));
     }
 
     #[test]

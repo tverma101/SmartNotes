@@ -45,6 +45,20 @@ survive cancellation and `or` unions of equations. If the sets differ but no
 exact rational witness can be found, the line stays grey. Wider families are
 not supported here.
 
+Exact radical and exponential checking is deliberately bounded. A square root
+may sit on one side against a linear polynomial or constant, or on both sides
+with linear or constant radicands; squaring is followed by an exact domain and
+sign check, so an extraneous root such as `x = 0` in `sqrt(x+1) = x-1` is
+removed. Written exponents must have a positive constant base other than 1 and
+a linear exponent; `2^x = 8` and `4^x = 8` are exact, while `2^x = 3` stays
+grey. A logarithm must have a positive constant base other than 1 and a linear
+or quadratic argument; its domain is checked at every candidate root, so
+`log_2(x) = log_2(x^2)` keeps only `x = 1`. Irrational values, negative or
+undefined domains, nested or arithmetic radicals, variable bases, and any
+other shape are refused rather than approximated. Because the exact value at
+a candidate may be irrational, only equations whose candidates are rational
+and whose domains are decidable by rational arithmetic are proven.
+
 Exact inequality checking covers one variable with rational interval
 boundaries: linear inequalities, chained comparisons such as `1 < x <= 3`,
 `or` unions, and polynomial inequalities whose boundary roots are all rational.
