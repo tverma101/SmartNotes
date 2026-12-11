@@ -89,5 +89,6 @@ cargo run --release -- out/       # pictures of each screen, no window
 cargo run --release --example load  # speed on a very full page
 ```
 
-MIT licensed. The [Geist](https://vercel.com/font) typeface is under the
+Copyright 2026 tverma101. Licensed under the [Apache License, Version 2.0](LICENSE).
+The [Geist](https://vercel.com/font) typeface is under the
 [Open Font License](assets/fonts/OFL.txt).
