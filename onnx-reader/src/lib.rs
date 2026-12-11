@@ -181,11 +181,17 @@ fn try_load(path: &str) -> Result<Library, String> {
         }
         let ver_ptr = get_version();
         let version = if ver_ptr.is_null() { String::new() } else { CStr::from_ptr(ver_ptr).to_string_lossy().into_owned() };
-        if !version.starts_with(PINNED_VERSION) {
+        if !is_pinned(&version) {
             return refuse(format!("ONNX Runtime {version} found; this reader needs {PINNED_VERSION}"));
         }
         Ok(Library { api, version })
     }
+}
+
+/// Only the exact pinned release: `1.23.10` or `1.23.1-dev` is a different
+/// runtime, not this one.
+fn is_pinned(version: &str) -> bool {
+    version == PINNED_VERSION
 }
 
 /// Loads the pinned ONNX Runtime from an explicit path first, then the
@@ -622,6 +628,14 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_exact_pinned_runtime_is_accepted() {
+        assert!(is_pinned("1.23.1"));
+        for other in ["1.23.10", "1.23.1-dev", "1.23.1.1", "1.23.0", "", " 1.23.1"] {
+            assert!(!is_pinned(other), "{other:?}");
+        }
+    }
 
     #[test]
     fn an_absent_library_is_no_reader_not_a_crash() {

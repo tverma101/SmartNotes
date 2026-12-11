@@ -210,16 +210,33 @@ impl Gpu {
     }
 
     /// Loads pictures as they come into view and lets go of old ones.
-    fn fetch(&mut self, scene: &Scene) {
+    /// A picture decoded when it came in is reused from the scene's
+    /// cache; one decoded here joins the cache, so nothing is decoded
+    /// or rescaled twice while it is kept.
+    fn fetch(&mut self, scene: &mut Scene) {
         self.clock += 1;
-        let dir = scene.assets.as_deref();
-        for (id, ..) in scene.pictures.iter().chain(scene.ui_pictures.iter().map(|p| &p.1)) {
-            if let Some(i) = self.images.get_mut(id) {
+        let dir = scene.assets.clone();
+        let wanted: Vec<Id> = scene.pictures.iter().chain(scene.ui_pictures.iter().map(|p| &p.1)).map(|(id, ..)| *id).collect();
+        for id in wanted {
+            if let Some(i) = self.images.get_mut(&id) {
                 i.1 = self.clock;
                 continue;
             }
             // A picture that won't open stays blank.
-            let found = if *id >= crate::demo::BUILT_IN { crate::demo::built_in(*id) } else { dir.and_then(|d| store::picture(d, *id)) };
+            let found = match scene.decoded(id) {
+                Some(b) => Some(b),
+                None => {
+                    let b = if id >= crate::demo::BUILT_IN {
+                        crate::demo::built_in(id)
+                    } else {
+                        dir.as_deref().and_then(|d| store::picture(d, id))
+                    };
+                    if let Some(ref b) = b {
+                        scene.remember(id, b);
+                    }
+                    b
+                }
+            };
             let mut b = found.unwrap_or(store::Bitmap { w: 1, h: 1, rgba: vec![0; 4] });
             let size = Extent3d { width: b.w, height: b.h, depth_or_array_layers: 1 };
             let tex = self.dev.create_texture(&TextureDescriptor {
@@ -247,7 +264,7 @@ impl Gpu {
                     BindGroupEntry { binding: 1, resource: BindingResource::Sampler(&self.sampler) },
                 ],
             });
-            self.images.insert(*id, (group, self.clock));
+            self.images.insert(id, (group, self.clock));
         }
         while self.images.len() > 12 {
             let Some((&id, _)) = self.images.iter().filter(|i| i.1 .1 < self.clock).min_by_key(|i| i.1 .1) else { break };

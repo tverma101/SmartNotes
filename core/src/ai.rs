@@ -52,7 +52,10 @@ impl App {
                 line("Pop when solved", "A finished question stands out", End::Switch(Set::Party)),
             ],
         );
-        self.group(c, "Worksheets", vec![line("Box the questions", "When a PDF or photo comes in", End::Switch(Set::Find))]);
+        self.group(c, "Worksheets", vec![
+            line("Box the questions", "When a PDF or photo comes in", End::Switch(Set::Find)),
+            line("Room to work", "Blank working space under each question", End::Switch(Set::Room)),
+        ]);
         self.group(c, "Typing", vec![line("Work out sums", "Type 12 × 4 = in a text box", End::Switch(Set::Sums))]);
         self.draw_questions(c);
         if let Some(note) = self.reader_note.clone() {

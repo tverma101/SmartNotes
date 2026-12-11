@@ -434,36 +434,32 @@ impl Parser {
     }
 
     pub(super) fn word_at(&self, word: &str) -> bool {
-        let chars: Vec<char> = word.chars().collect();
-        if !self.s[self.at..].starts_with(&chars) {
-            return false;
+        let mut at = self.at;
+        for c in word.chars() {
+            if self.s.get(at) != Some(&c) {
+                return false;
+            }
+            at += 1;
         }
-        !self
-            .s
-            .get(self.at + chars.len())
-            .is_some_and(|c| c.is_ascii_alphanumeric())
+        !self.s.get(at).is_some_and(|c| c.is_ascii_alphanumeric())
     }
 
     pub(super) fn keyword_ci(&mut self, word: &str) -> bool {
-        let chars: Vec<char> = word.chars().collect();
-        if self.s.len() < self.at + chars.len() {
+        let len = word.chars().count();
+        if self.s.len() < self.at + len {
             return false;
         }
-        let same = self.s[self.at..self.at + chars.len()]
+        let same = self.s[self.at..self.at + len]
             .iter()
-            .zip(chars.iter())
-            .all(|(left, right)| left.eq_ignore_ascii_case(right));
+            .zip(word.chars())
+            .all(|(left, right)| left.eq_ignore_ascii_case(&right));
         if !same {
             return false;
         }
-        if self
-            .s
-            .get(self.at + chars.len())
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-        {
+        if self.s.get(self.at + len).is_some_and(|c| c.is_ascii_alphanumeric()) {
             return false;
         }
-        self.at += chars.len();
+        self.at += len;
         true
     }
 

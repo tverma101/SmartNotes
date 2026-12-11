@@ -348,6 +348,8 @@ pub enum Hit {
     Question(usize),
     /// The writer's own done mark on question `.0`.
     QuestionDone(usize),
+    /// Open more working space under this question.
+    QuestionRoom(usize),
     Line(usize, usize),
     /// A live handwritten line: `.0` is the question, `.1` its row.
     LiveStep(usize, usize),
@@ -914,7 +916,13 @@ impl App {
     pub fn load(w: f32, h: f32, density: f32, dir: &Path) -> Self {
         let mut app = App::blank(w, h, density);
         match store::load(dir) {
-            Ok(Some((shelf, notes))) => (app.shelf, app.notes) = (shelf, notes),
+            Ok(Some((shelf, notes))) => {
+                (app.shelf, app.notes) = (shelf, notes);
+                // Opening is the one safe moment to collect orphaned
+                // picture files: no undo history survives it, so the
+                // saved pages are every reference there is.
+                store::collect_orphans(dir, &app.notes);
+            }
             Ok(None) => {
                 (app.shelf, app.notes) = demo::samples();
                 app.notes.iter_mut().for_each(|n| n.unsaved = true);
@@ -1935,22 +1943,29 @@ impl App {
             Hit::Replay => self.replay(),
             Hit::FindQuestions => {
                 let old = self.notes[i].keep();
-                let found = self.box_questions(i, 0);
+                let (found, unlaid) = self.box_questions(i, 0);
                 if found > 0 {
                     self.notes[i].changed_since(old);
                     self.ink_changed();
                 }
-                self.say(&match found {
-                    0 => "No new questions found".to_string(),
-                    1 => "Boxed 1 question".to_string(),
-                    k => format!("Boxed {k} questions"),
-                });
+                if unlaid {
+                    self.say("This page couldn't be laid out with room");
+                } else {
+                    self.say(&match found {
+                        0 => "No new questions found".to_string(),
+                        1 => "Boxed 1 question".to_string(),
+                        k => format!("Boxed {k} questions"),
+                    });
+                }
             }
             Hit::Question(q) if self.tool == Tool::Eraser && self.focus.is_none() => {
                 self.notes[i].unframe(q);
                 self.ink_changed();
             }
             Hit::Question(q) => self.look_at(if self.focus == Some(q) { None } else { Some(q) }),
+            Hit::QuestionRoom(q) => {
+                self.add_room(q, crate::room::ROOM_STEP);
+            }
             Hit::QuestionDone(q) => {
                 let done = !self.notes[i].completed(q);
                 if self.notes[i].set_completed(q, done) {
@@ -2545,9 +2560,16 @@ impl App {
             let scan = self.scanning.take().expect("checked above");
             let Some(dir) = self.store.clone() else { return };
             let Some(b) = store::picture(&dir, id) else { return self.say("That photo won't open") };
-            if store::save_picture(&dir, id, &store::on_page(&b)).is_err() {
+            // Fitted to a page once, here. The oversized original is
+            // dropped, and the fitted page is kept decoded for boxing
+            // and drawing, so the saved page-size picture is the only
+            // copy the note holds.
+            let fitted = store::on_page(&b);
+            drop(b);
+            if store::save_picture(&dir, id, &fitted).is_err() {
                 return self.say("That photo won't open");
             }
+            self.scene.remember(id, &fitted);
             if !self.commit_pages(scan.note, id, 1, "") {
                 store::discard_picture(&dir, id);
                 self.say("That note is gone");
@@ -2685,7 +2707,7 @@ impl App {
             n.name = name.into();
         }
         // Part of the same undo step as the pages.
-        let found = if self.shelf.prefs.find { self.box_questions(i, from) } else { 0 };
+        let (found, unlaid) = if self.shelf.prefs.find { self.box_questions(i, from) } else { (0, false) };
         if self.screen == Screen::Note(i) {
             self.ink_changed();
             self.go_page(from);
@@ -2693,35 +2715,81 @@ impl App {
             self.notes[i].edited = store::now();
             self.touch(i);
         }
-        match found {
-            0 => {}
-            1 => self.say("Boxed 1 question"),
-            k => self.say(&format!("Boxed {k} questions")),
+        if unlaid {
+            self.say("This page couldn't be laid out with room");
+        } else {
+            match found {
+                0 => {}
+                1 => self.say("Boxed 1 question"),
+                k => self.say(&format!("Boxed {k} questions")),
+            }
         }
         true
     }
 
-    /// The picture behind a page or in a note.
-    pub(crate) fn picture(&self, id: Id) -> Option<store::Bitmap> {
-        if id >= demo::BUILT_IN {
-            return demo::built_in(id);
+    /// The folder pictures live in, if this shell gave the app one.
+    pub(crate) fn store_dir(&self) -> Option<PathBuf> {
+        self.store.clone()
+    }
+
+    /// The picture behind a page or in a note. Each picture is decoded
+    /// once and kept in the scene's small cache, so importing, boxing
+    /// and drawing a page never decode it twice.
+    pub(crate) fn picture(&mut self, id: Id) -> Option<store::Bitmap> {
+        if let Some(b) = self.scene.decoded(id) {
+            return Some(b);
         }
-        store::picture(self.store.as_deref()?, id)
+        let b = if id >= demo::BUILT_IN {
+            demo::built_in(id)?
+        } else {
+            store::picture(self.store.as_deref()?, id)?
+        };
+        self.scene.remember(id, &b);
+        Some(b)
     }
 
     /// Boxes the questions printed on note `i`'s pages, from page `from` on.
-    /// Makes no undo step.
-    fn box_questions(&mut self, i: usize, from: usize) -> usize {
+    /// Makes no undo step. The flag says a page holding questions was left
+    /// as it was because no safe layout with room opened for it: no blank
+    /// band to cut in, questions in columns, or a band taller than a page.
+    /// The caller tells the writer, instead of leaving the page unlaid in
+    /// silence.
+    fn box_questions(&mut self, i: usize, from: usize) -> (usize, bool) {
         let mut made = 0;
-        for k in from..self.notes[i].pages.len() {
-            let Some(b) = self.notes[i].pages[k].back.and_then(|id| self.picture(id)) else { continue };
-            let found = crate::find::questions(&b, k == from);
-            made += self.notes[i].box_found(k, &found);
+        let mut unlaid = false;
+        let mut k = from;
+        while k < self.notes[i].pages.len() {
+            let back = self.notes[i].pages[k].back;
+            let Some(b) = back.and_then(|id| self.picture(id)) else {
+                k += 1;
+                continue;
+            };
+            if self.shelf.prefs.room {
+                // One pass over the print serves both the room layout
+                // and, if no safe layout opens, the plain boxes.
+                let (found, occ) = crate::find::survey(&b, k == from);
+                match self.lay_out_room(i, k, &b, &found, &occ) {
+                    Some(laid) => {
+                        made += laid.boxes;
+                        k += laid.pages;
+                    }
+                    None => {
+                        unlaid |= !found.is_empty() && crate::room::plan_found(&found, &occ, crate::room::ROOM_UNDER).is_none();
+                        let frames: Vec<_> = found.iter().map(|f| f.frame).collect();
+                        made += self.notes[i].box_found(k, &frames);
+                        k += 1;
+                    }
+                }
+            } else {
+                let found = crate::find::questions(&b, k == from);
+                made += self.notes[i].box_found(k, &found);
+                k += 1;
+            }
         }
         if made > 0 && self.screen == Screen::Note(i) {
             self.focus = None;
         }
-        made
+        (made, unlaid)
     }
 
     /// Another app handed over a PDF. It comes in as a new worksheet; the
