@@ -45,6 +45,22 @@ survive cancellation and `or` unions of equations. If the sets differ but no
 exact rational witness can be found, the line stays grey. Wider families are
 not supported here.
 
+Exact identity checking covers written expression rewrites: two or more
+consecutive paragraphs with no relation, such as `(x+1)(x-1)` then `x^2-1`.
+Only polynomial and rational expressions are supported; expand, factor and
+cancel steps are compared symbolically by cross-multiplying the exact rational
+functions, never by sampling. Written divisions carry their exclusions, so
+`(x^2-1)/(x-1)` and `x+1` are not interchangeable: the rewrite changes the
+domain at `x = 1`, and the checker reports that exact point instead of calling
+it identical. A rewrite that is genuinely different gets one exact rational
+point where both sides are defined and their values differ. If the only
+difference is at irrational points, or a form contains a radical, logarithm or
+written exponent, the line stays grey. Both written lines must name `x`; a
+bare constant result, as in `x/x` then `1`, is not an identity line and stays
+grey. An expression line is never compared with an equation or inequality:
+mixing the forms leaves the step grey, so one written line is never judged by
+two lanes.
+
 Exact numeric derivations cover arithmetic without a variable: integers,
 fractions, terminating decimals, percentages and ratios. A line such as
 `1/2 + 1/4 = 3/4` is compared by its exact value, not by solving an equation

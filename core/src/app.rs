@@ -2733,6 +2733,15 @@ impl App {
             }
         };
         let witness = |c: &crate::math::Counterexample| {
+            if c.is_identity() {
+                if let Some(at) = c.domain_point() {
+                    return format!("one side is undefined at x = {}", number(at));
+                }
+                if let Some((_, value)) = c.values().first() {
+                    return format!("the sides differ at x = {}", number(*value));
+                }
+                return "the two sides are not the same".to_string();
+            }
             if let Some((left, right)) = c.number_pair() {
                 return format!("{} ≠ {}", number(left), number(right));
             }
@@ -2754,17 +2763,21 @@ impl App {
                     crate::math::StepError::ApproximateContext => "Grey: a rounded line cannot supply exact context.",
                     crate::math::StepError::Undefined => "Grey: that operation has no exact value.",
                     crate::math::StepError::NumericForm => "Grey: these numeric forms cannot be compared exactly.",
+                    crate::math::StepError::MixedForms => "Grey: an expression and an equation are different written claims.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)
             }
             LineState::Wrong { counterexample } => {
                 let numeric = counterexample.number_pair().is_some();
-                let base = if numeric {
+                let base = if counterexample.is_identity() {
+                    format!("Not identical: {}.", witness(&counterexample))
+                } else if numeric {
                     format!("Not equal: {}.", witness(&counterexample))
                 } else {
                     format!("Not the same solutions: {}.", witness(&counterexample))
                 };
+                let identity = counterexample.is_identity();
                 let states = n.line_states.get(&q);
                 let texts = n.line_texts.get(&q);
                 let previous = (0..l)
@@ -2773,7 +2786,7 @@ impl App {
                     .and_then(|k| texts.and_then(|t| t.get(k)))
                     .map(String::as_str);
                 let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-                let found = if numeric { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current.and_then(|c| repair.apply(c));

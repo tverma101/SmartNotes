@@ -583,6 +583,13 @@ fn main() {
             pen(a, &[[240.0, 240.0]], true);
             "1/2 + 1/4 = 3/4\n3/4 = 0.75\n3/4 = 0.7\n0.75 = 75%".chars().for_each(|c| a.key(c));
         }),
+        ("identities", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "(x+1)(x-1)\nx^2-1\n(x+1)^2".chars().for_each(|c| a.key(c));
+        }),
         ("rename", 2.0, |a| {
             a.open(1);
             a.tap(Hit::Rename(1));
