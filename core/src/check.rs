@@ -1022,6 +1022,46 @@ mod tests {
                 LineState::Proven,
             ]
         );
+        // First in the box it is still context: the next algebra line is
+        // the premise, wherever it sits.
+        assert_eq!(
+            check(&[declaration.as_str(), "2x+6=14", "2x=8"]).lines,
+            vec![
+                LineState::Unsupported(StepError::Overflow),
+                LineState::Premise,
+                LineState::Proven,
+            ]
+        );
+    }
+
+    #[test]
+    fn over_budget_discrete_context_keeps_the_algebra_chain() {
+        // A valid finite-set definition and a scoped set claim past the
+        // byte budget are grey where written but stay transparent, in
+        // both paths, exactly as within budget.
+        let pad = " ".repeat(9000);
+        let definition = format!("U = {{1,{pad}2,3}}");
+        assert!(definition.len() > MAX_LINE_BYTES);
+        assert_eq!(
+            check(&["2x+6=14", definition.as_str(), "{1}' = {2,3}", "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Unsupported(StepError::Overflow),
+                LineState::Discrete,
+                LineState::Proven,
+            ]
+        );
+        let claim = format!("{{1}}'{pad}= {{2,3}}");
+        assert!(claim.len() > MAX_LINE_BYTES);
+        assert_eq!(
+            check(&["U = {1,2,3}", "2x+6=14", claim.as_str(), "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Premise,
+                LineState::Unsupported(StepError::Overflow),
+                LineState::Proven,
+            ]
+        );
     }
 
     #[test]

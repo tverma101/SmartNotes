@@ -1,7 +1,8 @@
 //! Deterministic benchmark for the exact checker.
 //!
 //! Runs a corpus built from every lane's test inputs (right and planted-wrong
-//! steps), plus scoped statistics and probability boxes, linear systems,
+//! steps), plus scoped statistics and probability boxes, discrete-math
+//! claims, linear systems,
 //! typed-box cases, multi-line derivations, near- and over-budget lines,
 //! inverse-trigonometric lines and adversarial lines, and reports per-lane
 //! median, p99 and max cold and warm checker time with allocation counts
@@ -266,6 +267,22 @@ fn corpus() -> Vec<Case> {
         "probability",
         "X ~ Binomial(10, 1/2)\nX ~ Binomial(10, 1/3)\nE[X] = 5",
     ));
+    // Discrete-math claims: line-pure lanes alone, scoped set claims with
+    // their box definitions, and typed-box twins.
+    for line in [
+        "(p ∧ q) ↔ (q ∧ p)", "17 ≡ 5 (mod 6)", "C(5,2) = 10", "5! = 120",
+        "3n^2+2n+1 ∈ O(n^2)", "¬(p ∧ q) ↔ (¬p ∧ ¬q)", "17 ≡ 4 (mod 6)",
+        "C(5,2) = 12", "n^3 ∈ O(n^2)", "2^n ∈ O(n^5)",
+    ] {
+        v.push(single("discrete", line));
+    }
+    v.push(derivation("discrete", &["U = {1,2,3}", "{1}' = {2,3}"]));
+    v.push(derivation("discrete", &["{1}' = {2,3}"]));
+    v.push(derivation("discrete", &["A = {1,2}", "A ∪ {3} = {1,2,3}"]));
+    v.push(derivation("discrete", &["U = {1,2,3}", "U = {1,2}", "{1}' = {2,3}"]));
+    v.push(boxed("discrete", "U = {1,2,3}\n{1}' = {2,3}\n{1}' = {2}"));
+    v.push(boxed("discrete", "2x+6=14\nC(5,2) = 10\n2x=8"));
+    v.push(boxed("discrete", "2x+6=14\nU = {1,2,3}\n2x=8"));
     // Small linear systems as steps.
     for (a, b) in [
         ("x+y=3 and x-y=1", "x=2 and y=1"), ("x+y=3", "y=3-x"),

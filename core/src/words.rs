@@ -923,6 +923,44 @@ mod tests {
     }
 
     #[test]
+    fn over_budget_discrete_lines_are_overflow_grey() {
+        // Discrete lines past the byte budget are grey Overflow, never
+        // unmarked and never proven from scope. A valid definition and a
+        // scoped set claim stay transparent to the chain; a pure discrete
+        // claim breaks it, as any over-budget line does.
+        let pad = " ".repeat(9000);
+        let definition = format!("U = {{1,{pad}2,3}}");
+        assert!(definition.len() > crate::math::MAX_LINE_BYTES);
+        let states = checks(&format!("2x+6=14\n{definition}\n{{1}}' = {{2,3}}\n2x=8"));
+        assert_eq!(
+            states,
+            vec![
+                Some(LineState::Premise),
+                Some(LineState::Unsupported(crate::math::StepError::Overflow)),
+                Some(LineState::Discrete),
+                Some(LineState::Proven),
+            ],
+            "{states:?}"
+        );
+        let counting = format!("C(5,2){pad}= 10");
+        assert!(counting.len() > crate::math::MAX_LINE_BYTES);
+        let states = checks(&format!("2x+6=14\n{counting}\n2x=8"));
+        assert_eq!(
+            states,
+            vec![
+                Some(LineState::Premise),
+                Some(LineState::Unsupported(crate::math::StepError::Overflow)),
+                Some(LineState::Unsupported(crate::math::StepError::NoContext)),
+            ],
+            "{states:?}"
+        );
+        assert_eq!(
+            checks(&counting)[0],
+            Some(LineState::Unsupported(crate::math::StepError::Overflow))
+        );
+    }
+
+    #[test]
     fn an_over_budget_typed_line_is_overflow_grey_and_keeps_its_neighbours() {
         std::thread::Builder::new()
             .stack_size(64 << 20)
