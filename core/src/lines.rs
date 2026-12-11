@@ -42,32 +42,46 @@ pub fn group(strokes: &[&Item]) -> Vec<Group> {
     if n == 0 {
         return Vec::new();
     }
-    let boxes: Vec<Rect> = strokes.iter().map(|s| s.bounds).collect();
+    // Visit pairs top to bottom, so a stroke only meets strokes near its row:
+    // `together` needs vertical overlap or a gap under half the taller
+    // stroke, which bounds how far down the sorted list can still join it.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| strokes[a].bounds.y.total_cmp(&strokes[b].bounds.y));
+    let mut tallest_from = vec![0.0f32; n + 1];
+    for pos in (0..n).rev() {
+        tallest_from[pos] = tallest_from[pos + 1].max(strokes[order[pos]].bounds.h);
+    }
     let mut parent: Vec<usize> = (0..n).collect();
-    for i in 0..n {
-        for j in i + 1..n {
-            if together(boxes[i], boxes[j]) {
+    for (pi, &i) in order.iter().enumerate() {
+        let a = strokes[i].bounds;
+        for &j in &order[pi + 1..] {
+            let b = strokes[j].bounds;
+            if b.y - a.bottom() > 0.5 * a.h.max(tallest_from[pi + 1]).max(8.0) {
+                break;
+            }
+            if together(a, b) {
                 join(&mut parent, i, j);
             }
         }
     }
-    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for i in 0..n {
-        let root = find(&mut parent, i);
-        buckets[root].push(i);
+    let mut by_root: Vec<(usize, usize)> = (0..n).map(|i| (find(&mut parent, i), i)).collect();
+    by_root.sort();
+    let mut out: Vec<Group> = Vec::new();
+    let mut at = 0;
+    while at < n {
+        let mut end = at + 1;
+        while end < n && by_root[end].0 == by_root[at].0 {
+            end += 1;
+        }
+        let members: Vec<usize> = by_root[at..end].iter().map(|&(_, i)| i).collect();
+        let mut b = strokes[members[0]].bounds;
+        for &i in &members[1..] {
+            b = b.union(&strokes[i].bounds);
+        }
+        let fingerprint = fingerprint(strokes, &members);
+        out.push(Group { top: b.y, bottom: b.bottom(), left: b.x, right: b.right(), strokes: members, fingerprint });
+        at = end;
     }
-    let mut out: Vec<Group> = buckets
-        .into_iter()
-        .filter(|b| !b.is_empty())
-        .map(|members| {
-            let mut b = boxes[members[0]];
-            for &i in &members[1..] {
-                b = b.union(&boxes[i]);
-            }
-            let fingerprint = fingerprint(strokes, &members);
-            Group { top: b.y, bottom: b.bottom(), left: b.x, right: b.right(), strokes: members, fingerprint }
-        })
-        .collect();
     out.sort_by(|a, b| a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)));
     out
 }

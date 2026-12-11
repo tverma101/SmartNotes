@@ -418,8 +418,13 @@ impl Note {
     pub fn state(&self, q: usize) -> State {
         let lines = self.lines(q);
         if lines.iter().any(|l| l.state == State::Wrong) {
-            State::Wrong
-        } else if self.solved(q) {
+            return State::Wrong;
+        }
+        let solved = self.questions[q]
+            .script
+            .as_ref()
+            .is_some_and(|s| lines.len() == s.lines.len() && lines.iter().all(|l| l.state == State::Right));
+        if solved {
             State::Right
         } else if lines.iter().any(|l| l.state != State::Unread) {
             State::Reading

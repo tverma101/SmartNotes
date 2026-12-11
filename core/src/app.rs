@@ -600,6 +600,15 @@ struct Touches {
     last: f64,
 }
 
+/// One finished stroke's tessellation, reused while its ink and colour hold.
+pub(crate) struct CachedInk {
+    pub(crate) points: Vec<crate::model::Point>,
+    pub(crate) nib: Nib,
+    pub(crate) color: Rgba,
+    pub(crate) dy: f32,
+    pub(crate) shapes: Vec<Mark>,
+}
+
 pub struct App {
     pub w: f32,
     pub h: f32,
@@ -695,6 +704,8 @@ pub struct App {
     /// Which recording is playing, and since when.
     pub(crate) playing: Option<(usize, f64)>,
     pub(crate) minis: HashMap<(Id, usize), (u32, u32, Vec<Mark>)>,
+    /// Finished strokes' shapes by (note, item), rebuilt only on a miss.
+    pub(crate) ink_cache: HashMap<(Id, usize), CachedInk>,
     pub(crate) pressed: Option<(i32, Hit, f32, f32)>,
     held: Option<(i32, f32, f32, f64)>,
     touches: Touches,
@@ -723,11 +734,10 @@ struct ReaderFlight {
 }
 
 fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<CheckState> {
-    if l >= note.lines(q).len() {
-        return None;
-    }
+    let lines = note.lines(q);
+    let line = lines.get(l)?;
     if note.questions.get(q).is_some_and(|q| q.script.is_some()) {
-        return Some(match note.lines(q)[l].state {
+        return Some(match line.state {
             State::Right => CheckState::Proven,
             State::Wrong => CheckState::Wrong,
             State::Reading => CheckState::Pending,
@@ -763,7 +773,17 @@ pub(crate) fn check_state(note: &Note, q: usize, reader_seen: bool) -> CheckStat
         return CheckState::NotStarted;
     }
     if note.questions.get(q).is_some_and(|q| q.script.is_some()) {
-        return match note.state(q) {
+        let scripted = note.questions[q].script.as_ref().expect("script checked above");
+        let state = if lines.iter().any(|l| l.state == State::Wrong) {
+            State::Wrong
+        } else if lines.len() == scripted.lines.len() && lines.iter().all(|l| l.state == State::Right) {
+            State::Right
+        } else if lines.iter().any(|l| l.state != State::Unread) {
+            State::Reading
+        } else {
+            State::Unread
+        };
+        return match state {
             State::Right => CheckState::Proven,
             State::Wrong => CheckState::Wrong,
             State::Reading => CheckState::Pending,
@@ -873,6 +893,7 @@ impl App {
             recording: None,
             playing: None,
             minis: HashMap::new(),
+            ink_cache: HashMap::new(),
             pressed: None,
             held: None,
             touches: Touches::default(),
@@ -1019,6 +1040,7 @@ impl App {
         self.aid = Aid::default();
         self.touches = Touches::default();
         self.hits.clear();
+        self.ink_cache.clear();
         self.ink_stale = true;
         self.dirty = true;
         self.invalidate_reader(false);

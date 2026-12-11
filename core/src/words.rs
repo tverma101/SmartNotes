@@ -11,6 +11,59 @@ use crate::model::{List, Look, Side};
 /// Line height, in letter sizes.
 pub const LEAD: f32 = 1.35;
 
+#[derive(PartialEq)]
+struct RunsKey {
+    text: String,
+    size: u32,
+    room: u32,
+    ticks: u64,
+    sums: bool,
+    look: Look,
+}
+
+fn runs_hash(text: &str, size: u32, room: u32, ticks: u64, sums: bool, look: &Look) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for &b in text.as_bytes() {
+        mix(b as u64);
+    }
+    mix(size as u64);
+    mix(room as u64);
+    mix(ticks);
+    mix(sums as u64);
+    mix(
+        look.bold as u64
+            | (look.under as u64) << 1
+            | (look.strike as u64) << 2
+            | (look.fill as u64) << 3
+            | ((match look.side {
+                Side::Left => 0,
+                Side::Middle => 1,
+                Side::Right => 2,
+            }) as u64)
+                << 4
+            | ((match look.list {
+                List::None => 0,
+                List::Dots => 1,
+                List::Numbers => 2,
+                List::Checks => 3,
+            }) as u64)
+                << 6,
+    );
+    h
+}
+
+type LaidOut = std::collections::HashMap<u64, (RunsKey, std::rc::Rc<Vec<Run>>)>;
+
+thread_local! {
+    /// Laid-out boxes by their exact inputs. A frame reuses them until the
+    /// text, size, room or look changes, instead of rewrapping every frame.
+    static LAID_OUT: std::cell::RefCell<LaidOut> = std::cell::RefCell::new(LaidOut::new());
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mark {
     None,
@@ -96,7 +149,7 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     if !equation(current) {
         return None;
     }
-    let states = checks(text);
+    let states = checks_cached(text);
     if !matches!(states.get(para), Some(Some(LineState::Wrong { .. } | LineState::Carried { .. }))) {
         return None;
     }
@@ -108,9 +161,36 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     Some((paras[previous].trim(), current))
 }
 
+thread_local! {
+    /// Paragraph verdicts by exact text. Layout runs every frame, but a box's
+    /// text only changes when it is edited, so its verdicts are computed once.
+    static CHECKED: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<Vec<Option<LineState>>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The checked state of each paragraph, shared while the text is unchanged.
+fn checks_cached(text: &str) -> std::rc::Rc<Vec<Option<LineState>>> {
+    CHECKED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(states) = cache.get(text) {
+            return states.clone();
+        }
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        let states = std::rc::Rc::new(checks_inner(text));
+        cache.insert(text.to_string(), states.clone());
+        states
+    })
+}
+
 /// The checked state of each paragraph. Consecutive relation paragraphs form
 /// a derivation; a prose or sum line breaks the chain.
 pub fn checks(text: &str) -> Vec<Option<LineState>> {
+    checks_cached(text).as_ref().clone()
+}
+
+fn checks_inner(text: &str) -> Vec<Option<LineState>> {
     let paras: Vec<&str> = text.split('\n').collect();
     let givens = GivenScope::new(&paras);
     let mut out = vec![None; paras.len()];
@@ -169,10 +249,33 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
     out
 }
 
-pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32, sums: bool) -> Vec<Run> {
+/// The laid-out lines of a box, shared while its inputs are unchanged.
+pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32, sums: bool) -> std::rc::Rc<Vec<Run>> {
+    let (sb, rb) = (size.to_bits(), room.to_bits());
+    let hash = runs_hash(text, sb, rb, ticks, sums, look);
+    LAID_OUT.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((key, laid)) = cache.get(&hash) {
+            if key.text == text && key.size == sb && key.room == rb && key.ticks == ticks && key.sums == sums && key.look == *look {
+                return laid.clone();
+            }
+        }
+        let laid = std::rc::Rc::new(runs_inner(t, text, size, look, ticks, room, sums));
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(
+            hash,
+            (RunsKey { text: text.to_string(), size: sb, room: rb, ticks, sums, look: *look }, laid.clone()),
+        );
+        laid
+    })
+}
+
+fn runs_inner(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32, sums: bool) -> Vec<Run> {
     let (face, from) = (face(look), indent(look, size));
     let room = (room - from).max(size);
-    let states = checks(text);
+    let states = checks_cached(text);
     let mut out = Vec::new();
     for (k, para) in text.split('\n').enumerate() {
         let lines = t.wrap(face, size, para, room);

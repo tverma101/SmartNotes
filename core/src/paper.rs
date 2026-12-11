@@ -1,5 +1,5 @@
 //! Draws a note's pages: paper, pictures, words, question frames and ink.
-use crate::app::{App, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
+use crate::app::{App, CachedInk, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
 use crate::draw::{rect, Camera, Face, Layer, Pattern, Rect, Shape as Mark, Text};
 use crate::graph::Drawn;
 use crate::check::LineState;
@@ -115,13 +115,14 @@ pub(crate) fn ruling(t: Template) -> Vec<([f32; 2], [f32; 2], bool)> {
     v
 }
 
-/// Sets a text box on the page. Returns where the last line ends.
+/// Sets a text box on the page from its laid-out runs. Returns where the
+/// last line ends.
 #[allow(clippy::too_many_arguments)]
-fn set(l: &mut Layer, t: &mut Text, b: Rect, text: &str, size: f32, look: &Look, ticks: u64, sums: bool, c: Rgba, paper: Rgba, muted: &[usize]) -> (f32, f32) {
+fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, look: &Look, c: Rgba, paper: Rgba, muted: &[usize]) -> (f32, f32) {
     let face = words::face(look);
     let mut end = (b.x, b.y);
     let mut ticked = false;
-    for (n, r) in words::runs(t, text, size, look, ticks, b.w, sums).into_iter().enumerate() {
+    for (n, r) in runs.iter().enumerate() {
         let (x, y) = (b.x + r.x, b.y + n as f32 * size * LEAD);
         if look.fill && r.w > 0.0 {
             let f = if dark(paper) { mix(MARKERS[0], paper, 0.7) } else { MARKERS[0] };
@@ -157,8 +158,8 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, text: &str, size: f32, look: &Look,
         if (look.strike || ticked) && r.w > 0.0 {
             l.fill(rect(x, y + size * 0.66, r.w, thin), c);
         }
-        if let Some(s) = r.sum {
-            l.text(t, Face::SemiBold, size, x + r.w + size * 0.3, y + size, mix(OK, paper, 0.1), &s);
+        if let Some(s) = &r.sum {
+            l.text(t, Face::SemiBold, size, x + r.w + size * 0.3, y + size, mix(OK, paper, 0.1), s);
         }
         if let Some(state) = r.state.as_ref().filter(|_| !muted.contains(&r.para)) {
             let (cx, cy) = (x + r.w + size * 0.55, y + size * 0.55);
@@ -236,8 +237,22 @@ impl App {
         }
 
         let chrome = self.chrome.now(self.now);
-        for q in self.notes[id].alive().collect::<Vec<_>>() {
-            self.draw_question(id, q, &gap, chrome, paper);
+        let wide = view.grow(160.0);
+        let mut number = 0;
+        for q in 0..self.notes[id].questions.len() {
+            if !self.notes[id].questions[q].alive {
+                continue;
+            }
+            number += 1;
+            let mut f = self.notes[id].questions[q].frame;
+            f.y += gap.shift(Some(q), f.x, f.y);
+            if gap.q == Some(q) {
+                f.h += gap.by;
+            }
+            if !f.overlaps(&wide) {
+                continue;
+            }
+            self.draw_question(id, q, &gap, chrome, paper, number);
         }
         self.draw_placed(id, &gap, paper);
         if self.ink_stale || self.hint.is_some() || self.focus_fade.moving(self.now) {
@@ -267,20 +282,26 @@ impl App {
             None => None,
         };
         let mut marks = Vec::new();
+        let [vx, vy] = self.camera.to_world(0.0, 0.0);
+        let view = rect(vx, vy, self.w / self.camera.zoom, self.h / self.camera.zoom).grow(160.0);
         for (k, i) in self.notes[id].items.iter().enumerate().filter(|(_, i)| i.alive) {
             let [mx, my] = i.middle();
             let mut b = i.bounds;
             b.y += gap.shift(i.question, mx, my);
+            if !matches!(i.body, Body::Ink { .. } | Body::Link { .. }) && !b.overlaps(&view) {
+                continue;
+            }
             match &i.body {
                 Body::Picture(p) => self.scene.pictures.push((*p, b, [0.0, 0.0, 1.0, 1.0])),
                 Body::Words { text, size, color, look, ticks } => {
                     let c = mix(seen(*color, paper), paper, self.fade(i.question));
                     let muted: Vec<usize> = (0..text.split('\n').count()).filter(|p| self.ignored(k, *p)).collect();
+                    let sums = self.shelf.prefs.sums;
+                    let runs = words::runs(&self.scene.text, text, *size, look, *ticks, b.w, sums);
                     let l = &mut self.scene.mid;
                     if editing == Some(k) {
                         l.frame(b.grow(10.0), 1.5, alpha(COBALT, 0.05), COBALT);
                     }
-                    let sums = self.shelf.prefs.sums;
                     let caret = match &self.typing {
                         Some(t) => match &t.field {
                             Field::Words(c, _) if *c == k => t.caret,
@@ -289,12 +310,12 @@ impl App {
                         None => 0,
                     };
                     let spot = (editing == Some(k)).then(|| words::caret_spot(&self.scene.text, text, *size, look, &b, caret));
-                    set(l, &mut self.scene.text, b, text, *size, look, *ticks, sums, c, paper, &muted);
+                    set(l, &mut self.scene.text, b, &runs, *size, look, c, paper, &muted);
                     if let Some((x, y)) = spot {
                         l.fill(rect(x + 1.0, y, 2.0, *size * 1.05), COBALT);
                     }
                     let mut rows: Vec<Option<Rect>> = vec![None; text.split('\n').count()];
-                    for (n, r) in words::runs(&self.scene.text, text, *size, look, *ticks, b.w, false).into_iter().enumerate() {
+                    for (n, r) in runs.iter().enumerate() {
                         let flagged = matches!(r.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. }));
                         if flagged && !muted.contains(&r.para) {
                             let y = b.y + n as f32 * size * LEAD;
@@ -362,13 +383,21 @@ impl App {
         let (mut ink, mut marker) = (std::mem::take(&mut s.ink), std::mem::take(&mut s.marker));
         ink.clear(scale, false);
         marker.clear(scale, false);
+        let cam = self.camera;
+        let [vx, vy] = cam.to_world(0.0, 0.0);
+        let view = rect(vx, vy, self.w / cam.zoom, self.h / cam.zoom).grow(160.0);
         let heard = self.playing.and_then(|(k, since)| Some((self.notes[id].clips.get(k)?.id, self.now - since)));
-        for (i, s) in self.notes[id].items.iter().enumerate().filter(|(_, s)| s.alive) {
+        let note_id = self.notes[id].id;
+        for i in 0..self.notes[id].items.len() {
+            let s = &self.notes[id].items[i];
+            if !s.alive {
+                continue;
+            }
             let Body::Ink { points, nib, color } = &s.body else { continue };
             let [x, y] = s.middle();
             let dy = gap.shift(s.question, x, y);
             // While a recording plays, what hasn't been written yet is faint.
-            let later = heard.is_some_and(|(id, at)| s.heard.is_some_and(|h| h.0 == id && h.1 as f64 > at));
+            let later = heard.is_some_and(|(cid, at)| s.heard.is_some_and(|h| h.0 == cid && h.1 as f64 > at));
             let fade = self.fade(s.question).max(if later { 0.85 } else { 0.0 });
             if let Some((from, k)) = self.aid.morphing(i, self.now) {
                 let c = seen(*color, paper);
@@ -379,13 +408,32 @@ impl App {
                 }
                 continue;
             }
-            if *nib == Nib::Marker {
-                ribbon(&mut marker, points, *nib, dy, mix(*color, paper, fade));
+            let shifted = rect(s.bounds.x, s.bounds.y + dy, s.bounds.w, s.bounds.h);
+            if !shifted.overlaps(&view) {
+                continue;
+            }
+            let (layer, c) = if *nib == Nib::Marker {
+                (&mut marker, mix(*color, paper, fade))
             } else {
                 let hinted = gap.q == s.question && s.reading.is_some_and(|r| r.wrong) && self.hint.is_some();
                 let c = if hinted { PLUM } else { seen(*color, paper) };
-                ribbon(&mut ink, points, *nib, dy, mix(c, paper, fade));
+                (&mut ink, mix(c, paper, fade))
+            };
+            // Finished strokes tessellate once; a hit reuses those shapes
+            // until the points, nib, colour or gap shift changes.
+            let key = (note_id, i);
+            if let Some(cached) = self.ink_cache.get(&key).filter(|hit| hit.nib == *nib && hit.color == c && hit.dy == dy && hit.points == *points) {
+                layer.shapes.extend_from_slice(&cached.shapes);
+                continue;
             }
+            let owned = points.to_vec();
+            let mut fresh = Layer::default();
+            ribbon(&mut fresh, &owned, *nib, dy, c);
+            layer.shapes.extend_from_slice(&fresh.shapes);
+            if self.ink_cache.len() >= 16384 {
+                self.ink_cache.clear();
+            }
+            self.ink_cache.insert(key, CachedInk { points: owned, nib: *nib, color: c, dy, shapes: fresh.shapes });
         }
         self.scene.ink = ink;
         self.scene.marker = marker;
@@ -423,7 +471,7 @@ impl App {
         }
     }
 
-    fn draw_question(&mut self, id: usize, q: usize, gap: &Gap, chrome: f32, paper: Rgba) {
+    fn draw_question(&mut self, id: usize, q: usize, gap: &Gap, chrome: f32, paper: Rgba, number: usize) {
         let n = &self.notes[id];
         let mut f = n.questions[q].frame;
         f.y += gap.shift(Some(q), f.x, f.y);
@@ -433,7 +481,7 @@ impl App {
         }
         let lines = n.lines(q);
         let scripted = n.questions[q].script.is_some();
-        let number = n.number(q).to_string();
+        let number = number.to_string();
         let fade = self.fade(Some(q));
         // On a printed page the print matters most: a light box, its number out of the way.
         let printed = n.pages.get(page_at(n.questions[q].frame.y)).is_some_and(|p| p.back.is_some());
@@ -451,8 +499,8 @@ impl App {
         };
         let (close, pop) = (ease(0.1, 0.6), if self.shelf.prefs.party { ease(0.6, 0.4) } else { 0.0 });
         let bar = bar_width(self.shelf.prefs.bar);
-        let colors: Vec<Rgba> = lines.iter().map(|l| tone(self.mark(l.state))).collect();
         let good = self.mark(State::Right);
+        let marks = (good, self.mark(State::Wrong), self.mark(State::Reading), self.mark(State::Unread));
 
         let l = &mut self.scene.mid;
         let (x, y, r, b) = (f.x, f.y, f.right(), f.bottom());
@@ -479,7 +527,12 @@ impl App {
             if top > at {
                 l.fill(rect(x, at, side, top - at), tone(edge));
             }
-            let c = colors[i];
+            let c = tone(match line.state {
+                State::Right => marks.0,
+                State::Wrong => marks.1,
+                State::Reading => marks.2,
+                State::Unread => marks.3,
+            });
             if line.state == State::Wrong {
                 let (n, w) = (x - NOTCH, bar.min(NOTCH - 2.0));
                 l.fill(rect(n, top, NOTCH + 2.0, end - top), paper);
@@ -527,8 +580,32 @@ impl App {
 
         if !scripted {
             for (i, line) in lines.iter().enumerate() {
-                let Some(mark) = self.live_mark(q, i) else { continue };
-                let c = colors.get(i).copied().unwrap_or(tone(edge));
+                // The same verdict `App::live_mark` reports, read from the
+                // states already fetched instead of regrouping per line.
+                let mark = match self.notes[id].line_states.get(&q).and_then(|s| s.get(i)) {
+                    Some(state) => match state {
+                        LineState::Proven
+                        | LineState::Recovered
+                        | LineState::Limit { .. }
+                        | LineState::Derivative { .. }
+                        | LineState::Trig { .. }
+                        | LineState::Unit
+                        | LineState::Application
+                        | LineState::Integral { .. }
+                        | LineState::Definite
+                        | LineState::Improper { .. }
+                        | LineState::Area
+                        | LineState::Series { .. }
+                        | LineState::Given => Some(LiveMark::Check),
+                        LineState::Wrong { .. } => Some(LiveMark::Cross),
+                        LineState::Carried { .. } => Some(LiveMark::Link),
+                        LineState::Unsupported(_) => Some(LiveMark::Question),
+                        LineState::Premise => None,
+                    },
+                    None => Some(if self.reader_seen { LiveMark::Pending } else { LiveMark::Unavailable }),
+                };
+                let Some(mark) = mark else { continue };
+                let c = tone(self.mark(line.state));
                 self.live_marker(mark, line.right + 18.0, (line.top + line.bottom) / 2.0, c);
             }
         }
