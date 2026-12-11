@@ -1,0 +1,173 @@
+use super::*;
+
+/// Whether a typed paragraph is a complete relation that belongs in a
+/// derivation chain. A sum such as `12 × 4 =` has an empty side and is not.
+pub fn is_relation(input: &str) -> bool {
+    if is_limit(input) || is_derivative(input) {
+        return true;
+    }
+    if is_trig_claim(input) {
+        return true;
+    }
+    if crate::system::shaped(input) {
+        return crate::system::parses(input);
+    }
+    if crate::numeric::is_relation(input) {
+        return true;
+    }
+    let Ok(pieces) = split_disjunction(input) else {
+        return false;
+    };
+    pieces.iter().all(|piece| {
+        let ops = relation_ops(piece);
+        !ops.is_empty() && operands(piece, &ops).is_ok()
+    })
+}
+
+/// Whether a typed paragraph is one expression, with no relation, that can be
+/// compared as an identity rewrite. It must name `x`, so prose and bare
+/// numbers do not become math steps.
+pub fn is_identity(input: &str) -> bool {
+    let s = input.trim();
+    if s.is_empty()
+        || has_trig_word(s)
+        || s.chars()
+            .any(|c| matches!(c, '=' | '≈' | '<' | '>' | '≤' | '≥' | '≠'))
+    {
+        return false;
+    }
+    parse(s).is_ok_and(|expr| expr.names_x())
+}
+
+/// Whether a paragraph is one or more complete equations, with no inequality.
+/// This keeps equation-only hints away from inequality lines.
+pub fn is_equation(input: &str) -> bool {
+    if is_limit(input)
+        || is_derivative(input)
+        || is_trig_claim(input)
+        || crate::system::shaped(input)
+    {
+        return false;
+    }
+    let Ok(pieces) = split_disjunction(input) else {
+        return false;
+    };
+    pieces.iter().all(|piece| {
+        let ops = relation_ops(piece);
+        ops.len() == 1 && ops[0].2 == Op::Eq && operands(piece, &ops).is_ok()
+    })
+}
+
+/// Whether a line belongs to the self-contained trig lane. Malformed trig
+/// lines still count when they have an equality; they must be refused by this
+/// lane rather than fall through to algebra.
+pub fn is_trig_claim(input: &str) -> bool {
+    !is_limit(input)
+        && !is_derivative(input)
+        && has_trig_word(input)
+        && split_exact_equality(input).is_some()
+}
+
+/// Checks whether `current` has the same exact solution set as `previous`.
+/// `previous` is context, not proof that it is correct; a Right result says
+/// nothing about the first line of a derivation on its own.
+pub fn check_step(previous: &str, current: &str) -> Step {
+    // A limit claim is self-contained: it asserts an exact value, not a step
+    // from the previous line. The previous line is only used to refuse a line
+    // that mixes a limit with algebra, so two lanes never judge one line.
+    if is_limit(previous) || is_limit(current) {
+        if !is_limit(current) || is_derivative(previous) {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match limit_claim(current) {
+            Ok(claim) if claim.holds() => Step::Right,
+            Ok(claim) => Step::Wrong {
+                counterexample: Counterexample::limit(
+                    claim.actual,
+                    claim.claimed,
+                    claim.continuity,
+                ),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    if is_derivative(previous) || is_derivative(current) {
+        if !is_derivative(current) {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match derivative_claim(current) {
+            Ok(DerivativeCheck::Right { .. }) => Step::Right,
+            Ok(DerivativeCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::derivative(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    if is_trig_claim(previous) || is_trig_claim(current) {
+        if !is_trig_claim(current) {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match trig_claim(current) {
+            Ok(TrigCheck::Right(_)) => Step::Right,
+            Ok(TrigCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::trig(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    match check_relations(previous, current) {
+        Ok(step) => step,
+        Err(e) => Step::Unsupported(e),
+    }
+}
+
+fn check_relations(previous: &str, current: &str) -> Result<Step, StepError> {
+    if crate::system::shaped(previous) || crate::system::shaped(current) {
+        return crate::system::check(previous, current);
+    }
+    let (left_identity, right_identity) = (is_identity(previous), is_identity(current));
+    if left_identity || right_identity {
+        if !(left_identity && right_identity) {
+            return Err(StepError::MixedForms);
+        }
+        return check_identity(previous, current);
+    }
+    let (left_numeric, right_numeric) = (
+        crate::numeric::is_relation(previous),
+        crate::numeric::is_relation(current),
+    );
+    if left_numeric || right_numeric {
+        if !(left_numeric && right_numeric) {
+            return Err(StepError::NumericForm);
+        }
+        return crate::numeric::check(previous, current);
+    }
+    match (
+        parse_relation_line(previous)?,
+        parse_relation_line(current)?,
+    ) {
+        (LineSet::Equation(a), LineSet::Equation(b)) => {
+            if same_solution_lists(&a, &b)? {
+                return Ok(Step::Right);
+            }
+            match rational_witness(&a, &b) {
+                Some(counterexample) => Ok(Step::Wrong {
+                    counterexample: Counterexample::x(counterexample),
+                }),
+                None => Err(StepError::NoCounterexample),
+            }
+        }
+        (LineSet::Inequality(a), LineSet::Inequality(b)) => {
+            if a == b {
+                return Ok(Step::Right);
+            }
+            match inequality_witness(&a, &b)? {
+                Some(counterexample) => Ok(Step::Wrong {
+                    counterexample: Counterexample::x(counterexample),
+                }),
+                None => Err(StepError::NoCounterexample),
+            }
+        }
+        _ => Err(StepError::MixedRelations),
+    }
+}

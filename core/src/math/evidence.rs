@@ -1,0 +1,380 @@
+use super::*;
+
+/// The exact value a limit can have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitValue {
+    Finite(Rational),
+    PositiveInfinity,
+    NegativeInfinity,
+    DoesNotExist,
+}
+
+/// Whether the written expression is defined at a finite approach point.
+/// A limit can exist at a hole even when the expression is not continuous
+/// there, so continuity is reported separately from the limit's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Continuity {
+    ContinuousAt(Rational),
+    NotContinuousAt(Rational),
+    /// Continuity is not defined at an infinite approach point.
+    AtInfinity,
+}
+
+/// One checked limit claim. The claim compares the exact actual limit with
+/// the written value; both are kept so a wrong claim reports its exact
+/// evidence rather than only a boolean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitClaim {
+    pub actual: LimitValue,
+    pub claimed: LimitValue,
+    pub continuity: Continuity,
+}
+
+impl LimitClaim {
+    pub fn holds(self) -> bool {
+        self.actual == self.claimed
+    }
+}
+
+/// The exact actual limit, the written claim and continuity at the approach
+/// point. Boxed inside a counterexample so a limit verdict does not inflate
+/// every algebra step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LimitEvidence {
+    pub(super) actual: LimitValue,
+    pub(super) claimed: LimitValue,
+    pub(super) continuity: Continuity,
+}
+
+/// The written domain on which a derivative claim was proven. `Excludes` is
+/// the exact sorted list of rational points where the original function is
+/// undefined; `Unlisted` means some restriction has real but irrational roots,
+/// so the domain is known but cannot be written as a finite rational list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DerivativeDomain {
+    AllReals,
+    Excludes(Vec<Rational>),
+    Unlisted,
+}
+
+/// Exact evidence that a derivative claim is false.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DerivativeEvidence {
+    /// The original function is defined at `at`, but the derivative and the
+    /// written side have different exact values there.
+    Value {
+        at: Rational,
+        actual: Rational,
+        claimed: Rational,
+    },
+    /// The written side is undefined at `at`, where the original function is
+    /// defined and therefore differentiable.
+    Domain { at: Rational },
+    /// A special trigonometric angle where the derivative and the written side
+    /// have different exact algebraic values.
+    TrigValue {
+        at: TrigAngle,
+        actual: Box<Algebraic>,
+        claimed: Box<Algebraic>,
+    },
+    /// A special trigonometric angle where the written side is undefined but
+    /// the original function is differentiable.
+    TrigDomain { at: TrigAngle },
+}
+
+/// The exact verdict for one derivative claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DerivativeCheck {
+    Right { domain: DerivativeDomain },
+    Wrong { evidence: DerivativeEvidence },
+}
+
+impl DerivativeCheck {
+    pub fn holds(&self) -> bool {
+        matches!(self, DerivativeCheck::Right { .. })
+    }
+}
+
+/// What a proven trig claim established. A value is an exact algebraic number;
+/// an identity is reported with whether its written domain excludes points.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrigProof {
+    Value(Algebraic),
+    Identity { exclusions: bool },
+}
+
+/// Exact evidence that a trig claim is false.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrigEvidence {
+    /// A constant trig expression has one exact value, not the written one.
+    Value {
+        actual: Algebraic,
+        claimed: Algebraic,
+    },
+    /// At an exact special angle, both sides are defined but differ.
+    Identity {
+        at: TrigAngle,
+        left: Algebraic,
+        right: Algebraic,
+    },
+    /// At an exact special angle, exactly one written side is defined.
+    Domain {
+        at: TrigAngle,
+        left: Option<Algebraic>,
+        right: Option<Algebraic>,
+    },
+}
+
+impl TrigEvidence {
+    pub fn is_identity(&self) -> bool {
+        matches!(
+            self,
+            TrigEvidence::Identity { .. } | TrigEvidence::Domain { .. }
+        )
+    }
+}
+
+/// The exact verdict for one trig claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrigCheck {
+    Right(TrigProof),
+    Wrong { evidence: TrigEvidence },
+}
+
+/// Exact values that satisfy one line but not the other. A one-variable line
+/// names `x`; a linear system names every variable in sorted order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Counterexample {
+    pub(super) values: Vec<(char, Rational)>,
+    /// Two exact numeric sides that differ, for arithmetic claims.
+    pub(super) sides: Option<(Rational, Rational)>,
+    /// A point the two written expressions cannot both use.
+    pub(super) domain: Option<Rational>,
+    /// This evidence is for an identity rewrite, not an equation's solutions.
+    pub(super) identity: bool,
+    /// Exact evidence for a false limit claim.
+    pub(super) limit: Option<Box<LimitEvidence>>,
+    /// Exact evidence for a false derivative claim.
+    pub(super) derivative: Option<Box<DerivativeEvidence>>,
+    /// Exact evidence for a false trig value or identity claim.
+    pub(super) trig: Option<Box<TrigEvidence>>,
+}
+
+impl Counterexample {
+    pub fn x(value: Rational) -> Self {
+        Counterexample {
+            values: vec![('x', value)],
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+            trig: None,
+        }
+    }
+
+    pub fn point(values: Vec<(char, Rational)>) -> Self {
+        Counterexample {
+            values,
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+            trig: None,
+        }
+    }
+
+    /// Exact evidence for a numeric claim that does not name a variable.
+    pub fn numbers(left: Rational, right: Rational) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: Some((left, right)),
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+            trig: None,
+        }
+    }
+
+    /// A rational point where two rewritten expressions have different values.
+    pub fn identity(value: Rational) -> Self {
+        Counterexample {
+            values: vec![('x', value)],
+            sides: None,
+            domain: None,
+            identity: true,
+            limit: None,
+            derivative: None,
+            trig: None,
+        }
+    }
+
+    /// A rational point that only one of two rewritten expressions can use.
+    pub fn domain(value: Rational) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: Some(value),
+            identity: true,
+            limit: None,
+            derivative: None,
+            trig: None,
+        }
+    }
+
+    /// Exact evidence for a false limit claim.
+    pub fn limit(actual: LimitValue, claimed: LimitValue, continuity: Continuity) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: Some(Box::new(LimitEvidence {
+                actual,
+                claimed,
+                continuity,
+            })),
+            derivative: None,
+            trig: None,
+        }
+    }
+
+    /// Exact evidence for a false derivative claim.
+    pub fn derivative(evidence: DerivativeEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: Some(Box::new(evidence)),
+            trig: None,
+        }
+    }
+
+    /// Exact evidence for a false trig value or identity claim.
+    pub fn trig(evidence: TrigEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+            trig: Some(Box::new(evidence)),
+        }
+    }
+
+    pub fn values(&self) -> &[(char, Rational)] {
+        &self.values
+    }
+
+    pub fn number_pair(&self) -> Option<(Rational, Rational)> {
+        self.sides
+    }
+
+    /// Where a rewrite changed the written domain.
+    pub fn domain_point(&self) -> Option<Rational> {
+        self.domain
+    }
+
+    /// Whether this is evidence about an identity rewrite.
+    pub fn is_identity(&self) -> bool {
+        self.identity
+    }
+
+    /// The exact actual limit and the written claim, for a false limit claim.
+    pub fn limit_pair(&self) -> Option<(LimitValue, LimitValue)> {
+        self.limit
+            .as_ref()
+            .map(|evidence| (evidence.actual, evidence.claimed))
+    }
+
+    /// Continuity at the approach point of a false limit claim.
+    pub fn limit_continuity(&self) -> Option<Continuity> {
+        self.limit.as_ref().map(|evidence| evidence.continuity)
+    }
+
+    /// Exact evidence for a false derivative claim.
+    pub fn derivative_evidence(&self) -> Option<DerivativeEvidence> {
+        self.derivative.as_deref().cloned()
+    }
+
+    /// Exact evidence for a false trig value or identity claim.
+    pub fn trig_evidence(&self) -> Option<&TrigEvidence> {
+        self.trig.as_deref()
+    }
+}
+
+/// The result of checking one written line against the previous line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    Right,
+    Wrong { counterexample: Counterexample },
+    Unsupported(StepError),
+}
+
+/// Why a step could not be proven. Every case is a refusal, never a guess.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepError {
+    NoEquals,
+    ManyEquals,
+    EmptySide,
+    Parse(ParseError),
+    Canon(CanonError),
+    NotLinearOrQuadratic,
+    NoRationalRoots,
+    Overflow,
+    NoCounterexample,
+    /// An equation and an inequality cannot be compared as one step.
+    MixedRelations,
+    /// A polynomial interval boundary is not rational, so no exact span exists.
+    NoRationalBoundary,
+    /// A previous unreadable line left no proven line to check against.
+    NoContext,
+    /// The reader could not produce a confident, well-formed transcript.
+    Unreadable,
+    /// More disjuncts than the list limit allows.
+    ListTooLong,
+    /// Two nonempty systems use different variables, so their solution sets
+    /// live in different spaces and cannot be compared.
+    VariableMismatch,
+    /// A numeric claim has no decimal approximation to define its precision.
+    UnclearPrecision,
+    /// The previous line is an approximation, so it cannot supply exact context.
+    ApproximateContext,
+    /// An exact operation had no real rational value.
+    Undefined,
+    /// A numeric line mixes forms that cannot be compared exactly.
+    NumericForm,
+    /// An identity rewrite was compared with an equation or inequality.
+    MixedForms,
+    /// Limit notation is incomplete or contains an unsupported relation.
+    LimitForm,
+    /// A limit names a variable other than `x`.
+    LimitVariable,
+    /// The approach point is not an exact rational or signed infinity.
+    LimitPoint,
+    /// The claimed limit is not an exact rational, signed infinity or DNE.
+    LimitValue,
+    /// The limit's expression or shape is outside the exact rational forms.
+    UnsupportedLimit,
+    /// Derivative notation is incomplete or contains an unsupported relation.
+    DerivativeForm,
+    /// A derivative names a variable other than `x`.
+    DerivativeVariable,
+    /// The derivative's expression or shape is outside the exact rational forms.
+    UnsupportedDerivative,
+    /// Trig notation is incomplete or mixes relation forms.
+    TrigForm,
+    /// A trig value, angle or identity is outside the exact bounded forms.
+    UnsupportedTrig,
+    /// A variable trig equality is an equation, not an identity claim.
+    TrigEquation,
+    /// No exact special-angle witness could be found for a false identity.
+    UnprovenTrig,
+    /// The two written trig sides cannot be proven to share a domain.
+    UnprovenTrigDomain,
+}

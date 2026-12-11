@@ -1,0 +1,1533 @@
+use super::*;
+
+fn n(n: i128, d: i128) -> Expr {
+    Expr::Number(Rational::new(n, d).unwrap())
+}
+fn x() -> Expr {
+    Expr::X
+}
+fn add(a: Expr, b: Expr) -> Expr {
+    Expr::Add(Box::new(a), Box::new(b))
+}
+fn sub(a: Expr, b: Expr) -> Expr {
+    Expr::Sub(Box::new(a), Box::new(b))
+}
+fn mul(a: Expr, b: Expr) -> Expr {
+    Expr::Mul(Box::new(a), Box::new(b))
+}
+fn pow(a: Expr, by: i32) -> Expr {
+    Expr::Pow(Box::new(a), by)
+}
+fn value(s: &str) -> Rational {
+    parse(s).unwrap().constant().unwrap()
+}
+
+#[test]
+fn exact_fractions_and_decimals() {
+    assert_eq!(value("1/2 + 1/3"), Rational::new(5, 6).unwrap());
+    assert_eq!(value("1.5"), Rational::new(3, 2).unwrap());
+    assert_eq!(value(".25"), Rational::new(1, 4).unwrap());
+    assert_eq!(value("0.125 + 0.875"), Rational::ONE);
+    assert_eq!(value("2.5 × 4"), Rational::from_int(10));
+    assert_eq!(value("1 ÷ 8"), Rational::new(1, 8).unwrap());
+    assert_eq!(
+        parse("3/4").unwrap().constant(),
+        parse("0.75").unwrap().constant()
+    );
+}
+
+#[test]
+fn precedence_parentheses_and_left_associativity() {
+    assert_eq!(value("2 + 3 * 4"), Rational::from_int(14));
+    assert_eq!(value("(2 + 3) * 4"), Rational::from_int(20));
+    assert_eq!(value("8 / 4 / 2"), Rational::ONE);
+    assert_eq!(value("2 - 3 - 4"), Rational::from_int(-5));
+    assert_eq!(value("2 + 3 × (4 − 1)"), Rational::from_int(11));
+}
+
+#[test]
+fn unary_minus_binds_outside_powers() {
+    assert_eq!(value("-2^2"), Rational::from_int(-4));
+    assert_eq!(value("(-2)^2"), Rational::from_int(4));
+    assert_eq!(value("2^-2"), Rational::new(1, 4).unwrap());
+    assert_eq!(value("--3"), Rational::from_int(3));
+}
+
+#[test]
+fn implicit_multiplication() {
+    assert_eq!(parse("2x"), Ok(mul(n(2, 1), x())));
+    assert_eq!(parse("2(x+1)"), Ok(mul(n(2, 1), add(x(), n(1, 1)))));
+    assert_eq!(parse("x(x+1)"), Ok(mul(x(), add(x(), n(1, 1)))));
+    assert_eq!(
+        parse("(x+1)(x-2)"),
+        Ok(mul(add(x(), n(1, 1)), sub(x(), n(2, 1))))
+    );
+}
+
+#[test]
+fn superscript_and_caret_powers() {
+    assert_eq!(parse("x^2"), Ok(pow(x(), 2)));
+    assert_eq!(parse("x²"), Ok(pow(x(), 2)));
+    assert_eq!(parse("x³"), Ok(pow(x(), 3)));
+    assert_eq!(parse("x¹²"), Ok(pow(x(), 12)));
+    assert_eq!(value("2^3"), Rational::from_int(8));
+    assert_eq!(value("2²"), Rational::from_int(4));
+    assert!(matches!(parse("(x+1)^2"), Ok(Expr::Pow(..))));
+}
+
+#[test]
+fn non_integer_powers_fail_closed() {
+    assert_eq!(parse("x^0.5"), Err(ParseError::NonIntegerPower));
+    assert_eq!(parse("x^(1/2)"), Err(ParseError::NonIntegerPower));
+    assert_eq!(parse("x^y"), Err(ParseError::NonIntegerPower));
+    assert_eq!(parse("x^2x"), Err(ParseError::NonIntegerPower));
+}
+
+#[test]
+fn division_by_zero_fails_closed() {
+    assert_eq!(parse("1/0"), Err(ParseError::DivisionByZero));
+    assert_eq!(parse("x/(2-2)"), Err(ParseError::DivisionByZero));
+}
+
+#[test]
+fn unsupported_input_is_named() {
+    assert_eq!(parse(""), Err(ParseError::Empty));
+    assert_eq!(parse("2+"), Err(ParseError::UnexpectedEnd));
+    assert_eq!(parse("2 3"), Err(ParseError::Unexpected('3')));
+    assert_eq!(parse("2."), Err(ParseError::Unexpected('.')));
+    assert_eq!(parse("x+y"), Err(ParseError::MultipleVariables));
+    assert_eq!(parse("x*y"), Err(ParseError::MultipleVariables));
+    assert_eq!(parse("y"), Err(ParseError::UnsupportedVariable('y')));
+    assert_eq!(parse("2%3"), Err(ParseError::Unexpected('%')));
+    assert_eq!(parse("x=3"), Err(ParseError::Unexpected('=')));
+}
+
+#[test]
+fn overflow_and_depth_fail_closed() {
+    assert_eq!(
+        parse("170141183460469231731687303715884105728"),
+        Err(ParseError::Overflow)
+    );
+    assert_eq!(
+        parse(&format!("{}x", "9".repeat(60))),
+        Err(ParseError::Overflow)
+    );
+    let deep = "(".repeat(100) + "x" + &")".repeat(100);
+    assert_eq!(parse(&deep), Err(ParseError::TooDeep));
+    assert_eq!(
+        parse("x^999999999999999999999"),
+        Err(ParseError::PowerTooLarge)
+    );
+    assert_eq!(Rational::from_int(i128::MAX).plus(Rational::ONE), None);
+    assert_eq!(Rational::from_int(1).over(Rational::ZERO), None);
+}
+
+#[test]
+fn whitespace_and_operator_spellings() {
+    assert_eq!(value(" 2 × ( 3 − 1 ) ÷ 2 "), Rational::from_int(2));
+    assert_eq!(parse("x² − 9"), Ok(sub(pow(x(), 2), n(9, 1))));
+}
+
+fn poly(s: &str) -> Polynomial {
+    Polynomial::from_expr(&parse(s).unwrap()).unwrap()
+}
+fn same(a: &str, b: &str) -> bool {
+    equivalent(&parse(a).unwrap(), &parse(b).unwrap()).unwrap()
+}
+fn canonical(s: &str) -> Result<Polynomial, CanonError> {
+    Polynomial::from_expr(&parse(s).unwrap())
+}
+
+#[test]
+fn expands_and_collects_like_terms() {
+    let p = poly("2(x+3)");
+    assert_eq!(p.coeff(0), Rational::from_int(6));
+    assert_eq!(p.coeff(1), Rational::from_int(2));
+    assert_eq!(p.degree(), Some(1));
+    assert_eq!(p, poly("2x + 6"));
+    assert_eq!(p, poly("6 + 2x"));
+    assert_eq!(p, poly(" 2 · ( x + 3 ) "));
+    assert!(same("(x+2)(x-2)", "x^2 - 4"));
+    assert!(same("x² − 9", "(x-3)(x+3)"));
+    assert!(same("3x + 2x", "5x"));
+    assert!(same("x/2 + 1/2", "(x+1)/2"));
+    assert!(same("x/(2+3)", "x/5"));
+    assert!(same("(2+3)x", "5x"));
+    assert!(same("2^3 x", "8x"));
+    assert!(same("x^0", "1"));
+}
+
+#[test]
+fn different_polynomials_are_not_equal() {
+    assert!(!same("2x+3", "2x+4"));
+    assert!(!same("x^2", "x"));
+    assert!(!same("(x+1)^2", "x^2+1"));
+    assert!(!same("x/2", "x"));
+}
+
+#[test]
+fn linear_steps_compare_exact_solution_sets() {
+    assert_eq!(check_step("2x+6=14", "2x=8"), Step::Right);
+    assert_eq!(check_step("2x=8", "x=4"), Step::Right);
+    assert_eq!(check_step("2x+6=14", "x=4"), Step::Right);
+    assert_eq!(check_step("4=x", "x=4"), Step::Right);
+    assert_eq!(check_step("x=4", "2x=8"), Step::Right);
+}
+
+#[test]
+fn polynomial_rewrites_are_exact_identities() {
+    assert_eq!(check_step("(x+1)(x-1)", "x^2-1"), Step::Right);
+    assert_eq!(check_step("x^2-1", "(x-1)(x+1)"), Step::Right);
+    assert_eq!(check_step("(x+1)^2", "x^2+2x+1"), Step::Right);
+    assert_eq!(check_step("3x+2x", "5x"), Step::Right);
+    assert_eq!(
+        check_step("x^2-1", "x^2+1"),
+        Step::Wrong {
+            counterexample: Counterexample::identity(Rational::from_int(0))
+        }
+    );
+    assert_eq!(
+        check_step("(x+1)^2", "x^2+1"),
+        Step::Wrong {
+            counterexample: Counterexample::identity(Rational::from_int(1))
+        }
+    );
+}
+
+#[test]
+fn rational_rewrites_preserve_written_exclusions() {
+    assert_eq!(check_step("1/x", "x/x^2"), Step::Right);
+    assert_eq!(check_step("1/x + 1/(x+1)", "(2x+1)/(x(x+1))"), Step::Right);
+    assert_eq!(
+        check_step("(x^2-1)/(x-1)", "x+1"),
+        Step::Wrong {
+            counterexample: Counterexample::domain(Rational::from_int(1))
+        }
+    );
+    assert_eq!(
+        check_step("x^2/x", "x"),
+        Step::Wrong {
+            counterexample: Counterexample::domain(Rational::from_int(0))
+        }
+    );
+    // A difference whose only points are irrational cannot be named exactly.
+    assert_eq!(
+        check_step("(x^2-2)/(x^2-2)", "1 + 0x"),
+        Step::Unsupported(StepError::NoRationalRoots)
+    );
+    // A bare constant is not an identity line; the step stays grey.
+    assert_eq!(
+        check_step("x/x", "1"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+}
+
+#[test]
+fn identity_lines_stay_out_of_the_relation_lanes() {
+    assert!(matches!(
+        check_step("x^2-1", "x^2=1"),
+        Step::Unsupported(StepError::MixedForms)
+    ));
+    assert!(matches!(
+        check_step("x^2=1", "x^2-1"),
+        Step::Unsupported(StepError::MixedForms)
+    ));
+    assert_eq!(check_step("x^2-1", "x^2-1"), Step::Right);
+    assert!(matches!(check_step("sqrt(x^2)", "x"), Step::Unsupported(_)));
+    assert!(matches!(check_step("2^x", "x^2"), Step::Unsupported(_)));
+}
+
+#[test]
+fn wrong_steps_come_with_exact_counterexamples() {
+    assert_eq!(
+        check_step("2(x+3)=14", "2x+3=14"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(4))
+        }
+    );
+    assert_eq!(
+        check_step("2x+6=14", "2x=14"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(4))
+        }
+    );
+    assert_eq!(
+        check_step("x=4", "x=5"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(4))
+        }
+    );
+    assert_eq!(
+        check_step("3x=2", "x=0.6"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::new(2, 3).unwrap())
+        }
+    );
+}
+
+#[test]
+fn quadratic_solution_sets_are_compared_exactly() {
+    assert_eq!(check_step("x^2-5x+6=0", "(x-2)(x-3)=0"), Step::Right);
+    assert_eq!(check_step("(x-2)(x-3)=0", "x^2-5x+6=0"), Step::Right);
+    assert_eq!(check_step("x^2-5x+6=0", "6-5x+x^2=0"), Step::Right);
+    assert_eq!(check_step("x^2-5x+6=0", "-x^2+5x-6=0"), Step::Right);
+    assert_eq!(check_step("(x-2)^2=0", "x=2"), Step::Right);
+    assert_eq!(check_step("x^2=0", "x=0"), Step::Right);
+    assert_eq!(check_step("4x^2-4x+1=0", "(2x-1)^2=0"), Step::Right);
+    assert_eq!(check_step("2x^2-3x+1=0", "(2x-1)(x-1)=0"), Step::Right);
+    assert_eq!(check_step("0.5x^2-1.5x+1=0", "(x-1)(x-2)=0"), Step::Right);
+}
+
+#[test]
+fn lost_or_added_quadratic_roots_are_wrong_with_exact_evidence() {
+    assert_eq!(
+        check_step("x^2=9", "x=3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(-3))
+        }
+    );
+    assert_eq!(
+        check_step("x^2=9", "x=-3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(3))
+        }
+    );
+    assert_eq!(
+        check_step("x^2-5x+6=0", "x=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(3))
+        }
+    );
+    assert_eq!(
+        check_step("x=3", "x^2=9"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(-3))
+        }
+    );
+}
+
+#[test]
+fn exact_numeric_rewrites_compare_values() {
+    assert_eq!(check_step("1/2 + 1/4 = 3/4", "3/4 = 0.75"), Step::Right);
+    assert_eq!(
+        check_step("1/2 + 1/4 = 2/4 + 1/4", "2/4 + 1/4 = 3/4"),
+        Step::Right
+    );
+    assert_eq!(check_step("50% = 1/2", "1/2 = 0.5"), Step::Right);
+    assert_eq!(check_step("12.5% = 1/8", "1/8 = 0.125"), Step::Right);
+    assert_eq!(check_step("2:3 = 4:6", "4:6 = 6:9"), Step::Right);
+    assert_eq!(check_step("4/6 = 2/3", "2/3 = 4/6"), Step::Right);
+    assert_eq!(
+        check_step("1/2 = 0.5", "1/2 = 0.6"),
+        Step::Wrong {
+            counterexample: Counterexample::numbers(
+                Rational::new(1, 2).unwrap(),
+                Rational::new(3, 5).unwrap()
+            )
+        }
+    );
+    assert_eq!(
+        check_step("3/4 = 0.75", "3/4 = 0.7"),
+        Step::Wrong {
+            counterexample: Counterexample::numbers(
+                Rational::new(3, 4).unwrap(),
+                Rational::new(7, 10).unwrap()
+            )
+        }
+    );
+    assert_eq!(
+        check_step("2:3 = 4:6", "2:3 = 5:7"),
+        Step::Wrong {
+            counterexample: Counterexample::numbers(
+                Rational::new(2, 3).unwrap(),
+                Rational::new(5, 7).unwrap()
+            )
+        }
+    );
+    assert!(matches!(
+        check_step("1/2 = 0.6", "2/2 = 3"),
+        Step::Wrong { .. }
+    ));
+}
+
+#[test]
+fn rounded_numeric_claims_need_explicit_precision() {
+    assert_eq!(check_step("1/3 ≈ 0.333", "1/3 ≈ 0.333"), Step::Right);
+    assert_eq!(check_step("1/8 ≈ 0.13", "1/8 ≈ 0.13"), Step::Right);
+    assert_eq!(
+        check_step("1/3 ≈ 0.334", "1/3 ≈ 0.334"),
+        Step::Wrong {
+            counterexample: Counterexample::numbers(
+                Rational::new(1, 3).unwrap(),
+                Rational::new(167, 500).unwrap()
+            )
+        }
+    );
+    assert_eq!(
+        check_step("1/3 ≈ 1/3", "1/3 ≈ 1/3"),
+        Step::Unsupported(StepError::UnclearPrecision)
+    );
+    assert_eq!(
+        check_step("1/3 ≈ 0.333", "333/1000 = 0.333"),
+        Step::Unsupported(StepError::ApproximateContext)
+    );
+    assert_eq!(
+        check_step("0^0 = 1", "0^0 = 1"),
+        Step::Unsupported(StepError::Undefined)
+    );
+    assert!(matches!(
+        check_step("1/0 = 2", "1/0 = 2"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn unsupported_steps_stay_unsupported() {
+    assert_eq!(check_step("x^3=8", "x=2"), Step::Right);
+    assert_eq!(
+        check_step("x^2=2", "x=1.414"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::new(707, 500).unwrap())
+        }
+    );
+    assert_eq!(
+        check_step("x^2+1=0", "x=1"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(1))
+        }
+    );
+    assert_eq!(check_step("1/x=2", "x=1/2"), Step::Right);
+    assert_eq!(check_step("0=0", "0=0"), Step::Right);
+    // An expression and an equation are different written claims.
+    assert_eq!(
+        check_step("2x+3", "2x=4"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+    assert_eq!(check_step("2x+3", "2x+3"), Step::Right);
+    assert_eq!(
+        check_step("x==3", "x=3"),
+        Step::Unsupported(StepError::ManyEquals)
+    );
+    assert_eq!(
+        check_step("x=", "x=3"),
+        Step::Unsupported(StepError::EmptySide)
+    );
+    assert_eq!(
+        check_step("x+y=3", "x=3"),
+        Step::Unsupported(StepError::VariableMismatch)
+    );
+    assert_eq!(
+        check_step("x^0.5=2", "x=2"),
+        Step::Unsupported(StepError::Parse(ParseError::NonIntegerPower))
+    );
+    assert_eq!(
+        check_step("x^17=0", "x=0"),
+        Step::Unsupported(StepError::Canon(CanonError::DegreeTooLarge))
+    );
+}
+
+#[test]
+fn linear_inequalities_compare_exact_intervals() {
+    assert_eq!(check_step("2x+3<7", "2x<4"), Step::Right);
+    assert_eq!(check_step("2x<4", "x<2"), Step::Right);
+    assert_eq!(
+        check_step("x<2", "x<3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert_eq!(
+        check_step("x<2", "x<=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert_eq!(
+        check_step("x<=2", "x<2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert_eq!(
+        check_step("x>2", "x>=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert_eq!(
+        check_step("x>=2", "x>2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+}
+
+#[test]
+fn chained_and_disjunctive_inequalities_compare_exact_intervals() {
+    assert_eq!(check_step("1<x<3", "1<x<3"), Step::Right);
+    assert_eq!(
+        check_step("1<x<3", "1<x<=3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(3))
+        }
+    );
+    assert_eq!(
+        check_step("1<x<3", "x<3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(1))
+        }
+    );
+    assert_eq!(check_step("x<1 or x>3", "(x-1)(x-3)>0"), Step::Right);
+    assert_eq!(
+        check_step("x<1 or x>3", "x<1 or x>=3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(3))
+        }
+    );
+    assert_eq!(check_step("x<1 or x>3", "x>3 or x<1"), Step::Right);
+}
+
+#[test]
+fn polynomial_inequalities_compare_exact_intervals() {
+    assert_eq!(check_step("x^2<4", "(x-2)(x+2)<0"), Step::Right);
+    assert_eq!(check_step("x^2<=4", "-2<=x<=2"), Step::Right);
+    assert_eq!(check_step("x^2>4", "x<-2 or x>2"), Step::Right);
+    assert_eq!(check_step("x^2>=4", "x<=-2 or x>=2"), Step::Right);
+    assert_eq!(check_step("-x^2+4>0", "-2<x<2"), Step::Right);
+    assert_eq!(check_step("-x^2+4<0", "x<-2 or x>2"), Step::Right);
+    assert_eq!(check_step("x^3-4x<=0", "x<=-2 or 0<=x<=2"), Step::Right);
+    assert_eq!(
+        check_step("x^2<4", "x<2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(-2))
+        }
+    );
+    assert_eq!(
+        check_step("x^2<=4", "x<2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }
+    );
+    assert_eq!(
+        check_step("x^2<=0", "x^2<0"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::ZERO)
+        }
+    );
+    assert_eq!(check_step("(x-1)^2>0", "x<1 or x>1"), Step::Right);
+    assert_eq!(check_step("(x-1)^2<=0", "1<=x<=1"), Step::Right);
+    assert_eq!(
+        check_step("(x-1)^2>=0", "0=0"),
+        Step::Unsupported(StepError::MixedRelations)
+    );
+    assert_eq!(check_step("x^2+1>0", "0<1"), Step::Right);
+    assert_eq!(check_step("x^2+1<0", "0>1"), Step::Right);
+}
+
+#[test]
+fn inexact_or_mixed_inequalities_stay_grey() {
+    assert_eq!(
+        check_step("x<1", "x=1"),
+        Step::Unsupported(StepError::MixedRelations)
+    );
+    assert_eq!(
+        check_step("x^2<2", "x<2"),
+        Step::Unsupported(StepError::NoRationalBoundary)
+    );
+    assert_eq!(
+        check_step("1/(x-1)<0", "x>1"),
+        Step::Unsupported(StepError::Canon(CanonError::DivisorHasVariable))
+    );
+    assert!(matches!(
+        check_step("sin(x)<0", "x<0"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("x<1 and x>0", "0<x<1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(check_step("x^0<=1", "0<=0"), Step::Unsupported(_)));
+}
+
+#[test]
+fn radical_equations_filter_extraneous_roots() {
+    assert_eq!(check_step("sqrt(x+1)=x-1", "x=3"), Step::Right);
+    assert_eq!(
+        check_step("sqrt(x+1)=x-1", "x=0"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(3))
+        }
+    );
+    assert_eq!(check_step("sqrt(x)=x", "x=0 or x=1"), Step::Right);
+    assert_eq!(check_step("sqrt(x)=-1", "0=1"), Step::Right);
+    assert_eq!(check_step("sqrt(x)=sqrt(x-1)", "0=1"), Step::Right);
+    assert_eq!(check_step("sqrt(x+1)=sqrt(2x-1)", "x=2"), Step::Right);
+    assert_eq!(check_step("sqrt(x)=sqrt(2)", "x=2"), Step::Right);
+    assert_eq!(check_step("sqrt(4)=2", "0=0"), Step::Right);
+    assert_eq!(check_step("sqrt(4)=-2", "0=1"), Step::Right);
+}
+
+#[test]
+fn radical_domains_and_irrational_solutions_stay_grey() {
+    assert!(matches!(
+        check_step("sqrt(x)=x-1", "x=3"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("sqrt(2)=x", "x=2"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("sqrt(x^2)=x", "x=1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("sqrt(x)+1=2", "x=1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("sqrt(-1)=x", "x=0"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("sqrt(x^0)=1", "0=0"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn exponential_equations_are_exact_and_bounded() {
+    assert_eq!(check_step("2^x=8", "x=3"), Step::Right);
+    assert_eq!(check_step("2^(x+1)=8", "x=2"), Step::Right);
+    assert_eq!(check_step("4^x=8", "x=3/2"), Step::Right);
+    assert_eq!(check_step("(1/2)^x=8", "x=-3"), Step::Right);
+    assert_eq!(check_step("2^x=1/8", "x=-3"), Step::Right);
+    assert_eq!(check_step("2^x=-1", "0=1"), Step::Right);
+    assert_eq!(
+        check_step("2^x=8", "x=4"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(3))
+        }
+    );
+    assert!(matches!(check_step("2^x=3", "x=2"), Step::Unsupported(_)));
+    assert!(matches!(check_step("1^x=1", "x=0"), Step::Unsupported(_)));
+    assert!(matches!(
+        check_step("(-2)^x=4", "x=2"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("2^(x^2)=4", "x=2"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("2^(x^0)=2", "0=0"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn exponential_syntax_does_not_pull_outer_terms_into_the_exponent() {
+    assert!(matches!(check_step("2^x+1=8", "x=2"), Step::Unsupported(_)));
+    assert!(matches!(
+        check_step("2^(x+1)+1=8", "x=3/2"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(check_step("2^x-1=3", "x=2"), Step::Unsupported(_)));
+    assert!(matches!(check_step("2^x/2=2", "x=2"), Step::Unsupported(_)));
+    assert_eq!(check_step("2^(x+1)=8", "x=2"), Step::Right);
+    assert_eq!(check_step("2^x=8", "x=3"), Step::Right);
+}
+
+#[test]
+fn special_equations_do_not_treat_zero_to_zero_as_one() {
+    assert!(matches!(
+        check_step("sqrt(0^0)=x", "x=1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("2^(x+0^0)=8", "x=2"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("log_2(0^0)=0", "0=0"),
+        Step::Unsupported(_)
+    ));
+    assert_eq!(check_step("sqrt(2^0)=x", "x=1"), Step::Right);
+}
+
+#[test]
+fn logarithmic_equations_respect_domains_and_exact_powers() {
+    assert_eq!(check_step("log_2(x)=3", "x=8"), Step::Right);
+    assert_eq!(check_step("log_2(x+1)=3", "x=7"), Step::Right);
+    assert_eq!(check_step("log_2(x)=-1", "x=1/2"), Step::Right);
+    assert_eq!(check_step("log_2(x^2)=4", "x=-4 or x=4"), Step::Right);
+    assert_eq!(check_step("log_2(8)=x", "x=3"), Step::Right);
+    assert_eq!(check_step("log_2(4)=3", "0=1"), Step::Right);
+    assert_eq!(check_step("log_2(8)=3", "0=0"), Step::Right);
+    assert_eq!(check_step("log_2(x)=log_2(x^2)", "x=1"), Step::Right);
+    assert_eq!(
+        check_step("log_2(x)=3", "x=9"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(8))
+        }
+    );
+    assert!(matches!(
+        check_step("log_2(x)=1/2", "x=1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("log_2(x^2)=3", "x=2"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("log_2(0)=x", "x=0"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("log_1(x)=0", "x=1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("log_2(x^0)=0", "0=0"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn small_linear_systems_compare_exact_solution_sets() {
+    assert_eq!(check_step("x+y=3 and x-y=1", "x=2 and y=1"), Step::Right);
+    assert_eq!(check_step("x+y=3", "y=3-x"), Step::Right);
+    assert_eq!(check_step("x+y=3", "2x+2y=6"), Step::Right);
+    assert_eq!(
+        check_step("x+y+z=6 and x-y=0 and z=2", "x=2 and y=2 and z=2"),
+        Step::Right
+    );
+    assert_eq!(check_step("x+y+z=6", "x=6-y-z"), Step::Right);
+    assert_eq!(check_step("2y=4", "y=2"), Step::Right);
+    assert_eq!(check_step("x+y=3 and x+y=4", "0=1"), Step::Right);
+    assert_eq!(
+        check_step("x+y=3 and x+y=4 and x-y=1 and x-y=2", "0=1"),
+        Step::Right
+    );
+}
+
+#[test]
+fn linear_system_differences_carry_exact_points() {
+    assert_eq!(
+        check_step("x+y=3 and x-y=1", "x=2 and y=2"),
+        Step::Wrong {
+            counterexample: Counterexample::point(vec![
+                ('x', Rational::from_int(2)),
+                ('y', Rational::from_int(1)),
+            ]),
+        }
+    );
+    assert_eq!(
+        check_step("x+y=3", "x=2 and y=1"),
+        Step::Wrong {
+            counterexample: Counterexample::point(vec![
+                ('x', Rational::from_int(3)),
+                ('y', Rational::ZERO),
+            ]),
+        }
+    );
+    assert_eq!(
+        check_step("x+y=3 and x+y=4", "x=2 and y=1"),
+        Step::Wrong {
+            counterexample: Counterexample::point(vec![
+                ('x', Rational::from_int(2)),
+                ('y', Rational::from_int(1)),
+            ]),
+        }
+    );
+}
+
+#[test]
+fn unsupported_linear_system_shapes_stay_grey() {
+    assert_eq!(
+        check_step("x+y=3", "x=3"),
+        Step::Unsupported(StepError::VariableMismatch)
+    );
+    assert!(matches!(check_step("x+y=3", "xy=1"), Step::Unsupported(_)));
+    assert!(matches!(check_step("x+y=3", "x/y=2"), Step::Unsupported(_)));
+    assert!(matches!(check_step("x+y=3", "x+y<4"), Step::Unsupported(_)));
+    assert!(matches!(
+        check_step("x+y=3", "x+y=3 and x+y=4 and x+y=5 and x+y=6 and x+y=7"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("x+y+z+w=4", "x=1"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn cubic_and_real_only_solution_sets_compare_exactly() {
+    assert_eq!(
+        check_step("(x-1)(x-2)(x-3)=0", "x^3-6x^2+11x-6=0"),
+        Step::Right
+    );
+    assert_eq!(check_step("x^3=8", "x=2"), Step::Right);
+    assert_eq!(check_step("x^2+1=0", "x^2+2=0"), Step::Right);
+}
+
+#[test]
+fn repeated_roots_and_unions_compare_exactly() {
+    assert_eq!(check_step("x=2 or x=3", "(x-2)(x-3)=0"), Step::Right);
+    assert_eq!(
+        check_step("x=2 or x=3", "x=2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(3))
+        }
+    );
+    assert_eq!(check_step("(x-2)^2 * (x-3)=0", "(x-2)(x-3)=0"), Step::Right);
+}
+
+#[test]
+fn written_domains_survive_cancellation() {
+    assert_eq!(
+        check_step("x/x=1", "1=1"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::ZERO)
+        }
+    );
+    assert_eq!(
+        check_step("1/(1/x)=x", "x=x"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::ZERO)
+        }
+    );
+    assert_eq!(
+        check_step("(x^2-1)/(x-1)=2", "x=1"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(1))
+        }
+    );
+}
+
+#[test]
+fn no_rational_witness_stays_grey_and_large_linears_are_exact() {
+    assert_eq!(
+        check_step("x^2=2", "x^2=3"),
+        Step::Unsupported(StepError::NoCounterexample)
+    );
+    assert_eq!(
+        check_step("x=4294967296", "x=4294967297"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(4294967296))
+        }
+    );
+}
+
+fn finite(n: i128, d: i128) -> LimitValue {
+    LimitValue::Finite(Rational::new(n, d).unwrap())
+}
+
+fn actual(line: &str) -> LimitClaim {
+    limit_claim(line).unwrap()
+}
+
+#[test]
+fn limit_claims_use_exact_substitution_and_report_continuity() {
+    let claim = actual("lim_{x->2} (3x+1) = 7");
+    assert_eq!(claim.actual, finite(7, 1));
+    assert!(claim.holds());
+    assert_eq!(
+        claim.continuity,
+        Continuity::ContinuousAt(Rational::from_int(2))
+    );
+    assert!(actual("lim x->2 (3x+1) = 7").holds());
+    assert!(!actual("lim_{x->2} (3x+1) = 8").holds());
+    assert_eq!(actual("lim_{x->-1} (x^2+3)/(x+2) = 4").actual, finite(4, 1));
+    assert_eq!(actual("lim_{x->2} (x^2+1)/(x-1) = 5").actual, finite(5, 1));
+    assert!(actual("lim_{x->2+} (3x+1) = 7").holds());
+    assert!(!actual("lim_{x->2} 1/(x-2)^2 = DNE").holds());
+    assert!(!actual("lim_{x->inf} 1/x = DNE").holds());
+}
+
+#[test]
+fn removable_holes_have_a_limit_without_continuity() {
+    let claim = actual("lim_{x->1} (x^2-1)/(x-1) = 2");
+    assert_eq!(claim.actual, finite(2, 1));
+    assert!(claim.holds());
+    assert_eq!(
+        claim.continuity,
+        Continuity::NotContinuousAt(Rational::from_int(1))
+    );
+
+    let claim = actual("lim_{x->0} x/x = 1");
+    assert_eq!(claim.actual, finite(1, 1));
+    assert_eq!(
+        claim.continuity,
+        Continuity::NotContinuousAt(Rational::ZERO)
+    );
+
+    let claim = actual("lim_{x->0} x^0 = 1");
+    assert_eq!(claim.actual, finite(1, 1));
+    assert_eq!(
+        claim.continuity,
+        Continuity::NotContinuousAt(Rational::ZERO)
+    );
+}
+
+#[test]
+fn one_sided_limits_and_poles_keep_their_exact_sign_and_order() {
+    assert_eq!(
+        actual("lim_{x->2} 1/(x-2)^2 = inf").actual,
+        LimitValue::PositiveInfinity
+    );
+    assert_eq!(
+        actual("lim_{x->2} -1/(x-2)^2 = -inf").actual,
+        LimitValue::NegativeInfinity
+    );
+    assert_eq!(
+        actual("lim_{x->2} 1/(x-2) = DNE").actual,
+        LimitValue::DoesNotExist
+    );
+    assert_eq!(
+        actual("lim_{x->2+} 1/(x-2) = inf").actual,
+        LimitValue::PositiveInfinity
+    );
+    assert_eq!(
+        actual("lim_{x->2-} 1/(x-2) = -inf").actual,
+        LimitValue::NegativeInfinity
+    );
+    assert!(!actual("lim_{x->2} 1/(x-2) = inf").holds());
+    assert_eq!(
+        actual("lim_{x->2} (x-2)^2/(x-2)^3 = DNE").actual,
+        LimitValue::DoesNotExist
+    );
+    assert_eq!(
+        actual("lim_{x->2+} (x-2)^2/(x-2)^3 = inf").actual,
+        LimitValue::PositiveInfinity
+    );
+    assert_eq!(
+        actual("lim_{x->2+} -1/(x-2) = -inf").actual,
+        LimitValue::NegativeInfinity
+    );
+    assert_eq!(
+        actual("lim_{x->2-} -1/(x-2) = inf").actual,
+        LimitValue::PositiveInfinity
+    );
+    assert_eq!(
+        actual("lim_{x->2} (x-2)^3/(x-2)^2 = 0").actual,
+        finite(0, 1)
+    );
+    assert_eq!(actual("lim_{x->2} 0/(x-2) = 0").actual, finite(0, 1));
+    assert_eq!(
+        actual("lim_{x->2} 0/(x-2) = 0").continuity,
+        Continuity::NotContinuousAt(Rational::from_int(2))
+    );
+}
+
+#[test]
+fn limits_at_infinity_compare_degrees_and_leading_terms() {
+    assert_eq!(actual("lim_{x->inf} 1/x = 0").actual, finite(0, 1));
+    assert_eq!(
+        actual("lim_{x->inf} (2x^2+1)/(x^2-3) = 2").actual,
+        finite(2, 1)
+    );
+    assert_eq!(
+        actual("lim_{x->inf} (x+1)/(2x-3) = 1/2").actual,
+        Rational::new(1, 2).map(LimitValue::Finite).unwrap()
+    );
+    assert_eq!(
+        actual("lim_{x->inf} (x^3+1)/x^2 = inf").actual,
+        LimitValue::PositiveInfinity
+    );
+    assert_eq!(
+        actual("lim_{x->-inf} x^3 = -inf").actual,
+        LimitValue::NegativeInfinity
+    );
+    assert_eq!(
+        actual("lim_{x->-inf} x^2 = inf").actual,
+        LimitValue::PositiveInfinity
+    );
+    assert_eq!(
+        actual("lim_{x->-inf} (x^3+1)/x^2 = -inf").actual,
+        LimitValue::NegativeInfinity
+    );
+    assert_eq!(
+        actual("lim_{x->inf} 1/x = 0").continuity,
+        Continuity::AtInfinity
+    );
+    assert_eq!(actual("lim_{x->inf} 5 = 5").actual, finite(5, 1));
+    assert_eq!(
+        actual("lim_{x->-inf} -x^3 = inf").actual,
+        LimitValue::PositiveInfinity
+    );
+    assert_eq!(actual("lim_{x->inf} 1/x = DNE").actual, finite(0, 1));
+}
+
+#[test]
+fn the_documented_special_limit_needs_its_exact_preconditions() {
+    let claim = actual("lim_{x->0} sin(x)/x = 1");
+    assert_eq!(claim.actual, finite(1, 1));
+    assert!(claim.holds());
+    assert_eq!(
+        claim.continuity,
+        Continuity::NotContinuousAt(Rational::ZERO)
+    );
+    assert!(actual("lim_{x->0} sin x / x = 1").holds());
+    assert!(!actual("lim_{x->0} sin(x)/x = 0").holds());
+    assert_eq!(
+        limit_claim("lim_{x->0} sin(2x)/x = 2"),
+        Err(StepError::UnsupportedLimit)
+    );
+    assert_eq!(
+        limit_claim("lim_{x->0} cos(x) = 1"),
+        Err(StepError::UnsupportedLimit)
+    );
+    assert_eq!(
+        limit_claim("lim_{x->1} sqrt(x) = 1"),
+        Err(StepError::UnsupportedLimit)
+    );
+}
+
+#[test]
+fn unsupported_limit_shapes_stay_grey() {
+    assert_eq!(limit_claim("lim_{x->pi} x = 0"), Err(StepError::LimitPoint));
+    assert_eq!(
+        limit_claim("lim_{t->1} t = 1"),
+        Err(StepError::LimitVariable)
+    );
+    assert_eq!(limit_claim("lim_{x->1} (x+1) ="), Err(StepError::LimitForm));
+    assert_eq!(
+        limit_claim("lim_{x->1} (x+1) = 2 = 3"),
+        Err(StepError::LimitForm)
+    );
+    assert_eq!(
+        limit_claim("lim_{x->1} (x+1) = 2x"),
+        Err(StepError::LimitValue)
+    );
+    assert_eq!(
+        limit_claim("lim_{x->inf+} x = inf"),
+        Err(StepError::LimitPoint)
+    );
+    assert_eq!(
+        limit_claim("lim_{x->1} 0/0 = 0"),
+        Err(StepError::UnsupportedLimit)
+    );
+    assert_eq!(
+        limit_claim("lim_{x->1} (x+1) < 2"),
+        Err(StepError::LimitForm)
+    );
+}
+
+#[test]
+fn limit_claims_do_not_share_a_lane_with_algebra() {
+    assert_eq!(check_step("2x+6=14", "lim_{x->1} (x+1) = 2"), Step::Right);
+    assert_eq!(
+        check_step("lim_{x->1} (x+1) = 2", "2x=8"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+    assert_eq!(
+        check_step("lim_{x->1} (x+1) = 2", "lim_{x->1} (x+1) = 3"),
+        Step::Wrong {
+            counterexample: Counterexample::limit(
+                finite(2, 1),
+                finite(3, 1),
+                Continuity::ContinuousAt(Rational::from_int(1)),
+            ),
+        }
+    );
+}
+
+#[test]
+fn derivative_claims_follow_the_exact_power_product_and_quotient_rules() {
+    let right = |line: &str, domain: DerivativeDomain| {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right { domain }),
+            "{line}"
+        );
+    };
+    right("d/dx (x^2+1) = 2x", DerivativeDomain::AllReals);
+    right("d/dx(x^3) = 3x^2", DerivativeDomain::AllReals);
+    right("d/dx x^2 = 2x", DerivativeDomain::AllReals);
+    right("d/dx (x(x+1)) = 2x+1", DerivativeDomain::AllReals);
+    right("d/dx ((2x+1)^2) = 4(2x+1)", DerivativeDomain::AllReals);
+    right("d/dx ((x^2+1)^3) = 6x(x^2+1)^2", DerivativeDomain::AllReals);
+    right(
+        "d/dx ((x^2+1)/(x-1)) = (x^2-2x-1)/(x-1)^2",
+        DerivativeDomain::Excludes(vec![Rational::from_int(1)]),
+    );
+    right(
+        "d/dx (x^0) = 0",
+        DerivativeDomain::Excludes(vec![Rational::ZERO]),
+    );
+    right(
+        "d/dx (x/x) = 0",
+        DerivativeDomain::Excludes(vec![Rational::ZERO]),
+    );
+    right(
+        "d/dx ((x^2-1)/(x-1)) = 1",
+        DerivativeDomain::Excludes(vec![Rational::from_int(1)]),
+    );
+    right(
+        "d/dx (1/x) = -1/x^2",
+        DerivativeDomain::Excludes(vec![Rational::ZERO]),
+    );
+    right(
+        "d/dx ((x^2-1)/(x-1)) = 1 + 0/(x-1)",
+        DerivativeDomain::Excludes(vec![Rational::from_int(1)]),
+    );
+    right(
+        "d/dx (1/(x^2-2)) = -2x/(x^2-2)^2",
+        DerivativeDomain::Unlisted,
+    );
+    assert!(derivative_claim("\\frac{d}{dx}(x^2) = 2x").unwrap().holds());
+    assert!(derivative_claim("(d/dx)(x^2) = 2x").unwrap().holds());
+    assert!(derivative_claim("((d)/(dx))(x^2) = 2x").unwrap().holds());
+}
+
+#[test]
+fn wrong_derivatives_report_an_exact_point_value_or_domain() {
+    assert_eq!(
+        derivative_claim("d/dx (x^2) = 3x"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Value {
+                at: Rational::from_int(1),
+                actual: Rational::from_int(2),
+                claimed: Rational::from_int(3),
+            },
+        })
+    );
+    assert_eq!(
+        derivative_claim("d/dx ((2x+1)^2) = 2(2x+1)"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Value {
+                at: Rational::ZERO,
+                actual: Rational::from_int(4),
+                claimed: Rational::from_int(2),
+            },
+        })
+    );
+    assert_eq!(
+        derivative_claim("d/dx (-x^2) = 2x"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Value {
+                at: Rational::from_int(1),
+                actual: Rational::from_int(-2),
+                claimed: Rational::from_int(2),
+            },
+        })
+    );
+    assert_eq!(
+        derivative_claim("d/dx (x) = x/x"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Domain { at: Rational::ZERO },
+        })
+    );
+    assert_eq!(
+        derivative_claim("d/dx (x^2) = 2x + 0/(x-1)"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Domain {
+                at: Rational::from_int(1)
+            },
+        })
+    );
+}
+
+#[test]
+fn trig_derivative_claims_follow_exact_rules_and_show_their_domain() {
+    let right = |line: &str, domain: DerivativeDomain| {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right { domain }),
+            "{line}"
+        );
+    };
+    right("d/dx (sin(x)) = cos(x)", DerivativeDomain::AllReals);
+    right("d/dx (cos(x)) = -sin(x)", DerivativeDomain::AllReals);
+    right("d/dx (sin(2x)) = 2cos(2x)", DerivativeDomain::AllReals);
+    right("d/dx (cos(3x)) = -3sin(3x)", DerivativeDomain::AllReals);
+    right(
+        "d/dx (sin(x+pi/2)) = cos(x+pi/2)",
+        DerivativeDomain::AllReals,
+    );
+    right(
+        "d/dx (sin(x)^2) = 2sin(x)cos(x)",
+        DerivativeDomain::AllReals,
+    );
+    right("d/dx (sin(x)cos(x)) = cos(2x)", DerivativeDomain::AllReals);
+    right("d/dx (sin(x)^2 + cos(x)^2) = 0", DerivativeDomain::AllReals);
+    right("d/dx (tan(x)) = sec(x)^2", DerivativeDomain::Unlisted);
+    right("d/dx (tan(x)) = 1 + tan(x)^2", DerivativeDomain::Unlisted);
+    right("d/dx (sec(x)) = sec(x)tan(x)", DerivativeDomain::Unlisted);
+    right("d/dx (csc(x)) = -csc(x)cot(x)", DerivativeDomain::Unlisted);
+    right("d/dx (cot(x)) = -csc(x)^2", DerivativeDomain::Unlisted);
+    right(
+        "d/dx (sin(x)/cos(x)) = 1/cos(x)^2",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (tan(x)^2) = 2tan(x)sec(x)^2",
+        DerivativeDomain::Unlisted,
+    );
+    right("d/dx (sin(x)/sin(x)) = 0", DerivativeDomain::Unlisted);
+    right(
+        "d/dx (tan(x)) = sec(x)^2*cos(x)/cos(x)",
+        DerivativeDomain::Unlisted,
+    );
+}
+
+#[test]
+fn a_trig_domain_that_cannot_be_proven_stays_grey() {
+    assert_eq!(
+        derivative_claim("d/dx (sin(x)) = cos(x) + 0/(sin(x)-1/3)"),
+        Err(StepError::UnprovenTrigDomain)
+    );
+}
+
+#[test]
+fn wrong_trig_derivatives_report_exact_angle_and_domain_evidence() {
+    match derivative_claim("d/dx (sin(x)) = -cos(x)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(*actual, Algebraic::ONE);
+            assert_eq!(*claimed, Algebraic::ONE.neg().unwrap());
+        }
+        other => panic!("expected an exact angle witness: {other:?}"),
+    }
+    match derivative_claim("d/dx (sin(2x)) = cos(2x)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(*actual, Algebraic::from_rat(Rational::from_int(2)));
+            assert_eq!(*claimed, Algebraic::ONE);
+        }
+        other => panic!("expected a chain-factor witness: {other:?}"),
+    }
+    match derivative_claim("d/dx (tan(x)) = 1") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::new(1, 6).unwrap());
+            assert_eq!(*actual, Algebraic::from_rat(Rational::new(4, 3).unwrap()));
+            assert_eq!(*claimed, Algebraic::ONE);
+        }
+        other => panic!("expected an exact tangent witness: {other:?}"),
+    }
+    match derivative_claim("d/dx (sin(x)) = cos(x) + 0/sin(x)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::TrigDomain { at },
+        }) => assert_eq!(at.turns(), Rational::ZERO),
+        other => panic!("expected a missing-domain witness: {other:?}"),
+    }
+    match derivative_claim("d/dx (sin(x)) = cos(x)*sin(x)/sin(x)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::TrigDomain { at },
+        }) => assert_eq!(at.turns(), Rational::ZERO),
+        other => panic!("expected a cancellation-domain witness: {other:?}"),
+    }
+}
+
+#[test]
+fn unsupported_derivative_forms_stay_grey() {
+    assert_eq!(
+        derivative_claim("d/dx (sin(x^2)) = 2*x*cos(x^2)"),
+        Err(StepError::UnsupportedDerivative)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (sin(x) + x) = cos(x) + 1"),
+        Err(StepError::UnsupportedDerivative)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (sqrt(x)) = 1/(2sqrt(x))"),
+        Err(StepError::UnsupportedDerivative)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (2^x) = 2^x"),
+        Err(StepError::UnsupportedDerivative)
+    );
+    assert_eq!(
+        derivative_claim("d/dt (t^2) = 2t"),
+        Err(StepError::DerivativeVariable)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (x^2)"),
+        Err(StepError::DerivativeForm)
+    );
+    assert_eq!(derivative_claim("d/dx = 2"), Err(StepError::DerivativeForm));
+    assert_eq!(
+        derivative_claim("d/dx (x^2) = 2x = 4x"),
+        Err(StepError::DerivativeForm)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (1/(x^2-2)) = (-2x*(x^2-3))/((x^2-2)^2*(x^2-3))"),
+        Err(StepError::NoRationalRoots)
+    );
+}
+
+#[test]
+fn derivative_claims_do_not_share_a_lane_with_algebra_or_limits() {
+    assert_eq!(check_step("2x+6=14", "d/dx (x^2) = 2x"), Step::Right);
+    assert_eq!(
+        check_step("d/dx (x^2) = 2x", "2x=8"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+    assert_eq!(
+        check_step("lim_{x->1} (x+1) = 2", "d/dx (x^2) = 2x"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+    assert_eq!(
+        check_step("d/dx (x^2) = 2x", "lim_{x->1} (x+1) = 2"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+}
+
+fn right_value(line: &str) -> Algebraic {
+    match trig_claim(line) {
+        Ok(TrigCheck::Right(TrigProof::Value(value))) => value,
+        other => panic!("expected an exact value for {line}: {other:?}"),
+    }
+}
+
+fn right_identity(line: &str) -> bool {
+    matches!(
+        trig_claim(line),
+        Ok(TrigCheck::Right(TrigProof::Identity { .. }))
+    )
+}
+
+#[test]
+fn trig_values_and_identities_are_checked_exactly() {
+    assert_eq!(
+        check_step("sin(pi/6) = 1/2", "sin(pi/6) = 1/2"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("sin(x)^2 + cos(x)^2 = 1", "sin(x)^2 + cos(x)^2 = 1"),
+        Step::Right
+    );
+}
+
+#[test]
+fn exact_trig_values_cover_special_angles_and_both_units() {
+    let half = Algebraic::from_rat(Rational::new(1, 2).unwrap());
+    assert_eq!(right_value("sin(pi/6) = 1/2"), half);
+    assert_eq!(right_value("cos(pi/3) = 1/2"), half);
+    assert_eq!(right_value("sin(30°) = 1/2"), half);
+    assert_eq!(right_value("cos(120°) = -1/2"), half.neg().unwrap());
+    assert_eq!(right_value("sin(150°) = 1/2"), half);
+    assert_eq!(right_value("sin(7pi/6) = -1/2"), half.neg().unwrap());
+    assert_eq!(right_value("sin(390°) = 1/2"), half);
+    assert_eq!(right_value("sin(-pi/6) = -1/2"), half.neg().unwrap());
+    assert_eq!(right_value("tan(45°) = 1"), Algebraic::ONE);
+    assert_eq!(right_value("tan(135°) = -1"), Algebraic::ONE.neg().unwrap());
+    assert_eq!(
+        right_value("sec(60°) = 2"),
+        Algebraic::from_rat(Rational::from_int(2))
+    );
+    assert_eq!(
+        right_value("csc(30°) = 2"),
+        Algebraic::from_rat(Rational::from_int(2))
+    );
+    assert_eq!(right_value("cot(45°) = 1"), Algebraic::ONE);
+    assert_eq!(
+        right_value("sin(pi/4) = sqrt(2)/2"),
+        Algebraic::sqrt_rational(Rational::new(1, 2).unwrap()).unwrap()
+    );
+    assert_eq!(
+        right_value("cos(pi/6) = sqrt(3)/2"),
+        Algebraic::sqrt_rational(Rational::new(3, 4).unwrap()).unwrap()
+    );
+    assert_eq!(right_value("sin(pi/6) = 0.5"), half);
+    assert_eq!(right_value("sin(30°) + cos(60°) = 1"), Algebraic::ONE);
+    assert_eq!(right_value("sin(30°)^2 + cos(30°)^2 = 1"), Algebraic::ONE);
+}
+
+#[test]
+fn trig_values_refuse_approximations_and_undefined_angles() {
+    assert_eq!(
+        trig_claim("sin(pi/4) = 0.707"),
+        Err(StepError::UnsupportedTrig)
+    );
+    assert_eq!(
+        trig_claim("sin(15°) = 0.2588"),
+        Err(StepError::UnsupportedTrig)
+    );
+    assert_eq!(trig_claim("sin(30) = 1/2"), Err(StepError::UnsupportedTrig));
+    assert_eq!(
+        trig_claim("sin(pi/8) = 1/2"),
+        Err(StepError::UnsupportedTrig)
+    );
+    assert_eq!(trig_claim("tan(90°) = 0"), Err(StepError::Undefined));
+    assert_eq!(trig_claim("tan(pi/2) = 0"), Err(StepError::Undefined));
+    assert_eq!(trig_claim("sec(90°) = 1"), Err(StepError::Undefined));
+    assert_eq!(trig_claim("csc(0°) = 1"), Err(StepError::Undefined));
+    assert_eq!(trig_claim("cot(0°) = 1"), Err(StepError::Undefined));
+    assert_eq!(trig_claim("sin(pi/6) ≈ 0.5"), Err(StepError::TrigForm));
+}
+
+#[test]
+fn bounded_trig_identities_are_proved_symbolically() {
+    for line in [
+        "sin(x)^2 + cos(x)^2 = 1",
+        "1 - cos(x)^2 = sin(x)^2",
+        "tan(x) = sin(x)/cos(x)",
+        "sec(x) = 1/cos(x)",
+        "csc(x) = 1/sin(x)",
+        "cot(x) = cos(x)/sin(x)",
+        "sin(2x) = 2sin(x)cos(x)",
+        "cos(2x) = cos(x)^2 - sin(x)^2",
+        "sin(x + pi/2) = cos(x)",
+        "cos(x + pi) = -cos(x)",
+        "1 + tan(x)^2 = sec(x)^2",
+    ] {
+        assert!(right_identity(line), "expected an exact identity: {line}");
+    }
+}
+
+#[test]
+fn false_trig_claims_carry_exact_evidence() {
+    match trig_claim("sin(pi/6) = sqrt(3)/2") {
+        Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::Value { actual, claimed },
+        }) => {
+            assert_eq!(actual, Algebraic::from_rat(Rational::new(1, 2).unwrap()));
+            assert_eq!(
+                claimed,
+                Algebraic::sqrt_rational(Rational::new(3, 4).unwrap()).unwrap()
+            );
+        }
+        other => panic!("expected a wrong exact value: {other:?}"),
+    }
+    match trig_claim("sin(x)^2 + cos(x)^2 = 2") {
+        Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::Identity { at, left, right },
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(left, Algebraic::ONE);
+            assert_eq!(right, Algebraic::from_rat(Rational::from_int(2)));
+        }
+        other => panic!("expected a wrong identity: {other:?}"),
+    }
+    match trig_claim("sin(x + pi/2) = -cos(x)") {
+        Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::Identity { at, left, right },
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(left, Algebraic::ONE);
+            assert_eq!(right, Algebraic::ONE.neg().unwrap());
+        }
+        other => panic!("expected a sign witness: {other:?}"),
+    }
+    match trig_claim("tan(x)cos(x) = sin(x)") {
+        Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::Domain { at, left, right },
+        }) => {
+            assert_eq!(at.turns(), Rational::new(1, 2).unwrap());
+            assert_eq!(left, None);
+            assert_eq!(right, Some(Algebraic::ONE));
+        }
+        other => panic!("expected a domain witness: {other:?}"),
+    }
+    match trig_claim("sin(x)/sin(x) = 1") {
+        Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::Domain { at, left, right },
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(left, None);
+            assert_eq!(right, Some(Algebraic::ONE));
+        }
+        other => panic!("expected a cancellation witness: {other:?}"),
+    }
+    assert!(matches!(
+        trig_claim("sin(x) = cos(x)"),
+        Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::Identity { at, .. }
+        }) if at.turns() == Rational::ZERO
+    ));
+}
+
+#[test]
+fn trig_equations_and_unsupported_forms_stay_grey() {
+    assert_eq!(trig_claim("sin(x) = 0"), Err(StepError::TrigEquation));
+    assert_eq!(trig_claim("sin(x) = 1/2"), Err(StepError::TrigEquation));
+    assert_eq!(trig_claim("tan(x) = 1"), Err(StepError::TrigEquation));
+    assert_eq!(trig_claim("sin(x)^2 = 1/2"), Err(StepError::TrigEquation));
+    assert_eq!(
+        trig_claim("sin(x^2) = cos(x^2)"),
+        Err(StepError::UnsupportedTrig)
+    );
+    assert_eq!(
+        trig_claim("sin(4x) = sin(2x)"),
+        Err(StepError::UnsupportedTrig)
+    );
+    assert_eq!(
+        trig_claim("sin(x + 1) = cos(x)"),
+        Err(StepError::UnsupportedTrig)
+    );
+    assert_eq!(
+        trig_claim("sin(x + pi/8) = cos(x)"),
+        Err(StepError::UnsupportedTrig)
+    );
+    assert_eq!(
+        trig_claim("cos(x/2) = cos(x)/2"),
+        Err(StepError::UnsupportedTrig)
+    );
+    assert_eq!(
+        trig_claim("sin(x)^2 + cos(x)^2 = x"),
+        Err(StepError::UnsupportedTrig)
+    );
+}
+
+#[test]
+fn trig_claims_do_not_share_a_lane_with_algebra_limits_or_derivatives() {
+    assert!(is_trig_claim("sin(pi/6) = 1/2"));
+    assert!(is_relation("sin(pi/6) = 1/2"));
+    assert!(!is_equation("sin(pi/6) = 1/2"));
+    assert!(!is_identity("sin(x)"));
+    assert_eq!(check_step("2x+6=14", "sin(pi/6) = 1/2"), Step::Right);
+    assert_eq!(
+        check_step("sin(pi/6) = 1/2", "2x=8"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+    assert_eq!(
+        check_step("lim_{x->0} sin(x)/x = 1", "sin(pi/6) = 1/2"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+    assert_eq!(
+        check_step("d/dx (sin(x)) = cos(x)", "sin(pi/6) = 1/2"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+}
+
+#[test]
+fn unsupported_polynomials_fail_closed() {
+    assert_eq!(canonical("1/x"), Err(CanonError::DivisorHasVariable));
+    assert_eq!(
+        canonical("(x+1)/(x-1)"),
+        Err(CanonError::DivisorHasVariable)
+    );
+    assert_eq!(canonical("x/(x-x)"), Err(CanonError::ZeroDivisor));
+    assert_eq!(canonical("x^-1"), Err(CanonError::NegativePower));
+    assert_eq!(canonical("x^17"), Err(CanonError::DegreeTooLarge));
+    assert_eq!(canonical("x^65"), Err(CanonError::PowerTooLarge));
+    assert_eq!(canonical("2^200"), Err(CanonError::Overflow));
+    assert_eq!(canonical("0^-1"), Err(CanonError::ZeroDivisor));
+    assert_eq!(
+        equivalent(&parse("1/x").unwrap(), &parse("x^-1").unwrap()),
+        Err(CanonError::DivisorHasVariable)
+    );
+}
