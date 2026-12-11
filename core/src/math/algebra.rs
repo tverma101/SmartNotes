@@ -604,6 +604,41 @@ pub(super) fn split_disjunction(input: &str) -> Result<Vec<&str>, StepError> {
     Ok(pieces)
 }
 
+/// Splits one relation piece at top-level occurrences of the word `and`, for
+/// the intersection reading of a conjunction of supported inequalities. The
+/// same bounded word search as for `or`.
+pub(super) fn split_conjunction(input: &str) -> Result<Vec<&str>, StepError> {
+    let bytes = input.as_bytes();
+    let mut pieces = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'a' if depth == 0 && bytes[i..].starts_with(b"and") => {
+                let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let after = i + 3;
+                let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+                if before_ok && after_ok {
+                    pieces.push(input[start..i].trim());
+                    start = after;
+                    i = after;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    pieces.push(input[start..].trim());
+    if pieces.len() > MAX_DISJUNCTS {
+        return Err(StepError::ListTooLong);
+    }
+    Ok(pieces)
+}
+
 /// Solves one written equation exactly: the real roots of `left - right`,
 /// minus every point where a written division is undefined.
 pub(super) fn solve_equation(input: &str) -> Result<Solutions, StepError> {
@@ -707,6 +742,85 @@ pub(super) fn add_everything(
         .squarefree()
         .map_err(StepError::Canon)?;
     Ok(())
+}
+
+fn finite_solution_list(roots: Polynomial) -> SolutionList {
+    SolutionList {
+        everything: false,
+        excluded: Polynomial::constant(Rational::ZERO),
+        roots,
+    }
+}
+
+fn roots_without(roots: &Polynomial, excluded: &Polynomial) -> Result<Polynomial, StepError> {
+    if excluded.is_zero() {
+        return Ok(roots.clone());
+    }
+    let shared = roots.gcd_poly(excluded).map_err(StepError::Canon)?;
+    roots
+        .div_exact(&shared)
+        .map_err(StepError::Canon)?
+        .squarefree()
+        .map_err(StepError::Canon)
+}
+
+fn lcm_polynomial(a: &Polynomial, b: &Polynomial) -> Result<Polynomial, StepError> {
+    if a.is_zero() {
+        return Ok(b.clone());
+    }
+    if b.is_zero() {
+        return Ok(a.clone());
+    }
+    let shared = a.gcd_poly(b).map_err(StepError::Canon)?;
+    a.mul(b)
+        .map_err(StepError::Canon)?
+        .div_exact(&shared)
+        .map_err(StepError::Canon)?
+        .squarefree()
+        .map_err(StepError::Canon)
+}
+
+/// Intersects two solution lists exactly, for an equality chain read as
+/// every adjacent pair holding at once.
+pub(super) fn intersect_solution_lists(
+    left: &SolutionList,
+    right: &SolutionList,
+) -> Result<SolutionList, StepError> {
+    match (left.everything, right.everything) {
+        (false, false) => {
+            let shared = left.roots.gcd_poly(&right.roots).map_err(StepError::Canon)?;
+            Ok(finite_solution_list(
+                shared.squarefree().map_err(StepError::Canon)?,
+            ))
+        }
+        (false, true) => Ok(finite_solution_list(roots_without(
+            &left.roots,
+            &right.excluded,
+        )?)),
+        (true, false) => Ok(finite_solution_list(roots_without(
+            &right.roots,
+            &left.excluded,
+        )?)),
+        (true, true) => Ok(SolutionList {
+            everything: true,
+            excluded: lcm_polynomial(&left.excluded, &right.excluded)?,
+            roots: Polynomial::constant(Rational::ONE),
+        }),
+    }
+}
+
+/// Unions one more solution list into an accumulator, reusing the exact
+/// union rules of `solve_list`.
+pub(super) fn union_solution_lists(
+    mut acc: SolutionList,
+    other: &SolutionList,
+) -> Result<SolutionList, StepError> {
+    if other.everything {
+        add_everything(&mut acc, &other.excluded)?;
+    } else {
+        add_finite(&mut acc, &other.roots)?;
+    }
+    Ok(acc)
 }
 
 pub(super) fn solve_list(input: &str) -> Result<SolutionList, StepError> {
@@ -824,209 +938,845 @@ pub(super) fn small_polynomial(poly: &Polynomial) -> bool {
     poly.degree().unwrap_or(0) <= 1
 }
 
-/// A square root with a constant scale, as in `sqrt(x)` or `-2 sqrt(x+1)`.
+/// A sqrt-free subexpression as a polynomial, keeping its written domain:
+/// a subexpression with a hidden domain (a variable divisor or a nonpositive
+/// power of a variable) is refused instead of read as its polynomial.
+pub(super) fn plain_polynomial(expr: &Expr) -> Option<Polynomial> {
+    if expr.has_hidden_domain() {
+        return None;
+    }
+    Polynomial::from_expr(expr).ok()
+}
+
+/// One square-root term of a decomposed side: `factor * sqrt(radicand)`, or
+/// `numerator / (factor * sqrt(radicand))` when `reciprocal` holds, as a
+/// written negative half power desugars. A side reads as a polynomial plus
+/// at most one term of this shape.
 #[derive(Clone, Debug)]
-pub(super) struct RadicalForm {
-    pub(super) scale: Rational,
+pub(super) struct SqrtTerm {
     pub(super) radicand: Polynomial,
+    pub(super) factor: Polynomial,
+    pub(super) numerator: Polynomial,
+    pub(super) reciprocal: bool,
 }
 
-pub(super) fn radical_form(expr: &Expr) -> Option<RadicalForm> {
-    match expr {
-        Expr::Sqrt(inner) => Some(RadicalForm {
-            scale: Rational::ONE,
-            radicand: Polynomial::from_expr(inner).ok()?,
-        }),
-        Expr::Neg(inner) => {
-            let form = radical_form(inner)?;
-            Some(RadicalForm {
-                scale: form.scale.negated()?,
-                radicand: form.radicand,
-            })
-        }
-        Expr::Mul(a, b) => match (&**a, &**b) {
-            (Expr::Number(scale), other) | (other, Expr::Number(scale)) => {
-                let form = radical_form(other)?;
-                Some(RadicalForm {
-                    scale: scale.times(form.scale)?,
-                    radicand: form.radicand,
-                })
-            }
-            _ => None,
-        },
-        _ => None,
-    }
+#[derive(Clone, Debug)]
+pub(super) struct SqrtDecomp {
+    pub(super) rest: Polynomial,
+    pub(super) term: Option<SqrtTerm>,
 }
 
-/// A root equation is bounded to one linear or constant radicand on each side.
-/// Two radicals, or one radical against a linear polynomial, are solved by
-/// squaring; every candidate is checked in the original domain exactly.
-pub(super) fn solve_radical(left: &Expr, right: &Expr) -> Result<Solutions, StepError> {
-    let l = radical_form(left);
-    let r = radical_form(right);
-    match (l, r) {
-        (Some(l), Some(r)) => {
-            if !small_polynomial(&l.radicand) || !small_polynomial(&r.radicand) {
-                return Err(StepError::NotLinearOrQuadratic);
-            }
-            if l.scale.numer().signum() != r.scale.numer().signum()
-                || l.scale.is_zero()
-                || r.scale.is_zero()
-            {
-                return Err(StepError::NotLinearOrQuadratic);
-            }
-            if l.radicand.is_constant() && l.radicand.coeff(0).numer() < 0
-                || r.radicand.is_constant() && r.radicand.coeff(0).numer() < 0
-            {
-                return Err(StepError::NotLinearOrQuadratic);
-            }
-            let left_square = l
-                .radicand
-                .mul(&Polynomial::constant(
-                    l.scale.times(l.scale).ok_or(StepError::Overflow)?,
-                ))
-                .map_err(StepError::Canon)?;
-            let right_square = r
-                .radicand
-                .mul(&Polynomial::constant(
-                    r.scale.times(r.scale).ok_or(StepError::Overflow)?,
-                ))
-                .map_err(StepError::Canon)?;
-            let delta = left_square.sub(&right_square).map_err(StepError::Canon)?;
-            solutions_with_filter(rational_root_set(&delta)?, |at| {
-                Ok(nonnegative(&l.radicand, at)? && nonnegative(&r.radicand, at)?)
-            })
-        }
-        (Some(form), None) => solve_one_radical(form, right),
-        (None, Some(form)) => solve_one_radical(form, left),
-        (None, None) => Err(StepError::NotLinearOrQuadratic),
-    }
-}
-
-pub(super) fn solve_one_radical(form: RadicalForm, other: &Expr) -> Result<Solutions, StepError> {
-    if !small_polynomial(&form.radicand) || form.scale.is_zero() {
-        return Err(StepError::NotLinearOrQuadratic);
-    }
-    if form.radicand.is_constant() && form.radicand.coeff(0).numer() < 0 {
-        return Err(StepError::NotLinearOrQuadratic);
-    }
-    let other = Polynomial::from_expr(other).map_err(StepError::Canon)?;
-    if !small_polynomial(&other) {
-        return Err(StepError::NotLinearOrQuadratic);
-    }
-    let scaled = form
-        .radicand
-        .mul(&Polynomial::constant(
-            form.scale.times(form.scale).ok_or(StepError::Overflow)?,
-        ))
-        .map_err(StepError::Canon)?;
-    let squared = other.mul(&other).map_err(StepError::Canon)?;
-    let delta = scaled.sub(&squared).map_err(StepError::Canon)?;
-    solutions_with_filter(rational_root_set(&delta)?, |at| {
-        let side = other.evaluate(at).ok_or(StepError::Overflow)?;
-        Ok(nonnegative(&form.radicand, at)?
-            && form.scale.times(side).ok_or(StepError::Overflow)?.numer() >= 0)
+fn neg_sqrt_term(term: SqrtTerm) -> Option<SqrtTerm> {
+    Some(SqrtTerm {
+        radicand: term.radicand,
+        factor: term.factor.neg().ok()?,
+        numerator: term.numerator.neg().ok()?,
+        reciprocal: term.reciprocal,
     })
 }
 
-/// A power with a written exponent and a positive constant base other than 1.
-pub(super) fn exponent_form(expr: &Expr) -> Option<(Rational, Polynomial)> {
-    let Expr::Exp(base, exponent) = expr else {
-        return None;
-    };
-    let base = base.constant()?;
-    if base.numer() <= 0 || base == Rational::ONE {
-        return None;
+fn scale_sqrt_term(term: SqrtTerm, by: &Polynomial) -> Option<SqrtTerm> {
+    if term.reciprocal {
+        Some(SqrtTerm {
+            numerator: term.numerator.mul(by).ok()?,
+            ..term
+        })
+    } else {
+        Some(SqrtTerm {
+            factor: term.factor.mul(by).ok()?,
+            ..term
+        })
     }
-    let exponent = Polynomial::from_expr(exponent).ok()?;
-    if !small_polynomial(&exponent) {
-        return None;
-    }
-    Some((base, exponent))
 }
 
-pub(super) fn solve_for_written_exponent(
-    base: Rational,
-    value: Rational,
-    exponent: Polynomial,
-) -> Result<Solutions, StepError> {
+/// Adds two decomposed terms, subtracting the second when `subtract` holds.
+/// Terms combine only over the same radicand with the same orientation.
+fn add_sqrt_terms(
+    left: Option<SqrtTerm>,
+    right: Option<SqrtTerm>,
+    subtract: bool,
+) -> Option<Option<SqrtTerm>> {
+    match (left, right) {
+        (None, None) => Some(None),
+        (Some(term), None) => Some(Some(term)),
+        (None, Some(term)) => Some(Some(if subtract { neg_sqrt_term(term)? } else { term })),
+        (Some(a), Some(b)) => {
+            if a.radicand != b.radicand || a.reciprocal != b.reciprocal {
+                return None;
+            }
+            if !a.reciprocal {
+                let factor = if subtract {
+                    a.factor.sub(&b.factor).ok()?
+                } else {
+                    a.factor.add(&b.factor).ok()?
+                };
+                Some(Some(SqrtTerm {
+                    radicand: a.radicand,
+                    factor,
+                    numerator: a.numerator,
+                    reciprocal: false,
+                }))
+            } else {
+                let first = a.numerator.mul(&b.factor).ok()?;
+                let second = b.numerator.mul(&a.factor).ok()?;
+                let numerator = if subtract {
+                    first.sub(&second).ok()?
+                } else {
+                    first.add(&second).ok()?
+                };
+                Some(Some(SqrtTerm {
+                    radicand: a.radicand,
+                    factor: a.factor.mul(&b.factor).ok()?,
+                    numerator,
+                    reciprocal: true,
+                }))
+            }
+        }
+    }
+}
+
+/// Reads a side as a polynomial plus at most one square-root term. Anything
+/// the decomposition does not model — a second different radical, a radical
+/// under a polynomial power, an unmodelled written domain — is refused.
+pub(super) fn sqrt_decompose(expr: &Expr) -> Option<SqrtDecomp> {
+    match expr {
+        Expr::Add(a, b) => {
+            let x = sqrt_decompose(a)?;
+            let y = sqrt_decompose(b)?;
+            Some(SqrtDecomp {
+                rest: x.rest.add(&y.rest).ok()?,
+                term: add_sqrt_terms(x.term, y.term, false)?,
+            })
+        }
+        Expr::Sub(a, b) => {
+            let x = sqrt_decompose(a)?;
+            let y = sqrt_decompose(b)?;
+            Some(SqrtDecomp {
+                rest: x.rest.sub(&y.rest).ok()?,
+                term: add_sqrt_terms(x.term, y.term, true)?,
+            })
+        }
+        Expr::Neg(a) => {
+            let x = sqrt_decompose(a)?;
+            Some(SqrtDecomp {
+                rest: x.rest.neg().ok()?,
+                term: match x.term {
+                    None => None,
+                    Some(term) => Some(neg_sqrt_term(term)?),
+                },
+            })
+        }
+        Expr::Mul(a, b) => {
+            let x = sqrt_decompose(a)?;
+            let y = sqrt_decompose(b)?;
+            match (x.term, y.term) {
+                (None, None) => Some(SqrtDecomp {
+                    rest: x.rest.mul(&y.rest).ok()?,
+                    term: None,
+                }),
+                (Some(term), None) => Some(SqrtDecomp {
+                    rest: x.rest.mul(&y.rest).ok()?,
+                    term: Some(scale_sqrt_term(term, &y.rest)?),
+                }),
+                (None, Some(term)) => Some(SqrtDecomp {
+                    rest: x.rest.mul(&y.rest).ok()?,
+                    term: Some(scale_sqrt_term(term, &x.rest)?),
+                }),
+                (Some(_), Some(_)) => None,
+            }
+        }
+        Expr::Div(a, b) => {
+            if let Some(by) = b.constant() {
+                if by.is_zero() {
+                    return None;
+                }
+                let x = sqrt_decompose(a)?;
+                return Some(SqrtDecomp {
+                    rest: x.rest.divide(by).ok()?,
+                    term: match x.term {
+                        None => None,
+                        Some(term) => Some(if term.reciprocal {
+                            SqrtTerm {
+                                numerator: term.numerator.divide(by).ok()?,
+                                ..term
+                            }
+                        } else {
+                            SqrtTerm {
+                                factor: term.factor.divide(by).ok()?,
+                                ..term
+                            }
+                        }),
+                    },
+                });
+            }
+            let numer = a.constant()?;
+            let y = sqrt_decompose(b)?;
+            if !y.rest.is_zero() {
+                return None;
+            }
+            let term = y.term?;
+            if term.reciprocal {
+                return None;
+            }
+            Some(SqrtDecomp {
+                rest: Polynomial::constant(Rational::ZERO),
+                term: Some(SqrtTerm {
+                    radicand: term.radicand,
+                    factor: term.factor,
+                    numerator: Polynomial::constant(numer),
+                    reciprocal: true,
+                }),
+            })
+        }
+        Expr::Sqrt(inner) => {
+            let radicand = plain_polynomial(inner)?;
+            Some(SqrtDecomp {
+                rest: Polynomial::constant(Rational::ZERO),
+                term: Some(SqrtTerm {
+                    radicand,
+                    factor: Polynomial::constant(Rational::ONE),
+                    numerator: Polynomial::constant(Rational::ONE),
+                    reciprocal: false,
+                }),
+            })
+        }
+        _ => Some(SqrtDecomp {
+            rest: plain_polynomial(expr)?,
+            term: None,
+        }),
+    }
+}
+
+fn sqrt_term_bounds(term: &SqrtTerm) -> bool {
+    small_polynomial(&term.radicand)
+        && term.factor.degree().unwrap_or(0) <= 6
+        && term.numerator.degree().unwrap_or(0) <= 6
+        && !(term.radicand.is_constant() && term.radicand.coeff(0).numer() < 0)
+        && !term.factor.is_zero()
+        && !term.numerator.is_zero()
+}
+
+fn sqrt_term_domain(term: &SqrtTerm, at: Rational) -> Result<bool, StepError> {
+    if term.reciprocal {
+        let factor = term.factor.evaluate(at).ok_or(StepError::Overflow)?;
+        Ok(positive(&term.radicand, at)? && !factor.is_zero())
+    } else {
+        nonnegative(&term.radicand, at)
+    }
+}
+
+fn sqrt_term_sign(term: &SqrtTerm, at: Rational) -> Result<i32, StepError> {
+    let radicand = term.radicand.evaluate(at).ok_or(StepError::Overflow)?;
+    let factor = term.factor.evaluate(at).ok_or(StepError::Overflow)?;
+    if !term.reciprocal {
+        if factor.is_zero() || radicand.is_zero() {
+            return Ok(0);
+        }
+        return Ok(factor.numer().signum() as i32);
+    }
+    let numerator = term.numerator.evaluate(at).ok_or(StepError::Overflow)?;
+    if numerator.is_zero() || factor.is_zero() {
+        return Ok(0);
+    }
+    Ok((factor.numer().signum() * numerator.numer().signum()) as i32)
+}
+
+/// Solves `term = other` by squaring once. A candidate survives only inside
+/// the written domain and with matching signs, read exactly at the point.
+fn solve_single_sqrt_term(term: &SqrtTerm, other: &Polynomial) -> Result<Solutions, StepError> {
+    let squared_other = other.mul(other).map_err(StepError::Canon)?;
+    let delta = if !term.reciprocal {
+        term.factor
+            .mul(&term.factor)
+            .map_err(StepError::Canon)?
+            .mul(&term.radicand)
+            .map_err(StepError::Canon)?
+            .sub(&squared_other)
+            .map_err(StepError::Canon)?
+    } else {
+        term.factor
+            .mul(&term.factor)
+            .map_err(StepError::Canon)?
+            .mul(&term.radicand)
+            .map_err(StepError::Canon)?
+            .mul(&squared_other)
+            .map_err(StepError::Canon)?
+            .neg()
+            .map_err(StepError::Canon)?
+            .add(
+                &term
+                    .numerator
+                    .mul(&term.numerator)
+                    .map_err(StepError::Canon)?,
+            )
+            .map_err(StepError::Canon)?
+    };
+    if delta.is_zero() {
+        return sqrt_term_identity(term, other);
+    }
+    solutions_with_filter(rational_root_set(&delta)?, |at| {
+        if !sqrt_term_domain(term, at)? {
+            return Ok(false);
+        }
+        let factor = term.factor.evaluate(at).ok_or(StepError::Overflow)?;
+        let side = other.evaluate(at).ok_or(StepError::Overflow)?;
+        let own = if term.reciprocal {
+            let numerator = term.numerator.evaluate(at).ok_or(StepError::Overflow)?;
+            numerator.times(factor).ok_or(StepError::Overflow)?
+        } else {
+            factor
+        };
+        Ok(own.times(side).ok_or(StepError::Overflow)?.numer() >= 0)
+    })
+}
+
+/// The squared equation holds identically. Only constant pieces have a
+/// finite-or-everything answer; anything else stays grey.
+fn sqrt_term_identity(term: &SqrtTerm, other: &Polynomial) -> Result<Solutions, StepError> {
+    let pieces = [&term.factor, &term.numerator, &term.radicand, other];
+    if pieces.iter().any(|p| p.degree().unwrap_or(0) > 0) {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    let domain = if term.reciprocal {
+        term.radicand.coeff(0).numer() > 0 && !term.factor.coeff(0).is_zero()
+    } else {
+        term.radicand.coeff(0).numer() >= 0
+    };
+    let own = if term.reciprocal {
+        term.numerator
+            .coeff(0)
+            .times(term.factor.coeff(0))
+            .ok_or(StepError::Overflow)?
+    } else {
+        term.factor.coeff(0)
+    };
+    let agrees = own
+        .times(other.coeff(0))
+        .ok_or(StepError::Overflow)?
+        .numer()
+        >= 0;
+    if domain && agrees {
+        Ok(all_solutions())
+    } else {
+        Ok(no_solutions())
+    }
+}
+
+/// Solves two different radical terms set equal, the rests already equal, by
+/// squaring both term values and filtering domains and signs exactly.
+fn solve_two_sqrt_terms(left: &SqrtTerm, right: &SqrtTerm) -> Result<Solutions, StepError> {
+    fn square(term: &SqrtTerm) -> Result<(Polynomial, Polynomial), StepError> {
+        if term.reciprocal {
+            Ok((
+                term.numerator
+                    .mul(&term.numerator)
+                    .map_err(StepError::Canon)?,
+                term.factor
+                    .mul(&term.factor)
+                    .map_err(StepError::Canon)?
+                    .mul(&term.radicand)
+                    .map_err(StepError::Canon)?,
+            ))
+        } else {
+            Ok((
+                term.factor
+                    .mul(&term.factor)
+                    .map_err(StepError::Canon)?
+                    .mul(&term.radicand)
+                    .map_err(StepError::Canon)?,
+                Polynomial::constant(Rational::ONE),
+            ))
+        }
+    }
+    let (left_numer, left_denom) = square(left)?;
+    let (right_numer, right_denom) = square(right)?;
+    let delta = left_numer
+        .mul(&right_denom)
+        .map_err(StepError::Canon)?
+        .sub(&right_numer.mul(&left_denom).map_err(StepError::Canon)?)
+        .map_err(StepError::Canon)?;
+    if delta.is_zero() {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    solutions_with_filter(rational_root_set(&delta)?, |at| {
+        if !sqrt_term_domain(left, at)? || !sqrt_term_domain(right, at)? {
+            return Ok(false);
+        }
+        Ok(sqrt_term_sign(left, at)? * sqrt_term_sign(right, at)? >= 0)
+    })
+}
+
+/// Solves a radical equation with one square-root term per side. Terms over
+/// the same radicand combine first; two different radicands are squared
+/// against each other only when the polynomial rests already agree.
+pub(super) fn solve_radical(left: &Expr, right: &Expr) -> Result<Solutions, StepError> {
+    let l = sqrt_decompose(left).ok_or(StepError::NotLinearOrQuadratic)?;
+    let r = sqrt_decompose(right).ok_or(StepError::NotLinearOrQuadratic)?;
+    if !small_polynomial(&l.rest) || !small_polynomial(&r.rest) {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    if l.term.as_ref().is_some_and(|t| !sqrt_term_bounds(t))
+        || r.term.as_ref().is_some_and(|t| !sqrt_term_bounds(t))
+    {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    let difference = r.rest.sub(&l.rest).map_err(StepError::Canon)?;
+    match (l.term, r.term) {
+        (None, None) => Err(StepError::NotLinearOrQuadratic),
+        (Some(term), None) => solve_single_sqrt_term(&term, &difference),
+        (None, Some(term)) => {
+            let other = difference.neg().map_err(StepError::Canon)?;
+            solve_single_sqrt_term(&term, &other)
+        }
+        (Some(a), Some(b)) => {
+            if a.radicand == b.radicand && a.reciprocal == b.reciprocal {
+                let combined = add_sqrt_terms(Some(a), Some(b), true)
+                    .ok_or(StepError::NotLinearOrQuadratic)?
+                    .ok_or(StepError::NotLinearOrQuadratic)?;
+                if !sqrt_term_bounds(&combined) {
+                    return Err(StepError::NotLinearOrQuadratic);
+                }
+                solve_single_sqrt_term(&combined, &difference)
+            } else if difference.is_zero() {
+                solve_two_sqrt_terms(&a, &b)
+            } else {
+                Err(StepError::NotLinearOrQuadratic)
+            }
+        }
+    }
+}
+
+/// One written-power term of a decomposed side: a constant coefficient times
+/// a positive constant base, other than 1, to a linear polynomial exponent.
+#[derive(Clone, Debug)]
+pub(super) struct ExpTerm {
+    pub(super) coeff: Rational,
+    pub(super) base: Rational,
+    pub(super) exponent: Polynomial,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ExpDecomp {
+    pub(super) rest: Polynomial,
+    pub(super) term: Option<ExpTerm>,
+}
+
+fn scale_exp_decomp(decomp: ExpDecomp, by: Rational) -> Option<ExpDecomp> {
+    Some(ExpDecomp {
+        rest: decomp.rest.mul(&Polynomial::constant(by)).ok()?,
+        term: match decomp.term {
+            None => None,
+            Some(term) => Some(ExpTerm {
+                coeff: term.coeff.times(by)?,
+                ..term
+            }),
+        },
+    })
+}
+
+/// Folds two power terms of one base into one when their exponents differ by
+/// a constant, exactly, through `rational_power`.
+fn combine_exp_terms(
+    left: Option<ExpTerm>,
+    right: Option<ExpTerm>,
+    subtract: bool,
+) -> Option<Option<ExpTerm>> {
+    match (left, right) {
+        (None, None) => Some(None),
+        (Some(term), None) => Some(Some(term)),
+        (None, Some(term)) => Some(Some(if subtract {
+            ExpTerm {
+                coeff: term.coeff.negated()?,
+                ..term
+            }
+        } else {
+            term
+        })),
+        (Some(a), Some(b)) => {
+            if a.base != b.base {
+                return None;
+            }
+            let signed = if subtract {
+                b.coeff.negated()?
+            } else {
+                b.coeff
+            };
+            let shift = b.exponent.sub(&a.exponent).ok()?;
+            if shift.degree().unwrap_or(0) > 0 {
+                return None;
+            }
+            let factor = rational_power(a.base, shift.coeff(0))?;
+            Some(Some(ExpTerm {
+                coeff: a.coeff.plus(signed.times(factor)?)?,
+                base: a.base,
+                exponent: a.exponent,
+            }))
+        }
+    }
+}
+
+/// Reads a side as a polynomial plus at most one written-power term, folding
+/// same-base powers whose exponents differ by a constant. A hidden written
+/// domain anywhere in the side is refused.
+pub(super) fn exp_decompose(expr: &Expr) -> Option<ExpDecomp> {
+    match expr {
+        Expr::Exp(base, exponent) => {
+            if expr.has_hidden_domain() {
+                return None;
+            }
+            let base = base.constant()?;
+            if base.numer() <= 0 || base == Rational::ONE {
+                return None;
+            }
+            let exponent = Polynomial::from_expr(exponent).ok()?;
+            if !small_polynomial(&exponent) {
+                return None;
+            }
+            Some(ExpDecomp {
+                rest: Polynomial::constant(Rational::ZERO),
+                term: Some(ExpTerm {
+                    coeff: Rational::ONE,
+                    base,
+                    exponent,
+                }),
+            })
+        }
+        Expr::Add(a, b) => {
+            let x = exp_decompose(a)?;
+            let y = exp_decompose(b)?;
+            Some(ExpDecomp {
+                rest: x.rest.add(&y.rest).ok()?,
+                term: combine_exp_terms(x.term, y.term, false)?,
+            })
+        }
+        Expr::Sub(a, b) => {
+            let x = exp_decompose(a)?;
+            let y = exp_decompose(b)?;
+            Some(ExpDecomp {
+                rest: x.rest.sub(&y.rest).ok()?,
+                term: combine_exp_terms(x.term, y.term, true)?,
+            })
+        }
+        Expr::Neg(a) => {
+            let x = exp_decompose(a)?;
+            Some(ExpDecomp {
+                rest: x.rest.neg().ok()?,
+                term: match x.term {
+                    None => None,
+                    Some(term) => Some(ExpTerm {
+                        coeff: term.coeff.negated()?,
+                        ..term
+                    }),
+                },
+            })
+        }
+        Expr::Mul(a, b) => {
+            if let Some(by) = a.constant() {
+                return scale_exp_decomp(exp_decompose(b)?, by);
+            }
+            if let Some(by) = b.constant() {
+                return scale_exp_decomp(exp_decompose(a)?, by);
+            }
+            None
+        }
+        Expr::Div(a, b) => {
+            if let Some(by) = b.constant() {
+                if by.is_zero() {
+                    return None;
+                }
+                return scale_exp_decomp(exp_decompose(a)?, Rational::ONE.over(by)?);
+            }
+            let numer = a.constant()?;
+            let y = exp_decompose(b)?;
+            if !y.rest.is_zero() {
+                return None;
+            }
+            let term = y.term?;
+            Some(ExpDecomp {
+                rest: Polynomial::constant(Rational::ZERO),
+                term: Some(ExpTerm {
+                    coeff: numer.over(term.coeff)?,
+                    base: term.base,
+                    exponent: term.exponent.neg().ok()?,
+                }),
+            })
+        }
+        _ => Some(ExpDecomp {
+            rest: plain_polynomial(expr)?,
+            term: None,
+        }),
+    }
+}
+
+/// Solves an affine exponential equation: the power terms of both sides fold
+/// over one base and one exponent, the polynomial rests must cancel to a
+/// constant, and that constant over the folded coefficient must be an exact
+/// rational power of the base. Anything else stays grey.
+pub(super) fn solve_exponent(left: &Expr, right: &Expr) -> Result<Solutions, StepError> {
+    let l = exp_decompose(left).ok_or(StepError::NotLinearOrQuadratic)?;
+    let r = exp_decompose(right).ok_or(StepError::NotLinearOrQuadratic)?;
+    let mut terms: Vec<ExpTerm> = Vec::new();
+    if let Some(term) = l.term {
+        terms.push(term);
+    }
+    if let Some(mut term) = r.term {
+        term.coeff = term.coeff.negated().ok_or(StepError::Overflow)?;
+        terms.push(term);
+    }
+    let first = terms.first().ok_or(StepError::NotLinearOrQuadratic)?;
+    let (base, exponent) = (first.base, first.exponent.clone());
+    let mut coeff = Rational::ZERO;
+    for term in &terms {
+        if term.base != base {
+            return Err(StepError::NotLinearOrQuadratic);
+        }
+        let shift = term.exponent.sub(&exponent).map_err(StepError::Canon)?;
+        if shift.degree().unwrap_or(0) > 0 {
+            return Err(StepError::NotLinearOrQuadratic);
+        }
+        let factor = rational_power(base, shift.coeff(0)).ok_or(StepError::NoRationalRoots)?;
+        coeff = coeff
+            .plus(term.coeff.times(factor).ok_or(StepError::Overflow)?)
+            .ok_or(StepError::Overflow)?;
+    }
+    let rest = r.rest.sub(&l.rest).map_err(StepError::Canon)?;
+    if rest.degree().unwrap_or(0) > 0 {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    let constant = rest.coeff(0);
+    if coeff.is_zero() {
+        return if constant.is_zero() {
+            Ok(all_solutions())
+        } else {
+            Ok(no_solutions())
+        };
+    }
+    let value = constant.over(coeff).ok_or(StepError::Overflow)?;
     if value.numer() <= 0 {
         return Ok(no_solutions());
     }
     let power = rational_log(base, value).ok_or(StepError::NoRationalRoots)?;
-    let delta = exponent
-        .sub(&Polynomial::constant(power))
-        .map_err(StepError::Canon)?;
-    solutions_from_polynomial(delta)
+    solutions_from_polynomial(
+        exponent
+            .sub(&Polynomial::constant(power))
+            .map_err(StepError::Canon)?,
+    )
 }
 
-pub(super) fn solve_exponent(left: &Expr, right: &Expr) -> Result<Solutions, StepError> {
-    match (exponent_form(left), exponent_form(right)) {
-        (Some((a, exponent)), None) | (None, Some((a, exponent))) => {
-            let value = if exponent_form(left).is_some() {
-                right
-            } else {
-                left
-            }
-            .constant()
-            .ok_or(StepError::NotLinearOrQuadratic)?;
-            solve_for_written_exponent(a, value, exponent)
-        }
-        (Some((a, exponent)), Some((b, other))) if a == b => {
-            let delta = exponent.sub(&other).map_err(StepError::Canon)?;
-            solutions_from_polynomial(delta)
-        }
-        _ => Err(StepError::NotLinearOrQuadratic),
-    }
-}
-
-/// A logarithm with a positive constant base other than 1, and a polynomial
+/// One logarithm term of a decomposed side: a constant coefficient times a
+/// logarithm with a positive constant base, other than 1, and a polynomial
 /// argument of degree at most two.
-pub(super) fn logarithm_form(expr: &Expr) -> Option<(Rational, Polynomial)> {
-    let Expr::Log { base, arg } = expr else {
-        return None;
-    };
-    let base = base.constant()?;
-    if base.numer() <= 0 || base == Rational::ONE {
-        return None;
-    }
-    let arg = Polynomial::from_expr(arg).ok()?;
-    if arg.degree().unwrap_or(0) > 2 {
-        return None;
-    }
-    Some((base, arg))
+#[derive(Clone, Debug)]
+pub(super) struct LogTerm {
+    pub(super) coeff: Rational,
+    pub(super) base: Rational,
+    pub(super) arg: Polynomial,
 }
 
-pub(super) fn solve_logarithm(left: &Expr, right: &Expr) -> Result<Solutions, StepError> {
-    match (logarithm_form(left), logarithm_form(right)) {
-        (Some((base, arg)), None) | (None, Some((base, arg))) => {
-            let value = if logarithm_form(left).is_some() {
-                right
-            } else {
-                left
+#[derive(Clone, Debug)]
+pub(super) struct LogDecomp {
+    pub(super) rest: Polynomial,
+    pub(super) terms: Vec<LogTerm>,
+}
+
+fn scale_log_decomp(mut decomp: LogDecomp, by: Rational) -> Option<LogDecomp> {
+    decomp.rest = decomp.rest.mul(&Polynomial::constant(by)).ok()?;
+    for term in &mut decomp.terms {
+        term.coeff = term.coeff.times(by)?;
+    }
+    Some(decomp)
+}
+
+fn neg_log_decomp(mut decomp: LogDecomp) -> Option<LogDecomp> {
+    decomp.rest = decomp.rest.neg().ok()?;
+    for term in &mut decomp.terms {
+        term.coeff = term.coeff.negated()?;
+    }
+    Some(decomp)
+}
+
+/// Reads a side as a polynomial plus a bounded number of logarithm terms.
+/// A hidden written domain anywhere in the side is refused.
+pub(super) fn log_decompose(expr: &Expr) -> Option<LogDecomp> {
+    match expr {
+        Expr::Log { base, arg } => {
+            if expr.has_hidden_domain() {
+                return None;
             }
-            .constant()
-            .ok_or(StepError::NotLinearOrQuadratic)?;
-            let power = rational_power(base, value).ok_or(StepError::NoRationalRoots)?;
-            let delta = arg
-                .sub(&Polynomial::constant(power))
-                .map_err(StepError::Canon)?;
-            solutions_with_filter(rational_root_set(&delta)?, |at| positive(&arg, at))
-        }
-        (Some((a, arg)), Some((b, other))) if a == b => {
-            let delta = arg.sub(&other).map_err(StepError::Canon)?;
-            solutions_with_filter(rational_root_set(&delta)?, |at| {
-                Ok(positive(&arg, at)? && positive(&other, at)?)
+            let base = base.constant()?;
+            if base.numer() <= 0 || base == Rational::ONE {
+                return None;
+            }
+            let arg = Polynomial::from_expr(arg).ok()?;
+            if arg.degree().unwrap_or(0) > 2 {
+                return None;
+            }
+            Some(LogDecomp {
+                rest: Polynomial::constant(Rational::ZERO),
+                terms: vec![LogTerm {
+                    coeff: Rational::ONE,
+                    base,
+                    arg,
+                }],
             })
         }
-        _ => Err(StepError::NotLinearOrQuadratic),
+        Expr::Add(a, b) => {
+            let mut x = log_decompose(a)?;
+            let y = log_decompose(b)?;
+            x.rest = x.rest.add(&y.rest).ok()?;
+            x.terms.extend(y.terms);
+            if x.terms.len() > 4 {
+                return None;
+            }
+            Some(x)
+        }
+        Expr::Sub(a, b) => {
+            let mut x = log_decompose(a)?;
+            let y = neg_log_decomp(log_decompose(b)?)?;
+            x.rest = x.rest.add(&y.rest).ok()?;
+            x.terms.extend(y.terms);
+            if x.terms.len() > 4 {
+                return None;
+            }
+            Some(x)
+        }
+        Expr::Neg(a) => neg_log_decomp(log_decompose(a)?),
+        Expr::Mul(a, b) => {
+            if let Some(by) = a.constant() {
+                return scale_log_decomp(log_decompose(b)?, by);
+            }
+            if let Some(by) = b.constant() {
+                return scale_log_decomp(log_decompose(a)?, by);
+            }
+            None
+        }
+        Expr::Div(a, b) => {
+            if let Some(by) = b.constant() {
+                if by.is_zero() {
+                    return None;
+                }
+                return scale_log_decomp(log_decompose(a)?, Rational::ONE.over(by)?);
+            }
+            None
+        }
+        _ => Some(LogDecomp {
+            rest: plain_polynomial(expr)?,
+            terms: Vec::new(),
+        }),
     }
+}
+
+fn polynomial_power(poly: &Polynomial, by: u32) -> Result<Polynomial, StepError> {
+    let mut out = Polynomial::constant(Rational::ONE);
+    for _ in 0..by {
+        out = out.mul(poly).map_err(StepError::Canon)?;
+    }
+    Ok(out)
+}
+
+fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 {
+        let rest = a % b;
+        a = b;
+        b = rest;
+    }
+    a.abs()
+}
+
+/// Solves a logarithm equation over one base. Clearing coefficient
+/// denominators turns the term sum into a product of argument powers set
+/// equal to an exact power of the base; candidates survive only where every
+/// written argument is positive.
+pub(super) fn solve_logarithm(left: &Expr, right: &Expr) -> Result<Solutions, StepError> {
+    let l = log_decompose(left).ok_or(StepError::NotLinearOrQuadratic)?;
+    let r = log_decompose(right).ok_or(StepError::NotLinearOrQuadratic)?;
+    let mut terms: Vec<LogTerm> = Vec::new();
+    terms.extend(l.terms);
+    for mut term in r.terms {
+        term.coeff = term.coeff.negated().ok_or(StepError::Overflow)?;
+        terms.push(term);
+    }
+    if terms.is_empty() || terms.len() > 6 {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    if terms.iter().any(|t| t.coeff.is_zero()) {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    let base = terms[0].base;
+    if terms.iter().any(|t| t.base != base) {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    let rest = r.rest.sub(&l.rest).map_err(StepError::Canon)?;
+    if rest.degree().unwrap_or(0) > 0 {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    let mut scale = 1i128;
+    for term in &terms {
+        let denom = term.coeff.denom();
+        let gcd = gcd_i128(scale, denom);
+        scale = (scale / gcd)
+            .checked_mul(denom)
+            .ok_or(StepError::Overflow)?;
+        if scale > 16 {
+            return Err(StepError::NotLinearOrQuadratic);
+        }
+    }
+    let scale_rational = Rational::new(scale, 1).ok_or(StepError::Overflow)?;
+    let scaled_constant = rest
+        .coeff(0)
+        .times(scale_rational)
+        .ok_or(StepError::Overflow)?;
+    let value = rational_power(base, scaled_constant).ok_or(StepError::NoRationalRoots)?;
+    let mut lhs = Polynomial::constant(Rational::ONE);
+    let mut rhs = Polynomial::constant(value);
+    let mut args: Vec<Polynomial> = Vec::new();
+    for term in &terms {
+        let exponent = term
+            .coeff
+            .times(scale_rational)
+            .ok_or(StepError::Overflow)?;
+        if exponent.denom() != 1 {
+            return Err(StepError::NotLinearOrQuadratic);
+        }
+        let power = exponent.numer();
+        if !(-8..=8).contains(&power) {
+            return Err(StepError::NotLinearOrQuadratic);
+        }
+        if power > 0 {
+            lhs = lhs
+                .mul(&polynomial_power(&term.arg, power as u32)?)
+                .map_err(StepError::Canon)?;
+        } else if power < 0 {
+            rhs = rhs
+                .mul(&polynomial_power(&term.arg, (-power) as u32)?)
+                .map_err(StepError::Canon)?;
+        }
+        args.push(term.arg.clone());
+    }
+    let delta = lhs.sub(&rhs).map_err(StepError::Canon)?;
+    solutions_with_filter(rational_root_set(&delta)?, |at| {
+        for arg in &args {
+            if arg.evaluate(at).ok_or(StepError::Overflow)?.numer() <= 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
 }
 
 /// Equations with roots, logs, or written exponents are solved only in the
 /// bounded shapes above. A constant side against a plain polynomial keeps the
-/// existing exact polynomial path.
+/// existing exact polynomial path. A pure radical equation goes to the
+/// radical solver first: its decomposition refuses every written domain it
+/// does not model, which is exactly the hidden-domain refusal, while a
+/// modelled reciprocal radical keeps its domain through candidate filtering.
 pub(super) fn solve_special(left: &Expr, right: &Expr) -> Result<Solutions, StepError> {
+    let sqrt = left.contains_sqrt() || right.contains_sqrt();
+    let log = left.contains_log() || right.contains_log();
+    let exponent = left.contains_written_exponent() || right.contains_written_exponent();
+    if sqrt && !log && !exponent {
+        return solve_radical(left, right);
+    }
     if left.has_hidden_domain() || right.has_hidden_domain() {
         return Err(StepError::NotLinearOrQuadratic);
     }
@@ -1055,9 +1805,6 @@ pub(super) fn solve_special(left: &Expr, right: &Expr) -> Result<Solutions, Step
             return solutions_from_polynomial(delta);
         }
     }
-    let sqrt = left.contains_sqrt() || right.contains_sqrt();
-    let log = left.contains_log() || right.contains_log();
-    let exponent = left.contains_written_exponent() || right.contains_written_exponent();
     match (sqrt, log, exponent) {
         (true, false, false) => solve_radical(left, right),
         (false, true, false) => solve_logarithm(left, right),
