@@ -131,6 +131,13 @@ pub struct Batch {
     pub lines: Vec<Option<Input>>,
 }
 
+/// A shell's transport for one settled question. `send` is non-blocking: a
+/// false answer means this transport cannot take the batch now, and core
+/// retires it as unsure instead of wedging the read loop.
+pub trait BatchSink {
+    fn send(&self, batch: Batch) -> bool;
+}
+
 /// Bounded in-memory results. Keys cover the exact ink, question, reader and
 /// checker versions, so a changed line can never reuse an old mark.
 pub struct Cache {

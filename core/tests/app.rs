@@ -3516,3 +3516,78 @@ fn live_reader_batch_waits_for_pause_and_drops_stale_replies() {
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
 }
+
+#[test]
+fn a_shell_transport_gets_one_batch_and_a_refusal_is_retired() {
+    use smartnotes::reader::{Batch, BatchSink, Fixture, LineReader, Read};
+    use std::cell::RefCell;
+
+    struct Sink {
+        batch: RefCell<Option<Batch>>,
+        accept: bool,
+    }
+    impl BatchSink for Sink {
+        fn send(&self, batch: Batch) -> bool {
+            *self.batch.borrow_mut() = Some(batch);
+            self.accept
+        }
+    }
+
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let sink = Sink { batch: RefCell::new(None), accept: true };
+    d.app.pump_reader(&sink);
+    assert!(d.app.take_reader_batch().is_none(), "one batch in flight");
+    let batch = sink.batch.borrow_mut().take().expect("one batch");
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+    );
+    let reads: Vec<_> = batch
+        .lines
+        .iter()
+        .map(|line| line.as_ref().map_or(Read::unsure(), |input| reader.read(input)))
+        .collect();
+    assert!(d.app.finish_reader_batch(batch.id, reads));
+    assert_eq!(d.app.note().unwrap().lines(0)[1].state, State::Right);
+
+    // Editing while a batch is out retires that reply and leaves the retry
+    // ready for the shell's next pump, so a late answer cannot wedge reads.
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let sink = Sink { batch: RefCell::new(None), accept: true };
+    d.app.pump_reader(&sink);
+    let stale = sink.batch.borrow_mut().take().expect("one batch");
+    draw_line(&mut d, 380.0);
+    d.app.pump_reader(&sink);
+    assert!(sink.batch.borrow().is_none(), "the old batch is still in flight");
+    assert!(!d.app.finish_reader_batch(stale.id, Vec::new()), "a reply for old ink is dropped");
+    d.app.pump_reader(&sink);
+    let retry = sink.batch.borrow_mut().take().expect("the retry is ready");
+    assert_ne!(retry.id, stale.id);
+
+    // A reply that arrives after leaving the note cannot mark it, and the
+    // reopened note has no stale live state from the batch it never saw.
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let sink = Sink { batch: RefCell::new(None), accept: true };
+    d.app.pump_reader(&sink);
+    let batch = sink.batch.borrow_mut().take().expect("one batch");
+    let index = d.app.notes.len() - 1;
+    assert!(d.app.back(), "leaves the note");
+    assert!(!d.app.finish_reader_batch(batch.id, Vec::new()), "a reply after leaving is dropped");
+    d.app.open(index);
+    let states: Vec<_> = d.app.note().unwrap().lines(0).iter().map(|l| l.state).collect();
+    assert!(states.iter().all(|s| *s == State::Unread), "{states:?}");
+    assert!(d.app.note().unwrap().line_states.is_empty());
+
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let sink = Sink { batch: RefCell::new(None), accept: false };
+    d.app.pump_reader(&sink);
+    assert!(sink.batch.borrow().is_some());
+    assert!(d.app.take_reader_batch().is_none(), "the refused batch is retired");
+    assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
+}

@@ -15,6 +15,8 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod reader;
+
 #[link(name = "android")]
 extern "C" {
     fn ANativeWindow_fromSurface(env: *mut c_void, surface: *mut c_void) -> *mut c_void;
@@ -53,6 +55,8 @@ enum Msg {
     Show,
     /// Another app sent a PDF.
     Worksheet,
+    /// The reader worker finished one batch.
+    InkRead(u64, Vec<app::reader::Read>),
 }
 
 // Both directions. Pad.java has the same numbers.
@@ -146,7 +150,8 @@ fn send(m: Msg) {
     let tx = APP.get_or_init(|| {
         std::panic::set_hook(Box::new(|e| log(&e.to_string())));
         let (tx, rx) = channel();
-        std::thread::Builder::new().name("smartnotes".into()).spawn(move || run(rx)).expect("render thread");
+        let reply = tx.clone();
+        std::thread::Builder::new().name("smartnotes".into()).spawn(move || run(rx, reply)).expect("render thread");
         tx
     });
     let _ = tx.send(m);
@@ -160,10 +165,13 @@ fn log(s: &str) {
 
 const FRAME: f64 = 1.0 / 120.0;
 
-fn run(rx: Receiver<Msg>) {
+fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
     let clock = Instant::now();
     let now = || clock.elapsed().as_secs_f64();
     let instance = wgpu::Instance::default();
+    let reader = reader::Reader::new(move |id, reads| {
+        let _ = reply.send(Msg::InkRead(id, reads));
+    });
     let mut app: Option<App> = None;
     // Drop order matters: the screen must go before the window it draws to.
     let mut out: Option<(Screen, Window)> = None;
@@ -292,6 +300,12 @@ fn run(rx: Receiver<Msg>) {
                         a.hover(now());
                     }
                 }
+                Msg::InkRead(id, reads) => {
+                    if let Some(a) = &mut app {
+                        a.finish_reader_batch(id, reads);
+                        send_reads(a, reader.as_ref());
+                    }
+                }
                 Msg::Back(done) => {
                     let _ = done.send(app.as_mut().is_some_and(|a| a.back()));
                 }
@@ -305,9 +319,17 @@ fn run(rx: Receiver<Msg>) {
         if a.wake().is_some_and(|w| w <= t) {
             screen.draw(a.frame(t));
             pass_on(std::mem::take(&mut a.asks));
+            send_reads(a, reader.as_ref());
         }
         due = a.wake().map(|w| w.max(t + FRAME));
     }
+}
+
+/// Hands a settled question to the reader worker, off the render thread.
+/// The one-batch rule and refused-batch fallback live in core.
+fn send_reads(a: &mut App, reader: Option<&reader::Reader>) {
+    let Some(reader) = reader else { return };
+    a.pump_reader(reader);
 }
 
 fn show(instance: &wgpu::Instance, window: &Window, w: u32, h: u32) -> Result<Screen, String> {

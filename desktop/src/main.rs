@@ -44,17 +44,11 @@ impl Shell {
         let time = self.now();
         self.app.pointer(&Pointer { id: 0, kind, phase, x, y, pressure: 0.5, time });
     }
-    /// Hands one settled question to the reader worker, off the UI thread.
-    /// A batch the worker cannot take comes back unsure at once.
+    /// Hands settled questions to the reader worker, off the UI thread.
+    /// The one-batch rule and the refused-batch fallback live in core.
     fn send_reads(&mut self) {
         let Some(reader) = &self.reader else { return };
-        while let Some(batch) = self.app.take_reader_batch() {
-            let id = batch.id;
-            if reader.send(batch) {
-                break;
-            }
-            self.app.finish_reader_batch(id, Vec::new());
-        }
+        self.app.pump_reader(reader);
     }
     /// Answers the file requests the app makes. Dialogs run here; page
     /// rendering and copying run on a worker thread.

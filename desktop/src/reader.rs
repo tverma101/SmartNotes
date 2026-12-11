@@ -170,6 +170,12 @@ mod imp {
         }
     }
 
+    impl smartnotes::reader::BatchSink for Local {
+        fn send(&self, batch: Batch) -> bool {
+            Local::send(self, batch)
+        }
+    }
+
     impl Drop for Local {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);

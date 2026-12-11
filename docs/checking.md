@@ -593,6 +593,13 @@ A reply for different ink is dropped. No reader means no handwriting marks, and
 typed text, pictures and worksheet print never enter the reader. A live
 transcript can mark lines but does not close a question as solved.
 
+Both shells drive the same core batch loop. `App::pump_reader` hands out one
+settled question at a time; a transport that cannot accept a batch retires it
+as unsure instead of wedging the loop, and the shell only carries the batch off
+the UI thread. The desktop transport is the optional local reader program. The
+Android `reader-fixture` feature is a test-only deterministic worker over
+generated ink; an ordinary Android build has no reader and stays grey.
+
 A small shape beside each live line tells proven, wrong, carried and unsure
 apart without relying on colour. Tapping a line opens a read-only card: a wrong
 line shows its exact counterexample and, when the checker proves one, the same

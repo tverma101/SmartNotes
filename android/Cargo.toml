@@ -10,7 +10,17 @@ name = "smartnotes"
 crate-type = ["cdylib"]
 doc = false
 
+[features]
+reader-fixture = []
+
 [target.'cfg(target_os = "android")'.dependencies]
 raw-window-handle = "0.6"
 app = { path = "../core", package = "smartnotes" }
 wgpu = { version = "31", default-features = false }
+
+[target.'cfg(not(target_os = "android"))'.dev-dependencies]
+app = { path = "../core", package = "smartnotes" }
+
+[[test]]
+name = "reader_fixture"
+required-features = ["reader-fixture"]
