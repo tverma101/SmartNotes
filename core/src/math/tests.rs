@@ -3599,6 +3599,8 @@ fn stats_claim_shapes_belong_to_one_lane() {
         "lower fence = 0",
         "upper fence of [1, 2, 3, 4] = 7",
         "mean of [1,2 = 2",
+        "mean of[1, 2] = 3/2",
+        "median of   [1, 2] = 3/2",
     ] {
         assert!(is_stats_claim(line), "{line}");
     }
@@ -3608,6 +3610,10 @@ fn stats_claim_shapes_belong_to_one_lane() {
         "variance of [1, 2] = 1",
         "2x = 4",
         "data [1, 2]",
+        "range of motion = 5",
+        "mean of the values is 2",
+        "median of x = 3",
+        "mean of = 2",
     ] {
         assert!(!is_stats_claim(line), "{line}");
     }

@@ -126,11 +126,13 @@ pub fn is_stats_claim(line: &str) -> bool {
     if rest.starts_with('=') {
         return true;
     }
-    // The inline form: `<statistic> of [<data>] = <chain>`.
+    // The inline form: `<statistic> of [<data>] = <chain>`. The list bracket
+    // is required, so prose such as `range of motion = 5` stays with the
+    // other lanes.
     let mut chars = rest.chars();
     chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&'o'))
         && chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&'f'))
-        && chars.next().is_none_or(|c| c.is_whitespace() || c == '[')
+        && chars.as_str().trim_start().starts_with('[')
 }
 
 /// Checks one self-contained inline claim. A scoped claim has no box here,
