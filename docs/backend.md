@@ -36,16 +36,28 @@ through ONNX Runtime 1.23.1, loaded dynamically. Nothing is downloaded and
 no weights are in the repository: `core` verifies the bundle manifest
 against compiled-in SHA-256 digests, and anything else means no reader, so
 lines stay grey. A transcript marks a line only when greedy decoding reaches
-end-of-sequence and every content token clears the confidence bound (the
-bundle's own calibration threshold when a calibration file for this exact
-bundle digest is supplied, otherwise a compiled-in bound); unsure stays
-grey, and the exact checker alone decides right or wrong.
+end-of-sequence, every emitted token (the stop token included) clears the
+confidence bound, and no unknown or special token was emitted; unsure stays
+grey, and the exact checker alone decides right or wrong. The confidence
+bound is the bundle's calibration threshold when a calibration file for
+this exact bundle digest is supplied, otherwise a compiled-in bound. A
+carried calibration file must additionally match its own compiled-in
+digest pin and be listed in the bundle manifest at that digest, and no
+file-supplied threshold can lower the gate below the compiled bound. A
+runtime-reported output tensor is copied only after its element type,
+shape and element count match exactly what the reader asked for; any
+mismatch fails closed to grey. A failed bundle load retries on later
+batches with bounded backoff (immediately when the configured bundle
+changes), and new ink cancels a stale decode between steps.
 
-Desktop opt-in:
+Desktop opt-in (the ordinary desktop build carries no ONNX reader code;
+enable the cargo feature as well as the environment variables, for example
+`cargo run --features onnx-reader`):
 
 - `SMARTNOTES_ONNX_BUNDLE`: directory holding the bundle files.
 - `SMARTNOTES_ONNX_LIBRARY`: path to the ONNX Runtime 1.23.1 shared library.
-- `SMARTNOTES_ONNX_CALIBRATION`: optional calibration file for this bundle.
+- `SMARTNOTES_ONNX_CALIBRATION`: optional calibration file for this bundle
+  (its digest must match the compiled-in calibration pin).
 - `SMARTNOTES_ONNX_THREADS`: optional intra-op thread count (default 2,
   clamped 1 to 8).
 

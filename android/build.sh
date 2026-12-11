@@ -34,8 +34,13 @@ if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then
         fi
     }
     mkdir -p "$CACHE"
+    # Verify before the archive enters the cache: download to a temp
+    # file, check its SHA-256, then move it in atomically. A corrupt
+    # download can therefore never poison the cache. A cached archive
+    # is re-verified before every use below.
     if [ ! -f "$AAR" ]; then
         curl -fL -o "$AAR.tmp" "$AAR_URL"
+        check_sha "$AAR_SHA" "$AAR.tmp"
         mv "$AAR.tmp" "$AAR"
     fi
     check_sha "$AAR_SHA" "$AAR"
@@ -73,7 +78,12 @@ if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then
     mv "$MANIFEST.tmp" "$MANIFEST"
 fi
 "$TOOLS/aapt2" link -I "$JAR" --manifest "$MANIFEST" --min-sdk-version 30 --target-sdk-version 35 -o "$OUT/raw.apk" "$OUT/res.zip"
-(cd "$OUT/apk" && zip -q0 ../raw.apk classes.dex lib/arm64-v8a/libsmartnotes.so ${SMARTNOTES_ONNX_READER:+lib/arm64-v8a/libonnxruntime.so})
+# Package the runtime only on an exact opt-in. Testing "is set" here
+# would ship a stale libonnxruntime.so from an earlier opt-in build in
+# an ordinary (=0 or unset) build that has no reader to load it.
+ONNX_SO=""
+if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then ONNX_SO="lib/arm64-v8a/libonnxruntime.so"; fi
+(cd "$OUT/apk" && zip -q0 ../raw.apk classes.dex lib/arm64-v8a/libsmartnotes.so $ONNX_SO)
 "$TOOLS/zipalign" -f -P 16 4 "$OUT/raw.apk" "$OUT/aligned.apk"
 
 if [ ! -f "$KEY" ]; then
