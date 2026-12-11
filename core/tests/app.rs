@@ -4214,3 +4214,107 @@ fn a_transport_without_a_declaration_stays_exact() {
     );
     assert!(n.line_texts[&0].is_empty());
 }
+
+#[test]
+fn typed_stats_claims_use_the_box_data_list() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "data = [2, 3, 3, 7, 10]\n\
+         mean = 5\n\
+         mean = 4\n\
+         mode = 3",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 700.0);
+    d.write("mean = 5");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let boxes = d.words();
+    assert_eq!(boxes.len(), 2);
+    let first = smartnotes::words::checks(&boxes[0]);
+    assert_eq!(first[0], None);
+    assert_eq!(first[1], Some(LineState::Stats));
+    let Some(LineState::Wrong { counterexample }) = &first[2] else {
+        panic!("a wrong mean must be red: {first:?}");
+    };
+    assert_eq!(
+        counterexample.stats_evidence(),
+        Some(&smartnotes::math::StatsEvidence::Value {
+            statistic: smartnotes::math::StatKind::Mean,
+            actual: Rational::from_int(5),
+            claimed: Rational::from_int(4),
+        })
+    );
+    assert_eq!(first[3], Some(LineState::Stats));
+    // The second box has no data list, so its claim must stay grey.
+    assert_eq!(
+        smartnotes::words::checks(&boxes[1]),
+        [Some(LineState::Unsupported(
+            smartnotes::math::StepError::StatsContext
+        ))]
+    );
+}
+
+#[test]
+fn typed_stats_edits_and_conventions_recompute_exactly() {
+    // Editing the data list invalidates the dependent verdict.
+    let before = smartnotes::words::checks("data = [1, 2, 3]\nmean = 2");
+    assert_eq!(before[1], Some(LineState::Stats));
+    let after = smartnotes::words::checks("data = [1, 2, 4]\nmean = 2");
+    let Some(LineState::Wrong { counterexample }) = &after[1] else {
+        panic!("an edited list must make the old claim red: {after:?}");
+    };
+    assert_eq!(
+        counterexample.stats_evidence(),
+        Some(&smartnotes::math::StatsEvidence::Value {
+            statistic: smartnotes::math::StatKind::Mean,
+            actual: Rational::new(7, 3).unwrap(),
+            claimed: Rational::from_int(2),
+        })
+    );
+    // A lone inline claim is checked on its own, and a declaration may
+    // follow its claim inside the same box.
+    assert_eq!(
+        smartnotes::words::checks("mean of [1, 2, 3] = 2"),
+        [Some(LineState::Stats)]
+    );
+    let later = smartnotes::words::checks("range = 8\ndata = [2, 3, 3, 7, 10]");
+    assert_eq!(later[0], Some(LineState::Stats));
+    assert_eq!(later[1], None);
+    // A quartile value another convention could explain stays grey.
+    let convention =
+        smartnotes::words::checks("data = [1, 2, 3, 4, 5, 6, 7, 8]\nQ1 = 11/4");
+    assert_eq!(
+        convention[1],
+        Some(LineState::Unsupported(
+            smartnotes::math::StepError::UnsupportedStats
+        ))
+    );
+    // Conflicting lists leave every dependent claim grey.
+    let conflict = smartnotes::words::checks(
+        "data = [1, 2]\ndata = [1, 3]\nmean = 3/2",
+    );
+    assert_eq!(
+        conflict[0],
+        Some(LineState::Unsupported(
+            smartnotes::math::StepError::StatsContext
+        ))
+    );
+    assert_eq!(
+        conflict[2],
+        Some(LineState::Unsupported(
+            smartnotes::math::StepError::StatsContext
+        ))
+    );
+    // A stats line inside typed algebra work neither supplies nor breaks
+    // the derivation around it.
+    let mixed = smartnotes::words::checks(
+        "2x+6=14\ndata = [1, 2, 3]\nmean = 2\n2x=8",
+    );
+    assert_eq!(mixed[0], Some(LineState::Premise));
+    assert_eq!(mixed[2], Some(LineState::Stats));
+    assert_eq!(mixed[3], Some(LineState::Proven));
+}

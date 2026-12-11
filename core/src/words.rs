@@ -3,8 +3,9 @@ use crate::check::{check, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::{
     is_application_claim, is_bounded_trig_equation, is_derivative, is_equation, is_given_claim,
-    is_identity, is_integral_claim, is_probability_claim, is_relation,
-    is_series_claim, is_trig_claim, GivenScope, ProbabilityCheck, ProbabilityScope, Rational, Step,
+    is_identity, is_integral_claim, is_probability_claim, is_relation, is_series_claim,
+    is_stats_claim, is_trig_claim, GivenScope, ProbabilityCheck, ProbabilityScope, Rational,
+    StatsScope, Step,
 };
 use crate::model::{List, Look, Side};
 
@@ -114,6 +115,7 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
     let paras: Vec<&str> = text.split('\n').collect();
     let givens = GivenScope::new(&paras);
     let probs = ProbabilityScope::new(&paras);
+    let stats = StatsScope::new(&paras);
     let mut out = vec![None; paras.len()];
     let mut at = 0;
     while at < paras.len() {
@@ -147,6 +149,14 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
+        // A data declaration is context for its own box, not a graded
+        // claim, exactly like a given. A malformed or conflicting list is
+        // grey where it is written.
+        if stats.is_declaration(at) {
+            out[at] = stats.declaration_error(at).map(LineState::Unsupported);
+            at += 1;
+            continue;
+        }
         // A line that calls a given function is self-contained: it neither
         // supplies nor breaks the algebra chain around it. A series claim
         // keeps its own lane even when its term writes implicit products
@@ -164,9 +174,11 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
+        // A data declaration rides along inside a run so the derivation
+        // checker sees the whole box context; prose still breaks the run.
         let end = (at..paras.len())
             .find(|&i| {
-                !relation(paras[i])
+                (!relation(paras[i]) && !stats.is_declaration(i))
                     || givens.is_definition(i)
                     || probs.is_model(i)
                     || is_probability_claim(paras[i].trim())
@@ -175,20 +187,46 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
             .unwrap_or(paras.len());
         // One equation is a premise, not a step; leave it and lone graph
         // equations unmarked. A lone limit, derivative, application,
-        // trigonometric claim or bounded trigonometric equation is complete,
-        // so it is checked on its own.
+        // trigonometric claim, bounded trigonometric equation or
+        // descriptive-statistics claim is complete, so it is checked on
+        // its own.
         if end - at > 1
             || crate::math::is_limit(paras[at])
             || is_derivative(paras[at])
             || is_application_claim(paras[at])
             || is_integral_claim(paras[at])
             || is_series_claim(paras[at])
+            || is_stats_claim(paras[at])
             || is_trig_claim(paras[at])
             || is_bounded_trig_equation(paras[at])
         {
-            let lines: Vec<&str> = paras[at..end].iter().map(|s| s.trim()).collect();
+            let mut lines: Vec<&str> = paras[at..end].iter().map(|s| s.trim()).collect();
+            // A scoped statistics claim reads its list from the whole box,
+            // so carry every declaration of the box in the same call. They
+            // ride at the end, where the scope scan still sees them, and
+            // their states are dropped again below.
+            let segment_len = lines.len();
+            if (at..end).any(|i| is_stats_claim(paras[i].trim())) {
+                lines.extend(
+                    paras
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| stats.is_declaration(*i))
+                        .map(|(_, s)| s.trim()),
+                );
+            }
             for (i, state) in check(&lines).lines.into_iter().enumerate() {
-                out[at + i] = Some(state);
+                if i >= segment_len {
+                    continue;
+                }
+                let at_line = at + i;
+                // A declaration inside the run keeps the bare-context
+                // state it gets on its own line, not a derivation mark.
+                out[at_line] = if stats.is_declaration(at_line) {
+                    stats.declaration_error(at_line).map(LineState::Unsupported)
+                } else {
+                    Some(state)
+                };
             }
         }
         at = end;
