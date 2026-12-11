@@ -3826,3 +3826,112 @@ fn a_shell_transport_gets_one_batch_and_a_refusal_is_retired() {
     assert!(d.app.take_reader_batch().is_none(), "the refused batch is retired");
     assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
 }
+
+/// A reader that states one notation once and returns the scripted lines in
+/// order. The format is a declaration; core alone translates it.
+fn format_reader(format: smartnotes::reader::TextFormat, texts: &[&str]) -> impl smartnotes::reader::LineReader {
+    use smartnotes::line_input::Input;
+    use smartnotes::reader::{LineReader, Read};
+    struct Script {
+        format: smartnotes::reader::TextFormat,
+        texts: std::vec::IntoIter<String>,
+    }
+    impl LineReader for Script {
+        fn format(&self) -> smartnotes::reader::TextFormat {
+            self.format
+        }
+        fn read(&mut self, _: &Input) -> Read {
+            Read::sure(self.texts.next().expect("one read per line"))
+        }
+    }
+    Script { format, texts: texts.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter() }
+}
+
+fn three_line_note() -> smartnotes::model::Note {
+    use smartnotes::model::{Item, Note, Point, Question};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(11, "formats", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false });
+    for i in 0..3 {
+        let y = 40.0 + i as f32 * 90.0;
+        let points = vec![
+            Point { x: 40.0, y, r: 2.0 },
+            Point { x: 140.0, y: y - 4.0, r: 2.0 },
+            Point { x: 240.0, y: y + 3.0, r: 2.0 },
+        ];
+        let mut item = Item::ink(points, Nib::Ball, INK);
+        item.question = Some(0);
+        n.items.push(item);
+    }
+    n
+}
+
+#[test]
+fn a_declared_latex_exponent_is_checked_as_written_meaning() {
+    use smartnotes::reader::{Cache, TextFormat};
+
+    let n = three_line_note();
+    let mut reader = format_reader(TextFormat::Latex, &["2^{x+1}=8", "x=2", "x=3"]);
+    let outcome = Cache::new().read_question_with_text(&n, 0, &mut reader);
+    assert_eq!(outcome.texts, ["2^(x+1)=8", "x=2", "x=3"], "braces become an explicit exponent group");
+    assert_eq!(outcome.states[0], LineState::Premise);
+    assert_eq!(outcome.states[1], LineState::Proven);
+    assert!(matches!(
+        &outcome.states[2],
+        LineState::Wrong { counterexample } if counterexample.values() == [('x', Rational::from_int(2))]
+    ));
+
+    // The same words under the exact format are not translated, so the
+    // exponent line is refused by the checker grammar and stays grey rather
+    // than being guessed.
+    let mut reader = format_reader(TextFormat::Exact, &["2^{x+1}=8", "x=2", "x=3"]);
+    let outcome = Cache::new().read_question_with_text(&n, 0, &mut reader);
+    assert!(matches!(outcome.states[0], LineState::Unsupported(_)), "{:?}", outcome.states[0]);
+    assert_eq!(outcome.states[1], LineState::Unsupported(smartnotes::math::StepError::NoContext));
+    assert_eq!(outcome.states[2], LineState::Unsupported(smartnotes::math::StepError::NoContext));
+}
+
+#[test]
+fn a_declared_latex_fraction_reaches_the_same_exact_checker() {
+    use smartnotes::reader::{Cache, TextFormat};
+
+    let n = three_line_note();
+    let mut reader = format_reader(
+        TextFormat::Latex,
+        &["\\frac{1}{2}+\\frac{1}{4}=\\frac{3}{4}", "\\frac{3}{4}=0.75", "0.75=75%"],
+    );
+    let outcome = Cache::new().read_question_with_text(&n, 0, &mut reader);
+    assert_eq!(
+        outcome.texts,
+        ["(1)/(2)+(1)/(4)=(3)/(4)", "(3)/(4)=0.75", "0.75=75%"]
+    );
+    assert_eq!(outcome.states, [LineState::Premise, LineState::Proven, LineState::Proven]);
+}
+
+#[test]
+fn an_ambiguous_latex_fraction_stays_grey() {
+    use smartnotes::reader::{Cache, TextFormat};
+
+    let n = three_line_note();
+    for line in ["\\frac12 x=3", "\\frac{1}{2", "\\alpha=1"] {
+        let mut reader = format_reader(TextFormat::Latex, &[line, "x=6", "x=7"]);
+        let outcome = Cache::new().read_question_with_text(&n, 0, &mut reader);
+        assert_eq!(outcome.states[0], LineState::Unsupported(smartnotes::math::StepError::Unreadable), "{line}");
+        assert_eq!(outcome.states[1], LineState::Unsupported(smartnotes::math::StepError::NoContext), "{line}");
+        assert!(!outcome.states.iter().any(|s| matches!(s, LineState::Wrong { .. } | LineState::Proven)), "{line}");
+    }
+}
+
+#[test]
+fn a_translated_line_marks_the_live_note_through_read_due() {
+    use smartnotes::reader::TextFormat;
+
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let mut reader = format_reader(TextFormat::Latex, &["2\\times x+6=14", "2\\times x=8", "x=4"]);
+    assert!(d.app.read_due(&mut reader));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_texts[&0], ["2*x+6=14", "2*x=8", "x=4"]);
+    assert!(matches!(n.line_states[&0][2], LineState::Proven));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
+}

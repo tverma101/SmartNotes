@@ -35,10 +35,16 @@ Opt in with these environment variables:
   at a program you trust completely.
 - `SMARTNOTES_READER_SCRIPT`: optional. An absolute path to one script
   file, passed as a single argument to the command.
-- `SMARTNOTES_READER_FORMAT`: optional. `plain` (the default) reads a
-  reader's text as written; `latex` only joins ASCII spacing between math
-  digits and bridges simple braced integer exponents. Any other value
-  disables the reader.
+- `SMARTNOTES_READER_FORMAT`: optional. `plain` (the default) declares a
+  reader's text as already in checker notation; `latex` declares recognized
+  math notation whose spacing between digits is only formatting and whose
+  braced exponents, explicit `\frac{...}{...}` and `\sqrt{...}` arguments,
+  `\cdot`/`\times`, `\div`, `\le`/`\leq`, `\ge`/`\geq`, `\ne`/`\neq`, `\pi`
+  and `\left`/`\right` brackets are translated exactly. An unknown command,
+  a stray or unbalanced brace, or a command without an explicit argument
+  refuses the whole line, which stays grey. The shell only declares the
+  format; `core` performs the one shared translation, so shells cannot read
+  the same transcript differently. Any other value disables the reader.
 
 No weights are bundled. The reader is your own local program and model;
 this pilot only wires it to generated and handwritten lines so its output
