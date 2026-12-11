@@ -238,8 +238,17 @@ exactly — rational, bounded `e` and `ln` forms, and bounded trigonometric
 or mixed forms — is decided by at most three exact L'Hôpital steps. Each
 step requires both parts to be defined at the point and to vanish there
 exactly, and requires the denominator derivative to have no zero in a
-punctured neighborhood, decided from its exact factored canonical form;
-the derivative quotient is then taken by the same exact lanes. For example
+punctured neighborhood. That zero-free requirement is proven in two
+different ways, according to the denominator derivative's family. When it
+is rational, the proof rests on its exact rational canonical form: a
+nonzero numerator polynomial has only isolated zeros, so a punctured
+neighborhood avoiding them (and its denominator's zeros) exists. For the
+other supported derivative families — `e` and `ln` forms, and trigonometric
+or mixed forms — there is no such rational form to inspect; the proof is a
+nonzero exact value at the approach point together with continuity there,
+on the neighborhood where the form's finitely many rational denominators
+and domain factors stay nonzero. The derivative quotient is then taken by
+the same exact lanes. For example
 `lim_{x->0} (e^x-1-x)/x^2 = 1/2` and `lim_{x->0} sin(2x)/x = 2` are green.
 A quotient that is not `0/0`, a denominator derivative that vanishes
 identically or cannot be proven nonzero near the point, a limit needing

@@ -1529,6 +1529,53 @@ fn lhopital_limits_decide_infinite_and_dne_claims() {
 }
 
 #[test]
+fn negated_exponential_and_logarithmic_limits_keep_their_sign() {
+    // Both signs, in the numerator and in the denominator: the correct
+    // (negated) value holds and the opposite sign is decided wrong with
+    // the negated exact value, never grey. The first four route through
+    // `Symbolic::neg` in the exponential/logarithmic canonical form.
+    for (right, wrong) in [
+        ("lim_{x->0} (-(e^x-1))/x = -1", "lim_{x->0} (-(e^x-1))/x = 1"),
+        ("lim_{x->1} (-ln(x))/(x-1) = -1", "lim_{x->1} (-ln(x))/(x-1) = 1"),
+        ("lim_{x->0} x/(-(e^x-1)) = -1", "lim_{x->0} x/(-(e^x-1)) = 1"),
+        ("lim_{x->1} (x-1)/(-ln(x)) = -1", "lim_{x->1} (x-1)/(-ln(x)) = 1"),
+        // A leading negation of the whole quotient takes the
+        // `negate_limit` path instead.
+        ("lim_{x->0} -((e^x-1)/x) = -1", "lim_{x->0} -((e^x-1)/x) = 1"),
+        ("lim_{x->0} -(ln(1+x)/x) = -1", "lim_{x->0} -(ln(1+x)/x) = 1"),
+    ] {
+        let claim = actual(right);
+        assert_eq!(claim.actual, finite(-1, 1), "{right}");
+        assert!(claim.holds(), "{right}");
+        let claim = actual(wrong);
+        assert_eq!(claim.actual, finite(-1, 1), "{wrong}");
+        assert!(!claim.holds(), "{wrong}");
+    }
+    // Negating a finite limit whose negation overflows the exact
+    // rational range abstains; it never fabricates `DNE`.
+    assert_eq!(
+        negate_limit(LimitValue::Finite(Rational::from_int(i128::MIN))),
+        None
+    );
+    assert_eq!(
+        negate_limit(LimitValue::Finite(Rational::ONE)),
+        Some(LimitValue::Finite(Rational::new(-1, 1).unwrap()))
+    );
+    assert_eq!(
+        negate_limit(LimitValue::PositiveInfinity),
+        Some(LimitValue::NegativeInfinity)
+    );
+    assert_eq!(
+        negate_limit(LimitValue::NegativeInfinity),
+        Some(LimitValue::PositiveInfinity)
+    );
+    assert_eq!(
+        negate_limit(LimitValue::DoesNotExist),
+        Some(LimitValue::DoesNotExist)
+    );
+}
+
+#[test]
 fn unproven_lhopital_limits_stay_grey() {
     let grey = StepError::UnsupportedLimit;
     // Not a 0/0 quotient: the numerator does not vanish at the point.

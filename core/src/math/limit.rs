@@ -945,7 +945,7 @@ fn pole_limit(sign: i32, power: usize, side: LimitSide) -> LimitValue {
             LimitValue::NegativeInfinity
         }
     };
-    let left_sign = if power % 2 == 0 { sign } else { -sign };
+    let left_sign = if power.is_multiple_of(2) { sign } else { -sign };
     match side {
         LimitSide::Right => infinite(sign),
         LimitSide::Left => infinite(left_sign),
@@ -1265,7 +1265,7 @@ fn lhopital_limit(
     }
     let value = lhopital_rec(&f, &g, at, side, 3)?;
     let value = if negated {
-        negate_limit(value)
+        negate_limit(value)?
     } else {
         value
     };
@@ -1274,14 +1274,15 @@ fn lhopital_limit(
     Some((value, Continuity::NotContinuousAt(at)))
 }
 
-fn negate_limit(value: LimitValue) -> LimitValue {
+/// Negates an exact limit for a leading written negation. A finite value
+/// whose negation overflows the exact rational range abstains (`None`,
+/// grey) rather than fabricating a `DoesNotExist` verdict.
+pub(super) fn negate_limit(value: LimitValue) -> Option<LimitValue> {
     match value {
-        LimitValue::Finite(r) => r
-            .negated()
-            .map_or(LimitValue::DoesNotExist, LimitValue::Finite),
-        LimitValue::PositiveInfinity => LimitValue::NegativeInfinity,
-        LimitValue::NegativeInfinity => LimitValue::PositiveInfinity,
-        LimitValue::DoesNotExist => LimitValue::DoesNotExist,
+        LimitValue::Finite(r) => r.negated().map(LimitValue::Finite),
+        LimitValue::PositiveInfinity => Some(LimitValue::NegativeInfinity),
+        LimitValue::NegativeInfinity => Some(LimitValue::PositiveInfinity),
+        LimitValue::DoesNotExist => Some(LimitValue::DoesNotExist),
     }
 }
 
