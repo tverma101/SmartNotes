@@ -1,5 +1,8 @@
 use super::*;
 
+/// Parenthesis nesting past this refuses the claim, as in the shared parser.
+const MAX_DEPTH: u8 = 64;
+
 /// Exact metric quantities. A unit is a rational scale against the base units
 /// metre, kilogram and second; no value is ever a float. The allowlist is
 /// deliberately small, and every other unit is refused rather than guessed.
@@ -288,11 +291,12 @@ fn parse_decimal(text: &str) -> Result<Rational, Fault> {
 struct Parser {
     tokens: Vec<Token>,
     at: usize,
+    deep: u8,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Parser { tokens, at: 0 }
+        Parser { tokens, at: 0, deep: 0 }
     }
 
     fn peek(&self) -> Option<&Token> {
@@ -415,7 +419,12 @@ impl Parser {
                 self.unit_expr()
             }
             Some(Token::Open) => {
+                self.deep += 1;
+                if self.deep > MAX_DEPTH {
+                    return Err(form());
+                }
                 let value = self.expr()?;
+                self.deep -= 1;
                 if !matches!(self.take(), Some(Token::Close)) {
                     return Err(form());
                 }
@@ -459,7 +468,12 @@ impl Parser {
                 Quantity::unit(unit.scale, unit.dimensions)
             }
             Some(Token::Open) => {
+                self.deep += 1;
+                if self.deep > MAX_DEPTH {
+                    return Err(form());
+                }
                 let value = self.unit_expr()?;
+                self.deep -= 1;
                 if !matches!(self.take(), Some(Token::Close)) {
                     return Err(form());
                 }

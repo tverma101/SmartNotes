@@ -21,6 +21,10 @@ pub enum TextFormat {
 /// it, together with the reader and checker versions and the exact text.
 pub(crate) const VERSION: u64 = 1;
 
+/// Brace nesting past this refuses the line, so translation recursion stays
+/// shallow on hostile input. Real transcripts nest a handful of braces.
+const MAX_DEPTH: usize = 64;
+
 /// The checker input a reader's line means, or None when the declared format
 /// cannot translate it without guessing.
 pub fn canonical(format: TextFormat, text: &str) -> Option<String> {
@@ -36,25 +40,25 @@ pub fn canonical(format: TextFormat, text: &str) -> Option<String> {
 
 fn latex(text: &str) -> Option<String> {
     let chars: Vec<char> = join_digit_gaps(text).chars().collect();
-    let (out, at) = scan(&chars, 0)?;
+    let (out, at) = scan(&chars, 0, 0)?;
     (at == chars.len()).then_some(out)
 }
 
 /// Translates up to the end of the slice, returning early only at a brace
 /// that closes an argument. Every other refusal fails the whole line.
-fn scan(chars: &[char], mut at: usize) -> Option<(String, usize)> {
+fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> {
     let mut out = String::with_capacity(chars.len());
     while let Some(&c) = chars.get(at) {
         match c {
             '\\' => {
-                let (piece, next) = command(chars, at)?;
+                let (piece, next) = command(chars, at, depth)?;
                 out.push_str(&piece);
                 at = next;
             }
             '^' => {
                 if chars.get(at + 1) == Some(&'{') {
                     let (inner, next) = argument(chars, at + 1)?;
-                    let exponent = translate(&inner)?;
+                    let exponent = translate(&inner, depth + 1)?;
                     if exponent.trim().is_empty() {
                         return None;
                     }
@@ -92,8 +96,11 @@ fn scan(chars: &[char], mut at: usize) -> Option<(String, usize)> {
 }
 
 /// Translates a complete slice, requiring that it contains no stray brace.
-fn translate(chars: &[char]) -> Option<String> {
-    let (out, at) = scan(chars, 0)?;
+fn translate(chars: &[char], depth: usize) -> Option<String> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let (out, at) = scan(chars, 0, depth)?;
     (at == chars.len()).then_some(out)
 }
 
@@ -132,7 +139,7 @@ fn spaces(chars: &[char], mut at: usize) -> usize {
     at
 }
 
-fn command(chars: &[char], at: usize) -> Option<(String, usize)> {
+fn command(chars: &[char], at: usize, depth: usize) -> Option<(String, usize)> {
     let mut end = at + 1;
     while chars.get(end).is_some_and(|c| c.is_ascii_alphabetic()) {
         end += 1;
@@ -150,8 +157,8 @@ fn command(chars: &[char], at: usize) -> Option<(String, usize)> {
                 return None;
             }
             let (denominator, after) = argument(chars, open)?;
-            let numerator = translate(&numerator)?;
-            let denominator = translate(&denominator)?;
+            let numerator = translate(&numerator, depth + 1)?;
+            let denominator = translate(&denominator, depth + 1)?;
             if numerator.trim().is_empty() || denominator.trim().is_empty() {
                 return None;
             }
@@ -163,7 +170,7 @@ fn command(chars: &[char], at: usize) -> Option<(String, usize)> {
                 return None;
             }
             let (radicand, after) = argument(chars, open)?;
-            let radicand = translate(&radicand)?;
+            let radicand = translate(&radicand, depth + 1)?;
             if radicand.trim().is_empty() {
                 return None;
             }
@@ -299,6 +306,14 @@ mod tests {
         assert_eq!(line("1 4").as_deref(), Some("14"));
         assert_eq!(line("x=1 or x=2").as_deref(), Some("x=1 or x=2"));
         assert_eq!(canonical(TextFormat::Exact, "1 4").as_deref(), Some("1 4"));
+    }
+
+    #[test]
+    fn deep_brace_nesting_is_refused() {
+        let deep = format!("{}1{}", "\\frac{".repeat(5_000), "}{2}".repeat(5_000));
+        assert_eq!(line(&deep), None);
+        let shallow = format!("{}1{}", "\\frac{".repeat(10), "}{2}".repeat(10));
+        assert_ne!(line(&shallow), None);
     }
 
     #[test]

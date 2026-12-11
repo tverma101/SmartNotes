@@ -10,7 +10,9 @@ The exact checker lives in `core/src/math/`, one module per concern. `mod.rs`
 is the facade: it owns the public API and lets sibling modules share exact
 types without reaching into each other's files. `exact.rs` holds rationals,
 expression values and special angles; `parser.rs` is the one grammar every
-lane shares; `algebra.rs` holds polynomials, rational functions, solution sets
+lane shares, and it refuses a line past a fixed node count, so a flat chain
+of tens of thousands of terms stays grey instead of building a tree too
+deep to walk; `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,

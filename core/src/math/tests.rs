@@ -123,6 +123,35 @@ fn overflow_and_depth_fail_closed() {
 }
 
 #[test]
+fn flat_chains_fail_closed() {
+    // A flat chain builds a left-deep tree as deep as its term count, so the
+    // node cap refuses it as TooDeep long before any walker could overflow.
+    for chain in [
+        format!("1{}", "+1".repeat(30_000)),
+        format!("x{}", "+1".repeat(30_000)),
+        format!("1{}", "*1".repeat(30_000)),
+        format!("1{}", "+1*2".repeat(15_000)),
+        format!("1{}", "/1".repeat(30_000)),
+    ] {
+        assert_eq!(parse(&chain), Err(ParseError::TooDeep));
+    }
+    // A long line well under the cap still parses and evaluates.
+    let under = format!("1{}", "+1".repeat(400));
+    assert_eq!(parse(&under).unwrap().constant(), Some(Rational::from_int(401)));
+
+    // The numeric and algebra lanes stay grey on an oversized flat line.
+    let numeric = format!("{} = 30001", "1".to_string() + &"+1".repeat(30_000));
+    assert!(matches!(check_step("1 + 1 = 2", &numeric), Step::Unsupported(_)));
+    let algebra = format!("x{} = 30001", "+1".repeat(30_000));
+    assert!(matches!(check_step("x = 1", &algebra), Step::Unsupported(_)));
+
+    // The series lane refuses a term built from 100,001 flat additions.
+    let term = format!("1/2^n{}", "+1/2^n".repeat(100_000));
+    let series = format!("sum_{{n=1}}^inf {term} diverges");
+    assert!(series_claim(&series).is_err());
+}
+
+#[test]
 fn whitespace_and_operator_spellings() {
     assert_eq!(value(" 2 × ( 3 − 1 ) ÷ 2 "), Rational::from_int(2));
     assert_eq!(parse("x² − 9"), Ok(sub(pow(x(), 2), n(9, 1))));
@@ -2177,6 +2206,9 @@ fn exact_unit_conversions_are_checked_and_unsupported_units_stay_grey() {
         unit_claim("0 °C = 32 °F"),
         Err(StepError::UnitForm)
     );
+    // Parenthesis nesting far past any written quantity stays grey.
+    let deep = format!("{}1 m{} = 100 cm", "(".repeat(5_000), ")".repeat(5_000));
+    assert_eq!(unit_claim(&deep), Err(StepError::UnitForm));
     assert!(is_unit_claim("100 cm = 1 m"));
     assert!(!is_unit_claim("1 m = 1"));
     assert!(!is_unit_claim("m = 2"));
