@@ -124,9 +124,11 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
             continue;
         }
         // A line that calls a given function is self-contained: it neither
-        // supplies nor breaks the algebra chain around it.
+        // supplies nor breaks the algebra chain around it. A series claim
+        // keeps its own lane even when its term writes implicit products
+        // such as `n(n+1)`, which are not function calls.
         let line = paras[at].trim();
-        if is_given_claim(line) {
+        if is_given_claim(line) && !is_series_claim(line) {
             out[at] = Some(match givens.check(line) {
                 Ok(Step::Right) => LineState::Given,
                 Ok(Step::Wrong { counterexample }) => LineState::Wrong { counterexample },
@@ -143,7 +145,7 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
             .find(|&i| {
                 !relation(paras[i])
                     || givens.is_definition(i)
-                    || is_given_claim(paras[i].trim())
+                    || (is_given_claim(paras[i].trim()) && !is_series_claim(paras[i].trim()))
             })
             .unwrap_or(paras.len());
         // One equation is a premise, not a step; leave it and lone graph
@@ -367,7 +369,7 @@ pub fn answer(s: &str) -> Option<String> {
 mod tests {
     use super::{answer, checks, context, equation, ignore_key};
     use crate::check::LineState;
-    use crate::math::{is_equation, Rational};
+    use crate::math::{is_equation, Rational, SeriesResult, SeriesVerdict};
 
     #[test]
     fn consecutive_equations_get_per_line_states() {
@@ -411,6 +413,22 @@ mod tests {
         assert!(matches!(states[0], Some(LineState::Unsupported(_))));
         assert_eq!(context("2x+6=14\nlim_{x->1} (x+1) = 3", 1), None);
         assert!(!is_equation("lim_{x->1} (x+1) = 2"));
+    }
+
+    #[test]
+    fn series_terms_with_implicit_products_keep_the_series_lane() {
+        // `n(n+1)` is an implicit product in a series term, not a call to a
+        // given function named `n`.
+        let states = checks("sum_{n=1}^inf 1/(n(n+1)) = 1");
+        assert_eq!(
+            states[0],
+            Some(LineState::Series {
+                result: SeriesResult::Series {
+                    verdict: SeriesVerdict::ConvergesAbsolutely,
+                    sum: Some(Rational::ONE),
+                },
+            })
+        );
     }
 
     #[test]

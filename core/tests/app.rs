@@ -1006,7 +1006,13 @@ fn typed_series_are_checked_exactly() {
          sum_{n=1}^inf 1/n diverges\n\
          sum_{n=1}^inf (-1)^(n+1)/n converges conditionally\n\
          sum_{n=1}^inf 1/n^2 = 1\n\
-         sequence 1/n converges to 0",
+         sequence 1/n converges to 0\n\
+         sum_{n=1}^inf n^2/2^n converges\n\
+         sum_{n=1}^inf 2^n/n converges\n\
+         sum_{n=1}^inf 1/(n(n+1)) = 1\n\
+         sum_{n=1}^inf 1/(n(n+1)) = 3/2\n\
+         maclaurin sin(2x) degree 3 = 2x - 4x^3/3\n\
+         power series for ln(1+2x) has radius 1/2",
     );
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(2.0);
@@ -1056,6 +1062,52 @@ fn typed_series_are_checked_exactly() {
             },
         }),
         "the sequence limit is exact: {states:?}"
+    );
+    assert_eq!(
+        states[5],
+        Some(LineState::Series {
+            result: smartnotes::math::SeriesResult::Series {
+                verdict: smartnotes::math::SeriesVerdict::ConvergesAbsolutely,
+                sum: None,
+            },
+        }),
+        "the ratio test proves convergence without a sum: {states:?}"
+    );
+    assert!(
+        matches!(states[6], Some(LineState::Wrong { .. })),
+        "a convergence claim for a ratio-divergent series is red: {states:?}"
+    );
+    assert_eq!(
+        states[7],
+        Some(LineState::Series {
+            result: smartnotes::math::SeriesResult::Series {
+                verdict: smartnotes::math::SeriesVerdict::ConvergesAbsolutely,
+                sum: Some(Rational::ONE),
+            },
+        }),
+        "the telescoping sum is exact: {states:?}"
+    );
+    assert!(
+        matches!(states[8], Some(LineState::Wrong { .. })),
+        "a wrong telescoping value is red: {states:?}"
+    );
+    assert!(
+        matches!(
+            states[9],
+            Some(LineState::Series {
+                result: smartnotes::math::SeriesResult::Taylor { .. },
+            })
+        ),
+        "the scaled Maclaurin polynomial is exact: {states:?}"
+    );
+    assert_eq!(
+        states[10],
+        Some(LineState::Series {
+            result: smartnotes::math::SeriesResult::PowerSeriesRadius {
+                radius: smartnotes::math::RadiusValue::Finite(Rational::new(1, 2).unwrap()),
+            },
+        }),
+        "the scaled radius is exact: {states:?}"
     );
 }
 

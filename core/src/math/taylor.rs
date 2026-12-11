@@ -5,14 +5,27 @@ use super::*;
 const MAX_TAYLOR_DEGREE: u32 = 12;
 
 /// Supported Maclaurin families and the two geometric power series centered at
-/// zero. Anything else is refused rather than differentiated approximately.
+/// zero, each at an affine-scaled argument `scale * x` with a nonzero exact
+/// rational scale. Anything else is refused rather than differentiated
+/// approximately.
 #[derive(Clone, Copy)]
 enum Family {
-    Exponential,
-    Sine,
-    Cosine,
-    LogOnePlusX,
-    Geometric { alternating: bool },
+    Exponential {
+        scale: Rational,
+    },
+    Sine {
+        scale: Rational,
+    },
+    Cosine {
+        scale: Rational,
+    },
+    LogOnePlusX {
+        scale: Rational,
+    },
+    /// `1 / (1 - scale * x)`.
+    Geometric {
+        scale: Rational,
+    },
 }
 
 /// Whether a line belongs to the Taylor or power-series lane. Malformed
@@ -184,13 +197,20 @@ fn ensure_defined_at(function: &RationalFunction, center: Rational) -> Result<()
 }
 
 fn maclaurin_polynomial(family: Family, degree: u32) -> Result<Polynomial, StepError> {
+    let scale = match family {
+        Family::Exponential { scale }
+        | Family::Sine { scale }
+        | Family::Cosine { scale }
+        | Family::LogOnePlusX { scale }
+        | Family::Geometric { scale } => scale,
+    };
     let mut coefficients = Vec::with_capacity(degree as usize + 1);
     for power in 0..=degree {
-        let value = match family {
-            Family::Exponential => Rational::ONE
+        let base = match family {
+            Family::Exponential { .. } => Rational::ONE
                 .over(factorial(power)?)
                 .ok_or(StepError::Overflow)?,
-            Family::Sine => {
+            Family::Sine { .. } => {
                 if power % 2 == 0 {
                     Rational::ZERO
                 } else {
@@ -202,7 +222,7 @@ fn maclaurin_polynomial(family: Family, degree: u32) -> Result<Polynomial, StepE
                     sign.over(factorial(power)?).ok_or(StepError::Overflow)?
                 }
             }
-            Family::Cosine => {
+            Family::Cosine { .. } => {
                 if power % 2 == 1 {
                     Rational::ZERO
                 } else {
@@ -214,7 +234,7 @@ fn maclaurin_polynomial(family: Family, degree: u32) -> Result<Polynomial, StepE
                     sign.over(factorial(power)?).ok_or(StepError::Overflow)?
                 }
             }
-            Family::LogOnePlusX => {
+            Family::LogOnePlusX { .. } => {
                 if power == 0 {
                     Rational::ZERO
                 } else {
@@ -227,14 +247,14 @@ fn maclaurin_polynomial(family: Family, degree: u32) -> Result<Polynomial, StepE
                         .ok_or(StepError::Overflow)?
                 }
             }
-            Family::Geometric { alternating } => {
-                if alternating && power % 2 == 1 {
-                    Rational::from_int(-1)
-                } else {
-                    Rational::ONE
-                }
-            }
+            Family::Geometric { .. } => Rational::ONE,
         };
+        // Substituting `scale * x` scales the power-`p` coefficient by
+        // `scale^p`, exactly.
+        let scaled = i32::try_from(power).map_err(|_| StepError::Overflow)?;
+        let value = base
+            .times(scale.pow(scaled).ok_or(StepError::Overflow)?)
+            .ok_or(StepError::Overflow)?;
         coefficients.push(value);
     }
     Ok(Polynomial::trimmed(coefficients))
@@ -250,24 +270,41 @@ fn factorial(power: u32) -> Result<Rational, StepError> {
     Ok(value)
 }
 
+/// The nonzero coefficient of `x` in an affine argument whose constant
+/// term is exactly `constant`, as in `2x` for a trigonometric argument or
+/// `1 + 2x` for a logarithm. A shifted or nonlinear argument has no exact
+/// rational Maclaurin coefficients here and is refused.
+fn linear_scale(expression: &Expr, constant: Rational) -> Option<Rational> {
+    let poly = Polynomial::from_expr(expression).ok()?;
+    if poly.degree().unwrap_or(0) > 1 || poly.coeff(0) != constant {
+        return None;
+    }
+    let scale = poly.coeff(1);
+    (!scale.is_zero()).then_some(scale)
+}
+
 fn family(expression: &Expr) -> Option<Family> {
     match expression {
-        Expr::Exp(base, exponent) if **base == Expr::E && **exponent == Expr::X => {
-            Some(Family::Exponential)
-        }
-        Expr::Sin(inner) if **inner == Expr::X => Some(Family::Sine),
-        Expr::Cos(inner) if **inner == Expr::X => Some(Family::Cosine),
-        Expr::Log { base, arg } if **base == Expr::E && is_polynomial(arg, &one_plus_x()) => {
-            Some(Family::LogOnePlusX)
-        }
+        Expr::Exp(base, exponent) if **base == Expr::E => Some(Family::Exponential {
+            scale: linear_scale(exponent, Rational::ZERO)?,
+        }),
+        Expr::Sin(inner) => Some(Family::Sine {
+            scale: linear_scale(inner, Rational::ZERO)?,
+        }),
+        Expr::Cos(inner) => Some(Family::Cosine {
+            scale: linear_scale(inner, Rational::ZERO)?,
+        }),
+        Expr::Log { base, arg } if **base == Expr::E => Some(Family::LogOnePlusX {
+            scale: linear_scale(arg, Rational::ONE)?,
+        }),
         Expr::Div(numerator, denominator) if is_polynomial(numerator, &one()) => {
-            if is_polynomial(denominator, &one_minus_x()) {
-                Some(Family::Geometric { alternating: false })
-            } else if is_polynomial(denominator, &one_plus_x()) {
-                Some(Family::Geometric { alternating: true })
-            } else {
-                None
+            let denominator = Polynomial::from_expr(denominator).ok()?;
+            if denominator.degree() != Some(1) || denominator.coeff(0) != Rational::ONE {
+                return None;
             }
+            Some(Family::Geometric {
+                scale: denominator.coeff(1).negated()?,
+            })
         }
         _ => None,
     }
@@ -275,18 +312,6 @@ fn family(expression: &Expr) -> Option<Family> {
 
 fn one() -> Polynomial {
     Polynomial::constant(Rational::ONE)
-}
-
-fn one_plus_x() -> Polynomial {
-    one()
-        .add(&Polynomial::variable())
-        .expect("constant polynomials add")
-}
-
-fn one_minus_x() -> Polynomial {
-    one()
-        .sub(&Polynomial::variable())
-        .expect("constant polynomials subtract")
 }
 
 fn is_polynomial(expression: &Expr, expected: &Polynomial) -> bool {
@@ -300,18 +325,18 @@ enum PowerFamily {
     Exponential,
     Sine,
     Cosine,
-    LogOnePlusX,
-    Geometric,
+    LogOnePlusX { scale: Rational },
+    Geometric { scale: Rational },
 }
 
 fn power_family(expression: &Expr) -> Option<PowerFamily> {
     if let Some(family) = family(expression) {
         return Some(match family {
-            Family::Exponential => PowerFamily::Exponential,
-            Family::Sine => PowerFamily::Sine,
-            Family::Cosine => PowerFamily::Cosine,
-            Family::LogOnePlusX => PowerFamily::LogOnePlusX,
-            Family::Geometric { .. } => PowerFamily::Geometric,
+            Family::Exponential { .. } => PowerFamily::Exponential,
+            Family::Sine { .. } => PowerFamily::Sine,
+            Family::Cosine { .. } => PowerFamily::Cosine,
+            Family::LogOnePlusX { scale } => PowerFamily::LogOnePlusX { scale },
+            Family::Geometric { scale } => PowerFamily::Geometric { scale },
         });
     }
     Polynomial::from_expr(expression)
@@ -319,32 +344,50 @@ fn power_family(expression: &Expr) -> Option<PowerFamily> {
         .map(|_| PowerFamily::Polynomial)
 }
 
-fn radius_of(family: PowerFamily) -> RadiusValue {
+/// The reciprocal of a nonzero scale's magnitude.
+fn reciprocal_magnitude(scale: Rational) -> Option<Rational> {
+    let magnitude = if scale.numer() < 0 {
+        scale.negated()?
+    } else {
+        scale
+    };
+    Rational::ONE.over(magnitude)
+}
+
+fn radius_of(family: PowerFamily) -> Option<RadiusValue> {
     match family {
         PowerFamily::Polynomial
         | PowerFamily::Exponential
         | PowerFamily::Sine
-        | PowerFamily::Cosine => RadiusValue::Infinite,
-        PowerFamily::LogOnePlusX | PowerFamily::Geometric => RadiusValue::Finite(Rational::ONE),
+        | PowerFamily::Cosine => Some(RadiusValue::Infinite),
+        // An argument scale of `a` divides the radius by `|a|`, exactly.
+        PowerFamily::LogOnePlusX { scale } | PowerFamily::Geometric { scale } => {
+            reciprocal_magnitude(scale).map(RadiusValue::Finite)
+        }
     }
 }
 
 fn endpoint_verdict(family: PowerFamily, at: Rational) -> Result<SeriesVerdict, StepError> {
-    let minus_one = Rational::from_int(-1);
     match family {
-        PowerFamily::LogOnePlusX => {
-            if at == Rational::ONE {
+        PowerFamily::LogOnePlusX { scale } => {
+            let endpoint = Rational::ONE
+                .over(scale)
+                .ok_or(StepError::UnsupportedPowerSeries)?;
+            if at == endpoint {
                 // The alternating harmonic series converges, but not absolutely;
-                // its sum is ln 2, which is not representable exactly here.
+                // its sum is not representable exactly here.
                 Ok(SeriesVerdict::ConvergesConditionally)
-            } else if at == minus_one {
+            } else if at == endpoint.negated().ok_or(StepError::Overflow)? {
                 Ok(SeriesVerdict::Diverges)
             } else {
                 Err(StepError::UnsupportedPowerSeries)
             }
         }
-        PowerFamily::Geometric => {
-            if at == Rational::ONE || at == minus_one {
+        PowerFamily::Geometric { scale } => {
+            let endpoint = Rational::ONE
+                .over(scale)
+                .ok_or(StepError::UnsupportedPowerSeries)?;
+            if at == endpoint || at == endpoint.negated().ok_or(StepError::Overflow)? {
                 Ok(SeriesVerdict::Diverges)
             } else {
                 Err(StepError::UnsupportedPowerSeries)
@@ -367,7 +410,7 @@ fn power_series_claim(rest: &str) -> Result<SeriesCheck, StepError> {
     if let Some((function, claimed)) = rest.split_once(" has radius ") {
         let expression = parse_expression(function.trim())?;
         let family = power_family(&expression).ok_or(StepError::UnsupportedPowerSeries)?;
-        let actual = radius_of(family);
+        let actual = radius_of(family).ok_or(StepError::UnsupportedPowerSeries)?;
         let claimed = radius_value(claimed.trim())?;
         if actual == claimed {
             return Ok(SeriesCheck::Right(SeriesResult::PowerSeriesRadius {
