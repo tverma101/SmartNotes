@@ -11,7 +11,7 @@
 use crate::line_input::Input;
 use crate::reader::{Confidence, LineReader, Read, Span};
 use crate::transcript::TextFormat;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const TARGET_W: usize = 512;
 pub const TARGET_H: usize = 256;
@@ -55,6 +55,7 @@ pub const ENCODER_FILE: &str = "encoder_int8.onnx";
 pub const DECODER_FILE: &str = "decoder_step_int8.onnx";
 pub const TOKENIZER_FILE: &str = "tokenizer.json";
 pub const CONFIG_FILE: &str = "config.json";
+pub const MANIFEST_FILE: &str = "MANIFEST.json";
 pub const CALIBRATION_FILE: &str = "tablet-reading-calibration.json";
 /// Compiled pin for the one supported calibration file. A bundle that
 /// carries a calibration file must match this digest and list it in its
@@ -110,9 +111,9 @@ impl Bundle {
                 return Err(BundleError::Mismatch(name));
             }
         }
-        let manifest = dir.join("MANIFEST.json");
+        let manifest = dir.join(MANIFEST_FILE);
         if !manifest.is_file() {
-            return Err(BundleError::Missing("MANIFEST.json"));
+            return Err(BundleError::Missing(MANIFEST_FILE));
         }
         let text = std::fs::read_to_string(&manifest).map_err(|_| BundleError::Io)?;
         let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| BundleError::BadManifest)?;
@@ -154,6 +155,242 @@ impl Bundle {
         let head = &self.digest[..8];
         u32::from_str_radix(head, 16).unwrap_or(1)
     }
+}
+
+/// What a bundle install did. `NoSource` still runs crash recovery, so a
+/// bundle set aside by an interrupted swap is put back even when no new
+/// import was offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallOutcome {
+    NoSource,
+    Installed,
+}
+
+/// Why a bundle install refused or failed. A refusal always leaves the
+/// previously installed bundle in place, and the offered source is never
+/// modified, so completing or fixing it and retrying can still succeed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallError {
+    /// The staged copy failed the authoritative bundle checks.
+    Refused(BundleError),
+    /// Staging or the swap itself failed. The previous bundle was put
+    /// back, or stays set aside for the next attempt to recover.
+    Io,
+    /// The source and install paths do not name distinct directories.
+    InvalidPath,
+}
+
+fn required_files() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = PINNED.iter().map(|(n, _)| *n).collect();
+    names.push(MANIFEST_FILE);
+    names
+}
+
+fn candidate_files() -> Vec<&'static str> {
+    let mut names = required_files();
+    names.push(CALIBRATION_FILE);
+    names
+}
+
+/// Installs an offered reader bundle over `dst`, or keeps what is there.
+///
+/// The offer is staged beside `dst`, synced, and verified with
+/// [`Bundle::load`] exactly as the loader will verify it again; only then
+/// does it replace the installed bundle, by renaming the old one aside,
+/// the staged one into place, and finally sweeping the old one. A partial
+/// or corrupt offer is refused whole and the last working bundle stays
+/// installed, so a later retry with a completed offer still works. An
+/// interrupted swap is settled on the next call before anything else: a
+/// bundle set aside with nothing installed is restored, and leftover
+/// staging is swept. Only `dst` and its `.tmp`/`.old` siblings are ever
+/// touched; `src` is read only, and notes beside the bundle are never
+/// removed. Callers serialize installs. Shells pass the paths in and out
+/// of this function; the provisioning behaviour lives here.
+pub fn install_bundle(src: Option<&Path>, dst: &Path) -> Result<InstallOutcome, InstallError> {
+    install_bundle_with(src, dst, &|dir| Bundle::load(dir).map(|_| ()))
+}
+
+fn staging_paths(dst: &Path) -> Result<(PathBuf, PathBuf, PathBuf), InstallError> {
+    let name = dst
+        .file_name()
+        .ok_or(InstallError::InvalidPath)?
+        .to_string_lossy()
+        .into_owned();
+    if name.is_empty() {
+        return Err(InstallError::InvalidPath);
+    }
+    let parent = dst.parent().map(Path::to_path_buf).unwrap_or_default();
+    let sibling = |suffix: &str| {
+        let mut path = parent.clone();
+        path.push(format!("{name}{suffix}"));
+        path
+    };
+    let tmp = sibling(".tmp");
+    let old = sibling(".old");
+    Ok((parent, tmp, old))
+}
+
+/// Removes one staging path and nothing else. Symlinks are unlinked,
+/// never followed, so a stray link cannot turn cleanup into deleting
+/// the notes beside the bundle.
+fn remove_all(path: &Path) {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => return,
+    };
+    if metadata.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                remove_all(&entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn sync_dir(path: &Path) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    if let Ok(dir) = std::fs::File::open(path) {
+        let _ = dir.sync_all();
+    }
+}
+
+fn stage_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(from)?;
+    let mut output = std::fs::File::create(to)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()
+}
+
+/// Settles an interrupted earlier swap before anything new is offered. A
+/// working bundle set aside with nothing installed is restored whole;
+/// leftover staging is never authoritative and is swept. Only bundles
+/// that passed validation are ever swapped in, so an installed bundle
+/// beside a set-aside predecessor is the finished swap's cleanup still
+/// owed, unless the installed one no longer verifies and the predecessor
+/// still does.
+fn recover_install(
+    dst: &Path,
+    tmp: &Path,
+    old: &Path,
+    validate: &dyn Fn(&Path) -> Result<(), BundleError>,
+) -> Result<(), InstallError> {
+    let dst_there = std::fs::symlink_metadata(dst).is_ok();
+    let old_there = std::fs::symlink_metadata(old).is_ok();
+    if !dst_there && old_there {
+        std::fs::rename(old, dst).map_err(|_| InstallError::Io)?;
+        if let Some(parent) = dst.parent() {
+            sync_dir(parent);
+        }
+        remove_all(tmp);
+        return Ok(());
+    }
+    if dst_there && old_there {
+        if validate(dst).is_ok() {
+            remove_all(old);
+            remove_all(tmp);
+            return Ok(());
+        }
+        if validate(old).is_ok() {
+            remove_all(tmp);
+            std::fs::rename(dst, tmp).map_err(|_| InstallError::Io)?;
+            if std::fs::rename(old, dst).is_err() {
+                let _ = std::fs::rename(tmp, dst);
+                return Err(InstallError::Io);
+            }
+            remove_all(tmp);
+            if let Some(parent) = dst.parent() {
+                sync_dir(parent);
+            }
+            return Ok(());
+        }
+        // Neither verifies, so neither is a working bundle to preserve.
+        remove_all(old);
+        remove_all(tmp);
+        return Ok(());
+    }
+    remove_all(tmp);
+    Ok(())
+}
+
+fn install_bundle_with(
+    src: Option<&Path>,
+    dst: &Path,
+    validate: &dyn Fn(&Path) -> Result<(), BundleError>,
+) -> Result<InstallOutcome, InstallError> {
+    let (parent, tmp, old) = staging_paths(dst)?;
+    if let Some(src) = src {
+        if src == dst || src == tmp.as_path() || src == old.as_path() {
+            return Err(InstallError::InvalidPath);
+        }
+    }
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(&parent).map_err(|_| InstallError::Io)?;
+    }
+    recover_install(dst, &tmp, &old, validate)?;
+    let src = match src {
+        Some(src) => src,
+        None => return Ok(InstallOutcome::NoSource),
+    };
+    let required = required_files();
+    let candidates = candidate_files();
+    if !candidates.iter().any(|name| src.join(name).is_file()) {
+        return Ok(InstallOutcome::NoSource);
+    }
+    // A partial push is refused whole: installing half a bundle would
+    // replace the working one with files the loader refuses anyway. The
+    // source stays untouched, so completing the push and relaunching
+    // still installs it.
+    for &name in &required {
+        if !src.join(name).is_file() {
+            return Err(InstallError::Refused(BundleError::Missing(name)));
+        }
+    }
+    remove_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|_| InstallError::Io)?;
+    for &name in &candidates {
+        let from = src.join(name);
+        if !from.is_file() {
+            if required.contains(&name) {
+                remove_all(&tmp);
+                return Err(InstallError::Refused(BundleError::Missing(name)));
+            }
+            continue;
+        }
+        if stage_file(&from, &tmp.join(name)).is_err() {
+            remove_all(&tmp);
+            return Err(InstallError::Io);
+        }
+    }
+    sync_dir(&tmp);
+    // The verdict is read from the staged copy that would be installed,
+    // never from the offer alone: a truncated copy refuses here, with
+    // the working bundle still untouched.
+    if let Err(error) = validate(&tmp) {
+        remove_all(&tmp);
+        return Err(InstallError::Refused(error));
+    }
+    let had_dst = std::fs::symlink_metadata(dst).is_ok();
+    if had_dst && std::fs::rename(dst, &old).is_err() {
+        remove_all(&tmp);
+        return Err(InstallError::Io);
+    }
+    if std::fs::rename(&tmp, dst).is_err() {
+        if had_dst {
+            let _ = std::fs::rename(&old, dst);
+        }
+        remove_all(&tmp);
+        return Err(InstallError::Io);
+    }
+    sync_dir(&parent);
+    // The new bundle is in place. Sweeping its predecessor is best
+    // effort; a leftover is settled by the next call's recovery.
+    remove_all(&old);
+    Ok(InstallOutcome::Installed)
 }
 
 /// Calibration coverage for a bundle directory. No calibration file and
@@ -1373,5 +1610,196 @@ mod tests {
         let mut r = reader(minus_frac_script());
         let d = r.read_detailed(&stroke_input(strokes));
         assert_eq!(d.why, None, "{d:?}");
+    }
+
+    fn install_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("smartnotes-install-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// Writes a structurally complete bundle directory. The encoder
+    /// content doubles as the good marker the fake validator accepts;
+    /// real pinned files cannot be forged here, so the swap logic is
+    /// exercised against the same completeness rules with this stand-in
+    /// while the public path below uses the real pinned checks.
+    fn write_bundle(dir: &Path, encoder: &[u8], config: &[u8]) {
+        std::fs::create_dir_all(dir).unwrap();
+        for (name, _) in PINNED {
+            let bytes = if name == ENCODER_FILE {
+                encoder
+            } else if name == CONFIG_FILE {
+                config
+            } else {
+                b"file"
+            };
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        std::fs::write(dir.join(MANIFEST_FILE), b"{}").unwrap();
+    }
+
+    fn fake_validate(dir: &Path) -> Result<(), BundleError> {
+        for &name in &required_files() {
+            if !dir.join(name).is_file() {
+                return Err(BundleError::Missing(name));
+            }
+        }
+        if std::fs::read(dir.join(ENCODER_FILE)).unwrap_or_default().as_slice() != b"good-bundle".as_slice() {
+            return Err(BundleError::Mismatch(ENCODER_FILE));
+        }
+        Ok(())
+    }
+
+    fn bundle_bytes(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        candidate_files()
+            .iter()
+            .filter_map(|name| std::fs::read(dir.join(name)).ok().map(|bytes| (name.to_string(), bytes)))
+            .collect()
+    }
+
+    #[test]
+    fn install_refuses_partial_and_corrupt_imports_and_keeps_the_working_bundle() {
+        let root = install_root("refused");
+        let dst = root.join("reader");
+        let src = root.join("offered");
+        // A note beside the bundle, as in the app's files dir.
+        std::fs::write(root.join("a-note.json"), b"keep me").unwrap();
+        write_bundle(&dst, b"good-bundle", b"installed-config");
+        let installed = bundle_bytes(&dst);
+
+        // Partial: two files pushed, the rest not yet.
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join(ENCODER_FILE), b"good-bundle").unwrap();
+        std::fs::write(src.join(CONFIG_FILE), b"new-config").unwrap();
+        assert_eq!(
+            install_bundle_with(Some(&src), &dst, &fake_validate),
+            Err(InstallError::Refused(BundleError::Missing("decoder_step_int8.onnx")))
+        );
+        assert_eq!(bundle_bytes(&dst), installed);
+        assert_eq!(std::fs::read(root.join("a-note.json")).unwrap(), b"keep me".to_vec());
+        assert!(!root.join("reader.tmp").exists());
+        assert!(!root.join("reader.old").exists());
+        // The offered source is untouched, ready for the push to finish.
+        assert_eq!(std::fs::read(src.join(ENCODER_FILE)).unwrap(), b"good-bundle".to_vec());
+
+        // Complete but corrupt: every file present, encoder altered.
+        write_bundle(&src, b"corrupt", b"new-config");
+        assert_eq!(
+            install_bundle_with(Some(&src), &dst, &fake_validate),
+            Err(InstallError::Refused(BundleError::Mismatch(ENCODER_FILE)))
+        );
+        assert_eq!(bundle_bytes(&dst), installed);
+        assert!(!root.join("reader.tmp").exists());
+        assert!(!root.join("reader.old").exists());
+
+        // Retry with the offer fixed installs whole, bundle files only.
+        write_bundle(&src, b"good-bundle", b"new-config");
+        std::fs::write(src.join(CALIBRATION_FILE), b"calibration").unwrap();
+        std::fs::write(src.join("stray.txt"), b"not a bundle file").unwrap();
+        assert_eq!(install_bundle_with(Some(&src), &dst, &fake_validate), Ok(InstallOutcome::Installed));
+        let now = bundle_bytes(&dst);
+        assert!(now.contains(&(CONFIG_FILE.to_string(), b"new-config".to_vec())));
+        assert!(now.contains(&(CALIBRATION_FILE.to_string(), b"calibration".to_vec())));
+        assert!(!dst.join("stray.txt").exists());
+        assert!(!root.join("reader.tmp").exists());
+        assert!(!root.join("reader.old").exists());
+        assert_eq!(std::fs::read(root.join("a-note.json")).unwrap(), b"keep me".to_vec());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_recovers_an_interrupted_swap_and_no_source_keeps_the_bundle() {
+        let root = install_root("recover");
+        let dst = root.join("reader");
+        let old = root.join("reader.old");
+        let tmp = root.join("reader.tmp");
+        std::fs::write(root.join("a-note.json"), b"keep me").unwrap();
+
+        // Died between setting the working bundle aside and landing the
+        // new one: the set-aside bundle is the last working one.
+        write_bundle(&old, b"good-bundle", b"working-config");
+        write_bundle(&tmp, b"good-bundle", b"staged-config");
+        assert_eq!(install_bundle_with(None, &dst, &fake_validate), Ok(InstallOutcome::NoSource));
+        assert_eq!(std::fs::read(dst.join(CONFIG_FILE)).unwrap(), b"working-config".to_vec());
+        assert!(!tmp.exists());
+        assert!(!old.exists());
+
+        // No import offered (or offered from a place that is not there):
+        // the recovered bundle stays exactly as it was.
+        let working = bundle_bytes(&dst);
+        assert_eq!(install_bundle_with(None, &dst, &fake_validate), Ok(InstallOutcome::NoSource));
+        assert_eq!(install_bundle_with(Some(&root.join("absent")), &dst, &fake_validate), Ok(InstallOutcome::NoSource));
+        assert_eq!(bundle_bytes(&dst), working);
+
+        // Died after the new bundle landed: installed verifies, so the
+        // set-aside predecessor is only cleanup still owed.
+        write_bundle(&old, b"corrupt", b"predecessor-config");
+        assert_eq!(install_bundle_with(None, &dst, &fake_validate), Ok(InstallOutcome::NoSource));
+        assert_eq!(bundle_bytes(&dst), working);
+        assert!(!old.exists());
+
+        // Installed no longer verifies but its predecessor still does:
+        // the predecessor goes back.
+        write_bundle(&dst, b"corrupt", b"broken-config");
+        write_bundle(&old, b"good-bundle", b"working-config");
+        assert_eq!(install_bundle_with(None, &dst, &fake_validate), Ok(InstallOutcome::NoSource));
+        assert_eq!(bundle_bytes(&dst), working);
+        assert!(!old.exists());
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(root.join("a-note.json")).unwrap(), b"keep me".to_vec());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_into_an_empty_place_copies_only_bundle_files() {
+        let root = install_root("fresh");
+        let dst = root.join("reader");
+        let src = root.join("offered");
+        write_bundle(&src, b"good-bundle", b"only-config");
+        std::fs::write(src.join("stray.txt"), b"not a bundle file").unwrap();
+        assert_eq!(install_bundle_with(Some(&src), &dst, &fake_validate), Ok(InstallOutcome::Installed));
+        assert_eq!(bundle_bytes(&dst), bundle_bytes(&src));
+        assert!(!dst.join("stray.txt").exists());
+        assert!(!root.join("reader.tmp").exists());
+        assert!(!root.join("reader.old").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_with_the_pinned_validator_refuses_a_foreign_bundle() {
+        let root = install_root("foreign");
+        let dst = root.join("reader");
+        let src = root.join("offered");
+        std::fs::write(root.join("a-note.json"), b"keep me").unwrap();
+        write_bundle(&dst, b"installed-encoder", b"installed-config");
+        let installed = bundle_bytes(&dst);
+
+        // A complete-looking foreign bundle fails the pinned digests on
+        // the staged copy, so the installed bundle is never replaced.
+        write_bundle(&src, b"foreign-encoder", b"foreign-config");
+        assert_eq!(
+            install_bundle(Some(&src), &dst),
+            Err(InstallError::Refused(BundleError::Mismatch(CONFIG_FILE)))
+        );
+        assert_eq!(bundle_bytes(&dst), installed);
+        assert!(!root.join("reader.tmp").exists());
+        assert!(!root.join("reader.old").exists());
+
+        // With nothing installed, a refusal installs nothing at all.
+        let fresh = root.join("fresh");
+        assert_eq!(
+            install_bundle(Some(&src), &fresh),
+            Err(InstallError::Refused(BundleError::Mismatch(CONFIG_FILE)))
+        );
+        assert!(!fresh.exists());
+        assert!(!root.join("fresh.tmp").exists());
+        assert!(!root.join("fresh.old").exists());
+
+        // Offering the install dir itself is not an import.
+        assert_eq!(install_bundle(Some(&dst), &dst), Err(InstallError::InvalidPath));
+        assert_eq!(bundle_bytes(&dst), installed);
+        assert_eq!(std::fs::read(root.join("a-note.json")).unwrap(), b"keep me".to_vec());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

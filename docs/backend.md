@@ -65,10 +65,15 @@ pinned ONNX Runtime 1.23.1 AAR (SHA-256 checked, cached outside the repo),
 packages its `libonnxruntime.so`, and builds with the non-default
 `onnx-reader` feature; the ordinary build is unchanged. Push a bundle with
 `android/push-reader.sh <bundle-dir> [package]` into the app's external
-files `reader/` folder; the app verifies it, copies it atomically into
-internal storage, and loads the sessions lazily on the first read. An
-absent, partial, corrupt or foreign bundle keeps every line grey and says
-so on the AI page. Sessions are created once and reused, inference runs off
+files `reader/` folder. On launch the app hands both folders to core,
+which stages the import beside the installed bundle, verifies the staged
+copy against the pinned digests and manifest, and only then swaps it
+into internal storage, so a partial, corrupt or foreign import is refused
+whole and the last working bundle stays installed; completing or fixing
+the push and relaunching still imports it, and notes beside the bundle
+are never touched. Sessions load lazily on the first read. With no
+working bundle installed, an absent or refused import keeps every line
+grey and says so on the AI page. Sessions are created once and reused, inference runs off
 the UI thread, and an idle app still draws nothing.
 
 Opt in with these environment variables:

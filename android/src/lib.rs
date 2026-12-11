@@ -662,6 +662,35 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(_: *mut c_vo
     }
 }
 
+/// Stages, verifies and installs the reader bundle offered in
+/// SMARTNOTES_READER_SRC_DIR (empty when none was offered) into
+/// SMARTNOTES_READER_DIR, both set by Main on its provisioning thread.
+/// Core owns the staging, verification and swap, so a partial or corrupt
+/// import keeps the last working bundle installed. Returns 0 installed,
+/// 1 no import offered, 2 refused, 3 failed, -1 no reader in this build.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_provisionReader(_: *mut c_void, _: *mut c_void) -> c_int {
+    #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
+    {
+        use app::reader_onnx::{install_bundle, InstallError, InstallOutcome};
+        let dst = std::env::var_os("SMARTNOTES_READER_DIR").unwrap_or_default();
+        if dst.is_empty() {
+            return 3;
+        }
+        let src = std::env::var_os("SMARTNOTES_READER_SRC_DIR").filter(|s| !s.is_empty());
+        match install_bundle(src.as_deref().map(Path::new), Path::new(&dst)) {
+            Ok(InstallOutcome::Installed) => 0,
+            Ok(InstallOutcome::NoSource) => 1,
+            Err(InstallError::Refused(_)) => 2,
+            Err(_) => 3,
+        }
+    }
+    #[cfg(not(all(feature = "onnx-reader", not(feature = "reader-fixture"))))]
+    {
+        -1
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_tverma101_smartnotes_Pad_back(_: *mut c_void, _: *mut c_void) -> u8 {
     let (tx, rx) = sync_channel(1);
