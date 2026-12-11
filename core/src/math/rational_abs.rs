@@ -129,13 +129,13 @@ fn absolute_line(line: &str) -> Result<LineSet, StepError> {
         _ => return Err(StepError::UnsupportedAbs),
     };
     let argument = absolute_argument(absolute)?;
-    let bound = constant_bound(bound)?;
+    let bound = linear_expression(bound)?;
     // `2 < |x|` is `|x| > 2`, not `|x| < 2`.
     let op = if flipped { reverse(written) } else { written };
     match op {
-        Op::Eq => absolute_equation(&argument, bound).map(LineSet::Equation),
+        Op::Eq => absolute_equation(&argument, &bound),
         Op::Lt | Op::Le | Op::Gt | Op::Ge => {
-            absolute_inequality(&argument, bound, relation(op)).map(LineSet::Inequality)
+            absolute_inequality(&argument, &bound, relation(op)).map(LineSet::Inequality)
         }
     }
 }
@@ -152,7 +152,14 @@ fn absolute_argument(text: &str) -> Result<Polynomial, StepError> {
     if inner.trim().is_empty() || inner.contains('|') {
         return Err(StepError::AbsForm);
     }
-    let expr = parse(inner).map_err(StepError::Parse)?;
+    linear_expression(inner)
+}
+
+/// A polynomial of degree at most one. A variable denominator or an excluded
+/// domain point would make the branch condition itself partial, so those forms
+/// are refused rather than folded into an interval.
+fn linear_expression(text: &str) -> Result<Polynomial, StepError> {
+    let expr = parse(text).map_err(StepError::Parse)?;
     if expr.has_special() {
         return Err(StepError::UnsupportedAbs);
     }
@@ -170,22 +177,6 @@ fn absolute_argument(text: &str) -> Result<Polynomial, StepError> {
     Ok(linear)
 }
 
-fn constant_bound(text: &str) -> Result<Rational, StepError> {
-    let expr = parse(text).map_err(StepError::Parse)?;
-    if expr.has_special() {
-        return Err(StepError::UnsupportedAbs);
-    }
-    expr.constant().ok_or(StepError::UnsupportedAbs)
-}
-
-fn all_solutions() -> SolutionList {
-    SolutionList {
-        everything: true,
-        excluded: Polynomial::constant(Rational::ZERO),
-        roots: Polynomial::constant(Rational::ONE),
-    }
-}
-
 fn finite_solutions(roots: &[Rational]) -> Result<SolutionList, StepError> {
     Ok(SolutionList {
         everything: false,
@@ -194,98 +185,101 @@ fn finite_solutions(roots: &[Rational]) -> Result<SolutionList, StepError> {
     })
 }
 
-fn magnitude(value: Rational) -> Result<Rational, StepError> {
-    if value.numer() < 0 {
-        value.negated().ok_or(StepError::Overflow)
-    } else {
-        Ok(value)
-    }
+/// One branch of `|u| = v`. A non-identity branch has at most one root; an
+/// identity branch is exactly the half-line where `v >= 0`.
+enum BranchSet {
+    Empty,
+    Point(Rational),
+    Condition(InequalitySet),
 }
 
-/// `|u| = c` has both branches `u = c` and `u = -c`. A negative bound has no
-/// solutions; a constant argument is either all reals or empty.
-fn absolute_equation(argument: &Polynomial, bound: Rational) -> Result<SolutionList, StepError> {
-    if bound.numer() < 0 {
-        return finite_solutions(&[]);
+fn branch_set(branch: &Polynomial, bound: &Polynomial) -> Result<BranchSet, StepError> {
+    if branch.is_zero() {
+        return solve_polynomial_inequality(bound.clone(), Rel::Ge).map(BranchSet::Condition);
     }
-    if argument.degree().unwrap_or(0) == 0 {
-        let value = magnitude(argument.coeff(0))?;
-        return if value == bound {
-            Ok(all_solutions())
-        } else {
-            finite_solutions(&[])
-        };
+    if branch.degree() != Some(1) {
+        return Ok(BranchSet::Empty);
     }
-    let a = argument.coeff(1);
-    let b = argument.coeff(0);
-    let plus = bound
-        .minus(b)
-        .and_then(|value| value.over(a))
-        .ok_or(StepError::Overflow)?;
-    let minus = bound
+    let root = branch
+        .coeff(0)
         .negated()
-        .and_then(|value| value.minus(b))
-        .and_then(|value| value.over(a))
+        .and_then(|value| value.over(branch.coeff(1)))
         .ok_or(StepError::Overflow)?;
-    let mut roots = vec![plus, minus];
-    sort_rationals(&mut roots)?;
-    roots.dedup();
-    finite_solutions(&roots)
+    let value = bound.evaluate(root).ok_or(StepError::Overflow)?;
+    Ok(if value.numer() < 0 {
+        BranchSet::Empty
+    } else {
+        BranchSet::Point(root)
+    })
 }
 
-/// `|u| < c` is the intersection of `u < c` and `u > -c`; `|u| > c` is their
-/// union. Exact interval construction handles negative bounds, zero and
-/// strict or inclusive endpoints without a separate case split.
+/// `|u| = v` is the union of `u = v` and `u = -v`, each kept only where
+/// `v >= 0`. A non-identity branch contributes one exact point; an identity
+/// branch contributes an exact half-line (or all reals), so the result is
+/// either a finite solution list or an exact interval set.
+fn absolute_equation(argument: &Polynomial, bound: &Polynomial) -> Result<LineSet, StepError> {
+    let minus = argument.sub(bound).map_err(StepError::Canon)?;
+    let plus = argument.add(bound).map_err(StepError::Canon)?;
+    let mut roots = Vec::new();
+    let mut spans = Vec::new();
+    let mut has_condition = false;
+    for branch in [
+        branch_set(&minus, bound)?,
+        branch_set(&plus, bound)?,
+    ] {
+        match branch {
+            BranchSet::Empty => {}
+            BranchSet::Point(root) => {
+                roots.push(root);
+                spans.push(Span::point(root));
+            }
+            BranchSet::Condition(set) => {
+                if !set.spans.is_empty() {
+                    has_condition = true;
+                    spans.extend(set.spans);
+                }
+            }
+        }
+    }
+    if !has_condition {
+        sort_rationals(&mut roots)?;
+        roots.dedup();
+        return finite_solutions(&roots).map(LineSet::Equation);
+    }
+    let set = InequalitySet::new(spans)?;
+    // A constant identity such as `|0| = 0` covers every real. Express it as
+    // the existing "everything" equation set so it still reconciles with a
+    // constant equation line instead of becoming a cross-form mismatch.
+    if set.spans.len() == 1 && set.spans[0].lo.is_none() && set.spans[0].hi.is_none() {
+        return Ok(LineSet::Equation(SolutionList {
+            everything: true,
+            excluded: Polynomial::constant(Rational::ZERO),
+            roots: Polynomial::constant(Rational::ONE),
+        }));
+    }
+    Ok(LineSet::Inequality(set))
+}
+
+/// `|u| < v` is the intersection of `u < v` and `u > -v`; `|u| > v` is their
+/// union. The same formulas hold when `v` is linear, including negative
+/// regions, so exact interval construction handles all strict and inclusive
+/// cases without a separate constant-bound branch.
 fn absolute_inequality(
     argument: &Polynomial,
-    bound: Rational,
+    bound: &Polynomial,
     rel: Rel,
 ) -> Result<InequalitySet, StepError> {
-    if argument.degree().unwrap_or(0) == 0 {
-        let value = magnitude(argument.coeff(0))?;
-        let order = compare(value, bound)?;
-        return Ok(if rel.matches(order) {
-            InequalitySet::all()
-        } else {
-            InequalitySet::empty()
-        });
-    }
-    let c = Polynomial::constant(bound);
-    let subtract = argument.sub(&c).map_err(StepError::Canon)?;
-    let add = argument.add(&c).map_err(StepError::Canon)?;
+    let difference = argument.sub(bound).map_err(StepError::Canon)?;
+    let sum = argument.add(bound).map_err(StepError::Canon)?;
     match rel {
-        Rel::Lt => {
-            if bound.numer() <= 0 {
-                return Ok(InequalitySet::empty());
-            }
-            let upper = solve_polynomial_inequality(subtract, Rel::Lt)?;
-            let lower = solve_polynomial_inequality(add, Rel::Gt)?;
-            upper.intersect(&lower)
-        }
-        Rel::Le => {
-            if bound.numer() < 0 {
-                return Ok(InequalitySet::empty());
-            }
-            let upper = solve_polynomial_inequality(subtract, Rel::Le)?;
-            let lower = solve_polynomial_inequality(add, Rel::Ge)?;
-            upper.intersect(&lower)
-        }
-        Rel::Gt => {
-            if bound.numer() < 0 {
-                return Ok(InequalitySet::all());
-            }
-            let upper = solve_polynomial_inequality(subtract, Rel::Gt)?;
-            let lower = solve_polynomial_inequality(add, Rel::Lt)?;
-            upper.union(&lower)
-        }
-        Rel::Ge => {
-            if bound.numer() <= 0 {
-                return Ok(InequalitySet::all());
-            }
-            let upper = solve_polynomial_inequality(subtract, Rel::Ge)?;
-            let lower = solve_polynomial_inequality(add, Rel::Le)?;
-            upper.union(&lower)
-        }
+        Rel::Lt => solve_polynomial_inequality(difference, Rel::Lt)?
+            .intersect(&solve_polynomial_inequality(sum, Rel::Gt)?),
+        Rel::Le => solve_polynomial_inequality(difference, Rel::Le)?
+            .intersect(&solve_polynomial_inequality(sum, Rel::Ge)?),
+        Rel::Gt => solve_polynomial_inequality(difference, Rel::Gt)?
+            .union(&solve_polynomial_inequality(sum, Rel::Lt)?),
+        Rel::Ge => solve_polynomial_inequality(difference, Rel::Ge)?
+            .union(&solve_polynomial_inequality(sum, Rel::Le)?),
     }
 }
 

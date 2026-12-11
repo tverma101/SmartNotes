@@ -1930,8 +1930,56 @@ fn absolute_value_relations_compare_both_exact_branches() {
 }
 
 #[test]
+fn absolute_equations_with_interval_solutions_are_exact() {
+    // A linear bound can make one branch an identity, so the solution is a
+    // half-line rather than a finite list of roots.
+    assert_eq!(check_step("|x| = x", "x >= 0"), Step::Right);
+    assert_eq!(check_step("|x| = -x", "x <= 0"), Step::Right);
+    assert_eq!(check_step("|x-1| = x-1", "x >= 1"), Step::Right);
+    assert_eq!(check_step("|x-1| = 1-x", "x <= 1"), Step::Right);
+    // A non-identity branch still contributes its one exact point, and a
+    // branch whose condition fails contributes nothing.
+    assert_eq!(check_step("|x| = 2x", "x = 0"), Step::Right);
+    assert_eq!(check_step("|x| = x + 1", "x = -1/2"), Step::Right);
+    assert_eq!(check_step("|2x-3| = x", "x = 1 or x = 3"), Step::Right);
+    assert_eq!(check_step("|x| = -2x + 1", "x = 1/3"), Step::Right);
+    assert_eq!(
+        check_step("|x| = -2x + 1", "x = -1 or x = 1/3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(-1))
+        }
+    );
+    assert_eq!(
+        check_step("|x| = x - 1", "x = 1"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(1))
+        }
+    );
+    // The endpoint belongs to a closed half-line; the open claim is red there.
+    assert_eq!(
+        check_step("|x| = x", "x > 0"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::ZERO)
+        }
+    );
+    assert_eq!(
+        check_step("|x| = -x", "x < 0"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::ZERO)
+        }
+    );
+    // A finite claim cannot cover a half-line; 0 is a concrete witness.
+    assert_eq!(
+        check_step("|x| = x", "x >= 1"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::ZERO)
+        }
+    );
+}
+
+#[test]
 fn unsupported_absolute_forms_stay_grey() {
-    for line in ["|x^2-1| = 3", "|x| = x"] {
+    for line in ["|x^2-1| = 3", "|x| = x^2", "|x| = 1/(x-1)", "|x| = sqrt(2)"] {
         assert_eq!(
             check_step(line, "x = 1"),
             Step::Unsupported(StepError::UnsupportedAbs),

@@ -864,7 +864,10 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
          x < 1\n\
          Rational and absolute:\n\
          |x-1| = 2\n\
-         x = 3 or x = -1",
+         x = 3 or x = -1\n\
+         Interval absolute:\n\
+         |x| = x\n\
+         x >= 0",
     );
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(2.0);
@@ -942,6 +945,17 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
         Some(LineState::Proven),
         "both absolute-value branches reconcile exactly: {states:?}"
     );
+    assert_eq!(states[18], None, "prose breaks the chain: {states:?}");
+    assert_eq!(
+        states[19],
+        Some(LineState::Premise),
+        "an interval-valued absolute equation starts its own chain: {states:?}"
+    );
+    assert_eq!(
+        states[20],
+        Some(LineState::Proven),
+        "the identity branch reconciles as an exact half-line: {states:?}"
+    );
     assert!(
         !matches!(states[0], Some(LineState::Wrong { .. }))
             && !matches!(states[1], Some(LineState::Wrong { .. }))
@@ -955,7 +969,9 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
             && !matches!(states[13], Some(LineState::Wrong { .. }))
             && !matches!(states[14], Some(LineState::Wrong { .. }))
             && !matches!(states[16], Some(LineState::Wrong { .. }))
-            && !matches!(states[17], Some(LineState::Wrong { .. })),
+            && !matches!(states[17], Some(LineState::Wrong { .. }))
+            && !matches!(states[19], Some(LineState::Wrong { .. }))
+            && !matches!(states[20], Some(LineState::Wrong { .. })),
         "one lane's claim must not turn another lane red: {states:?}"
     );
 }
