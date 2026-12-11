@@ -411,10 +411,8 @@ pub fn calc_i() -> Vec<CalcCase> {
         category: &'static str,
         render: Render,
         input: Option<Input>,
-        expected_latex: &'static str,
-        expected_canonical: &'static str,
-        oracle: Oracle,
-        oracle_note: &'static str,
+        (expected_latex, expected_canonical): (&'static str, &'static str),
+        (oracle, oracle_note): (Oracle, &'static str),
         hard_negative: bool,
     ) -> CalcCase {
         CalcCase { name, category, render, input, expected_latex, expected_canonical, oracle, oracle_note, hard_negative }
@@ -429,12 +427,12 @@ pub fn calc_i() -> Vec<CalcCase> {
     cases.push(case(
         "alg-frac-slash", "algebra", Render::Linear,
         Some(lin("alg-frac-slash", "x/2=3", next_seed())),
-        r"\frac{x}{2}=3", "(x)/(2)=3", Oracle::Equation, "x = 6", false,
+        (r"\frac{x}{2}=3", "(x)/(2)=3"), (Oracle::Equation, "x = 6"), false,
     ));
     cases.push(case(
         "alg-square", "algebra", Render::Linear,
         Some(lin("alg-square", "x²=9", next_seed())),
-        r"x^{2}=9", "x^(2)=9", Oracle::Equation, "x = 3 or x = -3", false,
+        (r"x^{2}=9", "x^(2)=9"), (Oracle::Equation, "x = 3 or x = -3"), false,
     ));
     {
         let name = "alg-power3";
@@ -442,7 +440,7 @@ pub fn calc_i() -> Vec<CalcCase> {
         let cx = b.text("x", X0, Y0, S);
         let cx = b.sup("3", cx, Y0, S);
         b.text("=8", cx, Y0, S);
-        cases.push(case(name, "algebra", Render::Built, Some(b.finish(name)), r"x^{3}=8", "x^(3)=8", Oracle::Equation, "x = 2", true));
+        cases.push(case(name, "algebra", Render::Built, Some(b.finish(name)), (r"x^{3}=8", "x^(3)=8"), (Oracle::Equation, "x = 2"), true));
     }
     {
         let name = "alg-power-neg1";
@@ -450,24 +448,24 @@ pub fn calc_i() -> Vec<CalcCase> {
         let cx = b.text("x", X0, Y0, S);
         let cx = b.sup("−1", cx, Y0, S);
         b.text("=2", cx, Y0, S);
-        cases.push(case(name, "algebra", Render::Built, Some(b.finish(name)), r"x^{-1}=2", "x^(-1)=2", Oracle::Equation, "x = 1/2", true));
+        cases.push(case(name, "algebra", Render::Built, Some(b.finish(name)), (r"x^{-1}=2", "x^(-1)=2"), (Oracle::Equation, "x = 1/2"), true));
     }
     {
         let name = "alg-frac-stack";
         let mut b = Builder::new(next_seed());
         let cx = b.frac("x+1", "2", X0, Y0, S);
         b.text("=4", cx, Y0, S);
-        cases.push(case(name, "algebra", Render::Built, Some(b.finish(name)), r"\frac{x+1}{2}=4", "(x+1)/(2)=4", Oracle::Equation, "x = 7", false));
+        cases.push(case(name, "algebra", Render::Built, Some(b.finish(name)), (r"\frac{x+1}{2}=4", "(x+1)/(2)=4"), (Oracle::Equation, "x = 7"), false));
     }
     cases.push(case(
         "alg-minus-true", "algebra", Render::Linear,
         Some(lin("alg-minus-true", "5−3=2", next_seed())),
-        "5-3=2", "5-3=2", Oracle::ArithmeticTrue, "5 - 3 = 2", true,
+        ("5-3=2", "5-3=2"), (Oracle::ArithmeticTrue, "5 - 3 = 2"), true,
     ));
     cases.push(case(
         "alg-plus-false", "algebra", Render::Linear,
         Some(lin("alg-plus-false", "5+3=2", next_seed())),
-        "5+3=2", "5+3=2", Oracle::ArithmeticFalse, "5 + 3 = 8, not 2", true,
+        ("5+3=2", "5+3=2"), (Oracle::ArithmeticFalse, "5 + 3 = 8, not 2"), true,
     ));
     {
         let name = "pre-sqrt";
@@ -475,12 +473,12 @@ pub fn calc_i() -> Vec<CalcCase> {
         b.drawn(&[(0.02, 0.55), (0.24, 0.98), (0.44, 0.3), (0.56, 0.16), (1.02, 0.16)], X0, Y0, S, 1.6);
         let cx = b.text("x", X0 + 0.6 * S, Y0 - 0.14 * S, S * 0.78);
         b.text("=3", cx, Y0, S);
-        cases.push(case(name, "precalc", Render::Built, Some(b.finish(name)), r"\sqrt{x}=3", "sqrt(x)=3", Oracle::Equation, "x = 9", false));
+        cases.push(case(name, "precalc", Render::Built, Some(b.finish(name)), (r"\sqrt{x}=3", "sqrt(x)=3"), (Oracle::Equation, "x = 9"), false));
     }
     cases.push(case(
         "pre-ln", "precalc", Render::Linear,
         Some(lin("pre-ln", "ln(x)=1", next_seed())),
-        r"\ln(x)=1", "ln(x)=1", Oracle::Equation, "x = e", false,
+        (r"\ln(x)=1", "ln(x)=1"), (Oracle::Equation, "x = e"), false,
     ));
     {
         let name = "pre-log2";
@@ -488,22 +486,22 @@ pub fn calc_i() -> Vec<CalcCase> {
         let cx = b.text("log", X0, Y0, S);
         let cx = b.sub("2", cx, Y0, S);
         b.text("(x)=3", cx, Y0, S);
-        cases.push(case(name, "precalc", Render::Built, Some(b.finish(name)), r"\log_{2}(x)=3", "log_(2)(x)=3", Oracle::Equation, "x = 8", false));
+        cases.push(case(name, "precalc", Render::Built, Some(b.finish(name)), (r"\log_{2}(x)=3", "log_(2)(x)=3"), (Oracle::Equation, "x = 8"), false));
     }
     cases.push(case(
         "pre-exp", "precalc", Render::Linear,
         Some(lin("pre-exp", "exp(x)=1", next_seed())),
-        r"\exp(x)=1", "exp(x)=1", Oracle::Equation, "x = 0", false,
+        (r"\exp(x)=1", "exp(x)=1"), (Oracle::Equation, "x = 0"), false,
     ));
     cases.push(case(
         "trig-sin-eq", "trig", Render::Linear,
         Some(lin("trig-sin-eq", "sin(x)=0", next_seed())),
-        r"\sin(x)=0", "sin(x)=0", Oracle::Equation, "x = k*pi for integer k", true,
+        (r"\sin(x)=0", "sin(x)=0"), (Oracle::Equation, "x = k*pi for integer k"), true,
     ));
     cases.push(case(
         "trig-cos-eq", "trig", Render::Linear,
         Some(lin("trig-cos-eq", "cos(x)=1", next_seed())),
-        r"\cos(x)=1", "cos(x)=1", Oracle::Equation, "x = 2*k*pi for integer k", true,
+        (r"\cos(x)=1", "cos(x)=1"), (Oracle::Equation, "x = 2*k*pi for integer k"), true,
     ));
     {
         let name = "trig-ident-true";
@@ -516,12 +514,12 @@ pub fn calc_i() -> Vec<CalcCase> {
         let cx = b.sup("2", cx, Y0, S);
         let cx = b.text("(x)", cx, Y0, S);
         b.text("=1", cx, Y0, S);
-        cases.push(case(name, "trig", Render::Built, Some(b.finish(name)), r"\sin^{2}(x)+\cos^{2}(x)=1", "sin(x)^(2)+cos(x)^(2)=1", Oracle::IdentityTrue, "sin^2 + cos^2 is 1 for every x", true));
+        cases.push(case(name, "trig", Render::Built, Some(b.finish(name)), (r"\sin^{2}(x)+\cos^{2}(x)=1", "sin(x)^(2)+cos(x)^(2)=1"), (Oracle::IdentityTrue, "sin^2 + cos^2 is 1 for every x"), true));
     }
     cases.push(case(
         "trig-ident-false", "trig", Render::Linear,
         Some(lin("trig-ident-false", "sin(x)+cos(x)=1", next_seed())),
-        r"\sin(x)+\cos(x)=1", "sin(x)+cos(x)=1", Oracle::IdentityFalse, "witness x = pi: 0 + (-1) = -1, not 1", true,
+        (r"\sin(x)+\cos(x)=1", "sin(x)+cos(x)=1"), (Oracle::IdentityFalse, "witness x = pi: 0 + (-1) = -1, not 1"), true,
     ));
     /// `lim` with a lowered `x`, drawn arrow, and value, then `rest`.
     fn lim_head(b: &mut Builder, value: &str, rest: &str) -> f32 {
@@ -535,13 +533,13 @@ pub fn calc_i() -> Vec<CalcCase> {
         let name = "lim-poly";
         let mut b = Builder::new(next_seed());
         lim_head(&mut b, "2", "(3x+1)=7");
-        cases.push(case(name, "limits", Render::Built, Some(b.finish(name)), r"\lim_{x\to2}(3x+1)=7", "lim_{x->2}(3x+1)=7", Oracle::ClaimTrue, "3x+1 at x=2 is 7", true));
+        cases.push(case(name, "limits", Render::Built, Some(b.finish(name)), (r"\lim_{x\to2}(3x+1)=7", "lim_{x->2}(3x+1)=7"), (Oracle::ClaimTrue, "3x+1 at x=2 is 7"), true));
     }
     {
         let name = "lim-poly-wrong";
         let mut b = Builder::new(next_seed());
         lim_head(&mut b, "2", "(3x+1)=8");
-        cases.push(case(name, "limits", Render::Built, Some(b.finish(name)), r"\lim_{x\to2}(3x+1)=8", "lim_{x->2}(3x+1)=8", Oracle::ClaimFalse, "actual limit is 7, not 8", true));
+        cases.push(case(name, "limits", Render::Built, Some(b.finish(name)), (r"\lim_{x\to2}(3x+1)=8", "lim_{x->2}(3x+1)=8"), (Oracle::ClaimFalse, "actual limit is 7, not 8"), true));
     }
     {
         let name = "lim-frac";
@@ -552,7 +550,7 @@ pub fn calc_i() -> Vec<CalcCase> {
         let cx = b.text("1", cx, Y0 + 0.42 * S, S * 0.62);
         let cx = b.frac("x²−1", "x−1", cx, Y0, S);
         b.text("=2", cx, Y0, S);
-        cases.push(case(name, "limits", Render::Built, Some(b.finish(name)), r"\lim_{x\to1}\frac{x^{2}-1}{x-1}=2", "lim_{x->1}(x^(2)-1)/(x-1)=2", Oracle::ClaimTrue, "(x^2-1)/(x-1) = x+1 near 1, limit 2", false));
+        cases.push(case(name, "limits", Render::Built, Some(b.finish(name)), (r"\lim_{x\to1}\frac{x^{2}-1}{x-1}=2", "lim_{x->1}(x^(2)-1)/(x-1)=2"), (Oracle::ClaimTrue, "(x^2-1)/(x-1) = x+1 near 1, limit 2"), false));
     }
     {
         let name = "lim-inf";
@@ -563,7 +561,7 @@ pub fn calc_i() -> Vec<CalcCase> {
         let cx = b.infinity(cx, Y0 + 0.42 * S, S * 0.62) + 0.08 * S;
         let cx = b.frac("1", "x", cx, Y0, S);
         b.text("=0", cx, Y0, S);
-        cases.push(case(name, "limits", Render::Built, Some(b.finish(name)), r"\lim_{x\to\infty}\frac{1}{x}=0", "lim_{x->inf}(1)/(x)=0", Oracle::ClaimTrue, "1/x tends to 0 at infinity", false));
+        cases.push(case(name, "limits", Render::Built, Some(b.finish(name)), (r"\lim_{x\to\infty}\frac{1}{x}=0", "lim_{x->inf}(1)/(x)=0"), (Oracle::ClaimTrue, "1/x tends to 0 at infinity"), false));
     }
     {
         let name = "der-poly";
@@ -573,7 +571,7 @@ pub fn calc_i() -> Vec<CalcCase> {
         let cx = b.sup("2", cx, Y0, S);
         let cx = b.text(")", cx, Y0, S);
         b.text("=2x", cx, Y0, S);
-        cases.push(case(name, "derivatives", Render::Built, Some(b.finish(name)), r"\frac{d}{dx}(x^{2})=2x", "((d)/(dx)) (x^(2))=2x", Oracle::ClaimTrue, "derivative of x^2 is 2x", true));
+        cases.push(case(name, "derivatives", Render::Built, Some(b.finish(name)), (r"\frac{d}{dx}(x^{2})=2x", "((d)/(dx)) (x^(2))=2x"), (Oracle::ClaimTrue, "derivative of x^2 is 2x"), true));
     }
     {
         let name = "der-poly-wrong";
@@ -583,7 +581,7 @@ pub fn calc_i() -> Vec<CalcCase> {
         let cx = b.sup("2", cx, Y0, S);
         let cx = b.text(")", cx, Y0, S);
         b.text("=x", cx, Y0, S);
-        cases.push(case(name, "derivatives", Render::Built, Some(b.finish(name)), r"\frac{d}{dx}(x^{2})=x", "((d)/(dx)) (x^(2))=x", Oracle::ClaimFalse, "actual derivative is 2x; at x=1 slopes are 2 and 1", true));
+        cases.push(case(name, "derivatives", Render::Built, Some(b.finish(name)), (r"\frac{d}{dx}(x^{2})=x", "((d)/(dx)) (x^(2))=x"), (Oracle::ClaimFalse, "actual derivative is 2x; at x=1 slopes are 2 and 1"), true));
     }
     {
         let name = "der-sin";
@@ -591,12 +589,12 @@ pub fn calc_i() -> Vec<CalcCase> {
         let cx = b.frac("d", "dx", X0, Y0, S);
         let cx = b.text("(sin(x))", cx, Y0, S);
         b.text("=cos(x)", cx, Y0, S);
-        cases.push(case(name, "derivatives", Render::Built, Some(b.finish(name)), r"\frac{d}{dx}(\sin(x))=\cos(x)", "((d)/(dx)) (sin(x))=cos(x)", Oracle::ClaimTrue, "derivative of sin is cos", false));
+        cases.push(case(name, "derivatives", Render::Built, Some(b.finish(name)), (r"\frac{d}{dx}(\sin(x))=\cos(x)", "((d)/(dx)) (sin(x))=cos(x)"), (Oracle::ClaimTrue, "derivative of sin is cos"), false));
     }
     cases.push(case(
         "der-prime", "derivatives", Render::Linear,
         Some(lin("der-prime", "f'(x)=2x", next_seed())),
-        "f'(x)=2x", "f'(x)=2x", Oracle::NoVerdict, "f is undefined, so no verdict exists", false,
+        ("f'(x)=2x", "f'(x)=2x"), (Oracle::NoVerdict, "f is undefined, so no verdict exists"), false,
     ));
     /// Drawn integral with stacked-free bounds, then the integrand tail.
     fn int_head(b: &mut Builder) -> f32 {
@@ -613,7 +611,7 @@ pub fn calc_i() -> Vec<CalcCase> {
         let cx = b.text("dx", cx, Y0, S);
         let cx = b.text("=", cx, Y0, S);
         b.frac("1", "2", cx, Y0, S);
-        cases.push(case(name, "integrals", Render::Built, Some(b.finish(name)), r"\int_{0}^{1}x\,dx=\frac{1}{2}", "int_0^1 x dx=(1)/(2)", Oracle::ClaimTrue, "integral of x from 0 to 1 is 1/2", true));
+        cases.push(case(name, "integrals", Render::Built, Some(b.finish(name)), (r"\int_{0}^{1}x\,dx=\frac{1}{2}", "int_0^1 x dx=(1)/(2)"), (Oracle::ClaimTrue, "integral of x from 0 to 1 is 1/2"), true));
     }
     {
         let name = "int-definite-wrong";
@@ -622,7 +620,7 @@ pub fn calc_i() -> Vec<CalcCase> {
         let cx = b.text("x", cx, Y0, S);
         let cx = b.text("dx", cx, Y0, S);
         b.text("=1", cx, Y0, S);
-        cases.push(case(name, "integrals", Render::Built, Some(b.finish(name)), r"\int_{0}^{1}x\,dx=1", "int_0^1 x dx=1", Oracle::ClaimFalse, "actual value is 1/2, not 1", true));
+        cases.push(case(name, "integrals", Render::Built, Some(b.finish(name)), (r"\int_{0}^{1}x\,dx=1", "int_0^1 x dx=1"), (Oracle::ClaimFalse, "actual value is 1/2, not 1"), true));
     }
     {
         let name = "int-antideriv";
@@ -632,19 +630,19 @@ pub fn calc_i() -> Vec<CalcCase> {
         let cx = b.text("dx", cx, Y0, S);
         let cx = b.text("=", cx, Y0, S);
         b.text("sin(x)", cx, Y0, S);
-        cases.push(case(name, "integrals", Render::Built, Some(b.finish(name)), r"\int \cos(x)\,dx=\sin(x)", "int cos(x) dx=sin(x)", Oracle::ClaimTrue, "an antiderivative of cos is sin", false));
+        cases.push(case(name, "integrals", Render::Built, Some(b.finish(name)), (r"\int \cos(x)\,dx=\sin(x)", "int cos(x) dx=sin(x)"), (Oracle::ClaimTrue, "an antiderivative of cos is sin"), false));
     }
     cases.push(case(
         "cannot-partial", "derivatives", Render::Cannot("no partial-sign glyph in hand"),
-        None, r"\frac{\partial}{\partial x}(x^{2})=2x", "(∂)/(∂ x)(x^(2))=2x", Oracle::NoLaneTrue, "derivative of x^2 is 2x; no hand glyph and no checker lane", false,
+        None, (r"\frac{\partial}{\partial x}(x^{2})=2x", "(∂)/(∂ x)(x^(2))=2x"), (Oracle::NoLaneTrue, "derivative of x^2 is 2x; no hand glyph and no checker lane"), false,
     ));
     cases.push(case(
         "cannot-prod", "series", Render::Cannot("no product-sign glyph in hand; the pi glyph is a different symbol"),
-        None, r"\prod_{n=1}^{3}n=6", "prod_{n=1}^{3}n=6", Oracle::NoLaneTrue, "1*2*3 = 6; no hand glyph and no checker lane", false,
+        None, (r"\prod_{n=1}^{3}n=6", "prod_{n=1}^{3}n=6"), (Oracle::NoLaneTrue, "1*2*3 = 6; no hand glyph and no checker lane"), false,
     ));
     cases.push(case(
         "cannot-iint", "integrals", Render::Cannot("no double-integral glyph in hand"),
-        None, r"\iint_{0}^{1}x\,dx\,dy=\frac{1}{2}", "iint_0^(1)x dx dy=(1)/(2)", Oracle::NoLaneTrue, "double integral of x over the unit square is 1/2; no hand glyph and no checker lane", false,
+        None, (r"\iint_{0}^{1}x\,dx\,dy=\frac{1}{2}", "iint_0^(1)x dx dy=(1)/(2)"), (Oracle::NoLaneTrue, "double integral of x over the unit square is 1/2; no hand glyph and no checker lane"), false,
     ));
     cases
 }
@@ -1121,7 +1119,8 @@ mod tests {
             let derivation = crate::check::check(&[case.expected_canonical]);
             let label = state_label(&derivation.lines[0]);
             let proven = !matches!(label, "premise" | "wrong" | "unsupported" | "other");
-            assert_eq!(proven, want_proven, "{}: checker said {label}", case.name);
+            let correct = if want_proven { proven } else { label == "wrong" };
+            assert!(correct, "{}: checker said {label}", case.name);
         }
     }
 

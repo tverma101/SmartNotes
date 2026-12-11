@@ -4,9 +4,9 @@
 //! Environment: `SMARTNOTES_ONNX_BUNDLE` (required, a verified bundle
 //! directory), `SMARTNOTES_ONNX_LIBRARY` (optional pinned ONNX Runtime
 //! library path), `SMARTNOTES_ONNX_THREADS` (optional, default 2).
-//! Ink is generated only (see `smartnotes::bench::calc_i`); the output
-//! path is required so the report lands outside the repository. Paths
-//! from the environment are never printed.
+//! Ink is generated only (see `smartnotes::bench::calc_i`). The output path is
+//! required. Write the report outside the repository. Environment paths are
+//! not written to the report.
 use smartnotes::bench::{calc_i, score_calc, CalcObs};
 use smartnotes::check::{check, LineState};
 use smartnotes::reader::{transcript, TextFormat};
