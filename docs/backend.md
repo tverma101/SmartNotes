@@ -199,7 +199,9 @@ checked previous step, the wrong step, the exact witness and the lane.
 Ink, images, note names, ids and other notes are never included. The
 model's reply is shown labelled as the model's own words, apart from the
 exact witness, and can never set or change a verdict. A late reply is
-dropped when the note, step, transcript or provider settings changed.
+dropped when the note, step, transcript or provider settings changed,
+and applying new provider settings takes any shown explanation down
+with them rather than leaving the old provider's words on screen.
 
 Core (`core/src/explainer.rs`) validates the address (HTTPS anywhere,
 plain HTTP only to a loopback host; no credentials, fragments or queries),
@@ -232,8 +234,9 @@ Where things live:
 
 Changing the provider origin removes the saved key, so a key is never
 silently sent to a new destination; replacing or removing it is done from
-the same AI page, and removing it also forgets every cached explanation
-and drops any reply still in flight. One exception is stated plainly: a
+the same AI page, and removing it also forgets every cached explanation,
+drops any reply still in flight, and stops a queued request before it
+is sent. One exception is stated plainly: a
 key supplied through the environment (`SMARTNOTES_EXPLAIN_KEY` on
 desktop) is never saved or removed by the AI page, follows whatever
 provider address is configured, and is shown there as "from environment".
