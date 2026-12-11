@@ -3899,6 +3899,318 @@ fn a_spread_on_a_blank_page_still_zooms() {
     assert!(d.app.wake().is_none(), "settled idle");
 }
 
+// ---- checked-step gestures ----
+
+/// Counts explainer requests handed to the shell; a gesture that only
+/// expands a tip must never queue one.
+struct CountingExplainerSink(std::sync::Mutex<Vec<u64>>);
+
+impl ExplainerSink for CountingExplainerSink {
+    fn send(&self, request: ExplainerRequest) -> bool {
+        self.0.lock().unwrap().push(request.id);
+        true
+    }
+}
+
+fn no_request(d: &mut Desk, sink: &CountingExplainerSink) {
+    d.app.pump_explainer(sink);
+    assert!(sink.0.lock().unwrap().is_empty(), "expansion queued no request");
+    assert!(!d.app.explain_waiting());
+}
+
+/// A live note checked by a synthetic reader, explainer settings
+/// pointed at a synthetic provider, and no tip open yet. With the
+/// usual reads, line 1 is proven and line 2 is proven wrong.
+fn checked_step_desk(reads: Vec<smartnotes::reader::Read>) -> Desk {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &reads);
+    assert!(d.app.read_due(&mut reader));
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://explainer.example.com".into(),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    // Fingers are palms while the pen is fresh, and the layout settles.
+    d.wait(0.8);
+    d
+}
+
+fn wrong_step_desk() -> Desk {
+    use smartnotes::reader::Read;
+    checked_step_desk(vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")])
+}
+
+/// Screen point on a live line's bottom edge, mid-line.
+fn step_screen(d: &Desk, l: usize) -> [f32; 2] {
+    let line = d.app.note().unwrap().lines(0)[l];
+    screen(d, line.left + 60.0, line.bottom)
+}
+
+/// Two fingers astride the line's bottom edge, spreading mostly
+/// vertically away from it.
+fn spread_on_step(d: &mut Desk, l: usize) {
+    let c = step_screen(d, l);
+    pinch(d, [c[0], c[1] - 35.0], [c[0], c[1] - 95.0], [c[0], c[1] + 35.0], [c[0], c[1] + 95.0], 6, 0.0);
+}
+
+/// Two fingers astride the line's bottom edge, closing mostly
+/// vertically toward it.
+fn pinch_on_step(d: &mut Desk, l: usize) {
+    let c = step_screen(d, l);
+    pinch(d, [c[0], c[1] - 35.0], [c[0], c[1] - 8.0], [c[0], c[1] + 35.0], [c[0], c[1] + 8.0], 6, 0.0);
+}
+
+#[test]
+fn spreading_on_a_wrong_step_opens_its_tip_and_sends_nothing() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    assert!(d.app.place(Hit::LiveStep(0, 2)).is_some(), "the step is tappable");
+    let (cam, ink) = (d.app.scene.camera, d.ink());
+    spread_on_step(&mut d, 2);
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"), "the local tip opened");
+    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "a claimed spread does not zoom");
+    assert_eq!((d.app.scene.camera.x, d.app.scene.camera.y), (cam.x, cam.y), "and does not pan");
+    assert_eq!(d.ink(), ink, "and writes no ink");
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong), "proof is untouched");
+    assert!(!d.app.note().unwrap().solved(0));
+    assert!(d.app.explain_consent().is_none(), "the tip alone is shown");
+    no_request(&mut d, &sink);
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None, "settled idle after opening");
+}
+
+#[test]
+fn spreading_twice_reaches_consent_and_pinching_backs_out_one_level_at_a_time() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    spread_on_step(&mut d, 2);
+    assert!(d.app.shown_live_tip().is_some(), "first spread opens the local tip");
+    assert!(d.app.explain_consent().is_none());
+    d.wait(0.6);
+    let cam = d.app.scene.camera;
+    spread_on_step(&mut d, 2);
+    let (host, preview) = d.app.explain_consent().expect("second spread reveals consent");
+    assert!(host.contains("explainer.example.com"), "consent names the destination: {host}");
+    assert!(preview.contains("x=5"), "consent shows the exact step: {preview}");
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"), "local words stay above consent");
+    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "revealing consent does not zoom");
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    no_request(&mut d, &sink);
+    // Spreading again past the top level is ordinary zoom, and the
+    // consent card stays exactly as shown.
+    let z = d.app.scene.camera.zoom;
+    spread_on_step(&mut d, 2);
+    assert!(d.app.scene.camera.zoom > z * 1.2, "spreading past consent zooms");
+    assert!(d.app.explain_consent().is_some(), "consent survives the zoom");
+    no_request(&mut d, &sink);
+    // One pinch-in hides only the consent layer, back to the local tip.
+    pinch_on_step(&mut d, 2);
+    assert!(d.app.explain_consent().is_none(), "pinching in hid consent");
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"), "the local tip remains");
+    no_request(&mut d, &sink);
+    // A second pinch-in closes the tip itself.
+    pinch_on_step(&mut d, 2);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_live_tip(), None, "pinching in again closed the tip");
+    // Pinching in on a closed tip is ordinary zoom, opening nothing.
+    let z = d.app.scene.camera.zoom;
+    pinch_on_step(&mut d, 2);
+    assert!(d.app.scene.camera.zoom < z * 0.9, "a closing pinch on a closed tip zooms out");
+    assert_eq!(d.app.shown_live_tip(), None);
+    no_request(&mut d, &sink);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong), "proof never moved");
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None, "settled idle");
+}
+
+#[test]
+fn spreading_on_a_proven_step_opens_its_tip_but_no_consent_follows() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    assert_eq!(d.app.line_check(0, 1), Some(CheckState::Proven));
+    spread_on_step(&mut d, 1);
+    assert!(d.app.shown_live_tip().is_some(), "a proven step's tip opens");
+    assert!(d.app.explain_consent().is_none());
+    d.wait(0.6);
+    // No online level exists for a proven step: spreading is zoom again.
+    let z = d.app.scene.camera.zoom;
+    spread_on_step(&mut d, 1);
+    assert!(d.app.scene.camera.zoom > z * 1.2, "spreading past the only level zooms");
+    assert!(d.app.explain_consent().is_none(), "no consent for a proven step");
+    assert!(d.app.shown_live_tip().is_some(), "zooming leaves the tip open");
+    no_request(&mut d, &sink);
+    // Pinching in still backs the local tip out.
+    pinch_on_step(&mut d, 1);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_live_tip(), None, "pinching in closed the proven tip");
+    no_request(&mut d, &sink);
+}
+
+#[test]
+fn sideways_and_off_step_spreads_still_zoom() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    let z = d.app.scene.camera.zoom;
+    let c = step_screen(&d, 2);
+    pinch(&mut d, [c[0] - 35.0, c[1]], [c[0] - 95.0, c[1]], [c[0] + 35.0, c[1]], [c[0] + 95.0, c[1]], 6, 0.0);
+    assert!(d.app.scene.camera.zoom > z * 1.3, "a sideways spread zooms");
+    assert_eq!(d.app.shown_live_tip(), None, "and opens no tip");
+    // Both fingers between two steps, astride neither line's bottom.
+    let z = d.app.scene.camera.zoom;
+    let c = step_screen(&d, 2);
+    pinch(&mut d, [c[0], c[1] - 70.0], [c[0], c[1] - 130.0], [c[0], c[1] - 20.0], [c[0], c[1] + 40.0], 6, 0.0);
+    assert!(d.app.scene.camera.zoom > z * 1.2, "a spread off every step zooms");
+    assert_eq!(d.app.shown_live_tip(), None, "and opens no tip");
+    no_request(&mut d, &sink);
+}
+
+#[test]
+fn spreading_on_grey_ink_still_zooms() {
+    use smartnotes::reader::Read;
+    let mut d = checked_step_desk(vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::unsure()]);
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Uncertain));
+    let z = d.app.scene.camera.zoom;
+    spread_on_step(&mut d, 2);
+    assert!(d.app.scene.camera.zoom > z * 1.2, "unchecked ink zooms as before");
+    assert_eq!(d.app.shown_live_tip(), None, "and shows no verdict");
+    no_request(&mut d, &sink);
+}
+
+#[test]
+fn a_slow_small_spread_on_a_step_changes_nothing() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    let cam = d.app.scene.camera;
+    let c = step_screen(&d, 2);
+    // Sixteen dp of travel, reached slowly: below the least that counts.
+    pinch(&mut d, [c[0], c[1] - 10.0], [c[0], c[1] - 18.0], [c[0], c[1] + 10.0], [c[0], c[1] + 18.0], 8, 0.08);
+    assert_eq!(d.app.shown_live_tip(), None, "the small spread folded shut");
+    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "without zooming");
+    assert_eq!((d.app.scene.camera.x, d.app.scene.camera.y), (cam.x, cam.y));
+    no_request(&mut d, &sink);
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None, "settled idle");
+}
+
+#[test]
+fn cancelling_a_claimed_step_spread_opens_nothing() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    let (cam, ink) = (d.app.scene.camera, d.ink());
+    let c = step_screen(&d, 2);
+    let (a, b) = ([c[0], c[1] - 35.0], [c[0], c[1] + 35.0]);
+    d.send(1, Kind::Finger, Phase::Down, a[0], a[1]);
+    d.send(2, Kind::Finger, Phase::Down, b[0], b[1]);
+    for k in 1..=3 {
+        let t = k as f32 / 3.0;
+        d.send(1, Kind::Finger, Phase::Move, a[0], a[1] - 20.0 * t);
+        d.send(2, Kind::Finger, Phase::Move, b[0], b[1] + 20.0 * t);
+    }
+    d.send(1, Kind::Finger, Phase::Cancel, a[0], a[1] - 20.0);
+    d.send(2, Kind::Finger, Phase::Up, b[0], b[1] + 20.0);
+    d.app.frame(d.t);
+    assert_eq!(d.app.shown_live_tip(), None, "a cancelled spread opens nothing");
+    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "and zooms nothing");
+    assert_eq!(d.ink(), ink);
+    no_request(&mut d, &sink);
+}
+
+#[test]
+fn a_third_finger_lets_a_step_spread_go() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    let cam = d.app.scene.camera;
+    let c = step_screen(&d, 2);
+    let (a, b) = ([c[0], c[1] - 35.0], [c[0], c[1] + 35.0]);
+    d.send(1, Kind::Finger, Phase::Down, a[0], a[1]);
+    d.send(2, Kind::Finger, Phase::Down, b[0], b[1]);
+    for k in 1..=3 {
+        let t = k as f32 / 3.0;
+        d.send(1, Kind::Finger, Phase::Move, a[0], a[1] - 20.0 * t);
+        d.send(2, Kind::Finger, Phase::Move, b[0], b[1] + 20.0 * t);
+    }
+    d.send(3, Kind::Finger, Phase::Down, c[0] + 120.0, c[1] - 35.0);
+    d.send(1, Kind::Finger, Phase::Move, a[0], a[1] - 50.0);
+    d.send(2, Kind::Finger, Phase::Move, b[0], b[1] + 50.0);
+    d.send(3, Kind::Finger, Phase::Up, c[0] + 120.0, c[1] - 35.0);
+    d.send(1, Kind::Finger, Phase::Up, a[0], a[1] - 50.0);
+    d.send(2, Kind::Finger, Phase::Up, b[0], b[1] + 50.0);
+    d.app.frame(d.t);
+    assert_eq!(d.app.shown_live_tip(), None, "the third finger let the spread go");
+    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "and no zoom slipped in");
+    no_request(&mut d, &sink);
+}
+
+#[test]
+fn a_spread_starting_on_send_never_sends_or_closes_consent() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    tap_live_line(&mut d, 0, 2);
+    assert!(d.app.shown_live_tip().is_some());
+    d.app.tap(Hit::ExplainOnline);
+    d.wait(0.4);
+    assert!(d.app.explain_consent().is_some(), "consent is showing");
+    let send = d.find(Hit::ExplainSend);
+    let c = step_screen(&d, 2);
+    let z = d.app.scene.camera.zoom;
+    // One finger begins on the modal Send control: the spread is zoom,
+    // and neither sends nor dismisses the card.
+    pinch(&mut d, send, [send[0], send[1] + 70.0], [c[0], c[1] - 35.0], [c[0], c[1] - 95.0], 6, 0.0);
+    assert!(d.app.explain_consent().is_some(), "consent survived the spread");
+    assert!(d.app.scene.camera.zoom > z, "the spread zoomed instead");
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    no_request(&mut d, &sink);
+}
+
+#[test]
+fn the_pen_writes_through_a_step_spread() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    let (cam, ink) = (d.app.scene.camera, d.ink());
+    let c = step_screen(&d, 2);
+    let (a, b) = ([c[0], c[1] - 35.0], [c[0], c[1] + 35.0]);
+    d.send(1, Kind::Finger, Phase::Down, a[0], a[1]);
+    d.send(2, Kind::Finger, Phase::Down, b[0], b[1]);
+    for k in 1..=2 {
+        let t = k as f32 / 2.0;
+        d.send(1, Kind::Finger, Phase::Move, a[0], a[1] - 20.0 * t);
+        d.send(2, Kind::Finger, Phase::Move, b[0], b[1] + 20.0 * t);
+    }
+    // The pen takes over mid-spread: its stroke lands, nothing opens.
+    let q0 = screen(&d, 350.0, 430.0);
+    let q1 = screen(&d, 500.0, 450.0);
+    d.send(9, Kind::Pen, Phase::Down, q0[0], q0[1]);
+    d.send(9, Kind::Pen, Phase::Move, q1[0], q1[1]);
+    d.send(9, Kind::Pen, Phase::Up, q1[0], q1[1]);
+    d.send(1, Kind::Finger, Phase::Up, a[0], a[1] - 20.0);
+    d.send(2, Kind::Finger, Phase::Up, b[0], b[1] + 20.0);
+    d.app.frame(d.t);
+    assert_eq!(d.ink(), ink + 1, "the pen wrote through the spread");
+    assert_eq!(d.app.shown_live_tip(), None, "the interrupted spread opened nothing");
+    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "and did not zoom");
+    no_request(&mut d, &sink);
+}
+
+#[test]
+fn spreading_on_a_step_in_reading_mode_still_zooms() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    d.app.tap(Hit::ReadMode);
+    assert!(d.app.reading);
+    let z = d.app.scene.camera.zoom;
+    spread_on_step(&mut d, 2);
+    assert!(d.app.scene.camera.zoom > z * 1.3, "reading zooms as before");
+    assert_eq!(d.app.shown_live_tip(), None, "and opens no tip");
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong), "the verdict stays put");
+    no_request(&mut d, &sink);
+}
+
 #[test]
 fn writing_below_a_box_grows_it_into_the_blank() {
     let dir = folder("worksheet-below-box");

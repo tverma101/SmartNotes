@@ -723,14 +723,58 @@ type TypesetCache = std::collections::HashMap<(Id, usize, usize), (String, Optio
 /// without bound, and the lines on screen stay cached.
 const MAX_TYPESET: usize = 512;
 
+/// What a claimed two-finger gesture will do on release: open room
+/// under a question, or move one checked step's tip one level.
+#[derive(Clone, Copy, PartialEq)]
+enum PinchKind {
+    Room,
+    Step,
+}
+
+/// One level move of a checked step's tip, taken when the gesture that
+/// claimed it settles on release. Opening reaches the local tip first,
+/// then the online consent card; closing backs out one level at a time.
+#[derive(Clone, Copy, PartialEq)]
+enum StepArm {
+    OpenTip,
+    OpenExplain,
+    CloseExplain,
+    CloseTip,
+}
+
+/// One checked step two fingers landed astride, with the level each
+/// direction would move to and the world y the fingers straddle.
+#[derive(Clone, Copy)]
+struct StepTarget {
+    q: usize,
+    line: usize,
+    anchor: f32,
+    open: Option<StepArm>,
+    close: Option<StepArm>,
+}
+
 /// Two fingers astride a worksheet question's bottom edge, deciding
-/// whether their spread opens room under it or stays ordinary zoom.
-/// Held undecided for a breath: a mostly vertical spread claims the
-/// gesture, anything else hands it back to zoom (see `room::pinch_decide`).
-/// While claimed, the box follows the fingers 1:1 as a preview only; the
-/// page itself is opened once, on release, through `add_room`.
+/// whether their spread opens room under it or stays ordinary zoom, or
+/// astride one checked step's line, deciding whether their spread opens
+/// its tip a level or their closing backs it out a level. Held
+/// undecided for a breath: a mostly vertical move claims the gesture,
+/// anything else hands it back to zoom (see `room::pinch_decide` and
+/// `room::pinch_decide_two_way`). While claimed, a room opening follows
+/// the fingers 1:1 as a preview only and the page itself is opened
+/// once, on release, through `add_room`; a step gesture changes
+/// nothing until it settles on release, and never zooms, sends, or
+/// touches proof, notes or ink.
 #[derive(Clone, Copy)]
 struct PinchRoom {
+    kind: PinchKind,
+    /// The step row for `PinchKind::Step`; unused for `PinchKind::Room`.
+    line: usize,
+    /// The level a spread reaches, for `PinchKind::Step`.
+    step_open: Option<StepArm>,
+    /// The level a closing reaches, for `PinchKind::Step`.
+    step_close: Option<StepArm>,
+    /// A claimed step gesture is spreading, not pinching in.
+    opening: bool,
     q: usize,
     ids: [i32; 2],
     start_span_x: f32,
@@ -5007,10 +5051,12 @@ impl App {
 
     /// A claimed pinch opening room, as (question, space in page units).
     pub(crate) fn pinch_opening(&self) -> Option<(usize, f32)> {
-        self.pinch.filter(|pr| pr.claimed).map(|pr| (pr.q, pr.extra))
+        self.pinch.filter(|pr| pr.kind == PinchKind::Room && pr.claimed).map(|pr| (pr.q, pr.extra))
     }
 
-    /// Takes hold of the edge two fingers landed astride, if there is one.
+    /// Takes hold of the edge two fingers landed astride, if there is one:
+    /// a worksheet box's bottom edge, or one checked step's line. When
+    /// both qualify, the anchor nearest the fingers' midpoint wins.
     /// Nothing is shown yet: the gesture is held undecided against zoom
     /// until the fingers part mostly vertically, or a breath passes.
     fn arm_pinch(&mut self) {
@@ -5022,10 +5068,32 @@ impl App {
             return;
         }
         let (a, b) = ([down[0].2, down[0].3], [down[1].2, down[1].3]);
-        let Some(q) = self.pinch_target(a, b) else { return };
+        let room_q = self.pinch_target(a, b);
+        let step = self.step_pinch_target(a, b);
+        let (kind, q, line, step_open, step_close) = match (room_q, step) {
+            (Some(q), Some(st)) => {
+                let cam = self.camera;
+                let (wa, wb) = (cam.to_world(a[0], a[1]), cam.to_world(b[0], b[1]));
+                let mid_y = (wa[1] + wb[1]) / 2.0;
+                let room_anchor = self.note().map_or(f32::INFINITY, |n| n.questions[q].frame.bottom());
+                if (mid_y - st.anchor).abs() <= (mid_y - room_anchor).abs() {
+                    (PinchKind::Step, st.q, st.line, st.open, st.close)
+                } else {
+                    (PinchKind::Room, q, 0, None, None)
+                }
+            }
+            (Some(q), None) => (PinchKind::Room, q, 0, None, None),
+            (None, Some(st)) => (PinchKind::Step, st.q, st.line, st.open, st.close),
+            (None, None) => return,
+        };
         let Some(n) = self.note() else { return };
         let max_extra = crate::room::ROOM_MAX.min(crate::room::room_left(n.questions[q].frame));
         self.pinch = Some(PinchRoom {
+            kind,
+            line,
+            step_open,
+            step_close,
+            opening: true,
             q,
             ids: [down[0].0, down[1].0],
             start_span_x: (b[0] - a[0]).abs(),
@@ -5042,6 +5110,168 @@ impl App {
             last_time: self.now,
             velocity: 0.0,
         });
+    }
+
+    /// Whether the local tip may open by gesture on this step: the
+    /// checker has actually decided it, proven or proven wrong. Grey,
+    /// unread and unproved lines keep ordinary zoom.
+    fn step_tip_eligible(&self, i: usize, q: usize, l: usize) -> bool {
+        let n = &self.notes[i];
+        if n.questions.get(q).is_none_or(|x| !x.alive || x.script.is_some()) || l >= n.lines(q).len() {
+            return false;
+        }
+        matches!(line_check(n, q, l, self.reader_seen), Some(CheckState::Proven | CheckState::Wrong))
+    }
+
+    /// Whether a spread on the open local tip may reveal the online
+    /// layer: exactly what opening consent by tap can show (a cached
+    /// answer, or the consent card), never a failed setup. Revealing
+    /// it sends nothing; only the card's own Send does.
+    fn step_explain_eligible(&self, i: usize, q: usize, l: usize) -> bool {
+        let Some(ctx) = self.explain_context_for(i, q, l) else { return false };
+        if self.explainer.has_key() && self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)).is_some() {
+            return true;
+        }
+        explainer::build(&self.explainer, &ctx).is_ok()
+    }
+
+    /// The level move a settled step gesture takes, rechecked at
+    /// release: ink, proof and camera are never touched here, and no
+    /// request is queued. Closing the consent layer only hides it, so
+    /// a spread can reveal the same card again.
+    fn apply_step_arm(&mut self, q: usize, l: usize, arm: StepArm) {
+        let Screen::Note(i) = self.screen else { return };
+        match arm {
+            StepArm::OpenTip => {
+                if self.step_tip_eligible(i, q, l) {
+                    self.open_live_tip(q, l);
+                }
+            }
+            StepArm::OpenExplain => {
+                let open = self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l && t.explain.is_none());
+                if open && self.step_explain_eligible(i, q, l) {
+                    self.open_explain_consent();
+                }
+            }
+            StepArm::CloseExplain => {
+                if let Some(tip) = &mut self.live_tip {
+                    if tip.q == q
+                        && tip.line == l
+                        && matches!(tip.explain, Some(ExplainUi::Consent { .. } | ExplainUi::Done(_) | ExplainUi::Failed(_)))
+                    {
+                        tip.explain = None;
+                        self.dirty = true;
+                    }
+                }
+            }
+            StepArm::CloseTip => {
+                if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l) {
+                    self.hint_open.go(0.0, self.now, 0.25);
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// The checked step two fingers at screen `a` and `b` can move a
+    /// level on, or None for ordinary zoom: the step must be a live
+    /// handwritten line the checker decided, both fingers inside its
+    /// one question and astride the line's bottom edge, no graph under
+    /// either finger, and no overlay, modal control, pen stroke, text
+    /// box or open graph claiming the fingers first. Scripted lines
+    /// keep their tap hint; gesture levels for them would need a model
+    /// of their own. The line nearest the midpoint wins.
+    fn step_pinch_target(&self, a: [f32; 2], b: [f32; 2]) -> Option<StepTarget> {
+        if self.reading
+            || self.focus.is_some()
+            || self.typing.is_some()
+            || self.live.is_some()
+            || self.menu.is_some()
+            || self.sure.is_some()
+            || self.pad.is_some()
+            || self.aid.holding()
+            || self.aid.lifting()
+            || self.aid.plot_open()
+        {
+            return None;
+        }
+        // A finger already pressing this very step may still begin the
+        // gesture: claiming it below lifts that press, so its release
+        // settles the gesture instead of tapping the tip. Any other
+        // press — a button, a card, consent's Send — guards the gesture.
+        let pressed_live = match self.pressed {
+            None => None,
+            Some((_, Hit::LiveStep(q, l), _, _)) => Some((q, l)),
+            Some(_) => return None,
+        };
+        let Screen::Note(i) = self.screen else { return None };
+        let n = &self.notes[i];
+        let cam = self.camera;
+        let (wa, wb) = (cam.to_world(a[0], a[1]), cam.to_world(b[0], b[1]));
+        if n.live_items().any(|it| matches!(it.body, Body::Graph(_)) && (it.bounds.has(wa[0], wa[1]) || it.bounds.has(wb[0], wb[1]))) {
+            return None;
+        }
+        let margin = 24.0 / cam.zoom.max(0.05);
+        let (lo, hi) = (wa[1].min(wb[1]), wa[1].max(wb[1]));
+        let mid_y = (wa[1] + wb[1]) / 2.0;
+        let open_tip = self
+            .live_tip
+            .as_ref()
+            .filter(|_| self.hint_open.to == 1.0)
+            .map(|t| (t.q, t.line));
+        let mut best: Option<(f32, StepTarget)> = None;
+        for q in n.alive() {
+            let frame = n.questions[q].frame;
+            if n.questions[q].script.is_some() {
+                continue;
+            }
+            let inside_x = |x: f32| x >= frame.x - margin && x <= frame.right() + margin;
+            if !inside_x(wa[0]) || !inside_x(wb[0]) || lo < frame.y - margin {
+                continue;
+            }
+            if n.alive().any(|o| o != q && (n.questions[o].frame.has(wa[0], wa[1]) || n.questions[o].frame.has(wb[0], wb[1]))) {
+                continue;
+            }
+            for (l, line) in n.lines(q).iter().enumerate() {
+                if !self.step_tip_eligible(i, q, l) || pressed_live.is_some_and(|p| p != (q, l)) {
+                    continue;
+                }
+                if !(lo < line.bottom && hi >= line.bottom) {
+                    continue;
+                }
+                let is_open = open_tip == Some((q, l));
+                let (open, close) = if is_open {
+                    match &self.live_tip.as_ref().unwrap().explain {
+                        None => (
+                            self.step_explain_eligible(i, q, l).then_some(StepArm::OpenExplain),
+                            Some(StepArm::CloseTip),
+                        ),
+                        Some(ExplainUi::Waiting { .. }) => continue,
+                        Some(_) => (None, Some(StepArm::CloseExplain)),
+                    }
+                } else {
+                    (Some(StepArm::OpenTip), None)
+                };
+                if is_open {
+                    // The lower finger may rest on the open tip below
+                    // the line, even past the box's bottom edge, but
+                    // never into another question (checked above).
+                    if hi > line.bottom + 340.0 {
+                        continue;
+                    }
+                } else {
+                    let (lx, lx1) = (line.left - 16.0 - margin, line.right + 32.0 + margin);
+                    if !(lx <= wa[0] && wa[0] <= lx1 && lx <= wb[0] && wb[0] <= lx1) || hi > frame.bottom() + margin {
+                        continue;
+                    }
+                }
+                let d = (mid_y - line.bottom).abs();
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, StepTarget { q, line: l, anchor: line.bottom, open, close }));
+                }
+            }
+        }
+        best.map(|(_, st)| st)
     }
 
     /// A third finger came down: an undecided gesture is handed back to
@@ -5115,19 +5345,44 @@ impl App {
                         }
                         pr.last_span_y = span_y;
                         pr.last_time = now;
-                        pr.extra = ((span_y - pr.start_span_y) / zoom.max(0.05)).clamp(0.0, pr.max_extra);
+                        pr.extra = match pr.kind {
+                            PinchKind::Room => ((span_y - pr.start_span_y) / zoom.max(0.05)).clamp(0.0, pr.max_extra),
+                            // Finger travel in dp; the level moves on release.
+                            PinchKind::Step => (span_y - pr.start_span_y).abs(),
+                        };
                         self.pinch = Some(pr);
                         self.dirty = true;
                     }
                     Some(mut pr) => {
                         let extra = ((span_y - pr.start_span_y) / zoom.max(0.05)).clamp(0.0, pr.max_extra);
-                        match crate::room::pinch_decide(span_x - pr.start_span_x, span_y - pr.start_span_y) {
+                        let decide = match pr.kind {
+                            PinchKind::Room => crate::room::pinch_decide(span_x - pr.start_span_x, span_y - pr.start_span_y),
+                            PinchKind::Step => crate::room::pinch_decide_two_way(
+                                span_x - pr.start_span_x,
+                                span_y - pr.start_span_y,
+                                pr.step_open.is_some(),
+                                pr.step_close.is_some(),
+                            ),
+                        };
+                        match decide {
                             crate::room::Pinch::Claim => {
                                 pr.claimed = true;
-                                pr.extra = extra;
+                                pr.opening = span_y >= pr.start_span_y;
+                                pr.extra = match pr.kind {
+                                    PinchKind::Room => extra,
+                                    PinchKind::Step => (span_y - pr.start_span_y).abs(),
+                                };
                                 pr.last_span_y = span_y;
                                 pr.last_time = now;
                                 pr.velocity = 0.0;
+                                // Claiming lifts a press on this very step,
+                                // so the release settles this gesture
+                                // instead of tapping the tip.
+                                if pr.kind == PinchKind::Step
+                                    && self.pressed.is_some_and(|(_, h, ..)| h == Hit::LiveStep(pr.q, pr.line))
+                                {
+                                    self.pressed = None;
+                                }
                                 self.pinch = Some(pr);
                                 self.dirty = true;
                             }
@@ -5171,11 +5426,22 @@ impl App {
             (t.most, t.moved, t.start, t.last, t.tapped, t.down.is_empty(), t.speed)
         };
         if let Some(pr) = settling {
-            // The release settles the shown opening: an opening that earns
-            // its keep opens as one undo step, the rest fold shut untouched.
-            // The other finger, if still down, is spent.
-            if crate::room::pinch_settles_open(pr.extra, pr.travel, pr.velocity) {
-                self.add_room(pr.q, pr.extra);
+            // The release settles the gesture: a room opening that earns
+            // its keep opens as one undo step, the rest fold shut
+            // untouched; a step gesture moves its tip one level. The
+            // other finger, if still down, is spent.
+            match pr.kind {
+                PinchKind::Room => {
+                    if crate::room::pinch_settles_open(pr.extra, pr.travel, pr.velocity) {
+                        self.add_room(pr.q, pr.extra);
+                    }
+                }
+                PinchKind::Step => {
+                    let arm = if pr.opening { pr.step_open } else { pr.step_close };
+                    if arm.is_some_and(|_| crate::room::pinch_settles_step(pr.extra, pr.velocity, pr.opening)) {
+                        self.apply_step_arm(pr.q, pr.line, arm.expect("checked above"));
+                    }
+                }
             }
             self.pinch = if empty {
                 None

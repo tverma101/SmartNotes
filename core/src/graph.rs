@@ -78,6 +78,11 @@ impl Aid {
         !self.fingers.is_empty()
     }
 
+    /// A graph is open, for moving about in it.
+    pub(crate) fn plot_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     pub fn lifting(&self) -> bool {
         self.lift.is_some()
     }

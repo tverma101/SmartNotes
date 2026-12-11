@@ -417,6 +417,45 @@ pub(crate) fn pinch_settles_open(extra: f32, travel: f32, velocity: f32) -> bool
     travel > 0.0 && extra >= travel * 0.5
 }
 
+/// The least finger travel, in dp, for a checked-step gesture to count.
+pub(crate) const PINCH_STEP_MIN: f32 = 20.0;
+/// Travel, in dp, at which a slow checked-step gesture settles on release.
+pub(crate) const PINCH_STEP_TRAVEL: f32 = 44.0;
+
+/// Decides ownership of a two-finger gesture over one checked step from
+/// how the finger separation changed since the second finger came down:
+/// a mostly vertical spread opens one level, a mostly vertical closing
+/// backs out one level, and either is rejected to ordinary zoom when
+/// that direction has no level to move to. Inside the slop nothing is
+/// decided yet. A claimed gesture changes nothing until it settles on
+/// release, when `pinch_settles_step` decides by travel or by fling.
+pub(crate) fn pinch_decide_two_way(span_dx: f32, span_dy: f32, allow_open: bool, allow_close: bool) -> Pinch {
+    let (ax, ay) = (span_dx.abs(), span_dy.abs());
+    if ay < PINCH_SLOP && ax < PINCH_SLOP {
+        return Pinch::Undecided;
+    }
+    if ay >= ax * 1.5 && span_dy >= PINCH_SLOP {
+        if allow_open { Pinch::Claim } else { Pinch::Reject }
+    } else if ay >= ax * 1.5 && span_dy <= -PINCH_SLOP {
+        if allow_close { Pinch::Claim } else { Pinch::Reject }
+    } else {
+        Pinch::Reject
+    }
+}
+
+/// Whether a released checked-step gesture moves its level: below the
+/// least travel nothing settles, a flick settles in its direction, and
+/// otherwise the fingers must have travelled `PINCH_STEP_TRAVEL`.
+pub(crate) fn pinch_settles_step(travel: f32, velocity: f32, opening: bool) -> bool {
+    if travel < PINCH_STEP_MIN {
+        return false;
+    }
+    if velocity.abs() >= PINCH_FLING {
+        return opening == (velocity > 0.0);
+    }
+    travel >= PINCH_STEP_TRAVEL
+}
+
 impl App {
     /// The question whose bottom edge two fingers at screen `a` and `b`
     /// straddle, or None for ordinary zoom: the page must be a printed
