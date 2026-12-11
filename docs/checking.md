@@ -15,7 +15,7 @@ and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
-`taylor.rs` and `units.rs` are the lane rules; `relation.rs` parses a written
+`taylor.rs`, `units.rs` and `stats.rs` are the lane rules; `relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -546,6 +546,42 @@ division by a variable stay grey. A system line joins the same derivation chain
 as typed equations; a one-variable line and a multi-variable line are not
 comparable and stay grey.
 
+Exact descriptive statistics covers mean, median, unique mode, range,
+median-of-halves quartiles Q1 and Q3, the interquartile range, and the
+1.5×IQR fences, over one explicit list of exact rational values.
+Decimals are exact rationals (`0.1` is `1/10`), never floating-point
+measurements, so no tolerance is ever applied. A list may be written
+inline in the claim, `mean of [2, 3, 3, 7, 10] = (2+3+3+7+10)/5 = 5`, or
+declared once per typed box or handwritten question, `data = [2, 3, 3, 7,
+10]` followed by `mean = 5`; then the declaration may sit before or after
+its claims, and is itself unmarked context. Repeating the same exact
+list is one context, but a missing, malformed, conflicting, empty or
+overlong (more than 512 values) list leaves every scoped claim grey, and
+a list never crosses a box or question. Editing the list recomputes only
+its dependents. Every element and every link of the value chain is
+bounded exact arithmetic in the shared parser grammar (fractions,
+decimals, `+ - * /` and integer powers); a variable, an `≈` link, another
+relation, or `0^0` anywhere in the list makes the claim grey. In a chain,
+`Q1`, `Q3` and `IQR` tokens stand for their exact values from the same
+list, so `IQR = Q3 - Q1 = 4` and `upper fence = Q3 + 1.5*IQR = 25/2` are
+checked link by link.
+
+The mode exists only when one value occurs most often and more than
+once; tied modes and all-distinct data stay grey. Quartiles need at
+least four values and use median-of-halves (with an odd count the overall
+median is in neither half); too few values stay grey. A wrong mean,
+median, mode or range is red with the exact expected and claimed values.
+A quartile-family value that differs from the median-of-halves result
+stays grey, because another convention could explain it; the one
+quartile-family claim that is red is a fence written with an IQR multiple
+other than the signed `3/2`, with the exact fence reported. Overflow in
+any exact computation stays grey. Statistics lines neither supply nor
+break the algebra chain around them, in typed boxes and handwritten
+questions alike; a handwritten list must still be read confidently, or
+the claims stay grey like any low-confidence reading. Weighted means,
+variance, inferential statistics and any data not written explicitly are
+outside this slice.
+
 ## Context and corrections
 
 The first line of an algebra derivation is a premise, not correct work. It
@@ -703,6 +739,11 @@ is unchanged.
 | `given f(x) = x^2 + 1`, then `f(2) = 5` | Green: exact function value |
 | `given f(x) = x^2`, then `f(x) = x` | Grey: an equation, not an identity claim |
 | `f(2) = 5` in a box with no definition | Grey: no given in this box |
+| `data = [2, 3, 3, 7, 10]`, then `mean = 5` | Green: exact mean of the box list |
+| `mean of [1, 2, 3] = 3` | Red: the exact mean is `2`, not `3` |
+| `Q1 of [1, 2, 3, 4, 5, 6, 7, 8] = 11/4` | Grey: another quartile convention could explain it |
+| `upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR = 21/2` | Red: the fence multiple is `1`, not `3/2` |
+| `mode of [1, 2, 2, 3, 3] = 2` | Grey: tied modes |
 | `(x^2-1)/(x-1) > 0`, then `x > -1` | Red at `x = 1`: the cancelled denominator still excludes it |
 | `1/x < 2`, then `x < 0 or x > 1/2` | Green: exact rational sign intervals |
 | `|2x-3| = 5`, then `x = 4 or x = -1` | Green: both absolute-value branches |
