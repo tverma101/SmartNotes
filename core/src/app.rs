@@ -2987,6 +2987,9 @@ impl App {
                 ),
                 _ => format!("the written domains differ at x = {}", at.display()),
             },
+            TrigEvidence::Angle { actual, claimed } => {
+                format!("the angle is {}, not {}", actual.display(), claimed.display())
+            }
             TrigEvidence::Solutions { missing, extra } => match (missing, extra) {
                 (Some(at), _) => format!("x = {} is a solution, but it is missing", at.display()),
                 (None, Some(at)) => format!("x = {} is not a solution", at.display()),
@@ -3035,6 +3038,12 @@ impl App {
                             at.display(),
                             actual.display(),
                             claimed.display()
+                        ),
+                        DerivativeEvidence::MixedTrigValue { at, actual, claimed } => format!(
+                            "at x = {}, the derivative of the claimed antiderivative is {}, not {}",
+                            at.display(),
+                            actual,
+                            claimed
                         ),
                         DerivativeEvidence::Symbolic { expected, claimed } => format!(
                             "the exact derivative of the claimed antiderivative is {expected}, not {claimed}"
@@ -3265,6 +3274,12 @@ impl App {
                         "the claimed side is undefined at x = {}, where the original function is differentiable",
                         at.display()
                     ),
+                    DerivativeEvidence::MixedTrigValue { at, actual, claimed } => format!(
+                        "at x = {}, the derivative is {}, not {}",
+                        at.display(),
+                        actual,
+                        claimed
+                    ),
                     DerivativeEvidence::Symbolic { expected, claimed } => format!(
                         "the exact derivative is {expected}, not {claimed}"
                     ),
@@ -3303,6 +3318,10 @@ impl App {
             LineState::Trig { proof } => match proof {
                 TrigProof::Value(value) => (
                     format!("The trigonometric value is exact: {}.", value.display()),
+                    None,
+                ),
+                TrigProof::Angle(angle) => (
+                    format!("The trigonometric value is exact: {}.", angle.display()),
                     None,
                 ),
                 TrigProof::Identity { exclusions: false } => {
