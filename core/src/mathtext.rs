@@ -1537,6 +1537,51 @@ mod tests {
         assert_eq!(chars(&lay("e^(2x)")), "e2x");
     }
 
+    /// F1 witness: in `((x)/(2))^(2)` the power rides on the whole
+    /// fraction (after it, raised), not on the denominator inside the
+    /// bar, matching the checker's grouping of the same spelling.
+    #[test]
+    fn fraction_shapes_keep_their_grouping() {
+        let l = lay("((x)/(2))^(2)");
+        assert_eq!(l.rules.len(), 1, "one fraction bar: {l:?}");
+        let bar = &l.rules[0];
+        let base_y = 0.0;
+        let den = l
+            .glyphs
+            .iter()
+            .find(|g| g.ch == '2' && g.y > bar.y1 && g.x >= bar.x1 && g.x < bar.x2)
+            .unwrap_or_else(|| panic!("denominator 2 under the bar: {:?}", l.glyphs));
+        let _ = den;
+        let raised = l
+            .glyphs
+            .iter()
+            .find(|g| g.ch == '2' && g.y < base_y - 0.1 && g.x >= bar.x2)
+            .unwrap_or_else(|| panic!("power 2 raised after the fraction: {:?}", l.glyphs));
+        assert!(raised.scale < 1.0, "the power is a script: {raised:?}");
+        // And the plain spelling still powers the denominator factor,
+        // exactly as the checker reads `(x)/(2)^(2)`.
+        let l = lay("(x)/(2)^(2)");
+        assert_eq!(l.rules.len(), 1);
+        let bar = &l.rules[0];
+        assert!(
+            l.glyphs.iter().filter(|g| g.ch == '2').all(|g| g.y > bar.y1),
+            "both 2s stay under the bar in the ungrouped spelling: {:?}",
+            l.glyphs
+        );
+        // A fraction subscript sits under the base, bar and all.
+        let l = lay("x_{(1)/(2)}");
+        assert_eq!(l.rules.len(), 1, "the subscript fraction bar: {l:?}");
+        let bar = &l.rules[0];
+        let one = glyph(&l, '1');
+        assert!(one.x > glyph(&l, 'x').x && one.x >= bar.x1 && one.x < bar.x2, "1 in the subscript numerator: {one:?}");
+        assert!(glyph(&l, '2').y > one.y, "2 below 1 in the subscript");
+        // A fraction lower bound of an integral sits under the sign as
+        // one bound, through the same parenthesized spelling.
+        let l = lay("int_((1)/(2))^1 x dx");
+        assert_eq!(l.rules.len(), 1, "the bound fraction bar: {l:?}");
+        assert!(chars(&l).contains('∫'), "{}", chars(&l));
+    }
+
     #[test]
     fn roots_carry_a_vinculum() {
         let l = lay("sqrt(x+1)");
@@ -1850,6 +1895,7 @@ mod tests {
             "x^-2",
             "x^(-2)",
             "(1/2)^2",
+            "((x)/(2))^(2)",
             "sin(x)/x",
             "cos(x)^2",
             "2^3 x",

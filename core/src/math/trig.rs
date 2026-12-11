@@ -15,14 +15,14 @@ pub(super) fn has_trig_word(text: &str) -> bool {
         })
 }
 
-/// Counts top-level additive terms that contain trig. This distinguishes a
+/// Counts top-level variable terms that contain trig. This distinguishes a
 /// single quotient such as `sin(x)/cos(x)` from a sum such as
 /// `sin(x)^2 + cos(x)^2`, so a trig equation is not mistaken for an identity.
 pub(super) fn trig_top_terms(expr: &Expr) -> usize {
     match expr {
         Expr::Add(a, b) | Expr::Sub(a, b) => trig_top_terms(a) + trig_top_terms(b),
         Expr::Neg(inner) => trig_top_terms(inner),
-        _ if expr.contains_trig() => 1,
+        _ if expr.names_x() && expr.contains_trig() => 1,
         _ => 0,
     }
 }
@@ -391,12 +391,14 @@ impl RationalTrig {
             return Err(StepError::UnsupportedTrig);
         }
         if by == 0 {
+            // The constant 1 with the base's holes kept in both parts, so
+            // the value is 1 wherever the base is defined and nonzero.
             let denominator = self.numerator.mul(&self.denominator)?;
             if denominator.is_zero() {
                 return Err(StepError::Undefined);
             }
             return Ok(Self {
-                numerator: TrigPoly::one(),
+                numerator: denominator.clone(),
                 denominator,
             });
         }
@@ -409,8 +411,10 @@ impl RationalTrig {
         if self.numerator.is_zero() {
             return Err(StepError::Undefined);
         }
+        // The reciprocal quotient raised to `n`, with the base
+        // denominator kept in both parts so its holes stay holes.
         Ok(Self {
-            numerator: self.denominator.pow(n)?,
+            numerator: self.denominator.pow(n)?.mul(&self.denominator)?,
             denominator: self.numerator.pow(n)?.mul(&self.denominator)?,
         })
     }

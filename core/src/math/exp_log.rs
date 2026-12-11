@@ -615,7 +615,7 @@ impl Symbolic {
     }
 
     fn neg(&self) -> Result<Self, StepError> {
-        self.add(&Symbolic::empty(), true)
+        Symbolic::empty().add(self, true)
     }
 
     fn mul(&self, other: &Self) -> Result<Self, StepError> {
@@ -1261,12 +1261,16 @@ fn symbolic_from_expr(expr: &Expr) -> Result<Symbolic, StepError> {
 
 /// The written domain constraints: polynomial denominators that must be
 /// nonzero, log arguments that must be positive, and nonzero factors implied
-/// by those positivity constraints.
+/// by those positivity constraints. A denominator or a base of a
+/// nonpositive power that is not a polynomial is kept symbolically in
+/// `nonzero`, because symbolic cancellation must not erase its zeros
+/// (a factor such as `ln(x)` still vanishes at `x = 1`).
 #[derive(Clone, Debug, Default)]
 struct DomainSpec {
     divisions: Vec<Polynomial>,
     positive: Vec<RationalFunction>,
     implied_nonzero: Vec<Polynomial>,
+    nonzero: Vec<Symbolic>,
 }
 
 impl DomainSpec {
@@ -1286,6 +1290,15 @@ impl DomainSpec {
         for poly in &other.implied_nonzero {
             add_exclusion(&mut self.implied_nonzero, poly).map_err(StepError::Canon)?;
         }
+        for factor in &other.nonzero {
+            if !self
+                .nonzero
+                .iter()
+                .any(|seen| seen.equivalent(factor).is_ok_and(|same| same))
+            {
+                self.nonzero.push(factor.clone());
+            }
+        }
         Ok(())
     }
 
@@ -1301,6 +1314,26 @@ impl DomainSpec {
             return Err(StepError::Undefined);
         }
         add_exclusion(&mut self.implied_nonzero, poly).map_err(StepError::Canon)
+    }
+
+    /// Records a non-polynomial denominator or power base that must be
+    /// nonzero. A polynomial one is already a division recorded by the
+    /// caller. A factor the symbolic lane cannot read is left to that
+    /// lane's own refusal, which greys the claim before any verdict.
+    fn add_nonzero(&mut self, expr: &Expr) -> Result<(), StepError> {
+        if Polynomial::from_expr(expr).is_ok() {
+            return Ok(());
+        }
+        if let Ok(factor) = symbolic_from_expr(expr) {
+            if !self
+                .nonzero
+                .iter()
+                .any(|seen| seen.equivalent(&factor).is_ok_and(|same| same))
+            {
+                self.nonzero.push(factor);
+            }
+        }
+        Ok(())
     }
 
     fn add_positive(&mut self, function: RationalFunction) -> Result<(), StepError> {
@@ -1332,6 +1365,11 @@ impl DomainSpec {
                 return false;
             }
         }
+        for factor in &self.nonzero {
+            if factor_zero_or_undefined_at(factor, at) {
+                return false;
+            }
+        }
         true
     }
 
@@ -1352,6 +1390,13 @@ impl DomainSpec {
 
     fn domain(&self) -> DerivativeDomain {
         if !self.positive.is_empty() {
+            return DerivativeDomain::Unlisted;
+        }
+        if self
+            .nonzero
+            .iter()
+            .any(|factor| !symbolic_never_zero(factor))
+        {
             return DerivativeDomain::Unlisted;
         }
         let mut points = Vec::new();
@@ -1439,6 +1484,8 @@ fn domain_spec(expr: &Expr) -> Result<DomainSpec, StepError> {
             out.merge(&domain_spec(b)?)?;
             if let Ok(poly) = Polynomial::from_expr(b) {
                 out.add_division(&poly)?;
+            } else {
+                out.add_nonzero(b)?;
             }
         }
         Expr::Pow(base, by) => {
@@ -1446,6 +1493,8 @@ fn domain_spec(expr: &Expr) -> Result<DomainSpec, StepError> {
             if *by <= 0 {
                 if let Ok(poly) = Polynomial::from_expr(base) {
                     out.add_division(&poly)?;
+                } else {
+                    out.add_nonzero(base)?;
                 }
             }
         }
@@ -1534,6 +1583,143 @@ fn always_positive(function: &RationalFunction) -> bool {
             .numerator
             .real_roots()
             .is_ok_and(|roots| roots == 0)
+}
+
+/// Whether a symbolic factor can never be zero: one term with a nonzero
+/// constant coefficient, no variable logarithm, and no constant logarithm
+/// of 1. An exponential factor never vanishes.
+fn symbolic_never_zero(symbolic: &Symbolic) -> bool {
+    let [term] = symbolic.terms.as_slice() else {
+        return false;
+    };
+    if !term.coeff.numerator.is_constant()
+        || term.coeff.numerator.is_zero()
+        || !term.coeff.denominator.is_constant()
+    {
+        return false;
+    }
+    term.logs.iter().all(|(atom, power)| match atom {
+        LogAtom::Constant(key) => *power == 0 || key.value() != Rational::ONE,
+        LogAtom::Variable { .. } => false,
+    })
+}
+
+/// Whether a symbolic factor is provably zero or undefined at one rational
+/// point. Only exact facts count: an evaluated zero, a zero coefficient
+/// numerator or denominator, or a variable logarithm whose argument is
+/// exactly 1, nonpositive, or undefined there.
+fn factor_zero_or_undefined_at(symbolic: &Symbolic, at: Rational) -> bool {
+    if symbolic.eval(at) == Some(Rational::ZERO) {
+        return true;
+    }
+    let [term] = symbolic.terms.as_slice() else {
+        return false;
+    };
+    if term.coeff.numerator.evaluate(at) == Some(Rational::ZERO) {
+        return true;
+    }
+    if term.coeff.denominator.evaluate(at) == Some(Rational::ZERO) {
+        return true;
+    }
+    for (atom, power) in &term.logs {
+        if *power == 0 {
+            continue;
+        }
+        let LogAtom::Variable { num, den } = atom else {
+            continue;
+        };
+        let (Some(numerator), Some(denominator)) = (num.evaluate(at), den.evaluate(at)) else {
+            continue;
+        };
+        if denominator.is_zero() {
+            return true;
+        }
+        if let Some(argument) = numerator.over(denominator) {
+            if argument.numer() <= 0 || argument == Rational::ONE {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether every zero of a one-term symbolic factor is already excluded by
+/// the body's polynomial restrictions. A variable logarithm with a
+/// positive power vanishes exactly where its argument equals 1; a sum of
+/// terms is never covered this way.
+fn factor_covered_by_forbidden(
+    symbolic: &Symbolic,
+    forbidden: &[&Polynomial],
+) -> Result<bool, StepError> {
+    if symbolic_never_zero(symbolic) {
+        return Ok(true);
+    }
+    let [term] = symbolic.terms.as_slice() else {
+        return Ok(false);
+    };
+    if term.coeff.numerator.is_zero() {
+        return Ok(false);
+    }
+    if !covers_real_roots(&term.coeff.numerator, forbidden)? {
+        return Ok(false);
+    }
+    if !covers_real_roots(&term.coeff.denominator, forbidden)? {
+        return Ok(false);
+    }
+    for (atom, power) in &term.logs {
+        match atom {
+            LogAtom::Constant(key) => {
+                if *power != 0 && key.value() == Rational::ONE {
+                    return Ok(false);
+                }
+            }
+            LogAtom::Variable { num, den } => {
+                if *power < 0 {
+                    return Ok(false);
+                }
+                let difference = num.sub(den).map_err(StepError::Canon)?;
+                if !covers_real_roots(&difference, forbidden)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// A rational point where the body is defined but a claimed nonzero factor
+/// is provably zero or undefined. Candidates are the audit sample points
+/// plus the exact rational roots of the factor's coefficient and of each
+/// logarithm argument (equal to 1, zero, or undefined).
+fn factor_witness(body: &DomainSpec, factor: &Symbolic) -> Option<Rational> {
+    let mut candidates = domain_points();
+    if let [term] = factor.terms.as_slice() {
+        if let Ok(roots) = rational_roots(&term.coeff.numerator) {
+            candidates.extend(roots);
+        }
+        if let Ok(roots) = rational_roots(&term.coeff.denominator) {
+            candidates.extend(roots);
+        }
+        for (atom, _) in &term.logs {
+            let LogAtom::Variable { num, den } = atom else {
+                continue;
+            };
+            if let Ok(difference) = num.sub(den) {
+                if let Ok(roots) = rational_roots(&difference) {
+                    candidates.extend(roots);
+                }
+            }
+            if let Ok(roots) = rational_roots(num) {
+                candidates.extend(roots);
+            }
+            if let Ok(roots) = rational_roots(den) {
+                candidates.extend(roots);
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|at| body.defined_at(*at) && factor_zero_or_undefined_at(factor, *at))
 }
 
 struct DomainAudit {
@@ -1628,6 +1814,30 @@ fn check_claimed_domain(
                 },
                 Err(_) => unproven = true,
             }
+        }
+    }
+
+    // Non-polynomial denominators and bases of nonpositive powers keep
+    // their zeros even when the symbolic side cancels them away. A factor
+    // the body already excludes is covered; a factor with an exact rational
+    // witness is a missing domain; anything else stays unproven.
+    for factor in &claimed.nonzero {
+        if body
+            .nonzero
+            .iter()
+            .any(|seen| seen.equivalent(factor).is_ok_and(|same| same))
+        {
+            continue;
+        }
+        if let Some(at) = factor_witness(body, factor) {
+            return Ok(DomainAudit {
+                witness: Some(at),
+                covered: false,
+            });
+        }
+        match factor_covered_by_forbidden(factor, &body.forbidden()) {
+            Ok(true) => {}
+            _ => unproven = true,
         }
     }
 

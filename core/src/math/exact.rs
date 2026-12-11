@@ -271,7 +271,7 @@ pub enum Expr {
 
 impl Expr {
     /// The exact value, when there is no variable. None on overflow or
-    /// division by zero; this is evaluation, not solving. Trig values are
+    /// undefined arithmetic; this is evaluation, not solving. Trig values are
     /// evaluated by the trig lane, not this generic rational evaluator.
     pub fn constant(&self) -> Option<Rational> {
         match self {
@@ -282,7 +282,7 @@ impl Expr {
             Expr::Sub(a, b) => a.constant()?.minus(b.constant()?),
             Expr::Mul(a, b) => a.constant()?.times(b.constant()?),
             Expr::Div(a, b) => a.constant()?.over(b.constant()?),
-            Expr::Pow(a, by) => a.constant()?.pow(*by),
+            Expr::Pow(a, by) => rational_power(a.constant()?, Rational::from_int(i128::from(*by))),
             Expr::Exp(a, b) => rational_power(a.constant()?, b.constant()?),
             Expr::Sqrt(a) => a.constant()?.exact_sqrt(),
             Expr::Log { base, arg } => exact_log(base.constant()?, arg.constant()?),
@@ -872,6 +872,9 @@ pub(super) fn special_sin_cos(turns: Rational) -> Option<(Algebraic, Algebraic)>
 /// An exact power at a rational exponent, or None when the result is not
 /// rational. Negative bases are only allowed under an odd root.
 pub(super) fn rational_power(base: Rational, exponent: Rational) -> Option<Rational> {
+    if base == Rational::ZERO && exponent == Rational::ZERO {
+        return None;
+    }
     let by = exponent.numer();
     let by = i32::try_from(by).ok()?;
     if exponent.denom() == 1 {

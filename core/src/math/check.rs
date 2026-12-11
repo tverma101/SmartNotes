@@ -339,6 +339,13 @@ fn check_relations(previous: &str, current: &str) -> Result<Step, StepError> {
         }
         return crate::numeric::check(previous, current);
     }
+    // A constant log or radical equation can reduce to all real solutions.
+    // Comparing it to a variable equation would report a spurious lost root.
+    if (previous.contains('x') && constant_special_equality(current))
+        || (current.contains('x') && constant_special_equality(previous))
+    {
+        return Err(StepError::NumericForm);
+    }
     match (
         parse_relation_line(previous)?,
         parse_relation_line(current)?,
@@ -367,4 +374,16 @@ fn check_relations(previous: &str, current: &str) -> Result<Step, StepError> {
         }
         _ => Err(StepError::MixedRelations),
     }
+}
+
+fn constant_special_equality(input: &str) -> bool {
+    let Some((left, right)) = split_exact_equality(input) else {
+        return false;
+    };
+    let (Ok(left), Ok(right)) = (parse(left), parse(right)) else {
+        return false;
+    };
+    (left.has_special() || right.has_special())
+        && left.constant().is_some()
+        && right.constant().is_some()
 }

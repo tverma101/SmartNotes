@@ -530,6 +530,23 @@ fn exact_numeric_rewrites_compare_values() {
 }
 
 #[test]
+fn algebra_does_not_compare_roots_against_a_constant_log_or_radical_fact() {
+    for (equation, fact) in [
+        ("2x = 8", "log_2(8) = 3"),
+        ("log_2(x) = 3", "log_2(8) = 3"),
+        ("x = 4", "sqrt(4) = 2"),
+        ("sqrt(x) = 3", "sqrt(9) = 3"),
+    ] {
+        for (previous, current) in [(equation, fact), (fact, equation)] {
+            assert_eq!(
+                check_step(previous, current),
+                Step::Unsupported(StepError::NumericForm)
+            );
+        }
+    }
+}
+
+#[test]
 fn rounded_numeric_claims_need_explicit_precision() {
     assert_eq!(check_step("1/3 ≈ 0.333", "1/3 ≈ 0.333"), Step::Right);
     assert_eq!(check_step("1/8 ≈ 0.13", "1/8 ≈ 0.13"), Step::Right);
@@ -1407,6 +1424,19 @@ fn unsupported_limit_shapes_stay_grey() {
 }
 
 #[test]
+fn a_zero_to_zero_power_cannot_give_a_limit_point_or_value() {
+    for line in [
+        "lim_{x->1} (x+1) = 0^0+1",
+        "lim_{x->1} (x+1) = 0^0",
+        "lim_{x->1} (x+1) = 0^(1-1)+1",
+    ] {
+        assert_eq!(limit_claim(line), Err(StepError::LimitValue), "{line}");
+    }
+    assert_eq!(limit_claim("lim_{x->0^0} x = 1"), Err(StepError::LimitPoint));
+    assert_eq!(check_step("", "lim_{x->2^0} x = 1"), Step::Right);
+}
+
+#[test]
 fn limit_claims_do_not_share_a_lane_with_algebra() {
     assert_eq!(check_step("2x+6=14", "lim_{x->1} (x+1) = 2"), Step::Right);
     assert_eq!(
@@ -1631,6 +1661,68 @@ fn wrong_trig_derivatives_report_exact_angle_and_domain_evidence() {
         }) => assert_eq!(at.turns(), Rational::ZERO),
         other => panic!("expected a cancellation-domain witness: {other:?}"),
     }
+}
+
+#[test]
+fn trig_zero_and_negative_powers_keep_their_value() {
+    // A zeroth power is the constant 1 wherever its base is defined and
+    // nonzero, and a negative power of a quotient is the reciprocal
+    // quotient, not that quotient with a factor dropped.
+    for line in [
+        "d/dx (sin(x)^0) = 0",
+        "d/dx ((sin(x)/cos(x))^0) = 0",
+        "d/dx ((sin(x)/cos(x))^-1) = -1/sin(x)^2",
+        "d/dx ((sin(x)/cos(x))^-2) = -2cos(x)/sin(x)^3",
+        "d/dx (sin(x)^-1) = -cos(x)/sin(x)^2",
+    ] {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right {
+                domain: DerivativeDomain::Unlisted
+            }),
+            "{line}"
+        );
+    }
+    // At the witness angle `pi/6`, `-cos(x)/sin(x)^2` is `-2√3`.
+    let minus_two_sqrt3 = Algebraic::sqrt_rational(Rational::from_int(3))
+        .unwrap()
+        .mul(Algebraic::from_rat(Rational::from_int(-2)))
+        .unwrap();
+    // The derivative of `1/sin(x)`, which a zeroth power is not.
+    match derivative_claim("d/dx (sin(x)^0) = -cos(x)/sin(x)^2") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::new(1, 6).unwrap());
+            assert_eq!(*actual, Algebraic::ZERO);
+            assert_eq!(*claimed, minus_two_sqrt3);
+        }
+        other => panic!("expected the constant derivative: {other:?}"),
+    }
+    // The derivative of `1/sin(x)`, which `(sin(x)/cos(x))^-1` is not.
+    match derivative_claim("d/dx ((sin(x)/cos(x))^-1) = -cos(x)/sin(x)^2") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::new(1, 6).unwrap());
+            assert_eq!(*actual, Algebraic::from_rat(Rational::from_int(-4)));
+            assert_eq!(*claimed, minus_two_sqrt3);
+        }
+        other => panic!("expected the reciprocal-quotient derivative: {other:?}"),
+    }
+    // An identically zero base raised to the zeroth power is undefined,
+    // so the line stays grey rather than green or red.
+    assert!(derivative_claim("d/dx ((sin(x)-sin(x))^0) = 0").is_err());
 }
 
 #[test]
@@ -1868,6 +1960,40 @@ fn wrong_mixed_trig_derivatives_report_exact_evidence_or_stay_grey() {
         derivative_claim("d/dx (sin(x°)) = cos(x°)"),
         Err(StepError::UnsupportedDerivative)
     );
+}
+
+#[test]
+fn mixed_zero_powers_are_constant_on_their_written_domain() {
+    assert_eq!(
+        derivative_claim("d/dx (x*sin(x)^0) = 1"),
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::Unlisted
+        })
+    );
+    // A base that is identically 1 has no written holes to preserve.
+    assert_eq!(
+        derivative_claim("d/dx (x*(sin(x)^2+cos(x)^2)^0) = 1"),
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::AllReals
+        })
+    );
+    // A negative power of a quotient next to a bare `x` is the reciprocal
+    // quotient, differentiated as such.
+    assert_eq!(
+        derivative_claim("d/dx ((sin(x)/cos(x))^-1 + x) = 1 - 1/sin(x)^2"),
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::Unlisted
+        })
+    );
+    // The derivative of `x/sin(x)`, which `x*sin(x)^0` is not.
+    assert!(matches!(
+        derivative_claim("d/dx (x*sin(x)^0) = (sin(x)-x*cos(x))/sin(x)^2"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::MixedTrigValue { .. }
+        })
+    ));
+    // An identically zero base raised to the zeroth power is undefined.
+    assert!(derivative_claim("d/dx (x*(sin(x)-sin(x))^0) = 1").is_err());
 }
 
 #[test]
@@ -2762,6 +2888,17 @@ fn trig_equations_and_unsupported_forms_stay_grey() {
     assert_eq!(trig_claim("sin(x) = 1/2"), Err(StepError::TrigEquation));
     assert_eq!(trig_claim("tan(x) = 1"), Err(StepError::TrigEquation));
     assert_eq!(trig_claim("sin(x)^2 = 1/2"), Err(StepError::TrigEquation));
+    for claim in [
+        "sin(x) = sin(pi/6)",
+        "cos(pi/3) = sin(x)",
+        "cos(x) = sin(pi/2)",
+    ] {
+        assert_eq!(trig_claim(claim), Err(StepError::TrigEquation), "{claim}");
+    }
+    assert!(matches!(
+        trig_claim("sin(x)^2 + cos(x)^2 = sin(pi/6)"),
+        Ok(TrigCheck::Wrong { .. })
+    ));
     assert_eq!(
         trig_claim("sin(x^2) = cos(x^2)"),
         Err(StepError::UnsupportedTrig)
@@ -2807,6 +2944,18 @@ fn trig_claims_do_not_share_a_lane_with_algebra_limits_or_derivatives() {
         check_step("d/dx (sin(x)) = cos(x)", "sin(pi/6) = 1/2"),
         Step::Unsupported(StepError::MixedForms)
     );
+}
+
+#[test]
+fn exponential_and_logarithmic_derivatives_keep_unary_negation() {
+    for (right, wrong) in [
+        ("d/dx (-e^x) = -e^x", "d/dx (-e^x) = e^x"),
+        ("d/dx (-ln(x)) = -1/x", "d/dx (-ln(x)) = 1/x"),
+        ("d/dx (-(e^x-x)) = 1-e^x", "d/dx (-(e^x-x)) = e^x-1"),
+    ] {
+        assert_eq!(check_step("", right), Step::Right, "{right}");
+        assert!(matches!(check_step("", wrong), Step::Wrong { .. }), "{wrong}");
+    }
 }
 
 #[test]
@@ -2968,6 +3117,60 @@ fn exponential_and_logarithmic_derivatives_are_exact_or_refused() {
 }
 
 #[test]
+fn exp_log_derivative_domains_are_checked_before_cancellation() {
+    // Denominators that can never vanish, and a zeroth power on the body
+    // side, keep their green verdicts.
+    for line in [
+        "d/dx (ln(x)) = 1/x",
+        "d/dx (ln(x)) = 1/x + 0/(x^2+1)",
+        "d/dx (ln(x)) = e^x/(x*e^x)",
+        "d/dx ((ln(x))^0) = 0",
+    ] {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right {
+                domain: DerivativeDomain::Unlisted
+            }),
+            "{line}"
+        );
+    }
+    // Each written side simplifies symbolically to `1/x`, but it is
+    // undefined at `x = 1`, where `ln(x)` and its derivative are defined:
+    // `ln(1) = 0` in a denominator, a zero numerator, and a zeroth power
+    // of zero are all disallowed there.
+    for line in [
+        "d/dx (ln(x)) = ln(x)/(x*ln(x))",
+        "d/dx (ln(x)) = 1/x + 0/ln(x)",
+        "d/dx (ln(x)) = (ln(x))^0/x",
+        "d/dx (ln(x)) = 1/x + 0/(x*ln(x))",
+    ] {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::Domain {
+                    at: Rational::ONE
+                }
+            }),
+            "{line}"
+        );
+    }
+    // The zero of `1 + ln(x)` is at `x = 1/e`, which no rational point
+    // can name, so the narrower written domain cannot be proven or
+    // refuted exactly and the line stays grey.
+    assert_eq!(
+        derivative_claim("d/dx (ln(x)) = (1+ln(x))^0/x"),
+        Err(StepError::UnprovenExpLogDomain)
+    );
+    // A nested denominator vanishing only at `√2` is likewise grey: the
+    // written side is undefined there while `ln(x)` is defined, but no
+    // rational point can witness it.
+    assert_eq!(
+        derivative_claim("d/dx (ln(x)) = 1/x + 0/(e^x/(x^2-2))"),
+        Err(StepError::UnprovenExpLogDomain)
+    );
+}
+
+#[test]
 fn exact_unit_conversions_are_checked_and_unsupported_units_stay_grey() {
     let right = |line: &str| {
         assert_eq!(unit_claim(line), Ok(UnitCheck::Right), "{line}");
@@ -3058,6 +3261,9 @@ fn givens_check_values_compositions_and_keep_grey_cases_grey() {
     assert_eq!(scope.check("f(2) = 5"), Ok(Step::Right));
     assert_eq!(scope.check("f(g(2)) = 10"), Ok(Step::Right));
     assert_eq!(scope.check("f(g(x)) = x^2 + 2x + 2"), Ok(Step::Right));
+    assert_eq!(scope.check("f(f(2)) = 26"), Ok(Step::Right));
+    assert_eq!(scope.check("f(f(x)) = (x^2 + 1)^2 + 1"), Ok(Step::Right));
+    assert!(matches!(scope.check("f(f(2)) = 25"), Ok(Step::Wrong { .. })));
     assert_eq!(scope.check("r(2) = 1/2"), Ok(Step::Right));
     assert!(matches!(
         scope.check("f(g(x)) = x^2 + 1"),
@@ -3812,6 +4018,32 @@ fn antiderivatives_are_checked_by_exact_differentiation() {
         integral_claim("int 0 dx = 5"),
         Ok(IntegralCheck::Antiderivative { family: false, .. })
     ));
+    // An explicit `+ C` over a partial, disconnected or unlisted domain is
+    // an overbroad family claim and stays grey: `ln(x)` for `1/x` is proven
+    // only where `x > 0`, and `-1/x` for `1/x^2` lives on two intervals with
+    // independent constants. The same primitives without `+ C` stay green
+    // above, on their written domain.
+    for line in [
+        "int 1/x dx = ln(x) + C",
+        "int 1/x dx = ln(x) + c",
+        "int 1/(x+1) dx = ln(x+1) + C",
+        "int 2/x dx = 2ln(x) + C",
+        "int 1/x^2 dx = -1/x + C",
+        "int sec(x)^2 dx = tan(x) + C",
+    ] {
+        assert_eq!(
+            integral_claim(line),
+            Err(StepError::UnsupportedIntegral),
+            "{line}"
+        );
+    }
+    // A wrong primitive is still red when it carries the `+ C`.
+    assert!(matches!(
+        integral_claim("int 1/x dx = x + C"),
+        Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::Antiderivative(_)
+        })
+    ));
     // A constant that is not a trailing `+ C` is not silently dropped.
     assert_eq!(
         integral_claim("int x^2 dx = x^3/3 + C + 1"),
@@ -3956,6 +4188,74 @@ fn definite_integrals_use_an_exact_primitive_and_endpoints() {
         assert_eq!(
             integral_claim(line),
             Err(StepError::UnsupportedIntegral),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn attached_definite_bounds_are_not_antiderivatives() {
+    // Immediate numeric bounds are a definite integral, never the zero
+    // integrand `0^1 x^2`: the audited `= 5` claim is red with the exact
+    // value, and the true value is green.
+    for line in [
+        "∫0^1 x^2 dx = 1/3",
+        "∫-1^1 x^3 dx = 0",
+        "∫1/2^3/2 x dx = 1",
+        "int0^1 x^2 dx = 1/3",
+    ] {
+        assert!(is_integral_claim(line), "{line}");
+        assert_eq!(integral_claim(line), Ok(IntegralCheck::Definite), "{line}");
+    }
+    for line in ["∫0^1 x^2 dx = 5", "int0^1 x^2 dx = 5"] {
+        assert_eq!(
+            integral_claim(line),
+            Ok(IntegralCheck::Wrong {
+                evidence: IntegralEvidence::Value {
+                    actual: Rational::new(1, 3).unwrap(),
+                    claimed: Rational::from_int(5),
+                }
+            }),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        check_step("∫0^1 x^2 dx = 5", "∫0^1 x^2 dx = 5"),
+        Step::Wrong {
+            counterexample: Counterexample::integral(IntegralEvidence::Value {
+                actual: Rational::new(1, 3).unwrap(),
+                claimed: Rational::from_int(5),
+            })
+        }
+    );
+    assert_eq!(
+        check_step("∫0^1 x^2 dx = 1/3", "∫0^1 x^2 dx = 1/3"),
+        Step::Right
+    );
+    // Ambiguous attached bounds stay grey instead of falling through to the
+    // antiderivative lane: a glued integrand, a second `^`, a non-numeric
+    // bound, or bounds with no integrand.
+    for line in [
+        "∫0^1x^2 dx = 5",
+        "∫0^1^2 x^2 dx = 1/3",
+        "∫0^pi x dx = 0",
+        "∫0^1 dx = 5",
+    ] {
+        assert_eq!(integral_claim(line), Err(StepError::IntegralForm), "{line}");
+    }
+    // Ordinary antiderivatives whose integrand starts with a number or a
+    // power are unaffected.
+    for line in [
+        "∫x^2 dx = x^3/3",
+        "∫2x^2 dx = 2x^3/3",
+        "∫2x dx = x^2",
+        "∫(x+1)^2 dx = (x+1)^3/3",
+    ] {
+        assert!(
+            matches!(
+                integral_claim(line),
+                Ok(IntegralCheck::Antiderivative { family: false, .. })
+            ),
             "{line}"
         );
     }
