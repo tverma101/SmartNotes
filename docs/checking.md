@@ -347,19 +347,33 @@ non-rational claimed value stays grey. A series sum is
 or `diverges`. Provable verdicts come from that geometric family, the p-series
 `1/n^p` with integer `p >= 1` (convergent for `p > 1`, divergent for `p = 1`),
 the canonical alternating p-series `(-1)^(n+1)/n^p` or `(-1)^n/n^p`
-(conditionally convergent for `p = 1`, absolutely convergent for `p > 1`), or
-the term test, which can prove only divergence from an exact
-nonzero or infinite limit. A sequence claim is `sequence f converges to value`,
-`sequence f converges` or `sequence f diverges`, using the exact rational or
-geometric limit. A valid convergence proof never supplies a guessed sum: when
-convergence is proven but the exact sum is not representable, as for `1/n^2`
-or the alternating `1/n`, the line stays grey. Partial sums are never evidence.
-Shifted denominators such as `1/(n+1)^2`, comparison, integral and ratio tests,
-general rational terms with a zero term limit, unknown closed forms, and
-irrational or unrepresentable values stay grey. A finite hole at an index at
-or after the start makes the written series undefined and grey rather than
-silently judged on its tail. These claims are self-contained and no line is
-judged by two lanes.
+(conditionally convergent for `p = 1`, absolutely convergent for `p > 1`),
+the exact ratio test, or the term test, which can prove only divergence from
+an exact nonzero or infinite limit. The ratio test covers a rational function
+times a geometric factor with a rational ratio, such as `n^2/2^n` or
+`2^n/n`: the shifted ratio `a_{n+1}/a_n` is formed by exact polynomial
+shifting and its limit at infinity is taken exactly, so below 1 proves
+absolute convergence and above 1 proves divergence. A ratio limit of exactly
+1 proves nothing and stays grey unless another rule above proves the verdict,
+so a shifted p-series such as `1/(n+1)^2` stays grey. The telescoping family
+`c/((n+d)(n+d+k))` for an exact rational shift `d` and a positive integer
+step `k` at most 16 is proven by exact partial-sum algebra: with
+`G(n) = (c/k)(1/(n+d) + ... + 1/(n+d+k-1))` the identity
+`a_n = G(n) - G(n+1)` is verified exactly, the endpoint limit of `G` is 0,
+and the sum is `G(a)`, as in `sum_{n=1}^inf 1/(n(n+1)) = 1`. A sequence claim
+is `sequence f converges to value`, `sequence f converges` or
+`sequence f diverges`, using the exact rational or geometric limit. A valid
+convergence proof never supplies a guessed sum: when convergence is proven
+but the exact sum is not representable, as for `1/n^2`, `n^2/2^n` or the
+alternating `1/n`, the line stays grey. Partial sums are never evidence.
+Within the supported rational-times-geometric family a root test adds no
+coverage: the `n`-th root of an eventually nonzero rational factor tends to
+1, so the exact root limit is the same geometric magnitude. Comparison,
+integral and other root tests, general rational terms with a zero term
+limit, unknown closed forms, and irrational or unrepresentable values stay
+grey. A finite hole at an index at or after the start makes the
+written series undefined and grey rather than silently judged on its tail.
+These claims are self-contained and no line is judged by two lanes.
 
 Exact Taylor and power-series checking covers finite Taylor/Maclaurin
 polynomials and a bounded set of power series. A Taylor claim is
@@ -369,26 +383,34 @@ degree an integer from 0 through 12, and every coefficient is computed from
 the exact derivatives of the written function, never from a sampled value.
 Supported functions are polynomials and rational functions at a rational
 center where they are defined, and the documented Maclaurin families `e^x`,
-`sin(x)`, `cos(x)` and `ln(1+x)` at center 0. The claimed polynomial is
+`sin(x)`, `cos(x)`, `ln(1+x)`, `1/(1-x)` and `1/(1+x)` at center 0, each also
+at an affine-scaled argument with a nonzero exact rational scale: `e^(2x)`,
+`sin(2x)`, `cos(x/2)`, `ln(1+2x)` and `1/(1-2x)` scale the power-`p`
+coefficient by the scale's `p`-th power exactly, so
+`maclaurin sin(2x) degree 3 = 2x - 4x^3/3` is proven. The claimed polynomial is
 expanded and compared coefficient by coefficient; a wrong coefficient, an
 omitted factorial or a changed center is red with the exact coefficient. A
 Taylor line asserts only the finite polynomial, not equality with the original
 function; an equality-with-function, remainder or error-bound claim stays
 grey. A nonzero center for an exponential, trigonometric or logarithmic family
-would need an exact transcendental value, so it stays grey, as do unsupported
-functions, irrational centers and undefined centers.
+would need an exact transcendental value, so it stays grey, as do a shifted
+argument such as `sin(2x+1)`, an unsupported function, an irrational center
+and an undefined center.
 
 A power-series radius is written `power series for f(x) has radius R`.
-Supported radii are exact: a polynomial or `e^x`, `sin(x)` or `cos(x)` has
-infinite radius, while `ln(1+x)`, `1/(1-x)` and `1/(1+x)` have radius 1. The
-radius is checked separately from endpoint behavior. An endpoint is written
+Supported radii are exact: a polynomial or `e^(ax)`, `sin(ax)` or `cos(ax)`
+has infinite radius for any nonzero rational scale `a`, while `ln(1+ax)`,
+`1/(1-ax)` and `1/(1+ax)` have radius `1/|a|`, so
+`power series for ln(1+2x) has radius 1/2` is proven. The radius is checked
+separately from endpoint behavior. An endpoint is written
 `power series for f(x) converges at x = a`, `converges absolutely`,
 `converges conditionally` or `diverges at x = a`, and is judged only at the
-finite boundary (`x = 1` or `x = -1` here). For `ln(1+x)`, `x = 1` is
-conditionally convergent and `x = -1` is divergent; the geometric series
-diverge at both endpoints. An entire series has no finite endpoint, so such a
-claim is grey. Unknown radii, endpoints or functions stay grey; no decimal is
-substituted for an exact radius or endpoint.
+finite boundary (`x = 1/a` or `x = -1/a` for a scaled family, `x = 1` or
+`x = -1` at unit scale). For `ln(1+ax)`, `x = 1/a` is conditionally convergent
+and `x = -1/a` is divergent; the geometric series diverge at both endpoints.
+An entire series has no finite endpoint, so such a claim is grey. Unknown
+radii, endpoints or functions stay grey; no decimal is substituted for an
+exact radius or endpoint.
 
 Exact trigonometric checking covers values and identities of `sin`, `cos`,
 `tan`, `sec`, `csc` and `cot`. A value claim such as `sin(pi/6) = 1/2` is
@@ -755,6 +777,11 @@ is unchanged.
 | `d/dx (tan(x)) = sec(x)^2` | Green, with the unlisted tangent domain |
 | `d/dx (sin(2x)) = cos(2x)` | Red: chain factor is `2`, proven at `x = 0` |
 | `d/dx (sin(x)) = cos(x) + 0/sin(x)` | Red: the claimed side is undefined at `x = 0` |
+| `sum_{n=1}^inf n^2/2^n converges` | Green: exact ratio limit `1/2`, no sum claimed |
+| `sum_{n=1}^inf 2^n/n converges` | Red: exact ratio limit `2` proves divergence |
+| `sum_{n=1}^inf 1/(n(n+1)) = 1` | Green: exact telescoping partial sums |
+| `maclaurin sin(2x) degree 3 = 2x - 4x^3/3` | Green: scaled coefficients are exact |
+| `power series for ln(1+2x) has radius 1/2` | Green: the radius scales by `1/2` |
 | A low-confidence reading of a correct line | Grey |
 | The first line of a derivation | Grey context, not green |
 
