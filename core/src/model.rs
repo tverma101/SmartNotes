@@ -370,6 +370,9 @@ impl Note {
                         | LineState::Trig { .. }
                         | LineState::Unit
                         | LineState::Application
+                        | LineState::Integral { .. }
+                        | LineState::Definite
+                        | LineState::Area
                         | LineState::Given => State::Right,
                         LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
                         LineState::Premise | LineState::Unsupported(_) => State::Unread,

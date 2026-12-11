@@ -3,7 +3,7 @@ use crate::check::{check, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::{
     is_application_claim, is_bounded_trig_equation, is_derivative, is_equation, is_given_claim,
-    is_identity, is_relation, is_trig_claim, GivenScope, Rational, Step,
+    is_identity, is_integral_claim, is_relation, is_trig_claim, GivenScope, Rational, Step,
 };
 use crate::model::{List, Look, Side};
 
@@ -153,6 +153,7 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
             || crate::math::is_limit(paras[at])
             || is_derivative(paras[at])
             || is_application_claim(paras[at])
+            || is_integral_claim(paras[at])
             || is_trig_claim(paras[at])
             || is_bounded_trig_equation(paras[at])
         {

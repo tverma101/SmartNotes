@@ -224,6 +224,32 @@ pub enum ApplicationCheck {
     Wrong { evidence: ApplicationEvidence },
 }
 
+/// Exact evidence that an antiderivative, definite integral or area claim is
+/// false. Antiderivative evidence is the derivative lane's exact mismatch;
+/// definite values are exact rationals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IntegralEvidence {
+    /// The claimed primitive's exact derivative differs from the integrand.
+    Antiderivative(DerivativeEvidence),
+    /// A signed definite integral has a different exact value.
+    Value { actual: Rational, claimed: Rational },
+    /// An area claim has a different exact positive area.
+    Area { actual: Rational, claimed: Rational },
+}
+
+/// The exact verdict for one integration claim. `family` records an explicit
+/// `+ C`: it is a claim about the whole family, not one chosen constant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IntegralCheck {
+    Antiderivative {
+        family: bool,
+        domain: DerivativeDomain,
+    },
+    Definite,
+    Area,
+    Wrong { evidence: IntegralEvidence },
+}
+
 /// Exact values that satisfy one line but not the other. A one-variable line
 /// names `x`; a linear system names every variable in sorted order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,6 +271,8 @@ pub struct Counterexample {
     pub(super) unit: Option<Box<UnitEvidence>>,
     /// Exact evidence for a false tangent, monotonic or extremum claim.
     pub(super) application: Option<Box<ApplicationEvidence>>,
+    /// Exact evidence for a false antiderivative, definite integral or area.
+    pub(super) integral: Option<Box<IntegralEvidence>>,
 }
 
 impl Counterexample {
@@ -259,6 +287,7 @@ impl Counterexample {
             trig: None,
             unit: None,
             application: None,
+            integral: None,
         }
     }
 
@@ -273,6 +302,7 @@ impl Counterexample {
             trig: None,
             unit: None,
             application: None,
+            integral: None,
         }
     }
 
@@ -288,6 +318,7 @@ impl Counterexample {
             trig: None,
             unit: None,
             application: None,
+            integral: None,
         }
     }
 
@@ -303,6 +334,7 @@ impl Counterexample {
             trig: None,
             unit: None,
             application: None,
+            integral: None,
         }
     }
 
@@ -318,6 +350,7 @@ impl Counterexample {
             trig: None,
             unit: None,
             application: None,
+            integral: None,
         }
     }
 
@@ -337,6 +370,7 @@ impl Counterexample {
             trig: None,
             unit: None,
             application: None,
+            integral: None,
         }
     }
 
@@ -352,6 +386,7 @@ impl Counterexample {
             trig: None,
             unit: None,
             application: None,
+            integral: None,
         }
     }
 
@@ -367,6 +402,7 @@ impl Counterexample {
             trig: Some(Box::new(evidence)),
             unit: None,
             application: None,
+            integral: None,
         }
     }
 
@@ -382,6 +418,7 @@ impl Counterexample {
             trig: None,
             unit: Some(Box::new(evidence)),
             application: None,
+            integral: None,
         }
     }
 
@@ -397,6 +434,23 @@ impl Counterexample {
             trig: None,
             unit: None,
             application: Some(Box::new(evidence)),
+            integral: None,
+        }
+    }
+
+    /// Exact evidence for a false antiderivative, definite integral or area.
+    pub fn integral(evidence: IntegralEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+            trig: None,
+            unit: None,
+            application: None,
+            integral: Some(Box::new(evidence)),
         }
     }
 
@@ -448,6 +502,11 @@ impl Counterexample {
     /// Exact evidence for a false tangent, monotonic or extremum claim.
     pub fn application_evidence(&self) -> Option<&ApplicationEvidence> {
         self.application.as_deref()
+    }
+
+    /// The exact evidence for a false integral claim.
+    pub fn integral_evidence(&self) -> Option<&IntegralEvidence> {
+        self.integral.as_deref()
     }
 }
 
@@ -550,4 +609,13 @@ pub enum StepError {
     /// The function, interval or critical points are outside the exact forms
     /// this bounded calculus lane can represent.
     UnsupportedApplication,
+    /// Integral notation is incomplete or has an unsupported bound.
+    IntegralForm,
+    /// The integrand or claimed primitive is outside the exact supported forms.
+    UnsupportedIntegral,
+    /// The integrand is undefined inside the closed interval, so the
+    /// fundamental theorem cannot be applied to a proper integral.
+    ImproperIntegral,
+    /// An area claim needs a constant exact sign on the interval.
+    UnsupportedArea,
 }
