@@ -228,8 +228,10 @@ impl Parser {
     }
 
     /// An integer exponent stays polynomial; a written one with a variable
-    /// becomes `Exp`. Constant non-integer exponents keep being refused, as
-    /// they were before radicals and logarithms were added.
+    /// becomes `Exp`. A parenthesized constant exponent with denominator two
+    /// desugars through the principal square root; every other constant
+    /// non-integer exponent keeps being refused, as it was before radicals
+    /// and logarithms were added.
     pub(super) fn written_power(&mut self, base: Expr) -> Result<Expr, ParseError> {
         self.space();
         let start = self.at;
@@ -245,11 +247,14 @@ impl Parser {
                     Some('x' | '(') => self.primary()?,
                     _ => return Err(ParseError::NonIntegerPower),
                 };
-                if exponent.constant().is_some() {
-                    return Err(ParseError::NonIntegerPower);
-                }
                 self.bump()?;
-                Ok(Expr::Exp(Box::new(base), Box::new(exponent)))
+                match exponent.constant() {
+                    Some(value) if value.denom() == 1 || value.denom() == 2 => {
+                        half_power(base, value)
+                    }
+                    Some(_) => Err(ParseError::NonIntegerPower),
+                    None => Ok(Expr::Exp(Box::new(base), Box::new(exponent))),
+                }
             }
             Err(e) => Err(e),
         }
@@ -565,6 +570,43 @@ impl Parser {
         }
         i32::try_from(n).map_err(|_| ParseError::PowerTooLarge)
     }
+}
+
+/// Desugars a constant exponent with denominator one or two. An integer
+/// exponent stays an integer power with its usual domain; an odd half
+/// exponent is the matching integer power of the principal square root, so
+/// the written domain is exactly the square root's domain.
+pub(super) fn half_power(base: Expr, value: Rational) -> Result<Expr, ParseError> {
+    let (numer, denom) = (value.numer(), value.denom());
+    if denom == 1 {
+        let by = i32::try_from(numer).map_err(|_| ParseError::PowerTooLarge)?;
+        return Ok(Expr::Pow(Box::new(base), by));
+    }
+    let root = Expr::Sqrt(Box::new(base.clone()));
+    if numer == 1 {
+        return Ok(root);
+    }
+    if numer == -1 {
+        return Ok(Expr::Div(
+            Box::new(Expr::Number(Rational::ONE)),
+            Box::new(root),
+        ));
+    }
+    if numer > 1 {
+        let by = i32::try_from((numer - 1) / 2).map_err(|_| ParseError::PowerTooLarge)?;
+        return Ok(Expr::Mul(
+            Box::new(Expr::Pow(Box::new(base), by)),
+            Box::new(root),
+        ));
+    }
+    let by = i32::try_from((-numer - 1) / 2).map_err(|_| ParseError::PowerTooLarge)?;
+    Ok(Expr::Div(
+        Box::new(Expr::Number(Rational::ONE)),
+        Box::new(Expr::Mul(
+            Box::new(Expr::Pow(Box::new(base), by)),
+            Box::new(root),
+        )),
+    ))
 }
 
 pub(super) fn is_superscript(c: char) -> bool {

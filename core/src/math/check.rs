@@ -65,7 +65,9 @@ pub fn is_equation(input: &str) -> bool {
     };
     pieces.iter().all(|piece| {
         let ops = relation_ops(piece);
-        ops.len() == 1 && ops[0].2 == Op::Eq && operands(piece, &ops).is_ok()
+        !ops.is_empty()
+            && ops.iter().all(|(_, _, op)| *op == Op::Eq)
+            && operands(piece, &ops).is_ok()
     })
 }
 

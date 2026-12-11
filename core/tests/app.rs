@@ -569,6 +569,68 @@ fn typed_radical_and_exponential_lines_are_checked() {
 }
 
 #[test]
+fn typed_isolation_fraction_and_relation_lines_are_checked() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("sqrt(x)+1=2\nx=1\nx=2");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert_eq!(states[0], Some(LineState::Premise));
+    assert_eq!(states[1], Some(LineState::Proven));
+    assert_eq!(states[2], Some(LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(1)) }));
+    assert_eq!(
+        smartnotes::words::checks("2^x+1=9\nx=3\nx=4")[1],
+        Some(LineState::Proven)
+    );
+    assert_eq!(
+        smartnotes::words::checks("2^x+1=9\nx=3\nx=4")[2],
+        Some(LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(3)) })
+    );
+    assert_eq!(
+        smartnotes::words::checks("log_2(x+3)+log_2(x-1)=5\nx=5")[1],
+        Some(LineState::Proven)
+    );
+    assert_eq!(
+        smartnotes::words::checks("x^(1/2)=2\nx=4")[1],
+        Some(LineState::Proven)
+    );
+    assert_eq!(
+        smartnotes::words::checks("x!=2\nx<2 or x>2")[1],
+        Some(LineState::Proven)
+    );
+    assert_eq!(
+        smartnotes::words::checks("x=2=2\nx=2")[1],
+        Some(LineState::Proven)
+    );
+    assert_eq!(
+        smartnotes::words::checks("x<1 and x>0\n0<x<1")[1],
+        Some(LineState::Proven)
+    );
+    assert!(matches!(
+        smartnotes::words::checks("2^x+1=8\nx=2")[1],
+        Some(LineState::Unsupported(_))
+    ));
+    for wrong in [
+        "log_2(x+3)+log_2(x-1)=5\nx=4",
+        "x^(1/2)=2\nx=2",
+        "x!=2\nx<2",
+        "x=2=2\nx=3",
+        "x<1 and x>0\n0<x<2",
+    ] {
+        assert!(
+            matches!(
+                smartnotes::words::checks(wrong)[1],
+                Some(LineState::Wrong { .. })
+            ),
+            "{wrong}"
+        );
+    }
+}
+
+#[test]
 fn typed_linear_systems_are_checked_as_solution_sets() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
@@ -1006,7 +1068,13 @@ fn typed_series_are_checked_exactly() {
          sum_{n=1}^inf 1/n diverges\n\
          sum_{n=1}^inf (-1)^(n+1)/n converges conditionally\n\
          sum_{n=1}^inf 1/n^2 = 1\n\
-         sequence 1/n converges to 0",
+         sequence 1/n converges to 0\n\
+         sum_{n=1}^inf n^2/2^n converges\n\
+         sum_{n=1}^inf 2^n/n converges\n\
+         sum_{n=1}^inf 1/(n(n+1)) = 1\n\
+         sum_{n=1}^inf 1/(n(n+1)) = 3/2\n\
+         maclaurin sin(2x) degree 3 = 2x - 4x^3/3\n\
+         power series for ln(1+2x) has radius 1/2",
     );
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(2.0);
@@ -1056,6 +1124,52 @@ fn typed_series_are_checked_exactly() {
             },
         }),
         "the sequence limit is exact: {states:?}"
+    );
+    assert_eq!(
+        states[5],
+        Some(LineState::Series {
+            result: smartnotes::math::SeriesResult::Series {
+                verdict: smartnotes::math::SeriesVerdict::ConvergesAbsolutely,
+                sum: None,
+            },
+        }),
+        "the ratio test proves convergence without a sum: {states:?}"
+    );
+    assert!(
+        matches!(states[6], Some(LineState::Wrong { .. })),
+        "a convergence claim for a ratio-divergent series is red: {states:?}"
+    );
+    assert_eq!(
+        states[7],
+        Some(LineState::Series {
+            result: smartnotes::math::SeriesResult::Series {
+                verdict: smartnotes::math::SeriesVerdict::ConvergesAbsolutely,
+                sum: Some(Rational::ONE),
+            },
+        }),
+        "the telescoping sum is exact: {states:?}"
+    );
+    assert!(
+        matches!(states[8], Some(LineState::Wrong { .. })),
+        "a wrong telescoping value is red: {states:?}"
+    );
+    assert!(
+        matches!(
+            states[9],
+            Some(LineState::Series {
+                result: smartnotes::math::SeriesResult::Taylor { .. },
+            })
+        ),
+        "the scaled Maclaurin polynomial is exact: {states:?}"
+    );
+    assert_eq!(
+        states[10],
+        Some(LineState::Series {
+            result: smartnotes::math::SeriesResult::PowerSeriesRadius {
+                radius: smartnotes::math::RadiusValue::Finite(Rational::new(1, 2).unwrap()),
+            },
+        }),
+        "the scaled radius is exact: {states:?}"
     );
 }
 
