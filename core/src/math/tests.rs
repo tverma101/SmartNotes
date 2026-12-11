@@ -1319,6 +1319,258 @@ fn trig_values_and_identities_are_checked_exactly() {
 }
 
 #[test]
+fn bounded_trig_equations_compare_complete_finite_solution_sets() {
+    assert_eq!(
+        check_step(
+            "sin(x) = 1/2 for 0 <= x <= 2pi",
+            "x = pi/6 or x = 5pi/6"
+        ),
+        Step::Right
+    );
+    assert_eq!(
+        check_step(
+            "sin(x) = 1/2 for 0 <= x <= 2pi",
+            "x = pi/6"
+        ),
+        Step::Wrong {
+            counterexample: Counterexample::trig(TrigEvidence::Solutions {
+                missing: Some(TrigAngle {
+                    turns: Rational::new(5, 6).unwrap(),
+                    unit: AngleUnit::Radians,
+                }),
+                extra: None,
+            }),
+        }
+    );
+    assert_eq!(
+        check_step(
+            "sin(x) = 1/2 for 0 <= x <= 2pi",
+            "x = pi/6 or x = 5pi/6 or x = 7pi/6"
+        ),
+        Step::Wrong {
+            counterexample: Counterexample::trig(TrigEvidence::Solutions {
+                missing: None,
+                extra: Some(TrigAngle {
+                    turns: Rational::new(7, 6).unwrap(),
+                    unit: AngleUnit::Radians,
+                }),
+            }),
+        }
+    );
+    assert_eq!(
+        check_step(
+            "sin(x degrees) = 1/2 for 0° <= x <= 360°",
+            "x = 30° or x = 150°"
+        ),
+        Step::Right
+    );
+    assert_eq!(
+        check_step(
+            "sin(x) = 1/3 for 0 <= x <= 2pi",
+            "x = pi/6"
+        ),
+        Step::Unsupported(StepError::UnsupportedTrig)
+    );
+    assert_eq!(
+        check_step(
+            "sin(x) = 1/2 for 0° <= x <= 360°",
+            "x = pi/6 or x = 5pi/6"
+        ),
+        Step::Unsupported(StepError::UnsupportedTrig)
+    );
+}
+
+#[test]
+fn bounded_trig_solutions_cover_periods_endpoints_and_quadrants() {
+    assert_eq!(
+        check_step(
+            "cos(x) = 1/2 for 0 <= x <= 2pi",
+            "x = pi/3 or x = 5pi/3"
+        ),
+        Step::Right
+    );
+    assert_eq!(
+        check_step(
+            "sin(x) = -1/2 for 0 <= x <= 2pi",
+            "x = 7pi/6 or x = 11pi/6"
+        ),
+        Step::Right
+    );
+    assert_eq!(
+        check_step(
+            "tan(x) = 1 for 0 <= x < 2pi",
+            "x = pi/4 or x = 5pi/4"
+        ),
+        Step::Right
+    );
+    assert_eq!(
+        check_step(
+            "tan(x) = sqrt(3) for 0 <= x <= 2pi",
+            "x = pi/3 or x = 4pi/3"
+        ),
+        Step::Right
+    );
+    // tan has period pi, and its pole at pi/2 is not a solution.
+    assert_eq!(
+        check_step(
+            "tan(x) = 1 for 0 <= x <= pi",
+            "x = pi/4 or x = pi/2"
+        ),
+        Step::Wrong {
+            counterexample: Counterexample::trig(TrigEvidence::Solutions {
+                missing: None,
+                extra: Some(TrigAngle {
+                    turns: Rational::new(1, 2).unwrap(),
+                    unit: AngleUnit::Radians,
+                }),
+            }),
+        }
+    );
+    // Closed endpoints are part of the set; open endpoints are not.
+    assert_eq!(
+        check_step(
+            "sin(x) = 0 for 0 <= x <= 2pi",
+            "x = 0 or x = pi or x = 2pi"
+        ),
+        Step::Right
+    );
+    assert_eq!(
+        check_step(
+            "sin(x) = 0 for 0 < x < 2pi",
+            "x = 0 or x = pi or x = 2pi"
+        ),
+        Step::Wrong {
+            counterexample: Counterexample::trig(TrigEvidence::Solutions {
+                missing: None,
+                extra: Some(TrigAngle {
+                    turns: Rational::ZERO,
+                    unit: AngleUnit::Radians,
+                }),
+            }),
+        }
+    );
+    // A lost period is caught at the first angle the claim omitted.
+    assert_eq!(
+        check_step(
+            "sin(x) = 1/2 for 0 <= x <= 4pi",
+            "x = pi/6 or x = 5pi/6"
+        ),
+        Step::Wrong {
+            counterexample: Counterexample::trig(TrigEvidence::Solutions {
+                missing: Some(TrigAngle {
+                    turns: Rational::new(13, 6).unwrap(),
+                    unit: AngleUnit::Radians,
+                }),
+                extra: None,
+            }),
+        }
+    );
+    assert_eq!(
+        check_step(
+            "tan(x) = 1 for 0 <= x <= 4pi",
+            "x = pi/4 or x = 5pi/4"
+        ),
+        Step::Wrong {
+            counterexample: Counterexample::trig(TrigEvidence::Solutions {
+                missing: Some(TrigAngle {
+                    turns: Rational::new(9, 4).unwrap(),
+                    unit: AngleUnit::Radians,
+                }),
+                extra: None,
+            }),
+        }
+    );
+    // A solution outside the written interval is extra even when it solves
+    // the same equation on a wider interval.
+    assert_eq!(
+        check_step(
+            "sin(x) = 1/2 for 0 <= x <= pi",
+            "x = pi/6 or x = 5pi/6 or x = 13pi/6"
+        ),
+        Step::Wrong {
+            counterexample: Counterexample::trig(TrigEvidence::Solutions {
+                missing: None,
+                extra: Some(TrigAngle {
+                    turns: Rational::new(13, 6).unwrap(),
+                    unit: AngleUnit::Radians,
+                }),
+            }),
+        }
+    );
+    // Degree claims stay in degrees.
+    assert_eq!(
+        check_step(
+            "cos(x degrees) = 1/2 for 0° <= x <= 360°",
+            "x = 60° or x = 300°"
+        ),
+        Step::Right
+    );
+    // Repeating the same equation is its own premise, not a false step.
+    assert_eq!(
+        check_step(
+            "sin(x) = 1/2 for 0 <= x <= 2pi",
+            "sin(x) = 1/2 for 0 <= x <= 2pi"
+        ),
+        Step::Right
+    );
+}
+
+#[test]
+fn bounded_trig_solutions_keep_units_and_general_families_grey() {
+    for line in [
+        "sin(x) = 1/3 for 0 <= x <= 2pi",
+        "sin(2x) = 1/2 for 0 <= x <= 2pi",
+        "sec(x) = 2 for 0 <= x <= 2pi",
+        "sin(x) = 1/2 for 0 <= x <= 2",
+        "sin(x) = 1/2 for 0 <= x <= x",
+    ] {
+        assert_eq!(
+            check_step(line, "x = pi/6"),
+            Step::Unsupported(StepError::UnsupportedTrig),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        check_step("sin(x) = 1/2 for 2pi <= x <= 0", "x = pi/6"),
+        Step::Unsupported(StepError::TrigForm)
+    );
+    // An equation without an interval is still an unsolved trig equation.
+    assert_eq!(
+        check_step("sin(x) = 1/2", "sin(x) = 1/2"),
+        Step::Unsupported(StepError::TrigEquation)
+    );
+    // Mixed units are refused rather than converted silently.
+    for (equation, solution) in [
+        (
+            "sin(x) = 1/2 for 0° <= x <= 360°",
+            "x = 30° or x = 150°",
+        ),
+        (
+            "sin(x degrees) = 1/2 for 0 <= x <= 2pi",
+            "x = pi/6 or x = 5pi/6",
+        ),
+        (
+            "sin(x) = 1/2 for 0 <= x <= 2pi",
+            "x = 30° or x = 150°",
+        ),
+    ] {
+        assert_eq!(
+            check_step(equation, solution),
+            Step::Unsupported(StepError::UnsupportedTrig),
+            "{equation}"
+        );
+    }
+    // A general periodic family is not a represented finite set.
+    assert_eq!(
+        check_step(
+            "tan(x) = 1 for 0 <= x <= 2pi",
+            "x = pi/4 + kpi"
+        ),
+        Step::Unsupported(StepError::UnsupportedTrig)
+    );
+}
+
+#[test]
 fn exact_trig_values_cover_special_angles_and_both_units() {
     let half = Algebraic::from_rat(Rational::new(1, 2).unwrap());
     assert_eq!(right_value("sin(pi/6) = 1/2"), half);

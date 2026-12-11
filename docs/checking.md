@@ -13,9 +13,9 @@ expression values and special angles; `parser.rs` is the one grammar every
 lane shares; `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
-`rational_abs.rs`, `trig.rs`, `limit.rs`, `derivative.rs` and `units.rs` are the
-lane rules; `relation.rs` parses a written relation into an equation or
-inequality; `evidence.rs` holds the reported reasons;
+`rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
+`exp_log.rs` and `units.rs` are the lane rules; `relation.rs` parses a written
+relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
 gets its own module and a routing arm, not another block in an existing lane.
@@ -276,10 +276,37 @@ both sides are defined and differ (`sin(x)=cos(x)` is red at `x = 0`). A
 single trigonometric term equal to a constant, such as `sin(x) = 1/2` or
 `tan(x) = 1`, is an equation, not an identity claim, and stays grey.
 
-Trigonometric equations are not solved. Arguments that are not linear with a
-supported multiple or special offset (`sin(x^2)`, `sin(x + 1)`, `cos(x/2)`),
-an irrational or non-special solution, and any form that mixes trigonometric
-terms with algebra, a limit or a derivative stay grey. A trig claim is
+Bounded trigonometric equations are solved exactly on an explicit finite
+interval. A line such as `sin(x) = 1/2 for 0 <= x <= 2pi` is a premise, and the
+next line must repeat it or claim the complete finite solution set as
+`x = angle` or an `or` list of such equalities. The equation body must be
+`sin`, `cos` or `tan` of `x`; the claimed value and the interval endpoints must
+be exact special angles in the same unit as the argument. Radian angles are
+written as whole multiples of `pi` (`pi/6`, `5pi/6`) and degree angles carry a
+degree suffix (`30°`, `150°`); a bare radian amount such as `2` is not an exact
+multiple of `pi` and is grey, never approximated. The checker takes the exact
+base angles where the function attains the claimed value and adds whole
+periods (`2pi` for sine and cosine, `pi` for tangent) that land inside the
+interval. Endpoint inclusion is part of the set, and a tangent pole is not a
+solution. A claim that omits a solution, adds a non-solution or crosses the
+unit boundary is red with the exact missing or extra angle; a lost period on a
+wider interval is caught at the first omitted angle. Mixed units, a
+non-special value such as `sin(x) = 1/3`, a non-linear argument such as
+`sin(2x)`, other trigonometric functions such as `sec`, an equation without
+`for <interval>`, a reversed or variable endpoint, any general periodic family
+such as `x = pi/4 + kpi`, and an interval with more than 128 solutions stay
+grey. General families are refused because their parameter restrictions and
+equivalence are not represented, and no inverse-trigonometric rule is used
+here, so no principal range is ever substituted for a global inverse. The
+bounded exercise is self-contained: it neither supplies nor breaks an algebra
+derivation, it keeps its own first-mistake root, and it ends when any other
+kind of claim is written between the equation and its solution set.
+
+Trigonometric equations outside that bounded lane are not solved. Arguments
+that are not linear with a supported multiple or special offset
+(`sin(x^2)`, `sin(x + 1)`, `cos(x/2)`), an irrational or non-special solution,
+and any form that mixes trigonometric terms with algebra, a limit or a
+derivative stay grey. A trig claim is
 self-contained: it is checked even as the first line, it does not supply
 context to an algebra derivation, and it neither breaks nor carries an earlier
 algebra error.

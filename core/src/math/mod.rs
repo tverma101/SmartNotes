@@ -5,7 +5,8 @@
 //! The implementation is split by checker lane so each rule family can be
 //! read and tested on its own: `exact` holds numbers and expression values,
 //! `parser` the one grammar every lane shares, `algebra`, `inequality`,
-//! `rational_abs`, `trig`, `limit`, `derivative` and `units` the lane rules,
+//! `rational_abs`, `trig`, `trig_solutions`, `limit`, `derivative`, `exp_log`
+//! and `units` the lane rules,
 //! `relation` equation/inequality
 //! parsing, `evidence` the reported reasons, and `check` the lane
 //! classification and dispatch that keeps a line in exactly one lane. Sibling
@@ -27,6 +28,7 @@ mod parser;
 mod rational_abs;
 mod relation;
 mod trig;
+mod trig_solutions;
 mod units;
 
 #[cfg(test)]
@@ -44,7 +46,10 @@ pub(in crate::math) use self::relation::*;
 pub(in crate::math) use self::trig::*;
 
 pub use self::algebra::{equivalent, CanonError, Polynomial};
-pub use self::check::{check_step, is_equation, is_identity, is_relation, is_trig_claim};
+pub use self::check::{
+    check_step, is_bounded_trig_equation, is_bounded_trig_solution, is_equation, is_identity,
+    is_relation, is_trig_claim,
+};
 pub use self::derivative::{derivative_claim, is_derivative};
 pub use self::evidence::{
     Continuity, Counterexample, DerivativeCheck, DerivativeDomain, DerivativeEvidence, LimitClaim,

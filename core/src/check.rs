@@ -6,9 +6,10 @@
 //! instead. Nothing here draws or writes a hint.
 
 use crate::math::{
-    check_step, derivative_claim, is_derivative, is_limit, is_trig_claim, is_unit_claim,
-    limit_claim, trig_claim, unit_claim, Continuity, Counterexample, DerivativeCheck,
-    DerivativeDomain, LimitValue, Step, StepError, TrigCheck, TrigProof, UnitCheck,
+    check_step, derivative_claim, is_bounded_trig_equation, is_bounded_trig_solution,
+    is_derivative, is_limit, is_trig_claim, is_unit_claim, limit_claim, trig_claim, unit_claim,
+    Continuity, Counterexample, DerivativeCheck, DerivativeDomain, LimitValue, Step, StepError,
+    TrigCheck, TrigProof, UnitCheck,
 };
 
 /// One line's state in a derivation. Unsupported and carried lines never
@@ -57,10 +58,18 @@ pub fn check(lines: &[&str]) -> Derivation {
     let mut last_proven: Option<&str> = None;
     let mut root: Option<usize> = None;
     let mut broken = false;
+    // A bounded trig equation is the premise for its own solution set. The
+    // exercise is self-contained, so it keeps its own root and leaves the
+    // algebra context untouched.
+    let mut bounded: Option<&str> = None;
+    let mut bounded_root: Option<usize> = None;
     for (i, line) in lines.iter().enumerate() {
         // A unit claim is a self-contained exercise. It is judged on its own
-        // and neither supplies nor breaks algebra context.
+        // and neither supplies nor breaks algebra context. It also ends a
+        // pending bounded trig equation: the solution must follow it directly.
         if is_unit_claim(line) {
+            bounded = None;
+            bounded_root = None;
             match unit_claim(line) {
                 Ok(UnitCheck::Right) => states.push(LineState::Unit),
                 Ok(UnitCheck::Wrong { evidence }) => states.push(LineState::Wrong {
@@ -74,6 +83,8 @@ pub fn check(lines: &[&str]) -> Derivation {
         // above. It is judged even when it is the first line, and it neither
         // supplies nor breaks context for an algebra derivation.
         if is_limit(line) {
+            bounded = None;
+            bounded_root = None;
             match limit_claim(line) {
                 Ok(claim) if claim.holds() => states.push(LineState::Limit {
                     value: claim.actual,
@@ -93,6 +104,8 @@ pub fn check(lines: &[&str]) -> Derivation {
         // A derivative claim is also an exercise in itself. It is checked on
         // its own, and it neither supplies nor breaks algebra context.
         if is_derivative(line) {
+            bounded = None;
+            bounded_root = None;
             match derivative_claim(line) {
                 Ok(DerivativeCheck::Right { domain }) => {
                     states.push(LineState::Derivative { domain })
@@ -104,9 +117,69 @@ pub fn check(lines: &[&str]) -> Derivation {
             }
             continue;
         }
+        // A bounded trig equation is a self-contained exercise too. It is the
+        // premise of its own solution set and neither supplies nor breaks
+        // algebra context.
+        if is_bounded_trig_equation(line) {
+            match check_step(line, line) {
+                Step::Right => {
+                    states.push(LineState::Premise);
+                    bounded = Some(line);
+                    bounded_root = None;
+                }
+                Step::Unsupported(error) => {
+                    states.push(LineState::Unsupported(error));
+                    bounded = None;
+                    bounded_root = None;
+                }
+                // An identical bounded equation always agrees with itself.
+                Step::Wrong { .. } => {
+                    states.push(LineState::Unsupported(StepError::NoCounterexample));
+                    bounded = None;
+                    bounded_root = None;
+                }
+            }
+            continue;
+        }
+        // The line after a bounded equation is its solution set, judged
+        // against that equation only. Missing and extra angles are exact.
+        if let Some(equation) = bounded {
+            if !is_bounded_trig_solution(line) {
+                bounded = None;
+                bounded_root = None;
+            } else {
+                match check_step(equation, line) {
+                    Step::Right => {
+                        states.push(if bounded_root.is_some() {
+                            LineState::Recovered
+                        } else {
+                            LineState::Proven
+                        });
+                        bounded = None;
+                        bounded_root = None;
+                    }
+                    Step::Wrong { counterexample } => {
+                        if let Some(root) = bounded_root {
+                            states.push(LineState::Carried { root, counterexample });
+                        } else {
+                            states.push(LineState::Wrong { counterexample });
+                            bounded_root = Some(i);
+                        }
+                    }
+                    Step::Unsupported(error) => {
+                        states.push(LineState::Unsupported(error));
+                        bounded = None;
+                        bounded_root = None;
+                    }
+                }
+                continue;
+            }
+        }
         // A trig value or identity is also a self-contained exercise. It is
         // judged on its own and neither supplies nor breaks algebra context.
         if is_trig_claim(line) {
+            bounded = None;
+            bounded_root = None;
             match trig_claim(line) {
                 Ok(TrigCheck::Right(proof)) => states.push(LineState::Trig { proof }),
                 Ok(TrigCheck::Wrong { evidence }) => states.push(LineState::Wrong {

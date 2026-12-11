@@ -706,7 +706,10 @@ fn main() {
              sin(pi/6) = sqrt(3)/2\n\
              sin(x)^2 + cos(x)^2 = 1\n\
              sin(x)/cos(x) = 1\n\
-             sin(pi/4) = 0.707"
+             sin(pi/4) = 0.707\n\
+             sin(x) = 1/2 for 0 <= x <= 2pi\n\
+             x = pi/6\n\
+             x = pi/6 or x = 5pi/6"
                 .chars()
                 .for_each(|c| a.key(c));
         }),

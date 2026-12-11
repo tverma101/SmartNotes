@@ -2,8 +2,8 @@
 use crate::check::{check, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::{
-    is_derivative, is_equation, is_given_claim, is_identity, is_relation, is_trig_claim,
-    GivenScope, Rational, Step,
+    is_bounded_trig_equation, is_derivative, is_equation, is_given_claim, is_identity, is_relation,
+    is_trig_claim, GivenScope, Rational, Step,
 };
 use crate::model::{List, Look, Side};
 
@@ -146,12 +146,14 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
             })
             .unwrap_or(paras.len());
         // One equation is a premise, not a step; leave it and lone graph
-        // equations unmarked. A lone limit, derivative or trigonometric claim
-        // is complete, so it is checked on its own.
+        // equations unmarked. A lone limit, derivative, trigonometric claim or
+        // bounded trigonometric equation is complete, so it is checked on its
+        // own.
         if end - at > 1
             || crate::math::is_limit(paras[at])
             || is_derivative(paras[at])
             || is_trig_claim(paras[at])
+            || is_bounded_trig_equation(paras[at])
         {
             let lines: Vec<&str> = paras[at..end].iter().map(|s| s.trim()).collect();
             for (i, state) in check(&lines).lines.into_iter().enumerate() {
