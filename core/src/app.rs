@@ -2753,8 +2753,7 @@ impl App {
     fn export(&mut self, i: usize, how: Hit) {
         let Some(dir) = self.store.clone() else { return };
         self.save();
-        self.exports = self.exports.wrapping_add(1);
-        let path = dir.join(format!("export-{}.pdf", self.exports));
+        let path = self.next_export(&dir);
         match crate::export::pdf(&self.notes[i], &self.scene.text, self.shelf.prefs.sums, &dir).and_then(|b| std::fs::write(&path, b)) {
             Ok(()) => {
                 let name = self.notes[i].name.clone();
@@ -3903,12 +3902,23 @@ impl App {
         }
     }
 
+    /// The next export file in `dir` that no export, from this launch or an
+    /// earlier one, already holds, so a new copy never replaces an old one.
+    fn next_export(&mut self, dir: &Path) -> PathBuf {
+        loop {
+            self.exports = self.exports.wrapping_add(1);
+            let path = dir.join(format!("export-{}.pdf", self.exports));
+            if !path.exists() && !path.with_extension("new").exists() {
+                return path;
+            }
+        }
+    }
+
     /// Makes one question's clean copy on a side thread, so drawing never
     /// waits on it. The result lands in `drain_exports` on a later frame.
     fn clean_copy(&mut self, i: usize, q: usize) {
         let Some(dir) = self.store.clone() else { return };
-        self.exports = self.exports.wrapping_add(1);
-        let path = dir.join(format!("export-{}.pdf", self.exports));
+        let path = self.next_export(&dir);
         let name = format!("{} question {}", self.notes[i].name, self.notes[i].number(q));
         let note = self.notes[i].clone();
         let text = self.scene.text.clone();
@@ -3922,7 +3932,10 @@ impl App {
                 // always the whole copy, never a half-written file.
                 Some(pdf) => match std::fs::write(path.with_extension("new"), &pdf).and_then(|()| std::fs::rename(path.with_extension("new"), &path)) {
                     Ok(()) => ExportDone::Ready(path, name),
-                    Err(_) => ExportDone::Failed,
+                    Err(_) => {
+                        let _ = std::fs::remove_file(path.with_extension("new"));
+                        ExportDone::Failed
+                    }
                 },
                 None => ExportDone::Nothing,
             }))

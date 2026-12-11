@@ -988,22 +988,31 @@ impl Parser {
             }
             '+' => {
                 self.at += 1;
-                let (node, number) = self.script_token()?;
-                self.check_script(kind, &number)?;
+                let node = self.script_term(kind)?;
                 Some(Node::Seq(vec![Item { node: run_str("+"), cls: Cls::Tight }, Item { node, cls: Cls::Ord }]))
             }
             '-' | '−' | '–' => {
                 self.at += 1;
-                let (node, number) = self.script_token()?;
-                self.check_script(kind, &number)?;
+                let node = self.script_term(kind)?;
                 Some(Node::Seq(vec![Item { node: run_str("−"), cls: Cls::Tight }, Item { node, cls: Cls::Ord }]))
             }
-            _ => {
-                let (node, number) = self.script_token()?;
-                self.check_script(kind, &number)?;
-                Some(node)
-            }
+            _ => self.script_term(kind),
         }
+    }
+
+    /// One unbraced script token, refused wherever the checker refuses its
+    /// binding.
+    fn script_term(&mut self, kind: ScriptKind) -> Option<Node> {
+        let bare_word = self.peek().is_some_and(|c| c.is_alphabetic() || c == 'π' || c == '∞');
+        let (node, number) = self.script_token()?;
+        self.check_script(kind, &number)?;
+        // The checker refuses a digit right after an unbraced letter or π
+        // exponent (`e^x2`), so no grouping is drawn for it either.
+        let digit_next = self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.' || superscript_digit(c).is_some());
+        if bare_word && kind == ScriptKind::Sup && digit_next {
+            return None;
+        }
+        Some(node)
     }
 
     /// The checker-side binding check on one unbraced number script.
@@ -1884,7 +1893,10 @@ mod tests {
     #[test]
     fn checker_refusals_stay_ink() {
         let t = Text::default();
-        for s in ["2^3x", "e^2x", "x^2y", "2^-2x", "x_12", "x₁₂", "x^2^3", "√xy", "√xy^2", "√xy!"] {
+        for s in [
+            "2^3x", "e^2x", "x^2y", "2^-2x", "x_12", "x₁₂", "x^2^3", "√xy", "√xy^2", "√xy!", "e^x2", "2^x2", "x^x2", "x^π2",
+            "e^-x2",
+        ] {
             assert!(checker_parse(s).is_err(), "the checker now parses {s:?}; move it to the agreement corpus");
             assert!(layout(s, &t).is_none(), "{s:?} must refuse");
         }

@@ -448,7 +448,10 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
     }
 
     for (lay, mark) in &rows {
-        let em = (26.0f32).min((W - 2.0 * MARGIN - 30.0) / lay.width.max(0.01)).max(8.0);
+        // Fit the whole line across the page, however small that makes
+        // it: a page cannot pan, and a clipped line would be a copy that
+        // silently drops part of what was checked.
+        let em = (26.0f32).min((W - 2.0 * MARGIN - 30.0) / lay.width.max(0.01));
         let row = (lay.ascent + lay.descent) * em + 16.0;
         if cursor + row > H - MARGIN && cursor > MARGIN {
             new_page(&mut p, &mut out, &mut pages, &mut used);
@@ -696,6 +699,30 @@ mod tests {
         for (state, want) in &cases {
             assert_eq!(clean_mark(state).as_ref(), want.as_ref(), "{state:?}");
         }
+    }
+
+    /// A page cannot pan, so a long line shrinks until all of it fits
+    /// between the margins rather than running off the right edge.
+    #[test]
+    fn a_long_line_fits_across_the_clean_copy_page() {
+        use crate::check::LineState;
+        let dir = folder("clean-copy-long");
+        let mut n = clean_note();
+        n.line_texts.insert(0, vec![format!("{}=120", vec!["1"; 120].join("+"))]);
+        n.line_states.insert(0, vec![LineState::Premise]);
+        let bytes = clean_copy_question(&n, 0, &Text::default(), &dir).expect("a clean copy");
+        let content = text(&bytes);
+        let xs: Vec<f32> = content
+            .split(" Tm")
+            .filter_map(|chunk| {
+                let mut words = chunk.rsplit(' ');
+                words.next()?;
+                words.next()?.parse().ok()
+            })
+            .collect();
+        assert!(xs.len() > 100, "every glyph is placed: {}", xs.len());
+        assert!(xs.iter().all(|&x| (40.0..612.0 - 40.0).contains(&x)), "a glyph left the page: {xs:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

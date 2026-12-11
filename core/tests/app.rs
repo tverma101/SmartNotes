@@ -2199,6 +2199,19 @@ fn overlapping_exports_get_their_own_pdf_files() {
 }
 
 #[test]
+fn an_export_never_replaces_one_from_an_earlier_launch() {
+    let dir = folder("pdf-relaunch");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("export-1.pdf"), b"an earlier launch's copy").unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    d.app.tap(Hit::Export);
+    let path = d.app.asks.iter().find_map(|a| if let Ask::Export(path, _) = a { Some(path.clone()) } else { None }).unwrap();
+    assert_ne!(path, dir.join("export-1.pdf"));
+    assert_eq!(std::fs::read(dir.join("export-1.pdf")).unwrap(), b"an earlier launch's copy");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_broken_file_never_loses_the_others() {
     let dir = folder("broken");
     App::load(1200.0, 750.0, 2.0, &dir);
