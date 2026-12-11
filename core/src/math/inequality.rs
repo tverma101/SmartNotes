@@ -335,6 +335,7 @@ impl Rel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Op {
     Eq,
+    Ne,
     Lt,
     Le,
     Gt,
@@ -381,6 +382,11 @@ pub(super) fn relation_ops(input: &str) -> Vec<(usize, usize, Op)> {
             }
             '≤' => ops.push((at, c.len_utf8(), Op::Le)),
             '≥' => ops.push((at, c.len_utf8(), Op::Ge)),
+            '≠' => ops.push((at, c.len_utf8(), Op::Ne)),
+            '!' if chars.peek().is_some_and(|(_, next)| *next == '=') => {
+                chars.next();
+                ops.push((at, 2, Op::Ne));
+            }
             '=' => ops.push((at, 1, Op::Eq)),
             _ => {}
         }
@@ -533,10 +539,60 @@ pub(super) fn solve_inequality_piece(
             Op::Le => Rel::Le,
             Op::Gt => Rel::Gt,
             Op::Ge => Rel::Ge,
-            Op::Eq => return Err(StepError::MixedRelations),
+            Op::Eq | Op::Ne => return Err(StepError::MixedRelations),
         };
         let poly = polys[i].sub(&polys[i + 1]).map_err(StepError::Canon)?;
         set = set.intersect(&solve_polynomial_inequality(poly, rel)?)?;
+    }
+    Ok(set)
+}
+
+/// The exact set where a polynomial difference is nonzero: every real except
+/// its roots. Every real root must be rational, or the exact answer cannot be
+/// written as a finite union of rational intervals and the step is refused.
+pub(super) fn solve_ne_difference(poly: Polynomial) -> Result<InequalitySet, StepError> {
+    if poly.is_zero() {
+        return Ok(InequalitySet::empty());
+    }
+    let squarefree = poly.squarefree().map_err(StepError::Canon)?;
+    let mut roots = rational_roots(&squarefree).map_err(StepError::Canon)?;
+    sort_rationals(&mut roots)?;
+    roots.dedup();
+    if squarefree.real_roots().map_err(StepError::Canon)? != roots.len() {
+        return Err(StepError::NoRationalBoundary);
+    }
+    let mut spans = Vec::with_capacity(roots.len() + 1);
+    for i in 0..=roots.len() {
+        spans.push(Span {
+            lo: if i != 0 { Some(roots[i - 1]) } else { None },
+            lo_closed: false,
+            hi: if i != roots.len() {
+                Some(roots[i])
+            } else {
+                None
+            },
+            hi_closed: false,
+        });
+    }
+    InequalitySet::new(spans)
+}
+
+/// Solves a chain of `!=` relations as the intersection of the pairwise
+/// complements. Operands follow the polynomial inequality lane, so a written
+/// division or a zero power keeps its exclusion and stays refused.
+pub(super) fn solve_ne_piece(
+    input: &str,
+    ops: &[(usize, usize, Op)],
+) -> Result<InequalitySet, StepError> {
+    let operands = operands(input, ops)?;
+    let mut polys = Vec::with_capacity(operands.len());
+    for operand in operands {
+        polys.push(polynomial_operand(operand)?);
+    }
+    let mut set = InequalitySet::all();
+    for i in 0..ops.len() {
+        let poly = polys[i].sub(&polys[i + 1]).map_err(StepError::Canon)?;
+        set = set.intersect(&solve_ne_difference(poly)?)?;
     }
     Ok(set)
 }

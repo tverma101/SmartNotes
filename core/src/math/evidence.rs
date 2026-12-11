@@ -388,6 +388,94 @@ pub enum SeriesCheck {
     Wrong { evidence: SeriesEvidence },
 }
 
+/// Exact evidence that a Bernoulli or binomial claim is false. `Values`
+/// carries the exact expected value and the exact claimed value; `Formula`
+/// carries the expected formula and the written formula when a symbolic
+/// claim has the right value only by coincidence at the stated probability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbabilityEvidence {
+    Values { actual: Rational, claimed: Rational },
+    Formula { expected: String, claimed: String },
+}
+
+/// The exact verdict for one Bernoulli or binomial claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbabilityCheck {
+    Right,
+    Wrong { evidence: ProbabilityEvidence },
+}
+
+/// One descriptive statistic over an explicit rational data list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatKind {
+    Mean,
+    Median,
+    Mode,
+    Range,
+    Q1,
+    Q3,
+    Iqr,
+    LowerFence,
+    UpperFence,
+}
+
+impl StatKind {
+    /// Whether this statistic depends on the quartile convention. Values
+    /// that differ from the median-of-halves result stay grey, because
+    /// another convention could explain them.
+    pub fn is_quartile_family(self) -> bool {
+        matches!(
+            self,
+            StatKind::Q1
+                | StatKind::Q3
+                | StatKind::Iqr
+                | StatKind::LowerFence
+                | StatKind::UpperFence
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StatKind::Mean => "mean",
+            StatKind::Median => "median",
+            StatKind::Mode => "mode",
+            StatKind::Range => "range",
+            StatKind::Q1 => "Q1",
+            StatKind::Q3 => "Q3",
+            StatKind::Iqr => "IQR",
+            StatKind::LowerFence => "lower fence",
+            StatKind::UpperFence => "upper fence",
+        }
+    }
+}
+
+/// Exact evidence that a descriptive-statistics claim is false.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatsEvidence {
+    /// The written value differs from the exact statistic of the data.
+    Value {
+        statistic: StatKind,
+        actual: Rational,
+        claimed: Rational,
+    },
+    /// A fence was written with a multiple of the IQR other than the exact
+    /// signed `3/2`. This is wrong under every quartile convention; `fence`
+    /// is the correct fence value.
+    FenceMultiplier {
+        statistic: StatKind,
+        expected: Rational,
+        claimed: Rational,
+        fence: Rational,
+    },
+}
+
+/// The exact verdict for one descriptive-statistics claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatsCheck {
+    Right,
+    Wrong { evidence: StatsEvidence },
+}
+
 /// Exact values that satisfy one line but not the other. A one-variable line
 /// names `x`; a linear system names every variable in sorted order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -414,6 +502,10 @@ pub struct Counterexample {
     pub(super) integral: Option<Box<IntegralEvidence>>,
     /// Exact evidence for a false sequence, finite sum or series claim.
     pub(super) series: Option<Box<SeriesEvidence>>,
+    /// Exact evidence for a false Bernoulli or binomial claim.
+    pub(super) probability: Option<Box<ProbabilityEvidence>>,
+    /// Exact evidence for a false descriptive-statistics claim.
+    pub(super) stats: Option<Box<StatsEvidence>>,
 }
 
 impl Counterexample {
@@ -430,6 +522,8 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
+            stats: None,
         }
     }
 
@@ -446,6 +540,8 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
+            stats: None,
         }
     }
 
@@ -463,6 +559,8 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
+            stats: None,
         }
     }
 
@@ -480,6 +578,8 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
+            stats: None,
         }
     }
 
@@ -497,6 +597,8 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
+            stats: None,
         }
     }
 
@@ -518,6 +620,8 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
+            stats: None,
         }
     }
 
@@ -535,6 +639,8 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
+            stats: None,
         }
     }
 
@@ -552,6 +658,8 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
+            stats: None,
         }
     }
 
@@ -569,6 +677,8 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
+            stats: None,
         }
     }
 
@@ -586,6 +696,8 @@ impl Counterexample {
             application: Some(Box::new(evidence)),
             integral: None,
             series: None,
+            probability: None,
+            stats: None,
         }
     }
 
@@ -603,6 +715,8 @@ impl Counterexample {
             application: None,
             integral: Some(Box::new(evidence)),
             series: None,
+            probability: None,
+            stats: None,
         }
     }
 
@@ -620,6 +734,46 @@ impl Counterexample {
             application: None,
             integral: None,
             series: Some(Box::new(evidence)),
+            probability: None,
+            stats: None,
+        }
+    }
+
+    /// Exact evidence for a false Bernoulli or binomial claim.
+    pub fn probability(evidence: ProbabilityEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+            trig: None,
+            unit: None,
+            application: None,
+            integral: None,
+            series: None,
+            probability: Some(Box::new(evidence)),
+            stats: None,
+        }
+    }
+
+    /// Exact evidence for a false descriptive-statistics claim.
+    pub fn stats(evidence: StatsEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+            trig: None,
+            unit: None,
+            application: None,
+            integral: None,
+            series: None,
+            probability: None,
+            stats: Some(Box::new(evidence)),
         }
     }
 
@@ -681,6 +835,16 @@ impl Counterexample {
     /// The exact evidence for a false sequence, finite sum or series claim.
     pub fn series_evidence(&self) -> Option<&SeriesEvidence> {
         self.series.as_deref()
+    }
+
+    /// The exact evidence for a false Bernoulli or binomial claim.
+    pub fn probability_evidence(&self) -> Option<&ProbabilityEvidence> {
+        self.probability.as_deref()
+    }
+
+    /// Exact evidence for a false descriptive-statistics claim.
+    pub fn stats_evidence(&self) -> Option<&StatsEvidence> {
+        self.stats.as_deref()
     }
 }
 
@@ -819,4 +983,21 @@ pub enum StepError {
     PowerSeriesForm,
     /// The power series or its endpoint is outside the exact supported forms.
     UnsupportedPowerSeries,
+    /// Bernoulli or binomial notation is incomplete or has the wrong shape.
+    ProbabilityForm,
+    /// The model or claim is outside the exact bounded probability forms.
+    UnsupportedProbability,
+    /// The stated probability is outside [0, 1], or the trial count is not a
+    /// bounded nonnegative integer.
+    ProbabilityRange,
+    /// Two models for one variable disagree.
+    ConflictingProbability,
+    /// A claim names a variable with no model in this box.
+    UnknownProbability,
+    /// Descriptive-statistics notation is incomplete or malformed.
+    StatsForm,
+    /// No single readable data list exists in this box or question.
+    StatsContext,
+    /// The data do not determine this statistic exactly.
+    UnsupportedStats,
 }

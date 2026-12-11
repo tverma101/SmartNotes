@@ -6,35 +6,116 @@ pub(super) enum LineSet {
     Inequality(InequalitySet),
 }
 
+/// Solves one `=` conjunct. A single equation goes to the equation lane
+/// unchanged; a chain intersects the pairwise equations, so `x=2=2` reads
+/// as `x=2` and `x=2=3` has no solution.
+fn solve_eq_conjunct(input: &str, ops: &[(usize, usize, Op)]) -> Result<SolutionList, StepError> {
+    if ops.len() == 1 {
+        return solve_list(input);
+    }
+    let parts = operands(input, ops).map_err(|e| {
+        if matches!(e, StepError::EmptySide) {
+            StepError::ManyEquals
+        } else {
+            e
+        }
+    })?;
+    let mut list: Option<SolutionList> = None;
+    for pair in parts.windows(2) {
+        let text = format!("{}={}", pair[0], pair[1]);
+        let solved = solve_equation(&text)?;
+        let piece = if solved.everything {
+            SolutionList {
+                everything: true,
+                excluded: solved.roots,
+                roots: Polynomial::constant(Rational::ONE),
+            }
+        } else {
+            SolutionList {
+                everything: false,
+                excluded: Polynomial::constant(Rational::ZERO),
+                roots: solved.roots,
+            }
+        };
+        list = Some(match list {
+            None => piece,
+            Some(acc) => intersect_solution_lists(&acc, &piece)?,
+        });
+    }
+    list.ok_or(StepError::ManyEquals)
+}
+
+/// Parses one relation line. `or` separates alternatives; `and` inside one
+/// alternative intersects its conjuncts. A conjunct is an equality chain, a
+/// not-equal chain, or an inequality chain — never a mix — and a line never
+/// mixes equation alternatives with inequality ones.
 pub(super) fn parse_relation_line(input: &str) -> Result<LineSet, StepError> {
     let pieces = split_disjunction(input)?;
     let (mut has_equation, mut has_inequality) = (false, false);
-    let mut set = InequalitySet::empty();
+    let mut inequalities = InequalitySet::empty();
+    let mut equations: Option<SolutionList> = None;
     for piece in pieces {
-        let ops = relation_ops(piece);
-        if ops.is_empty() {
-            return Err(StepError::NoEquals);
-        }
-        let equals = ops.iter().filter(|(_, _, op)| *op == Op::Eq).count();
-        if equals > 0 {
-            if ops.len() != 1 {
-                return Err(if equals == ops.len() {
-                    StepError::ManyEquals
+        let conjuncts = split_conjunction(piece)?;
+        let mut piece_equations: Option<SolutionList> = None;
+        let mut piece_inequalities: Option<InequalitySet> = None;
+        for conjunct in conjuncts {
+            let ops = relation_ops(conjunct);
+            if ops.is_empty() {
+                return Err(StepError::NoEquals);
+            }
+            let all_eq = ops.iter().all(|(_, _, op)| *op == Op::Eq);
+            let all_ne = ops.iter().all(|(_, _, op)| *op == Op::Ne);
+            let all_ineq = ops
+                .iter()
+                .all(|(_, _, op)| matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge));
+            if all_eq {
+                if piece_inequalities.is_some() {
+                    return Err(StepError::MixedRelations);
+                }
+                let found = solve_eq_conjunct(conjunct, &ops)?;
+                piece_equations = Some(match piece_equations {
+                    None => found,
+                    Some(acc) => intersect_solution_lists(&acc, &found)?,
+                });
+            } else if all_ne || all_ineq {
+                if piece_equations.is_some() {
+                    return Err(StepError::MixedRelations);
+                }
+                let found = if all_ne {
+                    solve_ne_piece(conjunct, &ops)?
                 } else {
-                    StepError::MixedRelations
+                    solve_inequality_piece(conjunct, &ops)?
+                };
+                piece_inequalities = Some(match piece_inequalities {
+                    None => found,
+                    Some(acc) => acc.intersect(&found)?,
+                });
+            } else {
+                return Err(StepError::MixedRelations);
+            }
+        }
+        match (piece_equations, piece_inequalities) {
+            (Some(list), None) => {
+                has_equation = true;
+                equations = Some(match equations {
+                    None => list,
+                    Some(acc) => union_solution_lists(acc, &list)?,
                 });
             }
-            has_equation = true;
-        } else {
-            has_inequality = true;
-            set = set.union(&solve_inequality_piece(piece, &ops)?)?;
+            (None, Some(set)) => {
+                has_inequality = true;
+                inequalities = inequalities.union(&set)?;
+            }
+            _ => return Err(StepError::MixedRelations),
         }
     }
     if has_equation && has_inequality {
         return Err(StepError::MixedRelations);
     }
     if has_equation {
-        return Ok(LineSet::Equation(solve_list(input)?));
+        return Ok(LineSet::Equation(
+            equations.ok_or(StepError::MixedRelations)?,
+        ));
     }
-    Ok(LineSet::Inequality(set))
+    Ok(LineSet::Inequality(inequalities))
 }
