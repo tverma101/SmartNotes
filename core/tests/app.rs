@@ -3845,6 +3845,64 @@ fn the_pen_writes_before_and_through_a_pinch() {
 }
 
 #[test]
+fn a_replacement_finger_cannot_complete_the_old_pinch() {
+    let (mut d, [frame, _], _, dir) = pinch_sheet("pinch-replacement");
+    let before = frame_tuples(&d);
+    let upper = screen(&d, frame.0 + 200.0, frame.1 + frame.3 - 40.0);
+    let lower = screen(&d, frame.0 + 200.0, frame.1 + frame.3 + 40.0);
+    d.send(1, Kind::Finger, Phase::Down, upper[0], upper[1]);
+    d.send(2, Kind::Finger, Phase::Down, lower[0], lower[1]);
+    d.send(1, Kind::Finger, Phase::Up, upper[0], upper[1]);
+    d.send(3, Kind::Finger, Phase::Down, upper[0], upper[1]);
+    d.send(2, Kind::Finger, Phase::Move, lower[0], lower[1] + 80.0);
+    d.send(2, Kind::Finger, Phase::Move, lower[0], lower[1] + 160.0);
+    d.send(2, Kind::Finger, Phase::Up, lower[0], lower[1] + 160.0);
+    d.send(3, Kind::Finger, Phase::Up, upper[0], upper[1]);
+    assert_eq!(frame_tuples(&d), before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_held_undecided_pinch_does_not_undo_ink_on_release() {
+    let (mut d, [frame, _], _, dir) = pinch_sheet("pinch-hold-release");
+    let start = screen(&d, frame.0 + 80.0, frame.1 + 40.0);
+    let end = screen(&d, frame.0 + 260.0, frame.1 + 60.0);
+    d.drag(Kind::Pen, start, end);
+    d.wait(0.8);
+    let upper = screen(&d, frame.0 + 360.0, frame.1 + frame.3 - 40.0);
+    let lower = screen(&d, frame.0 + 360.0, frame.1 + frame.3 + 40.0);
+    d.send(1, Kind::Finger, Phase::Down, upper[0], upper[1]);
+    d.send(2, Kind::Finger, Phase::Down, lower[0], lower[1]);
+    d.send(2, Kind::Finger, Phase::Move, lower[0], lower[1] + 2.0);
+    d.wait(0.18);
+    d.send(1, Kind::Finger, Phase::Up, upper[0], upper[1]);
+    d.send(2, Kind::Finger, Phase::Up, lower[0], lower[1] + 2.0);
+    assert_eq!(d.app.note().unwrap().live_items().count(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_spent_finger_cannot_zoom_with_a_new_pinch_partner() {
+    let (mut d, [frame, _], _, dir) = pinch_sheet("pinch-spent-finger");
+    let upper = screen(&d, frame.0 + 200.0, frame.1 + frame.3 - 40.0);
+    let lower = screen(&d, frame.0 + 200.0, frame.1 + frame.3 + 40.0);
+    let zoom = d.app.scene.camera.zoom;
+    d.send(1, Kind::Finger, Phase::Down, upper[0], upper[1]);
+    d.send(2, Kind::Finger, Phase::Down, lower[0], lower[1]);
+    d.send(1, Kind::Finger, Phase::Move, upper[0], upper[1] - 30.0);
+    d.send(2, Kind::Finger, Phase::Move, lower[0], lower[1] + 130.0);
+    d.send(1, Kind::Finger, Phase::Up, upper[0], upper[1] - 30.0);
+    assert!(frame_tuples(&d)[0].3 > frame.3, "the opening settled");
+    d.send(3, Kind::Finger, Phase::Down, lower[0] + 80.0, lower[1] + 130.0);
+    d.send(3, Kind::Finger, Phase::Move, lower[0] + 160.0, lower[1] + 130.0);
+    d.send(2, Kind::Finger, Phase::Up, lower[0], lower[1] + 130.0);
+    d.send(3, Kind::Finger, Phase::Up, lower[0] + 160.0, lower[1] + 130.0);
+    d.app.frame(d.t);
+    assert_eq!(d.app.scene.camera.zoom, zoom);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_pen_starting_on_unchecked_ink_interrupts_an_opening_pinch() {
     let (mut d, [frame, _], questions, dir) = pinch_sheet("pinch-pen-on-ink");
     let existing_start = screen(&d, frame.0 + 80.0, frame.1 + 80.0);
@@ -4166,6 +4224,25 @@ fn a_spread_starting_on_send_never_sends_or_closes_consent() {
     assert!(d.app.scene.camera.zoom > z, "the spread zoomed instead");
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
     no_request(&mut d, &sink);
+}
+
+#[test]
+fn a_stationary_finger_on_send_does_not_consent_during_zoom() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    tap_live_line(&mut d, 0, 2);
+    d.app.tap(Hit::ExplainOnline);
+    d.wait(0.4);
+    let send = d.find(Hit::ExplainSend);
+    let step = step_screen(&d, 2);
+    let upper = [step[0], step[1] - 35.0];
+    d.send(1, Kind::Finger, Phase::Down, upper[0], upper[1]);
+    d.send(2, Kind::Finger, Phase::Down, send[0], send[1]);
+    d.send(1, Kind::Finger, Phase::Move, upper[0], upper[1] - 70.0);
+    d.send(2, Kind::Finger, Phase::Up, send[0], send[1]);
+    d.send(1, Kind::Finger, Phase::Up, upper[0], upper[1] - 70.0);
+    no_request(&mut d, &sink);
+    assert!(d.app.explain_consent().is_some());
 }
 
 #[test]

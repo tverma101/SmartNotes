@@ -1795,6 +1795,16 @@ impl App {
     pub fn pointer(&mut self, p: &Pointer) {
         self.now = self.now.max(p.time);
         let finger = p.kind == Kind::Finger;
+        if finger && p.phase != Phase::Cancel && self.pinch.is_some_and(|pinch| pinch.drained) {
+            // Consume the rest of this contact sequence, including any
+            // new fingers, until the last finger leaves the page.
+            match p.phase {
+                Phase::Down => self.touch_down(p),
+                Phase::Up => self.touch_up(p),
+                _ => {}
+            }
+            return;
+        }
         if p.phase == Phase::Down && !finger && self.pinch.is_some() {
             // The pen takes over even on a line that first waits to see
             // whether the contact is a tap or a stroke.
@@ -1862,8 +1872,17 @@ impl App {
             }
             Phase::Up => {
                 self.held = None;
-                if let Some((_, h, ..)) = self.pressed.filter(|h| h.0 == p.id) {
+                if finger && self.pinch.is_some() {
                     self.pressed = None;
+                    self.touch_up(p);
+                } else if let Some((_, h, ..)) = self.pressed.filter(|h| h.0 == p.id) {
+                    self.pressed = None;
+                    if finger && self.touches.most > 1 && matches!(h, Hit::ExplainSend | Hit::ExplainCancel) {
+                        // Consent controls require a single-finger tap.
+                        self.touches.tapped = true;
+                        self.touch_up(p);
+                        return;
+                    }
                     self.touches = Touches::default();
                     self.pinch = None;
                     match h {
@@ -5117,10 +5136,8 @@ impl App {
     /// unread and unproved lines keep ordinary zoom.
     fn step_tip_eligible(&self, i: usize, q: usize, l: usize) -> bool {
         let n = &self.notes[i];
-        if n.questions.get(q).is_none_or(|x| !x.alive || x.script.is_some()) || l >= n.lines(q).len() {
-            return false;
-        }
-        matches!(line_check(n, q, l, self.reader_seen), Some(CheckState::Proven | CheckState::Wrong))
+        n.questions.get(q).is_some_and(|question| question.alive && question.script.is_none())
+            && n.lines(q).get(l).is_some_and(|line| matches!(line.state, State::Right | State::Wrong))
     }
 
     /// Whether a spread on the open local tip may reveal the online
@@ -5233,7 +5250,7 @@ impl App {
                 continue;
             }
             for (l, line) in n.lines(q).iter().enumerate() {
-                if !self.step_tip_eligible(i, q, l) || pressed_live.is_some_and(|p| p != (q, l)) {
+                if !matches!(line.state, State::Right | State::Wrong) || pressed_live.is_some_and(|p| p != (q, l)) {
                     continue;
                 }
                 if !(lo < line.bottom && hi >= line.bottom) {
@@ -5282,6 +5299,8 @@ impl App {
         let Some(pr) = self.pinch else { return };
         if pr.claimed {
             self.pinch = Some(PinchRoom { claimed: false, drained: true, extra: 0.0, ..pr });
+            self.pressed = None;
+            self.held = None;
             self.dirty = true;
         } else if !pr.drained {
             self.pinch = None;
@@ -5292,6 +5311,7 @@ impl App {
     /// Hands a held-back gesture to zoom in one step: the zoom and pan
     /// its fingers have made so far, anchored where they are now.
     fn pinch_replay(&mut self, pr: &PinchRoom) {
+        self.touches.tapped = true;
         let pts: Vec<[f32; 2]> = pr
             .ids
             .iter()
@@ -5309,8 +5329,6 @@ impl App {
 
     fn touch_move(&mut self, p: &Pointer) {
         let now = self.now;
-        // A pinch opening room under a question, if this finger is in one.
-        let pinch = self.pinch.filter(|pr| pr.ids.contains(&p.id));
         let zoom = self.camera.zoom;
         let t = &mut self.touches;
         let Some(i) = t.down.iter().position(|d| d.0 == p.id) else { return };
@@ -5318,9 +5336,6 @@ impl App {
         t.down[i] = (p.id, p.kind, p.x, p.y);
         let (dx, dy) = (p.x - was.2, p.y - was.3);
         t.moved += dx.hypot(dy);
-        if pinch.is_some_and(|pr| pr.drained) {
-            return;
-        }
         if t.moved < 8.0 {
             return;
         }
@@ -5335,16 +5350,16 @@ impl App {
                 let o = t.down[1 - i];
                 let span_x = (t.down[0].2 - t.down[1].2).abs();
                 let span_y = (t.down[0].3 - t.down[1].3).abs();
+                let pinch = self.pinch.filter(|pr| pr.ids.contains(&p.id) && pr.ids.contains(&o.0));
                 // The touches are not used past here.
                 match pinch {
-                    Some(pr) if pr.drained => {}
                     Some(mut pr) if pr.claimed => {
                         if now > pr.last_time {
-                            let instant = (span_y - pr.last_span_y) / (now - pr.last_time) as f32;
+                            let instant = (span_y - pr.last_span_y) / (now - pr.last_time).max(0.004) as f32;
                             pr.velocity = pr.velocity * 0.6 + instant * 0.4;
+                            pr.last_span_y = span_y;
+                            pr.last_time = now;
                         }
-                        pr.last_span_y = span_y;
-                        pr.last_time = now;
                         pr.extra = match pr.kind {
                             PinchKind::Room => ((span_y - pr.start_span_y) / zoom.max(0.05)).clamp(0.0, pr.max_extra),
                             // Finger travel in dp; the level moves on release.
@@ -5412,16 +5427,13 @@ impl App {
 
     fn touch_up(&mut self, p: &Pointer) {
         let now = self.now;
-        let settling = self.pinch.filter(|pr| pr.claimed && pr.ids.contains(&p.id));
-        let drained = self.pinch.is_some_and(|pr| pr.drained);
+        let settling = self.pinch.filter(|pr| {
+            pr.claimed && pr.ids.contains(&p.id) && self.touches.down.len() == 2
+                && self.touches.down.iter().all(|d| pr.ids.contains(&d.0))
+        });
         let (most, moved, start, last, done, empty, speed) = {
             let t = &mut self.touches;
-            let Some(i) = t.down.iter().position(|d| d.0 == p.id) else {
-                if self.pinch.is_some_and(|pr| pr.ids.contains(&p.id)) {
-                    self.pinch = None;
-                }
-                return;
-            };
+            let Some(i) = t.down.iter().position(|d| d.0 == p.id) else { return };
             t.down.remove(i);
             (t.most, t.moved, t.start, t.last, t.tapped, t.down.is_empty(), t.speed)
         };
@@ -5443,30 +5455,21 @@ impl App {
                     }
                 }
             }
-            self.pinch = if empty {
-                None
-            } else {
-                Some(PinchRoom { claimed: false, drained: true, extra: 0.0, ..pr })
-            };
             self.dirty = true;
-            return;
         }
-        if drained {
-            if empty {
-                self.pinch = None;
-            }
+        if let Some(pr) = self.pinch {
+            // A lift ends the original pair even before it has decided
+            // what to do. It cannot become an undo tap or accept a new partner.
+            self.pinch = (!empty).then_some(PinchRoom { claimed: false, drained: true, extra: 0.0, ..pr });
             return;
-        }
-        if empty {
-            self.pinch = None;
         }
         if !empty {
             return;
         }
         let tap = moved < 16.0 && now - start < 0.35;
         match most {
-            2 if tap => self.undo(),
-            3 if tap => self.redo(),
+            2 if tap && !done => self.undo(),
+            3 if tap && !done => self.redo(),
             1 if tap => {
                 self.selection = None;
                 self.dirty = true;

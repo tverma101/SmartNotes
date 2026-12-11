@@ -47,6 +47,7 @@ come back when you stop. Box your questions and tap a number to work on one at a
 |---|---|
 | Move around | One finger to scroll, two to zoom |
 | Add worksheet room | On the page view, put one finger above a question's bottom edge and one below it. Spread vertically and release |
+| Open checked-step feedback | In the page view, spread vertically across a checked handwritten step. Spread again on a wrong step to show online explanation consent. Pinch inward to fold back one level |
 | Undo, redo | Two-finger tap, three-finger tap |
 | Erase quickly | Hold the pen's button (or choose what it does in Settings) |
 | Straighten a line | Hold the pen still at the end of it |
