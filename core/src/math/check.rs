@@ -96,17 +96,30 @@ pub fn is_trig_claim(input: &str) -> bool {
         && split_exact_equality(input).is_some()
 }
 
+/// Hard input budget for one line, in bytes, not counting leading and
+/// trailing spaces. Past it a line is grey
+/// (`Overflow`) rather than proven, so no single line can force unbounded
+/// checker work. This is only a cheap pre-filter before lane proofs; the
+/// parser and algebra keep their own structural caps. The budget sits above
+/// the reader's 4096-byte cap, so no realistic line hits it: a line past it
+/// loses any verdict and its successor loses context, exactly as after any
+/// other unsupported line.
+pub const MAX_LINE_BYTES: usize = 8192;
+
 /// Checks whether `current` has the same exact solution set as `previous`.
 /// `previous` is context, not proof that it is correct; a Right result says
 /// nothing about the first line of a derivation on its own.
 pub fn check_step(previous: &str, current: &str) -> Step {
+    if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
+        return Step::Unsupported(StepError::Overflow);
+    }
     // An improper integral is self-contained and is routed before the proper
     // integral lane, whose syntax it shares. A line that mixes it with another
     // lane is refused, so no line is judged twice.
-    if is_improper_claim(previous) || is_improper_claim(current) {
-        if !is_improper_claim(current)
-            || (is_integral_claim(previous) && !is_improper_claim(previous))
-        {
+    let prev_improper = is_improper_claim(previous);
+    let cur_improper = is_improper_claim(current);
+    if prev_improper || cur_improper {
+        if !cur_improper || (is_integral_claim(previous) && !prev_improper) {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match improper_claim(current) {
@@ -119,8 +132,10 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     }
     // An integration claim is self-contained. A line that mixes it with
     // another lane is refused, so no line is judged twice.
-    if is_integral_claim(previous) || is_integral_claim(current) {
-        if !is_integral_claim(current) {
+    let prev_integral = is_integral_claim(previous);
+    let cur_integral = is_integral_claim(current);
+    if prev_integral || cur_integral {
+        if !cur_integral {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match integral_claim(current) {
@@ -136,8 +151,10 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     // A Taylor polynomial or power-series claim is self-contained too. It
     // asserts a coefficient, radius or endpoint verdict, not a step from the
     // previous line.
-    if is_taylor_claim(previous) || is_taylor_claim(current) {
-        if !is_taylor_claim(current) {
+    let prev_taylor = is_taylor_claim(previous);
+    let cur_taylor = is_taylor_claim(current);
+    if prev_taylor || cur_taylor {
+        if !cur_taylor {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match taylor_claim(current) {
@@ -150,8 +167,10 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     }
     // A sequence, finite-sum or series claim is self-contained too. It
     // asserts a verdict or value, not a step from the previous line.
-    if is_series_claim(previous) || is_series_claim(current) {
-        if !is_series_claim(current) {
+    let prev_series = is_series_claim(previous);
+    let cur_series = is_series_claim(current);
+    if prev_series || cur_series {
+        if !cur_series {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match series_claim(current) {
@@ -164,8 +183,10 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     }
     // A unit claim is self-contained too. The previous line only refuses a
     // line that mixes units with another lane, so no line is judged twice.
-    if is_unit_claim(previous) || is_unit_claim(current) {
-        if !is_unit_claim(current) {
+    let prev_unit = is_unit_claim(previous);
+    let cur_unit = is_unit_claim(current);
+    if prev_unit || cur_unit {
+        if !cur_unit {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match unit_claim(current) {
@@ -179,8 +200,10 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     // A limit claim is self-contained: it asserts an exact value, not a step
     // from the previous line. The previous line is only used to refuse a line
     // that mixes a limit with algebra, so two lanes never judge one line.
-    if is_limit(previous) || is_limit(current) {
-        if !is_limit(current) || is_derivative(previous) {
+    let prev_limit = is_limit(previous);
+    let cur_limit = is_limit(current);
+    if prev_limit || cur_limit {
+        if !cur_limit || is_derivative(previous) {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match limit_claim(current) {
@@ -195,8 +218,10 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             Err(error) => Step::Unsupported(error),
         };
     }
-    if is_derivative(previous) || is_derivative(current) {
-        if !is_derivative(current) {
+    let prev_derivative = is_derivative(previous);
+    let cur_derivative = is_derivative(current);
+    if prev_derivative || cur_derivative {
+        if !cur_derivative {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match derivative_claim(current) {
@@ -209,8 +234,10 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     }
     // A tangent, monotonic or extremum claim is self-contained: it asserts a
     // verdict about one function, not a step from the previous line.
-    if is_application_claim(previous) || is_application_claim(current) {
-        if !is_application_claim(current) {
+    let prev_application = is_application_claim(previous);
+    let cur_application = is_application_claim(current);
+    if prev_application || cur_application {
+        if !cur_application {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match application_claim(current) {
@@ -265,8 +292,10 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             Err(error) => Step::Unsupported(error),
         };
     }
-    if is_trig_claim(previous) || is_trig_claim(current) {
-        if !is_trig_claim(current) {
+    let prev_trig = is_trig_claim(previous);
+    let cur_trig = is_trig_claim(current);
+    if prev_trig || cur_trig {
+        if !cur_trig {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match trig_claim(current) {
