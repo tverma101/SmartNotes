@@ -2622,7 +2622,7 @@ fn the_bar_below_steps_through_questions() {
     d.wait(1.0);
     // Next, next again, then nowhere further to go.
     for at in [1, 2, 2] {
-        d.tap(860.0, 614.0);
+        d.tap(770.0, 614.0);
         assert_eq!(d.app.focus, Some(all[at]));
         // Its own writing is in full colour.
         let f = d.app.note().unwrap().questions[all[at]].frame;
@@ -2630,9 +2630,9 @@ fn the_bar_below_steps_through_questions() {
         assert!(ink.peek().is_some());
         assert!(ink.all(|s| s.fill == smartnotes::theme::INK));
     }
-    d.tap(812.0, 614.0);
+    d.tap(722.0, 614.0);
     assert_eq!(d.app.focus, Some(all[1]));
-    d.tap(908.0, 614.0);
+    d.tap(818.0, 614.0);
     assert_eq!(d.app.focus, None);
 }
 
