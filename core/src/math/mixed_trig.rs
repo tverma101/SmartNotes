@@ -1077,6 +1077,15 @@ fn mixed_form(expr: &Expr) -> Result<MixedForm, StepError> {
 /// arccosine also record the `(1 - u²)` factor their derivative excludes;
 /// arctangent is defined everywhere its argument is.
 fn mixed_inv_form(kind: InvKind, arg: &Expr) -> Result<MixedForm, StepError> {
+    // A constant outside [-1, 1] has no real arcsine or arccosine. Refuse it
+    // here, so a zero factor such as `0*asin(2)` cannot hide an undefined term.
+    if kind != InvKind::Atan {
+        if let Some(c) = rational_constant(arg) {
+            if c.numer().unsigned_abs() > c.denom().unsigned_abs() {
+                return Err(StepError::Undefined);
+            }
+        }
+    }
     let written = RationalFunction::from_expr(arg).map_err(rf_step)?;
     let atom_arg = normalize_rf(&written)?;
     let inner = mixed_form(arg)?;

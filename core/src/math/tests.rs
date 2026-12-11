@@ -1348,6 +1348,27 @@ fn wrong_mixed_trig_derivatives_report_exact_evidence_or_stay_grey() {
 }
 
 #[test]
+fn undefined_constant_inverse_trig_terms_never_turn_green() {
+    // `asin(2)` has no real value; a zero factor must not erase it.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2)",
+        "d/dx (sqrt(x)) = 1/(2sqrt(x)) + 0*asin(2)",
+        "d/dx (asin(2)) = 0",
+        "d/dx (x*sin(x) + 0*acos(-3/2)) = sin(x) + x*cos(x)",
+    ] {
+        assert!(derivative_claim(line).is_err(), "{line}");
+    }
+    assert!(integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*asin(2)").is_err());
+    // Constants inside [-1, 1] are still defined.
+    assert_eq!(
+        derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(1/2)"),
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::AllReals
+        })
+    );
+}
+
+#[test]
 fn inverse_trig_notation_is_unambiguous_in_the_parser() {
     assert_eq!(
         parse("sin(x)^-1"),

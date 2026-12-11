@@ -250,9 +250,12 @@ compared after reduction with `sin² + cos² = 1`. Thus
 `d/dx (x*sin(x)) = sin(x) + x*cos(x)` and
 `d/dx (sin(x)/x) = (x*cos(x)-sin(x))/x^2` are green, keeping the written
 `x != 0` domain, while `d/dx (sin(x)/x) = cos(x)/x` is red at the exact
-special angle where the values differ. One inverse-trigonometric atom over
-a rational argument, and one square-root atom over a polynomial radicand,
-may also appear: `d/dx (atan(x)) = 1/(1+x^2)` is green on all reals,
+special angle where the values differ. One inverse-trigonometric atom, and
+one square-root atom over a polynomial radicand, may also appear. The
+inverse atom's argument is rational; for `asin` and `acos` the excluded
+`1 - u²` factor must also reduce to a polynomial, so `asin(x/(1+x))` stays
+grey, and a constant argument outside `[-1, 1]`, even behind a zero factor
+as in `0*asin(2)`, has no real value and stays grey: `d/dx (atan(x)) = 1/(1+x^2)` is green on all reals,
 `d/dx (asin(x)) = 1/sqrt(1-x^2)` is green with its domain unlisted, and
 `d/dx (sqrt(x)) = 1/(2sqrt(x))` is green. Degrees stay where they were
 written: a trigonometric argument carrying a degree suffix is not silently
@@ -435,7 +438,9 @@ argument is an exact special sine, cosine or tangent: `asin(1/2) = pi/6`,
 red with the two exact angles. A non-special argument such as `asin(1/3)`,
 an undefined input such as `asin(2)`, or a bare radian amount such as
 `asin(1/2) = 30` has no exact proof either way and stays grey. A bare
-number is never read as radians.
+number is never read as radians, and an inverse value is not compared in
+degrees: `asin(1/2) = 30°` stays grey even though forward values such as
+`sin(30°) = 1/2` accept degrees.
 
 An identity claim rewrites both sides into exact rational functions of
 `sin t` and `cos t` for the same argument. Supported arguments are `x`, a
