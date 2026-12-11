@@ -10,7 +10,12 @@ The exact checker lives in `core/src/math/`, one module per concern. `mod.rs`
 is the facade: it owns the public API and lets sibling modules share exact
 types without reaching into each other's files. `exact.rs` holds rationals,
 expression values and special angles; `parser.rs` is the one grammar every
-lane shares; `algebra.rs` holds polynomials, rational functions, solution sets
+lane shares, and it refuses a line past a fixed node count (1024) or tree
+depth (128), with flat chains, minus runs, powers and nesting all spending
+from the one depth budget, so a flat chain of tens of thousands of terms
+stays grey instead of building a tree too deep to walk on a small stack.
+The recursive trig walkers refuse shallower trees still (depth 80 and 48),
+because their stack frames are the largest in the checker; `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
@@ -127,7 +132,9 @@ inverses, and piecewise definitions are not solved or inferred in this slice;
 those forms, missing definitions, conflicting definitions, circular
 definitions, malformed `given` lines, and definitions outside the exact
 polynomial or rational forms all stay grey. A proposed answer is never treated
-as a definition; only a line beginning with `given` declares one.
+as a definition; only a line beginning with `given` declares one. Claims are
+checked on the fully expanded text, so an expansion past the parser's node
+or depth caps stays grey even when each written line is short.
 
 Exact Bernoulli and binomial checking covers explicitly stated models in a
 typed box. A model line is `X ~ Bernoulli(p)` or `X ~ Binomial(n, p)`, where
