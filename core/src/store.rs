@@ -428,6 +428,7 @@ mod old {
     }
 }
 
+#[derive(Clone)]
 pub struct Bitmap {
     pub w: u32,
     pub h: u32,

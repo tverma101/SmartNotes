@@ -1559,7 +1559,7 @@ fn a_pdf_import_stays_with_the_note_it_started_in() {
     d.app.pdf_ready(id, 1, 1, "Algebra sheet");
     let a = d.app.notes.iter().find(|n| n.id == first).expect("the first note");
     assert_eq!(a.name, "Algebra sheet", "the importing note is named");
-    assert_eq!(a.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![Some(id)]);
+    assert!(a.pages.iter().all(|p| p.back.is_some()), "the sheet's pages landed in the first note");
     assert_eq!(a.alive().count(), 2, "the printed questions are boxed");
     let b = d.app.notes.iter().find(|n| n.id == other).expect("the second note");
     assert_eq!(b.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![None], "the open note is untouched");
@@ -1596,8 +1596,12 @@ fn overlapping_pdf_imports_keep_their_own_notes_and_names() {
     d.app.pdf_ready(first, 1, 1, "First sheet");
     let one = d.app.notes.iter().find(|n| n.id == first_note).unwrap();
     let two = d.app.notes.iter().find(|n| n.id == second_note).unwrap();
-    assert_eq!((one.name.as_str(), one.pages[0].back), ("First sheet", Some(first)));
-    assert_eq!((two.name.as_str(), two.pages[0].back), ("Second sheet", Some(second)));
+    assert_eq!(one.name, "First sheet");
+    assert_eq!(two.name, "Second sheet");
+    let ones_backs: Vec<_> = one.pages.iter().filter_map(|p| p.back).collect();
+    let two_backs: Vec<_> = two.pages.iter().filter_map(|p| p.back).collect();
+    assert!(!ones_backs.is_empty() && !two_backs.is_empty(), "each note holds its own sheet's pages");
+    assert!(ones_backs.iter().all(|b| !two_backs.contains(b)), "no page is shared between the two imports");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1616,7 +1620,7 @@ fn a_shared_pdf_does_not_land_in_the_note_open_when_it_finishes() {
     let a = d.app.notes.iter().find(|n| n.id == first).unwrap();
     assert_eq!(a.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![None], "the open note is not the destination");
     let imported = d.app.notes.iter().find(|n| n.name == "Shared sheet").expect("a new worksheet note");
-    assert_eq!(imported.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![Some(id)]);
+    assert!(imported.pages.iter().all(|p| p.back.is_some()), "the shared sheet landed in its own note");
     assert_eq!(imported.alive().count(), 2, "the shared questions are boxed");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1632,6 +1636,9 @@ fn a_worksheet_photo_stays_with_the_note_that_took_it() {
     stage_page(&dir, id, "1. Photographed sheet");
     d.app.new_note();
     let other = d.app.note().unwrap().id;
+    // Room on import would split this two-question photo over two pages;
+    // this test is about which note the photo lands in.
+    d.app.tap(Hit::Set(smartnotes::settings::Set::Room));
     d.app.picture_ready(id);
     let a = d.app.notes.iter().find(|n| n.id == first).expect("the first note");
     assert_eq!(a.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![Some(id)]);
@@ -2607,6 +2614,9 @@ fn ink_past_the_bottom_of_a_worksheet_gets_a_blank_page() {
     let dir = folder("worksheet-overflow");
     let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| {
         a.new_note();
+        // Room laid out on import would move this card's print; this test is
+        // about ink past a page edge, so import the page as it was.
+        a.tap(Hit::Set(smartnotes::settings::Set::Room));
         a.pages_ready(BUILT_IN, 1, "Overflow worksheet");
     });
     let i = match d.app.screen {
@@ -2705,19 +2715,360 @@ fn the_dense_worksheet_cards_import_grow_and_reopen() {
     d.app.redo();
     assert_eq!(d.app.note().unwrap().questions[first].frame, grown);
     assert_eq!(d.app.note().unwrap().items[item].question, Some(first));
-    let (id, bounds, frames) = {
+    let (id, bounds, frames, backs) = {
         let n = d.app.note().unwrap();
-        (n.id, n.items[item].bounds, n.questions.iter().map(|q| q.frame).collect::<Vec<_>>())
+        (n.id, n.items[item].bounds, n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), n.pages.iter().map(|p| p.back).collect::<Vec<_>>())
     };
     d.app.save();
     let app = App::load(1200.0, 750.0, 2.0, &dir);
     let n = app.notes.iter().find(|n| n.id == id).expect("the saved worksheet");
-    assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![Some(1000)]);
+    // The imported page came in laid out with room: band pictures in
+    // source order, saved and reopened exactly.
+    assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), backs);
+    assert!(backs.iter().all(|b| b.is_some() && *b != Some(1000)), "the sheet was laid out into bands: {backs:?}");
     assert_eq!(n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), frames);
     let saved = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the saved stroke");
     assert_eq!(n.items[saved].question, Some(first), "the assignment survives reopening");
     assert_eq!(n.items[saved].bounds, bounds);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Imports a generated sheet picture with room set as asked.
+fn import_generated(dir: &Path, id: u64, sheet: &smartnotes::store::Bitmap, room: bool) -> Desk {
+    smartnotes::store::save_picture(dir, id, sheet).unwrap();
+    Desk::of(App::load(1200.0, 750.0, 2.0, dir), |a| {
+        a.new_note();
+        if !room {
+            a.tap(Hit::Set(smartnotes::settings::Set::Room));
+        }
+        a.pages_ready(id, 1, "Generated worksheet");
+    })
+}
+
+/// Dark pixels in each row: the print's fingerprint, row by row.
+fn dark_rows(b: &smartnotes::store::Bitmap) -> Vec<u32> {
+    (0..b.h)
+        .map(|y| {
+            (0..b.w)
+                .filter(|&x| {
+                    let p = &b.rgba[((y * b.w + x) * 4) as usize..];
+                    (p[0] as u32 + p[1] as u32 + p[2] as u32) < 600
+                })
+                .count() as u32
+        })
+        .collect()
+}
+
+/// The non-blank rows of a picture's print, in order.
+fn print_rows(b: &smartnotes::store::Bitmap) -> Vec<u32> {
+    dark_rows(b).into_iter().filter(|n| *n > 0).collect()
+}
+
+fn cramped_sheet() -> smartnotes::store::Bitmap {
+    smartnotes::print::page(
+        &[
+            smartnotes::print::print(65., 200., 24., "1. Solve x + 2 = 3"),
+            smartnotes::print::print(65., 250., 24., "2. Solve x + 1 = 5"),
+            smartnotes::print::print(65., 300., 24., "3. Solve x - 2 = 6"),
+            smartnotes::print::print(65., 350., 24., "4. Solve x + 9 = 4"),
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn a_cramped_sheet_imports_with_room_under_each_question() {
+    let dir = folder("worksheet-room-import");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = cramped_sheet();
+    let mut d = import_generated(&dir, 1000, &sheet, true);
+    let n = d.app.note().unwrap();
+    assert_eq!(n.alive().count(), 4, "every question is boxed");
+    let frames: Vec<_> = n.alive().map(|q| n.questions[q].frame).collect();
+    assert!(
+        (0..frames.len()).all(|a| (a + 1..frames.len()).all(|b| !frames[a].overlaps(&frames[b]))),
+        "the boxed cards do not overlap"
+    );
+    // Each box covers its print plus the working room, exactly as planned.
+    let bands = smartnotes::room::plan(&sheet, true, smartnotes::room::ROOM_UNDER).expect("a safe layout");
+    let found = smartnotes::find::found(&sheet, true);
+    assert_eq!(bands.len(), 4);
+    for (f, band) in frames.iter().zip(&bands) {
+        let rel = f.y - smartnotes::model::page_rect(smartnotes::model::page_at(f.y)).y;
+        assert!((rel - band.frame.y).abs() < 1.0 && (f.h - band.frame.h).abs() < 1.0, "the box is where the plan put it");
+    }
+    for (band, q) in bands.iter().zip(&found) {
+        let room_below = band.frame.bottom() - band.dst_top - (q.print.bottom() - band.src_top);
+        assert!((room_below - smartnotes::room::ROOM_UNDER).abs() < 2.0, "room under the print: {room_below}");
+    }
+    // The print survives untouched: every band's pixels, in source order,
+    // are the source page's pixels (blank rows of the new layout aside).
+    let mut laid = Vec::new();
+    for p in &n.pages {
+        let b = smartnotes::store::picture(&dir, p.back.expect("a laid-out band")).unwrap();
+        laid.extend(print_rows(&b));
+    }
+    assert_eq!(laid, print_rows(&sheet), "no print moved within its band, and none was lost");
+    // One undo takes back the pages and the boxes together; redo restores.
+    let backs: Vec<_> = n.pages.iter().map(|p| p.back).collect();
+    d.app.undo();
+    let n = d.app.note().unwrap();
+    assert_eq!((n.pages.len(), n.alive().count()), (1, 0));
+    assert_eq!(n.pages[0].back, None, "back to the blank note the sheet arrived in");
+    d.app.redo();
+    let n = d.app.note().unwrap();
+    assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), backs);
+    assert_eq!(n.alive().count(), 4);
+    d.wait(3.0);
+    assert_eq!(d.app.wake(), None, "the app goes idle");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_two_column_sheet_keeps_its_page_as_it_was() {
+    let dir = folder("worksheet-room-columns");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = smartnotes::print::page(
+        &[
+            smartnotes::print::print(65., 200., 24., "1. Solve x + 2 = 3"),
+            smartnotes::print::print(600., 200., 24., "2. Solve x + 1 = 5"),
+            smartnotes::print::print(65., 500., 24., "3. Solve x - 2 = 6"),
+            smartnotes::print::print(600., 500., 24., "4. Solve x + 9 = 4"),
+        ],
+        &[],
+    );
+    let d = import_generated(&dir, 1000, &sheet, true);
+    let n = d.app.note().unwrap();
+    assert_eq!(n.pages.len(), 1, "columns are not split");
+    assert_eq!(n.pages[0].back, Some(1000));
+    assert_eq!(
+        n.alive().map(|q| n.questions[q].frame).collect::<Vec<_>>(),
+        smartnotes::find::questions(&sheet, true),
+        "the boxes are the plain boxes"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn room_turned_off_imports_the_page_as_it_was() {
+    let dir = folder("worksheet-room-off");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = cramped_sheet();
+    let d = import_generated(&dir, 1000, &sheet, false);
+    let n = d.app.note().unwrap();
+    assert_eq!(n.pages.len(), 1);
+    assert_eq!(n.pages[0].back, Some(1000));
+    assert_eq!(
+        n.alive().map(|q| n.questions[q].frame).collect::<Vec<_>>(),
+        smartnotes::find::questions(&sheet, true),
+        "turning room off imports exactly as before"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn room_defaults_on_for_a_shelf_saved_before_it() {
+    let dir = folder("worksheet-room-default");
+    let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    app.save();
+    let shelf = dir.join("library.json");
+    let text = std::fs::read_to_string(&shelf).unwrap().replace("\"room\":true,", "");
+    std::fs::write(&shelf, text).unwrap();
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(app.shelf.prefs.room, "a shelf from before the setting defaults to room on");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn add_room_opens_space_below_one_question_and_one_undo_takes_it_back() {
+    let dir = folder("worksheet-add-room");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = cramped_sheet();
+    let mut d = import_generated(&dir, 1000, &sheet, false);
+    d.wait(0.5);
+    let (q1, q2) = (d.app.note().unwrap().alive().next().unwrap(), d.app.note().unwrap().alive().nth(1).unwrap());
+    // Ink in the second question, assigned to it.
+    let f2 = d.app.note().unwrap().questions[q2].frame;
+    let (a, b) = (screen(&d, f2.x + 30.0, f2.y + 12.0), screen(&d, f2.x + 160.0, f2.y + 12.0));
+    d.drag(Kind::Pen, a, b);
+    let (frames, ink_bounds, pages) = {
+        let n = d.app.note().unwrap();
+        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
+        assert_eq!(n.items[item].question, Some(q2));
+        (n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), n.items[item].bounds, n.pages.iter().map(|p| p.back).collect::<Vec<_>>())
+    };
+    let ink_item = d.app.note().unwrap().items.iter().rposition(|s| s.alive && s.is_writing()).unwrap();
+    d.app.tap(Hit::Question(q1));
+    d.wait(3.0);
+    d.press(Hit::QuestionRoom(q1));
+    {
+        let n = d.app.note().unwrap();
+        assert!((n.questions[q1].frame.h - frames[q1].h - smartnotes::room::ROOM_STEP).abs() < 1.0, "the box grows by the press");
+        for q in [q2, 2, 3] {
+            assert!((n.questions[q].frame.y - frames[q].y - smartnotes::room::ROOM_STEP).abs() < 1.0, "everything below moves down: q{q} {} -> {}", frames[q].y, n.questions[q].frame.y);
+            assert_eq!(n.questions[q].frame.x, frames[q].x);
+        }
+        for q in [q2, 2] {
+            assert_eq!(n.questions[q].frame.h, frames[q].h);
+        }
+        assert!(n.questions[3].frame.h <= frames[3].h, "the last box, which ran to the foot of the page, is clamped at the edge instead of leaving its print");
+        assert!((n.items[ink_item].bounds.y - ink_bounds.y - smartnotes::room::ROOM_STEP).abs() < 1.0, "the ink below moves with its print");
+        assert_eq!(n.pages.len(), 2, "the pushed-down print flows onto a new page");
+        assert_ne!(n.pages[0].back, Some(1000));
+        assert!(n.pages[1].back.is_some());
+        // The print itself is untouched: both new pictures together hold
+        // the source page's print rows, in order.
+        let mut laid = Vec::new();
+        for p in &n.pages {
+            laid.extend(print_rows(&smartnotes::store::picture(&dir, p.back.unwrap()).unwrap()));
+        }
+        assert_eq!(laid, print_rows(&sheet));
+    }
+    let after: Vec<_> = d.app.note().unwrap().pages.iter().map(|p| p.back).collect();
+    d.app.undo();
+    {
+        let n = d.app.note().unwrap();
+        assert_eq!(n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), frames, "one undo restores the boxes exactly");
+        assert_eq!(n.items[ink_item].bounds, ink_bounds);
+        assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), pages);
+    }
+    d.app.redo();
+    assert_eq!(d.app.note().unwrap().pages.iter().map(|p| p.back).collect::<Vec<_>>(), after);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dragging_a_box_bottom_edge_opens_room() {
+    let dir = folder("worksheet-drag-room");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = cramped_sheet();
+    let mut d = import_generated(&dir, 1000, &sheet, false);
+    d.wait(0.5);
+    let (q1, q2) = (d.app.note().unwrap().alive().next().unwrap(), d.app.note().unwrap().alive().nth(1).unwrap());
+    let f1 = d.app.note().unwrap().questions[q1].frame;
+    let f2y = d.app.note().unwrap().questions[q2].frame.y;
+    // Drag the bottom edge down 150 units. The layout runs once, on
+    // release: mid-drag only a preview shows, so nothing is laid out
+    // per pointer move.
+    let a = screen(&d, f1.x + 120.0, f1.bottom());
+    let b = screen(&d, f1.x + 120.0, f1.bottom() + 150.0);
+    let before = d.app.note().unwrap().keep();
+    d.send(1, Kind::Pen, Phase::Down, a[0], a[1]);
+    d.send(1, Kind::Pen, Phase::Move, b[0], b[1]);
+    assert_eq!(d.app.note().unwrap().questions[q1].frame, f1, "no layout while the edge travels");
+    assert_eq!(format!("{:?}", d.app.note().unwrap().keep()), format!("{before:?}"), "nothing changed mid-drag");
+    d.send(1, Kind::Pen, Phase::Up, b[0], b[1]);
+    {
+        let n = d.app.note().unwrap();
+        let grown = n.questions[q1].frame;
+        assert!((grown.h - f1.h - 150.0).abs() < 3.0, "the box grows by the drag: {} -> {}", f1.h, grown.h);
+        assert!((n.questions[q2].frame.y - f2y - 150.0).abs() < 3.0, "what is below moves down with it");
+        assert_eq!(n.items.iter().filter(|s| s.alive && s.is_writing()).count(), 0, "no ink was drawn");
+    }
+    d.app.undo();
+    assert_eq!(d.app.note().unwrap().questions[q1].frame, f1, "one undo restores it exactly");
+    // Dragging the edge up opens nothing.
+    let a = screen(&d, f1.x + 120.0, f1.bottom());
+    let b = screen(&d, f1.x + 120.0, f1.bottom() - 80.0);
+    d.drag(Kind::Pen, a, b);
+    assert_eq!(d.app.note().unwrap().questions[q1].frame, f1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn writing_below_a_box_grows_it_into_the_blank() {
+    let dir = folder("worksheet-below-box");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = smartnotes::print::page(
+        &[
+            smartnotes::print::print(65., 200., 24., "1. Solve x + 2 = 3"),
+            smartnotes::print::print(65., 500., 24., "2. Solve x + 1 = 5"),
+            smartnotes::print::print(65., 800., 24., "3. Solve x - 2 = 6"),
+        ],
+        &[],
+    );
+    let mut d = import_generated(&dir, 1000, &sheet, true);
+    d.wait(0.5);
+    let (q1, q2) = (d.app.note().unwrap().alive().next().unwrap(), d.app.note().unwrap().alive().nth(1).unwrap());
+    let (f1, f2) = (d.app.note().unwrap().questions[q1].frame, d.app.note().unwrap().questions[q2].frame);
+    assert_eq!(smartnotes::model::page_at(f1.y), smartnotes::model::page_at(f2.y), "the first two questions share a page");
+    let start_y = f1.bottom() + 20.0;
+    assert!(start_y + 40.0 < f2.y - 8.0, "the fixture leaves blank below the first box");
+    // Write below the box, in its blank space: the box grows to take it in.
+    let (a, b) = (screen(&d, f1.x + 30.0, start_y), screen(&d, f1.x + 170.0, start_y + 40.0));
+    d.drag(Kind::Pen, a, b);
+    {
+        let n = d.app.note().unwrap();
+        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
+        assert_eq!(n.items[item].question, Some(q1), "ink below the box belongs to it");
+        let grown = n.questions[q1].frame;
+        assert!(grown.bottom() >= start_y + 40.0, "the box now covers the ink");
+        assert!(grown.bottom() <= f2.y - 8.0, "and stays clear of the next question");
+        assert_eq!(n.questions[q2].frame, f2, "the next question does not move");
+    }
+    // Writing below the box that would reach the next question's print
+    // does not grow over it, and stays unassigned.
+    let f1 = d.app.note().unwrap().questions[q1].frame;
+    let (a, b) = (screen(&d, f1.x + 30.0, f1.bottom() + 44.0), screen(&d, f1.x + 170.0, f2.y + 30.0));
+    d.drag(Kind::Pen, a, b);
+    {
+        let n = d.app.note().unwrap();
+        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
+        assert_eq!(n.items[item].question, None, "ink that reaches the next print fits no box");
+        assert_eq!(n.questions[q1].frame, f1, "the box does not grow over print");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_imported_worksheet_idles_with_no_wake() {
+    let dir = folder("worksheet-idle");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = cramped_sheet();
+    let mut d = import_generated(&dir, 1000, &sheet, true);
+    // Let it settle, as the shell loop does.
+    d.wait(3.0);
+    assert_eq!(d.app.wake(), None, "a worksheet note, settled, asks for no more frames");
+    for _ in 0..5 {
+        assert_eq!(d.app.wake(), None);
+        d.wait(1.0 / 60.0);
+    }
+    assert_eq!(d.app.wake(), None, "still idle after drawing");
+    assert!(d.app.note().unwrap().alive().count() >= 3, "the questions were boxed");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn on_page_fits_every_aspect_without_stretching() {
+    use smartnotes::store::Bitmap;
+    let fitted = |w: u32, h: u32| {
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        for y in 100..150 {
+            for x in 100..150 {
+                let at = ((y * w + x) * 4) as usize;
+                rgba[at..at + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        let out = smartnotes::store::on_page(&Bitmap { w, h, rgba });
+        assert_eq!((out.w, out.h), smartnotes::print::PAGE_PX);
+        let dark = |x: u32, y: u32| out.rgba[((y * out.w + x) * 4) as usize] < 128;
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+        for y in 0..out.h {
+            for x in 0..out.w {
+                if dark(x, y) {
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                }
+            }
+        }
+        (x1 - x0 + 1, y1 - y0 + 1, x0)
+    };
+    // Letter, A4, legal, landscape and a big photo: the square stays square
+    // (one scale factor), pushed in from the edges by the centring.
+    for (w, h) in [(850, 1100), (827, 1169), (850, 1400), (1100, 850), (3000, 2000), (2000, 3000)] {
+        let (bw, bh, x0) = fitted(w, h);
+        assert!((bw as i64 - bh as i64).abs() <= 3, "{w}x{h}: the square stays square ({bw}x{bh})");
+        assert!(x0 > 20, "{w}x{h}: the fitted page is centred, not stretched to the edge");
+    }
 }
 
 #[test]
@@ -2808,7 +3159,7 @@ fn completion_works_through_a_real_pdf_picker() {
     d.app.pdf_ready(id, 1, 1, "Picker worksheet");
     d.wait(0.2);
     assert_eq!(d.app.note().unwrap().name, "Picker worksheet");
-    assert_eq!(d.app.note().unwrap().pages[0].back, Some(id));
+    assert!(d.app.note().unwrap().pages.iter().all(|p| p.back.is_some()), "the picked sheet's pages came in");
     let (note_id, q, total) = mark_imported_question_done(&mut d);
     d.app.save();
     drop(d);
@@ -2831,7 +3182,7 @@ fn completion_works_through_a_real_camera_scan() {
     stage_page(&dir, id, "1. Solve x + 2 = 3");
     d.app.picture_ready(id);
     d.wait(0.2);
-    assert_eq!(d.app.note().unwrap().pages[0].back, Some(id));
+    assert!(d.app.note().unwrap().pages.iter().all(|p| p.back.is_some()), "the scanned sheet's pages came in");
     let (note_id, q, total) = mark_imported_question_done(&mut d);
     d.app.save();
     drop(d);

@@ -164,13 +164,35 @@ fn middle(mut v: Vec<f32>) -> f32 {
     v.get(v.len() / 2).copied().unwrap_or(30.0)
 }
 
+/// A question found on a page, with where its print actually sits inside
+/// the box. The box also holds the blank below the print.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Found {
+    pub frame: Rect,
+    pub print: Rect,
+}
+
 /// The boxes for the questions on one page, in the page's own units.
 /// `first` says it's the first page, where a title sits above the questions.
 pub fn questions(page: &Bitmap, first: bool) -> Vec<Rect> {
+    found(page, first).into_iter().map(|f| f.frame).collect()
+}
+
+/// The same questions, each with where its print sits inside its box.
+pub fn found(page: &Bitmap, first: bool) -> Vec<Found> {
+    survey(page, first).0
+}
+
+/// One pass over a page's print: the questions found there, each with
+/// where its print sits, and whether each row across the whole width
+/// holds print. Laying a page out with room reads both from this single
+/// pass instead of scanning the picture twice.
+pub fn survey(page: &Bitmap, first: bool) -> (Vec<Found>, Vec<bool>) {
     let (grid, gw, gh) = ink(page);
+    let occ: Vec<bool> = (0..gh).map(|r| grid[r * gw..(r + 1) * gw].iter().any(|d| *d)).collect();
     let runs = runs(blobs(&grid, gw, gh));
     if runs.is_empty() {
-        return Vec::new();
+        return (Vec::new(), occ);
     }
     // Dots over an i don't count on their own.
     let rough = middle(runs.iter().map(|r| r.b.h()).collect());
@@ -184,7 +206,7 @@ pub fn questions(page: &Bitmap, first: bool) -> Vec<Rect> {
 
     let starts = numbered(&body, tall);
     if starts.is_empty() {
-        return blocks(&body, first, tall, right, floor);
+        return (with_print(blocks(&body, first, tall, right, floor), &grid, gw, gh), occ);
     }
     // Each question runs across to the next column, or to the edge, and down
     // to the next question below it.
@@ -221,7 +243,69 @@ pub fn questions(page: &Bitmap, first: bool) -> Vec<Rect> {
             out.push(rect(l, top, r - l, next - top));
         }
     }
-    out
+    (with_print(out, &grid, gw, gh), occ)
+}
+
+/// Where the print inside each box sits, read off the same grid the boxes
+/// came from. A box holding no print keeps the box itself as its print.
+fn with_print(frames: Vec<Rect>, grid: &[bool], gw: usize, gh: usize) -> Vec<Found> {
+    frames
+        .into_iter()
+        .map(|frame| {
+            let (c0, c1) = (cell(frame.x, gw), cell(frame.right(), gw));
+            let (r0, r1) = (cell(frame.y, gh), cell(frame.bottom(), gh));
+            let (mut lo_x, mut lo_y, mut hi_x, mut hi_y) = (usize::MAX, usize::MAX, 0usize, 0usize);
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    if grid[r * gw + c] {
+                        (lo_x, lo_y, hi_x, hi_y) = (lo_x.min(c), lo_y.min(r), hi_x.max(c), hi_y.max(r));
+                    }
+                }
+            }
+            let print = if lo_x == usize::MAX {
+                frame
+            } else {
+                rect(lo_x as f32 * CELL, lo_y as f32 * CELL, (hi_x + 1) as f32 * CELL - lo_x as f32 * CELL, (hi_y + 1) as f32 * CELL - lo_y as f32 * CELL)
+            };
+            Found { frame, print }
+        })
+        .collect()
+}
+
+fn cell(v: f32, n: usize) -> usize {
+    ((v / CELL).floor() as i64).clamp(0, n as i64) as usize
+}
+
+/// Whether each row of grid cells, across the whole width, holds any print.
+pub fn occupancy(page: &Bitmap) -> Vec<bool> {
+    let (grid, gw, gh) = ink(page);
+    (0..gh).map(|r| grid[r * gw..(r + 1) * gw].iter().any(|d| *d)).collect()
+}
+
+/// Whether the paper just around `y` (page units) is blank across the
+/// whole width, so a picture may be cut there without touching print.
+pub fn blank_at(page: &Bitmap, y: f32) -> bool {
+    blank_rows(&occupancy(page), y - 6.0, y + 6.0)
+}
+
+fn blank_rows(occ: &[bool], top: f32, bottom: f32) -> bool {
+    let (a, b) = (cell(top, occ.len()), cell(bottom, occ.len()).max(cell(top, occ.len()) + 1));
+    occ[a..b.min(occ.len())].iter().all(|d| !d)
+}
+
+/// The middle of the widest stretch of blank rows between `top` and
+/// `bottom` (page units), when that stretch is at least 18 units tall.
+/// `occ` is `occupancy` for the page. A cut there never touches print.
+pub fn blank_cut(occ: &[bool], top: f32, bottom: f32) -> Option<f32> {
+    let (a, b) = (cell(top, occ.len()), cell(bottom, occ.len()));
+    let (mut best, mut run) = ((0usize, 0usize), 0usize);
+    for (r, dark) in occ.iter().enumerate().take(b).skip(a) {
+        run = if *dark { 0 } else { run + 1 };
+        if run > best.1 {
+            best = (r + 1 - run, run);
+        }
+    }
+    (best.1 as f32 * CELL >= 18.0).then(|| (best.0 + best.1 / 2) as f32 * CELL)
 }
 
 /// The lines that start with a number, as (column, line). Numbers are narrow

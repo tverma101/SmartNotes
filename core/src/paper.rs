@@ -396,6 +396,15 @@ impl App {
     fn draw_live(&mut self, paper: Rgba) {
         let z = self.camera.zoom;
         let kit = self.shelf.kit;
+        // Room being opened under a box, worked out before the scene is borrowed.
+        let grow = match &self.live {
+            Some((_, Live::Grow { q, from, to })) => self.note().and_then(|n| n.questions.get(*q)).map(|qq| {
+                let f = qq.frame;
+                let extra = (to[1] - from[1]).clamp(0.0, crate::room::ROOM_MAX).min(crate::room::room_left(f));
+                (rect(f.x, f.y, f.w, f.h + extra), rect(f.x, f.bottom(), f.w, extra))
+            }),
+            _ => None,
+        };
         let s = &mut self.scene;
         match self.live.as_ref().map(|l| &l.1) {
             Some(Live::Draw { points, nib: Nib::Marker, color, .. }) => ribbon(&mut s.live_marker, points, Nib::Marker, 0.0, *color),
@@ -406,6 +415,12 @@ impl App {
                 }
             }
             Some(Live::Frame { from, to }) => s.live.frame(App::framed(*from, *to), 2.0, alpha(seen(INK, paper), 0.08), seen(INK, paper)),
+            Some(Live::Grow { .. }) => {
+                if let Some((frame, strip)) = grow {
+                    s.live.fill(strip, alpha(COBALT, 0.10));
+                    s.live.frame(frame, 2.0, alpha(COBALT, 0.08), COBALT);
+                }
+            }
             Some(Live::Erase { at, .. }) => {
                 let r = RUB_SIZES[kit.rub_size as usize] / z.max(0.5) * if kit.rub { 1.0 } else { 0.6 };
                 s.over.round(rect(at[0] - r, at[1] - r, 2.0 * r, 2.0 * r), r, 1.5 / z, alpha(PAPER, 0.5), SOFT);

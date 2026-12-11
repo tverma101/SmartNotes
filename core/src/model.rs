@@ -481,7 +481,10 @@ impl Note {
         if !s.is_writing() || !self.pages.get(page).is_some_and(|p| p.back.is_some()) {
             return (self.add(s), false);
         }
-        let question = self.at(start[0], start[1]).filter(|&q| page_at(self.questions[q].frame.y) == page);
+        let inside = self.at(start[0], start[1]).filter(|&q| page_at(self.questions[q].frame.y) == page);
+        // Writing that starts just below a box, in its blank space, belongs
+        // to that question: the box grows below to take it in.
+        let question = inside.or_else(|| self.below_question(start));
         let resized = question.and_then(|q| self.worksheet_room(q, s.bounds));
         s.question = question.filter(|_| resized.is_some());
         let item = self.items.len();
@@ -498,6 +501,27 @@ impl Note {
             self.record(Undo::Flip(vec![item]));
         }
         (item, question.is_some() && resized.is_none())
+    }
+
+    /// The question whose box `start` sits just below, on the same page and
+    /// within the box's width: the nearest box above it, within a few lines.
+    fn below_question(&self, start: [f32; 2]) -> Option<usize> {
+        const BELOW: f32 = 480.0;
+        let page = page_at(start[1]);
+        let mut best: Option<(f32, usize)> = None;
+        for (i, q) in self.questions.iter().enumerate() {
+            if !q.alive {
+                continue;
+            }
+            let f = q.frame;
+            if page_at(f.y) != page || f.bottom() > start[1] || start[0] < f.x || start[0] > f.right() || start[1] - f.bottom() > BELOW {
+                continue;
+            }
+            if best.is_none_or(|(b, _)| f.bottom() > b) {
+                best = Some((f.bottom(), i));
+            }
+        }
+        best.map(|(_, i)| i)
     }
 
     /// The frame a worksheet card would need for a stroke inside it, or
@@ -532,6 +556,120 @@ impl Note {
             return Some(required);
         }
         None
+    }
+
+    /// Opens `extra` units of blank space at `cut` (absolute y) on `page`:
+    /// everything below the cut on that page moves down, flowing onto new
+    /// pages inserted after it when it no longer fits, and later pages
+    /// follow theirs down. When `grow` names a question, its box grows by
+    /// `extra` instead of moving, and its ink stays with it. `force_page`
+    /// inserts a page even when nothing below moved, for a printed page
+    /// whose picture overflows. Returns the inserted page indices, or None
+    /// without changing anything when the space cannot open safely: a box
+    /// straddling the cut, a box taller than a page, or a grown box that
+    /// would leave its page.
+    pub fn insert_space(&mut self, page: usize, cut: f32, extra: f32, grow: Option<usize>, force_page: bool) -> Option<Vec<usize>> {
+        if !extra.is_finite() || extra <= 0.0 || page >= self.pages.len() {
+            return None;
+        }
+        let pr = page_rect(page);
+        if cut < pr.y || cut > pr.bottom() {
+            return None;
+        }
+        if let Some(q) = grow {
+            let f = self.questions.get(q)?.frame;
+            if !self.questions[q].alive || page_at(f.y) != page || (f.bottom() - cut).abs() > 1.0 || f.bottom() + extra > pr.bottom() - 4.0 {
+                return None;
+            }
+        }
+        for (i, q) in self.questions.iter().enumerate() {
+            if !q.alive || Some(i) == grow {
+                continue;
+            }
+            let f = q.frame;
+            if f.y < cut && cut < f.bottom() {
+                return None;
+            }
+            if page_at(f.y) == page && f.y >= cut && f.h > PAGE_H {
+                return None;
+            }
+        }
+        // How far each box on this page moves, and how many fresh pages the
+        // overflow needs. A box moves with its print: when only its tail
+        // would cross the page edge it stays and is clamped at the edge,
+        // and only a box pushed wholly past the edge flows to a new page.
+        let mut frame_dy = vec![0.0f32; self.questions.len()];
+        let mut clamped = vec![false; self.questions.len()];
+        let mut slots: i64 = 0;
+        for (i, q) in self.questions.iter().enumerate() {
+            if !q.alive || Some(i) == grow {
+                continue;
+            }
+            let f = q.frame;
+            if page_at(f.y) != page || f.y < cut {
+                continue;
+            }
+            let (mut dy, mut slot_top) = (extra, pr.y);
+            while f.y + dy >= slot_top + PAGE_H {
+                dy -= STRIDE;
+                slot_top += STRIDE;
+            }
+            if f.y + dy < slot_top {
+                dy += slot_top - (f.y + dy);
+            }
+            slots = slots.max(((slot_top - pr.y) / STRIDE).round() as i64);
+            clamped[i] = f.bottom() + dy > slot_top + PAGE_H - 4.0;
+            frame_dy[i] = dy;
+        }
+        let mut loose_dy = vec![0.0f32; self.items.len()];
+        for (k, s) in self.items.iter().enumerate() {
+            if !s.alive || s.question.is_some() {
+                continue;
+            }
+            let mid = s.middle()[1];
+            if page_at(mid) == page && mid >= cut {
+                let over = page_at(mid + extra).saturating_sub(page) as i64;
+                slots = slots.max(over);
+                loose_dy[k] = extra - STRIDE * over as f32;
+            }
+        }
+        let inserted = (slots.max(0) as usize).max(if force_page { 1 } else { 0 });
+        let later = STRIDE * inserted as f32;
+        for (i, q) in self.questions.iter_mut().enumerate() {
+            if q.alive && page_at(q.frame.y) > page {
+                frame_dy[i] = later;
+            }
+        }
+        for _ in 0..inserted {
+            self.pages.insert(page + 1, Page::default());
+        }
+        if let Some(q) = grow {
+            self.questions[q].frame.h += extra;
+        }
+        for (i, q) in self.questions.iter_mut().enumerate() {
+            q.frame.y += frame_dy[i];
+            if clamped[i] {
+                let max_bottom = page_rect(page_at(q.frame.y)).bottom() - 4.0;
+                if q.frame.bottom() > max_bottom {
+                    q.frame.h = (max_bottom - q.frame.y).max(20.0);
+                }
+            }
+        }
+        for (k, s) in self.items.iter_mut().enumerate() {
+            if !s.alive {
+                continue;
+            }
+            let dy = match s.question {
+                Some(q) => frame_dy.get(q).copied().unwrap_or(0.0),
+                None if loose_dy[k] != 0.0 => loose_dy[k],
+                None if page_at(s.middle()[1]) > page => later,
+                None => 0.0,
+            };
+            if dy != 0.0 {
+                s.shift(0.0, dy);
+            }
+        }
+        Some((0..inserted).map(|j| page + 1 + j).collect())
     }
 
     /// Enough pages for everything on them.
