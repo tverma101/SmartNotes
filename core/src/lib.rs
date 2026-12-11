@@ -25,6 +25,7 @@ pub mod reader;
 pub mod math;
 mod menus;
 pub mod model;
+mod numeric;
 mod paper;
 pub mod print;
 pub mod settings;

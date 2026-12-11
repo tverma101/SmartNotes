@@ -242,14 +242,14 @@ impl Expr {
         }
     }
 
-    fn has_special(&self) -> bool {
+    pub(crate) fn has_special(&self) -> bool {
         self.contains_sqrt() || self.contains_log() || self.contains_written_exponent()
     }
 
     /// A written division, or a nonpositive power whose base is not a proven
     /// nonzero constant, excludes points that the special solver does not
     /// model. It refuses instead of dropping those exclusions.
-    fn has_hidden_domain(&self) -> bool {
+    pub(crate) fn has_hidden_domain(&self) -> bool {
         match self {
             Expr::Number(_) | Expr::X => false,
             Expr::Neg(a) | Expr::Sqrt(a) => a.has_hidden_domain(),
@@ -1895,6 +1895,9 @@ pub fn is_relation(input: &str) -> bool {
     if crate::system::shaped(input) {
         return crate::system::parses(input);
     }
+    if crate::numeric::is_relation(input) {
+        return true;
+    }
     let Ok(pieces) = split_disjunction(input) else { return false };
     pieces.iter().all(|piece| {
         let ops = relation_ops(piece);
@@ -1920,19 +1923,30 @@ pub fn is_equation(input: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Counterexample {
     values: Vec<(char, Rational)>,
+    /// Two exact numeric sides that differ, for arithmetic claims.
+    sides: Option<(Rational, Rational)>,
 }
 
 impl Counterexample {
     pub fn x(value: Rational) -> Self {
-        Counterexample { values: vec![('x', value)] }
+        Counterexample { values: vec![('x', value)], sides: None }
     }
 
     pub fn point(values: Vec<(char, Rational)>) -> Self {
-        Counterexample { values }
+        Counterexample { values, sides: None }
+    }
+
+    /// Exact evidence for a numeric claim that does not name a variable.
+    pub fn numbers(left: Rational, right: Rational) -> Self {
+        Counterexample { values: Vec::new(), sides: Some((left, right)) }
     }
 
     pub fn values(&self) -> &[(char, Rational)] {
         &self.values
+    }
+
+    pub fn number_pair(&self) -> Option<(Rational, Rational)> {
+        self.sides
     }
 }
 
@@ -1969,6 +1983,14 @@ pub enum StepError {
     /// Two nonempty systems use different variables, so their solution sets
     /// live in different spaces and cannot be compared.
     VariableMismatch,
+    /// A numeric claim has no decimal approximation to define its precision.
+    UnclearPrecision,
+    /// The previous line is an approximation, so it cannot supply exact context.
+    ApproximateContext,
+    /// An exact operation had no real rational value.
+    Undefined,
+    /// A numeric line mixes forms that cannot be compared exactly.
+    NumericForm,
 }
 
 /// Checks whether `current` has the same exact solution set as `previous`.
@@ -1984,6 +2006,13 @@ pub fn check_step(previous: &str, current: &str) -> Step {
 fn check(previous: &str, current: &str) -> Result<Step, StepError> {
     if crate::system::shaped(previous) || crate::system::shaped(current) {
         return crate::system::check(previous, current);
+    }
+    let (left_numeric, right_numeric) = (crate::numeric::is_relation(previous), crate::numeric::is_relation(current));
+    if left_numeric || right_numeric {
+        if !(left_numeric && right_numeric) {
+            return Err(StepError::NumericForm);
+        }
+        return crate::numeric::check(previous, current);
     }
     match (parse_relation_line(previous)?, parse_relation_line(current)?) {
         (LineSet::Equation(a), LineSet::Equation(b)) => {
@@ -2147,6 +2176,10 @@ impl Parser {
         }
         if self.peek().is_some_and(is_superscript) {
             return Ok(Expr::Pow(Box::new(base), self.superscript()?));
+        }
+        if self.peek() == Some('%') && self.s.get(self.at + 1).is_none_or(|c| !c.is_ascii_digit()) {
+            self.at += 1;
+            return Ok(Expr::Div(Box::new(base), Box::new(Expr::Number(Rational::from_int(100)))));
         }
         Ok(base)
     }
@@ -2547,6 +2580,31 @@ mod tests {
         assert_eq!(check_step("x^2=9", "x=-3"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(3)) });
         assert_eq!(check_step("x^2-5x+6=0", "x=2"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(3)) });
         assert_eq!(check_step("x=3", "x^2=9"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(-3)) });
+    }
+
+    #[test]
+    fn exact_numeric_rewrites_compare_values() {
+        assert_eq!(check_step("1/2 + 1/4 = 3/4", "3/4 = 0.75"), Step::Right);
+        assert_eq!(check_step("1/2 + 1/4 = 2/4 + 1/4", "2/4 + 1/4 = 3/4"), Step::Right);
+        assert_eq!(check_step("50% = 1/2", "1/2 = 0.5"), Step::Right);
+        assert_eq!(check_step("12.5% = 1/8", "1/8 = 0.125"), Step::Right);
+        assert_eq!(check_step("2:3 = 4:6", "4:6 = 6:9"), Step::Right);
+        assert_eq!(check_step("4/6 = 2/3", "2/3 = 4/6"), Step::Right);
+        assert_eq!(check_step("1/2 = 0.5", "1/2 = 0.6"), Step::Wrong { counterexample: Counterexample::numbers(Rational::new(1, 2).unwrap(), Rational::new(3, 5).unwrap()) });
+        assert_eq!(check_step("3/4 = 0.75", "3/4 = 0.7"), Step::Wrong { counterexample: Counterexample::numbers(Rational::new(3, 4).unwrap(), Rational::new(7, 10).unwrap()) });
+        assert_eq!(check_step("2:3 = 4:6", "2:3 = 5:7"), Step::Wrong { counterexample: Counterexample::numbers(Rational::new(2, 3).unwrap(), Rational::new(5, 7).unwrap()) });
+        assert!(matches!(check_step("1/2 = 0.6", "2/2 = 3"), Step::Wrong { .. }));
+    }
+
+    #[test]
+    fn rounded_numeric_claims_need_explicit_precision() {
+        assert_eq!(check_step("1/3 ≈ 0.333", "1/3 ≈ 0.333"), Step::Right);
+        assert_eq!(check_step("1/8 ≈ 0.13", "1/8 ≈ 0.13"), Step::Right);
+        assert_eq!(check_step("1/3 ≈ 0.334", "1/3 ≈ 0.334"), Step::Wrong { counterexample: Counterexample::numbers(Rational::new(1, 3).unwrap(), Rational::new(167, 500).unwrap()) });
+        assert_eq!(check_step("1/3 ≈ 1/3", "1/3 ≈ 1/3"), Step::Unsupported(StepError::UnclearPrecision));
+        assert_eq!(check_step("1/3 ≈ 0.333", "333/1000 = 0.333"), Step::Unsupported(StepError::ApproximateContext));
+        assert_eq!(check_step("0^0 = 1", "0^0 = 1"), Step::Unsupported(StepError::Undefined));
+        assert!(matches!(check_step("1/0 = 2", "1/0 = 2"), Step::Unsupported(_)));
     }
 
     #[test]
