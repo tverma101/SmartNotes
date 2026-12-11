@@ -569,6 +569,68 @@ fn typed_radical_and_exponential_lines_are_checked() {
 }
 
 #[test]
+fn typed_isolation_fraction_and_relation_lines_are_checked() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("sqrt(x)+1=2\nx=1\nx=2");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert_eq!(states[0], Some(LineState::Premise));
+    assert_eq!(states[1], Some(LineState::Proven));
+    assert_eq!(states[2], Some(LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(1)) }));
+    assert_eq!(
+        smartnotes::words::checks("2^x+1=9\nx=3\nx=4")[1],
+        Some(LineState::Proven)
+    );
+    assert_eq!(
+        smartnotes::words::checks("2^x+1=9\nx=3\nx=4")[2],
+        Some(LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(3)) })
+    );
+    assert_eq!(
+        smartnotes::words::checks("log_2(x+3)+log_2(x-1)=5\nx=5")[1],
+        Some(LineState::Proven)
+    );
+    assert_eq!(
+        smartnotes::words::checks("x^(1/2)=2\nx=4")[1],
+        Some(LineState::Proven)
+    );
+    assert_eq!(
+        smartnotes::words::checks("x!=2\nx<2 or x>2")[1],
+        Some(LineState::Proven)
+    );
+    assert_eq!(
+        smartnotes::words::checks("x=2=2\nx=2")[1],
+        Some(LineState::Proven)
+    );
+    assert_eq!(
+        smartnotes::words::checks("x<1 and x>0\n0<x<1")[1],
+        Some(LineState::Proven)
+    );
+    assert!(matches!(
+        smartnotes::words::checks("2^x+1=8\nx=2")[1],
+        Some(LineState::Unsupported(_))
+    ));
+    for wrong in [
+        "log_2(x+3)+log_2(x-1)=5\nx=4",
+        "x^(1/2)=2\nx=2",
+        "x!=2\nx<2",
+        "x=2=2\nx=3",
+        "x<1 and x>0\n0<x<2",
+    ] {
+        assert!(
+            matches!(
+                smartnotes::words::checks(wrong)[1],
+                Some(LineState::Wrong { .. })
+            ),
+            "{wrong}"
+        );
+    }
+}
+
+#[test]
 fn typed_linear_systems_are_checked_as_solution_sets() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;

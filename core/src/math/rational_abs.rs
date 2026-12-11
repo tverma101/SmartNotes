@@ -22,7 +22,7 @@ fn is_rational_inequality(input: &str) -> bool {
     let mut found = false;
     for piece in pieces {
         let ops = relation_ops(piece);
-        if ops.is_empty() || ops.iter().any(|(_, _, op)| *op == Op::Eq) {
+        if ops.is_empty() || ops.iter().any(|(_, _, op)| matches!(op, Op::Eq | Op::Ne)) {
             continue;
         }
         let Ok(parts) = operands(piece, &ops) else {
@@ -94,6 +94,7 @@ pub(super) fn line_set(line: &str) -> Result<LineSet, StepError> {
 fn reverse(op: Op) -> Op {
     match op {
         Op::Eq => Op::Eq,
+        Op::Ne => Op::Ne,
         Op::Lt => Op::Gt,
         Op::Le => Op::Ge,
         Op::Gt => Op::Lt,
@@ -107,7 +108,7 @@ fn relation(op: Op) -> Rel {
         Op::Le => Rel::Le,
         Op::Gt => Rel::Gt,
         Op::Ge => Rel::Ge,
-        Op::Eq => unreachable!("an equation is not an interval relation"),
+        Op::Eq | Op::Ne => unreachable!("an equation is not an interval relation"),
     }
 }
 
@@ -134,6 +135,7 @@ fn absolute_line(line: &str) -> Result<LineSet, StepError> {
     let op = if flipped { reverse(written) } else { written };
     match op {
         Op::Eq => absolute_equation(&argument, &bound),
+        Op::Ne => Err(StepError::AbsForm),
         Op::Lt | Op::Le | Op::Gt | Op::Ge => {
             absolute_inequality(&argument, &bound, relation(op)).map(LineSet::Inequality)
         }
@@ -304,7 +306,7 @@ fn rational_inequality(line: &str) -> Result<InequalitySet, StepError> {
         let mut piece_set = InequalitySet::all();
         for (at, &(_, _, op)) in ops.iter().enumerate() {
             let rel = match op {
-                Op::Eq => return Err(StepError::MixedRelations),
+                Op::Eq | Op::Ne => return Err(StepError::MixedRelations),
                 Op::Lt | Op::Le | Op::Gt | Op::Ge => relation(op),
             };
             let difference = functions[at]
