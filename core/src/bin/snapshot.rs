@@ -576,6 +576,13 @@ fn main() {
             pen(a, &[[240.0, 240.0]], true);
             "2x+6=14\n2x=8\nx=5\nx^2=2".chars().for_each(|c| a.key(c));
         }),
+        ("typednumbers", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "1/2 + 1/4 = 3/4\n3/4 = 0.75\n3/4 = 0.7\n0.75 = 75%".chars().for_each(|c| a.key(c));
+        }),
         ("rename", 2.0, |a| {
             a.open(1);
             a.tap(Hit::Rename(1));

@@ -589,6 +589,26 @@ fn typed_linear_systems_are_checked_as_solution_sets() {
 }
 
 #[test]
+fn typed_numeric_work_is_checked_exactly_and_names_both_sides() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("1/2 + 1/4 = 3/4\n3/4 = 0.75\n3/4 = 0.7\n0.75 = 75%");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert_eq!(states[0], Some(LineState::Premise));
+    assert_eq!(states[1], Some(LineState::Proven));
+    let wrong = Counterexample::numbers(Rational::new(3, 4).unwrap(), Rational::new(7, 10).unwrap());
+    assert_eq!(states[2], Some(LineState::Wrong { counterexample: wrong.clone() }));
+    assert_eq!(states[3], Some(LineState::Recovered));
+    // The evidence is two exact values, not a variable's solution.
+    assert_eq!(wrong.number_pair(), Some((Rational::new(3, 4).unwrap(), Rational::new(7, 10).unwrap())));
+    assert!(wrong.values().is_empty());
+}
+
+#[test]
 fn typed_inequalities_are_checked_at_exact_boundaries() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
