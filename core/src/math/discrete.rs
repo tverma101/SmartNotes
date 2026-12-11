@@ -53,6 +53,11 @@ pub fn is_discrete_claim(input: &str) -> bool {
     if text.is_empty() {
         return false;
     }
+    // A probability claim keeps the probability lane even when its
+    // formula writes `binom(5,2)` or `C(5,2)`, modeled or not.
+    if super::probability::is_claim(text) {
+        return false;
+    }
     big_o_parts(text).is_some()
         || text.contains('≡')
         || has_iff(text)

@@ -5185,6 +5185,8 @@ fn discrete_lines_never_steal_algebra_lines() {
         "f({1,2}) = 3",
         "3! != 7",
         "3! != 6",
+        "P(X = 2) = binom(10, 2)*(1/2)^2*(1/2)^8",
+        "E[X] = 2binom(5,2)",
     ] {
         assert!(!is_discrete_claim(line), "{line}");
     }
