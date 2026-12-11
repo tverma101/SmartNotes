@@ -137,7 +137,7 @@ public final class Main extends Activity {
                 break;
             case Pad.EXPORT:
                 pick(what, id, new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/pdf")
-                        .putExtra(Intent.EXTRA_TITLE, Files.name(this) + ".pdf"));
+                        .putExtra(Intent.EXTRA_TITLE, Files.name(this, id) + ".pdf"));
                 break;
             case Pad.RECORD:
                 if (checkSelfPermission("android.permission.RECORD_AUDIO") == PackageManager.PERMISSION_GRANTED) {
@@ -158,13 +158,13 @@ public final class Main extends Activity {
                 Sound.stopPlaying();
                 break;
             case Pad.SHARE:
-                share();
+                share(id);
                 break;
             case Pad.PRINT:
-                print();
+                print(id);
                 break;
             case Pad.SHOT:
-                new Thread(() -> Files.shot(this, (int) id), "files").start();
+                new Thread(() -> Files.shot(this, id), "files").start();
                 break;
             case Pad.CAMERA:
                 camera(id);
@@ -208,9 +208,9 @@ public final class Main extends Activity {
         getWindow().getInsetsController().setSystemBarsAppearance(on ? 0 : light, light);
     }
 
-    private void share() {
+    private void share(long id) {
         new Thread(() -> {
-            String name = Files.lend(this);
+            String name = Files.lend(this, id);
             runOnUiThread(() -> {
                 if (name == null) {
                     toast("Couldn't share the PDF");
@@ -225,11 +225,11 @@ public final class Main extends Activity {
         }, "files").start();
     }
 
-    private void print() {
-        String name = Files.name(this);
-        File pdf = new File(Out.dir(this), "print.pdf");
+    private void print(long id) {
+        String name = Files.name(this, id);
+        File pdf = new File(Out.dir(this), "print-" + id + ".pdf");
         try {
-            java.nio.file.Files.copy(Files.pdf(this).toPath(), pdf.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            java.nio.file.Files.copy(Files.source(this, id).toPath(), pdf.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException e) {
             toast("Couldn't print");
             return;
@@ -333,7 +333,7 @@ public final class Main extends Activity {
         new Thread(() -> {
             if (what == Pad.PICTURE) Files.picture(this, from, id);
             if (what == Pad.PDF) Files.pdf(this, from, id);
-            if (what == Pad.EXPORT) Files.export(this, from);
+            if (what == Pad.EXPORT) Files.export(this, from, id);
             if (what == Pad.BACKUP) Files.backup(this, from);
             if (what == Pad.RESTORE) Files.restore(this, from);
         }, "files").start();

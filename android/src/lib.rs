@@ -8,8 +8,9 @@ use app::app::{App, Ask, Can, Kind, Phase, Pointer};
 use app::gpu::Screen;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle};
 use std::ffi::{c_char, c_int, c_void, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -82,9 +83,15 @@ fn dir() -> PathBuf {
     std::env::var_os("SMARTNOTES_DIR").unwrap_or_default().into()
 }
 
-fn named(name: &str, what: i64) -> i64 {
-    let _ = std::fs::write(dir().join("name.txt"), name);
-    what
+/// One export request's name, PDF and page, keyed by a token Java receives.
+static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
+
+fn remember(path: &Path, name: &str) -> u64 {
+    let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+    let dir = dir();
+    let _ = std::fs::write(dir.join(format!("ask-name-{id}.txt")), name);
+    let _ = std::fs::write(dir.join(format!("ask-path-{id}.txt")), path.as_os_str().to_string_lossy().as_bytes());
+    id
 }
 
 /// The source name belongs to one PDF request, not to whichever finished last.
@@ -108,11 +115,15 @@ fn pass_on(asks: Vec<Ask>) {
             Ask::Keyboard(on) => (KEYBOARD, on as u64),
             Ask::Picture(id) => (PICTURE, id),
             Ask::Pdf(id) => (PDF, id),
-            // The PDF is always export.pdf in the notes folder, so only its name goes over.
-            Ask::Export(_, name) => (named(&name, EXPORT), 0),
-            Ask::Share(_, name) => (named(&name, SHARE), 0),
-            Ask::Print(_, name) => (named(&name, PRINT), 0),
-            Ask::Shot(_, name, page) => (named(&name, SHOT), page as u64),
+            // Each export has its own PDF; Java reads this request's path and name by token.
+            Ask::Export(path, name) => (EXPORT, remember(&path, &name)),
+            Ask::Share(path, name) => (SHARE, remember(&path, &name)),
+            Ask::Print(path, name) => (PRINT, remember(&path, &name)),
+            Ask::Shot(path, name, page) => {
+                let id = remember(&path, &name);
+                let _ = std::fs::write(dir().join(format!("ask-page-{id}.txt")), page.to_string());
+                (SHOT, id)
+            }
             Ask::Camera(id) => (CAMERA, id),
             Ask::Backup => (BACKUP, 0),
             Ask::Restore => (RESTORE, 0),

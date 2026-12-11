@@ -94,8 +94,8 @@ final class Files {
         Pad.donePages(Pad.PDF, first, n, total);
     }
 
-    static void export(Context c, Uri to) {
-        try (InputStream in = java.nio.file.Files.newInputStream(pdf(c).toPath());
+    static void export(Context c, Uri to, long id) {
+        try (InputStream in = java.nio.file.Files.newInputStream(source(c, id).toPath());
                 OutputStream out = c.getContentResolver().openOutputStream(to, "wt")) {
             copy(in, out);
             c.getMainExecutor().execute(() -> toast(c, "Saved"));
@@ -104,20 +104,21 @@ final class Files {
         }
     }
 
-    /** The PDF Rust just made. */
-    static File pdf(Context c) {
-        return new File(c.getFilesDir(), "export.pdf");
+    /** The PDF for this request. Never another request's. */
+    static File source(Context c, long id) throws IOException {
+        String path = new String(java.nio.file.Files.readAllBytes(new File(c.getFilesDir(), "ask-path-" + id + ".txt").toPath()), "UTF-8").trim();
+        if (path.isEmpty()) throw new IOException("no export path");
+        return new File(path);
     }
 
     /** Copies the PDF where another app may read it, under the note's name. Null if it can't. */
-    static String lend(Context c) {
-        String name = name(c);
+    static String lend(Context c, long id) {
+        String name = name(c, id);
         if (name.isEmpty()) name = "Note";
-        name += ".pdf";
-        File[] old = Out.dir(c).listFiles((d, n) -> n.endsWith(".pdf"));
-        if (old != null) for (File f : old) f.delete();
+        // Each request has its own file, so a later share cannot replace this one.
+        name += "-" + id + ".pdf";
         try {
-            java.nio.file.Files.copy(pdf(c).toPath(), new File(Out.dir(c), name).toPath(), StandardCopyOption.REPLACE_EXISTING);
+            java.nio.file.Files.copy(source(c, id).toPath(), new File(Out.dir(c), name).toPath(), StandardCopyOption.REPLACE_EXISTING);
             return name;
         } catch (IOException e) {
             return null;
@@ -125,11 +126,12 @@ final class Files {
     }
 
     /** Puts one page of the PDF in the tablet's pictures. */
-    static void shot(Context c, int page) {
-        String name = name(c);
+    static void shot(Context c, long id) {
+        String name = name(c, id);
+        int page = page(c, id);
         ContentResolver r = c.getContentResolver();
         Uri at = null;
-        try (ParcelFileDescriptor f = ParcelFileDescriptor.open(pdf(c), ParcelFileDescriptor.MODE_READ_ONLY);
+        try (ParcelFileDescriptor f = ParcelFileDescriptor.open(source(c, id), ParcelFileDescriptor.MODE_READ_ONLY);
                 PdfRenderer pdf = new PdfRenderer(f)) {
             Bitmap b;
             try (PdfRenderer.Page p = pdf.openPage(Math.max(0, Math.min(page, pdf.getPageCount() - 1)))) {
@@ -198,13 +200,26 @@ final class Files {
         for (int n; (n = in.read(some)) > 0; ) out.write(some, 0, n);
     }
 
-    /** The note's name, left here by Rust. */
-    static String name(Context c) {
+    /** The name for one export request. */
+    static String name(Context c, long id) {
         try {
-            byte[] b = java.nio.file.Files.readAllBytes(new File(c.getFilesDir(), "name.txt").toPath());
-            return new String(b, "UTF-8").replaceAll("[/\\\\:*?\"<>|\\p{Cntrl}]", " ").trim();
+            byte[] b = java.nio.file.Files.readAllBytes(new File(c.getFilesDir(), "ask-name-" + id + ".txt").toPath());
+            return clean(new String(b, "UTF-8"));
         } catch (IOException e) {
             return "Note";
+        }
+    }
+
+    private static String clean(String s) {
+        return s.replaceAll("[/\\\\:*?\"<>|\\p{Cntrl}]", " ").trim();
+    }
+
+    private static int page(Context c, long id) {
+        try {
+            String s = new String(java.nio.file.Files.readAllBytes(new File(c.getFilesDir(), "ask-page-" + id + ".txt").toPath()), "UTF-8").trim();
+            return Integer.parseInt(s);
+        } catch (IOException | NumberFormatException e) {
+            return 0;
         }
     }
 

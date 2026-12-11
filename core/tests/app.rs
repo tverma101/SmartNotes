@@ -950,6 +950,20 @@ fn everything_is_there_after_a_restart() {
 }
 
 #[test]
+fn overlapping_exports_get_their_own_pdf_files() {
+    let dir = folder("pdf-overlap");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    d.app.tap(Hit::Export);
+    d.app.tap(Hit::Export);
+    let paths: Vec<_> = d.app.asks.iter().filter_map(|a| if let Ask::Export(path, _) = a { Some(path.clone()) } else { None }).collect();
+    assert_eq!(paths.len(), 2);
+    assert_ne!(paths[0], paths[1], "two exports share one file");
+    assert!(paths.iter().all(|p| p.is_file()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_broken_file_never_loses_the_others() {
     let dir = folder("broken");
     App::load(1200.0, 750.0, 2.0, &dir);
