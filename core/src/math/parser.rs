@@ -59,6 +59,52 @@ pub(super) const DEEP: u8 = 64;
 /// 120 characters) while keeping that depth shallow.
 pub(super) const MAX_NODES: usize = 1024;
 
+/// Deepest tree one parse may return, counting every constructor on the
+/// longest root-to-leaf path: flat binary chains, unary minus runs, powers
+/// and parenthesis or call nesting all spend from this one budget. The
+/// checker lanes walk parsed trees recursively, some with large frames in
+/// the test profile, so this stays well under the depth where the deepest
+/// lane would overflow a 1 MiB thread stack, while a hundred-term worked
+/// line (depth 100) still parses.
+pub(super) const MAX_TREE_DEPTH: usize = 128;
+
+/// Whether `root` sits deeper than `limit`. Iterative, so measuring a deep
+/// tree never recurses over it; stops as soon as the limit is passed.
+pub(super) fn depth_over(root: &Expr, limit: usize) -> bool {
+    let mut stack = vec![(root, 1usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > limit {
+            return true;
+        }
+        match node {
+            Expr::Neg(a)
+            | Expr::Sqrt(a)
+            | Expr::Sin(a)
+            | Expr::Cos(a)
+            | Expr::Tan(a)
+            | Expr::Sec(a)
+            | Expr::Csc(a)
+            | Expr::Cot(a)
+            | Expr::Angle(a, _) => stack.push((a, depth + 1)),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Exp(a, b) => {
+                stack.push((a, depth + 1));
+                stack.push((b, depth + 1));
+            }
+            Expr::Pow(a, _) => stack.push((a, depth + 1)),
+            Expr::Log { base, arg } => {
+                stack.push((base, depth + 1));
+                stack.push((arg, depth + 1));
+            }
+            Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => {}
+        }
+    }
+    false
+}
+
 /// Parses one-variable expressions in `x`, using exact rationals throughout.
 pub fn parse(input: &str) -> Result<Expr, ParseError> {
     let mut p = Parser {
@@ -84,6 +130,9 @@ pub fn parse(input: &str) -> Result<Expr, ParseError> {
         } else {
             ParseError::Unexpected(c)
         });
+    }
+    if depth_over(&out, MAX_TREE_DEPTH) {
+        return Err(ParseError::TooDeep);
     }
     Ok(out)
 }
