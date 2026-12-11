@@ -8,7 +8,7 @@ use crate::draw::Rect;
 use crate::model::Item;
 
 /// Bumped when grouping or the fingerprint changes meaning.
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -103,6 +103,15 @@ fn together(a: Rect, b: Rect) -> bool {
     if oy >= 0.0 && gx <= 1.5 * h {
         return true;
     }
+    // A dot or prime stacked on a taller stem it overlaps in x: an i/j dot
+    // floats above its stem by a sizable fraction of the stem height, far
+    // more than the stacked tolerance below (which scales with the smaller
+    // stroke and so would orphan the dot). The dot must sit over the stem,
+    // not somewhere else on the row above or below.
+    let (small, big) = if a.h <= b.h { (a, b) } else { (b, a) };
+    if small.h <= 0.3 * big.h && small.w <= 0.5 * big.w && ox >= 0.5 * small.w && gy <= 0.45 * big.h {
+        return true;
+    }
     // Stacked script or fraction: close above/below and not a separate column.
     if ox >= -0.75 * h && gy <= 0.4 * h {
         return true;
@@ -181,6 +190,35 @@ mod tests {
         assert_eq!(groups.len(), 2, "{groups:?}");
         assert_eq!(groups[0].strokes, [0, 1, 2, 3, 4]);
         assert_eq!(groups[1].strokes, [5]);
+    }
+
+    #[test]
+    fn a_floating_dot_stays_with_its_stem() {
+        // The dot floats about two fifths of the stem height above it, as a
+        // hand-dotted i does; the line still groups as one.
+        let items = [
+            stroke(20.0, 40.0, 12.0, 26.0), // stem
+            stroke(24.0, 28.0, 4.0, 2.0),   // dot, gap 10 under 0.45 * 26
+            stroke(44.0, 40.0, 12.0, 26.0), // next letter
+        ];
+        let groups = grouped(&items);
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert_eq!(groups[0].strokes.len(), 3);
+    }
+
+    #[test]
+    fn a_distant_dot_does_not_join_the_line_above() {
+        // A dot far above its stem belongs to no stem here; and a dot over
+        // the lower line must not pull the two lines together.
+        let items = [
+            stroke(20.0, 20.0, 12.0, 26.0), // upper stem, bottom 46
+            stroke(44.0, 20.0, 12.0, 26.0),
+            stroke(24.0, 60.0, 4.0, 2.0), // dot of the lower line, gap 14 over 0.45 * 26 to the upper stem
+            stroke(20.0, 68.0, 12.0, 26.0), // lower stem
+        ];
+        let groups = grouped(&items);
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert!(groups.iter().any(|g| g.strokes.contains(&2)), "lower dot keeps its line");
     }
 
     #[test]
