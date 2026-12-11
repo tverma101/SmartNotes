@@ -438,12 +438,17 @@ fn shift_by_one(poly: &Polynomial) -> Option<Polynomial> {
         .ok()?;
     let mut power = Polynomial::constant(Rational::ONE);
     let mut result = Polynomial::constant(Rational::ZERO);
-    for power_at in 0..=poly.degree().unwrap_or(0) {
+    let degree = poly.degree().unwrap_or(0);
+    for power_at in 0..=degree {
         let term = Polynomial::constant(poly.coeff(power_at))
             .mul(&power)
             .ok()?;
         result = result.add(&term).ok()?;
-        power = power.mul(&step).ok()?;
+        // The last power is never used, and building it could pass the
+        // degree cap for a polynomial that is itself within it.
+        if power_at < degree {
+            power = power.mul(&step).ok()?;
+        }
     }
     Some(result)
 }
@@ -773,7 +778,12 @@ fn geometric(expression: &Expr) -> Option<Geometric> {
     Some(factor)
 }
 
+/// Every builder folds its exponent offset into the coefficient, so offsets
+/// are zero here; a nonzero one would need a different formula, so refuse it.
 fn combine_geometric(left: Geometric, right: Geometric) -> Option<Geometric> {
+    if left.offset != 0 || right.offset != 0 {
+        return None;
+    }
     Some(Geometric {
         coefficient: left.coefficient.times(right.coefficient)?,
         ratio: left.ratio.times(right.ratio)?,
@@ -782,6 +792,9 @@ fn combine_geometric(left: Geometric, right: Geometric) -> Option<Geometric> {
 }
 
 fn invert_geometric(value: Geometric) -> Option<Geometric> {
+    if value.offset != 0 {
+        return None;
+    }
     Some(Geometric {
         coefficient: Rational::ONE.over(value.coefficient)?,
         ratio: Rational::ONE.over(value.ratio)?,

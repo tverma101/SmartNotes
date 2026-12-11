@@ -3102,6 +3102,8 @@ fn ratio_test_proves_verdicts_for_rational_times_geometric_terms() {
         "sum_{n=1}^inf n^2*(-1/2)^n converges absolutely",
         "sum_{n=1}^inf n^2*2^(-2n) converges absolutely",
         "sum_{n=1}^inf 1/(n*2^n) converges absolutely",
+        // Degree 16 is the cap; the shifted ratio must stay within it.
+        "sum_{n=1}^inf n^16/2^n converges absolutely",
     ] {
         assert_eq!(
             series_claim(line),
