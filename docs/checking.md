@@ -54,11 +54,23 @@ grey.
 Unsupported input includes anything the checker cannot represent exactly:
 multiple variables outside a small linear system, non-integer powers other
 than the parenthesized half powers below, division
-by zero, malformed input, a single line longer than 2048 bytes (a work budget,
-so no line can force unbounded checking), or math outside the current slice.
+by zero, malformed input, or math outside the current slice.
 It stays grey. The
 app does not substitute a floating-point approximation, a model guess, or a
 cloud service for a proof. No floating-point value is ever evidence.
+
+A single line is allowed at most 8192 bytes of checker work. A line longer
+than that is grey as `Overflow` in every path: the derivation checker, the
+step checker behind hints, and typed boxes. In a typed box the long line
+still counts as a relation, so it stays inside its run: lines before it keep
+their marks, the long line itself is grey, and the line after it loses its
+context, exactly as after any other unsupported line. The budget is a cheap
+pre-filter above the reader's 4096-byte cap, so no realistic line hits it.
+It is not a proof limit: parser and algebra caps refuse oversized forms
+separately. Verdicts match an uncapped checker for every line within the
+budget; only a line past it can lose a verdict, and it loses it toward grey,
+never toward green or red without proof. A hint over a line past the budget
+stays silent for the same reason.
 
 Exact unit checking covers a small metric allowlist: `m`, `cm`, `mm`, `km`,
 `s`, `min`, `h`, `g`, `kg`, `L` and `mL`. Unit powers and compound units are

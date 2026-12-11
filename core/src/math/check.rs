@@ -95,10 +95,14 @@ pub fn is_trig_claim(input: &str) -> bool {
         && split_exact_equality(input).is_some()
 }
 
-/// Hard input budget for one line, in bytes. Past it a line is grey rather
-/// than parsed: work per line stays bounded no matter what is written. The
-/// longest ordinary line is far below this.
-pub const MAX_LINE_BYTES: usize = 2048;
+/// Hard input budget for one line, in bytes. Past it a line is grey
+/// (`Overflow`) rather than proven, so no single line can force unbounded
+/// checker work. This is only a cheap pre-filter before lane proofs; the
+/// parser and algebra keep their own structural caps. The budget sits above
+/// the reader's 4096-byte cap, so no realistic line hits it: a line past it
+/// loses any verdict and its successor loses context, exactly as after any
+/// other unsupported line.
+pub const MAX_LINE_BYTES: usize = 8192;
 
 /// Checks whether `current` has the same exact solution set as `previous`.
 /// `previous` is context, not proof that it is correct; a Right result says

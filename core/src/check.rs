@@ -86,10 +86,19 @@ pub struct Derivation {
 /// Memoized checker results, keyed by (previous-line context, line text)
 /// and stamped with the reader's `CHECKER_VERSION`, so results never
 /// survive a change in proof meaning. A step result depends only on its
-/// two lines and a self-contained claim only on its own line (statistics
-/// claims read their box scope, so they are not cached), so cached
+/// two lines and a self-contained claim only on its own line, so cached
 /// states are identical to freshly computed ones; editing one line
 /// rechecks only the steps that touch it.
+///
+/// Lane contract: a lane whose verdict depends on box scope must never use
+/// this cache. That covers givens, statistics, probability and the coming
+/// discrete definitions: build the scope from the full box, check the claim
+/// fresh and uncached, and keep it out of cached runs (statistics in this
+/// module and givens and probability in `words` already work this way).
+/// Only line-pure lanes, whose verdict is fixed by the line (and previous
+/// line) alone, may cache. Routing splits by scope dependence, not by lane
+/// name, so one lane may cache its pure subcases and stay fresh for its
+/// scoped ones.
 #[derive(Default)]
 pub struct CheckCache {
     steps: HashMap<u64, (String, String, Step)>,
@@ -764,15 +773,43 @@ mod tests {
 
     #[test]
     fn lines_past_the_input_budget_are_grey() {
-        let long = format!("x{}=1", "+1".repeat(1200));
+        let long = format!("x{}=1", "+1".repeat(5000));
         assert!(long.len() > MAX_LINE_BYTES);
         assert_eq!(
             check(&[long.as_str()]).lines,
             vec![LineState::Unsupported(StepError::Overflow)]
         );
         assert_eq!(
-            check(&["2x+6=14", long.as_str(), "2x=8"]).lines[1],
-            LineState::Unsupported(StepError::Overflow)
+            check(&["2x+6=14", long.as_str(), "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Unsupported(StepError::Overflow),
+                LineState::Unsupported(StepError::NoContext),
+            ]
+        );
+    }
+
+    #[test]
+    fn long_lines_within_the_budget_keep_their_verdicts() {
+        // The 2421-byte limit line and the 3008-byte algebra line the old
+        // 2048-byte budget used to grey out are proven again.
+        let limit = format!("lim_{{x->1}} (x{}) = 1201", "+1".repeat(1200));
+        assert!(limit.len() > 2048 && limit.len() <= MAX_LINE_BYTES);
+        assert_eq!(
+            check(&[limit.as_str()]).lines,
+            vec![LineState::Limit {
+                value: LimitValue::Finite(Rational::from_int(1201)),
+                continuity: Continuity::ContinuousAt(Rational::from_int(1)),
+            }]
+        );
+        let algebra = format!("x{}=x+1500", "+1".repeat(1500));
+        assert_eq!(algebra.len(), 3008);
+        let states = check(&["2x+6=14", algebra.as_str(), "x+1500=x+1500"]).lines;
+        assert_eq!(states[0], LineState::Premise);
+        assert!(matches!(states[1], LineState::Wrong { .. }), "{states:?}");
+        assert!(
+            matches!(states[2], LineState::Carried { root: 1, .. }),
+            "the long line must not kill its chain: {states:?}"
         );
     }
 

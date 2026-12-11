@@ -11,18 +11,16 @@ use crate::line_input::{build, Input};
 use crate::lines::{group, Group};
 use crate::math::StepError;
 use crate::model::{Id, Item, Note};
-use crate::transcript::{canonical, VERSION as TRANSCRIPT_VERSION};
+use crate::transcript::canonical;
 use std::collections::{HashMap, VecDeque};
 
 pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
-pub(crate) const CHECKER_VERSION: u64 = 14;
+pub(crate) const CHECKER_VERSION: u64 = 15;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// A range in a transcript that the reader could not resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,13 +180,26 @@ pub struct Cache {
     stats: Stats,
 }
 
+/// A full proof-cache key: the reader and format that produced the texts,
+/// the checker version, and the exact transcript texts themselves. A hit
+/// compares every text, so a hash collision can never serve one line's
+/// proof for another. Entries already separate questions, so the question
+/// id needs no place in the key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ProofKey {
+    reader: u32,
+    format: u8,
+    checker: u64,
+    texts: Vec<String>,
+}
+
 struct Entry {
     reader: u32,
     format: TextFormat,
     reads: HashMap<u64, Read>,
     read_order: VecDeque<u64>,
-    proofs: HashMap<u64, Vec<LineState>>,
-    proof_order: VecDeque<u64>,
+    proofs: HashMap<ProofKey, Vec<LineState>>,
+    proof_order: VecDeque<ProofKey>,
     steps: CheckCache,
 }
 
@@ -252,7 +263,7 @@ impl Cache {
             // reader's one declared format, and the reader, transcript and
             // checker versions: the same ink under another format is another
             // proof.
-            let key = proof_key(note.id, q, version, format, &texts);
+            let key = proof_key(version, format, &texts);
             if let Some(states) = entry.proofs.get(&key) {
                 (states.clone(), texts)
             } else {
@@ -316,13 +327,13 @@ impl Entry {
         read
     }
 
-    fn remember(&mut self, key: u64, states: &[LineState]) {
+    fn remember(&mut self, key: ProofKey, states: &[LineState]) {
         if self.proofs.len() >= MAX_PROOFS {
             if let Some(old) = self.proof_order.pop_front() {
                 self.proofs.remove(&old);
             }
         }
-        self.proofs.insert(key, states.to_vec());
+        self.proofs.insert(key.clone(), states.to_vec());
         self.proof_order.push_back(key);
     }
 }
@@ -380,29 +391,16 @@ fn question_lines(note: &Note, q: usize) -> (Vec<&Item>, Vec<Group>) {
     (strokes, groups)
 }
 
-fn proof_key(note: Id, q: usize, reader: u32, format: TextFormat, texts: &[String]) -> u64 {
-    let mut h = FNV_OFFSET;
-    put(&mut h, note);
-    put(&mut h, q as u64);
-    put(&mut h, reader as u64);
-    put(&mut h, TRANSCRIPT_VERSION);
-    put(&mut h, CHECKER_VERSION);
-    put(&mut h, match format {
-        TextFormat::Exact => 1,
-        TextFormat::Latex => 2,
-    });
-    for text in texts {
-        put(&mut h, text.len() as u64);
-        for byte in text.bytes() {
-            put(&mut h, byte as u64);
-        }
+fn proof_key(reader: u32, format: TextFormat, texts: &[String]) -> ProofKey {
+    ProofKey {
+        reader,
+        format: match format {
+            TextFormat::Exact => 1,
+            TextFormat::Latex => 2,
+        },
+        checker: CHECKER_VERSION,
+        texts: texts.to_vec(),
     }
-    h
-}
-
-fn put(h: &mut u64, v: u64) {
-    *h ^= v;
-    *h = h.wrapping_mul(FNV_PRIME);
 }
 
 /// The checker input a reader's line means, if any. Unsure, malformed and
@@ -667,6 +665,22 @@ mod tests {
         assert_eq!(outcome.states[0], LineState::Unsupported(StepError::Unreadable));
         assert_eq!(outcome.states[1], LineState::Unsupported(StepError::NoContext));
         assert!(outcome.texts.is_empty());
+    }
+
+    #[test]
+    fn proof_keys_carry_the_full_texts_so_collisions_cannot_cross() {
+        let texts = vec!["2x+6=14".to_string(), "2x=8".to_string()];
+        let key = proof_key(1, TextFormat::Exact, &texts);
+        assert_eq!(key, proof_key(1, TextFormat::Exact, &texts));
+        // Any change to the texts, the reader or the format is another key,
+        // compared in full rather than by a bare hash.
+        assert_ne!(
+            key,
+            proof_key(1, TextFormat::Exact, &["2x+6=14".to_string(), "2x=9".to_string()])
+        );
+        assert_ne!(key, proof_key(2, TextFormat::Exact, &texts));
+        assert_ne!(key, proof_key(1, TextFormat::Latex, &texts));
+        assert_eq!(key.checker, CHECKER_VERSION);
     }
 
     #[test]
