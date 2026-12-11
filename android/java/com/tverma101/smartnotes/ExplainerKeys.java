@@ -130,10 +130,19 @@ final class ExplainerKeys {
         // write may be followed by a key change, so a failed commit
         // reports failure and leaves the old pairing standing. Success
         // is reported only after every write has persisted.
+        String oldUrl = setting(c, "base_url");
+        String oldModel = setting(c, "model");
         if (!saveSettings(c, baseUrl, model)) return false;
-        boolean ok = true;
-        if (removeKey) ok = clearKey(c);
-        if (key != null) ok = saveKey(c, key) && ok;
+        // A failed removal stops here, so a new key is never stored when
+        // the address is about to be put back.
+        boolean ok = !removeKey || clearKey(c);
+        if (ok && key != null) ok = saveKey(c, key);
+        if (!ok) {
+            // The store holds the old key, or none: put the old address
+            // back so that key is never sent to the new one. If even that
+            // commit fails, drop the key rather than leave the two paired.
+            if (!saveSettings(c, oldUrl, oldModel)) clearKey(c);
+        }
         return ok;
     }
 }

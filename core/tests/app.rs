@@ -5985,6 +5985,35 @@ fn an_online_explanation_without_a_saved_key_sends_nothing() {
 }
 
 #[test]
+fn nothing_is_sent_while_an_explainer_save_is_pending() {
+    let (port, seen) = mock_explainer(vec![ok_answer("Check the division.")]);
+    let mut d = explainer_desk(port, true);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    d.app.tap(Hit::ExplainOnline);
+    assert!(d.app.explain_consent().is_some());
+
+    // A save the shell has not answered yet: the shell's key may still
+    // belong to the old address, so Send refuses.
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+    d.app.tap(Hit::ExplainSend);
+    d.app.pump_explainer(&sink);
+    assert!(!d.app.explain_waiting());
+    assert!(seen.lock().unwrap().is_empty(), "no call while the save is pending");
+    assert!(sink.bodies.lock().unwrap().is_empty());
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+
+    // Once the shell confirms, the same request goes through.
+    d.app.explainer_saved(true);
+    assert!(ask_online(&mut d, &sink));
+    assert_eq!(d.app.shown_explanation(), Some("Check the division."));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // The saved notice fades, then nothing is left to draw.
+    d.wait(8.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn explainer_failures_are_short_and_leave_local_feedback_alone() {
     let cases: Vec<(MockAnswer, &str, Duration)> = vec![
         (

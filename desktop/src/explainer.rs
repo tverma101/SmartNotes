@@ -296,7 +296,7 @@ fn resolve_key(store: &dyn KeyStore) -> Option<String> {
 /// and model only. Whether a key is saved is never trusted from this file;
 /// it is re-verified against the store on every load. (Files written by
 /// older builds carried a `key_saved` flag; serde ignores it now.)
-#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
 struct FileSettings {
     base_url: String,
     model: String,
@@ -372,7 +372,8 @@ pub(crate) fn apply_save(dir: &Path, save: &ExplainerSave) -> bool {
 }
 
 fn apply_save_with(dir: &Path, save: &ExplainerSave, store: &dyn KeyStore) -> bool {
-    let mut settings = read_file_settings(dir);
+    let before = read_file_settings(dir);
+    let mut settings = before.clone();
     settings.base_url = save.base_url.clone();
     settings.model = save.model.clone();
     // Persist the address and model first, and only then touch the key:
@@ -381,15 +382,23 @@ fn apply_save_with(dir: &Path, save: &ExplainerSave, store: &dyn KeyStore) -> bo
     if !store_settings(dir, &settings) {
         return false;
     }
-    let mut ok = true;
-    if save.remove_key {
-        ok = store.delete();
+    // A failed removal stops here, so a new key is never stored when the
+    // address is about to be put back.
+    let mut key_ok = !save.remove_key || store.delete();
+    if key_ok {
+        if let Some(key) = &save.key {
+            key_ok = store.store(key);
+        }
     }
-    if let Some(key) = &save.key {
-        let stored = store.store(key);
-        ok = stored && ok;
+    if !key_ok {
+        // The store still holds the old key, or none. Put the old address
+        // back so that key is never sent to the new one; if even that
+        // write fails, drop the key rather than leave the two paired.
+        if !store_settings(dir, &before) {
+            let _ = store.delete();
+        }
     }
-    ok
+    key_ok
 }
 
 /// Saves run one at a time, in the order they were asked for, on a single
@@ -543,6 +552,54 @@ mod tests {
         let (base, _seen) = serve(vec![Answer { status: 200, retry_after: None, body: ok_body(), delay_ms: 2500 }]);
         let reply = perform(&request(&base, 1), Some("test-key-123"));
         assert_eq!(reply.transport, Transport::Timeout);
+    }
+
+    /// A store that holds a key but refuses to change it, like a locked
+    /// keychain.
+    struct StuckStore {
+        key: Option<String>,
+    }
+
+    impl KeyStore for StuckStore {
+        fn find(&self) -> Option<String> {
+            self.key.clone()
+        }
+        fn store(&self, _key: &str) -> bool {
+            false
+        }
+        fn delete(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_key_failure_puts_the_old_address_back() {
+        let dir = std::env::temp_dir().join(format!("smartnotes-explainer-keyfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = settings_path(&dir);
+        std::fs::write(&path, r#"{"base_url":"https://old.example.com","model":"old-model"}"#).unwrap();
+        let store = StuckStore { key: Some("old-key".into()) };
+
+        // A new key the store refuses: the old key must stay with the old address.
+        let save = ExplainerSave {
+            base_url: "https://new.example.com".into(),
+            model: "new-model".into(),
+            key: Some("new-key".into()),
+            remove_key: false,
+        };
+        assert!(!apply_save_with(&dir, &save, &store));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("old.example.com") && text.contains("old-model"), "old address restored: {text}");
+        assert!(!text.contains("new.example.com"), "the new address never pairs with the old key: {text}");
+
+        // A removal the store refuses is the same: no new address on disk.
+        let remove = ExplainerSave { key: None, remove_key: true, ..save.clone() };
+        assert!(!apply_save_with(&dir, &remove, &store));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("old.example.com"), "old address restored: {text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An in-memory stand-in: these tests never touch the real keychain.

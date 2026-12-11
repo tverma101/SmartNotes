@@ -3414,6 +3414,13 @@ impl App {
             }
             app.dirty = true;
         };
+        // Settings applied ahead of the shell's answer are not yet true: the
+        // key the shell holds may still belong to the old address. Nothing
+        // is sent until the save is confirmed or rolled back.
+        if self.explainer_pending.is_some() {
+            self.say("Wait for the explainer settings to save");
+            return refuse(self, None);
+        }
         if !self.explainer.has_key() {
             return refuse(self, Some(ExplainUi::Failed(ExplainerError::NoKey)));
         }
