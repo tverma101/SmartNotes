@@ -1664,6 +1664,68 @@ fn wrong_trig_derivatives_report_exact_angle_and_domain_evidence() {
 }
 
 #[test]
+fn trig_zero_and_negative_powers_keep_their_value() {
+    // A zeroth power is the constant 1 wherever its base is defined and
+    // nonzero, and a negative power of a quotient is the reciprocal
+    // quotient, not that quotient with a factor dropped.
+    for line in [
+        "d/dx (sin(x)^0) = 0",
+        "d/dx ((sin(x)/cos(x))^0) = 0",
+        "d/dx ((sin(x)/cos(x))^-1) = -1/sin(x)^2",
+        "d/dx ((sin(x)/cos(x))^-2) = -2cos(x)/sin(x)^3",
+        "d/dx (sin(x)^-1) = -cos(x)/sin(x)^2",
+    ] {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right {
+                domain: DerivativeDomain::Unlisted
+            }),
+            "{line}"
+        );
+    }
+    // At the witness angle `pi/6`, `-cos(x)/sin(x)^2` is `-2√3`.
+    let minus_two_sqrt3 = Algebraic::sqrt_rational(Rational::from_int(3))
+        .unwrap()
+        .mul(Algebraic::from_rat(Rational::from_int(-2)))
+        .unwrap();
+    // The derivative of `1/sin(x)`, which a zeroth power is not.
+    match derivative_claim("d/dx (sin(x)^0) = -cos(x)/sin(x)^2") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::new(1, 6).unwrap());
+            assert_eq!(*actual, Algebraic::ZERO);
+            assert_eq!(*claimed, minus_two_sqrt3);
+        }
+        other => panic!("expected the constant derivative: {other:?}"),
+    }
+    // The derivative of `1/sin(x)`, which `(sin(x)/cos(x))^-1` is not.
+    match derivative_claim("d/dx ((sin(x)/cos(x))^-1) = -cos(x)/sin(x)^2") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::new(1, 6).unwrap());
+            assert_eq!(*actual, Algebraic::from_rat(Rational::from_int(-4)));
+            assert_eq!(*claimed, minus_two_sqrt3);
+        }
+        other => panic!("expected the reciprocal-quotient derivative: {other:?}"),
+    }
+    // An identically zero base raised to the zeroth power is undefined,
+    // so the line stays grey rather than green or red.
+    assert!(derivative_claim("d/dx ((sin(x)-sin(x))^0) = 0").is_err());
+}
+
+#[test]
 fn mixed_trig_derivatives_follow_exact_product_and_quotient_rules() {
     let right = |line: &str, domain: DerivativeDomain| {
         assert_eq!(
@@ -1898,6 +1960,40 @@ fn wrong_mixed_trig_derivatives_report_exact_evidence_or_stay_grey() {
         derivative_claim("d/dx (sin(x°)) = cos(x°)"),
         Err(StepError::UnsupportedDerivative)
     );
+}
+
+#[test]
+fn mixed_zero_powers_are_constant_on_their_written_domain() {
+    assert_eq!(
+        derivative_claim("d/dx (x*sin(x)^0) = 1"),
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::Unlisted
+        })
+    );
+    // A base that is identically 1 has no written holes to preserve.
+    assert_eq!(
+        derivative_claim("d/dx (x*(sin(x)^2+cos(x)^2)^0) = 1"),
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::AllReals
+        })
+    );
+    // A negative power of a quotient next to a bare `x` is the reciprocal
+    // quotient, differentiated as such.
+    assert_eq!(
+        derivative_claim("d/dx ((sin(x)/cos(x))^-1 + x) = 1 - 1/sin(x)^2"),
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::Unlisted
+        })
+    );
+    // The derivative of `x/sin(x)`, which `x*sin(x)^0` is not.
+    assert!(matches!(
+        derivative_claim("d/dx (x*sin(x)^0) = (sin(x)-x*cos(x))/sin(x)^2"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::MixedTrigValue { .. }
+        })
+    ));
+    // An identically zero base raised to the zeroth power is undefined.
+    assert!(derivative_claim("d/dx (x*(sin(x)-sin(x))^0) = 1").is_err());
 }
 
 #[test]
@@ -3005,6 +3101,60 @@ fn exponential_and_logarithmic_derivatives_are_exact_or_refused() {
     assert_eq!(
         derivative_claim("d/dx (6^x) = 6^x ln(2)"),
         Err(StepError::UnprovenExpLog)
+    );
+}
+
+#[test]
+fn exp_log_derivative_domains_are_checked_before_cancellation() {
+    // Denominators that can never vanish, and a zeroth power on the body
+    // side, keep their green verdicts.
+    for line in [
+        "d/dx (ln(x)) = 1/x",
+        "d/dx (ln(x)) = 1/x + 0/(x^2+1)",
+        "d/dx (ln(x)) = e^x/(x*e^x)",
+        "d/dx ((ln(x))^0) = 0",
+    ] {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right {
+                domain: DerivativeDomain::Unlisted
+            }),
+            "{line}"
+        );
+    }
+    // Each written side simplifies symbolically to `1/x`, but it is
+    // undefined at `x = 1`, where `ln(x)` and its derivative are defined:
+    // `ln(1) = 0` in a denominator, a zero numerator, and a zeroth power
+    // of zero are all disallowed there.
+    for line in [
+        "d/dx (ln(x)) = ln(x)/(x*ln(x))",
+        "d/dx (ln(x)) = 1/x + 0/ln(x)",
+        "d/dx (ln(x)) = (ln(x))^0/x",
+        "d/dx (ln(x)) = 1/x + 0/(x*ln(x))",
+    ] {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::Domain {
+                    at: Rational::ONE
+                }
+            }),
+            "{line}"
+        );
+    }
+    // The zero of `1 + ln(x)` is at `x = 1/e`, which no rational point
+    // can name, so the narrower written domain cannot be proven or
+    // refuted exactly and the line stays grey.
+    assert_eq!(
+        derivative_claim("d/dx (ln(x)) = (1+ln(x))^0/x"),
+        Err(StepError::UnprovenExpLogDomain)
+    );
+    // A nested denominator vanishing only at `√2` is likewise grey: the
+    // written side is undefined there while `ln(x)` is defined, but no
+    // rational point can witness it.
+    assert_eq!(
+        derivative_claim("d/dx (ln(x)) = 1/x + 0/(e^x/(x^2-2))"),
+        Err(StepError::UnprovenExpLogDomain)
     );
 }
 

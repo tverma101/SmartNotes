@@ -391,12 +391,14 @@ impl RationalTrig {
             return Err(StepError::UnsupportedTrig);
         }
         if by == 0 {
+            // The constant 1 with the base's holes kept in both parts, so
+            // the value is 1 wherever the base is defined and nonzero.
             let denominator = self.numerator.mul(&self.denominator)?;
             if denominator.is_zero() {
                 return Err(StepError::Undefined);
             }
             return Ok(Self {
-                numerator: TrigPoly::one(),
+                numerator: denominator.clone(),
                 denominator,
             });
         }
@@ -409,8 +411,10 @@ impl RationalTrig {
         if self.numerator.is_zero() {
             return Err(StepError::Undefined);
         }
+        // The reciprocal quotient raised to `n`, with the base
+        // denominator kept in both parts so its holes stay holes.
         Ok(Self {
-            numerator: self.denominator.pow(n)?,
+            numerator: self.denominator.pow(n)?.mul(&self.denominator)?,
             denominator: self.numerator.pow(n)?.mul(&self.denominator)?,
         })
     }
