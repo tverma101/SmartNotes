@@ -1195,7 +1195,8 @@ fn linear_scalar(expr: &Expr) -> Option<(LogScalar, LogScalar)> {
             _ => None,
         },
         Expr::E | Expr::Exp(_, _) | Expr::Sqrt(_) | Expr::Pi | Expr::Angle(_, _) => None,
-        Expr::Sin(_) | Expr::Cos(_) | Expr::Tan(_) | Expr::Sec(_) | Expr::Csc(_) | Expr::Cot(_) => {
+        Expr::Sin(_) | Expr::Cos(_) | Expr::Tan(_) | Expr::Sec(_) | Expr::Csc(_) | Expr::Cot(_)
+        | Expr::Asin(_) | Expr::Acos(_) | Expr::Atan(_) => {
             None
         }
     }
@@ -1251,7 +1252,8 @@ fn symbolic_from_expr(expr: &Expr) -> Result<Symbolic, StepError> {
         Expr::Exp(base, exponent) => exp_from_expression(base, exponent),
         Expr::Log { base, arg } => log_from_expression(base, arg),
         Expr::Sqrt(_) | Expr::Pi | Expr::Angle(_, _) => Err(StepError::UnsupportedDerivative),
-        Expr::Sin(_) | Expr::Cos(_) | Expr::Tan(_) | Expr::Sec(_) | Expr::Csc(_) | Expr::Cot(_) => {
+        Expr::Sin(_) | Expr::Cos(_) | Expr::Tan(_) | Expr::Sec(_) | Expr::Csc(_) | Expr::Cot(_)
+        | Expr::Asin(_) | Expr::Acos(_) | Expr::Atan(_) => {
             Err(StepError::UnsupportedDerivative)
         }
     }
@@ -1485,7 +1487,8 @@ fn domain_spec(expr: &Expr) -> Result<DomainSpec, StepError> {
             }
         }
         Expr::Pi | Expr::Angle(_, _) => return Err(StepError::UnsupportedDerivative),
-        Expr::Sin(_) | Expr::Cos(_) | Expr::Tan(_) | Expr::Sec(_) | Expr::Csc(_) | Expr::Cot(_) => {
+        Expr::Sin(_) | Expr::Cos(_) | Expr::Tan(_) | Expr::Sec(_) | Expr::Csc(_) | Expr::Cot(_)
+        | Expr::Asin(_) | Expr::Acos(_) | Expr::Atan(_) => {
             return Err(StepError::UnsupportedDerivative);
         }
     }
