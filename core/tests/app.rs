@@ -2765,6 +2765,85 @@ fn completion_is_explicit_reversible_and_never_inferred() {
     assert_eq!(d.app.note().unwrap().completed_count(), 0);
 }
 
+/// Marks the first box of a just-imported worksheet, then makes its checker
+/// state observable without a reader. Returns the saved note id, box and total.
+fn mark_imported_question_done(d: &mut Desk) -> (u64, usize, usize) {
+    let (note_id, q, total) = {
+        let n = d.app.note().unwrap();
+        assert!(n.worksheet(), "an imported page boxes real questions");
+        assert_eq!(n.completed_count(), 0);
+        (n.id, n.alive().next().expect("a boxed question"), n.alive().count())
+    };
+    assert!(total >= 2, "the fixture has more than one box");
+    d.app.tap(Hit::Question(q));
+    d.wait(0.4);
+    d.press(Hit::QuestionDone(q));
+    let n = d.app.note().unwrap();
+    assert!(n.completed(q));
+    assert_eq!(n.completed_count(), 1, "the library's N of M comes from this count");
+    assert_eq!(n.alive().count(), total);
+    assert_eq!(d.app.question_check(q), CheckState::NotStarted);
+    assert_eq!(d.app.question_check(q).words(), "Not started");
+
+    // A written line has no reader in this build. The stepper says so, and
+    // writing does not take the writer's mark back.
+    let f = n.questions[q].frame;
+    let (a, b) = (screen(d, f.x + 20.0, f.y + 35.0), screen(d, f.x + 140.0, f.y + 35.0));
+    d.drag(Kind::Pen, a, b);
+    assert_eq!(d.app.question_check(q), CheckState::Unavailable);
+    assert_eq!(d.app.question_check(q).words(), "Checking unavailable");
+    assert!(d.app.note().unwrap().completed(q));
+    assert_eq!(d.app.note().unwrap().completed_count(), 1);
+    (note_id, q, total)
+}
+
+#[test]
+fn completion_works_through_a_real_pdf_picker() {
+    let dir = folder("progress-real-pdf");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    d.app.import_pdf();
+    let id = pdf_ask(&d.app);
+    stage_page(&dir, id, "1. Solve x + 2 = 3");
+    d.app.pdf_ready(id, 1, 1, "Picker worksheet");
+    d.wait(0.2);
+    assert_eq!(d.app.note().unwrap().name, "Picker worksheet");
+    assert_eq!(d.app.note().unwrap().pages[0].back, Some(id));
+    let (note_id, q, total) = mark_imported_question_done(&mut d);
+    d.app.save();
+    drop(d);
+
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    let n = app.notes.iter().find(|n| n.id == note_id).expect("the imported worksheet");
+    assert!(n.completed(q));
+    assert_eq!((n.completed_count(), n.alive().count()), (1, total));
+    assert!(n.worksheet());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn completion_works_through_a_real_camera_scan() {
+    let dir = folder("progress-real-camera");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |_| {});
+    d.app.tap(Hit::Scan);
+    let id = camera_ask(&d.app);
+    stage_page(&dir, id, "1. Solve x + 2 = 3");
+    d.app.picture_ready(id);
+    d.wait(0.2);
+    assert_eq!(d.app.note().unwrap().pages[0].back, Some(id));
+    let (note_id, q, total) = mark_imported_question_done(&mut d);
+    d.app.save();
+    drop(d);
+
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    let n = app.notes.iter().find(|n| n.id == note_id).expect("the scanned worksheet");
+    assert!(n.completed(q));
+    assert_eq!((n.completed_count(), n.alive().count()), (1, total));
+    assert!(n.worksheet());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_proven_question_is_not_completed_by_its_proof() {
     use smartnotes::reader::{Fixture, Read};
