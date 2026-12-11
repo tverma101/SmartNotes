@@ -458,6 +458,10 @@ mod tests {
         }
         assert!(Formula::read(&format!("y = {}x{}", "(".repeat(50), ")".repeat(50))).is_none());
         assert!(Formula::read(&format!("y = {}x", "-".repeat(90))).is_none());
+        // Flat chains past the length cap are refused, never walked deep.
+        assert!(Formula::read(&format!("y = 1{}", "+1".repeat(5_000))).is_none());
+        assert!(Formula::read(&format!("y = x{}", "*x".repeat(5_000))).is_none());
+        assert!(Formula::read(&format!("y = 1{}", "+x*2-1".repeat(5_000))).is_none());
     }
 
     #[test]
