@@ -2894,6 +2894,18 @@ fn geometric_series_have_exact_sums_or_exact_divergence() {
         ),
         ("sum_{n=1}^inf 3*(1/2)^(n-1) = 6", Rational::from_int(6)),
         (
+            "sum_{n=0}^inf (1/2)^(2n) = 4/3",
+            Rational::new(4, 3).unwrap(),
+        ),
+        (
+            "sum_{n=0}^inf (1/2)^(2(n+1)) = 1/3",
+            Rational::new(1, 3).unwrap(),
+        ),
+        (
+            "sum_{n=0}^inf 2^(-2n) = 4/3",
+            Rational::new(4, 3).unwrap(),
+        ),
+        (
             "sum_{n=1}^inf (-1/2)^n = -1/3",
             Rational::new(-1, 3).unwrap(),
         ),
@@ -2913,6 +2925,15 @@ fn geometric_series_have_exact_sums_or_exact_divergence() {
         Ok(SeriesCheck::Wrong {
             evidence: SeriesEvidence::Value {
                 actual: Rational::ONE,
+                claimed: Rational::from_int(2),
+            }
+        })
+    );
+    assert_eq!(
+        series_claim("sum_{n=0}^inf (1/2)^(2n) = 2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Value {
+                actual: Rational::new(4, 3).unwrap(),
                 claimed: Rational::from_int(2),
             }
         })
@@ -2965,6 +2986,11 @@ fn geometric_series_have_exact_sums_or_exact_divergence() {
     assert_eq!(
         series_claim("sum_{n=1}^inf 1/2^n = pi"),
         Err(StepError::UnsupportedSeries)
+    );
+    // An exponent edge that cannot be represented exactly stays grey rather
+    // than overflowing the affine exponent arithmetic.
+    assert!(
+        series_claim("sum_{n=0}^inf 2^((-2147483648n)/(-1)) converges").is_err()
     );
 }
 
@@ -3074,6 +3100,7 @@ fn ratio_test_proves_verdicts_for_rational_times_geometric_terms() {
         "sum_{n=0}^inf n^2/2^n converges",
         "sum_{n=1}^inf (n+1)/3^n converges absolutely",
         "sum_{n=1}^inf n^2*(-1/2)^n converges absolutely",
+        "sum_{n=1}^inf n^2*2^(-2n) converges absolutely",
         "sum_{n=1}^inf 1/(n*2^n) converges absolutely",
     ] {
         assert_eq!(
@@ -3120,6 +3147,15 @@ fn ratio_test_proves_verdicts_for_rational_times_geometric_terms() {
     ));
     assert!(matches!(
         series_claim("sum_{n=1}^inf n^2/2^n diverges"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::ConvergesAbsolutely,
+                claimed: SeriesClaim::Diverges
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf n^2*2^(-2n) diverges"),
         Ok(SeriesCheck::Wrong {
             evidence: SeriesEvidence::Verdict {
                 actual: SeriesVerdict::ConvergesAbsolutely,
@@ -3187,6 +3223,34 @@ fn telescoping_series_have_exact_partial_sum_values() {
             "sum_{n=1}^inf 1/((n+1)(n+3)) = 5/12",
             Rational::new(5, 12).unwrap(),
         ),
+        (
+            "sum_{n=1}^inf 1/((n+1/2)(n+3/2)) = 2/3",
+            Rational::new(2, 3).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/((n-1/2)(n+1/2)) = 2",
+            Rational::from_int(2),
+        ),
+        (
+            "sum_{n=1}^inf 1/(2(n+1)(n+2)) = 1/4",
+            Rational::new(1, 4).unwrap(),
+        ),
+        (
+            "sum_{n=2}^inf (n-1)/((n-1)n(n+1)) = 1/2",
+            Rational::new(1, 2).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/(n(n+7)) = 363/980",
+            Rational::new(363, 980).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/(n(n+8)) = 761/2240",
+            Rational::new(761, 2240).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/(n(n+16)) = 2436559/11531520",
+            Rational::new(2_436_559, 11_531_520).unwrap(),
+        ),
         ("sum_{n=1}^inf 1/n - 1/(n+1) = 1", Rational::ONE),
     ] {
         assert_eq!(
@@ -3241,7 +3305,9 @@ fn telescoping_series_have_exact_partial_sum_values() {
     for line in [
         "sum_{n=0}^inf 1/(n(n+1)) = 1",
         "sum_{n=1}^inf 1/(n(n-1)) = 1",
+        "sum_{n=1}^inf (n-1)/((n-1)n(n+1)) = 1",
         "sum_{n=1}^inf 1/(n^2+1) converges",
+        "sum_{n=1}^inf 1/(n(n+17)) converges",
     ] {
         assert!(
             series_claim(line).is_err(),

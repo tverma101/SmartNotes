@@ -669,7 +669,36 @@ fn telescoping_series(expression: &Expr, start: i32) -> Option<(SeriesVerdict, O
         return None;
     }
     let scale = constant.over(leading.times(step_value)?)?;
-    let mut tail = RationalFunction::constant(Rational::ZERO);
+    // The intermediate tail terms cancel pairwise in `G(n) - G(n+1)`. Verify
+    // the remaining endpoint difference instead of expanding the whole tail
+    // into one fraction, whose degree-`k` denominator would hit the work cap
+    // before the documented step bound.
+    let first_term = RationalFunction {
+        numerator: Polynomial::constant(scale),
+        denominator: first.clone(),
+        exclusions: Vec::new(),
+    };
+    let second_term = RationalFunction {
+        numerator: Polynomial::constant(scale),
+        denominator: second.clone(),
+        exclusions: Vec::new(),
+    };
+    let reduced = RationalFunction {
+        numerator: numerator.clone(),
+        denominator: denominator.clone(),
+        exclusions: Vec::new(),
+    };
+    let difference = first_term
+        .add(&second_term, true)
+        .ok()?
+        .add(&reduced, true)
+        .ok()?;
+    if !difference.numerator.is_zero() {
+        return None;
+    }
+    // `G` is a fixed finite sum of constant-over-linear terms. Prove each
+    // exact term limit is zero; the finite sum therefore has endpoint limit
+    // zero without merging the tail denominators.
     for index in 0..step {
         let offset = shift.plus(Rational::from_int(index as i128))?;
         let term = RationalFunction {
@@ -679,30 +708,21 @@ fn telescoping_series(expression: &Expr, start: i32) -> Option<(SeriesVerdict, O
                 .ok()?,
             exclusions: Vec::new(),
         };
-        tail = tail.add(&term, false).ok()?;
+        if super::limit::limit_at_infinity(&term, true).ok()? != LimitValue::Finite(Rational::ZERO)
+        {
+            return None;
+        }
     }
-    let shifted_tail = RationalFunction {
-        numerator: shift_by_one(&tail.numerator)?,
-        denominator: shift_by_one(&tail.denominator)?,
-        exclusions: Vec::new(),
-    };
-    let reduced = RationalFunction {
-        numerator: numerator.clone(),
-        denominator: denominator.clone(),
-        exclusions: Vec::new(),
-    };
-    let difference = tail
-        .add(&shifted_tail, true)
-        .ok()?
-        .add(&reduced, true)
-        .ok()?;
-    if !difference.numerator.is_zero() {
-        return None;
+    let at = Rational::from_int(i128::from(start));
+    let mut sum = Rational::ZERO;
+    for index in 0..step {
+        let offset = shift.plus(Rational::from_int(index as i128))?;
+        let denominator = at.plus(offset)?;
+        if denominator.is_zero() {
+            return None;
+        }
+        sum = sum.plus(scale.over(denominator)?)?;
     }
-    if super::limit::limit_at_infinity(&tail, true).ok()? != LimitValue::Finite(Rational::ZERO) {
-        return None;
-    }
-    let sum = exact_value(&tail, Rational::from_int(i128::from(start)))?;
     Some((SeriesVerdict::ConvergesAbsolutely, Some(sum)))
 }
 
@@ -797,9 +817,9 @@ fn affine(expression: &Expr) -> Option<(i32, i32)> {
             let (lm, ld) = affine(left)?;
             let (rm, rd) = affine(right)?;
             if lm == 0 {
-                (rm, ld.checked_mul(rd)?)
+                (rm.checked_mul(ld)?, rd.checked_mul(ld)?)
             } else if rm == 0 {
-                (lm, ld.checked_mul(rd)?)
+                (lm.checked_mul(rd)?, ld.checked_mul(rd)?)
             } else {
                 return None;
             }
@@ -807,10 +827,10 @@ fn affine(expression: &Expr) -> Option<(i32, i32)> {
         Expr::Div(left, right) => {
             let (lm, ld) = affine(left)?;
             let (rm, rd) = affine(right)?;
-            if rm != 0 || rd == 0 || lm % rd != 0 || ld % rd != 0 {
+            if rm != 0 || rd == 0 || lm.checked_rem(rd)? != 0 || ld.checked_rem(rd)? != 0 {
                 return None;
             }
-            (lm / rd, ld / rd)
+            (lm.checked_div(rd)?, ld.checked_div(rd)?)
         }
         _ => return None,
     };

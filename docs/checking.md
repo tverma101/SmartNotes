@@ -366,9 +366,12 @@ is `sequence f converges to value`, `sequence f converges` or
 convergence proof never supplies a guessed sum: when convergence is proven
 but the exact sum is not representable, as for `1/n^2`, `n^2/2^n` or the
 alternating `1/n`, the line stays grey. Partial sums are never evidence.
-Comparison, integral and general root tests, general rational terms with a
-zero term limit, unknown closed forms, and irrational or unrepresentable
-values stay grey. A finite hole at an index at or after the start makes the
+Within the supported rational-times-geometric family a root test adds no
+coverage: the `n`-th root of an eventually nonzero rational factor tends to
+1, so the exact root limit is the same geometric magnitude. Comparison,
+integral and other root tests, general rational terms with a zero term
+limit, unknown closed forms, and irrational or unrepresentable values stay
+grey. A finite hole at an index at or after the start makes the
 written series undefined and grey rather than silently judged on its tail.
 These claims are self-contained and no line is judged by two lanes.
 
