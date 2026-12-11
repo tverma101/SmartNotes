@@ -15,7 +15,7 @@ and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
-`taylor.rs`, `units.rs` and `stats.rs` are the lane rules; `relation.rs` parses a written
+`taylor.rs`, `units.rs`, `probability.rs` and `stats.rs` are the lane rules; `relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -121,6 +121,50 @@ those forms, missing definitions, conflicting definitions, circular
 definitions, malformed `given` lines, and definitions outside the exact
 polynomial or rational forms all stay grey. A proposed answer is never treated
 as a definition; only a line beginning with `given` declares one.
+
+Exact Bernoulli and binomial checking covers explicitly stated models in a
+typed box. A model line is `X ~ Bernoulli(p)` or `X ~ Binomial(n, p)`, where
+`X` is one letter, `p` is an exact rational in `[0, 1]` (a fraction, an exact
+decimal or a percent), and `n` is an integer from 0 through 64. Like a
+`given`, a model applies only inside its own box, may be written before or
+after its claims, and is never inferred from a proposed answer. Repeating the
+identical model is harmless; two different models for one variable, a
+probability outside `[0, 1]`, a non-integer or oversized `n`, and unreadable
+parameters are grey where written, and dependent claims stay grey with the
+same reason. This lane is typed work: reader transcripts do not yet carry
+`~`, `Bernoulli`, `E[X]` or `P(X <= k)` reliably, so handwritten probability
+lines stay grey rather than being guessed at.
+
+Claims are `E[X] = ...` (or `E(X) = ...`), `Var(X) = ...`, and
+`P(X = k) = ...` with `<`, `<=`, `>` or `>=` for cumulative events. The
+checker proves the exact expectation and variance (`p` and `p(1-p)` for
+Bernoulli, `np` and `np(1-p)` for binomial) and the exact mass or cumulative
+probability by checked rational arithmetic: binomial coefficients and powers
+are exact integers and fractions, never floats, and there is no normal
+approximation or tail table. `p = 0` and `p = 1` are exact edge cases, and an
+event outside `0..n` has probability `0` or `1` as the range dictates. A
+wrong value is red with both exact sides.
+
+A claimed side may be a number, an exact arithmetic expression, a formula in
+the parameters `n`, `p` and `q` (with `q = 1 - p`, and `n` absent for
+Bernoulli), a `binom(a, b)` coefficient, or a nested event such as
+`P(X >= 1) = 1 - P(X = 0)`. A numeric claim is judged by its exact value. A
+claim that is symbolic in `p` must also be the right formula in `p`: swapped
+powers or a wrong moment formula are red with the expected formula even when
+they coincide numerically at the stated probability, as `n*q` does for the
+mean at `p = 1/2`. Symbolic forms that mix nested events with parameters, and
+forms beyond the degree-16 cap on exact symbolic comparison in `algebra.rs`
+(symbolic mass only to `n <= 16`; numeric mass is unaffected), stay grey when
+their value coincides rather than being guessed right. Overflow in
+any exact coefficient, power or sum stays grey, and so does an undefined
+form such as `0^0` or a division by zero, even where the model would make it
+look like `1`. An event bound `k` must be an exact integer expression without
+`p`, `q` or a nested event, so `P(X = np)` stays grey. A claimed side longer
+than 1,024 characters stays grey. Probability lines for a
+variable with a model in the box are claimed by this lane before any other, so
+no line is judged twice; a bare `E(x)` or `P(x)` call with no model for its
+variable belongs to the givens lane instead. Like givens, they do not supply
+context to an algebra chain.
 
 Exact limit checking covers one-variable polynomial and rational functions
 written as `lim_{x->a} expression = value`, with `->` or `→`, and an optional

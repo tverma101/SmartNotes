@@ -381,6 +381,7 @@ impl Note {
                         | LineState::Area
                         | LineState::Series { .. }
                         | LineState::Given
+                        | LineState::Probability
                         | LineState::Stats => State::Right,
                         LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
                         LineState::Premise | LineState::Unsupported(_) => State::Unread,

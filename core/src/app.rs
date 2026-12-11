@@ -749,6 +749,7 @@ fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<Chec
             | LineState::Area
             | LineState::Series { .. }
             | LineState::Given
+            | LineState::Probability
             | LineState::Stats => CheckState::Proven,
             LineState::Wrong { .. } | LineState::Carried { .. } => CheckState::Wrong,
             LineState::Unsupported(_) => CheckState::Uncertain,
@@ -3066,6 +3067,18 @@ impl App {
                     }
                 };
             }
+            if let Some(evidence) = c.probability_evidence() {
+                return match evidence {
+                    crate::math::ProbabilityEvidence::Values { actual, claimed } => format!(
+                        "the exact value is {}, not {}",
+                        number(*actual),
+                        number(*claimed)
+                    ),
+                    crate::math::ProbabilityEvidence::Formula { expected, claimed } => {
+                        format!("the exact formula is {expected}, not {claimed}")
+                    }
+                };
+            }
             if let Some(evidence) = c.series_evidence() {
                 return match evidence {
                     crate::math::SeriesEvidence::FiniteSum { actual, claimed } => {
@@ -3385,6 +3398,9 @@ impl App {
                 ),
             },
             LineState::Given => ("The given-dependent step is exact.".into(), None),
+            LineState::Probability => {
+                ("The Bernoulli or binomial claim is exact.".into(), None)
+            }
             LineState::Stats => ("The descriptive statistic is exact.".into(), None),
             LineState::Unsupported(e) => {
                 let text = match e {
@@ -3439,6 +3455,11 @@ impl App {
                     crate::math::StepError::UnsupportedTaylor => "Grey: this Taylor claim needs an exact polynomial, rational or supported Maclaurin function and a rational center.",
                     crate::math::StepError::PowerSeriesForm => "Grey: write a power series as `power series for f(x) has radius R` or `power series for f(x) converges|diverges at x = a`.",
                     crate::math::StepError::UnsupportedPowerSeries => "Grey: this power series or endpoint is outside the exact supported forms.",
+                    crate::math::StepError::ProbabilityForm => "Grey: write a model as `X ~ Binomial(n, p)` or `X ~ Bernoulli(p)`, and a claim as `E[X] = ...`, `Var(X) = ...` or `P(X = k) = ...`.",
+                    crate::math::StepError::UnsupportedProbability => "Grey: this probability claim is outside the exact Bernoulli and bounded binomial forms.",
+                    crate::math::StepError::ProbabilityRange => "Grey: the probability must be between 0 and 1, and the trial count a bounded nonnegative integer.",
+                    crate::math::StepError::ConflictingProbability => "Grey: two models for this variable disagree.",
+                    crate::math::StepError::UnknownProbability => "Grey: this variable has no Bernoulli or binomial model in this box.",
                     crate::math::StepError::StatsForm => "Grey: write a descriptive statistic as `mean = value` or `mean of [1, 2, 3] = value` with exact values.",
                     crate::math::StepError::StatsContext => "Grey: this box needs one readable `data = [...]` list for that statistic.",
                     crate::math::StepError::UnsupportedStats => "Grey: the data do not determine that statistic exactly.",
@@ -3455,6 +3476,7 @@ impl App {
                 let application_claim = counterexample.application_evidence().is_some();
                 let integral_claim = counterexample.integral_evidence().is_some();
                 let series_claim = counterexample.series_evidence().is_some();
+                let probability_claim = counterexample.probability_evidence().is_some();
                 let stats_claim = counterexample.stats_evidence().is_some();
                 let trig_identity = counterexample
                     .trig_evidence()
@@ -3505,6 +3527,8 @@ impl App {
                         _ => "Not the convergence verdict",
                     };
                     format!("{prefix}: {}.", witness(&counterexample))
+                } else if probability_claim {
+                    format!("Not the probability: {}.", witness(&counterexample))
                 } else if application_claim {
                     let prefix = match counterexample.application_evidence() {
                         Some(ApplicationEvidence::Tangent { .. }) => "Not the tangent",
@@ -3539,7 +3563,7 @@ impl App {
                     .and_then(|k| texts.and_then(|t| t.get(k)))
                     .map(String::as_str);
                 let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || series_claim || stats_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || series_claim || probability_claim || stats_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current.and_then(|c| repair.apply(c));
@@ -3684,6 +3708,7 @@ impl App {
                 | LineState::Area
                 | LineState::Series { .. }
                 | LineState::Given
+                | LineState::Probability
                 | LineState::Stats => Some(LiveMark::Check),
                 LineState::Wrong { .. } => Some(LiveMark::Cross),
                 LineState::Carried { .. } => Some(LiveMark::Link),
