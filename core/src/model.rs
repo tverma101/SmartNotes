@@ -373,6 +373,7 @@ impl Note {
                         | LineState::Integral { .. }
                         | LineState::Definite
                         | LineState::Area
+                        | LineState::Series { .. }
                         | LineState::Given => State::Right,
                         LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
                         LineState::Premise | LineState::Unsupported(_) => State::Unread,

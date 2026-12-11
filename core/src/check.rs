@@ -7,10 +7,10 @@
 
 use crate::math::{
     application_claim, check_step, derivative_claim, integral_claim, is_application_claim,
-    is_bounded_trig_equation, is_bounded_trig_solution, is_derivative, is_integral_claim,
-    is_limit, is_trig_claim, is_unit_claim, limit_claim, trig_claim, unit_claim, ApplicationCheck,
-    Continuity, Counterexample, DerivativeCheck, DerivativeDomain, IntegralCheck, LimitValue, Step,
-    StepError, TrigCheck, TrigProof, UnitCheck,
+    is_bounded_trig_equation, is_bounded_trig_solution, is_derivative, is_integral_claim, is_limit,
+    is_series_claim, is_trig_claim, is_unit_claim, limit_claim, series_claim, trig_claim, unit_claim,
+    ApplicationCheck, Continuity, Counterexample, DerivativeCheck, DerivativeDomain, IntegralCheck,
+    LimitValue, SeriesCheck, SeriesResult, Step, StepError, TrigCheck, TrigProof, UnitCheck,
 };
 
 /// One line's state in a derivation. Unsupported and carried lines never
@@ -53,6 +53,9 @@ pub enum LineState {
     /// An area claim was evaluated as an exact positive area, not a signed
     /// integral.
     Area,
+    /// A self-contained sequence, finite-sum or series claim was proven
+    /// exactly. A series sum is present only when it was established.
+    Series { result: SeriesResult },
     /// A claim that uses a function defined by `given` in this typed box was
     /// proven exactly. Givens never cross boxes.
     Given,
@@ -146,6 +149,20 @@ pub fn check(lines: &[&str]) -> Derivation {
                 Ok(IntegralCheck::Area) => states.push(LineState::Area),
                 Ok(IntegralCheck::Wrong { evidence }) => states.push(LineState::Wrong {
                     counterexample: Counterexample::integral(evidence),
+                }),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
+        // A sequence, finite-sum or series claim is self-contained too. Its
+        // proof never treats a partial sum or a plausible answer as evidence.
+        if is_series_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            match series_claim(line) {
+                Ok(SeriesCheck::Right(result)) => states.push(LineState::Series { result }),
+                Ok(SeriesCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                    counterexample: Counterexample::series(evidence),
                 }),
                 Err(error) => states.push(LineState::Unsupported(error)),
             }

@@ -1,0 +1,738 @@
+use super::*;
+
+/// A finite summation is certified by exact term-by-term arithmetic, so the
+/// written range is deliberately bounded. This is a work limit, not an
+/// approximation: every included term is exact.
+const MAX_FINITE_TERMS: i64 = 10_000;
+const MAX_INDEX: i32 = 1_000_000;
+
+/// Whether a line belongs to the sequence or series lane. Malformed notation
+/// still counts: it must be refused here rather than fall through to algebra
+/// and be judged differently.
+pub fn is_series_claim(input: &str) -> bool {
+    let text = input.trim_start();
+    starts_series_word(text, "sum")
+        || text.starts_with('Σ')
+        || text.starts_with('∑')
+        || starts_series_word(text, "sequence")
+}
+
+fn starts_series_word(text: &str, word: &str) -> bool {
+    text.strip_prefix(word).is_some_and(|rest| {
+        rest.chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || c == '_' || c == '^' || c == '{' || c == '(')
+    })
+}
+
+/// The body after `sum`, `Σ` or `∑`, or `sequence`.
+fn series_rest(input: &str) -> Option<&str> {
+    let text = input.trim_start();
+    if let Some(rest) = text.strip_prefix("sequence") {
+        return Some(rest);
+    }
+    if let Some(rest) = text.strip_prefix("sum") {
+        return Some(rest);
+    }
+    text.strip_prefix(['Σ', '∑'])
+}
+
+/// The exact value of a written bound or claimed value. An expression outside
+/// the rationals is grey, never a decimal substitute.
+fn rational_value(text: &str) -> Result<Rational, StepError> {
+    let expression = parse(text).map_err(|_| StepError::SeriesForm)?;
+    if expression.names_x() {
+        return Err(StepError::SeriesForm);
+    }
+    expression.constant().ok_or(StepError::UnsupportedSeries)
+}
+
+fn integer(text: &str) -> Result<i32, StepError> {
+    let expression = parse(text).map_err(|_| StepError::SeriesVariable)?;
+    if expression.names_x() {
+        return Err(StepError::SeriesVariable);
+    }
+    let value = expression.constant().ok_or(StepError::UnsupportedSeries)?;
+    if value.denom() != 1 {
+        return Err(StepError::SeriesVariable);
+    }
+    i32::try_from(value.numer()).map_err(|_| StepError::SeriesRange)
+}
+
+/// Rewrites the series index `n` to the parser's one variable `x`, without
+/// touching the `n` inside `ln`, `sin`, `tan`, `csc` or any word.
+fn term_as_x(term: &str) -> String {
+    let chars: Vec<char> = term.chars().collect();
+    let mut out = String::with_capacity(term.len());
+    for (at, c) in chars.iter().copied().enumerate() {
+        let previous = at.checked_sub(1).and_then(|i| chars.get(i)).copied();
+        let next = chars.get(at + 1).copied();
+        let replace = c == 'n'
+            && previous.is_none_or(|p| !p.is_alphabetic() && p != '_')
+            && next.is_none_or(|n| !n.is_ascii_alphanumeric() && n != '_');
+        out.push(if replace { 'x' } else { c });
+    }
+    out
+}
+
+fn term_expr(term: &str) -> Result<Expr, StepError> {
+    // The lane's index is `n`; a literal `x` would otherwise be conflated
+    // with it by the parser rewrite.
+    if term.chars().any(|c| c == 'x' || c == 'X') {
+        return Err(StepError::SeriesVariable);
+    }
+    let rewritten = term_as_x(term.trim());
+    if rewritten.is_empty() {
+        return Err(StepError::SeriesForm);
+    }
+    parse(&rewritten).map_err(|_| StepError::UnsupportedSeries)
+}
+
+/// One exact finite-range claim.
+fn check_finite_sum(
+    lo: i32,
+    hi: i32,
+    term: &str,
+    claim: SeriesClaim,
+) -> Result<SeriesCheck, StepError> {
+    if hi < lo {
+        return Err(StepError::SeriesRange);
+    }
+    let count = i64::from(hi) - i64::from(lo) + 1;
+    if count > MAX_FINITE_TERMS {
+        return Err(StepError::SeriesRange);
+    }
+    let SeriesClaim::Sum(claimed) = claim else {
+        return Err(StepError::SeriesForm);
+    };
+    let expression = term_expr(term)?;
+    let mut total = Rational::ZERO;
+    for at in lo..=hi {
+        let value = evaluate_term(&expression, at).ok_or(StepError::UnsupportedSeries)?;
+        total = total.plus(value).ok_or(StepError::Overflow)?;
+    }
+    if total == claimed {
+        Ok(SeriesCheck::Right(SeriesResult::FiniteSum { value: total }))
+    } else {
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::FiniteSum {
+                actual: total,
+                claimed,
+            },
+        })
+    }
+}
+
+/// Exact evaluation at one integer index. Every operation is rational; a
+/// non-integer variable exponent, a special function or an undefined value is
+/// refused rather than approximated.
+fn evaluate_term(expression: &Expr, at: i32) -> Option<Rational> {
+    let value = match expression {
+        Expr::Number(value) => *value,
+        Expr::X => Rational::from_int(i128::from(at)),
+        Expr::Neg(inner) => evaluate_term(inner, at)?.negated()?,
+        Expr::Add(left, right) => evaluate_term(left, at)?.plus(evaluate_term(right, at)?)?,
+        Expr::Sub(left, right) => evaluate_term(left, at)?.minus(evaluate_term(right, at)?)?,
+        Expr::Mul(left, right) => evaluate_term(left, at)?.times(evaluate_term(right, at)?)?,
+        Expr::Div(left, right) => evaluate_term(left, at)?.over(evaluate_term(right, at)?)?,
+        Expr::Pow(base, by) => evaluate_term(base, at)?.pow(*by)?,
+        Expr::Exp(base, by) => {
+            let exponent = evaluate_term(by, at)?;
+            if exponent.denom() != 1 {
+                return None;
+            }
+            let exponent = i32::try_from(exponent.numer()).ok()?;
+            evaluate_term(base, at)?.pow(exponent)?
+        }
+        Expr::Sqrt(_)
+        | Expr::Log { .. }
+        | Expr::Sin(_)
+        | Expr::Cos(_)
+        | Expr::Tan(_)
+        | Expr::Sec(_)
+        | Expr::Csc(_)
+        | Expr::Cot(_)
+        | Expr::Pi
+        | Expr::E
+        | Expr::Angle(_, _) => return None,
+    };
+    Some(value)
+}
+
+/// A written finite or infinite header: `sum_{n=a}^b` or `sum_{n=a}^inf`.
+struct Header<'a> {
+    lo: i32,
+    hi: Option<i32>,
+    body: &'a str,
+}
+
+fn parse_header(rest: &str) -> Result<Header<'_>, StepError> {
+    let mut rest = rest.trim_start();
+    if let Some(after) = rest.strip_prefix('_') {
+        rest = after.trim_start();
+    }
+    let (lower, after_lower) = if let Some(after) = rest.strip_prefix('{') {
+        let end = after.find('}').ok_or(StepError::SeriesForm)?;
+        (&after[..end], &after[end + 1..])
+    } else if let Some(after) = rest.strip_prefix('(') {
+        let end = after.find(')').ok_or(StepError::SeriesForm)?;
+        (&after[..end], &after[end + 1..])
+    } else {
+        let end = rest.find('^').ok_or(StepError::SeriesForm)?;
+        (&rest[..end], &rest[end..])
+    };
+    let (variable, bound) = lower.split_once('=').ok_or(StepError::SeriesForm)?;
+    if variable.trim() != "n" {
+        return Err(StepError::SeriesVariable);
+    }
+    let lo = integer(bound.trim())?;
+    let after_lower = after_lower.trim_start();
+    let upper = after_lower
+        .strip_prefix('^')
+        .ok_or(StepError::SeriesForm)?
+        .trim_start();
+    let (upper_text, body) = if let Some(after) = upper.strip_prefix('{') {
+        let end = after.find('}').ok_or(StepError::SeriesForm)?;
+        (&after[..end], &after[end + 1..])
+    } else if let Some(after) = upper.strip_prefix('(') {
+        let end = after.find(')').ok_or(StepError::SeriesForm)?;
+        (&after[..end], &after[end + 1..])
+    } else {
+        match upper.find(char::is_whitespace) {
+            Some(end) => (&upper[..end], &upper[end..]),
+            None => return Err(StepError::SeriesForm),
+        }
+    };
+    let hi = match upper_text.trim().to_ascii_lowercase().replace('∞', "inf") {
+        word if word.is_empty() => return Err(StepError::SeriesForm),
+        word if matches!(word.as_str(), "inf" | "infinity" | "oo") => None,
+        _ => Some(integer(upper_text.trim())?),
+    };
+    let body = body.trim_start();
+    if body.is_empty() {
+        return Err(StepError::SeriesForm);
+    }
+    if lo.unsigned_abs() > MAX_INDEX as u32 {
+        return Err(StepError::SeriesRange);
+    }
+    if let Some(hi) = hi {
+        if hi.unsigned_abs() > MAX_INDEX as u32 {
+            return Err(StepError::SeriesRange);
+        }
+    }
+    Ok(Header { lo, hi, body })
+}
+
+/// Splits the term from its written verdict or claimed value.
+fn split_claim(rest: &str) -> Result<(&str, SeriesClaim), StepError> {
+    let body = rest.trim();
+    for (suffix, claim) in [
+        (" converges absolutely", SeriesClaim::ConvergesAbsolutely),
+        (
+            " converges conditionally",
+            SeriesClaim::ConvergesConditionally,
+        ),
+        (" converges", SeriesClaim::Converges),
+        (" diverges", SeriesClaim::Diverges),
+    ] {
+        if let Some(term) = body.strip_suffix(suffix) {
+            let term = term.trim();
+            if term.is_empty() {
+                return Err(StepError::SeriesForm);
+            }
+            return Ok((term, claim));
+        }
+    }
+    let (term, value) = split_exact_equality(body).ok_or(StepError::SeriesForm)?;
+    let term = term.trim();
+    if term.is_empty() {
+        return Err(StepError::SeriesForm);
+    }
+    Ok((term, SeriesClaim::Sum(rational_value(value)?)))
+}
+
+fn check_series(lo: i32, term: &str, claim: SeriesClaim) -> Result<SeriesCheck, StepError> {
+    let expression = term_expr(term)?;
+    let proven = prove_series(&expression, term, lo)?;
+    judge_series(proven, claim)
+}
+
+/// A proven convergence class and, only when known, the exact sum.
+fn prove_series(
+    expression: &Expr,
+    term: &str,
+    start: i32,
+) -> Result<(SeriesVerdict, Option<Rational>), StepError> {
+    if matches!(expression, Expr::Number(value) if value.is_zero()) {
+        return Ok((SeriesVerdict::ConvergesAbsolutely, Some(Rational::ZERO)));
+    }
+    if let Some(geometric) = geometric(expression) {
+        return geometric_series(geometric, start);
+    }
+    if let Some(p) = alternating_p_series(term) {
+        if start < 1 {
+            return Err(StepError::UnsupportedSeries);
+        }
+        let verdict = if p > 1 {
+            SeriesVerdict::ConvergesAbsolutely
+        } else {
+            SeriesVerdict::ConvergesConditionally
+        };
+        return Ok((verdict, None));
+    }
+    if let Some((coefficient, exponent)) = monomial(expression) {
+        if exponent < 0 && !coefficient.is_zero() && start >= 1 {
+            let p = exponent.checked_neg().ok_or(StepError::Overflow)?;
+            let verdict = if p > 1 {
+                SeriesVerdict::ConvergesAbsolutely
+            } else {
+                SeriesVerdict::Diverges
+            };
+            return Ok((verdict, None));
+        }
+    }
+    // The term test is the only general rule here, and it can prove only
+    // divergence. A zero limit is inconclusive, never convergence.
+    if expression.has_special() {
+        return Err(StepError::UnsupportedSeries);
+    }
+    let function = RationalFunction::from_expr(expression).map_err(|error| match error {
+        CanonError::NotPolynomial => StepError::UnsupportedSeries,
+        other => StepError::Canon(other),
+    })?;
+    if has_undefined_index(&function, start)? {
+        return Err(StepError::UnsupportedSeries);
+    }
+    let limit = super::limit::limit_at_infinity(&function, true)
+        .map_err(|_| StepError::UnsupportedSeries)?;
+    match limit {
+        LimitValue::Finite(value) if !value.is_zero() => Ok((SeriesVerdict::Diverges, None)),
+        LimitValue::PositiveInfinity | LimitValue::NegativeInfinity => {
+            Ok((SeriesVerdict::Diverges, None))
+        }
+        _ => Err(StepError::UnsupportedSeries),
+    }
+}
+
+fn judge_series(
+    (verdict, sum): (SeriesVerdict, Option<Rational>),
+    claim: SeriesClaim,
+) -> Result<SeriesCheck, StepError> {
+    let right = match claim {
+        SeriesClaim::Sum(claimed) => {
+            if verdict == SeriesVerdict::Diverges {
+                return Ok(SeriesCheck::Wrong {
+                    evidence: SeriesEvidence::Verdict {
+                        actual: verdict,
+                        claimed: claim,
+                    },
+                });
+            }
+            let Some(actual) = sum else {
+                return Err(StepError::UnsupportedSeriesSum);
+            };
+            if actual != claimed {
+                return Ok(SeriesCheck::Wrong {
+                    evidence: SeriesEvidence::Value { actual, claimed },
+                });
+            }
+            true
+        }
+        SeriesClaim::Converges => verdict != SeriesVerdict::Diverges,
+        SeriesClaim::ConvergesAbsolutely => verdict == SeriesVerdict::ConvergesAbsolutely,
+        SeriesClaim::ConvergesConditionally => verdict == SeriesVerdict::ConvergesConditionally,
+        SeriesClaim::Diverges => verdict == SeriesVerdict::Diverges,
+    };
+    if right {
+        Ok(SeriesCheck::Right(SeriesResult::Series { verdict, sum }))
+    } else {
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: verdict,
+                claimed: claim,
+            },
+        })
+    }
+}
+
+/// A geometric series is `c * r^(n + d)`, with rational `c` and `r`.
+#[derive(Clone, Copy, Debug)]
+struct Geometric {
+    coefficient: Rational,
+    ratio: Rational,
+    offset: i32,
+}
+
+fn geometric_series(
+    geometric: Geometric,
+    start: i32,
+) -> Result<(SeriesVerdict, Option<Rational>), StepError> {
+    let Geometric {
+        coefficient,
+        ratio,
+        offset,
+    } = geometric;
+    let exponent = start.checked_add(offset).ok_or(StepError::Overflow)?;
+    if ratio.is_zero() && exponent < 0 {
+        return Err(StepError::UnsupportedSeries);
+    }
+    if coefficient.is_zero() {
+        return Ok((SeriesVerdict::ConvergesAbsolutely, Some(Rational::ZERO)));
+    }
+    let first = coefficient
+        .times(ratio.pow(exponent).ok_or(StepError::Overflow)?)
+        .ok_or(StepError::Overflow)?;
+    let magnitude = ratio.numer().unsigned_abs();
+    let below_one = magnitude < u128::try_from(ratio.denom()).map_err(|_| StepError::Overflow)?;
+    if !below_one {
+        return Ok((SeriesVerdict::Diverges, None));
+    }
+    let sum = first
+        .over(Rational::ONE.minus(ratio).ok_or(StepError::Overflow)?)
+        .ok_or(StepError::Overflow)?;
+    Ok((SeriesVerdict::ConvergesAbsolutely, Some(sum)))
+}
+
+/// A product/quotient of rational constants and rational powers of `n` can
+/// always be rewritten as one coefficient times one rational power of `n`.
+fn monomial(expression: &Expr) -> Option<(Rational, i32)> {
+    let (coefficient, exponent) = match expression {
+        Expr::Number(value) => (*value, 0),
+        Expr::X => (Rational::ONE, 1),
+        Expr::Neg(inner) => {
+            let (value, exponent) = monomial(inner)?;
+            (value.negated()?, exponent)
+        }
+        Expr::Mul(left, right) => {
+            let (a, ae) = monomial(left)?;
+            let (b, be) = monomial(right)?;
+            (a.times(b)?, ae.checked_add(be)?)
+        }
+        Expr::Div(left, right) => {
+            let (a, ae) = monomial(left)?;
+            let (b, be) = monomial(right)?;
+            (a.over(b)?, ae.checked_sub(be)?)
+        }
+        Expr::Pow(base, by) => {
+            let (value, exponent) = monomial(base)?;
+            (value.pow(*by)?, exponent.checked_mul(*by)?)
+        }
+        _ => return None,
+    };
+    Some((coefficient, exponent))
+}
+
+/// Extracts `c * r^(n + d)` from an expression written as products and
+/// quotients of constants and rational exponential factors. Addition of two
+/// different exponential families is deliberately not geometric.
+fn geometric(expression: &Expr) -> Option<Geometric> {
+    let factor = match expression {
+        Expr::Number(value) => Geometric {
+            coefficient: *value,
+            ratio: Rational::ONE,
+            offset: 0,
+        },
+        Expr::Neg(inner) => {
+            let inner = geometric(inner)?;
+            Geometric {
+                coefficient: inner.coefficient.negated()?,
+                ..inner
+            }
+        }
+        Expr::Mul(left, right) => combine_geometric(geometric(left)?, geometric(right)?)?,
+        Expr::Div(left, right) => {
+            let inverse = invert_geometric(geometric(right)?)?;
+            combine_geometric(geometric(left)?, inverse)?
+        }
+        Expr::Pow(base, by) => {
+            let base = geometric(base)?;
+            Geometric {
+                coefficient: base.coefficient.pow(*by)?,
+                ratio: base.ratio.pow(*by)?,
+                offset: base.offset,
+            }
+        }
+        Expr::Exp(base, exponent) => {
+            let base = base.constant()?;
+            if base.is_zero() {
+                return None;
+            }
+            let (multiple, offset) = affine(exponent)?;
+            Geometric {
+                coefficient: base.pow(offset)?,
+                ratio: base.pow(multiple)?,
+                offset: 0,
+            }
+        }
+        _ => return None,
+    };
+    Some(factor)
+}
+
+fn combine_geometric(left: Geometric, right: Geometric) -> Option<Geometric> {
+    Some(Geometric {
+        coefficient: left.coefficient.times(right.coefficient)?,
+        ratio: left.ratio.times(right.ratio)?,
+        offset: left.offset.checked_add(right.offset)?,
+    })
+}
+
+fn invert_geometric(value: Geometric) -> Option<Geometric> {
+    Some(Geometric {
+        coefficient: Rational::ONE.over(value.coefficient)?,
+        ratio: Rational::ONE.over(value.ratio)?,
+        offset: value.offset.checked_neg()?,
+    })
+}
+
+/// An integer affine form `m*n + d`.
+fn affine(expression: &Expr) -> Option<(i32, i32)> {
+    let (multiple, offset) = match expression {
+        Expr::Number(value) => {
+            if value.denom() != 1 {
+                return None;
+            }
+            (0, i32::try_from(value.numer()).ok()?)
+        }
+        Expr::X => (1, 0),
+        Expr::Neg(inner) => {
+            let (multiple, offset) = affine(inner)?;
+            (multiple.checked_neg()?, offset.checked_neg()?)
+        }
+        Expr::Add(left, right) => {
+            let (lm, ld) = affine(left)?;
+            let (rm, rd) = affine(right)?;
+            (lm.checked_add(rm)?, ld.checked_add(rd)?)
+        }
+        Expr::Sub(left, right) => {
+            let (lm, ld) = affine(left)?;
+            let (rm, rd) = affine(right)?;
+            (lm.checked_sub(rm)?, ld.checked_sub(rd)?)
+        }
+        Expr::Mul(left, right) => {
+            let (lm, ld) = affine(left)?;
+            let (rm, rd) = affine(right)?;
+            if lm == 0 {
+                (rm, ld.checked_mul(rd)?)
+            } else if rm == 0 {
+                (lm, ld.checked_mul(rd)?)
+            } else {
+                return None;
+            }
+        }
+        Expr::Div(left, right) => {
+            let (lm, ld) = affine(left)?;
+            let (rm, rd) = affine(right)?;
+            if rm != 0 || rd == 0 || lm % rd != 0 || ld % rd != 0 {
+                return None;
+            }
+            (lm / rd, ld / rd)
+        }
+        _ => return None,
+    };
+    Some((multiple, offset))
+}
+
+/// A canonical alternating p-series: `(-1)^(n+d)/n^p` or the same with a
+/// written `* 1/`. The sign phase does not affect convergence. The suffix must
+/// be a pure p-series denominator, so no monotonicity or sign assumption is
+/// inferred from a general rational term.
+fn alternating_p_series(term: &str) -> Option<i32> {
+    let text = term.trim();
+    let rest = text.strip_prefix("(-1)^")?.trim_start();
+    let (exponent, tail) = if let Some(after) = rest.strip_prefix('(') {
+        let end = after.find(')')?;
+        (&after[..end], &after[end + 1..])
+    } else {
+        let end = rest.find(['/', '*', ' ', '\t']).unwrap_or(rest.len());
+        (&rest[..end], &rest[end..])
+    };
+    let exponent: String = exponent.chars().filter(|c| !c.is_whitespace()).collect();
+    if exponent != "n" && !exponent.starts_with("n+") && !exponent.starts_with("n-") {
+        return None;
+    }
+    if exponent
+        .split_once(['+', '-'])
+        .is_some_and(|(_, offset)| offset.is_empty() || !offset.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let tail = tail.trim();
+    let denominator = if let Some(denominator) = tail.strip_prefix('/') {
+        denominator.trim()
+    } else {
+        tail.strip_prefix('*')?.trim().strip_prefix("1/")?.trim()
+    };
+    let p = denominator
+        .strip_prefix('n')
+        .map(|rest| rest.trim())
+        .and_then(|rest| {
+            if rest.is_empty() {
+                Some(1)
+            } else {
+                rest.strip_prefix('^')
+                    .and_then(|power| power.trim().parse::<i32>().ok())
+            }
+        })?;
+    (p >= 1).then_some(p)
+}
+
+/// One written sequence claim, proven by the exact limit machinery or a
+/// geometric closed form.
+fn check_sequence(term: &str, claim: SequenceClaim) -> Result<SeriesCheck, StepError> {
+    let expression = term_expr(term)?;
+    let limit = sequence_limit(&expression)?;
+    let right = match claim {
+        SequenceClaim::Value(claimed) => {
+            if let LimitValue::Finite(actual) = limit {
+                if actual != claimed {
+                    return Ok(SeriesCheck::Wrong {
+                        evidence: SeriesEvidence::Sequence {
+                            actual: limit,
+                            claimed: claim,
+                        },
+                    });
+                }
+                true
+            } else {
+                false
+            }
+        }
+        SequenceClaim::Converges => matches!(limit, LimitValue::Finite(_)),
+        SequenceClaim::Diverges => !matches!(limit, LimitValue::Finite(_)),
+    };
+    if right {
+        Ok(SeriesCheck::Right(SeriesResult::Sequence { limit }))
+    } else {
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Sequence {
+                actual: limit,
+                claimed: claim,
+            },
+        })
+    }
+}
+
+fn sequence_limit(expression: &Expr) -> Result<LimitValue, StepError> {
+    if matches!(expression, Expr::Number(value) if value.is_zero()) {
+        return Ok(LimitValue::Finite(Rational::ZERO));
+    }
+    if let Some(Geometric {
+        coefficient,
+        ratio,
+        offset,
+    }) = geometric(expression)
+    {
+        if ratio.is_zero() && offset.checked_add(1).is_none_or(|at| at < 0) {
+            return Err(StepError::UnsupportedSeries);
+        }
+        if coefficient.is_zero() {
+            return Ok(LimitValue::Finite(Rational::ZERO));
+        }
+        let magnitude = ratio.numer().unsigned_abs();
+        let below_one =
+            magnitude < u128::try_from(ratio.denom()).map_err(|_| StepError::Overflow)?;
+        if below_one {
+            return Ok(LimitValue::Finite(Rational::ZERO));
+        }
+        if ratio == Rational::ONE {
+            return Ok(LimitValue::Finite(coefficient));
+        }
+        if ratio.numer() > 0 && ratio.numer() > ratio.denom() {
+            return Ok(if coefficient.numer() > 0 {
+                LimitValue::PositiveInfinity
+            } else {
+                LimitValue::NegativeInfinity
+            });
+        }
+        return Ok(LimitValue::DoesNotExist);
+    }
+    if expression.has_special() {
+        return Err(StepError::UnsupportedSeries);
+    }
+    let function = RationalFunction::from_expr(expression).map_err(|error| match error {
+        CanonError::NotPolynomial => StepError::UnsupportedSeries,
+        other => StepError::Canon(other),
+    })?;
+    if has_undefined_index(&function, 1)? {
+        return Err(StepError::UnsupportedSeries);
+    }
+    super::limit::limit_at_infinity(&function, true).map_err(|_| StepError::UnsupportedSeries)
+}
+
+/// Whether a written denominator or exclusion vanishes at an integer index at
+/// or after `start`. A finite hole in the written series makes the claim
+/// undefined at that index, so divergence and limits are both grey rather than
+/// silently evaluated on the tail.
+fn has_undefined_index(function: &RationalFunction, start: i32) -> Result<bool, StepError> {
+    let mut restrictions: Vec<&Polynomial> = Vec::new();
+    if function.denominator.degree().unwrap_or(0) > 0 {
+        restrictions.push(&function.denominator);
+    }
+    for exclusion in &function.exclusions {
+        if exclusion.degree().unwrap_or(0) > 0 {
+            restrictions.push(exclusion);
+        }
+    }
+    for restriction in restrictions {
+        let roots = rational_roots(restriction).map_err(StepError::Canon)?;
+        for root in roots {
+            if root.denom() == 1 && root.numer() >= i128::from(start) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn check_sequence_claim(input: &str) -> Result<SeriesCheck, StepError> {
+    let rest = series_rest(input).ok_or(StepError::SeriesForm)?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Err(StepError::SeriesForm);
+    }
+    if let Some((term, value)) = rest.split_once(" converges to ") {
+        let term = term.trim();
+        let value = value.trim();
+        if term.is_empty() || value.is_empty() {
+            return Err(StepError::SeriesForm);
+        }
+        return check_sequence(term, SequenceClaim::Value(rational_value(value)?));
+    }
+    if let Some(term) = rest.strip_suffix(" diverges") {
+        let term = term.trim();
+        if term.is_empty() {
+            return Err(StepError::SeriesForm);
+        }
+        return check_sequence(term, SequenceClaim::Diverges);
+    }
+    if let Some(term) = rest.strip_suffix(" converges") {
+        let term = term.trim();
+        if term.is_empty() {
+            return Err(StepError::SeriesForm);
+        }
+        return check_sequence(term, SequenceClaim::Converges);
+    }
+    Err(StepError::SeriesForm)
+}
+
+fn check_sum_claim(input: &str) -> Result<SeriesCheck, StepError> {
+    let rest = series_rest(input).ok_or(StepError::SeriesForm)?;
+    let header = parse_header(rest)?;
+    let (term, claim) = split_claim(header.body)?;
+    match header.hi {
+        Some(hi) => check_finite_sum(header.lo, hi, term, claim),
+        None => check_series(header.lo, term, claim),
+    }
+}
+
+/// Checks one sequence, finite-sum or series claim exactly. Infinite series
+/// are judged only by an exact closed form, the documented p-series and
+/// alternating-series rules, or the term test's exact divergence. Every other
+/// term stays grey; a partial sum is never evidence.
+pub fn series_claim(input: &str) -> Result<SeriesCheck, StepError> {
+    if input.trim_start().starts_with("sequence") {
+        return check_sequence_claim(input);
+    }
+    check_sum_claim(input)
+}

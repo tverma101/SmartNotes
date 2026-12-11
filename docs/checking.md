@@ -14,7 +14,8 @@ lane shares; `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
-`exp_log.rs`, `applications.rs`, `integrals.rs` and `units.rs` are the lane rules; `relation.rs` parses a written
+`exp_log.rs`, `applications.rs`, `integrals.rs`, `series.rs` and `units.rs` are
+the lane rules; `relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -309,6 +310,32 @@ bounds or values, partial fractions, radicals,
 trigonometric/exponential/logarithmic primitive forms outside the derivative
 lane, and sign-changing area integrands stay grey. Integration claims are
 self-contained and are never judged by another lane.
+
+Exact sequence and series checking covers finite sums, infinite series and
+sequence limits. A finite sum is `sum_{n=a}^b f = value` with integer bounds
+and at most 10,000 terms; every index is evaluated exactly, so a wrong value is
+red with the exact sum, while a reversed bound, an undefined term or a
+non-rational claimed value stays grey. A series sum is
+`sum_{n=a}^inf f = value`; it is proven only for the geometric family
+`c*r^n` with rational `c`, `r` and `|r| < 1`, whose exact sum is
+`c*r^a/(1-r)`. A convergence claim is
+`sum_{n=a}^inf f converges`, `converges absolutely`, `converges conditionally`
+or `diverges`. Provable verdicts come from that geometric family, the p-series
+`1/n^p` with integer `p >= 1` (convergent for `p > 1`, divergent for `p = 1`),
+the canonical alternating p-series `(-1)^(n+1)/n^p` or `(-1)^n/n^p`
+(conditionally convergent for `p = 1`, absolutely convergent for `p > 1`), or
+the term test, which can prove only divergence from an exact
+nonzero or infinite limit. A sequence claim is `sequence f converges to value`,
+`sequence f converges` or `sequence f diverges`, using the exact rational or
+geometric limit. A valid convergence proof never supplies a guessed sum: when
+convergence is proven but the exact sum is not representable, as for `1/n^2`
+or the alternating `1/n`, the line stays grey. Partial sums are never evidence.
+Shifted denominators such as `1/(n+1)^2`, comparison, integral and ratio tests,
+general rational terms with a zero term limit, unknown closed forms, and
+irrational or unrepresentable values stay grey. A finite hole at an index at
+or after the start makes the written series undefined and grey rather than
+silently judged on its tail. These claims are self-contained and no line is
+judged by two lanes.
 
 Exact trigonometric checking covers values and identities of `sin`, `cos`,
 `tan`, `sec`, `csc` and `cot`. A value claim such as `sin(pi/6) = 1/2` is
