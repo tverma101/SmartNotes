@@ -19,8 +19,9 @@ because their stack frames are the largest in the checker; `algebra.rs` holds po
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
+`mixed_trig.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
-`taylor.rs` and `units.rs` are the lane rules; `relation.rs` parses a written
+`taylor.rs`, `units.rs`, `probability.rs` and `stats.rs` are the lane rules; `relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -129,6 +130,50 @@ as a definition; only a line beginning with `given` declares one. Claims are
 checked on the fully expanded text, so an expansion past the parser's node
 or depth caps stays grey even when each written line is short.
 
+Exact Bernoulli and binomial checking covers explicitly stated models in a
+typed box. A model line is `X ~ Bernoulli(p)` or `X ~ Binomial(n, p)`, where
+`X` is one letter, `p` is an exact rational in `[0, 1]` (a fraction, an exact
+decimal or a percent), and `n` is an integer from 0 through 64. Like a
+`given`, a model applies only inside its own box, may be written before or
+after its claims, and is never inferred from a proposed answer. Repeating the
+identical model is harmless; two different models for one variable, a
+probability outside `[0, 1]`, a non-integer or oversized `n`, and unreadable
+parameters are grey where written, and dependent claims stay grey with the
+same reason. This lane is typed work: reader transcripts do not yet carry
+`~`, `Bernoulli`, `E[X]` or `P(X <= k)` reliably, so handwritten probability
+lines stay grey rather than being guessed at.
+
+Claims are `E[X] = ...` (or `E(X) = ...`), `Var(X) = ...`, and
+`P(X = k) = ...` with `<`, `<=`, `>` or `>=` for cumulative events. The
+checker proves the exact expectation and variance (`p` and `p(1-p)` for
+Bernoulli, `np` and `np(1-p)` for binomial) and the exact mass or cumulative
+probability by checked rational arithmetic: binomial coefficients and powers
+are exact integers and fractions, never floats, and there is no normal
+approximation or tail table. `p = 0` and `p = 1` are exact edge cases, and an
+event outside `0..n` has probability `0` or `1` as the range dictates. A
+wrong value is red with both exact sides.
+
+A claimed side may be a number, an exact arithmetic expression, a formula in
+the parameters `n`, `p` and `q` (with `q = 1 - p`, and `n` absent for
+Bernoulli), a `binom(a, b)` coefficient, or a nested event such as
+`P(X >= 1) = 1 - P(X = 0)`. A numeric claim is judged by its exact value. A
+claim that is symbolic in `p` must also be the right formula in `p`: swapped
+powers or a wrong moment formula are red with the expected formula even when
+they coincide numerically at the stated probability, as `n*q` does for the
+mean at `p = 1/2`. Symbolic forms that mix nested events with parameters, and
+forms beyond the degree-16 cap on exact symbolic comparison in `algebra.rs`
+(symbolic mass only to `n <= 16`; numeric mass is unaffected), stay grey when
+their value coincides rather than being guessed right. Overflow in
+any exact coefficient, power or sum stays grey, and so does an undefined
+form such as `0^0` or a division by zero, even where the model would make it
+look like `1`. An event bound `k` must be an exact integer expression without
+`p`, `q` or a nested event, so `P(X = np)` stays grey. A claimed side longer
+than 1,024 characters stays grey. Probability lines for a
+variable with a model in the box are claimed by this lane before any other, so
+no line is judged twice; a bare `E(x)` or `P(x)` call with no model for its
+variable belongs to the givens lane instead. Like givens, they do not supply
+context to an algebra chain.
+
 Exact limit checking covers one-variable polynomial and rational functions
 written as `lim_{x->a} expression = value`, with `->` or `→`, and an optional
 one-sided suffix such as `lim_{x->2+}`. The approach point must be an exact
@@ -164,9 +209,10 @@ lanes.
 Exact derivative checking covers one first-derivative claim written as
 `d/dx body = expression`, with `(d/dx)`, `\frac{d}{dx}` and the reader's
 `((d)/(dx))` form also accepted. The body and the claimed side may be
-polynomial or rational expressions in `x`, or trigonometric expressions built
+polynomial or rational expressions in `x`, trigonometric expressions built
 from `sin`, `cos`, `tan`, `sec`, `csc` and `cot` with the arguments documented
-below. The derivative is built symbolically by the power, sum, product and
+below, or a mixed rational-and-trigonometric form from the bounded lane
+documented there. The derivative is built symbolically by the power, sum, product and
 quotient rules. The elementary trigonometric rules are applied symbolically:
 `sin' = cos`, `cos' = -sin`, `tan' = sec²`, `sec' = sec tan`,
 `csc' = -csc cot` and `cot' = -csc²`. A supported linear argument contributes
@@ -244,14 +290,47 @@ non-affine exponent stays grey instead. `2^(x^2)`, `ln(ln(x))`, `x^(1/2)` and
 `ln(sin(x))` are refused, never approximated.
 
 Only the first derivative is supported. Prime and Leibniz notation (`f'(x)`,
-`dy/dx`) need a page-level function definition and stay grey here. Radicals
-and written exponents outside the bounded affine exponential forms above stay
-grey; they still need an exact symbolic rule representation and are never
-approximated from a plot or a sample. Trigonometric derivative arguments are limited to
+`dy/dx`) need a page-level function definition and stay grey here. Written
+exponents outside the bounded affine exponential forms above stay grey; they
+still need an exact symbolic rule representation and are never approximated
+from a plot or a sample. Trigonometric derivative arguments are limited to
 `x`, a small integer multiple such as `2x` or `3x`, and `x` plus a special
 offset such as `x + pi/2`; `sin(x^2)`, `sin(x + 1)` and `cos(x/2)` stay grey.
-An expression that mixes a bare `x` with a trigonometric term, such as
-`x sin(x)`, is outside this bounded lane and stays grey. A derivative claim is
+
+Mixed rational-and-trigonometric derivatives are checked in their own
+bounded lane: rational functions of `x` times polynomials in `sin(x)` and
+`cos(x)`, differentiated by the exact product, quotient and chain rules and
+compared after reduction with `sin² + cos² = 1`. Thus
+`d/dx (x*sin(x)) = sin(x) + x*cos(x)` and
+`d/dx (sin(x)/x) = (x*cos(x)-sin(x))/x^2` are green, keeping the written
+`x != 0` domain, while `d/dx (sin(x)/x) = cos(x)/x` is red at the exact
+special angle where the values differ. One inverse-trigonometric atom, and
+one square-root atom over a polynomial radicand, may also appear. The
+inverse atom's argument is rational; for `asin` and `acos` the excluded
+`1 - u²` factor must also reduce to a polynomial, so `asin(x/(1+x))` stays
+grey. An `asin` or `acos` atom, and a square-root atom, is refused when
+its normalized radicand — `1 - u²` for the inverse atom, the polynomial
+under the root for the square root — is never positive where it is
+defined, and a claim is refused when either side's domain contains no
+open interval: such a term is undefined everywhere it matters, so it
+stays grey even behind a zero factor, as in `0*asin(2)`,
+`0*asin((x+2)-x)` and `0*asin(2+x^2)`, and a radicand that only touches
+zero at isolated points, such as `-(x-1)^2`, is refused the same way.
+Green is claimed only on an open interval where both sides are defined.
+`atan` takes any rational argument and is defined wherever that argument
+is, so `d/dx (atan(x)) = 1/(1+x^2)` is green on all reals,
+`d/dx (asin(x)) = 1/sqrt(1-x^2)` is green with its domain unlisted, and
+`d/dx (sqrt(x)) = 1/(2sqrt(x))` is green. Degrees stay where they were
+written: a trigonometric argument carrying a degree suffix is not silently
+read as radians and stays grey. Two different inverse atoms, two different
+radicands, a quotient radicand, degrees over the supported bounds, or a
+difference no exact witness in the bounded set can separate all stay grey;
+never sampled and never a float. Antiderivatives of these forms follow from
+the same lane by exact differentiation, so
+`int sin(x)^2 dx = x/2 - sin(2x)/4` is green and a wrong coefficient such as
+`sin(2x)/3` is red with the exact point. Mixed identities that merely
+rewrite a bare-`x` product stay grey; only derivatives and antiderivatives
+of mixed forms are judged. A derivative claim is
 self-contained: it is checked even as the first line, it does not supply
 context to an algebra derivation, and it neither breaks nor carries an earlier
 algebra error. A line that mixes a derivative with algebra or a limit is grey
@@ -434,6 +513,20 @@ or a decimal claimed against an irrational exact value stays grey; it is never
 rounded and never called wrong. `tan(pi/2)`, `sec(90°)` and the other
 undefined special angles are grey, not red.
 
+Inverse trigonometric values use the principal branches. `asin`, `arcsin`,
+`acos`, `arccos`, `atan` and `arctan` name the inverse functions directly,
+and `sin^-1(`, `cos^-1(`, `tan^-1(` with the superscript `⁻¹` form mean the
+same; `sin(x)^-1` keeps its reciprocal reading because the marker follows
+the argument, not the name. An inverse value is compared only when its
+argument is an exact special sine, cosine or tangent: `asin(1/2) = pi/6`,
+`acos(1/2) = pi/3` and `atan(1) = pi/4` are green, and `asin(1/2) = pi/3` is
+red with the two exact angles. A non-special argument such as `asin(1/3)`,
+an undefined input such as `asin(2)`, or a bare radian amount such as
+`asin(1/2) = 30` has no exact proof either way and stays grey. A bare
+number is never read as radians, and an inverse value is not compared in
+degrees: `asin(1/2) = 30°` stays grey even though forward values such as
+`sin(30°) = 1/2` accept degrees.
+
 An identity claim rewrites both sides into exact rational functions of
 `sin t` and `cos t` for the same argument. Supported arguments are `x`, a
 small integer multiple (`2x`, `3x`), and `x` plus a special offset
@@ -598,6 +691,43 @@ division by a variable stay grey. A system line joins the same derivation chain
 as typed equations; a one-variable line and a multi-variable line are not
 comparable and stay grey.
 
+Exact descriptive statistics covers mean, median, unique mode, range,
+median-of-halves quartiles Q1 and Q3, the interquartile range, and the
+1.5×IQR fences, over one explicit list of exact rational values.
+Decimals are exact rationals (`0.1` is `1/10`), never floating-point
+measurements, so no tolerance is ever applied. A list may be written
+inline in the claim, `mean of [2, 3, 3, 7, 10] = (2+3+3+7+10)/5 = 5`, or
+declared once per typed box or handwritten question, `data = [2, 3, 3, 7,
+10]` followed by `mean = 5`; then the declaration may sit before or after
+its claims, and is itself unmarked context. Repeating the same exact
+list is one context, but a missing, malformed, conflicting, empty or
+overlong (more than 512 values) list leaves every scoped claim grey, and
+a list never crosses a box or question. Editing the list recomputes only
+its dependents. Every element and every link of the value chain is
+bounded exact arithmetic in the shared parser grammar (fractions,
+decimals, percentages, `+ - * /`, integer powers and implicit
+multiplication); a variable, an `≈` link, another
+relation, or `0^0` anywhere in the list makes the claim grey. In a chain,
+`Q1`, `Q3` and `IQR` tokens stand for their exact values from the same
+list, so `IQR = Q3 - Q1 = 4` and `upper fence = Q3 + 1.5*IQR = 25/2` are
+checked link by link.
+
+The mode exists only when one value occurs most often and more than
+once; tied modes and all-distinct data stay grey. Quartiles need at
+least four values and use median-of-halves (with an odd count the overall
+median is in neither half); too few values stay grey. A wrong mean,
+median, mode or range is red with the exact expected and claimed values.
+A quartile-family value that differs from the median-of-halves result
+stays grey, because another convention could explain it; the one
+quartile-family claim that is red is a fence written with an IQR multiple
+other than the signed `3/2`, with the exact fence reported. Overflow in
+any exact computation stays grey. Statistics lines neither supply nor
+break the algebra chain around them, in typed boxes and handwritten
+questions alike; a handwritten list must still be read confidently, or
+the claims stay grey like any low-confidence reading. Weighted means,
+variance, inferential statistics and any data not written explicitly are
+outside this slice.
+
 ## Context and corrections
 
 The first line of an algebra derivation is a premise, not correct work. It
@@ -721,21 +851,46 @@ verdict.
 A transcript is either already in checker notation (`Exact`) or in the
 bounded recognized notation `Latex`, which `core` translates once for every
 shell. Translation preserves grouping and signs: `2^{x+1}` becomes
-`2^(x+1)` and is never read as `2^x+1`; an unbraced exponent binds one
-written token, so `2^3` and `2^x` stay exact while `2^12`, `2^1 2` and
-`12^34` are refused rather than read as a longer exponent; `\frac{a}{b}`
-becomes `(a)/(b)`;
-`\sqrt{a}` becomes `sqrt(a)`; `\cdot` and `\times` become `*`, `\div`
-becomes `/`, `\le`/`\leq` and `\ge`/`\geq` become `<=`/`>=`, `\ne`/`\neq`
-become `≠` (judged as not-equal over the supported polynomial relations,
-grey where the boundary is not rational), `\pi` becomes `pi`, and
-`\left`/`\right` brackets keep their bracket. Declared `Latex` spacing
-between digits is only formatting and is joined; spacing anywhere else is
-kept, so separate tokens are never merged. An unknown command, a stray or
-unbalanced brace, an argument that is not explicit, or a command where a
-token boundary is not guaranteed refuses the whole line. That line and every
-line after it in the chain stay grey, never guessed. The typed-input grammar
-is unchanged.
+`2^(x+1)` and is never read as `2^x+1`; an unbraced exponent or subscript
+binds one written token, so `2^3` and `2^x` stay exact while `2^12`,
+`2^1 2` and `12^34` are refused rather than read as a longer exponent;
+`\frac{a}{b}` becomes `(a)/(b)` and `\frac{d}{dx}` becomes the derivative
+operator; `\sqrt{a}` becomes `sqrt(a)`; `\int_{a}^{b}` becomes
+`int_a^b`, `\lim_{x\to a}` becomes `lim_{x->a}` (a one-sided `^+` stays
+inside the braces), and `\sum_{n=a}^{b}` becomes `sum_{n=a}^{b}`;
+`\sin`, `\cos`, `\tan`, `\sec`, `\csc` and `\cot` take the argument as
+written (parenthesized, braced, or one bare token at a clear boundary),
+with a power before the argument belonging to the function and `^{-1}`
+on `\sin`/`\cos`/`\tan` spelling the inverse name; `\ln` likewise, and
+`\log_{b}` becomes `log_(b)`; `\cdot` and `\times` become `*`, `\div`
+becomes `/`, `\le`/`\leq` and `\ge`/`\geq` become `<=`/`>=`,
+`\ne`/`\neq` become `≠` (judged as not-equal over the supported
+polynomial relations, grey where the boundary is not rational),
+`\approx` becomes `≈`, `\to` becomes `->`, `\infty` becomes `inf`, `\pi`
+becomes `pi`, other Greek letters and `\pm`, `\partial`, `\prod`,
+`\binom` and `\iint` keep spellings no lane judges yet, so they stay
+grey; `\left`/`\right` brackets keep their bracket (including `[...]` and
+absolute-value bars, also `\lvert`/`\rvert`), `^\circ` and `\degree`
+become `°`, primes pass through, spacing commands become one space,
+and `\mathrm`/`\operatorname`/`\text` wrappers spell word-only
+contents bare (letters, digits, spaces, and plain punctuation, with
+`/` in `\mathrm` for compound units such as `m/s`). Declared `Latex`
+spacing between digits is only formatting and is joined, by plain
+spaces or a spacing command, so `1\,000` reads as `1 000`; spacing
+anywhere else is kept (inside a wrapper it is meaning), so separate
+tokens are never merged. An unknown command, a stray or unbalanced
+brace, an unbalanced `array` environment, a third script after
+`\int`/`\sum` bounds, a wrapper holding checker syntax, a line over
+4096 bytes, nesting over 64 groups deep, an argument that is not
+explicit, a bare argument the next token would extend (`\sin x^2`,
+`\sin 2x`), an integer written against a fraction, or a command where
+a token boundary is not guaranteed refuses the whole line. Implicit
+multiplication before `\sqrt` (`3\sqrt{2}`), a sum over an index other
+than `n` (`\sum_{k=1}^{5}`), and a limit approaching through a variable
+other than `x` (`\lim_{y\to2}`) stay grey, as the typed spellings do.
+That line and every line after it in the chain stay grey, never
+guessed. The typed-input grammar is unchanged except that a unit
+exponent may be parenthesized (`m^(2)`), as transcripts spell it.
 
 ## Examples
 
@@ -756,6 +911,11 @@ is unchanged.
 | `given f(x) = x^2 + 1`, then `f(2) = 5` | Green: exact function value |
 | `given f(x) = x^2`, then `f(x) = x` | Grey: an equation, not an identity claim |
 | `f(2) = 5` in a box with no definition | Grey: no given in this box |
+| `data = [2, 3, 3, 7, 10]`, then `mean = 5` | Green: exact mean of the box list |
+| `mean of [1, 2, 3] = 3` | Red: the exact mean is `2`, not `3` |
+| `Q1 of [1, 2, 3, 4, 5, 6, 7, 8] = 11/4` | Grey: another quartile convention could explain it |
+| `upper fence of [1, 2, 3, 4, 5, 6, 7, 8] = Q3 + IQR = 21/2` | Red: the fence multiple is `1`, not `3/2` |
+| `mode of [1, 2, 2, 3, 3] = 2` | Grey: tied modes |
 | `(x^2-1)/(x-1) > 0`, then `x > -1` | Red at `x = 1`: the cancelled denominator still excludes it |
 | `1/x < 2`, then `x < 0 or x > 1/2` | Green: exact rational sign intervals |
 | `sqrt(x)+1=2`, then `x=1` | Green: the radical term is isolated |
@@ -774,6 +934,11 @@ is unchanged.
 | `d/dx (tan(x)) = sec(x)^2` | Green, with the unlisted tangent domain |
 | `d/dx (sin(2x)) = cos(2x)` | Red: chain factor is `2`, proven at `x = 0` |
 | `d/dx (sin(x)) = cos(x) + 0/sin(x)` | Red: the claimed side is undefined at `x = 0` |
+| `asin(1/2) = pi/6` | Green, exact principal angle |
+| `asin(2) = pi/2` | Grey: undefined input, never red |
+| `d/dx (x*sin(x)) = sin(x) + x*cos(x)` | Green, exact product rule |
+| `d/dx (sin(x)/x) = cos(x)/x` | Red at an exact special angle |
+| `int sin(x)^2 dx = x/2 - sin(2x)/4` | Green, proven by differentiation |
 | `sum_{n=1}^inf n^2/2^n converges` | Green: exact ratio limit `1/2`, no sum claimed |
 | `sum_{n=1}^inf 2^n/n converges` | Red: exact ratio limit `2` proves divergence |
 | `sum_{n=1}^inf 1/(n(n+1)) = 1` | Green: exact telescoping partial sums |

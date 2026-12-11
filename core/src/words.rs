@@ -3,8 +3,9 @@ use crate::check::{check, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::{
     is_application_claim, is_bounded_trig_equation, is_derivative, is_equation, is_given_claim,
-    is_identity, is_integral_claim, is_relation, is_series_claim, is_trig_claim, GivenScope, Rational,
-    Step,
+    is_identity, is_integral_claim, is_probability_claim, is_relation, is_series_claim,
+    is_stats_claim, is_trig_claim, GivenScope, ProbabilityCheck, ProbabilityScope, Rational,
+    StatsScope, Step,
 };
 use crate::model::{List, Look, Side};
 
@@ -113,9 +114,34 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
 pub fn checks(text: &str) -> Vec<Option<LineState>> {
     let paras: Vec<&str> = text.split('\n').collect();
     let givens = GivenScope::new(&paras);
+    let probs = ProbabilityScope::new(&paras);
+    let stats = StatsScope::new(&paras);
     let mut out = vec![None; paras.len()];
     let mut at = 0;
     while at < paras.len() {
+        // A probability model is context for its own box, not a graded
+        // claim. A malformed, out-of-range or conflicting model is grey
+        // where it is written.
+        if probs.is_model(at) {
+            out[at] = probs.model_error(at).map(LineState::Unsupported);
+            at += 1;
+            continue;
+        }
+        // A probability claim this box has a model for is checked before
+        // any other lane sees the line, so it is never judged twice. A bare
+        // `E(x)` or `P(x)` call with no model belongs to the givens lane.
+        let line = paras[at].trim();
+        if probs.claims_line(line) {
+            out[at] = Some(match probs.check(line) {
+                Ok(ProbabilityCheck::Right) => LineState::Probability,
+                Ok(ProbabilityCheck::Wrong { evidence }) => LineState::Wrong {
+                    counterexample: crate::math::Counterexample::probability(evidence),
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            at += 1;
+            continue;
+        }
         // A given is context for its own box, not a graded claim. A malformed,
         // conflicting or circular declaration is grey where it is written.
         if givens.is_definition(at) {
@@ -123,11 +149,18 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
+        // A data declaration is context for its own box, not a graded
+        // claim, exactly like a given. A malformed or conflicting list is
+        // grey where it is written.
+        if stats.is_declaration(at) {
+            out[at] = stats.declaration_error(at).map(LineState::Unsupported);
+            at += 1;
+            continue;
+        }
         // A line that calls a given function is self-contained: it neither
         // supplies nor breaks the algebra chain around it. A series claim
         // keeps its own lane even when its term writes implicit products
         // such as `n(n+1)`, which are not function calls.
-        let line = paras[at].trim();
         if is_given_claim(line) && !is_series_claim(line) {
             out[at] = Some(match givens.check(line) {
                 Ok(Step::Right) => LineState::Given,
@@ -141,29 +174,59 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
+        // A data declaration rides along inside a run so the derivation
+        // checker sees the whole box context; prose still breaks the run.
         let end = (at..paras.len())
             .find(|&i| {
-                !relation(paras[i])
+                (!relation(paras[i]) && !stats.is_declaration(i))
                     || givens.is_definition(i)
+                    || probs.is_model(i)
+                    || is_probability_claim(paras[i].trim())
                     || (is_given_claim(paras[i].trim()) && !is_series_claim(paras[i].trim()))
             })
             .unwrap_or(paras.len());
         // One equation is a premise, not a step; leave it and lone graph
         // equations unmarked. A lone limit, derivative, application,
-        // trigonometric claim or bounded trigonometric equation is complete,
-        // so it is checked on its own.
+        // trigonometric claim, bounded trigonometric equation or
+        // descriptive-statistics claim is complete, so it is checked on
+        // its own.
         if end - at > 1
             || crate::math::is_limit(paras[at])
             || is_derivative(paras[at])
             || is_application_claim(paras[at])
             || is_integral_claim(paras[at])
             || is_series_claim(paras[at])
+            || is_stats_claim(paras[at])
             || is_trig_claim(paras[at])
             || is_bounded_trig_equation(paras[at])
         {
-            let lines: Vec<&str> = paras[at..end].iter().map(|s| s.trim()).collect();
+            let mut lines: Vec<&str> = paras[at..end].iter().map(|s| s.trim()).collect();
+            // A scoped statistics claim reads its list from the whole box,
+            // so carry every declaration of the box in the same call. They
+            // ride at the end, where the scope scan still sees them, and
+            // their states are dropped again below.
+            let segment_len = lines.len();
+            if (at..end).any(|i| is_stats_claim(paras[i].trim())) {
+                lines.extend(
+                    paras
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| stats.is_declaration(*i))
+                        .map(|(_, s)| s.trim()),
+                );
+            }
             for (i, state) in check(&lines).lines.into_iter().enumerate() {
-                out[at + i] = Some(state);
+                if i >= segment_len {
+                    continue;
+                }
+                let at_line = at + i;
+                // A declaration inside the run keeps the bare-context
+                // state it gets on its own line, not a derivation mark.
+                out[at_line] = if stats.is_declaration(at_line) {
+                    stats.declaration_error(at_line).map(LineState::Unsupported)
+                } else {
+                    Some(state)
+                };
             }
         }
         at = end;
@@ -614,6 +677,75 @@ mod tests {
         assert_eq!(ignore_key(text, 2), Some(key));
         assert_ne!(ignore_key(text, 1), Some(key));
         assert_ne!(ignore_key("2x+6=14\n2x=8\nx=4", 2), Some(key));
+    }
+
+    #[test]
+    fn typed_probability_models_are_scoped_to_their_box() {
+        let states = checks(
+            "X ~ Binomial(10, 1/2)\n\
+             E[X] = np\n\
+             Var(X) = 5/2\n\
+             P(X = 2) = 45/1024\n\
+             P(X = 2) = 1/2\n\
+             P(X >= 1) = 1 - P(X = 0)",
+        );
+        assert_eq!(states[0], None);
+        assert_eq!(states[1], Some(LineState::Probability));
+        assert_eq!(states[2], Some(LineState::Probability));
+        assert_eq!(states[3], Some(LineState::Probability));
+        let Some(LineState::Wrong { counterexample }) = &states[4] else {
+            panic!("a wrong probability must be red: {states:?}");
+        };
+        assert_eq!(
+            counterexample.probability_evidence(),
+            Some(&crate::math::ProbabilityEvidence::Values {
+                actual: Rational::new(45, 1024).unwrap(),
+                claimed: Rational::new(1, 2).unwrap(),
+            })
+        );
+        assert_eq!(states[5], Some(LineState::Probability));
+
+        // The model does not cross into another box.
+        let other = checks("E[X] = 5");
+        assert_eq!(
+            other[0],
+            Some(LineState::Unsupported(crate::math::StepError::UnknownProbability))
+        );
+
+        // Conflicting models in the box leave dependent claims grey.
+        let conflict = checks("X ~ Binomial(10, 1/2)\nX ~ Binomial(10, 1/3)\nE[X] = 5");
+        assert_eq!(
+            conflict[0],
+            Some(LineState::Unsupported(crate::math::StepError::ConflictingProbability))
+        );
+        assert_eq!(
+            conflict[2],
+            Some(LineState::Unsupported(crate::math::StepError::ConflictingProbability))
+        );
+
+        // Probability lines are their own lane, like givens: they do not
+        // supply context to the algebra chain around them.
+        let mixed = checks("2x+6=14\nX ~ Binomial(10, 1/2)\nE[X] = 5\n2x=8");
+        assert_eq!(mixed[0], None);
+        assert_eq!(mixed[2], Some(LineState::Probability));
+        assert_eq!(mixed[3], None);
+    }
+
+    #[test]
+    fn bare_e_and_p_calls_without_a_model_belong_to_givens() {
+        // `E(x)` and `P(x)` as given functions are givens claims, not
+        // probability claims, when no model for `x` is declared.
+        let states = checks("given E(x) = 5\nE(x) = 5");
+        assert_eq!(states[0], None);
+        assert_eq!(states[1], Some(LineState::Given));
+        let states = checks("given P(x) = 5\nP(x) = 5");
+        assert_eq!(states[1], Some(LineState::Given));
+        let states = checks("given E(x) = 5\nE(x) = 6");
+        assert!(matches!(states[1], Some(LineState::Wrong { .. })));
+
+        // With a model for the variable, `E(X)` is a probability claim.
+        let states = checks("X ~ Binomial(10, 1/2)\nE(X) = np");
+        assert_eq!(states[1], Some(LineState::Probability));
     }
 
     #[test]
