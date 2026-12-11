@@ -5,6 +5,7 @@
 #![allow(non_snake_case)]
 
 use app::app::{App, Ask, Can, Kind, Phase, Pointer};
+use app::explainer::{ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink, Transport};
 use app::gpu::Screen;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle};
 use std::ffi::{c_char, c_int, c_void, CString};
@@ -57,6 +58,8 @@ enum Msg {
     Worksheet,
     /// The reader worker finished one batch.
     InkRead(u64, Vec<app::reader::Read>),
+    /// The explainer worker finished one call; its result file is ready.
+    Explained(u64),
 }
 
 // Both directions. Pad.java has the same numbers.
@@ -77,6 +80,8 @@ const RESTORE: i64 = 14;
 const OWNER: i64 = 15;
 const AWAKE: i64 = 16;
 const DARK: i64 = 17;
+const EXPLAIN: i64 = 18;
+const EXPLAIN_SAVE: i64 = 19;
 
 /// What Java should do next: a number above, and an id in the bits over it.
 static ASKS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
@@ -138,6 +143,20 @@ fn pass_on(asks: Vec<Ask>) {
             Ask::StopRecording => (STOP_RECORDING, 0),
             Ask::Play(id) => (PLAY, id),
             Ask::StopPlaying => (STOP_PLAYING, 0),
+            // The key rides along in a file Java encrypts at once, then deletes.
+            Ask::ExplainerSave(save) => {
+                let _ = std::fs::write(
+                    dir().join("explain-save.json"),
+                    serde_json::json!({
+                        "base_url": save.base_url,
+                        "model": save.model,
+                        "key": save.key,
+                        "remove_key": save.remove_key,
+                    })
+                    .to_string(),
+                );
+                (EXPLAIN_SAVE, 1)
+            }
         };
         out.push(what | (id as i64) << 8);
     }
@@ -211,6 +230,11 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                                 backup: true,
                                 owner: yes("SMARTNOTES_SECURE"),
                             };
+                            a.apply_explainer_settings(ExplainerSettings {
+                                base_url: std::env::var("SMARTNOTES_EXPLAIN_URL").unwrap_or_default(),
+                                model: std::env::var("SMARTNOTES_EXPLAIN_MODEL").unwrap_or_default(),
+                                key_saved: yes("SMARTNOTES_EXPLAIN_KEY_SAVED"),
+                            });
                             a.set_night(night);
                             if std::mem::take(&mut waiting) {
                                 a.worksheet_in();
@@ -261,6 +285,7 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                             let name = take_pdf_name(id);
                             a.pdf_ready(id, count, count, &name);
                         }
+                        EXPLAIN_SAVE => a.explainer_saved(count != 0),
                         RECORD => a.recording_failed(),
                         PLAY => a.played(),
                         _ => {}
@@ -306,6 +331,13 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                         send_reads(a, reader.as_ref());
                     }
                 }
+                Msg::Explained(id) => {
+                    if let Some(a) = &mut app {
+                        let reply = take_explain_result(id);
+                        a.finish_explainer(id, reply);
+                        send_explains(a);
+                    }
+                }
                 Msg::Back(done) => {
                     let _ = done.send(app.as_mut().is_some_and(|a| a.back()));
                 }
@@ -320,6 +352,7 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
             screen.draw(a.frame(t));
             pass_on(std::mem::take(&mut a.asks));
             send_reads(a, reader.as_ref());
+            send_explains(a);
         }
         due = a.wake().map(|w| w.max(t + FRAME));
     }
@@ -331,6 +364,61 @@ fn send_reads(a: &mut App, reader: Option<&reader::Reader>) {
     let Some(reader) = reader else { return };
     a.pump_reader(reader);
 }
+
+/// Hands a consented explanation to Java's explainer thread by file, like an
+/// export request. The call itself, and the key, stay on the Java side.
+struct ExplainSink;
+
+impl ExplainerSink for ExplainSink {
+    fn send(&self, request: ExplainerRequest) -> bool {
+        let _ = std::fs::write(
+            dir().join(format!("explain-{}.json", request.id)),
+            serde_json::json!({
+                "url": request.url,
+                "body": request.body,
+                "timeout_ms": request.timeout_secs * 1000,
+            })
+            .to_string(),
+        );
+        let mut asks = ASKS.lock().unwrap();
+        asks.push(EXPLAIN | (request.id as i64) << 8);
+        ASKED.notify_one();
+        true
+    }
+}
+
+fn send_explains(a: &mut App) {
+    a.pump_explainer(&ExplainSink);
+}
+
+/// Reads and removes one explainer result file Java wrote.
+fn take_explain_result(id: u64) -> ExplainerReply {
+    let result_path = dir().join(format!("explain-{id}-result.json"));
+    let request_path = dir().join(format!("explain-{id}.json"));
+    let text = std::fs::read_to_string(&result_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&result_path);
+    let _ = std::fs::remove_file(&request_path);
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return ExplainerReply::failed(Transport::Offline);
+    };
+    match value.get("kind").and_then(|k| k.as_str()) {
+        Some("nokey") => ExplainerReply::failed(Transport::NoKey),
+        Some("timeout") => ExplainerReply::failed(Transport::Timeout),
+        Some("offline") => ExplainerReply::failed(Transport::Offline),
+        _ => ExplainerReply {
+            status: value.get("status").and_then(|s| s.as_u64()).unwrap_or(0) as u16,
+            retry_after: value.get("retry_after").and_then(|s| s.as_u64()),
+            body: value
+                .get("body")
+                .and_then(|b| b.as_str())
+                .unwrap_or_default()
+                .as_bytes()
+                .to_vec(),
+            transport: Transport::None,
+        },
+    }
+}
+
 
 fn show(instance: &wgpu::Instance, window: &Window, w: u32, h: u32) -> Result<Screen, String> {
     let surface = unsafe {
@@ -441,6 +529,12 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_donePages(
 #[no_mangle]
 pub extern "system" fn Java_com_tverma101_smartnotes_Pad_cancelled(_: *mut c_void, _: *mut c_void, what: c_int, id: i64) {
     send(Msg::Cancelled { what, id: id as u64 });
+}
+
+/// An online explainer reply is ready.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_explained(_: *mut c_void, _: *mut c_void, id: i64) {
+    send(Msg::Explained(id as u64));
 }
 
 /// Waits for the app to want something.

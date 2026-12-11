@@ -61,6 +61,11 @@ public final class Main extends Activity {
             Os.setenv("SMARTNOTES_CAMERA", camera ? "1" : "0", true);
             boolean secure = getSystemService(KeyguardManager.class).isDeviceSecure();
             Os.setenv("SMARTNOTES_SECURE", secure ? "1" : "0", true);
+            // The explainer's plain settings for Rust; the key itself never
+            // leaves the Keystore store in this process.
+            Os.setenv("SMARTNOTES_EXPLAIN_URL", ExplainerKeys.setting(this, "base_url"), true);
+            Os.setenv("SMARTNOTES_EXPLAIN_MODEL", ExplainerKeys.setting(this, "model"), true);
+            Os.setenv("SMARTNOTES_EXPLAIN_KEY_SAVED", ExplainerKeys.hasKey(this) ? "1" : "0", true);
         } catch (ErrnoException e) {
             throw new IllegalStateException(e);
         }
@@ -185,6 +190,12 @@ public final class Main extends Activity {
                 break;
             case Pad.DARK:
                 bars(id != 0);
+                break;
+            case Pad.EXPLAIN:
+                new Thread(() -> ExplainerHttp.post(this, id), "explainer").start();
+                break;
+            case Pad.EXPLAIN_SAVE:
+                new Thread(() -> ExplainerKeys.applySaveFile(this, id), "explainer-save").start();
                 break;
         }
     }
