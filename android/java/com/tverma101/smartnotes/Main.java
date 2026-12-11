@@ -54,8 +54,9 @@ public final class Main extends Activity {
         getWindow().setDecorFitsSystemWindows(false);
         try {
             // Older builds handed the explainer key over as a plaintext
-            // file; remove any leftover from an interrupted handoff.
-            new File(getFilesDir(), "explain-save.json").delete();
+            // file, and a call killed mid-flight leaves its step and reply
+            // files; sweep exactly those handoff names at startup.
+            sweepExplainerHandoffs();
             Os.setenv("SMARTNOTES_DIR", getFilesDir().getPath(), true);
             int minutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000;
             Os.setenv("SMARTNOTES_TZ", Integer.toString(minutes), true);
@@ -96,6 +97,38 @@ public final class Main extends Activity {
             new Thread(Main::listen, "asks").start();
         }
         if (saved == null) handOver(getIntent());
+    }
+
+    /** Deletes leftover explainer handoff files: `explain-save.json` from
+     * older builds, plus `explain-{id}.json` and `explain-{id}-result.json`
+     * from a call the process did not live to finish. Exact names only, so
+     * no note file can ever be swept. */
+    private void sweepExplainerHandoffs() {
+        File[] files = getFilesDir().listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (isExplainerHandoff(f.getName())) f.delete();
+        }
+    }
+
+    private static boolean isExplainerHandoff(String name) {
+        if (name.equals("explain-save.json")) return true;
+        if (!name.startsWith("explain-")) return false;
+        String rest = name.substring("explain-".length());
+        String digits;
+        if (rest.endsWith("-result.json")) {
+            digits = rest.substring(0, rest.length() - "-result.json".length());
+        } else if (rest.endsWith(".json")) {
+            digits = rest.substring(0, rest.length() - ".json".length());
+        } else {
+            return false;
+        }
+        if (digits.isEmpty()) return false;
+        for (int i = 0; i < digits.length(); i++) {
+            char c = digits.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
     }
 
     /** A PDF handed over by another app, waiting for Rust to ask for it. */

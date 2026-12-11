@@ -66,7 +66,14 @@ impl App {
             line("Save explainer settings", "The key is kept in this device's secure store", End::Go(Hit::ExplainerSaveSettings)),
         ];
         if self.explainer.key_saved || !self.explain_key.is_empty() {
-            rows.push(line("Remove saved key", "Online explanations turn off until a new key is saved", End::Go(Hit::ExplainerRemoveKey)));
+            // Removing the saved key turns online explaining off unless a
+            // key from the environment still applies; say which is true.
+            let sub = if self.explainer.key_from_environment {
+                "Saved key removed; the environment key still applies"
+            } else {
+                "Online explanations turn off until a new key is saved"
+            };
+            rows.push(line("Remove saved key", sub, End::Go(Hit::ExplainerRemoveKey)));
         }
         self.group(c, "Online explanations", rows);
         if !self.explainer_error.is_empty() {
@@ -77,6 +84,12 @@ impl App {
             c,
             "Only when you tap Explain on a proven-wrong step does SmartNotes send that step to this address. Reading and checking stay offline, and the reply never changes a mark.",
         );
+        if self.explainer.key_from_environment {
+            self.note_under(
+                c,
+                "A key from the environment is used for the address above as-is. Saving or removing here never saves or removes that key.",
+            );
+        }
         let soon = |name: &str, sub: &str| line(name, sub, End::Soon);
         self.group(
             c,

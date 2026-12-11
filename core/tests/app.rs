@@ -5140,3 +5140,181 @@ fn an_environment_key_sends_and_a_save_never_removes_it() {
     assert!(d.app.explainer_settings().key_from_environment);
     assert!(d.app.explainer_settings().has_key());
 }
+
+/// A sink that accepts the request and never brings a reply back, like a
+/// shell thread that died mid-call.
+struct NeverSink {
+    ids: Mutex<Vec<u64>>,
+}
+
+impl ExplainerSink for NeverSink {
+    fn send(&self, request: ExplainerRequest) -> bool {
+        self.ids.lock().unwrap().push(request.id);
+        true
+    }
+}
+
+#[test]
+fn a_cached_explanation_is_gone_when_the_key_is_removed() {
+    let (port, _seen) = mock_explainer(vec![ok_answer("cached words")]);
+    let mut d = explainer_desk(port, true);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    assert!(ask_online(&mut d, &sink));
+    assert_eq!(d.app.shown_explanation(), Some("cached words"));
+    // Asking again serves the cache with no second call.
+    d.app.tap(Hit::ExplainOnline);
+    assert_eq!(d.app.shown_explanation(), Some("cached words"));
+
+    // Remove the key and have the shell confirm it.
+    d.app.tap(Hit::ExplainerRemoveKey);
+    d.app.explainer_saved(true);
+    assert!(!d.app.explainer_settings().key_saved);
+    assert_eq!(d.app.shown_explanation(), None, "cached words go with the key");
+
+    // Explaining again shows the consent card, never the cached words.
+    d.app.tap(Hit::ExplainOnline);
+    assert_eq!(d.app.shown_explanation(), None);
+    assert!(d.app.explain_consent().is_some(), "consent, not cached words, after removal");
+
+    // Giving the same destination a key again does not resurrect them.
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: format!("http://127.0.0.1:{port}"),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::ExplainOnline);
+    assert_eq!(d.app.shown_explanation(), None);
+    assert!(d.app.explain_consent().is_some(), "a re-added key starts from consent again");
+}
+
+#[test]
+fn a_reply_in_flight_when_the_key_is_removed_is_dropped_and_not_cached() {
+    let (port, _seen) = mock_explainer(vec![ok_answer("late words")]);
+    let mut d = explainer_desk(port, true);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    d.app.tap(Hit::ExplainOnline);
+    d.app.tap(Hit::ExplainSend);
+    assert!(d.app.explain_waiting());
+    d.app.pump_explainer(&sink);
+    let (id, reply) = sink.take();
+
+    d.app.tap(Hit::ExplainerRemoveKey);
+    d.app.explainer_saved(true);
+    assert!(!d.app.finish_explainer(id, reply), "a reply landing after removal is stale");
+    assert_eq!(d.app.shown_explanation(), None);
+
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: format!("http://127.0.0.1:{port}"),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::ExplainOnline);
+    assert_eq!(d.app.shown_explanation(), None, "the dropped reply was not cached");
+    assert!(d.app.explain_consent().is_some());
+}
+
+#[test]
+fn a_flight_the_shell_never_answers_expires_grey_and_idle() {
+    let (port, _seen) = mock_explainer(vec![]);
+    let mut d = explainer_desk(port, true);
+    let sink = NeverSink { ids: Mutex::new(Vec::new()) };
+    d.app.tap(Hit::ExplainOnline);
+    d.app.tap(Hit::ExplainSend);
+    d.app.pump_explainer(&sink);
+    assert!(d.app.explain_waiting(), "the call waits after consent");
+    assert!(d.app.wake().is_some(), "the flight deadline is a wake time");
+
+    // Before the deadline plus slack, still waiting.
+    d.wait(5.0);
+    assert!(d.app.explain_waiting());
+
+    // Past it, the flight has dropped with the grey timeout state.
+    d.wait(8.0);
+    assert!(!d.app.explain_waiting());
+    assert_eq!(d.app.shown_explanation(), None);
+    assert!(
+        d.app.shown_explanation_error().unwrap().contains("timed out"),
+        "{:?}",
+        d.app.shown_explanation_error()
+    );
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong), "the verdict never moved");
+
+    // A reply arriving after expiry has nowhere to land.
+    let id = sink.ids.lock().unwrap()[0];
+    let late = ExplainerReply {
+        status: 200,
+        retry_after: None,
+        body: ok_answer("too late").body,
+        transport: Transport::None,
+    };
+    assert!(!d.app.finish_explainer(id, late));
+
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "idle once the expired flight settles");
+}
+
+#[test]
+fn a_failed_explainer_save_keeps_the_old_settings() {
+    use smartnotes::settings::Topic;
+    let dirpath = folder("explainer-failed-save");
+    let app = App::load(1200.0, 750.0, 2.0, &dirpath);
+    let mut d = Desk::of(app, |_| {});
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://api.example.com".into(),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    d.app.tap(Hit::ExplainerEndpoint);
+    for _ in 0..40 {
+        d.app.key('\u{8}');
+    }
+    d.write("https://other.example.com");
+    d.app.key('\n');
+    d.app.tap(Hit::ExplainerKey);
+    d.write("new-test-key-456");
+    d.app.key('\n');
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+    assert_eq!(d.app.explainer_settings().base_url, "https://other.example.com", "the save is optimistic until the shell answers");
+
+    // The shell could not persist it: the old settings stand.
+    d.app.explainer_saved(false);
+    assert_eq!(d.app.explainer_settings().base_url, "https://api.example.com");
+    assert_eq!(d.app.explainer_settings().model, "demo-model");
+    assert!(d.app.explainer_settings().key_saved, "the old saved key still stands");
+
+    let _ = std::fs::remove_dir_all(&dirpath);
+}
+
+#[test]
+fn explainer_handoff_sweep_only_takes_exact_handoff_names() {
+    let dirpath = folder("explainer-sweep");
+    std::fs::create_dir_all(&dirpath).unwrap();
+    for name in [
+        "explain-1.json",
+        "explain-12-result.json",
+        "explain-save.json",
+        "note-3.bin",
+        "library.json",
+        "explain-abc.json",
+        "explain-.json",
+        "explain-1.txt",
+        "explain-1-result.txt",
+        "my-explain-1.json",
+    ] {
+        std::fs::write(dirpath.join(name), b"kept or swept").unwrap();
+    }
+    smartnotes::store::sweep_explainer_handoffs(&dirpath);
+    for name in ["explain-1.json", "explain-12-result.json", "explain-save.json"] {
+        assert!(!dirpath.join(name).exists(), "{name} is swept");
+    }
+    for name in ["note-3.bin", "library.json", "explain-abc.json", "explain-.json", "explain-1.txt", "explain-1-result.txt", "my-explain-1.json"] {
+        assert!(dirpath.join(name).exists(), "{name} is not a handoff file and stays");
+    }
+    let _ = std::fs::remove_dir_all(&dirpath);
+}

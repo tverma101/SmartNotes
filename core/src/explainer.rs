@@ -12,6 +12,10 @@ use crate::math::Counterexample;
 
 /// Whole-call budget handed to the shell, in seconds.
 pub const TIMEOUT_SECS: u64 = 8;
+/// Slack past that budget before core gives up on a flight the shell never
+/// answered, in seconds. The shell's own deadline is the budget; this only
+/// covers a shell thread that died without replying.
+pub const EXPIRY_SLACK_SECS: f64 = 2.0;
 /// Largest reply body the shell may hand back, in bytes.
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 /// Longest explanation text shown, in characters.
@@ -513,8 +517,10 @@ pub fn parse_reply(reply: &ExplainerReply) -> Result<String, ExplainerError> {
     // only the text after the last close tag is the answer.
     let after_think = content.rsplit("</think>").next().unwrap_or("");
     // Defence in depth before drawing: drop C0 and C1 controls (newline
-    // stays) and the bidi override and isolate characters, so remote text
-    // cannot steer glyph order or smuggle terminal-style escapes.
+    // stays), the bidi marks, overrides and isolates, zero-width and tag
+    // characters, so remote text cannot steer glyph order, hide content or
+    // smuggle terminal-style escapes. Line and paragraph separators become
+    // newlines.
     let cleaned = strip_controls(after_think);
     let text = cleaned.trim();
     if text.is_empty() {
@@ -523,21 +529,34 @@ pub fn parse_reply(reply: &ExplainerReply) -> Result<String, ExplainerError> {
     Ok(text.chars().take(MAX_COMPLETION_CHARS).collect())
 }
 
-/// Remove C0 and C1 controls except newline, plus the bidi override and
-/// isolate characters (U+202A-U+202E and U+2066-U+2069).
+/// Remove C0 and C1 controls except newline, plus every character that
+/// can steer glyph order or hide text: the bidi marks U+200E, U+200F and
+/// U+061C, the overrides U+202A-U+202E, the isolates U+2066-U+2069, the
+/// zero-width characters U+200B-U+200D, the byte-order mark U+FEFF and the
+/// tag characters U+E0000-U+E007F. The line and paragraph separators
+/// U+2028 and U+2029 become newlines.
 fn strip_controls(text: &str) -> String {
-    text.chars()
-        .filter(|c| {
-            if *c == '\n' {
-                return true;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\u{2028}' | '\u{2029}' => out.push('\n'),
+            _ => {
+                let v = c as u32;
+                let strip = v < 0x20
+                    || (0x7f..=0x9f).contains(&v)
+                    || (0x200b..=0x200f).contains(&v)
+                    || v == 0x061c
+                    || v == 0xfeff
+                    || (0x202a..=0x202e).contains(&v)
+                    || (0x2066..=0x2069).contains(&v)
+                    || (0xe0000..=0xe007f).contains(&v);
+                if !strip {
+                    out.push(c);
+                }
             }
-            let v = *c as u32;
-            if v < 0x20 || (0x7f..=0x9f).contains(&v) {
-                return false;
-            }
-            !(0x202a..=0x202e).contains(&v) && !(0x2066..=0x2069).contains(&v)
-        })
-        .collect()
+        }
+    }
+    out
 }
 
 fn completion_text(value: &serde_json::Value) -> Option<String> {
@@ -580,6 +599,13 @@ impl Cache {
         while self.entries.len() > MAX_CACHE {
             self.entries.remove(0);
         }
+    }
+
+    /// Forget everything. Removing the key, changing the destination or
+    /// revoking consent turns online explaining off in fact, cached words
+    /// included.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -700,6 +726,10 @@ mod tests {
         let dirty = "keep\u{202e} this\u{1b}[31m red\u{85}tab\tend\nsecond \u{2066}line\u{2069}";
         let shown = parse_reply(&reply(dirty)).unwrap();
         assert_eq!(shown, "keep this[31m redtabend\nsecond line");
+        // The LRM, RLM and ALM marks, zero-width characters, the BOM and a
+        // tag character go too; line and paragraph separators are newlines.
+        let marked = "a\u{200e}b\u{200f}c\u{61c}d\u{200b}e\u{200c}f\u{200d}g\u{feff}h\u{e0041}i\u{2028}j\u{2029}k";
+        assert_eq!(parse_reply(&reply(marked)).unwrap(), "abcdefghi\nj\nk");
         // A reply of nothing but controls and bidi marks shows nothing.
         assert_eq!(parse_reply(&reply("\u{202e}\u{07}")), Err(ExplainerError::Malformed));
     }

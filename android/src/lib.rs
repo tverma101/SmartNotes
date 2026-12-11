@@ -162,24 +162,62 @@ static JVM: OnceLock<jni::JavaVM> = OnceLock::new();
 static CONTEXT: OnceLock<jni::objects::GlobalRef> = OnceLock::new();
 static KEYS_CLASS: OnceLock<jni::objects::GlobalRef> = OnceLock::new();
 
-/// Hands one explainer save to Java's Keystore store on a side thread, so
-/// the render thread never waits on crypto or disk. The key crosses as a
-/// Java String argument; the Rust copy is wiped right after the call.
-fn explain_save_thread(mut save: ExplainerSave) {
-    let spawned = std::thread::Builder::new().name("explainer-save".into()).spawn(move || {
-        let ok = explain_save_now(&save);
-        if let Some(key) = &mut save.key {
-            // Best effort: overwrite the bytes before the String drops.
-            unsafe { key.as_mut_vec() }.fill(0);
-        }
-        send(Msg::Done { what: EXPLAIN_SAVE as c_int, id: 1, count: ok as u64 });
+/// Hands explainer saves to Java's Keystore store on one side thread, in
+/// the order they were asked for, so the render thread never waits on
+/// crypto or disk and a quick second save cannot land before the first.
+/// The key crosses as a Java String argument; the Rust copy is wiped
+/// right after the call.
+fn explain_save_thread(save: ExplainerSave) {
+    let tx = SAVE_QUEUE.get_or_init(|| {
+        let (tx, rx) = channel::<ExplainerSave>();
+        let _ = std::thread::Builder::new().name("explainer-save".into()).spawn(move || {
+            while let Ok(mut save) = rx.recv() {
+                let ok = explain_save_now(&save);
+                if let Some(key) = &mut save.key {
+                    // Best effort: overwrite the bytes before the String drops.
+                    unsafe { key.as_mut_vec() }.fill(0);
+                }
+                send(Msg::Done { what: EXPLAIN_SAVE as c_int, id: 1, count: ok as u64 });
+            }
+        });
+        tx
     });
-    if spawned.is_err() {
+    if tx.send(save).is_err() {
         send(Msg::Done { what: EXPLAIN_SAVE as c_int, id: 1, count: 0 });
     }
 }
 
+static SAVE_QUEUE: OnceLock<Sender<ExplainerSave>> = OnceLock::new();
+
+/// jni 0.21 never clears a Java exception for the caller, and a pending
+/// one poisons every later JNI call on this thread. Describe it (to the
+/// log) and clear it, so no error path returns with one still set.
+fn clear_pending_exception(env: &jni::JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+    }
+}
+
 fn explain_save_now(save: &ExplainerSave) -> bool {
+    // A Rust panic must never unwind out of the save thread (and never
+    // anywhere near the FFI): catch it, clear any Java exception it left
+    // pending, and report the save as failed.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| explain_save_inner(save)));
+    match result {
+        Ok(ok) => ok,
+        Err(_) => {
+            if let Some(vm) = JVM.get() {
+                if let Ok(env) = vm.attach_current_thread() {
+                    clear_pending_exception(&env);
+                }
+            }
+            false
+        }
+    }
+}
+
+fn explain_save_inner(save: &ExplainerSave) -> bool {
     let (Some(vm), Some(context), Some(class)) = (JVM.get(), CONTEXT.get(), KEYS_CLASS.get()) else {
         return false;
     };
@@ -187,12 +225,26 @@ fn explain_save_now(save: &ExplainerSave) -> bool {
     let key = match &save.key {
         Some(key) => match env.new_string(key) {
             Ok(s) => Some(s),
-            Err(_) => return false,
+            Err(_) => {
+                clear_pending_exception(&env);
+                return false;
+            }
         },
         None => None,
     };
-    let (Ok(base_url), Ok(model)) = (env.new_string(&save.base_url), env.new_string(&save.model)) else {
-        return false;
+    let base_url = match env.new_string(&save.base_url) {
+        Ok(s) => s,
+        Err(_) => {
+            clear_pending_exception(&env);
+            return false;
+        }
+    };
+    let model = match env.new_string(&save.model) {
+        Ok(s) => s,
+        Err(_) => {
+            clear_pending_exception(&env);
+            return false;
+        }
     };
     let key_null = jni::objects::JObject::null();
     let key_value = match &key {
@@ -208,8 +260,20 @@ fn explain_save_now(save: &ExplainerSave) -> bool {
         jni::objects::JValue::Bool(save.remove_key as jni::sys::jboolean),
     ];
     match env.call_static_method(jclass, "applySave", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Z", &args) {
-        Ok(out) => out.z().unwrap_or(false),
-        Err(_) => false,
+        Ok(out) => {
+            if env.exception_check().unwrap_or(false) {
+                clear_pending_exception(&env);
+                return false;
+            }
+            out.z().unwrap_or_else(|_| {
+                clear_pending_exception(&env);
+                false
+            })
+        }
+        Err(_) => {
+            clear_pending_exception(&env);
+            false
+        }
     }
 }
 
@@ -265,8 +329,10 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                         Some(a) => a.resize(dw, dh, density),
                         None => {
                             // Older builds left a plaintext key file here
-                            // when the process died mid-handoff; clear it.
-                            let _ = std::fs::remove_file(dir().join("explain-save.json"));
+                            // when the process died mid-handoff, and a call
+                            // killed mid-flight leaves its step and reply
+                            // files; sweep exactly those names at startup.
+                            app::store::sweep_explainer_handoffs(&dir());
                             let mut a = App::load(dw, dh, density, &dir());
                             let yes = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
                             a.can = Can {

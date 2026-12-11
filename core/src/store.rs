@@ -57,6 +57,39 @@ pub fn asset(dir: &Path, id: Id) -> PathBuf {
     dir.join(format!("asset-{id}.png"))
 }
 
+/// Whether a file name is exactly one of the Android explainer's handoff
+/// files: the legacy `explain-save.json`, a consented step's
+/// `explain-{id}.json`, or its `explain-{id}-result.json` reply. Exact
+/// patterns only, so the sweep can never name a note file.
+pub fn is_explainer_handoff(name: &str) -> bool {
+    if name == "explain-save.json" {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix("explain-") else { return false };
+    let Some(digits) = rest
+        .strip_suffix("-result.json")
+        .or_else(|| rest.strip_suffix(".json"))
+    else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Removes leftover explainer handoff files from `dir` at startup. A call
+/// killed mid-flight leaves its request (and maybe a reply) behind;
+/// anything else in the folder is untouched.
+pub fn sweep_explainer_handoffs(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(name) = name.to_str() {
+            if is_explainer_handoff(name) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn note_file(dir: &Path, id: Id) -> PathBuf {
     dir.join(format!("note-{id}.bin"))
 }

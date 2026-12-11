@@ -89,11 +89,9 @@ impl Shell {
                 });
             }
             Ask::ExplainerSave(save) => {
-                let (dir, proxy) = (self.dir.clone(), self.proxy.clone());
-                std::thread::spawn(move || {
-                    let ok = explainer::apply_save(&dir, &save);
-                    let _ = proxy.send_event(Event::ExplainerSaved(ok));
-                });
+                // One queued worker applies saves in order, so a quick
+                // second save can never land before the first.
+                explainer::apply_save_queued(self.dir.clone(), save, self.proxy.clone());
             }
             _ => {}
         }

@@ -103,9 +103,10 @@ final class ExplainerKeys {
         return prefs(c).edit().remove(CIPHERTEXT).remove(IV).commit();
     }
 
-    static synchronized void saveSettings(Context c, String baseUrl, String model) {
-        if (c == null) return;
-        prefs(c).edit()
+    /** True only once the editor commit has persisted. */
+    static synchronized boolean saveSettings(Context c, String baseUrl, String model) {
+        if (c == null) return false;
+        return prefs(c).edit()
                 .putString("base_url", baseUrl == null ? "" : baseUrl)
                 .putString("model", model == null ? "" : model)
                 .commit();
@@ -125,8 +126,12 @@ final class ExplainerKeys {
      */
     static synchronized boolean applySave(Context c, String baseUrl, String model,
                                             String key, boolean removeKey) {
+        // Persist the address and model first: only a committed settings
+        // write may be followed by a key change, so a failed commit
+        // reports failure and leaves the old pairing standing. Success
+        // is reported only after every write has persisted.
+        if (!saveSettings(c, baseUrl, model)) return false;
         boolean ok = true;
-        saveSettings(c, baseUrl, model);
         if (removeKey) ok = clearKey(c);
         if (key != null) ok = saveKey(c, key) && ok;
         return ok;

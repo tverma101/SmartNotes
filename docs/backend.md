@@ -134,7 +134,8 @@ The AI settings page can point SmartNotes at an OpenAI-compatible
 the writer supplies. Recognition, checking and every verdict stay offline;
 nothing is ever sent until the writer taps **Explain online** on a step the
 exact checker has already proved wrong and confirms a consent card naming
-the destination host and showing exactly the text that will be sent: the
+the full destination address (scheme, host, port and path) and the model,
+and showing exactly the text that will be sent: the
 checked previous step, the wrong step, the exact witness and the lane.
 Ink, images, note names, ids and other notes are never included. The
 model's reply is shown labelled as the model's own words, apart from the
@@ -172,7 +173,13 @@ Where things live:
 
 Changing the provider origin removes the saved key, so a key is never
 silently sent to a new destination; replacing or removing it is done from
-the same AI page. Saving settings never sends note content or calls the
-model. The Android Keystore path still needs its device pass: save, load,
+the same AI page, and removing it also forgets every cached explanation
+and drops any reply still in flight. One exception is stated plainly: a
+key supplied through the environment (`SMARTNOTES_EXPLAIN_KEY` on
+desktop) is never saved or removed by the AI page, follows whatever
+provider address is configured, and is shown there as "from environment".
+Saving settings never sends note content or calls the
+model, and a save is only reported as saved once its settings write has
+persisted. The Android Keystore path still needs its device pass: save, load,
 replace, remove, unreadable settings and provider failures on a real
 device (see the issue this shipped with).

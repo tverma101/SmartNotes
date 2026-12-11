@@ -617,12 +617,15 @@ impl App {
                     // wrapped like the payload, so the card names exactly
                     // where Send will post.
                     let dest = t.wrap(Face::SemiBold, 18.0, &format!("Send this to {host}?"), w);
+                    // The model line wraps too, so a long model name stays
+                    // on the card instead of running off it.
+                    let model_rows = t.wrap(Face::Regular, 16.0, &format!("Model: {model}"), w);
                     // The preview can run past the lines below; clear the
                     // ink under it so what will be sent stays readable.
                     let bottom = yy
                         + 14.0
                         + 21.0 * dest.len() as f32
-                        + 21.0
+                        + 21.0 * model_rows.len() as f32
                         + 21.0 * rows.len() as f32
                         + 16.0
                         + 30.0
@@ -633,8 +636,10 @@ impl App {
                         yy += 21.0;
                         l.text(t, Face::SemiBold, 18.0, x, yy, alpha(TEXT, k), line.trim_end());
                     }
-                    yy += 21.0;
-                    l.text(t, Face::Regular, 16.0, x, yy, alpha(TEXT, k), &format!("Model: {model}"));
+                    for line in &model_rows {
+                        yy += 21.0;
+                        l.text(t, Face::Regular, 16.0, x, yy, alpha(TEXT, k), line.trim_end());
+                    }
                     for line in &rows {
                         yy += 21.0;
                         l.text(t, Face::Regular, 16.0, x, yy, alpha(TEXT, k), line.trim_end());

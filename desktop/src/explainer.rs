@@ -92,6 +92,11 @@ fn perform_on(agent: &ureq::Agent, request: &ExplainerRequest, key: Option<&str>
     let Some(key) = key.filter(|key| !key.trim().is_empty()) else {
         return ExplainerReply::failed(Transport::NoKey);
     };
+    // A key carrying whitespace or controls (an environment value can)
+    // would make an invalid header; fail safe here instead.
+    if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return ExplainerReply::failed(Transport::Offline);
+    }
     let deadline = Instant::now() + Duration::from_secs(request.timeout_secs.max(1));
     let mut attempt = 0;
     loop {
@@ -119,8 +124,16 @@ fn perform_on(agent: &ureq::Agent, request: &ExplainerRequest, key: Option<&str>
                     .as_reader()
                     .take((MAX_RESPONSE_BYTES + 1) as u64)
                     .read_to_end(&mut body);
-                if read.is_err() && body.is_empty() {
-                    return ExplainerReply::failed(Transport::Offline);
+                // Any read error is an error, never a partial reply: a
+                // body cut off mid-flight (the global timeout included)
+                // must not reach core as a complete HTTP answer.
+                if let Err(error) = read {
+                    let transport = if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+                        Transport::Timeout
+                    } else {
+                        Transport::Offline
+                    };
+                    return ExplainerReply::failed(transport);
                 }
                 let reply = ExplainerReply {
                     status,
@@ -328,14 +341,27 @@ pub(crate) fn load_settings(dir: &Path) -> ExplainerSettings {
     load_settings_with(dir, &*platform_store(), env_key_present())
 }
 
-fn store_settings(dir: &Path, settings: &FileSettings) {
-    if let Ok(text) = serde_json::to_string(settings) {
-        let path = settings_path(dir);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+/// The same whole-file replace the note store uses: write `path.new`,
+/// then rename over `path`, so a crash cannot leave half a settings file
+/// and a failed write leaves the old one standing.
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let fresh = path.with_extension("new");
+    std::fs::write(&fresh, bytes)?;
+    std::fs::rename(fresh, path)
+}
+
+/// Writes the settings file and reports whether it persisted. Callers
+/// fold this into the save's answer, so success is only ever reported
+/// after the write is durable.
+fn store_settings(dir: &Path, settings: &FileSettings) -> bool {
+    let Ok(text) = serde_json::to_string(settings) else { return false };
+    let path = settings_path(dir);
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
         }
-        let _ = std::fs::write(path, text);
     }
+    atomic_write(&path, text.as_bytes()).is_ok()
 }
 
 /// Apply one core save: persist the address and model, and put the key in
@@ -349,6 +375,12 @@ fn apply_save_with(dir: &Path, save: &ExplainerSave, store: &dyn KeyStore) -> bo
     let mut settings = read_file_settings(dir);
     settings.base_url = save.base_url.clone();
     settings.model = save.model.clone();
+    // Persist the address and model first, and only then touch the key:
+    // if the write fails the save reports failure with the old pairing
+    // still standing, never a new key stored against the old address.
+    if !store_settings(dir, &settings) {
+        return false;
+    }
     let mut ok = true;
     if save.remove_key {
         ok = store.delete();
@@ -357,8 +389,28 @@ fn apply_save_with(dir: &Path, save: &ExplainerSave, store: &dyn KeyStore) -> bo
         let stored = store.store(key);
         ok = stored && ok;
     }
-    store_settings(dir, &settings);
     ok
+}
+
+/// Saves run one at a time, in the order they were asked for, on a single
+/// worker: core keeps one pending slot, so unordered saves could leave
+/// the older one last on disk and in the store.
+pub(crate) fn apply_save_queued(dir: PathBuf, save: ExplainerSave, proxy: EventLoopProxy<Event>) {
+    use std::sync::OnceLock;
+    static SAVES: OnceLock<std::sync::mpsc::Sender<(PathBuf, ExplainerSave, EventLoopProxy<Event>)>> = OnceLock::new();
+    let tx = SAVES.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, ExplainerSave, EventLoopProxy<Event>)>();
+        std::thread::spawn(move || {
+            while let Ok((dir, save, proxy)) = rx.recv() {
+                let ok = apply_save(&dir, &save);
+                let _ = proxy.send_event(Event::ExplainerSaved(ok));
+            }
+        });
+        tx
+    });
+    if tx.send((dir, save, proxy.clone())).is_err() {
+        let _ = proxy.send_event(Event::ExplainerSaved(false));
+    }
 }
 
 #[cfg(test)]
@@ -573,5 +625,136 @@ mod tests {
         let (base, _seen) = serve(vec![Answer { status: 200, retry_after: None, body: big, delay_ms: 0 }]);
         let reply = perform(&request(&base, 8), Some("test-key-123"));
         assert_eq!(reply.body.len(), MAX_RESPONSE_BYTES + 1);
+    }
+
+    /// Reads one request head and body off a mock socket.
+    fn read_request(stream: &mut std::net::TcpStream) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(buf.len());
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let len: usize = head
+            .lines()
+            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+            .unwrap_or(0);
+        while buf.len() < head_end + 4 + len {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    }
+
+    /// A server that promises a huge body, sends a valid prefix, then
+    /// either stalls or trickles one byte at a time.
+    fn serve_partial(trickle: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            read_request(&mut stream);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(b"{\"choices\":[{\"message\":{");
+            let _ = stream.flush();
+            if trickle {
+                for _ in 0..60 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if stream.write_all(b"x").is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(2500));
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn a_body_cut_off_mid_flight_is_an_error_not_a_partial_reply() {
+        let base = serve_partial(false);
+        let reply = perform(&request(&base, 1), Some("test-key-123"));
+        assert_eq!(reply.status, 0);
+        assert!(reply.body.is_empty(), "no partial body is handed back");
+        assert_ne!(reply.transport, Transport::None, "a stalled body is a failure");
+    }
+
+    #[test]
+    fn a_trickling_body_stops_at_the_deadline_and_is_an_error() {
+        let base = serve_partial(true);
+        let started = Instant::now();
+        let reply = perform(&request(&base, 1), Some("test-key-123"));
+        assert!(started.elapsed() < Duration::from_millis(2500), "the global budget covers the body read: {:?}", started.elapsed());
+        assert_eq!(reply.status, 0);
+        assert!(reply.body.is_empty(), "no trickled partial body is handed back");
+        assert_ne!(reply.transport, Transport::None);
+    }
+
+    #[test]
+    fn a_redirect_is_surfaced_and_never_followed() {
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second_port = second.local_addr().unwrap().port();
+        let (hit_tx, hit_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = second.accept() {
+                read_request(&mut stream);
+                let _ = hit_tx.send(());
+            }
+        });
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_port = first.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = first.accept() else { return };
+            read_request(&mut stream);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 302 X\r\nLocation: http://127.0.0.1:{second_port}/v1/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.flush();
+        });
+        let reply = perform(&request(&format!("http://127.0.0.1:{first_port}"), 8), Some("test-key-123"));
+        assert_eq!(reply.status, 302);
+        assert_eq!(reply.transport, Transport::None);
+        assert!(hit_rx.recv_timeout(Duration::from_millis(300)).is_err(), "the redirect target is never contacted, so the key cannot be forwarded");
+    }
+
+    #[test]
+    fn a_key_with_a_newline_fails_safe() {
+        let reply = perform(&request("http://127.0.0.1:1", 1), Some("bad\nkey"));
+        assert_eq!(reply.transport, Transport::Offline);
+        assert_eq!(reply.status, 0);
+    }
+
+    #[test]
+    fn a_settings_write_failure_reports_false_and_keeps_the_old_key() {
+        let base = std::env::temp_dir().join(format!("smartnotes-explainer-writefail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // A regular file where the settings folder must go: every write
+        // under it fails, like a full or read-only disk.
+        let blocker = base.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let dir = blocker.join("notes");
+        let store = FakeStore { key: std::sync::Mutex::new(Some("old-key".into())) };
+        let save = ExplainerSave {
+            base_url: "https://api.example.com".into(),
+            model: "demo-model".into(),
+            key: Some("new-key".into()),
+            remove_key: false,
+        };
+        assert!(!apply_save_with(&dir, &save, &store), "success is reported only once the settings persisted");
+        assert_eq!(store.find().as_deref(), Some("old-key"), "the old key pairing still stands");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
