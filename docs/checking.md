@@ -141,11 +141,59 @@ function also excludes is not a mismatch. If the claimed side is narrower only
 at a point the checker cannot name exactly, the line stays grey rather than
 turning green or red, as with `d/dx (sin(x)) = cos(x) + 0/(sin(x)-1/3)`.
 
+Bounded exponential and logarithmic derivatives are checked in the same
+symbolic lane. An exponential base must be `e` or a positive rational other
+than `1`, and its exponent an affine expression in `x` with rational or
+constant-logarithm coefficients. The rules are applied symbolically:
+`d/dx (e^u) = e^u u'`, `d/dx (a^u) = a^u ln(a) u'`,
+`d/dx (ln(u)) = u'/u` and `d/dx (log_a(u)) = u'/(u ln(a))` for a rational
+base. Integer powers, sums, products and quotients by a single term are
+supported. `d/dx (2^x) = 2^x ln(2)`, `d/dx (e^(2x)) = 2e^(2x)`,
+`d/dx (ln(x)) = 1/x` and `d/dx (log_10(x)) = 1/(x ln(10))` are green.
+Small integer powers and products combine exactly, so `2^x·3^x` and `6^x`
+meet, and `2^(x+1) = 2·2^x` is normalized by pulling the integer constant
+out of the exponent. Constant bases and log arguments are factored within a
+bounded exact search; a value outside that bound stays grey rather than being
+approximated.
+
+A logarithm's argument must be parenthesized. A bare form such as `ln 2x`
+is ambiguous, so it is refused rather than guessed as either `ln(2x)` or
+`(ln 2)x`; write `ln(2x)`, `ln(2)·x` or `x·ln(2)` instead.
+
+A constant logarithm is kept as an exact key, never a decimal. A prime power
+keeps its prime factor, so `ln(4) = 2ln(2)` and `ln(8) = 3ln(2)`. A linear sum
+of constant logarithms is folded back into one primitive key, so
+`ln(2)+ln(3)` and `ln(6)` meet, as do `2ln(2)+ln(3)` and `ln(12)`. Products
+of logarithms such as `ln(2)ln(3)`, and a variable logarithm whose argument is
+not a rational function, are outside this bounded lane and stay grey. `e` is
+never treated as a decimal approximation, and no logarithm is ever rounded to
+make a comparison succeed.
+
+A written `ln(u)` requires `u > 0`. The positivity condition is tracked as a
+domain constraint, not assumed: the derivative is proven only on that
+original written domain, and the reported domain is unlisted when the domain
+is a positivity interval rather than a finite list of excluded rational
+points. The claimed side must be defined everywhere the original is; a
+claimed denominator or logarithm that becomes undefined inside the original
+domain is red with an exact rational point, as in
+`d/dx (ln(x)) = 1/x + 0/(x-1)` or `d/dx (ln(x)) = 1/(x ln(x))`. If the
+narrower point is irrational or otherwise cannot be named exactly, the line
+stays grey rather than turning green or red.
+
+A wrong logarithmic claim is red only with an exact rational witness; for
+example `d/dx (ln(x)) = 2/x` is red at `x = 1`, and
+`d/dx (ln(x)) = 1/x^2` is red at `x = 2`. A wrong exponential claim whose
+symbolic forms differ in a proven way is red with the exact derivative and
+the written side; for example `d/dx (2^x) = 2^x` is red. A form whose remaining
+difference involves a logarithmic product, a variable logarithm, or a
+non-affine exponent stays grey instead. `2^(x^2)`, `ln(ln(x))`, `x^(1/2)` and
+`ln(sin(x))` are refused, never approximated.
+
 Only the first derivative is supported. Prime and Leibniz notation (`f'(x)`,
-`dy/dx`) need a page-level function definition and stay grey here. Exponential
-and logarithmic derivatives, radicals and written exponents stay grey; they
-still need an exact symbolic rule representation and are never approximated
-from a plot or a sample. Trigonometric derivative arguments are limited to
+`dy/dx`) need a page-level function definition and stay grey here. Radicals
+and written exponents outside the bounded affine exponential forms above stay
+grey; they still need an exact symbolic rule representation and are never
+approximated from a plot or a sample. Trigonometric derivative arguments are limited to
 `x`, a small integer multiple such as `2x` or `3x`, and `x` plus a special
 offset such as `x + pi/2`; `sin(x^2)`, `sin(x + 1)` and `cos(x/2)` stay grey.
 An expression that mixes a bare `x` with a trigonometric term, such as

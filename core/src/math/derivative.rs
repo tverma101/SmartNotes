@@ -73,10 +73,17 @@ pub fn derivative_claim(input: &str) -> Result<DerivativeCheck, StepError> {
         let written = parse(right).map_err(derivative_parse_error)?;
         return trig_derivative_claim(&expression, &written);
     }
+    if expression.has_exp_log() {
+        let written = parse(right).map_err(derivative_parse_error)?;
+        return exp_log_derivative_claim(&expression, &written);
+    }
     if expression.has_special() {
         return Err(StepError::UnsupportedDerivative);
     }
     let written = parse(right).map_err(derivative_parse_error)?;
+    if written.has_exp_log() {
+        return exp_log_derivative_claim(&expression, &written);
+    }
     if written.contains_trig() || written.has_special() {
         return Err(StepError::UnsupportedDerivative);
     }

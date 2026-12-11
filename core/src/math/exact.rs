@@ -208,6 +208,9 @@ pub enum Expr {
     Cot(Box<Expr>),
     /// The constant pi. It is exact only inside a supported trig angle.
     Pi,
+    /// Euler's number. It is not a rational, so it is exact only as an
+    /// exponential base or inside a natural logarithm.
+    E,
     /// A trig argument with an explicit unit, as in `30°` or `30 deg`.
     Angle(Box<Expr>, AngleUnit),
 }
@@ -236,6 +239,7 @@ impl Expr {
             | Expr::Csc(_)
             | Expr::Cot(_)
             | Expr::Pi
+            | Expr::E
             | Expr::Angle(_, _) => None,
         }
     }
@@ -243,7 +247,7 @@ impl Expr {
     pub(super) fn contains_sqrt(&self) -> bool {
         match self {
             Expr::Sqrt(_) => true,
-            Expr::Number(_) | Expr::X | Expr::Pi => false,
+            Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
             Expr::Neg(a)
             | Expr::Pow(a, _)
             | Expr::Sin(a)
@@ -265,7 +269,7 @@ impl Expr {
     pub(super) fn contains_written_exponent(&self) -> bool {
         match self {
             Expr::Exp(_, _) => true,
-            Expr::Number(_) | Expr::X | Expr::Sqrt(_) | Expr::Pi => false,
+            Expr::Number(_) | Expr::X | Expr::Sqrt(_) | Expr::Pi | Expr::E => false,
             Expr::Neg(a)
             | Expr::Pow(a, _)
             | Expr::Sin(a)
@@ -287,7 +291,7 @@ impl Expr {
     pub(super) fn contains_log(&self) -> bool {
         match self {
             Expr::Log { .. } => true,
-            Expr::Number(_) | Expr::X | Expr::Sqrt(_) | Expr::Pi => false,
+            Expr::Number(_) | Expr::X | Expr::Sqrt(_) | Expr::Pi | Expr::E => false,
             Expr::Neg(a)
             | Expr::Pow(a, _)
             | Expr::Sin(a)
@@ -313,7 +317,7 @@ impl Expr {
             | Expr::Sec(_)
             | Expr::Csc(_)
             | Expr::Cot(_) => true,
-            Expr::Number(_) | Expr::X | Expr::Pi => false,
+            Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
             Expr::Neg(a) | Expr::Pow(a, _) | Expr::Sqrt(a) | Expr::Angle(a, _) => a.contains_trig(),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
@@ -327,7 +331,7 @@ impl Expr {
     pub(super) fn has_pi(&self) -> bool {
         match self {
             Expr::Pi => true,
-            Expr::Number(_) | Expr::X => false,
+            Expr::E | Expr::Number(_) | Expr::X => false,
             Expr::Neg(a)
             | Expr::Pow(a, _)
             | Expr::Sqrt(a)
@@ -347,11 +351,39 @@ impl Expr {
         }
     }
 
+    pub(super) fn contains_e(&self) -> bool {
+        match self {
+            Expr::E => true,
+            Expr::Number(_) | Expr::X | Expr::Pi => false,
+            Expr::Neg(a)
+            | Expr::Pow(a, _)
+            | Expr::Sqrt(a)
+            | Expr::Sin(a)
+            | Expr::Cos(a)
+            | Expr::Tan(a)
+            | Expr::Sec(a)
+            | Expr::Csc(a)
+            | Expr::Cot(a)
+            | Expr::Angle(a, _) => a.contains_e(),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Exp(a, b) => a.contains_e() || b.contains_e(),
+            Expr::Log { base, arg } => base.contains_e() || arg.contains_e(),
+        }
+    }
+
+    pub(super) fn has_exp_log(&self) -> bool {
+        self.contains_log() || self.contains_written_exponent() || self.contains_e()
+    }
+
     pub(crate) fn has_special(&self) -> bool {
         self.contains_sqrt()
             || self.contains_log()
             || self.contains_written_exponent()
             || self.contains_trig()
+            || self.contains_e()
             || self.has_pi()
     }
 
@@ -359,7 +391,7 @@ impl Expr {
     pub(super) fn names_x(&self) -> bool {
         match self {
             Expr::X => true,
-            Expr::Number(_) | Expr::Pi => false,
+            Expr::Number(_) | Expr::Pi | Expr::E => false,
             Expr::Neg(a)
             | Expr::Sqrt(a)
             | Expr::Pow(a, _)
@@ -384,7 +416,7 @@ impl Expr {
     /// model. It refuses instead of dropping those exclusions.
     pub(crate) fn has_hidden_domain(&self) -> bool {
         match self {
-            Expr::Number(_) | Expr::X | Expr::Pi => false,
+            Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
             Expr::Neg(a) | Expr::Sqrt(a) | Expr::Sin(a) | Expr::Cos(a) | Expr::Angle(a, _) => {
                 a.has_hidden_domain()
             }
@@ -810,6 +842,7 @@ pub(super) fn linear_argument(expr: &Expr) -> Option<(Rational, Rational, Ration
         Expr::Number(value) => Some((Rational::ZERO, Rational::ZERO, *value)),
         Expr::X => Some((Rational::ONE, Rational::ZERO, Rational::ZERO)),
         Expr::Pi => Some((Rational::ZERO, Rational::ONE, Rational::ZERO)),
+        Expr::E => None,
         Expr::Neg(inner) => {
             let (x, p, c) = linear_argument(inner)?;
             Some((x.negated()?, p.negated()?, c.negated()?))
@@ -972,7 +1005,7 @@ pub(super) fn eval_constant(expr: &Expr) -> Result<Algebraic, StepError> {
         Expr::Sec(arg) => sec_value(const_angle(arg)?.turns),
         Expr::Csc(arg) => csc_value(const_angle(arg)?.turns),
         Expr::Cot(arg) => cot_value(const_angle(arg)?.turns),
-        Expr::X | Expr::Exp(_, _) | Expr::Log { .. } | Expr::Pi | Expr::Angle(_, _) => {
+        Expr::X | Expr::Exp(_, _) | Expr::Log { .. } | Expr::Pi | Expr::E | Expr::Angle(_, _) => {
             Err(StepError::UnsupportedTrig)
         }
     }

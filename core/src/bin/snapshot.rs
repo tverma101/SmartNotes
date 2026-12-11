@@ -631,6 +631,19 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("expderiv", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "d/dx (2^x) = 2^x ln(2)\n\
+             d/dx (e^(2x)) = 2e^(2x)\n\
+             d/dx (ln(x)) = 1/x\n\
+             d/dx (ln(x)) = 2/x\n\
+             d/dx (log_10(x)) = 1/(x ln(10))"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("trig", 2.0, |a| {
             a.new_note();
             a.frame(0.5);

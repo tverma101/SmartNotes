@@ -94,6 +94,7 @@ impl Polynomial {
             | Expr::Csc(_)
             | Expr::Cot(_)
             | Expr::Pi
+            | Expr::E
             | Expr::Angle(_, _) => Err(CanonError::NotPolynomial),
         }
     }
@@ -484,6 +485,7 @@ impl RationalFunction {
             | Expr::Csc(_)
             | Expr::Cot(_)
             | Expr::Pi
+            | Expr::E
             | Expr::Angle(_, _) => {
                 return Err(CanonError::NotPolynomial);
             }
