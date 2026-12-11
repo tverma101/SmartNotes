@@ -363,7 +363,11 @@ impl Note {
             if let Some(states) = self.line_states.get(&q) {
                 for (line, state) in lines.iter_mut().zip(states) {
                     line.state = match state {
-                        LineState::Proven | LineState::Recovered | LineState::Limit { .. } | LineState::Derivative { .. } => State::Right,
+                        LineState::Proven
+                        | LineState::Recovered
+                        | LineState::Limit { .. }
+                        | LineState::Derivative { .. }
+                        | LineState::Trig { .. } => State::Right,
                         LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
                         LineState::Premise | LineState::Unsupported(_) => State::Unread,
                     };

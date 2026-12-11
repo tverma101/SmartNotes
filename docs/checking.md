@@ -126,6 +126,44 @@ derivation, and it neither breaks nor carries an earlier algebra error. A line
 that mixes a derivative with algebra or a limit is grey rather than judged by
 two lanes.
 
+Exact trigonometric checking covers values and identities of `sin`, `cos`,
+`tan`, `sec`, `csc` and `cot`. A value claim such as `sin(pi/6) = 1/2` is
+evaluated at an exact special angle: the angle may be written in radians or
+degrees, and it must be a multiple of `pi/6` or `pi/4` up to a small bound
+(with any number of full turns allowed). Values live in the exact field
+`Q(sqrt(2), sqrt(3))`, so `sin(pi/4) = sqrt(2)/2` and `cos(pi/6) = sqrt(3)/2`
+are proven without a float. A rational value may also be written as a
+terminating decimal, as in `sin(pi/6) = 0.5`. An angle outside the special set
+or a decimal claimed against an irrational exact value stays grey; it is never
+rounded and never called wrong. `tan(pi/2)`, `sec(90°)` and the other
+undefined special angles are grey, not red.
+
+An identity claim rewrites both sides into exact rational functions of
+`sin t` and `cos t` for the same argument. Supported arguments are `x`, a
+small integer multiple (`2x`, `3x`), and `x` plus a special offset
+(`x + pi/2`, `x + pi`); no other argument is inferred. The two sides are
+compared by cross-multiplying the exact trigonometric polynomials and
+cancelling the Pythagorean relation `sin² t + cos² t = 1`; no angle is
+sampled and no float is evidence. Thus `sin(x)^2 + cos(x)^2 = 1`,
+`1 - cos(x)^2 = sin(x)^2`, `sin(2x) = 2sin(x)cos(x)`,
+`cos(x + pi) = -cos(x)`, `tan(x) = sin(x)/cos(x)` and `1 + tan(x)^2 = sec(x)^2`
+are proven. A rewrite that changes only the written domain, such as
+`sin(x)/sin(x) = 1`, is red with the exact angle where one side is undefined;
+the checker never calls it identical. A false identity is red only when both
+sides carry trigonometric structure, or one side is constant and the other has
+at least two trigonometric terms; it then names an exact special angle where
+both sides are defined and differ (`sin(x)=cos(x)` is red at `x = 0`). A
+single trigonometric term equal to a constant, such as `sin(x) = 1/2` or
+`tan(x) = 1`, is an equation, not an identity claim, and stays grey.
+
+Trigonometric equations are not solved. Arguments that are not linear with a
+supported multiple or special offset (`sin(x^2)`, `sin(x + 1)`, `cos(x/2)`),
+an irrational or non-special solution, and any form that mixes trigonometric
+terms with algebra, a limit or a derivative stay grey. A trig claim is
+self-contained: it is checked even as the first line, it does not supply
+context to an algebra derivation, and it neither breaks nor carries an earlier
+algebra error.
+
 Exact numeric derivations cover arithmetic without a variable: integers,
 fractions, terminating decimals, percentages and ratios. A line such as
 `1/2 + 1/4 = 3/4` is compared by its exact value, not by solving an equation
@@ -195,9 +233,9 @@ comparable and stay grey.
 
 The first line of an algebra derivation is a premise, not correct work. It
 supplies context; it does not earn a green mark by itself. A self-contained
-limit or derivative claim is the exception: it is a complete assertion with
-its own exact value, so it is checked even as a lone line and does not become
-context.
+limit, derivative or trigonometric claim is the exception: it is a complete
+assertion with its own exact value, so it is checked even as a lone line and
+does not become context.
 
 Each following line is checked against the latest proven line. When a line is
 proven wrong, later lines are compared with that last proven line, not with the
@@ -217,8 +255,11 @@ against the written claim, plus whether the expression was defined at the
 point. For a derivative the evidence is either an exact point where the
 original function is defined and the two sides have different rational values,
 or an exact point where the claimed side is undefined but the original
-function is defined. "It looks different" is not evidence. If no exact
-evidence is available, the line is grey.
+function is defined. For a trigonometric value the evidence is the two exact
+algebraic values. For a trigonometric identity it is an exact special angle
+where both sides are defined and differ, or where exactly one written side is
+defined. "It looks different" is not evidence. If no exact evidence is
+available, the line is grey.
 
 For example, `2x+6=14` and `2x+3=14` differ at `x=4`: it satisfies the first
 and not the second. `x²=9` and `x=3` differ at `x=-3`: it satisfies the first
@@ -285,6 +326,11 @@ transcript is not proof and never becomes a verdict.
 | `lim_{x->1} (x^2-1)/(x-1) = 2` | Green, with `x = 1` named as a hole |
 | `lim_{x->1} (x^2-1)/(x-1) = 3` | Red: the limit is `2`, not `3` |
 | `lim_{x->0} sin(2x)/x = 2` | Grey: outside the documented special limit |
+| `sin(pi/6) = 1/2` | Green, exact rational value |
+| `sin(pi/4) = 0.707` | Grey: no exact equality with an irrational value |
+| `sin(x)^2 + cos(x)^2 = 1` | Green, proven symbolically |
+| `sin(x) = cos(x)` | Red at `x = 0`, an exact differing angle |
+| `sin(x) = 1/2` | Grey: an equation, not an identity claim |
 | A low-confidence reading of a correct line | Grey |
 | The first line of a derivation | Grey context, not green |
 

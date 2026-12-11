@@ -11,7 +11,9 @@ use crate::shapes::Shape;
 use crate::lock::Goal;
 use crate::settings::{Saved, MOST_PENS};
 use crate::check::LineState;
-use crate::math::{Continuity, DerivativeDomain, DerivativeEvidence, LimitValue};
+use crate::math::{
+    Continuity, DerivativeDomain, DerivativeEvidence, LimitValue, TrigEvidence, TrigProof,
+};
 use crate::store::{self, Folder, Shelf, Sort, View};
 use crate::theme::*;
 use crate::tools::{Gap, Live, Selection};
@@ -2760,7 +2762,34 @@ impl App {
             ),
             DerivativeDomain::Unlisted => " It holds on the original function's domain.".to_string(),
         };
+        let trig_witness = |evidence: &TrigEvidence| match evidence {
+            TrigEvidence::Value { actual, claimed } => {
+                format!("the value is {}, not {}", actual.display(), claimed.display())
+            }
+            TrigEvidence::Identity { at, left, right } => format!(
+                "at x = {}, the sides are {} and {}",
+                at.display(),
+                left.display(),
+                right.display()
+            ),
+            TrigEvidence::Domain { at, left, right } => match (left, right) {
+                (None, Some(value)) => format!(
+                    "the left side is undefined at x = {}, where the right side is {}",
+                    at.display(),
+                    value.display()
+                ),
+                (Some(value), None) => format!(
+                    "the right side is undefined at x = {}, where the left side is {}",
+                    at.display(),
+                    value.display()
+                ),
+                _ => format!("the written domains differ at x = {}", at.display()),
+            },
+        };
         let witness = |c: &crate::math::Counterexample| {
+            if let Some(evidence) = c.trig_evidence() {
+                return trig_witness(evidence);
+            }
             if let Some((actual, claimed)) = c.limit_pair() {
                 return match (actual, claimed) {
                     (LimitValue::DoesNotExist, _) => {
@@ -2816,6 +2845,20 @@ impl App {
                 format!("The derivative is correct.{}", domain_note(&domain)),
                 None,
             ),
+            LineState::Trig { proof } => match proof {
+                TrigProof::Value(value) => (
+                    format!("The trigonometric value is exact: {}.", value.display()),
+                    None,
+                ),
+                TrigProof::Identity { exclusions: false } => {
+                    ("The trigonometric identity holds for all real x.".into(), None)
+                }
+                TrigProof::Identity { exclusions: true } => (
+                    "The trigonometric identity holds where both written sides are defined."
+                        .into(),
+                    None,
+                ),
+            },
             LineState::Unsupported(e) => {
                 let text = match e {
                     crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
@@ -2833,6 +2876,11 @@ impl App {
                     crate::math::StepError::DerivativeForm => "Grey: the derivative notation is incomplete.",
                     crate::math::StepError::DerivativeVariable => "Grey: derivatives here use x only.",
                     crate::math::StepError::UnsupportedDerivative => "Grey: this derivative is outside the checker's exact polynomial and rational forms.",
+                    crate::math::StepError::TrigForm => "Grey: the trigonometric claim is incomplete.",
+                    crate::math::StepError::UnsupportedTrig => "Grey: this trigonometric form is outside the checker's exact values and bounded identities.",
+                    crate::math::StepError::TrigEquation => "Grey: trigonometric equations are not solved here; write an exact value or an identity.",
+                    crate::math::StepError::UnprovenTrig => "Grey: the trigonometric identity has no exact special-angle witness.",
+                    crate::math::StepError::UnprovenTrigDomain => "Grey: the two sides' written domains cannot be proven the same.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)
@@ -2841,6 +2889,10 @@ impl App {
                 let numeric = counterexample.number_pair().is_some();
                 let limit_claim = counterexample.limit_pair().is_some();
                 let derivative_claim = counterexample.derivative_evidence().is_some();
+                let trig_claim = counterexample.trig_evidence().is_some();
+                let trig_identity = counterexample
+                    .trig_evidence()
+                    .is_some_and(TrigEvidence::is_identity);
                 let base = if limit_claim {
                     format!(
                         "Not the limit: {}.{}",
@@ -2849,6 +2901,10 @@ impl App {
                     )
                 } else if derivative_claim {
                     format!("Not the derivative: {}.", witness(&counterexample))
+                } else if trig_identity {
+                    format!("Not identical: {}.", witness(&counterexample))
+                } else if trig_claim {
+                    format!("Not the trigonometric value: {}.", witness(&counterexample))
                 } else if counterexample.is_identity() {
                     format!("Not identical: {}.", witness(&counterexample))
                 } else if numeric {
@@ -2856,7 +2912,7 @@ impl App {
                 } else {
                     format!("Not the same solutions: {}.", witness(&counterexample))
                 };
-                let identity = counterexample.is_identity();
+                let identity = counterexample.is_identity() || trig_claim;
                 let states = n.line_states.get(&q);
                 let texts = n.line_texts.get(&q);
                 let previous = (0..l)
@@ -2979,7 +3035,11 @@ impl App {
         let Screen::Note(i) = self.screen else { return None };
         let state = self.notes[i].line_states.get(&q)?.get(l)?;
         Some(match state {
-            LineState::Proven | LineState::Recovered | LineState::Limit { .. } | LineState::Derivative { .. } => LiveMark::Check,
+            LineState::Proven
+            | LineState::Recovered
+            | LineState::Limit { .. }
+            | LineState::Derivative { .. }
+            | LineState::Trig { .. } => LiveMark::Check,
             LineState::Wrong { .. } => LiveMark::Cross,
             LineState::Carried { .. } => LiveMark::Link,
             LineState::Unsupported(_) => LiveMark::Question,
