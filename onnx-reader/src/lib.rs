@@ -719,15 +719,28 @@ mod tests {
         assert!(smartnotes::reader::transcript(&d.read(), smartnotes::reader::TextFormat::Latex).is_none());
     }
 
-    /// The full app path with the real bundle: generated lines are read,
-    /// checked exactly, and marked. Ignored for the same reason as above.
+    /// The real bundle reads generated ink, then the app checks each step
+    /// and offers the wrong step to the explainer after consent.
     #[test]
     #[ignore]
     fn app_marks_generated_lines_with_real_bundle() {
-        use smartnotes::app::{App, Screen};
+        use smartnotes::app::{App, Hit, Screen};
         use smartnotes::check::LineState;
+        use smartnotes::explainer::{ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink, Transport};
         use smartnotes::model::{Item, Nib, Question, State};
         use smartnotes::theme::INK;
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct Captured(RefCell<Vec<ExplainerRequest>>);
+
+        impl ExplainerSink for Captured {
+            fn send(&self, request: ExplainerRequest) -> bool {
+                self.0.borrow_mut().push(request);
+                true
+            }
+        }
+
         let dir = std::env::var("SMARTNOTES_ONNX_BUNDLE").expect("SMARTNOTES_ONNX_BUNDLE");
         let lib = std::env::var("SMARTNOTES_ONNX_LIBRARY").ok().map(std::path::PathBuf::from);
         let mut reader = open_reader(Path::new(&dir), lib.as_deref()).expect("open reader");
@@ -760,5 +773,38 @@ mod tests {
         assert!(matches!(note.line_states[&0][3], LineState::Wrong { ref counterexample } if counterexample.values() == [('x', smartnotes::math::Rational::from_int(4))]));
         app.frame(3.0);
         assert!(app.wake().is_none(), "wake after settling: {:?}", app.wake());
+
+        app.apply_explainer_settings(ExplainerSettings {
+            base_url: "https://example.invalid".into(),
+            model: "test-model".into(),
+            key_saved: true,
+            key_from_environment: false,
+        });
+        app.tap(Hit::LiveStep(0, 3));
+        app.tap(Hit::ExplainOnline);
+        let (url, preview) = app.explain_consent().expect("consent for the wrong step");
+        assert_eq!(url, "https://example.invalid/v1/chat/completions");
+        assert!(preview.contains("Previous step (already checked): x=4"));
+        assert!(preview.contains("This step: x=5"));
+        assert!(preview.contains("Exact witness: Not the same solutions: x = 4."));
+
+        let transport = Captured::default();
+        app.pump_explainer(&transport);
+        assert!(transport.0.borrow().is_empty());
+        app.tap(Hit::ExplainSend);
+        app.pump_explainer(&transport);
+        let requests = transport.0.into_inner();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].body.contains("This step: x=5"));
+        assert!(app.finish_explainer(requests[0].id, ExplainerReply {
+            status: 200,
+            retry_after: None,
+            body: br#"{"choices":[{"message":{"content":"The previous step has x = 4."}}]}"#.to_vec(),
+            transport: Transport::None,
+        }));
+        assert_eq!(app.shown_explanation(), Some("The previous step has x = 4."));
+        assert_eq!(app.note().unwrap().lines(0)[3].state, State::Wrong);
+        app.frame(5.0);
+        assert!(app.wake().is_none(), "wake after explanation: {:?}", app.wake());
     }
 }
