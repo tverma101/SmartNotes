@@ -2,7 +2,8 @@
 use crate::check::{check, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::{
-    is_derivative, is_equation, is_identity, is_relation, is_trig_claim, Rational,
+    is_derivative, is_equation, is_given_claim, is_identity, is_relation, is_trig_claim,
+    GivenScope, Rational, Step,
 };
 use crate::model::{List, Look, Side};
 
@@ -110,14 +111,40 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
 /// a derivation; a prose or sum line breaks the chain.
 pub fn checks(text: &str) -> Vec<Option<LineState>> {
     let paras: Vec<&str> = text.split('\n').collect();
+    let givens = GivenScope::new(&paras);
     let mut out = vec![None; paras.len()];
     let mut at = 0;
     while at < paras.len() {
+        // A given is context for its own box, not a graded claim. A malformed,
+        // conflicting or circular declaration is grey where it is written.
+        if givens.is_definition(at) {
+            out[at] = givens.definition_error(at).map(LineState::Unsupported);
+            at += 1;
+            continue;
+        }
+        // A line that calls a given function is self-contained: it neither
+        // supplies nor breaks the algebra chain around it.
+        let line = paras[at].trim();
+        if is_given_claim(line) {
+            out[at] = Some(match givens.check(line) {
+                Ok(Step::Right) => LineState::Given,
+                Ok(Step::Wrong { counterexample }) => LineState::Wrong { counterexample },
+                Ok(Step::Unsupported(error)) | Err(error) => LineState::Unsupported(error),
+            });
+            at += 1;
+            continue;
+        }
         if !relation(paras[at]) {
             at += 1;
             continue;
         }
-        let end = (at..paras.len()).find(|&i| !relation(paras[i])).unwrap_or(paras.len());
+        let end = (at..paras.len())
+            .find(|&i| {
+                !relation(paras[i])
+                    || givens.is_definition(i)
+                    || is_given_claim(paras[i].trim())
+            })
+            .unwrap_or(paras.len());
         // One equation is a premise, not a step; leave it and lone graph
         // equations unmarked. A lone limit, derivative or trigonometric claim
         // is complete, so it is checked on its own.
@@ -334,7 +361,7 @@ pub fn answer(s: &str) -> Option<String> {
 mod tests {
     use super::{answer, checks, context, equation, ignore_key};
     use crate::check::LineState;
-    use crate::math::is_equation;
+    use crate::math::{is_equation, Rational};
 
     #[test]
     fn consecutive_equations_get_per_line_states() {
@@ -403,6 +430,117 @@ mod tests {
         let states = checks("1/3 ≈ 0.333\n333/1000 = 0.333");
         assert_eq!(states[0], Some(LineState::Premise));
         assert_eq!(states[1], Some(LineState::Unsupported(crate::math::StepError::ApproximateContext)));
+    }
+
+    #[test]
+    fn typed_givens_are_exact_and_scoped_to_their_box() {
+        let states = checks(
+            "given f(x) = x^2 + 1\n\
+             given g(x) = x + 1\n\
+             f(2) = 5\n\
+             f(3) = 10\n\
+             f(2) = 6\n\
+             f(g(x)) = x^2 + 2x + 2\n\
+             f(g(x)) = x^2 + 1\n\
+             f(h(2)) = 5",
+        );
+        assert_eq!(states[0], None);
+        assert_eq!(states[1], None);
+        assert_eq!(states[2], Some(LineState::Given));
+        assert_eq!(states[3], Some(LineState::Given));
+        let Some(LineState::Wrong { counterexample }) = &states[4] else {
+            panic!("a wrong function value must be red: {states:?}");
+        };
+        assert_eq!(
+            counterexample.number_pair(),
+            Some((Rational::from_int(5), Rational::from_int(6)))
+        );
+        assert_eq!(states[5], Some(LineState::Given));
+        assert!(matches!(states[6], Some(LineState::Wrong { .. })));
+        assert_eq!(
+            states[7],
+            Some(LineState::Unsupported(crate::math::StepError::UnknownGiven))
+        );
+    }
+
+    #[test]
+    fn given_equations_are_grey_rather_than_false_identities() {
+        let states = checks("given f(x) = x^2\nf(x) = 5\nf(2) = x\nf(x) = x\nf(x) = x^2");
+        for at in 1..=4 {
+            assert_eq!(
+                states[at],
+                Some(LineState::Unsupported(crate::math::StepError::UnsupportedGiven)),
+                "an equation or single-call claim must stay grey: {states:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_given_does_not_cross_text_boxes_or_define_a_proposed_answer() {
+        let first = checks("given f(x) = x^2\nf(2) = 4");
+        assert_eq!(first[0], None);
+        assert_eq!(first[1], Some(LineState::Given));
+
+        // The second box has no definition, so its line must stay grey.
+        let second = checks("f(2) = 4");
+        assert_eq!(
+            second[0],
+            Some(LineState::Unsupported(crate::math::StepError::UnknownGiven))
+        );
+
+        // Definitions may appear after their use in the same box.
+        let later = checks("f(2) = 4\ngiven f(x) = x^2");
+        assert_eq!(later[0], Some(LineState::Given));
+
+        // Editing a definition recomputes its own dependants; the other box
+        // still has no definition and stays grey.
+        let changed = checks("given f(x) = x^3\nf(2) = 4");
+        assert!(matches!(changed[1], Some(LineState::Wrong { .. })));
+        assert_eq!(
+            checks("f(2) = 4")[0],
+            Some(LineState::Unsupported(crate::math::StepError::UnknownGiven))
+        );
+    }
+
+    #[test]
+    fn conflicting_and_circular_givens_stay_grey() {
+        let conflict = checks("given f(x) = x^2\ngiven f(x) = x^3\nf(2) = 4");
+        assert_eq!(
+            conflict[0],
+            Some(LineState::Unsupported(crate::math::StepError::ConflictingGiven))
+        );
+        assert_eq!(
+            conflict[1],
+            Some(LineState::Unsupported(crate::math::StepError::ConflictingGiven))
+        );
+        assert_eq!(
+            conflict[2],
+            Some(LineState::Unsupported(crate::math::StepError::ConflictingGiven))
+        );
+
+        let circular = checks("given f(x) = g(x)\ngiven g(x) = f(x)\nf(2) = 2");
+        assert_eq!(
+            circular[0],
+            Some(LineState::Unsupported(crate::math::StepError::CircularGiven))
+        );
+        assert_eq!(
+            circular[1],
+            Some(LineState::Unsupported(crate::math::StepError::CircularGiven))
+        );
+        assert_eq!(
+            circular[2],
+            Some(LineState::Unsupported(crate::math::StepError::CircularGiven))
+        );
+
+        let malformed = checks("given f = x^2\nf(2) = 4");
+        assert_eq!(
+            malformed[0],
+            Some(LineState::Unsupported(crate::math::StepError::GivenForm))
+        );
+        assert_eq!(
+            malformed[1],
+            Some(LineState::Unsupported(crate::math::StepError::UnknownGiven))
+        );
     }
 
     #[test]

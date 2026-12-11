@@ -368,7 +368,8 @@ impl Note {
                         | LineState::Limit { .. }
                         | LineState::Derivative { .. }
                         | LineState::Trig { .. }
-                        | LineState::Unit => State::Right,
+                        | LineState::Unit
+                        | LineState::Given => State::Right,
                         LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
                         LineState::Premise | LineState::Unsupported(_) => State::Unread,
                     };

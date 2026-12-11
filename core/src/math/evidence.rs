@@ -440,4 +440,14 @@ pub enum StepError {
     UnitForm,
     /// A unit symbol is unknown, ambiguous or outside the metric allowlist.
     UnsupportedUnit,
+    /// A `given` declaration is malformed.
+    GivenForm,
+    /// A function call names no definition in this box.
+    UnknownGiven,
+    /// Two definitions for one function name disagree.
+    ConflictingGiven,
+    /// Given definitions depend on each other.
+    CircularGiven,
+    /// A given's expression is outside the exact polynomial or rational forms.
+    UnsupportedGiven,
 }

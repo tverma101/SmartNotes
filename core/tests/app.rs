@@ -801,6 +801,47 @@ fn typed_trig_values_and_identities_are_checked_exactly() {
 }
 
 #[test]
+fn typed_givens_stay_inside_their_own_text_box() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "given f(x) = x^2 + 1\n\
+         given g(x) = x + 1\n\
+         f(2) = 5\n\
+         f(g(x)) = x^2 + 2x + 2\n\
+         f(2) = 6",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 700.0);
+    d.write("f(2) = 5");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let boxes = d.words();
+    assert_eq!(boxes.len(), 2);
+    let first = smartnotes::words::checks(&boxes[0]);
+    assert_eq!(first[0], None);
+    assert_eq!(first[1], None);
+    assert_eq!(first[2], Some(LineState::Given));
+    assert_eq!(first[3], Some(LineState::Given));
+    let Some(LineState::Wrong { counterexample }) = &first[4] else {
+        panic!("a wrong given value must be red: {first:?}");
+    };
+    assert_eq!(
+        counterexample.number_pair(),
+        Some((Rational::from_int(5), Rational::from_int(6)))
+    );
+    // The second box has no definition, so its line must stay grey.
+    assert_eq!(
+        smartnotes::words::checks(&boxes[1]),
+        [Some(LineState::Unsupported(
+            smartnotes::math::StepError::UnknownGiven
+        ))]
+    );
+}
+
+#[test]
 fn a_page_mixes_derivative_identity_limit_and_trig_lanes_without_conflicts() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
@@ -816,7 +857,9 @@ fn a_page_mixes_derivative_identity_limit_and_trig_lanes_without_conflicts() {
          100 cm = 1 m\n\
          1 m = 1 s\n\
          sin(pi/6) = sqrt(3)/2\n\
-         d/dx (x^2) = 3x",
+         d/dx (x^2) = 3x\n\
+         given f(x) = x^2\n\
+         f(2) = 4",
     );
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(2.0);
@@ -867,6 +910,12 @@ fn a_page_mixes_derivative_identity_limit_and_trig_lanes_without_conflicts() {
     );
     assert!(matches!(states[9], Some(LineState::Wrong { .. })), "{states:?}");
     assert!(matches!(states[10], Some(LineState::Wrong { .. })), "{states:?}");
+    assert_eq!(states[11], None, "a given is context, not a claim: {states:?}");
+    assert_eq!(
+        states[12],
+        Some(LineState::Given),
+        "the given-dependent line is judged by its own lane: {states:?}"
+    );
     assert!(
         !matches!(states[0], Some(LineState::Wrong { .. }))
             && !matches!(states[1], Some(LineState::Wrong { .. }))
@@ -874,7 +923,9 @@ fn a_page_mixes_derivative_identity_limit_and_trig_lanes_without_conflicts() {
             && !matches!(states[3], Some(LineState::Wrong { .. }))
             && !matches!(states[4], Some(LineState::Wrong { .. }))
             && !matches!(states[5], Some(LineState::Wrong { .. }))
-            && !matches!(states[7], Some(LineState::Wrong { .. })),
+            && !matches!(states[7], Some(LineState::Wrong { .. }))
+            && !matches!(states[11], Some(LineState::Wrong { .. }))
+            && !matches!(states[12], Some(LineState::Wrong { .. })),
         "one lane's claim must not turn another lane red: {states:?}"
     );
 }

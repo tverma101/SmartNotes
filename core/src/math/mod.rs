@@ -19,6 +19,7 @@ mod derivative;
 mod evidence;
 mod exact;
 mod exp_log;
+mod givens;
 mod inequality;
 mod limit;
 mod parser;
@@ -48,6 +49,7 @@ pub use self::evidence::{
     LimitValue, Step, StepError, TrigCheck, TrigEvidence, TrigProof, UnitCheck, UnitEvidence,
 };
 pub use self::exact::{Algebraic, AngleUnit, Expr, Rational, TrigAngle};
+pub use self::givens::{is_claim as is_given_claim, is_definition_line, GivenScope};
 pub use self::limit::{is_limit, limit_claim};
 pub use self::parser::{parse, ParseError};
 pub use self::trig::trig_claim;
