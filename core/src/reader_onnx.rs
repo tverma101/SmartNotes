@@ -11,7 +11,7 @@
 use crate::line_input::Input;
 use crate::reader::{Confidence, LineReader, Read, Span};
 use crate::transcript::TextFormat;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub const TARGET_W: usize = 512;
 pub const TARGET_H: usize = 256;
@@ -55,6 +55,7 @@ pub const ENCODER_FILE: &str = "encoder_int8.onnx";
 pub const DECODER_FILE: &str = "decoder_step_int8.onnx";
 pub const TOKENIZER_FILE: &str = "tokenizer.json";
 pub const CONFIG_FILE: &str = "config.json";
+pub const MANIFEST_FILE: &str = "MANIFEST.json";
 pub const CALIBRATION_FILE: &str = "tablet-reading-calibration.json";
 /// Compiled pin for the one supported calibration file. A bundle that
 /// carries a calibration file must match this digest and list it in its
@@ -67,6 +68,28 @@ pub const CALIBRATION_SHA256: &str = "cc33ddf19fa4d1aec38b0123fc0e3e5e90c09298d3
 /// file from lowering the gate toward zero. Calibration may tighten the
 /// gate past the floor, never loosen it below the compiled bound.
 pub const CALIBRATION_FLOOR: f64 = READABLE_BOUND;
+
+/// Resource caps for bundle files. The SHA-256 pins above are the
+/// authority on content; these caps only stop an oversized offer or
+/// installed file from exhausting storage while staging or memory
+/// while loading. They claim no measured genuine size: each cap is
+/// generous headroom over what the file's role in code allows (a
+/// 710-entry tokenizer table, small JSON documents, int8 line-reader
+/// models), and anything past a cap is refused whole.
+pub const MAX_MODEL_FILE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_TOKENIZER_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_JSON_FILE_BYTES: u64 = 1024 * 1024;
+/// Cap on the whole staged bundle: the candidate files' caps summed.
+pub const MAX_BUNDLE_BYTES: u64 =
+    2 * MAX_MODEL_FILE_BYTES + MAX_TOKENIZER_FILE_BYTES + 3 * MAX_JSON_FILE_BYTES;
+
+fn file_byte_limit(name: &str) -> u64 {
+    match name {
+        ENCODER_FILE | DECODER_FILE => MAX_MODEL_FILE_BYTES,
+        TOKENIZER_FILE => MAX_TOKENIZER_FILE_BYTES,
+        _ => MAX_JSON_FILE_BYTES,
+    }
+}
 
 /// The bundle digest: SHA-256 over `name:sha256\n` lines in name order.
 pub fn bundle_digest() -> String {
@@ -84,10 +107,90 @@ pub fn bundle_digest() -> String {
 pub enum BundleError {
     Missing(&'static str),
     Mismatch(&'static str),
+    /// A file past its byte cap. Definite invalidity: the pinned
+    /// digest cannot belong to a file this large under the caps.
+    Oversized(&'static str),
     BadManifest,
     BadConfig,
     BadTokenizer,
+    /// Indeterminate: the file could not be read, so its validity is
+    /// unknown. Callers must not treat this as definite invalidity.
     Io,
+}
+
+/// Serializes bundle loads against the provisioning transaction.
+/// Overlapping provisioning calls (for example after an Activity is
+/// recreated while its provisioning thread still runs) queue here
+/// instead of sharing the staging and set-aside paths.
+static INSTALL_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn install_lock() -> std::sync::MutexGuard<'static, ()> {
+    INSTALL_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedError {
+    Io,
+    Oversized,
+}
+
+/// Streams a file's SHA-256 in fixed chunks, refusing past `limit`
+/// without ever holding the file in memory.
+fn sha256_file_bounded(path: &Path, limit: u64) -> Result<String, BoundedError> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).map_err(|_| BoundedError::Io)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 8192];
+    let mut total: u64 = 0;
+    loop {
+        let read = file.read(&mut buffer).map_err(|_| BoundedError::Io)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > limit {
+            return Err(BoundedError::Oversized);
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize())
+}
+
+/// Reads a whole small file, refusing past `limit` before the excess
+/// is ever appended, so memory stays within the cap plus one chunk.
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, BoundedError> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).map_err(|_| BoundedError::Io)?;
+    let mut out = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = file.read(&mut buffer).map_err(|_| BoundedError::Io)?;
+        if read == 0 {
+            break;
+        }
+        if out.len() as u64 + read as u64 > limit {
+            return Err(BoundedError::Oversized);
+        }
+        out.extend_from_slice(&buffer[..read]);
+    }
+    Ok(out)
+}
+
+fn map_bounded(error: BoundedError, name: &'static str) -> BundleError {
+    match error {
+        BoundedError::Io => BundleError::Io,
+        BoundedError::Oversized => BundleError::Oversized(name),
+    }
+}
+
+/// Reads a bundle text file within its cap. Invalid UTF-8 is definite
+/// invalidity (`bad`); a failed read stays indeterminate (`Io`).
+fn read_bounded_string(path: &Path, name: &'static str, bad: BundleError) -> Result<String, BundleError> {
+    let bytes = read_bounded(path, file_byte_limit(name)).map_err(|e| map_bounded(e, name))?;
+    String::from_utf8(bytes).map_err(|_| bad)
 }
 
 /// A verified bundle: tokenizer table plus the model identity. File paths
@@ -100,21 +203,41 @@ pub struct Bundle {
 
 impl Bundle {
     pub fn load(dir: &Path) -> Result<Bundle, BundleError> {
+        let _guard = install_lock();
+        Self::load_inner(dir)
+    }
+
+    /// The loader without the provisioning lock, for validation inside
+    /// the transaction that already holds it. Every file is read
+    /// within its byte cap: oversized files are refused from metadata
+    /// before a byte is read and again while streaming, so neither
+    /// storage nor memory follows an oversized file. A file that
+    /// cannot be read reports `Io` (indeterminate), never a definite
+    /// verdict the caller could act on by deleting a fallback.
+    fn load_inner(dir: &Path) -> Result<Bundle, BundleError> {
         for (name, want) in PINNED {
             let path = dir.join(name);
-            if !path.is_file() {
-                return Err(BundleError::Missing(name));
+            match std::fs::metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(BundleError::Missing(name)),
+                Err(_) => return Err(BundleError::Io),
+                Ok(m) if !m.is_file() => return Err(BundleError::Missing(name)),
+                Ok(m) if m.len() > file_byte_limit(name) => return Err(BundleError::Oversized(name)),
+                _ => {}
             }
-            let bytes = std::fs::read(&path).map_err(|_| BundleError::Io)?;
-            if sha256_hex(&bytes) != want {
+            let got = sha256_file_bounded(&path, file_byte_limit(name)).map_err(|e| map_bounded(e, name))?;
+            if got != want {
                 return Err(BundleError::Mismatch(name));
             }
         }
-        let manifest = dir.join("MANIFEST.json");
-        if !manifest.is_file() {
-            return Err(BundleError::Missing("MANIFEST.json"));
+        let manifest_path = dir.join(MANIFEST_FILE);
+        match std::fs::metadata(&manifest_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(BundleError::Missing(MANIFEST_FILE)),
+            Err(_) => return Err(BundleError::Io),
+            Ok(m) if !m.is_file() => return Err(BundleError::Missing(MANIFEST_FILE)),
+            Ok(m) if m.len() > file_byte_limit(MANIFEST_FILE) => return Err(BundleError::Oversized(MANIFEST_FILE)),
+            _ => {}
         }
-        let text = std::fs::read_to_string(&manifest).map_err(|_| BundleError::Io)?;
+        let text = read_bounded_string(&manifest_path, MANIFEST_FILE, BundleError::BadManifest)?;
         let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| BundleError::BadManifest)?;
         let files = value.get("files").and_then(|f| f.as_object()).ok_or(BundleError::BadManifest)?;
         for (name, want) in PINNED {
@@ -124,15 +247,19 @@ impl Bundle {
             }
         }
         let calib_path = dir.join(CALIBRATION_FILE);
-        let calib_sha = if calib_path.is_file() {
-            let bytes = std::fs::read(&calib_path).map_err(|_| BundleError::Io)?;
-            Some(sha256_hex(&bytes))
-        } else {
-            None
+        let calib_sha = match std::fs::metadata(&calib_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(BundleError::Io),
+            Ok(m) if !m.is_file() => None,
+            Ok(m) if m.len() > file_byte_limit(CALIBRATION_FILE) => return Err(BundleError::Oversized(CALIBRATION_FILE)),
+            Ok(_) => Some(
+                sha256_file_bounded(&calib_path, file_byte_limit(CALIBRATION_FILE))
+                    .map_err(|e| map_bounded(e, CALIBRATION_FILE))?,
+            ),
         };
         let manifest_calib = files.get(CALIBRATION_FILE).and_then(|f| f.get("sha256")).and_then(|s| s.as_str());
         calibration_coverage(calib_sha.as_deref(), manifest_calib)?;
-        let config_text = std::fs::read_to_string(dir.join(CONFIG_FILE)).map_err(|_| BundleError::Io)?;
+        let config_text = read_bounded_string(&dir.join(CONFIG_FILE), CONFIG_FILE, BundleError::BadConfig)?;
         let config: serde_json::Value = serde_json::from_str(&config_text).map_err(|_| BundleError::BadConfig)?;
         let dec = config.get("decoder").ok_or(BundleError::BadConfig)?;
         let ok = config.get("image_width").and_then(|v| v.as_u64()) == Some(TARGET_W as u64)
@@ -143,7 +270,7 @@ impl Bundle {
         if !ok {
             return Err(BundleError::BadConfig);
         }
-        let tok_text = std::fs::read_to_string(dir.join(TOKENIZER_FILE)).map_err(|_| BundleError::Io)?;
+        let tok_text = read_bounded_string(&dir.join(TOKENIZER_FILE), TOKENIZER_FILE, BundleError::BadTokenizer)?;
         let id_to_token = parse_tokenizer(&tok_text).ok_or(BundleError::BadTokenizer)?;
         Ok(Bundle { id_to_token, digest: bundle_digest() })
     }
@@ -154,6 +281,420 @@ impl Bundle {
         let head = &self.digest[..8];
         u32::from_str_radix(head, 16).unwrap_or(1)
     }
+}
+
+/// What a bundle install did. `NoSource` still runs crash recovery, so a
+/// bundle set aside by an interrupted swap is put back even when no new
+/// import was offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallOutcome {
+    NoSource,
+    Installed,
+}
+
+/// Why a bundle install refused or failed. A refusal always leaves the
+/// previously installed bundle in place, and the offered source is never
+/// modified, so completing or fixing it and retrying can still succeed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallError {
+    /// The staged copy failed the authoritative bundle checks.
+    Refused(BundleError),
+    /// Staging or the swap itself failed. The previous bundle was put
+    /// back, or stays set aside for the next attempt to recover.
+    Io,
+    /// The source and install paths do not name distinct directories.
+    InvalidPath,
+}
+
+fn required_files() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = PINNED.iter().map(|(n, _)| *n).collect();
+    names.push(MANIFEST_FILE);
+    names
+}
+
+fn candidate_files() -> Vec<&'static str> {
+    let mut names = required_files();
+    names.push(CALIBRATION_FILE);
+    names
+}
+
+/// Installs an offered reader bundle over `dst`, or keeps what is there.
+///
+/// The transaction is serialized in core, so overlapping callers queue
+/// instead of sharing the staging paths. Caller paths are resolved
+/// (symlinks, `.`/`..`, relative forms) and refused with
+/// [`InstallError::InvalidPath`] before anything is mutated whenever the
+/// source aliases or nests with the installed, staging or set-aside
+/// directories, so recovery can never sweep the offer itself. Offered
+/// files past their byte caps are refused whole before a byte is copied
+/// and again while copying. The offer is then staged beside `dst`,
+/// synced, and verified with the loader exactly as it will verify it
+/// again; only then does it replace the installed bundle, by renaming
+/// the old one aside, the staged one into place, and finally sweeping
+/// the old one. A partial or corrupt offer is refused whole and the last
+/// working bundle stays installed, so a later retry with a completed
+/// offer still works. An interrupted swap is settled on the next call
+/// before anything else: a bundle set aside with nothing installed is
+/// restored, and leftover staging is swept. When validation cannot
+/// complete (`BundleError::Io`, indeterminate), recovery preserves both
+/// bundles untouched for the next attempt instead of deleting the
+/// set-aside fallback. Only `dst` and its `.tmp`/`.old` siblings are ever
+/// touched; `src` is read only, and notes beside the bundle are never
+/// removed. Shells pass the paths in and out of this function; the
+/// provisioning behaviour lives here.
+pub fn install_bundle(src: Option<&Path>, dst: &Path) -> Result<InstallOutcome, InstallError> {
+    install_bundle_with(src, dst, &|dir| Bundle::load_inner(dir).map(|_| ()))
+}
+
+fn staging_paths(dst: &Path) -> Result<(PathBuf, PathBuf, PathBuf), InstallError> {
+    let name = dst
+        .file_name()
+        .ok_or(InstallError::InvalidPath)?
+        .to_string_lossy()
+        .into_owned();
+    if name.is_empty() {
+        return Err(InstallError::InvalidPath);
+    }
+    let parent = dst.parent().map(Path::to_path_buf).unwrap_or_default();
+    let sibling = |suffix: &str| {
+        let mut path = parent.clone();
+        path.push(format!("{name}{suffix}"));
+        path
+    };
+    let tmp = sibling(".tmp");
+    let old = sibling(".old");
+    Ok((parent, tmp, old))
+}
+
+/// Removes one staging path and nothing else. Symlinks are unlinked,
+/// never followed, so a stray link cannot turn cleanup into deleting
+/// the notes beside the bundle.
+fn remove_all(path: &Path) {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => return,
+    };
+    if metadata.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                remove_all(&entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn sync_dir(path: &Path) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    if let Ok(dir) = std::fs::File::open(path) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StageError {
+    Io,
+    Oversized,
+}
+
+/// Copies one offered file into staging within `limit` (and the
+/// remaining whole-bundle `budget`), refusing the moment either cap
+/// is passed. The excess chunk is never written, so staging never
+/// holds more than the caps even when the source grows mid-copy.
+/// Returns the bytes copied.
+fn stage_file_bounded(from: &Path, to: &Path, limit: u64, budget: u64) -> Result<u64, StageError> {
+    use std::io::Read as _;
+    use std::io::Write;
+    let mut input = std::fs::File::open(from).map_err(|_| StageError::Io)?;
+    let mut output = std::fs::File::create(to).map_err(|_| StageError::Io)?;
+    let mut buffer = [0u8; 8192];
+    let mut copied: u64 = 0;
+    loop {
+        let read = input.read(&mut buffer).map_err(|_| StageError::Io)?;
+        if read == 0 {
+            break;
+        }
+        copied = copied.saturating_add(read as u64);
+        if copied > limit || copied > budget {
+            return Err(StageError::Oversized);
+        }
+        output.write_all(&buffer[..read]).map_err(|_| StageError::Io)?;
+    }
+    output.sync_all().map_err(|_| StageError::Io)?;
+    Ok(copied)
+}
+
+/// Resolves a caller path to the directory it finally names: made
+/// absolute, then walked component by component, canonicalizing each
+/// existing prefix so symlinks and `..` after a symlink follow the
+/// filesystem's own meaning. A path through a broken symlink cannot
+/// be resolved and is refused rather than guessed at.
+fn resolved_path(path: &Path) -> Result<PathBuf, InstallError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|_| InstallError::InvalidPath)?.join(path)
+    };
+    let mut current = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir => current.push("/"),
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                current.pop();
+            }
+            Component::Normal(name) => {
+                current.push(name);
+                if std::fs::symlink_metadata(&current).is_ok() {
+                    current = std::fs::canonicalize(&current).map_err(|_| InstallError::InvalidPath)?;
+                }
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+/// Refuses aliased caller paths before any mutation. The source must
+/// not name, contain or live inside the installed, staging or
+/// set-aside directories (under the resolved names), those three must
+/// not alias each other, none of them may itself be a symlink, and no
+/// symlinked bundle file in the source may name a protected
+/// directory: recovery renames and sweeps these paths, so an alias
+/// there could turn cleanup into deleting the offer or a note.
+/// Symlinked bundle files naming harmless places are refused later,
+/// before copying, once recovery has settled.
+fn check_path_aliases(src: Option<&Path>, dst: &Path, tmp: &Path, old: &Path) -> Result<(), InstallError> {
+    for path in [dst, tmp, old] {
+        if let Ok(metadata) = std::fs::symlink_metadata(path) {
+            if metadata.file_type().is_symlink() {
+                return Err(InstallError::InvalidPath);
+            }
+        }
+    }
+    let resolved_dst = resolved_path(dst)?;
+    let resolved_tmp = resolved_path(tmp)?;
+    let resolved_old = resolved_path(old)?;
+    let protected = [&resolved_dst, &resolved_tmp, &resolved_old];
+    for i in 0..protected.len() {
+        for j in (i + 1)..protected.len() {
+            if paths_overlap(protected[i], protected[j]) {
+                return Err(InstallError::InvalidPath);
+            }
+        }
+    }
+    if let Some(src) = src {
+        let resolved_src = resolved_path(src)?;
+        if protected.iter().any(|path| paths_overlap(&resolved_src, path)) {
+            return Err(InstallError::InvalidPath);
+        }
+        for &name in &candidate_files() {
+            let from = src.join(name);
+            let is_link = std::fs::symlink_metadata(&from)
+                .map(|metadata| metadata.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_link {
+                let target = resolved_path(&from)?;
+                if protected.iter().any(|path| target == **path || target.starts_with(path.as_path())) {
+                    return Err(InstallError::InvalidPath);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Settles an interrupted earlier swap before anything new is offered. A
+/// working bundle set aside with nothing installed is restored whole;
+/// leftover staging is never authoritative and is swept. Only bundles
+/// that passed validation are ever swapped in, so an installed bundle
+/// beside a set-aside predecessor is the finished swap's cleanup still
+/// owed, unless the installed one no longer verifies and the predecessor
+/// still does. Validation that cannot complete (`BundleError::Io`) is
+/// indeterminate, not invalid: recovery then preserves every bundle
+/// byte-for-byte and fails, so the last-known-good set-aside survives
+/// for the next attempt instead of being swept as if disproven. Only a
+/// definite verdict (missing, mismatched, malformed or oversized) may
+/// retire a bundle.
+fn recover_install(
+    dst: &Path,
+    tmp: &Path,
+    old: &Path,
+    validate: &dyn Fn(&Path) -> Result<(), BundleError>,
+) -> Result<(), InstallError> {
+    let dst_there = std::fs::symlink_metadata(dst).is_ok();
+    let old_there = std::fs::symlink_metadata(old).is_ok();
+    if !dst_there && old_there {
+        if matches!(validate(old), Err(BundleError::Io)) {
+            return Err(InstallError::Io);
+        }
+        std::fs::rename(old, dst).map_err(|_| InstallError::Io)?;
+        if let Some(parent) = dst.parent() {
+            sync_dir(parent);
+        }
+        remove_all(tmp);
+        return Ok(());
+    }
+    if dst_there && old_there {
+        match validate(dst) {
+            Ok(()) => {
+                remove_all(old);
+                remove_all(tmp);
+                return Ok(());
+            }
+            Err(BundleError::Io) => return Err(InstallError::Io),
+            Err(_) => {}
+        }
+        match validate(old) {
+            Ok(()) => {
+                remove_all(tmp);
+                std::fs::rename(dst, tmp).map_err(|_| InstallError::Io)?;
+                if std::fs::rename(old, dst).is_err() {
+                    let _ = std::fs::rename(tmp, dst);
+                    return Err(InstallError::Io);
+                }
+                remove_all(tmp);
+                if let Some(parent) = dst.parent() {
+                    sync_dir(parent);
+                }
+                Ok(())
+            }
+            Err(BundleError::Io) => Err(InstallError::Io),
+            Err(_) => {
+                // Neither verifies, so neither is a working bundle to preserve.
+                remove_all(old);
+                remove_all(tmp);
+                Ok(())
+            }
+        }
+    } else {
+        remove_all(tmp);
+        Ok(())
+    }
+}
+
+fn install_bundle_with(
+    src: Option<&Path>,
+    dst: &Path,
+    validate: &dyn Fn(&Path) -> Result<(), BundleError>,
+) -> Result<InstallOutcome, InstallError> {
+    // One transaction at a time in this process: overlapping callers
+    // (recreated Activities, repeated launches) queue here instead of
+    // interleaving staging, validation and the swap on shared paths.
+    let _guard = install_lock();
+    let (parent, tmp, old) = staging_paths(dst)?;
+    // Aliases are resolved and refused before any mutation, including
+    // recovery's renames and sweeps, so cleanup can never delete the
+    // offer through a name it does not recognize as its own.
+    check_path_aliases(src, dst, &tmp, &old)?;
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(&parent).map_err(|_| InstallError::Io)?;
+    }
+    recover_install(dst, &tmp, &old, validate)?;
+    let src = match src {
+        Some(src) => src,
+        None => return Ok(InstallOutcome::NoSource),
+    };
+    let required = required_files();
+    let candidates = candidate_files();
+    if !candidates.iter().any(|name| src.join(name).is_file()) {
+        return Ok(InstallOutcome::NoSource);
+    }
+    // A partial push is refused whole: installing half a bundle would
+    // replace the working one with files the loader refuses anyway. The
+    // source stays untouched, so completing the push and relaunching
+    // still installs it.
+    for &name in &required {
+        if !src.join(name).is_file() {
+            return Err(InstallError::Refused(BundleError::Missing(name)));
+        }
+    }
+    // Byte caps are checked from metadata before a byte is copied, and
+    // symlinked bundle files are refused as paths: a link could name
+    // the installed bundle, a note, or an unbounded special file
+    // behind an innocent bundle name. The copy below re-enforces the
+    // caps while streaming, so a file grown after this check is still
+    // refused whole with staging swept.
+    let mut total: u64 = 0;
+    for &name in &candidates {
+        let from = src.join(name);
+        let metadata = match std::fs::symlink_metadata(&from) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(InstallError::Io),
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(InstallError::InvalidPath);
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        if metadata.len() > file_byte_limit(name) {
+            return Err(InstallError::Refused(BundleError::Oversized(name)));
+        }
+        total = total.checked_add(metadata.len()).ok_or(InstallError::Refused(BundleError::Oversized(name)))?;
+        if total > MAX_BUNDLE_BYTES {
+            return Err(InstallError::Refused(BundleError::Oversized(name)));
+        }
+    }
+    remove_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|_| InstallError::Io)?;
+    let mut copied_total: u64 = 0;
+    for &name in &candidates {
+        let from = src.join(name);
+        if !from.is_file() {
+            if required.contains(&name) {
+                remove_all(&tmp);
+                return Err(InstallError::Refused(BundleError::Missing(name)));
+            }
+            continue;
+        }
+        let budget = MAX_BUNDLE_BYTES - copied_total;
+        match stage_file_bounded(&from, &tmp.join(name), file_byte_limit(name), budget) {
+            Ok(copied) => copied_total += copied,
+            Err(StageError::Oversized) => {
+                remove_all(&tmp);
+                return Err(InstallError::Refused(BundleError::Oversized(name)));
+            }
+            Err(StageError::Io) => {
+                remove_all(&tmp);
+                return Err(InstallError::Io);
+            }
+        }
+    }
+    sync_dir(&tmp);
+    // The verdict is read from the staged copy that would be installed,
+    // never from the offer alone: a truncated copy refuses here, with
+    // the working bundle still untouched.
+    if let Err(error) = validate(&tmp) {
+        remove_all(&tmp);
+        return Err(InstallError::Refused(error));
+    }
+    let had_dst = std::fs::symlink_metadata(dst).is_ok();
+    if had_dst && std::fs::rename(dst, &old).is_err() {
+        remove_all(&tmp);
+        return Err(InstallError::Io);
+    }
+    if std::fs::rename(&tmp, dst).is_err() {
+        if had_dst {
+            let _ = std::fs::rename(&old, dst);
+        }
+        remove_all(&tmp);
+        return Err(InstallError::Io);
+    }
+    sync_dir(&parent);
+    // The new bundle is in place. Sweeping its predecessor is best
+    // effort; a leftover is settled by the next call's recovery.
+    remove_all(&old);
+    Ok(InstallOutcome::Installed)
 }
 
 /// Calibration coverage for a bundle directory. No calibration file and
@@ -900,25 +1441,71 @@ fn resample(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize, quantize: b
 /// SHA-256 (FIPS 180-4), lowercase hex. Core needs bundle verification
 /// without a hash dependency; the tests pin it against known answers.
 pub fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    let bitlen = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+/// Incremental SHA-256, so files hash in fixed chunks under a byte cap
+/// instead of being read whole into memory.
+struct Sha256 {
+    state: [u32; 8],
+    pending: [u8; 64],
+    pending_len: usize,
+    total: u64,
+}
+
+impl Sha256 {
+    fn new() -> Sha256 {
+        Sha256 {
+            state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+            pending: [0u8; 64],
+            pending_len: 0,
+            total: 0,
+        }
     }
-    msg.extend_from_slice(&bitlen.to_be_bytes());
-    for chunk in msg.chunks(64) {
+
+    fn update(&mut self, data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        self.absorb(data);
+    }
+
+    fn absorb(&mut self, mut data: &[u8]) {
+        if self.pending_len > 0 {
+            let take = (64 - self.pending_len).min(data.len());
+            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&data[..take]);
+            self.pending_len += take;
+            data = &data[take..];
+            if self.pending_len == 64 {
+                let block = self.pending;
+                self.compress(&block);
+                self.pending_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let (block, rest) = data.split_at(64);
+            let mut owned = [0u8; 64];
+            owned.copy_from_slice(block);
+            self.compress(&owned);
+            data = rest;
+        }
+        if !data.is_empty() {
+            self.pending[..data.len()].copy_from_slice(data);
+            self.pending_len = data.len();
+        }
+    }
+
+    fn compress(&mut self, chunk: &[u8]) {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
@@ -928,7 +1515,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (self.state[0], self.state[1], self.state[2], self.state[3], self.state[4], self.state[5], self.state[6], self.state[7]);
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -945,20 +1533,31 @@ pub fn sha256_hex(data: &[u8]) -> String {
             b = a;
             a = t1.wrapping_add(t2);
         }
-        for (dst, src) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        for (dst, src) in self.state.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
             *dst = dst.wrapping_add(src);
         }
     }
-    let mut out = String::with_capacity(64);
-    for v in h {
-        out.push_str(&format!("{v:08x}"));
+
+    fn finalize(mut self) -> String {
+        let bitlen = self.total.wrapping_mul(8);
+        self.absorb(&[0x80]);
+        while self.pending_len != 56 {
+            self.absorb(&[0]);
+        }
+        self.absorb(&bitlen.to_be_bytes());
+        let mut out = String::with_capacity(64);
+        for v in self.state {
+            out.push_str(&format!("{v:08x}"));
+        }
+        out
     }
-    out
 }
 
+/// Hashes a small file within the JSON cap, streaming. A missing,
+/// unreadable or oversized file has no hash (`None`), so callers fail
+/// closed instead of comparing a digest read without bound.
 pub fn sha256_file_hex(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(sha256_hex(&bytes))
+    sha256_file_bounded(path, MAX_JSON_FILE_BYTES).ok()
 }
 
 #[cfg(test)]
@@ -1373,5 +1972,475 @@ mod tests {
         let mut r = reader(minus_frac_script());
         let d = r.read_detailed(&stroke_input(strokes));
         assert_eq!(d.why, None, "{d:?}");
+    }
+
+    fn install_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("smartnotes-install-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// Writes a structurally complete bundle directory. The encoder
+    /// content doubles as the good marker the fake validator accepts;
+    /// real pinned files cannot be forged here, so the swap logic is
+    /// exercised against the same completeness rules with this stand-in
+    /// while the public path below uses the real pinned checks.
+    fn write_bundle(dir: &Path, encoder: &[u8], config: &[u8]) {
+        std::fs::create_dir_all(dir).unwrap();
+        for (name, _) in PINNED {
+            let bytes = if name == ENCODER_FILE {
+                encoder
+            } else if name == CONFIG_FILE {
+                config
+            } else {
+                b"file"
+            };
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        std::fs::write(dir.join(MANIFEST_FILE), b"{}").unwrap();
+    }
+
+    fn fake_validate(dir: &Path) -> Result<(), BundleError> {
+        for &name in &required_files() {
+            if !dir.join(name).is_file() {
+                return Err(BundleError::Missing(name));
+            }
+        }
+        if std::fs::read(dir.join(ENCODER_FILE)).unwrap_or_default().as_slice() != b"good-bundle".as_slice() {
+            return Err(BundleError::Mismatch(ENCODER_FILE));
+        }
+        Ok(())
+    }
+
+    fn bundle_bytes(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        candidate_files()
+            .iter()
+            .filter_map(|name| std::fs::read(dir.join(name)).ok().map(|bytes| (name.to_string(), bytes)))
+            .collect()
+    }
+
+    #[test]
+    fn install_refuses_partial_and_corrupt_imports_and_keeps_the_working_bundle() {
+        let root = install_root("refused");
+        let dst = root.join("reader");
+        let src = root.join("offered");
+        // A note beside the bundle, as in the app's files dir.
+        std::fs::write(root.join("a-note.json"), b"keep me").unwrap();
+        write_bundle(&dst, b"good-bundle", b"installed-config");
+        let installed = bundle_bytes(&dst);
+
+        // Partial: two files pushed, the rest not yet.
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join(ENCODER_FILE), b"good-bundle").unwrap();
+        std::fs::write(src.join(CONFIG_FILE), b"new-config").unwrap();
+        assert_eq!(
+            install_bundle_with(Some(&src), &dst, &fake_validate),
+            Err(InstallError::Refused(BundleError::Missing("decoder_step_int8.onnx")))
+        );
+        assert_eq!(bundle_bytes(&dst), installed);
+        assert_eq!(std::fs::read(root.join("a-note.json")).unwrap(), b"keep me".to_vec());
+        assert!(!root.join("reader.tmp").exists());
+        assert!(!root.join("reader.old").exists());
+        // The offered source is untouched, ready for the push to finish.
+        assert_eq!(std::fs::read(src.join(ENCODER_FILE)).unwrap(), b"good-bundle".to_vec());
+
+        // Complete but corrupt: every file present, encoder altered.
+        write_bundle(&src, b"corrupt", b"new-config");
+        assert_eq!(
+            install_bundle_with(Some(&src), &dst, &fake_validate),
+            Err(InstallError::Refused(BundleError::Mismatch(ENCODER_FILE)))
+        );
+        assert_eq!(bundle_bytes(&dst), installed);
+        assert!(!root.join("reader.tmp").exists());
+        assert!(!root.join("reader.old").exists());
+
+        // Retry with the offer fixed installs whole, bundle files only.
+        write_bundle(&src, b"good-bundle", b"new-config");
+        std::fs::write(src.join(CALIBRATION_FILE), b"calibration").unwrap();
+        std::fs::write(src.join("stray.txt"), b"not a bundle file").unwrap();
+        assert_eq!(install_bundle_with(Some(&src), &dst, &fake_validate), Ok(InstallOutcome::Installed));
+        let now = bundle_bytes(&dst);
+        assert!(now.contains(&(CONFIG_FILE.to_string(), b"new-config".to_vec())));
+        assert!(now.contains(&(CALIBRATION_FILE.to_string(), b"calibration".to_vec())));
+        assert!(!dst.join("stray.txt").exists());
+        assert!(!root.join("reader.tmp").exists());
+        assert!(!root.join("reader.old").exists());
+        assert_eq!(std::fs::read(root.join("a-note.json")).unwrap(), b"keep me".to_vec());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_recovers_an_interrupted_swap_and_no_source_keeps_the_bundle() {
+        let root = install_root("recover");
+        let dst = root.join("reader");
+        let old = root.join("reader.old");
+        let tmp = root.join("reader.tmp");
+        std::fs::write(root.join("a-note.json"), b"keep me").unwrap();
+
+        // Died between setting the working bundle aside and landing the
+        // new one: the set-aside bundle is the last working one.
+        write_bundle(&old, b"good-bundle", b"working-config");
+        write_bundle(&tmp, b"good-bundle", b"staged-config");
+        assert_eq!(install_bundle_with(None, &dst, &fake_validate), Ok(InstallOutcome::NoSource));
+        assert_eq!(std::fs::read(dst.join(CONFIG_FILE)).unwrap(), b"working-config".to_vec());
+        assert!(!tmp.exists());
+        assert!(!old.exists());
+
+        // No import offered (or offered from a place that is not there):
+        // the recovered bundle stays exactly as it was.
+        let working = bundle_bytes(&dst);
+        assert_eq!(install_bundle_with(None, &dst, &fake_validate), Ok(InstallOutcome::NoSource));
+        assert_eq!(install_bundle_with(Some(&root.join("absent")), &dst, &fake_validate), Ok(InstallOutcome::NoSource));
+        assert_eq!(bundle_bytes(&dst), working);
+
+        // Died after the new bundle landed: installed verifies, so the
+        // set-aside predecessor is only cleanup still owed.
+        write_bundle(&old, b"corrupt", b"predecessor-config");
+        assert_eq!(install_bundle_with(None, &dst, &fake_validate), Ok(InstallOutcome::NoSource));
+        assert_eq!(bundle_bytes(&dst), working);
+        assert!(!old.exists());
+
+        // Installed no longer verifies but its predecessor still does:
+        // the predecessor goes back.
+        write_bundle(&dst, b"corrupt", b"broken-config");
+        write_bundle(&old, b"good-bundle", b"working-config");
+        assert_eq!(install_bundle_with(None, &dst, &fake_validate), Ok(InstallOutcome::NoSource));
+        assert_eq!(bundle_bytes(&dst), working);
+        assert!(!old.exists());
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(root.join("a-note.json")).unwrap(), b"keep me".to_vec());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_into_an_empty_place_copies_only_bundle_files() {
+        let root = install_root("fresh");
+        let dst = root.join("reader");
+        let src = root.join("offered");
+        write_bundle(&src, b"good-bundle", b"only-config");
+        std::fs::write(src.join("stray.txt"), b"not a bundle file").unwrap();
+        assert_eq!(install_bundle_with(Some(&src), &dst, &fake_validate), Ok(InstallOutcome::Installed));
+        assert_eq!(bundle_bytes(&dst), bundle_bytes(&src));
+        assert!(!dst.join("stray.txt").exists());
+        assert!(!root.join("reader.tmp").exists());
+        assert!(!root.join("reader.old").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_with_the_pinned_validator_refuses_a_foreign_bundle() {
+        let root = install_root("foreign");
+        let dst = root.join("reader");
+        let src = root.join("offered");
+        std::fs::write(root.join("a-note.json"), b"keep me").unwrap();
+        write_bundle(&dst, b"installed-encoder", b"installed-config");
+        let installed = bundle_bytes(&dst);
+
+        // A complete-looking foreign bundle fails the pinned digests on
+        // the staged copy, so the installed bundle is never replaced.
+        write_bundle(&src, b"foreign-encoder", b"foreign-config");
+        assert_eq!(
+            install_bundle(Some(&src), &dst),
+            Err(InstallError::Refused(BundleError::Mismatch(CONFIG_FILE)))
+        );
+        assert_eq!(bundle_bytes(&dst), installed);
+        assert!(!root.join("reader.tmp").exists());
+        assert!(!root.join("reader.old").exists());
+
+        // With nothing installed, a refusal installs nothing at all.
+        let fresh = root.join("fresh");
+        assert_eq!(
+            install_bundle(Some(&src), &fresh),
+            Err(InstallError::Refused(BundleError::Mismatch(CONFIG_FILE)))
+        );
+        assert!(!fresh.exists());
+        assert!(!root.join("fresh.tmp").exists());
+        assert!(!root.join("fresh.old").exists());
+
+        // Offering the install dir itself is not an import.
+        assert_eq!(install_bundle(Some(&dst), &dst), Err(InstallError::InvalidPath));
+        assert_eq!(bundle_bytes(&dst), installed);
+        assert_eq!(std::fs::read(root.join("a-note.json")).unwrap(), b"keep me".to_vec());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Validator stand-in for recovery tests: `io-error` encoder bytes
+    /// make validation indeterminate, exactly as a failed read does.
+    fn io_or_fake_validate(dir: &Path) -> Result<(), BundleError> {
+        for &name in &required_files() {
+            if !dir.join(name).is_file() {
+                return Err(BundleError::Missing(name));
+            }
+        }
+        let encoder = std::fs::read(dir.join(ENCODER_FILE)).unwrap_or_default();
+        if encoder.as_slice() == b"io-error".as_slice() {
+            return Err(BundleError::Io);
+        }
+        if encoder.as_slice() != b"good-bundle".as_slice() {
+            return Err(BundleError::Mismatch(ENCODER_FILE));
+        }
+        Ok(())
+    }
+
+    fn sparse_file(path: &Path, len: u64) {
+        let file = std::fs::File::create(path).unwrap();
+        file.set_len(len).unwrap();
+    }
+
+    #[test]
+    fn overlapping_installs_are_serialized_in_core() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        let root = install_root("overlap");
+        let dst = root.join("reader");
+        let src = root.join("offered");
+        std::fs::write(root.join("a-note.json"), b"keep me").unwrap();
+        write_bundle(&src, b"good-bundle", b"overlap-config");
+        let current = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let (current, peak, start) = (current.clone(), peak.clone(), start.clone());
+            let (src, dst) = (src.clone(), dst.clone());
+            handles.push(std::thread::spawn(move || {
+                let validate = |dir: &Path| {
+                    let now = current.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(75));
+                    current.fetch_sub(1, Ordering::SeqCst);
+                    fake_validate(dir)
+                };
+                start.wait();
+                install_bundle_with(Some(&src), &dst, &validate)
+            }));
+        }
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), Ok(InstallOutcome::Installed));
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 1, "validations overlapped");
+        assert_eq!(bundle_bytes(&dst), bundle_bytes(&src));
+        assert!(!root.join("reader.tmp").exists());
+        assert!(!root.join("reader.old").exists());
+        assert_eq!(std::fs::read(root.join("a-note.json")).unwrap(), b"keep me".to_vec());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_refuses_source_path_aliases_before_touching_anything() {
+        let root = install_root("alias");
+        let dst = root.join("reader");
+        let old = root.join("reader.old");
+        let tmp = root.join("reader.tmp");
+        std::fs::write(root.join("a-note.json"), b"keep me").unwrap();
+        write_bundle(&dst, b"good-bundle", b"installed-config");
+        write_bundle(&old, b"good-bundle", b"set-aside-config");
+        // The offer lives at the staging path: recovery would sweep
+        // staging, and must never learn to see this as the offer.
+        write_bundle(&tmp, b"good-bundle", b"offered-config");
+        let (installed, set_aside, offered) = (bundle_bytes(&dst), bundle_bytes(&old), bundle_bytes(&tmp));
+
+        // The same directory spelled through `..`.
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let dotted = root.join("sub").join("..").join("reader");
+        assert_eq!(install_bundle_with(Some(&dotted), &dst, &fake_validate), Err(InstallError::InvalidPath));
+        assert_eq!(bundle_bytes(&dst), installed);
+        assert_eq!(bundle_bytes(&old), set_aside);
+        assert_eq!(bundle_bytes(&tmp), offered);
+
+        // An offer nested inside the installed bundle.
+        let nested = dst.join("offered");
+        write_bundle(&nested, b"good-bundle", b"nested-config");
+        assert_eq!(install_bundle_with(Some(&nested), &dst, &fake_validate), Err(InstallError::InvalidPath));
+        assert_eq!(std::fs::read(nested.join(CONFIG_FILE)).unwrap(), b"nested-config".to_vec());
+        assert_eq!(bundle_bytes(&dst), installed);
+
+        // An offer containing the installed bundle.
+        assert_eq!(install_bundle_with(Some(&root), &dst, &fake_validate), Err(InstallError::InvalidPath));
+        assert_eq!(bundle_bytes(&dst), installed);
+        assert_eq!(bundle_bytes(&old), set_aside);
+        assert_eq!(bundle_bytes(&tmp), offered);
+        assert_eq!(std::fs::read(root.join("a-note.json")).unwrap(), b"keep me".to_vec());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_refuses_symlinked_aliases_and_symlinked_bundle_files() {
+        use std::os::unix::fs::symlink;
+        let root = install_root("linkalias");
+        let dst = root.join("reader");
+        let old = root.join("reader.old");
+        let tmp = root.join("reader.tmp");
+        std::fs::write(root.join("a-note.json"), b"keep me").unwrap();
+        write_bundle(&dst, b"good-bundle", b"installed-config");
+        write_bundle(&old, b"good-bundle", b"sentinel-config");
+        // Sentinel preservation: the offer is exactly where recovery
+        // sweeps staging. Refusal must leave every byte in place.
+        write_bundle(&tmp, b"good-bundle", b"offered-config");
+        let (installed, sentinel, offered) = (bundle_bytes(&dst), bundle_bytes(&old), bundle_bytes(&tmp));
+        for target in [&dst, &tmp, &old] {
+            let link = root.join("offer-link");
+            let _ = std::fs::remove_file(&link);
+            symlink(target, &link).unwrap();
+            assert_eq!(install_bundle_with(Some(&link), &dst, &fake_validate), Err(InstallError::InvalidPath));
+            assert_eq!(bundle_bytes(&dst), installed);
+            assert_eq!(bundle_bytes(&old), sentinel);
+            assert_eq!(bundle_bytes(&tmp), offered);
+        }
+        assert_eq!(std::fs::read(root.join("a-note.json")).unwrap(), b"keep me".to_vec());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // A bundle file that is itself a link, behind a real offer dir.
+        let root = install_root("linkfile");
+        let dst = root.join("reader");
+        let src = root.join("offered");
+        write_bundle(&dst, b"good-bundle", b"installed-config");
+        let installed = bundle_bytes(&dst);
+        write_bundle(&src, b"good-bundle", b"real-config");
+        let linked = root.join("linked-config.json");
+        std::fs::write(&linked, b"linked-config").unwrap();
+        std::fs::remove_file(src.join(CONFIG_FILE)).unwrap();
+        symlink(&linked, src.join(CONFIG_FILE)).unwrap();
+        assert_eq!(install_bundle_with(Some(&src), &dst, &fake_validate), Err(InstallError::InvalidPath));
+        assert_eq!(bundle_bytes(&dst), installed);
+        assert!(!root.join("reader.tmp").exists());
+        assert!(!root.join("reader.old").exists());
+        assert!(std::fs::symlink_metadata(src.join(CONFIG_FILE)).unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // A bundle file linked into staging: recovery would sweep the
+        // link's target, so the alias is refused before it runs. The
+        // installed-valid state below is exactly the one whose
+        // recovery sweeps both staging and the set-aside bundle.
+        let root = install_root("linktarget");
+        let dst = root.join("reader");
+        let old = root.join("reader.old");
+        let tmp = root.join("reader.tmp");
+        write_bundle(&dst, b"good-bundle", b"installed-config");
+        write_bundle(&old, b"good-bundle", b"sentinel-config");
+        write_bundle(&tmp, b"good-bundle", b"staged-target-config");
+        let (installed, sentinel, staged) = (bundle_bytes(&dst), bundle_bytes(&old), bundle_bytes(&tmp));
+        let src = root.join("offered");
+        write_bundle(&src, b"good-bundle", b"real-config");
+        std::fs::remove_file(src.join(CONFIG_FILE)).unwrap();
+        symlink(tmp.join(CONFIG_FILE), src.join(CONFIG_FILE)).unwrap();
+        assert_eq!(install_bundle_with(Some(&src), &dst, &fake_validate), Err(InstallError::InvalidPath));
+        assert_eq!(bundle_bytes(&dst), installed);
+        assert_eq!(bundle_bytes(&old), sentinel);
+        assert_eq!(bundle_bytes(&tmp), staged);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_recovery_preserves_the_set_aside_bundle_on_validation_io() {
+        // Installed definitely corrupt, set-aside sentinel unreadable:
+        // indeterminate is not disproof, so nothing is swept or swapped.
+        {
+            let root = install_root("sentinel");
+            let dst = root.join("reader");
+            let old = root.join("reader.old");
+            let tmp = root.join("reader.tmp");
+            std::fs::write(root.join("a-note.json"), b"keep me").unwrap();
+            write_bundle(&dst, b"corrupt", b"broken-config");
+            write_bundle(&old, b"io-error", b"sentinel-config");
+            write_bundle(&tmp, b"good-bundle", b"staged-config");
+            assert_eq!(install_bundle_with(None, &dst, &io_or_fake_validate), Err(InstallError::Io));
+            assert_eq!(std::fs::read(old.join(CONFIG_FILE)).unwrap(), b"sentinel-config".to_vec());
+            assert_eq!(std::fs::read(old.join(ENCODER_FILE)).unwrap(), b"io-error".to_vec());
+            assert_eq!(std::fs::read(dst.join(CONFIG_FILE)).unwrap(), b"broken-config".to_vec());
+            assert_eq!(std::fs::read(tmp.join(CONFIG_FILE)).unwrap(), b"staged-config".to_vec());
+            // Once validation can complete again, definite handling resumes.
+            write_bundle(&old, b"good-bundle", b"sentinel-config");
+            assert_eq!(install_bundle_with(None, &dst, &io_or_fake_validate), Ok(InstallOutcome::NoSource));
+            assert_eq!(std::fs::read(dst.join(CONFIG_FILE)).unwrap(), b"sentinel-config".to_vec());
+            assert!(!old.exists());
+            assert!(!tmp.exists());
+            assert_eq!(std::fs::read(root.join("a-note.json")).unwrap(), b"keep me".to_vec());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Installed indeterminate, set-aside valid: still no mutation.
+        {
+            let root = install_root("sentinel2");
+            let dst = root.join("reader");
+            let old = root.join("reader.old");
+            let tmp = root.join("reader.tmp");
+            write_bundle(&dst, b"io-error", b"indeterminate-config");
+            write_bundle(&old, b"good-bundle", b"working-config");
+            write_bundle(&tmp, b"good-bundle", b"staged-config");
+            assert_eq!(install_bundle_with(None, &dst, &io_or_fake_validate), Err(InstallError::Io));
+            assert_eq!(std::fs::read(dst.join(CONFIG_FILE)).unwrap(), b"indeterminate-config".to_vec());
+            assert_eq!(std::fs::read(old.join(CONFIG_FILE)).unwrap(), b"working-config".to_vec());
+            assert_eq!(std::fs::read(tmp.join(CONFIG_FILE)).unwrap(), b"staged-config".to_vec());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Nothing installed, set-aside indeterminate: preserved at the
+        // set-aside path rather than restored on a guess or deleted.
+        {
+            let root = install_root("sentinel3");
+            let dst = root.join("reader");
+            let old = root.join("reader.old");
+            let tmp = root.join("reader.tmp");
+            write_bundle(&old, b"io-error", b"sentinel-config");
+            write_bundle(&tmp, b"good-bundle", b"staged-config");
+            assert_eq!(install_bundle_with(None, &dst, &io_or_fake_validate), Err(InstallError::Io));
+            assert_eq!(std::fs::read(old.join(CONFIG_FILE)).unwrap(), b"sentinel-config".to_vec());
+            assert_eq!(std::fs::read(old.join(ENCODER_FILE)).unwrap(), b"io-error".to_vec());
+            assert!(!dst.exists());
+            assert_eq!(std::fs::read(tmp.join(CONFIG_FILE)).unwrap(), b"staged-config".to_vec());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn install_refuses_oversized_offers_before_copying_a_byte() {
+        let root = install_root("oversized");
+        let dst = root.join("reader");
+        let src = root.join("offered");
+        std::fs::write(root.join("a-note.json"), b"keep me").unwrap();
+        write_bundle(&dst, b"good-bundle", b"installed-config");
+        let installed = bundle_bytes(&dst);
+        write_bundle(&src, b"good-bundle", b"offered-config");
+        sparse_file(&src.join(ENCODER_FILE), MAX_MODEL_FILE_BYTES + 1);
+        assert_eq!(
+            install_bundle_with(Some(&src), &dst, &fake_validate),
+            Err(InstallError::Refused(BundleError::Oversized(ENCODER_FILE)))
+        );
+        assert_eq!(bundle_bytes(&dst), installed);
+        assert!(!root.join("reader.tmp").exists());
+        assert!(!root.join("reader.old").exists());
+        assert_eq!(std::fs::metadata(src.join(ENCODER_FILE)).unwrap().len(), MAX_MODEL_FILE_BYTES + 1);
+        assert_eq!(std::fs::read(root.join("a-note.json")).unwrap(), b"keep me".to_vec());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_copy_and_bounded_reads_stop_at_their_byte_caps() {
+        let root = install_root("caps");
+        let from = root.join("from.bin");
+        let to = root.join("to.bin");
+        std::fs::write(&from, b"0123456789ABCDEFGHIJ").unwrap();
+        // Through-copy: the chunk past the cap is never written.
+        assert_eq!(stage_file_bounded(&from, &to, 10, 10), Err(StageError::Oversized));
+        assert!(std::fs::metadata(&to).unwrap().len() <= 10);
+        // Within both caps the copy is whole.
+        assert_eq!(stage_file_bounded(&from, &to, 64, 64), Ok(20));
+        assert_eq!(std::fs::read(&to).unwrap(), b"0123456789ABCDEFGHIJ".to_vec());
+        // Loader-side helpers refuse past their caps the same way.
+        assert_eq!(read_bounded(&from, 10), Err(BoundedError::Oversized));
+        assert_eq!(sha256_file_bounded(&from, 10), Err(BoundedError::Oversized));
+        assert_eq!(sha256_file_bounded(&from, 64).unwrap(), sha256_hex(b"0123456789ABCDEFGHIJ"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loader_refuses_an_oversized_bundle_file_from_metadata() {
+        let root = install_root("bigload");
+        let dir = root.join("reader");
+        std::fs::create_dir_all(&dir).unwrap();
+        sparse_file(&dir.join(CONFIG_FILE), MAX_JSON_FILE_BYTES + 1);
+        assert_eq!(Bundle::load(&dir).unwrap_err(), BundleError::Oversized(CONFIG_FILE));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
