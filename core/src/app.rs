@@ -3048,6 +3048,7 @@ impl App {
             self.say("This page couldn't be laid out with room");
         } else {
             match found {
+                0 if self.shelf.prefs.find => self.say("No questions found. Draw a box with the Question tool."),
                 0 => {}
                 1 => self.say("Boxed 1 question"),
                 k => self.say(&format!("Boxed {k} questions")),

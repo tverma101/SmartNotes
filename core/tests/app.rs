@@ -3180,6 +3180,22 @@ fn import_generated(dir: &Path, id: u64, sheet: &smartnotes::store::Bitmap, room
     })
 }
 
+#[test]
+fn an_unnumbered_import_keeps_its_print_and_explains_manual_question_boxes() {
+    let dir = folder("worksheet-unnumbered-import");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = smartnotes::print::page(
+        &[smartnotes::print::print(65., 200., 24., "Solve x + 2 = 3")],
+        &[],
+    );
+    let d = import_generated(&dir, 1000, &sheet, true);
+    let note = d.app.note().unwrap();
+    assert_eq!(note.pages[0].back, Some(1000));
+    assert!(note.questions.is_empty());
+    assert_eq!(d.app.shown_toast(), Some("No questions found. Draw a box with the Question tool."));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Dark pixels in each row: the print's fingerprint, row by row.
 fn dark_rows(b: &smartnotes::store::Bitmap) -> Vec<u32> {
     (0..b.h)

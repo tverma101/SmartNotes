@@ -36,6 +36,11 @@ Your pens stand in a tray at the foot of the page, with the one in use pulled
 up and its sizes and colours beside it. They slide away while you write and
 come back when you stop. Box your questions and tap a number to work on one at a time.
 
+If an import finds no questions, use the Question tool to draw a box. Write the
+starting equation or claim inside the box so the checker can use it. Imported
+print stays visible as a reference. A question's **Clean copy** exports recognized
+handwriting. Use the whole note's **PDF** action to include typed text.
+
 ## Not yet
 
 - **Searching handwriting.** Search finds note names and typed words.
