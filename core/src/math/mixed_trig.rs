@@ -897,7 +897,219 @@ fn pure_rational_rf(value: &MixedCanon) -> Result<RationalFunction, StepError> {
     })
 }
 
+/// One pending step of the iterative `mixed_form` walk below.
+enum MixedWork<'a> {
+    Eval(&'a Expr),
+    Neg,
+    AddSub(bool),
+    Mul,
+    Div,
+    Pow(i32),
+    Sqrt,
+    /// The normalized argument, read before the argument's own walk so a
+    /// refused argument reports the same error the recursive walk did.
+    Inv(InvKind, RationalFunction),
+}
+
+/// The canonical form of one written expression, computed with an explicit
+/// heap stack instead of recursion. A flat sum or product parses to a
+/// left-deep tree as deep as its term count, and the recursive walk held a
+/// large canonical form in every frame: past a few dozen terms that
+/// overflowed a 1 MiB thread in the test profile, aborting the app instead
+/// of greying the line. The heap walk evaluates subtrees in the same order
+/// and combines them with the same rules, so every intermediate form (and
+/// the first error) is exactly the recursive walk's.
 fn mixed_form(expr: &Expr) -> Result<MixedForm, StepError> {
+    let mut work = vec![MixedWork::Eval(expr)];
+    let mut done: Vec<MixedForm> = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            MixedWork::Eval(node) => match node {
+                Expr::Neg(inner) => {
+                    work.push(MixedWork::Neg);
+                    work.push(MixedWork::Eval(inner));
+                }
+                Expr::Add(left, right) | Expr::Sub(left, right) => {
+                    let subtract = matches!(node, Expr::Sub(_, _));
+                    work.push(MixedWork::AddSub(subtract));
+                    work.push(MixedWork::Eval(right));
+                    work.push(MixedWork::Eval(left));
+                }
+                Expr::Mul(left, right) => {
+                    work.push(MixedWork::Mul);
+                    work.push(MixedWork::Eval(right));
+                    work.push(MixedWork::Eval(left));
+                }
+                Expr::Div(left, right) => {
+                    work.push(MixedWork::Div);
+                    work.push(MixedWork::Eval(right));
+                    work.push(MixedWork::Eval(left));
+                }
+                Expr::Pow(base, by) => {
+                    work.push(MixedWork::Pow(*by));
+                    work.push(MixedWork::Eval(base));
+                }
+                Expr::Sqrt(inner) => {
+                    work.push(MixedWork::Sqrt);
+                    work.push(MixedWork::Eval(inner));
+                }
+                Expr::Asin(arg) => {
+                    work.push(MixedWork::Inv(InvKind::Asin, inv_atom_arg(arg)?));
+                    work.push(MixedWork::Eval(arg));
+                }
+                Expr::Acos(arg) => {
+                    work.push(MixedWork::Inv(InvKind::Acos, inv_atom_arg(arg)?));
+                    work.push(MixedWork::Eval(arg));
+                }
+                Expr::Atan(arg) => {
+                    work.push(MixedWork::Inv(InvKind::Atan, inv_atom_arg(arg)?));
+                    work.push(MixedWork::Eval(arg));
+                }
+                _ => done.push(mixed_leaf(node)?),
+            },
+            MixedWork::Neg => {
+                let form = pop_form(&mut done)?;
+                done.push(mixed_neg(form)?);
+            }
+            MixedWork::AddSub(subtract) => {
+                let right = pop_form(&mut done)?;
+                let left = pop_form(&mut done)?;
+                done.push(mixed_add_sub(left, right, subtract)?);
+            }
+            MixedWork::Mul => {
+                let right = pop_form(&mut done)?;
+                let left = pop_form(&mut done)?;
+                done.push(mixed_mul(left, right)?);
+            }
+            MixedWork::Div => {
+                let right = pop_form(&mut done)?;
+                let left = pop_form(&mut done)?;
+                done.push(mixed_div(left, right)?);
+            }
+            MixedWork::Pow(by) => {
+                let form = pop_form(&mut done)?;
+                done.push(mixed_pow(form, by)?);
+            }
+            MixedWork::Sqrt => {
+                let form = pop_form(&mut done)?;
+                done.push(mixed_sqrt(form)?);
+            }
+            MixedWork::Inv(kind, atom_arg) => {
+                let inner = pop_form(&mut done)?;
+                done.push(mixed_inv_form(kind, atom_arg, inner)?);
+            }
+        }
+    }
+    debug_assert_eq!(done.len(), 1, "mixed walk ended with surplus forms");
+    pop_form(&mut done)
+}
+
+fn pop_form(done: &mut Vec<MixedForm>) -> Result<MixedForm, StepError> {
+    // Every combining step follows the walks of its own operands, so the
+    // stack never runs dry. Grey stays the answer if that ever breaks.
+    debug_assert!(!done.is_empty(), "mixed walk popped an empty stack");
+    done.pop().ok_or(StepError::UnsupportedDerivative)
+}
+
+fn mixed_neg(form: MixedForm) -> Result<MixedForm, StepError> {
+    Ok(MixedForm {
+        value: form.value.neg()?,
+        poles: form.poles,
+        zeros: form.zeros,
+    })
+}
+
+fn mixed_add_sub(l: MixedForm, r: MixedForm, subtract: bool) -> Result<MixedForm, StepError> {
+    let value = if subtract {
+        l.value.sub(&r.value)?
+    } else {
+        l.value.add(&r.value)?
+    };
+    let mut poles = l.poles;
+    merge_factors(&mut poles, r.poles);
+    let zeros = if value.num.is_zero() || value.num.is_constant_factor() {
+        Vec::new()
+    } else {
+        vec![value.num.clone()]
+    };
+    Ok(MixedForm { value, poles, zeros })
+}
+
+fn mixed_mul(l: MixedForm, r: MixedForm) -> Result<MixedForm, StepError> {
+    let value = l.value.mul(&r.value)?;
+    let mut poles = l.poles;
+    merge_factors(&mut poles, r.poles);
+    let mut zeros = l.zeros;
+    merge_factors(&mut zeros, r.zeros);
+    Ok(MixedForm { value, poles, zeros })
+}
+
+fn mixed_div(l: MixedForm, r: MixedForm) -> Result<MixedForm, StepError> {
+    let value = l.value.div(&r.value)?;
+    let mut poles = l.poles;
+    merge_factors(&mut poles, r.poles);
+    merge_factors(&mut poles, r.zeros);
+    Ok(MixedForm {
+        value,
+        poles,
+        zeros: l.zeros,
+    })
+}
+
+fn mixed_pow(f: MixedForm, by: i32) -> Result<MixedForm, StepError> {
+    let value = f.value.pow(by)?;
+    let mut poles = f.poles;
+    if by <= 0 {
+        merge_factors(&mut poles, f.zeros.clone());
+    }
+    let zeros = if by > 0 { f.zeros } else { Vec::new() };
+    Ok(MixedForm { value, poles, zeros })
+}
+
+fn mixed_sqrt(f: MixedForm) -> Result<MixedForm, StepError> {
+    let rf = normalize_rf(&pure_rational_rf(&f.value)?)?;
+    if !rf.denominator.is_constant() {
+        return Err(StepError::UnsupportedDerivative);
+    }
+    let radicand = rf.numerator;
+    if radicand.is_constant() {
+        let rational = radicand
+            .coeffs
+            .first()
+            .copied()
+            .unwrap_or(Rational::ZERO);
+        let root = Algebraic::sqrt_rational(rational)
+            .ok_or(StepError::UnsupportedDerivative)?;
+        let zeros = (rational.is_zero()).then(|| f.value.num.clone()).into_iter().collect();
+        return Ok(MixedForm {
+            value: MixedCanon::constant(root),
+            poles: f.poles,
+            zeros,
+        });
+    }
+    // A radicand that is never positive has no open domain: it is
+    // undefined everywhere (`sqrt(-1-x^2)`), or defined only at
+    // isolated points (`sqrt(-(x-1)^2)`). Refuse it here so a zero
+    // factor cannot erase it on either side of a claim.
+    if radicand_positive_somewhere(
+        &radicand,
+        &Polynomial::constant(Rational::ONE),
+    ) != Some(true)
+    {
+        return Err(StepError::Undefined);
+    }
+    let mut poles = f.poles;
+    merge_factors(&mut poles, vec![f.value.num.clone()]);
+    Ok(MixedForm {
+        value: MixedCanon::from_atom(AtomPoly::sqrt_term(radicand)),
+        poles,
+        zeros: vec![f.value.num.clone()],
+    })
+}
+
+/// The canonical form of one expression with no `mixed_form` recursion of
+/// its own: a number, the variable, or one trigonometric call.
+fn mixed_leaf(expr: &Expr) -> Result<MixedForm, StepError> {
     let bare = |value: MixedCanon| MixedForm {
         value,
         poles: Vec::new(),
@@ -913,106 +1125,6 @@ fn mixed_form(expr: &Expr) -> Result<MixedForm, StepError> {
                 value: MixedCanon::mixed(variable.clone()),
                 poles: Vec::new(),
                 zeros: vec![AtomPoly::mixed(variable)],
-            })
-        }
-        Expr::Neg(inner) => {
-            let form = mixed_form(inner)?;
-            Ok(MixedForm {
-                value: form.value.neg()?,
-                poles: form.poles,
-                zeros: form.zeros,
-            })
-        }
-        Expr::Add(left, right) | Expr::Sub(left, right) => {
-            let subtract = matches!(expr, Expr::Sub(_, _));
-            let l = mixed_form(left)?;
-            let r = mixed_form(right)?;
-            let value = if subtract {
-                l.value.sub(&r.value)?
-            } else {
-                l.value.add(&r.value)?
-            };
-            let mut poles = l.poles;
-            merge_factors(&mut poles, r.poles);
-            let zeros = if value.num.is_zero() || value.num.is_constant_factor() {
-                Vec::new()
-            } else {
-                vec![value.num.clone()]
-            };
-            Ok(MixedForm { value, poles, zeros })
-        }
-        Expr::Mul(left, right) => {
-            let l = mixed_form(left)?;
-            let r = mixed_form(right)?;
-            let value = l.value.mul(&r.value)?;
-            let mut poles = l.poles;
-            merge_factors(&mut poles, r.poles);
-            let mut zeros = l.zeros;
-            merge_factors(&mut zeros, r.zeros);
-            Ok(MixedForm { value, poles, zeros })
-        }
-        Expr::Div(left, right) => {
-            let l = mixed_form(left)?;
-            let r = mixed_form(right)?;
-            let value = l.value.div(&r.value)?;
-            let mut poles = l.poles;
-            merge_factors(&mut poles, r.poles);
-            merge_factors(&mut poles, r.zeros);
-            Ok(MixedForm {
-                value,
-                poles,
-                zeros: l.zeros,
-            })
-        }
-        Expr::Pow(base, by) => {
-            let f = mixed_form(base)?;
-            let value = f.value.pow(*by)?;
-            let mut poles = f.poles;
-            if *by <= 0 {
-                merge_factors(&mut poles, f.zeros.clone());
-            }
-            let zeros = if *by > 0 { f.zeros } else { Vec::new() };
-            Ok(MixedForm { value, poles, zeros })
-        }
-        Expr::Sqrt(inner) => {
-            let f = mixed_form(inner)?;
-            let rf = normalize_rf(&pure_rational_rf(&f.value)?)?;
-            if !rf.denominator.is_constant() {
-                return Err(StepError::UnsupportedDerivative);
-            }
-            let radicand = rf.numerator;
-            if radicand.is_constant() {
-                let rational = radicand
-                    .coeffs
-                    .first()
-                    .copied()
-                    .unwrap_or(Rational::ZERO);
-                let root = Algebraic::sqrt_rational(rational)
-                    .ok_or(StepError::UnsupportedDerivative)?;
-                let zeros = (rational.is_zero()).then(|| f.value.num.clone()).into_iter().collect();
-                return Ok(MixedForm {
-                    value: MixedCanon::constant(root),
-                    poles: f.poles,
-                    zeros,
-                });
-            }
-            // A radicand that is never positive has no open domain: it is
-            // undefined everywhere (`sqrt(-1-x^2)`), or defined only at
-            // isolated points (`sqrt(-(x-1)^2)`). Refuse it here so a zero
-            // factor cannot erase it on either side of a claim.
-            if radicand_positive_somewhere(
-                &radicand,
-                &Polynomial::constant(Rational::ONE),
-            ) != Some(true)
-            {
-                return Err(StepError::Undefined);
-            }
-            let mut poles = f.poles;
-            merge_factors(&mut poles, vec![f.value.num.clone()]);
-            Ok(MixedForm {
-                value: MixedCanon::from_atom(AtomPoly::sqrt_term(radicand)),
-                poles,
-                zeros: vec![f.value.num.clone()],
             })
         }
         Expr::Sin(arg) | Expr::Cos(arg) => {
@@ -1075,12 +1187,10 @@ fn mixed_form(expr: &Expr) -> Result<MixedForm, StepError> {
                 zeros: vec![AtomPoly::mixed(cos)],
             })
         }
-        Expr::Asin(arg) => mixed_inv_form(InvKind::Asin, arg),
-        Expr::Acos(arg) => mixed_inv_form(InvKind::Acos, arg),
-        Expr::Atan(arg) => mixed_inv_form(InvKind::Atan, arg),
         Expr::Pi | Expr::E | Expr::Angle(_, _) | Expr::Exp(_, _) | Expr::Log { .. } => {
             Err(StepError::UnsupportedDerivative)
         }
+        _ => Err(StepError::UnsupportedDerivative),
     }
 }
 
@@ -1366,13 +1476,20 @@ fn ensure_open_domain(form: &MixedForm) -> Result<(), StepError> {
     Ok(())
 }
 
+/// The written argument of an inverse atom as a normalized rational
+/// function, read before the argument's own walk as the recursive walk did.
+fn inv_atom_arg(arg: &Expr) -> Result<RationalFunction, StepError> {
+    normalize_rf(&RationalFunction::from_expr(arg).map_err(rf_step)?)
+}
+
 /// An inverse-trigonometric atom over a rational argument. Arcsine and
 /// arccosine also record the `(1 - u²)` factor their derivative excludes;
 /// arctangent is defined everywhere its argument is.
-fn mixed_inv_form(kind: InvKind, arg: &Expr) -> Result<MixedForm, StepError> {
-    let written = RationalFunction::from_expr(arg).map_err(rf_step)?;
-    let atom_arg = normalize_rf(&written)?;
-    let inner = mixed_form(arg)?;
+fn mixed_inv_form(
+    kind: InvKind,
+    atom_arg: RationalFunction,
+    inner: MixedForm,
+) -> Result<MixedForm, StepError> {
     let value = MixedCanon::from_atom(AtomPoly::inv_term(InvAtom {
         kind,
         arg: atom_arg.clone(),

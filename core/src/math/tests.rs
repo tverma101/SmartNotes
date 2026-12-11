@@ -1688,6 +1688,132 @@ fn mixed_trig_derivatives_follow_exact_product_and_quotient_rules() {
 }
 
 #[test]
+fn mixed_trig_at_the_depth_cap_runs_on_a_1_mib_stack() {
+    // The shared parser budget is 128 constructors on the longest
+    // root-to-leaf path (CHK-41). A flat sum of 127 `asin(x)` terms reaches
+    // that cap through the argument leaf, and 126 flat product terms reach
+    // it the same way. Every claim below runs on a 1 MiB thread:
+    // overflowing it aborts the process, so completion is the stack proof
+    // and the assertions pin the verdict or grey each path answers there.
+    fn on_small_stack<F: FnOnce() + Send + 'static>(run: F) {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(run)
+            .expect("spawn 1 MiB test thread")
+            .join()
+            .expect("1 MiB test thread panicked");
+    }
+    let asin_sum = format!("asin(x){}", "+asin(x)".repeat(126));
+    let product_sum = format!("x*sin(x){}", "+x*sin(x)".repeat(125));
+    let mixed_atoms = (0..127)
+        .map(|i| ["asin(x)", "atan(x)", "acos(x)"][i % 3])
+        .collect::<Vec<_>>()
+        .join("+");
+    let mixed_products = (0..126)
+        .map(|i| ["x*sin(x)", "x*acos(x)"][i % 2])
+        .collect::<Vec<_>>()
+        .join("+");
+
+    let line = format!("d/dx ({asin_sum}) = 127/sqrt(1-x^2)");
+    on_small_stack(move || {
+        assert!(
+            matches!(derivative_claim(&line), Ok(DerivativeCheck::Right { .. })),
+            "{line}"
+        );
+    });
+    let line = format!("d/dx ({product_sum}) = 126*sin(x)+126*x*cos(x)");
+    on_small_stack(move || {
+        assert!(
+            matches!(derivative_claim(&line), Ok(DerivativeCheck::Right { .. })),
+            "{line}"
+        );
+    });
+    let line = format!("d/dx ({asin_sum}) = 0");
+    on_small_stack(move || {
+        assert!(
+            matches!(derivative_claim(&line), Ok(DerivativeCheck::Wrong { .. })),
+            "{line}"
+        );
+    });
+    let line = format!("d/dx ({mixed_atoms}) = 0");
+    on_small_stack(move || {
+        assert!(derivative_claim(&line).is_err(), "{line}");
+    });
+    let line = format!("d/dx ({mixed_products}) = 0");
+    on_small_stack(move || {
+        assert!(derivative_claim(&line).is_err(), "{line}");
+    });
+
+    let line = format!("int {asin_sum} dx = 127*(x*asin(x)+sqrt(1-x^2))");
+    on_small_stack(move || {
+        assert!(
+            matches!(
+                integral_claim(&line),
+                Ok(IntegralCheck::Antiderivative { family: false, .. })
+            ),
+            "{line}"
+        );
+    });
+    let line = format!("int {product_sum} dx = 126*(sin(x)-x*cos(x))");
+    on_small_stack(move || {
+        assert!(
+            matches!(
+                integral_claim(&line),
+                Ok(IntegralCheck::Antiderivative { family: false, .. })
+            ),
+            "{line}"
+        );
+    });
+    let line = format!("int {asin_sum} dx = 0");
+    on_small_stack(move || {
+        assert!(integral_claim(&line).is_err(), "{line}");
+    });
+    let line = format!("int_0^1 {asin_sum} dx = 0");
+    on_small_stack(move || {
+        assert!(integral_claim(&line).is_err(), "{line}");
+    });
+    let line = format!("int_0^1 {mixed_products} dx = 0");
+    on_small_stack(move || {
+        assert!(integral_claim(&line).is_err(), "{line}");
+    });
+    let line = format!("int_0^inf {asin_sum} dx = 0");
+    on_small_stack(move || {
+        assert!(improper_claim(&line).is_err(), "{line}");
+    });
+    let line = format!("int_0^inf {mixed_products} dx = 0");
+    on_small_stack(move || {
+        assert!(improper_claim(&line).is_err(), "{line}");
+    });
+    let line = format!("area under {asin_sum} from 0 to 1 = 0");
+    on_small_stack(move || {
+        assert!(integral_claim(&line).is_err(), "{line}");
+    });
+    let line = format!("area under {mixed_products} from 0 to 1 = 0");
+    on_small_stack(move || {
+        assert!(integral_claim(&line).is_err(), "{line}");
+    });
+}
+
+#[test]
+fn inverse_trig_arguments_report_their_reading_error_first() {
+    // The argument is read as a rational function before its own walk, so
+    // an argument that is both unreadable and undefined or oversized keeps
+    // the same grey reason the recursive walk gave.
+    for line in [
+        "d/dx (asin(sqrt(-1-x^2))) = 0",
+        "d/dx (atan(asin(2+x^2))) = 0",
+        "d/dx (acos(acos(2))) = 0",
+        "d/dx (asin(sin(x)*100000000000000000000*100000000000000000000)) = 0",
+    ] {
+        assert_eq!(
+            derivative_claim(line),
+            Err(StepError::UnsupportedDerivative),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn wrong_mixed_trig_derivatives_report_exact_evidence_or_stay_grey() {
     match derivative_claim("d/dx (x*sin(x)) = cos(x)") {
         Ok(DerivativeCheck::Wrong {
@@ -5328,4 +5454,601 @@ fn stats_lines_route_as_one_self_contained_lane() {
     );
     assert!(is_relation("mean of [1, 2, 3] = 2"));
     assert!(!is_equation("mean of [1, 2, 3] = 2"));
+}
+
+
+#[test]
+fn discrete_logic_equivalences_use_exhaustive_truth_tables() {
+    for line in [
+        "(p ∧ q) ↔ (q ∧ p)",
+        "p ↔ p",
+        "¬¬p ↔ p",
+        "p ∨ q ∧ r ↔ q ∧ r ∨ p",
+        "(p → q) ↔ (¬q → ¬p)",
+        "p ∧ (q ∨ r) ↔ (p ∧ q) ∨ (p ∧ r)",
+        "p & q <-> q & p",
+        "p -> q ↔ ¬p ∨ q",
+    ] {
+        assert_eq!(discrete_claim(line), Ok(DiscreteCheck::Right), "{line}");
+    }
+    assert_eq!(
+        discrete_claim("¬(p ∧ q) ↔ (¬p ∧ ¬q)"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Logic {
+                assignment: vec![('p', true), ('q', false)],
+                left: true,
+                right: false,
+            },
+        })
+    );
+    assert!(matches!(
+        discrete_claim("(p → q) ↔ (q → p)"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Logic { left: true, right: false, .. } | DiscreteEvidence::Logic { left: false, right: true, .. }
+        })
+    ));
+    assert!(matches!(
+        discrete_claim("p ↔ ¬p"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Logic { .. }
+        })
+    ));
+    // Eleven variables exceed the documented truth-table cap.
+    let vars: Vec<char> = ('a'..='k').collect();
+    let chain = vars
+        .iter()
+        .map(char::to_string)
+        .collect::<Vec<_>>()
+        .join(" ↔ ");
+    assert_eq!(discrete_claim(&chain), Err(StepError::DiscreteRange));
+    // A bare formula and adjacent atoms are not equivalence claims.
+    assert!(!is_discrete_claim("p ∧ q"));
+    assert!(!is_discrete_claim("p → q"));
+    assert_eq!(discrete_claim("pq ↔ qp"), Err(StepError::DiscreteForm));
+    assert_eq!(discrete_claim("p ∧ q"), Err(StepError::UnsupportedDiscrete));
+}
+
+#[test]
+fn discrete_finite_sets_and_identities_are_exact() {
+    for line in [
+        "{1,2} ∪ {3} = {1,2,3}",
+        "{1,2} ⊆ {1,2,3}",
+        "{2,1} = {1,2}",
+        "∅ ∪ {1} = {1}",
+        "A ∪ B = B ∪ A",
+        "A ∩ (B ∪ C) = (A ∩ B) ∪ (A ∩ C)",
+        "A ∩ B ⊆ A",
+        "{1,2} ∖ {2} = {1}",
+        "{} = ∅",
+    ] {
+        assert_eq!(discrete_claim(line), Ok(DiscreteCheck::Right), "{line}");
+    }
+    assert_eq!(
+        discrete_claim("{1,2} ∪ {3} = {1,2,4}"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::SetWitness {
+                element: DiscreteElement::Integer(3),
+                assignment: vec![],
+                in_left: true,
+                in_right: false,
+            },
+        })
+    );
+    assert_eq!(
+        discrete_claim("A ∪ B = A ∩ B"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::SetWitness {
+                element: DiscreteElement::Fresh,
+                assignment: vec![('A', true), ('B', false)],
+                in_left: true,
+                in_right: false,
+            },
+        })
+    );
+    assert!(matches!(
+        discrete_claim("{1,2} ⊆ {1,3}"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::SetWitness {
+                element: DiscreteElement::Integer(2),
+                in_left: true,
+                in_right: false,
+                ..
+            }
+        })
+    ));
+    assert!(matches!(
+        discrete_claim("A ∖ B = B ∖ A"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::SetWitness { .. }
+        })
+    ));
+    // A subset claim between unconstrained sets is particular, not a law:
+    // it stays grey instead of becoming a false identity verdict.
+    assert_eq!(discrete_claim("A ⊆ B"), Err(StepError::UnsupportedDiscrete));
+    // Complement without a stated universe, and the ambiguous strict-subset
+    // spelling, stay grey.
+    assert_eq!(discrete_claim("A' = B"), Err(StepError::UnsupportedDiscrete));
+    assert_eq!(discrete_claim("{1}' = {2,3}"), Err(StepError::UnsupportedDiscrete));
+    assert_eq!(discrete_claim("A ⊂ B"), Err(StepError::UnsupportedDiscrete));
+    // More than 64 elements in one literal exceeds the exact bound.
+    let many = (1..=65)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        discrete_claim(&format!("{{{many}}} = {{{many}}}")),
+        Err(StepError::DiscreteRange)
+    );
+}
+
+#[test]
+fn discrete_set_definitions_are_scoped_to_one_box() {
+    let lines = [
+        "U = {1,2,3}",
+        "{1}' = {2,3}",
+        "{1}' = {2}",
+        "A = {1,2}",
+        "A ⊆ {1,2,3}",
+        "(A ∪ B)' = A' ∩ B'",
+    ];
+    let scope = DiscreteScope::new(&lines);
+    assert!(scope.is_definition(0));
+    assert_eq!(scope.definition_error(0), None);
+    assert!(scope.is_definition(3));
+    assert_eq!(scope.check(lines[1]), Ok(DiscreteCheck::Right));
+    assert!(matches!(
+        scope.check(lines[2]),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::SetWitness {
+                element: DiscreteElement::Integer(3),
+                in_left: true,
+                in_right: false,
+                ..
+            }
+        })
+    ));
+    assert_eq!(scope.check(lines[4]), Ok(DiscreteCheck::Right));
+    assert_eq!(scope.check(lines[5]), Ok(DiscreteCheck::Right));
+    // The same complement claim without the box's universe stays grey.
+    assert_eq!(
+        discrete_claim("{1}' = {2,3}"),
+        Err(StepError::UnsupportedDiscrete)
+    );
+    // Two different universes in one box conflict wherever they are used.
+    let conflict = DiscreteScope::new(&["U = {1,2,3}", "U = {1,2}", "{1}' = {2,3}"]);
+    assert_eq!(
+        conflict.definition_error(0),
+        Some(StepError::ConflictingDiscreteSet)
+    );
+    assert_eq!(
+        conflict.check("{1}' = {2,3}"),
+        Err(StepError::ConflictingDiscreteSet)
+    );
+    // A malformed definition is claimed by this lane and stays grey.
+    let malformed = DiscreteScope::new(&["U = {1,,2}"]);
+    assert!(malformed.is_definition(0));
+    assert_eq!(malformed.definition_error(0), Some(StepError::DiscreteForm));
+}
+
+#[test]
+fn discrete_congruences_are_checked_over_every_residue() {
+    for line in [
+        "17 ≡ 5 (mod 6)",
+        "3x ≡ x (mod 2)",
+        "x^2 ≡ x (mod 2)",
+        "x^2 + x ≡ 0 (mod 2)",
+        "5 ≡ 2 (mod 1)",
+        "2000006x ≡ 0 (mod 1000003)",
+    ] {
+        assert_eq!(discrete_claim(line), Ok(DiscreteCheck::Right), "{line}");
+    }
+    assert_eq!(
+        discrete_claim("17 ≡ 4 (mod 6)"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Congruence {
+                at: 0,
+                modulus: 6,
+                left: 5,
+                right: 4,
+            },
+        })
+    );
+    assert_eq!(
+        discrete_claim("2x ≡ x (mod 2)"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Congruence {
+                at: 1,
+                modulus: 2,
+                left: 0,
+                right: 1,
+            },
+        })
+    );
+    assert!(matches!(
+        discrete_claim("x ≡ 0 (mod 1000003)"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Congruence { at: 1, .. }
+        })
+    ));
+    // At a large modulus a small residue can still refute the claim.
+    assert_eq!(
+        discrete_claim("x^2 + x ≡ 0 (mod 1000003)"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Congruence {
+                at: 1,
+                modulus: 1000003,
+                left: 2,
+                right: 0,
+            },
+        })
+    );
+    // A modulus past the documented bound stays grey.
+    assert_eq!(
+        discrete_claim("x ≡ 0 (mod 1000000007)"),
+        Err(StepError::UnsupportedDiscrete)
+    );
+    for line in [
+        "17 ≡ 5 (mod 0)",
+        "17 ≡ 5 (mod 5/2)",
+        "17 ≡ 5 (mod -6)",
+        "x/2 ≡ 0 (mod 2)",
+    ] {
+        assert_eq!(
+            discrete_claim(line),
+            Err(StepError::UnsupportedDiscrete),
+            "{line}"
+        );
+    }
+    assert_eq!(discrete_claim("x ≡ 1"), Err(StepError::DiscreteForm));
+}
+
+#[test]
+fn discrete_counting_arithmetic_is_checked_and_bounded() {
+    for line in [
+        "5! = 120",
+        "0! = 1",
+        "C(5,2) = 10",
+        "binom(5,2) = 10",
+        "P(5,2) = 20",
+        "perm(5,2) = 20",
+        "factorial(5) = 120",
+        "C(2,5) = 0",
+        "P(2,5) = 0",
+        "C(5,2) + 3! = 16",
+        "(3+2)! = 120",
+        "(3!)! = 720",
+        "C(20000,2) = 199990000",
+    ] {
+        assert_eq!(discrete_claim(line), Ok(DiscreteCheck::Right), "{line}");
+    }
+    assert_eq!(
+        discrete_claim("C(5,2) = 12"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Values {
+                left: Rational::from_int(10),
+                right: Rational::from_int(12),
+            },
+        })
+    );
+    assert!(matches!(
+        discrete_claim("5! = 24"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Values { .. }
+        })
+    ));
+    // Overflow, negative arguments and symbolic arguments stay grey.
+    assert_eq!(discrete_claim("34! = 1"), Err(StepError::Overflow));
+    assert_eq!(
+        discrete_claim("(-1)! = 1"),
+        Err(StepError::UnsupportedDiscrete)
+    );
+    assert_eq!(
+        discrete_claim("C(n,1) = n"),
+        Err(StepError::UnsupportedDiscrete)
+    );
+    assert_eq!(discrete_claim("C(5) = 1"), Err(StepError::DiscreteForm));
+    // A second consecutive postfix `!` is double-factorial spelling, not an
+    // iterated factorial, so it stays grey under either reading. The
+    // parenthesised iteration above stays green.
+    for line in ["3!! = 6", "3!! = 3", "4!! = 8", "4!! = 24"] {
+        assert_eq!(discrete_claim(line), Err(StepError::DiscreteForm), "{line}");
+    }
+    // `0^0` is undefined here exactly as in the main checker.
+    for line in ["(0^0)! = 1", "C(0^0,0) = 1"] {
+        assert_eq!(discrete_claim(line), Err(StepError::Undefined), "{line}");
+    }
+    assert!(!is_discrete_claim("0^0 = 1"));
+}
+
+#[test]
+fn discrete_long_operator_chains_stay_grey_without_overflowing() {
+    // Each chain is far past the node cap. The parsers must refuse (grey)
+    // rather than build a tree deep enough to overflow the stack while
+    // evaluating or dropping it.
+    let logic = format!("{} ↔ p", "p ∧ ".repeat(200_000) + "p");
+    assert_eq!(discrete_claim(&logic), Err(StepError::DiscreteRange));
+    let sets = format!("{} = A", "A ∪ ".repeat(200_000) + "A");
+    assert_eq!(discrete_claim(&sets), Err(StepError::DiscreteRange));
+    let complements = format!("A{} = A", "'".repeat(200_000));
+    assert_eq!(discrete_claim(&complements), Err(StepError::DiscreteRange));
+    let counting = format!("{}! = 1", "1+".repeat(200_000) + "1");
+    assert_eq!(discrete_claim(&counting), Err(StepError::DiscreteRange));
+}
+
+#[test]
+fn discrete_long_polynomial_sides_stay_grey_without_overflowing() {
+    // Congruence and Big-O sides convert through the shared polynomial
+    // lane, whose conversion recurses per term. A side past the length
+    // bound is refused before conversion, in every profile.
+    let big_o = format!("{} ∈ O(x)", "x+".repeat(1_001) + "x");
+    assert_eq!(discrete_claim(&big_o), Err(StepError::DiscreteRange));
+    let congruence = format!("{} ≡ 0 (mod 2)", "x+".repeat(10_001) + "x");
+    assert_eq!(
+        discrete_claim(&congruence),
+        Err(StepError::DiscreteRange)
+    );
+    // A short side on the same lanes still judges.
+    assert_eq!(
+        discrete_claim("x+x ≡ 0 (mod 2)"),
+        Ok(DiscreteCheck::Right)
+    );
+    assert!(matches!(
+        discrete_claim("x+x+x ≡ 0 (mod 2)"),
+        Ok(DiscreteCheck::Wrong { .. })
+    ));
+}
+
+#[test]
+fn discrete_polynomial_sides_and_moduli_near_the_cap_on_a_small_stack() {
+    // The 128-character side bound keeps the recursive polynomial and
+    // rational-function conversions at about 64 written operators: a flat
+    // side spends two characters per operator, so 64 terms (127 chars)
+    // judge and 65 terms (129 chars) stay grey. Both conversions judge
+    // flat chains at 128 terms on this stack size, so the bound keeps
+    // clear headroom under the observed overflow. The modulus spends
+    // from the same bound. All of this runs on a 1 MiB stack.
+    fn on_small_stack<F: FnOnce() + Send + 'static>(run: F) {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(run)
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("small-stack thread panicked");
+    }
+    let big_o_add_under = format!("{} ∈ O(x)", "x+".repeat(63) + "x");
+    on_small_stack(move || {
+        assert_eq!(discrete_claim(&big_o_add_under), Ok(DiscreteCheck::Right));
+    });
+    let big_o_add_over = format!("{} ∈ O(x)", "x+".repeat(64) + "x");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&big_o_add_over),
+            Err(StepError::DiscreteRange)
+        );
+    });
+    // The review's aborting shape at the old bound: a 511-character,
+    // 256-term Big-O side.
+    let big_o_reported = format!("{} ∈ O(x)", "x+".repeat(255) + "x");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&big_o_reported),
+            Err(StepError::DiscreteRange)
+        );
+    });
+    let big_o_mul_under = format!("{} ∈ O(1)", "1*".repeat(63) + "1");
+    on_small_stack(move || {
+        assert_eq!(discrete_claim(&big_o_mul_under), Ok(DiscreteCheck::Right));
+    });
+    let big_o_mul_over = format!("{} ∈ O(x)", "x*".repeat(64) + "x");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&big_o_mul_over),
+            Err(StepError::DiscreteRange)
+        );
+    });
+    let cong_side_under = format!("{} ≡ 0 (mod 2)", "x+".repeat(63) + "x");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&cong_side_under),
+            Ok(DiscreteCheck::Right)
+        );
+    });
+    let cong_side_over = format!("{} ≡ 0 (mod 2)", "x+".repeat(64) + "x");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&cong_side_over),
+            Err(StepError::DiscreteRange)
+        );
+    });
+    let modulus_under = format!("x ≡ 0 (mod {})", "1+".repeat(63) + "1");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&modulus_under),
+            Ok(DiscreteCheck::Wrong {
+                evidence: DiscreteEvidence::Congruence {
+                    at: 1,
+                    modulus: 64,
+                    left: 1,
+                    right: 0,
+                },
+            })
+        );
+    });
+    let modulus_over = format!("x ≡ 0 (mod {})", "1+".repeat(64) + "1");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&modulus_over),
+            Err(StepError::DiscreteRange)
+        );
+    });
+    // The review's unbounded modulus: 1,000 additions reaching the shared
+    // parser would abort the process in debug and, at 50,000 additions
+    // in release; here it is refused by its own length first.
+    let modulus_huge = format!("x ≡ 0 (mod {})", "1+".repeat(1000) + "1");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&modulus_huge),
+            Err(StepError::DiscreteRange)
+        );
+    });
+}
+
+#[test]
+fn discrete_counting_chains_near_the_cap_on_a_small_stack() {
+    // Just-under-cap chains once aborted recursive evaluation in debug
+    // builds (400 additions). They now fold iteratively, and just-over-cap
+    // chains refuse at parse. Both run on a 1 MiB stack, the test-profile
+    // thread size that exposes the overflow.
+    fn on_small_stack<F: FnOnce() + Send + 'static>(run: F) {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(run)
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("small-stack thread panicked");
+    }
+    // The review's aborting shape: 400 additions under a factorial term.
+    // The sum is 401, so the exact verdict is red at values 401 and 1.
+    let under_add = format!("{}! = 1", "1+".repeat(400) + "1");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&under_add),
+            Ok(DiscreteCheck::Wrong {
+                evidence: DiscreteEvidence::Values {
+                    left: Rational::from_int(401),
+                    right: Rational::ONE,
+                },
+            })
+        );
+    });
+    let under_mul = format!("{}! = 1", "1*".repeat(400) + "1");
+    on_small_stack(move || {
+        assert_eq!(discrete_claim(&under_mul), Ok(DiscreteCheck::Right));
+    });
+    let over = format!("{}! = 1", "1+".repeat(600) + "1");
+    on_small_stack(move || {
+        assert_eq!(discrete_claim(&over), Err(StepError::DiscreteRange));
+    });
+    // The exact node-cap boundary: 512 terms judge, 513 stay grey.
+    let at_cap = format!("{}! = 1", "1+".repeat(511) + "1");
+    on_small_stack(move || {
+        assert_eq!(
+            discrete_claim(&at_cap),
+            Ok(DiscreteCheck::Wrong {
+                evidence: DiscreteEvidence::Values {
+                    left: Rational::from_int(512),
+                    right: Rational::ONE,
+                },
+            })
+        );
+    });
+    let past_cap = format!("{}! = 1", "1+".repeat(512) + "1");
+    on_small_stack(move || {
+        assert_eq!(discrete_claim(&past_cap), Err(StepError::DiscreteRange));
+    });
+}
+
+#[test]
+fn discrete_big_o_uses_exact_degree_comparison() {
+    for line in [
+        "3n^2+2n+1 ∈ O(n^2)",
+        "n ∈ O(n^2)",
+        "n^2 ∈ O(n^2)",
+        "5 ∈ O(1)",
+        "0 ∈ O(0)",
+        "3x^2+1 in O(x^2)",
+    ] {
+        assert_eq!(discrete_claim(line), Ok(DiscreteCheck::Right), "{line}");
+    }
+    assert_eq!(
+        discrete_claim("n^3 ∈ O(n^2)"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::BigO {
+                numerator_degree: 3,
+                denominator_degree: 2,
+            },
+        })
+    );
+    // Exponential terms, a zero bound for a nonzero term, and a bound in a
+    // different variable stay grey.
+    for line in ["2^n ∈ O(n^5)", "n ∈ O(0)", "n ∈ O(x^2)", "sqrt(n) ∈ O(n)"] {
+        assert_eq!(
+            discrete_claim(line),
+            Err(StepError::UnsupportedDiscrete),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn discrete_lines_never_steal_algebra_lines() {
+    for line in [
+        "x = 4",
+        "2x+6=14",
+        "1/2 + 1/4 = 3/4",
+        "lim_{x->1} (x^2-1)/(x-1) = 2",
+        "sum_{n=1}^5 n = 15",
+        "f(2) = 5",
+        "sin(x) = 1/2",
+        "P = 5",
+        "f'(x) = 2x",
+        "2^{x+1} = 8",
+        "x^{2} = 4",
+        "x^c = 5",
+        "A = (1,2)",
+        "\\frac{d}{dx}(x^2) = 2x",
+        "F'(x) = 2x",
+        "P'(x) = 3x^2",
+        "(x+1)' = 2x",
+        "P(A ∪ B) = 0.7",
+        "P(A ∪ B) = P(A) + P(B) - P(A ∩ B)",
+        "P(A') = 1 - P(A)",
+        "f({1,2}) = 3",
+        "3! != 7",
+        "3! != 6",
+        "P(X = 2) = binom(10, 2)*(1/2)^2*(1/2)^8",
+        "E[X] = 2binom(5,2)",
+        "\\frac{1}{2}=0.5",
+        "\\frac{x}{2}=1",
+        "\\frac{1}{x}=2",
+        "2 + \\frac{1}{2} = 1.5",
+        "\\binom{5}{2}=10",
+        "mean of [{}] = 1",
+        "E[X] = {}",
+    ] {
+        assert!(!is_discrete_claim(line), "{line}");
+    }
+    // The scoped set-claim entry path mirrors the same exclusions, so a
+    // reader line cannot be claimed as a set claim either.
+    for line in ["mean of [{}] = 1", "E[X] = {}", "\\frac{1}{2}=0.5"] {
+        assert!(!is_discrete_set_claim(line), "{line}");
+    }
+    assert!(is_discrete_set_claim("{1} = {1}"));
+    // An uppercase letter is a set name, not an element: `{A} = {A}` is a
+    // discrete claim the grammar refuses, so it stays grey.
+    assert!(is_discrete_claim("{A} = {A}"));
+    assert_eq!(discrete_claim("{A} = {A}"), Err(StepError::DiscreteForm));
+    // Complement spellings on set-shaped operands stay in this lane.
+    for line in ["A^c = B", "A^{c} = B", "{1}^{c} = {2,3}"] {
+        assert!(is_discrete_claim(line), "{line}");
+    }
+    // Discrete claims are not equations for hint purposes, like every
+    // other self-contained lane.
+    assert!(!is_equation("5! = 120"));
+    assert!(!is_equation("C(5,2) = 10"));
+    assert!(!is_equation("p ↔ p"));
+    assert!(is_equation("2x+6=14"));
+    for line in ["5! = 120", "p ↔ p", "A ∪ B = B ∪ A", "17 ≡ 5 (mod 6)"] {
+        assert!(is_discrete_claim(line), "{line}");
+        assert!(is_relation(line), "{line}");
+    }
+    // A discrete claim is self-contained: it neither supplies algebra
+    // context nor is judged by the algebra lane.
+    assert_eq!(check_step("5! = 120", "5! = 120"), Step::Right);
+    assert_eq!(check_step("2x+6=14", "5! = 120"), Step::Right);
+    assert_eq!(
+        check_step("5! = 120", "2x=8"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+    assert_eq!(check_step("2x+6=14", "2x=8"), Step::Right);
 }
