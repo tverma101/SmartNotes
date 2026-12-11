@@ -257,6 +257,7 @@ fn wrong_line(a: &mut App) {
         alive: true,
         script: None,
         completed: false,
+        formatted: false,
     });
     for y in [80.0, 180.0] {
         let points = vec![
