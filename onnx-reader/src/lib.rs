@@ -748,7 +748,13 @@ mod tests {
         app.new_note();
         let Screen::Note(i) = app.screen else { panic!("a note is open") };
         let n = &mut app.notes[i];
-        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false });
+        n.questions.push(Question {
+            frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 420.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+        });
         for (row, text) in ["2x+6=14", "2x=8", "x=4", "x=5"].iter().enumerate() {
             let y = 100.0 + row as f32 * 70.0;
             for (_, strokes) in smartnotes::hand::write(text, 40.0, y, 48.0, 7 + row as u32) {

@@ -169,7 +169,7 @@ mod tests {
 
     fn blank() -> Note {
         let mut n = Note::blank(7, "test", INK);
-        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false });
         n.items.push(stroke(40.0, 50.0));
         n
     }
@@ -234,7 +234,7 @@ mod tests {
     fn opening_another_note_drops_old_jobs() {
         let mut a = blank();
         let mut b = Note::blank(8, "other", INK);
-        b.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false });
+        b.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false });
         let mut s = Scheduler::new();
         s.set_pause(0.1);
         s.frame(Some(&a), 0.0);
