@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 pub const HEAD: f32 = 64.0;
 pub const HINT: f32 = 92.0;
 pub const PANEL: f32 = 220.0;
+/// The most pages one worksheet import may add. The shell reserves this many
+/// asset ids for a request and refuses larger sources instead of truncating.
+pub const MAX_IMPORT_PAGES: u64 = 1000;
 const MARGIN: f32 = 16.0;
 /// Windows at least this wide keep the drawer beside the notes.
 const ROOMY: f32 = 900.0;
@@ -181,6 +184,23 @@ pub(crate) struct WordHint {
     pub bottom: f32,
     pub x: f32,
     pub w: f32,
+}
+
+/// A file import the shell is fetching. It is bound to its destination and
+/// request id when it starts, so navigation or a late reply cannot retarget it.
+#[derive(Clone, Debug, PartialEq)]
+struct Import {
+    /// The first asset id, and the id the shell echoes back.
+    first: Id,
+    /// The note the pages belong to, or None for a new note.
+    note: Option<Id>,
+}
+
+/// A worksheet photo the shell is taking, bound to the note that asked for it.
+#[derive(Clone, Debug, PartialEq)]
+struct Scan {
+    id: Id,
+    note: Option<Id>,
 }
 
 /// A read-only explanation of one live handwritten line.
@@ -564,7 +584,9 @@ pub struct App {
     pub(crate) typing: Option<Typing>,
     pub(crate) toast: Option<(String, f64)>,
     /// The photo being taken of a worksheet page.
-    scanning: Option<Id>,
+    scanning: Option<Scan>,
+    /// PDF requests the shell is fetching, bound to their destination.
+    imports: Vec<Import>,
     hits: Vec<(Area, Hit)>,
     pub(crate) now: f64,
     pub(crate) camera: Camera,
@@ -666,6 +688,7 @@ impl App {
             typing: None,
             toast: None,
             scanning: None,
+            imports: Vec::new(),
             hits: Vec::new(),
             now: 0.0,
             camera: Camera { x: 0.0, y: 0.0, zoom: 1.0 },
@@ -1509,7 +1532,7 @@ impl App {
                 self.type_into(Field::Tags(i), t.join(" "));
             }
             Hit::LockNote(i) => self.lock_note(i),
-            Hit::ImportPdf => self.ask_pdf(),
+            Hit::ImportPdf => self.import_pdf(),
             Hit::Sure(s) => self.sure = Some(s),
             Hit::New if self.can.pdfs || self.can.camera => self.menu = Some(Menu::New),
             Hit::New | Hit::BlankNote => self.new_note(),
@@ -1799,7 +1822,7 @@ impl App {
                 let id = self.new_id();
                 self.asks.push(Ask::Camera(id));
             }
-            Hit::Pdf => self.ask_pdf(),
+            Hit::Pdf => self.import_pdf(),
             Hit::Scan => self.scan(),
             Hit::Export | Hit::Share | Hit::Print | Hit::SavePicture => self.export(i, h),
             Hit::Record => {
@@ -2263,20 +2286,29 @@ impl App {
     /// A picture the person chose is now in the notes folder.
     fn scan(&mut self) {
         let id = self.new_id();
-        self.scanning = Some(id);
+        let note = match self.screen {
+            Screen::Note(i) => Some(self.notes[i].id),
+            _ => None,
+        };
+        self.scanning = Some(Scan { id, note });
         self.asks.push(Ask::Camera(id));
     }
 
     pub fn picture_ready(&mut self, id: Id) {
-        if self.scanning == Some(id) {
-            // A photo of a worksheet becomes a page of its own.
-            self.scanning = None;
+        if self.scanning.as_ref().is_some_and(|s| s.id == id) {
+            // A photo of a worksheet becomes a page of its own, in the note
+            // that asked for it even if the writer has moved on.
+            let scan = self.scanning.take().expect("checked above");
             let Some(dir) = self.store.clone() else { return };
             let Some(b) = store::picture(&dir, id) else { return self.say("That photo won't open") };
             if store::save_picture(&dir, id, &store::on_page(&b)).is_err() {
                 return self.say("That photo won't open");
             }
-            return self.pdf_ready(id, 1, "");
+            if !self.commit_pages(scan.note, id, 1, "") {
+                store::discard_picture(&dir, id);
+                self.say("That note is gone");
+            }
+            return;
         }
         let Some((w, h)) = self.store.as_deref().and_then(|d| store::picture_size(d, id)) else { return };
         let [cx, cy] = self.camera.to_world(self.w / 2.0, self.h / 2.0);
@@ -2290,20 +2322,101 @@ impl App {
         self.select(vec![k]);
     }
 
-    /// A PDF's pages are now pictures `first..first + count`.
-    pub fn pdf_ready(&mut self, first: Id, count: u64, name: &str) {
-        if count == 0 {
+    /// Starts a PDF request. The destination is captured now, so navigating
+    /// or opening another note while the shell fetches cannot retarget it.
+    pub fn import_pdf(&mut self) {
+        self.menu = None;
+        let note = match self.screen {
+            Screen::Note(i) => Some(self.notes[i].id),
+            _ => None,
+        };
+        let first = self.new_id();
+        // Room for one picture per page. The shell answers `Ask::Pdf` with this
+        // id, so a reply carries both its request and its first asset.
+        self.shelf.next += MAX_IMPORT_PAGES;
+        self.imports.push(Import { first, note });
+        self.asks.push(Ask::Pdf(first));
+    }
+
+    /// A PDF request finished: `count` pages were staged at `first`, out of
+    /// `total` pages in the source. A partial or over-limit import changes
+    /// nothing and removes what was staged.
+    pub fn pdf_ready(&mut self, first: Id, count: u64, total: u64, name: &str) {
+        let Some(at) = self.imports.iter().position(|i| i.first == first) else { return };
+        let import = self.imports.remove(at);
+        let total = total.max(count);
+        if total > MAX_IMPORT_PAGES {
+            self.discard(first, count);
+            return self.say(&format!("That PDF has {total} pages; the limit is {MAX_IMPORT_PAGES}."));
+        }
+        if count == 0 || count != total {
+            self.discard(first, count);
+            let message = if total == 0 {
+                "That PDF won't open".to_string()
+            } else {
+                format!("Nothing imported: only {count} of {total} pages could be read.")
+            };
+            return self.say(&message);
+        }
+        let Some(dir) = self.store.clone() else {
             return self.say("That PDF won't open");
+        };
+        if (0..count).any(|k| store::picture_size(&dir, first + k).is_none()) {
+            self.discard(first, count);
+            return self.say("Nothing imported: a page couldn't be read.");
         }
-        if self.note().is_none() {
-            self.new_note();
+        if !self.commit_pages(import.note, first, count, name) {
+            self.discard(first, count);
+            self.say("That PDF's note is gone.");
         }
-        let Screen::Note(i) = self.screen else { return };
+    }
+
+    /// The picker was cancelled. Nothing changes, and any staged pages go.
+    pub fn pdf_cancelled(&mut self, first: Id) {
+        let Some(at) = self.imports.iter().position(|i| i.first == first) else { return };
+        self.imports.remove(at);
+        self.discard(first, MAX_IMPORT_PAGES);
+    }
+
+    /// Pages the shell already staged for a fixture. The destination is the
+    /// note that is open now.
+    pub fn pages_ready(&mut self, first: Id, count: u64, name: &str) {
+        if count == 0 {
+            return self.say("That picture won't open");
+        }
+        let note = match self.screen {
+            Screen::Note(i) => Some(self.notes[i].id),
+            _ => None,
+        };
+        if !self.commit_pages(note, first, count, name) {
+            self.say("That note is gone");
+        }
+    }
+
+    fn discard(&self, first: Id, count: u64) {
+        let Some(dir) = &self.store else { return };
+        for k in 0..count.min(MAX_IMPORT_PAGES) {
+            store::discard_picture(dir, first + k);
+        }
+    }
+
+    /// Appends staged pages to `note`, or to a new note, as one undo step.
+    fn commit_pages(&mut self, note: Option<Id>, first: Id, count: u64, name: &str) -> bool {
+        let i = match note {
+            Some(id) => match self.notes.iter().position(|n| n.id == id && n.trashed.is_none()) {
+                Some(i) => i,
+                None => return false,
+            },
+            None => {
+                self.new_note();
+                let Screen::Note(i) = self.screen else { return false };
+                i
+            }
+        };
         // Still called what it was called when it was made.
         let fresh = { let n = &self.notes[i].name; n.starts_with("Untitled") || n.starts_with(&store::date(self.notes[i].made)) };
-        let n = &mut self.notes[i];
-        let blank = n.live_items().next().is_none() && n.alive().next().is_none() && n.pages.iter().all(|p| p.back.is_none());
-        let order: Vec<Option<usize>> = (0..n.pages.len()).map(Some).chain(vec![None; count as usize]).collect();
+        let blank = { let n = &self.notes[i]; n.live_items().next().is_none() && n.alive().next().is_none() && n.pages.iter().all(|p| p.back.is_none()) };
+        let order: Vec<Option<usize>> = (0..self.notes[i].pages.len()).map(Some).chain(vec![None; count as usize]).collect();
         self.aid = Aid::default();
         let n = &mut self.notes[i];
         n.arrange(&order[if blank { n.pages.len() } else { 0 }..]);
@@ -2316,13 +2429,19 @@ impl App {
         }
         // Part of the same undo step as the pages.
         let found = if self.shelf.prefs.find { self.box_questions(i, from) } else { 0 };
-        self.ink_changed();
-        self.go_page(from);
+        if self.screen == Screen::Note(i) {
+            self.ink_changed();
+            self.go_page(from);
+        } else {
+            self.notes[i].edited = store::now();
+            self.touch(i);
+        }
         match found {
             0 => {}
             1 => self.say("Boxed 1 question"),
             k => self.say(&format!("Boxed {k} questions")),
         }
+        true
     }
 
     /// The picture behind a page or in a note.
@@ -2342,7 +2461,7 @@ impl App {
             let found = crate::find::questions(&b, k == from);
             made += self.notes[i].box_found(k, &found);
         }
-        if made > 0 {
+        if made > 0 && self.screen == Screen::Note(i) {
             self.focus = None;
         }
         made
@@ -2351,16 +2470,8 @@ impl App {
     /// Another app handed over a PDF. It comes in as a new worksheet; the
     /// shell answers the `Ask::Pdf` with that file rather than asking.
     pub fn worksheet_in(&mut self) {
-        self.menu = None;
         self.go_home();
-        self.ask_pdf();
-    }
-
-    fn ask_pdf(&mut self) {
-        let id = self.new_id();
-        // Room for one picture per page.
-        self.shelf.next += 1000;
-        self.asks.push(Ask::Pdf(id));
+        self.import_pdf();
     }
 
     /// A backup is now unpacked.
@@ -2677,6 +2788,11 @@ impl App {
     /// The visible live feedback, for tests and accessibility.
     pub fn shown_live_tip(&self) -> Option<&str> {
         self.live_tip.as_ref().map(|t| t.message.as_str())
+    }
+
+    /// The short notice the app is showing, for tests and accessibility.
+    pub fn shown_toast(&self) -> Option<&str> {
+        self.toast.as_ref().map(|t| t.0.as_str())
     }
 
     pub fn live_tip_answer(&self) -> Option<&str> {

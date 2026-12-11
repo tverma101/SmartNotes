@@ -407,6 +407,11 @@ pub fn picture(dir: &Path, id: Id) -> Option<Bitmap> {
     Some(Bitmap { w: info.width, h: info.height, rgba })
 }
 
+/// Removes a staged picture that never became part of a note.
+pub fn discard_picture(dir: &Path, id: Id) {
+    let _ = fs::remove_file(asset(dir, id));
+}
+
 /// Keeps a picture as asset `id`.
 pub fn save_picture(dir: &Path, id: Id, b: &Bitmap) -> io::Result<()> {
     let mut bytes = Vec::new();

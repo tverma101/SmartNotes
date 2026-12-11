@@ -64,12 +64,18 @@ final class Files {
 
     static void pdf(Context c, Uri from, long first) {
         int n = 0;
+        int total = -1;
         try (ParcelFileDescriptor f = c.getContentResolver().openFileDescriptor(from, "r");
                 PdfRenderer pdf = new PdfRenderer(f)) {
             c.getMainExecutor().execute(() -> toast(c, "Opening PDF"));
-            java.nio.file.Files.write(new File(c.getFilesDir(), "name.txt").toPath(), title(c, from).getBytes("UTF-8"));
+            total = pdf.getPageCount();
+            if (total > MOST_PAGES) {
+                Pad.donePages(Pad.PDF, first, 0, total);
+                return;
+            }
+            java.nio.file.Files.write(new File(c.getFilesDir(), "name-" + first + ".txt").toPath(), title(c, from).getBytes("UTF-8"));
             Bitmap b = Bitmap.createBitmap(PAGE_W, PAGE_H, Bitmap.Config.ARGB_8888);
-            int pages = Math.min(pdf.getPageCount(), MOST_PAGES);
+            int pages = total;
             for (int i = 0; i < pages; i++) {
                 try (PdfRenderer.Page p = pdf.openPage(i)) {
                     b.eraseColor(Color.WHITE);
@@ -83,9 +89,9 @@ final class Files {
                 n++;
             }
         } catch (IOException | RuntimeException e) {
-            // Keep the pages that worked. With none, the app says so.
+            // Rust discards a partial import; with none, it says the file won't open.
         }
-        Pad.done(Pad.PDF, first, n);
+        Pad.donePages(Pad.PDF, first, n, total);
     }
 
     static void export(Context c, Uri to) {

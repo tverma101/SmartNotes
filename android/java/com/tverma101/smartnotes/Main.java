@@ -326,7 +326,10 @@ public final class Main extends Activity {
             return;
         }
         Uri from = data == null ? null : data.getData();
-        if (result != RESULT_OK || from == null) return;
+        if (result != RESULT_OK || from == null) {
+            if (what == Pad.PDF) Pad.cancelled(Pad.PDF, id);
+            return;
+        }
         new Thread(() -> {
             if (what == Pad.PICTURE) Files.picture(this, from, id);
             if (what == Pad.PDF) Files.pdf(this, from, id);

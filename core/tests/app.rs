@@ -3,7 +3,7 @@ use smartnotes::check::LineState;
 use smartnotes::math::{Counterexample, Rational};
 use smartnotes::model::{page_at, Body, Nib, State};
 use smartnotes::shapes::Shape;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 struct Desk {
     app: App,
@@ -86,6 +86,28 @@ fn folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("smartnotes-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+}
+
+fn pdf_ask(app: &App) -> u64 {
+    match app.asks.last() {
+        Some(Ask::Pdf(id)) => *id,
+        ask => panic!("expected a PDF request, got {ask:?}"),
+    }
+}
+
+fn camera_ask(app: &App) -> u64 {
+    match app.asks.last() {
+        Some(Ask::Camera(id)) => *id,
+        ask => panic!("expected a camera request, got {ask:?}"),
+    }
+}
+
+fn stage_page(dir: &Path, id: u64, text: &str) {
+    let sheet = smartnotes::print::page(
+        &[smartnotes::print::print(65., 200., 24., text), smartnotes::print::print(65., 300., 24., "2. Next question")],
+        &[],
+    );
+    smartnotes::store::save_picture(dir, id, &sheet).unwrap();
 }
 
 // ---- writing ----
@@ -645,16 +667,170 @@ fn a_note_always_has_a_page() {
 #[test]
 fn a_pdf_takes_over_a_blank_note_but_not_a_used_one() {
     let mut d = Desk::new();
-    d.app.pdf_ready(500, 3, "Homework");
+    d.app.pages_ready(500, 3, "Homework");
     let n = d.app.note().unwrap();
     assert_eq!((n.pages.len(), n.name.as_str()), (3, "Homework"));
     assert_eq!(n.pages[2].back, Some(502));
-    d.app.pdf_ready(900, 2, "More");
+    d.app.pages_ready(900, 2, "More");
     let n = d.app.note().unwrap();
     assert_eq!((n.pages.len(), n.pages[3].back), (5, Some(900)));
 }
 
 // ---- library ----
+
+#[test]
+fn a_pdf_import_stays_with_the_note_it_started_in() {
+    let dir = folder("import-bound");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let first = d.app.note().unwrap().id;
+    d.app.import_pdf();
+    let id = pdf_ask(&d.app);
+    stage_page(&dir, id, "1. Solve x + 2 = 3");
+    d.app.new_note();
+    let other = d.app.note().unwrap().id;
+    d.app.pdf_ready(id, 1, 1, "Algebra sheet");
+    let a = d.app.notes.iter().find(|n| n.id == first).expect("the first note");
+    assert_eq!(a.name, "Algebra sheet", "the importing note is named");
+    assert_eq!(a.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![Some(id)]);
+    assert_eq!(a.alive().count(), 2, "the printed questions are boxed");
+    let b = d.app.notes.iter().find(|n| n.id == other).expect("the second note");
+    assert_eq!(b.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![None], "the open note is untouched");
+    assert!(
+        matches!(d.app.screen, Screen::Note(i) if d.app.notes[i].id == other),
+        "a late import does not pull the writer back"
+    );
+    // One undo takes back the page and its box together.
+    let at = d.app.notes.iter().position(|n| n.id == first).unwrap();
+    d.app.open(at);
+    d.app.undo();
+    let a = d.app.note().unwrap();
+    assert_eq!(a.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![None]);
+    assert_eq!(a.alive().count(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn overlapping_pdf_imports_keep_their_own_notes_and_names() {
+    let dir = folder("import-overlap");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let first_note = d.app.note().unwrap().id;
+    d.app.import_pdf();
+    let first = pdf_ask(&d.app);
+    stage_page(&dir, first, "1. First sheet");
+    d.app.new_note();
+    let second_note = d.app.note().unwrap().id;
+    d.app.import_pdf();
+    let second = pdf_ask(&d.app);
+    stage_page(&dir, second, "1. Second sheet");
+    // The later request finishes first; neither may borrow the other's name.
+    d.app.pdf_ready(second, 1, 1, "Second sheet");
+    d.app.pdf_ready(first, 1, 1, "First sheet");
+    let one = d.app.notes.iter().find(|n| n.id == first_note).unwrap();
+    let two = d.app.notes.iter().find(|n| n.id == second_note).unwrap();
+    assert_eq!((one.name.as_str(), one.pages[0].back), ("First sheet", Some(first)));
+    assert_eq!((two.name.as_str(), two.pages[0].back), ("Second sheet", Some(second)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_shared_pdf_does_not_land_in_the_note_open_when_it_finishes() {
+    let dir = folder("import-share");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let first = d.app.note().unwrap().id;
+    d.app.worksheet_in();
+    let id = pdf_ask(&d.app);
+    stage_page(&dir, id, "1. Shared sheet");
+    let at = d.app.notes.iter().position(|n| n.id == first).unwrap();
+    d.app.open(at);
+    d.app.pdf_ready(id, 1, 1, "Shared sheet");
+    let a = d.app.notes.iter().find(|n| n.id == first).unwrap();
+    assert_eq!(a.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![None], "the open note is not the destination");
+    let imported = d.app.notes.iter().find(|n| n.name == "Shared sheet").expect("a new worksheet note");
+    assert_eq!(imported.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![Some(id)]);
+    assert_eq!(imported.alive().count(), 2, "the shared questions are boxed");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_worksheet_photo_stays_with_the_note_that_took_it() {
+    let dir = folder("scan-bound");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    d.app.tap(Hit::Scan);
+    let first = d.app.note().unwrap().id;
+    let id = camera_ask(&d.app);
+    stage_page(&dir, id, "1. Photographed sheet");
+    d.app.new_note();
+    let other = d.app.note().unwrap().id;
+    d.app.picture_ready(id);
+    let a = d.app.notes.iter().find(|n| n.id == first).expect("the first note");
+    assert_eq!(a.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![Some(id)]);
+    assert_eq!(a.alive().count(), 2, "the photographed questions are boxed");
+    let b = d.app.notes.iter().find(|n| n.id == other).expect("the second note");
+    assert_eq!(b.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![None], "the open note is untouched");
+    assert!(matches!(d.app.screen, Screen::Note(i) if d.app.notes[i].id == other));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_cancelled_or_late_pdf_changes_nothing() {
+    let dir = folder("import-cancel");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    d.app.import_pdf();
+    let id = pdf_ask(&d.app);
+    stage_page(&dir, id, "1. Cancel me");
+    d.app.pdf_cancelled(id);
+    assert_eq!(d.app.note().unwrap().pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![None]);
+    assert!(!smartnotes::store::asset(&dir, id).exists(), "staged pages are cleaned");
+    // A callback that arrives after cancellation is late, not a new import.
+    d.app.pdf_ready(id, 1, 1, "Late sheet");
+    assert_eq!(d.app.note().unwrap().pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![None]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn partial_over_limit_and_missing_page_imports_change_nothing() {
+    let dir = folder("import-atomic");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let note = d.app.note().unwrap().id;
+    let unchanged = |d: &Desk| {
+        let n = d.app.notes.iter().find(|n| n.id == note).unwrap();
+        (n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), n.alive().count())
+    };
+    let before = unchanged(&d);
+
+    d.app.import_pdf();
+    let short = pdf_ask(&d.app);
+    stage_page(&dir, short, "1. First page");
+    stage_page(&dir, short + 1, "2. Second page");
+    d.app.pdf_ready(short, 2, 3, "Broken sheet");
+    assert_eq!(unchanged(&d), before, "a partial import changes nothing");
+    assert!(!smartnotes::store::asset(&dir, short).exists() && !smartnotes::store::asset(&dir, short + 1).exists());
+    assert!(d.app.shown_toast().unwrap().contains("2 of 3"));
+
+    d.app.import_pdf();
+    let huge = pdf_ask(&d.app);
+    stage_page(&dir, huge, "1. Capped page");
+    stage_page(&dir, huge + 1, "2. Capped page");
+    d.app.pdf_ready(huge, 2, smartnotes::app::MAX_IMPORT_PAGES + 1, "Huge sheet");
+    assert_eq!(unchanged(&d), before, "an over-limit import changes nothing");
+    assert!(!smartnotes::store::asset(&dir, huge).exists() && !smartnotes::store::asset(&dir, huge + 1).exists());
+    assert!(d.app.shown_toast().unwrap().contains("limit is 1000"));
+
+    d.app.import_pdf();
+    let missing = pdf_ask(&d.app);
+    stage_page(&dir, missing, "1. Only page");
+    d.app.pdf_ready(missing, 2, 2, "Missing sheet");
+    assert_eq!(unchanged(&d), before, "a missing page changes nothing");
+    assert!(!smartnotes::store::asset(&dir, missing).exists());
+    assert!(d.app.shown_toast().unwrap().contains("couldn't be read"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
 
 #[test]
 fn notes_go_in_folders_and_search_finds_typed_words() {
@@ -1351,7 +1527,7 @@ fn the_worksheet_finder_boxes_a_short_card() {
 fn a_worksheet_comes_in_with_its_questions_boxed_as_one_step() {
     use smartnotes::demo::BUILT_IN;
     let mut d = Desk::new();
-    d.app.pdf_ready(BUILT_IN, 2, "Algebra sheet");
+    d.app.pages_ready(BUILT_IN, 2, "Algebra sheet");
     let n = d.app.note().unwrap();
     assert_eq!((n.pages.len(), n.alive().count()), (2, 9));
     assert_eq!(n.name, "Algebra sheet");
@@ -1373,7 +1549,7 @@ fn a_worksheet_comes_in_with_its_questions_boxed_as_one_step() {
 fn boxes_can_be_left_off_a_new_worksheet() {
     let mut d = Desk::new();
     d.app.tap(Hit::Set(smartnotes::settings::Set::Find));
-    d.app.pdf_ready(smartnotes::demo::BUILT_IN, 2, "");
+    d.app.pages_ready(smartnotes::demo::BUILT_IN, 2, "");
     assert_eq!(d.app.note().unwrap().alive().count(), 0);
     // Asked for, they come.
     d.app.tap(Hit::FindQuestions);
@@ -1400,7 +1576,7 @@ fn writing_on_a_worksheet_never_moves_the_print() {
 fn a_worksheet_stroke_grows_its_card_or_stays_unassigned() {
     use smartnotes::demo::BUILT_IN;
     let mut d = Desk::new();
-    d.app.pdf_ready(BUILT_IN, 1, "Tight sheet");
+    d.app.pages_ready(BUILT_IN, 1, "Tight sheet");
     d.wait(1.0);
     let i = match d.app.screen {
         Screen::Note(i) => i,
@@ -1508,7 +1684,7 @@ fn ink_past_the_bottom_of_a_worksheet_gets_a_blank_page() {
     let dir = folder("worksheet-overflow");
     let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| {
         a.new_note();
-        a.pdf_ready(BUILT_IN, 1, "Overflow worksheet");
+        a.pages_ready(BUILT_IN, 1, "Overflow worksheet");
     });
     let i = match d.app.screen {
         Screen::Note(i) => i,
@@ -1564,7 +1740,7 @@ fn the_dense_worksheet_cards_import_grow_and_reopen() {
     smartnotes::store::save_picture(&dir, 1000, &sheet).unwrap();
     let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| {
         a.new_note();
-        a.pdf_ready(1000, 1, "Dense worksheet");
+        a.pages_ready(1000, 1, "Dense worksheet");
     });
     d.wait(0.5);
     assert!(matches!(d.app.screen, Screen::Note(_)), "a worksheet note is open");
