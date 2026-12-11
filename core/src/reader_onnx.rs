@@ -19,6 +19,7 @@ pub const VOCAB: usize = 710;
 pub const BOS: i64 = 0;
 pub const PAD: i64 = 1;
 pub const EOS: i64 = 2;
+pub const UNK: i64 = 3;
 pub const MAX_TOKENS: usize = 128;
 const MAX_REPEAT: usize = 16;
 /// Raw minimum-token-probability bound for a readable line. The bundle was
@@ -54,6 +55,18 @@ pub const ENCODER_FILE: &str = "encoder_int8.onnx";
 pub const DECODER_FILE: &str = "decoder_step_int8.onnx";
 pub const TOKENIZER_FILE: &str = "tokenizer.json";
 pub const CONFIG_FILE: &str = "config.json";
+pub const CALIBRATION_FILE: &str = "tablet-reading-calibration.json";
+/// Compiled pin for the one supported calibration file. A bundle that
+/// carries a calibration file must match this digest and list it in its
+/// manifest; a modified file refuses to load. Bundles without the file
+/// fall back to [`READABLE_BOUND`].
+pub const CALIBRATION_SHA256: &str = "cc33ddf19fa4d1aec38b0123fc0e3e5e90c09298d3420160f386ea400f14c005";
+/// Hard floor for any file-supplied confidence gate. The pinned
+/// calibration file's own threshold equals [`READABLE_BOUND`], so this
+/// floor never weakens the genuine calibration; it only stops a crafted
+/// file from lowering the gate toward zero. Calibration may tighten the
+/// gate past the floor, never loosen it below the compiled bound.
+pub const CALIBRATION_FLOOR: f64 = READABLE_BOUND;
 
 /// The bundle digest: SHA-256 over `name:sha256\n` lines in name order.
 pub fn bundle_digest() -> String {
@@ -110,6 +123,15 @@ impl Bundle {
                 return Err(BundleError::BadManifest);
             }
         }
+        let calib_path = dir.join(CALIBRATION_FILE);
+        let calib_sha = if calib_path.is_file() {
+            let bytes = std::fs::read(&calib_path).map_err(|_| BundleError::Io)?;
+            Some(sha256_hex(&bytes))
+        } else {
+            None
+        };
+        let manifest_calib = files.get(CALIBRATION_FILE).and_then(|f| f.get("sha256")).and_then(|s| s.as_str());
+        calibration_coverage(calib_sha.as_deref(), manifest_calib)?;
         let config_text = std::fs::read_to_string(dir.join(CONFIG_FILE)).map_err(|_| BundleError::Io)?;
         let config: serde_json::Value = serde_json::from_str(&config_text).map_err(|_| BundleError::BadConfig)?;
         let dec = config.get("decoder").ok_or(BundleError::BadConfig)?;
@@ -134,6 +156,19 @@ impl Bundle {
     }
 }
 
+/// Calibration coverage for a bundle directory. No calibration file and
+/// no manifest entry is the legacy bundle shape and uses the compiled
+/// bound. A carried file must match the compiled pin and be listed in
+/// the manifest at that same pin; anything else refuses to load.
+fn calibration_coverage(file_sha: Option<&str>, manifest_sha: Option<&str>) -> Result<(), BundleError> {
+    match (file_sha, manifest_sha) {
+        (None, None) => Ok(()),
+        (Some(sha), Some(listed)) if sha == CALIBRATION_SHA256 && listed == CALIBRATION_SHA256 => Ok(()),
+        (Some(sha), _) if sha != CALIBRATION_SHA256 => Err(BundleError::Mismatch(CALIBRATION_FILE)),
+        _ => Err(BundleError::BadManifest),
+    }
+}
+
 fn parse_tokenizer(text: &str) -> Option<Vec<String>> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     let vocab = value.get("model")?.get("vocab")?.as_object()?;
@@ -152,7 +187,7 @@ fn parse_tokenizer(text: &str) -> Option<Vec<String>> {
         || table[BOS as usize] != "<s>"
         || table[PAD as usize] != "<pad>"
         || table[EOS as usize] != "</s>"
-        || table[3] != "<unk>"
+        || table[UNK as usize] != "<unk>"
     {
         return None;
     }
@@ -190,6 +225,13 @@ pub enum Why {
     LowConfidence,
     UnverifiedCalibration,
     BadInput,
+    /// An unknown, out-of-vocabulary or special token (anything other
+    /// than the final EOS) was emitted. Its probability still counts,
+    /// but the line stays grey regardless of confidence.
+    UnknownToken,
+    /// The caller cancelled the decode between steps because the ink
+    /// changed; the partial decode is discarded.
+    Cancelled,
 }
 
 /// One symbol of the transcript whose probability fell below the bound.
@@ -246,11 +288,19 @@ impl Calibration {
     }
 
     pub fn verified_for(&self, bundle: &Bundle) -> bool {
-        let needle = format!("checkpoint=sha256-{}", &bundle.digest[..16]);
+        // The recognizer must name this bundle as one whole
+        // '|'-separated field, never as a substring of a longer string:
+        // the truncated digest alone is public, so a substring check
+        // would let any crafted file borrow this bundle's identity.
+        // The full-digest field is accepted for future calibration
+        // files. The file digest pin in `Bundle::load` binds the exact
+        // recognizer bytes for bundled files.
+        let short = format!("checkpoint=sha256-{}", &bundle.digest[..16]);
+        let full = format!("checkpoint=sha256-{}", bundle.digest);
         self.threshold.is_finite()
             && self.threshold > 0.0
             && self.threshold <= 1.0
-            && self.recognizer.contains(&needle)
+            && self.recognizer.split('|').any(|field| field == short || field == full)
     }
 }
 
@@ -273,6 +323,9 @@ pub struct OnnxReader<S: StepSession> {
     /// Supplied only when a shell found a calibration file. A supplied but
     /// unverified calibration refuses every line rather than being ignored.
     pub calibration: Option<Calibration>,
+    /// Polled between decode steps; set by the shell when newer ink
+    /// makes the in-flight batch stale. `None` never cancels.
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Reused preprocessing buffers, grown once and kept across lines.
     plane: Vec<f32>,
     pixels: Vec<f32>,
@@ -280,13 +333,22 @@ pub struct OnnxReader<S: StepSession> {
 
 impl<S: StepSession> OnnxReader<S> {
     pub fn new(bundle: Bundle, session: S) -> OnnxReader<S> {
-        OnnxReader { bundle, session, calibration: None, plane: Vec::new(), pixels: Vec::new() }
+        OnnxReader { bundle, session, calibration: None, cancel: None, plane: Vec::new(), pixels: Vec::new() }
+    }
+
+    /// Installs the cancellation flag the decode loop polls between
+    /// steps. Shells share one flag per worker, set it when new ink
+    /// arrives, and clear it before starting each fresh batch.
+    pub fn set_cancel(&mut self, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.cancel = Some(cancel);
     }
 
     fn bound(&self) -> Result<f64, Why> {
         match &self.calibration {
             None => Ok(READABLE_BOUND),
-            Some(c) if c.verified_for(&self.bundle) => Ok(c.threshold),
+            // Defense in depth behind the digest pin: even a verified
+            // file can never lower the gate below the compiled floor.
+            Some(c) if c.verified_for(&self.bundle) => Ok(c.threshold.max(CALIBRATION_FLOOR)),
             Some(_) => Err(Why::UnverifiedCalibration),
         }
     }
@@ -311,14 +373,20 @@ impl<S: StepSession> OnnxReader<S> {
         if cross.len() != CROSS_LEN {
             return Detailed::refused(Why::Session);
         }
-        let mut out = decode(&mut self.session, &cross);
-        if out.why == Some(Why::Session) {
+        let mut out = decode(&mut self.session, &cross, self.cancel.as_deref());
+        if matches!(out.why, Some(Why::Session | Why::Cancelled)) {
             return out;
         }
         let (text, spans) = detokenize(&out.token_ids, &out.probs, &self.bundle.id_to_token);
         out.text = Some(text.clone());
         out.min_prob = content_prob(&out.token_ids, &out.probs, &self.bundle.id_to_token);
         out.calibrated = out.min_prob.and_then(calibrated);
+        // Fail closed on any emitted token the transcript cannot name:
+        // an unknown glyph must never vanish and leave a shortened
+        // line to be checked as if complete.
+        if out.why.is_none() && has_unknown_token(&out.token_ids, &self.bundle.id_to_token) {
+            out.why = Some(Why::UnknownToken);
+        }
         if text.trim().is_empty() {
             if out.why.is_none() {
                 out.why = Some(Why::EmptyText);
@@ -364,7 +432,10 @@ impl<S: StepSession> LineReader for OnnxReader<S> {
 
 /// Greedy step decoding. The chosen token's softmax probability is exact
 /// binary64 arithmetic over the f32 logits, matching the reference decoder.
-fn decode<S: StepSession>(session: &mut S, cross: &[f32]) -> Detailed {
+/// The final EOS token and its probability are recorded like every other
+/// step, so an unsure stop gates the line exactly as an unsure glyph does.
+/// `cancel`, when present, is polled before each step.
+fn decode<S: StepSession>(session: &mut S, cross: &[f32], cancel: Option<&std::sync::atomic::AtomicBool>) -> Detailed {
     let mut out = Detailed {
         text: None,
         token_ids: Vec::new(),
@@ -380,6 +451,10 @@ fn decode<S: StepSession>(session: &mut S, cross: &[f32]) -> Detailed {
     let mut run = 0usize;
     let mut reached_eos = false;
     for pos in 0..MAX_TOKENS {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            out.why = Some(Why::Cancelled);
+            return out;
+        }
         let mask_len = pos + 2;
         let mut mask = vec![0.0f32; mask_len];
         mask[0] = -1.0e9;
@@ -409,8 +484,16 @@ fn decode<S: StepSession>(session: &mut S, cross: &[f32]) -> Detailed {
         let sum: f64 = logits.iter().map(|v| (*v as f64 - peak).exp()).sum();
         let prob = if sum > 0.0 && sum.is_finite() { (1.0 / sum).clamp(0.0, 1.0) } else { 0.0 };
         if best as i64 == EOS {
+            out.token_ids.push(EOS as i32);
+            out.probs.push(prob);
             reached_eos = true;
             break;
+        }
+        if best as i64 == BOS || best as i64 == PAD || best as i64 == UNK {
+            out.token_ids.push(best as i32);
+            out.probs.push(prob);
+            out.why = Some(Why::UnknownToken);
+            return out;
         }
         let id = best as i32;
         if id == prev {
@@ -435,19 +518,13 @@ fn decode<S: StepSession>(session: &mut S, cross: &[f32]) -> Detailed {
     out
 }
 
-/// Content tokens are the emitted ids detokenization keeps. Their minimum
-/// probability is the line confidence evidence; special ids never count.
-fn content_prob(ids: &[i32], probs: &[f64], table: &[String]) -> Option<f64> {
+/// Every emitted token counts toward the line confidence, including
+/// the final EOS stop and any unknown or special token. Nothing is
+/// dropped silently: an unknown emission still refuses the line
+/// through [`Why::UnknownToken`], and its probability is in the minimum.
+fn content_prob(ids: &[i32], probs: &[f64], _table: &[String]) -> Option<f64> {
     let mut min: Option<f64> = None;
-    for (id, prob) in ids.iter().zip(probs) {
-        let id = *id;
-        if id == BOS as i32 || id == PAD as i32 || id == EOS as i32 {
-            continue;
-        }
-        let token = table.get(id as usize).map(String::as_str).unwrap_or("");
-        if token.is_empty() || matches!(token, "<s>" | "<pad>" | "</s>" | "<unk>") {
-            continue;
-        }
+    for prob in probs.iter().take(ids.len()) {
         if !prob.is_finite() || !(0.0..=1.0).contains(prob) {
             return None;
         }
@@ -456,9 +533,33 @@ fn content_prob(ids: &[i32], probs: &[f64], table: &[String]) -> Option<f64> {
     min
 }
 
+/// True when any emitted id is not a nameable content token. The final
+/// EOS stop is the one allowed special id, and only in last position.
+fn has_unknown_token(ids: &[i32], table: &[String]) -> bool {
+    for (at, id) in ids.iter().enumerate() {
+        let id = *id;
+        if id == EOS as i32 {
+            if at + 1 != ids.len() {
+                return true;
+            }
+            continue;
+        }
+        if id == BOS as i32 || id == PAD as i32 || id == UNK as i32 {
+            return true;
+        }
+        let Some(token) = table.get(id as usize).map(String::as_str) else { return true };
+        if token.is_empty() || matches!(token, "<s>" | "<pad>" | "</s>" | "<unk>") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detokenizes emitted ids and returns each kept token's byte span in the
 /// text, so low-confidence symbols can be named. A control word followed by
-/// a letter gains one separating space outside every token span.
+/// a letter gains one separating space outside every token span. Special
+/// ids add no characters here; the caller refuses such lines outright, so
+/// this text never reaches the checker when a special id was emitted.
 fn detokenize(ids: &[i32], probs: &[f64], table: &[String]) -> (String, Vec<(Span, f64)>) {
     fn is_control(word: &str) -> bool {
         word.len() > 1 && word.starts_with('\\') && word[1..].chars().all(|c| c.is_alphabetic())
@@ -771,6 +872,8 @@ mod tests {
         at: usize,
         fail: bool,
         cycle: bool,
+        cancel_at: Option<i64>,
+        cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     }
 
     fn logits_for(id: i32, prob: f64) -> Vec<f32> {
@@ -804,6 +907,11 @@ mod tests {
             assert_eq!(cross.len(), CROSS_LEN);
             if self.fail {
                 return None;
+            }
+            if self.cancel_at == Some(pos) {
+                if let Some(flag) = &self.cancel_flag {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             let idx = if self.cycle {
                 self.at % self.script.len()
@@ -847,7 +955,7 @@ mod tests {
     }
 
     fn reader(script: Vec<(i32, f64)>) -> OnnxReader<Fake> {
-        OnnxReader::new(bundle(), Fake { script, at: 0, fail: false, cycle: false })
+        OnnxReader::new(bundle(), Fake { script, at: 0, fail: false, cycle: false, cancel_at: None, cancel_flag: None })
     }
 
     #[test]
@@ -915,7 +1023,7 @@ mod tests {
     fn degenerate_no_eos_and_session_failure_stay_grey() {
         let mut r = reader(vec![(678, 0.99)]);
         assert_eq!(r.read_detailed(&ink_input()).why, Some(Why::Degenerate));
-        let mut cyc = OnnxReader::new(bundle(), Fake { script: vec![(17, 0.99), (18, 0.99)], at: 0, fail: false, cycle: true });
+        let mut cyc = OnnxReader::new(bundle(), Fake { script: vec![(17, 0.99), (18, 0.99)], at: 0, fail: false, cycle: true, cancel_at: None, cancel_flag: None });
         assert_eq!(cyc.read_detailed(&ink_input()).why, Some(Why::NoEos));
         let mut bad = reader(vec![(18, 0.99), (2, 0.99)]);
         bad.session.fail = true;
@@ -944,13 +1052,97 @@ mod tests {
     }
 
     #[test]
+    fn unknown_and_special_emissions_stay_grey() {
+        // Review repro: every probability confident, yet the unknown
+        // glyph must refuse the line instead of vanishing from it.
+        let mut r = reader(vec![(18, 0.99), (3, 0.99), (29, 0.99), (24, 0.99), (2, 0.99)]);
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, Some(Why::UnknownToken), "{d:?}");
+        assert!(d.min_prob.unwrap() > 0.98, "unk probability counts: {d:?}");
+        assert_eq!(d.read().confidence, Confidence::Unsure);
+        assert!(crate::reader::transcript(&d.read(), TextFormat::Latex).is_none());
+        for special in [BOS as i32, PAD as i32] {
+            let mut r = reader(vec![(18, 0.99), (special, 0.99), (2, 0.99)]);
+            assert_eq!(r.read_detailed(&ink_input()).why, Some(Why::UnknownToken));
+        }
+        // The unknown token's own probability is the line minimum.
+        let mut r = reader(vec![(18, 0.99), (3, 0.5), (2, 0.99)]);
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, Some(Why::UnknownToken));
+        assert!(d.min_prob.unwrap() < 0.6, "{d:?}");
+    }
+
+    #[test]
+    fn unsure_stop_and_max_steps_stay_grey() {
+        let mut r = reader(vec![(18, 0.99), (678, 0.99), (2, 0.05)]);
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, Some(Why::LowConfidence), "{d:?}");
+        assert!(d.min_prob.unwrap() < 0.1, "EOS probability gates: {d:?}");
+        assert_eq!(d.read().confidence, Confidence::Unsure);
+        let mut cyc = OnnxReader::new(bundle(), Fake { script: vec![(17, 0.99), (18, 0.99)], at: 0, fail: false, cycle: true, cancel_at: None, cancel_flag: None });
+        assert_eq!(cyc.read_detailed(&ink_input()).why, Some(Why::NoEos));
+        assert_eq!(cyc.session.at, MAX_TOKENS, "the cap stops the decode");
+    }
+
+    #[test]
+    fn calibration_floor_and_exact_recognizer_hold() {
+        let exact = format!("checkpoint=sha256-{}|state=ready", &bundle_digest()[..16]);
+        // Review repro: a crafted threshold must not lower the gate.
+        let mut r = reader(vec![(18, 0.5), (2, 0.99)]);
+        r.calibration = Some(Calibration { threshold: 0.01, recognizer: exact.clone() });
+        assert_eq!(r.read_detailed(&ink_input()).why, Some(Why::LowConfidence));
+        // Above the compiled floor the clamped gate still passes.
+        let mut r = reader(vec![(18, 0.95), (2, 0.99)]);
+        r.calibration = Some(Calibration { threshold: 0.01, recognizer: exact.clone() });
+        assert_eq!(r.read_detailed(&ink_input()).why, None);
+        // A substring borrow of the digest is not an identity.
+        let borrowed = format!("anything checkpoint=sha256-{} x", &bundle_digest()[..16]);
+        let mut r = reader(vec![(18, 0.99), (2, 0.99)]);
+        r.calibration = Some(Calibration { threshold: 0.9, recognizer: borrowed });
+        assert_eq!(r.read_detailed(&ink_input()).why, Some(Why::UnverifiedCalibration));
+        assert!(!Calibration { threshold: 0.9, recognizer: format!("x checkpoint=sha256-{}", &bundle_digest()[..16]) }.verified_for(&bundle()));
+        assert!(Calibration { threshold: 0.9, recognizer: format!("checkpoint=sha256-{}", bundle_digest()) }.verified_for(&bundle()));
+    }
+
+    #[test]
+    fn calibration_coverage_requires_pin_and_manifest_entry() {
+        let zeros = "0000000000000000000000000000000000000000000000000000000000000000";
+        assert_eq!(calibration_coverage(None, None), Ok(()));
+        assert_eq!(calibration_coverage(Some(CALIBRATION_SHA256), Some(CALIBRATION_SHA256)), Ok(()));
+        assert_eq!(calibration_coverage(Some(zeros), Some(CALIBRATION_SHA256)), Err(BundleError::Mismatch(CALIBRATION_FILE)));
+        assert_eq!(calibration_coverage(Some(CALIBRATION_SHA256), None), Err(BundleError::BadManifest));
+        assert_eq!(calibration_coverage(Some(CALIBRATION_SHA256), Some(zeros)), Err(BundleError::BadManifest));
+        assert_eq!(calibration_coverage(None, Some(CALIBRATION_SHA256)), Err(BundleError::BadManifest));
+    }
+
+    #[test]
+    fn cancellation_between_steps_discards_the_decode() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut r = reader(vec![(18, 0.99), (678, 0.99), (29, 0.99), (24, 0.99), (2, 0.99)]);
+        r.session.cancel_at = Some(1);
+        r.session.cancel_flag = Some(flag.clone());
+        r.set_cancel(flag);
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, Some(Why::Cancelled), "{d:?}");
+        assert_eq!(r.session.at, 2, "poll before step 2 stops the decode");
+        assert_eq!(d.read().confidence, Confidence::Unsure);
+        let preset = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut r = reader(vec![(18, 0.99), (2, 0.99)]);
+        r.set_cancel(preset);
+        assert_eq!(r.read_detailed(&ink_input()).why, Some(Why::Cancelled));
+        assert_eq!(r.session.at, 0, "no step runs on a stale batch");
+    }
+
+    #[test]
     fn detokenize_spaces_after_control_words_and_maps_infin() {
         let (text, spans) = detokenize(&[279, 678], &[0.9, 0.8], &table());
         assert_eq!(text, "\\frac x");
         assert_eq!(spans.len(), 2);
         let (text, _) = detokenize(&[317], &[0.9], &table());
         assert_eq!(text, "\\infty");
-        assert_eq!(content_prob(&[3, 18], &[0.1, 0.7], &table()), Some(0.7));
+        // An unknown token counts toward confidence; it is never dropped.
+        assert_eq!(content_prob(&[3, 18], &[0.1, 0.7], &table()), Some(0.1));
+        assert_eq!(content_prob(&[18, 2], &[0.7, 0.2], &table()), Some(0.2));
     }
 
     #[test]
