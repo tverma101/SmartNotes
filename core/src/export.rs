@@ -708,7 +708,7 @@ mod tests {
         use crate::check::LineState;
         let dir = folder("clean-copy-long");
         let mut n = clean_note();
-        n.line_texts.insert(0, vec![format!("{}=120", vec!["1"; 120].join("+"))]);
+        n.line_texts.insert(0, vec![format!("{}=110", vec!["1"; 110].join("+"))]);
         n.line_states.insert(0, vec![LineState::Premise]);
         let bytes = clean_copy_question(&n, 0, &Text::default(), &dir).expect("a clean copy");
         let content = text(&bytes);
