@@ -754,10 +754,17 @@ fn half_power_equations_use_principal_square_roots() {
         check_step("x^(1/3)=2", "x=8"),
         Step::Unsupported(StepError::Parse(ParseError::NonIntegerPower))
     ));
+    // The radical derivative lane reads a half power as a square root, so
+    // the principal-root derivative is exact on its open domain `x > 0`.
     assert_eq!(
         derivative_claim("d/dx (x^(1/2)) = 1/(2sqrt(x))"),
-        Err(StepError::UnsupportedDerivative)
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::Unlisted
+        })
     );
+    // A missing factor of 2 is never green. No exact witness is found
+    // for it, so it stays grey rather than red.
+    assert!(!derivative_claim("d/dx (x^(1/2)) = 1/sqrt(x)").is_ok_and(|c| c.holds()));
 }
 
 #[test]
