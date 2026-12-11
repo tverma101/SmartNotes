@@ -59,6 +59,18 @@ pub fn is_equation(input: &str) -> bool {
     })
 }
 
+/// Whether a line is a bounded trig equation with its own finite interval.
+/// Like a limit or derivative claim it is a self-contained exercise, and it
+/// must not be judged as an algebra step.
+pub fn is_bounded_trig_equation(input: &str) -> bool {
+    trig_solutions::looks_like_equation(input)
+}
+
+/// Whether a line can be the solution set of the bounded equation above it.
+pub fn is_bounded_trig_solution(input: &str) -> bool {
+    trig_solutions::looks_like_solution(input)
+}
+
 /// Whether a line belongs to the self-contained trig lane. Malformed trig
 /// lines still count when they have an equality; they must be refused by this
 /// lane rather than fall through to algebra.
@@ -115,6 +127,17 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             Ok(DerivativeCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::derivative(evidence),
             },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A bounded trig equation and its claimed finite solution set are one
+    // lane. They are recognized before the trig value/identity lane so the
+    // same line is never judged twice.
+    if trig_solutions::looks_like_equation(previous)
+        || trig_solutions::looks_like_equation(current)
+    {
+        return match trig_solutions::check(previous, current) {
+            Ok(step) => step,
             Err(error) => Step::Unsupported(error),
         };
     }

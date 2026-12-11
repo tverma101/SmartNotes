@@ -755,6 +755,122 @@ fn wrong_trig_derivatives_report_exact_angle_evidence() {
 }
 
 #[test]
+fn typed_bounded_trig_solution_sets_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "sin(x) = 1/2 for 0 <= x <= 2pi\n\
+         x = pi/6 or x = 5pi/6\n\
+         Tangent:\n\
+         tan(x) = 1 for 0 <= x < 2pi\n\
+         x = pi/4\n\
+         x = pi/4 or x = 5pi/4\n\
+         Cosine:\n\
+         cos(x) = 1/2 for 0 <= x <= 2pi\n\
+         x = pi/3\n\
+         x = pi/3 or x = 5pi/3",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert_eq!(
+        states[0],
+        Some(LineState::Premise),
+        "the bounded equation starts its own chain: {states:?}"
+    );
+    assert_eq!(
+        states[1],
+        Some(LineState::Proven),
+        "the complete sine family is proven: {states:?}"
+    );
+    assert_eq!(states[2], None, "prose breaks the chain: {states:?}");
+    assert_eq!(
+        states[3],
+        Some(LineState::Premise),
+        "the tangent equation starts its own chain: {states:?}"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[4] else {
+        panic!("a missing tangent period must be red: {states:?}");
+    };
+    let Some(TrigEvidence::Solutions {
+        missing: Some(at), ..
+    }) = counterexample.trig_evidence()
+    else {
+        panic!("the tangent evidence names the missing angle: {counterexample:?}");
+    };
+    assert_eq!(at.turns(), Rational::new(5, 4).unwrap());
+    assert_eq!(
+        states[5],
+        Some(LineState::Recovered),
+        "the corrected tangent family recovers: {states:?}"
+    );
+    assert_eq!(states[6], None, "prose breaks the chain: {states:?}");
+    assert_eq!(
+        states[7],
+        Some(LineState::Premise),
+        "the cosine equation starts its own chain: {states:?}"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[8] else {
+        panic!("a missing cosine quadrant must be red: {states:?}");
+    };
+    let Some(TrigEvidence::Solutions {
+        missing: Some(at), ..
+    }) = counterexample.trig_evidence()
+    else {
+        panic!("the cosine evidence names the missing angle: {counterexample:?}");
+    };
+    assert_eq!(at.turns(), Rational::new(5, 3).unwrap());
+    assert_eq!(
+        states[9],
+        Some(LineState::Recovered),
+        "the corrected cosine family recovers: {states:?}"
+    );
+}
+
+#[test]
+fn a_grey_trig_line_before_a_bounded_equation_does_not_hide_its_solution_set() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "sin(pi/4) = 0.707\n\
+         sin(x) = 1/2 for 0 <= x <= 2pi\n\
+         x = pi/6\n\
+         x = pi/6 or x = 5pi/6",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert!(
+        matches!(states[0], Some(LineState::Unsupported(_))),
+        "the approximation stays grey: {states:?}"
+    );
+    assert_eq!(
+        states[1],
+        Some(LineState::Premise),
+        "the bounded equation is its own premise despite the grey line: {states:?}"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[2] else {
+        panic!("a missing quadrant must be red: {states:?}");
+    };
+    let Some(TrigEvidence::Solutions {
+        missing: Some(at), ..
+    }) = counterexample.trig_evidence()
+    else {
+        panic!("the evidence names the missing angle: {counterexample:?}");
+    };
+    assert_eq!(at.turns(), Rational::new(5, 6).unwrap());
+    assert_eq!(
+        states[3],
+        Some(LineState::Recovered),
+        "the complete set recovers inside its own exercise: {states:?}"
+    );
+}
+
+#[test]
 fn typed_trig_values_and_identities_are_checked_exactly() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
@@ -867,7 +983,10 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
          x = 3 or x = -1\n\
          Interval absolute:\n\
          |x| = x\n\
-         x >= 0",
+         x >= 0\n\
+         Bounded trig:\n\
+         sin(x) = 1/2 for 0 <= x <= 2pi\n\
+         x = pi/6 or x = 5pi/6",
     );
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(2.0);
@@ -956,6 +1075,17 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
         Some(LineState::Proven),
         "the identity branch reconciles as an exact half-line: {states:?}"
     );
+    assert_eq!(states[21], None, "prose breaks the chain: {states:?}");
+    assert_eq!(
+        states[22],
+        Some(LineState::Premise),
+        "the bounded trig equation starts its own chain: {states:?}"
+    );
+    assert_eq!(
+        states[23],
+        Some(LineState::Proven),
+        "the complete bounded trig solution set is proven: {states:?}"
+    );
     assert!(
         !matches!(states[0], Some(LineState::Wrong { .. }))
             && !matches!(states[1], Some(LineState::Wrong { .. }))
@@ -971,7 +1101,9 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
             && !matches!(states[16], Some(LineState::Wrong { .. }))
             && !matches!(states[17], Some(LineState::Wrong { .. }))
             && !matches!(states[19], Some(LineState::Wrong { .. }))
-            && !matches!(states[20], Some(LineState::Wrong { .. })),
+            && !matches!(states[20], Some(LineState::Wrong { .. }))
+            && !matches!(states[22], Some(LineState::Wrong { .. }))
+            && !matches!(states[23], Some(LineState::Wrong { .. })),
         "one lane's claim must not turn another lane red: {states:?}"
     );
 }
@@ -2935,7 +3067,9 @@ fn a_live_unsupported_line_explains_why_it_is_grey() {
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Question));
     tap_live_line(&mut d, 0, 2);
     assert!(
-        d.app.shown_live_tip().unwrap().contains("trigonometric equations are not solved"),
+        d.app.shown_live_tip()
+            .unwrap()
+            .contains("needs an explicit finite interval"),
         "a trig equation explains its grey lane"
     );
     assert_eq!(d.app.note().unwrap().lines(0)[2].state, State::Unread);

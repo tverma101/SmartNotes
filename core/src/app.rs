@@ -2785,6 +2785,11 @@ impl App {
                 ),
                 _ => format!("the written domains differ at x = {}", at.display()),
             },
+            TrigEvidence::Solutions { missing, extra } => match (missing, extra) {
+                (Some(at), _) => format!("x = {} is a solution, but it is missing", at.display()),
+                (None, Some(at)) => format!("x = {} is not a solution", at.display()),
+                _ => "the solution sets differ".to_string(),
+            },
         };
         let witness = |c: &crate::math::Counterexample| {
             if let Some(evidence) = c.unit_evidence() {
@@ -2905,8 +2910,8 @@ impl App {
                     crate::math::StepError::DerivativeVariable => "Grey: derivatives here use x only.",
                     crate::math::StepError::UnsupportedDerivative => "Grey: this derivative is outside the checker's exact polynomial, rational, exponential and logarithmic forms.",
                     crate::math::StepError::TrigForm => "Grey: the trigonometric claim is incomplete.",
-                    crate::math::StepError::UnsupportedTrig => "Grey: this trigonometric form is outside the checker's exact values and bounded identities.",
-                    crate::math::StepError::TrigEquation => "Grey: trigonometric equations are not solved here; write an exact value or an identity.",
+                    crate::math::StepError::UnsupportedTrig => "Grey: this trigonometric form is outside the checker's exact values, bounded identities and bounded solution sets.",
+                    crate::math::StepError::TrigEquation => "Grey: a trigonometric equation needs an explicit finite interval, as in `sin(x) = 1/2 for 0 <= x <= 2pi`.",
                     crate::math::StepError::UnprovenTrig => "Grey: the trigonometric identity has no exact special-angle witness.",
                     crate::math::StepError::UnprovenTrigDomain => "Grey: the two sides' written domains cannot be proven the same.",
                     crate::math::StepError::UnprovenExpLog => "Grey: this exponential or logarithmic derivative has no exact witness.",
@@ -2934,6 +2939,9 @@ impl App {
                 let trig_identity = counterexample
                     .trig_evidence()
                     .is_some_and(TrigEvidence::is_identity);
+                let trig_solutions = counterexample
+                    .trig_evidence()
+                    .is_some_and(TrigEvidence::is_solutions);
                 let base = if limit_claim {
                     format!(
                         "Not the limit: {}.{}",
@@ -2946,6 +2954,8 @@ impl App {
                     format!("Not a correct unit conversion: {}.", witness(&counterexample))
                 } else if trig_identity {
                     format!("Not identical: {}.", witness(&counterexample))
+                } else if trig_solutions {
+                    format!("Not the same solution set: {}.", witness(&counterexample))
                 } else if trig_claim {
                     format!("Not the trigonometric value: {}.", witness(&counterexample))
                 } else if counterexample.is_identity() {

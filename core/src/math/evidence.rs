@@ -128,6 +128,13 @@ pub enum TrigEvidence {
         left: Option<Algebraic>,
         right: Option<Algebraic>,
     },
+    /// A bounded trig equation's exact solution set differs. At least one
+    /// special angle is missing from the claim or present when it should not
+    /// be.
+    Solutions {
+        missing: Option<TrigAngle>,
+        extra: Option<TrigAngle>,
+    },
 }
 
 impl TrigEvidence {
@@ -136,6 +143,10 @@ impl TrigEvidence {
             self,
             TrigEvidence::Identity { .. } | TrigEvidence::Domain { .. }
         )
+    }
+
+    pub fn is_solutions(&self) -> bool {
+        matches!(self, TrigEvidence::Solutions { .. })
     }
 }
 
