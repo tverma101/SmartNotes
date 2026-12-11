@@ -6,9 +6,9 @@
 //! instead. Nothing here draws or writes a hint.
 
 use crate::math::{
-    check_step, derivative_claim, is_derivative, is_limit, is_trig_claim, limit_claim, trig_claim,
-    Continuity, Counterexample, DerivativeCheck, DerivativeDomain, LimitValue, Step, StepError,
-    TrigCheck, TrigProof,
+    check_step, derivative_claim, is_derivative, is_limit, is_trig_claim, is_unit_claim,
+    limit_claim, trig_claim, unit_claim, Continuity, Counterexample, DerivativeCheck,
+    DerivativeDomain, LimitValue, Step, StepError, TrigCheck, TrigProof, UnitCheck,
 };
 
 /// One line's state in a derivation. Unsupported and carried lines never
@@ -34,6 +34,9 @@ pub enum LineState {
     Derivative { domain: DerivativeDomain },
     /// A self-contained trig value or identity was proven exactly.
     Trig { proof: TrigProof },
+    /// A self-contained unit conversion or dimensional arithmetic claim was
+    /// proven in exact base units.
+    Unit,
     /// The line could not be read or proven. It breaks the chain.
     Unsupported(StepError),
 }
@@ -52,6 +55,18 @@ pub fn check(lines: &[&str]) -> Derivation {
     let mut root: Option<usize> = None;
     let mut broken = false;
     for (i, line) in lines.iter().enumerate() {
+        // A unit claim is a self-contained exercise. It is judged on its own
+        // and neither supplies nor breaks algebra context.
+        if is_unit_claim(line) {
+            match unit_claim(line) {
+                Ok(UnitCheck::Right) => states.push(LineState::Unit),
+                Ok(UnitCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                    counterexample: Counterexample::unit(evidence),
+                }),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
         // A limit claim is an exercise in itself, not a step from the line
         // above. It is judged even when it is the first line, and it neither
         // supplies nor breaks context for an algebra derivation.
@@ -294,6 +309,30 @@ mod tests {
             vec![
                 LineState::Premise,
                 LineState::Unsupported(StepError::TrigEquation),
+                LineState::Proven,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lone_unit_claim_is_checked_and_does_not_supply_context() {
+        assert_eq!(check(&["100 cm = 1 m"]).lines, vec![LineState::Unit]);
+        assert!(matches!(
+            check(&["100 cm = 2 m"]).lines.as_slice(),
+            [LineState::Wrong { .. }]
+        ));
+        assert_eq!(
+            check(&["2x+6=14", "1 m = 1 s", "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Wrong {
+                    counterexample: Counterexample::unit(
+                        crate::math::UnitEvidence::Dimensions {
+                            actual: "1 m".into(),
+                            claimed: "1 s".into(),
+                        }
+                    )
+                },
                 LineState::Proven,
             ]
         );

@@ -11,9 +11,9 @@ is the facade: it owns the public API and lets sibling modules share exact
 types without reaching into each other's files. `exact.rs` holds rationals,
 expression values and special angles; `parser.rs` is the one grammar every
 lane shares; `algebra.rs` holds polynomials, rational functions, solution sets
-and identity/equation comparison; `inequality.rs`, `trig.rs`, `limit.rs` and
-`derivative.rs` are the lane rules; `relation.rs` parses a written relation
-into an equation or inequality; `evidence.rs` holds the reported reasons;
+and identity/equation comparison;`inequality.rs`, `trig.rs`, `limit.rs`, `derivative.rs` and `units.rs` are
+the lane rules; `relation.rs` parses a written relation into an equation or
+inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
 gets its own module and a routing arm, not another block in an existing lane.
@@ -52,6 +52,26 @@ multiple variables outside a small linear system, non-integer powers, division
 by zero, malformed input, or math outside the current slice. It stays grey. The
 app does not substitute a floating-point approximation, a model guess, or a
 cloud service for a proof. No floating-point value is ever evidence.
+
+Exact unit checking covers a small metric allowlist: `m`, `cm`, `mm`, `km`,
+`s`, `min`, `h`, `g`, `kg`, `L` and `mL`. Unit powers and compound units are
+written with `^`, `*` and `/`, so `m^2`, `cm^3`, `km/h`, `m/s` and `kg/m^3` are
+read as exact products of the allowlisted units. Every quantity is reduced to
+exact base units (`m`, `kg`, `s`) with a rational coefficient; no unit value is
+a float. `100 cm = 1 m`, `1 m^2 = 10000 cm^2`, `1 L = 1000 cm^3`,
+`36 km/h = 10 m/s`, `2 m * 3 m = 6 m^2` and `10 m / 2 s = 5 m/s` are green.
+Exact decimals are rationals (`3.6 = 18/5`), never rounded measurements.
+
+Addition and subtraction require equal dimensions. A mismatch between
+understood quantities is red with both exact sides, as in `1 m = 1 s` or
+`1 m + 1 s = 2 m`; a wrong coefficient in a conversion is also red. A unit
+claim is self-contained, like a limit or trig claim: it neither supplies nor
+breaks algebra context. Unknown or ambiguous units, non-integer unit powers,
+affine conversions such as `°C`/`°F`, named givens, drawings and bare unit
+expressions stay grey. Write a space between a number and its unit: `2m = 10`
+is ambiguous with `2*m = 10`, and `1 m = 1` could be a variable equation, so
+both stay grey instead of becoming a false dimensional mismatch. `m = 2` is
+likewise not classified as a unit claim.
 
 Exact equation checking covers one variable. It compares capped real
 polynomial and rational solution sets, including written exclusions that

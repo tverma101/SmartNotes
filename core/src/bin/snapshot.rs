@@ -644,6 +644,19 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("units", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "100 cm = 1 m\n\
+             1 m^2 = 10000 cm^2\n\
+             1 L = 1000 cm^3\n\
+             1 m = 1 s\n\
+             1 m = 1 furlong"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("trig", 2.0, |a| {
             a.new_note();
             a.frame(0.5);

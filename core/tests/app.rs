@@ -813,6 +813,8 @@ fn a_page_mixes_derivative_identity_limit_and_trig_lanes_without_conflicts() {
          d/dx (tan(x)) = sec(x)^2\n\
          d/dx (2^x) = 2^x ln(2)\n\
          d/dx (ln(x)) = 2/x\n\
+         100 cm = 1 m\n\
+         1 m = 1 s\n\
          sin(pi/6) = sqrt(3)/2\n\
          d/dx (x^2) = 3x",
     );
@@ -854,15 +856,25 @@ fn a_page_mixes_derivative_identity_limit_and_trig_lanes_without_conflicts() {
         matches!(states[6], Some(LineState::Wrong { .. })),
         "the logarithmic derivative has exact rational evidence: {states:?}"
     );
-    assert!(matches!(states[7], Some(LineState::Wrong { .. })), "{states:?}");
-    assert!(matches!(states[8], Some(LineState::Wrong { .. })), "{states:?}");
+    assert_eq!(
+        states[7],
+        Some(LineState::Unit),
+        "the exact unit conversion is judged by its own lane: {states:?}"
+    );
+    assert!(
+        matches!(states[8], Some(LineState::Wrong { .. })),
+        "the dimension mismatch is red: {states:?}"
+    );
+    assert!(matches!(states[9], Some(LineState::Wrong { .. })), "{states:?}");
+    assert!(matches!(states[10], Some(LineState::Wrong { .. })), "{states:?}");
     assert!(
         !matches!(states[0], Some(LineState::Wrong { .. }))
             && !matches!(states[1], Some(LineState::Wrong { .. }))
             && !matches!(states[2], Some(LineState::Wrong { .. }))
             && !matches!(states[3], Some(LineState::Wrong { .. }))
             && !matches!(states[4], Some(LineState::Wrong { .. }))
-            && !matches!(states[5], Some(LineState::Wrong { .. })),
+            && !matches!(states[5], Some(LineState::Wrong { .. }))
+            && !matches!(states[7], Some(LineState::Wrong { .. })),
         "one lane's claim must not turn another lane red: {states:?}"
     );
 }

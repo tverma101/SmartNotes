@@ -2787,6 +2787,19 @@ impl App {
             },
         };
         let witness = |c: &crate::math::Counterexample| {
+            if let Some(evidence) = c.unit_evidence() {
+                return match evidence {
+                    crate::math::UnitEvidence::Values { actual, claimed } => {
+                        format!("the left side is {actual}, not {claimed}")
+                    }
+                    crate::math::UnitEvidence::Dimensions { actual, claimed } => {
+                        format!("the left side is {actual}, but the right side is {claimed}")
+                    }
+                    crate::math::UnitEvidence::Expression { left, right } => {
+                        format!("the expression cannot add {left} and {right}")
+                    }
+                };
+            }
             if let Some(evidence) = c.trig_evidence() {
                 return trig_witness(evidence);
             }
@@ -2872,6 +2885,7 @@ impl App {
                     None,
                 ),
             },
+            LineState::Unit => ("The unit conversion is exact.".into(), None),
             LineState::Unsupported(e) => {
                 let text = match e {
                     crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
@@ -2896,6 +2910,8 @@ impl App {
                     crate::math::StepError::UnprovenTrigDomain => "Grey: the two sides' written domains cannot be proven the same.",
                     crate::math::StepError::UnprovenExpLog => "Grey: this exponential or logarithmic derivative has no exact witness.",
                     crate::math::StepError::UnprovenExpLogDomain => "Grey: the claimed side's written domain cannot be proven to cover the original function.",
+                    crate::math::StepError::UnitForm => "Grey: the unit notation is incomplete or uses an unsupported power.",
+                    crate::math::StepError::UnsupportedUnit => "Grey: that unit is outside the exact metric allowlist.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)
@@ -2905,6 +2921,7 @@ impl App {
                 let limit_claim = counterexample.limit_pair().is_some();
                 let derivative_claim = counterexample.derivative_evidence().is_some();
                 let trig_claim = counterexample.trig_evidence().is_some();
+                let unit_claim = counterexample.unit_evidence().is_some();
                 let trig_identity = counterexample
                     .trig_evidence()
                     .is_some_and(TrigEvidence::is_identity);
@@ -2916,6 +2933,8 @@ impl App {
                     )
                 } else if derivative_claim {
                     format!("Not the derivative: {}.", witness(&counterexample))
+                } else if unit_claim {
+                    format!("Not a correct unit conversion: {}.", witness(&counterexample))
                 } else if trig_identity {
                     format!("Not identical: {}.", witness(&counterexample))
                 } else if trig_claim {
@@ -2927,7 +2946,7 @@ impl App {
                 } else {
                     format!("Not the same solutions: {}.", witness(&counterexample))
                 };
-                let identity = counterexample.is_identity() || trig_claim;
+                let identity = counterexample.is_identity() || trig_claim || unit_claim;
                 let states = n.line_states.get(&q);
                 let texts = n.line_texts.get(&q);
                 let previous = (0..l)
@@ -2936,7 +2955,7 @@ impl App {
                     .and_then(|k| texts.and_then(|t| t.get(k)))
                     .map(String::as_str);
                 let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-                let found = if numeric || identity || limit_claim || derivative_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current.and_then(|c| repair.apply(c));
@@ -3054,7 +3073,8 @@ impl App {
             | LineState::Recovered
             | LineState::Limit { .. }
             | LineState::Derivative { .. }
-            | LineState::Trig { .. } => LiveMark::Check,
+            | LineState::Trig { .. }
+            | LineState::Unit => LiveMark::Check,
             LineState::Wrong { .. } => LiveMark::Cross,
             LineState::Carried { .. } => LiveMark::Link,
             LineState::Unsupported(_) => LiveMark::Question,

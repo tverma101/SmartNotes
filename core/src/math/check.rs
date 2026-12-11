@@ -6,7 +6,7 @@ pub fn is_relation(input: &str) -> bool {
     if is_limit(input) || is_derivative(input) {
         return true;
     }
-    if is_trig_claim(input) {
+    if is_trig_claim(input) || is_unit_claim(input) {
         return true;
     }
     if crate::system::shaped(input) {
@@ -45,6 +45,7 @@ pub fn is_equation(input: &str) -> bool {
     if is_limit(input)
         || is_derivative(input)
         || is_trig_claim(input)
+        || is_unit_claim(input)
         || crate::system::shaped(input)
     {
         return false;
@@ -72,6 +73,20 @@ pub fn is_trig_claim(input: &str) -> bool {
 /// `previous` is context, not proof that it is correct; a Right result says
 /// nothing about the first line of a derivation on its own.
 pub fn check_step(previous: &str, current: &str) -> Step {
+    // A unit claim is self-contained too. The previous line only refuses a
+    // line that mixes units with another lane, so no line is judged twice.
+    if is_unit_claim(previous) || is_unit_claim(current) {
+        if !is_unit_claim(current) {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match unit_claim(current) {
+            Ok(UnitCheck::Right) => Step::Right,
+            Ok(UnitCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::unit(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
     // A limit claim is self-contained: it asserts an exact value, not a step
     // from the previous line. The previous line is only used to refuse a line
     // that mixes a limit with algebra, so two lanes never judge one line.

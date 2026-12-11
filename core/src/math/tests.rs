@@ -1674,6 +1674,64 @@ fn exponential_and_logarithmic_derivatives_are_exact_or_refused() {
 }
 
 #[test]
+fn exact_unit_conversions_are_checked_and_unsupported_units_stay_grey() {
+    let right = |line: &str| {
+        assert_eq!(unit_claim(line), Ok(UnitCheck::Right), "{line}");
+    };
+    right("100 cm = 1 m");
+    right("1 m = 100 cm");
+    right("1 m^2 = 10000 cm^2");
+    right("1 L = 1000 cm^3");
+    right("1 mL = 1 cm^3");
+    right("1 m^3 = 1000 L");
+    right("1 kg = 1000 g");
+    right("1 h = 60 min");
+    right("1 min = 60 s");
+    right("36 km/h = 10 m/s");
+    right("1 m/s = 3.6 km/h");
+    right("2 m + 3 m = 5 m");
+    right("2 m * 3 m = 6 m^2");
+    right("10 m / 2 s = 5 m/s");
+    right("1 m - 100 cm = 0 m");
+
+    assert!(matches!(
+        unit_claim("100 cm = 2 m"),
+        Ok(UnitCheck::Wrong { .. })
+    ));
+    assert!(matches!(
+        unit_claim("1 m = 1 s"),
+        Ok(UnitCheck::Wrong { .. })
+    ));
+    assert!(matches!(
+        unit_claim("1 m + 1 s = 2 m"),
+        Ok(UnitCheck::Wrong { .. })
+    ));
+    assert_eq!(unit_claim("1 m = 1"), Err(StepError::UnitForm));
+    assert_eq!(unit_claim("2m = 10"), Err(StepError::UnitForm));
+
+    assert_eq!(
+        unit_claim("1 m = 1 furlong"),
+        Err(StepError::UnsupportedUnit)
+    );
+    assert_eq!(
+        unit_claim("1 m^2.5 = 1 m^2"),
+        Err(StepError::UnitForm)
+    );
+    assert_eq!(
+        unit_claim("0 °C = 32 °F"),
+        Err(StepError::UnitForm)
+    );
+    assert!(is_unit_claim("100 cm = 1 m"));
+    assert!(!is_unit_claim("1 m = 1"));
+    assert!(!is_unit_claim("m = 2"));
+    assert!(!is_unit_claim("x = 2 m"));
+    assert!(!is_unit_claim("2m = 10"));
+    assert!(!is_unit_claim("1m = 1s"));
+    assert!(!is_unit_claim("2x = 10"));
+    assert!(!is_unit_claim("2^x = 8"));
+}
+
+#[test]
 fn unsupported_polynomials_fail_closed() {
     assert_eq!(canonical("1/x"), Err(CanonError::DivisorHasVariable));
     assert_eq!(
