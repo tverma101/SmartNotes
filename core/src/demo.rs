@@ -32,7 +32,7 @@ fn strokes(text: &str, x: f32, y: f32, line: usize, wrong_at: Option<usize>) -> 
 }
 
 fn count(text: &str) -> usize {
-    strokes(text, 0.0, 0.0, 0, None).len()
+    crate::hand::stroke_count(text)
 }
 
 struct Draft(Note);

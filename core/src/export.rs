@@ -380,7 +380,7 @@ enum CleanMark {
 fn clean_mark(state: &crate::check::LineState) -> Option<CleanMark> {
     use crate::check::LineState::*;
     Some(match state {
-        Proven | Recovered | Given | Unit | Application | Probability | Stats | Integral { .. } | Definite | Improper { .. } | Area | Series { .. } | Limit { .. } | Derivative { .. } | Trig { .. } => CleanMark::Right,
+        Proven | Recovered | Given | Unit | Application | Probability | Stats | Discrete | Integral { .. } | Definite | Improper { .. } | Area | Series { .. } | Limit { .. } | Derivative { .. } | Trig { .. } => CleanMark::Right,
         Wrong { .. } | Carried { .. } => CleanMark::Wrong,
         Unsupported(_) => CleanMark::Grey,
         Premise => return None,
@@ -690,6 +690,7 @@ mod tests {
             (LineState::Given, Some(CleanMark::Right)),
             (LineState::Probability, Some(CleanMark::Right)),
             (LineState::Stats, Some(CleanMark::Right)),
+            (LineState::Discrete, Some(CleanMark::Right)),
             (LineState::Unsupported(StepError::NoEquals), Some(CleanMark::Grey)),
         ];
         for (state, want) in &cases {

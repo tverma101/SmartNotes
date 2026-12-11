@@ -774,6 +774,7 @@ fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<Chec
             | LineState::Improper { .. }
             | LineState::Area
             | LineState::Series { .. }
+            | LineState::Discrete
             | LineState::Given
             | LineState::Probability
             | LineState::Stats => CheckState::Proven,
@@ -826,15 +827,23 @@ pub(crate) fn check_state(note: &Note, q: usize, reader_seen: bool) -> CheckStat
 impl App {
     /// With sample notes and nothing saved.
     pub fn new(w: f32, h: f32, density: f32) -> Self {
-        let (shelf, notes) = demo::samples();
+        let mut app = App::blank(w, h, density);
+        (app.shelf, app.notes) = demo::samples();
+        app
+    }
+
+    /// An empty shell, with neither samples nor saved notes. `load` fills
+    /// this from disk so opening a real library never builds the samples
+    /// only to throw them away.
+    fn blank(w: f32, h: f32, density: f32) -> Self {
         let mut scene = Scene::new();
         scene.density = density;
         App {
             w,
             h,
             screen: Screen::Library,
-            notes,
-            shelf,
+            notes: Vec::new(),
+            shelf: Shelf::default(),
             section: Section::All,
             search: String::new(),
             tool: Tool::Pen,
@@ -926,14 +935,16 @@ impl App {
 
     /// Opens the notes kept in `dir`, or starts there with the samples.
     pub fn load(w: f32, h: f32, density: f32, dir: &Path) -> Self {
-        let mut app = App::new(w, h, density);
+        let mut app = App::blank(w, h, density);
         match store::load(dir) {
             Ok(Some((shelf, notes))) => (app.shelf, app.notes) = (shelf, notes),
             Ok(None) => {
+                (app.shelf, app.notes) = demo::samples();
                 app.notes.iter_mut().for_each(|n| n.unsaved = true);
                 app.shelf_unsaved = true;
             }
             Err(_) => {
+                (app.shelf, app.notes) = demo::samples();
                 app.say("Notes can't be saved on this device");
                 return app;
             }
@@ -3322,6 +3333,74 @@ impl App {
                     ),
                 };
             }
+            if let Some(evidence) = c.discrete_evidence() {
+                return match evidence {
+                    crate::math::DiscreteEvidence::Logic {
+                        assignment,
+                        left,
+                        right,
+                    } => {
+                        let slots = assignment
+                            .iter()
+                            .map(|(name, value)| {
+                                format!("{name} = {}", if *value { "true" } else { "false" })
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if slots.is_empty() {
+                            format!("the sides are {left} and {right}")
+                        } else {
+                            format!("at {slots}, the sides are {left} and {right}")
+                        }
+                    }
+                    crate::math::DiscreteEvidence::SetWitness {
+                        element,
+                        assignment,
+                        in_left,
+                        in_right,
+                    } => {
+                        let element = match element {
+                            crate::math::DiscreteElement::Integer(value) => value.to_string(),
+                            crate::math::DiscreteElement::Letter(name) => name.to_string(),
+                            crate::math::DiscreteElement::Fresh => "a fresh element".to_string(),
+                        };
+                        let slots = assignment
+                            .iter()
+                            .map(|(name, value)| {
+                                format!("{name} = {}", if *value { "true" } else { "false" })
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let place = match (*in_left, *in_right) {
+                            (true, false) => "is in the left side but not the right side",
+                            (false, true) => "is in the right side but not the left side",
+                            _ => "is on exactly one side",
+                        };
+                        if slots.is_empty() {
+                            format!("{element} {place}")
+                        } else {
+                            format!("with {slots}, {element} {place}")
+                        }
+                    }
+                    crate::math::DiscreteEvidence::Congruence {
+                        at,
+                        modulus,
+                        left,
+                        right,
+                    } => format!(
+                        "at {at}, the sides leave {left} and {right} modulo {modulus}"
+                    ),
+                    crate::math::DiscreteEvidence::Values { left, right } => {
+                        format!("the left side is {}, not {}", number(*left), number(*right))
+                    }
+                    crate::math::DiscreteEvidence::BigO {
+                        numerator_degree,
+                        denominator_degree,
+                    } => format!(
+                        "the ratio grows without bound (degree {numerator_degree} over degree {denominator_degree})"
+                    ),
+                };
+            }
             if c.is_identity() {
                 if let Some(at) = c.domain_point() {
                     return format!("one side is undefined at x = {}", number(at));
@@ -3371,6 +3450,7 @@ impl App {
                 ),
             },
             LineState::Unit => ("The unit conversion is exact.".into(), None),
+            LineState::Discrete => ("The discrete claim is exact.".into(), None),
             LineState::Application => ("The calculus application is exact.".into(), None),
             LineState::Integral { family, domain } => (
                 format!(
@@ -3511,6 +3591,10 @@ impl App {
                     crate::math::StepError::UnsupportedTaylor => "Grey: this Taylor claim needs an exact polynomial, rational or supported Maclaurin function and a rational center.",
                     crate::math::StepError::PowerSeriesForm => "Grey: write a power series as `power series for f(x) has radius R` or `power series for f(x) converges|diverges at x = a`.",
                     crate::math::StepError::UnsupportedPowerSeries => "Grey: this power series or endpoint is outside the exact supported forms.",
+                    crate::math::StepError::DiscreteForm => "Grey: write a discrete claim with its full form, such as `(p ∧ q) ↔ (q ∧ p)`, `{1,2} ⊆ {1,2,3}`, `17 ≡ 5 (mod 6)`, `C(5,2) = 10` or `n ∈ O(n^2)`.",
+                    crate::math::StepError::UnsupportedDiscrete => "Grey: this discrete form is outside the exact bounded checks, so no verdict is invented for it.",
+                    crate::math::StepError::DiscreteRange => "Grey: this discrete claim is past the exact bounded check (at most 10 logic variables, 64 set elements, a counting argument up to 10000, or a 128-character polynomial side or modulus).",
+                    crate::math::StepError::ConflictingDiscreteSet => "Grey: two definitions of this set in one box disagree.",
                     crate::math::StepError::ProbabilityForm => "Grey: write a model as `X ~ Binomial(n, p)` or `X ~ Bernoulli(p)`, and a claim as `E[X] = ...`, `Var(X) = ...` or `P(X = k) = ...`.",
                     crate::math::StepError::UnsupportedProbability => "Grey: this probability claim is outside the exact Bernoulli and bounded binomial forms.",
                     crate::math::StepError::ProbabilityRange => "Grey: the probability must be between 0 and 1, and the trial count a bounded nonnegative integer.",
@@ -3532,6 +3616,7 @@ impl App {
                 let application_claim = counterexample.application_evidence().is_some();
                 let integral_claim = counterexample.integral_evidence().is_some();
                 let series_claim = counterexample.series_evidence().is_some();
+                let discrete_claim = counterexample.discrete_evidence().is_some();
                 let probability_claim = counterexample.probability_evidence().is_some();
                 let stats_claim = counterexample.stats_evidence().is_some();
                 let trig_identity = counterexample
@@ -3601,6 +3686,8 @@ impl App {
                     format!("Not the same solution set: {}.", witness(&counterexample))
                 } else if trig_claim {
                     format!("Not the trigonometric value: {}.", witness(&counterexample))
+                } else if discrete_claim {
+                    format!("Not so: {}.", witness(&counterexample))
                 } else if stats_claim {
                     format!("Not the descriptive statistic: {}.", witness(&counterexample))
                 } else if counterexample.is_identity() {
@@ -3619,7 +3706,7 @@ impl App {
                     .and_then(|k| texts.and_then(|t| t.get(k)))
                     .map(String::as_str);
                 let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || series_claim || probability_claim || stats_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || series_claim || discrete_claim || probability_claim || stats_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current.and_then(|c| repair.apply(c));
@@ -3802,7 +3889,9 @@ impl App {
             // A panicked worker still answers, so the pending count always
             // falls and wake() can settle again instead of polling forever.
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match crate::export::clean_copy_question(&note, q, &text, &dir) {
-                Some(pdf) => match std::fs::write(&path, &pdf) {
+                // Write beside the target and rename, so a visible .pdf is
+                // always the whole copy, never a half-written file.
+                Some(pdf) => match std::fs::write(path.with_extension("new"), &pdf).and_then(|()| std::fs::rename(path.with_extension("new"), &path)) {
                     Ok(()) => ExportDone::Ready(path, name),
                     Err(_) => ExportDone::Failed,
                 },
@@ -3878,6 +3967,7 @@ impl App {
                 | LineState::Improper { .. }
                 | LineState::Area
                 | LineState::Series { .. }
+                | LineState::Discrete
                 | LineState::Given
                 | LineState::Probability
                 | LineState::Stats => Some(LiveMark::Check),

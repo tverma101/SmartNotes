@@ -386,6 +386,7 @@ impl Note {
                         | LineState::Improper { .. }
                         | LineState::Area
                         | LineState::Series { .. }
+                        | LineState::Discrete
                         | LineState::Given
                         | LineState::Probability
                         | LineState::Stats => State::Right,

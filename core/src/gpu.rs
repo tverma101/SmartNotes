@@ -279,20 +279,31 @@ impl Gpu {
         self.queue.write_buffer(&self.views[1].0, 0, bytemuck::cast_slice(&chrome));
 
         self.scratch.clear();
-        let mut part = |l: &Vec<Shape>| {
+        // Each layer's range in the scratch buffer, appended in draw order.
+        macro_rules! part {
+            ($shapes:expr) => {{
+                let start = self.scratch.len() as u32;
+                self.scratch.extend_from_slice($shapes);
+                start..self.scratch.len() as u32
+            }};
+        }
+        let under = part!(&scene.under.shapes);
+        let quad = |(_, r, uv): &Picture| Shape { a: [r.x, r.y, r.w, r.h], b: *uv, fill: [255; 4], edge: [255; 4], kind: 2, pad: 0 };
+        let pictures = {
             let start = self.scratch.len() as u32;
-            self.scratch.extend_from_slice(l);
+            self.scratch.extend(scene.pictures.iter().map(quad));
             start..self.scratch.len() as u32
         };
-        let under = part(&scene.under.shapes);
-        let quad = |(_, r, uv): &Picture| Shape { a: [r.x, r.y, r.w, r.h], b: *uv, fill: [255; 4], edge: [255; 4], kind: 2, pad: 0 };
-        let pictures = part(&scene.pictures.iter().map(quad).collect());
-        let mid = part(&scene.mid.shapes);
-        let live_marker = part(&scene.live_marker.shapes);
-        let live = part(&scene.live.shapes);
-        let over = part(&scene.over.shapes);
-        let ui = part(&scene.ui.shapes);
-        let ui_pictures = part(&scene.ui_pictures.iter().map(|p| quad(&p.1)).collect());
+        let mid = part!(&scene.mid.shapes);
+        let live_marker = part!(&scene.live_marker.shapes);
+        let live = part!(&scene.live.shapes);
+        let over = part!(&scene.over.shapes);
+        let ui = part!(&scene.ui.shapes);
+        let ui_pictures = {
+            let start = self.scratch.len() as u32;
+            self.scratch.extend(scene.ui_pictures.iter().map(|p| quad(&p.1)));
+            start..self.scratch.len() as u32
+        };
         self.frame.send(&self.dev, &self.queue, &self.scratch);
 
         let mut enc = self.dev.create_command_encoder(&Default::default());

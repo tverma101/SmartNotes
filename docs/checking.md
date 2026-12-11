@@ -10,13 +10,18 @@ The exact checker lives in `core/src/math/`, one module per concern. `mod.rs`
 is the facade: it owns the public API and lets sibling modules share exact
 types without reaching into each other's files. `exact.rs` holds rationals,
 expression values and special angles; `parser.rs` is the one grammar every
-lane shares; `algebra.rs` holds polynomials, rational functions, solution sets
+lane shares, and it refuses a line past a fixed node count (1024) or tree
+depth (128), with flat chains, minus runs, powers and nesting all spending
+from the one depth budget, so a flat chain of tens of thousands of terms
+stays grey instead of building a tree too deep to walk on a small stack.
+The recursive trig walkers refuse shallower trees still (depth 80 and 48),
+because their stack frames are the largest in the checker; `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
 `mixed_trig.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
-`taylor.rs`, `units.rs`, `probability.rs` and `stats.rs` are the lane rules; `relation.rs` parses a written
+`taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs` and `stats.rs` are the lane rules; `relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -121,7 +126,9 @@ inverses, and piecewise definitions are not solved or inferred in this slice;
 those forms, missing definitions, conflicting definitions, circular
 definitions, malformed `given` lines, and definitions outside the exact
 polynomial or rational forms all stay grey. A proposed answer is never treated
-as a definition; only a line beginning with `given` declares one.
+as a definition; only a line beginning with `given` declares one. Claims are
+checked on the fully expanded text, so an expansion past the parser's node
+or depth caps stays grey even when each written line is short.
 
 Exact Bernoulli and binomial checking covers explicitly stated models in a
 typed box. A model line is `X ~ Bernoulli(p)` or `X ~ Binomial(n, p)`, where
@@ -684,6 +691,100 @@ division by a variable stay grey. A system line joins the same derivation chain
 as typed equations; a one-variable line and a multi-variable line are not
 comparable and stay grey.
 
+Exact discrete checking (`discrete.rs`) covers bounded claims whose truth
+turns on a finite witness space: propositional equivalences, finite-set
+claims, integer congruences, concrete counting values, and polynomial or
+rational Big-O bounds. A claim is self-contained: it is checked even as the
+first line, it does not supply algebra context, and it neither breaks nor is
+carried by an algebra derivation around it. A self-contained claim written
+first therefore leaves following algebra without context, exactly as a limit
+first does; a valid set definition written first is context, so the algebra
+line after it is the premise. Nothing is sampled and no float
+is used; a red mark carries a finite witness (a truth-table assignment, one
+element in exactly one set, one integer with differing residues, the two
+exact values, or the two exact ratio degrees), and anything past a bound or
+outside the grammar below stays grey.
+
+Propositional logic claims are equivalences checked over every assignment
+of their variables, at most 10 variables. Variables are single letters, and
+the operators are `¬` or `~` (not), `∧` or `&` (and), `∨` or `|` (or), `→`
+or `->` (implies), and `↔`, `⇔` or `<->` (iff), with the words `not`,
+`true` and `false` also accepted and `⊤`/`⊥` for the constants. Precedence
+is not, then and, then or, then implies (right-associative), then iff, so
+`p ∨ q ∧ r` reads as `p ∨ (q ∧ r)`. Only a top-level equivalence is a claim:
+a bare formula such as `p ∧ q` or `p → q` is not checked, multi-letter
+propositions such as `pq` are refused, and more than 10 variables stay grey
+as past the truth-table bound. `(p ∧ q) ↔ (q ∧ p)` is green; `¬(p ∧ q) ↔
+(¬p ∧ ¬q)` is red at `p = true, q = false`.
+
+Finite sets use integer or single-lowercase-letter elements in literals such as
+`{1, 2, 3}`, with `∪` (union), `∩` (intersection) and `∖` (difference);
+intersection and difference bind tighter than union and associate to the
+left, and postfix complement is written `A'`, `A^c` or `A^{c}`. Set names
+are single uppercase letters and `∅` (or `{}`) is the empty set. An uppercase
+letter is a set name, not an element, so `{A} = {A}` stays grey. Equality
+claims are identities: they are green only when the same elements belong to
+both sides for every candidate element and every membership assignment of
+the named sets, so `A ∪ B = B ∪ A` is green and `A ∪ B = A ∩ B` is red with
+a fresh element and the assignment that separates the sides. `⊆` is the
+only subset spelling: strict `⊂`/`⊃` stay grey because their convention is
+ambiguous. A subset claim between unconstrained sets, such as `A ⊆ B`, is
+grey: it is a claim about particular unknown sets, not a law, so it can be
+neither proven nor refuted; a subset law such as `A ∩ B ⊆ A` is green, and a
+false finite inclusion such as `{1,2} ⊆ {1,3}` is red at element `2`.
+Complement is always relative to a universe `U` defined in the same typed
+box, as in `U = {1,2,3}` followed by `{1}' = {2,3}`; without that line the
+claim stays grey. A box may define sets with `Name = literal-expression`
+where the right side uses literals only. Definitions never cross boxes,
+two different definitions of one name in a box stay grey wherever the name
+is used, and a definition line itself is context, not a graded claim. At
+most 64 elements may appear across one claim and at most 8 undefined set
+names may occur; past those bounds the claim stays grey.
+
+Congruence claims have the form `lhs ≡ rhs (mod m)` with integer-polynomial
+sides in one variable written `x` (or `n`, read as `x`). The modulus must be
+a positive integer up to 10^9: zero, negative and fractional moduli stay
+grey, as does a missing `(mod m)` suffix. For moduli up to 512 the claim is
+decided over every residue class, so `x^2 + x ≡ 0 (mod 2)` is green even
+though its coefficients are not even. Past 512 a claim is proven only when
+every coefficient of the difference is divisible by the modulus, refuted
+when a residue up to 512 already differs, and otherwise grey; `3x ≡ x (mod
+2)` is green, `2x ≡ x (mod 2)` is red at `1`, and `x/2 ≡ 0 (mod 2)` stays
+grey because the coefficients are not integers. A congruence or Big-O side
+or modulus past 128 characters, or nested past 64 brackets, stays grey
+before it ever reaches the shared parser conversion, whose recursion per
+written operator would otherwise overflow the stack on a hostile line.
+
+Counting claims compare exact values built from integers with `+`, `-`,
+`*`, `/`, integer powers, postfix `!`, `factorial(n)`, `C(n,k)` or
+`binom(n,k)` (also `choose(n,k)`), and `P(n,k)` or `perm(n,k)`. Factorial
+binds tighter than power, so `5!^2` is `(5!)^2` and `2^3!` is `2^(3!)`;
+operators are never implicit, so write `2*C(5,2)`, not `2C(5,2)`. All
+arguments must be concrete nonnegative integers: symbolic arguments such as
+`C(n,1) = n`, fractional or negative arguments, and division by zero stay
+grey. `C(n,k)` and `P(n,k)` with `k > n` are `0` by the standard convention,
+and that case is decided before the bound below, so `C(5,20000) = 0` is
+green. Arithmetic is checked `i128`; only `k` (for `C(n,k)`, the smaller of
+`k` and `n-k`) and the factorial argument are bounded, at 10000, while `n`
+itself is not: `C(20000,2) = 199990000` is green. A value that overflows stays grey
+instead of wrapping, so `34!` is grey while `C(5,2) = 10` is green and
+`C(5,2) = 12` is red with both exact values. A second consecutive postfix
+`!`, as in `3!!`, stays grey rather than claiming either the double-factorial
+or the iterated reading; write `(3!)!` for the iteration, and `0^0` stays
+grey here as everywhere else in the checker.
+
+Big-O claims are written `f ∈ O(g)` or `f in O(g)` where both sides are
+polynomials or rational functions in one variable, written `n` or `x` and
+spelled the same way on both sides. The claim is decided by exact degrees:
+with the ratio `f/g` written over a common denominator, the claim holds
+exactly when the numerator degree does not exceed the denominator degree,
+so `3n^2+2n+1 ∈ O(n^2)` is green and `n^3 ∈ O(n^2)` is red with degrees
+`3` over `2`. The zero term is in `O(0)`; a nonzero term against `O(0)`
+stays grey. Exponential, logarithmic and radical terms such as `2^n ∈
+O(n^5)` or `sqrt(n) ∈ O(n)` stay grey, as does a bound in a different
+variable. Finite numeric sums such as `sum_{n=1}^5 n = 15` remain with the
+series lane above; symbolic closed forms over a variable bound stay grey
+in this bounded slice rather than being guessed.
 Exact descriptive statistics covers mean, median, unique mode, range,
 median-of-halves quartiles Q1 and Q3, the interquartile range, and the
 1.5×IQR fences, over one explicit list of exact rational values.
@@ -752,7 +853,11 @@ special angle, with exact algebraic values or the exact angle where the claimed
 side is undefined. For a trigonometric value the evidence is the two exact
 algebraic values. For a trigonometric identity it is an exact special angle
 where both sides are defined and differ, or where exactly one written side is
-defined. "It looks different" is not evidence. If no exact evidence is
+defined. For a discrete claim the evidence is a truth-table assignment where
+the sides differ, one element in exactly one set (with the membership
+assignment for named sets), one integer whose residues differ modulo the
+written modulus, the two exact counting values, or the two exact ratio
+degrees for Big-O. "It looks different" is not evidence. If no exact evidence is
 available, the line is grey.
 
 For example, `2x+6=14` and `2x+3=14` differ at `x=4`: it satisfies the first
@@ -927,6 +1032,14 @@ exponent may be parenthesized (`m^(2)`), as transcripts spell it.
 | `d/dx (tan(x)) = sec(x)^2` | Green, with the unlisted tangent domain |
 | `d/dx (sin(2x)) = cos(2x)` | Red: chain factor is `2`, proven at `x = 0` |
 | `d/dx (sin(x)) = cos(x) + 0/sin(x)` | Red: the claimed side is undefined at `x = 0` |
+| `(p ∧ q) ↔ (q ∧ p)` | Green: every assignment agrees |
+| `¬(p ∧ q) ↔ (¬p ∧ ¬q)` | Red at `p = true, q = false` |
+| `{1,2} ∪ {3} = {1,2,3}` | Green: the same finite set |
+| `U = {1,2,3}`, then `{1}' = {2,3}` | Green: complement in this box's universe |
+| `{1}' = {2,3}` with no universe | Grey: complement needs `U` |
+| `17 ≡ 5 (mod 6)` | Green: residues are equal |
+| `C(5,2) = 10` | Green: exact count |
+| `n^3 ∈ O(n^2)` | Red: degree `3` over degree `2` grows without bound |
 | `asin(1/2) = pi/6` | Green, exact principal angle |
 | `asin(2) = pi/2` | Grey: undefined input, never red |
 | `d/dx (x*sin(x)) = sin(x) + x*cos(x)` | Green, exact product rule |

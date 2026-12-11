@@ -52,12 +52,69 @@ pub enum ParseError {
 
 pub(super) const DEEP: u8 = 64;
 
+/// Total nodes one parse may build. `DEEP` bounds nesting, but a flat chain
+/// such as `1+1+...` builds a left-deep tree as deep as its term count, and
+/// evaluating, walking or dropping that tree recurses over its depth. The
+/// cap stays far past any line that fits a page (graph equations stop at
+/// 120 characters) while keeping that depth shallow.
+pub(super) const MAX_NODES: usize = 1024;
+
+/// Deepest tree one parse may return, counting every constructor on the
+/// longest root-to-leaf path: flat binary chains, unary minus runs, powers
+/// and parenthesis or call nesting all spend from this one budget. The
+/// checker lanes walk parsed trees recursively, some with large frames in
+/// the test profile, so this stays well under the depth where the deepest
+/// lane would overflow a 1 MiB thread stack, while a hundred-term worked
+/// line (depth 100) still parses.
+pub(super) const MAX_TREE_DEPTH: usize = 128;
+
+/// Whether `root` sits deeper than `limit`. Iterative, so measuring a deep
+/// tree never recurses over it; stops as soon as the limit is passed.
+pub(super) fn depth_over(root: &Expr, limit: usize) -> bool {
+    let mut stack = vec![(root, 1usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > limit {
+            return true;
+        }
+        match node {
+            Expr::Neg(a)
+            | Expr::Sqrt(a)
+            | Expr::Sin(a)
+            | Expr::Cos(a)
+            | Expr::Tan(a)
+            | Expr::Sec(a)
+            | Expr::Csc(a)
+            | Expr::Cot(a)
+            | Expr::Asin(a)
+            | Expr::Acos(a)
+            | Expr::Atan(a)
+            | Expr::Angle(a, _) => stack.push((a, depth + 1)),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Exp(a, b) => {
+                stack.push((a, depth + 1));
+                stack.push((b, depth + 1));
+            }
+            Expr::Pow(a, _) => stack.push((a, depth + 1)),
+            Expr::Log { base, arg } => {
+                stack.push((base, depth + 1));
+                stack.push((arg, depth + 1));
+            }
+            Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => {}
+        }
+    }
+    false
+}
+
 /// Parses one-variable expressions in `x`, using exact rationals throughout.
 pub fn parse(input: &str) -> Result<Expr, ParseError> {
     let mut p = Parser {
         s: input.chars().collect(),
         at: 0,
         deep: 0,
+        nodes: 0,
         saw_x: false,
     };
     p.space();
@@ -77,6 +134,9 @@ pub fn parse(input: &str) -> Result<Expr, ParseError> {
             ParseError::Unexpected(c)
         });
     }
+    if depth_over(&out, MAX_TREE_DEPTH) {
+        return Err(ParseError::TooDeep);
+    }
     Ok(out)
 }
 
@@ -84,6 +144,7 @@ pub(super) struct Parser {
     pub(super) s: Vec<char>,
     pub(super) at: usize,
     pub(super) deep: u8,
+    pub(super) nodes: usize,
     pub(super) saw_x: bool,
 }
 
@@ -104,6 +165,16 @@ impl Parser {
         Some(c)
     }
 
+    /// Counts one built node, so a flat chain cannot grow the tree past
+    /// `MAX_NODES` however many terms the line offers.
+    pub(super) fn bump(&mut self) -> Result<(), ParseError> {
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return Err(ParseError::TooDeep);
+        }
+        Ok(())
+    }
+
     pub(super) fn expr(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.term()?;
         loop {
@@ -111,11 +182,15 @@ impl Parser {
             match self.peek() {
                 Some('+') => {
                     self.at += 1;
-                    left = Expr::Add(Box::new(left), Box::new(self.term()?));
+                    let right = self.term()?;
+                    self.bump()?;
+                    left = Expr::Add(Box::new(left), Box::new(right));
                 }
                 Some(c) if "-−–".contains(c) => {
                     self.at += 1;
-                    left = Expr::Sub(Box::new(left), Box::new(self.term()?));
+                    let right = self.term()?;
+                    self.bump()?;
+                    left = Expr::Sub(Box::new(left), Box::new(right));
                 }
                 _ => return Ok(left),
             }
@@ -129,7 +204,9 @@ impl Parser {
             match self.peek() {
                 Some(c) if "*×·".contains(c) => {
                     self.at += 1;
-                    left = Expr::Mul(Box::new(left), Box::new(self.unary()?));
+                    let right = self.unary()?;
+                    self.bump()?;
+                    left = Expr::Mul(Box::new(left), Box::new(right));
                 }
                 Some(c) if "/÷".contains(c) => {
                     self.at += 1;
@@ -137,13 +214,16 @@ impl Parser {
                     if right.constant().is_some_and(|v| v.is_zero()) {
                         return Err(ParseError::DivisionByZero);
                     }
+                    self.bump()?;
                     left = Expr::Div(Box::new(left), Box::new(right));
                 }
                 // Implicit multiplication only where it is unambiguous: 2x,
                 // 2(x+1), (x+1)(x-2), 2pi, 2sin(x), 2sqrt(x). A number after a
                 // number stays invalid.
                 _ if self.at_implicit_factor() => {
-                    left = Expr::Mul(Box::new(left), Box::new(self.unary()?));
+                    let right = self.unary()?;
+                    self.bump()?;
+                    left = Expr::Mul(Box::new(left), Box::new(right));
                 }
                 _ => return Ok(left),
             }
@@ -170,6 +250,7 @@ impl Parser {
             }
             Some(c) if "-−–".contains(c) => {
                 self.at += 1;
+                self.bump()?;
                 Ok(Expr::Neg(Box::new(self.unary()?)))
             }
             _ => self.power(),
@@ -183,10 +264,13 @@ impl Parser {
             return self.written_power(base);
         }
         if self.peek().is_some_and(is_superscript) {
-            return Ok(Expr::Pow(Box::new(base), self.superscript()?));
+            let by = self.superscript()?;
+            self.bump()?;
+            return Ok(Expr::Pow(Box::new(base), by));
         }
         if self.peek() == Some('%') && self.s.get(self.at + 1).is_none_or(|c| !c.is_ascii_digit()) {
             self.at += 1;
+            self.bump()?;
             return Ok(Expr::Div(
                 Box::new(base),
                 Box::new(Expr::Number(Rational::from_int(100))),
@@ -204,7 +288,10 @@ impl Parser {
         self.space();
         let start = self.at;
         match self.exponent() {
-            Ok(by) => Ok(Expr::Pow(Box::new(base), by)),
+            Ok(by) => {
+                self.bump()?;
+                Ok(Expr::Pow(Box::new(base), by))
+            }
             Err(ParseError::NonIntegerPower) => {
                 self.at = start;
                 self.space();
@@ -212,6 +299,7 @@ impl Parser {
                     Some('x' | '(') => self.primary()?,
                     _ => return Err(ParseError::NonIntegerPower),
                 };
+                self.bump()?;
                 match exponent.constant() {
                     Some(value) if value.denom() == 1 || value.denom() == 2 => {
                         half_power(base, value)
@@ -225,6 +313,7 @@ impl Parser {
     }
 
     pub(super) fn primary(&mut self) -> Result<Expr, ParseError> {
+        self.bump()?;
         self.space();
         if self.eat("(").is_some() {
             let out = self.expr()?;
@@ -460,6 +549,9 @@ impl Parser {
                 Some(c) => ParseError::Unexpected(c),
                 None => ParseError::UnexpectedEnd,
             });
+        }
+        if unit.is_some() {
+            self.bump()?;
         }
         Ok(match unit {
             Some(unit) => Expr::Angle(Box::new(value), unit),
