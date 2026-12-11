@@ -484,8 +484,10 @@ impl App {
             // The cache is bounded by entries and by bytes: one long stroke
             // can hold megabytes of shapes, so a count alone would pin them.
             // A stroke bigger than the whole budget is drawn uncached.
-            let bytes = std::mem::size_of_val(owned.as_slice())
-                + std::mem::size_of_val(fresh.shapes.as_slice())
+            // Charge capacity, not length: the retained Vecs hold their
+            // spare room too, and the budget is for what is kept.
+            let bytes = owned.capacity() * std::mem::size_of::<Point>()
+                + fresh.shapes.capacity() * std::mem::size_of::<Mark>()
                 + std::mem::size_of::<CachedInk>();
             // A replaced entry's old bytes leave the counter before the
             // new ones are charged, or it drifts up on every edit.

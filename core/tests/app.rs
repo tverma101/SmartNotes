@@ -6754,3 +6754,170 @@ fn out_of_range_question_lookups_do_not_panic() {
     let mut m = Note::blank(984, "unframe bounds", INK);
     m.unframe(99);
 }
+
+// ---- PERF-1 round-3 probes: edits, morphs, playback and rest ----
+
+type InkShape = ([f32; 4], [f32; 4], smartnotes::theme::Rgba, smartnotes::theme::Rgba, u32, u32);
+
+fn settled_ink(app: &App) -> Vec<InkShape> {
+    app.scene.ink.shapes.iter().map(|s| (s.a, s.b, s.fill, s.edge, s.kind, s.pad)).collect()
+}
+
+/// Settled means no wake is due and a further frame neither rebuilds the
+/// finished ink nor schedules another.
+fn assert_resting(d: &mut Desk) {
+    assert_eq!(d.app.wake(), None, "nothing is due once settled");
+    let rev = d.app.scene.ink_rev;
+    d.t += 1.0;
+    d.app.frame(d.t);
+    assert_eq!(d.app.scene.ink_rev, rev, "settled ink is not rebuilt");
+    assert_eq!(d.app.wake(), None, "still nothing due after the extra frame");
+}
+
+#[test]
+fn erasing_and_undoing_redraws_settled_ink_at_the_same_view() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
+    d.drag(Kind::Pen, [400.0, 500.0], [500.0, 500.0]);
+    d.wait(3.0);
+    let both = settled_ink(&d.app);
+    assert!(!both.is_empty(), "both strokes were drawn");
+    assert_resting(&mut d);
+    d.drag(Kind::Eraser, [450.0, 280.0], [450.0, 320.0]);
+    d.wait(3.0);
+    let one = settled_ink(&d.app);
+    assert!(one.len() < both.len(), "the erased stroke leaves the ink layer");
+    assert_resting(&mut d);
+    d.app.undo();
+    d.wait(3.0);
+    assert_eq!(settled_ink(&d.app), both, "undo redraws the erased stroke exactly");
+    assert_resting(&mut d);
+    d.app.redo();
+    d.wait(3.0);
+    assert_eq!(settled_ink(&d.app), one, "redo erases it again exactly");
+    // Cutting the remaining stroke in two retessellates its item in place;
+    // undoing the cut restores the one-stroke ink exactly.
+    d.app.tap(Hit::Rub(true));
+    d.drag(Kind::Eraser, [450.0, 480.0], [450.0, 520.0]);
+    d.wait(3.0);
+    assert_eq!(d.ink(), 2, "the cut stroke is two items");
+    let cut = settled_ink(&d.app);
+    assert_ne!(cut, one, "the cut changes the drawn ink");
+    assert_resting(&mut d);
+    d.app.undo();
+    d.wait(3.0);
+    assert_eq!(settled_ink(&d.app), one, "undoing the cut restores the stroke");
+    d.app.redo();
+    d.wait(3.0);
+    assert_eq!(settled_ink(&d.app), cut, "redoing the cut redraws the two pieces");
+    assert_resting(&mut d);
+}
+
+#[test]
+fn a_tidied_stroke_settles_on_the_ink_it_was_tidied_to() {
+    let mut d = Desk::new();
+    d.send(1, Kind::Pen, Phase::Down, 300.0, 300.0);
+    for i in 1..=30 {
+        let wobble = (i as f32 * 0.5).sin() * 5.0;
+        d.send(1, Kind::Pen, Phase::Move, 300.0 + i as f32 * 8.0, 300.0 + i as f32 * 3.0 + wobble);
+    }
+    d.send(1, Kind::Pen, Phase::Move, 540.0, 390.0);
+    d.wait(0.8);
+    d.send(1, Kind::Pen, Phase::Up, 540.0, 390.0);
+    // Pause, tidy morph and offer all finish inside this wait.
+    d.wait(2.5);
+    let settled = settled_ink(&d.app);
+    assert!(!settled.is_empty(), "the tidied stroke is drawn");
+    assert_resting(&mut d);
+    // A same-size resize forces a full ink rebuild at the same view. What
+    // the morph left behind must already be that ink, not a near-final
+    // frame of the animation.
+    d.app.resize(1200.0, 750.0, 2.0);
+    d.wait(1.0);
+    assert_eq!(settled_ink(&d.app), settled, "the settled ink is the final tidied ink");
+    assert_resting(&mut d);
+}
+
+#[test]
+fn playback_fades_later_ink_then_restores_it_at_the_end() {
+    use smartnotes::model::{Clip, Item, Note, Point};
+    use smartnotes::theme::INK;
+    let clip = 9901;
+    let mut n = Note::blank(990, "playback ink", INK);
+    n.clips.push(Clip { id: clip, seconds: 5 });
+    let mut first = Item::ink(vec![Point { x: 100.0, y: 120.0, r: 2.0 }, Point { x: 300.0, y: 140.0, r: 2.0 }], Nib::Ball, INK);
+    first.heard = Some((clip, 0.0));
+    let mut second = Item::ink(vec![Point { x: 100.0, y: 200.0, r: 2.0 }, Point { x: 300.0, y: 220.0, r: 2.0 }], Nib::Ball, INK);
+    second.heard = Some((clip, 3.0));
+    n.items.push(first);
+    n.items.push(second);
+    let mut d = desk_with_note(n);
+    let full = settled_ink(&d.app);
+    assert!(!full.is_empty() && full.iter().all(|s| s.2 == INK), "both strokes start at full strength");
+    assert_resting(&mut d);
+    d.app.tap(Hit::Clip(0));
+    d.wait(0.5);
+    assert!(settled_ink(&d.app).iter().any(|s| s.2 != INK), "ink not yet heard is faint while playing");
+    d.app.played();
+    d.wait(1.0);
+    assert_eq!(settled_ink(&d.app), full, "the end of playback restores every stroke");
+    assert_resting(&mut d);
+}
+
+#[test]
+fn moving_and_recolouring_a_stroke_redraws_it_and_undo_restores_it() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
+    d.drag(Kind::Pen, [900.0, 300.0], [1000.0, 300.0]);
+    d.wait(3.0);
+    let original = settled_ink(&d.app);
+    assert!(!original.is_empty(), "both strokes were drawn");
+    d.app.tool = Tool::Lasso;
+    d.path(Kind::Pen, &[[360.0, 250.0], [560.0, 250.0], [560.0, 350.0], [360.0, 350.0], [360.0, 260.0]]);
+    d.wait(3.0);
+    d.drag(Kind::Pen, [450.0, 300.0], [450.0, 500.0]);
+    d.wait(3.0);
+    let moved = settled_ink(&d.app);
+    assert_ne!(moved, original, "the moved stroke is redrawn where it went");
+    assert_resting(&mut d);
+    d.app.tap(Hit::Menu(Menu::Recolor));
+    d.app.tap(Hit::Color(6));
+    d.wait(3.0);
+    let recoloured = settled_ink(&d.app);
+    let colour = smartnotes::theme::PALETTE[6];
+    assert!(recoloured.iter().any(|s| s.2 == colour), "the stroke takes the new colour");
+    assert_ne!(recoloured, moved, "the recolour changes the drawn ink");
+    assert_resting(&mut d);
+    d.app.undo();
+    d.app.undo();
+    d.wait(3.0);
+    assert_eq!(settled_ink(&d.app), original, "two undos redraw the stroke as it was");
+    d.app.redo();
+    d.app.redo();
+    d.wait(3.0);
+    assert_eq!(settled_ink(&d.app), recoloured, "two redos redraw the moved recoloured stroke");
+    assert_resting(&mut d);
+}
+
+#[test]
+fn pasted_ink_draws_in_the_note_it_lands_in() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
+    d.wait(3.0);
+    let copied = settled_ink(&d.app);
+    assert!(!copied.is_empty(), "the stroke was drawn");
+    d.app.tool = Tool::Lasso;
+    d.tap(450.0, 300.0);
+    d.app.tap(Hit::Copy);
+    d.app.new_note();
+    d.wait(1.0);
+    assert_eq!(d.ink(), 0);
+    assert!(settled_ink(&d.app).is_empty(), "the new note starts blank");
+    d.app.tap(Hit::Paste);
+    d.wait(3.0);
+    assert_eq!(d.ink(), 1);
+    let pasted = settled_ink(&d.app);
+    assert!(!pasted.is_empty(), "the pasted stroke is drawn in its new note");
+    assert_eq!(pasted.iter().map(|s| s.2).collect::<Vec<_>>(), copied.iter().map(|s| s.2).collect::<Vec<_>>(), "in the same colour");
+    assert_resting(&mut d);
+}

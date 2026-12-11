@@ -66,11 +66,12 @@ const MAX_LAID: usize = 64;
 const MAX_LAID_BYTES: usize = 8 * 1024 * 1024;
 
 /// Bytes a layout retains: its key text, the run structs, and every string
-/// the runs own.
-fn laid_bytes(key: &RunsKey, runs: &[Run]) -> usize {
-    key.text.len()
-        + std::mem::size_of_val(runs)
-        + runs.iter().map(|r| r.text.len() + r.sum.as_ref().map_or(0, String::len)).sum::<usize>()
+/// the runs own. Capacities count, so spare room in those allocations is
+/// charged too.
+fn laid_bytes(key: &RunsKey, runs: &std::rc::Rc<Vec<Run>>) -> usize {
+    key.text.capacity()
+        + runs.capacity() * std::mem::size_of::<Run>()
+        + runs.iter().map(|r| r.text.capacity() + r.sum.as_ref().map_or(0, String::capacity)).sum::<usize>()
 }
 
 type LaidOut = std::collections::HashMap<u64, (RunsKey, std::rc::Rc<Vec<Run>>, usize)>;
