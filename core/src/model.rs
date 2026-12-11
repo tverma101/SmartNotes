@@ -621,6 +621,20 @@ impl Note {
             }
             slots = slots.max(((slot_top - pr.y) / STRIDE).round() as i64);
             clamped[i] = f.bottom() + dy > slot_top + PAGE_H - 4.0;
+            // A clamped box keeps its print only while its ink still fits
+            // inside the clamped edge. Ink left outside the box, or past
+            // the page, would be stranded between pages, so refuse the
+            // whole move instead. (The caller checks the same for print,
+            // which the model cannot see.)
+            if clamped[i]
+                && self.items.iter().any(|s| {
+                    s.alive
+                        && s.question == Some(i)
+                        && s.bounds.bottom() + dy > slot_top + PAGE_H - 4.0
+                })
+            {
+                return None;
+            }
             frame_dy[i] = dy;
         }
         let mut loose_dy = vec![0.0f32; self.items.len()];

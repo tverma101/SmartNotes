@@ -8,7 +8,8 @@
 use crate::app::{App, Pointer, Screen};
 use crate::draw::{rect, Rect};
 use crate::find;
-use crate::model::{page_at, page_rect, Page, PAGE_H};
+use crate::model::{page_at, page_rect, Body, Id, Page, PAGE_H, PAGE_W};
+use std::path::Path;
 use crate::store::{self, Bitmap};
 
 /// Blank working space laid under a question's print when a worksheet
@@ -163,9 +164,14 @@ impl App {
                 paste(&mut c, b, band.src_top, band.src_bottom, band.dst_top);
             }
             let id = self.new_id();
-            store::save_picture(&dir, id, &c).ok()?;
+            if store::save_picture(&dir, id, &c).is_err() {
+                // Nothing was swapped in, so nothing may be left behind.
+                canvases.iter().for_each(|&saved| store::discard_picture(&dir, saved));
+                return None;
+            }
             canvases.push(id);
         }
+        let replaced = self.notes[i].pages[page].back;
         let n = &mut self.notes[i];
         n.pages[page].back = Some(canvases[0]);
         for (j, id) in canvases.iter().enumerate().skip(1) {
@@ -174,6 +180,9 @@ impl App {
         let mut boxes = 0;
         for band in &bands {
             boxes += n.box_found(page + band.dst_page, &[band.frame]);
+        }
+        if let Some(old) = replaced {
+            self.discard_if_unused(&dir, old);
         }
         Some(Laid { pages: dst_pages, boxes })
     }
@@ -195,6 +204,10 @@ impl App {
         let cut = f.bottom();
         let back = self.notes[i].pages.get(page).and_then(|p| p.back);
         let mut canvases = None;
+        // A fresh page is owed only when something actually flows onto it:
+        // print rows the split pushes off this page. A box clamped at the
+        // page edge (its print and ink still inside it) needs none.
+        let mut overflow_page = false;
         if let Some(back) = back {
             let Some(dir) = self.store_dir() else {
                 self.say("That page won't save");
@@ -208,31 +221,95 @@ impl App {
                 self.say("Another question is in the way there");
                 return false;
             }
+            // The split sends every row below PAGE_H - extra to the next
+            // canvas. A question below the cut whose print crosses that
+            // line would be torn in two: its box and ink stay here while
+            // part of its print lands on the next page. Refuse, leaving
+            // everything exactly as it was. (The model likewise refuses
+            // when a clamped box would strand its ink.)
+            let boundary = PAGE_H - extra;
+            let torn = self.notes[i].alive().any(|o| {
+                if o == q {
+                    return false;
+                }
+                let g = self.notes[i].questions[o].frame;
+                page_at(g.y) == page
+                    && g.y >= cut
+                    && find::print_bottom_in(&b, g.x, g.right(), g.y - pr.y, g.bottom() - pr.y)
+                        .is_some_and(|bottom| bottom > boundary)
+            });
+            if torn {
+                self.say("That space is taken by another question");
+                return false;
+            }
+            overflow_page = find::print_bottom_in(&b, 0.0, PAGE_W, boundary, PAGE_H).is_some();
             let (here, next) = split(&b, cut - pr.y, extra);
             let (here_id, next_id) = (self.new_id(), self.new_id());
-            if store::save_picture(&dir, here_id, &here).is_err() || store::save_picture(&dir, next_id, &next).is_err() {
+            if store::save_picture(&dir, here_id, &here).is_err() {
+                self.say("That page won't save");
+                return false;
+            }
+            if store::save_picture(&dir, next_id, &next).is_err() {
+                store::discard_picture(&dir, here_id);
                 self.say("That page won't save");
                 return false;
             }
             canvases = Some((here_id, next_id));
         }
         let before = self.notes[i].keep();
-        let Some(inserted) = self.notes[i].insert_space(page, cut, extra, Some(q), back.is_some()) else {
+        let Some(inserted) = self.notes[i].insert_space(page, cut, extra, Some(q), overflow_page) else {
+            if let (Some((here_id, next_id)), Some(dir)) = (canvases, self.store_dir()) {
+                store::discard_picture(&dir, here_id);
+                store::discard_picture(&dir, next_id);
+            }
             self.say("That space is taken by another question");
             return false;
         };
-        let n = &mut self.notes[i];
+        let mut stray = None;
         if let Some((here_id, next_id)) = canvases {
+            let n = &mut self.notes[i];
             n.pages[page].back = Some(here_id);
-            if let Some(&p) = inserted.first() {
-                n.pages[p].back = Some(next_id);
+            match inserted.first() {
+                Some(&p) => n.pages[p].back = Some(next_id),
+                // No page was inserted, so the overflow canvas is a blank
+                // strip nothing references: discard it rather than leave
+                // it on disk (and never as a spurious exported page).
+                None => stray = Some(next_id),
             }
         }
+        if let Some(dir) = self.store_dir() {
+            if let Some(id) = stray {
+                store::discard_picture(&dir, id);
+            }
+            if let Some(old) = back {
+                self.discard_if_unused(&dir, old);
+            }
+        }
+        let n = &mut self.notes[i];
         n.changed_since(before);
         n.edited = store::now();
         self.touch(i);
         self.ink_changed();
         true
+    }
+
+    /// Whether any note's page or picture item still references `id`.
+    /// A page may be shared (arrange copies a back id), so every note
+    /// counts, not just the one being changed.
+    fn picture_in_use(&self, id: Id) -> bool {
+        self.notes.iter().any(|n| {
+            n.pages.iter().any(|p| p.back == Some(id))
+                || n.items.iter().any(|s| matches!(s.body, Body::Picture(p) if p == id))
+        })
+    }
+
+    /// Deletes a replaced page picture once nothing references it, so
+    /// swapped-out sheets do not accumulate on disk without bound. Built-in
+    /// pages have no file and are never touched.
+    fn discard_if_unused(&self, dir: &Path, id: Id) {
+        if id < crate::demo::BUILT_IN && !self.picture_in_use(id) {
+            store::discard_picture(dir, id);
+        }
     }
 
     /// The question whose bottom edge the pointer is on, for growing its

@@ -29,9 +29,13 @@ pub(crate) enum Live {
     Grab { from: [f32; 2], grip: Grip, before: Vec<(usize, Item)> },
     Words { from: [f32; 2] },
     Frame { from: [f32; 2], to: [f32; 2] },
-    /// Dragging a worksheet box's bottom edge to open room under it.
-    /// `from` is the edge, `to` the pointer now.
-    Grow { q: usize, from: [f32; 2], to: [f32; 2] },
+    /// A pen stroke that started on a worksheet box's bottom edge. It is
+    /// only a grow once the pointer has clearly dragged down (`sure`);
+    /// until then every point is buffered, so a stroke that never becomes
+    /// a grow is replayed as ink in full when the pen lifts. The edge is
+    /// exactly where the last line of working room is written, so that
+    /// writing must never be eaten by the gesture.
+    Grow { q: usize, from: [f32; 2], to: [f32; 2], points: Vec<Point>, nib: Nib, color: Rgba, sure: bool },
 }
 
 /// How a selection is being held.
@@ -144,10 +148,23 @@ impl App {
             Some(Live::Draw { points: vec![Point { x, y, r }], start: [x, y - dy], nib, color, dy, still: (p.x, p.y, app.now), held: false })
         };
         let pen = SIZES[kit.sizes[kit.nib as usize % 4] as usize];
-        // Dragging a worksheet box's bottom edge down opens room under it.
+        // A stroke starting on a worksheet box's bottom edge may grow it,
+        // but only once it clearly drags down (see Live::Grow); until then
+        // its points are buffered so it can still become ink.
         let on_edge = if tool == Tool::Pen { self.edge_question(p) } else { None };
         let live = match on_edge {
-            Some(q) => Some(Live::Grow { q, from: [x, y], to: [x, y] }),
+            Some(q) => {
+                let r = width(kit.nib, pen, p.pressure, [0.0, 0.0]);
+                Some(Live::Grow {
+                    q,
+                    from: [x, y],
+                    to: [x, y],
+                    points: vec![Point { x, y, r }],
+                    nib: kit.nib,
+                    color: kit.color,
+                    sure: false,
+                })
+            }
             None => match tool {
             Tool::Pen => ink(self, kit.nib, kit.color, pen),
             Tool::Marker => ink(self, Nib::Marker, kit.marker, MARKER_SIZES[kit.marker_size as usize]),
@@ -246,7 +263,31 @@ impl App {
                     points.push(Point { x, y, r: q.r + (r - q.r) * 0.4 });
                 }
             }
-            Live::Shape { to, .. } | Live::Frame { to, .. } | Live::Grow { to, .. } => *to = [x, y],
+            Live::Shape { to, .. } | Live::Frame { to, .. } => *to = [x, y],
+            Live::Grow { from, to, points, nib, sure, .. } => {
+                *to = [x, y];
+                // Buffer the stroke exactly as drawn, so that if this
+                // never becomes a grow it replays as ink with no point
+                // lost on release.
+                let size = match *nib {
+                    Nib::Marker => MARKER_SIZES[kit.marker_size as usize],
+                    n => SIZES[kit.sizes[n as usize] as usize],
+                };
+                let pressure = if p.kind == Kind::Mouse { 0.5 } else { p.pressure };
+                let last = *points.last().unwrap();
+                let d = [x - last.x, y - last.y];
+                if d[0].hypot(d[1]) > 0.35 {
+                    let r = width(*nib, size, pressure, d);
+                    points.push(Point { x, y, r: last.r + (r - last.r) * 0.4 });
+                }
+                // Grow only on clear downward intent: a long drag straight
+                // down. Writing runs mostly sideways, even when it
+                // descends, so it stays ink.
+                let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+                if dy >= 48.0 && dy >= 2.0 * dx.abs() {
+                    *sure = true;
+                }
+            }
             Live::Loop(path) => path.push([x, y]),
             Live::Words { .. } => {}
             Live::Grab { from, grip, before } => {
@@ -378,10 +419,26 @@ impl App {
         self.chrome_at = Some(self.now + CHROME_BACK);
         let (kit, tool) = (self.shelf.kit, self.tool);
         let heard = self.recording.map(|(id, since)| (id, (self.now - since) as f32));
-        if let Live::Grow { q, from, to } = &live {
-            let (q, extra) = (*q, (to[1] - from[1]).clamp(0.0, crate::room::ROOM_MAX));
-            if extra >= 8.0 {
+        if let Live::Grow { q, from, to, points, nib, color, sure } = &live {
+            let (q, extra, sure) = (*q, (to[1] - from[1]).clamp(0.0, crate::room::ROOM_MAX), *sure);
+            if sure && extra >= 8.0 {
                 self.add_room(q, extra);
+            } else {
+                // Not a grow: the stroke is ink, replayed in full from the
+                // buffered points, assigned exactly as if it had been
+                // drawn clear of the edge zone.
+                let start = [points[0].x, points[0].y];
+                let s = Item { heard, ..Item::ink(points.clone(), *nib, *color) };
+                if let Some(n) = self.note_mut() {
+                    let (id, cramped) = n.add_drawn_ink(s, start);
+                    self.ink_changed();
+                    if cramped {
+                        self.say("No room in this question. Undo or move your ink.");
+                    }
+                    if *nib != Nib::Marker {
+                        self.drew(id);
+                    }
+                }
             }
             return;
         }
