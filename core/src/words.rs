@@ -2,9 +2,10 @@
 use crate::check::{check, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::{
-    is_application_claim, is_bounded_trig_equation, is_derivative, is_discrete_claim, is_equation,
-    is_given_claim, is_identity, is_integral_claim, is_relation, is_series_claim, is_trig_claim,
-    Counterexample, DiscreteCheck, DiscreteScope, GivenScope, Rational, Step,
+    is_application_claim, is_bounded_trig_equation, is_derivative, is_discrete_claim,
+    is_discrete_set_claim, is_equation, is_given_claim, is_identity, is_integral_claim,
+    is_relation, is_series_claim, is_trig_claim, Counterexample, DiscreteCheck, DiscreteScope,
+    GivenScope, Rational, Step,
 };
 use crate::model::{List, Look, Side};
 
@@ -115,6 +116,30 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
     let givens = GivenScope::new(&paras);
     let discrete = DiscreteScope::new(&paras);
     let mut out = vec![None; paras.len()];
+    // A finite-set definition is context for its own box, not a graded
+    // claim; a malformed or conflicting declaration is grey in place. A
+    // set claim is judged with this box's definitions and universe. Both
+    // are spliced back around the algebra derivation below, so neither
+    // breaks the chain.
+    for at in 0..paras.len() {
+        if discrete.is_definition(at) {
+            out[at] = discrete.definition_error(at).map(LineState::Unsupported);
+        } else if is_discrete_set_claim(paras[at]) {
+            out[at] = Some(match discrete.check(paras[at].trim()) {
+                Ok(DiscreteCheck::Right) => LineState::Discrete,
+                Ok(DiscreteCheck::Wrong { evidence }) => LineState::Wrong {
+                    counterexample: Counterexample::discrete(evidence),
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+        }
+    }
+    // Lines left out of the derivation group: a valid set definition and a
+    // scoped set claim. A malformed definition still breaks the chain.
+    let transparent = |at: usize| -> bool {
+        (discrete.is_definition(at) && discrete.definition_error(at).is_none())
+            || (!discrete.is_definition(at) && is_discrete_set_claim(paras[at]))
+    };
     let mut at = 0;
     while at < paras.len() {
         // A given is context for its own box, not a graded claim. A malformed,
@@ -124,31 +149,16 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
-        // A finite-set definition is context for its own box, not a graded
-        // claim. A malformed or conflicting declaration is grey in place.
-        if discrete.is_definition(at) {
-            out[at] = discrete.definition_error(at).map(LineState::Unsupported);
-            at += 1;
-            continue;
-        }
-        // A discrete claim is self-contained: it neither supplies nor
-        // breaks the algebra chain around it. Set claims may use this
-        // box's set definitions and universe.
-        if is_discrete_claim(paras[at]) {
-            out[at] = Some(match discrete.check(paras[at].trim()) {
-                Ok(DiscreteCheck::Right) => LineState::Discrete,
-                Ok(DiscreteCheck::Wrong { evidence }) => LineState::Wrong {
-                    counterexample: Counterexample::discrete(evidence),
-                },
-                Err(error) => LineState::Unsupported(error),
-            });
+        if transparent(at) || discrete.is_definition(at) {
             at += 1;
             continue;
         }
         // A line that calls a given function is self-contained: it neither
-        // supplies nor breaks the algebra chain around it.
+        // supplies nor breaks the algebra chain around it. A discrete claim
+        // keeps its lane first, so a counting call such as `C(5,2)` is
+        // never read as a given-function call.
         let line = paras[at].trim();
-        if is_given_claim(line) {
+        if is_given_claim(line) && !is_discrete_claim(line) {
             out[at] = Some(match givens.check(line) {
                 Ok(Step::Right) => LineState::Given,
                 Ok(Step::Wrong { counterexample }) => LineState::Wrong { counterexample },
@@ -161,31 +171,38 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
+        // Non-set discrete claims are relations here, exactly like limit and
+        // derivative lines, so the derivation checker judges them on their
+        // own without breaking the algebra chain around them.
         let end = (at..paras.len())
             .find(|&i| {
-                !relation(paras[i])
-                    || givens.is_definition(i)
-                    || discrete.is_definition(i)
-                    || is_discrete_claim(paras[i])
-                    || is_given_claim(paras[i].trim())
+                !transparent(i)
+                    && (!relation(paras[i])
+                        || givens.is_definition(i)
+                        || discrete.is_definition(i)
+                        || (is_given_claim(paras[i].trim())
+                            && !is_discrete_claim(paras[i])))
             })
             .unwrap_or(paras.len());
+        let group: Vec<usize> = (at..end).filter(|&i| !transparent(i)).collect();
         // One equation is a premise, not a step; leave it and lone graph
         // equations unmarked. A lone limit, derivative, application,
         // trigonometric claim or bounded trigonometric equation is complete,
         // so it is checked on its own.
-        if end - at > 1
-            || crate::math::is_limit(paras[at])
-            || is_derivative(paras[at])
-            || is_application_claim(paras[at])
-            || is_integral_claim(paras[at])
-            || is_series_claim(paras[at])
-            || is_trig_claim(paras[at])
-            || is_bounded_trig_equation(paras[at])
+        if group.len() > 1
+            || crate::math::is_limit(paras[group[0]])
+            || is_derivative(paras[group[0]])
+            || is_application_claim(paras[group[0]])
+            || is_integral_claim(paras[group[0]])
+            || is_series_claim(paras[group[0]])
+            || is_trig_claim(paras[group[0]])
+            || is_bounded_trig_equation(paras[group[0]])
+            || is_discrete_claim(paras[group[0]])
         {
-            let lines: Vec<&str> = paras[at..end].iter().map(|s| s.trim()).collect();
-            for (i, state) in check(&lines).lines.into_iter().enumerate() {
-                out[at + i] = Some(state);
+            let lines: Vec<&str> = group.iter().map(|&i| paras[i].trim()).collect();
+            let states = check(&lines).lines;
+            for (slot, i) in group.iter().enumerate() {
+                out[*i] = Some(states[slot].clone());
             }
         }
         at = end;
@@ -591,6 +608,36 @@ mod tests {
         assert!(!equation("x<=1"));
         assert!(!equation("x<1"));
         assert!(!equation("12 × 4 ="));
+        assert!(!equation("5! = 120"));
+        assert!(!equation("C(5,2) = 10"));
+    }
+
+    #[test]
+    fn discrete_claims_do_not_break_a_typed_algebra_chain() {
+        // A non-set discrete claim flows through the derivation group, so
+        // the algebra step after it keeps its proven state.
+        let states = checks("2x+6=14\nC(5,2) = 10\n2x=8\nx=4");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Discrete));
+        assert_eq!(states[2], Some(LineState::Proven));
+        assert_eq!(states[3], Some(LineState::Proven));
+        // A set definition is transparent context, not a chain break.
+        let states = checks("2x+6=14\nU = {1,2,3}\n2x=8");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], None);
+        assert_eq!(states[2], Some(LineState::Proven));
+        // A scoped set claim is spliced back without breaking the chain.
+        let states = checks("2x+6=14\n{1,2} ∪ {3} = {1,2,3}\n2x=8");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Discrete));
+        assert_eq!(states[2], Some(LineState::Proven));
+    }
+
+    #[test]
+    fn non_discrete_lines_keep_their_main_behaviour() {
+        for line in ["f'(x) = 2x", "2^{x+1} = 8", "x^{2} = 4", "x^c = 5", "A = (1,2)"] {
+            assert_eq!(checks(line), vec![None], "{line}");
+        }
     }
 
     #[test]

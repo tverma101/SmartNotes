@@ -611,9 +611,14 @@ operators are never implicit, so write `2*C(5,2)`, not `2C(5,2)`. All
 arguments must be concrete nonnegative integers: symbolic arguments such as
 `C(n,1) = n`, fractional or negative arguments, and division by zero stay
 grey. `C(n,k)` and `P(n,k)` with `k > n` are `0` by the standard convention.
-Arithmetic is checked `i128`; a counting argument past 10000, or a value
-that overflows, stays grey instead of wrapping, so `34!` is grey while
-`C(5,2) = 10` is green and `C(5,2) = 12` is red with both exact values.
+Arithmetic is checked `i128`; only `k` (for `C(n,k)`, the smaller of `k` and
+`n-k`) and the factorial argument are bounded, at 10000, while `n` itself is
+not: `C(20000,2) = 199990000` is green. A value that overflows stays grey
+instead of wrapping, so `34!` is grey while `C(5,2) = 10` is green and
+`C(5,2) = 12` is red with both exact values. A second consecutive postfix
+`!`, as in `3!!`, stays grey rather than claiming either the double-factorial
+or the iterated reading; write `(3!)!` for the iteration, and `0^0` stays
+grey here as everywhere else in the checker.
 
 Big-O claims are written `f ∈ O(g)` or `f in O(g)` where both sides are
 polynomials or rational functions in one variable, written `n` or `x` and

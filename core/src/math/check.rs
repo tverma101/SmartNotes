@@ -56,6 +56,7 @@ pub fn is_equation(input: &str) -> bool {
         || is_taylor_claim(input)
         || is_trig_claim(input)
         || is_unit_claim(input)
+        || is_discrete_claim(input)
         || crate::system::shaped(input)
     {
         return false;

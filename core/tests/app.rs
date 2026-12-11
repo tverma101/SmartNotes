@@ -3634,6 +3634,22 @@ fn a_wrong_live_identity_explains_the_differing_point() {
 }
 
 #[test]
+fn a_constant_only_logic_witness_reads_without_an_assignment() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("⊤ ↔ ⊥")]);
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.live_mark(0, 0), Some(LiveMark::Cross));
+    tap_live_line(&mut d, 0, 0);
+    let tip = d.app.shown_live_tip().unwrap();
+    assert!(tip.contains("the sides are true and false"), "constant witness wording: {tip}");
+    assert!(!tip.contains("at ,"), "no empty assignment is rendered: {tip}");
+    assert!(!d.app.note().unwrap().solved(0), "feedback never closes the box");
+}
+
+#[test]
 fn live_limit_claims_explain_their_exact_value_and_continuity() {
     use smartnotes::reader::{Fixture, Read};
     let mut d = live_desk();

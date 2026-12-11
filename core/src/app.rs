@@ -3244,7 +3244,11 @@ impl App {
                             })
                             .collect::<Vec<_>>()
                             .join(", ");
-                        format!("at {slots}, the sides are {left} and {right}")
+                        if slots.is_empty() {
+                            format!("the sides are {left} and {right}")
+                        } else {
+                            format!("at {slots}, the sides are {left} and {right}")
+                        }
                     }
                     crate::math::DiscreteEvidence::SetWitness {
                         element,

@@ -63,7 +63,10 @@ pub use self::check::{
     is_relation, is_trig_claim,
 };
 pub use self::derivative::{derivative_claim, is_derivative};
-pub use self::discrete::{discrete_claim, is_discrete_claim, DiscreteScope};
+pub use self::discrete::{
+    discrete_claim, is_discrete_claim, is_discrete_definition, is_discrete_set_claim,
+    DiscreteScope,
+};
 pub use self::evidence::{
     ApplicationCheck, ApplicationEvidence, Continuity, Counterexample, DerivativeCheck,
     DerivativeDomain, DerivativeEvidence, DiscreteCheck, DiscreteElement, DiscreteEvidence,

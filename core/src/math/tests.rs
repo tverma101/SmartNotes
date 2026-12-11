@@ -3513,6 +3513,8 @@ fn discrete_counting_arithmetic_is_checked_and_bounded() {
         "P(2,5) = 0",
         "C(5,2) + 3! = 16",
         "(3+2)! = 120",
+        "(3!)! = 720",
+        "C(20000,2) = 199990000",
     ] {
         assert_eq!(discrete_claim(line), Ok(DiscreteCheck::Right), "{line}");
     }
@@ -3542,6 +3544,32 @@ fn discrete_counting_arithmetic_is_checked_and_bounded() {
         Err(StepError::UnsupportedDiscrete)
     );
     assert_eq!(discrete_claim("C(5) = 1"), Err(StepError::DiscreteForm));
+    // A second consecutive postfix `!` is double-factorial spelling, not an
+    // iterated factorial, so it stays grey under either reading. The
+    // parenthesised iteration above stays green.
+    for line in ["3!! = 6", "3!! = 3", "4!! = 8", "4!! = 24"] {
+        assert_eq!(discrete_claim(line), Err(StepError::DiscreteForm), "{line}");
+    }
+    // `0^0` is undefined here exactly as in the main checker.
+    for line in ["(0^0)! = 1", "C(0^0,0) = 1"] {
+        assert_eq!(discrete_claim(line), Err(StepError::Undefined), "{line}");
+    }
+    assert!(!is_discrete_claim("0^0 = 1"));
+}
+
+#[test]
+fn discrete_long_operator_chains_stay_grey_without_overflowing() {
+    // Each chain is far past the node cap. The parsers must refuse (grey)
+    // rather than build a tree deep enough to overflow the stack while
+    // evaluating or dropping it.
+    let logic = format!("{} ↔ p", "p ∧ ".repeat(200_000) + "p");
+    assert_eq!(discrete_claim(&logic), Err(StepError::DiscreteRange));
+    let sets = format!("{} = A", "A ∪ ".repeat(200_000) + "A");
+    assert_eq!(discrete_claim(&sets), Err(StepError::DiscreteRange));
+    let complements = format!("A{} = A", "'".repeat(200_000));
+    assert_eq!(discrete_claim(&complements), Err(StepError::DiscreteRange));
+    let counting = format!("{}! = 1", "1+".repeat(200_000) + "1");
+    assert_eq!(discrete_claim(&counting), Err(StepError::DiscreteRange));
 }
 
 #[test]
@@ -3587,9 +3615,24 @@ fn discrete_lines_never_steal_algebra_lines() {
         "f(2) = 5",
         "sin(x) = 1/2",
         "P = 5",
+        "f'(x) = 2x",
+        "2^{x+1} = 8",
+        "x^{2} = 4",
+        "x^c = 5",
+        "A = (1,2)",
     ] {
         assert!(!is_discrete_claim(line), "{line}");
     }
+    // Complement spellings on set-shaped operands stay in this lane.
+    for line in ["A^c = B", "A^{c} = B", "{1}^{c} = {2,3}"] {
+        assert!(is_discrete_claim(line), "{line}");
+    }
+    // Discrete claims are not equations for hint purposes, like every
+    // other self-contained lane.
+    assert!(!is_equation("5! = 120"));
+    assert!(!is_equation("C(5,2) = 10"));
+    assert!(!is_equation("p ↔ p"));
+    assert!(is_equation("2x+6=14"));
     for line in ["5! = 120", "p ↔ p", "A ∪ B = B ∪ A", "17 ≡ 5 (mod 6)"] {
         assert!(is_discrete_claim(line), "{line}");
         assert!(is_relation(line), "{line}");

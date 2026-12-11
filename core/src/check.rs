@@ -8,8 +8,9 @@
 use crate::math::{
     application_claim, check_step, derivative_claim, discrete_claim, improper_claim,
     integral_claim, is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution,
-    is_derivative, is_discrete_claim, is_improper_claim, is_integral_claim, is_limit,
-    is_series_claim, is_taylor_claim, is_trig_claim, is_unit_claim, limit_claim, series_claim,
+    is_derivative, is_discrete_claim, is_discrete_definition, is_improper_claim, is_integral_claim,
+    is_limit, is_series_claim, is_taylor_claim, is_trig_claim, is_unit_claim, limit_claim,
+    series_claim,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, Step, StepError,
@@ -218,6 +219,18 @@ pub fn check(lines: &[&str]) -> Derivation {
                 Ok(ApplicationCheck::Wrong { evidence }) => states.push(LineState::Wrong {
                     counterexample: Counterexample::application(evidence),
                 }),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
+        // A finite-set definition is context, not a graded claim, exactly
+        // as in a typed box. A valid definition neither supplies nor breaks
+        // algebra context; a malformed one stays grey in place.
+        if is_discrete_definition(line) {
+            bounded = None;
+            bounded_root = None;
+            match discrete_claim(line) {
+                Ok(_) => states.push(LineState::Premise),
                 Err(error) => states.push(LineState::Unsupported(error)),
             }
             continue;
@@ -564,6 +577,17 @@ mod tests {
                 },
                 LineState::Proven,
             ]
+        );
+        // A set definition is context in this path too, never a green
+        // verdict; a malformed definition stays grey in place.
+        assert_eq!(check(&["A = {1,2}"]).lines, vec![LineState::Premise]);
+        assert_eq!(
+            check(&["2x+6=14", "A = {1,2}", "2x=8"]).lines,
+            vec![LineState::Premise, LineState::Premise, LineState::Proven]
+        );
+        assert_eq!(
+            check(&["U = {1,,2}"]).lines,
+            vec![LineState::Unsupported(StepError::DiscreteForm)]
         );
     }
 

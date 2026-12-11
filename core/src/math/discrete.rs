@@ -12,6 +12,10 @@ const MAX_MODULUS: i128 = 1_000_000_000;
 /// Moduli up to this size are decided over every residue class.
 const FULL_RESIDUE_MODULUS: i128 = 512;
 const MAX_DEPTH: usize = 64;
+/// Binary operators in one written chain. Evaluation and dropping recurse
+/// over the tree, so a chain past this many nodes stays grey instead of
+/// recursing without bound.
+const MAX_CHAIN_NODES: usize = 512;
 
 /// Whether a line belongs to the bounded discrete-math lane. Detection is
 /// deliberately narrow: ordinary algebra, numeric, limit, series, trig and
@@ -76,6 +80,8 @@ fn matching_close(text: &str, open: usize) -> Option<usize> {
 }
 
 /// Whether a line opens like `A = {…}`: one set name defined by a literal.
+/// A parenthesised literal such as `A = ({1,2})` counts; a point such as
+/// `A = (1,2)` does not.
 fn is_definition_shape(text: &str) -> bool {
     let mut chars = text.trim_start().chars();
     let Some(name) = chars.next() else {
@@ -88,7 +94,24 @@ fn is_definition_shape(text: &str) -> bool {
     let Some(rest) = rest.trim_start().strip_prefix('=') else {
         return false;
     };
-    matches!(rest.trim_start().chars().next(), Some('{' | '∅' | '('))
+    let rest = rest.trim_start();
+    match rest.chars().next() {
+        Some('{' | '∅') => true,
+        Some('(') => matches!(rest[1..].trim_start().chars().next(), Some('{' | '∅')),
+        _ => false,
+    }
+}
+
+/// Whether a line is a finite-set definition: one uppercase name defined by
+/// a literal expression.
+pub fn is_discrete_definition(input: &str) -> bool {
+    is_definition_shape(input.trim())
+}
+
+/// Whether a line is a finite-set claim that may use definitions from its
+/// own typed box.
+pub fn is_discrete_set_claim(input: &str) -> bool {
+    is_set_shape(input.trim())
 }
 
 fn is_set_shape(text: &str) -> bool {
@@ -104,22 +127,37 @@ fn is_set_shape(text: &str) -> bool {
     has_literal_claim(text)
 }
 
-/// A complement written `A'`, `{1}'`, `A^c` or `A^{c}`.
+/// A complement written `A'`, `{1}'`, `A^c` or `A^{c}`. The operand must
+/// be set-shaped (an uppercase set name, a literal or a parenthesised set),
+/// so prime notation such as `f'(x)` and powers such as `x^c` or `x^{2}`
+/// stay with their own lanes.
 fn has_complement_postfix(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
     for (at, c) in chars.iter().enumerate() {
         let prev = (0..at).rev().find(|&i| !chars[i].is_whitespace());
         let prev = prev.and_then(|i| chars.get(i)).copied();
-        if *c == '\'' && prev.is_some_and(|p| p.is_ascii_alphabetic() || p == ')' || p == '}') {
+        let set_operand =
+            prev.is_some_and(|p| p.is_ascii_uppercase() || p == ')' || p == '}');
+        if *c == '\'' && set_operand {
             return true;
         }
-        if *c == '^'
-            && matches!(
-                chars.get(at + 1).copied(),
-                Some('c' | 'C') | Some('{')
-            )
-        {
-            return true;
+        if *c == '^' && set_operand {
+            match chars.get(at + 1).copied() {
+                Some('c' | 'C')
+                    if !chars
+                        .get(at + 2)
+                        .is_some_and(|n| n.is_ascii_alphanumeric()) =>
+                {
+                    return true;
+                }
+                Some('{')
+                    if matches!(chars.get(at + 2).copied(), Some('c' | 'C'))
+                        && chars.get(at + 3).copied() == Some('}') =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
         }
     }
     false
@@ -322,11 +360,20 @@ struct PropParser {
     tokens: Vec<PropToken>,
     at: usize,
     deep: usize,
+    nodes: usize,
 }
 
 impl PropParser {
     fn peek(&self) -> Option<PropToken> {
         self.tokens.get(self.at).copied()
+    }
+
+    fn bump(&mut self) -> Result<(), StepError> {
+        self.nodes += 1;
+        if self.nodes > MAX_CHAIN_NODES {
+            return Err(StepError::DiscreteRange);
+        }
+        Ok(())
     }
 
     fn parse(&mut self) -> Result<Prop, StepError> {
@@ -341,6 +388,7 @@ impl PropParser {
         let mut left = self.implies()?;
         while self.peek() == Some(PropToken::Iff) {
             self.at += 1;
+            self.bump()?;
             let right = self.implies()?;
             left = Prop::Iff(Box::new(left), Box::new(right));
         }
@@ -351,6 +399,7 @@ impl PropParser {
         let left = self.or()?;
         if self.peek() == Some(PropToken::Implies) {
             self.at += 1;
+            self.bump()?;
             self.deep += 1;
             if self.deep > MAX_DEPTH {
                 return Err(StepError::DiscreteForm);
@@ -366,6 +415,7 @@ impl PropParser {
         let mut left = self.and()?;
         while self.peek() == Some(PropToken::Or) {
             self.at += 1;
+            self.bump()?;
             let right = self.and()?;
             left = Prop::Or(Box::new(left), Box::new(right));
         }
@@ -376,6 +426,7 @@ impl PropParser {
         let mut left = self.not()?;
         while self.peek() == Some(PropToken::And) {
             self.at += 1;
+            self.bump()?;
             let right = self.not()?;
             left = Prop::And(Box::new(left), Box::new(right));
         }
@@ -385,6 +436,7 @@ impl PropParser {
     fn not(&mut self) -> Result<Prop, StepError> {
         if self.peek() == Some(PropToken::Not) {
             self.at += 1;
+            self.bump()?;
             self.deep += 1;
             if self.deep > MAX_DEPTH {
                 return Err(StepError::DiscreteForm);
@@ -460,6 +512,7 @@ fn check_logic(text: &str) -> Result<DiscreteCheck, StepError> {
         tokens: logic_tokens(text)?,
         at: 0,
         deep: 0,
+        nodes: 0,
     };
     let root = parser.parse()?;
     let Prop::Iff(left, right) = &root else {
@@ -616,11 +669,20 @@ struct SetParser {
     tokens: Vec<SetToken>,
     at: usize,
     deep: usize,
+    nodes: usize,
 }
 
 impl SetParser {
     fn peek(&self) -> Option<SetToken> {
         self.tokens.get(self.at).copied()
+    }
+
+    fn bump(&mut self) -> Result<(), StepError> {
+        self.nodes += 1;
+        if self.nodes > MAX_CHAIN_NODES {
+            return Err(StepError::DiscreteRange);
+        }
+        Ok(())
     }
 
     /// Parses `expr`, optionally followed by one equality or subset claim.
@@ -647,6 +709,7 @@ impl SetParser {
         let mut left = self.inter()?;
         while self.peek() == Some(SetToken::Union) {
             self.at += 1;
+            self.bump()?;
             let right = self.inter()?;
             left = SetExpr::Union(Box::new(left), Box::new(right));
         }
@@ -659,10 +722,12 @@ impl SetParser {
             let right = match self.peek() {
                 Some(SetToken::Inter) => {
                     self.at += 1;
+                    self.bump()?;
                     self.postfix()?
                 }
                 Some(SetToken::Diff) => {
                     self.at += 1;
+                    self.bump()?;
                     let right = self.postfix()?;
                     left = SetExpr::Diff(Box::new(left), Box::new(right));
                     continue;
@@ -677,6 +742,7 @@ impl SetParser {
         let mut out = self.primary()?;
         while self.peek() == Some(SetToken::Complement) {
             self.at += 1;
+            self.bump()?;
             out = SetExpr::Complement(Box::new(out));
         }
         Ok(out)
@@ -740,6 +806,7 @@ fn parse_set_claim(text: &str) -> Result<(SetExpr, Option<SetRelation>, Option<S
         tokens: set_tokens(text)?,
         at: 0,
         deep: 0,
+        nodes: 0,
     }
     .claim()
 }
@@ -1194,6 +1261,7 @@ struct CountParser {
     chars: Vec<char>,
     at: usize,
     deep: usize,
+    nodes: usize,
 }
 
 impl CountParser {
@@ -1221,12 +1289,22 @@ impl CountParser {
         Ok(())
     }
 
+    fn bump(&mut self) -> Result<(), StepError> {
+        self.nodes += 1;
+        if self.nodes > MAX_CHAIN_NODES {
+            return Err(StepError::DiscreteRange);
+        }
+        Ok(())
+    }
+
     fn expr(&mut self) -> Result<CountExpr, StepError> {
         let mut left = self.term()?;
         loop {
             left = if self.eat('+') {
+                self.bump()?;
                 CountExpr::Add(Box::new(left), Box::new(self.term()?))
             } else if self.eat('-') || self.eat('−') || self.eat('–') {
+                self.bump()?;
                 CountExpr::Sub(Box::new(left), Box::new(self.term()?))
             } else {
                 return Ok(left);
@@ -1238,8 +1316,10 @@ impl CountParser {
         let mut left = self.factor()?;
         loop {
             left = if self.eat('*') || self.eat('×') || self.eat('·') {
+                self.bump()?;
                 CountExpr::Mul(Box::new(left), Box::new(self.factor()?))
             } else if self.eat('/') || self.eat('÷') {
+                self.bump()?;
                 CountExpr::Div(Box::new(left), Box::new(self.factor()?))
             } else {
                 return Ok(left);
@@ -1255,7 +1335,10 @@ impl CountParser {
             return Ok(CountExpr::Neg(Box::new(inner)));
         }
         if self.eat('+') {
-            return self.factor();
+            self.enter()?;
+            let inner = self.factor()?;
+            self.deep -= 1;
+            return Ok(inner);
         }
         let base = self.postfix()?;
         if self.eat('^') {
@@ -1269,8 +1352,15 @@ impl CountParser {
 
     fn postfix(&mut self) -> Result<CountExpr, StepError> {
         let mut out = self.primary()?;
-        while self.eat('!') {
+        if self.eat('!') {
+            self.bump()?;
             out = CountExpr::Factorial(Box::new(out));
+            // A second consecutive `!` is the standard double-factorial
+            // spelling, not an iterated factorial. Refuse it (grey) rather
+            // than claim either reading; write `(3!)!` for the iteration.
+            if self.peek() == Some('!') {
+                return Err(StepError::DiscreteForm);
+            }
         }
         Ok(out)
     }
@@ -1375,6 +1465,7 @@ fn parse_counting(text: &str) -> Result<CountExpr, StepError> {
         chars: text.chars().collect(),
         at: 0,
         deep: 0,
+        nodes: 0,
     };
     let out = parser.expr()?;
     if parser.peek().is_some() {
@@ -1418,9 +1509,12 @@ fn eval_counting(expr: &CountExpr) -> Result<Rational, StepError> {
         }
         CountExpr::Pow(base, exponent) => {
             let exponent = count_argument_signed(eval_counting(exponent)?)?;
-            eval_counting(base)?
-                .pow(exponent)
-                .ok_or(StepError::Overflow)
+            let base = eval_counting(base)?;
+            // `0^0` is not defined here, exactly as in the main checker.
+            if base.is_zero() && exponent == 0 {
+                return Err(StepError::Undefined);
+            }
+            base.pow(exponent).ok_or(StepError::Overflow)
         }
         CountExpr::Factorial(inner) => {
             let n = count_argument(eval_counting(inner)?)?;
