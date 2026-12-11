@@ -14,6 +14,78 @@ use crate::model::{List, Look, Side};
 /// Line height, in letter sizes.
 pub const LEAD: f32 = 1.35;
 
+#[derive(PartialEq)]
+struct RunsKey {
+    text: String,
+    size: u32,
+    room: u32,
+    ticks: u64,
+    sums: bool,
+    look: Look,
+}
+
+fn runs_hash(text: &str, size: u32, room: u32, ticks: u64, sums: bool, look: &Look) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for &b in text.as_bytes() {
+        mix(b as u64);
+    }
+    mix(size as u64);
+    mix(room as u64);
+    mix(ticks);
+    mix(sums as u64);
+    mix(
+        look.bold as u64
+            | (look.under as u64) << 1
+            | (look.strike as u64) << 2
+            | (look.fill as u64) << 3
+            | ((match look.side {
+                Side::Left => 0,
+                Side::Middle => 1,
+                Side::Right => 2,
+            }) as u64)
+                << 4
+            | ((match look.list {
+                List::None => 0,
+                List::Dots => 1,
+                List::Numbers => 2,
+                List::Checks => 3,
+            }) as u64)
+                << 6,
+    );
+    h
+}
+
+/// Most layouts kept, and the most bytes they may hold between them. The
+/// byte bound matters more than the count: one entry key is a whole text,
+/// so 64 huge texts must not pin 64 huge strings.
+const MAX_LAID: usize = 64;
+const MAX_LAID_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bytes a layout retains: its key text, the run structs, and every string
+/// the runs own.
+fn laid_bytes(key: &RunsKey, runs: &[Run]) -> usize {
+    key.text.len()
+        + std::mem::size_of_val(runs)
+        + runs.iter().map(|r| r.text.len() + r.sum.as_ref().map_or(0, String::len)).sum::<usize>()
+}
+
+type LaidOut = std::collections::HashMap<u64, (RunsKey, std::rc::Rc<Vec<Run>>, usize)>;
+
+thread_local! {
+    /// Laid-out boxes by their exact inputs. A frame reuses them until the
+    /// text, size, room or look changes, instead of rewrapping every frame.
+    static LAID_OUT: std::cell::RefCell<LaidOut> = std::cell::RefCell::new(LaidOut::new());
+}
+
+#[cfg(test)]
+fn laid_out_bytes() -> usize {
+    LAID_OUT.with(|cache| cache.borrow().values().map(|e| e.2).sum())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mark {
     None,
@@ -364,7 +436,36 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     out
 }
 
-pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32, sums: bool) -> Vec<Run> {
+/// The laid-out lines of a box, shared while its inputs are unchanged.
+pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32, sums: bool) -> std::rc::Rc<Vec<Run>> {
+    let (sb, rb) = (size.to_bits(), room.to_bits());
+    let hash = runs_hash(text, sb, rb, ticks, sums, look);
+    LAID_OUT.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((key, laid, _)) = cache.get(&hash) {
+            if key.text == text && key.size == sb && key.room == rb && key.ticks == ticks && key.sums == sums && key.look == *look {
+                return laid.clone();
+            }
+        }
+        let laid = std::rc::Rc::new(runs_inner(t, text, size, look, ticks, room, sums));
+        let key = RunsKey { text: text.to_string(), size: sb, room: rb, ticks, sums, look: *look };
+        let bytes = laid_bytes(&key, &laid);
+        // A layout bigger than the whole budget is used uncached, so one
+        // huge text is never pinned verbatim. Otherwise make room by
+        // dropping single entries, keeping the rest of the hot set.
+        if bytes <= MAX_LAID_BYTES {
+            let mut total: usize = cache.values().map(|e| e.2).sum();
+            while !cache.is_empty() && (cache.len() >= MAX_LAID || total + bytes > MAX_LAID_BYTES) {
+                let victim = *cache.keys().next().expect("checked non-empty");
+                total -= cache.remove(&victim).expect("victim was there").2;
+            }
+            cache.insert(hash, (key, laid.clone(), bytes));
+        }
+        laid
+    })
+}
+
+fn runs_inner(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32, sums: bool) -> Vec<Run> {
     let (face, from) = (face(look), indent(look, size));
     let room = (room - from).max(size);
     let states = checks(text);
@@ -573,7 +674,9 @@ pub fn answer(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, checks, context, equation, ignore_key};
+    use super::{answer, checks, context, equation, ignore_key, laid_out_bytes, runs, MAX_LAID_BYTES};
+    use crate::draw::Text;
+    use crate::model::Look;
     use crate::check::LineState;
     use crate::math::{is_equation, Rational, SeriesResult, SeriesVerdict};
 
@@ -1084,6 +1187,30 @@ mod tests {
         assert_eq!(answer("2^10 =").as_deref(), Some("1024"));
         assert_eq!(answer("2^-3 =").as_deref(), Some("0.125"));
         assert_eq!(answer("1 ÷ 0 ="), None);
+    }
+
+    #[test]
+    fn laid_out_cache_stays_within_its_byte_budget() {
+        let t = Text::default();
+        let look = Look::default();
+        for i in 0..120 {
+            // Each text is only a few KB, but its 4000 runs retain far more.
+            let text = format!("{}\ntail {i}", "\n".repeat(4_000));
+            let laid = runs(&t, &text, 20.0, &look, 0, 400.0, false);
+            assert!(laid.len() > 4_000);
+            assert!(laid_out_bytes() <= MAX_LAID_BYTES, "cache holds {} bytes", laid_out_bytes());
+        }
+    }
+
+    #[test]
+    fn an_oversized_layout_is_used_but_not_pinned() {
+        let t = Text::default();
+        let look = Look::default();
+        // Enough empty lines that the retained runs alone pass the budget.
+        let text = format!("{}\nend", "\n".repeat(60_000));
+        let laid = runs(&t, &text, 20.0, &look, 0, 400.0, false);
+        assert!(laid.len() > 60_000, "the layout itself still works");
+        assert_eq!(laid_out_bytes(), 0, "a layout over the budget is never retained");
     }
 
     #[test]

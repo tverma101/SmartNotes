@@ -102,13 +102,23 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn read_note(path: &Path) -> Option<Note> {
     let bytes = fs::read(path).ok()?;
-    match bytes.split_first()? {
+    let mut note = match bytes.split_first()? {
         (&VERSION, rest) => postcard::from_bytes(rest).ok(),
         // Version 2 notes had no completion mark on their questions.
         (2, rest) => postcard::from_bytes::<v2::Note>(rest).ok().map(Note::from),
         (1, rest) => postcard::from_bytes::<old::Note>(rest).ok().map(Note::from),
         _ => None,
+    }?;
+    // A damaged, older or hand-made file can point ink at a question that
+    // is not there. Keep the ink and leave it unassigned, as `place` does
+    // for a stroke outside every frame, rather than losing the note.
+    let count = note.questions.len();
+    for item in &mut note.items {
+        if item.question.is_some_and(|q| q >= count) {
+            item.question = None;
+        }
     }
+    Some(note)
 }
 
 fn read_shelf(dir: &Path) -> Option<Shelf> {

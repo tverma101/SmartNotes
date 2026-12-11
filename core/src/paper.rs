@@ -1,5 +1,5 @@
 //! Draws a note's pages: paper, pictures, words, question frames and ink.
-use crate::app::{App, ExplainUi, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
+use crate::app::{App, CachedInk, ExplainUi, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
 use crate::draw::{rect, Camera, Face, Layer, Pattern, Rect, Shape as Mark, Text};
 use crate::graph::Drawn;
 use crate::check::LineState;
@@ -17,6 +17,11 @@ pub(crate) fn bar_width(size: u8) -> f32 {
 
 const NOTCH: f32 = 13.0;
 pub(crate) const RULE: f32 = 36.0;
+
+/// Finished-stroke cache bounds: at most this many strokes, and at most
+/// this many retained bytes (points plus tessellated shapes) between them.
+const MAX_INK_ENTRIES: usize = 16384;
+const MAX_INK_BYTES: usize = 32 * 1024 * 1024;
 
 /// A smooth ribbon through the pen's points.
 pub(crate) fn ribbon(l: &mut Layer, pts: &[Point], nib: Nib, dy: f32, c: Rgba) {
@@ -115,13 +120,14 @@ pub(crate) fn ruling(t: Template) -> Vec<([f32; 2], [f32; 2], bool)> {
     v
 }
 
-/// Sets a text box on the page. Returns where the last line ends.
+/// Sets a text box on the page from its laid-out runs. Returns where the
+/// last line ends.
 #[allow(clippy::too_many_arguments)]
-fn set(l: &mut Layer, t: &mut Text, b: Rect, text: &str, size: f32, look: &Look, ticks: u64, sums: bool, c: Rgba, paper: Rgba, muted: &[usize]) -> (f32, f32) {
+fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, look: &Look, c: Rgba, paper: Rgba, muted: &[usize]) -> (f32, f32) {
     let face = words::face(look);
     let mut end = (b.x, b.y);
     let mut ticked = false;
-    for (n, r) in words::runs(t, text, size, look, ticks, b.w, sums).into_iter().enumerate() {
+    for (n, r) in runs.iter().enumerate() {
         let (x, y) = (b.x + r.x, b.y + n as f32 * size * LEAD);
         if look.fill && r.w > 0.0 {
             let f = if dark(paper) { mix(MARKERS[0], paper, 0.7) } else { MARKERS[0] };
@@ -157,8 +163,8 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, text: &str, size: f32, look: &Look,
         if (look.strike || ticked) && r.w > 0.0 {
             l.fill(rect(x, y + size * 0.66, r.w, thin), c);
         }
-        if let Some(s) = r.sum {
-            l.text(t, Face::SemiBold, size, x + r.w + size * 0.3, y + size, mix(OK, paper, 0.1), &s);
+        if let Some(s) = &r.sum {
+            l.text(t, Face::SemiBold, size, x + r.w + size * 0.3, y + size, mix(OK, paper, 0.1), s);
         }
         if let Some(state) = r.state.as_ref().filter(|_| !muted.contains(&r.para)) {
             let (cx, cy) = (x + r.w + size * 0.55, y + size * 0.55);
@@ -239,12 +245,58 @@ impl App {
         }
 
         let chrome = self.chrome.now(self.now);
-        for q in self.notes[id].alive().collect::<Vec<_>>() {
-            self.draw_question(id, q, &gap, chrome, paper);
+        let wide = view.grow(160.0);
+        // A line can run out of its frame. Its ink extent decides whether
+        // the question is drawn at all, so a visible tail keeps its live
+        // marker and tap targets even when the frame itself is off-screen.
+        let qcount = self.notes[id].questions.len();
+        self.q_extent.clear();
+        self.q_extent.resize(qcount, None);
+        for item in self.notes[id].live_items() {
+            if item.is_writing() {
+                if let Some(q) = item.question.filter(|&q| q < qcount) {
+                    self.q_extent[q] = Some(self.q_extent[q].map_or(item.bounds, |e| e.union(&item.bounds)));
+                }
+            }
+        }
+        let mut number = 0;
+        for q in 0..qcount {
+            if !self.notes[id].questions[q].alive {
+                continue;
+            }
+            number += 1;
+            let mut f = self.notes[id].questions[q].frame;
+            let dy = gap.shift(Some(q), f.x, f.y);
+            f.y += dy;
+            if gap.q == Some(q) {
+                f.h += gap.by;
+            }
+            // The marker sits past the line's right end and its tap target
+            // reaches further, so grow the tail before testing it.
+            let tail = self.q_extent[q].map(|e| rect(e.x, e.y + dy, e.w, e.h).grow(48.0));
+            if !f.overlaps(&wide) && !tail.is_some_and(|e| e.overlaps(&wide)) {
+                continue;
+            }
+            self.draw_question(id, q, &gap, chrome, paper, number);
         }
         self.draw_placed(id, &gap, paper);
-        if self.ink_stale || self.hint.is_some() || self.focus_fade.moving(self.now) {
+        let full_ink = self.ink_stale
+            || self.hint.is_some()
+            || self.focus_fade.moving(self.now)
+            || self.ink_view.is_none_or(|(n, _)| n != self.notes[id].id);
+        if full_ink {
             self.draw_ink(id, &gap, paper);
+        } else if let Some((_, built)) = self.ink_view {
+            // The built layers hold exactly the strokes of the one view
+            // they were built for, so only an unchanged view can reuse
+            // them. Any camera move rebuilds the now-visible strokes in
+            // item order from the tessellation cache, whatever path the
+            // camera took here; morphing strokes tessellate live, so
+            // they rebuild even when the view stood still.
+            let morphing = (0..self.notes[id].items.len()).any(|i| self.aid.morphing(i, self.now).is_some());
+            if morphing || built != wide {
+                self.draw_ink(id, &gap, paper);
+            }
         }
         self.draw_live(paper);
         if self.hint.is_some() {
@@ -270,20 +322,33 @@ impl App {
             None => None,
         };
         let mut marks = Vec::new();
+        let [vx, vy] = self.camera.to_world(0.0, 0.0);
+        let view = rect(vx, vy, self.w / self.camera.zoom, self.h / self.camera.zoom).grow(160.0);
         for (k, i) in self.notes[id].items.iter().enumerate().filter(|(_, i)| i.alive) {
             let [mx, my] = i.middle();
             let mut b = i.bounds;
             b.y += gap.shift(i.question, mx, my);
+            // Words boxes are tested below against their laid-out extent:
+            // wrapped lines can run below a bounds rect that was sized for
+            // fewer lines, and those lines must still show.
+            if !matches!(i.body, Body::Ink { .. } | Body::Link { .. } | Body::Words { .. }) && !b.overlaps(&view) {
+                continue;
+            }
             match &i.body {
                 Body::Picture(p) => self.scene.pictures.push((*p, b, [0.0, 0.0, 1.0, 1.0])),
                 Body::Words { text, size, color, look, ticks } => {
                     let c = mix(seen(*color, paper), paper, self.fade(i.question));
                     let muted: Vec<usize> = (0..text.split('\n').count()).filter(|p| self.ignored(k, *p)).collect();
+                    let sums = self.shelf.prefs.sums;
+                    let runs = words::runs(&self.scene.text, text, *size, look, *ticks, b.w, sums);
+                    let extent = b.union(&rect(b.x, b.y, b.w, runs.len() as f32 * size * LEAD));
+                    if !extent.overlaps(&view) {
+                        continue;
+                    }
                     let l = &mut self.scene.mid;
                     if editing == Some(k) {
                         l.frame(b.grow(10.0), 1.5, alpha(COBALT, 0.05), COBALT);
                     }
-                    let sums = self.shelf.prefs.sums;
                     let caret = match &self.typing {
                         Some(t) => match &t.field {
                             Field::Words(c, _) if *c == k => t.caret,
@@ -292,12 +357,12 @@ impl App {
                         None => 0,
                     };
                     let spot = (editing == Some(k)).then(|| words::caret_spot(&self.scene.text, text, *size, look, &b, caret));
-                    set(l, &mut self.scene.text, b, text, *size, look, *ticks, sums, c, paper, &muted);
+                    set(l, &mut self.scene.text, b, &runs, *size, look, c, paper, &muted);
                     if let Some((x, y)) = spot {
                         l.fill(rect(x + 1.0, y, 2.0, *size * 1.05), COBALT);
                     }
                     let mut rows: Vec<Option<Rect>> = vec![None; text.split('\n').count()];
-                    for (n, r) in words::runs(&self.scene.text, text, *size, look, *ticks, b.w, false).into_iter().enumerate() {
+                    for (n, r) in runs.iter().enumerate() {
                         let flagged = matches!(r.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. }));
                         if flagged && !muted.contains(&r.para) {
                             let y = b.y + n as f32 * size * LEAD;
@@ -359,19 +424,31 @@ impl App {
         self.hit(r, Hit::Ignore);
     }
 
+    /// Rebuilds the finished-ink layers for the current view: both layers
+    /// are cleared and every stroke in view is stamped in item order,
+    /// reusing the tessellation cache. The layers therefore hold exactly
+    /// the visible strokes, whatever the camera did to get here.
     fn draw_ink(&mut self, id: usize, gap: &Gap, paper: Rgba) {
         let s = &mut self.scene;
         let scale = s.camera.zoom * s.density;
         let (mut ink, mut marker) = (std::mem::take(&mut s.ink), std::mem::take(&mut s.marker));
         ink.clear(scale, false);
         marker.clear(scale, false);
+        let cam = self.camera;
+        let [vx, vy] = cam.to_world(0.0, 0.0);
+        let view = rect(vx, vy, self.w / cam.zoom, self.h / cam.zoom).grow(160.0);
         let heard = self.playing.and_then(|(k, since)| Some((self.notes[id].clips.get(k)?.id, self.now - since)));
-        for (i, s) in self.notes[id].items.iter().enumerate().filter(|(_, s)| s.alive) {
+        let note_id = self.notes[id].id;
+        for i in 0..self.notes[id].items.len() {
+            let s = &self.notes[id].items[i];
+            if !s.alive {
+                continue;
+            }
             let Body::Ink { points, nib, color } = &s.body else { continue };
             let [x, y] = s.middle();
             let dy = gap.shift(s.question, x, y);
             // While a recording plays, what hasn't been written yet is faint.
-            let later = heard.is_some_and(|(id, at)| s.heard.is_some_and(|h| h.0 == id && h.1 as f64 > at));
+            let later = heard.is_some_and(|(cid, at)| s.heard.is_some_and(|h| h.0 == cid && h.1 as f64 > at));
             let fade = self.fade(s.question).max(if later { 0.85 } else { 0.0 });
             if let Some((from, k)) = self.aid.morphing(i, self.now) {
                 let c = seen(*color, paper);
@@ -382,14 +459,51 @@ impl App {
                 }
                 continue;
             }
-            if *nib == Nib::Marker {
-                ribbon(&mut marker, points, *nib, dy, mix(*color, paper, fade));
+            let shifted = rect(s.bounds.x, s.bounds.y + dy, s.bounds.w, s.bounds.h);
+            if !shifted.overlaps(&view) {
+                continue;
+            }
+            let (layer, c) = if *nib == Nib::Marker {
+                (&mut marker, mix(*color, paper, fade))
             } else {
                 let hinted = gap.q == s.question && s.reading.is_some_and(|r| r.wrong) && self.hint.is_some();
                 let c = if hinted { PLUM } else { seen(*color, paper) };
-                ribbon(&mut ink, points, *nib, dy, mix(c, paper, fade));
+                (&mut ink, mix(c, paper, fade))
+            };
+            // Finished strokes tessellate once; a hit reuses those shapes
+            // until the points, nib, colour or gap shift changes.
+            let key = (note_id, i);
+            if let Some(cached) = self.ink_cache.get(&key).filter(|hit| hit.nib == *nib && hit.color == c && hit.dy == dy && hit.points == *points) {
+                layer.shapes.extend_from_slice(&cached.shapes);
+                continue;
+            }
+            let owned = points.to_vec();
+            let mut fresh = Layer::default();
+            ribbon(&mut fresh, &owned, *nib, dy, c);
+            layer.shapes.extend_from_slice(&fresh.shapes);
+            // The cache is bounded by entries and by bytes: one long stroke
+            // can hold megabytes of shapes, so a count alone would pin them.
+            // A stroke bigger than the whole budget is drawn uncached.
+            let bytes = std::mem::size_of_val(owned.as_slice())
+                + std::mem::size_of_val(fresh.shapes.as_slice())
+                + std::mem::size_of::<CachedInk>();
+            // A replaced entry's old bytes leave the counter before the
+            // new ones are charged, or it drifts up on every edit.
+            if let Some(old) = self.ink_cache.remove(&key) {
+                self.ink_cache_bytes -= old.bytes;
+            }
+            if bytes <= MAX_INK_BYTES {
+                while !self.ink_cache.is_empty()
+                    && (self.ink_cache.len() >= MAX_INK_ENTRIES || self.ink_cache_bytes + bytes > MAX_INK_BYTES)
+                {
+                    let victim = *self.ink_cache.keys().next().expect("checked non-empty");
+                    self.ink_cache_bytes -= self.ink_cache.remove(&victim).expect("victim was there").bytes;
+                }
+                self.ink_cache_bytes += bytes;
+                self.ink_cache.insert(key, CachedInk { points: owned, nib: *nib, color: c, dy, shapes: fresh.shapes, bytes });
             }
         }
+        self.ink_view = Some((note_id, view));
         self.scene.ink = ink;
         self.scene.marker = marker;
         self.scene.ink_rev += 1;
@@ -441,8 +555,11 @@ impl App {
         }
     }
 
-    fn draw_question(&mut self, id: usize, q: usize, gap: &Gap, chrome: f32, paper: Rgba) {
+    fn draw_question(&mut self, id: usize, q: usize, gap: &Gap, chrome: f32, paper: Rgba, number: usize) {
         let n = &self.notes[id];
+        if q >= n.questions.len() {
+            return;
+        }
         let mut f = n.questions[q].frame;
         f.y += gap.shift(Some(q), f.x, f.y);
         let hinted = gap.q == Some(q);
@@ -451,7 +568,7 @@ impl App {
         }
         let lines = n.lines(q);
         let scripted = n.questions[q].script.is_some();
-        let number = n.number(q).to_string();
+        let number = number.to_string();
         let fade = self.fade(Some(q));
         // On a printed page the print matters most: a light box, its number out of the way.
         let printed = n.pages.get(page_at(n.questions[q].frame.y)).is_some_and(|p| p.back.is_some());
@@ -469,8 +586,8 @@ impl App {
         };
         let (close, pop) = (ease(0.1, 0.6), if self.shelf.prefs.party { ease(0.6, 0.4) } else { 0.0 });
         let bar = bar_width(self.shelf.prefs.bar);
-        let colors: Vec<Rgba> = lines.iter().map(|l| tone(self.mark(l.state))).collect();
         let good = self.mark(State::Right);
+        let marks = (good, self.mark(State::Wrong), self.mark(State::Reading), self.mark(State::Unread));
 
         let l = &mut self.scene.mid;
         let (x, y, r, b) = (f.x, f.y, f.right(), f.bottom());
@@ -497,7 +614,12 @@ impl App {
             if top > at {
                 l.fill(rect(x, at, side, top - at), tone(edge));
             }
-            let c = colors[i];
+            let c = tone(match line.state {
+                State::Right => marks.0,
+                State::Wrong => marks.1,
+                State::Reading => marks.2,
+                State::Unread => marks.3,
+            });
             if line.state == State::Wrong {
                 let (n, w) = (x - NOTCH, bar.min(NOTCH - 2.0));
                 l.fill(rect(n, top, NOTCH + 2.0, end - top), paper);
@@ -561,8 +683,35 @@ impl App {
 
         if !scripted {
             for (i, line) in lines.iter().enumerate() {
-                let Some(mark) = self.live_mark(q, i) else { continue };
-                let c = colors.get(i).copied().unwrap_or(tone(edge));
+                // The same verdict `App::live_mark` reports, read from the
+                // states already fetched instead of regrouping per line.
+                let mark = match self.notes[id].line_states.get(&q).and_then(|s| s.get(i)) {
+                    Some(state) => match state {
+                        LineState::Proven
+                        | LineState::Recovered
+                        | LineState::Limit { .. }
+                        | LineState::Derivative { .. }
+                        | LineState::Trig { .. }
+                        | LineState::Unit
+                        | LineState::Application
+                        | LineState::Integral { .. }
+                        | LineState::Definite
+                        | LineState::Improper { .. }
+                        | LineState::Area
+                        | LineState::Series { .. }
+                        | LineState::Given
+                        | LineState::Probability
+                        | LineState::Stats
+                        | LineState::Discrete => Some(LiveMark::Check),
+                        LineState::Wrong { .. } => Some(LiveMark::Cross),
+                        LineState::Carried { .. } => Some(LiveMark::Link),
+                        LineState::Unsupported(_) => Some(LiveMark::Question),
+                        LineState::Premise => None,
+                    },
+                    None => Some(if self.reader_seen { LiveMark::Pending } else { LiveMark::Unavailable }),
+                };
+                let Some(mark) = mark else { continue };
+                let c = tone(self.mark(line.state));
                 self.live_marker(mark, line.right + 18.0, (line.top + line.bottom) / 2.0, c);
             }
         }
@@ -745,7 +894,7 @@ impl App {
 
     fn draw_hint(&mut self, id: usize, gap: &Gap) {
         let Some((q, _)) = self.hint else { return };
-        let question = &self.notes[id].questions[q];
+        let Some(question) = self.notes[id].questions.get(q) else { return };
         let Some(script) = &question.script else { return };
         let f = question.frame;
         let tell = self.shelf.prefs.answers && !script.answer.is_empty();
@@ -900,5 +1049,89 @@ impl App {
             .collect();
         let l = if ui { &mut self.scene.ui } else { &mut self.scene.mid };
         l.stamp(&ink, r.x, r.y);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_INK_BYTES, MAX_INK_ENTRIES};
+    use crate::app::App;
+    use crate::model::{Body, Item, Nib, Note, Point};
+    use crate::theme::INK;
+
+    #[test]
+    fn ink_cache_stays_within_its_byte_budget() {
+        let mut n = Note::blank(979, "ink budget", INK);
+        // Long zigzag strokes: each tessellates to hundreds of shapes, so
+        // a few thousand of them pass the byte budget while staying well
+        // under the entry cap.
+        for k in 0..5000usize {
+            let y = 60.0 + (k % 60) as f32 * 10.0;
+            let x = 40.0 + (k / 60) as f32 * 12.0;
+            let points: Vec<Point> = (0..20)
+                .map(|j| Point { x: x + j as f32 * 25.0, y: y + if j % 2 == 0 { 0.0 } else { 30.0 }, r: 2.0 })
+                .collect();
+            n.items.push(Item::ink(points, Nib::Ball, INK));
+        }
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.notes.push(n);
+        let i = app.notes.len() - 1;
+        app.open(i);
+        app.frame(1.0);
+        assert!(!app.scene.ink.shapes.is_empty(), "ink was stamped");
+        assert!(!app.ink_cache.is_empty(), "strokes were cached");
+        assert!(app.ink_cache.len() <= MAX_INK_ENTRIES, "entries {}", app.ink_cache.len());
+        assert!(app.ink_cache_bytes <= MAX_INK_BYTES, "cache holds {} bytes", app.ink_cache_bytes);
+        let counted: usize = app.ink_cache.values().map(|c| c.bytes).sum();
+        assert_eq!(counted, app.ink_cache_bytes, "the byte counter matches the entries");
+    }
+
+    #[test]
+    fn ink_cache_counter_matches_entries_after_edits_and_eviction() {
+        let mut n = Note::blank(985, "ink counter", INK);
+        for k in 0..40usize {
+            let y = 80.0 + (k % 8) as f32 * 18.0;
+            let x = 60.0 + (k / 8) as f32 * 16.0;
+            let points: Vec<Point> = (0..24).map(|j| Point { x: x + j as f32 * 9.0, y: y + if j % 2 == 0 { 0.0 } else { 12.0 }, r: 2.0 }).collect();
+            n.items.push(Item::ink(points, Nib::Ball, INK));
+        }
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.notes.push(n);
+        let i = app.notes.len() - 1;
+        app.open(i);
+        let mut t = 1.0;
+        let check = |app: &App| {
+            let counted: usize = app.ink_cache.values().map(|c| c.bytes).sum();
+            assert_eq!(counted, app.ink_cache_bytes, "the byte counter matches the live entries");
+            assert!(app.ink_cache_bytes <= MAX_INK_BYTES, "cache holds {} bytes", app.ink_cache_bytes);
+        };
+        let edit_first = |app: &mut App, t: &mut f64| {
+            if let Body::Ink { points, .. } = &mut app.notes[i].items[0].body {
+                points.push(Point { x: 400.0, y: 120.0, r: 2.0 });
+            }
+            app.ink_changed();
+            *t += 1.0;
+            app.frame(*t);
+        };
+        app.frame(t);
+        check(&app);
+        for _ in 0..6 {
+            edit_first(&mut app, &mut t);
+            check(&app);
+        }
+        // Fill past the budget so inserts evict, then edit again so a
+        // replacement happens with a full cache.
+        for k in 0..3000usize {
+            let y = 60.0 + (k % 60) as f32 * 10.0;
+            let x = 40.0 + (k / 60) as f32 * 12.0;
+            let points: Vec<Point> = (0..20).map(|j| Point { x: x + j as f32 * 25.0, y: y + if j % 2 == 0 { 0.0 } else { 30.0 }, r: 2.0 }).collect();
+            app.notes[i].items.push(Item::ink(points, Nib::Ball, INK));
+        }
+        app.ink_changed();
+        t += 1.0;
+        app.frame(t);
+        check(&app);
+        edit_first(&mut app, &mut t);
+        check(&app);
     }
 }

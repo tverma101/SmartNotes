@@ -699,6 +699,17 @@ struct Touches {
     last: f64,
 }
 
+/// One finished stroke's tessellation, reused while its ink and colour hold.
+pub(crate) struct CachedInk {
+    pub(crate) points: Vec<crate::model::Point>,
+    pub(crate) nib: Nib,
+    pub(crate) color: Rgba,
+    pub(crate) dy: f32,
+    pub(crate) shapes: Vec<Mark>,
+    /// Bytes this entry retains, for the cache's byte budget.
+    pub(crate) bytes: usize,
+}
+
 pub struct App {
     pub w: f32,
     pub h: f32,
@@ -794,6 +805,17 @@ pub struct App {
     /// Which recording is playing, and since when.
     pub(crate) playing: Option<(usize, f64)>,
     pub(crate) minis: HashMap<(Id, usize), (u32, u32, Vec<Mark>)>,
+    /// Finished strokes' shapes by (note, item), rebuilt only on a miss.
+    pub(crate) ink_cache: HashMap<(Id, usize), CachedInk>,
+    /// Bytes the ink cache retains; bounded in `draw_ink`, not just entries.
+    pub(crate) ink_cache_bytes: usize,
+    /// Note and the exact grown view rect the scene ink was built for.
+    /// The layers hold that view's strokes in item order, so a camera
+    /// move that changes the view rebuilds them from the tessellation
+    /// cache instead of trusting a bounding box of past views.
+    pub(crate) ink_view: Option<(Id, Rect)>,
+    /// Scratch per-question ink extents for one `draw_note` pass.
+    pub(crate) q_extent: Vec<Option<Rect>>,
     pub(crate) pressed: Option<(i32, Hit, f32, f32)>,
     held: Option<(i32, f32, f32, f64)>,
     touches: Touches,
@@ -842,11 +864,10 @@ struct ReaderFlight {
 }
 
 fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<CheckState> {
-    if l >= note.lines(q).len() {
-        return None;
-    }
+    let lines = note.lines(q);
+    let line = lines.get(l)?;
     if note.questions.get(q).is_some_and(|q| q.script.is_some()) {
-        return Some(match note.lines(q)[l].state {
+        return Some(match line.state {
             State::Right => CheckState::Proven,
             State::Wrong => CheckState::Wrong,
             State::Reading => CheckState::Pending,
@@ -885,7 +906,17 @@ pub(crate) fn check_state(note: &Note, q: usize, reader_seen: bool) -> CheckStat
         return CheckState::NotStarted;
     }
     if note.questions.get(q).is_some_and(|q| q.script.is_some()) {
-        return match note.state(q) {
+        let scripted = note.questions[q].script.as_ref().expect("script checked above");
+        let state = if lines.iter().any(|l| l.state == State::Wrong) {
+            State::Wrong
+        } else if lines.len() == scripted.lines.len() && lines.iter().all(|l| l.state == State::Right) {
+            State::Right
+        } else if lines.iter().any(|l| l.state != State::Unread) {
+            State::Reading
+        } else {
+            State::Unread
+        };
+        return match state {
             State::Right => CheckState::Proven,
             State::Wrong => CheckState::Wrong,
             State::Reading => CheckState::Pending,
@@ -1003,6 +1034,10 @@ impl App {
             recording: None,
             playing: None,
             minis: HashMap::new(),
+            ink_cache: HashMap::new(),
+            ink_cache_bytes: 0,
+            ink_view: None,
+            q_extent: Vec::new(),
             pressed: None,
             held: None,
             touches: Touches::default(),
@@ -1169,6 +1204,9 @@ impl App {
         self.aid = Aid::default();
         self.touches = Touches::default();
         self.hits.clear();
+        self.ink_cache.clear();
+        self.ink_cache_bytes = 0;
+        self.ink_view = None;
         self.ink_stale = true;
         self.dirty = true;
         self.invalidate_reader(false);
@@ -4758,7 +4796,7 @@ impl App {
         self.focus = q;
         let Some(n) = self.note() else { return };
         let to = match q.or(was) {
-            Some(k) if q.is_some() => {
+            Some(k) if q.is_some() && k < n.questions.len() => {
                 let f = n.questions[k].frame;
                 // The stepper and the tools sit below it.
                 let (head, foot) = (self.head(), self.foot() + 76.0);

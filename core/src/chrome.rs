@@ -50,18 +50,16 @@ impl App {
         let note = &self.notes[id];
         let name = note.name.clone();
         let reader = self.reader_seen;
-        let qs: Vec<_> = note.alive().map(|q| (q, check_state(note, q, reader), note.questions[q].completed)).collect();
-        // Checked: its mark. Written in but not checked: grey. Nothing yet: no
-        // bar. A done mark is a separate check glyph, never a checker colour.
-        let marks: Vec<Option<Rgba>> = qs
-            .iter()
-            .map(|&(q, check, _)| match check {
-                CheckState::Proven => Some(self.mark(State::Right)),
-                CheckState::Wrong => Some(self.mark(State::Wrong)),
-                _ if note.answered(q) => Some(IDLE),
-                _ => None,
-            })
-            .collect();
+        let qs: Vec<(usize, bool)> = note.alive().map(|q| (q, note.questions[q].completed)).collect();
+        // Written in, per question, in one pass over the items.
+        let mut answered = vec![false; note.questions.len()];
+        for item in note.items.iter().filter(|i| i.alive && i.is_writing()) {
+            // A loaded note can point at a question that is not there. It
+            // answers nothing, but its ink still shows.
+            if let Some(q) = item.question.filter(|&q| q < answered.len()) {
+                answered[q] = true;
+            }
+        }
         // The question you're on, or the one in the middle of the screen.
         let [mx, my] = self.camera.to_world(w / 2.0, self.h / 2.0);
         let near = |q: usize| {
@@ -70,6 +68,7 @@ impl App {
         };
         let seen = qs.iter().position(|&(q, ..)| Some(q) == self.focus).or_else(|| (0..qs.len()).min_by(|&a, &b| near(qs[a].0).total_cmp(&near(qs[b].0))));
         let (reading, panel, menu, focus) = (self.reading, self.panel, self.menu, self.focus);
+        let (mark_right, mark_wrong) = (self.mark(State::Right), self.mark(State::Wrong));
 
         // From the right: more, read, pages, questions, insert.
         let l = &mut self.scene.ui;
@@ -97,13 +96,24 @@ impl App {
         // Those around where you are, when they don't all fit.
         let first = seen.unwrap_or(0).saturating_sub(room / 2).min(qs.len().saturating_sub(room));
         let shown = qs.len().min(first + room);
+        // Checked: its mark. Written in but not checked: grey. Nothing yet: no
+        // bar. A done mark is a separate check glyph, never a checker colour.
+        // Only the questions actually shown need their state.
+        let marks: Vec<Option<Rgba>> = (first..shown)
+            .map(|k| match check_state(note, qs[k].0, reader) {
+                CheckState::Proven => Some(mark_right),
+                CheckState::Wrong => Some(mark_wrong),
+                _ if answered[qs[k].0] => Some(IDLE),
+                _ => None,
+            })
+            .collect();
         let t = &mut self.scene.text;
         let mut end = x;
-        for (k, (q, _, completed)) in qs.iter().enumerate().take(shown).skip(first) {
+        for (k, (q, completed)) in qs.iter().enumerate().take(shown).skip(first) {
             let b = rect(x - 8.0 - (shown - k) as f32 * 42.0, y + 15.0, 34.0, 34.0);
             let here = focus == Some(*q);
             l.round(b, 9.0, EDGE, if here { PICK } else { CARD }, TEXT);
-            if let Some(c) = marks[k] {
+            if let Some(c) = marks[k - first] {
                 l.round(rect(b.x + 6.0, b.bottom() - 9.0, 22.0, 4.0), 2.0, 0.0, c, c);
             }
             if *completed {
@@ -140,11 +150,12 @@ impl App {
     fn draw_stepper(&mut self, id: usize, chrome: f32) {
         let Some(q) = self.focus else { return };
         let note = &self.notes[id];
+        let Some(question) = note.questions.get(q) else { return };
         let all: Vec<usize> = note.alive().collect();
         let Some(k) = all.iter().position(|&o| o == q) else { return };
         let check = check_state(note, q, self.reader_seen);
         let done = note.completed(q);
-        let real = note.questions[q].script.is_none();
+        let real = question.script.is_none();
         let c = match check {
             CheckState::Proven => self.mark(State::Right),
             CheckState::Wrong => self.mark(State::Wrong),

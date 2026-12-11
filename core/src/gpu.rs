@@ -296,29 +296,30 @@ impl Gpu {
         self.queue.write_buffer(&self.views[1].0, 0, bytemuck::cast_slice(&chrome));
 
         self.scratch.clear();
-        // Each layer's range in the scratch buffer, appended in draw order.
-        macro_rules! part {
-            ($shapes:expr) => {{
-                let start = self.scratch.len() as u32;
-                self.scratch.extend_from_slice($shapes);
-                start..self.scratch.len() as u32
-            }};
+        fn part(scratch: &mut Vec<Shape>, l: &[Shape]) -> std::ops::Range<u32> {
+            let start = scratch.len() as u32;
+            scratch.extend_from_slice(l);
+            start..scratch.len() as u32
         }
-        let under = part!(&scene.under.shapes);
+        let under = part(&mut self.scratch, &scene.under.shapes);
         let quad = |(_, r, uv): &Picture| Shape { a: [r.x, r.y, r.w, r.h], b: *uv, fill: [255; 4], edge: [255; 4], kind: 2, pad: 0 };
         let pictures = {
             let start = self.scratch.len() as u32;
-            self.scratch.extend(scene.pictures.iter().map(quad));
+            for p in &scene.pictures {
+                self.scratch.push(quad(p));
+            }
             start..self.scratch.len() as u32
         };
-        let mid = part!(&scene.mid.shapes);
-        let live_marker = part!(&scene.live_marker.shapes);
-        let live = part!(&scene.live.shapes);
-        let over = part!(&scene.over.shapes);
-        let ui = part!(&scene.ui.shapes);
+        let mid = part(&mut self.scratch, &scene.mid.shapes);
+        let live_marker = part(&mut self.scratch, &scene.live_marker.shapes);
+        let live = part(&mut self.scratch, &scene.live.shapes);
+        let over = part(&mut self.scratch, &scene.over.shapes);
+        let ui = part(&mut self.scratch, &scene.ui.shapes);
         let ui_pictures = {
             let start = self.scratch.len() as u32;
-            self.scratch.extend(scene.ui_pictures.iter().map(|p| quad(&p.1)));
+            for p in &scene.ui_pictures {
+                self.scratch.push(quad(&p.1));
+            }
             start..self.scratch.len() as u32
         };
         self.frame.send(&self.dev, &self.queue, &self.scratch);
