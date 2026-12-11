@@ -1355,10 +1355,22 @@ fn undefined_constant_inverse_trig_terms_never_turn_green() {
         "d/dx (sqrt(x)) = 1/(2sqrt(x)) + 0*asin(2)",
         "d/dx (asin(2)) = 0",
         "d/dx (x*sin(x) + 0*acos(-3/2)) = sin(x) + x*cos(x)",
+        // Constants reached only after cancellation: the decision is made
+        // on the normalized argument, not the written expression.
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin((x+2)-x)",
+        "d/dx (asin((x+2)-x)) = 0",
+        "d/dx (x*sin(x) + 0*asin((x+2)-x)) = sin(x) + x*cos(x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*acos((x-2)-x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(((x+2)-x)^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(0*x+2)",
+        "d/dx (asin((x+2)-x)^0) = 0",
     ] {
         assert!(derivative_claim(line).is_err(), "{line}");
     }
     assert!(integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*asin(2)").is_err());
+    assert!(
+        integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*asin((x+2)-x)").is_err()
+    );
     // Constants inside [-1, 1] are still defined.
     assert_eq!(
         derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(1/2)"),
@@ -1366,6 +1378,118 @@ fn undefined_constant_inverse_trig_terms_never_turn_green() {
             domain: DerivativeDomain::AllReals
         })
     );
+}
+
+#[test]
+fn always_undefined_radicands_never_turn_green() {
+    // A radicand that is never positive has no open domain, so the atom is
+    // refused at construction on either side, behind any factor.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*acos(2+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(-2-x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2*(2+x^2)/(1+x^2))",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2+x^2)^2",
+        "d/dx (x*sin(x) + 0*asin(2+x^2)) = sin(x) + x*cos(x)",
+        "d/dx (asin(2+x^2)) = 2*x/sqrt(1-(2+x^2)^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*sqrt(-1-x^2)",
+        "d/dx (x*sin(x) + 0*sqrt(-1-x^2)) = sin(x) + x*cos(x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*sqrt(-(x^2)-1)",
+        "d/dx (0*sqrt(-(x-1)^2)) = 0",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*acos(1+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(x^2+1)/1",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(1+x^2/(x^2+1))",
+        // Each side is defined somewhere, but their domains never overlap
+        // on an open interval.
+        "d/dx (0*asin(x) + 0*sqrt(x-2)) = 0",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(x) + 0*sqrt(x-2)",
+    ] {
+        assert!(derivative_claim(line).is_err(), "{line}");
+    }
+    assert!(
+        integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*asin(2+x^2)").is_err()
+    );
+    assert!(
+        integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*sqrt(-1-x^2)").is_err()
+    );
+    assert!(integral_claim("int asin(2+x^2) dx = 0").is_err());
+    // Positive controls stay green: the radicand is positive on an open
+    // interval, and `atan` is defined wherever its argument is.
+    for (line, domain) in [
+        (
+            "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(x^2/(1+x^2))",
+            DerivativeDomain::AllReals,
+        ),
+        (
+            "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*sqrt(1+x^2)",
+            DerivativeDomain::AllReals,
+        ),
+        (
+            "d/dx (sqrt(1+x^2)) = x/sqrt(1+x^2)",
+            DerivativeDomain::Unlisted,
+        ),
+        (
+            "d/dx (atan(2+x^2)) = 2*x/(1+(2+x^2)^2)",
+            DerivativeDomain::AllReals,
+        ),
+        (
+            "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*atan(2+x^2)",
+            DerivativeDomain::AllReals,
+        ),
+        ("d/dx (asin(x)) = 1/sqrt(1-x^2)", DerivativeDomain::Unlisted),
+        (
+            "d/dx (0*asin(x) + 0*sqrt(1-x)) = 0",
+            DerivativeDomain::Unlisted,
+        ),
+    ] {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right { domain }),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn red_witnesses_never_cite_undefined_zero_coefficient_atoms() {
+    // The claimed side is undefined at `x = 0`, so the evidence is a domain
+    // point there, never an invented value at `x = 0`.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*asin(2+x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*sqrt(x-1)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + sin(x) + 0*asin(2+x)",
+    ] {
+        match derivative_claim(line) {
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::Domain { at },
+            }) => assert_eq!(at, Rational::ZERO, "{line}"),
+            other => panic!("expected a domain witness at zero: {line}: {other:?}"),
+        }
+    }
+    // Everywhere-undefined atoms are refused outright, never red either.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*asin(2+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*sqrt(-1-x^2)",
+    ] {
+        assert!(derivative_claim(line).is_err(), "{line}");
+    }
+    // A zero-coefficient atom that is defined at the witness still allows
+    // an exact value witness there.
+    match derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*asin(x)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(*actual, Algebraic::ZERO);
+            assert_eq!(*claimed, Algebraic::ONE);
+        }
+        other => panic!("expected an exact value witness at zero: {other:?}"),
+    }
 }
 
 #[test]

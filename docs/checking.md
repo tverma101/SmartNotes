@@ -254,8 +254,17 @@ special angle where the values differ. One inverse-trigonometric atom, and
 one square-root atom over a polynomial radicand, may also appear. The
 inverse atom's argument is rational; for `asin` and `acos` the excluded
 `1 - u²` factor must also reduce to a polynomial, so `asin(x/(1+x))` stays
-grey, and a constant argument outside `[-1, 1]`, even behind a zero factor
-as in `0*asin(2)`, has no real value and stays grey: `d/dx (atan(x)) = 1/(1+x^2)` is green on all reals,
+grey. An `asin` or `acos` atom, and a square-root atom, is refused when
+its normalized radicand — `1 - u²` for the inverse atom, the polynomial
+under the root for the square root — is never positive where it is
+defined, and a claim is refused when either side's domain contains no
+open interval: such a term is undefined everywhere it matters, so it
+stays grey even behind a zero factor, as in `0*asin(2)`,
+`0*asin((x+2)-x)` and `0*asin(2+x^2)`, and a radicand that only touches
+zero at isolated points, such as `-(x-1)^2`, is refused the same way.
+Green is claimed only on an open interval where both sides are defined.
+`atan` takes any rational argument and is defined wherever that argument
+is, so `d/dx (atan(x)) = 1/(1+x^2)` is green on all reals,
 `d/dx (asin(x)) = 1/sqrt(1-x^2)` is green with its domain unlisted, and
 `d/dx (sqrt(x)) = 1/(2sqrt(x))` is green. Degrees stay where they were
 written: a trigonometric argument carrying a degree suffix is not silently

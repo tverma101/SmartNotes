@@ -996,6 +996,17 @@ fn mixed_form(expr: &Expr) -> Result<MixedForm, StepError> {
                     zeros,
                 });
             }
+            // A radicand that is never positive has no open domain: it is
+            // undefined everywhere (`sqrt(-1-x^2)`), or defined only at
+            // isolated points (`sqrt(-(x-1)^2)`). Refuse it here so a zero
+            // factor cannot erase it on either side of a claim.
+            if radicand_positive_somewhere(
+                &radicand,
+                &Polynomial::constant(Rational::ONE),
+            ) != Some(true)
+            {
+                return Err(StepError::Undefined);
+            }
             let mut poles = f.poles;
             merge_factors(&mut poles, vec![f.value.num.clone()]);
             Ok(MixedForm {
@@ -1073,19 +1084,292 @@ fn mixed_form(expr: &Expr) -> Result<MixedForm, StepError> {
     }
 }
 
+/// The odd-multiplicity part of a polynomial: the squarefree product of its
+/// irreducible factors occurring an odd number of times. Its real roots are
+/// exactly the roots at which the polynomial changes sign.
+fn odd_part(poly: &Polynomial) -> Result<Polynomial, StepError> {
+    if poly.degree().unwrap_or(0) < 1 {
+        return Ok(poly.clone());
+    }
+    let mut layers: Vec<Polynomial> = Vec::new();
+    let mut current = poly.clone();
+    loop {
+        if current.degree().unwrap_or(0) < 1 {
+            break;
+        }
+        let derivative = current.derivative().map_err(rf_step)?;
+        let shared = current.gcd_poly(&derivative).map_err(rf_step)?;
+        layers.push(current.div_exact(&shared).map_err(rf_step)?);
+        current = shared;
+        if layers.len() > poly.degree().unwrap_or(0) + 1 {
+            return Err(StepError::UnsupportedDerivative);
+        }
+    }
+    let mut out = Polynomial::constant(Rational::ONE);
+    let mut index = 0;
+    while index < layers.len() {
+        let factor = if index + 1 < layers.len() {
+            layers[index].div_exact(&layers[index + 1]).map_err(rf_step)?
+        } else {
+            layers[index].clone()
+        };
+        out = out.mul(&factor).map_err(rf_step)?;
+        index += 2;
+    }
+    Ok(out)
+}
+
+/// The sign of `numerator / denominator` as `x` tends to minus infinity:
+/// `+1` or `-1` for nonzero polynomials.
+fn sign_at_minus_inf(numerator: &Polynomial, denominator: &Polynomial) -> i32 {
+    let mut sign =
+        (numerator.leading().numer().signum() * denominator.leading().numer().signum()) as i32;
+    let degrees = numerator.degree().unwrap_or(0) + denominator.degree().unwrap_or(0);
+    if degrees % 2 == 1 {
+        sign = -sign;
+    }
+    sign
+}
+
+/// Whether a rational radicand is positive somewhere it is defined, which
+/// for a continuous radicand is exactly when its domain contains an open
+/// interval. `None` means the exact root count could not be decided.
+fn radicand_positive_somewhere(
+    numerator: &Polynomial,
+    denominator: &Polynomial,
+) -> Option<bool> {
+    if numerator.is_zero() {
+        return Some(false);
+    }
+    if denominator.is_zero() {
+        return None;
+    }
+    if sign_at_minus_inf(numerator, denominator) > 0 {
+        return Some(true);
+    }
+    let product = numerator.mul(denominator).ok()?;
+    let odd = odd_part(&product).ok()?.squarefree().ok()?;
+    if odd.degree().unwrap_or(0) < 1 {
+        return Some(false);
+    }
+    match odd.real_roots().ok()? {
+        0 => Some(false),
+        _ => Some(true),
+    }
+}
+
+/// A Sturm chain for one squarefree polynomial, built without scaling so
+/// sign variations at a rational point count its roots in an interval
+/// exactly. `None` on overflow or a non-squarefree input.
+fn sturm_chain(poly: &Polynomial) -> Option<Vec<Polynomial>> {
+    if poly.degree().unwrap_or(0) < 1 {
+        return Some(vec![poly.clone()]);
+    }
+    let mut chain = vec![poly.clone(), poly.derivative().ok()?];
+    while chain.last().and_then(|link| link.degree()).unwrap_or(0) > 0 {
+        let n = chain.len();
+        let remainder = chain[n - 2].div_rem(&chain[n - 1]).ok()?.1;
+        if remainder.is_zero() {
+            return None;
+        }
+        chain.push(remainder.neg().ok()?);
+    }
+    Some(chain)
+}
+
+fn sturm_variations(chain: &[Polynomial], at: Rational) -> Option<i32> {
+    let mut variations = 0;
+    let mut previous = 0;
+    for link in chain {
+        let sign = link.evaluate(at)?.numer().signum() as i32;
+        if sign != 0 {
+            if previous != 0 && sign != previous {
+                variations += 1;
+            }
+            previous = sign;
+        }
+    }
+    Some(variations)
+}
+
+/// The number of distinct roots of a squarefree polynomial in the open
+/// interval `(lo, hi)`; both endpoints must not be roots.
+fn sturm_count(chain: &[Polynomial], lo: Rational, hi: Rational) -> Option<usize> {
+    let difference = sturm_variations(chain, lo)? - sturm_variations(chain, hi)?;
+    usize::try_from(difference).ok()
+}
+
+/// A strict rational bound on the modulus of every root of a polynomial.
+fn root_bound(poly: &Polynomial) -> Option<Rational> {
+    let degree = poly.degree()?;
+    let leading = poly.leading();
+    if leading.is_zero() {
+        return None;
+    }
+    let mut largest = Rational::ZERO;
+    for power in 0..degree {
+        let ratio = poly.coeff(power).over(leading)?;
+        let magnitude = if ratio.numer() < 0 { ratio.negated()? } else { ratio };
+        if compare(magnitude, largest).ok()? == Ordering::Greater {
+            largest = magnitude;
+        }
+    }
+    largest.plus(Rational::ONE)
+}
+
+/// Whether several rational radicands are simultaneously positive at one
+/// point, which is exactly when their common domain contains an open
+/// interval. An identically zero radicand imposes no restriction and is
+/// dropped. `None` means the exact sign walk could not be completed.
+fn radicands_positive_together(
+    radicands: &[(Polynomial, Polynomial)],
+) -> Option<bool> {
+    let active: Vec<&(Polynomial, Polynomial)> =
+        radicands.iter().filter(|(numerator, _)| !numerator.is_zero()).collect();
+    if active.iter().any(|(_, denominator)| denominator.is_zero()) {
+        return None;
+    }
+    if active.is_empty() {
+        return Some(true);
+    }
+    if active.len() == 1 {
+        let (numerator, denominator) = active[0];
+        return radicand_positive_somewhere(numerator, denominator);
+    }
+    let mut signs: Vec<i32> = Vec::with_capacity(active.len());
+    let mut odd_parts: Vec<Polynomial> = Vec::with_capacity(active.len());
+    for (numerator, denominator) in &active {
+        signs.push(sign_at_minus_inf(numerator, denominator));
+        let product = numerator.mul(denominator).ok()?;
+        odd_parts.push(odd_part(&product).ok()?.squarefree().ok()?);
+    }
+    if signs.iter().all(|sign| *sign > 0) {
+        return Some(true);
+    }
+    let mut union = Polynomial::constant(Rational::ONE);
+    for odd in &odd_parts {
+        if odd.degree().unwrap_or(0) < 1 {
+            continue;
+        }
+        if union.degree().unwrap_or(0) < 1 {
+            union = odd.clone();
+            continue;
+        }
+        let shared = union.gcd_poly(odd).ok()?;
+        union = union.div_exact(&shared).ok()?.mul(odd).ok()?;
+    }
+    if union.degree().unwrap_or(0) < 1 {
+        return Some(false);
+    }
+    let bound = root_bound(&union)?;
+    let lo = bound.negated()?;
+    let union_chain = sturm_chain(&union)?;
+    let mut odd_chains: Vec<Option<Vec<Polynomial>>> = Vec::with_capacity(odd_parts.len());
+    for odd in &odd_parts {
+        odd_chains.push(if odd.degree().unwrap_or(0) < 1 {
+            None
+        } else {
+            Some(sturm_chain(odd)?)
+        });
+    }
+    let total = sturm_count(&union_chain, lo, bound)?;
+    let mut pending: Vec<(Rational, Rational, usize)> = vec![(lo, bound, total)];
+    let mut isolated: Vec<(Rational, Rational)> = Vec::new();
+    let mut splits = 0usize;
+    while let Some((left, right, count)) = pending.pop() {
+        if count == 0 {
+            continue;
+        }
+        if count == 1 {
+            isolated.push((left, right));
+            continue;
+        }
+        splits += 1;
+        if splits > 8192 {
+            return None;
+        }
+        let mut mid = left.plus(right)?.over(Rational::from_int(2))?;
+        let mut guard = 0usize;
+        while union.evaluate(mid)? == Rational::ZERO {
+            guard += 1;
+            if guard > 4096 {
+                return None;
+            }
+            mid = left.plus(mid)?.over(Rational::from_int(2))?;
+        }
+        let in_left = sturm_count(&union_chain, left, mid)?;
+        if in_left > count {
+            return None;
+        }
+        pending.push((left, mid, in_left));
+        pending.push((mid, right, count - in_left));
+    }
+    isolated.sort_by(|a, b| compare(a.0, b.0).unwrap_or(Ordering::Equal));
+    for (left, right) in &isolated {
+        for (index, chain) in odd_chains.iter().enumerate() {
+            let flips = match chain {
+                Some(chain) => sturm_count(chain, *left, *right)?,
+                None => 0,
+            };
+            if flips > 1 {
+                return None;
+            }
+            if flips == 1 {
+                signs[index] = -signs[index];
+            }
+        }
+        if signs.iter().all(|sign| *sign > 0) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// The normalized `1 - u²` radicand of one inverse atom, as a numerator
+/// and denominator pair.
+fn inv_radicand(arg: &RationalFunction) -> Result<(Polynomial, Polynomial), StepError> {
+    let square = arg.mul(arg).map_err(rf_step)?;
+    let radicand =
+        RationalFunction::constant(Rational::ONE).add(&square, true).map_err(rf_step)?;
+    let normalized = normalize_rf(&radicand)?;
+    Ok((normalized.numerator, normalized.denominator))
+}
+
+/// A written side must be defined on some open interval. Collect its
+/// inverse and square-root radicands (a zero coefficient does not remove
+/// an atom key) and refuse when they are never positive together.
+fn ensure_open_domain(form: &MixedForm) -> Result<(), StepError> {
+    let mut radicands: Vec<(Polynomial, Polynomial)> = Vec::new();
+    let mut atoms: Vec<InvAtom> = Vec::new();
+    for atom in [&form.value.num.inv, &form.value.den.inv].into_iter().flatten() {
+        if !atoms.iter().any(|existing| inv_atom_eq(existing, atom)) {
+            atoms.push(atom.clone());
+        }
+    }
+    for atom in &atoms {
+        if atom.kind != InvKind::Atan {
+            radicands.push(inv_radicand(&atom.arg)?);
+        }
+    }
+    let mut sqrt_radicands: Vec<Polynomial> = Vec::new();
+    for radicand in [&form.value.num.sqrt, &form.value.den.sqrt].into_iter().flatten() {
+        if !sqrt_radicands.contains(radicand) {
+            sqrt_radicands.push(radicand.clone());
+        }
+    }
+    for radicand in sqrt_radicands {
+        radicands.push((radicand, Polynomial::constant(Rational::ONE)));
+    }
+    if radicands_positive_together(&radicands) != Some(true) {
+        return Err(StepError::Undefined);
+    }
+    Ok(())
+}
+
 /// An inverse-trigonometric atom over a rational argument. Arcsine and
 /// arccosine also record the `(1 - u²)` factor their derivative excludes;
 /// arctangent is defined everywhere its argument is.
 fn mixed_inv_form(kind: InvKind, arg: &Expr) -> Result<MixedForm, StepError> {
-    // A constant outside [-1, 1] has no real arcsine or arccosine. Refuse it
-    // here, so a zero factor such as `0*asin(2)` cannot hide an undefined term.
-    if kind != InvKind::Atan {
-        if let Some(c) = rational_constant(arg) {
-            if c.numer().unsigned_abs() > c.denom().unsigned_abs() {
-                return Err(StepError::Undefined);
-            }
-        }
-    }
     let written = RationalFunction::from_expr(arg).map_err(rf_step)?;
     let atom_arg = normalize_rf(&written)?;
     let inner = mixed_form(arg)?;
@@ -1095,16 +1379,19 @@ fn mixed_inv_form(kind: InvKind, arg: &Expr) -> Result<MixedForm, StepError> {
     }));
     let mut poles = inner.poles;
     if kind != InvKind::Atan {
-        let square = atom_arg.mul(&atom_arg).map_err(rf_step)?;
-        let radicand = RationalFunction::constant(Rational::ONE)
-            .add(&square, true)
-            .map_err(rf_step)?;
-        let normalized = normalize_rf(&radicand)?;
+        let (numerator, denominator) = inv_radicand(&atom_arg)?;
+        // The normalized radicand decides the domain, not the written
+        // argument: a constant reached only after cancellation, such as
+        // `asin((x+2)-x)`, and an everywhere-outside argument, such as
+        // `asin(2+x^2)`, must be refused here so no zero factor can erase
+        // the undefined term. The identically zero radicand (a constant
+        // argument of `1` or `-1`) is never positive and refuses with them.
+        if radicand_positive_somewhere(&numerator, &denominator) != Some(true) {
+            return Err(StepError::Undefined);
+        }
         merge_factors(
             &mut poles,
-            vec![AtomPoly::mixed(MixedPoly::from_polynomial(
-                &normalized.numerator,
-            ))],
+            vec![AtomPoly::mixed(MixedPoly::from_polynomial(&numerator))],
         );
     }
     let zeros = match kind {
@@ -1364,47 +1651,70 @@ fn pi_eval_atom_inner(
             .iter()
             .skip(1)
             .any(|pair| !pair[0].is_zero() || !pair[1].is_zero());
-    let inv_value = if inv_needed {
-        let atom = poly.inv.as_ref()?;
-        let numerator = pi_eval_polynomial(&atom.arg.numerator, &x)?;
-        let denominator = pi_eval_polynomial(&atom.arg.denominator, &x)?;
-        if denominator.is_zero() {
-            return Some(Undefined);
-        }
-        let value = numerator.div(&denominator)?.is_constant_alg()?;
-        if atom.kind != InvKind::Atan {
-            if let Some(rational) = value.rational() {
-                let below =
-                    matches!(compare(rational, Rational::from_int(-1)), Ok(Ordering::Less));
-                let above = matches!(compare(rational, Rational::ONE), Ok(Ordering::Greater));
-                if below || above {
-                    return Some(Undefined);
+    // Definedness is checked whenever an atom key is present, even when
+    // every coefficient is zero: a value witness may only cite a point
+    // where both sides are defined, so a term such as `0*asin(2+x)` must
+    // not be silently skipped. Only the atom's value may be skipped.
+    // Arctangent needs no range check: it is defined wherever its
+    // argument is, so a skipped value needs only a nonzero denominator.
+    let inv_value = match &poly.inv {
+        None => PiForm::constant(Algebraic::ONE),
+        Some(atom) => {
+            let numerator = pi_eval_polynomial(&atom.arg.numerator, &x)?;
+            let denominator = pi_eval_polynomial(&atom.arg.denominator, &x)?;
+            if denominator.is_zero() {
+                return Some(Undefined);
+            }
+            if atom.kind == InvKind::Atan && !inv_needed {
+                PiForm::constant(Algebraic::ONE)
+            } else {
+                let value = numerator.div(&denominator)?.is_constant_alg()?;
+                if atom.kind != InvKind::Atan {
+                    if let Some(rational) = value.rational() {
+                        let below = matches!(
+                            compare(rational, Rational::from_int(-1)),
+                            Ok(Ordering::Less)
+                        );
+                        let above = matches!(
+                            compare(rational, Rational::ONE),
+                            Ok(Ordering::Greater)
+                        );
+                        if below || above {
+                            return Some(Undefined);
+                        }
+                    }
+                }
+                if inv_needed {
+                    let principal = inverse_angle_value(atom.kind, value)?;
+                    pi_variable(principal.turns)
+                } else {
+                    PiForm::constant(Algebraic::ONE)
                 }
             }
         }
-        let principal = inverse_angle_value(atom.kind, value)?;
-        pi_variable(principal.turns)
-    } else {
-        PiForm::constant(Algebraic::ONE)
     };
     let sqrt_needed = poly
         .terms
         .iter()
         .any(|pair| !pair[1].is_zero());
-    let sqrt_value = if sqrt_needed {
-        let radicand = poly.sqrt.as_ref()?;
-        let value = pi_eval_polynomial(radicand, &x)?.is_constant_alg()?;
-        let rational = value.rational()?;
-        if matches!(compare(rational, Rational::ZERO), Ok(Ordering::Less)) {
-            return Some(Undefined);
+    let sqrt_value = match &poly.sqrt {
+        None => PiForm::constant(Algebraic::ONE),
+        Some(radicand) => {
+            let value = pi_eval_polynomial(radicand, &x)?.is_constant_alg()?;
+            let rational = value.rational()?;
+            if matches!(compare(rational, Rational::ZERO), Ok(Ordering::Less)) {
+                return Some(Undefined);
+            }
+            if sqrt_needed {
+                if rational.is_zero() {
+                    PiForm::constant(Algebraic::ZERO)
+                } else {
+                    PiForm::constant(Algebraic::sqrt_rational(rational)?)
+                }
+            } else {
+                PiForm::constant(Algebraic::ONE)
+            }
         }
-        if rational.is_zero() {
-            PiForm::constant(Algebraic::ZERO)
-        } else {
-            PiForm::constant(Algebraic::sqrt_rational(rational)?)
-        }
-    } else {
-        PiForm::constant(Algebraic::ONE)
     };
     let mut total = PiForm::zero();
     for (inv_pow, pair) in poly.terms.iter().enumerate() {
@@ -1552,6 +1862,8 @@ pub(super) fn mixed_derivative_claim(
 ) -> Result<DerivativeCheck, StepError> {
     let function = mixed_form(expression)?;
     let claimed = mixed_form(written)?;
+    ensure_open_domain(&function)?;
+    ensure_open_domain(&claimed)?;
     if function.value.den.is_zero() || claimed.value.den.is_zero() {
         return Err(StepError::Undefined);
     }
