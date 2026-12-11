@@ -103,3 +103,53 @@ SMARTNOTES_READER_COMMAND=/absolute/path/to/reader \
 Set `SMARTNOTES_READER_SCRIPT` as well when your command takes a script
 argument. Without the variables above, the smoke test stays ignored and
 the desktop app simply never marks handwritten lines.
+
+## Online explanations (opt-in, bring your own key)
+
+The AI settings page can point SmartNotes at an OpenAI-compatible
+`/v1/chat/completions` provider: an address, a model name, and an API key
+the writer supplies. Recognition, checking and every verdict stay offline;
+nothing is ever sent until the writer taps **Explain online** on a step the
+exact checker has already proved wrong and confirms a consent card naming
+the destination host and showing exactly the text that will be sent: the
+checked previous step, the wrong step, the exact witness and the lane.
+Ink, images, note names, ids and other notes are never included. The
+model's reply is shown labelled as the model's own words, apart from the
+exact witness, and can never set or change a verdict. A late reply is
+dropped when the note, step, transcript or provider settings changed.
+
+Core (`core/src/explainer.rs`) validates the address (HTTPS anywhere,
+plain HTTP only to a loopback host; no credentials, fragments or queries),
+builds the bounded request, and parses the reply with byte and character
+caps. Core gains no HTTP or TLS dependency: the desktop shell carries the
+one small client (`ureq` with rustls, reused for the worker's life rather
+than rebuilt per call), and Android uses the platform connection pool.
+Explained steps are cached in memory by their text, the checker's verdict
+evidence and the checker version, so asking again costs no call; the cache
+dies with the app and never reaches a note file. The shell performs the call off the UI thread through the same kind
+of sink as the reader and adds the key itself; core never holds it. The
+working rules are the predecessor lesson kept small: an 8-second budget,
+one retry on 408/429/5xx with a bounded `Retry-After`, no redirects, and
+every failure (no key, offline, timeout, refusal, rate limit, malformed or
+oversize reply) shown as a short message with local feedback untouched.
+
+Where things live:
+
+- Desktop: the key comes from `SMARTNOTES_EXPLAIN_KEY` or the macOS login
+  keychain (generic password, service "SmartNotes explainer"); elsewhere
+  only the environment variable stores a key, and saving one from the page
+  then reports that it could not be kept securely. The address and model
+  sit in a settings file beside the notes folder, never inside it, so a
+  backup of the notes carries neither.
+- Android: the call is made with `HttpsURLConnection` on a worker thread.
+  The key is encrypted with an AES-GCM key held in the Android Keystore;
+  the ciphertext sits in app-private preferences, automatic backups are
+  off, and cleartext is permitted only to loopback hosts. Missing or
+  unreadable settings simply turn online explanations off.
+
+Changing the provider origin removes the saved key, so a key is never
+silently sent to a new destination; replacing or removing it is done from
+the same AI page. Saving settings never sends note content or calls the
+model. The Android Keystore path still needs its device pass: save, load,
+replace, remove, unreadable settings and provider failures on a real
+device (see the issue this shipped with).

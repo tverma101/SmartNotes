@@ -28,6 +28,12 @@ transcribes handwriting; a parser only parses typed text; a hint only explains
 a verdict the checker already made. None of them may promote a guess into a
 verdict. The screen renders the checker's state and never invents one.
 
+An online explanation is in the same place as a hint, only further away:
+it may be requested about a step the checker has already proved wrong, it
+is labelled as the model's words, and it can never set or change a verdict,
+rewrite a step, or mark a question solved. Recognition and checking never
+depend on it.
+
 ## States
 
 | State | What it means | How it looks |
