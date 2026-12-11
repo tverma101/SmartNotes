@@ -250,13 +250,82 @@ pub enum IntegralCheck {
     Wrong { evidence: IntegralEvidence },
 }
 
+/// What a written sequence claim asserts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SequenceClaim {
+    Value(Rational),
+    Converges,
+    Diverges,
+}
+
+/// What a written series claim asserts. `Sum` is a claim about the numerical
+/// value, not merely convergence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeriesClaim {
+    Converges,
+    ConvergesAbsolutely,
+    ConvergesConditionally,
+    Diverges,
+    Sum(Rational),
+}
+
+/// The exact convergence verdict for a series, when the tree can prove one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeriesVerdict {
+    ConvergesAbsolutely,
+    ConvergesConditionally,
+    Diverges,
+}
+
+/// A proven sequence, finite-sum or series result. A series sum is present
+/// only when the exact value is known; convergence alone does not invent one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SeriesResult {
+    FiniteSum { value: Rational },
+    Sequence { limit: LimitValue },
+    Series {
+        verdict: SeriesVerdict,
+        sum: Option<Rational>,
+    },
+}
+
+/// Exact evidence that a sequence, finite sum or series claim is false.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SeriesEvidence {
+    /// A finite sum has a different exact value.
+    FiniteSum { actual: Rational, claimed: Rational },
+    /// A sequence has a different exact limit, or converges when divergence
+    /// was claimed (and the reverse).
+    Sequence {
+        actual: LimitValue,
+        claimed: SequenceClaim,
+    },
+    /// A geometric series sum is exact and different from the written value.
+    Value { actual: Rational, claimed: Rational },
+    /// The proven convergence class differs from the written claim, including
+    /// a convergence claim for a divergent series and a divergence claim for
+    /// a convergent one.
+    Verdict {
+        actual: SeriesVerdict,
+        claimed: SeriesClaim,
+    },
+}
+
+/// The exact verdict for one sequence, finite-sum or series claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SeriesCheck {
+    Right(SeriesResult),
+    Wrong { evidence: SeriesEvidence },
+}
+
 /// Exact values that satisfy one line but not the other. A one-variable line
 /// names `x`; a linear system names every variable in sorted order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Counterexample {
     pub(super) values: Vec<(char, Rational)>,
-    /// Two exact numeric sides that differ, for arithmetic claims.
-    pub(super) sides: Option<(Rational, Rational)>,
+    /// Two exact numeric sides that differ, for arithmetic claims. Boxed so
+    /// the shared counterexample stays pointer-sized enough for `Step`.
+    pub(super) sides: Option<Box<(Rational, Rational)>>,
     /// A point the two written expressions cannot both use.
     pub(super) domain: Option<Rational>,
     /// This evidence is for an identity rewrite, not an equation's solutions.
@@ -273,6 +342,8 @@ pub struct Counterexample {
     pub(super) application: Option<Box<ApplicationEvidence>>,
     /// Exact evidence for a false antiderivative, definite integral or area.
     pub(super) integral: Option<Box<IntegralEvidence>>,
+    /// Exact evidence for a false sequence, finite sum or series claim.
+    pub(super) series: Option<Box<SeriesEvidence>>,
 }
 
 impl Counterexample {
@@ -288,6 +359,7 @@ impl Counterexample {
             unit: None,
             application: None,
             integral: None,
+            series: None,
         }
     }
 
@@ -303,6 +375,7 @@ impl Counterexample {
             unit: None,
             application: None,
             integral: None,
+            series: None,
         }
     }
 
@@ -310,7 +383,7 @@ impl Counterexample {
     pub fn numbers(left: Rational, right: Rational) -> Self {
         Counterexample {
             values: Vec::new(),
-            sides: Some((left, right)),
+            sides: Some(Box::new((left, right))),
             domain: None,
             identity: false,
             limit: None,
@@ -319,6 +392,7 @@ impl Counterexample {
             unit: None,
             application: None,
             integral: None,
+            series: None,
         }
     }
 
@@ -335,6 +409,7 @@ impl Counterexample {
             unit: None,
             application: None,
             integral: None,
+            series: None,
         }
     }
 
@@ -351,6 +426,7 @@ impl Counterexample {
             unit: None,
             application: None,
             integral: None,
+            series: None,
         }
     }
 
@@ -371,6 +447,7 @@ impl Counterexample {
             unit: None,
             application: None,
             integral: None,
+            series: None,
         }
     }
 
@@ -387,6 +464,7 @@ impl Counterexample {
             unit: None,
             application: None,
             integral: None,
+            series: None,
         }
     }
 
@@ -403,6 +481,7 @@ impl Counterexample {
             unit: None,
             application: None,
             integral: None,
+            series: None,
         }
     }
 
@@ -419,6 +498,7 @@ impl Counterexample {
             unit: Some(Box::new(evidence)),
             application: None,
             integral: None,
+            series: None,
         }
     }
 
@@ -435,6 +515,7 @@ impl Counterexample {
             unit: None,
             application: Some(Box::new(evidence)),
             integral: None,
+            series: None,
         }
     }
 
@@ -451,6 +532,24 @@ impl Counterexample {
             unit: None,
             application: None,
             integral: Some(Box::new(evidence)),
+            series: None,
+        }
+    }
+
+    /// Exact evidence for a false sequence, finite sum or series claim.
+    pub fn series(evidence: SeriesEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+            trig: None,
+            unit: None,
+            application: None,
+            integral: None,
+            series: Some(Box::new(evidence)),
         }
     }
 
@@ -459,7 +558,7 @@ impl Counterexample {
     }
 
     pub fn number_pair(&self) -> Option<(Rational, Rational)> {
-        self.sides
+        self.sides.as_deref().copied()
     }
 
     /// Where a rewrite changed the written domain.
@@ -507,6 +606,11 @@ impl Counterexample {
     /// The exact evidence for a false integral claim.
     pub fn integral_evidence(&self) -> Option<&IntegralEvidence> {
         self.integral.as_deref()
+    }
+
+    /// The exact evidence for a false sequence, finite sum or series claim.
+    pub fn series_evidence(&self) -> Option<&SeriesEvidence> {
+        self.series.as_deref()
     }
 }
 
@@ -618,4 +722,14 @@ pub enum StepError {
     ImproperIntegral,
     /// An area claim needs a constant exact sign on the interval.
     UnsupportedArea,
+    /// Sequence or series notation is incomplete or mixes claim forms.
+    SeriesForm,
+    /// A series index is not `n`, or a bound is not an integer.
+    SeriesVariable,
+    /// A finite summation range is reversed, or too large to certify.
+    SeriesRange,
+    /// The sequence, term or claimed value is outside the exact forms.
+    UnsupportedSeries,
+    /// Convergence is proven, but the exact sum is not representable here.
+    UnsupportedSeriesSum,
 }

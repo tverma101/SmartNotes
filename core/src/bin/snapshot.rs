@@ -738,6 +738,20 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("series", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "sum_{n=1}^inf 1/2^n = 1\n\
+             sum_{n=1}^inf 1/n converges\n\
+             sum_{n=1}^inf (-1)^(n+1)/n converges conditionally\n\
+             sum_{n=1}^inf 1/n^2 = 1\n\
+             sum_{n=1}^5 n = 15\n\
+             sequence 1/n converges to 0"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("rename", 2.0, |a| {
             a.open(1);
             a.tap(Hit::Rename(1));

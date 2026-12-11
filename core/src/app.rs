@@ -13,7 +13,7 @@ use crate::settings::{Saved, MOST_PENS};
 use crate::check::LineState;
 use crate::math::{
     ApplicationEvidence, Continuity, DerivativeDomain, DerivativeEvidence, ExtremumKind, LimitValue,
-    TrigEvidence, TrigProof,
+    SeriesResult, SeriesVerdict, TrigEvidence, TrigProof,
 };
 use crate::store::{self, Folder, Shelf, Sort, View};
 use crate::theme::*;
@@ -2885,6 +2885,55 @@ impl App {
                     }
                 };
             }
+            if let Some(evidence) = c.series_evidence() {
+                return match evidence {
+                    crate::math::SeriesEvidence::FiniteSum { actual, claimed } => {
+                        format!("the finite sum is {}, not {}", number(*actual), number(*claimed))
+                    }
+                    crate::math::SeriesEvidence::Sequence { actual, claimed } => match claimed {
+                        crate::math::SequenceClaim::Value(value) => match actual {
+                            LimitValue::Finite(actual) => format!(
+                                "the sequence converges to {}, not {}",
+                                number(*actual),
+                                number(*value)
+                            ),
+                            _ => "the sequence does not converge to that value".to_string(),
+                        },
+                        crate::math::SequenceClaim::Converges => match actual {
+                            LimitValue::Finite(actual) => {
+                                format!("the sequence converges to {}", number(*actual))
+                            }
+                            _ => "the sequence diverges".to_string(),
+                        },
+                        crate::math::SequenceClaim::Diverges => match actual {
+                            LimitValue::Finite(actual) => {
+                                format!("the sequence converges to {}", number(*actual))
+                            }
+                            _ => "the sequence does not diverge".to_string(),
+                        },
+                    },
+                    crate::math::SeriesEvidence::Value { actual, claimed } => {
+                        format!("the exact sum is {}, not {}", number(*actual), number(*claimed))
+                    }
+                    crate::math::SeriesEvidence::Verdict { actual, claimed } => {
+                        let actual = match actual {
+                            crate::math::SeriesVerdict::ConvergesAbsolutely => {
+                                "converges absolutely"
+                            }
+                            crate::math::SeriesVerdict::ConvergesConditionally => {
+                                "converges conditionally"
+                            }
+                            crate::math::SeriesVerdict::Diverges => "diverges",
+                        };
+                        match claimed {
+                            crate::math::SeriesClaim::Sum(_) => {
+                                format!("the series {actual}, so it has no finite sum")
+                            }
+                            _ => format!("the series {actual}"),
+                        }
+                    }
+                };
+            }
             if let Some(evidence) = c.application_evidence() {
                 return match evidence {
                     ApplicationEvidence::Tangent {
@@ -3021,6 +3070,38 @@ impl App {
             ),
             LineState::Definite => ("The definite integral is exact.".into(), None),
             LineState::Area => ("The area is exact and positive.".into(), None),
+            LineState::Series { result } => match result {
+                SeriesResult::FiniteSum { value } => {
+                    (format!("The finite sum is exact: {}.", number(value)), None)
+                }
+                SeriesResult::Sequence { limit } => (
+                    match limit {
+                        LimitValue::Finite(value) => {
+                            format!("The sequence converges to {}.", number(value))
+                        }
+                        LimitValue::PositiveInfinity => "The sequence diverges to +∞.".into(),
+                        LimitValue::NegativeInfinity => "The sequence diverges to −∞.".into(),
+                        LimitValue::DoesNotExist => "The sequence has no limit.".into(),
+                    },
+                    None,
+                ),
+                SeriesResult::Series { verdict, sum } => (
+                    match (verdict, sum) {
+                        (SeriesVerdict::ConvergesAbsolutely, Some(sum)) => format!(
+                            "The series converges absolutely, with exact sum {}.",
+                            number(sum)
+                        ),
+                        (SeriesVerdict::ConvergesAbsolutely, None) => {
+                            "The series converges absolutely.".into()
+                        }
+                        (SeriesVerdict::ConvergesConditionally, _) => {
+                            "The series converges conditionally.".into()
+                        }
+                        (SeriesVerdict::Diverges, _) => "The series diverges.".into(),
+                    },
+                    None,
+                ),
+            },
             LineState::Given => ("The given-dependent step is exact.".into(), None),
             LineState::Unsupported(e) => {
                 let text = match e {
@@ -3062,6 +3143,11 @@ impl App {
                     crate::math::StepError::UnsupportedIntegral => "Grey: this integral needs an exact primitive and rational bounds the checker can write.",
                     crate::math::StepError::ImproperIntegral => "Grey: the integrand is undefined inside the interval, so the fundamental theorem does not apply.",
                     crate::math::StepError::UnsupportedArea => "Grey: the area needs an integrand with one exact sign on the interval.",
+                    crate::math::StepError::SeriesForm => "Grey: write a finite sum as `sum_{n=1}^5 f = value`, an infinite series as `sum_{n=1}^inf f = value` or `sum_{n=1}^inf f converges|diverges`, or a sequence as `sequence f converges to value`.",
+                    crate::math::StepError::SeriesVariable => "Grey: series here use index n with integer bounds.",
+                    crate::math::StepError::SeriesRange => "Grey: the finite summation range is reversed or too long to certify exactly.",
+                    crate::math::StepError::UnsupportedSeries => "Grey: this sequence or series is outside the exact geometric, p-series, alternating-p or term-test forms.",
+                    crate::math::StepError::UnsupportedSeriesSum => "Grey: convergence is proven, but this series has no exact sum in the checker's forms.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)
@@ -3074,6 +3160,7 @@ impl App {
                 let unit_claim = counterexample.unit_evidence().is_some();
                 let application_claim = counterexample.application_evidence().is_some();
                 let integral_claim = counterexample.integral_evidence().is_some();
+                let series_claim = counterexample.series_evidence().is_some();
                 let trig_identity = counterexample
                     .trig_evidence()
                     .is_some_and(TrigEvidence::is_identity);
@@ -3097,6 +3184,18 @@ impl App {
                         }
                         Some(crate::math::IntegralEvidence::Area { .. }) => "Not the area",
                         _ => "Not the integral",
+                    };
+                    format!("{prefix}: {}.", witness(&counterexample))
+                } else if series_claim {
+                    let prefix = match counterexample.series_evidence() {
+                        Some(crate::math::SeriesEvidence::FiniteSum { .. }) => "Not the finite sum",
+                        Some(crate::math::SeriesEvidence::Sequence { .. }) => {
+                            "Not the sequence limit"
+                        }
+                        Some(crate::math::SeriesEvidence::Value { .. }) => {
+                            "Not the series sum"
+                        }
+                        _ => "Not the convergence verdict",
                     };
                     format!("{prefix}: {}.", witness(&counterexample))
                 } else if application_claim {
@@ -3131,7 +3230,7 @@ impl App {
                     .and_then(|k| texts.and_then(|t| t.get(k)))
                     .map(String::as_str);
                 let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || series_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current.and_then(|c| repair.apply(c));
@@ -3255,6 +3354,7 @@ impl App {
             | LineState::Integral { .. }
             | LineState::Definite
             | LineState::Area
+            | LineState::Series { .. }
             | LineState::Given => LiveMark::Check,
             LineState::Wrong { .. } => LiveMark::Cross,
             LineState::Carried { .. } => LiveMark::Link,

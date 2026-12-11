@@ -983,6 +983,69 @@ fn typed_integrals_are_checked_exactly() {
 }
 
 #[test]
+fn typed_series_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "sum_{n=1}^inf 1/2^n = 1\n\
+         sum_{n=1}^inf 1/n diverges\n\
+         sum_{n=1}^inf (-1)^(n+1)/n converges conditionally\n\
+         sum_{n=1}^inf 1/n^2 = 1\n\
+         sequence 1/n converges to 0",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let states = smartnotes::words::checks(&d.words().join("\n"));
+    assert_eq!(
+        states[0],
+        Some(LineState::Series {
+            result: smartnotes::math::SeriesResult::Series {
+                verdict: smartnotes::math::SeriesVerdict::ConvergesAbsolutely,
+                sum: Some(Rational::ONE),
+            },
+        }),
+        "the geometric series has an exact sum: {states:?}"
+    );
+    assert_eq!(
+        states[1],
+        Some(LineState::Series {
+            result: smartnotes::math::SeriesResult::Series {
+                verdict: smartnotes::math::SeriesVerdict::Diverges,
+                sum: None,
+            },
+        }),
+        "the p-series divergence is exact: {states:?}"
+    );
+    assert_eq!(
+        states[2],
+        Some(LineState::Series {
+            result: smartnotes::math::SeriesResult::Series {
+                verdict: smartnotes::math::SeriesVerdict::ConvergesConditionally,
+                sum: None,
+            },
+        }),
+        "the alternating series is conditional: {states:?}"
+    );
+    assert_eq!(
+        states[3],
+        Some(LineState::Unsupported(
+            smartnotes::math::StepError::UnsupportedSeriesSum
+        )),
+        "a valid convergence proof cannot supply a guessed sum: {states:?}"
+    );
+    assert_eq!(
+        states[4],
+        Some(LineState::Series {
+            result: smartnotes::math::SeriesResult::Sequence {
+                limit: smartnotes::math::LimitValue::Finite(Rational::ZERO),
+            },
+        }),
+        "the sequence limit is exact: {states:?}"
+    );
+}
+
+#[test]
 fn typed_trig_values_and_identities_are_checked_exactly() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
@@ -1107,7 +1170,12 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
          int x^2 dx = x^3/3 + C\n\
          int_0^1 x^2 dx = 1/3\n\
          int_-1^1 1/x^2 dx = -2\n\
-         area under x^2 from 0 to 1 = 1/3",
+         area under x^2 from 0 to 1 = 1/3\n\
+         Series:\n\
+         sum_{n=1}^inf 1/2^n = 1\n\
+         sum_{n=1}^inf 1/n diverges\n\
+         sum_{n=1}^inf 1/n^2 = 1\n\
+         sequence 1/n converges to 0",
     );
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(2.0);
@@ -1222,6 +1290,43 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
         matches!(states[27], Some(LineState::Wrong { .. })),
         "the wrong absolute maximum is red: {states:?}"
     );
+    assert_eq!(states[33], None, "prose breaks the chain: {states:?}");
+    assert_eq!(
+        states[34],
+        Some(LineState::Series {
+            result: smartnotes::math::SeriesResult::Series {
+                verdict: smartnotes::math::SeriesVerdict::ConvergesAbsolutely,
+                sum: Some(Rational::ONE),
+            },
+        }),
+        "the geometric series is judged by its own lane: {states:?}"
+    );
+    assert_eq!(
+        states[35],
+        Some(LineState::Series {
+            result: smartnotes::math::SeriesResult::Series {
+                verdict: smartnotes::math::SeriesVerdict::Diverges,
+                sum: None,
+            },
+        }),
+        "the p-series divergence is judged by its own lane: {states:?}"
+    );
+    assert_eq!(
+        states[36],
+        Some(LineState::Unsupported(
+            smartnotes::math::StepError::UnsupportedSeriesSum
+        )),
+        "a convergence proof never supplies a guessed sum: {states:?}"
+    );
+    assert_eq!(
+        states[37],
+        Some(LineState::Series {
+            result: smartnotes::math::SeriesResult::Sequence {
+                limit: smartnotes::math::LimitValue::Finite(Rational::ZERO),
+            },
+        }),
+        "the sequence is judged by its own lane: {states:?}"
+    );
     assert!(
         !matches!(states[0], Some(LineState::Wrong { .. }))
             && !matches!(states[1], Some(LineState::Wrong { .. }))
@@ -1244,7 +1349,10 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
             && !matches!(states[26], Some(LineState::Wrong { .. }))
             && !matches!(states[29], Some(LineState::Wrong { .. }))
             && !matches!(states[30], Some(LineState::Wrong { .. }))
-            && !matches!(states[32], Some(LineState::Wrong { .. })),
+            && !matches!(states[32], Some(LineState::Wrong { .. }))
+            && !matches!(states[34], Some(LineState::Wrong { .. }))
+            && !matches!(states[35], Some(LineState::Wrong { .. }))
+            && !matches!(states[37], Some(LineState::Wrong { .. })),
         "one lane's claim must not turn another lane red: {states:?}"
     );
 }

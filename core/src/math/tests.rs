@@ -2663,3 +2663,305 @@ fn area_claims_are_not_signed_integrals() {
         Err(StepError::UnsupportedArea)
     );
 }
+
+#[test]
+fn finite_sums_are_exact_over_the_written_range() {
+    for line in [
+        "sum_{n=1}^5 n = 15",
+        "sum_{n=1}^4 1/2^n = 15/16",
+        "sum_{n=0}^3 2^n = 15",
+        "sum_{n=1}^3 1/n = 11/6",
+        "sum_{n=1}^3 (-1)^(n+1) = 1",
+        "sum_{n=2}^4 n^2 = 29",
+    ] {
+        assert!(
+            matches!(
+                series_claim(line),
+                Ok(SeriesCheck::Right(SeriesResult::FiniteSum { .. }))
+            ),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        series_claim("sum_{n=1}^3 1/n = 2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::FiniteSum {
+                actual: Rational::new(11, 6).unwrap(),
+                claimed: Rational::from_int(2),
+            }
+        })
+    );
+    // An empty or reversed finite range is not silently summed as zero.
+    assert_eq!(
+        series_claim("sum_{n=3}^1 n = 0"),
+        Err(StepError::SeriesRange)
+    );
+    // The index is n, integer bounds only, and the range is bounded.
+    assert_eq!(
+        series_claim("sum_{k=1}^3 k = 6"),
+        Err(StepError::SeriesVariable)
+    );
+    assert_eq!(
+        series_claim("sum_{n=1}^100001 n = 1"),
+        Err(StepError::SeriesRange)
+    );
+    assert_eq!(
+        series_claim("sum_{n=1}^3 n"),
+        Err(StepError::SeriesForm)
+    );
+    assert_eq!(
+        series_claim("sum_{n=1}^3 n + x = 6"),
+        Err(StepError::SeriesVariable)
+    );
+    // An undefined term, an irrational claimed value or an unsupported form
+    // stays grey; none of these is a red verdict.
+    for line in [
+        "sum_{n=0}^2 1/n = 3/2",
+        "sum_{n=1}^3 1/n = pi",
+        "sum_{n=1}^3 sqrt(n) = 4",
+    ] {
+        assert_eq!(
+            series_claim(line),
+            Err(StepError::UnsupportedSeries),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn geometric_series_have_exact_sums_or_exact_divergence() {
+    for (line, sum) in [
+        ("sum_{n=1}^inf 1/2^n = 1", Rational::ONE),
+        ("sum_{n=0}^inf 1/2^n = 2", Rational::from_int(2)),
+        (
+            "sum_{n=2}^inf 1/2^n = 1/2",
+            Rational::new(1, 2).unwrap(),
+        ),
+        ("sum_{n=1}^inf 3*(1/2)^(n-1) = 6", Rational::from_int(6)),
+        (
+            "sum_{n=1}^inf (-1/2)^n = -1/3",
+            Rational::new(-1, 3).unwrap(),
+        ),
+        ("sum_{n=1}^inf 0 = 0", Rational::ZERO),
+    ] {
+        assert_eq!(
+            series_claim(line),
+            Ok(SeriesCheck::Right(SeriesResult::Series {
+                verdict: SeriesVerdict::ConvergesAbsolutely,
+                sum: Some(sum),
+            })),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        series_claim("sum_{n=1}^inf 1/2^n = 2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Value {
+                actual: Rational::ONE,
+                claimed: Rational::from_int(2),
+            }
+        })
+    );
+    // A divergent geometric series cannot accept a finite sum, and a
+    // convergence claim is red rather than grey.
+    assert_eq!(
+        series_claim("sum_{n=1}^inf 2^n = -1"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::Diverges,
+                claimed: SeriesClaim::Sum(Rational::new(-1, 1).unwrap()),
+            }
+        })
+    );
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf 2^n diverges"),
+        Ok(SeriesCheck::Right(SeriesResult::Series {
+            verdict: SeriesVerdict::Diverges,
+            sum: None
+        }))
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf 2^n converges"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::Diverges,
+                claimed: SeriesClaim::Converges
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf 1/2^n converges conditionally"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::ConvergesAbsolutely,
+                claimed: SeriesClaim::ConvergesConditionally
+            }
+        })
+    ));
+    // An exact ratio is not enough to invent a sum for other families.
+    assert_eq!(
+        series_claim("sum_{n=1}^inf 1/(n(n+1)) = 1"),
+        Err(StepError::UnsupportedSeries)
+    );
+    assert_eq!(
+        series_claim("sum_{n=1}^inf 1/2^n = pi"),
+        Err(StepError::UnsupportedSeries)
+    );
+}
+
+#[test]
+fn p_series_verdicts_require_the_exact_exponent() {
+    for line in [
+        "sum_{n=1}^inf 1/n diverges",
+        "sum_{n=1}^inf 1/n^2 converges",
+        "sum_{n=1}^inf 1/n^2 converges absolutely",
+        "sum_{n=1}^inf 1/n^0 diverges",
+    ] {
+        assert!(
+            matches!(series_claim(line), Ok(SeriesCheck::Right(_))),
+            "{line}"
+        );
+    }
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf 1/n converges"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::Diverges,
+                claimed: SeriesClaim::Converges
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf 1/n^2 converges conditionally"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::ConvergesAbsolutely,
+                claimed: SeriesClaim::ConvergesConditionally
+            }
+        })
+    ));
+    // Convergence is proven but the exact sum is not in this tree: grey, not
+    // a guessed value and not a red mark.
+    assert_eq!(
+        series_claim("sum_{n=1}^inf 1/n^2 = 1"),
+        Err(StepError::UnsupportedSeriesSum)
+    );
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf 1/n = 0"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::Diverges,
+                ..
+            }
+        })
+    ));
+    // A p-series is only defined from index 1 or later.
+    assert_eq!(
+        series_claim("sum_{n=0}^inf 1/n^2 diverges"),
+        Err(StepError::UnsupportedSeries)
+    );
+}
+
+#[test]
+fn alternating_p_series_separate_absolute_from_conditional() {
+    for line in [
+        "sum_{n=1}^inf (-1)^(n+1)/n converges conditionally",
+        "sum_{n=1}^inf (-1)^(n+1)/n converges",
+        "sum_{n=1}^inf (-1)^(n+1)/n^2 converges absolutely",
+        "sum_{n=1}^inf (-1)^(n+1) diverges",
+    ] {
+        assert!(
+            matches!(series_claim(line), Ok(SeriesCheck::Right(_))),
+            "{line}"
+        );
+    }
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf (-1)^(n+1)/n^2 converges conditionally"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::ConvergesAbsolutely,
+                claimed: SeriesClaim::ConvergesConditionally
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf (-1)^(n+1)/n diverges"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::ConvergesConditionally,
+                claimed: SeriesClaim::Diverges
+            }
+        })
+    ));
+    // A valid alternating test proves convergence, never the sum.
+    assert_eq!(
+        series_claim("sum_{n=1}^inf (-1)^(n+1)/n = 0"),
+        Err(StepError::UnsupportedSeriesSum)
+    );
+    assert_eq!(
+        series_claim("sum_{n=1}^inf (-1)^(n+1)/n^2 = 0"),
+        Err(StepError::UnsupportedSeriesSum)
+    );
+}
+
+#[test]
+fn the_term_test_and_sequences_use_exact_limits() {
+    for line in [
+        "sum_{n=1}^inf n/(n+1) diverges",
+        "sum_{n=1}^inf 1/n^2 + 1 diverges",
+        "sequence 1/n converges to 0",
+        "sequence n diverges",
+        "sequence (1/2)^n converges to 0",
+        "sequence (-1)^n diverges",
+    ] {
+        assert!(
+            matches!(series_claim(line), Ok(SeriesCheck::Right(_))),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        series_claim("sequence 1/n converges to 1"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Sequence {
+                actual: LimitValue::Finite(Rational::ZERO),
+                claimed: SequenceClaim::Value(Rational::ONE),
+            }
+        })
+    );
+    assert!(matches!(
+        series_claim("sequence 1/n diverges"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Sequence {
+                actual: LimitValue::Finite(Rational::ZERO),
+                claimed: SequenceClaim::Diverges
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sequence n converges"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Sequence {
+                actual: LimitValue::PositiveInfinity,
+                claimed: SequenceClaim::Converges
+            }
+        })
+    ));
+    // A term-test limit of zero is conclusive for nothing; a shifted p-series
+    // and a general rational form stay grey until a test proves a verdict.
+    for line in [
+        "sum_{n=1}^inf (n+1)/(n^2+1) converges",
+        "sum_{n=1}^inf 1/(n+1) diverges",
+        "sum_{n=1}^inf (n^2-1)/(n-1) diverges",
+        "sequence 1/(n-1) converges to 0",
+        "sequence 0^(n-2) converges to 0",
+        "sequence (-1)^n/n converges to 0",
+        "sequence sin(n) diverges",
+        "sequence 1/n converges to pi",
+    ] {
+        assert!(
+            series_claim(line).is_err(),
+            "{line} must be grey: {:?}",
+            series_claim(line)
+        );
+    }
+}

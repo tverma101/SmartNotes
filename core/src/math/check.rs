@@ -7,6 +7,7 @@ pub fn is_relation(input: &str) -> bool {
         || is_derivative(input)
         || is_application_claim(input)
         || is_integral_claim(input)
+        || is_series_claim(input)
     {
         return true;
     }
@@ -50,6 +51,7 @@ pub fn is_equation(input: &str) -> bool {
         || is_derivative(input)
         || is_application_claim(input)
         || is_integral_claim(input)
+        || is_series_claim(input)
         || is_trig_claim(input)
         || is_unit_claim(input)
         || crate::system::shaped(input)
@@ -103,6 +105,20 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             | Ok(IntegralCheck::Area) => Step::Right,
             Ok(IntegralCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A sequence, finite-sum or series claim is self-contained too. It
+    // asserts a verdict or value, not a step from the previous line.
+    if is_series_claim(previous) || is_series_claim(current) {
+        if !is_series_claim(current) {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match series_claim(current) {
+            Ok(SeriesCheck::Right(_)) => Step::Right,
+            Ok(SeriesCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::series(evidence),
             },
             Err(error) => Step::Unsupported(error),
         };
