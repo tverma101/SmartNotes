@@ -14,7 +14,7 @@ lane shares; `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
-`exp_log.rs`, `applications.rs` and `units.rs` are the lane rules; `relation.rs` parses a written
+`exp_log.rs`, `applications.rs`, `integrals.rs` and `units.rs` are the lane rules; `relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -286,6 +286,29 @@ written, non-differentiable pieces, radicals and trigonometric or exponential
 functions are outside this lane and stay grey. These claims are
 self-contained: they are checked even as the first line, they neither supply
 nor break algebra context, and no line is judged by two lanes.
+
+Exact integration checking covers three written claims. An antiderivative is
+`int f dx = F` or `∫ f dx = F`; it is proven by differentiating `F` exactly
+and comparing the result with `f`. A constant offset therefore never makes a
+correct answer wrong. A trailing `+ C` (or `+ c`) is recorded as the whole
+family; a `C` anywhere else stays grey rather than being silently dropped. A
+primitive defined on only part of the integrand's domain, such as `ln(x)` for
+`1/x`, is accepted on the primitive's written domain; a global family such as
+`ln|x|` stays grey. A definite integral is `int_a^b f dx = value` with exact
+rational bounds and value: the primitive is exact only when the integrand's
+denominator is a monomial and no term needs a logarithm, and the checked value
+is `F(b) - F(a)`, so reversed bounds are signed and equal bounds are zero. An
+area claim is `area under f from a to b = value`; it is the positive area,
+never the signed integral, and is checked only when the integrand has one exact
+sign on the interval. An even-multiplicity zero such as `x^2` at 0 only touches
+zero and keeps that sign; an odd-multiplicity zero inside the interval would
+need a split and stays grey. A pole, written hole or undefined point inside
+the interval makes the claim grey: the fundamental theorem is never applied to
+an improper integral, and cancellation never erases a singularity. Irrational
+bounds or values, partial fractions, radicals,
+trigonometric/exponential/logarithmic primitive forms outside the derivative
+lane, and sign-changing area integrands stay grey. Integration claims are
+self-contained and are never judged by another lane.
 
 Exact trigonometric checking covers values and identities of `sin`, `cos`,
 `tan`, `sec`, `csc` and `cot`. A value claim such as `sin(pi/6) = 1/2` is

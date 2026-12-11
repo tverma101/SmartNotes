@@ -2485,3 +2485,181 @@ fn absolute_and_rational_empty_or_full_sets_are_exact() {
     assert!(!none.everything);
     assert_eq!(none.roots, Polynomial::constant(Rational::ONE));
 }
+
+#[test]
+fn antiderivatives_are_checked_by_exact_differentiation() {
+    for line in [
+        "int x^2 dx = x^3/3",
+        "int x^2 dx = x^3/3 + 5",
+        "int x^2 dx = x^3/3 - 7",
+        "int x dx = x^2/2 + 100",
+        "int sin(x) dx = -cos(x)",
+        "int cos(2x) dx = sin(2x)/2",
+        "int e^x dx = e^x",
+        "int e^(2x) dx = e^(2x)/2",
+        "int sec(x)^2 dx = tan(x)",
+        "int ln(x) dx = x ln(x) - x",
+        "int 1/(x+1) dx = ln(x+1)",
+        "int 1/x dx = ln(x)",
+        "int 1/x^2 dx = -1/x",
+    ] {
+        assert!(
+            matches!(
+                integral_claim(line),
+                Ok(IntegralCheck::Antiderivative { family: false, .. })
+            ),
+            "{line}"
+        );
+    }
+    // An explicit family is not the same claim as one chosen constant.
+    assert!(matches!(
+        integral_claim("int x^2 dx = x^3/3 + C"),
+        Ok(IntegralCheck::Antiderivative { family: true, .. })
+    ));
+    assert!(matches!(
+        integral_claim("int x dx = x^2/2 + c"),
+        Ok(IntegralCheck::Antiderivative { family: true, .. })
+    ));
+    assert!(matches!(
+        integral_claim("int 0 dx = C"),
+        Ok(IntegralCheck::Antiderivative { family: true, .. })
+    ));
+    assert!(matches!(
+        integral_claim("int 0 dx = 5"),
+        Ok(IntegralCheck::Antiderivative { family: false, .. })
+    ));
+    // A constant that is not a trailing `+ C` is not silently dropped.
+    assert_eq!(
+        integral_claim("int x^2 dx = x^3/3 + C + 1"),
+        Err(StepError::UnsupportedIntegral)
+    );
+    // A genuinely wrong coefficient is red, with an exact point.
+    assert!(matches!(
+        integral_claim("int x dx = x^2/2 + x"),
+        Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::Antiderivative(_)
+        })
+    ));
+    let wrong = integral_claim("int x^2 dx = x^3/2");
+    let Ok(IntegralCheck::Wrong {
+        evidence: IntegralEvidence::Antiderivative(DerivativeEvidence::Value { at, actual, claimed }),
+    }) = wrong
+    else {
+        panic!("a wrong antiderivative must be red with exact evidence: {wrong:?}");
+    };
+    assert!(!at.is_zero());
+    assert_ne!(actual, claimed);
+    assert!(matches!(
+        integral_claim("int sin(x) dx = cos(x)"),
+        Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::Antiderivative(_)
+        })
+    ));
+    // Forms outside the derivative lane stay grey, never red.
+    assert_eq!(
+        integral_claim("int sqrt(x) dx = x"),
+        Err(StepError::UnsupportedIntegral)
+    );
+    assert_eq!(
+        integral_claim("int x^2 dx ="),
+        Err(StepError::IntegralForm)
+    );
+}
+
+#[test]
+fn definite_integrals_use_an_exact_primitive_and_endpoints() {
+    for line in [
+        "int_0^1 x^2 dx = 1/3",
+        "int_1^0 x^2 dx = -1/3",
+        "int_2^2 x^2 dx = 0",
+        "int_0^1 -x^2 dx = -1/3",
+        "int_-1^1 x^3 dx = 0",
+        "int_1^2 1/x^2 dx = 1/2",
+        "int_1^2 (x^2+1)/x^2 dx = 3/2",
+    ] {
+        assert_eq!(integral_claim(line), Ok(IntegralCheck::Definite), "{line}");
+    }
+    assert_eq!(
+        integral_claim("int_0^1 x^2 dx = 1/2"),
+        Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::Value {
+                actual: Rational::new(1, 3).unwrap(),
+                claimed: Rational::new(1, 2).unwrap(),
+            }
+        })
+    );
+    // A pole, a written hole, an irrational bound or an unsupported
+    // primitive makes the theorem inapplicable: grey, never evaluated.
+    for line in [
+        "int_0^1 1/x dx = 1",
+        "int_-1^1 1/x^2 dx = -2",
+        "int_0^2 (x^2-1)/(x-1) dx = 4",
+        "int_0^0 1/x dx = 0",
+    ] {
+        assert_eq!(
+            integral_claim(line),
+            Err(StepError::ImproperIntegral),
+            "{line}"
+        );
+    }
+    // An unrepresentable bound or primitive is grey too: never substitute a
+    // decimal, and never apply the theorem to an unsupported integrand.
+    for line in [
+        "int_0^pi x dx = 0",
+        "int_0^1 sqrt(x) dx = 2/3",
+        "int_0^1 e^x dx = e",
+    ] {
+        assert_eq!(
+            integral_claim(line),
+            Err(StepError::UnsupportedIntegral),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn area_claims_are_not_signed_integrals() {
+    for line in [
+        "area under x^2 from 0 to 1 = 1/3",
+        "area under -x^2 from 0 to 1 = 1/3",
+        "area under 1/x^2 from 1 to 2 = 1/2",
+        "area under x^2 from 1 to 0 = 1/3",
+        "area under x^2 from -1 to 1 = 2/3",
+    ] {
+        assert_eq!(integral_claim(line), Ok(IntegralCheck::Area), "{line}");
+    }
+    assert_eq!(
+        integral_claim("area under x^2 from 0 to 1 = -1/3"),
+        Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::Area {
+                actual: Rational::new(1, 3).unwrap(),
+                claimed: Rational::new(-1, 3).unwrap(),
+            }
+        })
+    );
+    // The same negative area is not a signed integral value.
+    assert_eq!(
+        integral_claim("int_0^1 -x^2 dx = 1/3"),
+        Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::Value {
+                actual: Rational::new(-1, 3).unwrap(),
+                claimed: Rational::new(1, 3).unwrap(),
+            }
+        })
+    );
+    // An even zero only touches zero, so the integrand keeps one sign.
+    assert_eq!(
+        integral_claim("area under x^2 from -1 to 1 = 0"),
+        Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::Area {
+                actual: Rational::new(2, 3).unwrap(),
+                claimed: Rational::ZERO,
+            }
+        })
+    );
+    // A sign-changing integrand needs a split the lane does not claim.
+    assert_eq!(
+        integral_claim("area under x from -1 to 1 = 0"),
+        Err(StepError::UnsupportedArea)
+    );
+}

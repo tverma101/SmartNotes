@@ -6,7 +6,7 @@
 //! read and tested on its own: `exact` holds numbers and expression values,
 //! `parser` the one grammar every lane shares, `algebra`, `inequality`,
 //! `rational_abs`, `trig`, `trig_solutions`, `limit`, `derivative`, `exp_log`,
-//! `applications` and `units` the lane rules,
+//! `applications`, `integrals` and `units` the lane rules,
 //! `relation` equation/inequality
 //! parsing, `evidence` the reported reasons, and `check` the lane
 //! classification and dispatch that keeps a line in exactly one lane. Sibling
@@ -24,6 +24,7 @@ mod exact;
 mod exp_log;
 mod givens;
 mod inequality;
+mod integrals;
 mod limit;
 mod parser;
 mod rational_abs;
@@ -49,6 +50,7 @@ pub(in crate::math) use self::trig::*;
 
 pub use self::algebra::{equivalent, CanonError, Polynomial};
 pub use self::applications::{application_claim, is_application_claim};
+pub use self::integrals::{integral_claim, is_integral_claim};
 pub use self::check::{
     check_step, is_bounded_trig_equation, is_bounded_trig_solution, is_equation, is_identity,
     is_relation, is_trig_claim,
@@ -56,8 +58,9 @@ pub use self::check::{
 pub use self::derivative::{derivative_claim, is_derivative};
 pub use self::evidence::{
     ApplicationCheck, ApplicationEvidence, Continuity, Counterexample, DerivativeCheck,
-    DerivativeDomain, DerivativeEvidence, ExtremumKind, LimitClaim, LimitValue, Step, StepError,
-    TrigCheck, TrigEvidence, TrigProof, UnitCheck, UnitEvidence,
+    DerivativeDomain, DerivativeEvidence, ExtremumKind, IntegralCheck, IntegralEvidence,
+    LimitClaim, LimitValue, Step, StepError, TrigCheck, TrigEvidence, TrigProof, UnitCheck,
+    UnitEvidence,
 };
 pub use self::exact::{Algebraic, AngleUnit, Expr, Rational, TrigAngle};
 pub use self::givens::{is_claim as is_given_claim, is_definition_line, GivenScope};

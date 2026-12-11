@@ -725,6 +725,19 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("integrals", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "int x^2 dx = x^3/3 + C\n\
+             int sin(x) dx = cos(x)\n\
+             int_0^1 x^2 dx = 1/3\n\
+             int_-1^1 1/x^2 dx = -2\n\
+             area under x^2 from 0 to 1 = 1/3"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("rename", 2.0, |a| {
             a.open(1);
             a.tap(Hit::Rename(1));

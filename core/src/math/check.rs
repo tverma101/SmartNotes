@@ -3,7 +3,11 @@ use super::*;
 /// Whether a typed paragraph is a complete relation that belongs in a
 /// derivation chain. A sum such as `12 × 4 =` has an empty side and is not.
 pub fn is_relation(input: &str) -> bool {
-    if is_limit(input) || is_derivative(input) || is_application_claim(input) {
+    if is_limit(input)
+        || is_derivative(input)
+        || is_application_claim(input)
+        || is_integral_claim(input)
+    {
         return true;
     }
     if is_trig_claim(input) || is_unit_claim(input) {
@@ -45,6 +49,7 @@ pub fn is_equation(input: &str) -> bool {
     if is_limit(input)
         || is_derivative(input)
         || is_application_claim(input)
+        || is_integral_claim(input)
         || is_trig_claim(input)
         || is_unit_claim(input)
         || crate::system::shaped(input)
@@ -86,6 +91,22 @@ pub fn is_trig_claim(input: &str) -> bool {
 /// `previous` is context, not proof that it is correct; a Right result says
 /// nothing about the first line of a derivation on its own.
 pub fn check_step(previous: &str, current: &str) -> Step {
+    // An integration claim is self-contained. A line that mixes it with
+    // another lane is refused, so no line is judged twice.
+    if is_integral_claim(previous) || is_integral_claim(current) {
+        if !is_integral_claim(current) {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match integral_claim(current) {
+            Ok(IntegralCheck::Antiderivative { .. })
+            | Ok(IntegralCheck::Definite)
+            | Ok(IntegralCheck::Area) => Step::Right,
+            Ok(IntegralCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
     // A unit claim is self-contained too. The previous line only refuses a
     // line that mixes units with another lane, so no line is judged twice.
     if is_unit_claim(previous) || is_unit_claim(current) {

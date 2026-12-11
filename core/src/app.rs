@@ -2789,6 +2789,16 @@ impl App {
             ),
             DerivativeDomain::Unlisted => " It holds on the original function's domain.".to_string(),
         };
+        let integral_domain_note = |domain: &DerivativeDomain| match domain {
+            DerivativeDomain::AllReals => " It holds for all real x.".to_string(),
+            DerivativeDomain::Excludes(points) => format!(
+                " It holds where the claimed primitive is defined: x ≠ {}.",
+                points.iter().map(|value| number(*value)).collect::<Vec<_>>().join(", ")
+            ),
+            DerivativeDomain::Unlisted => {
+                " It holds on the claimed primitive's written domain.".to_string()
+            }
+        };
         let trig_witness = |evidence: &TrigEvidence| match evidence {
             TrigEvidence::Value { actual, claimed } => {
                 format!("the value is {}, not {}", actual.display(), claimed.display())
@@ -2844,6 +2854,35 @@ impl App {
                         format!("the limit is {}, not DNE", limit(actual))
                     }
                     _ => format!("the limit is {}, not {}", limit(actual), limit(claimed)),
+                };
+            }
+            if let Some(evidence) = c.integral_evidence() {
+                return match evidence {
+                    crate::math::IntegralEvidence::Antiderivative(evidence) => match evidence {
+                        DerivativeEvidence::Value { at, actual, claimed } => format!(
+                            "at x = {}, the derivative of the claimed antiderivative is {}, not {}",
+                            number(*at),
+                            number(*actual),
+                            number(*claimed)
+                        ),
+                        DerivativeEvidence::TrigValue { at, actual, claimed } => format!(
+                            "at x = {}, the derivative of the claimed antiderivative is {}, not {}",
+                            at.display(),
+                            actual.display(),
+                            claimed.display()
+                        ),
+                        DerivativeEvidence::Symbolic { expected, claimed } => format!(
+                            "the exact derivative of the claimed antiderivative is {expected}, not {claimed}"
+                        ),
+                        _ => "the claimed antiderivative does not differentiate to the integrand"
+                            .to_string(),
+                    },
+                    crate::math::IntegralEvidence::Value { actual, claimed } => {
+                        format!("the integral is {}, not {}", number(*actual), number(*claimed))
+                    }
+                    crate::math::IntegralEvidence::Area { actual, claimed } => {
+                        format!("the area is {}, not {}", number(*actual), number(*claimed))
+                    }
                 };
             }
             if let Some(evidence) = c.application_evidence() {
@@ -2968,6 +3007,20 @@ impl App {
             },
             LineState::Unit => ("The unit conversion is exact.".into(), None),
             LineState::Application => ("The calculus application is exact.".into(), None),
+            LineState::Integral { family, domain } => (
+                format!(
+                    "{}{}",
+                    if family {
+                        "The antiderivative family is correct."
+                    } else {
+                        "The antiderivative is correct."
+                    },
+                    integral_domain_note(&domain)
+                ),
+                None,
+            ),
+            LineState::Definite => ("The definite integral is exact.".into(), None),
+            LineState::Area => ("The area is exact and positive.".into(), None),
             LineState::Given => ("The given-dependent step is exact.".into(), None),
             LineState::Unsupported(e) => {
                 let text = match e {
@@ -3005,6 +3058,10 @@ impl App {
                     crate::math::StepError::ApplicationForm => "Grey: write a tangent as `tangent of f at x = a is y = mx + b`, or an extremum claim with an explicit function and interval.",
                     crate::math::StepError::UnsupportedApplication => "Grey: this application needs a polynomial or rational function with exact rational critical points and interval endpoints.",
                     crate::math::StepError::NoRationalBoundary => "Grey: a boundary is not rational, so no exact interval can be written.",
+                    crate::math::StepError::IntegralForm => "Grey: write an antiderivative as `int f dx = F`, a definite integral as `int_0^1 f dx = value`, or an area as `area under f from a to b = value`.",
+                    crate::math::StepError::UnsupportedIntegral => "Grey: this integral needs an exact primitive and rational bounds the checker can write.",
+                    crate::math::StepError::ImproperIntegral => "Grey: the integrand is undefined inside the interval, so the fundamental theorem does not apply.",
+                    crate::math::StepError::UnsupportedArea => "Grey: the area needs an integrand with one exact sign on the interval.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)
@@ -3016,6 +3073,7 @@ impl App {
                 let trig_claim = counterexample.trig_evidence().is_some();
                 let unit_claim = counterexample.unit_evidence().is_some();
                 let application_claim = counterexample.application_evidence().is_some();
+                let integral_claim = counterexample.integral_evidence().is_some();
                 let trig_identity = counterexample
                     .trig_evidence()
                     .is_some_and(TrigEvidence::is_identity);
@@ -3032,6 +3090,15 @@ impl App {
                     format!("Not the derivative: {}.", witness(&counterexample))
                 } else if unit_claim {
                     format!("Not a correct unit conversion: {}.", witness(&counterexample))
+                } else if integral_claim {
+                    let prefix = match counterexample.integral_evidence() {
+                        Some(crate::math::IntegralEvidence::Antiderivative(_)) => {
+                            "Not the antiderivative"
+                        }
+                        Some(crate::math::IntegralEvidence::Area { .. }) => "Not the area",
+                        _ => "Not the integral",
+                    };
+                    format!("{prefix}: {}.", witness(&counterexample))
                 } else if application_claim {
                     let prefix = match counterexample.application_evidence() {
                         Some(ApplicationEvidence::Tangent { .. }) => "Not the tangent",
@@ -3064,7 +3131,7 @@ impl App {
                     .and_then(|k| texts.and_then(|t| t.get(k)))
                     .map(String::as_str);
                 let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current.and_then(|c| repair.apply(c));
@@ -3185,6 +3252,9 @@ impl App {
             | LineState::Trig { .. }
             | LineState::Unit
             | LineState::Application
+            | LineState::Integral { .. }
+            | LineState::Definite
+            | LineState::Area
             | LineState::Given => LiveMark::Check,
             LineState::Wrong { .. } => LiveMark::Cross,
             LineState::Carried { .. } => LiveMark::Link,

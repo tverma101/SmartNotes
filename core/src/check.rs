@@ -6,11 +6,11 @@
 //! instead. Nothing here draws or writes a hint.
 
 use crate::math::{
-    application_claim, check_step, derivative_claim, is_application_claim,
-    is_bounded_trig_equation, is_bounded_trig_solution, is_derivative, is_limit, is_trig_claim,
-    is_unit_claim, limit_claim, trig_claim, unit_claim, ApplicationCheck, Continuity,
-    Counterexample, DerivativeCheck, DerivativeDomain, LimitValue, Step, StepError, TrigCheck,
-    TrigProof, UnitCheck,
+    application_claim, check_step, derivative_claim, integral_claim, is_application_claim,
+    is_bounded_trig_equation, is_bounded_trig_solution, is_derivative, is_integral_claim,
+    is_limit, is_trig_claim, is_unit_claim, limit_claim, trig_claim, unit_claim, ApplicationCheck,
+    Continuity, Counterexample, DerivativeCheck, DerivativeDomain, IntegralCheck, LimitValue, Step,
+    StepError, TrigCheck, TrigProof, UnitCheck,
 };
 
 /// One line's state in a derivation. Unsupported and carried lines never
@@ -42,6 +42,17 @@ pub enum LineState {
     /// A self-contained tangent, monotonic or extremum claim was proven
     /// exactly on its stated function and interval.
     Application,
+    /// A self-contained antiderivative was proven by exact differentiation.
+    /// `family` records an explicit `+ C`.
+    Integral {
+        family: bool,
+        domain: DerivativeDomain,
+    },
+    /// A proper definite integral was evaluated exactly.
+    Definite,
+    /// An area claim was evaluated as an exact positive area, not a signed
+    /// integral.
+    Area,
     /// A claim that uses a function defined by `given` in this typed box was
     /// proven exactly. Givens never cross boxes.
     Given,
@@ -116,6 +127,25 @@ pub fn check(lines: &[&str]) -> Derivation {
                 }
                 Ok(DerivativeCheck::Wrong { evidence }) => states.push(LineState::Wrong {
                     counterexample: Counterexample::derivative(evidence),
+                }),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
+        // An integration claim is self-contained too: an antiderivative is
+        // proven by differentiating it, and a definite integral has its own
+        // exact value. It neither supplies nor breaks algebra context.
+        if is_integral_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            match integral_claim(line) {
+                Ok(IntegralCheck::Antiderivative { family, domain }) => {
+                    states.push(LineState::Integral { family, domain })
+                }
+                Ok(IntegralCheck::Definite) => states.push(LineState::Definite),
+                Ok(IntegralCheck::Area) => states.push(LineState::Area),
+                Ok(IntegralCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                    counterexample: Counterexample::integral(evidence),
                 }),
                 Err(error) => states.push(LineState::Unsupported(error)),
             }

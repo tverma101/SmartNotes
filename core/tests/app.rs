@@ -931,6 +931,58 @@ fn typed_calculus_applications_are_checked_exactly() {
 }
 
 #[test]
+fn typed_integrals_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "int x^2 dx = x^3/3 + C\n\
+         int sin(x) dx = cos(x)\n\
+         int_0^1 x^2 dx = 1/3\n\
+         int_-1^1 1/x^2 dx = -2\n\
+         area under x^2 from 0 to 1 = 1/3",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let states = smartnotes::words::checks(&d.words().join("\n"));
+    assert_eq!(
+        states[0],
+        Some(LineState::Integral {
+            family: true,
+            domain: DerivativeDomain::AllReals,
+        }),
+        "the explicit family is proven by differentiation: {states:?}"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[1] else {
+        panic!("a wrong antiderivative must be red: {states:?}");
+    };
+    assert!(
+        matches!(
+            counterexample.integral_evidence(),
+            Some(smartnotes::math::IntegralEvidence::Antiderivative(_))
+        ),
+        "the evidence comes from exact differentiation: {states:?}"
+    );
+    assert_eq!(
+        states[2],
+        Some(LineState::Definite),
+        "the proper definite integral is exact: {states:?}"
+    );
+    assert_eq!(
+        states[3],
+        Some(LineState::Unsupported(
+            smartnotes::math::StepError::ImproperIntegral
+        )),
+        "a pole inside the interval stays grey: {states:?}"
+    );
+    assert_eq!(
+        states[4],
+        Some(LineState::Area),
+        "the area is its own claim: {states:?}"
+    );
+}
+
+#[test]
 fn typed_trig_values_and_identities_are_checked_exactly() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
@@ -1050,7 +1102,12 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
          Calculus applications:\n\
          tangent of x^2 at x = 1 is y = 2x - 1\n\
          x^2 - 4x + 3 increases on x > 2\n\
-         x^2 - 4x + 3 on [0, 2] has maximum 4 at x = 0",
+         x^2 - 4x + 3 on [0, 2] has maximum 4 at x = 0\n\
+         Integrals:\n\
+         int x^2 dx = x^3/3 + C\n\
+         int_0^1 x^2 dx = 1/3\n\
+         int_-1^1 1/x^2 dx = -2\n\
+         area under x^2 from 0 to 1 = 1/3",
     );
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(2.0);
@@ -1184,7 +1241,10 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
             && !matches!(states[22], Some(LineState::Wrong { .. }))
             && !matches!(states[23], Some(LineState::Wrong { .. }))
             && !matches!(states[25], Some(LineState::Wrong { .. }))
-            && !matches!(states[26], Some(LineState::Wrong { .. })),
+            && !matches!(states[26], Some(LineState::Wrong { .. }))
+            && !matches!(states[29], Some(LineState::Wrong { .. }))
+            && !matches!(states[30], Some(LineState::Wrong { .. }))
+            && !matches!(states[32], Some(LineState::Wrong { .. })),
         "one lane's claim must not turn another lane red: {states:?}"
     );
 }
