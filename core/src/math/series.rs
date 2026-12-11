@@ -294,6 +294,15 @@ fn prove_series(
             return Ok((verdict, None));
         }
     }
+    // The telescoping family is proven by its exact partial-sum algebra,
+    // and the ratio test by the exact shifted-ratio limit. A ratio limit of
+    // exactly one is inconclusive and falls through to the rules below.
+    if let Some(telescoping) = telescoping_series(expression, start) {
+        return Ok(telescoping);
+    }
+    if let Some(ratio) = ratio_series(expression, start) {
+        return Ok(ratio);
+    }
     // The term test is the only general rule here, and it can prove only
     // divergence. A zero limit is inconclusive, never convergence.
     if expression.has_special() {
@@ -425,6 +434,306 @@ fn monomial(expression: &Expr) -> Option<(Rational, i32)> {
     Some((coefficient, exponent))
 }
 
+/// The polynomial `P(x + 1)`, expanded exactly in powers of `x`.
+fn shift_by_one(poly: &Polynomial) -> Option<Polynomial> {
+    let step = Polynomial::variable()
+        .add(&Polynomial::constant(Rational::ONE))
+        .ok()?;
+    let mut power = Polynomial::constant(Rational::ONE);
+    let mut result = Polynomial::constant(Rational::ZERO);
+    let degree = poly.degree().unwrap_or(0);
+    for power_at in 0..=degree {
+        let term = Polynomial::constant(poly.coeff(power_at))
+            .mul(&power)
+            .ok()?;
+        result = result.add(&term).ok()?;
+        // The last power is never used, and building it could pass the
+        // degree cap for a polynomial that is itself within it.
+        if power_at < degree {
+            power = power.mul(&step).ok()?;
+        }
+    }
+    Some(result)
+}
+
+/// Compares two rationals by the sign of their exact difference.
+fn compare_rational(left: Rational, right: Rational) -> Option<Ordering> {
+    match left.minus(right)?.numer().cmp(&0) {
+        Ordering::Less => Some(Ordering::Less),
+        Ordering::Equal => Some(Ordering::Equal),
+        Ordering::Greater => Some(Ordering::Greater),
+    }
+}
+
+/// Whether the magnitude of an exact rational is below, at or above one.
+fn magnitude_compared_to_one(value: Rational) -> Ordering {
+    value.numer().unsigned_abs().cmp(&(value.denom() as u128))
+}
+
+/// A term split as a rational function times `coefficient * ratio^n`.
+struct RationalTimesGeometric {
+    rational: RationalFunction,
+    geometric: Geometric,
+}
+
+/// Splits a term into its rational-function part and its geometric part.
+/// Sums factor only over a common geometric ratio; anything else, a
+/// non-rational exponential base such as `e`, or a special function is
+/// refused rather than approximated.
+fn split_rational_geometric(expression: &Expr) -> Option<RationalTimesGeometric> {
+    let identity = || Geometric {
+        coefficient: Rational::ONE,
+        ratio: Rational::ONE,
+        offset: 0,
+    };
+    match expression {
+        Expr::Number(value) => Some(RationalTimesGeometric {
+            rational: RationalFunction::constant(*value),
+            geometric: identity(),
+        }),
+        Expr::X => Some(RationalTimesGeometric {
+            rational: RationalFunction::variable(),
+            geometric: identity(),
+        }),
+        Expr::Neg(inner) => {
+            let split = split_rational_geometric(inner)?;
+            let rational = RationalFunction {
+                numerator: split.rational.numerator.neg().ok()?,
+                denominator: split.rational.denominator,
+                exclusions: split.rational.exclusions,
+            };
+            Some(RationalTimesGeometric {
+                rational,
+                geometric: split.geometric,
+            })
+        }
+        Expr::Add(left, right) => split_sum(left, right, false),
+        Expr::Sub(left, right) => split_sum(left, right, true),
+        Expr::Mul(left, right) => {
+            let left = split_rational_geometric(left)?;
+            let right = split_rational_geometric(right)?;
+            Some(RationalTimesGeometric {
+                rational: left.rational.mul(&right.rational).ok()?,
+                geometric: combine_geometric(left.geometric, right.geometric)?,
+            })
+        }
+        Expr::Div(left, right) => {
+            let left = split_rational_geometric(left)?;
+            let right = split_rational_geometric(right)?;
+            Some(RationalTimesGeometric {
+                rational: left.rational.div(&right.rational).ok()?,
+                geometric: combine_geometric(left.geometric, invert_geometric(right.geometric)?)?,
+            })
+        }
+        Expr::Pow(base, by) => {
+            let split = split_rational_geometric(base)?;
+            Some(RationalTimesGeometric {
+                rational: split.rational.pow(*by).ok()?,
+                geometric: Geometric {
+                    coefficient: split.geometric.coefficient.pow(*by)?,
+                    ratio: split.geometric.ratio.pow(*by)?,
+                    offset: split.geometric.offset,
+                },
+            })
+        }
+        Expr::Exp(base, exponent) => {
+            let base = base.constant()?;
+            if base.is_zero() {
+                return None;
+            }
+            let (multiple, offset) = affine(exponent)?;
+            Some(RationalTimesGeometric {
+                rational: RationalFunction::constant(Rational::ONE),
+                geometric: Geometric {
+                    coefficient: base.pow(offset)?,
+                    ratio: base.pow(multiple)?,
+                    offset: 0,
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Factors a sum or difference over the left side's geometric ratio.
+fn split_sum(left: &Expr, right: &Expr, subtract: bool) -> Option<RationalTimesGeometric> {
+    let left = split_rational_geometric(left)?;
+    let right = split_rational_geometric(right)?;
+    if left.geometric.ratio != right.geometric.ratio
+        || left.geometric.offset != right.geometric.offset
+        || left.geometric.coefficient.is_zero()
+    {
+        return None;
+    }
+    let factor = right
+        .geometric
+        .coefficient
+        .over(left.geometric.coefficient)?;
+    let scaled = RationalFunction {
+        numerator: right
+            .rational
+            .numerator
+            .mul(&Polynomial::constant(factor))
+            .ok()?,
+        denominator: right.rational.denominator,
+        exclusions: right.rational.exclusions,
+    };
+    Some(RationalTimesGeometric {
+        rational: left.rational.add(&scaled, subtract).ok()?,
+        geometric: left.geometric,
+    })
+}
+
+/// The exact ratio test for a rational function times a geometric factor.
+/// The shifted rational ratio is formed by exact polynomial shifting and
+/// its limit at infinity is taken by the limit machinery, so the test
+/// limit is the geometric ratio itself. Below one proves absolute
+/// convergence and above one proves divergence; exactly one proves
+/// nothing and stays grey for the other rules to judge.
+fn ratio_series(expression: &Expr, start: i32) -> Option<(SeriesVerdict, Option<Rational>)> {
+    let split = split_rational_geometric(expression)?;
+    let geometric = split.geometric;
+    if geometric.offset != 0 || geometric.coefficient.is_zero() || geometric.ratio.is_zero() {
+        return None;
+    }
+    let rational = &split.rational;
+    if rational.numerator.is_zero() || has_undefined_index(rational, start).ok()? {
+        return None;
+    }
+    let numerator = shift_by_one(&rational.numerator)?
+        .mul(&rational.denominator)
+        .ok()?
+        .mul(&Polynomial::constant(geometric.ratio))
+        .ok()?;
+    let denominator = rational
+        .numerator
+        .mul(&shift_by_one(&rational.denominator)?)
+        .ok()?;
+    let ratio_function = RationalFunction {
+        numerator,
+        denominator,
+        exclusions: rational.exclusions.clone(),
+    };
+    let LimitValue::Finite(limit) = super::limit::limit_at_infinity(&ratio_function, true).ok()?
+    else {
+        return None;
+    };
+    match magnitude_compared_to_one(limit) {
+        Ordering::Less => Some((SeriesVerdict::ConvergesAbsolutely, None)),
+        Ordering::Greater => Some((SeriesVerdict::Diverges, None)),
+        Ordering::Equal => None,
+    }
+}
+
+/// The bounded telescoping family: a term reducing to
+/// `c / ((n + d)(n + d + k))` for a rational shift `d` and a positive
+/// integer step `k`. Its tail function
+/// `G(n) = (c/k) * (1/(n+d) + ... + 1/(n+d+k-1))` satisfies
+/// `a_n = G(n) - G(n+1)`, so the partial sums are `G(start) - G(N+1)` and
+/// the exact sum is `G(start)` once the endpoint limit of `G` is zero.
+/// The identity and the limit are both verified exactly before any value
+/// is claimed; convergence alone never supplies a sum.
+fn telescoping_series(expression: &Expr, start: i32) -> Option<(SeriesVerdict, Option<Rational>)> {
+    if expression.has_special() {
+        return None;
+    }
+    let function = RationalFunction::from_expr(expression).ok()?;
+    if function.numerator.is_zero() || has_undefined_index(&function, start).ok()? {
+        return None;
+    }
+    let shared = function.numerator.gcd_poly(&function.denominator).ok()?;
+    let numerator = function.numerator.div_exact(&shared).ok()?;
+    let denominator = function.denominator.div_exact(&shared).ok()?;
+    if numerator.degree() != Some(0) || denominator.degree() != Some(2) {
+        return None;
+    }
+    let mut roots = rational_roots(&denominator).ok()?;
+    if roots.len() != 2 {
+        return None;
+    }
+    roots.sort_by(|left, right| compare_rational(*left, *right).unwrap_or(Ordering::Equal));
+    let (small, large) = (roots[0], roots[1]);
+    let step_value = large.minus(small)?;
+    if step_value.denom() != 1 || step_value.numer() <= 0 || step_value.numer() > 16 {
+        return None;
+    }
+    let step = usize::try_from(step_value.numer()).ok()?;
+    let shift = large.negated()?;
+    let constant = numerator.coeff(0);
+    let leading = denominator.leading();
+    // Verify the denominator factorization before trusting the poles.
+    let first = Polynomial::variable()
+        .add(&Polynomial::constant(shift))
+        .ok()?;
+    let second = Polynomial::variable()
+        .add(&Polynomial::constant(shift.plus(step_value)?))
+        .ok()?;
+    let factored = first
+        .mul(&second)
+        .ok()?
+        .mul(&Polynomial::constant(leading))
+        .ok()?;
+    if factored != denominator {
+        return None;
+    }
+    let scale = constant.over(leading.times(step_value)?)?;
+    // The intermediate tail terms cancel pairwise in `G(n) - G(n+1)`. Verify
+    // the remaining endpoint difference instead of expanding the whole tail
+    // into one fraction, whose degree-`k` denominator would hit the work cap
+    // before the documented step bound.
+    let first_term = RationalFunction {
+        numerator: Polynomial::constant(scale),
+        denominator: first.clone(),
+        exclusions: Vec::new(),
+    };
+    let second_term = RationalFunction {
+        numerator: Polynomial::constant(scale),
+        denominator: second.clone(),
+        exclusions: Vec::new(),
+    };
+    let reduced = RationalFunction {
+        numerator: numerator.clone(),
+        denominator: denominator.clone(),
+        exclusions: Vec::new(),
+    };
+    let difference = first_term
+        .add(&second_term, true)
+        .ok()?
+        .add(&reduced, true)
+        .ok()?;
+    if !difference.numerator.is_zero() {
+        return None;
+    }
+    // `G` is a fixed finite sum of constant-over-linear terms. Prove each
+    // exact term limit is zero; the finite sum therefore has endpoint limit
+    // zero without merging the tail denominators.
+    for index in 0..step {
+        let offset = shift.plus(Rational::from_int(index as i128))?;
+        let term = RationalFunction {
+            numerator: Polynomial::constant(scale),
+            denominator: Polynomial::variable()
+                .add(&Polynomial::constant(offset))
+                .ok()?,
+            exclusions: Vec::new(),
+        };
+        if super::limit::limit_at_infinity(&term, true).ok()? != LimitValue::Finite(Rational::ZERO)
+        {
+            return None;
+        }
+    }
+    let at = Rational::from_int(i128::from(start));
+    let mut sum = Rational::ZERO;
+    for index in 0..step {
+        let offset = shift.plus(Rational::from_int(index as i128))?;
+        let denominator = at.plus(offset)?;
+        if denominator.is_zero() {
+            return None;
+        }
+        sum = sum.plus(scale.over(denominator)?)?;
+    }
+    Some((SeriesVerdict::ConvergesAbsolutely, Some(sum)))
+}
+
 /// Extracts `c * r^(n + d)` from an expression written as products and
 /// quotients of constants and rational exponential factors. Addition of two
 /// different exponential families is deliberately not geometric.
@@ -472,7 +781,12 @@ fn geometric(expression: &Expr) -> Option<Geometric> {
     Some(factor)
 }
 
+/// Every builder folds its exponent offset into the coefficient, so offsets
+/// are zero here; a nonzero one would need a different formula, so refuse it.
 fn combine_geometric(left: Geometric, right: Geometric) -> Option<Geometric> {
+    if left.offset != 0 || right.offset != 0 {
+        return None;
+    }
     Some(Geometric {
         coefficient: left.coefficient.times(right.coefficient)?,
         ratio: left.ratio.times(right.ratio)?,
@@ -481,6 +795,9 @@ fn combine_geometric(left: Geometric, right: Geometric) -> Option<Geometric> {
 }
 
 fn invert_geometric(value: Geometric) -> Option<Geometric> {
+    if value.offset != 0 {
+        return None;
+    }
     Some(Geometric {
         coefficient: Rational::ONE.over(value.coefficient)?,
         ratio: Rational::ONE.over(value.ratio)?,
@@ -516,9 +833,9 @@ fn affine(expression: &Expr) -> Option<(i32, i32)> {
             let (lm, ld) = affine(left)?;
             let (rm, rd) = affine(right)?;
             if lm == 0 {
-                (rm, ld.checked_mul(rd)?)
+                (rm.checked_mul(ld)?, rd.checked_mul(ld)?)
             } else if rm == 0 {
-                (lm, ld.checked_mul(rd)?)
+                (lm.checked_mul(rd)?, ld.checked_mul(rd)?)
             } else {
                 return None;
             }
@@ -526,10 +843,10 @@ fn affine(expression: &Expr) -> Option<(i32, i32)> {
         Expr::Div(left, right) => {
             let (lm, ld) = affine(left)?;
             let (rm, rd) = affine(right)?;
-            if rm != 0 || rd == 0 || lm % rd != 0 || ld % rd != 0 {
+            if rm != 0 || rd == 0 || lm.checked_rem(rd)? != 0 || ld.checked_rem(rd)? != 0 {
                 return None;
             }
-            (lm / rd, ld / rd)
+            (lm.checked_div(rd)?, ld.checked_div(rd)?)
         }
         _ => return None,
     };
@@ -731,7 +1048,8 @@ fn check_sum_claim(input: &str) -> Result<SeriesCheck, StepError> {
 
 /// Checks one sequence, finite-sum or series claim exactly. Infinite series
 /// are judged only by an exact closed form, the documented p-series and
-/// alternating-series rules, or the term test's exact divergence. Every other
+/// alternating-series rules, the exact ratio test, the telescoping family's
+/// partial-sum algebra, or the term test's exact divergence. Every other
 /// term stays grey; a partial sum is never evidence.
 pub fn series_claim(input: &str) -> Result<SeriesCheck, StepError> {
     if input.trim_start().starts_with("sequence") {

@@ -9,6 +9,7 @@ pub fn is_relation(input: &str) -> bool {
         || is_integral_claim(input)
         || is_series_claim(input)
         || is_taylor_claim(input)
+        || is_stats_claim(input)
     {
         return true;
     }
@@ -56,6 +57,7 @@ pub fn is_equation(input: &str) -> bool {
         || is_taylor_claim(input)
         || is_trig_claim(input)
         || is_unit_claim(input)
+        || is_stats_claim(input)
         || crate::system::shaped(input)
     {
         return false;
@@ -65,7 +67,9 @@ pub fn is_equation(input: &str) -> bool {
     };
     pieces.iter().all(|piece| {
         let ops = relation_ops(piece);
-        ops.len() == 1 && ops[0].2 == Op::Eq && operands(piece, &ops).is_ok()
+        !ops.is_empty()
+            && ops.iter().all(|(_, _, op)| *op == Op::Eq)
+            && operands(piece, &ops).is_ok()
     })
 }
 
@@ -212,6 +216,22 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             Ok(ApplicationCheck::Right) => Step::Right,
             Ok(ApplicationCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::application(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A descriptive-statistics claim is self-contained: an inline claim
+    // carries its own data list, while a scoped claim needs its box,
+    // which this pair checker cannot see, so it stays grey here. The
+    // derivation checker supplies the box scope for scoped claims.
+    if is_stats_claim(previous) || is_stats_claim(current) {
+        if !is_stats_claim(current) {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match stats_claim(current) {
+            Ok(StatsCheck::Right) => Step::Right,
+            Ok(StatsCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::stats(evidence),
             },
             Err(error) => Step::Unsupported(error),
         };
