@@ -211,6 +211,10 @@ pub struct Question {
     /// The writer's own "I'm done with this box", not a checker verdict.
     #[serde(default)]
     pub completed: bool,
+    /// Show confidently read lines as typeset math instead of ink. The ink
+    /// stays; this is only how the lines are drawn.
+    #[serde(default)]
+    pub formatted: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -280,6 +284,8 @@ pub enum Undo {
     Frame(usize),
     /// The writer's completion mark on one question.
     Completed(usize),
+    /// One question's typeset-or-ink choice.
+    Formatted(usize),
     All(Box<Content>),
 }
 
@@ -754,7 +760,7 @@ impl Note {
         if self.alive().any(|q| self.questions[q].frame.overlaps(&r)) {
             return None;
         }
-        self.questions.push(Question { frame: r, alive: true, script: None, completed: false });
+        self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false });
         let q = self.questions.len() - 1;
         self.adopt();
         self.cover();
@@ -772,7 +778,7 @@ impl Note {
             if self.alive().any(|q| self.questions[q].frame.overlaps(&r)) {
                 continue;
             }
-            self.questions.push(Question { frame: r, alive: true, script: None, completed: false });
+            self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false });
             made += 1;
         }
         if made > 0 {
@@ -844,6 +850,23 @@ impl Note {
         true
     }
 
+    /// Whether this question's lines are shown typeset instead of ink.
+    pub fn formatted(&self, q: usize) -> bool {
+        self.questions.get(q).is_some_and(|q| q.alive && q.formatted)
+    }
+
+    /// Sets how one question is drawn. Display only: it never changes a
+    /// transcript or a verdict, and the ink itself is kept either way.
+    pub fn set_formatted(&mut self, q: usize, on: bool) -> bool {
+        let Some(question) = self.questions.get_mut(q) else { return false };
+        if !question.alive || question.formatted == on {
+            return false;
+        }
+        question.formatted = on;
+        self.record(Undo::Formatted(q));
+        true
+    }
+
     pub fn unframe(&mut self, q: usize) {
         match self.questions.get_mut(q) {
             Some(question) => question.alive = false,
@@ -902,7 +925,18 @@ impl Note {
                 self.questions[*q].alive ^= true;
                 self.adopt();
             }
-            Undo::Completed(q) => self.questions[*q].completed ^= true,
+            // An undo stack can hold a question index a later swap has
+            // since shrunk away; toggling a missing question is a no-op.
+            Undo::Completed(q) => {
+                if let Some(question) = self.questions.get_mut(*q) {
+                    question.completed ^= true;
+                }
+            }
+            Undo::Formatted(q) => {
+                if let Some(question) = self.questions.get_mut(*q) {
+                    question.formatted ^= true;
+                }
+            }
             Undo::All(c) => {
                 std::mem::swap(&mut self.pages, &mut c.pages);
                 std::mem::swap(&mut self.items, &mut c.items);

@@ -176,6 +176,7 @@ fn main() {
                 alive: true,
                 script: None,
                 completed: false,
+                formatted: false,
             });
         }
         // Ink inside every box: hand-generated strokes, 30 per box.

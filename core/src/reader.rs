@@ -157,6 +157,57 @@ pub struct Batch {
     pub lines: Vec<Option<Input>>,
 }
 
+/// Bounded retry policy for a shell reader that failed to load. The
+/// first attempt is due immediately; each failure backs off from one
+/// second, doubling to a thirty-second cap, until success or a
+/// [`LoadRetry::reset`] (for example when the configured bundle
+/// changes). Shells consult it only when a new batch arrives, so a
+/// failing reader can neither busy-loop nor keep the app awake.
+#[derive(Clone, Debug)]
+pub struct LoadRetry {
+    next_at: Option<std::time::Instant>,
+    delay: std::time::Duration,
+}
+
+impl Default for LoadRetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoadRetry {
+    const BASE: std::time::Duration = std::time::Duration::from_secs(1);
+    const MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+    pub fn new() -> LoadRetry {
+        LoadRetry { next_at: None, delay: Self::BASE }
+    }
+
+    /// Whether a load attempt is due at `now`.
+    pub fn due(&self, now: std::time::Instant) -> bool {
+        self.next_at.is_none_or(|at| at <= now)
+    }
+
+    /// Records a failed attempt at `now` and schedules the next one
+    /// after the current backoff, which then doubles up to the cap.
+    pub fn failed(&mut self, now: std::time::Instant) {
+        self.next_at = Some(now + self.delay);
+        self.delay = (self.delay * 2).min(Self::MAX);
+    }
+
+    /// Records a successful load; the next failure starts at the base
+    /// delay again.
+    pub fn succeeded(&mut self) {
+        self.next_at = None;
+        self.delay = Self::BASE;
+    }
+
+    /// Forgets past failures so the next batch retries immediately.
+    pub fn reset(&mut self) {
+        self.succeeded();
+    }
+}
+
 /// A shell's transport for one settled question. `send` is non-blocking: a
 /// false answer means this transport cannot take the batch now, and core
 /// retires it as unsure instead of wedging the read loop.
@@ -425,7 +476,7 @@ mod tests {
 
     fn note() -> Note {
         let mut n = Note::blank(9, "reader", INK);
-        n.questions.push(Question { frame: rect(20.0, 20.0, 400.0, 300.0), alive: true, script: None, completed: false });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 400.0, 300.0), alive: true, script: None, completed: false, formatted: false });
         for i in 0..3 {
             add_line(&mut n, 0, 40.0 + i as f32 * 70.0);
         }
@@ -455,6 +506,36 @@ mod tests {
         }
         n.items[line].bounds.x += dx;
         n.items[line].bounds.y += dy;
+    }
+
+    #[test]
+    fn load_retry_backs_off_caps_and_resets() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut retry = LoadRetry::new();
+        assert!(retry.due(start), "the first attempt is due now");
+        retry.failed(start);
+        assert!(!retry.due(start + Duration::from_millis(999)));
+        assert!(retry.due(start + Duration::from_secs(1)));
+        // Repeated failures at their due times double to the 30s cap.
+        let mut now = start + Duration::from_secs(1);
+        let mut gap = Duration::from_secs(2);
+        for _ in 0..6 {
+            assert!(retry.due(now));
+            retry.failed(now);
+            assert!(!retry.due(now + gap - Duration::from_millis(1)));
+            assert!(retry.due(now + gap));
+            now += gap;
+            gap = (gap * 2).min(Duration::from_secs(30));
+        }
+        assert_eq!(gap, Duration::from_secs(30), "backoff caps at thirty seconds");
+        retry.succeeded();
+        assert!(retry.due(now));
+        retry.failed(now);
+        assert!(retry.due(now + Duration::from_secs(1)), "success restores the base delay");
+        retry.failed(now);
+        retry.reset();
+        assert!(retry.due(now), "a change of bundle retries immediately");
     }
 
     #[test]
@@ -552,7 +633,7 @@ mod tests {
     #[test]
     fn a_changed_line_reuses_siblings_and_undo_restores_exact_states() {
         let mut n = note();
-        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false });
+        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false });
         add_line(&mut n, 1, 60.0);
         let mut reader = fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]);
         assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
@@ -619,7 +700,7 @@ mod tests {
     fn eviction_is_only_a_miss() {
         let mut n = note();
         let mut reader = fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]);
-        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false });
+        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false });
         add_line(&mut n, 1, 60.0);
         assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
         let mut cache = Cache::new();

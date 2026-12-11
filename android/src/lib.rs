@@ -58,6 +58,8 @@ enum Msg {
     Worksheet,
     /// The reader worker finished one batch.
     InkRead(u64, Vec<app::reader::Read>),
+    /// The shell reader state changed, for the AI page.
+    ReaderNote(String),
     /// The explainer worker finished one call; its result file is ready.
     Explained(u64),
 }
@@ -302,9 +304,15 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
     let clock = Instant::now();
     let now = || clock.elapsed().as_secs_f64();
     let instance = wgpu::Instance::default();
-    let reader = reader::Reader::new(move |id, reads| {
-        let _ = reply.send(Msg::InkRead(id, reads));
-    });
+    let note_reply = reply.clone();
+    let reader = reader::Reader::new(
+        move |id, reads| {
+            let _ = reply.send(Msg::InkRead(id, reads));
+        },
+        move |note| {
+            let _ = note_reply.send(Msg::ReaderNote(note));
+        },
+    );
     let mut app: Option<App> = None;
     // Drop order matters: the screen must go before the window it draws to.
     let mut out: Option<(Screen, Window)> = None;
@@ -452,6 +460,11 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     if let Some(a) = &mut app {
                         a.finish_reader_batch(id, reads);
                         send_reads(a, reader.as_ref());
+                    }
+                }
+                Msg::ReaderNote(note) => {
+                    if let Some(a) = &mut app {
+                        a.set_reader_note(Some(note));
                     }
                 }
                 Msg::Explained(id) => {
@@ -619,6 +632,31 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_touch(
 #[no_mangle]
 pub extern "system" fn Java_com_tverma101_smartnotes_Pad_hover(_: *mut c_void, _: *mut c_void) {
     send(Msg::Hover);
+}
+
+/// Reports whether a provisioned bundle is present. Paths arrive in the
+/// SMARTNOTES_READER_DIR and SMARTNOTES_READER_LIB environment variables,
+/// set by Java on its provisioning thread. Nothing is opened here: the
+/// reader worker loads the bundle lazily on its first read, so startup
+/// stays fast. The worker replaces this note once loading finishes.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(_: *mut c_void, _: *mut c_void) {
+    #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
+    {
+        let found = std::env::var_os("SMARTNOTES_READER_DIR")
+            .map(|dir| std::path::Path::new(&dir).join("encoder_int8.onnx").is_file())
+            .unwrap_or(false);
+        let note = if found {
+            "v2.1 line reader bundle found; loads on first read".to_string()
+        } else {
+            "Line reader bundle not found; lines stay grey".to_string()
+        };
+        send(Msg::ReaderNote(note));
+    }
+    #[cfg(not(all(feature = "onnx-reader", not(feature = "reader-fixture"))))]
+    {
+        send(Msg::ReaderNote("Line reader unavailable in this build".to_string()));
+    }
 }
 
 #[no_mangle]

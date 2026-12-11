@@ -238,6 +238,7 @@ fn font_of(face: Face) -> &'static fontdue::Font {
     }
 }
 
+#[derive(Clone)]
 pub struct Text {
     /// Advances and kerns measured once, then reused. Widths are asked for
     /// the same strings at the same sizes on every frame.
@@ -274,6 +275,18 @@ impl Default for Text {
 }
 
 impl Text {
+    /// Advance width, ink above the baseline and ink below it for one glyph,
+    /// in em units (one unit is the font size). None when the font has no
+    /// such glyph, so callers can refuse instead of drawing a stand-in.
+    pub(crate) fn glyph_em(&self, face: Face, ch: char) -> Option<(f32, f32, f32)> {
+        let f = font_of(face);
+        if f.lookup_glyph_index(ch) == 0 {
+            return None;
+        }
+        let m = f.metrics(ch, 512.0);
+        Some((m.advance_width / 512.0, (m.bounds.ymin + m.bounds.height) / 512.0, -m.bounds.ymin / 512.0))
+    }
+
     fn kern(&self, face: Face, a: char, b: char, px: f32) -> f32 {
         let key = (face, a, b, px.to_bits());
         if let Some(&v) = self.kerns.borrow().get(&key) {

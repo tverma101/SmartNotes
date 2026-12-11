@@ -15,6 +15,27 @@ pub(crate) fn bar_width(size: u8) -> f32 {
     [3.0, 5.0, 9.0][size as usize % 3]
 }
 
+/// One typeset line placed on its ink: the layout, matched size, origin,
+/// baseline before any hint gap, ink colour and the strokes it replaces.
+struct DoneLine {
+    lay: std::rc::Rc<crate::mathtext::Layout>,
+    q: usize,
+    em: f32,
+    x: f32,
+    baseline: f32,
+    color: Rgba,
+    pieces: Vec<usize>,
+}
+
+/// Size and baseline for a layout sitting in a line's ink bounds: the em is
+/// matched to the handwriting's height and the layout centred on it.
+fn typeset_place(b: Rect, lay: &crate::mathtext::Layout) -> (f32, f32, f32) {
+    let total = lay.ascent + lay.descent;
+    let em = if total > 0.0 { (b.h / total).clamp(10.0, 110.0) } else { 24.0 };
+    let baseline = b.y + b.h / 2.0 + (lay.ascent - lay.descent) / 2.0 * em;
+    (em, b.x, baseline)
+}
+
 const NOTCH: f32 = 13.0;
 pub(crate) const RULE: f32 = 36.0;
 
@@ -438,12 +459,12 @@ impl App {
         let [vx, vy] = cam.to_world(0.0, 0.0);
         let view = rect(vx, vy, self.w / cam.zoom, self.h / cam.zoom).grow(160.0);
         let heard = self.playing.and_then(|(k, since)| Some((self.notes[id].clips.get(k)?.id, self.now - since)));
+        // Lines shown typeset: their ink stays in the note but is not drawn.
+        // A line mid-replay or mid-tidy keeps its ribbons until it settles.
+        let done = self.typeset_lines(id, heard, paper);
+        let skip: std::collections::HashSet<usize> = done.iter().flat_map(|d| d.pieces.iter().copied()).collect();
         let note_id = self.notes[id].id;
-        for i in 0..self.notes[id].items.len() {
-            let s = &self.notes[id].items[i];
-            if !s.alive {
-                continue;
-            }
+        for (i, s) in self.notes[id].items.iter().enumerate().filter(|(_, s)| s.alive) {
             let Body::Ink { points, nib, color } = &s.body else { continue };
             let [x, y] = s.middle();
             let dy = gap.shift(s.question, x, y);
@@ -465,6 +486,8 @@ impl App {
             }
             let (layer, c) = if *nib == Nib::Marker {
                 (&mut marker, mix(*color, paper, fade))
+            } else if skip.contains(&i) {
+                continue;
             } else {
                 let hinted = gap.q == s.question && s.reading.is_some_and(|r| r.wrong) && self.hint.is_some();
                 let c = if hinted { PLUM } else { seen(*color, paper) };
@@ -505,11 +528,53 @@ impl App {
                 self.ink_cache.insert(key, CachedInk { points: owned, nib: *nib, color: c, dy, shapes: fresh.shapes, bytes });
             }
         }
+        for d in &done {
+            let c = mix(d.color, paper, self.fade(Some(d.q)));
+            let dy = gap.shift(Some(d.q), d.x, d.baseline);
+            crate::mathtext::draw(&mut ink, &mut self.scene.text, &d.lay, d.em, d.x, d.baseline + dy, c);
+        }
         self.ink_view = Some((note_id, view));
         self.scene.ink = ink;
         self.scene.marker = marker;
         self.scene.ink_rev += 1;
         self.ink_stale = false;
+    }
+
+    /// The fully written lines of formatted questions, placed on their ink
+    /// and sized to its height. Pieces still missing from a replay, or
+    /// mid-tidy, keep their ribbons instead.
+    fn typeset_lines(&mut self, id: usize, heard: Option<(crate::model::Id, f64)>, paper: Rgba) -> Vec<DoneLine> {
+        let mut done = Vec::new();
+        let questions: Vec<usize> = self.notes[id].alive().filter(|&q| self.notes[id].formatted(q)).collect();
+        for q in questions {
+            // Layouts first, while no borrow of the note is held.
+            let rects = self.notes[id].lines(q);
+            let lays: Vec<Option<std::rc::Rc<crate::mathtext::Layout>>> = (0..rects.len()).map(|l| self.typeset_line(id, q, l)).collect();
+            let n = &self.notes[id];
+            let strokes: Vec<(usize, &Item)> = n.items.iter().enumerate().filter(|(_, s)| s.alive && s.question == Some(q) && s.is_writing()).collect();
+            let refs: Vec<&Item> = strokes.iter().map(|(_, s)| *s).collect();
+            let groups = crate::lines::group(&refs);
+            for (l, ((g, line), lay)) in groups.iter().zip(&rects).zip(&lays).enumerate() {
+                let Some(lay) = lay else { continue };
+                let pieces: Vec<usize> = g.strokes.iter().map(|&k| strokes[k].0).collect();
+                let settled = pieces.iter().all(|&i| {
+                    let s = &n.items[i];
+                    !self.aid.morphing(i, self.now).is_some()
+                        && !heard.is_some_and(|(cid, at)| s.heard.is_some_and(|h| h.0 == cid && h.1 as f64 > at))
+                });
+                if !settled || pieces.is_empty() {
+                    continue;
+                }
+                let color = match &n.items[pieces[0]].body {
+                    Body::Ink { color, .. } => seen(*color, paper),
+                    _ => continue,
+                };
+                let color = if self.hint == Some((q, l)) { PLUM } else { color };
+                let (em, x, baseline) = typeset_place(rect(line.left, line.top, line.right - line.left, line.bottom - line.top), lay);
+                done.push(DoneLine { lay: std::rc::Rc::clone(lay), q, em, x, baseline, color, pieces });
+            }
+        }
+        done
     }
 
     fn draw_live(&mut self, paper: Rgba) {
@@ -558,6 +623,24 @@ impl App {
     }
 
     fn draw_question(&mut self, id: usize, q: usize, gap: &Gap, chrome: f32, paper: Rgba, number: usize) {
+        // Typeset lines may run wider than their ink; their marks sit past
+        // the typeset edge instead. Worked out before the note is borrowed.
+        let wide: Vec<f32> = if self.notes[id].formatted(q) {
+            let rects = self.notes[id].lines(q);
+            rects
+                .iter()
+                .enumerate()
+                .map(|(l, r)| match self.typeset_line(id, q, l) {
+                    Some(lay) => {
+                        let (em, x, _) = typeset_place(rect(r.left, r.top, r.right - r.left, r.bottom - r.top), &lay);
+                        (x + lay.width * em).max(r.right)
+                    }
+                    None => r.right,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let n = &self.notes[id];
         if q >= n.questions.len() {
             return;
@@ -714,7 +797,8 @@ impl App {
                 };
                 let Some(mark) = mark else { continue };
                 let c = tone(self.mark(line.state));
-                self.live_marker(mark, line.right + 18.0, (line.top + line.bottom) / 2.0, c);
+                let right = wide.get(i).copied().unwrap_or(line.right);
+                self.live_marker(mark, right + 18.0, (line.top + line.bottom) / 2.0, c);
             }
         }
 
@@ -732,7 +816,8 @@ impl App {
             } else {
                 // Feedback stays reachable after the tools tuck away.
                 for (i, line) in lines.iter().enumerate() {
-                    let r = rect(line.left - 16.0, line.top - 4.0, (line.right - line.left) + 48.0, (line.bottom - line.top) + 8.0);
+                    let right = wide.get(i).copied().unwrap_or(line.right);
+                    let r = rect(line.left - 16.0, line.top - 4.0, (right - line.left) + 48.0, (line.bottom - line.top) + 8.0);
                     self.hit(c.to_screen(r), Hit::LiveStep(q, i));
                 }
             }

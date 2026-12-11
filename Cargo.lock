@@ -1968,6 +1968,7 @@ dependencies = [
  "raw-window-handle",
  "serde_json",
  "smartnotes",
+ "smartnotes-onnx-reader",
  "wgpu",
 ]
 
@@ -1980,9 +1981,17 @@ dependencies = [
  "serde",
  "serde_json",
  "smartnotes",
+ "smartnotes-onnx-reader",
  "ureq",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "smartnotes-onnx-reader"
+version = "0.2.0"
+dependencies = [
+ "smartnotes",
 ]
 
 [[package]]

@@ -28,6 +28,50 @@ test-only `reader-fixture` feature builds the same shell transport around a
 deterministic worker over generated ink; it is not a model, is not in the
 ordinary APK, and exists so the Android transport can be exercised without one.
 
+### The bundled line reader (experimental, opt-in)
+
+One pinned offline handwriting-to-LaTeX line-reader bundle — INT8 encoder
+plus step decoder, 512x256 input, 710-token vocabulary — can run in-process
+through ONNX Runtime 1.23.1, loaded dynamically. Nothing is downloaded and
+no weights are in the repository: `core` verifies the bundle manifest
+against compiled-in SHA-256 digests, and anything else means no reader, so
+lines stay grey. A transcript marks a line only when greedy decoding reaches
+end-of-sequence, every emitted token (the stop token included) clears the
+confidence bound, and no unknown or special token was emitted; unsure stays
+grey, and the exact checker alone decides right or wrong. The confidence
+bound is the bundle's calibration threshold when a calibration file for
+this exact bundle digest is supplied, otherwise a compiled-in bound. A
+carried calibration file must additionally match its own compiled-in
+digest pin and be listed in the bundle manifest at that digest, and no
+file-supplied threshold can lower the gate below the compiled bound. A
+runtime-reported output tensor is copied only after its element type,
+shape and element count match exactly what the reader asked for; any
+mismatch fails closed to grey. A failed bundle load retries on later
+batches with bounded backoff (immediately when the configured bundle
+changes), and new ink cancels a stale decode between steps.
+
+Desktop opt-in (the ordinary desktop build carries no ONNX reader code;
+enable the cargo feature as well as the environment variables, for example
+`cargo run --features onnx-reader`):
+
+- `SMARTNOTES_ONNX_BUNDLE`: directory holding the bundle files.
+- `SMARTNOTES_ONNX_LIBRARY`: path to the ONNX Runtime 1.23.1 shared library.
+- `SMARTNOTES_ONNX_CALIBRATION`: optional calibration file for this bundle
+  (its digest must match the compiled-in calibration pin).
+- `SMARTNOTES_ONNX_THREADS`: optional intra-op thread count (default 2,
+  clamped 1 to 8).
+
+Android opt-in: `SMARTNOTES_ONNX_READER=1 ./android/build.sh` downloads the
+pinned ONNX Runtime 1.23.1 AAR (SHA-256 checked, cached outside the repo),
+packages its `libonnxruntime.so`, and builds with the non-default
+`onnx-reader` feature; the ordinary build is unchanged. Push a bundle with
+`android/push-reader.sh <bundle-dir> [package]` into the app's external
+files `reader/` folder; the app verifies it, copies it atomically into
+internal storage, and loads the sessions lazily on the first read. An
+absent, partial, corrupt or foreign bundle keeps every line grey and says
+so on the AI page. Sessions are created once and reused, inference runs off
+the UI thread, and an idle app still draws nothing.
+
 Opt in with these environment variables:
 
 - `SMARTNOTES_READER_COMMAND`: an absolute path to an executable file. It

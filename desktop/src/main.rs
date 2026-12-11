@@ -21,6 +21,10 @@ use winit::window::{Window, WindowId};
 
 enum Event {
     InkRead(u64, Vec<smartnotes::reader::Read>),
+    // Constructed only by the opt-in ONNX worker; the handler below
+    // stays compiled in ordinary builds so the event loop is unchanged.
+    #[allow(dead_code)]
+    ReaderNote(String),
     PdfOpened { id: u64, result: Result<files::Opened, PdfProblem> },
     PdfSaved { result: Result<(), SaveProblem> },
     ExplainDone(u64, ExplainerReply),
@@ -31,7 +35,7 @@ struct Shell {
     app: App,
     clock: Instant,
     out: Option<(Screen, Arc<Window>)>,
-    reader: Option<reader::Local>,
+    reader: Option<reader::Reader>,
     explainer: explainer::Explainer,
     dir: PathBuf,
     proxy: EventLoopProxy<Event>,
@@ -133,6 +137,9 @@ impl ApplicationHandler<Event> for Shell {
         match event {
             Event::InkRead(id, reads) => {
                 self.app.finish_reader_batch(id, reads);
+            }
+            Event::ReaderNote(note) => {
+                self.app.set_reader_note(Some(note));
             }
             Event::PdfOpened { id, result } => match result {
                 Ok(opened) => self.app.pdf_ready(id, opened.count, opened.total, &opened.name),
@@ -240,9 +247,10 @@ fn main() {
     let dir = std::env::var_os("SMARTNOTES_DIR").map_or_else(home, PathBuf::from);
     let event_loop = EventLoop::<Event>::with_user_event().build().expect("an event loop");
     let proxy = event_loop.create_proxy();
-    let reader = reader::Local::from_env(proxy.clone());
+    let (reader, reader_note) = reader::Reader::from_env(proxy.clone());
     let explainer = explainer::start(proxy.clone());
     let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    app.set_reader_note(reader_note);
     app.apply_explainer_settings(explainer::load_settings(&dir));
     app.can = Can { pdfs: true, export: true, ..Can::default() };
     let mut shell = Shell {

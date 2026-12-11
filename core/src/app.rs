@@ -420,6 +420,10 @@ pub enum Hit {
     Question(usize),
     /// The writer's own done mark on question `.0`.
     QuestionDone(usize),
+    /// Show question `.0` typeset instead of ink, or the ink again.
+    Format(usize),
+    /// Export question `.0` as a clean typeset PDF.
+    CleanCopy(usize),
     /// Open more working space under this question.
     QuestionRoom(usize),
     Line(usize, usize),
@@ -710,6 +714,15 @@ pub(crate) struct CachedInk {
     pub(crate) bytes: usize,
 }
 
+/// Typeset layouts held by note, question and line, with the transcript
+/// each was laid out from.
+type TypesetCache = std::collections::HashMap<(Id, usize, usize), (String, Option<std::rc::Rc<crate::mathtext::Layout>>)>;
+
+/// Most typeset layouts kept; past this the least recently used entry is
+/// evicted, so a long session (or many notes) cannot grow the cache
+/// without bound, and the lines on screen stay cached.
+const MAX_TYPESET: usize = 512;
+
 pub struct App {
     pub w: f32,
     pub h: f32,
@@ -793,6 +806,8 @@ pub struct App {
     pub(crate) live_tip: Option<LiveTip>,
     /// Whether this session has a reader at all; without one, live lines stay grey.
     pub(crate) reader_seen: bool,
+    /// Shell-reported reader state for the AI page, such as a missing bundle.
+    pub(crate) reader_note: Option<String>,
     pub(crate) hint_open: Ease,
     /// When each question was solved, for its closing animation.
     pub(crate) solved: HashMap<usize, f64>,
@@ -817,6 +832,9 @@ pub struct App {
     /// Scratch per-question ink extents for one `draw_note` pass.
     pub(crate) q_extent: Vec<Option<Rect>>,
     pub(crate) pressed: Option<(i32, Hit, f32, f32)>,
+    /// Path of a press inside an unjudged line, kept until it is clear
+    /// whether the press is a tap or the start of a stroke.
+    pressed_path: Vec<[f32; 2]>,
     held: Option<(i32, f32, f32, f64)>,
     touches: Touches,
     fling: Option<([f32; 2], f64)>,
@@ -827,6 +845,16 @@ pub struct App {
     shelf_unsaved: bool,
     pub(crate) dirty: bool,
     pub(crate) ink_stale: bool,
+    /// Typeset layouts by note, question and line, keyed with the transcript
+    /// they were laid out from so a re-read line is laid out again.
+    typeset_cache: TypesetCache,
+    /// Cache keys, least recently used first, so eviction drops one old
+    /// entry at a time instead of the whole cache.
+    typeset_order: std::collections::VecDeque<(Id, usize, usize)>,
+    /// Clean copies being made off the drawing path, and their results.
+    exports_pending: usize,
+    export_tx: Option<std::sync::mpsc::Sender<ExportDone>>,
+    export_rx: Option<std::sync::mpsc::Receiver<ExportDone>>,
     read: crate::read::Scheduler,
     read_cache: crate::reader::Cache,
     reader_queue: VecDeque<crate::read::Job>,
@@ -852,6 +880,13 @@ pub struct App {
     pub(crate) explain_request: Option<ExplainerRequest>,
     pub(crate) explain_serial: u64,
     pub(crate) explain_cache: explainer::Cache,
+}
+
+/// A clean copy made on a side thread, reported back to the next frame.
+enum ExportDone {
+    Ready(PathBuf, String),
+    Nothing,
+    Failed,
 }
 
 /// One batch handed to a shell transport, with the one notation its reader
@@ -1025,6 +1060,7 @@ impl App {
             word_hint: None,
             live_tip: None,
             reader_seen: false,
+            reader_note: None,
             hint_open: Ease::at(0.0),
             solved: HashMap::new(),
             live: None,
@@ -1039,6 +1075,7 @@ impl App {
             ink_view: None,
             q_extent: Vec::new(),
             pressed: None,
+            pressed_path: Vec::new(),
             held: None,
             touches: Touches::default(),
             fling: None,
@@ -1049,6 +1086,11 @@ impl App {
             shelf_unsaved: false,
             dirty: true,
             ink_stale: true,
+            typeset_cache: Default::default(),
+            typeset_order: Default::default(),
+            exports_pending: 0,
+            export_tx: None,
+            export_rx: None,
             read: crate::read::Scheduler::new(),
             read_cache: crate::reader::Cache::new(),
             reader_queue: VecDeque::new(),
@@ -1271,6 +1313,7 @@ impl App {
             _ => None,
         };
         self.read.frame(note, now);
+        self.drain_exports();
         self.play();
         self.hold();
         self.aid_frame();
@@ -1419,6 +1462,15 @@ impl App {
         }
     }
 
+    /// Records what the shell's reader is doing, for the AI page. Setting
+    /// the same note again changes nothing and schedules no wake.
+    pub fn set_reader_note(&mut self, note: Option<String>) {
+        if self.reader_note != note {
+            self.reader_note = note;
+            self.dirty = true;
+        }
+    }
+
     /// Takes one settled question for a caller that answers with exact-format
     /// transcripts. A shell transport goes through `pump_reader`, which uses
     /// the one format its sink declares. Queued and in-flight work never
@@ -1558,6 +1610,7 @@ impl App {
             self.save_at,
             self.aid.wake(),
             // The clock on a recording ticks, and ink comes back as one plays.
+            (self.exports_pending > 0).then_some(t + 0.05),
             self.recording.map(|(_, s)| s + (t - s).floor() + 1.0),
             self.playing.map(|(_, s)| s + ((t - s) * 4.0).floor() / 4.0 + 0.25),
             self.read.due(),
@@ -1679,9 +1732,39 @@ impl App {
                 if let Some((_, h @ (Hit::Hue | Hit::Shade | Hit::Weight), ..)) = self.pressed.filter(|h| h.0 == p.id) {
                     return self.slide_on(h, p.x, p.y);
                 }
+                // A stroke that starts inside a line with no verdict yet is
+                // writing, not a tap that wandered: while the press could
+                // still become either, keep its path, so once it moves like
+                // a stroke it can begin where the pointer came down. A tap
+                // that stays put still opens the line's feedback.
+                let ink = matches!(self.tool, Tool::Pen | Tool::Marker | Tool::Eraser)
+                    || (self.tool == Tool::Shape && self.shelf.kit.shape == Shape::Any);
+                let write = ink
+                    && !self.reading
+                    && (p.kind != Kind::Finger || self.shelf.kit.finger)
+                    && matches!(self.pressed, Some((id, Hit::LiveStep(q, l), _, _)) if id == p.id && !self.line_judged(q, l));
+                if write {
+                    self.pressed_path.push([p.x, p.y]);
+                }
                 if self.pressed.is_some_and(|(id, _, x, y)| id == p.id && far(x, y, 18.0)) {
+                    let at = self.pressed.map(|(_, _, x, y)| (x, y));
                     self.pressed = None;
                     self.dirty = true;
+                    if write {
+                        if let Some((x, y)) = at {
+                            let mut start = *p;
+                            start.x = x;
+                            start.y = y;
+                            self.begin(&start);
+                            for [x, y] in std::mem::take(&mut self.pressed_path) {
+                                let mut pt = *p;
+                                pt.x = x;
+                                pt.y = y;
+                                pt.phase = Phase::Move;
+                                self.extend(&pt);
+                            }
+                        }
+                    }
                 }
                 if self.held.is_some_and(|(id, x, y, _)| id == p.id && far(x, y, 10.0)) {
                     self.held = None;
@@ -1737,6 +1820,7 @@ impl App {
         }
         self.player = None;
         self.fling = None;
+        self.pressed_path.clear();
         self.dirty = true;
         let hit = self.hits.iter().rev().find(|(a, _)| a.has(p.x, p.y)).map(|(_, h)| *h);
         if let Some(h) = hit {
@@ -2098,6 +2182,8 @@ impl App {
                     self.say(if done { "Marked done" } else { "Not done" });
                 }
             }
+            Hit::Format(q) => self.toggle_format(i, q),
+            Hit::CleanCopy(q) => self.clean_copy(i, q),
             Hit::Line(q, l) => {
                 if self.hint == Some((q, l)) && self.hint_open.to == 1.0 {
                     self.hint_open.go(0.0, self.now, 0.25);
@@ -2959,8 +3045,7 @@ impl App {
     fn export(&mut self, i: usize, how: Hit) {
         let Some(dir) = self.store.clone() else { return };
         self.save();
-        self.exports = self.exports.wrapping_add(1);
-        let path = dir.join(format!("export-{}.pdf", self.exports));
+        let path = self.next_export(&dir);
         match crate::export::pdf(&self.notes[i], &self.scene.text, self.shelf.prefs.sums, &dir).and_then(|b| std::fs::write(&path, b)) {
             Ok(()) => {
                 let name = self.notes[i].name.clone();
@@ -3011,10 +3096,12 @@ impl App {
         self.selection = None;
         self.aid.forget();
         // A completion mark is metadata, not ink: undoing it must not throw
-        // away the checker's marks on every other line.
-        let mark = self.note().is_some_and(|n| matches!(n.done.last(), Some(Undo::Completed(_))));
+        // away the checker's marks on every other line. The typeset choice
+        // is the same kind of mark, and needs the ink redrawn either way.
+        let mark = self.note().is_some_and(|n| matches!(n.done.last(), Some(Undo::Completed(_) | Undo::Formatted(_))));
         if self.note_mut().is_some_and(|n| n.undo()) {
             if mark {
+                self.ink_stale = true;
                 if let Screen::Note(i) = self.screen {
                     self.touch(i);
                 }
@@ -3027,9 +3114,10 @@ impl App {
     pub fn redo(&mut self) {
         self.selection = None;
         self.aid.forget();
-        let mark = self.note().is_some_and(|n| matches!(n.undone.last(), Some(Undo::Completed(_))));
+        let mark = self.note().is_some_and(|n| matches!(n.undone.last(), Some(Undo::Completed(_) | Undo::Formatted(_))));
         if self.note_mut().is_some_and(|n| n.redo()) {
             if mark {
+                self.ink_stale = true;
                 if let Screen::Note(i) = self.screen {
                     self.touch(i);
                 }
@@ -4547,6 +4635,167 @@ impl App {
         line_check(&self.notes[i], q, l, self.reader_seen)
     }
 
+    /// Whether the checker has left a verdict on this line of work.
+    fn line_judged(&self, q: usize, l: usize) -> bool {
+        let Screen::Note(i) = self.screen else { return false };
+        self.notes[i].line_states.get(&q).and_then(|s| s.get(l)).is_some()
+    }
+
+    /// The confident transcript of one handwritten line, if it has been read.
+    pub(crate) fn line_transcript(&self, i: usize, q: usize, l: usize) -> Option<String> {
+        self.notes[i].line_texts.get(&q).and_then(|t| t.get(l)).cloned()
+    }
+
+    /// The typeset layout of one line's transcript, laid out once per
+    /// transcript and kept. None when the line was never confidently read
+    /// or its transcript cannot be laid out.
+    pub(crate) fn typeset_line(&mut self, i: usize, q: usize, l: usize) -> Option<std::rc::Rc<crate::mathtext::Layout>> {
+        let text = self.line_transcript(i, q, l)?;
+        let id = self.notes[i].id;
+        let key = (id, q, l);
+        let hit = match self.typeset_cache.get(&key) {
+            Some((held, lay)) if *held == text => Some(lay.clone()),
+            _ => None,
+        };
+        if let Some(cached) = hit {
+            self.touch_typeset(key);
+            return cached;
+        }
+        let lay = crate::mathtext::layout(&text, &self.scene.text).map(std::rc::Rc::new);
+        if self.typeset_cache.insert(key, (text, lay.clone())).is_some() {
+            self.touch_typeset(key);
+        } else {
+            self.typeset_order.push_back(key);
+            while self.typeset_cache.len() > MAX_TYPESET {
+                match self.typeset_order.pop_front() {
+                    Some(old) => {
+                        self.typeset_cache.remove(&old);
+                    }
+                    None => break,
+                }
+            }
+        }
+        lay
+    }
+
+    /// Mark one cache entry most recently used.
+    fn touch_typeset(&mut self, key: (Id, usize, usize)) {
+        if let Some(at) = self.typeset_order.iter().position(|k| *k == key) {
+            if let Some(k) = self.typeset_order.remove(at) {
+                self.typeset_order.push_back(k);
+            }
+        } else {
+            self.typeset_order.push_back(key);
+        }
+    }
+
+    /// Whether any line of a question can be shown typeset.
+    pub(crate) fn any_typeset(&mut self, i: usize, q: usize) -> bool {
+        let lines = self.notes[i].lines(q).len();
+        (0..lines).any(|l| self.typeset_line(i, q, l).is_some())
+    }
+
+    fn toggle_format(&mut self, i: usize, q: usize) {
+        let on = !self.notes[i].formatted(q);
+        if on && !self.any_typeset(i, q) {
+            self.say("Nothing here is read yet");
+            return;
+        }
+        if self.notes[i].set_formatted(q, on) {
+            self.notes[i].edited = store::now();
+            self.touch(i);
+            self.ink_stale = true;
+            self.say(if on { "Typeset" } else { "Handwriting" });
+        }
+    }
+
+    /// The next export file in `dir` that no export, from this launch or an
+    /// earlier one, already holds, so a new copy never replaces an old one.
+    fn next_export(&mut self, dir: &Path) -> PathBuf {
+        loop {
+            self.exports = self.exports.wrapping_add(1);
+            let path = dir.join(format!("export-{}.pdf", self.exports));
+            if !path.exists() && !path.with_extension("new").exists() {
+                return path;
+            }
+        }
+    }
+
+    /// Makes one question's clean copy on a side thread, so drawing never
+    /// waits on it. The result lands in `drain_exports` on a later frame.
+    fn clean_copy(&mut self, i: usize, q: usize) {
+        let Some(dir) = self.store.clone() else { return };
+        let path = self.next_export(&dir);
+        let name = format!("{} question {}", self.notes[i].name, self.notes[i].number(q));
+        let note = self.notes[i].clone();
+        let text = self.scene.text.clone();
+        let tx = self.export_sender();
+        self.exports_pending += 1;
+        let made = std::thread::Builder::new().spawn(move || {
+            // A panicked worker still answers, so the pending count always
+            // falls and wake() can settle again instead of polling forever.
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match crate::export::clean_copy_question(&note, q, &text, &dir) {
+                // Write beside the target and rename, so a visible .pdf is
+                // always the whole copy, never a half-written file.
+                Some(pdf) => match std::fs::write(path.with_extension("new"), &pdf).and_then(|()| std::fs::rename(path.with_extension("new"), &path)) {
+                    Ok(()) => ExportDone::Ready(path, name),
+                    Err(_) => {
+                        let _ = std::fs::remove_file(path.with_extension("new"));
+                        ExportDone::Failed
+                    }
+                },
+                None => ExportDone::Nothing,
+            }))
+            .unwrap_or(ExportDone::Failed);
+            let _ = tx.send(done);
+        });
+        if made.is_err() {
+            self.exports_pending -= 1;
+            self.say("Couldn't make the PDF");
+        }
+    }
+
+    fn export_sender(&mut self) -> std::sync::mpsc::Sender<ExportDone> {
+        if self.export_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.export_tx = Some(tx);
+            self.export_rx = Some(rx);
+        }
+        self.export_tx.clone().expect("the export channel exists")
+    }
+
+    fn drain_exports(&mut self) {
+        let Some(rx) = &self.export_rx else { return };
+        let mut done = Vec::new();
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(d) => done.push(d),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        for d in done {
+            self.exports_pending = self.exports_pending.saturating_sub(1);
+            match d {
+                ExportDone::Ready(path, name) => self.asks.push(Ask::Export(path, name)),
+                ExportDone::Nothing => self.say("Nothing here is read yet"),
+                ExportDone::Failed => self.say("Couldn't make the PDF"),
+            }
+        }
+        if disconnected {
+            // Every worker is gone without answering. Retire the pending
+            // count so wake() stops polling, and let the next export open
+            // a fresh channel.
+            self.exports_pending = 0;
+            self.export_tx = None;
+            self.export_rx = None;
+        }
+    }
+
     /// A shape that tells right, wrong, carried, pending and unavailable apart
     /// without colour.
     pub fn live_mark(&self, q: usize, l: usize) -> Option<LiveMark> {
@@ -4882,5 +5131,67 @@ impl App {
             }
         }
         self.player = Some(p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Note, Question};
+    use std::path::PathBuf;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("smartnotes-app-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn typeset_cache_is_bounded() {
+        let dir = folder("cache-bound");
+        let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+        let mut note = Note::blank(91, "cache test", crate::theme::INK);
+        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false });
+        note.line_texts.insert(0, (0..MAX_TYPESET + 40).map(|n| format!("x+{n}")).collect());
+        app.notes.push(note);
+        let i = app.notes.len() - 1;
+        let mut held = None;
+        for l in 0..MAX_TYPESET + 40 {
+            let lay = app.typeset_line(i, 0, l);
+            assert!(lay.is_some(), "line {l} lays out");
+            if l == MAX_TYPESET - 1 {
+                held = lay;
+            }
+        }
+        assert!(
+            app.typeset_cache.len() <= MAX_TYPESET,
+            "cache grew to {} entries",
+            app.typeset_cache.len()
+        );
+        // Eviction is one old entry at a time: a recent layout is still
+        // the very same cached Rc, not a re-layout after a full clear.
+        let again = app.typeset_line(i, 0, MAX_TYPESET - 1);
+        assert!(
+            std::rc::Rc::ptr_eq(held.as_ref().unwrap(), again.as_ref().unwrap()),
+            "a recent entry survives past the bound"
+        );
+        // A layout evicted past the bound still resolves.
+        assert!(app.typeset_line(i, 0, 0).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_dead_export_channel_clears_pending() {
+        let dir = folder("export-dead");
+        let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        app.export_rx = Some(rx);
+        app.exports_pending = 2;
+        app.drain_exports();
+        assert_eq!(app.exports_pending, 0, "a vanished worker must not strand the count");
+        assert!(app.export_rx.is_none(), "the dead channel is dropped");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

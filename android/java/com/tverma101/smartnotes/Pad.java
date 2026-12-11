@@ -29,6 +29,8 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     static native void gone();
     static native void touch(int id, int kind, int phase, float x, float y, float pressure, float age);
     static native void hover();
+    /** Opens the provisioned line reader bundle; paths ride in environment variables set by Main. */
+    static native void loadReader();
     static native boolean back();
     /** Going out of view. Waits until everything is on disk. */
     static native void save();
