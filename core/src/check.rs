@@ -70,6 +70,9 @@ pub enum LineState {
     /// A self-contained logic, finite-set, congruence, counting or Big-O
     /// claim was proven exactly within its documented bounds.
     Discrete,
+    /// A Bernoulli or binomial claim was proven exactly against a model
+    /// stated in the same typed box.
+    Probability,
     /// A self-contained descriptive-statistics claim was proven exactly
     /// against its inline list or the one `data` list in this box or
     /// question. A `data` declaration itself is context, shown as premise.
