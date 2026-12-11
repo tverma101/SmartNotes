@@ -26,7 +26,7 @@ you supply. It is off unless you opt in, and it exists only on Unix.
 The ordinary Android build has no reader and no claim is made for one. A
 test-only `reader-fixture` feature builds the same shell transport around a
 deterministic worker over generated ink; it is not a model, is not in the
-ordinary APK, and exists so the Android batch path can be exercised end to end.
+ordinary APK, and exists so the Android transport can be exercised without one.
 
 Opt in with these environment variables:
 
