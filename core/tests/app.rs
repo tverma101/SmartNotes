@@ -5071,7 +5071,8 @@ fn live_derivative_claims_explain_their_exact_domain_and_evidence() {
     assert!(tip.contains("at x = 1"), "the exact point is shown: {tip}");
     assert!(tip.contains("2, not 3"), "the exact values are shown: {tip}");
 
-    tap_live_line(&mut d, 0, 2);
+    // The open card covers line 2's centre, so open it by its hit.
+    d.app.tap(Hit::LiveStep(0, 2));
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("x ≠ 0"), "the original domain is preserved: {tip}");
     assert!(!d.app.note().unwrap().solved(0), "a derivative claim never closes the box");
@@ -5104,7 +5105,8 @@ fn live_trig_derivative_claims_show_exact_angle_evidence() {
     assert!(tip.contains("at x = 0"), "the exact angle is shown: {tip}");
     assert!(tip.contains("1, not -1"), "the exact values are shown: {tip}");
 
-    tap_live_line(&mut d, 0, 2);
+    // The open card covers line 2's centre, so open it by its hit.
+    d.app.tap(Hit::LiveStep(0, 2));
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("undefined at x = 0"), "the missing domain is named: {tip}");
 }
@@ -5660,4 +5662,815 @@ fn typed_stats_edits_and_conventions_recompute_exactly() {
     assert_eq!(mixed[0], Some(LineState::Premise));
     assert_eq!(mixed[2], Some(LineState::Stats));
     assert_eq!(mixed[3], Some(LineState::Proven));
+}
+
+// ---- online explanations of a proven-wrong step ----
+
+use smartnotes::explainer::{
+    ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink, Transport,
+};
+use std::io::{Read as IoRead, Write as IoWrite};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+struct MockAnswer {
+    status: u16,
+    retry_after: Option<&'static str>,
+    body: Vec<u8>,
+    delay_ms: u64,
+}
+
+/// One local HTTP server answering from a script and recording each request.
+/// Loopback plaintext only, standing in for the provider.
+fn mock_explainer(answers: Vec<MockAnswer>) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    std::thread::spawn(move || {
+        for answer in &answers {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(buf.len());
+            let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+            let len: usize = head
+                .lines()
+                .filter_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse().ok())
+                })
+                .next()
+                .unwrap_or(0);
+            while buf.len() < head_end + 4 + len {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            record.lock().unwrap().push(format!(
+                "{head}\n---\n{}",
+                String::from_utf8_lossy(&buf[head_end + 4..])
+            ));
+            if answer.delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(answer.delay_ms));
+            }
+            let retry = answer.retry_after.map(|v| format!("Retry-After: {v}\r\n")).unwrap_or_default();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{retry}Connection: close\r\n\r\n",
+                answer.status,
+                answer.body.len()
+            );
+            let _ = stream.write_all(&answer.body);
+            let _ = stream.flush();
+        }
+    });
+    (port, seen)
+}
+
+enum PostError {
+    Timeout,
+    Offline,
+}
+
+/// One plain-HTTP POST to the loopback mock, with a socket timeout. This is
+/// the test stand-in for a shell's HTTPS worker: same request, real socket.
+fn post_once(request: &ExplainerRequest, key: Option<&str>, timeout: Duration) -> Result<ExplainerReply, PostError> {
+    let rest = request.url.strip_prefix("http://").ok_or(PostError::Offline)?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let addr: std::net::SocketAddr = authority.parse().map_err(|_| PostError::Offline)?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|_| PostError::Offline)?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let auth = key.map(|k| format!("Authorization: Bearer {k}\r\n")).unwrap_or_default();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n",
+        request.body.len()
+    );
+    stream.write_all(head.as_bytes()).map_err(|_| PostError::Offline)?;
+    stream.write_all(request.body.as_bytes()).map_err(|_| PostError::Offline)?;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                return Err(PostError::Timeout);
+            }
+            Err(_) => return Err(PostError::Offline),
+        }
+    }
+    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
+    let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let retry_after = head.lines().find_map(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower
+            .strip_prefix("retry-after:")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|s| s.min(2))
+    });
+    let body_start = (head_end + 4).min(raw.len());
+    Ok(ExplainerReply {
+        status,
+        retry_after,
+        body: raw[body_start..].to_vec(),
+        transport: Transport::None,
+    })
+}
+
+/// A sink that really calls the mock (with one retry, like the shells) and
+/// keeps each reply for the test to hand back through finish_explainer.
+struct HttpSink {
+    key: Option<String>,
+    timeout: Duration,
+    replies: Mutex<Vec<(u64, ExplainerReply)>>,
+    bodies: Mutex<Vec<String>>,
+}
+
+impl HttpSink {
+    fn new(key: Option<&str>, timeout: Duration) -> Self {
+        HttpSink {
+            key: key.map(str::to_string),
+            timeout,
+            replies: Mutex::new(Vec::new()),
+            bodies: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take(&self) -> (u64, ExplainerReply) {
+        self.replies.lock().unwrap().remove(0)
+    }
+}
+
+impl ExplainerSink for HttpSink {
+    fn send(&self, request: ExplainerRequest) -> bool {
+        self.bodies.lock().unwrap().push(request.body.clone());
+        let mut attempt = 0;
+        let reply = loop {
+            attempt += 1;
+            match post_once(&request, self.key.as_deref(), self.timeout) {
+                Ok(reply) => {
+                    let retryable = matches!(reply.status, 408 | 429 | 500..=599);
+                    if attempt < 2 && retryable {
+                        let delay = reply
+                            .retry_after
+                            .map(Duration::from_secs)
+                            .unwrap_or(Duration::from_millis(50));
+                        std::thread::sleep(delay);
+                        continue;
+                    }
+                    break reply;
+                }
+                Err(PostError::Timeout) => break ExplainerReply::failed(Transport::Timeout),
+                Err(PostError::Offline) => {
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    break ExplainerReply::failed(Transport::Offline);
+                }
+            }
+        };
+        self.replies.lock().unwrap().push((request.id, reply));
+        true
+    }
+}
+
+/// A live wrong step (2x+6=14, 2x=8, x=5) with the tip open and explainer
+/// settings pointed at the mock.
+fn explainer_desk(port: u16, key_saved: bool) -> Desk {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")],
+    );
+    assert!(d.app.read_due(&mut reader));
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: format!("http://127.0.0.1:{port}"),
+        model: "demo-model".into(),
+        key_saved,
+        key_from_environment: false,
+    });
+    tap_live_line(&mut d, 0, 2);
+    assert!(d.app.shown_live_tip().is_some());
+    d
+}
+
+/// Tap Explain, require the consent card, tap Send, pump to the mock sink
+/// and hand the reply back. Returns whether the reply was used.
+fn ask_online(d: &mut Desk, sink: &HttpSink) -> bool {
+    d.app.tap(Hit::ExplainOnline);
+    assert!(d.app.explain_consent().is_some(), "consent must show first");
+    d.app.tap(Hit::ExplainSend);
+    assert!(d.app.explain_waiting(), "the call waits after consent");
+    d.app.pump_explainer(sink);
+    let (id, reply) = sink.take();
+    d.app.finish_explainer(id, reply)
+}
+
+fn ok_answer(text: &str) -> MockAnswer {
+    MockAnswer {
+        status: 200,
+        retry_after: None,
+        body: format!(r#"{{"choices":[{{"message":{{"content":{text:?}}}}}]}}"#).into_bytes(),
+        delay_ms: 0,
+    }
+}
+
+#[test]
+fn an_online_explanation_needs_consent_and_never_moves_the_verdict() {
+    let (port, seen) = mock_explainer(vec![ok_answer("You divided wrongly: 2x=8 gives x=4, not 5.")]);
+    let mut d = explainer_desk(port, true);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    let note_name = d.app.note().unwrap().name.clone();
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    assert_eq!(d.app.question_check(0), CheckState::Wrong);
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"));
+
+    // Consent shows the destination and the exact payload; nothing is sent.
+    d.app.tap(Hit::ExplainOnline);
+    let (host, preview) = d.app.explain_consent().expect("consent card");
+    assert_eq!(host, format!("http://127.0.0.1:{port}/v1/chat/completions"), "card names the full destination");
+    assert!(preview.contains("Previous step (already checked): 2x=8"), "{preview}");
+    assert!(preview.contains("This step: x=5"), "{preview}");
+    assert!(preview.contains("Exact witness:"), "{preview}");
+    assert!(preview.contains("Kind: equation"), "{preview}");
+    d.app.pump_explainer(&sink);
+    assert!(seen.lock().unwrap().is_empty(), "nothing sent before consent");
+    assert!(sink.bodies.lock().unwrap().is_empty());
+
+    // Cancelling also sends nothing.
+    d.app.tap(Hit::ExplainCancel);
+    assert!(d.app.explain_consent().is_none());
+    assert!(seen.lock().unwrap().is_empty());
+
+    assert!(ask_online(&mut d, &sink));
+    assert_eq!(
+        d.app.shown_explanation(),
+        Some("You divided wrongly: 2x=8 gives x=4, not 5.")
+    );
+    // The verdict, the exact witness and the unsolved state are untouched.
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    assert_eq!(d.app.question_check(0), CheckState::Wrong);
+    assert!(!d.app.note().unwrap().completed(0));
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"));
+
+    // What reached the mock: the key as bearer, only the checked step.
+    let sent = seen.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].to_ascii_lowercase().contains("authorization: bearer test-key-123"), "{}", sent[0]);
+    let body = sink.bodies.lock().unwrap()[0].clone();
+    let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(payload["model"], "demo-model");
+    let user = payload["messages"][1]["content"].as_str().unwrap();
+    assert!(user.contains("2x=8") && user.contains("x=5") && user.contains("x = 4"), "{user}");
+    assert!(!body.contains(&note_name), "note name must never be sent");
+    assert!(body.len() < 8192, "request stays bounded");
+    drop(sent);
+
+    // Asking again about the same step uses the cache: no second call.
+    d.app.tap(Hit::ExplainOnline);
+    assert_eq!(d.app.shown_explanation(), Some("You divided wrongly: 2x=8 gives x=4, not 5."));
+    d.app.pump_explainer(&sink);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    // And the app goes idle afterwards.
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn an_online_explanation_without_a_saved_key_sends_nothing() {
+    let (port, seen) = mock_explainer(vec![ok_answer("unused")]);
+    let mut d = explainer_desk(port, false);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    d.app.tap(Hit::ExplainOnline);
+    assert!(d.app.explain_consent().is_some());
+    d.app.tap(Hit::ExplainSend);
+    d.app.pump_explainer(&sink);
+    assert!(seen.lock().unwrap().is_empty(), "no call without a key");
+    assert!(sink.bodies.lock().unwrap().is_empty());
+    assert_eq!(d.app.shown_explanation(), None);
+    assert!(
+        d.app.shown_explanation_error().unwrap().contains("No API key"),
+        "{:?}",
+        d.app.shown_explanation_error()
+    );
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn nothing_is_sent_while_an_explainer_save_is_pending() {
+    let (port, seen) = mock_explainer(vec![ok_answer("Check the division.")]);
+    let mut d = explainer_desk(port, true);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    d.app.tap(Hit::ExplainOnline);
+    assert!(d.app.explain_consent().is_some());
+
+    // A save the shell has not answered yet: the shell's key may still
+    // belong to the old address, so Send refuses.
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+    d.app.tap(Hit::ExplainSend);
+    d.app.pump_explainer(&sink);
+    assert!(!d.app.explain_waiting());
+    assert!(seen.lock().unwrap().is_empty(), "no call while the save is pending");
+    assert!(sink.bodies.lock().unwrap().is_empty());
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+
+    // Once the shell confirms, the same request goes through.
+    d.app.explainer_saved(true);
+    assert!(ask_online(&mut d, &sink));
+    assert_eq!(d.app.shown_explanation(), Some("Check the division."));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // The saved notice fades, then nothing is left to draw.
+    d.wait(8.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn explainer_failures_are_short_and_leave_local_feedback_alone() {
+    let cases: Vec<(MockAnswer, &str, Duration)> = vec![
+        (
+            MockAnswer { status: 401, retry_after: None, body: b"{}".to_vec(), delay_ms: 0 },
+            "refused the API key",
+            Duration::from_secs(5),
+        ),
+        (
+            MockAnswer { status: 200, retry_after: None, body: b"not json".to_vec(), delay_ms: 0 },
+            "could not be read",
+            Duration::from_secs(5),
+        ),
+        (
+            MockAnswer { status: 200, retry_after: None, body: vec![b'x'; 300_000], delay_ms: 0 },
+            "too large",
+            Duration::from_secs(5),
+        ),
+        (
+            MockAnswer { status: 200, retry_after: None, body: ok_answer("late").body, delay_ms: 1500 },
+            "timed out",
+            Duration::from_millis(250),
+        ),
+    ];
+    for (answer, message, timeout) in cases {
+        let (port, _seen) = mock_explainer(vec![answer]);
+        let mut d = explainer_desk(port, true);
+        let sink = HttpSink::new(Some("test-key-123"), timeout);
+        assert!(ask_online(&mut d, &sink), "a failure reply is still consumed");
+        assert_eq!(d.app.shown_explanation(), None);
+        let shown = d.app.shown_explanation_error().expect("short failure");
+        assert!(shown.contains(message), "{shown}");
+        assert!(d.app.shown_live_tip().unwrap().contains("x = 4"), "local hint untouched");
+        assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+        assert_eq!(d.app.question_check(0), CheckState::Wrong);
+        d.wait(2.0);
+        assert_eq!(d.app.wake(), None, "idle after {message}");
+    }
+}
+
+#[test]
+fn a_rate_limited_explainer_is_retried_once_then_told_plainly() {
+    // 429 with Retry-After, then success.
+    let (port, seen) = mock_explainer(vec![
+        MockAnswer { status: 429, retry_after: Some("0"), body: b"slow down".to_vec(), delay_ms: 0 },
+        ok_answer("Because 2x=8 gives x=4."),
+    ]);
+    let mut d = explainer_desk(port, true);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    assert!(ask_online(&mut d, &sink));
+    assert_eq!(d.app.shown_explanation(), Some("Because 2x=8 gives x=4."));
+    assert_eq!(seen.lock().unwrap().len(), 2, "one retry inside the budget");
+
+    // Still limited on the retry: a short message, verdict untouched.
+    let (port, seen) = mock_explainer(vec![
+        MockAnswer { status: 429, retry_after: Some("0"), body: b"slow down".to_vec(), delay_ms: 0 },
+        MockAnswer { status: 429, retry_after: Some("9"), body: b"slow down".to_vec(), delay_ms: 0 },
+    ]);
+    let mut d = explainer_desk(port, true);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    assert!(ask_online(&mut d, &sink));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert!(d.app.shown_explanation_error().unwrap().contains("rate limiting"));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+}
+
+#[test]
+fn a_late_explainer_reply_is_dropped_after_settings_or_ink_change() {
+    // Settings changed while the call was out.
+    let (port, _seen) = mock_explainer(vec![ok_answer("stale words")]);
+    let mut d = explainer_desk(port, true);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    d.app.tap(Hit::ExplainOnline);
+    d.app.tap(Hit::ExplainSend);
+    d.app.pump_explainer(&sink);
+    let (id, reply) = sink.take();
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://other.example.com".into(),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    assert!(!d.app.finish_explainer(id, reply), "reply for the old provider is stale");
+    assert_eq!(d.app.shown_explanation(), None);
+    assert!(!d.app.explain_waiting());
+
+    // Ink changed: the tip is gone, so the reply has nowhere true to land.
+    let (port, _seen) = mock_explainer(vec![ok_answer("stale words")]);
+    let mut d = explainer_desk(port, true);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    d.app.tap(Hit::ExplainOnline);
+    d.app.tap(Hit::ExplainSend);
+    d.app.pump_explainer(&sink);
+    let (id, reply) = sink.take();
+    d.app.tap(Hit::Undo);
+    assert!(d.app.shown_live_tip().is_none(), "ink change closes the tip");
+    assert!(!d.app.finish_explainer(id, reply), "reply for changed ink is stale");
+    assert_eq!(d.app.shown_explanation(), None);
+}
+
+#[test]
+fn explainer_settings_save_through_the_shell_and_stay_out_of_notes() {
+    use smartnotes::app::Ask;
+    use smartnotes::settings::Topic;
+    let dirpath = folder("explainer-settings");
+    let app = App::load(1200.0, 750.0, 2.0, &dirpath);
+    let mut d = Desk::of(app, |_| {});
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    let typed = |d: &mut Desk, hit: Hit, text: &str| {
+        d.app.tap(hit);
+        d.write(text);
+        d.app.key('\n');
+    };
+    typed(&mut d, Hit::ExplainerEndpoint, "https://api.example.com");
+    typed(&mut d, Hit::ExplainerModel, "demo-model");
+    typed(&mut d, Hit::ExplainerKey, "test-key-123");
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+
+    let asks = std::mem::take(&mut d.app.asks);
+    let save = asks.iter().find_map(|a| match a {
+        Ask::ExplainerSave(s) => Some(s.clone()),
+        _ => None,
+    });
+    let save = save.expect("settings go to the shell");
+    assert_eq!(save.base_url, "https://api.example.com");
+    assert_eq!(save.model, "demo-model");
+    assert_eq!(save.key.as_deref(), Some("test-key-123"));
+    assert!(!save.remove_key);
+    assert!(!format!("{save:?}").contains("test-key-123"), "debug hides the key");
+    // Saving never calls the model.
+    d.app.pump_explainer(&sink);
+    assert!(sink.bodies.lock().unwrap().is_empty());
+
+    d.app.explainer_saved(true);
+    assert!(d.app.explainer_settings().key_saved);
+    // Neither the key nor the provider address lands in the notes shelf.
+    d.app.save();
+    let shelf = std::fs::read_to_string(dirpath.join("library.json")).unwrap();
+    assert!(!shelf.contains("test-key-123"), "key stays out of notes");
+    assert!(!shelf.contains("api.example.com"), "provider stays out of notes");
+
+    // A new origin removes the old key instead of sending it onwards.
+    d.app.tap(Hit::ExplainerEndpoint);
+    for _ in 0..30 {
+        d.app.key('\u{8}');
+    }
+    d.write("https://other.example.com");
+    d.app.key('\n');
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let asks = std::mem::take(&mut d.app.asks);
+    let save = asks.iter().find_map(|a| match a {
+        Ask::ExplainerSave(s) => Some(s.clone()),
+        _ => None,
+    });
+    let save = save.expect("origin change still saves settings");
+    assert!(save.remove_key, "origin change drops the old key");
+    assert_eq!(save.key, None);
+    d.app.explainer_saved(true);
+    assert!(!d.app.explainer_settings().key_saved);
+    assert_eq!(d.app.explainer_settings().base_url, "https://other.example.com");
+
+    // Plain HTTP away from loopback is refused on the page, nothing saved.
+    d.app.tap(Hit::ExplainerEndpoint);
+    for _ in 0..30 {
+        d.app.key('\u{8}');
+    }
+    d.write("http://api.example.com");
+    d.app.key('\n');
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+    assert!(!d.app.explainer_settings_error().is_empty());
+    assert!(d.app.explainer_settings_error().contains("https"));
+    let asks = std::mem::take(&mut d.app.asks);
+    assert!(
+        !asks.iter().any(|a| matches!(a, Ask::ExplainerSave(_))),
+        "an invalid address saves nothing"
+    );
+    assert_eq!(d.app.explainer_settings().base_url, "https://other.example.com");
+
+    // The explicit remove turns the saved key off.
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://other.example.com".into(),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::ExplainerRemoveKey);
+    d.app.explainer_saved(true);
+    assert!(!d.app.explainer_settings().key_saved);
+
+    let _ = std::fs::remove_dir_all(&dirpath);
+}
+
+#[test]
+fn an_unparseable_old_address_still_removes_the_saved_key_on_change() {
+    use smartnotes::app::Ask;
+    use smartnotes::settings::Topic;
+    let dirpath = folder("explainer-unparseable-origin");
+    let app = App::load(1200.0, 750.0, 2.0, &dirpath);
+    let mut d = Desk::of(app, |_| {});
+    // Whatever was saved before no longer parses; the key must still come
+    // out when the address changes, never kept for an unknown destination.
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "garbage-address".into(),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    d.app.tap(Hit::ExplainerEndpoint);
+    for _ in 0..40 {
+        d.app.key('\u{8}');
+    }
+    d.write("https://api.example.com");
+    d.app.key('\n');
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let asks = std::mem::take(&mut d.app.asks);
+    let save = asks.iter().find_map(|a| match a {
+        Ask::ExplainerSave(s) => Some(s.clone()),
+        _ => None,
+    });
+    let save = save.expect("settings go to the shell");
+    assert!(save.remove_key, "unparseable old origin still drops the saved key");
+    assert_eq!(save.key, None);
+    let _ = std::fs::remove_dir_all(&dirpath);
+}
+
+#[test]
+fn an_environment_key_sends_and_a_save_never_removes_it() {
+    use smartnotes::app::Ask;
+    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::settings::Topic;
+    let (port, _seen) = mock_explainer(vec![ok_answer("Because 2x=8 gives x=4.")]);
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")],
+    );
+    assert!(d.app.read_due(&mut reader));
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: format!("http://127.0.0.1:{port}"),
+        model: "demo-model".into(),
+        key_saved: false,
+        key_from_environment: true,
+    });
+    tap_live_line(&mut d, 0, 2);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    assert!(ask_online(&mut d, &sink), "an environment key may send");
+    assert_eq!(d.app.shown_explanation(), Some("Because 2x=8 gives x=4."));
+
+    // Changing the address asks the shell to remove nothing: there is no
+    // saved key, and the environment key is never persisted or removed.
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    d.app.tap(Hit::ExplainerEndpoint);
+    for _ in 0..40 {
+        d.app.key('\u{8}');
+    }
+    d.write("https://other.example.com");
+    d.app.key('\n');
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let asks = std::mem::take(&mut d.app.asks);
+    let save = asks.iter().find_map(|a| match a {
+        Ask::ExplainerSave(s) => Some(s.clone()),
+        _ => None,
+    });
+    let save = save.expect("settings go to the shell");
+    assert!(!save.remove_key, "an environment key is never removed by a save");
+    assert_eq!(save.key, None);
+    assert!(d.app.explainer_settings().key_from_environment);
+    assert!(d.app.explainer_settings().has_key());
+}
+
+/// A sink that accepts the request and never brings a reply back, like a
+/// shell thread that died mid-call.
+struct NeverSink {
+    ids: Mutex<Vec<u64>>,
+}
+
+impl ExplainerSink for NeverSink {
+    fn send(&self, request: ExplainerRequest) -> bool {
+        self.ids.lock().unwrap().push(request.id);
+        true
+    }
+}
+
+#[test]
+fn a_cached_explanation_is_gone_when_the_key_is_removed() {
+    let (port, _seen) = mock_explainer(vec![ok_answer("cached words")]);
+    let mut d = explainer_desk(port, true);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    assert!(ask_online(&mut d, &sink));
+    assert_eq!(d.app.shown_explanation(), Some("cached words"));
+    // Asking again serves the cache with no second call.
+    d.app.tap(Hit::ExplainOnline);
+    assert_eq!(d.app.shown_explanation(), Some("cached words"));
+
+    // Remove the key and have the shell confirm it.
+    d.app.tap(Hit::ExplainerRemoveKey);
+    d.app.explainer_saved(true);
+    assert!(!d.app.explainer_settings().key_saved);
+    assert_eq!(d.app.shown_explanation(), None, "cached words go with the key");
+
+    // Explaining again shows the consent card, never the cached words.
+    d.app.tap(Hit::ExplainOnline);
+    assert_eq!(d.app.shown_explanation(), None);
+    assert!(d.app.explain_consent().is_some(), "consent, not cached words, after removal");
+
+    // Giving the same destination a key again does not resurrect them.
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: format!("http://127.0.0.1:{port}"),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::ExplainOnline);
+    assert_eq!(d.app.shown_explanation(), None);
+    assert!(d.app.explain_consent().is_some(), "a re-added key starts from consent again");
+}
+
+#[test]
+fn a_reply_in_flight_when_the_key_is_removed_is_dropped_and_not_cached() {
+    let (port, _seen) = mock_explainer(vec![ok_answer("late words")]);
+    let mut d = explainer_desk(port, true);
+    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+    d.app.tap(Hit::ExplainOnline);
+    d.app.tap(Hit::ExplainSend);
+    assert!(d.app.explain_waiting());
+    d.app.pump_explainer(&sink);
+    let (id, reply) = sink.take();
+
+    d.app.tap(Hit::ExplainerRemoveKey);
+    d.app.explainer_saved(true);
+    assert!(!d.app.finish_explainer(id, reply), "a reply landing after removal is stale");
+    assert_eq!(d.app.shown_explanation(), None);
+
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: format!("http://127.0.0.1:{port}"),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::ExplainOnline);
+    assert_eq!(d.app.shown_explanation(), None, "the dropped reply was not cached");
+    assert!(d.app.explain_consent().is_some());
+}
+
+#[test]
+fn a_flight_the_shell_never_answers_expires_grey_and_idle() {
+    let (port, _seen) = mock_explainer(vec![]);
+    let mut d = explainer_desk(port, true);
+    let sink = NeverSink { ids: Mutex::new(Vec::new()) };
+    d.app.tap(Hit::ExplainOnline);
+    d.app.tap(Hit::ExplainSend);
+    d.app.pump_explainer(&sink);
+    assert!(d.app.explain_waiting(), "the call waits after consent");
+    assert!(d.app.wake().is_some(), "the flight deadline is a wake time");
+
+    // Before the deadline plus slack, still waiting.
+    d.wait(5.0);
+    assert!(d.app.explain_waiting());
+
+    // Past it, the flight has dropped with the grey timeout state.
+    d.wait(8.0);
+    assert!(!d.app.explain_waiting());
+    assert_eq!(d.app.shown_explanation(), None);
+    assert!(
+        d.app.shown_explanation_error().unwrap().contains("timed out"),
+        "{:?}",
+        d.app.shown_explanation_error()
+    );
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong), "the verdict never moved");
+
+    // A reply arriving after expiry has nowhere to land.
+    let id = sink.ids.lock().unwrap()[0];
+    let late = ExplainerReply {
+        status: 200,
+        retry_after: None,
+        body: ok_answer("too late").body,
+        transport: Transport::None,
+    };
+    assert!(!d.app.finish_explainer(id, late));
+
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "idle once the expired flight settles");
+}
+
+#[test]
+fn a_failed_explainer_save_keeps_the_old_settings() {
+    use smartnotes::settings::Topic;
+    let dirpath = folder("explainer-failed-save");
+    let app = App::load(1200.0, 750.0, 2.0, &dirpath);
+    let mut d = Desk::of(app, |_| {});
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://api.example.com".into(),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    d.app.tap(Hit::ExplainerEndpoint);
+    for _ in 0..40 {
+        d.app.key('\u{8}');
+    }
+    d.write("https://other.example.com");
+    d.app.key('\n');
+    d.app.tap(Hit::ExplainerKey);
+    d.write("new-test-key-456");
+    d.app.key('\n');
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+    assert_eq!(d.app.explainer_settings().base_url, "https://other.example.com", "the save is optimistic until the shell answers");
+
+    // The shell could not persist it: the old settings stand.
+    d.app.explainer_saved(false);
+    assert_eq!(d.app.explainer_settings().base_url, "https://api.example.com");
+    assert_eq!(d.app.explainer_settings().model, "demo-model");
+    assert!(d.app.explainer_settings().key_saved, "the old saved key still stands");
+
+    let _ = std::fs::remove_dir_all(&dirpath);
+}
+
+#[test]
+fn explainer_handoff_sweep_only_takes_exact_handoff_names() {
+    let dirpath = folder("explainer-sweep");
+    std::fs::create_dir_all(&dirpath).unwrap();
+    for name in [
+        "explain-1.json",
+        "explain-12-result.json",
+        "explain-save.json",
+        "note-3.bin",
+        "library.json",
+        "explain-abc.json",
+        "explain-.json",
+        "explain-1.txt",
+        "explain-1-result.txt",
+        "my-explain-1.json",
+    ] {
+        std::fs::write(dirpath.join(name), b"kept or swept").unwrap();
+    }
+    smartnotes::store::sweep_explainer_handoffs(&dirpath);
+    for name in ["explain-1.json", "explain-12-result.json", "explain-save.json"] {
+        assert!(!dirpath.join(name).exists(), "{name} is swept");
+    }
+    for name in ["note-3.bin", "library.json", "explain-abc.json", "explain-.json", "explain-1.txt", "explain-1-result.txt", "my-explain-1.json"] {
+        assert!(dirpath.join(name).exists(), "{name} is not a handoff file and stays");
+    }
+    let _ = std::fs::remove_dir_all(&dirpath);
 }

@@ -42,6 +42,10 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     static native void donePages(int what, long id, int count, int total);
     /** A picker was dismissed without a file. */
     static native void cancelled(int what, long id);
+    /** An online explainer reply is ready in its result file. */
+    static native void explained(long id);
+    /** Rust keeps this context to hand explainer saves over JNI in memory. */
+    static native void setContext(Context c);
     static native long next();
 
     // Both directions. lib.rs has the same numbers.
@@ -49,6 +53,7 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     static final int RECORD = 5, STOP_RECORDING = 6, PLAY = 7, STOP_PLAYING = 8;
     static final int SHARE = 9, PRINT = 10, SHOT = 11, CAMERA = 12, BACKUP = 13, RESTORE = 14;
     static final int OWNER = 15, AWAKE = 16, DARK = 17;
+    static final int EXPLAIN = 18, EXPLAIN_SAVE = 19;
 
     private static final int BACKSPACE = 8, ESCAPE = 27;
 

@@ -8,6 +8,7 @@ pub mod clean;
 pub mod demo;
 mod dock;
 pub mod draw;
+pub mod explainer;
 mod export;
 pub mod find;
 pub mod formula;
