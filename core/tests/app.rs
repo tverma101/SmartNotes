@@ -3979,3 +3979,70 @@ fn a_single_token_unbraced_exponent_still_reaches_the_checker() {
     assert_eq!(outcome.states[1], LineState::Proven);
     assert!(matches!(outcome.states[2], LineState::Wrong { .. }));
 }
+
+#[test]
+fn a_transport_declares_one_format_for_its_whole_batch() {
+    use smartnotes::reader::{Batch, BatchSink, Read, TextFormat};
+    use std::cell::RefCell;
+
+    struct Sink {
+        batch: RefCell<Option<Batch>>,
+        format: TextFormat,
+    }
+    impl BatchSink for Sink {
+        fn format(&self) -> TextFormat {
+            self.format
+        }
+        fn send(&self, batch: Batch) -> bool {
+            *self.batch.borrow_mut() = Some(batch);
+            true
+        }
+    }
+
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let sink = Sink { batch: RefCell::new(None), format: TextFormat::Latex };
+    d.app.pump_reader(&sink);
+    let batch = sink.batch.borrow_mut().take().expect("one batch");
+    // A shell returns raw text; core translates every row with the format
+    // its transport declared. A row cannot carry a competing declaration.
+    let reads = vec![
+        Read::sure("\\frac{1}{2}+\\frac{1}{4}=\\frac{3}{4}"),
+        Read::sure("\\frac{3}{4}=0.75"),
+        Read::sure("0.75=75%"),
+    ];
+    assert!(d.app.finish_reader_batch(batch.id, reads));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_texts[&0][0], "(1)/(2)+(1)/(4)=(3)/(4)");
+    assert_eq!(n.line_states[&0][0], LineState::Premise);
+    assert_eq!(n.line_states[&0][1], LineState::Proven);
+    assert_eq!(n.line_states[&0][2], LineState::Proven);
+}
+
+#[test]
+fn a_transport_without_a_declaration_stays_exact() {
+    use smartnotes::reader::{Batch, BatchSink, Read};
+    use std::cell::RefCell;
+
+    struct Sink(RefCell<Option<Batch>>);
+    impl BatchSink for Sink {
+        fn send(&self, batch: Batch) -> bool {
+            *self.0.borrow_mut() = Some(batch);
+            true
+        }
+    }
+
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let sink = Sink(RefCell::new(None));
+    d.app.pump_reader(&sink);
+    let batch = sink.0.borrow_mut().take().expect("one batch");
+    let reads = vec![Read::sure("\\frac{1}{2}=0.5")];
+    assert!(d.app.finish_reader_batch(batch.id, reads));
+    let n = d.app.note().unwrap();
+    assert_eq!(
+        n.line_states[&0][0],
+        LineState::Unsupported(smartnotes::math::StepError::Unreadable)
+    );
+    assert!(n.line_texts[&0].is_empty());
+}

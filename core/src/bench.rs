@@ -108,6 +108,7 @@ pub fn perfect(samples: &[Sample]) -> Fixture {
 
 /// Runs `reader` over `samples` and scores every accepted or rejected line.
 pub fn run(samples: &[Sample], reader: &mut dyn LineReader, name: &str) -> Report {
+    let format = reader.format();
     let mut results = Vec::with_capacity(samples.len());
     let mut scores = Scores::default();
     let mut elapsed_total = 0u64;
@@ -116,7 +117,7 @@ pub fn run(samples: &[Sample], reader: &mut dyn LineReader, name: &str) -> Repor
         let read = reader.read(&sample.input);
         let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         elapsed_total = elapsed_total.saturating_add(elapsed);
-        let accepted = transcript(&read);
+        let accepted = transcript(&read, format);
         let text = read.text.clone();
         let exact = accepted.as_deref() == Some(sample.expected.as_str());
         let errors = accepted.as_deref().map(|t| edits(&sample.expected, t));
