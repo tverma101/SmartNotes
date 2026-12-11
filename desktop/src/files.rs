@@ -29,8 +29,11 @@ pub fn open_pdf(pdf: &Path, dir: &Path, first: u64) -> Result<Opened, PdfProblem
     }
     let prefix = dir.join(format!(".smartnotes-{first}"));
     remove_prefix(&prefix);
+    // Scale to the page width only: `-scale-to-y -1` keeps each page's own
+    // aspect, so a landscape or legal page is never stretched to portrait.
+    // `on_page` then fits and centres that render inside a page.
     let output = Command::new("pdftoppm")
-        .args(["-png", "-scale-to-x", "1504", "-scale-to-y", "2000"])
+        .args(["-png", "-scale-to-x", "1504", "-scale-to-y", "-1"])
         .arg(pdf)
         .arg(&prefix)
         .output()
@@ -219,6 +222,20 @@ mod tests {
         assert!(red[0] > 200 && red[1] < 60 && red[2] < 60, "first page is red: {red:?}");
         let blue = center(41);
         assert!(blue[0] < 60 && blue[1] < 60 && blue[2] > 200, "second page is blue: {blue:?}");
+        // The landscape page keeps its own aspect: fitted and centred, with
+        // blank paper above and below, never stretched to portrait.
+        let landscape = store::picture(&dir, 41).unwrap();
+        let px = |b: &store::Bitmap, x: u32, y: u32| {
+            let at = ((y * b.w + x) * 4) as usize;
+            [b.rgba[at], b.rgba[at + 1], b.rgba[at + 2]]
+        };
+        let above = px(&landscape, landscape.w / 2, 60);
+        assert!(above.iter().all(|c| *c > 200), "blank paper above the fitted landscape page: {above:?}");
+        let below = px(&landscape, landscape.w / 2, landscape.h - 60);
+        assert!(below.iter().all(|c| *c > 200), "blank paper below it: {below:?}");
+        let portrait = store::picture(&dir, 40).unwrap();
+        let top = px(&portrait, portrait.w / 2, 60);
+        assert!(top[0] > 200 && top[1] < 60, "the portrait page fills its page: {top:?}");
         assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".smartnotes-40")));
         std::fs::remove_dir_all(dir).unwrap();
     }

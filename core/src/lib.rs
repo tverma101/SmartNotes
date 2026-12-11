@@ -23,6 +23,7 @@ pub mod lines;
 mod lock;
 pub mod read;
 pub mod reader;
+pub mod room;
 pub mod math;
 mod menus;
 pub mod model;
