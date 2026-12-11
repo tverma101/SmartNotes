@@ -2,10 +2,13 @@
 //! which later lines are carried by that mistake, and where work recovers.
 //!
 //! The first supported algebra line is context, never automatically correct
-//! work. A self-contained limit claim is checked on its own instead.
-//! Nothing here draws or writes a hint.
+//! work. A self-contained limit or derivative claim is checked on its own
+//! instead. Nothing here draws or writes a hint.
 
-use crate::math::{check_step, is_limit, limit_claim, Continuity, Counterexample, LimitValue, Step, StepError};
+use crate::math::{
+    check_step, derivative_claim, is_derivative, is_limit, limit_claim, Continuity,
+    Counterexample, DerivativeCheck, DerivativeDomain, LimitValue, Step, StepError,
+};
 
 /// One line's state in a derivation. Unsupported and carried lines never
 /// become green.
@@ -25,6 +28,9 @@ pub enum LineState {
     /// A self-contained limit claim was proven, with its exact value and
     /// whether the written expression is defined at the approach point.
     Limit { value: LimitValue, continuity: Continuity },
+    /// A self-contained derivative claim was proven on the original
+    /// function's written domain.
+    Derivative { domain: DerivativeDomain },
     /// The line could not be read or proven. It breaks the chain.
     Unsupported(StepError),
 }
@@ -58,6 +64,20 @@ pub fn check(lines: &[&str]) -> Derivation {
                         claim.claimed,
                         claim.continuity,
                     ),
+                }),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
+        // A derivative claim is also an exercise in itself. It is checked on
+        // its own, and it neither supplies nor breaks algebra context.
+        if is_derivative(line) {
+            match derivative_claim(line) {
+                Ok(DerivativeCheck::Right { domain }) => {
+                    states.push(LineState::Derivative { domain })
+                }
+                Ok(DerivativeCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                    counterexample: Counterexample::derivative(evidence),
                 }),
                 Err(error) => states.push(LineState::Unsupported(error)),
             }
@@ -118,7 +138,7 @@ pub fn check(lines: &[&str]) -> Derivation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::Rational;
+    use crate::math::{DerivativeDomain, Rational};
 
     fn wrong(x: i128) -> LineState {
         LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(x)) }
@@ -150,6 +170,26 @@ mod tests {
         assert_eq!(
             check(&["2x+6=14", "2x=14", "2x=15", "x=4"]).lines,
             vec![LineState::Premise, wrong(4), carried(1, 4), LineState::Recovered]
+        );
+    }
+
+    #[test]
+    fn a_lone_derivative_claim_is_checked_and_does_not_supply_context() {
+        assert_eq!(
+            check(&["d/dx (x^2) = 2x"]).lines,
+            vec![LineState::Derivative { domain: DerivativeDomain::AllReals }]
+        );
+        assert!(matches!(
+            check(&["d/dx (x^2) = 3x"]).lines.as_slice(),
+            [LineState::Wrong { .. }]
+        ));
+        assert_eq!(
+            check(&["2x+6=14", "d/dx (x^2) = 2x", "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Derivative { domain: DerivativeDomain::AllReals },
+                LineState::Proven,
+            ]
         );
     }
 

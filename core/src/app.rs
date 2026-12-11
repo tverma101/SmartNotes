@@ -11,7 +11,7 @@ use crate::shapes::Shape;
 use crate::lock::Goal;
 use crate::settings::{Saved, MOST_PENS};
 use crate::check::LineState;
-use crate::math::{Continuity, LimitValue};
+use crate::math::{Continuity, DerivativeDomain, DerivativeEvidence, LimitValue};
 use crate::store::{self, Folder, Shelf, Sort, View};
 use crate::theme::*;
 use crate::tools::{Gap, Live, Selection};
@@ -2752,6 +2752,14 @@ impl App {
             }
             Continuity::AtInfinity => String::new(),
         };
+        let domain_note = |domain: &DerivativeDomain| match domain {
+            DerivativeDomain::AllReals => " It holds for all real x.".to_string(),
+            DerivativeDomain::Excludes(points) => format!(
+                " It holds on the original domain: x ≠ {}.",
+                points.iter().map(|value| number(*value)).collect::<Vec<_>>().join(", ")
+            ),
+            DerivativeDomain::Unlisted => " It holds on the original function's domain.".to_string(),
+        };
         let witness = |c: &crate::math::Counterexample| {
             if let Some((actual, claimed)) = c.limit_pair() {
                 return match (actual, claimed) {
@@ -2762,6 +2770,20 @@ impl App {
                         format!("the limit is {}, not DNE", limit(actual))
                     }
                     _ => format!("the limit is {}, not {}", limit(actual), limit(claimed)),
+                };
+            }
+            if let Some(evidence) = c.derivative_evidence() {
+                return match evidence {
+                    DerivativeEvidence::Value { at, actual, claimed } => format!(
+                        "at x = {}, the derivative is {}, not {}",
+                        number(at),
+                        number(actual),
+                        number(claimed)
+                    ),
+                    DerivativeEvidence::Domain { at } => format!(
+                        "the claimed side is undefined at x = {}, where the original function is differentiable",
+                        number(at)
+                    ),
                 };
             }
             if c.is_identity() {
@@ -2790,6 +2812,10 @@ impl App {
                 format!("{}{}", limit_phrase(value), continuity_note(continuity)),
                 None,
             ),
+            LineState::Derivative { domain } => (
+                format!("The derivative is correct.{}", domain_note(&domain)),
+                None,
+            ),
             LineState::Unsupported(e) => {
                 let text = match e {
                     crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
@@ -2804,6 +2830,9 @@ impl App {
                     crate::math::StepError::LimitPoint => "Grey: the approach value is not an exact number.",
                     crate::math::StepError::LimitValue => "Grey: the claimed limit must be exact, +∞, -∞ or DNE.",
                     crate::math::StepError::UnsupportedLimit => "Grey: this limit is outside the checker's exact forms.",
+                    crate::math::StepError::DerivativeForm => "Grey: the derivative notation is incomplete.",
+                    crate::math::StepError::DerivativeVariable => "Grey: derivatives here use x only.",
+                    crate::math::StepError::UnsupportedDerivative => "Grey: this derivative is outside the checker's exact polynomial and rational forms.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)
@@ -2811,12 +2840,15 @@ impl App {
             LineState::Wrong { counterexample } => {
                 let numeric = counterexample.number_pair().is_some();
                 let limit_claim = counterexample.limit_pair().is_some();
+                let derivative_claim = counterexample.derivative_evidence().is_some();
                 let base = if limit_claim {
                     format!(
                         "Not the limit: {}.{}",
                         witness(&counterexample),
                         counterexample.limit_continuity().map(continuity_note).unwrap_or_default()
                     )
+                } else if derivative_claim {
+                    format!("Not the derivative: {}.", witness(&counterexample))
                 } else if counterexample.is_identity() {
                     format!("Not identical: {}.", witness(&counterexample))
                 } else if numeric {
@@ -2833,7 +2865,7 @@ impl App {
                     .and_then(|k| texts.and_then(|t| t.get(k)))
                     .map(String::as_str);
                 let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-                let found = if numeric || identity || limit_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim || derivative_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current.and_then(|c| repair.apply(c));
@@ -2947,7 +2979,7 @@ impl App {
         let Screen::Note(i) = self.screen else { return None };
         let state = self.notes[i].line_states.get(&q)?.get(l)?;
         Some(match state {
-            LineState::Proven | LineState::Recovered | LineState::Limit { .. } => LiveMark::Check,
+            LineState::Proven | LineState::Recovered | LineState::Limit { .. } | LineState::Derivative { .. } => LiveMark::Check,
             LineState::Wrong { .. } => LiveMark::Cross,
             LineState::Carried { .. } => LiveMark::Link,
             LineState::Unsupported(_) => LiveMark::Question,

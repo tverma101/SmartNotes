@@ -603,6 +603,21 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("derivsteps", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "(x+1)(x-1)\n\
+             x^2-1\n\
+             d/dx (x^2+1) = 2x\n\
+             lim_{x->1} (x^2-1)/(x-1) = 2\n\
+             d/dx (x^2) = 3x\n\
+             d/dx (1/x) = -1/x^2\n\
+             d/dx (sin(x)) = cos(x)"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("rename", 2.0, |a| {
             a.open(1);
             a.tap(Hit::Rename(1));

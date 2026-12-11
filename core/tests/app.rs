@@ -1,6 +1,6 @@
 use smartnotes::app::*;
 use smartnotes::check::LineState;
-use smartnotes::math::{Counterexample, Rational};
+use smartnotes::math::{Counterexample, DerivativeDomain, Rational};
 use smartnotes::model::{page_at, Body, Nib, State};
 use smartnotes::shapes::Shape;
 use std::path::{Path, PathBuf};
@@ -661,6 +661,76 @@ fn typed_limit_claims_are_checked_exactly() {
     assert!(
         matches!(states[3], Some(LineState::Unsupported(_))),
         "an unsupported special limit stays grey"
+    );
+}
+
+#[test]
+fn typed_derivative_claims_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "d/dx (x^2+1) = 2x\n\
+         d/dx (x^2) = 3x\n\
+         d/dx (1/x) = -1/x^2\n\
+         d/dx (sin(x)) = cos(x)",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert!(
+        matches!(states[0], Some(LineState::Derivative { domain: DerivativeDomain::AllReals })),
+        "a correct derivative claim is green: {states:?}"
+    );
+    assert!(
+        matches!(states[1], Some(LineState::Wrong { .. })),
+        "a wrong derivative claim is red: {states:?}"
+    );
+    assert!(
+        matches!(
+            states[2],
+            Some(LineState::Derivative { domain: DerivativeDomain::Excludes(ref points) })
+                if points == &[Rational::from_int(0)]
+        ),
+        "a reciprocal derivative keeps its domain: {states:?}"
+    );
+    assert!(
+        matches!(states[3], Some(LineState::Unsupported(_))),
+        "an unverified trig derivative stays grey: {states:?}"
+    );
+}
+
+#[test]
+fn a_page_mixes_derivative_identity_and_limit_lanes_without_conflicts() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "(x+1)(x-1)\n\
+         x^2-1\n\
+         d/dx (x^2+1) = 2x\n\
+         lim_{x->1} (x^2-1)/(x-1) = 2\n\
+         d/dx (x^2) = 3x",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert_eq!(states[0], Some(LineState::Premise));
+    assert_eq!(states[1], Some(LineState::Proven));
+    assert!(
+        matches!(states[2], Some(LineState::Derivative { domain: DerivativeDomain::AllReals })),
+        "{states:?}"
+    );
+    assert!(matches!(states[3], Some(LineState::Limit { .. })), "{states:?}");
+    assert!(matches!(states[4], Some(LineState::Wrong { .. })), "{states:?}");
+    assert!(
+        !matches!(states[0], Some(LineState::Wrong { .. }))
+            && !matches!(states[1], Some(LineState::Wrong { .. }))
+            && !matches!(states[2], Some(LineState::Wrong { .. }))
+            && !matches!(states[3], Some(LineState::Wrong { .. })),
+        "one lane's claim must not turn another lane red: {states:?}"
     );
 }
 
@@ -2520,6 +2590,46 @@ fn live_limit_claims_explain_their_exact_value_and_continuity() {
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("the limit is 2, not 3"), "the false claim is corrected: {tip}");
     assert!(!d.app.note().unwrap().solved(0), "a limit claim never closes the box");
+}
+
+#[test]
+fn live_derivative_claims_explain_their_exact_domain_and_evidence() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    draw_line(&mut d, 380.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[
+            Read::sure("d/dx (x^2) = 2x"),
+            Read::sure("d/dx (x^2) = 3x"),
+            Read::sure("d/dx (1/x) = -1/x^2"),
+            Read::sure("d/dx (sin(x)) = cos(x)"),
+        ],
+    );
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.live_mark(0, 0), Some(LiveMark::Check));
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Cross));
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Check));
+    assert_eq!(d.app.live_mark(0, 3), Some(LiveMark::Question));
+
+    tap_live_line(&mut d, 0, 0);
+    let tip = d.app.shown_live_tip().unwrap();
+    assert!(tip.contains("The derivative is correct"), "the verdict is named: {tip}");
+    assert!(tip.contains("all real x"), "the domain is named: {tip}");
+
+    tap_live_line(&mut d, 0, 1);
+    let tip = d.app.shown_live_tip().unwrap();
+    assert!(tip.contains("Not the derivative"), "the false claim is named: {tip}");
+    assert!(tip.contains("at x = 1"), "the exact point is shown: {tip}");
+    assert!(tip.contains("2, not 3"), "the exact values are shown: {tip}");
+
+    tap_live_line(&mut d, 0, 2);
+    let tip = d.app.shown_live_tip().unwrap();
+    assert!(tip.contains("x ≠ 0"), "the original domain is preserved: {tip}");
+    assert!(!d.app.note().unwrap().solved(0), "a derivative claim never closes the box");
 }
 
 #[test]

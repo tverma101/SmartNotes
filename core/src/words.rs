@@ -1,7 +1,7 @@
 //! Lays out a text box: lists, sides, sums, and typed math checks.
 use crate::check::{check, LineState};
 use crate::draw::{Face, Rect, Text};
-use crate::math::{is_equation, is_identity, is_relation, Rational};
+use crate::math::{is_derivative, is_equation, is_identity, is_relation, Rational};
 use crate::model::{List, Look, Side};
 
 /// Line height, in letter sizes.
@@ -117,9 +117,9 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
         }
         let end = (at..paras.len()).find(|&i| !relation(paras[i])).unwrap_or(paras.len());
         // One equation is a premise, not a step; leave it and lone graph
-        // equations unmarked. A lone limit claim is complete, so it is checked
-        // on its own.
-        if end - at > 1 || crate::math::is_limit(paras[at]) {
+        // equations unmarked. A lone limit or derivative claim is complete, so
+        // it is checked on its own.
+        if end - at > 1 || crate::math::is_limit(paras[at]) || is_derivative(paras[at]) {
             let lines: Vec<&str> = paras[at..end].iter().map(|s| s.trim()).collect();
             for (i, state) in check(&lines).lines.into_iter().enumerate() {
                 out[at + i] = Some(state);
