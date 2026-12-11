@@ -161,7 +161,7 @@ impl App {
             CheckState::Wrong => self.mark(State::Wrong),
             _ => IDLE,
         };
-        let width = 480.0_f32.min(self.w - 24.0);
+        let width = (if real { 568.0f32 } else { 480.0 }).min(self.w - 24.0);
         let b = rect((self.w - width) / 2.0, self.floor() - 76.0 * chrome, width, 60.0);
         self.hit(b, Hit::Chrome);
         let l = &mut self.scene.ui;
@@ -172,6 +172,10 @@ impl App {
         let step = |d: usize| all.get(k.wrapping_add(d)).copied();
         let (prev, next) = (step(usize::MAX), step(1));
         if real {
+            let room = rect(b.right() - 342.0, b.y + 11.0, 84.0, 38.0);
+            l.frame(room, 1.5, LINE, SOFT);
+            icon(l, MOVE, room.x + 16.0, room.y + 19.0, 0.55, SOFT);
+            l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, room.x + 50.0, room.y + 20.0, TEXT, "Add room");
             let mark = rect(b.right() - 250.0, b.y + 11.0, 96.0, 38.0);
             l.round(mark, 10.0, 0.0, if done { PICK } else { SOFT }, if done { PICK } else { SOFT });
             if done {
@@ -179,6 +183,7 @@ impl App {
             }
             l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, mark.x + if done { 56.0 } else { 48.0 }, mark.y + 20.0, if done { CARD } else { TEXT }, if done { "Done" } else { "Mark done" });
             l.fill(rect(b.right() - 144.0, b.y + 16.0, 1.0, 28.0), LINE);
+            self.hit(room, Hit::QuestionRoom(q));
             self.hit(mark, Hit::QuestionDone(q));
         }
         for (x, glyph, to) in [(b.right() - 140.0, PREV, prev), (b.right() - 92.0, NEXT, next), (b.right() - 44.0, CLOSE, Some(q))] {

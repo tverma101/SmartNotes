@@ -102,9 +102,24 @@ tested.
 
 Opening a PDF from the library creates a worksheet; opening it from an
 existing note appends the rendered pages. Pages are rendered at the shared
-1504 x 2000 page size, in source order, before core applies them. A
+1504 x 2000 page size, in source order, before core applies them. The
+render keeps each page's own aspect: it is scaled by one factor to fit
+and centred, never stretched, whatever the source page size. A
 cancelled picker, unreadable or protected PDF, partial render, failed copy
 or source over 1,000 pages leaves the note unchanged and reports why.
+
+When a worksheet comes in with its questions boxed, each question is
+also laid out with blank working room under its print (the "Room to
+work" setting, on by default). A page picture is split only in
+horizontal bands of blank paper between questions, never through print
+and never rescaling pixels; later bands flow onto new pages in source
+order. A page whose questions sit in columns, or with no safe split,
+keeps its page picture as it was. The same space can be opened by hand
+under one question, with the stepper's "Add room" button or by dragging
+the bottom edge of its box; everything below moves down with its print,
+as one undo step. Writing just below a box grows the box into that
+blank space, never over another question's print.
+
 `Save as PDF` uses the native save dialog and copies the shared exporter's
 PDF. Share, print and save-page-as-picture remain Android-only and are not
 shown on desktop.
