@@ -369,11 +369,11 @@ impl App {
                     if !extent.overlaps(&view) {
                         continue;
                     }
-                    if let Some(hint) = self.word_hint.as_ref().filter(|h| h.item == k) {
-                        if let Some(last) = runs.iter().rposition(|run| run.para == hint.para) {
-                            let bottom = b.y + (last + 1) as f32 * size * LEAD;
-                            hint_anchor = Some(rect(b.x, bottom, b.w, 0.0));
-                        }
+                    if self.word_hint.as_ref().is_some_and(|h| h.item == k) {
+                        // Keep the evidence below the entire layout so a
+                        // card for an early claim cannot cover later work.
+                        let bottom = b.y + runs.len() as f32 * size * LEAD;
+                        hint_anchor = Some(rect(b.x, bottom, b.w, 0.0));
                     }
                     let l = &mut self.scene.mid;
                     if editing == Some(k) {

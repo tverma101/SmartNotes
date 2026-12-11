@@ -2481,6 +2481,21 @@ fn long_typed_evidence_keeps_ignore_reachable_near_the_page_edge() {
 }
 
 #[test]
+fn evidence_for_the_first_typed_claim_sits_below_the_remaining_paragraphs() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(620.0, 240.0);
+    d.write("lim_{x->1} (x+1) = 3\nlim_{x->1} (x+1) = 2\nd/dx (x^2) = 3x");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    let last_row = d.find(Hit::Word(0, 2));
+    d.press(Hit::Word(0, 0));
+    let ignore = d.find(Hit::Ignore);
+    assert!(ignore[1] - last_row[1] > 90.0 * d.app.scene.camera.zoom,
+        "both wrapped witness rows must appear below the last paragraph");
+}
+
+#[test]
 fn typed_evidence_follows_a_lassoed_box() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
