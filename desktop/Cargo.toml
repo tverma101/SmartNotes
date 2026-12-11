@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 smartnotes = { path = "../core" }
+smartnotes-onnx-reader = { path = "../onnx-reader" }
 serde_json = "1"
 wgpu = { version = "31", default-features = false }
 winit = "0.30"

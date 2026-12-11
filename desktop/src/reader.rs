@@ -126,6 +126,138 @@ mod imp {
         }
     }
 
+    /// The v2.1 line reader bundle, opt-in by environment. A worker thread
+    /// owns the session so inference never runs on the UI thread.
+    pub(crate) struct OnnxLocal {
+        requests: Option<SyncSender<Batch>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl OnnxLocal {
+        /// Creates the worker only. The bundle is opened lazily by the
+        /// worker on its first batch, so startup pays nothing; the returned
+        /// note is a cheap existence check, replaced once loading finishes.
+        pub(crate) fn from_env(proxy: EventLoopProxy<Event>) -> Result<(Self, String), String> {
+            let dir = PathBuf::from(std::env::var_os("SMARTNOTES_ONNX_BUNDLE").ok_or("SMARTNOTES_ONNX_BUNDLE is not set")?);
+            let library = std::env::var_os("SMARTNOTES_ONNX_LIBRARY").map(PathBuf::from);
+            let calibration = std::env::var_os("SMARTNOTES_ONNX_CALIBRATION").map(PathBuf::from);
+            let found = dir.join("encoder_int8.onnx").is_file() && dir.join("decoder_step_int8.onnx").is_file();
+            let note = if found {
+                "v2.1 line reader bundle found; loads on first read".to_string()
+            } else {
+                "Line reader bundle not found; lines stay grey".to_string()
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let (requests, jobs) = sync_channel::<Batch>(1);
+            let worker_stop = stop.clone();
+            let thread = thread::Builder::new().name("smartnotes-onnx".into()).spawn(move || {
+                let mut reader: Option<smartnotes::reader_onnx::OnnxReader<smartnotes_onnx_reader::Session>> = None;
+                let mut failed = false;
+                while let Ok(batch) = jobs.recv() {
+                    if worker_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if reader.is_none() && !failed {
+                        let started = std::time::Instant::now();
+                        match smartnotes_onnx_reader::open_reader(&dir, library.as_deref()).and_then(|mut r| {
+                            if let Some(path) = &calibration {
+                                let text = std::fs::read_to_string(path).map_err(|_| "calibration unreadable".to_string())?;
+                                r.calibration = Some(smartnotes::reader_onnx::Calibration::parse(&text).ok_or("calibration malformed".to_string())?);
+                            }
+                            Ok(r)
+                        }) {
+                            Ok(r) => {
+                                eprintln!("[smartnotes-reader] bundle loaded in {} ms", started.elapsed().as_millis());
+                                let _ = proxy.send_event(Event::ReaderNote(format!("v2.1 line reader ready ({})", &r.bundle.digest[..16])));
+                                reader = Some(r);
+                            }
+                            Err(e) => {
+                                failed = true;
+                                eprintln!("[smartnotes-reader] bundle load failed in {} ms: {e}", started.elapsed().as_millis());
+                                let _ = proxy.send_event(Event::ReaderNote(format!("Line reader unavailable: {e}")));
+                            }
+                        }
+                    }
+                    let reads: Vec<Read> = batch.lines.iter().map(|input| match (input, &mut reader) {
+                        (Some(input), Some(reader)) => {
+                            let started = std::time::Instant::now();
+                            let d = reader.read_detailed(input);
+                            eprintln!("[smartnotes-reader] text={:?} min_p={:?} calibrated={:?} why={:?} ms={}", d.text, d.min_prob, d.calibrated, d.why, started.elapsed().as_millis());
+                            d.read()
+                        }
+                        _ => Read::unsure(),
+                    }).collect();
+                    let _ = proxy.send_event(Event::InkRead(batch.id, reads));
+                }
+            }).map_err(|e| e.to_string())?;
+            Ok((OnnxLocal { requests: Some(requests), stop, thread: Some(thread) }, note))
+        }
+
+        pub(crate) fn send(&self, batch: Batch) -> bool {
+            self.requests.as_ref().is_some_and(|send| send.try_send(batch).is_ok())
+        }
+    }
+
+    impl smartnotes::reader::BatchSink for OnnxLocal {
+        fn format(&self) -> TextFormat {
+            TextFormat::Latex
+        }
+
+        fn send(&self, batch: Batch) -> bool {
+            OnnxLocal::send(self, batch)
+        }
+    }
+
+    impl Drop for OnnxLocal {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.requests.take();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Whichever reader the environment selected. An explicitly configured
+    /// ONNX bundle that fails to open refuses every line (grey) instead of
+    /// silently falling back to the external command.
+    pub(crate) enum Reader {
+        External(Local),
+        Onnx(OnnxLocal),
+    }
+
+    impl Reader {
+        pub(crate) fn from_env(proxy: EventLoopProxy<Event>) -> (Option<Reader>, Option<String>) {
+            if std::env::var_os("SMARTNOTES_ONNX_BUNDLE").is_some_and(|v| !v.is_empty()) {
+                return match OnnxLocal::from_env(proxy) {
+                    Ok((local, note)) => (Some(Reader::Onnx(local)), Some(note)),
+                    Err(e) => {
+                        eprintln!("[smartnotes-reader] ONNX reader unavailable: {e}");
+                        (None, Some(format!("Line reader unavailable: {e}")))
+                    }
+                };
+            }
+            (Local::from_env(proxy).map(Reader::External), None)
+        }
+    }
+
+    impl smartnotes::reader::BatchSink for Reader {
+        fn format(&self) -> TextFormat {
+            match self {
+                Reader::External(l) => <Local as smartnotes::reader::BatchSink>::format(l),
+                Reader::Onnx(l) => <OnnxLocal as smartnotes::reader::BatchSink>::format(l),
+            }
+        }
+
+        fn send(&self, batch: Batch) -> bool {
+            match self {
+                Reader::External(l) => Local::send(l, batch),
+                Reader::Onnx(l) => OnnxLocal::send(l, batch),
+            }
+        }
+    }
+
     fn supervise(command: PathBuf, script: Option<PathBuf>, format: TextFormat, jobs: Receiver<Batch>, proxy: EventLoopProxy<Event>, stop: Arc<AtomicBool>) {
         let mut worker = None;
         let mut transport_failed = false;
@@ -365,9 +497,31 @@ mod imp {
             false
         }
     }
+
+    pub(crate) enum Reader {
+        External(Local),
+    }
+
+    impl Reader {
+        pub(crate) fn from_env(_: EventLoopProxy<Event>) -> (Option<Reader>, Option<String>) {
+            (None, None)
+        }
+    }
+
+    impl smartnotes::reader::BatchSink for Reader {
+        fn format(&self) -> smartnotes::reader::TextFormat {
+            smartnotes::reader::TextFormat::Exact
+        }
+
+        fn send(&self, batch: Batch) -> bool {
+            match self {
+                Reader::External(l) => l.send(batch),
+            }
+        }
+    }
 }
 
-pub(crate) use imp::Local;
+pub(crate) use imp::Reader;
 
 #[cfg(test)]
 mod tests {

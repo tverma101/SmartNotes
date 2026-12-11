@@ -1,0 +1,969 @@
+//! The v2.1 line reader bundle, behind the reader seam.
+//!
+//! Core verifies a local bundle against compiled-in SHA-256 pins, turns the
+//! grouped line ink from `line_input` into the bundle's 512x256 tensor,
+//! greedily step-decodes LaTeX through a small session trait, and maps the
+//! per-token softmax confidences onto a line [`Read`]. A session failure, a
+//! degenerate decode, missing confidence or a low minimum probability all
+//! stay grey: only a confident transcript reaches the exact checker, in the
+//! declared LaTeX format. No ONNX Runtime lives here; tests fake the trait.
+
+use crate::line_input::Input;
+use crate::reader::{Confidence, LineReader, Read, Span};
+use crate::transcript::TextFormat;
+use std::path::Path;
+
+pub const TARGET_W: usize = 512;
+pub const TARGET_H: usize = 256;
+pub const VOCAB: usize = 710;
+pub const BOS: i64 = 0;
+pub const PAD: i64 = 1;
+pub const EOS: i64 = 2;
+pub const MAX_TOKENS: usize = 128;
+const MAX_REPEAT: usize = 16;
+/// Raw minimum-token-probability bound for a readable line. The bundle was
+/// trained with label smoothing, which caps raw probabilities well below
+/// one; 0.90 is the measured operating point for this bundle.
+pub const READABLE_BOUND: f64 = 0.90;
+/// Platt calibration fitted for this bundle on held-out generated rows.
+/// It only reports a calibrated correctness probability; the gate below
+/// compares the raw minimum with the verified calibration bound, or with
+/// [`READABLE_BOUND`] when no calibration is supplied.
+pub const PLATT_SLOPE: f64 = 0.913646;
+pub const PLATT_INTERCEPT: f64 = -0.895486;
+const MEAN: f32 = 0.7931;
+const STD: f32 = 0.1738;
+const PAD_VALUE: f32 = (0.0 - MEAN) / STD;
+const MIN_CONTRAST: i32 = 56;
+const MIN_INK: usize = 48;
+const MIN_EXTENT: i32 = 12;
+const MAX_RULE_THICK: i32 = 14;
+const MIN_RULE_ASPECT: i32 = 20;
+pub const CROSS_LEN: usize = 8 * 16 * 512 * 24;
+pub const SELF_LEN: usize = 8 * 16 * 24;
+
+/// Compiled-in pins for the one supported bundle. Anything else is refused,
+/// so a foreign or altered bundle simply leaves every line grey.
+pub const PINNED: [(&str, &str); 4] = [
+    ("config.json", "52579f0f77838a20f0b33c51993cb3019ab50333271c01d9bad59dd665a27213"),
+    ("decoder_step_int8.onnx", "b23d573fe128d8c3b664c3f73a8f795be505fe55a7c44bfb8c875719834bf204"),
+    ("encoder_int8.onnx", "97527f167b8197e0ec261f9c0c48de7dee58a5240e2178bc35934f0873652f46"),
+    ("tokenizer.json", "3218172b62f33d8e13d115c31f3aaea7d1df9eaf660d073cf2244c8efb0d4669"),
+];
+pub const ENCODER_FILE: &str = "encoder_int8.onnx";
+pub const DECODER_FILE: &str = "decoder_step_int8.onnx";
+pub const TOKENIZER_FILE: &str = "tokenizer.json";
+pub const CONFIG_FILE: &str = "config.json";
+
+/// The bundle digest: SHA-256 over `name:sha256\n` lines in name order.
+pub fn bundle_digest() -> String {
+    let mut text = String::new();
+    let mut names: Vec<&str> = PINNED.iter().map(|(n, _)| *n).collect();
+    names.sort_unstable();
+    for name in names {
+        let hash = PINNED.iter().find(|(n, _)| *n == name).expect("pinned").1;
+        text.push_str(&format!("{name}:{hash}\n"));
+    }
+    sha256_hex(text.as_bytes())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BundleError {
+    Missing(&'static str),
+    Mismatch(&'static str),
+    BadManifest,
+    BadConfig,
+    BadTokenizer,
+    Io,
+}
+
+/// A verified bundle: tokenizer table plus the model identity. File paths
+/// stay with the shell session; core only needs the words and the digest.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bundle {
+    pub id_to_token: Vec<String>,
+    pub digest: String,
+}
+
+impl Bundle {
+    pub fn load(dir: &Path) -> Result<Bundle, BundleError> {
+        for (name, want) in PINNED {
+            let path = dir.join(name);
+            if !path.is_file() {
+                return Err(BundleError::Missing(name));
+            }
+            let bytes = std::fs::read(&path).map_err(|_| BundleError::Io)?;
+            if sha256_hex(&bytes) != want {
+                return Err(BundleError::Mismatch(name));
+            }
+        }
+        let manifest = dir.join("MANIFEST.json");
+        if !manifest.is_file() {
+            return Err(BundleError::Missing("MANIFEST.json"));
+        }
+        let text = std::fs::read_to_string(&manifest).map_err(|_| BundleError::Io)?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| BundleError::BadManifest)?;
+        let files = value.get("files").and_then(|f| f.as_object()).ok_or(BundleError::BadManifest)?;
+        for (name, want) in PINNED {
+            let got = files.get(name).and_then(|f| f.get("sha256")).and_then(|s| s.as_str());
+            if got != Some(want) {
+                return Err(BundleError::BadManifest);
+            }
+        }
+        let config_text = std::fs::read_to_string(dir.join(CONFIG_FILE)).map_err(|_| BundleError::Io)?;
+        let config: serde_json::Value = serde_json::from_str(&config_text).map_err(|_| BundleError::BadConfig)?;
+        let dec = config.get("decoder").ok_or(BundleError::BadConfig)?;
+        let ok = config.get("image_width").and_then(|v| v.as_u64()) == Some(TARGET_W as u64)
+            && config.get("image_height").and_then(|v| v.as_u64()) == Some(TARGET_H as u64)
+            && dec.get("vocab_size").and_then(|v| v.as_u64()) == Some(VOCAB as u64)
+            && dec.get("bos_token_id").and_then(|v| v.as_i64()) == Some(BOS)
+            && dec.get("eos_token_id").and_then(|v| v.as_i64()) == Some(EOS);
+        if !ok {
+            return Err(BundleError::BadConfig);
+        }
+        let tok_text = std::fs::read_to_string(dir.join(TOKENIZER_FILE)).map_err(|_| BundleError::Io)?;
+        let id_to_token = parse_tokenizer(&tok_text).ok_or(BundleError::BadTokenizer)?;
+        Ok(Bundle { id_to_token, digest: bundle_digest() })
+    }
+
+    /// A reader version derived from the bundle digest, so cached reads and
+    /// proofs never survive a model change.
+    pub fn version(&self) -> u32 {
+        let head = &self.digest[..8];
+        u32::from_str_radix(head, 16).unwrap_or(1)
+    }
+}
+
+fn parse_tokenizer(text: &str) -> Option<Vec<String>> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let vocab = value.get("model")?.get("vocab")?.as_object()?;
+    if vocab.len() != VOCAB {
+        return None;
+    }
+    let mut table = vec![String::new(); VOCAB];
+    for (token, id) in vocab {
+        let id = id.as_u64()? as usize;
+        if id >= VOCAB || !table[id].is_empty() {
+            return None;
+        }
+        table[id] = token.clone();
+    }
+    if table.iter().any(|t| t.is_empty())
+        || table[BOS as usize] != "<s>"
+        || table[PAD as usize] != "<pad>"
+        || table[EOS as usize] != "</s>"
+        || table[3] != "<unk>"
+    {
+        return None;
+    }
+    Some(table)
+}
+
+/// One step session. `encode` maps a normalized `[3, H, W]` plane to the
+/// flat cross-attention cache; `step` advances the decoder one token and
+/// returns the logits plus the next flat self-attention cache. The self
+/// cache is opaque and grows by one position per step: whatever `step`
+/// returns is fed back unchanged on the next call. `None` means the session
+/// failed and the line stays grey. Shells back this with ONNX Runtime;
+/// tests fake it with scripted logits.
+pub trait StepSession: Send {
+    fn encode(&mut self, pixels: &[f32]) -> Option<Vec<f32>>;
+    fn step(
+        &mut self,
+        token_id: i64,
+        step_pos: i64,
+        mask: &[f32],
+        past_self: &[f32],
+        cross: &[f32],
+    ) -> Option<(Vec<f32>, Vec<f32>)>;
+}
+
+/// Why a detailed read stayed grey. Every variant is fail-closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    Blank,
+    Session,
+    NoEos,
+    Degenerate,
+    EmptyText,
+    NoConfidence,
+    LowConfidence,
+    UnverifiedCalibration,
+    BadInput,
+}
+
+/// One symbol of the transcript whose probability fell below the bound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Uncertain {
+    pub span: Span,
+    pub prob: f64,
+}
+
+/// A full read with its evidence, before the `Read` gate is applied.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Detailed {
+    pub text: Option<String>,
+    pub token_ids: Vec<i32>,
+    pub probs: Vec<f64>,
+    pub min_prob: Option<f64>,
+    pub calibrated: Option<f64>,
+    pub uncertain: Vec<Uncertain>,
+    pub why: Option<Why>,
+}
+
+impl Detailed {
+    fn refused(why: Why) -> Detailed {
+        Detailed { text: None, token_ids: Vec::new(), probs: Vec::new(), min_prob: None, calibrated: None, uncertain: Vec::new(), why: Some(why) }
+    }
+
+    pub fn read(&self) -> Read {
+        match (&self.text, self.why) {
+            (Some(text), None) => Read::sure(text.clone()),
+            (Some(_), Some(_)) => Read {
+                text: self.text.clone(),
+                confidence: Confidence::Unsure,
+                unreadable: self.uncertain.first().map(|u| u.span),
+            },
+            _ => Read::unsure(),
+        }
+    }
+}
+
+/// A measured calibration bound. It is usable only when its recognizer
+/// identity names this exact bundle digest.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Calibration {
+    pub threshold: f64,
+    pub recognizer: String,
+}
+
+impl Calibration {
+    pub fn parse(text: &str) -> Option<Calibration> {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        let threshold = value.get("doubtfulThreshold")?.as_f64()?;
+        let recognizer = value.get("recognizer")?.as_str()?.to_string();
+        Some(Calibration { threshold, recognizer })
+    }
+
+    pub fn verified_for(&self, bundle: &Bundle) -> bool {
+        let needle = format!("checkpoint=sha256-{}", &bundle.digest[..16]);
+        self.threshold.is_finite()
+            && self.threshold > 0.0
+            && self.threshold <= 1.0
+            && self.recognizer.contains(&needle)
+    }
+}
+
+/// Platt-calibrated correctness probability for a raw minimum probability.
+/// Invalid inputs have no calibration; callers fail closed.
+pub fn calibrated(raw_min: f64) -> Option<f64> {
+    if !raw_min.is_finite() || !(0.0..=1.0).contains(&raw_min) {
+        return None;
+    }
+    let clamped = raw_min.clamp(1e-4, 1.0 - 1e-4);
+    let logit = (clamped / (1.0 - clamped)).ln();
+    let z = (PLATT_SLOPE * logit + PLATT_INTERCEPT).clamp(-30.0, 30.0);
+    Some(1.0 / (1.0 + (-z).exp()))
+}
+
+/// The generated-line reader over a step session.
+pub struct OnnxReader<S: StepSession> {
+    pub bundle: Bundle,
+    pub session: S,
+    /// Supplied only when a shell found a calibration file. A supplied but
+    /// unverified calibration refuses every line rather than being ignored.
+    pub calibration: Option<Calibration>,
+    /// Reused preprocessing buffers, grown once and kept across lines.
+    plane: Vec<f32>,
+    pixels: Vec<f32>,
+}
+
+impl<S: StepSession> OnnxReader<S> {
+    pub fn new(bundle: Bundle, session: S) -> OnnxReader<S> {
+        OnnxReader { bundle, session, calibration: None, plane: Vec::new(), pixels: Vec::new() }
+    }
+
+    fn bound(&self) -> Result<f64, Why> {
+        match &self.calibration {
+            None => Ok(READABLE_BOUND),
+            Some(c) if c.verified_for(&self.bundle) => Ok(c.threshold),
+            Some(_) => Err(Why::UnverifiedCalibration),
+        }
+    }
+
+    pub fn read_detailed(&mut self, input: &Input) -> Detailed {
+        let _ = self.bound(); // checked again at the gate; cheap and total
+        if input.width == 0 || input.height == 0 || input.pixels.len() != input.width * input.height {
+            return Detailed::refused(Why::BadInput);
+        }
+        if !preprocess_into(&input.pixels, input.width, input.height, &mut self.plane) {
+            return Detailed::refused(Why::Blank);
+        }
+        self.pixels.clear();
+        self.pixels.resize(3 * self.plane.len(), 0.0);
+        let plen = self.plane.len();
+        for ch in 0..3 {
+            self.pixels[ch * plen..(ch + 1) * plen].copy_from_slice(&self.plane);
+        }
+        let Some(cross) = self.session.encode(&self.pixels) else {
+            return Detailed::refused(Why::Session);
+        };
+        if cross.len() != CROSS_LEN {
+            return Detailed::refused(Why::Session);
+        }
+        let mut out = decode(&mut self.session, &cross);
+        if out.why == Some(Why::Session) {
+            return out;
+        }
+        let (text, spans) = detokenize(&out.token_ids, &out.probs, &self.bundle.id_to_token);
+        out.text = Some(text.clone());
+        out.min_prob = content_prob(&out.token_ids, &out.probs, &self.bundle.id_to_token);
+        out.calibrated = out.min_prob.and_then(calibrated);
+        if text.trim().is_empty() {
+            if out.why.is_none() {
+                out.why = Some(Why::EmptyText);
+            }
+            return out;
+        }
+        let bound = match self.bound() {
+            Err(why) => {
+                out.why = Some(why);
+                return out;
+            }
+            Ok(b) => b,
+        };
+        for (span, prob) in spans {
+            if prob < bound {
+                out.uncertain.push(Uncertain { span, prob });
+            }
+        }
+        if out.why.is_none() {
+            match out.min_prob {
+                None => out.why = Some(Why::NoConfidence),
+                Some(p) if p < bound => out.why = Some(Why::LowConfidence),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+impl<S: StepSession> LineReader for OnnxReader<S> {
+    fn version(&self) -> u32 {
+        self.bundle.version()
+    }
+
+    fn format(&self) -> TextFormat {
+        TextFormat::Latex
+    }
+
+    fn read(&mut self, line: &Input) -> Read {
+        self.read_detailed(line).read()
+    }
+}
+
+/// Greedy step decoding. The chosen token's softmax probability is exact
+/// binary64 arithmetic over the f32 logits, matching the reference decoder.
+fn decode<S: StepSession>(session: &mut S, cross: &[f32]) -> Detailed {
+    let mut out = Detailed {
+        text: None,
+        token_ids: Vec::new(),
+        probs: Vec::new(),
+        min_prob: None,
+        calibrated: None,
+        uncertain: Vec::new(),
+        why: None,
+    };
+    let mut past = vec![0.0f32; SELF_LEN];
+    let mut cur = BOS;
+    let mut prev = -1i32;
+    let mut run = 0usize;
+    let mut reached_eos = false;
+    for pos in 0..MAX_TOKENS {
+        let mask_len = pos + 2;
+        let mut mask = vec![0.0f32; mask_len];
+        mask[0] = -1.0e9;
+        let (logits, present) = match session.step(cur, pos as i64, &mask, &past, cross) {
+            Some(v) => v,
+            None => {
+                out.why = Some(Why::Session);
+                return out;
+            }
+        };
+        if logits.len() != VOCAB || present.is_empty() || present.len() % SELF_LEN != 0 {
+            out.why = Some(Why::Session);
+            return out;
+        }
+        past = present;
+        let mut best = 0usize;
+        for i in 1..VOCAB {
+            if logits[i] > logits[best] {
+                best = i;
+            }
+        }
+        let peak = logits[best] as f64;
+        if !peak.is_finite() {
+            out.why = Some(Why::Session);
+            return out;
+        }
+        let sum: f64 = logits.iter().map(|v| (*v as f64 - peak).exp()).sum();
+        let prob = if sum > 0.0 && sum.is_finite() { (1.0 / sum).clamp(0.0, 1.0) } else { 0.0 };
+        if best as i64 == EOS {
+            reached_eos = true;
+            break;
+        }
+        let id = best as i32;
+        if id == prev {
+            run += 1;
+            if run >= MAX_REPEAT {
+                out.why = Some(Why::Degenerate);
+                out.token_ids.push(id);
+                out.probs.push(prob);
+                return out;
+            }
+        } else {
+            prev = id;
+            run = 1;
+        }
+        out.token_ids.push(id);
+        out.probs.push(prob);
+        cur = best as i64;
+    }
+    if !reached_eos {
+        out.why = Some(Why::NoEos);
+    }
+    out
+}
+
+/// Content tokens are the emitted ids detokenization keeps. Their minimum
+/// probability is the line confidence evidence; special ids never count.
+fn content_prob(ids: &[i32], probs: &[f64], table: &[String]) -> Option<f64> {
+    let mut min: Option<f64> = None;
+    for (id, prob) in ids.iter().zip(probs) {
+        let id = *id;
+        if id == BOS as i32 || id == PAD as i32 || id == EOS as i32 {
+            continue;
+        }
+        let token = table.get(id as usize).map(String::as_str).unwrap_or("");
+        if token.is_empty() || matches!(token, "<s>" | "<pad>" | "</s>" | "<unk>") {
+            continue;
+        }
+        if !prob.is_finite() || !(0.0..=1.0).contains(prob) {
+            return None;
+        }
+        min = Some(min.map_or(*prob, |m: f64| m.min(*prob)));
+    }
+    min
+}
+
+/// Detokenizes emitted ids and returns each kept token's byte span in the
+/// text, so low-confidence symbols can be named. A control word followed by
+/// a letter gains one separating space outside every token span.
+fn detokenize(ids: &[i32], probs: &[f64], table: &[String]) -> (String, Vec<(Span, f64)>) {
+    fn is_control(word: &str) -> bool {
+        word.len() > 1 && word.starts_with('\\') && word[1..].chars().all(|c| c.is_alphabetic())
+    }
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    let mut prev: Option<String> = None;
+    for (id, prob) in ids.iter().zip(probs) {
+        let id = *id;
+        if id == EOS as i32 {
+            break;
+        }
+        if id == BOS as i32 || id == PAD as i32 {
+            continue;
+        }
+        let token = table.get(id as usize).map(String::as_str).unwrap_or("");
+        if token.is_empty() || matches!(token, "<s>" | "<pad>" | "</s>" | "<unk>") {
+            continue;
+        }
+        let mapped = if token == "\\infin" { "\\infty" } else { token };
+        if prev.as_deref().is_some_and(is_control) && mapped.chars().next().is_some_and(char::is_alphabetic) {
+            text.push(' ');
+        }
+        let from = text.len();
+        text.push_str(mapped);
+        spans.push((Span { from, to: text.len() }, *prob));
+        prev = Some(mapped.to_string());
+    }
+    (text, spans)
+}
+
+/// Turns a grayscale line into the normalized `[H, W]` plane: crop to ink,
+/// resize the short side to 256, thumbnail into 512x256, center-pad and
+/// normalize. Returns None for blank, speck-only or flat-rule input. The
+/// bilinear resampling follows the common PIL BILINEAR definition exactly.
+pub fn preprocess(gray: &[u8], width: usize, height: usize) -> Option<Vec<f32>> {
+    let mut out = Vec::new();
+    preprocess_into(gray, width, height, &mut out).then_some(out)
+}
+
+/// Like `preprocess`, but writes into a caller-owned buffer whose capacity
+/// is reused across lines.
+pub fn preprocess_into(gray: &[u8], width: usize, height: usize, out: &mut Vec<f32>) -> bool {
+    out.clear();
+    if width == 0 || height == 0 || gray.len() != width.saturating_mul(height) {
+        return false;
+    }
+    let mut lo = 255u8;
+    let mut hi = 0u8;
+    for &v in gray {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    if (hi as i32 - lo as i32) < MIN_CONTRAST {
+        return false;
+    }
+    let span = hi as f32 - lo as f32;
+    let (mut bx0, mut by0) = (width, height);
+    let (mut bx1, mut by1) = (-1i32, -1i32);
+    let mut ink = 0usize;
+    for y in 0..height {
+        for x in 0..width {
+            let scaled = (gray[y * width + x] - lo) as f32 * 255.0 / span;
+            if scaled < 200.0 {
+                ink += 1;
+                bx0 = bx0.min(x);
+                bx1 = bx1.max(x as i32);
+                by0 = by0.min(y);
+                by1 = by1.max(y as i32);
+            }
+        }
+    }
+    if bx1 < 0 || ink < MIN_INK {
+        return false;
+    }
+    let (x1, y1) = (bx1 as usize + 1, by1 as usize + 1);
+    let (cw, ch) = (x1 - bx0, y1 - by0);
+    let (minor, major) = (cw.min(ch) as i32, cw.max(ch) as i32);
+    if (cw < MIN_EXTENT as usize && ch < MIN_EXTENT as usize)
+        || (minor <= MAX_RULE_THICK && major >= minor * MIN_RULE_ASPECT)
+    {
+        return false;
+    }
+    let mut cur: Vec<f32> = Vec::with_capacity(cw * ch);
+    for y in by0..y1 {
+        cur.extend(gray[y * width + bx0..y * width + x1].iter().map(|&v| v as f32));
+    }
+    let (mut cur_w, mut cur_h) = (cw, ch);
+    let min_side = TARGET_H.min(TARGET_W);
+    if cur_w < cur_h {
+        let nh = ((cur_h as f64 * min_side as f64 / cur_w as f64).round_ties_even() as usize).max(1);
+        cur = resample(&cur, cur_w, cur_h, min_side, nh, true);
+        cur_w = min_side;
+        cur_h = nh;
+    } else {
+        let nw = ((cur_w as f64 * min_side as f64 / cur_h as f64).round_ties_even() as usize).max(1);
+        cur = resample(&cur, cur_w, cur_h, nw, min_side, true);
+        cur_w = nw;
+        cur_h = min_side;
+    }
+    if cur_w > TARGET_W || cur_h > TARGET_H {
+        let aspect = cur_w as f64 / cur_h as f64;
+        let (tw, th) = if TARGET_W as f64 / TARGET_H as f64 >= aspect {
+            (round_aspect(TARGET_H as f64 * aspect, aspect, TARGET_H, true), TARGET_H)
+        } else {
+            (TARGET_W, round_aspect(TARGET_W as f64 / aspect, aspect, TARGET_W, false))
+        };
+        cur = resample(&cur, cur_w, cur_h, tw, th, true);
+        cur_w = tw;
+        cur_h = th;
+    }
+    out.resize(TARGET_W * TARGET_H, PAD_VALUE);
+    let pad_w = (TARGET_W - cur_w.min(TARGET_W)) / 2;
+    let pad_h = (TARGET_H - cur_h.min(TARGET_H)) / 2;
+    for y in 0..cur_h.min(TARGET_H) {
+        for x in 0..cur_w.min(TARGET_W) {
+            let v = cur[y * cur_w + x].clamp(0.0, 255.0);
+            let g = (v + 0.5).floor() / 255.0;
+            out[(pad_h + y) * TARGET_W + pad_w + x] = (g - MEAN) / STD;
+        }
+    }
+    true
+}
+
+fn round_aspect(number: f64, aspect: f64, fixed: usize, solve_x: bool) -> usize {
+    let pick = |v: i64| -> f64 {
+        if solve_x {
+            (aspect - v as f64 / fixed as f64).abs()
+        } else if v == 0 {
+            0.0
+        } else {
+            (aspect - fixed as f64 / v as f64).abs()
+        }
+    };
+    let lo = number.floor() as i64;
+    let hi = number.ceil() as i64;
+    let chosen = if pick(lo) <= pick(hi) { lo } else { hi };
+    chosen.max(1) as usize
+}
+
+struct Kernel {
+    xmin: Vec<usize>,
+    count: Vec<usize>,
+    offset: Vec<usize>,
+    weights: Vec<f32>,
+}
+
+fn kernel(src_len: usize, dst_len: usize) -> Kernel {
+    let scale = src_len as f64 / dst_len as f64;
+    let filter = scale.max(1.0);
+    let support = filter;
+    let ksize = support.ceil() as usize * 2 + 2;
+    let mut k = Kernel {
+        xmin: vec![0; dst_len],
+        count: vec![0; dst_len],
+        offset: vec![0; dst_len],
+        weights: vec![0.0; dst_len * ksize],
+    };
+    let mut cursor = 0usize;
+    for i in 0..dst_len {
+        let center = (i as f64 + 0.5) * scale;
+        let mut xmin = (center - support + 0.5).floor() as i64;
+        if xmin < 0 {
+            xmin = 0;
+        }
+        let mut xmax = (center + support + 0.5).floor() as i64;
+        if xmax > src_len as i64 {
+            xmax = src_len as i64;
+        }
+        let mut count = (xmax - xmin).max(0) as usize;
+        if count == 0 {
+            xmin = (center.floor() as i64).clamp(0, src_len as i64 - 1);
+            count = 1;
+        }
+        k.xmin[i] = xmin as usize;
+        k.count[i] = count;
+        k.offset[i] = cursor;
+        let mut sum = 0.0f64;
+        for j in 0..count {
+            let dist = (((xmin as usize + j) as f64 + 0.5) - center).abs() / filter;
+            let w = if dist < 1.0 { 1.0 - dist } else { 0.0 };
+            k.weights[cursor + j] = w as f32;
+            sum += w;
+        }
+        if sum > 0.0 {
+            let inv = (1.0 / sum) as f32;
+            for j in 0..count {
+                k.weights[cursor + j] *= inv;
+            }
+        } else {
+            k.weights[cursor] = 1.0;
+        }
+        cursor += count;
+    }
+    k
+}
+
+fn resample(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize, quantize: bool) -> Vec<f32> {
+    let horiz: Vec<f32> = if dw == sw {
+        src.to_vec()
+    } else {
+        let kx = kernel(sw, dw);
+        let mut tmp = vec![0.0f32; dw * sh];
+        for y in 0..sh {
+            for x in 0..dw {
+                let mut sum = 0.0f32;
+                for j in 0..kx.count[x] {
+                    sum += src[y * sw + kx.xmin[x] + j] * kx.weights[kx.offset[x] + j];
+                }
+                tmp[y * dw + x] = sum;
+            }
+        }
+        tmp
+    };
+    let mut dst: Vec<f32> = if dh == sh {
+        horiz
+    } else {
+        let ky = kernel(sh, dh);
+        let mut out = vec![0.0f32; dw * dh];
+        for y in 0..dh {
+            for j in 0..ky.count[y] {
+                let w = ky.weights[ky.offset[y] + j];
+                let srow = (ky.xmin[y] + j) * dw;
+                for x in 0..dw {
+                    out[y * dw + x] += horiz[srow + x] * w;
+                }
+            }
+        }
+        out
+    };
+    if quantize {
+        for v in &mut dst {
+            *v = (*v + 0.5).floor().clamp(0.0, 255.0);
+        }
+    }
+    dst
+}
+
+/// SHA-256 (FIPS 180-4), lowercase hex. Core needs bundle verification
+/// without a hash dependency; the tests pin it against known answers.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let bitlen = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, src) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(src);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for v in h {
+        out.push_str(&format!("{v:08x}"));
+    }
+    out
+}
+
+pub fn sha256_file_hex(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(sha256_hex(&bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::line_input::{Input, FORMAT as INPUT_FORMAT};
+
+    struct Fake {
+        script: Vec<(i32, f64)>,
+        at: usize,
+        fail: bool,
+        cycle: bool,
+    }
+
+    fn logits_for(id: i32, prob: f64) -> Vec<f32> {
+        let other = (((1.0 / prob) - 1.0) / (VOCAB - 1) as f64).ln() as f32;
+        let mut v = vec![other; VOCAB];
+        v[id as usize] = 0.0;
+        v
+    }
+
+    impl StepSession for Fake {
+        fn encode(&mut self, pixels: &[f32]) -> Option<Vec<f32>> {
+            assert_eq!(pixels.len(), 3 * TARGET_W * TARGET_H);
+            if self.fail {
+                None
+            } else {
+                Some(vec![0.0; CROSS_LEN])
+            }
+        }
+
+        fn step(
+            &mut self,
+            _t: i64,
+            pos: i64,
+            mask: &[f32],
+            past: &[f32],
+            cross: &[f32],
+        ) -> Option<(Vec<f32>, Vec<f32>)> {
+            assert_eq!(mask[0], -1.0e9);
+            assert_eq!(mask.len(), pos as usize + 2);
+            assert_eq!(past.len(), SELF_LEN);
+            assert_eq!(cross.len(), CROSS_LEN);
+            if self.fail {
+                return None;
+            }
+            let idx = if self.cycle {
+                self.at % self.script.len()
+            } else {
+                self.at.min(self.script.len() - 1)
+            };
+            self.at += 1;
+            let (id, p) = self.script[idx];
+            Some((logits_for(id, p), vec![0.0; SELF_LEN]))
+        }
+    }
+
+    fn table() -> Vec<String> {
+        let mut t = vec![String::new(); VOCAB];
+        t[0] = "<s>".into();
+        t[1] = "<pad>".into();
+        t[2] = "</s>".into();
+        t[3] = "<unk>".into();
+        for (i, slot) in t.iter_mut().enumerate().skip(4) {
+            *slot = format!("t{i}");
+        }
+        for (id, s) in [(11, "+"), (16, "0"), (17, "1"), (18, "2"), (19, "3"), (20, "4"), (21, "5"), (24, "8"), (29, "="), (678, "x"), (279, "\\frac"), (317, "\\infin")] {
+            t[id] = s.to_string();
+        }
+        t
+    }
+
+    fn bundle() -> Bundle {
+        Bundle { id_to_token: table(), digest: bundle_digest() }
+    }
+
+    fn ink_input() -> Input {
+        let (w, h) = (160usize, 64usize);
+        let mut pixels = vec![255u8; w * h];
+        for y in 22..42 {
+            for x in 30..110 {
+                pixels[y * w + x] = 0;
+            }
+        }
+        Input { format: INPUT_FORMAT, width: w, height: h, pixels, strokes: Vec::new(), fingerprint: 1 }
+    }
+
+    fn reader(script: Vec<(i32, f64)>) -> OnnxReader<Fake> {
+        OnnxReader::new(bundle(), Fake { script, at: 0, fail: false, cycle: false })
+    }
+
+    #[test]
+    fn sha256_matches_known_answers() {
+        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn bundle_digest_is_the_pinned_one() {
+        assert_eq!(bundle_digest(), "3200bce7230ae56e4c7b5489ba5896258d71dc69ac46efd06914d6561f732e2f");
+    }
+
+    #[test]
+    fn preprocess_rejects_blank_speck_and_rule() {
+        assert!(preprocess(&vec![255u8; 160 * 64], 160, 64).is_none());
+        let mut speck = vec![255u8; 160 * 64];
+        for y in 30..32 {
+            for x in 80..82 {
+                speck[y * 160 + x] = 0;
+            }
+        }
+        assert!(preprocess(&speck, 160, 64).is_none());
+        let mut rule = vec![255u8; 160 * 64];
+        for y in 30..34 {
+            for x in 20..140 {
+                rule[y * 160 + x] = 0;
+            }
+        }
+        assert!(preprocess(&rule, 160, 64).is_none());
+        let plane = preprocess(&ink_input().pixels, 160, 64).expect("real ink");
+        assert_eq!(plane.len(), TARGET_W * TARGET_H);
+        assert_eq!(plane[0], PAD_VALUE);
+        assert!(plane.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn confident_decode_is_sure_latex() {
+        let mut r = reader(vec![(18, 0.99), (678, 0.99), (29, 0.99), (24, 0.99), (2, 0.99)]);
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, None, "{d:?}");
+        assert_eq!(d.text.as_deref(), Some("2x=8"));
+        assert!(d.min_prob.unwrap() > 0.98);
+        assert_eq!(d.read().text.as_deref(), Some("2x=8"));
+        assert_eq!(r.format(), TextFormat::Latex);
+        assert_eq!(r.version(), r.bundle.version());
+    }
+
+    #[test]
+    fn low_confidence_stays_grey_with_spans() {
+        let mut r = reader(vec![(18, 0.99), (678, 0.5), (29, 0.99), (24, 0.99), (2, 0.99)]);
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, Some(Why::LowConfidence));
+        assert_eq!(d.uncertain.len(), 1);
+        assert_eq!(&d.text.clone().unwrap()[d.uncertain[0].span.from..d.uncertain[0].span.to], "x");
+        assert_eq!(d.read().confidence, Confidence::Unsure);
+        assert!(crate::reader::transcript(&d.read(), TextFormat::Latex).is_none());
+    }
+
+    #[test]
+    fn degenerate_no_eos_and_session_failure_stay_grey() {
+        let mut r = reader(vec![(678, 0.99)]);
+        assert_eq!(r.read_detailed(&ink_input()).why, Some(Why::Degenerate));
+        let mut cyc = OnnxReader::new(bundle(), Fake { script: vec![(17, 0.99), (18, 0.99)], at: 0, fail: false, cycle: true });
+        assert_eq!(cyc.read_detailed(&ink_input()).why, Some(Why::NoEos));
+        let mut bad = reader(vec![(18, 0.99), (2, 0.99)]);
+        bad.session.fail = true;
+        assert_eq!(bad.read_detailed(&ink_input()).why, Some(Why::Session));
+        let mut blank = ink_input();
+        blank.pixels = vec![255u8; 160 * 64];
+        assert_eq!(reader(vec![(18, 0.99), (2, 0.99)]).read_detailed(&blank).why, Some(Why::Blank));
+    }
+
+    #[test]
+    fn calibration_gates_only_when_verified_for_this_bundle() {
+        let good = format!("x|checkpoint=sha256-{}|state=ready", &bundle_digest()[..16]);
+        let mut r = reader(vec![(18, 0.95), (2, 0.99)]);
+        r.calibration = Some(Calibration { threshold: 0.99, recognizer: good.clone() });
+        assert_eq!(r.read_detailed(&ink_input()).why, Some(Why::LowConfidence));
+        let mut r = reader(vec![(18, 0.95), (2, 0.99)]);
+        r.calibration = Some(Calibration { threshold: 0.9, recognizer: good });
+        assert_eq!(r.read_detailed(&ink_input()).why, None);
+        let mut r = reader(vec![(18, 0.99), (2, 0.99)]);
+        r.calibration = Some(Calibration { threshold: 0.9, recognizer: "checkpoint=sha256-0000000000000000".into() });
+        assert_eq!(r.read_detailed(&ink_input()).why, Some(Why::UnverifiedCalibration));
+        let parsed = Calibration::parse("{\"doubtfulThreshold\":0.9,\"recognizer\":\"checkpoint=sha256-3200bce7230ae56e\"}").unwrap();
+        assert!(parsed.verified_for(&bundle()));
+        assert!((calibrated(0.9).unwrap() - 0.752).abs() < 0.01);
+        assert!(calibrated(2.0).is_none());
+    }
+
+    #[test]
+    fn detokenize_spaces_after_control_words_and_maps_infin() {
+        let (text, spans) = detokenize(&[279, 678], &[0.9, 0.8], &table());
+        assert_eq!(text, "\\frac x");
+        assert_eq!(spans.len(), 2);
+        let (text, _) = detokenize(&[317], &[0.9], &table());
+        assert_eq!(text, "\\infty");
+        assert_eq!(content_prob(&[3, 18], &[0.1, 0.7], &table()), Some(0.7));
+    }
+
+    #[test]
+    fn a_foreign_bundle_is_refused() {
+        let dir = std::env::temp_dir().join(format!("smartnotes-bundle-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, _) in PINNED {
+            std::fs::write(dir.join(name), b"wrong").unwrap();
+        }
+        std::fs::write(dir.join("MANIFEST.json"), "{}").unwrap();
+        assert_eq!(Bundle::load(&dir).unwrap_err(), BundleError::Mismatch("config.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(Bundle::load(Path::new("/nonexistent-smartnotes-bundle")).unwrap_err(), BundleError::Missing("config.json"));
+    }
+}

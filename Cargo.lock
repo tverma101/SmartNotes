@@ -1784,6 +1784,7 @@ version = "0.2.0"
 dependencies = [
  "raw-window-handle",
  "smartnotes",
+ "smartnotes-onnx-reader",
  "wgpu",
 ]
 
@@ -1794,8 +1795,16 @@ dependencies = [
  "rfd",
  "serde_json",
  "smartnotes",
+ "smartnotes-onnx-reader",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "smartnotes-onnx-reader"
+version = "0.2.0"
+dependencies = [
+ "smartnotes",
 ]
 
 [[package]]

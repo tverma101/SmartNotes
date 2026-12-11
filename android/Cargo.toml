@@ -12,10 +12,12 @@ doc = false
 
 [features]
 reader-fixture = []
+onnx-reader = ["dep:smartnotes-onnx-reader"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 raw-window-handle = "0.6"
 app = { path = "../core", package = "smartnotes" }
+smartnotes-onnx-reader = { path = "../onnx-reader", optional = true }
 wgpu = { version = "31", default-features = false }
 
 [target.'cfg(not(target_os = "android"))'.dev-dependencies]

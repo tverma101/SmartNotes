@@ -86,7 +86,86 @@ public final class Main extends Activity {
             listening = true;
             new Thread(Main::listen, "asks").start();
         }
+        provisionReader();
         if (saved == null) handOver(getIntent());
+    }
+
+    /**
+     * If this build carries libonnxruntime.so, look for a reader bundle in
+     * the app-specific external files dir (files/reader/), copy it
+     * atomically into internal storage, and load it off the UI thread.
+     * An absent or partial bundle simply leaves every line grey; Rust
+     * verifies the manifest hashes before anything is used.
+     */
+    private volatile boolean provisioning;
+
+    private void provisionReader() {
+        File lib = new File(getApplicationInfo().nativeLibraryDir, "libonnxruntime.so");
+        if (!lib.isFile() || provisioning) return;
+        provisioning = true;
+        new Thread(() -> {
+            try {
+                File ext = getExternalFilesDir(null);
+                File src = ext == null ? null : new File(ext, "reader");
+                File dst = new File(getFilesDir(), "reader");
+                String[] names = {"config.json", "encoder_int8.onnx", "decoder_step_int8.onnx",
+                        "tokenizer.json", "MANIFEST.json", "tablet-reading-calibration.json"};
+                boolean any = false;
+                if (src != null) {
+                    for (String n : names) if (new File(src, n).isFile()) any = true;
+                }
+                if (any) copyBundle(src, dst, names);
+                boolean ready = new File(dst, "encoder_int8.onnx").isFile()
+                        && new File(dst, "decoder_step_int8.onnx").isFile();
+                try {
+                    Os.setenv("SMARTNOTES_READER_DIR", dst.getPath(), true);
+                    Os.setenv("SMARTNOTES_READER_LIB", lib.getPath(), true);
+                } catch (ErrnoException e) {
+                    throw new IllegalStateException(e);
+                }
+                // loadReader reports the outcome on the AI page, including
+                // the not-found note when nothing was provisioned.
+                Pad.loadReader();
+                if (!ready) android.util.Log.i("SmartNotes", "no reader bundle provisioned; lines stay grey");
+            } catch (Exception e) {
+                android.util.Log.w("SmartNotes", "reader provisioning failed", e);
+            } finally {
+                provisioning = false;
+            }
+        }, "reader-provision").start();
+    }
+
+    private static void copyBundle(File src, File dst, String[] names) throws IOException {
+        File tmp = new File(dst.getParentFile(), "reader.tmp");
+        deleteAll(tmp);
+        if (!tmp.mkdirs()) throw new IOException("cannot create staging dir");
+        for (String n : names) {
+            File in = new File(src, n);
+            if (!in.isFile()) continue;
+            File out = new File(tmp, n);
+            try (InputStream is = new java.io.FileInputStream(in);
+                    OutputStream os = new FileOutputStream(out)) {
+                byte[] buf = new byte[1 << 20];
+                int r;
+                while ((r = is.read(buf)) != -1) os.write(buf, 0, r);
+                os.flush();
+                ((FileOutputStream) os).getFD().sync();
+            }
+        }
+        File old = new File(dst.getParentFile(), "reader.old");
+        deleteAll(old);
+        if (dst.exists() && !dst.renameTo(old)) throw new IOException("cannot set aside old bundle");
+        if (!tmp.renameTo(dst)) throw new IOException("cannot install bundle");
+        deleteAll(old);
+    }
+
+    private static void deleteAll(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteAll(k);
+        }
+        f.delete();
     }
 
     /** A PDF handed over by another app, waiting for Rust to ask for it. */

@@ -19,6 +19,7 @@ use winit::window::{Window, WindowId};
 
 enum Event {
     InkRead(u64, Vec<smartnotes::reader::Read>),
+    ReaderNote(String),
     PdfOpened { id: u64, result: Result<files::Opened, PdfProblem> },
     PdfSaved { result: Result<(), SaveProblem> },
 }
@@ -27,7 +28,7 @@ struct Shell {
     app: App,
     clock: Instant,
     out: Option<(Screen, Arc<Window>)>,
-    reader: Option<reader::Local>,
+    reader: Option<reader::Reader>,
     dir: PathBuf,
     proxy: EventLoopProxy<Event>,
     at: (f32, f32),
@@ -119,6 +120,9 @@ impl ApplicationHandler<Event> for Shell {
         match event {
             Event::InkRead(id, reads) => {
                 self.app.finish_reader_batch(id, reads);
+            }
+            Event::ReaderNote(note) => {
+                self.app.set_reader_note(Some(note));
             }
             Event::PdfOpened { id, result } => match result {
                 Ok(opened) => self.app.pdf_ready(id, opened.count, opened.total, &opened.name),
@@ -218,8 +222,9 @@ fn main() {
     let dir = std::env::var_os("SMARTNOTES_DIR").map_or_else(home, PathBuf::from);
     let event_loop = EventLoop::<Event>::with_user_event().build().expect("an event loop");
     let proxy = event_loop.create_proxy();
-    let reader = reader::Local::from_env(proxy.clone());
+    let (reader, reader_note) = reader::Reader::from_env(proxy.clone());
     let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    app.set_reader_note(reader_note);
     app.can = Can { pdfs: true, export: true, ..Can::default() };
     let mut shell = Shell {
         app,

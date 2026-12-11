@@ -3448,6 +3448,20 @@ fn a_wrong_live_step_explains_its_exact_witness() {
 }
 
 #[test]
+fn a_second_stroke_begins_inside_a_fresh_line() {
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let before = d.ink();
+    // No frame has run between the strokes beyond the draw itself, and the
+    // fresh line has no verdict: a pen stroke starting inside its bounds
+    // is writing, not a tap on feedback that is not there yet.
+    let c = d.app.scene.camera;
+    let (x, y) = (c.x + c.zoom * 80.0, c.y + c.zoom * 285.0);
+    d.path(Kind::Pen, &[[x, y], [x + c.zoom * 30.0, y + c.zoom * 25.0]]);
+    assert_eq!(d.ink(), before + 1, "the second stroke lands inside the fresh line");
+}
+
+#[test]
 fn a_wrong_live_system_explains_its_exact_point() {
     use smartnotes::reader::{Fixture, Read};
     let mut d = live_desk();

@@ -1,5 +1,10 @@
 #!/bin/sh
 # Builds android/build/SmartNotes.apk. No Gradle: cargo, javac, and the SDK's own tools.
+# SMARTNOTES_ONNX_READER=1 additionally downloads the pinned ONNX Runtime
+# 1.23.1 Android archive (cached outside the repo), verifies its SHA-256,
+# packages libonnxruntime.so, and enables the onnx-reader feature.
+# SMARTNOTES_APP_ID=<id> builds under a different application id (for
+# testing beside an installed production app); the ordinary id is unchanged.
 set -eu
 cd "$(dirname "$0")"
 SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
@@ -10,18 +15,66 @@ JAR="$(newest "$SDK/platforms")/android.jar"
 BIN="$(newest "$NDK/toolchains/llvm/prebuilt")/bin"
 KEY="${KEYSTORE:-$HOME/.android/debug.keystore}"
 OUT=build
+FEATURES=""
 
 mkdir -p "$OUT/classes" "$OUT/apk/lib/arm64-v8a"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android30-clang"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
-cargo build --release --target aarch64-linux-android -p smartnotes-android
+
+if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then
+    CACHE="${SMARTNOTES_CACHE:-$HOME/Library/Caches/smartnotes-build}"
+    AAR="$CACHE/onnxruntime-android-1.23.1.aar"
+    AAR_URL="https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.23.1/onnxruntime-android-1.23.1.aar"
+    AAR_SHA="61938573eb9dcf9a22e0b838e4d5cb546ba4880735b3fbd7c881e95b12ec1a27"
+    SO_SHA="629d677b15742620b008fdeafafcf825e6635de5e650f2728b98cc7c659fbbe5"
+    check_sha() {
+        actual=$(shasum -a 256 "$2" | awk '{print $1}')
+        if [ "$actual" != "$1" ]; then
+            echo "SHA-256 mismatch for $2: got $actual" >&2
+            exit 1
+        fi
+    }
+    mkdir -p "$CACHE"
+    if [ ! -f "$AAR" ]; then
+        curl -fL -o "$AAR.tmp" "$AAR_URL"
+        mv "$AAR.tmp" "$AAR"
+    fi
+    check_sha "$AAR_SHA" "$AAR"
+    unzip -p "$AAR" jni/arm64-v8a/libonnxruntime.so > "$OUT/apk/lib/arm64-v8a/libonnxruntime.so.tmp"
+    check_sha "$SO_SHA" "$OUT/apk/lib/arm64-v8a/libonnxruntime.so.tmp"
+    mv "$OUT/apk/lib/arm64-v8a/libonnxruntime.so.tmp" "$OUT/apk/lib/arm64-v8a/libonnxruntime.so"
+    FEATURES="--features onnx-reader"
+fi
+
+# shellcheck disable=SC2086
+cargo build --release --target aarch64-linux-android -p smartnotes-android $FEATURES
 cp ../target/aarch64-linux-android/release/libsmartnotes.so "$OUT/apk/lib/arm64-v8a/"
 
 javac -nowarn --release 11 -classpath "$JAR" -d "$OUT/classes" java/com/tverma101/smartnotes/*.java
 "$TOOLS/d8" --release --min-api 30 --lib "$JAR" --output "$OUT/apk" "$OUT"/classes/com/tverma101/smartnotes/*.class
 "$TOOLS/aapt2" compile --dir res -o "$OUT/res.zip"
-"$TOOLS/aapt2" link -I "$JAR" --manifest AndroidManifest.xml --min-sdk-version 30 --target-sdk-version 35 -o "$OUT/raw.apk" "$OUT/res.zip"
-(cd "$OUT/apk" && zip -q0 ../raw.apk classes.dex lib/arm64-v8a/libsmartnotes.so)
+MANIFEST=AndroidManifest.xml
+if [ -n "${SMARTNOTES_APP_ID:-}" ]; then
+    MANIFEST="$OUT/AndroidManifest.xml"
+    sed -e "s/package=\"com.tverma101.smartnotes\"/package=\"$SMARTNOTES_APP_ID\"/" \
+        -e "s/android:name=\".Main\"/android:name=\"com.tverma101.smartnotes.Main\"/" \
+        -e "s/android:name=\".Out\"/android:name=\"com.tverma101.smartnotes.Out\"/" \
+        -e "s/android:authorities=\"com.tverma101.smartnotes.out\"/android:authorities=\"$SMARTNOTES_APP_ID.out\"/" \
+        AndroidManifest.xml > "$MANIFEST"
+fi
+if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then
+    # Provisioning dlopens libonnxruntime.so from nativeLibraryDir, so the
+    # opt-in build must ask Android to extract its libraries at install.
+    if [ "$MANIFEST" = AndroidManifest.xml ]; then
+        MANIFEST="$OUT/AndroidManifest.xml"
+        cp AndroidManifest.xml "$MANIFEST"
+    fi
+    sed -e "s/android:extractNativeLibs=\"false\"/android:extractNativeLibs=\"true\"/" \
+        "$MANIFEST" > "$MANIFEST.tmp"
+    mv "$MANIFEST.tmp" "$MANIFEST"
+fi
+"$TOOLS/aapt2" link -I "$JAR" --manifest "$MANIFEST" --min-sdk-version 30 --target-sdk-version 35 -o "$OUT/raw.apk" "$OUT/res.zip"
+(cd "$OUT/apk" && zip -q0 ../raw.apk classes.dex lib/arm64-v8a/libsmartnotes.so ${SMARTNOTES_ONNX_READER:+lib/arm64-v8a/libonnxruntime.so})
 "$TOOLS/zipalign" -f -P 16 4 "$OUT/raw.apk" "$OUT/aligned.apk"
 
 if [ ! -f "$KEY" ]; then

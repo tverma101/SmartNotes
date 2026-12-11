@@ -55,6 +55,9 @@ impl App {
         self.group(c, "Worksheets", vec![line("Box the questions", "When a PDF or photo comes in", End::Switch(Set::Find))]);
         self.group(c, "Typing", vec![line("Work out sums", "Type 12 × 4 = in a text box", End::Switch(Set::Sums))]);
         self.draw_questions(c);
+        if let Some(note) = self.reader_note.clone() {
+            self.group(c, "Line reader", vec![line("Status", "", End::Word(note))]);
+        }
         let soon = |name: &str, sub: &str| line(name, sub, End::Soon);
         self.group(
             c,

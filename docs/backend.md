@@ -28,6 +28,38 @@ test-only `reader-fixture` feature builds the same shell transport around a
 deterministic worker over generated ink; it is not a model, is not in the
 ordinary APK, and exists so the Android transport can be exercised without one.
 
+### The bundled line reader (experimental, opt-in)
+
+One pinned offline handwriting-to-LaTeX line-reader bundle — INT8 encoder
+plus step decoder, 512x256 input, 710-token vocabulary — can run in-process
+through ONNX Runtime 1.23.1, loaded dynamically. Nothing is downloaded and
+no weights are in the repository: `core` verifies the bundle manifest
+against compiled-in SHA-256 digests, and anything else means no reader, so
+lines stay grey. A transcript marks a line only when greedy decoding reaches
+end-of-sequence and every content token clears the confidence bound (the
+bundle's own calibration threshold when a calibration file for this exact
+bundle digest is supplied, otherwise a compiled-in bound); unsure stays
+grey, and the exact checker alone decides right or wrong.
+
+Desktop opt-in:
+
+- `SMARTNOTES_ONNX_BUNDLE`: directory holding the bundle files.
+- `SMARTNOTES_ONNX_LIBRARY`: path to the ONNX Runtime 1.23.1 shared library.
+- `SMARTNOTES_ONNX_CALIBRATION`: optional calibration file for this bundle.
+- `SMARTNOTES_ONNX_THREADS`: optional intra-op thread count (default 2,
+  clamped 1 to 8).
+
+Android opt-in: `SMARTNOTES_ONNX_READER=1 ./android/build.sh` downloads the
+pinned ONNX Runtime 1.23.1 AAR (SHA-256 checked, cached outside the repo),
+packages its `libonnxruntime.so`, and builds with the non-default
+`onnx-reader` feature; the ordinary build is unchanged. Push a bundle with
+`android/push-reader.sh <bundle-dir> [package]` into the app's external
+files `reader/` folder; the app verifies it, copies it atomically into
+internal storage, and loads the sessions lazily on the first read. An
+absent, partial, corrupt or foreign bundle keeps every line grey and says
+so on the AI page. Sessions are created once and reused, inference runs off
+the UI thread, and an idle app still draws nothing.
+
 Opt in with these environment variables:
 
 - `SMARTNOTES_READER_COMMAND`: an absolute path to an executable file. It

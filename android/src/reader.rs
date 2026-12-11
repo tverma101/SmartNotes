@@ -6,22 +6,27 @@
 //! ships in the ordinary APK. A worker returns transcripts only, never a
 //! verdict, and the exact checker in core remains the authority.
 
-use app::reader::{Batch, BatchSink, Read};
+use app::reader::{Batch, BatchSink, Read, TextFormat};
 use std::sync::mpsc::SyncSender;
 
 #[cfg(feature = "reader-fixture")]
 use app::reader::{Fixture, LineReader};
-#[cfg(feature = "reader-fixture")]
-use std::sync::mpsc::{sync_channel, Receiver};
-#[cfg(feature = "reader-fixture")]
+#[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
+use std::sync::mpsc::sync_channel;
+#[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
 use std::thread;
 
 /// A worker handle. `send` is non-blocking and accepts one batch at a time.
 pub(crate) struct Reader {
     jobs: SyncSender<Batch>,
+    format: TextFormat,
 }
 
 impl BatchSink for Reader {
+    fn format(&self) -> TextFormat {
+        self.format
+    }
+
     fn send(&self, batch: Batch) -> bool {
         self.jobs.try_send(batch).is_ok()
     }
@@ -29,18 +34,90 @@ impl BatchSink for Reader {
 
 impl Reader {
     #[cfg(feature = "reader-fixture")]
-    pub(crate) fn new(reply: impl Fn(u64, Vec<Read>) + Send + 'static) -> Option<Self> {
+    pub(crate) fn new(reply: impl Fn(u64, Vec<Read>) + Send + 'static, _note: impl Fn(String) + Send + 'static) -> Option<Self> {
         let (jobs, requests) = sync_channel(1);
         thread::Builder::new()
             .name("smartnotes-reader".into())
             .spawn(move || run(fixture(), requests, reply))
             .ok()?;
-        Some(Reader { jobs })
+        Some(Reader { jobs, format: TextFormat::Exact })
     }
 
-    #[cfg(not(feature = "reader-fixture"))]
-    pub(crate) fn new(_: impl Fn(u64, Vec<Read>) + Send + 'static) -> Option<Self> {
+    #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
+    pub(crate) fn new(reply: impl Fn(u64, Vec<Read>) + Send + 'static, note: impl Fn(String) + Send + 'static) -> Option<Self> {
+        let (jobs, requests) = sync_channel(1);
+        thread::Builder::new()
+            .name("smartnotes-reader".into())
+            .spawn(move || run_onnx(requests, reply, note))
+            .ok()?;
+        Some(Reader { jobs, format: TextFormat::Latex })
+    }
+
+    #[cfg(not(any(feature = "reader-fixture", feature = "onnx-reader")))]
+    pub(crate) fn new(_: impl Fn(u64, Vec<Read>) + Send + 'static, _: impl Fn(String) + Send + 'static) -> Option<Self> {
         None
+    }
+}
+
+/// App stderr never reaches logcat, so reader timing goes through liblog.
+#[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
+fn log_line(message: &str) {
+    let mut msg = message.as_bytes().to_vec();
+    msg.push(0);
+    unsafe {
+        __android_log_write(4, c"SmartNotesReader".as_ptr(), msg.as_ptr().cast());
+    }
+}
+
+#[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
+#[link(name = "log")]
+extern "C" {
+    fn __android_log_write(prio: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
+}
+
+/// The worker owns the session for the life of the process and creates it
+/// lazily on the first batch, so app startup never waits for the bundle.
+/// Paths arrive in SMARTNOTES_READER_DIR / SMARTNOTES_READER_LIB, set by
+/// the Java provisioning thread once its bundle copy finishes. A batch that
+/// arrives before that answers unsure and retries on the next batch, so one
+/// early batch cannot disable the reader for the life of the process.
+#[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
+fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Vec<Read>) + Send + 'static, note: impl Fn(String) + Send + 'static) {
+    let mut reader: Option<app::reader_onnx::OnnxReader<smartnotes_onnx_reader::Session>> = None;
+    let mut failed = false;
+    while let Ok(batch) = jobs.recv() {
+        if reader.is_none() && !failed {
+            if let Some(dir) = std::env::var_os("SMARTNOTES_READER_DIR") {
+                let lib = std::env::var_os("SMARTNOTES_READER_LIB");
+                let started = std::time::Instant::now();
+                match smartnotes_onnx_reader::open_reader(std::path::Path::new(&dir), lib.as_deref().map(std::path::Path::new)) {
+                    Ok(r) => {
+                        log_line(&format!("bundle loaded in {} ms", started.elapsed().as_millis()));
+                        note(format!("v2.1 line reader ready ({})", &r.bundle.digest[..16]));
+                        reader = Some(r);
+                    }
+                    Err(e) => {
+                        failed = true;
+                        log_line(&format!("bundle load failed in {} ms: {e}", started.elapsed().as_millis()));
+                        note(format!("Line reader unavailable: {e}"));
+                    }
+                }
+            }
+        }
+        let reads = batch
+            .lines
+            .iter()
+            .map(|line| match (line, &mut reader) {
+                (Some(input), Some(reader)) => {
+                    let started = std::time::Instant::now();
+                    let d = reader.read_detailed(input);
+                    log_line(&format!("text={:?} min_p={:?} calibrated={:?} why={:?} ms={}", d.text, d.min_prob, d.calibrated, d.why, started.elapsed().as_millis()));
+                    d.read()
+                }
+                _ => Read::unsure(),
+            })
+            .collect();
+        reply(batch.id, reads);
     }
 }
 
