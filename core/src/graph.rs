@@ -461,8 +461,9 @@ impl App {
         let [x, y] = [x.max(60.0), y.clamp(60.0, n.bottom())];
         let spot = self.free_spot(n, rect(x, y, 0.0, 0.0), 300.0, 70.0);
         self.words_at(spot.x + 1.0, spot.y + 30.0);
-        if let Some(Typing { field: Field::Words(k, _), text }) = &mut self.typing {
+        if let Some(Typing { field: Field::Words(k, _), text, caret }) = &mut self.typing {
             *text = "y = ".into();
+            *caret = 4;
             let k = *k;
             self.aid.equation = true;
             self.set_words(k, "y = ".into());

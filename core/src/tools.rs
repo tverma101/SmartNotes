@@ -557,6 +557,11 @@ impl App {
 
     /// Edits the text box here, or starts one.
     pub(crate) fn words_at(&mut self, x: f32, y: f32) {
+        self.words_edit_at(x, y, None);
+    }
+
+    /// Edits a text box with the caret at a character, or at the end.
+    pub(crate) fn words_edit_at(&mut self, x: f32, y: f32, caret: Option<usize>) {
         // Editing and a card cannot both own the same paragraph.
         if self.word_hint.take().is_some() {
             self.hint_open.go(0.0, self.now, 0.25);
@@ -575,9 +580,9 @@ impl App {
             }
         };
         let Body::Words { text, .. } = &n.items[k].body else { return };
-        let text = text.clone();
-        let top = n.items[k].bounds.y;
-        self.type_into(Field::Words(k, was), text);
+        let (text, top) = (text.clone(), n.items[k].bounds.y);
+        let caret = caret.unwrap_or_else(|| text.chars().count());
+        self.type_into_at(Field::Words(k, was), text, caret);
         // Keep it clear of the on-screen keyboard.
         let at = top * self.camera.zoom + self.camera.y;
         if at > self.h * 0.42 {
@@ -645,7 +650,7 @@ impl App {
     /// Applies the tool's size, weight and colour to the box being edited.
     pub(crate) fn style_words(&mut self) {
         let kit = self.shelf.kit;
-        let Some(Typing { field: Field::Words(k, _), text }) = &self.typing else { return };
+        let Some(Typing { field: Field::Words(k, _), text, .. }) = &self.typing else { return };
         let (k, text) = (*k, text.clone());
         if let Some(Body::Words { size, color, look, .. }) = self.note_mut().map(|n| &mut n.items[k].body) {
             (*size, *color, *look) = (WORD_SIZES[kit.words as usize], kit.color, kit.look);

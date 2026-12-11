@@ -461,6 +461,9 @@ pub(crate) enum Field {
 pub(crate) struct Typing {
     pub field: Field,
     pub text: String,
+    /// Where the next key goes, in characters. Opening a checked line puts it
+    /// at that line's end; other fields keep it at the end.
+    pub caret: usize,
 }
 
 struct Player {
@@ -1504,12 +1507,18 @@ impl App {
                 }
                 let open = self.word_hint.as_ref().is_some_and(|h| h.item == k && h.para == para);
                 if open {
-                    // The card is in the way: put it out and edit the text.
+                    // The card is in the way: put it out and edit at the end
+                    // of the line that was tapped, so a backspace changes that
+                    // line rather than whichever line is last.
                     self.word_hint = None;
                     self.hint_open.go(0.0, self.now, 0.25);
                     self.tool = Tool::Words;
                     let b = self.notes[i].items[k].bounds;
-                    self.words_at(b.x + 12.0, b.y + 12.0);
+                    let Body::Words { text, .. } = &self.notes[i].items[k].body else { return };
+                    let start: usize = text.split('\n').take(para).map(|p| p.chars().count() + 1).sum();
+                    let end = text.split('\n').nth(para).map_or(0, |p| p.chars().count());
+                    let caret = (start + end).min(text.chars().count());
+                    self.words_edit_at(b.x + 12.0, b.y + 12.0, Some(caret));
                 } else if !self.ignored(k, para) {
                     self.open_word_hint(k, para);
                 }
@@ -1904,8 +1913,16 @@ impl App {
     // ---- typing ----
 
     pub(crate) fn type_into(&mut self, field: Field, text: String) {
+        let caret = text.chars().count();
+        self.type_into_at(field, text, caret);
+    }
+
+    /// Starts typing with the caret at a character, so a tapped line is the
+    /// line the next key changes.
+    pub(crate) fn type_into_at(&mut self, field: Field, text: String, caret: usize) {
         self.stop_typing(true);
-        self.typing = Some(Typing { field, text });
+        let caret = caret.min(text.chars().count());
+        self.typing = Some(Typing { field, text, caret });
         self.asks.push(Ask::Keyboard(true));
         self.dirty = true;
     }
@@ -1922,13 +1939,22 @@ impl App {
         let Some(t) = &mut self.typing else { return };
         self.dirty = true;
         match c {
+            '\u{8}' if matches!(t.field, Field::Words(..)) => {
+                if t.caret > 0 {
+                    let at = t.caret - 1;
+                    if let Some((byte, _)) = t.text.char_indices().nth(at) {
+                        t.text.remove(byte);
+                    }
+                    t.caret = at;
+                }
+            }
             '\u{8}' => {
                 t.text.pop();
             }
             '\u{1b}' => return self.stop_typing(false),
             '\n' | '\r' if self.aid.equation || !matches!(t.field, Field::Words(..)) => return self.stop_typing(true),
-            '\r' => t.text.push('\n'),
-            c if c == '\n' || !c.is_control() => t.text.push(c),
+            '\r' => Self::put(t, '\n'),
+            c if c == '\n' || !c.is_control() => Self::put(t, c),
             _ => {}
         }
         match &t.field {
@@ -1942,6 +1968,19 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Puts a character where a text box's caret is, or at the end of any
+    /// other field.
+    fn put(t: &mut Typing, c: char) {
+        if !matches!(t.field, Field::Words(..)) {
+            t.text.push(c);
+            return;
+        }
+        let at = t.caret.min(t.text.chars().count());
+        let byte = t.text.char_indices().nth(at).map_or(t.text.len(), |(i, _)| i);
+        t.text.insert(byte, c);
+        t.caret = at + 1;
     }
 
     /// The on-screen keyboard was put away by hand.

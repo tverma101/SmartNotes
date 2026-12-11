@@ -929,6 +929,43 @@ fn tapping_a_marked_paragraph_opens_its_hint_and_editing_still_works() {
 }
 
 #[test]
+fn tapping_a_wrong_middle_line_edits_that_line_not_the_end() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2x+6=14\n2x=8\nx=5\nx^2=2");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    let (size, line, b, run) = {
+        let n = d.app.note().unwrap();
+        let Body::Words { text, size, look, ticks, .. } = &n.items[0].body else { unreachable!() };
+        let runs = smartnotes::words::runs(&d.app.scene.text, text, *size, look, *ticks, n.items[0].bounds.w, false);
+        let line = runs.iter().position(|r| r.para == 2).unwrap();
+        (*size, line, n.items[0].bounds, (runs[line].x, runs[line].w))
+    };
+    d.app.tool = Tool::Words;
+    d.wait(0.2);
+    // Inside the wrong paragraph's text, well away from its red mark.
+    let c = d.app.scene.camera;
+    let at = (
+        c.x + c.zoom * (b.x + run.0 + run.1 * 0.5),
+        c.y + c.zoom * (b.y + line as f32 * size * smartnotes::words::LEAD + size * 0.55),
+    );
+    d.tap(at.0, at.1);
+    assert_eq!(d.app.shown_hint(), Some("Check this number."));
+    // The second tap edits the line that was tapped, so its own error is the
+    // one backspace fixes. A later line must not change.
+    d.tap(at.0, at.1);
+    assert!(d.app.is_typing());
+    d.app.key('\u{8}');
+    d.app.key('4');
+    d.wait(0.5);
+    let Body::Words { text, .. } = &d.app.note().unwrap().items[0].body else { unreachable!() };
+    assert_eq!(text, "2x+6=14\n2x=8\nx=4\nx^2=2");
+    assert_eq!(d.app.paragraph_state(0, 2), Some(LineState::Proven));
+}
+
+#[test]
 fn the_demo_ends_solved_and_can_be_played_again() {
     let mut d = Desk::demo();
     for _ in 0..2 {
