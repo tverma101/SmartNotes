@@ -2278,6 +2278,248 @@ fn givens_refuse_conflicts_cycles_malformed_and_inexact_definitions() {
 }
 
 #[test]
+fn probability_models_check_moments_exactly() {
+    let bernoulli = ProbabilityScope::new(&["B ~ Bernoulli(1/3)"]);
+    assert_eq!(bernoulli.check("E[B] = 1/3"), Ok(ProbabilityCheck::Right));
+    assert_eq!(bernoulli.check("E[B] = p"), Ok(ProbabilityCheck::Right));
+    assert_eq!(
+        bernoulli.check("E[B] = 2/3"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::new(1, 3).unwrap(),
+                claimed: Rational::new(2, 3).unwrap(),
+            }
+        })
+    );
+    for formula in ["Var(B) = p*(1-p)", "Var(B) = p*q", "Var(B) = p - p^2"] {
+        assert_eq!(bernoulli.check(formula), Ok(ProbabilityCheck::Right), "{formula}");
+    }
+    assert_eq!(
+        bernoulli.check("Var(B) = 1/3"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::new(2, 9).unwrap(),
+                claimed: Rational::new(1, 3).unwrap(),
+            }
+        })
+    );
+    // Bernoulli has no trial count, so an `n` formula is unreadable here.
+    assert_eq!(
+        bernoulli.check("E[B] = n*p"),
+        Err(StepError::UnsupportedProbability)
+    );
+
+    let binomial = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    assert_eq!(binomial.check("E[X] = 5"), Ok(ProbabilityCheck::Right));
+    assert_eq!(binomial.check("E(X) = np"), Ok(ProbabilityCheck::Right));
+    assert_eq!(binomial.check("Var(X) = 5/2"), Ok(ProbabilityCheck::Right));
+    for formula in ["Var(X) = npq", "Var(X) = np(1-p)", "Var(X) = np - np^2"] {
+        assert_eq!(binomial.check(formula), Ok(ProbabilityCheck::Right), "{formula}");
+    }
+    // At p = 1/2 the wrong formula `n*q` has the same value as the mean,
+    // but as a formula in p it is not the mean: exact formula evidence.
+    assert_eq!(
+        binomial.check("E[X] = n*q"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Formula {
+                expected: "np".to_string(),
+                claimed: "n*q".to_string(),
+            }
+        })
+    );
+    assert!(matches!(
+        binomial.check("Var(X) = pq"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values { .. }
+        })
+    ));
+    // A percent probability is still an exact rational.
+    let percent = ProbabilityScope::new(&["X ~ Binomial(4, 50%)"]);
+    assert_eq!(percent.check("E[X] = 2"), Ok(ProbabilityCheck::Right));
+}
+
+#[test]
+fn probability_models_check_mass_and_cumulative_events_exactly() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    for line in [
+        "P(X = 2) = 45/1024",
+        "P(X = 2) = binom(10, 2)*(1/2)^2*(1/2)^8",
+        "P(X = 2) = binom(n, 2)*p^2*(1-p)^(n-2)",
+        "P(X <= 1) = 11/1024",
+        "P(X < 1) = 1/1024",
+        "P(X >= 9) = 11/1024",
+        "P(X > 9) = 1/1024",
+        "P(X >= 1) = 1023/1024",
+        "P(X >= 1) = 1 - P(X = 0)",
+        "P(X <= 8) = 1 - P(X >= 9)",
+        "P(X <= 1) = binom(n, 0)*(1-p)^n + binom(n, 1)*p*(1-p)^(n-1)",
+        "P(X = 11) = 0",
+        "P(X < 0) = 0",
+        "P(X >= 0) = 1",
+    ] {
+        assert_eq!(scope.check(line), Ok(ProbabilityCheck::Right), "{line}");
+    }
+    assert_eq!(
+        scope.check("P(X = 2) = binom(10, 3)*(1/2)^2*(1/2)^8"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::new(45, 1024).unwrap(),
+                claimed: Rational::new(15, 128).unwrap(),
+            }
+        })
+    );
+    assert_eq!(
+        scope.check("P(X <= 1) = 5/512"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual: Rational::new(11, 1024).unwrap(),
+                claimed: Rational::new(5, 512).unwrap(),
+            }
+        })
+    );
+    // Swapped powers agree numerically at p = 1/2 but are the wrong mass
+    // formula in p, so the exact formula evidence makes the line red.
+    assert!(matches!(
+        scope.check("P(X = 2) = binom(n, 2)*p^8*(1-p)^2"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Formula { .. }
+        })
+    ));
+    assert!(matches!(
+        scope.check("P(X <= 1) = binom(n, 0)*p^n + binom(n, 1)*(1-p)*p^(n-1)"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Formula { .. }
+        })
+    ));
+
+    let bernoulli = ProbabilityScope::new(&["B ~ Bernoulli(1/2)"]);
+    assert_eq!(bernoulli.check("P(B = 1) = p"), Ok(ProbabilityCheck::Right));
+    assert_eq!(bernoulli.check("P(B = 0) = 1-p"), Ok(ProbabilityCheck::Right));
+    assert_eq!(bernoulli.check("P(B >= 1) = p"), Ok(ProbabilityCheck::Right));
+    assert!(matches!(
+        bernoulli.check("P(B = 1) = q"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Formula { .. }
+        })
+    ));
+}
+
+#[test]
+fn probability_edges_zero_and_one_are_exact() {
+    let zero = ProbabilityScope::new(&["X ~ Binomial(5, 0)"]);
+    for line in ["E[X] = 0", "Var(X) = 0", "P(X = 0) = 1", "P(X >= 1) = 0"] {
+        assert_eq!(zero.check(line), Ok(ProbabilityCheck::Right), "{line}");
+    }
+    assert!(matches!(
+        zero.check("P(X = 0) = 0"),
+        Ok(ProbabilityCheck::Wrong {
+            evidence: ProbabilityEvidence::Values {
+                actual,
+                claimed
+            }
+        }) if actual == Rational::ONE && claimed == Rational::ZERO
+    ));
+
+    let one = ProbabilityScope::new(&["X ~ Binomial(5, 1)"]);
+    for line in ["E[X] = 5", "Var(X) = 0", "P(X = 5) = 1", "P(X < 5) = 0"] {
+        assert_eq!(one.check(line), Ok(ProbabilityCheck::Right), "{line}");
+    }
+}
+
+#[test]
+fn probability_scope_refuses_conflicts_missing_and_unreadable_models() {
+    let conflict = ProbabilityScope::new(&[
+        "X ~ Binomial(10, 1/2)",
+        "X ~ Binomial(9, 1/2)",
+    ]);
+    assert_eq!(conflict.model_error(0), Some(StepError::ConflictingProbability));
+    assert_eq!(conflict.model_error(1), Some(StepError::ConflictingProbability));
+    assert_eq!(
+        conflict.check("E[X] = 5"),
+        Err(StepError::ConflictingProbability)
+    );
+
+    // Repeating the identical model is not a conflict, and a model may be
+    // written after its use in the same box.
+    let repeated = ProbabilityScope::new(&[
+        "E[X] = 5",
+        "X ~ Binomial(10, 1/2)",
+        "X ~ Binomial(10, 1/2)",
+    ]);
+    assert_eq!(repeated.model_error(1), None);
+    assert_eq!(repeated.model_error(2), None);
+    assert_eq!(repeated.check("E[X] = 5"), Ok(ProbabilityCheck::Right));
+
+    // A proposed answer never becomes a model.
+    let answers = ProbabilityScope::new(&["E[X] = 5"]);
+    assert!(!answers.is_model(0));
+    assert_eq!(answers.check("E[X] = 5"), Err(StepError::UnknownProbability));
+    assert_eq!(
+        ProbabilityScope::default().check("P(X = 2) = 1/2"),
+        Err(StepError::UnknownProbability)
+    );
+
+    for (line, error) in [
+        ("X ~ Binomial(10, 3/2)", StepError::ProbabilityRange),
+        ("X ~ Binomial(5/2, 1/2)", StepError::ProbabilityRange),
+        ("X ~ Binomial(-1, 1/2)", StepError::ProbabilityRange),
+        ("X ~ Binomial(65, 1/2)", StepError::ProbabilityRange),
+        ("X ~ Binomial(10)", StepError::ProbabilityForm),
+        ("X ~ Bernoulli(1/2, 1/3)", StepError::ProbabilityForm),
+        ("X ~ Binomial(10, y)", StepError::UnsupportedProbability),
+    ] {
+        let scope = ProbabilityScope::new(&[line]);
+        assert!(scope.is_model(0), "{line}");
+        assert_eq!(scope.model_error(0), Some(error), "{line}");
+        assert_eq!(scope.check("E[X] = 5"), Err(error), "{line}");
+    }
+}
+
+#[test]
+fn probability_claims_refuse_unreadable_expressions_and_overflow_stays_grey() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
+    for line in [
+        "P(X = 2) = p^",
+        "E[X] = z + 1",
+        "P(X = 3/2) = 1/2",
+        "P(X = 2) = binom(10, 12)",
+    ] {
+        assert_eq!(
+            scope.check(line),
+            Err(StepError::UnsupportedProbability),
+            "{line}"
+        );
+    }
+    // A claim about a variable with no model in this box is unknown here.
+    assert_eq!(
+        scope.check("P(Y = 2) = 1/2"),
+        Err(StepError::UnknownProbability)
+    );
+    assert_eq!(
+        scope.check("P(X = 2) = 45/1024 = 1/2"),
+        Err(StepError::ProbabilityForm)
+    );
+    assert_eq!(
+        scope.check("P(X = 2) = binom(200, 100)*(1/2)^2*(1/2)^8"),
+        Err(StepError::Overflow)
+    );
+    let steep = ProbabilityScope::new(&["X ~ Binomial(64, 63/64)"]);
+    assert_eq!(steep.model_error(0), None);
+    assert_eq!(steep.check("P(X = 64) = 1/2"), Err(StepError::Overflow));
+
+    assert!(is_probability_model_line("X ~ Binomial(10, 1/2)"));
+    assert!(is_probability_model_line("B ~ Bernoulli(1/3)"));
+    assert!(!is_probability_model_line("X ~ Normal(0, 1)"));
+    assert!(!is_probability_model_line("E[X] = 5"));
+    assert!(is_probability_claim("E[X] = 5"));
+    assert!(is_probability_claim("Var(X) = npq"));
+    assert!(is_probability_claim("P(X <= 2) = 11/1024"));
+    assert!(is_probability_claim("P(X = 2) ="));
+    assert!(!is_probability_claim("f(2) = 5"));
+    assert!(!is_probability_claim("x = 2"));
+}
+
+#[test]
 fn rational_inequalities_exclude_written_denominator_zeros() {
     // The cancelled factor still leaves a hole at x = 1, so the true set is
     // (-1, 1) union (1, infinity), not every x > -1.

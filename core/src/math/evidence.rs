@@ -388,6 +388,23 @@ pub enum SeriesCheck {
     Wrong { evidence: SeriesEvidence },
 }
 
+/// Exact evidence that a Bernoulli or binomial claim is false. `Values`
+/// carries the exact expected value and the exact claimed value; `Formula`
+/// carries the expected formula and the written formula when a symbolic
+/// claim has the right value only by coincidence at the stated probability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbabilityEvidence {
+    Values { actual: Rational, claimed: Rational },
+    Formula { expected: String, claimed: String },
+}
+
+/// The exact verdict for one Bernoulli or binomial claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbabilityCheck {
+    Right,
+    Wrong { evidence: ProbabilityEvidence },
+}
+
 /// Exact values that satisfy one line but not the other. A one-variable line
 /// names `x`; a linear system names every variable in sorted order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -414,6 +431,8 @@ pub struct Counterexample {
     pub(super) integral: Option<Box<IntegralEvidence>>,
     /// Exact evidence for a false sequence, finite sum or series claim.
     pub(super) series: Option<Box<SeriesEvidence>>,
+    /// Exact evidence for a false Bernoulli or binomial claim.
+    pub(super) probability: Option<Box<ProbabilityEvidence>>,
 }
 
 impl Counterexample {
@@ -430,6 +449,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
         }
     }
 
@@ -446,6 +466,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
         }
     }
 
@@ -463,6 +484,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
         }
     }
 
@@ -480,6 +502,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
         }
     }
 
@@ -497,6 +520,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
         }
     }
 
@@ -518,6 +542,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
         }
     }
 
@@ -535,6 +560,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
         }
     }
 
@@ -552,6 +578,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
         }
     }
 
@@ -569,6 +596,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            probability: None,
         }
     }
 
@@ -586,6 +614,7 @@ impl Counterexample {
             application: Some(Box::new(evidence)),
             integral: None,
             series: None,
+            probability: None,
         }
     }
 
@@ -603,6 +632,7 @@ impl Counterexample {
             application: None,
             integral: Some(Box::new(evidence)),
             series: None,
+            probability: None,
         }
     }
 
@@ -620,6 +650,25 @@ impl Counterexample {
             application: None,
             integral: None,
             series: Some(Box::new(evidence)),
+            probability: None,
+        }
+    }
+
+    /// Exact evidence for a false Bernoulli or binomial claim.
+    pub fn probability(evidence: ProbabilityEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+            trig: None,
+            unit: None,
+            application: None,
+            integral: None,
+            series: None,
+            probability: Some(Box::new(evidence)),
         }
     }
 
@@ -681,6 +730,11 @@ impl Counterexample {
     /// The exact evidence for a false sequence, finite sum or series claim.
     pub fn series_evidence(&self) -> Option<&SeriesEvidence> {
         self.series.as_deref()
+    }
+
+    /// The exact evidence for a false Bernoulli or binomial claim.
+    pub fn probability_evidence(&self) -> Option<&ProbabilityEvidence> {
+        self.probability.as_deref()
     }
 }
 
@@ -819,4 +873,15 @@ pub enum StepError {
     PowerSeriesForm,
     /// The power series or its endpoint is outside the exact supported forms.
     UnsupportedPowerSeries,
+    /// Bernoulli or binomial notation is incomplete or has the wrong shape.
+    ProbabilityForm,
+    /// The model or claim is outside the exact bounded probability forms.
+    UnsupportedProbability,
+    /// The stated probability is outside [0, 1], or the trial count is not a
+    /// bounded nonnegative integer.
+    ProbabilityRange,
+    /// Two models for one variable disagree.
+    ConflictingProbability,
+    /// A claim names a variable with no model in this box.
+    UnknownProbability,
 }

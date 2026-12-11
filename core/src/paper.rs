@@ -176,7 +176,8 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, text: &str, size: f32, look: &Look,
                 | LineState::Improper { .. }
                 | LineState::Area
                 | LineState::Series { .. }
-                | LineState::Given => icon(l, CHECK, cx, cy, size * 0.04, mix(OK, paper, 0.1)),
+                | LineState::Given
+                | LineState::Probability => icon(l, CHECK, cx, cy, size * 0.04, mix(OK, paper, 0.1)),
                 LineState::Wrong { .. } | LineState::Carried { .. } => icon(l, CLOSE, cx, cy, size * 0.035, mix(BAD, paper, 0.1)),
                 LineState::Unsupported(_) => {
                     let w = size * 0.36;

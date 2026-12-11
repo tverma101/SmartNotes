@@ -64,6 +64,9 @@ pub enum LineState {
     /// A claim that uses a function defined by `given` in this typed box was
     /// proven exactly. Givens never cross boxes.
     Given,
+    /// A Bernoulli or binomial claim was proven exactly against a model
+    /// stated in the same typed box.
+    Probability,
     /// The line could not be read or proven. It breaks the chain.
     Unsupported(StepError),
 }
