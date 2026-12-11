@@ -358,6 +358,9 @@ impl Note {
 
     /// Rows of handwriting, top to bottom. A fraction stays one row.
     pub fn lines(&self, q: usize) -> Vec<Line> {
+        if q >= self.questions.len() {
+            return Vec::new();
+        }
         let strokes: Vec<&Item> = self.in_question(q).collect();
         let groups = crate::lines::group(&strokes);
         let mut lines: Vec<Line> = groups
@@ -412,7 +415,7 @@ impl Note {
     }
 
     pub fn solved(&self, q: usize) -> bool {
-        let Some(s) = &self.questions[q].script else { return false };
+        let Some(s) = self.questions.get(q).and_then(|q| q.script.as_ref()) else { return false };
         let l = self.lines(q);
         l.len() == s.lines.len() && l.iter().all(|l| l.state == State::Right)
     }
@@ -422,9 +425,10 @@ impl Note {
         if lines.iter().any(|l| l.state == State::Wrong) {
             return State::Wrong;
         }
-        let solved = self.questions[q]
-            .script
-            .as_ref()
+        let solved = self
+            .questions
+            .get(q)
+            .and_then(|q| q.script.as_ref())
             .is_some_and(|s| lines.len() == s.lines.len() && lines.iter().all(|l| l.state == State::Right));
         if solved {
             State::Right

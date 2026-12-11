@@ -57,12 +57,31 @@ fn runs_hash(text: &str, size: u32, room: u32, ticks: u64, sums: bool, look: &Lo
     h
 }
 
-type LaidOut = std::collections::HashMap<u64, (RunsKey, std::rc::Rc<Vec<Run>>)>;
+/// Most layouts kept, and the most bytes they may hold between them. The
+/// byte bound matters more than the count: one entry key is a whole text,
+/// so 64 huge texts must not pin 64 huge strings.
+const MAX_LAID: usize = 64;
+const MAX_LAID_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bytes a layout retains: its key text, the run structs, and every string
+/// the runs own.
+fn laid_bytes(key: &RunsKey, runs: &[Run]) -> usize {
+    key.text.len()
+        + std::mem::size_of_val(runs)
+        + runs.iter().map(|r| r.text.len() + r.sum.as_ref().map_or(0, String::len)).sum::<usize>()
+}
+
+type LaidOut = std::collections::HashMap<u64, (RunsKey, std::rc::Rc<Vec<Run>>, usize)>;
 
 thread_local! {
     /// Laid-out boxes by their exact inputs. A frame reuses them until the
     /// text, size, room or look changes, instead of rewrapping every frame.
     static LAID_OUT: std::cell::RefCell<LaidOut> = std::cell::RefCell::new(LaidOut::new());
+}
+
+#[cfg(test)]
+fn laid_out_bytes() -> usize {
+    LAID_OUT.with(|cache| cache.borrow().values().map(|e| e.2).sum())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,7 +169,7 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     if !equation(current) {
         return None;
     }
-    let states = checks_cached(text);
+    let states = checks(text);
     if !matches!(states.get(para), Some(Some(LineState::Wrong { .. } | LineState::Carried { .. }))) {
         return None;
     }
@@ -162,33 +181,12 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     Some((paras[previous].trim(), current))
 }
 
-thread_local! {
-    /// Paragraph verdicts by exact text. Layout runs every frame, but a box's
-    /// text only changes when it is edited, so its verdicts are computed once.
-    static CHECKED: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<Vec<Option<LineState>>>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// The checked state of each paragraph, shared while the text is unchanged.
-fn checks_cached(text: &str) -> std::rc::Rc<Vec<Option<LineState>>> {
-    CHECKED.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(states) = cache.get(text) {
-            return states.clone();
-        }
-        if cache.len() >= 128 {
-            cache.clear();
-        }
-        let states = std::rc::Rc::new(checks_inner(text));
-        cache.insert(text.to_string(), states.clone());
-        states
-    })
-}
-
 /// The checked state of each paragraph. Consecutive relation paragraphs form
-/// a derivation; a prose or sum line breaks the chain.
+/// a derivation; a prose or sum line breaks the chain. Layout calls this
+/// directly: verdict caching belongs to PERF-2 (#156), whose finer-grained
+/// line cache memoizes underneath this whole-text pass.
 pub fn checks(text: &str) -> Vec<Option<LineState>> {
-    checks_cached(text).as_ref().clone()
+    checks_inner(text)
 }
 
 fn checks_inner(text: &str) -> Vec<Option<LineState>> {
@@ -320,19 +318,25 @@ pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32,
     let hash = runs_hash(text, sb, rb, ticks, sums, look);
     LAID_OUT.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some((key, laid)) = cache.get(&hash) {
+        if let Some((key, laid, _)) = cache.get(&hash) {
             if key.text == text && key.size == sb && key.room == rb && key.ticks == ticks && key.sums == sums && key.look == *look {
                 return laid.clone();
             }
         }
         let laid = std::rc::Rc::new(runs_inner(t, text, size, look, ticks, room, sums));
-        if cache.len() >= 64 {
-            cache.clear();
+        let key = RunsKey { text: text.to_string(), size: sb, room: rb, ticks, sums, look: *look };
+        let bytes = laid_bytes(&key, &laid);
+        // A layout bigger than the whole budget is used uncached, so one
+        // huge text is never pinned verbatim. Otherwise make room by
+        // dropping single entries, keeping the rest of the hot set.
+        if bytes <= MAX_LAID_BYTES {
+            let mut total: usize = cache.values().map(|e| e.2).sum();
+            while !cache.is_empty() && (cache.len() >= MAX_LAID || total + bytes > MAX_LAID_BYTES) {
+                let victim = *cache.keys().next().expect("checked non-empty");
+                total -= cache.remove(&victim).expect("victim was there").2;
+            }
+            cache.insert(hash, (key, laid.clone(), bytes));
         }
-        cache.insert(
-            hash,
-            (RunsKey { text: text.to_string(), size: sb, room: rb, ticks, sums, look: *look }, laid.clone()),
-        );
         laid
     })
 }
@@ -340,7 +344,7 @@ pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32,
 fn runs_inner(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32, sums: bool) -> Vec<Run> {
     let (face, from) = (face(look), indent(look, size));
     let room = (room - from).max(size);
-    let states = checks_cached(text);
+    let states = checks(text);
     let mut out = Vec::new();
     for (k, para) in text.split('\n').enumerate() {
         let lines = t.wrap(face, size, para, room);
@@ -533,7 +537,9 @@ pub fn answer(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, checks, context, equation, ignore_key};
+    use super::{answer, checks, context, equation, ignore_key, laid_out_bytes, runs, MAX_LAID_BYTES};
+    use crate::draw::Text;
+    use crate::model::Look;
     use crate::check::LineState;
     use crate::math::{is_equation, Rational, SeriesResult, SeriesVerdict};
 
@@ -845,5 +851,29 @@ mod tests {
         assert_eq!(answer("2^10 =").as_deref(), Some("1024"));
         assert_eq!(answer("2^-3 =").as_deref(), Some("0.125"));
         assert_eq!(answer("1 ÷ 0 ="), None);
+    }
+
+    #[test]
+    fn laid_out_cache_stays_within_its_byte_budget() {
+        let t = Text::default();
+        let look = Look::default();
+        for i in 0..120 {
+            // Each text is only a few KB, but its 4000 runs retain far more.
+            let text = format!("{}\ntail {i}", "\n".repeat(4_000));
+            let laid = runs(&t, &text, 20.0, &look, 0, 400.0, false);
+            assert!(laid.len() > 4_000);
+            assert!(laid_out_bytes() <= MAX_LAID_BYTES, "cache holds {} bytes", laid_out_bytes());
+        }
+    }
+
+    #[test]
+    fn an_oversized_layout_is_used_but_not_pinned() {
+        let t = Text::default();
+        let look = Look::default();
+        // Enough empty lines that the retained runs alone pass the budget.
+        let text = format!("{}\nend", "\n".repeat(60_000));
+        let laid = runs(&t, &text, 20.0, &look, 0, 400.0, false);
+        assert!(laid.len() > 60_000, "the layout itself still works");
+        assert_eq!(laid_out_bytes(), 0, "a layout over the budget is never retained");
     }
 }

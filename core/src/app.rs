@@ -607,6 +607,8 @@ pub(crate) struct CachedInk {
     pub(crate) color: Rgba,
     pub(crate) dy: f32,
     pub(crate) shapes: Vec<Mark>,
+    /// Bytes this entry retains, for the cache's byte budget.
+    pub(crate) bytes: usize,
 }
 
 pub struct App {
@@ -706,6 +708,14 @@ pub struct App {
     pub(crate) minis: HashMap<(Id, usize), (u32, u32, Vec<Mark>)>,
     /// Finished strokes' shapes by (note, item), rebuilt only on a miss.
     pub(crate) ink_cache: HashMap<(Id, usize), CachedInk>,
+    /// Bytes the ink cache retains; bounded in `draw_ink`, not just entries.
+    pub(crate) ink_cache_bytes: usize,
+    /// Note and view rect the scene ink was built for. A camera move that
+    /// leaves it appends only the newly visible strokes instead of
+    /// rebuilding every stroke's shapes into the layer.
+    pub(crate) ink_view: Option<(Id, Rect)>,
+    /// Scratch per-question ink extents for one `draw_note` pass.
+    pub(crate) q_extent: Vec<Option<Rect>>,
     pub(crate) pressed: Option<(i32, Hit, f32, f32)>,
     held: Option<(i32, f32, f32, f64)>,
     touches: Touches,
@@ -896,6 +906,9 @@ impl App {
             playing: None,
             minis: HashMap::new(),
             ink_cache: HashMap::new(),
+            ink_cache_bytes: 0,
+            ink_view: None,
+            q_extent: Vec::new(),
             pressed: None,
             held: None,
             touches: Touches::default(),
@@ -1043,6 +1056,8 @@ impl App {
         self.touches = Touches::default();
         self.hits.clear();
         self.ink_cache.clear();
+        self.ink_cache_bytes = 0;
+        self.ink_view = None;
         self.ink_stale = true;
         self.dirty = true;
         self.invalidate_reader(false);

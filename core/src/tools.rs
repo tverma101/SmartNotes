@@ -63,9 +63,9 @@ pub(crate) struct Gap {
 
 impl Gap {
     pub fn open(n: &Note, q: usize, l: usize, by: f32) -> Gap {
+        let Some(frame) = n.questions.get(q).map(|q| q.frame) else { return Gap::default() };
         let lines = n.lines(q);
         let Some(line) = lines.get(l) else { return Gap::default() };
-        let frame = n.questions[q].frame;
         let next = n
             .alive()
             .map(|o| n.questions[o].frame)

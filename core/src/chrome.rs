@@ -54,7 +54,9 @@ impl App {
         // Written in, per question, in one pass over the items.
         let mut answered = vec![false; note.questions.len()];
         for item in note.items.iter().filter(|i| i.alive && i.is_writing()) {
-            if let Some(q) = item.question {
+            // A loaded note can point at a question that is not there. It
+            // answers nothing, but its ink still shows.
+            if let Some(q) = item.question.filter(|&q| q < answered.len()) {
                 answered[q] = true;
             }
         }
@@ -148,11 +150,12 @@ impl App {
     fn draw_stepper(&mut self, id: usize, chrome: f32) {
         let Some(q) = self.focus else { return };
         let note = &self.notes[id];
+        let Some(question) = note.questions.get(q) else { return };
         let all: Vec<usize> = note.alive().collect();
         let Some(k) = all.iter().position(|&o| o == q) else { return };
         let check = check_state(note, q, self.reader_seen);
         let done = note.completed(q);
-        let real = note.questions[q].script.is_none();
+        let real = question.script.is_none();
         let c = match check {
             CheckState::Proven => self.mark(State::Right),
             CheckState::Wrong => self.mark(State::Wrong),
