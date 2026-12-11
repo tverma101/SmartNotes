@@ -243,6 +243,95 @@ fn film(out: &Path) {
 }
 
 /// Draws with the pen through these points, in screen units.
+/// A live wrong step with its tip open, built with the reader fixture:
+/// 2x+6=14, then 2x=8, then x=5, which the checker refutes.
+fn wrong_line(a: &mut App) {
+    use smartnotes::model::{Body, Item, Nib, Note, Point, Question};
+    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::theme::INK;
+    // The same live note the app tests use: two ink lines and a typed line,
+    // then fresh pen lines so the reader has work the pause can release.
+    let mut n = Note::blank(901, "live", INK);
+    n.questions.push(Question {
+        frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0),
+        alive: true,
+        script: None,
+        completed: false,
+    });
+    for y in [80.0, 180.0] {
+        let points = vec![
+            Point { x: 40.0, y, r: 2.0 },
+            Point { x: 140.0, y: y - 4.0, r: 2.0 },
+            Point { x: 240.0, y: y + 3.0, r: 2.0 },
+        ];
+        let mut item = Item::ink(points, Nib::Ball, INK);
+        item.question = Some(0);
+        n.items.push(item);
+    }
+    let mut typed = Item::new(
+        Body::Words { text: "x=4".into(), size: 20.0, color: INK, look: Default::default(), ticks: 0 },
+        smartnotes::draw::rect(320.0, 60.0, 220.0, 40.0),
+    );
+    typed.question = Some(0);
+    n.items.push(typed);
+    a.notes.push(n);
+    a.open(a.notes.len() - 1);
+    a.set_read_pause(0.1);
+    let mut t = 0.0;
+    for _ in 0..30 {
+        a.frame(t);
+        t += 1.0 / 60.0;
+    }
+    let c = a.scene.camera;
+    for page_y in [280.0, 380.0] {
+        let pts = [
+            (c.x + c.zoom * 40.0, c.y + c.zoom * page_y),
+            (c.x + c.zoom * 140.0, c.y + c.zoom * (page_y - 4.0)),
+            (c.x + c.zoom * 240.0, c.y + c.zoom * (page_y + 3.0)),
+        ];
+        let mut send = |phase, p: (f32, f32), pressure: f32, t: &mut f64| {
+            *t += 0.008;
+            a.pointer(&Pointer { id: 1, kind: Kind::Pen, phase, x: p.0, y: p.1, pressure, time: *t });
+        };
+        send(Phase::Down, pts[0], 0.5, &mut t);
+        for i in 1..=12 {
+            let k = i as f32 / 12.0;
+            let (p, q) = if k < 0.5 { (pts[0], pts[1]) } else { (pts[1], pts[2]) };
+            let f = if k < 0.5 { k * 2.0 } else { (k - 0.5) * 2.0 };
+            send(Phase::Move, (p.0 + (q.0 - p.0) * f, p.1 + (q.1 - p.1) * f), 0.5, &mut t);
+        }
+        send(Phase::Up, pts[2], 0.5, &mut t);
+        for _ in 0..18 {
+            t += 1.0 / 60.0;
+            a.frame(t);
+        }
+    }
+    let note = a.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(
+        &note,
+        0,
+        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5"), Read::sure("x=4")],
+    );
+    a.read_due(&mut reader);
+    a.apply_explainer_settings(smartnotes::explainer::ExplainerSettings {
+        base_url: "https://api.example.com".into(),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    a.tap(Hit::LiveStep(0, 2));
+}
+
+/// Captures one explainer request so the scene can answer it by hand.
+struct DoneSink(std::cell::RefCell<Option<smartnotes::explainer::ExplainerRequest>>);
+
+impl smartnotes::explainer::ExplainerSink for DoneSink {
+    fn send(&self, request: smartnotes::explainer::ExplainerRequest) -> bool {
+        *self.0.borrow_mut() = Some(request);
+        true
+    }
+}
+
 fn pen(a: &mut App, points: &[[f32; 2]], lift: bool) {
     let mut t = 1.0;
     let mut send = |phase, p: [f32; 2], pressure| {
@@ -924,6 +1013,39 @@ fn main() {
         ("formatted", 2.0, |a| {
             a.notes.push(formatted_note());
             a.open(a.notes.len() - 1);
+        }),
+        ("explainer-settings", 2.0, |a| {
+            a.apply_explainer_settings(smartnotes::explainer::ExplainerSettings {
+                base_url: "https://api.example.com".into(),
+                model: "demo-model".into(),
+                key_saved: true,
+                key_from_environment: false,
+            });
+            a.tap(Hit::Settings(Topic::Ai));
+            a.frame(0.5);
+            a.scroll(0.0, -1610.0);
+        }),
+        ("wrong-explain", 2.0, |a| {
+            wrong_line(a);
+            a.tap(Hit::ExplainOnline);
+        }),
+        ("wrong-explained", 3.0, |a| {
+            wrong_line(a);
+            a.tap(Hit::ExplainOnline);
+            a.tap(Hit::ExplainSend);
+            let sink = DoneSink(std::cell::RefCell::new(None));
+            a.pump_explainer(&sink);
+            let request = sink.0.borrow_mut().take().expect("one request");
+            a.finish_explainer(
+                request.id,
+                smartnotes::explainer::ExplainerReply {
+                    status: 200,
+                    retry_after: None,
+                    body: br#"{"choices":[{"message":{"content":"You divided wrongly: 2x=8 gives x=4, not 5."}}]}"#
+                        .to_vec(),
+                    transport: smartnotes::explainer::Transport::None,
+                },
+            );
         }),
     ];
     for (name, at, set) in scenes {

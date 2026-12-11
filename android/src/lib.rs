@@ -4,7 +4,8 @@
 #![cfg(target_os = "android")]
 #![allow(non_snake_case)]
 
-use app::app::{App, Ask, Can, Kind, Phase, Pointer};
+use app::app::{App, Ask, Can, ExplainerSave, Kind, Phase, Pointer};
+use app::explainer::{ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink, Transport};
 use app::gpu::Screen;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle};
 use std::ffi::{c_char, c_int, c_void, CString};
@@ -57,6 +58,8 @@ enum Msg {
     Worksheet,
     /// The reader worker finished one batch.
     InkRead(u64, Vec<app::reader::Read>),
+    /// The explainer worker finished one call; its result file is ready.
+    Explained(u64),
 }
 
 // Both directions. Pad.java has the same numbers.
@@ -77,6 +80,8 @@ const RESTORE: i64 = 14;
 const OWNER: i64 = 15;
 const AWAKE: i64 = 16;
 const DARK: i64 = 17;
+const EXPLAIN: i64 = 18;
+const EXPLAIN_SAVE: i64 = 19;
 
 /// What Java should do next: a number above, and an id in the bits over it.
 static ASKS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
@@ -138,10 +143,138 @@ fn pass_on(asks: Vec<Ask>) {
             Ask::StopRecording => (STOP_RECORDING, 0),
             Ask::Play(id) => (PLAY, id),
             Ask::StopPlaying => (STOP_PLAYING, 0),
+            // The key goes to Java in memory over JNI on its own thread;
+            // plaintext never touches disk, so process death in the
+            // handoff cannot leave it behind.
+            Ask::ExplainerSave(save) => {
+                explain_save_thread(save);
+                continue;
+            }
         };
         out.push(what | (id as i64) << 8);
     }
     ASKED.notify_one();
+}
+
+/// The JVM and the activity context, kept so a settings save can be handed
+/// to Java in memory over JNI. Set from JNI_OnLoad and Pad.setContext.
+static JVM: OnceLock<jni::JavaVM> = OnceLock::new();
+static CONTEXT: OnceLock<jni::objects::GlobalRef> = OnceLock::new();
+static KEYS_CLASS: OnceLock<jni::objects::GlobalRef> = OnceLock::new();
+
+/// Hands explainer saves to Java's Keystore store on one side thread, in
+/// the order they were asked for, so the render thread never waits on
+/// crypto or disk and a quick second save cannot land before the first.
+/// The key crosses as a Java String argument; the Rust copy is wiped
+/// right after the call.
+fn explain_save_thread(save: ExplainerSave) {
+    let tx = SAVE_QUEUE.get_or_init(|| {
+        let (tx, rx) = channel::<ExplainerSave>();
+        let _ = std::thread::Builder::new().name("explainer-save".into()).spawn(move || {
+            while let Ok(mut save) = rx.recv() {
+                let ok = explain_save_now(&save);
+                if let Some(key) = &mut save.key {
+                    // Best effort: overwrite the bytes before the String drops.
+                    unsafe { key.as_mut_vec() }.fill(0);
+                }
+                send(Msg::Done { what: EXPLAIN_SAVE as c_int, id: 1, count: ok as u64 });
+            }
+        });
+        tx
+    });
+    if tx.send(save).is_err() {
+        send(Msg::Done { what: EXPLAIN_SAVE as c_int, id: 1, count: 0 });
+    }
+}
+
+static SAVE_QUEUE: OnceLock<Sender<ExplainerSave>> = OnceLock::new();
+
+/// jni 0.21 never clears a Java exception for the caller, and a pending
+/// one poisons every later JNI call on this thread. Describe it (to the
+/// log) and clear it, so no error path returns with one still set.
+fn clear_pending_exception(env: &jni::JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+    }
+}
+
+fn explain_save_now(save: &ExplainerSave) -> bool {
+    // A Rust panic must never unwind out of the save thread (and never
+    // anywhere near the FFI): catch it, clear any Java exception it left
+    // pending, and report the save as failed.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| explain_save_inner(save)));
+    match result {
+        Ok(ok) => ok,
+        Err(_) => {
+            if let Some(vm) = JVM.get() {
+                if let Ok(env) = vm.attach_current_thread() {
+                    clear_pending_exception(&env);
+                }
+            }
+            false
+        }
+    }
+}
+
+fn explain_save_inner(save: &ExplainerSave) -> bool {
+    let (Some(vm), Some(context), Some(class)) = (JVM.get(), CONTEXT.get(), KEYS_CLASS.get()) else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else { return false };
+    let key = match &save.key {
+        Some(key) => match env.new_string(key) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                clear_pending_exception(&env);
+                return false;
+            }
+        },
+        None => None,
+    };
+    let base_url = match env.new_string(&save.base_url) {
+        Ok(s) => s,
+        Err(_) => {
+            clear_pending_exception(&env);
+            return false;
+        }
+    };
+    let model = match env.new_string(&save.model) {
+        Ok(s) => s,
+        Err(_) => {
+            clear_pending_exception(&env);
+            return false;
+        }
+    };
+    let key_null = jni::objects::JObject::null();
+    let key_value = match &key {
+        Some(s) => jni::objects::JValue::Object(s),
+        None => jni::objects::JValue::Object(&key_null),
+    };
+    let jclass: &jni::objects::JClass = <&jni::objects::JClass>::from(class.as_obj());
+    let args = [
+        jni::objects::JValue::Object(context.as_obj()),
+        jni::objects::JValue::Object(&base_url),
+        jni::objects::JValue::Object(&model),
+        key_value,
+        jni::objects::JValue::Bool(save.remove_key as jni::sys::jboolean),
+    ];
+    match env.call_static_method(jclass, "applySave", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Z", &args) {
+        Ok(out) => {
+            if env.exception_check().unwrap_or(false) {
+                clear_pending_exception(&env);
+                return false;
+            }
+            out.z().unwrap_or_else(|_| {
+                clear_pending_exception(&env);
+                false
+            })
+        }
+        Err(_) => {
+            clear_pending_exception(&env);
+            false
+        }
+    }
 }
 
 static APP: OnceLock<Sender<Msg>> = OnceLock::new();
@@ -195,6 +328,11 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     match &mut app {
                         Some(a) => a.resize(dw, dh, density),
                         None => {
+                            // Older builds left a plaintext key file here
+                            // when the process died mid-handoff, and a call
+                            // killed mid-flight leaves its step and reply
+                            // files; sweep exactly those names at startup.
+                            app::store::sweep_explainer_handoffs(&dir());
                             let mut a = App::load(dw, dh, density, &dir());
                             let yes = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
                             a.can = Can {
@@ -211,6 +349,15 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                                 backup: true,
                                 owner: yes("SMARTNOTES_SECURE"),
                             };
+                            a.apply_explainer_settings(ExplainerSettings {
+                                base_url: std::env::var("SMARTNOTES_EXPLAIN_URL").unwrap_or_default(),
+                                model: std::env::var("SMARTNOTES_EXPLAIN_MODEL").unwrap_or_default(),
+                                // Main.java re-verifies this from the Keystore
+                                // store on every start; it is never trusted
+                                // from a file.
+                                key_saved: yes("SMARTNOTES_EXPLAIN_KEY_SAVED"),
+                                key_from_environment: false,
+                            });
                             a.set_night(night);
                             if std::mem::take(&mut waiting) {
                                 a.worksheet_in();
@@ -261,6 +408,7 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                             let name = take_pdf_name(id);
                             a.pdf_ready(id, count, count, &name);
                         }
+                        EXPLAIN_SAVE => a.explainer_saved(count != 0),
                         RECORD => a.recording_failed(),
                         PLAY => a.played(),
                         _ => {}
@@ -306,6 +454,13 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                         send_reads(a, reader.as_ref());
                     }
                 }
+                Msg::Explained(id) => {
+                    if let Some(a) = &mut app {
+                        let reply = take_explain_result(id);
+                        a.finish_explainer(id, reply);
+                        send_explains(a);
+                    }
+                }
                 Msg::Back(done) => {
                     let _ = done.send(app.as_mut().is_some_and(|a| a.back()));
                 }
@@ -320,6 +475,7 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
             screen.draw(a.frame(t));
             pass_on(std::mem::take(&mut a.asks));
             send_reads(a, reader.as_ref());
+            send_explains(a);
         }
         due = a.wake().map(|w| w.max(t + FRAME));
     }
@@ -332,6 +488,61 @@ fn send_reads(a: &mut App, reader: Option<&reader::Reader>) {
     a.pump_reader(reader);
 }
 
+/// Hands a consented explanation to Java's explainer thread by file, like an
+/// export request. The call itself, and the key, stay on the Java side.
+struct ExplainSink;
+
+impl ExplainerSink for ExplainSink {
+    fn send(&self, request: ExplainerRequest) -> bool {
+        let _ = std::fs::write(
+            dir().join(format!("explain-{}.json", request.id)),
+            serde_json::json!({
+                "url": request.url,
+                "body": request.body,
+                "timeout_ms": request.timeout_secs * 1000,
+            })
+            .to_string(),
+        );
+        let mut asks = ASKS.lock().unwrap();
+        asks.push(EXPLAIN | (request.id as i64) << 8);
+        ASKED.notify_one();
+        true
+    }
+}
+
+fn send_explains(a: &mut App) {
+    a.pump_explainer(&ExplainSink);
+}
+
+/// Reads and removes one explainer result file Java wrote.
+fn take_explain_result(id: u64) -> ExplainerReply {
+    let result_path = dir().join(format!("explain-{id}-result.json"));
+    let request_path = dir().join(format!("explain-{id}.json"));
+    let text = std::fs::read_to_string(&result_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&result_path);
+    let _ = std::fs::remove_file(&request_path);
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return ExplainerReply::failed(Transport::Offline);
+    };
+    match value.get("kind").and_then(|k| k.as_str()) {
+        Some("nokey") => ExplainerReply::failed(Transport::NoKey),
+        Some("timeout") => ExplainerReply::failed(Transport::Timeout),
+        Some("offline") => ExplainerReply::failed(Transport::Offline),
+        _ => ExplainerReply {
+            status: value.get("status").and_then(|s| s.as_u64()).unwrap_or(0) as u16,
+            retry_after: value.get("retry_after").and_then(|s| s.as_u64()),
+            body: value
+                .get("body")
+                .and_then(|b| b.as_str())
+                .unwrap_or_default()
+                .as_bytes()
+                .to_vec(),
+            transport: Transport::None,
+        },
+    }
+}
+
+
 fn show(instance: &wgpu::Instance, window: &Window, w: u32, h: u32) -> Result<Screen, String> {
     let surface = unsafe {
         instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -340,6 +551,36 @@ fn show(instance: &wgpu::Instance, window: &Window, w: u32, h: u32) -> Result<Sc
         })
     };
     Screen::new(instance, surface.map_err(|e| e.to_string())?, w, h)
+}
+
+#[no_mangle]
+pub extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) -> jni::sys::jint {
+    match unsafe { jni::JavaVM::from_raw(vm) } {
+        Ok(vm) => {
+            let _ = JVM.set(vm);
+            jni::sys::JNI_VERSION_1_6
+        }
+        Err(_) => jni::sys::JNI_ERR,
+    }
+}
+
+/// Keeps the activity context and the ExplainerKeys class alive for later
+/// JNI calls from Rust threads. Runs on a Java thread, where FindClass
+/// sees the app classloader.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_setContext(
+    mut env: jni::JNIEnv,
+    _: jni::objects::JObject,
+    context: jni::objects::JObject,
+) {
+    if let Ok(global) = env.new_global_ref(&context) {
+        let _ = CONTEXT.set(global);
+    }
+    if let Ok(class) = env.find_class("com/tverma101/smartnotes/ExplainerKeys") {
+        if let Ok(global) = env.new_global_ref(&*class) {
+            let _ = KEYS_CLASS.set(global);
+        }
+    }
 }
 
 // ---- called from Java (Pad.java) ----
@@ -441,6 +682,12 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_donePages(
 #[no_mangle]
 pub extern "system" fn Java_com_tverma101_smartnotes_Pad_cancelled(_: *mut c_void, _: *mut c_void, what: c_int, id: i64) {
     send(Msg::Cancelled { what, id: id as u64 });
+}
+
+/// An online explainer reply is ready.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_explained(_: *mut c_void, _: *mut c_void, id: i64) {
+    send(Msg::Explained(id as u64));
 }
 
 /// Waits for the app to want something.

@@ -11,6 +11,10 @@ use crate::shapes::Shape;
 use crate::lock::Goal;
 use crate::settings::{Saved, MOST_PENS};
 use crate::check::LineState;
+use crate::explainer::{
+    self, ExplainContext, ExplainerError, ExplainerReply, ExplainerRequest, ExplainerSettings,
+    ExplainerSink,
+};
 use crate::math::{
     ApplicationEvidence, Continuity, DerivativeDomain, DerivativeEvidence, ExtremumKind, LimitValue,
     SeriesResult, SeriesVerdict, TrigEvidence, TrigProof,
@@ -217,6 +221,74 @@ pub(crate) struct LiveTip {
     pub w: f32,
     pub message: String,
     pub answer: Option<String>,
+    /// The optional online explanation under the checker's own words.
+    pub explain: Option<ExplainUi>,
+}
+
+/// Where the online explanation of a wrong step has got to. None of this is
+/// a verdict: the checker's line state is untouched by every variant.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ExplainUi {
+    /// Nothing sent yet: the destination and payload wait for the writer.
+    /// `host` carries the full destination URL (scheme, host, port and
+    /// path), exactly as it will be called.
+    Consent {
+        ctx: ExplainContext,
+        host: String,
+        model: String,
+        preview: String,
+        fingerprint: u64,
+    },
+    Waiting { host: String, fingerprint: u64 },
+    Done(String),
+    Failed(ExplainerError),
+}
+
+/// One settings save the shell has not answered yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExplainerPending {
+    /// A typed key is on its way to the shell's secure store.
+    Stored,
+    Removed,
+    SettingsOnly,
+}
+
+/// A call in flight, bound to its note, line and provider settings so a late
+/// reply after any of them changed is dropped, never shown.
+pub(crate) struct ExplainFlight {
+    id: u64,
+    note: Id,
+    q: usize,
+    line: usize,
+    fingerprint: u64,
+    cache_key: u64,
+    generation: u64,
+    /// App-clock time by which the shell must have answered: the request
+    /// deadline plus slack, so a flight a dead shell never answers still
+    /// ends instead of waiting forever.
+    deadline: f64,
+}
+
+/// What the shell must save when explainer settings change. The key rides
+/// only to the shell, which encrypts it in its own store; core never writes
+/// it to a note, a backup or a log. Its debug form hides the key itself.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExplainerSave {
+    pub base_url: String,
+    pub model: String,
+    pub key: Option<String>,
+    pub remove_key: bool,
+}
+
+impl std::fmt::Debug for ExplainerSave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExplainerSave")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("key", &self.key.as_ref().map(|_| "<saved>"))
+            .field("remove_key", &self.remove_key)
+            .finish()
+    }
 }
 
 /// A non-colour mark for a live handwritten verdict.
@@ -359,6 +431,22 @@ pub enum Hit {
     LiveStep(usize, usize),
     /// The red mark on a typed paragraph: `.0` is the text box, `.1` its paragraph.
     Word(usize, usize),
+    /// Ask to explain this proven-wrong step online (consent comes first).
+    ExplainOnline,
+    /// Consent given: send exactly the shown step to the shown host.
+    ExplainSend,
+    /// Consent refused: nothing is sent.
+    ExplainCancel,
+    /// Edit the explainer provider address.
+    ExplainerEndpoint,
+    /// Edit the explainer model name.
+    ExplainerModel,
+    /// Edit the explainer API key (masked, never shown again).
+    ExplainerKey,
+    /// Save the explainer fields as shown. Never calls the model.
+    ExplainerSaveSettings,
+    /// Remove the key from the shell's secure store.
+    ExplainerRemoveKey,
     Ignore,
     ReadMode,
     Panel,
@@ -477,6 +565,9 @@ pub enum Ask {
     StopRecording,
     Play(Id),
     StopPlaying,
+    /// Save explainer settings and the key in the shell's secure store, then
+    /// the shell calls `explainer_saved`. Saving never calls the model.
+    ExplainerSave(ExplainerSave),
 }
 
 /// What this shell can do, so there are no dead buttons.
@@ -577,6 +668,12 @@ pub(crate) enum Field {
     Search,
     /// A text box, and how it was before (None if it is new).
     Words(usize, Option<Box<Item>>),
+    /// AI settings: the explainer provider address being edited.
+    ExplainerEndpoint,
+    /// AI settings: the explainer model name being edited.
+    ExplainerModel,
+    /// AI settings: a new explainer API key being typed (masked).
+    ExplainerKey,
 }
 
 pub(crate) struct Typing {
@@ -736,6 +833,26 @@ pub struct App {
     reader_queue: VecDeque<crate::read::Job>,
     reader_flight: Option<ReaderFlight>,
     reader_serial: u64,
+    /// Online explaining: provider address, model and whether a key is
+    /// stored. The key itself lives only in the shell's secure store.
+    pub(crate) explainer: ExplainerSettings,
+    /// Unsaved AI-page edits; None means the saved value shows.
+    pub(crate) explain_endpoint: Option<String>,
+    pub(crate) explain_model: Option<String>,
+    /// A newly typed key, held only until the shell confirms it saved.
+    pub(crate) explain_key: String,
+    /// The last settings mistake, shown on the AI page.
+    pub(crate) explainer_error: String,
+    pub(crate) explainer_pending: Option<ExplainerPending>,
+    /// The settings a save replaced, restored if the shell cannot persist
+    /// the new ones, so a failed save keeps the old state.
+    pub(crate) explainer_before: Option<ExplainerSettings>,
+    /// Bumped whenever the provider settings change, retiring stale replies.
+    pub(crate) explainer_gen: u64,
+    pub(crate) explain_flight: Option<ExplainFlight>,
+    pub(crate) explain_request: Option<ExplainerRequest>,
+    pub(crate) explain_serial: u64,
+    pub(crate) explain_cache: explainer::Cache,
 }
 
 /// A clean copy made on a side thread, reported back to the next frame.
@@ -937,6 +1054,18 @@ impl App {
             reader_queue: VecDeque::new(),
             reader_flight: None,
             reader_serial: 0,
+            explainer: ExplainerSettings::default(),
+            explain_endpoint: None,
+            explain_model: None,
+            explain_key: String::new(),
+            explainer_error: String::new(),
+            explainer_pending: None,
+            explainer_before: None,
+            explainer_gen: 0,
+            explain_flight: None,
+            explain_request: None,
+            explain_serial: 0,
+            explain_cache: explainer::Cache::default(),
         }
     }
 
@@ -1133,6 +1262,7 @@ impl App {
     /// Advances animations and lays out the next frame.
     pub fn frame(&mut self, now: f64) -> &mut Scene {
         self.now = now;
+        self.expire_explain_flight();
         let note = match self.screen {
             Screen::Note(i) => Some(&self.notes[i]),
             _ => None,
@@ -1430,6 +1560,9 @@ impl App {
             self.recording.map(|(_, s)| s + (t - s).floor() + 1.0),
             self.playing.map(|(_, s)| s + ((t - s) * 4.0).floor() / 4.0 + 0.25),
             self.read.due(),
+            // A flight the shell never answers ends at its deadline, so the
+            // app wakes for it even though nothing moves meanwhile.
+            self.explain_flight.as_ref().map(|f| f.deadline),
         ]
         .into_iter()
         .flatten()
@@ -2014,6 +2147,9 @@ impl App {
                     self.ink_changed();
                 }
             }
+            Hit::ExplainOnline => self.open_explain_consent(),
+            Hit::ExplainSend => self.send_explanation(),
+            Hit::ExplainCancel => self.cancel_explanation(),
             Hit::ReadMode => {
                 self.reading ^= true;
                 self.selection = None;
@@ -2510,6 +2646,9 @@ impl App {
                 let color = BLOCKS[self.shelf.folders.len() % BLOCKS.len()];
                 self.shelf.folders.push(Folder { id, name: text, color, parent });
             }
+            Field::ExplainerEndpoint if keep => self.explain_endpoint = Some(text),
+            Field::ExplainerModel if keep => self.explain_model = Some(text),
+            Field::ExplainerKey if keep => self.explain_key = text,
             Field::Search if !keep => self.search.clear(),
             Field::Words(k, was) => {
                 let equation = std::mem::take(&mut self.aid.equation);
@@ -2993,9 +3132,520 @@ impl App {
         let w = (frame.right() - x - 24.0).max(180.0);
         self.hint = None;
         self.word_hint = None;
-        self.live_tip = Some(LiveTip { q, line: l, bottom: line.bottom, x, w, message, answer });
+        self.live_tip = Some(LiveTip { q, line: l, bottom: line.bottom, x, w, message, answer, explain: None });
         self.hint_open = Ease::at(0.0);
         self.hint_open.go(1.0, self.now, 0.32);
+    }
+
+    // ---- online explanations of a proven-wrong step ----
+    //
+    // Decoration only. These methods read checker output, hand one bounded
+    // request to the shell transport, and show the reply labelled as the
+    // model's words. Nothing here writes a line state, so no reply can
+    // change a verdict, rewrite a step or mark a question solved.
+
+    /// The provider settings core knows: address, model, and whether the
+    /// shell holds a key. Never the key itself.
+    pub fn explainer_settings(&self) -> &ExplainerSettings {
+        &self.explainer
+    }
+
+    /// The shell loads its saved provider settings at startup. Changing them
+    /// retires any reply still in flight for the old provider.
+    pub fn apply_explainer_settings(&mut self, settings: ExplainerSettings) {
+        self.explainer = settings;
+        self.explainer_gen += 1;
+        self.explain_cache.clear();
+        self.explain_endpoint = None;
+        self.explain_model = None;
+        self.explain_key.clear();
+        self.explainer_error.clear();
+        self.explainer_pending = None;
+        self.explainer_before = None;
+        self.dirty = true;
+    }
+
+    /// Turning online explaining off in fact: forget every cached answer
+    /// and retire any reply still in flight, so removing the key, changing
+    /// the destination or revoking consent leaves nothing behind to show.
+    fn revoke_explainer_cache(&mut self) {
+        self.explain_cache.clear();
+        self.explainer_gen += 1;
+        if let Some(tip) = &mut self.live_tip {
+            tip.explain = None;
+        }
+    }
+
+    /// The shell reports whether it durably took the last save: the settings
+    /// write persisted and the key operation landed. A failure keeps the
+    /// old settings and forgets cached answers; a removal confirmed here
+    /// turns online explaining off in fact as well as in the copy.
+    pub fn explainer_saved(&mut self, ok: bool) {
+        let Some(pending) = self.explainer_pending.take() else { return };
+        let before = self.explainer_before.take();
+        if ok {
+            match pending {
+                ExplainerPending::Stored => {
+                    self.explainer.key_saved = true;
+                    self.say("Explainer settings saved");
+                }
+                ExplainerPending::Removed => {
+                    self.explainer.key_saved = false;
+                    self.revoke_explainer_cache();
+                    self.say("Saved key removed");
+                }
+                ExplainerPending::SettingsOnly => self.say("Explainer settings saved"),
+            }
+        } else {
+            // Keep the old state: the address, model and saved-key flag the
+            // shell still holds are the ones restored here.
+            if let Some(before) = before {
+                self.explainer = before;
+            }
+            self.revoke_explainer_cache();
+            match pending {
+                ExplainerPending::Stored => self.say("Couldn't save the key securely"),
+                ExplainerPending::Removed => self.say("Couldn't remove the saved key"),
+                ExplainerPending::SettingsOnly => self.say("Couldn't save explainer settings"),
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// What the AI page shows for the address field.
+    pub(crate) fn explain_endpoint_word(&self) -> String {
+        match &self.explain_endpoint {
+            Some(text) => text.clone(),
+            None if self.explainer.base_url.is_empty() => "Not set".into(),
+            None => self.explainer.base_url.clone(),
+        }
+    }
+
+    /// What the AI page shows for the model field.
+    pub(crate) fn explain_model_word(&self) -> String {
+        match &self.explain_model {
+            Some(text) => text.clone(),
+            None if self.explainer.model.is_empty() => "Not set".into(),
+            None => self.explainer.model.clone(),
+        }
+    }
+
+    /// What the AI page shows for the key field. The key is never shown.
+    /// A key from the environment wins over a saved one, because the shell
+    /// resolves it first; it is never persisted or removed by a save.
+    pub(crate) fn explain_key_word(&self) -> String {
+        if !self.explain_key.is_empty() {
+            "Typed - not saved yet".into()
+        } else if self.explainer.key_from_environment {
+            "from environment".into()
+        } else if self.explainer.key_saved {
+            "Saved".into()
+        } else {
+            "Not saved".into()
+        }
+    }
+
+    /// Save the AI-page explainer fields. Validation failures stay on the
+    /// page; a valid save goes to the shell's secure store and never calls
+    /// the model. A new origin drops the old key, so a key is never silently
+    /// sent to a new destination.
+    pub(crate) fn save_explainer_settings(&mut self) {
+        let endpoint_raw = self
+            .explain_endpoint
+            .clone()
+            .unwrap_or_else(|| self.explainer.base_url.clone());
+        let model_raw = self.explain_model.clone().unwrap_or_else(|| self.explainer.model.clone());
+        let endpoint = match explainer::parse_endpoint(&endpoint_raw) {
+            Ok(endpoint) => endpoint,
+            Err(message) => {
+                self.explainer_error = message.clone();
+                self.say(&message);
+                return;
+            }
+        };
+        let model = match explainer::validate_model(&model_raw) {
+            Ok(model) => model,
+            Err(message) => {
+                self.explainer_error = message.clone();
+                self.say(&message);
+                return;
+            }
+        };
+        let new_key = if self.explain_key.trim().is_empty() {
+            None
+        } else {
+            match explainer::validate_key(&self.explain_key) {
+                Ok(key) => Some(key),
+                Err(message) => {
+                    self.explainer_error = message.clone();
+                    self.say(&message);
+                    return;
+                }
+            }
+        };
+        // A missing or unparseable old address has no origin to match, so
+        // it counts as changed: the saved key comes out on any change
+        // rather than being kept for an unknown destination. A key from
+        // the environment is never removed; it follows the configured
+        // address and is shown as such.
+        // Removal takes only the shell's saved key out of its store; a key
+        // from the environment is untouched by it and keeps following the
+        // configured address.
+        let origin_changed = self.explainer.origin() != Some(endpoint.origin());
+        let remove_key = origin_changed && self.explainer.key_saved;
+        // Keep the old settings until the shell confirms the new ones
+        // persisted, and forget cached answers when the destination (the
+        // full address or the model) actually changes.
+        let destination_changed = self.explainer.base_url.trim() != endpoint_raw.trim()
+            || self.explainer.model.trim() != model.as_str();
+        self.explainer_before = Some(self.explainer.clone());
+        if destination_changed || remove_key {
+            self.revoke_explainer_cache();
+        }
+        self.explainer.base_url = endpoint_raw.trim().to_string();
+        self.explainer.model = model;
+        self.explainer_pending = Some(if new_key.is_some() {
+            ExplainerPending::Stored
+        } else if remove_key {
+            ExplainerPending::Removed
+        } else {
+            ExplainerPending::SettingsOnly
+        });
+        self.explainer_gen += 1;
+        self.explain_endpoint = None;
+        self.explain_model = None;
+        self.explain_key.clear();
+        self.explainer_error.clear();
+        self.asks.push(Ask::ExplainerSave(ExplainerSave {
+            base_url: self.explainer.base_url.clone(),
+            model: self.explainer.model.clone(),
+            key: new_key,
+            remove_key,
+        }));
+        self.dirty = true;
+    }
+
+    pub(crate) fn remove_explainer_key(&mut self) {
+        // Revoke at the tap, not only when the shell confirms: cached
+        // answers go and any reply still in flight is retired, so nothing
+        // can land after the writer asked for the key to come out.
+        self.explainer_before = Some(self.explainer.clone());
+        self.explainer_pending = Some(ExplainerPending::Removed);
+        self.revoke_explainer_cache();
+        self.explain_key.clear();
+        self.asks.push(Ask::ExplainerSave(ExplainerSave {
+            base_url: self.explainer.base_url.clone(),
+            model: self.explainer.model.clone(),
+            key: None,
+            remove_key: true,
+        }));
+        self.dirty = true;
+    }
+
+    /// The sendable context for one line: only a step the checker proved
+    /// wrong, with the last checked step before it and the exact witness.
+    fn explain_context_for(&self, i: usize, q: usize, l: usize) -> Option<ExplainContext> {
+        let n = &self.notes[i];
+        let state = n.line_states.get(&q)?.get(l)?;
+        let LineState::Wrong { counterexample } = state else { return None };
+        let lane = explainer::lane_of(counterexample);
+        let texts = n.line_texts.get(&q)?;
+        let current = texts.get(l)?.clone();
+        if current.trim().is_empty() {
+            return None;
+        }
+        let mut previous = None;
+        for j in (0..l).rev() {
+            let checked = matches!(
+                n.line_states.get(&q).and_then(|s| s.get(j)),
+                Some(
+                    LineState::Premise
+                        | LineState::Proven
+                        | LineState::Recovered
+                        | LineState::Given
+                        | LineState::Limit { .. }
+                        | LineState::Derivative { .. }
+                        | LineState::Trig { .. }
+                        | LineState::Unit
+                        | LineState::Application
+                        | LineState::Integral { .. }
+                        | LineState::Definite
+                        | LineState::Improper { .. }
+                        | LineState::Area
+                        | LineState::Series { .. }
+                )
+            );
+            if checked {
+                previous = texts
+                    .get(j)
+                    .cloned()
+                    .filter(|text| !text.trim().is_empty());
+                break;
+            }
+        }
+        let witness = self.live_message(i, q, l).0;
+        Some(ExplainContext {
+            previous,
+            current,
+            witness,
+            lane,
+        })
+    }
+
+    /// Open the consent card: the full destination, the model and exactly
+    /// the text that would be sent. Nothing leaves the device from here.
+    fn open_explain_consent(&mut self) {
+        let Screen::Note(i) = self.screen else { return };
+        let Some(tip) = &self.live_tip else { return };
+        let (q, l) = (tip.q, tip.line);
+        let Some(ctx) = self.explain_context_for(i, q, l) else { return };
+        let fingerprint = explainer::fingerprint(&self.explainer, &ctx);
+        // A cache hit needs a key still present. The cache key binds the
+        // full destination, model, checker version and context, so a hit
+        // is only ever for the same destination the writer consented to
+        // send that exact text to; with no key there is no hit at all and
+        // the consent card (which then refuses to send) shows instead.
+        if self.explainer.has_key() {
+            if let Some(text) = self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)) {
+                let text = text.to_string();
+                if let Some(tip) = &mut self.live_tip {
+                    tip.explain = Some(ExplainUi::Done(text));
+                }
+                self.dirty = true;
+                return;
+            }
+        }
+        let explain = match explainer::build(&self.explainer, &ctx) {
+            Ok(built) => ExplainUi::Consent {
+                host: built.url.clone(),
+                model: self.explainer.model.trim().to_string(),
+                ctx,
+                preview: built.preview,
+                fingerprint,
+            },
+            Err(_) => ExplainUi::Failed(ExplainerError::NotSetUp),
+        };
+        if let Some(tip) = &mut self.live_tip {
+            tip.explain = Some(explain);
+        }
+        self.dirty = true;
+    }
+
+    /// Consent given. Queue exactly the shown request for the transport;
+    /// without a saved key nothing is sent at all.
+    fn send_explanation(&mut self) {
+        let Screen::Note(i) = self.screen else { return };
+        let consent = match &self.live_tip {
+            Some(tip) => tip.explain.clone(),
+            None => return,
+        };
+        let Some(ExplainUi::Consent {
+            ctx,
+            host,
+            fingerprint,
+            ..
+        }) = consent
+        else {
+            return;
+        };
+        let (q, l) = (self.live_tip.as_ref().unwrap().q, self.live_tip.as_ref().unwrap().line);
+        let refuse = |app: &mut App, explain: Option<ExplainUi>| {
+            if let Some(tip) = &mut app.live_tip {
+                tip.explain = explain;
+            }
+            app.dirty = true;
+        };
+        // Settings applied ahead of the shell's answer are not yet true: the
+        // key the shell holds may still belong to the old address. Nothing
+        // is sent until the save is confirmed or rolled back.
+        if self.explainer_pending.is_some() {
+            self.say("Wait for the explainer settings to save");
+            return refuse(self, None);
+        }
+        if !self.explainer.has_key() {
+            return refuse(self, Some(ExplainUi::Failed(ExplainerError::NoKey)));
+        }
+        let Some(now) = self.explain_context_for(i, q, l) else {
+            return refuse(self, None);
+        };
+        if explainer::fingerprint(&self.explainer, &now) != fingerprint {
+            return refuse(self, None);
+        }
+        let built = match explainer::build(&self.explainer, &ctx) {
+            Ok(built) => built,
+            Err(_) => return refuse(self, Some(ExplainUi::Failed(ExplainerError::NotSetUp))),
+        };
+        let cache_key = explainer::cache_key(&self.explainer, &ctx);
+        if let Some(text) = self.explain_cache.get(cache_key) {
+            let text = text.to_string();
+            return refuse(self, Some(ExplainUi::Done(text)));
+        }
+        let note = self.notes[i].id;
+        self.explain_serial += 1;
+        let id = self.explain_serial;
+        self.explain_flight = Some(ExplainFlight {
+            id,
+            note,
+            q,
+            line: l,
+            fingerprint,
+            cache_key,
+            generation: self.explainer_gen,
+            deadline: self.now + explainer::TIMEOUT_SECS as f64 + explainer::EXPIRY_SLACK_SECS,
+        });
+        self.explain_request = Some(ExplainerRequest {
+            id,
+            url: built.url,
+            body: built.body,
+            timeout_secs: explainer::TIMEOUT_SECS,
+        });
+        refuse(self, Some(ExplainUi::Waiting { host, fingerprint }));
+    }
+
+    fn cancel_explanation(&mut self) {
+        // Cancelling revokes the consent the card was asking for: cached
+        // answers go with it and any stale flight is retired.
+        let had_consent = matches!(
+            self.live_tip.as_ref().and_then(|t| t.explain.as_ref()),
+            Some(ExplainUi::Consent { .. })
+        );
+        if had_consent {
+            self.revoke_explainer_cache();
+        }
+        self.dirty = true;
+    }
+
+    /// A flight whose deadline has passed ends here, with the grey timeout
+    /// message, when the shell never answered. Runs from `frame`, which
+    /// `wake` schedules at the deadline, so the app still goes idle after.
+    fn expire_explain_flight(&mut self) {
+        let expired = matches!(&self.explain_flight, Some(f) if self.now >= f.deadline);
+        if !expired {
+            return;
+        }
+        let flight = self.explain_flight.take().expect("checked above");
+        if self.explain_request.as_ref().is_some_and(|r| r.id == flight.id) {
+            self.explain_request = None;
+        }
+        let waiting = matches!(
+            &self.live_tip,
+            Some(tip) if tip.q == flight.q && tip.line == flight.line
+                && matches!(&tip.explain, Some(ExplainUi::Waiting { fingerprint, .. }) if *fingerprint == flight.fingerprint)
+        );
+        if waiting {
+            if let Some(tip) = &mut self.live_tip {
+                tip.explain = Some(ExplainUi::Failed(ExplainerError::Timeout));
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Hand the queued request to the shell transport, like the reader pump.
+    /// A transport that cannot take it finishes the call as offline; the
+    /// local hint and verdict are untouched either way.
+    pub fn pump_explainer(&mut self, sink: &dyn ExplainerSink) {
+        let Some(request) = self.explain_request.take() else { return };
+        let id = request.id;
+        if !sink.send(request) {
+            self.finish_explainer(id, ExplainerReply::failed(explainer::Transport::Offline));
+        }
+    }
+
+    /// The shell brings a reply back. It is shown only while the note, line,
+    /// transcripts, verdict evidence and provider settings are still exactly
+    /// what was sent; anything else drops it silently. Returns whether the
+    /// reply was used. Verdicts never change here.
+    pub fn finish_explainer(&mut self, id: u64, reply: ExplainerReply) -> bool {
+        let flight = match &self.explain_flight {
+            Some(flight) if flight.id == id => self.explain_flight.take().expect("checked above"),
+            _ => return false,
+        };
+        let clear = |app: &mut App| {
+            if let Some(tip) = &mut app.live_tip {
+                tip.explain = None;
+            }
+            app.dirty = true;
+        };
+        if flight.generation != self.explainer_gen {
+            clear(self);
+            return false;
+        }
+        let waiting = matches!(
+            &self.live_tip,
+            Some(tip) if tip.q == flight.q && tip.line == flight.line
+                && matches!(&tip.explain, Some(ExplainUi::Waiting { fingerprint, .. }) if *fingerprint == flight.fingerprint)
+        );
+        if !waiting {
+            return false;
+        }
+        let Some(i) = self.notes.iter().position(|n| n.id == flight.note) else {
+            clear(self);
+            return false;
+        };
+        let Some(ctx) = self.explain_context_for(i, flight.q, flight.line) else {
+            clear(self);
+            return false;
+        };
+        if explainer::fingerprint(&self.explainer, &ctx) != flight.fingerprint {
+            clear(self);
+            return false;
+        }
+        if reply.transport == explainer::Transport::NoKey {
+            // The shell found no key: online explaining is off, cached
+            // answers included. The failure below still shows.
+            self.explain_cache.clear();
+            self.explainer.key_saved = false;
+        }
+        let explain = match explainer::parse_reply(&reply) {
+            Ok(text) => {
+                self.explain_cache.put(flight.cache_key, text.clone());
+                ExplainUi::Done(text)
+            }
+            Err(error) => ExplainUi::Failed(error),
+        };
+        if let Some(tip) = &mut self.live_tip {
+            tip.explain = Some(explain);
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// The model's shown words for the open tip, if any. Labelled in the
+    /// drawing as the model's text, separate from the exact witness.
+    pub fn shown_explanation(&self) -> Option<&str> {
+        match self.live_tip.as_ref().and_then(|t| t.explain.as_ref()) {
+            Some(ExplainUi::Done(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The consent card's destination and exact payload, if it is showing.
+    pub fn explain_consent(&self) -> Option<(&str, &str)> {
+        match self.live_tip.as_ref().and_then(|t| t.explain.as_ref()) {
+            Some(ExplainUi::Consent { host, preview, .. }) => Some((host, preview)),
+            _ => None,
+        }
+    }
+
+    /// The short failure message under a tip, when the last call failed.
+    pub fn shown_explanation_error(&self) -> Option<String> {
+        match self.live_tip.as_ref().and_then(|t| t.explain.as_ref()) {
+            Some(ExplainUi::Failed(error)) => Some(error.message()),
+            _ => None,
+        }
+    }
+
+    /// The last explainer settings mistake, shown on the AI page.
+    pub fn explainer_settings_error(&self) -> &str {
+        &self.explainer_error
+    }
+
+    /// Whether a call is waiting on the shell right now.
+    pub fn explain_waiting(&self) -> bool {
+        matches!(
+            self.live_tip.as_ref().and_then(|t| t.explain.as_ref()),
+            Some(ExplainUi::Waiting { .. })
+        )
     }
 
     /// What the writer should learn from one live line. The exact witness comes

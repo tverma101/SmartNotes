@@ -15,8 +15,10 @@ reader-fixture = []
 
 [target.'cfg(target_os = "android")'.dependencies]
 raw-window-handle = "0.6"
+jni = "0.21"
 app = { path = "../core", package = "smartnotes" }
 wgpu = { version = "31", default-features = false }
+serde_json = "1"
 
 [target.'cfg(not(target_os = "android"))'.dev-dependencies]
 app = { path = "../core", package = "smartnotes" }

@@ -1,6 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.tverma101.smartnotes" android:versionCode="2" android:versionName="0.2.0">
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Online explanations, only to the provider address the writer set. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <queries>
@@ -9,7 +11,9 @@
         </intent>
     </queries>
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x400003" android:required="true" />
+    <!-- No automatic backup: notes travel only in the backup the writer asks for, and the encrypted explainer key never travels at all. -->
     <application android:label="SmartNotes" android:icon="@mipmap/icon" android:extractNativeLibs="false"
+        android:allowBackup="false" android:networkSecurityConfig="@xml/network_security"
         android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
         <activity android:name=".Main" android:exported="true" android:launchMode="singleTask" android:windowSoftInputMode="adjustNothing"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode">
