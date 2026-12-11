@@ -300,7 +300,7 @@ impl App {
             }
             self.draw_question(id, q, &gap, chrome, paper, number);
         }
-        self.draw_placed(id, &gap, paper);
+        let word_hint_anchor = self.draw_placed(id, &gap, paper);
         let full_ink = self.ink_stale
             || self.hint.is_some()
             || self.focus_fade.moving(self.now)
@@ -323,7 +323,9 @@ impl App {
         if self.hint.is_some() {
             self.draw_hint(id, &gap);
         }
-        self.draw_word_hint();
+        if let Some(anchor) = word_hint_anchor {
+            self.draw_word_hint(anchor);
+        }
         self.draw_live_tip();
         self.draw_aid(id, chrome);
         self.draw_chrome(id, chrome);
@@ -334,7 +336,7 @@ impl App {
     }
 
     /// Pictures and text boxes.
-    fn draw_placed(&mut self, id: usize, gap: &Gap, paper: Rgba) {
+    fn draw_placed(&mut self, id: usize, gap: &Gap, paper: Rgba) -> Option<Rect> {
         let editing = match &self.typing {
             Some(t) => match t.field {
                 Field::Words(k, _) => Some(k),
@@ -343,6 +345,7 @@ impl App {
             None => None,
         };
         let mut marks = Vec::new();
+        let mut hint_anchor = None;
         let [vx, vy] = self.camera.to_world(0.0, 0.0);
         let view = rect(vx, vy, self.w / self.camera.zoom, self.h / self.camera.zoom).grow(160.0);
         for (k, i) in self.notes[id].items.iter().enumerate().filter(|(_, i)| i.alive) {
@@ -365,6 +368,12 @@ impl App {
                     let extent = b.union(&rect(b.x, b.y, b.w, runs.len() as f32 * size * LEAD));
                     if !extent.overlaps(&view) {
                         continue;
+                    }
+                    if let Some(hint) = self.word_hint.as_ref().filter(|h| h.item == k) {
+                        if let Some(last) = runs.iter().rposition(|run| run.para == hint.para) {
+                            let bottom = b.y + (last + 1) as f32 * size * LEAD;
+                            hint_anchor = Some(rect(b.x, bottom, b.w, 0.0));
+                        }
                     }
                     let l = &mut self.scene.mid;
                     if editing == Some(k) {
@@ -420,27 +429,32 @@ impl App {
                 self.hit(r, h);
             }
         }
+        hint_anchor
     }
 
     /// The card under a wrong typed paragraph. Only ever shows a proven
     /// repair or the checker's exact evidence for that line.
-    fn draw_word_hint(&mut self) {
+    fn draw_word_hint(&mut self, anchor: Rect) {
         let Some(h) = self.word_hint.clone() else { return };
         let k = self.hint_open.now(self.now);
         if k <= 0.0 {
             return;
         }
         let text = if self.shelf.prefs.answers { h.answer.as_deref().unwrap_or(&h.message) } else { h.message.as_str() };
-        let (x, y) = (h.x, h.bottom + 6.0);
-        let w = h.w.clamp(180.0, 520.0);
+        let y = anchor.y + 6.0;
+        let w = anchor.w.clamp(180.0, 520.0);
+        let x = anchor.x.clamp(20.0, PAGE_W - w - 20.0);
         let t = &mut self.scene.text;
+        let rows = t.wrap(Face::Regular, 21.0, text, w);
         let l = &mut self.scene.over;
         l.fill(rect(x, y + 4.0, w, 1.0), alpha(LINE, k));
-        let end = l.text(t, Face::Regular, 21.0, x, y + 40.0, alpha(PLUM, k), text);
-        let ix = end + 26.0;
-        let e = l.text(t, Face::Regular, 18.0, ix, y + 40.0, alpha(SOFT, k), "Ignore");
-        l.fill(rect(ix, y + 44.0, e - ix, 1.0), alpha(SOFT, k));
-        let r = rect(ix - 16.0, y + 12.0, e - ix + 32.0, 44.0);
+        for (i, row) in rows.iter().enumerate() {
+            l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(PLUM, k), row.trim_end());
+        }
+        let baseline = y + 40.0 + rows.len() as f32 * 27.0;
+        let e = l.text(t, Face::Regular, 18.0, x, baseline, alpha(SOFT, k), "Ignore");
+        l.fill(rect(x, baseline + 4.0, e - x, 1.0), alpha(SOFT, k));
+        let r = rect(x - 8.0, baseline - 20.0, e - x + 16.0, 40.0);
         let r = self.camera.to_screen(r);
         self.hit(r, Hit::Ignore);
     }

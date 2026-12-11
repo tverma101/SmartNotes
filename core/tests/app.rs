@@ -2465,6 +2465,46 @@ fn typed_wrong_calculus_claims_open_exact_evidence_without_a_prior_line() {
 }
 
 #[test]
+fn long_typed_evidence_keeps_ignore_reachable_near_the_page_edge() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(620.0, 240.0);
+    d.write("lim_{x->1} (x+1) = 3");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    d.press(Hit::Word(0, 0));
+    let [x, y] = d.find(Hit::Ignore);
+    assert!((0.0..1200.0).contains(&x) && (0.0..750.0).contains(&y), "Ignore at ({x}, {y})");
+    d.tap(x, y);
+    assert_eq!(d.app.shown_hint(), None);
+    assert_eq!(d.app.paragraph_state(0, 0), None);
+}
+
+#[test]
+fn typed_evidence_follows_a_lassoed_box() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("lim_{x->1} (x+1) = 3");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    d.press(Hit::Word(0, 0));
+    let [old_x, old_y] = d.find(Hit::Ignore);
+
+    let bounds = d.app.scene.camera.to_screen(d.app.note().unwrap().items[0].bounds);
+    let (x, y) = (bounds.x + bounds.w / 2.0, bounds.y + bounds.h / 2.0);
+    d.app.tool = Tool::Lasso;
+    d.path(Kind::Pen, &[[x - 50.0, y - 40.0], [x + 50.0, y - 40.0],
+        [x + 50.0, y + 40.0], [x - 50.0, y + 40.0], [x - 50.0, y - 39.0]]);
+    d.drag(Kind::Pen, [x, y], [x + 200.0, y + 120.0]);
+    d.wait(1.5);
+    let [new_x, new_y] = d.find(Hit::Ignore);
+    assert!(new_x > old_x + 100.0, "the card moved right with the note");
+    assert!((new_y - old_y - 120.0).abs() < 1.0, "the card moved down with the note");
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn typed_correct_and_unproved_calculus_claims_open_no_evidence_card() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;

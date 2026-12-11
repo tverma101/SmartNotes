@@ -22,7 +22,7 @@ use crate::math::{
 use crate::store::{self, Folder, Shelf, Sort, View};
 use crate::theme::*;
 use crate::tools::{Gap, Live, Selection};
-use crate::words::{self, LEAD};
+use crate::words;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -194,10 +194,6 @@ pub(crate) struct WordHint {
     pub answer: Option<String>,
     pub previous: Option<String>,
     pub evidence: Option<Counterexample>,
-    pub top: f32,
-    pub bottom: f32,
-    pub x: f32,
-    pub w: f32,
 }
 
 /// The contents of a typed card before its place on the page is known.
@@ -4756,15 +4752,11 @@ impl App {
     /// Opens a checker-backed hint on a typed paragraph.
     fn open_word_hint(&mut self, k: usize, para: usize) {
         let Screen::Note(i) = self.screen else { return };
-        let (card, top, bottom, x, w) = {
+        let card = {
             let item = &self.notes[i].items[k];
-            let Body::Words { text, size, look, ticks, .. } = &item.body else { return };
+            let Body::Words { text, .. } = &item.body else { return };
             let Some(card) = self.word_hint_content(text, para) else { return };
-            let runs = words::runs(&self.scene.text, text, *size, look, *ticks, item.bounds.w, false);
-            let (Some(first), Some(last)) = (runs.iter().position(|r| r.para == para), runs.iter().rposition(|r| r.para == para)) else { return };
-            let top = item.bounds.y + first as f32 * size * LEAD;
-            let bottom = item.bounds.y + (last + 1) as f32 * size * LEAD;
-            (card, top, bottom, item.bounds.x, item.bounds.w)
+            card
         };
         self.hint = None;
         self.live_tip = None;
@@ -4776,10 +4768,6 @@ impl App {
             answer: card.answer,
             previous: card.previous,
             evidence: card.evidence,
-            top,
-            bottom,
-            x,
-            w,
         });
         self.hint_open = Ease::at(0.0);
         self.hint_open.go(1.0, self.now, 0.32);
