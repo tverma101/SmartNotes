@@ -215,16 +215,43 @@ infinity, `DNE` or `does not exist`. Direct substitution, removable holes,
 poles, opposite one-sided behavior and limits at infinity are decided by exact
 rational polynomial arithmetic. The checker cancels every written factor of
 `x - a` from the numerator and denominator, so a pole's sign and order are
-exact; it never substitutes first or samples points. Limits are only claimed
-for rational functions, so radicals, logarithms, written exponents and all
-trigonometric forms other than the one documented below stay grey. Irrational
-approach points or values and malformed notation also stay grey.
+exact; it never substitutes first or samples points. Irrational
+approach points or values and malformed notation stay grey.
+
+At a finite approach point, a body built from rational expressions in `x`
+and one square root of a linear polynomial is also decided exactly. The
+checker rationalizes by the exact conjugate in `Q[x]` adjoined with that
+one square root, proves the radicand positive on the required side of a
+punctured neighborhood (a zero radicand value admits only the one-sided
+limit from the side where the linear radicand is positive), and requires
+every written denominator to be a nonzero function there, which its exact
+norm polynomial decides. For example `lim_{x->1} (sqrt(x)-1)/(x-1) = 1/2`
+and `lim_{x->0} x/(sqrt(x+4)-2) = 4` are green, and a wrong claim such as
+`lim_{x->1} (sqrt(x)-1)/(x-1) = 1/3` is red with the exact value `1/2`.
+A quadratic or nested radicand, two different radicands, a radicand that
+is not positive on the required side, a zero-function denominator, a
+radical limit at infinity, and a finite limit that is irrational in the
+square root of the radicand value all stay grey.
+
+A finite-point quotient `f/g` of forms the derivative lane differentiates
+exactly — rational, bounded `e` and `ln` forms, and bounded trigonometric
+or mixed forms — is decided by at most three exact L'Hôpital steps. Each
+step requires both parts to be defined at the point and to vanish there
+exactly, and requires the denominator derivative to have no zero in a
+punctured neighborhood, decided from its exact factored canonical form;
+the derivative quotient is then taken by the same exact lanes. For example
+`lim_{x->0} (e^x-1-x)/x^2 = 1/2` and `lim_{x->0} sin(2x)/x = 2` are green.
+A quotient that is not `0/0`, a denominator derivative that vanishes
+identically or cannot be proven nonzero near the point, a limit needing
+more than three steps, and an irrational derivative-quotient limit all
+stay grey, and no divergent value is ever manufactured from an unproven
+step.
 
 The documented special limit is `lim_{x->0} sin(x)/x = 1`, with its exact
 preconditions: the approach point is 0, the body is exactly `sin(x)/x` or
 `sin x/x`, and the angle is in radians, the only angle unit this checker
-admits. Any other trigonometric special limit, including `sin(2x)/x`, is
-refused rather than inferred.
+admits. Other trigonometric quotients are decided only through the
+bounded L'Hôpital steps above, never inferred.
 
 A correct limit reports whether the written expression is defined at a finite
 approach point. Thus `lim_{x->1} (x^2-1)/(x-1) = 2` is green with the note that
@@ -1047,7 +1074,11 @@ exponent may be parenthesized (`m^(2)`), as transcripts spell it.
 | `2x+6=14`, then `sin(x)=0` | Grey: unsupported |
 | `lim_{x->1} (x^2-1)/(x-1) = 2` | Green, with `x = 1` named as a hole |
 | `lim_{x->1} (x^2-1)/(x-1) = 3` | Red: the limit is `2`, not `3` |
-| `lim_{x->0} sin(2x)/x = 2` | Grey: outside the documented special limit |
+| `lim_{x->0} sin(2x)/x = 2` | Green, by one bounded L'Hôpital step |
+| `lim_{x->1} (sqrt(x)-1)/(x-1) = 1/2` | Green, by exact rationalization |
+| `lim_{x->1} (sqrt(x)-1)/(x-1) = 1/3` | Red: the limit is `1/2`, not `1/3` |
+| `lim_{x->0} (e^x-1-x)/x^2 = 1/2` | Green, by two bounded L'Hôpital steps |
+| `lim_{x->1} sqrt(x^2+1) = 1` | Grey: a quadratic radicand is outside the radical lane |
 | `sin(pi/6) = 1/2` | Green, exact rational value |
 | `sin(pi/4) = 0.707` | Grey: no exact equality with an irrational value |
 | `sin(x)^2 + cos(x)^2 = 1` | Green, proven symbolically |

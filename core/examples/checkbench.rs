@@ -142,6 +142,18 @@ fn corpus() -> Vec<Case> {
     ] {
         v.push(single("limit", line));
     }
+    // Radical and bounded L'Hopital limits: proven, planted-wrong, grey.
+    for line in [
+        "lim_{x->1} (sqrt(x)-1)/(x-1) = 1/2", "lim_{x->0} x/(sqrt(x+4)-2) = 4",
+        "lim_{x->1} sqrt(x) = 1", "lim_{x->1+} 1/(sqrt(x)-1) = inf",
+        "lim_{x->0} (e^x-1)/x = 1", "lim_{x->0} (e^x-1-x)/x^2 = 1/2",
+        "lim_{x->0} sin(2x)/x = 2", "lim_{x->0} ln(1+x)/x = 1",
+        "lim_{x->1} (sqrt(x)-1)/(x-1) = 1/3", "lim_{x->0} (e^x-1-x)/x^2 = 1",
+        "lim_{x->1} sqrt(x^2+1) = 1", "lim_{x->0} sqrt(x) = 0",
+        "lim_{x->0} (e^x+1)/x = 0",
+    ] {
+        v.push(single("limit", line));
+    }
     for line in [
         "d/dx (x^2+1) = 2x", "d/dx(x^3) = 3x^2", "d/dx (sin(x)) = cos(x)",
         "d/dx (cos(x)) = -sin(x)", "d/dx ((x^2+1)/(x-1)) = (x^2-2x-1)/(x-1)^2",

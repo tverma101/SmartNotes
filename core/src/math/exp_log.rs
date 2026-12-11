@@ -554,7 +554,7 @@ impl Term {
 
 /// A sum of exact terms and the only symbolic object the lane compares.
 #[derive(Clone, Debug, Default)]
-struct Symbolic {
+pub(super) struct Symbolic {
     terms: Vec<Term>,
 }
 
@@ -1257,6 +1257,79 @@ fn symbolic_from_expr(expr: &Expr) -> Result<Symbolic, StepError> {
             Err(StepError::UnsupportedDerivative)
         }
     }
+}
+
+/// The canonical symbolic form of one written expression, for the limit
+/// lane's bounded L'Hôpital path. The caller proves its own preconditions;
+/// this is only the conversion the derivative lane already accepts.
+pub(super) fn symbolic_form(expr: &Expr) -> Result<Symbolic, StepError> {
+    symbolic_from_expr(expr)
+}
+
+/// The exact symbolic derivative, for the limit lane.
+pub(super) fn symbolic_derivative(form: &Symbolic) -> Result<Symbolic, StepError> {
+    form.derivative()
+}
+
+/// The exact rational value at `at`, when every term is defined there,
+/// including the exclusion polynomials its written divisions introduced.
+pub(super) fn symbolic_eval_defined(form: &Symbolic, at: Rational) -> Option<Rational> {
+    for term in &form.terms {
+        for exclusion in &term.coeff.exclusions {
+            if exclusion.evaluate(at).is_none_or(|v| v.is_zero()) {
+                return None;
+            }
+        }
+    }
+    form.eval(at)
+}
+
+/// Whether the canonical form is the zero sum.
+pub(super) fn symbolic_is_zero(form: &Symbolic) -> bool {
+    form.terms.is_empty()
+}
+
+/// The rational function the form denotes, when no exponential or
+/// logarithmic factor remains in any term.
+pub(super) fn symbolic_as_rational(form: &Symbolic) -> Option<RationalFunction> {
+    let mut out = RationalFunction::constant(Rational::ZERO);
+    for term in &form.terms {
+        if term.exp.is_some() || !term.logs.is_empty() {
+            return None;
+        }
+        out = out.add(&term.coeff, false).ok()?;
+    }
+    Some(out)
+}
+
+/// Whether the written expression is defined at `at`: every written
+/// denominator and implied nonzero factor is nonzero there, and every
+/// logarithmic argument is positive there. This is the written domain the
+/// derivative lane audits, read at one exact point.
+pub(super) fn exp_written_defined_at(expr: &Expr, at: Rational) -> bool {
+    let Ok(spec) = domain_spec(expr) else {
+        return false;
+    };
+    for poly in spec.divisions.iter().chain(&spec.implied_nonzero) {
+        if poly.evaluate(at).is_none_or(|v| v.is_zero()) {
+            return false;
+        }
+    }
+    for function in &spec.positive {
+        let Some(numerator) = function.numerator.evaluate(at) else {
+            return false;
+        };
+        let Some(denominator) = function.denominator.evaluate(at) else {
+            return false;
+        };
+        if numerator.is_zero()
+            || denominator.is_zero()
+            || (numerator.numer() > 0) != (denominator.numer() > 0)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// The written domain constraints: polynomial denominators that must be

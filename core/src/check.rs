@@ -773,6 +773,30 @@ mod tests {
                 LineState::Proven,
             ]
         );
+        // Radical and bounded L'Hopital limits take the same derivation
+        // path, with the same wrong-claim evidence and no chain context.
+        assert_eq!(
+            check(&["lim_{x->1} (sqrt(x)-1)/(x-1) = 1/2"]).lines,
+            vec![LineState::Limit {
+                value: LimitValue::Finite(Rational::new(1, 2).unwrap()),
+                continuity: Continuity::NotContinuousAt(Rational::from_int(1)),
+            }]
+        );
+        assert_eq!(
+            check(&["lim_{x->0} (e^x-1-x)/x^2 = 1/2"]).lines,
+            vec![LineState::Limit {
+                value: LimitValue::Finite(Rational::new(1, 2).unwrap()),
+                continuity: Continuity::NotContinuousAt(Rational::ZERO),
+            }]
+        );
+        assert!(matches!(
+            check(&["lim_{x->0} (e^x-1-x)/x^2 = 1"]).lines.as_slice(),
+            [LineState::Wrong { .. }]
+        ));
+        assert!(matches!(
+            check(&["lim_{x->1} sqrt(x^2+1) = 1"]).lines.as_slice(),
+            [LineState::Unsupported(_)]
+        ));
     }
 
     #[test]
