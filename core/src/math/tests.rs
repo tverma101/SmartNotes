@@ -1520,6 +1520,113 @@ fn mixed_trig_derivatives_follow_exact_product_and_quotient_rules() {
 }
 
 #[test]
+fn mixed_trig_at_the_depth_cap_runs_on_a_1_mib_stack() {
+    // The shared parser budget is 128 constructors on the longest
+    // root-to-leaf path (CHK-41). A flat sum of 127 `asin(x)` terms reaches
+    // that cap through the argument leaf, and 126 flat product terms reach
+    // it the same way. Every claim below runs on a 1 MiB thread:
+    // overflowing it aborts the process, so completion is the stack proof
+    // and the assertions pin the verdict or grey each path answers there.
+    fn on_small_stack<F: FnOnce() + Send + 'static>(run: F) {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(run)
+            .expect("spawn 1 MiB test thread")
+            .join()
+            .expect("1 MiB test thread panicked");
+    }
+    let asin_sum = format!("asin(x){}", "+asin(x)".repeat(126));
+    let product_sum = format!("x*sin(x){}", "+x*sin(x)".repeat(125));
+    let mixed_atoms = (0..127)
+        .map(|i| ["asin(x)", "atan(x)", "acos(x)"][i % 3])
+        .collect::<Vec<_>>()
+        .join("+");
+    let mixed_products = (0..126)
+        .map(|i| ["x*sin(x)", "x*acos(x)"][i % 2])
+        .collect::<Vec<_>>()
+        .join("+");
+
+    let line = format!("d/dx ({asin_sum}) = 127/sqrt(1-x^2)");
+    on_small_stack(move || {
+        assert!(
+            matches!(derivative_claim(&line), Ok(DerivativeCheck::Right { .. })),
+            "{line}"
+        );
+    });
+    let line = format!("d/dx ({product_sum}) = 126*sin(x)+126*x*cos(x)");
+    on_small_stack(move || {
+        assert!(
+            matches!(derivative_claim(&line), Ok(DerivativeCheck::Right { .. })),
+            "{line}"
+        );
+    });
+    let line = format!("d/dx ({asin_sum}) = 0");
+    on_small_stack(move || {
+        assert!(
+            matches!(derivative_claim(&line), Ok(DerivativeCheck::Wrong { .. })),
+            "{line}"
+        );
+    });
+    let line = format!("d/dx ({mixed_atoms}) = 0");
+    on_small_stack(move || {
+        assert!(derivative_claim(&line).is_err(), "{line}");
+    });
+    let line = format!("d/dx ({mixed_products}) = 0");
+    on_small_stack(move || {
+        assert!(derivative_claim(&line).is_err(), "{line}");
+    });
+
+    let line = format!("int {asin_sum} dx = 127*(x*asin(x)+sqrt(1-x^2))");
+    on_small_stack(move || {
+        assert!(
+            matches!(
+                integral_claim(&line),
+                Ok(IntegralCheck::Antiderivative { family: false, .. })
+            ),
+            "{line}"
+        );
+    });
+    let line = format!("int {product_sum} dx = 126*(sin(x)-x*cos(x))");
+    on_small_stack(move || {
+        assert!(
+            matches!(
+                integral_claim(&line),
+                Ok(IntegralCheck::Antiderivative { family: false, .. })
+            ),
+            "{line}"
+        );
+    });
+    let line = format!("int {asin_sum} dx = 0");
+    on_small_stack(move || {
+        assert!(integral_claim(&line).is_err(), "{line}");
+    });
+    let line = format!("int_0^1 {asin_sum} dx = 0");
+    on_small_stack(move || {
+        assert!(integral_claim(&line).is_err(), "{line}");
+    });
+    let line = format!("int_0^1 {mixed_products} dx = 0");
+    on_small_stack(move || {
+        assert!(integral_claim(&line).is_err(), "{line}");
+    });
+    let line = format!("int_0^inf {asin_sum} dx = 0");
+    on_small_stack(move || {
+        assert!(improper_claim(&line).is_err(), "{line}");
+    });
+    let line = format!("int_0^inf {mixed_products} dx = 0");
+    on_small_stack(move || {
+        assert!(improper_claim(&line).is_err(), "{line}");
+    });
+    let line = format!("area under {asin_sum} from 0 to 1 = 0");
+    on_small_stack(move || {
+        assert!(integral_claim(&line).is_err(), "{line}");
+    });
+    let line = format!("area under {mixed_products} from 0 to 1 = 0");
+    on_small_stack(move || {
+        assert!(integral_claim(&line).is_err(), "{line}");
+    });
+}
+
+#[test]
 fn wrong_mixed_trig_derivatives_report_exact_evidence_or_stay_grey() {
     match derivative_claim("d/dx (x*sin(x)) = cos(x)") {
         Ok(DerivativeCheck::Wrong {
