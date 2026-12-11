@@ -116,7 +116,7 @@ later stages (the derivative above).
 
 The grouped-line rasterizer (`core/src/line_input.rs`) drew each
 stroke segment by scanning only the pixel box around the segment's
-smaller endpoint. Dense pen strokes (many sampled points) hid the
+(min-x, min-y) corner. Dense pen strokes (many sampled points) hid the
 fault, but a sparse long segment — a fraction bar sampled as two
 points, a fast stroke, a drawn integral or root polyline — rendered
 as disconnected endpoint discs. On this diagnostic every stacked

@@ -128,8 +128,8 @@ fn segment(pixels: &mut [u8], a: ([f32; 2], f32), b: ([f32; 2], f32)) {
     let (p, q, r) = (a.0, b.0, a.1.max(b.1));
     let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
     let length = (dx * dx + dy * dy).max(1e-6);
-    // The scan box must cover both endpoints inflated by the radius. Using
-    // only the smaller endpoint would clip a long sparse segment (a
+    // The scan box must cover both endpoints inflated by the radius. Scanning
+    // only around the (min-x, min-y) corner would clip a long sparse segment (a
     // fraction bar drawn as two points, a fast stroke) to discs at its
     // ends, which is exactly how a bar could vanish and misread.
     let x0 = span_lo(p[0].min(q[0]), r, WIDTH);
