@@ -2791,6 +2791,36 @@ fn screen(d: &Desk, x: f32, y: f32) -> [f32; 2] {
     [x * c.zoom + c.x, y * c.zoom + c.y]
 }
 
+/// Two fingers from `a` to `a2` and `b` to `b2`, in `steps` moves each.
+/// `pause` waits between moves: none is a flick, a breath is a slow drag.
+fn pinch(d: &mut Desk, a: [f32; 2], a2: [f32; 2], b: [f32; 2], b2: [f32; 2], steps: usize, pause: f64) {
+    d.send(1, Kind::Finger, Phase::Down, a[0], a[1]);
+    d.send(2, Kind::Finger, Phase::Down, b[0], b[1]);
+    for k in 1..=steps {
+        let t = k as f32 / steps as f32;
+        d.send(1, Kind::Finger, Phase::Move, a[0] + (a2[0] - a[0]) * t, a[1] + (a2[1] - a[1]) * t);
+        d.send(2, Kind::Finger, Phase::Move, b[0] + (b2[0] - b[0]) * t, b[1] + (b2[1] - b[1]) * t);
+        if pause > 0.0 {
+            d.wait(pause);
+        }
+    }
+    d.send(1, Kind::Finger, Phase::Up, a2[0], a2[1]);
+    d.send(2, Kind::Finger, Phase::Up, b2[0], b2[1]);
+    d.app.frame(d.t);
+}
+
+/// A three-question sheet laid out with room, like the grow-handle tests.
+fn roomy_sheet() -> smartnotes::store::Bitmap {
+    smartnotes::print::page(
+        &[
+            smartnotes::print::print(65., 200., 24., "1. Solve x + 2 = 3"),
+            smartnotes::print::print(65., 600., 24., "2. Solve x + 1 = 5"),
+            smartnotes::print::print(65., 1000., 24., "3. Solve x - 2 = 6"),
+        ],
+        &[],
+    )
+}
+
 #[test]
 fn the_finder_boxes_each_printed_question() {
     use smartnotes::demo::{built_in, BUILT_IN};
@@ -3467,6 +3497,836 @@ fn dragging_the_grow_handle_opens_room() {
         assert_eq!(n.questions[q2].frame.y, f2y, "no room opened below");
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn spreading_fingers_astride_a_worksheet_edge_opens_room_under_it() {
+    let dir = folder("pinch-open");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = roomy_sheet();
+    let mut d = import_generated(&dir, 1000, &sheet, true);
+    let notes = d.app.note().unwrap().clone();
+    let alive: Vec<usize> = notes.alive().collect();
+    let (f1, f2) = (notes.questions[alive[0]].frame, notes.questions[alive[1]].frame);
+    // Pan the first box's bottom edge to mid-screen (it starts under the
+    // top bar at fit zoom), slowly, so the fingers land clear of chrome.
+    let edge = screen(&d, f1.x + 200.0, f1.bottom());
+    let dy = 375.0 - edge[1];
+    if dy.abs() > 1.0 {
+        d.send(1, Kind::Finger, Phase::Down, 600.0, 375.0);
+        for k in 1..=10 {
+            let t = k as f32 / 10.0;
+            d.send(1, Kind::Finger, Phase::Move, 600.0, 375.0 + dy * t);
+            d.wait(0.03);
+        }
+        d.wait(0.2);
+        d.send(1, Kind::Finger, Phase::Up, 600.0, 375.0 + dy);
+        d.wait(0.5);
+    }
+    // Ink under the second question, to see it carried down untouched.
+    let a0 = screen(&d, f2.x + 80.0, f2.y + 90.0);
+    let a1 = screen(&d, f2.x + 260.0, f2.y + 110.0);
+    d.send(9, Kind::Pen, Phase::Down, a0[0], a0[1]);
+    d.send(9, Kind::Pen, Phase::Move, a0[0], a0[1]);
+    d.send(9, Kind::Pen, Phase::Move, a1[0], a1[1]);
+    d.send(9, Kind::Pen, Phase::Up, a1[0], a1[1]);
+    d.app.frame(d.t);
+    let frames = |d: &Desk| d.app.note().unwrap().questions.iter().map(|q| (q.frame.x, q.frame.y, q.frame.w, q.frame.h)).collect::<Vec<_>>();
+    let before = frames(&d);
+    let ink_before = d.app.note().unwrap().items[0].bounds;
+    assert!(ink_before.w > 0.0 && ink_before.h > 0.0, "the pen wrote");
+    let kept = format!("{:?}", d.app.note().unwrap().keep());
+    let pages_before: Vec<Option<u64>> = d.app.note().unwrap().pages.iter().map(|p| p.back).collect();
+    let z = d.app.scene.camera.zoom;
+    assert!(z > 0.0);
+    // Fingers are palms while the pen is fresh: let that moment pass.
+    d.wait(0.8);
+    // One finger in the first question, one below its bottom edge.
+    let a = screen(&d, f1.x + 200.0, f1.bottom() - 40.0);
+    let b = screen(&d, f1.x + 200.0, f1.bottom() + 40.0);
+    let (a2, b2) = ([a[0], a[1] - 30.0], [b[0], b[1] + 130.0]);
+    d.send(1, Kind::Finger, Phase::Down, a[0], a[1]);
+    d.send(2, Kind::Finger, Phase::Down, b[0], b[1]);
+    for k in 1..=3 {
+        let t = k as f32 / 3.0;
+        d.send(1, Kind::Finger, Phase::Move, a[0], a[1] - 30.0 * t);
+        d.send(2, Kind::Finger, Phase::Move, b[0], b[1] + 130.0 * t);
+    }
+    // Mid-spread the page itself is untouched: only a preview is shown.
+    assert_eq!(format!("{:?}", d.app.note().unwrap().keep()), kept, "nothing opens while the fingers spread");
+    assert_eq!(d.app.scene.camera.zoom, z, "a claimed spread does not zoom");
+    d.send(1, Kind::Finger, Phase::Up, a2[0], a2[1]);
+    d.send(2, Kind::Finger, Phase::Up, b2[0], b2[1]);
+    d.app.frame(d.t);
+    let extra = 160.0 / z;
+    let grown = frames(&d);
+    let g1 = d.app.note().unwrap().questions[alive[0]].frame;
+    let g2 = d.app.note().unwrap().questions[alive[1]].frame;
+    assert!((g1.y - f1.y).abs() < 0.01 && (g1.x - f1.x).abs() < 0.01 && (g1.w - f1.w).abs() < 0.01, "above the cut stays put");
+    assert!((g1.h - f1.h - extra).abs() < 2.0, "the first box opened by the spread: {} vs {}", g1.h - f1.h, extra);
+    assert!((g2.y - f2.y - extra).abs() < 2.0 && (g2.x - f2.x).abs() < 0.01 && (g2.h - f2.h).abs() < 0.01, "below the cut moves by the spread");
+    let ink = d.app.note().unwrap().items[0].bounds;
+    assert!((ink.y - ink_before.y - extra).abs() < 2.0 && (ink.x - ink_before.x).abs() < 0.01, "ink below the cut rides down");
+    let pages_after: Vec<Option<u64>> = d.app.note().unwrap().pages.iter().map(|p| p.back).collect();
+    assert_ne!(pages_after[0], Some(1000), "the printed page was split at the cut");
+    let joined: Vec<u32> = d.app.note().unwrap().pages.iter().filter_map(|p| p.back).flat_map(|id| print_rows(&smartnotes::store::picture(&dir, id).unwrap())).collect();
+    assert_eq!(joined, print_rows(&sheet), "no print lost or doubled");
+    d.wait(1.5);
+    assert!(d.app.wake().is_none(), "settled idle after opening");
+    // Persistence: the opened room is still there after a reopen.
+    d.app.save();
+    let again = App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(again.notes.iter().any(|n| n.questions.iter().map(|q| (q.frame.x, q.frame.y, q.frame.w, q.frame.h)).collect::<Vec<_>>() == grown), "opened room reopens");
+    // One undo step takes the whole opening back; redo puts it again.
+    d.app.undo();
+    assert_eq!(frames(&d), before, "one undo closes the opening exactly");
+    assert_eq!(d.app.note().unwrap().pages.iter().map(|p| p.back).collect::<Vec<_>>(), pages_before);
+    d.app.redo();
+    assert_eq!(frames(&d), grown, "redo reopens exactly");
+    assert_eq!(d.app.note().unwrap().pages.iter().map(|p| p.back).collect::<Vec<_>>(), pages_after);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A roomy worksheet for the pinch tests: the desk, the first two boxes
+/// as (x, y, w, h), the alive question indexes, and its directory.
+type PinchSheet = (Desk, [(f32, f32, f32, f32); 2], Vec<usize>, std::path::PathBuf);
+
+fn pinch_sheet(name: &str) -> PinchSheet {
+    let dir = folder(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = roomy_sheet();
+    let mut d = import_generated(&dir, 1000, &sheet, true);
+    let notes = d.app.note().unwrap().clone();
+    let alive: Vec<usize> = notes.alive().collect();
+    let frames = [alive[0], alive[1]].map(|q| {
+        let f = notes.questions[q].frame;
+        (f.x, f.y, f.w, f.h)
+    });
+    // Pan the first box's bottom edge to mid-screen (it starts under the
+    // top bar at fit zoom), slowly, so the fingers land clear of chrome.
+    let edge = screen(&d, frames[0].0 + 200.0, frames[0].1 + frames[0].3);
+    let dy = 375.0 - edge[1];
+    if dy.abs() > 1.0 {
+        d.send(1, Kind::Finger, Phase::Down, 600.0, 375.0);
+        for k in 1..=10 {
+            let t = k as f32 / 10.0;
+            d.send(1, Kind::Finger, Phase::Move, 600.0, 375.0 + dy * t);
+            d.wait(0.03);
+        }
+        d.wait(0.2);
+        d.send(1, Kind::Finger, Phase::Up, 600.0, 375.0 + dy);
+        d.wait(0.5);
+    }
+    (d, frames, alive, dir)
+}
+
+fn frame_tuples(d: &Desk) -> Vec<(f32, f32, f32, f32)> {
+    d.app.note().unwrap().questions.iter().map(|q| (q.frame.x, q.frame.y, q.frame.w, q.frame.h)).collect()
+}
+
+#[test]
+fn pinch_in_and_sideways_spreads_still_zoom_over_a_worksheet_edge() {
+    let (mut d, [f1, _], _, dir) = pinch_sheet("pinch-zoom");
+    let before = frame_tuples(&d);
+    let z0 = d.app.scene.camera.zoom;
+    let a = screen(&d, f1.0 + 200.0, f1.1 + f1.3 - 40.0);
+    let b = screen(&d, f1.0 + 200.0, f1.1 + f1.3 + 40.0);
+    // Fingers closing, astride the edge: zoom out, and no room opened.
+    pinch(&mut d, a, [a[0], a[1] + 15.0], b, [b[0], b[1] - 15.0], 4, 0.0);
+    assert!(d.app.scene.camera.zoom < z0 * 0.75, "pinching shut zooms out");
+    assert_eq!(frame_tuples(&d), before, "pinching shut opens nothing");
+    // Fingers parting sideways across the edge: zoom in, no room opened.
+    let zm = d.app.scene.camera.zoom;
+    let a = screen(&d, f1.0 + 200.0, f1.1 + f1.3 - 40.0);
+    let b = screen(&d, f1.0 + 200.0, f1.1 + f1.3 + 40.0);
+    pinch(&mut d, a, [a[0] - 80.0, a[1]], b, [b[0] + 80.0, b[1]], 4, 0.0);
+    assert!(d.app.scene.camera.zoom > zm * 1.5, "a sideways spread zooms");
+    assert_eq!(frame_tuples(&d), before, "a sideways spread opens nothing");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_vertical_spread_inside_a_question_still_zooms() {
+    let (mut d, [f1, _], _, dir) = pinch_sheet("pinch-inside");
+    let before = frame_tuples(&d);
+    let z0 = d.app.scene.camera.zoom;
+    // Both fingers well inside the first box: ordinary zoom.
+    let a = screen(&d, f1.0 + 200.0, f1.1 + f1.3 - 160.0);
+    let b = screen(&d, f1.0 + 200.0, f1.1 + f1.3 - 40.0);
+    pinch(&mut d, a, [a[0], a[1] - 60.0], b, [b[0], b[1] + 60.0], 6, 0.0);
+    assert!(d.app.scene.camera.zoom > z0 * 1.3, "the spread zooms");
+    assert_eq!(frame_tuples(&d), before, "and opens no room");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn pinching_in_reading_mode_still_zooms() {
+    let (mut d, [f1, _], _, dir) = pinch_sheet("pinch-reading");
+    d.app.tap(Hit::ReadMode);
+    assert!(d.app.reading);
+    let before = frame_tuples(&d);
+    let z0 = d.app.scene.camera.zoom;
+    let a = screen(&d, f1.0 + 200.0, f1.1 + f1.3 - 40.0);
+    let b = screen(&d, f1.0 + 200.0, f1.1 + f1.3 + 40.0);
+    pinch(&mut d, a, [a[0], a[1] - 40.0], b, [b[0], b[1] + 80.0], 6, 0.0);
+    assert!(d.app.scene.camera.zoom > z0 * 1.2, "reading zooms as before");
+    assert_eq!(frame_tuples(&d), before, "reading opens no room");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_slow_small_spread_snaps_back_without_a_step() {
+    let (mut d, [f1, _], _, dir) = pinch_sheet("pinch-small");
+    let before = frame_tuples(&d);
+    let pages: Vec<Option<u64>> = d.app.note().unwrap().pages.iter().map(|p| p.back).collect();
+    let steps = d.app.note().unwrap().done.len();
+    let z0 = d.app.scene.camera.zoom;
+    let a = screen(&d, f1.0 + 200.0, f1.1 + f1.3 - 40.0);
+    let b = screen(&d, f1.0 + 200.0, f1.1 + f1.3 + 40.0);
+    // A gentle spread, well short of half of one Add-room step.
+    pinch(&mut d, a, [a[0], a[1] - 48.0], b, [b[0], b[1] + 32.0], 16, 0.08);
+    assert_eq!(frame_tuples(&d), before, "the small spread folds shut");
+    assert_eq!(d.app.note().unwrap().pages.iter().map(|p| p.back).collect::<Vec<_>>(), pages);
+    assert_eq!(d.app.note().unwrap().done.len(), steps, "no undo step was spent");
+    assert_eq!(d.app.scene.camera.zoom, z0, "a claimed spread does not zoom");
+    d.wait(1.0);
+    assert!(d.app.wake().is_none(), "settled idle after folding shut");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_fast_flick_opens_room_below_a_question() {
+    let (mut d, [f1, _], alive, dir) = pinch_sheet("pinch-flick");
+    let before = frame_tuples(&d);
+    let z = d.app.scene.camera.zoom;
+    let a = screen(&d, f1.0 + 200.0, f1.1 + f1.3 - 40.0);
+    let b = screen(&d, f1.0 + 200.0, f1.1 + f1.3 + 40.0);
+    // Less than half of one Add-room step, but thrown open fast.
+    pinch(&mut d, a, [a[0], a[1] - 25.0], b, [b[0], b[1] + 50.0], 5, 0.0);
+    let extra = 75.0 / z;
+    let g1 = d.app.note().unwrap().questions[alive[0]].frame;
+    assert!((g1.h - f1.3 - extra).abs() < 3.0, "the flick opened {} of space: {} vs {}", extra, g1.h - f1.3, extra);
+    d.app.undo();
+    assert_eq!(frame_tuples(&d), before, "one undo puts the flicked room back");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn cancelling_a_claimed_pinch_opens_nothing() {
+    let (mut d, [f1, _], _, dir) = pinch_sheet("pinch-cancel");
+    let before = frame_tuples(&d);
+    let steps = d.app.note().unwrap().done.len();
+    let z0 = d.app.scene.camera.zoom;
+    let a = screen(&d, f1.0 + 200.0, f1.1 + f1.3 - 40.0);
+    let b = screen(&d, f1.0 + 200.0, f1.1 + f1.3 + 40.0);
+    d.send(1, Kind::Finger, Phase::Down, a[0], a[1]);
+    d.send(2, Kind::Finger, Phase::Down, b[0], b[1]);
+    for k in 1..=3 {
+        let t = k as f32 / 3.0;
+        d.send(1, Kind::Finger, Phase::Move, a[0], a[1] - 20.0 * t);
+        d.send(2, Kind::Finger, Phase::Move, b[0], b[1] + 40.0 * t);
+    }
+    d.send(1, Kind::Finger, Phase::Cancel, a[0], a[1] - 20.0);
+    d.send(2, Kind::Finger, Phase::Up, b[0], b[1] + 40.0);
+    d.app.frame(d.t);
+    assert_eq!(frame_tuples(&d), before, "a cancelled spread opens nothing");
+    assert_eq!(d.app.note().unwrap().done.len(), steps);
+    assert_eq!(d.app.scene.camera.zoom, z0);
+    d.wait(1.0);
+    assert!(d.app.wake().is_none(), "settled idle after cancelling");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_third_finger_lets_the_opening_go_and_keeps_the_zoom() {
+    let (mut d, [f1, _], _, dir) = pinch_sheet("pinch-third");
+    let before = frame_tuples(&d);
+    let steps = d.app.note().unwrap().done.len();
+    let z0 = d.app.scene.camera.zoom;
+    let a = screen(&d, f1.0 + 200.0, f1.1 + f1.3 - 40.0);
+    let b = screen(&d, f1.0 + 200.0, f1.1 + f1.3 + 40.0);
+    d.send(1, Kind::Finger, Phase::Down, a[0], a[1]);
+    d.send(2, Kind::Finger, Phase::Down, b[0], b[1]);
+    for k in 1..=3 {
+        let t = k as f32 / 3.0;
+        d.send(1, Kind::Finger, Phase::Move, a[0], a[1] - 20.0 * t);
+        d.send(2, Kind::Finger, Phase::Move, b[0], b[1] + 40.0 * t);
+    }
+    let c = screen(&d, f1.0 + 400.0, f1.1 + 10.0);
+    d.send(3, Kind::Finger, Phase::Down, c[0], c[1]);
+    d.send(1, Kind::Finger, Phase::Move, a[0], a[1] - 50.0);
+    d.send(2, Kind::Finger, Phase::Move, b[0], b[1] + 80.0);
+    d.send(3, Kind::Finger, Phase::Up, c[0], c[1]);
+    d.send(1, Kind::Finger, Phase::Up, a[0], a[1] - 50.0);
+    d.send(2, Kind::Finger, Phase::Up, b[0], b[1] + 80.0);
+    d.app.frame(d.t);
+    assert_eq!(frame_tuples(&d), before, "the third finger let the opening go");
+    assert_eq!(d.app.scene.camera.zoom, z0, "and no zoom slipped in");
+    assert_eq!(d.app.note().unwrap().done.len(), steps);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_undecided_pinch_that_lingers_is_handed_back_to_zoom() {
+    let (mut d, [f1, _], _, dir) = pinch_sheet("pinch-linger");
+    let before = frame_tuples(&d);
+    let z0 = d.app.scene.camera.zoom;
+    let a = screen(&d, f1.0 + 200.0, f1.1 + f1.3 - 40.0);
+    let b = screen(&d, f1.0 + 200.0, f1.1 + f1.3 + 40.0);
+    d.send(1, Kind::Finger, Phase::Down, a[0], a[1]);
+    d.send(2, Kind::Finger, Phase::Down, b[0], b[1]);
+    // A small diagonal wiggle: inside the slop, still undecided.
+    for k in 1..=2 {
+        let o = 1.5 * k as f32;
+        d.send(1, Kind::Finger, Phase::Move, a[0] + o, a[1] + o);
+        d.send(2, Kind::Finger, Phase::Move, b[0] - o, b[1] - o);
+    }
+    assert_eq!(d.app.scene.camera.zoom, z0, "zoom was held back while undecided");
+    d.wait(0.25);
+    // One more wiggle after the breath: the gesture becomes zoom.
+    d.send(1, Kind::Finger, Phase::Move, a[0] + 2.0, a[1] + 2.0);
+    d.send(2, Kind::Finger, Phase::Move, b[0] - 2.0, b[1] - 2.0);
+    d.app.frame(d.t);
+    assert!(d.app.scene.camera.zoom < z0 * 0.98, "the lingered gesture zoomed: {} vs {}", d.app.scene.camera.zoom, z0);
+    // Zoom on a little, so the lift is no tap, and put the fingers down.
+    d.send(1, Kind::Finger, Phase::Move, a[0] - 10.0, a[1] - 10.0);
+    d.send(2, Kind::Finger, Phase::Move, b[0] + 10.0, b[1] + 10.0);
+    d.send(1, Kind::Finger, Phase::Up, a[0] - 10.0, a[1] - 10.0);
+    d.send(2, Kind::Finger, Phase::Up, b[0] + 10.0, b[1] + 10.0);
+    assert_eq!(frame_tuples(&d), before, "and opened no room");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_pen_writes_before_and_through_a_pinch() {
+    let (mut d, [f1, _], alive, dir) = pinch_sheet("pinch-pen");
+    // Ink in the first question, above the edge the fingers will pull.
+    let p0 = screen(&d, f1.0 + 80.0, f1.1 + 40.0);
+    let p1 = screen(&d, f1.0 + 260.0, f1.1 + 60.0);
+    d.send(9, Kind::Pen, Phase::Down, p0[0], p0[1]);
+    d.send(9, Kind::Pen, Phase::Move, p1[0], p1[1]);
+    d.send(9, Kind::Pen, Phase::Up, p1[0], p1[1]);
+    d.app.frame(d.t);
+    assert_eq!(d.app.note().unwrap().items.len(), 1);
+    assert_eq!(d.app.note().unwrap().items[0].question, Some(alive[0]), "the ink belongs to the first question");
+    let ink = d.app.note().unwrap().items[0].bounds;
+    // Fingers are palms while the pen is fresh: let that moment pass.
+    d.wait(0.8);
+    // Opening room under that question carries the box, not the ink above the cut.
+    let a = screen(&d, f1.0 + 200.0, f1.1 + f1.3 - 40.0);
+    let b = screen(&d, f1.0 + 200.0, f1.1 + f1.3 + 40.0);
+    pinch(&mut d, a, [a[0], a[1] - 30.0], b, [b[0], b[1] + 130.0], 10, 0.0);
+    let after = frame_tuples(&d);
+    assert!(after[0].3 > f1.3 + 100.0, "the spread opened room under the inked question");
+    assert_eq!(d.app.note().unwrap().items[0].bounds, ink, "ink above the cut did not move");
+    assert_eq!(d.app.note().unwrap().items[0].question, Some(alive[0]));
+    // A pen stroke begun while fingers are spreading takes over: the ink
+    // lands, nothing opens, and no zoom happens.
+    let z0 = d.app.scene.camera.zoom;
+    let (a, b) = (screen(&d, f1.0 + 200.0, f1.1 + after[0].3 - 40.0), screen(&d, f1.0 + 200.0, f1.1 + after[0].3 + 40.0));
+    d.send(1, Kind::Finger, Phase::Down, a[0], a[1]);
+    d.send(2, Kind::Finger, Phase::Down, b[0], b[1]);
+    d.send(1, Kind::Finger, Phase::Move, a[0], a[1] - 30.0);
+    d.send(2, Kind::Finger, Phase::Move, b[0], b[1] + 30.0);
+    let q0 = screen(&d, f1.0 + 500.0, f1.1 + 30.0);
+    let q1 = screen(&d, f1.0 + 650.0, f1.1 + 50.0);
+    d.send(9, Kind::Pen, Phase::Down, q0[0], q0[1]);
+    d.send(9, Kind::Pen, Phase::Move, q1[0], q1[1]);
+    d.send(9, Kind::Pen, Phase::Up, q1[0], q1[1]);
+    d.send(1, Kind::Finger, Phase::Up, a[0], a[1] - 30.0);
+    d.send(2, Kind::Finger, Phase::Up, b[0], b[1] + 30.0);
+    d.app.frame(d.t);
+    assert_eq!(d.app.note().unwrap().items.len(), 2, "the pen wrote through the pinch");
+    assert_eq!(frame_tuples(&d), after, "the interrupted spread opened nothing");
+    assert_eq!(d.app.scene.camera.zoom, z0, "and did not zoom");
+    d.wait(3.0);
+    assert!(d.app.wake().is_none(), "settled idle");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_replacement_finger_cannot_complete_the_old_pinch() {
+    let (mut d, [frame, _], _, dir) = pinch_sheet("pinch-replacement");
+    let before = frame_tuples(&d);
+    let upper = screen(&d, frame.0 + 200.0, frame.1 + frame.3 - 40.0);
+    let lower = screen(&d, frame.0 + 200.0, frame.1 + frame.3 + 40.0);
+    d.send(1, Kind::Finger, Phase::Down, upper[0], upper[1]);
+    d.send(2, Kind::Finger, Phase::Down, lower[0], lower[1]);
+    d.send(1, Kind::Finger, Phase::Up, upper[0], upper[1]);
+    d.send(3, Kind::Finger, Phase::Down, upper[0], upper[1]);
+    d.send(2, Kind::Finger, Phase::Move, lower[0], lower[1] + 80.0);
+    d.send(2, Kind::Finger, Phase::Move, lower[0], lower[1] + 160.0);
+    d.send(2, Kind::Finger, Phase::Up, lower[0], lower[1] + 160.0);
+    d.send(3, Kind::Finger, Phase::Up, upper[0], upper[1]);
+    assert_eq!(frame_tuples(&d), before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_held_undecided_pinch_does_not_undo_ink_on_release() {
+    let (mut d, [frame, _], _, dir) = pinch_sheet("pinch-hold-release");
+    let start = screen(&d, frame.0 + 80.0, frame.1 + 40.0);
+    let end = screen(&d, frame.0 + 260.0, frame.1 + 60.0);
+    d.drag(Kind::Pen, start, end);
+    d.wait(0.8);
+    let upper = screen(&d, frame.0 + 360.0, frame.1 + frame.3 - 40.0);
+    let lower = screen(&d, frame.0 + 360.0, frame.1 + frame.3 + 40.0);
+    d.send(1, Kind::Finger, Phase::Down, upper[0], upper[1]);
+    d.send(2, Kind::Finger, Phase::Down, lower[0], lower[1]);
+    d.send(2, Kind::Finger, Phase::Move, lower[0], lower[1] + 2.0);
+    d.wait(0.18);
+    d.send(1, Kind::Finger, Phase::Up, upper[0], upper[1]);
+    d.send(2, Kind::Finger, Phase::Up, lower[0], lower[1] + 2.0);
+    assert_eq!(d.app.note().unwrap().live_items().count(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_spent_finger_cannot_zoom_with_a_new_pinch_partner() {
+    let (mut d, [frame, _], _, dir) = pinch_sheet("pinch-spent-finger");
+    let upper = screen(&d, frame.0 + 200.0, frame.1 + frame.3 - 40.0);
+    let lower = screen(&d, frame.0 + 200.0, frame.1 + frame.3 + 40.0);
+    let zoom = d.app.scene.camera.zoom;
+    d.send(1, Kind::Finger, Phase::Down, upper[0], upper[1]);
+    d.send(2, Kind::Finger, Phase::Down, lower[0], lower[1]);
+    d.send(1, Kind::Finger, Phase::Move, upper[0], upper[1] - 30.0);
+    d.send(2, Kind::Finger, Phase::Move, lower[0], lower[1] + 130.0);
+    d.send(1, Kind::Finger, Phase::Up, upper[0], upper[1] - 30.0);
+    assert!(frame_tuples(&d)[0].3 > frame.3, "the opening settled");
+    d.send(3, Kind::Finger, Phase::Down, lower[0] + 80.0, lower[1] + 130.0);
+    d.send(3, Kind::Finger, Phase::Move, lower[0] + 160.0, lower[1] + 130.0);
+    d.send(2, Kind::Finger, Phase::Up, lower[0], lower[1] + 130.0);
+    d.send(3, Kind::Finger, Phase::Up, lower[0] + 160.0, lower[1] + 130.0);
+    d.app.frame(d.t);
+    assert_eq!(d.app.scene.camera.zoom, zoom);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_pen_starting_on_unchecked_ink_interrupts_an_opening_pinch() {
+    let (mut d, [frame, _], questions, dir) = pinch_sheet("pinch-pen-on-ink");
+    let existing_start = screen(&d, frame.0 + 80.0, frame.1 + 80.0);
+    let existing_end = screen(&d, frame.0 + 260.0, frame.1 + 90.0);
+    d.drag(Kind::Pen, existing_start, existing_end);
+    d.wait(0.8);
+    let before = frame_tuples(&d);
+    let [x, y] = d.app.place(Hit::LiveStep(questions[0], 0)).expect("unchecked line is visible");
+    let upper = screen(&d, frame.0 + 360.0, frame.1 + frame.3 - 40.0);
+    let lower = screen(&d, frame.0 + 360.0, frame.1 + frame.3 + 40.0);
+    d.send(1, Kind::Finger, Phase::Down, upper[0], upper[1]);
+    d.send(2, Kind::Finger, Phase::Down, lower[0], lower[1]);
+    d.send(1, Kind::Finger, Phase::Move, upper[0], upper[1] - 50.0);
+    d.send(2, Kind::Finger, Phase::Move, lower[0], lower[1] + 130.0);
+    d.send(9, Kind::Pen, Phase::Down, x, y);
+    d.send(9, Kind::Pen, Phase::Move, x + 80.0, y + 10.0);
+    d.send(1, Kind::Finger, Phase::Up, upper[0], upper[1] - 50.0);
+    d.send(2, Kind::Finger, Phase::Up, lower[0], lower[1] + 130.0);
+    d.send(9, Kind::Pen, Phase::Up, x + 80.0, y + 10.0);
+
+    assert_eq!(frame_tuples(&d), before, "the pen interrupted the room change");
+    assert_eq!(d.app.note().unwrap().live_items().count(), 2, "both pen strokes remain");
+    d.wait(3.0);
+    assert_eq!(d.app.wake(), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn pinching_an_open_graph_still_moves_the_graph() {
+    let mut d = Desk::new();
+    d.type_at(300.0, 250.0, "y = x^2 - 4");
+    d.wait(0.3);
+    d.press(Hit::GraphIt(0));
+    let (was, b) = d.plots()[0].clone();
+    let mid = { let p = d.app.scene.camera.to_screen(b); [p.x + p.w / 2.0, p.y + p.h / 2.0] };
+    let z0 = d.app.scene.camera.zoom;
+    let (a, b2) = ([mid[0] - 40.0, mid[1]], [mid[0] + 40.0, mid[1]]);
+    pinch(&mut d, a, [mid[0] - 95.0, mid[1]], b2, [mid[0] + 95.0, mid[1]], 5, 0.0);
+    assert!(d.plots()[0].0.half < was.half, "the graph zoomed in under the fingers");
+    assert_eq!(d.app.scene.camera.zoom, z0, "the page did not zoom");
+    assert_eq!(d.app.note().unwrap().items.len(), 2, "words and graph, nothing opened");
+}
+
+#[test]
+fn a_spread_on_a_blank_page_still_zooms() {
+    let mut d = Desk::new();
+    let z0 = d.app.scene.camera.zoom;
+    pinch(&mut d, [400.0, 300.0], [400.0, 240.0], [400.0, 380.0], [400.0, 440.0], 6, 0.0);
+    assert!(d.app.scene.camera.zoom > z0 * 1.3, "a blank-page spread zooms");
+    assert_eq!(d.app.note().unwrap().items.len(), 0, "and wrote nothing");
+    d.wait(1.0);
+    assert!(d.app.wake().is_none(), "settled idle");
+}
+
+// ---- checked-step gestures ----
+
+/// Counts explainer requests handed to the shell; a gesture that only
+/// expands a tip must never queue one.
+struct CountingExplainerSink(std::sync::Mutex<Vec<u64>>);
+
+impl ExplainerSink for CountingExplainerSink {
+    fn send(&self, request: ExplainerRequest) -> bool {
+        self.0.lock().unwrap().push(request.id);
+        true
+    }
+}
+
+fn no_request(d: &mut Desk, sink: &CountingExplainerSink) {
+    d.app.pump_explainer(sink);
+    assert!(sink.0.lock().unwrap().is_empty(), "expansion queued no request");
+    assert!(!d.app.explain_waiting());
+}
+
+/// A live note checked by a synthetic reader, explainer settings
+/// pointed at a synthetic provider, and no tip open yet. With the
+/// usual reads, line 1 is proven and line 2 is proven wrong.
+fn checked_step_desk(reads: Vec<smartnotes::reader::Read>) -> Desk {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &reads);
+    assert!(d.app.read_due(&mut reader));
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://explainer.example.com".into(),
+        model: "demo-model".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    // Fingers are palms while the pen is fresh, and the layout settles.
+    d.wait(0.8);
+    d
+}
+
+fn wrong_step_desk() -> Desk {
+    use smartnotes::reader::Read;
+    checked_step_desk(vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")])
+}
+
+/// Screen point on a live line's bottom edge, mid-line.
+fn step_screen(d: &Desk, l: usize) -> [f32; 2] {
+    let line = d.app.note().unwrap().lines(0)[l];
+    screen(d, line.left + 60.0, line.bottom)
+}
+
+/// Two fingers astride the line's bottom edge, spreading mostly
+/// vertically away from it.
+fn spread_on_step(d: &mut Desk, l: usize) {
+    let c = step_screen(d, l);
+    pinch(d, [c[0], c[1] - 35.0], [c[0], c[1] - 95.0], [c[0], c[1] + 35.0], [c[0], c[1] + 95.0], 6, 0.0);
+}
+
+/// Two fingers astride the line's bottom edge, closing mostly
+/// vertically toward it.
+fn pinch_on_step(d: &mut Desk, l: usize) {
+    let c = step_screen(d, l);
+    pinch(d, [c[0], c[1] - 35.0], [c[0], c[1] - 8.0], [c[0], c[1] + 35.0], [c[0], c[1] + 8.0], 6, 0.0);
+}
+
+#[test]
+fn spreading_on_a_wrong_step_opens_its_tip_and_sends_nothing() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    assert!(d.app.place(Hit::LiveStep(0, 2)).is_some(), "the step is tappable");
+    let (cam, ink) = (d.app.scene.camera, d.ink());
+    spread_on_step(&mut d, 2);
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"), "the local tip opened");
+    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "a claimed spread does not zoom");
+    assert_eq!((d.app.scene.camera.x, d.app.scene.camera.y), (cam.x, cam.y), "and does not pan");
+    assert_eq!(d.ink(), ink, "and writes no ink");
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong), "proof is untouched");
+    assert!(!d.app.note().unwrap().solved(0));
+    assert!(d.app.explain_consent().is_none(), "the tip alone is shown");
+    no_request(&mut d, &sink);
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None, "settled idle after opening");
+}
+
+#[test]
+fn spreading_twice_reaches_consent_and_pinching_backs_out_one_level_at_a_time() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    spread_on_step(&mut d, 2);
+    assert!(d.app.shown_live_tip().is_some(), "first spread opens the local tip");
+    assert!(d.app.explain_consent().is_none());
+    d.wait(0.6);
+    let cam = d.app.scene.camera;
+    spread_on_step(&mut d, 2);
+    let (host, preview) = d.app.explain_consent().expect("second spread reveals consent");
+    assert!(host.contains("explainer.example.com"), "consent names the destination: {host}");
+    assert!(preview.contains("x=5"), "consent shows the exact step: {preview}");
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"), "local words stay above consent");
+    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "revealing consent does not zoom");
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    no_request(&mut d, &sink);
+    // Spreading again past the top level is ordinary zoom, and the
+    // consent card stays exactly as shown.
+    let z = d.app.scene.camera.zoom;
+    spread_on_step(&mut d, 2);
+    assert!(d.app.scene.camera.zoom > z * 1.2, "spreading past consent zooms");
+    assert!(d.app.explain_consent().is_some(), "consent survives the zoom");
+    no_request(&mut d, &sink);
+    // One pinch-in hides only the consent layer, back to the local tip.
+    pinch_on_step(&mut d, 2);
+    assert!(d.app.explain_consent().is_none(), "pinching in hid consent");
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"), "the local tip remains");
+    no_request(&mut d, &sink);
+    // A second pinch-in closes the tip itself.
+    pinch_on_step(&mut d, 2);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_live_tip(), None, "pinching in again closed the tip");
+    // Pinching in on a closed tip is ordinary zoom, opening nothing.
+    let z = d.app.scene.camera.zoom;
+    pinch_on_step(&mut d, 2);
+    assert!(d.app.scene.camera.zoom < z * 0.9, "a closing pinch on a closed tip zooms out");
+    assert_eq!(d.app.shown_live_tip(), None);
+    no_request(&mut d, &sink);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong), "proof never moved");
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None, "settled idle");
+}
+
+#[test]
+fn reversing_a_step_spread_past_its_start_leaves_a_closed_tip_closed() {
+    let mut d = wrong_step_desk();
+    let c = step_screen(&d, 2);
+    let zoom = d.app.scene.camera.zoom;
+    reverse_step_pinch(&mut d, c, 80.0, 10.0);
+    assert_eq!(d.app.scene.camera.zoom, zoom, "the spread claimed the gesture");
+    assert!(d.app.shown_live_tip().is_none(), "release ended pinched in");
+}
+
+#[test]
+fn reversing_a_step_pinch_past_its_start_opens_the_next_level() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    spread_on_step(&mut d, 2);
+    d.wait(0.6);
+    assert!(d.app.shown_live_tip().is_some());
+    let c = step_screen(&d, 2);
+    let zoom = d.app.scene.camera.zoom;
+    reverse_step_pinch(&mut d, c, 8.0, 65.0);
+    assert_eq!(d.app.scene.camera.zoom, zoom, "the inward pinch claimed the gesture");
+    assert!(d.app.explain_consent().is_some(), "release ended spread out");
+    no_request(&mut d, &sink);
+}
+
+fn reverse_step_pinch(d: &mut Desk, [x, y]: [f32; 2], turn: f32, end: f32) {
+    d.send(1, Kind::Finger, Phase::Down, x, y - 35.0);
+    d.send(2, Kind::Finger, Phase::Down, x, y + 35.0);
+    for (from, to) in [(35.0, turn), (turn, end)] {
+        for step in 1..=20 {
+            let span = from + (to - from) * step as f32 / 20.0;
+            d.send(1, Kind::Finger, Phase::Move, x, y - span);
+            d.send(2, Kind::Finger, Phase::Move, x, y + span);
+            d.wait(0.025);
+        }
+    }
+    d.send(1, Kind::Finger, Phase::Up, x, y - end);
+    d.send(2, Kind::Finger, Phase::Up, x, y + end);
+    d.wait(0.6);
+}
+
+#[test]
+fn spreading_on_a_proven_step_opens_its_tip_but_no_consent_follows() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    assert_eq!(d.app.line_check(0, 1), Some(CheckState::Proven));
+    spread_on_step(&mut d, 1);
+    assert!(d.app.shown_live_tip().is_some(), "a proven step's tip opens");
+    assert!(d.app.explain_consent().is_none());
+    d.wait(0.6);
+    // No online level exists for a proven step: spreading is zoom again.
+    let z = d.app.scene.camera.zoom;
+    spread_on_step(&mut d, 1);
+    assert!(d.app.scene.camera.zoom > z * 1.2, "spreading past the only level zooms");
+    assert!(d.app.explain_consent().is_none(), "no consent for a proven step");
+    assert!(d.app.shown_live_tip().is_some(), "zooming leaves the tip open");
+    no_request(&mut d, &sink);
+    // Pinching in still backs the local tip out.
+    pinch_on_step(&mut d, 1);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_live_tip(), None, "pinching in closed the proven tip");
+    no_request(&mut d, &sink);
+}
+
+#[test]
+fn sideways_and_off_step_spreads_still_zoom() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    let z = d.app.scene.camera.zoom;
+    let c = step_screen(&d, 2);
+    pinch(&mut d, [c[0] - 35.0, c[1]], [c[0] - 95.0, c[1]], [c[0] + 35.0, c[1]], [c[0] + 95.0, c[1]], 6, 0.0);
+    assert!(d.app.scene.camera.zoom > z * 1.3, "a sideways spread zooms");
+    assert_eq!(d.app.shown_live_tip(), None, "and opens no tip");
+    // Both fingers between two steps, astride neither line's bottom.
+    let z = d.app.scene.camera.zoom;
+    let c = step_screen(&d, 2);
+    pinch(&mut d, [c[0], c[1] - 70.0], [c[0], c[1] - 130.0], [c[0], c[1] - 20.0], [c[0], c[1] + 40.0], 6, 0.0);
+    assert!(d.app.scene.camera.zoom > z * 1.2, "a spread off every step zooms");
+    assert_eq!(d.app.shown_live_tip(), None, "and opens no tip");
+    no_request(&mut d, &sink);
+}
+
+#[test]
+fn spreading_on_grey_ink_still_zooms() {
+    use smartnotes::reader::Read;
+    let mut d = checked_step_desk(vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::unsure()]);
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Uncertain));
+    let z = d.app.scene.camera.zoom;
+    spread_on_step(&mut d, 2);
+    assert!(d.app.scene.camera.zoom > z * 1.2, "unchecked ink zooms as before");
+    assert_eq!(d.app.shown_live_tip(), None, "and shows no verdict");
+    no_request(&mut d, &sink);
+}
+
+#[test]
+fn a_slow_small_spread_on_a_step_changes_nothing() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    let cam = d.app.scene.camera;
+    let c = step_screen(&d, 2);
+    // Sixteen dp of travel, reached slowly: below the least that counts.
+    pinch(&mut d, [c[0], c[1] - 10.0], [c[0], c[1] - 18.0], [c[0], c[1] + 10.0], [c[0], c[1] + 18.0], 8, 0.08);
+    assert_eq!(d.app.shown_live_tip(), None, "the small spread folded shut");
+    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "without zooming");
+    assert_eq!((d.app.scene.camera.x, d.app.scene.camera.y), (cam.x, cam.y));
+    no_request(&mut d, &sink);
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None, "settled idle");
+}
+
+#[test]
+fn cancelling_a_claimed_step_spread_opens_nothing() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    let (cam, ink) = (d.app.scene.camera, d.ink());
+    let c = step_screen(&d, 2);
+    let (a, b) = ([c[0], c[1] - 35.0], [c[0], c[1] + 35.0]);
+    d.send(1, Kind::Finger, Phase::Down, a[0], a[1]);
+    d.send(2, Kind::Finger, Phase::Down, b[0], b[1]);
+    for k in 1..=3 {
+        let t = k as f32 / 3.0;
+        d.send(1, Kind::Finger, Phase::Move, a[0], a[1] - 20.0 * t);
+        d.send(2, Kind::Finger, Phase::Move, b[0], b[1] + 20.0 * t);
+    }
+    d.send(1, Kind::Finger, Phase::Cancel, a[0], a[1] - 20.0);
+    d.send(2, Kind::Finger, Phase::Up, b[0], b[1] + 20.0);
+    d.app.frame(d.t);
+    assert_eq!(d.app.shown_live_tip(), None, "a cancelled spread opens nothing");
+    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "and zooms nothing");
+    assert_eq!(d.ink(), ink);
+    no_request(&mut d, &sink);
+}
+
+#[test]
+fn a_third_finger_lets_a_step_spread_go() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    let cam = d.app.scene.camera;
+    let c = step_screen(&d, 2);
+    let (a, b) = ([c[0], c[1] - 35.0], [c[0], c[1] + 35.0]);
+    d.send(1, Kind::Finger, Phase::Down, a[0], a[1]);
+    d.send(2, Kind::Finger, Phase::Down, b[0], b[1]);
+    for k in 1..=3 {
+        let t = k as f32 / 3.0;
+        d.send(1, Kind::Finger, Phase::Move, a[0], a[1] - 20.0 * t);
+        d.send(2, Kind::Finger, Phase::Move, b[0], b[1] + 20.0 * t);
+    }
+    d.send(3, Kind::Finger, Phase::Down, c[0] + 120.0, c[1] - 35.0);
+    d.send(1, Kind::Finger, Phase::Move, a[0], a[1] - 50.0);
+    d.send(2, Kind::Finger, Phase::Move, b[0], b[1] + 50.0);
+    d.send(3, Kind::Finger, Phase::Up, c[0] + 120.0, c[1] - 35.0);
+    d.send(1, Kind::Finger, Phase::Up, a[0], a[1] - 50.0);
+    d.send(2, Kind::Finger, Phase::Up, b[0], b[1] + 50.0);
+    d.app.frame(d.t);
+    assert_eq!(d.app.shown_live_tip(), None, "the third finger let the spread go");
+    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "and no zoom slipped in");
+    no_request(&mut d, &sink);
+}
+
+#[test]
+fn a_spread_starting_on_send_never_sends_or_closes_consent() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    tap_live_line(&mut d, 0, 2);
+    assert!(d.app.shown_live_tip().is_some());
+    d.app.tap(Hit::ExplainOnline);
+    d.wait(0.4);
+    assert!(d.app.explain_consent().is_some(), "consent is showing");
+    let send = d.find(Hit::ExplainSend);
+    let c = step_screen(&d, 2);
+    let z = d.app.scene.camera.zoom;
+    // One finger begins on the modal Send control: the spread is zoom,
+    // and neither sends nor dismisses the card.
+    pinch(&mut d, send, [send[0], send[1] + 70.0], [c[0], c[1] - 35.0], [c[0], c[1] - 95.0], 6, 0.0);
+    assert!(d.app.explain_consent().is_some(), "consent survived the spread");
+    assert!(d.app.scene.camera.zoom > z, "the spread zoomed instead");
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    no_request(&mut d, &sink);
+}
+
+#[test]
+fn a_stationary_finger_on_send_does_not_consent_during_zoom() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    tap_live_line(&mut d, 0, 2);
+    d.app.tap(Hit::ExplainOnline);
+    d.wait(0.4);
+    let send = d.find(Hit::ExplainSend);
+    let step = step_screen(&d, 2);
+    let upper = [step[0], step[1] - 35.0];
+    d.send(1, Kind::Finger, Phase::Down, upper[0], upper[1]);
+    d.send(2, Kind::Finger, Phase::Down, send[0], send[1]);
+    d.send(1, Kind::Finger, Phase::Move, upper[0], upper[1] - 70.0);
+    d.send(2, Kind::Finger, Phase::Up, send[0], send[1]);
+    d.send(1, Kind::Finger, Phase::Up, upper[0], upper[1] - 70.0);
+    no_request(&mut d, &sink);
+    assert!(d.app.explain_consent().is_some());
+}
+
+#[test]
+fn the_pen_writes_through_a_step_spread() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    let (cam, ink) = (d.app.scene.camera, d.ink());
+    let c = step_screen(&d, 2);
+    let (a, b) = ([c[0], c[1] - 35.0], [c[0], c[1] + 35.0]);
+    d.send(1, Kind::Finger, Phase::Down, a[0], a[1]);
+    d.send(2, Kind::Finger, Phase::Down, b[0], b[1]);
+    for k in 1..=2 {
+        let t = k as f32 / 2.0;
+        d.send(1, Kind::Finger, Phase::Move, a[0], a[1] - 20.0 * t);
+        d.send(2, Kind::Finger, Phase::Move, b[0], b[1] + 20.0 * t);
+    }
+    // The pen takes over mid-spread: its stroke lands, nothing opens.
+    let q0 = screen(&d, 350.0, 430.0);
+    let q1 = screen(&d, 500.0, 450.0);
+    d.send(9, Kind::Pen, Phase::Down, q0[0], q0[1]);
+    d.send(9, Kind::Pen, Phase::Move, q1[0], q1[1]);
+    d.send(9, Kind::Pen, Phase::Up, q1[0], q1[1]);
+    d.send(1, Kind::Finger, Phase::Up, a[0], a[1] - 20.0);
+    d.send(2, Kind::Finger, Phase::Up, b[0], b[1] + 20.0);
+    d.app.frame(d.t);
+    assert_eq!(d.ink(), ink + 1, "the pen wrote through the spread");
+    assert_eq!(d.app.shown_live_tip(), None, "the interrupted spread opened nothing");
+    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "and did not zoom");
+    no_request(&mut d, &sink);
+}
+
+#[test]
+fn spreading_on_a_step_in_reading_mode_still_zooms() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    d.app.tap(Hit::ReadMode);
+    assert!(d.app.reading);
+    let z = d.app.scene.camera.zoom;
+    spread_on_step(&mut d, 2);
+    assert!(d.app.scene.camera.zoom > z * 1.3, "reading zooms as before");
+    assert_eq!(d.app.shown_live_tip(), None, "and opens no tip");
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong), "the verdict stays put");
+    no_request(&mut d, &sink);
 }
 
 #[test]

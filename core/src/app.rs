@@ -695,7 +695,7 @@ struct Player {
 struct Touches {
     /// This tap has already done something.
     tapped: bool,
-    down: Vec<(i32, f32, f32)>,
+    down: Vec<(i32, Kind, f32, f32)>,
     most: usize,
     moved: f32,
     start: f64,
@@ -722,6 +722,79 @@ type TypesetCache = std::collections::HashMap<(Id, usize, usize), (String, Optio
 /// evicted, so a long session (or many notes) cannot grow the cache
 /// without bound, and the lines on screen stay cached.
 const MAX_TYPESET: usize = 512;
+
+/// What a claimed two-finger gesture will do on release: open room
+/// under a question, or move one checked step's tip one level.
+#[derive(Clone, Copy, PartialEq)]
+enum PinchKind {
+    Room,
+    Step,
+}
+
+/// One level move of a checked step's tip, taken when the gesture that
+/// claimed it settles on release. Opening reaches the local tip first,
+/// then the online consent card; closing backs out one level at a time.
+#[derive(Clone, Copy, PartialEq)]
+enum StepArm {
+    OpenTip,
+    OpenExplain,
+    CloseExplain,
+    CloseTip,
+}
+
+/// One checked step two fingers landed astride, with the level each
+/// direction would move to and the world y the fingers straddle.
+#[derive(Clone, Copy)]
+struct StepTarget {
+    q: usize,
+    line: usize,
+    anchor: f32,
+    open: Option<StepArm>,
+    close: Option<StepArm>,
+}
+
+/// Two fingers astride a worksheet question's bottom edge, deciding
+/// whether their spread opens room under it or stays ordinary zoom, or
+/// astride one checked step's line, deciding whether their spread opens
+/// its tip a level or their closing backs it out a level. Held
+/// undecided for a breath: a mostly vertical move claims the gesture,
+/// anything else hands it back to zoom (see `room::pinch_decide` and
+/// `room::pinch_decide_two_way`). While claimed, a room opening follows
+/// the fingers 1:1 as a preview only and the page itself is opened
+/// once, on release, through `add_room`; a step gesture changes
+/// nothing until it settles on release, and never zooms, sends, or
+/// touches proof, notes or ink.
+#[derive(Clone, Copy)]
+struct PinchRoom {
+    kind: PinchKind,
+    /// The step row for `PinchKind::Step`; unused for `PinchKind::Room`.
+    line: usize,
+    /// The level a spread reaches, for `PinchKind::Step`.
+    step_open: Option<StepArm>,
+    /// The level a closing reaches, for `PinchKind::Step`.
+    step_close: Option<StepArm>,
+    q: usize,
+    ids: [i32; 2],
+    start_span_x: f32,
+    start_span_y: f32,
+    start_mid: [f32; 2],
+    start_dist: f32,
+    since: f64,
+    claimed: bool,
+    /// The gesture was taken away (a third finger, or a release that
+    /// settled it): whatever fingers remain are consumed to their lift.
+    drained: bool,
+    /// Space the preview shows, in page units.
+    extra: f32,
+    /// Half of this much spread, reached slowly, settles open.
+    travel: f32,
+    /// The most this gesture may open, in page units.
+    max_extra: f32,
+    last_span_y: f32,
+    last_time: f64,
+    /// Smoothed rate of change of the vertical separation, dp/s.
+    velocity: f32,
+}
 
 pub struct App {
     pub w: f32,
@@ -837,6 +910,7 @@ pub struct App {
     pressed_path: Vec<[f32; 2]>,
     held: Option<(i32, f32, f32, f64)>,
     touches: Touches,
+    pinch: Option<PinchRoom>,
     fling: Option<([f32; 2], f64)>,
     pub(crate) last_pen: f64,
     player: Option<Player>,
@@ -1078,6 +1152,7 @@ impl App {
             pressed_path: Vec::new(),
             held: None,
             touches: Touches::default(),
+            pinch: None,
             fling: None,
             last_pen: -10.0,
             player: None,
@@ -1245,6 +1320,7 @@ impl App {
         self.dock = Dock::new(self.tool);
         self.aid = Aid::default();
         self.touches = Touches::default();
+        self.pinch = None;
         self.hits.clear();
         self.ink_cache.clear();
         self.ink_cache_bytes = 0;
@@ -1717,6 +1793,22 @@ impl App {
     pub fn pointer(&mut self, p: &Pointer) {
         self.now = self.now.max(p.time);
         let finger = p.kind == Kind::Finger;
+        if finger && p.phase != Phase::Cancel && self.pinch.is_some_and(|pinch| pinch.drained) {
+            // Consume the rest of this contact sequence, including any
+            // new fingers, until the last finger leaves the page.
+            match p.phase {
+                Phase::Down => self.touch_down(p),
+                Phase::Up => self.touch_up(p),
+                _ => {}
+            }
+            return;
+        }
+        if p.phase == Phase::Down && !finger && self.pinch.is_some() {
+            // The pen takes over even on a line that first waits to see
+            // whether the contact is a tap or a stroke.
+            self.forget_touches();
+            self.dirty = true;
+        }
         if self.aid_pointer(p) {
             return;
         }
@@ -1778,9 +1870,19 @@ impl App {
             }
             Phase::Up => {
                 self.held = None;
-                if let Some((_, h, ..)) = self.pressed.filter(|h| h.0 == p.id) {
+                if finger && self.pinch.is_some() {
                     self.pressed = None;
+                    self.touch_up(p);
+                } else if let Some((_, h, ..)) = self.pressed.filter(|h| h.0 == p.id) {
+                    self.pressed = None;
+                    if finger && self.touches.most > 1 && matches!(h, Hit::ExplainSend | Hit::ExplainCancel) {
+                        // Consent controls require a single-finger tap.
+                        self.touches.tapped = true;
+                        self.touch_up(p);
+                        return;
+                    }
                     self.touches = Touches::default();
+                    self.pinch = None;
                     match h {
                         Hit::Hue | Hit::Shade => return self.mixed(),
                         Hit::Weight => return self.shelf_changed(),
@@ -1804,6 +1906,7 @@ impl App {
                 self.pressed = None;
                 self.held = None;
                 self.touches = Touches::default();
+                self.pinch = None;
                 self.cancel();
             }
         }
@@ -1893,6 +1996,7 @@ impl App {
         self.held = None;
         let target = self.pressed.take().map(|p| p.1);
         self.touches = Touches::default();
+        self.pinch = None;
         self.menu_at = [x, y];
         match target {
             Some(Hit::Card(i)) => self.menu = Some(Menu::Note(i)),
@@ -4886,11 +4990,11 @@ impl App {
         self.dirty = true;
         if self.screen == Screen::Settings {
             self.topic_y = (self.topic_y - dy).clamp(0.0, (self.topic_tall - self.h).max(0.0));
-        } else if self.screen == Screen::Library && self.touches.down.first().is_some_and(|t| t.1 < self.side_w) {
+        } else if self.screen == Screen::Library && self.touches.down.first().is_some_and(|t| t.2 < self.side_w) {
             self.side_y = (self.side_y - dy).clamp(0.0, self.side_tall.max(0.0));
         } else if self.screen == Screen::Library {
             self.scroll_y = (self.scroll_y - dy).clamp(0.0, (self.tall - self.h).max(0.0));
-        } else if self.panel && self.touches.down.first().is_some_and(|t| t.1 > self.w - PANEL) {
+        } else if self.panel && self.touches.down.first().is_some_and(|t| t.2 > self.w - PANEL) {
             self.panel_y = (self.panel_y - dy).clamp(0.0, (self.panel_tall - self.h).max(0.0));
         } else {
             self.camera.x += dx;
@@ -4933,6 +5037,7 @@ impl App {
 
     pub(crate) fn forget_touches(&mut self) {
         (self.pressed, self.held, self.touches) = (None, None, Touches::default());
+        self.pinch = None;
     }
 
     /// Moves the page up or down, taking a moment over it.
@@ -4942,23 +5047,291 @@ impl App {
 
     fn touch_down(&mut self, p: &Pointer) {
         let now = self.now;
-        let t = &mut self.touches;
-        if t.down.is_empty() {
-            *t = Touches { start: now, last: now, ..Default::default() };
+        {
+            let t = &mut self.touches;
+            if t.down.is_empty() {
+                *t = Touches { start: now, last: now, ..Default::default() };
+            }
+            t.down.retain(|d| d.0 != p.id);
+            t.down.push((p.id, p.kind, p.x, p.y));
+            t.most = t.most.max(t.down.len());
+            t.speed = [0.0; 2];
         }
-        t.down.retain(|d| d.0 != p.id);
-        t.down.push((p.id, p.x, p.y));
-        t.most = t.most.max(t.down.len());
-        t.speed = [0.0; 2];
+        // A second finger astride a worksheet edge may be opening room;
+        // a third finger takes any such gesture away again.
+        if self.touches.down.len() == 2 && p.kind == Kind::Finger {
+            self.arm_pinch();
+        } else if self.touches.down.len() > 2 {
+            self.pinch_overflow();
+        }
+    }
+
+    /// A claimed pinch opening room, as (question, space in page units).
+    pub(crate) fn pinch_opening(&self) -> Option<(usize, f32)> {
+        self.pinch.filter(|pr| pr.kind == PinchKind::Room && pr.claimed).map(|pr| (pr.q, pr.extra))
+    }
+
+    /// Takes hold of the edge two fingers landed astride, if there is one:
+    /// a worksheet box's bottom edge, or one checked step's line. When
+    /// both qualify, the anchor nearest the fingers' midpoint wins.
+    /// Nothing is shown yet: the gesture is held undecided against zoom
+    /// until the fingers part mostly vertically, or a breath passes.
+    fn arm_pinch(&mut self) {
+        if self.pinch.is_some() || self.touches.tapped {
+            return;
+        }
+        let down = self.touches.down.clone();
+        if !down.iter().all(|d| d.1 == Kind::Finger) {
+            return;
+        }
+        let (a, b) = ([down[0].2, down[0].3], [down[1].2, down[1].3]);
+        let room_q = self.pinch_target(a, b);
+        let step = self.step_pinch_target(a, b);
+        let (kind, q, line, step_open, step_close) = match (room_q, step) {
+            (Some(q), Some(st)) => {
+                let cam = self.camera;
+                let (wa, wb) = (cam.to_world(a[0], a[1]), cam.to_world(b[0], b[1]));
+                let mid_y = (wa[1] + wb[1]) / 2.0;
+                let room_anchor = self.note().map_or(f32::INFINITY, |n| n.questions[q].frame.bottom());
+                if (mid_y - st.anchor).abs() <= (mid_y - room_anchor).abs() {
+                    (PinchKind::Step, st.q, st.line, st.open, st.close)
+                } else {
+                    (PinchKind::Room, q, 0, None, None)
+                }
+            }
+            (Some(q), None) => (PinchKind::Room, q, 0, None, None),
+            (None, Some(st)) => (PinchKind::Step, st.q, st.line, st.open, st.close),
+            (None, None) => return,
+        };
+        let Some(n) = self.note() else { return };
+        let max_extra = crate::room::ROOM_MAX.min(crate::room::room_left(n.questions[q].frame));
+        self.pinch = Some(PinchRoom {
+            kind,
+            line,
+            step_open,
+            step_close,
+            q,
+            ids: [down[0].0, down[1].0],
+            start_span_x: (b[0] - a[0]).abs(),
+            start_span_y: (b[1] - a[1]).abs(),
+            start_mid: [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0],
+            start_dist: (b[0] - a[0]).hypot(b[1] - a[1]),
+            since: self.now,
+            claimed: false,
+            drained: false,
+            extra: 0.0,
+            travel: crate::room::ROOM_STEP.min(max_extra),
+            max_extra,
+            last_span_y: (b[1] - a[1]).abs(),
+            last_time: self.now,
+            velocity: 0.0,
+        });
+    }
+
+    /// Whether the local tip may open by gesture on this step: the
+    /// checker has actually decided it, proven or proven wrong. Grey,
+    /// unread and unproved lines keep ordinary zoom.
+    fn step_tip_eligible(&self, i: usize, q: usize, l: usize) -> bool {
+        let n = &self.notes[i];
+        n.questions.get(q).is_some_and(|question| question.alive && question.script.is_none())
+            && n.lines(q).get(l).is_some_and(|line| matches!(line.state, State::Right | State::Wrong))
+    }
+
+    /// Whether a spread on the open local tip may reveal the online
+    /// layer: exactly what opening consent by tap can show (a cached
+    /// answer, or the consent card), never a failed setup. Revealing
+    /// it sends nothing; only the card's own Send does.
+    fn step_explain_eligible(&self, i: usize, q: usize, l: usize) -> bool {
+        let Some(ctx) = self.explain_context_for(i, q, l) else { return false };
+        if self.explainer.has_key() && self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)).is_some() {
+            return true;
+        }
+        explainer::build(&self.explainer, &ctx).is_ok()
+    }
+
+    /// The level move a settled step gesture takes, rechecked at
+    /// release: ink, proof and camera are never touched here, and no
+    /// request is queued. Closing the consent layer only hides it, so
+    /// a spread can reveal the same card again.
+    fn apply_step_arm(&mut self, q: usize, l: usize, arm: StepArm) {
+        let Screen::Note(i) = self.screen else { return };
+        match arm {
+            StepArm::OpenTip => {
+                if self.step_tip_eligible(i, q, l) {
+                    self.open_live_tip(q, l);
+                }
+            }
+            StepArm::OpenExplain => {
+                let open = self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l && t.explain.is_none());
+                if open && self.step_explain_eligible(i, q, l) {
+                    self.open_explain_consent();
+                }
+            }
+            StepArm::CloseExplain => {
+                if let Some(tip) = &mut self.live_tip {
+                    if tip.q == q
+                        && tip.line == l
+                        && matches!(tip.explain, Some(ExplainUi::Consent { .. } | ExplainUi::Done(_) | ExplainUi::Failed(_)))
+                    {
+                        tip.explain = None;
+                        self.dirty = true;
+                    }
+                }
+            }
+            StepArm::CloseTip => {
+                if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l) {
+                    self.hint_open.go(0.0, self.now, 0.25);
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// The checked step two fingers at screen `a` and `b` can move a
+    /// level on, or None for ordinary zoom: the step must be a live
+    /// handwritten line the checker decided, both fingers inside its
+    /// one question and astride the line's bottom edge, no graph under
+    /// either finger, and no overlay, modal control, pen stroke, text
+    /// box or open graph claiming the fingers first. Scripted lines
+    /// keep their tap hint; gesture levels for them would need a model
+    /// of their own. The line nearest the midpoint wins.
+    fn step_pinch_target(&self, a: [f32; 2], b: [f32; 2]) -> Option<StepTarget> {
+        if self.reading
+            || self.focus.is_some()
+            || self.typing.is_some()
+            || self.live.is_some()
+            || self.menu.is_some()
+            || self.sure.is_some()
+            || self.pad.is_some()
+            || self.aid.holding()
+            || self.aid.lifting()
+            || self.aid.plot_open()
+        {
+            return None;
+        }
+        // A finger already pressing this very step may still begin the
+        // gesture: claiming it below lifts that press, so its release
+        // settles the gesture instead of tapping the tip. Any other
+        // press — a button, a card, consent's Send — guards the gesture.
+        let pressed_live = match self.pressed {
+            None => None,
+            Some((_, Hit::LiveStep(q, l), _, _)) => Some((q, l)),
+            Some(_) => return None,
+        };
+        let Screen::Note(i) = self.screen else { return None };
+        let n = &self.notes[i];
+        let cam = self.camera;
+        let (wa, wb) = (cam.to_world(a[0], a[1]), cam.to_world(b[0], b[1]));
+        if n.live_items().any(|it| matches!(it.body, Body::Graph(_)) && (it.bounds.has(wa[0], wa[1]) || it.bounds.has(wb[0], wb[1]))) {
+            return None;
+        }
+        let margin = 24.0 / cam.zoom.max(0.05);
+        let (lo, hi) = (wa[1].min(wb[1]), wa[1].max(wb[1]));
+        let mid_y = (wa[1] + wb[1]) / 2.0;
+        let open_tip = self
+            .live_tip
+            .as_ref()
+            .filter(|_| self.hint_open.to == 1.0)
+            .map(|t| (t.q, t.line));
+        let mut best: Option<(f32, StepTarget)> = None;
+        for q in n.alive() {
+            let frame = n.questions[q].frame;
+            if n.questions[q].script.is_some() {
+                continue;
+            }
+            let inside_x = |x: f32| x >= frame.x - margin && x <= frame.right() + margin;
+            if !inside_x(wa[0]) || !inside_x(wb[0]) || lo < frame.y - margin {
+                continue;
+            }
+            if n.alive().any(|o| o != q && (n.questions[o].frame.has(wa[0], wa[1]) || n.questions[o].frame.has(wb[0], wb[1]))) {
+                continue;
+            }
+            for (l, line) in n.lines(q).iter().enumerate() {
+                if !matches!(line.state, State::Right | State::Wrong) || pressed_live.is_some_and(|p| p != (q, l)) {
+                    continue;
+                }
+                if !(lo < line.bottom && hi >= line.bottom) {
+                    continue;
+                }
+                let is_open = open_tip == Some((q, l));
+                let (open, close) = if is_open {
+                    match &self.live_tip.as_ref().unwrap().explain {
+                        None => (
+                            self.step_explain_eligible(i, q, l).then_some(StepArm::OpenExplain),
+                            Some(StepArm::CloseTip),
+                        ),
+                        Some(ExplainUi::Waiting { .. }) => continue,
+                        Some(_) => (None, Some(StepArm::CloseExplain)),
+                    }
+                } else {
+                    (Some(StepArm::OpenTip), None)
+                };
+                if is_open {
+                    // The lower finger may rest on the open tip below
+                    // the line, even past the box's bottom edge, but
+                    // never into another question (checked above).
+                    if hi > line.bottom + 340.0 {
+                        continue;
+                    }
+                } else {
+                    let (lx, lx1) = (line.left - 16.0 - margin, line.right + 32.0 + margin);
+                    if !(lx <= wa[0] && wa[0] <= lx1 && lx <= wb[0] && wb[0] <= lx1) || hi > frame.bottom() + margin {
+                        continue;
+                    }
+                }
+                let d = (mid_y - line.bottom).abs();
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, StepTarget { q, line: l, anchor: line.bottom, open, close }));
+                }
+            }
+        }
+        best.map(|(_, st)| st)
+    }
+
+    /// A third finger came down: an undecided gesture is handed back to
+    /// zoom with everything it held back; a claimed one is let go and
+    /// its remaining fingers are consumed to their lift, since the page
+    /// was already shown opening and cannot be handed back.
+    fn pinch_overflow(&mut self) {
+        let Some(pr) = self.pinch else { return };
+        if pr.claimed {
+            self.pinch = Some(PinchRoom { claimed: false, drained: true, extra: 0.0, ..pr });
+            self.pressed = None;
+            self.held = None;
+            self.dirty = true;
+        } else if !pr.drained {
+            self.pinch = None;
+            self.pinch_replay(&pr);
+        }
+    }
+
+    /// Hands a held-back gesture to zoom in one step: the zoom and pan
+    /// its fingers have made so far, anchored where they are now.
+    fn pinch_replay(&mut self, pr: &PinchRoom) {
+        self.touches.tapped = true;
+        let pts: Vec<[f32; 2]> = pr
+            .ids
+            .iter()
+            .filter_map(|id| self.touches.down.iter().find(|d| d.0 == *id).map(|d| [d.2, d.3]))
+            .collect();
+        if pts.len() != 2 {
+            return;
+        }
+        let mid = [(pts[0][0] + pts[1][0]) / 2.0, (pts[0][1] + pts[1][1]) / 2.0];
+        let dist = (pts[0][0] - pts[1][0]).hypot(pts[0][1] - pts[1][1]).max(20.0);
+        let by = dist / pr.start_dist.max(20.0);
+        self.zoom(mid[0], mid[1], by);
+        self.scroll(mid[0] - pr.start_mid[0], mid[1] - pr.start_mid[1]);
     }
 
     fn touch_move(&mut self, p: &Pointer) {
         let now = self.now;
+        let zoom = self.camera.zoom;
         let t = &mut self.touches;
         let Some(i) = t.down.iter().position(|d| d.0 == p.id) else { return };
         let was = t.down[i];
-        t.down[i] = (p.id, p.x, p.y);
-        let (dx, dy) = (p.x - was.1, p.y - was.2);
+        t.down[i] = (p.id, p.kind, p.x, p.y);
+        let (dx, dy) = (p.x - was.2, p.y - was.3);
         t.moved += dx.hypot(dy);
         if t.moved < 8.0 {
             return;
@@ -4972,11 +5345,74 @@ impl App {
             }
             2 => {
                 let o = t.down[1 - i];
-                let d = |a: (i32, f32, f32)| (a.1 - o.1).hypot(a.2 - o.2).max(20.0);
-                let by = d((p.id, p.x, p.y)) / d(was);
-                let mid = [(p.x + o.1) / 2.0, (p.y + o.2) / 2.0];
-                self.zoom(mid[0], mid[1], by);
-                self.scroll(dx / 2.0, dy / 2.0);
+                let span_x = (t.down[0].2 - t.down[1].2).abs();
+                let span_y = (t.down[0].3 - t.down[1].3).abs();
+                let pinch = self.pinch.filter(|pr| pr.ids.contains(&p.id) && pr.ids.contains(&o.0));
+                // The touches are not used past here.
+                match pinch {
+                    Some(mut pr) if pr.claimed => {
+                        if now > pr.last_time {
+                            let instant = (span_y - pr.last_span_y) / (now - pr.last_time).max(0.004) as f32;
+                            pr.velocity = pr.velocity * 0.6 + instant * 0.4;
+                            pr.last_span_y = span_y;
+                            pr.last_time = now;
+                        }
+                        if pr.kind == PinchKind::Room {
+                            pr.extra = ((span_y - pr.start_span_y) / zoom.max(0.05)).clamp(0.0, pr.max_extra);
+                        }
+                        self.pinch = Some(pr);
+                        self.dirty = true;
+                    }
+                    Some(mut pr) => {
+                        let extra = ((span_y - pr.start_span_y) / zoom.max(0.05)).clamp(0.0, pr.max_extra);
+                        let decide = match pr.kind {
+                            PinchKind::Room => crate::room::pinch_decide(span_x - pr.start_span_x, span_y - pr.start_span_y),
+                            PinchKind::Step => crate::room::pinch_decide_two_way(
+                                span_x - pr.start_span_x,
+                                span_y - pr.start_span_y,
+                                pr.step_open.is_some(),
+                                pr.step_close.is_some(),
+                            ),
+                        };
+                        match decide {
+                            crate::room::Pinch::Claim => {
+                                pr.claimed = true;
+                                if pr.kind == PinchKind::Room {
+                                    pr.extra = extra;
+                                }
+                                pr.last_span_y = span_y;
+                                pr.last_time = now;
+                                pr.velocity = 0.0;
+                                // Claiming lifts a press on this very step,
+                                // so the release settles this gesture
+                                // instead of tapping the tip.
+                                if pr.kind == PinchKind::Step
+                                    && self.pressed.is_some_and(|(_, h, ..)| h == Hit::LiveStep(pr.q, pr.line))
+                                {
+                                    self.pressed = None;
+                                }
+                                self.pinch = Some(pr);
+                                self.dirty = true;
+                            }
+                            crate::room::Pinch::Reject => {
+                                self.pinch = None;
+                                self.pinch_replay(&pr);
+                            }
+                            crate::room::Pinch::Undecided if now - pr.since > crate::room::PINCH_TIMEOUT => {
+                                self.pinch = None;
+                                self.pinch_replay(&pr);
+                            }
+                            crate::room::Pinch::Undecided => {}
+                        }
+                    }
+                    None => {
+                        let d = |a: (i32, Kind, f32, f32)| (a.2 - o.2).hypot(a.3 - o.3).max(20.0);
+                        let by = d((p.id, p.kind, p.x, p.y)) / d(was);
+                        let mid = [(p.x + o.2) / 2.0, (p.y + o.3) / 2.0];
+                        self.zoom(mid[0], mid[1], by);
+                        self.scroll(dx / 2.0, dy / 2.0);
+                    }
+                }
             }
             _ => {}
         }
@@ -4984,17 +5420,53 @@ impl App {
 
     fn touch_up(&mut self, p: &Pointer) {
         let now = self.now;
-        let t = &mut self.touches;
-        let Some(i) = t.down.iter().position(|d| d.0 == p.id) else { return };
-        t.down.remove(i);
-        if !t.down.is_empty() {
+        let settling = self.pinch.and_then(|pr| {
+            let [a, b] = self.touches.down.as_slice() else { return None };
+            if !pr.claimed || !pr.ids.contains(&p.id) || !pr.ids.contains(&a.0) || !pr.ids.contains(&b.0) {
+                return None;
+            }
+            let other_y = if a.0 == p.id { b.3 } else { a.3 };
+            Some((pr, (p.y - other_y).abs() - pr.start_span_y))
+        });
+        let (most, moved, start, last, done, empty, speed) = {
+            let t = &mut self.touches;
+            let Some(i) = t.down.iter().position(|d| d.0 == p.id) else { return };
+            t.down.remove(i);
+            (t.most, t.moved, t.start, t.last, t.tapped, t.down.is_empty(), t.speed)
+        };
+        if let Some((pr, span_change)) = settling {
+            // The release settles the gesture: a room opening that earns
+            // its keep opens as one undo step, the rest fold shut
+            // untouched; a step gesture moves its tip one level. The
+            // other finger, if still down, is spent.
+            match pr.kind {
+                PinchKind::Room => {
+                    if crate::room::pinch_settles_open(pr.extra, pr.travel, pr.velocity) {
+                        self.add_room(pr.q, pr.extra);
+                    }
+                }
+                PinchKind::Step => {
+                    let arm = if span_change > 0.0 { pr.step_open } else { pr.step_close };
+                    if let Some(arm) = arm.filter(|_| crate::room::pinch_settles_step(span_change, pr.velocity)) {
+                        self.apply_step_arm(pr.q, pr.line, arm);
+                    }
+                }
+            }
+            self.dirty = true;
+        }
+        if let Some(pr) = self.pinch {
+            // A lift ends the original pair even before it has decided
+            // what to do. It cannot become an undo tap or accept a new partner.
+            self.pinch = (!empty).then_some(PinchRoom { claimed: false, drained: true, extra: 0.0, ..pr });
             return;
         }
-        let tap = t.moved < 16.0 && now - t.start < 0.35;
-        let done = t.tapped;
-        match t.most {
-            2 if tap => self.undo(),
-            3 if tap => self.redo(),
+        if !empty {
+            return;
+        }
+        let tap = moved < 16.0 && now - start < 0.35;
+        match most {
+            2 if tap && !done => self.undo(),
+            3 if tap && !done => self.redo(),
             1 if tap => {
                 self.selection = None;
                 self.dirty = true;
@@ -5014,7 +5486,7 @@ impl App {
                     _ => {}
                 }
             }
-            1 if now - t.last < 0.06 => self.fling = Some((t.speed, now)),
+            1 if now - last < 0.06 => self.fling = Some((speed, now)),
             _ => {}
         }
     }

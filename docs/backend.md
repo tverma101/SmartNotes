@@ -1,22 +1,18 @@
-# Backend plan
+# Backend
 
-Saving is built: one file per note in the app's private folder, written a
-moment after you stop. The rest isn't yet. In this order:
+Each note is saved to its own file in the app's private folder after you stop
+writing. For handwritten math in a question box, checking has three parts.
 
-1. **Reading.** Our own handwriting model runs on the tablet, one line at a
-   time, when the pen pauses. Nothing leaves the device.
-2. **Checking.** Compare each line with the one above using exact fractions,
-   never decimals. Start with linear and polynomial equations in one variable,
-   then inequalities and rational expressions. A wrong line comes with a value
-   of *x* that proves it.
-3. **Hints.** Try small repairs to a wrong line, such as flipping a sign. If
-   one makes it right, that's where the hint points.
+1. **Reading.** With a compatible reader configured, the model reads settled
+   lines locally and supplies a transcript and confidence.
+2. **Checking.** The exact checker in `core` judges supported transcripts and
+   attaches exact evidence when it proves a step wrong. Uncertain and
+   unsupported lines stay grey.
+3. **Hints.** The local feedback shows the checker evidence. With an optional
+   provider, the writer can explicitly request an online explanation.
 
 The rules for what may be marked, and who decides, are in
 [checking.md](checking.md).
-
-It will be Rust, inside `core`. If the app can't read or prove
-a line, the line stays grey. It never guesses.
 
 ## Reader wiring (experimental)
 
@@ -32,8 +28,8 @@ ordinary APK, and exists so the Android transport can be exercised without one.
 
 One pinned offline handwriting-to-LaTeX line-reader bundle — INT8 encoder
 plus step decoder, 512x256 input, 710-token vocabulary — can run in-process
-through ONNX Runtime 1.23.1, loaded dynamically. Nothing is downloaded and
-no weights are in the repository: `core` verifies the bundle manifest
+through ONNX Runtime 1.23.1, loaded dynamically. Supply the model files
+locally. `core` verifies the bundle manifest
 against compiled-in SHA-256 digests, and anything else means no reader, so
 lines stay grey. A transcript marks a line only when greedy decoding reaches
 end-of-sequence, every emitted token (the stop token included) clears the
@@ -50,9 +46,12 @@ mismatch fails closed to grey. A failed bundle load retries on later
 batches with bounded backoff (immediately when the configured bundle
 changes), and new ink cancels a stale decode between steps.
 
-Desktop opt-in (the ordinary desktop build carries no ONNX reader code;
-enable the cargo feature as well as the environment variables, for example
-`cargo run --features onnx-reader`):
+For the desktop build, set the local paths below and run the desktop binary
+with the opt-in feature.
+
+```sh
+cargo run --release --locked -p smartnotes-desktop --features onnx-reader --bin desktop
+```
 
 - `SMARTNOTES_ONNX_BUNDLE`: directory holding the bundle files.
 - `SMARTNOTES_ONNX_LIBRARY`: path to the ONNX Runtime 1.23.1 shared library.
@@ -159,10 +158,18 @@ horizontal bands of blank paper between questions, never through print
 and never rescaling pixels; later bands flow onto new pages in source
 order. A page whose questions sit in columns, or with no safe split,
 keeps its page picture as it was. The same space can be opened by hand
-under one question, with the stepper's "Add room" button or by dragging
-the bottom edge of its box; everything below moves down with its print,
-as one undo step. Writing just below a box grows the box into that
-blank space, never over another question's print.
+under one question with the stepper's "Add room" button, the handle under
+the box, or a vertical two-finger spread across the bottom edge of a
+printed question in the page view. The spread previews the new edge.
+Spread far enough and release to open the room and move the print and ink
+below in one undo step. Writing just below a box can grow it into blank space
+without covering another question's print.
+
+In the page view, a vertical spread across a checked handwritten step opens
+its local feedback. A second spread on a proven-wrong step with a configured
+provider opens the consent card or shows an already approved explanation.
+Pinching inward folds back one level. The online request still requires a
+separate tap on Send.
 
 `Save as PDF` uses the native save dialog and copies the shared exporter's
 PDF. Share, print and save-page-as-picture remain Android-only and are not
