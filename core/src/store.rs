@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const SHELF: &str = "library.json";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -71,6 +71,8 @@ fn read_note(path: &Path) -> Option<Note> {
     let bytes = fs::read(path).ok()?;
     match bytes.split_first()? {
         (&VERSION, rest) => postcard::from_bytes(rest).ok(),
+        // Version 2 notes had no completion mark on their questions.
+        (2, rest) => postcard::from_bytes::<v2::Note>(rest).ok().map(Note::from),
         (1, rest) => postcard::from_bytes::<old::Note>(rest).ok().map(Note::from),
         _ => None,
     }
@@ -210,6 +212,67 @@ pub fn room(dir: &Path) -> u64 {
     fs::read_dir(dir).map_or(0, |d| d.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
 }
 
+/// How a question was kept before version 3, when completion was added.
+mod v2 {
+    use crate::draw::Rect;
+    use crate::model::{self, Clip, Id, Script, Template};
+    use crate::theme::Rgba;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct Question {
+        frame: Rect,
+        alive: bool,
+        script: Option<Script>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Note {
+        id: Id,
+        name: String,
+        color: Rgba,
+        folder: Option<Id>,
+        starred: bool,
+        edited: u64,
+        made: u64,
+        tags: Vec<String>,
+        locked: bool,
+        trashed: Option<u64>,
+        template: Template,
+        tint: u8,
+        demo: bool,
+        pages: Vec<model::Page>,
+        items: Vec<model::Item>,
+        questions: Vec<Question>,
+        clips: Vec<Clip>,
+    }
+
+    impl From<Note> for model::Note {
+        fn from(n: Note) -> Self {
+            model::Note {
+                id: n.id,
+                name: n.name,
+                color: n.color,
+                folder: n.folder,
+                starred: n.starred,
+                edited: n.edited,
+                made: n.made,
+                tags: n.tags,
+                locked: n.locked,
+                trashed: n.trashed,
+                template: n.template,
+                tint: n.tint,
+                demo: n.demo,
+                pages: n.pages,
+                items: n.items,
+                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: false }).collect(),
+                clips: n.clips,
+                ..Default::default()
+            }
+        }
+    }
+}
+
 /// How things were kept before version 2.
 mod old {
     use crate::app;
@@ -297,7 +360,7 @@ mod old {
                 demo: n.demo,
                 pages: n.pages.into_iter().map(|p| model::Page { back: p.back, starred: false }).collect(),
                 items: n.items.into_iter().map(item).collect(),
-                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script.map(script) }).collect(),
+                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script.map(script), completed: false }).collect(),
                 clips: n.clips,
                 ..Default::default()
             }

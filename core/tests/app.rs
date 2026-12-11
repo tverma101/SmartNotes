@@ -2211,7 +2211,7 @@ fn the_bar_below_steps_through_questions() {
     d.wait(1.0);
     // Next, next again, then nowhere further to go.
     for at in [1, 2, 2] {
-        d.tap(650.0, 614.0);
+        d.tap(770.0, 614.0);
         assert_eq!(d.app.focus, Some(all[at]));
         // Its own writing is in full colour.
         let f = d.app.note().unwrap().questions[all[at]].frame;
@@ -2219,9 +2219,9 @@ fn the_bar_below_steps_through_questions() {
         assert!(ink.peek().is_some());
         assert!(ink.all(|s| s.fill == smartnotes::theme::INK));
     }
-    d.tap(482.0, 614.0);
+    d.tap(722.0, 614.0);
     assert_eq!(d.app.focus, Some(all[1]));
-    d.tap(718.0, 614.0);
+    d.tap(818.0, 614.0);
     assert_eq!(d.app.focus, None);
 }
 
@@ -2727,6 +2727,160 @@ fn the_sample_worksheet_is_not_marked() {
     assert!(n.alive().all(|q| n.state(q) == State::Unread));
     assert!(n.answered(n.alive().next().unwrap()));
     assert!(!n.answered(n.alive().nth(1).unwrap()));
+    assert!(n.worksheet(), "a real worksheet can be marked done");
+    assert!(!d.app.notes[0].worksheet(), "the scripted demo is not one");
+}
+
+#[test]
+fn completion_is_explicit_reversible_and_never_inferred() {
+    let mut d = Desk::with(|a| a.open(6));
+    // The sample worksheet's first question has ink, but no reader can prove it.
+    assert!(d.app.note().unwrap().answered(0));
+    assert_eq!(d.app.question_check(1), CheckState::NotStarted);
+    assert_eq!(d.app.question_check(0), CheckState::Unavailable);
+    assert_eq!(d.app.question_check(0).words(), "Checking unavailable");
+    assert_eq!(d.app.line_check(0, 0), Some(CheckState::Unavailable));
+    assert_eq!(d.app.live_mark(0, 0), Some(LiveMark::Unavailable));
+    assert_eq!(d.app.note().unwrap().completed_count(), 0);
+
+    // Marking it done is the writer's act, not a verdict on the work.
+    d.app.tap(Hit::Question(0));
+    d.wait(0.4);
+    d.press(Hit::QuestionDone(0));
+    let n = d.app.note().unwrap();
+    assert!(n.completed(0));
+    assert_eq!(n.completed_count(), 1);
+    assert_eq!(d.app.question_check(0), CheckState::Unavailable, "a mark is not proof");
+
+    // It is an ordinary undo step too.
+    d.app.undo();
+    assert!(!d.app.note().unwrap().completed(0));
+    d.app.redo();
+    assert!(d.app.note().unwrap().completed(0));
+    d.wait(0.1);
+
+    // The same button takes it back.
+    d.press(Hit::QuestionDone(0));
+    assert!(!d.app.note().unwrap().completed(0));
+    assert_eq!(d.app.note().unwrap().completed_count(), 0);
+}
+
+#[test]
+fn a_proven_question_is_not_completed_by_its_proof() {
+    use smartnotes::reader::{Fixture, Read};
+
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]);
+    assert!(d.app.read_due(&mut reader));
+    let n = d.app.note().unwrap();
+    assert!(matches!(n.line_states[&0][2], LineState::Proven));
+    assert_eq!(d.app.question_check(0), CheckState::Proven);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
+    assert!(!n.completed(0));
+    assert_eq!(n.completed_count(), 0, "proof is not the writer marking it done");
+
+    // A further edit retires the old proof and waits honestly.
+    draw_line(&mut d, 380.0);
+    assert_eq!(d.app.question_check(0), CheckState::Pending);
+    assert_eq!(d.app.line_check(0, 3), Some(CheckState::Pending));
+    assert!(!d.app.note().unwrap().completed(0));
+}
+
+#[test]
+fn explicit_progress_survives_editing_undo_reorder_and_reopen() {
+    let dir = folder("worksheet-progress");
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.open(6));
+    let id = d.app.note().unwrap().id;
+    d.app.tap(Hit::QuestionDone(1));
+    assert_eq!(d.app.note().unwrap().completed_count(), 1);
+
+    // Working in another box does not silently change what was marked.
+    let ink = d.ink();
+    let (a, b) = (screen(&d, 200.0, 200.0), screen(&d, 300.0, 250.0));
+    d.drag(Kind::Pen, a, b);
+    assert!(d.ink() > ink, "the edit made a stroke");
+    assert_eq!(d.app.note().unwrap().completed_count(), 1);
+    d.app.undo();
+    assert_eq!(d.app.note().unwrap().completed_count(), 1);
+
+    // Reordering pages carries the mark with its question.
+    d.app.tap(Hit::PageDown(0));
+    assert_eq!(d.app.note().unwrap().completed_count(), 1);
+    d.app.undo();
+    assert!(d.app.note().unwrap().completed(1));
+
+    // Leaving and coming back keeps it.
+    d.app.go_home();
+    d.app.open(6);
+    assert_eq!(d.app.note().unwrap().completed_count(), 1);
+
+    // So does closing and reopening the app.
+    d.app.save();
+    drop(d);
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    let n = app.notes.iter().find(|n| n.id == id).expect("the saved worksheet");
+    assert_eq!(n.completed_count(), 1);
+    assert!(n.completed(1));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn completion_survives_a_backup_round_trip() {
+    use smartnotes::demo::BUILT_IN;
+
+    let (from, to) = (folder("progress-backup-from"), folder("progress-backup-to"));
+    let mut source = App::load(1200.0, 750.0, 2.0, &from);
+    source.pages_ready(BUILT_IN, 1, "Progress sheet");
+    let q = source.note().unwrap().alive().next().expect("a question");
+    source.tap(Hit::QuestionDone(q));
+    assert_eq!(source.note().unwrap().completed_count(), 1);
+    source.save();
+
+    let mut app = App::load(1200.0, 750.0, 2.0, &to);
+    std::fs::create_dir_all(to.join("restore")).unwrap();
+    for e in std::fs::read_dir(&from).unwrap().flatten() {
+        std::fs::copy(e.path(), to.join("restore").join(e.file_name())).unwrap();
+    }
+    app.restored();
+    let n = app.notes.iter().find(|n| n.name == "Progress sheet").expect("the restored worksheet");
+    assert_eq!(n.completed_count(), 1, "completion came back with the note");
+    std::fs::remove_dir_all(from).unwrap();
+    std::fs::remove_dir_all(to).unwrap();
+}
+
+#[test]
+fn a_late_reply_cannot_take_back_a_marked_question() {
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let batch = d.app.take_reader_batch().expect("a settled question");
+    d.app.tap(Hit::QuestionDone(0));
+    assert!(d.app.note().unwrap().completed(0));
+    assert!(d.app.back(), "leaves the note");
+    assert!(!d.app.finish_reader_batch(batch.id, Vec::new()), "a reply after leaving is dropped");
+    let i = d.app.notes.len() - 1;
+    d.app.open(i);
+    assert!(d.app.note().unwrap().completed(0));
+}
+
+#[test]
+fn notes_from_version_two_still_open() {
+    let dir = folder("old-v2");
+    std::fs::create_dir_all(&dir).unwrap();
+    for e in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/old-v2")).unwrap().flatten() {
+        std::fs::copy(e.path(), dir.join(e.file_name())).unwrap();
+    }
+    let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    let n = app.notes.iter().find(|n| n.name == "Version two note").expect("the version two note");
+    assert!(n.live_items().any(|i| matches!(&i.body, Body::Words { text, .. } if text == "hello again")));
+    assert_eq!(n.completed_count(), 0);
+    // Saved again in the new way, and read back the same.
+    app.save();
+    let again = App::load(1200.0, 750.0, 2.0, &dir);
+    let n = again.notes.iter().find(|n| n.name == "Version two note").expect("the resaved note");
+    assert!(n.live_items().any(|i| matches!(&i.body, Body::Words { text, .. } if text == "hello again")));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 // ---- graphs ----
@@ -3014,7 +3168,7 @@ fn a_reader_transcript_is_proven_but_never_marks_itself() {
     }
 
     let mut n = Note::blank(9, "reader", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false });
     for i in 0..3 {
         let y = 40.0 + i as f32 * 90.0;
         let points = vec![
@@ -3040,7 +3194,7 @@ fn a_reader_cache_reuses_siblings_and_undo_states() {
 
     let mut n = Note::blank(9, "cache", INK);
     for x in [20.0, 520.0] {
-        n.questions.push(Question { frame: smartnotes::draw::rect(x, 20.0, 300.0, 200.0), alive: true, script: None });
+        n.questions.push(Question { frame: smartnotes::draw::rect(x, 20.0, 300.0, 200.0), alive: true, script: None, completed: false });
     }
     for (q, y) in [(0usize, 50.0), (0, 120.0), (1, 50.0)] {
         let x = if q == 0 { 40.0 } else { 540.0 };
@@ -3083,7 +3237,7 @@ fn live_note() -> smartnotes::model::Note {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(901, "live", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false });
     for y in [80.0, 180.0] {
         let points = vec![
             Point { x: 40.0, y, r: 2.0 },
@@ -3411,6 +3565,8 @@ fn a_live_unsure_line_explains_why_it_is_grey() {
     let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::unsure(), Read::sure("x=5")]);
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Question));
+    assert_eq!(d.app.line_check(0, 1), Some(CheckState::Uncertain));
+    assert_eq!(d.app.question_check(0), CheckState::Uncertain);
     tap_live_line(&mut d, 0, 1);
     assert!(d.app.shown_live_tip().unwrap().contains("could not be read"));
     assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
@@ -3420,7 +3576,7 @@ fn a_live_unsure_line_explains_why_it_is_grey() {
 fn a_live_line_without_a_reader_stays_grey_and_says_so() {
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
-    assert_eq!(d.app.live_mark(0, 2), None);
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Unavailable));
     tap_live_line(&mut d, 0, 2);
     assert!(d.app.shown_live_tip().unwrap().contains("unavailable"));
     assert_eq!(d.app.note().unwrap().lines(0)[2].state, State::Unread);

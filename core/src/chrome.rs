@@ -49,12 +49,15 @@ impl App {
         let mut spots = vec![(rect(8.0, 6.0, CELL, CELL), Hit::Home)];
         let note = &self.notes[id];
         let name = note.name.clone();
-        let qs: Vec<_> = note.alive().map(|q| (q, note.state(q), note.questions[q].script.is_some())).collect();
-        // Checked: its mark. Written in but not checked: grey. Nothing yet: no bar.
+        let reader = self.reader_seen;
+        let qs: Vec<_> = note.alive().map(|q| (q, check_state(note, q, reader), note.questions[q].completed)).collect();
+        // Checked: its mark. Written in but not checked: grey. Nothing yet: no
+        // bar. A done mark is a separate check glyph, never a checker colour.
         let marks: Vec<Option<Rgba>> = qs
             .iter()
-            .map(|&(q, state, read)| match () {
-                _ if read && state != State::Unread => Some(self.mark(state)),
+            .map(|&(q, check, _)| match check {
+                CheckState::Proven => Some(self.mark(State::Right)),
+                CheckState::Wrong => Some(self.mark(State::Wrong)),
                 _ if note.answered(q) => Some(IDLE),
                 _ => None,
             })
@@ -96,12 +99,15 @@ impl App {
         let shown = qs.len().min(first + room);
         let t = &mut self.scene.text;
         let mut end = x;
-        for (k, (q, _, _)) in qs.iter().enumerate().take(shown).skip(first) {
+        for (k, (q, _, completed)) in qs.iter().enumerate().take(shown).skip(first) {
             let b = rect(x - 8.0 - (shown - k) as f32 * 42.0, y + 15.0, 34.0, 34.0);
             let here = focus == Some(*q);
             l.round(b, 9.0, EDGE, if here { PICK } else { CARD }, TEXT);
             if let Some(c) = marks[k] {
                 l.round(rect(b.x + 6.0, b.bottom() - 9.0, 22.0, 4.0), 2.0, 0.0, c, c);
+            }
+            if *completed {
+                icon(l, CHECK, b.x + 8.0, b.y + 8.0, 0.3, on_pick(here));
             }
             l.text_mid(t, Face::SemiBold, 15.0, b.x + 17.0, b.y + 20.0, on_pick(here), &(k + 1).to_string());
             spots.push((b.grow(4.0), Hit::Question(*q)));
@@ -129,25 +135,44 @@ impl App {
         }
     }
 
-    /// Steps through the questions while one fills the screen.
+    /// Steps through the questions while one fills the screen. The status
+    /// words distinguish what a checker knows from what the writer marked.
     fn draw_stepper(&mut self, id: usize, chrome: f32) {
         let Some(q) = self.focus else { return };
         let note = &self.notes[id];
         let all: Vec<usize> = note.alive().collect();
         let Some(k) = all.iter().position(|&o| o == q) else { return };
-        let c = self.mark(note.state(q));
-        let b = rect((self.w - 296.0) / 2.0, self.floor() - 76.0 * chrome, 296.0, 56.0);
+        let check = check_state(note, q, self.reader_seen);
+        let done = note.completed(q);
+        let real = note.questions[q].script.is_none();
+        let c = match check {
+            CheckState::Proven => self.mark(State::Right),
+            CheckState::Wrong => self.mark(State::Wrong),
+            _ => IDLE,
+        };
+        let width = 480.0_f32.min(self.w - 24.0);
+        let b = rect((self.w - width) / 2.0, self.floor() - 76.0 * chrome, width, 60.0);
+        self.hit(b, Hit::Chrome);
         let l = &mut self.scene.ui;
         l.raised(b, 16.0, CARD);
-        l.round(rect(b.x + 76.0, b.y + 22.0, 12.0, 12.0), 3.0, 0.0, c, c);
-        l.text_mid(&mut self.scene.text, Face::SemiBold, 18.0, b.x + 126.0, b.y + 35.0, TEXT, &format!("{} of {}", k + 1, all.len()));
+        l.round(rect(b.x + 20.0, b.y + 30.0, 11.0, 11.0), 3.0, 0.0, c, c);
+        l.text(&mut self.scene.text, Face::SemiBold, 16.0, b.x + 40.0, b.y + 24.0, TEXT, &format!("Question {} of {}", k + 1, all.len()));
+        l.text(&mut self.scene.text, Face::Regular, 13.5, b.x + 40.0, b.y + 45.0, SOFT, check.words());
         let step = |d: usize| all.get(k.wrapping_add(d)).copied();
         let (prev, next) = (step(usize::MAX), step(1));
-        l.fill(rect(b.x + 236.0, b.y + 16.0, 1.0, 24.0), LINE);
-        self.hit(b, Hit::Chrome);
-        for (x, glyph, to) in [(4.0, PREV, prev), (172.0, NEXT, next), (240.0, CLOSE, Some(q))] {
-            let c = rect(b.x + x, b.y + 2.0, 52.0, 52.0);
-            icon(&mut self.scene.ui, glyph, c.x + 26.0, c.y + 26.0, 0.85, if to.is_some() { TEXT } else { IDLE });
+        if real {
+            let mark = rect(b.right() - 250.0, b.y + 11.0, 96.0, 38.0);
+            l.round(mark, 10.0, 0.0, if done { PICK } else { SOFT }, if done { PICK } else { SOFT });
+            if done {
+                icon(l, CHECK, mark.x + 18.0, mark.y + 19.0, 0.52, CARD);
+            }
+            l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, mark.x + if done { 56.0 } else { 48.0 }, mark.y + 20.0, if done { CARD } else { TEXT }, if done { "Done" } else { "Mark done" });
+            l.fill(rect(b.right() - 144.0, b.y + 16.0, 1.0, 28.0), LINE);
+            self.hit(mark, Hit::QuestionDone(q));
+        }
+        for (x, glyph, to) in [(b.right() - 140.0, PREV, prev), (b.right() - 92.0, NEXT, next), (b.right() - 44.0, CLOSE, Some(q))] {
+            let c = rect(x, b.y + 4.0, 44.0, 52.0);
+            icon(&mut self.scene.ui, glyph, c.x + 22.0, c.y + 26.0, 0.85, if to.is_some() { TEXT } else { IDLE });
             if let Some(to) = to {
                 self.hit(c, Hit::Question(to));
             }
