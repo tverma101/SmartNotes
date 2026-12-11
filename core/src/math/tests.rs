@@ -530,6 +530,23 @@ fn exact_numeric_rewrites_compare_values() {
 }
 
 #[test]
+fn algebra_does_not_compare_roots_against_a_constant_log_or_radical_fact() {
+    for (equation, fact) in [
+        ("2x = 8", "log_2(8) = 3"),
+        ("log_2(x) = 3", "log_2(8) = 3"),
+        ("x = 4", "sqrt(4) = 2"),
+        ("sqrt(x) = 3", "sqrt(9) = 3"),
+    ] {
+        for (previous, current) in [(equation, fact), (fact, equation)] {
+            assert_eq!(
+                check_step(previous, current),
+                Step::Unsupported(StepError::NumericForm)
+            );
+        }
+    }
+}
+
+#[test]
 fn rounded_numeric_claims_need_explicit_precision() {
     assert_eq!(check_step("1/3 ≈ 0.333", "1/3 ≈ 0.333"), Step::Right);
     assert_eq!(check_step("1/8 ≈ 0.13", "1/8 ≈ 0.13"), Step::Right);
@@ -1404,6 +1421,19 @@ fn unsupported_limit_shapes_stay_grey() {
         limit_claim("lim_{x->1} (x+1) < 2"),
         Err(StepError::LimitForm)
     );
+}
+
+#[test]
+fn a_zero_to_zero_power_cannot_give_a_limit_point_or_value() {
+    for line in [
+        "lim_{x->1} (x+1) = 0^0+1",
+        "lim_{x->1} (x+1) = 0^0",
+        "lim_{x->1} (x+1) = 0^(1-1)+1",
+    ] {
+        assert_eq!(limit_claim(line), Err(StepError::LimitValue), "{line}");
+    }
+    assert_eq!(limit_claim("lim_{x->0^0} x = 1"), Err(StepError::LimitPoint));
+    assert_eq!(check_step("", "lim_{x->2^0} x = 1"), Step::Right);
 }
 
 #[test]
@@ -2762,6 +2792,17 @@ fn trig_equations_and_unsupported_forms_stay_grey() {
     assert_eq!(trig_claim("sin(x) = 1/2"), Err(StepError::TrigEquation));
     assert_eq!(trig_claim("tan(x) = 1"), Err(StepError::TrigEquation));
     assert_eq!(trig_claim("sin(x)^2 = 1/2"), Err(StepError::TrigEquation));
+    for claim in [
+        "sin(x) = sin(pi/6)",
+        "cos(pi/3) = sin(x)",
+        "cos(x) = sin(pi/2)",
+    ] {
+        assert_eq!(trig_claim(claim), Err(StepError::TrigEquation), "{claim}");
+    }
+    assert!(matches!(
+        trig_claim("sin(x)^2 + cos(x)^2 = sin(pi/6)"),
+        Ok(TrigCheck::Wrong { .. })
+    ));
     assert_eq!(
         trig_claim("sin(x^2) = cos(x^2)"),
         Err(StepError::UnsupportedTrig)
@@ -3058,6 +3099,9 @@ fn givens_check_values_compositions_and_keep_grey_cases_grey() {
     assert_eq!(scope.check("f(2) = 5"), Ok(Step::Right));
     assert_eq!(scope.check("f(g(2)) = 10"), Ok(Step::Right));
     assert_eq!(scope.check("f(g(x)) = x^2 + 2x + 2"), Ok(Step::Right));
+    assert_eq!(scope.check("f(f(2)) = 26"), Ok(Step::Right));
+    assert_eq!(scope.check("f(f(x)) = (x^2 + 1)^2 + 1"), Ok(Step::Right));
+    assert!(matches!(scope.check("f(f(2)) = 25"), Ok(Step::Wrong { .. })));
     assert_eq!(scope.check("r(2) = 1/2"), Ok(Step::Right));
     assert!(matches!(
         scope.check("f(g(x)) = x^2 + 1"),

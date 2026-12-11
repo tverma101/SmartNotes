@@ -15,14 +15,14 @@ pub(super) fn has_trig_word(text: &str) -> bool {
         })
 }
 
-/// Counts top-level additive terms that contain trig. This distinguishes a
+/// Counts top-level variable terms that contain trig. This distinguishes a
 /// single quotient such as `sin(x)/cos(x)` from a sum such as
 /// `sin(x)^2 + cos(x)^2`, so a trig equation is not mistaken for an identity.
 pub(super) fn trig_top_terms(expr: &Expr) -> usize {
     match expr {
         Expr::Add(a, b) | Expr::Sub(a, b) => trig_top_terms(a) + trig_top_terms(b),
         Expr::Neg(inner) => trig_top_terms(inner),
-        _ if expr.contains_trig() => 1,
+        _ if expr.names_x() && expr.contains_trig() => 1,
         _ => 0,
     }
 }
