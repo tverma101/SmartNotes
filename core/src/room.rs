@@ -446,12 +446,13 @@ pub(crate) fn pinch_decide_two_way(span_dx: f32, span_dy: f32, allow_open: bool,
 /// Whether a released checked-step gesture moves its level: below the
 /// least travel nothing settles, a flick settles in its direction, and
 /// otherwise the fingers must have travelled `PINCH_STEP_TRAVEL`.
-pub(crate) fn pinch_settles_step(travel: f32, velocity: f32, opening: bool) -> bool {
+pub(crate) fn pinch_settles_step(span_change: f32, velocity: f32) -> bool {
+    let travel = span_change.abs();
     if travel < PINCH_STEP_MIN {
         return false;
     }
     if velocity.abs() >= PINCH_FLING {
-        return opening == (velocity > 0.0);
+        return span_change.is_sign_positive() == velocity.is_sign_positive();
     }
     travel >= PINCH_STEP_TRAVEL
 }

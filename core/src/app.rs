@@ -773,8 +773,6 @@ struct PinchRoom {
     step_open: Option<StepArm>,
     /// The level a closing reaches, for `PinchKind::Step`.
     step_close: Option<StepArm>,
-    /// A claimed step gesture is spreading, not pinching in.
-    opening: bool,
     q: usize,
     ids: [i32; 2],
     start_span_x: f32,
@@ -5112,7 +5110,6 @@ impl App {
             line,
             step_open,
             step_close,
-            opening: true,
             q,
             ids: [down[0].0, down[1].0],
             start_span_x: (b[0] - a[0]).abs(),
@@ -5360,11 +5357,9 @@ impl App {
                             pr.last_span_y = span_y;
                             pr.last_time = now;
                         }
-                        pr.extra = match pr.kind {
-                            PinchKind::Room => ((span_y - pr.start_span_y) / zoom.max(0.05)).clamp(0.0, pr.max_extra),
-                            // Finger travel in dp; the level moves on release.
-                            PinchKind::Step => (span_y - pr.start_span_y).abs(),
-                        };
+                        if pr.kind == PinchKind::Room {
+                            pr.extra = ((span_y - pr.start_span_y) / zoom.max(0.05)).clamp(0.0, pr.max_extra);
+                        }
                         self.pinch = Some(pr);
                         self.dirty = true;
                     }
@@ -5382,11 +5377,9 @@ impl App {
                         match decide {
                             crate::room::Pinch::Claim => {
                                 pr.claimed = true;
-                                pr.opening = span_y >= pr.start_span_y;
-                                pr.extra = match pr.kind {
-                                    PinchKind::Room => extra,
-                                    PinchKind::Step => (span_y - pr.start_span_y).abs(),
-                                };
+                                if pr.kind == PinchKind::Room {
+                                    pr.extra = extra;
+                                }
                                 pr.last_span_y = span_y;
                                 pr.last_time = now;
                                 pr.velocity = 0.0;
@@ -5427,9 +5420,13 @@ impl App {
 
     fn touch_up(&mut self, p: &Pointer) {
         let now = self.now;
-        let settling = self.pinch.filter(|pr| {
-            pr.claimed && pr.ids.contains(&p.id) && self.touches.down.len() == 2
-                && self.touches.down.iter().all(|d| pr.ids.contains(&d.0))
+        let settling = self.pinch.and_then(|pr| {
+            let [a, b] = self.touches.down.as_slice() else { return None };
+            if !pr.claimed || !pr.ids.contains(&p.id) || !pr.ids.contains(&a.0) || !pr.ids.contains(&b.0) {
+                return None;
+            }
+            let other_y = if a.0 == p.id { b.3 } else { a.3 };
+            Some((pr, (p.y - other_y).abs() - pr.start_span_y))
         });
         let (most, moved, start, last, done, empty, speed) = {
             let t = &mut self.touches;
@@ -5437,7 +5434,7 @@ impl App {
             t.down.remove(i);
             (t.most, t.moved, t.start, t.last, t.tapped, t.down.is_empty(), t.speed)
         };
-        if let Some(pr) = settling {
+        if let Some((pr, span_change)) = settling {
             // The release settles the gesture: a room opening that earns
             // its keep opens as one undo step, the rest fold shut
             // untouched; a step gesture moves its tip one level. The
@@ -5449,9 +5446,9 @@ impl App {
                     }
                 }
                 PinchKind::Step => {
-                    let arm = if pr.opening { pr.step_open } else { pr.step_close };
-                    if arm.is_some_and(|_| crate::room::pinch_settles_step(pr.extra, pr.velocity, pr.opening)) {
-                        self.apply_step_arm(pr.q, pr.line, arm.expect("checked above"));
+                    let arm = if span_change > 0.0 { pr.step_open } else { pr.step_close };
+                    if let Some(arm) = arm.filter(|_| crate::room::pinch_settles_step(span_change, pr.velocity)) {
+                        self.apply_step_arm(pr.q, pr.line, arm);
                     }
                 }
             }

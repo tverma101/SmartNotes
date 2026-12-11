@@ -4087,6 +4087,47 @@ fn spreading_twice_reaches_consent_and_pinching_backs_out_one_level_at_a_time() 
 }
 
 #[test]
+fn reversing_a_step_spread_past_its_start_leaves_a_closed_tip_closed() {
+    let mut d = wrong_step_desk();
+    let c = step_screen(&d, 2);
+    let zoom = d.app.scene.camera.zoom;
+    reverse_step_pinch(&mut d, c, 80.0, 10.0);
+    assert_eq!(d.app.scene.camera.zoom, zoom, "the spread claimed the gesture");
+    assert!(d.app.shown_live_tip().is_none(), "release ended pinched in");
+}
+
+#[test]
+fn reversing_a_step_pinch_past_its_start_opens_the_next_level() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    spread_on_step(&mut d, 2);
+    d.wait(0.6);
+    assert!(d.app.shown_live_tip().is_some());
+    let c = step_screen(&d, 2);
+    let zoom = d.app.scene.camera.zoom;
+    reverse_step_pinch(&mut d, c, 8.0, 65.0);
+    assert_eq!(d.app.scene.camera.zoom, zoom, "the inward pinch claimed the gesture");
+    assert!(d.app.explain_consent().is_some(), "release ended spread out");
+    no_request(&mut d, &sink);
+}
+
+fn reverse_step_pinch(d: &mut Desk, [x, y]: [f32; 2], turn: f32, end: f32) {
+    d.send(1, Kind::Finger, Phase::Down, x, y - 35.0);
+    d.send(2, Kind::Finger, Phase::Down, x, y + 35.0);
+    for (from, to) in [(35.0, turn), (turn, end)] {
+        for step in 1..=20 {
+            let span = from + (to - from) * step as f32 / 20.0;
+            d.send(1, Kind::Finger, Phase::Move, x, y - span);
+            d.send(2, Kind::Finger, Phase::Move, x, y + span);
+            d.wait(0.025);
+        }
+    }
+    d.send(1, Kind::Finger, Phase::Up, x, y - end);
+    d.send(2, Kind::Finger, Phase::Up, x, y + end);
+    d.wait(0.6);
+}
+
+#[test]
 fn spreading_on_a_proven_step_opens_its_tip_but_no_consent_follows() {
     let mut d = wrong_step_desk();
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
