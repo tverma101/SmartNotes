@@ -153,7 +153,11 @@ mean at `p = 1/2`. Symbolic forms that mix nested events with parameters, and
 forms beyond the degree-16 cap on exact symbolic comparison in `algebra.rs`
 (symbolic mass only to `n <= 16`; numeric mass is unaffected), stay grey when
 their value coincides rather than being guessed right. Overflow in
-any exact coefficient, power or sum stays grey. Probability lines for a
+any exact coefficient, power or sum stays grey, and so does an undefined
+form such as `0^0` or a division by zero, even where the model would make it
+look like `1`. An event bound `k` must be an exact integer expression without
+`p`, `q` or a nested event, so `P(X = np)` stays grey. A claimed side longer
+than 1,024 characters stays grey. Probability lines for a
 variable with a model in the box are claimed by this lane before any other, so
 no line is judged twice; a bare `E(x)` or `P(x)` call with no model for its
 variable belongs to the givens lane instead. Like givens, they do not supply

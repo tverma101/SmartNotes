@@ -7,6 +7,9 @@ use super::*;
 const MAX_TRIALS: i128 = 64;
 const MAX_EXPONENT: i128 = 256;
 const MAX_DEPTH: usize = 24;
+/// The longest claimed side read here. A real line is far shorter, and the
+/// bound keeps a long flat chain from overflowing the exact evaluator.
+const MAX_SIDE_CHARS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
@@ -457,6 +460,11 @@ fn parse_event(inner: &str, model: Model, depth: usize) -> Result<Event, StepErr
         return Err(StepError::UnsupportedProbability);
     }
     let prepared = prepare_rhs(rest.trim(), model, depth)?;
+    // An event bound is an exact count. A bound written with `p`, `q` or a
+    // nested event is not read as its value at the stated model.
+    if prepared.has_pq || prepared.has_nested {
+        return Err(StepError::UnsupportedProbability);
+    }
     let value = prepared.value()?;
     if value.denom() != 1 {
         return Err(StepError::UnsupportedProbability);
@@ -633,6 +641,10 @@ impl Prepared {
             ParseError::Overflow | ParseError::PowerTooLarge => StepError::Overflow,
             _ => StepError::UnsupportedProbability,
         })?;
+        // `0^0` or a division by zero has no value, so it is never judged.
+        if expr.has_hidden_domain() {
+            return Err(StepError::Undefined);
+        }
         expr.constant().ok_or(StepError::UnsupportedProbability)
     }
 }
@@ -662,7 +674,7 @@ fn rational_literal(value: Rational) -> String {
 /// terms take their exact probabilities, and exponents are evaluated so the
 /// shared parser sees integer powers. Anything else is unreadable here.
 fn prepare_rhs(text: &str, model: Model, depth: usize) -> Result<Prepared, StepError> {
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPTH || text.chars().count() > MAX_SIDE_CHARS {
         return Err(StepError::UnsupportedProbability);
     }
     let chars: Vec<char> = text.chars().collect();

@@ -2564,6 +2564,45 @@ fn probability_deep_nesting_is_refused_without_a_crash() {
 }
 
 #[test]
+fn probability_undefined_forms_and_symbolic_bounds_stay_grey() {
+    // `0^0` has no value, even where the model makes it look like `1`.
+    let never = ProbabilityScope::new(&["X ~ Binomial(5, 0)"]);
+    assert_eq!(never.check("P(X = 0) = 0^0"), Err(StepError::Undefined));
+    assert_eq!(never.check("E[X] = 0^0"), Err(StepError::Undefined));
+    assert_eq!(never.check("P(X = 0) = 1"), Ok(ProbabilityCheck::Right));
+    let always = ProbabilityScope::new(&["X ~ Binomial(5, 1)"]);
+    assert_eq!(always.check("P(X = 5) = (1-1)^0"), Err(StepError::Undefined));
+    assert!(always.check("P(X = 5) = 1/(1-1)").is_err());
+    let sure = ProbabilityScope::new(&["B ~ Bernoulli(1)"]);
+    assert_eq!(sure.check("E[B] = 0^0"), Err(StepError::Undefined));
+    // An event bound is an exact count, never `p`, `q` or a nested event.
+    let half = ProbabilityScope::new(&["X ~ Binomial(4, 1/2)"]);
+    assert_eq!(half.check("P(X = 2) = 3/8"), Ok(ProbabilityCheck::Right));
+    for line in ["P(X = np) = 3/8", "P(X = 4q) = 3/8", "P(X = 32P(X = 4)) = 1/16"] {
+        assert_eq!(
+            half.check(line),
+            Err(StepError::UnsupportedProbability),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn probability_long_flat_sides_stay_grey_without_a_crash() {
+    let scope = ProbabilityScope::new(&["X ~ Binomial(64, 1)"]);
+    let short = format!("E[X] = {}", vec!["1"; 64].join("+"));
+    assert_eq!(scope.check(&short), Ok(ProbabilityCheck::Right));
+    for terms in [2_000, 100_000] {
+        let long = format!("E[X] = {}", vec!["1"; terms].join("+"));
+        assert_eq!(
+            scope.check(&long),
+            Err(StepError::UnsupportedProbability),
+            "{terms} terms"
+        );
+    }
+}
+
+#[test]
 fn probability_p_hidden_in_exponent_or_binom_arg_stays_grey() {
     let scope = ProbabilityScope::new(&["X ~ Binomial(10, 1/2)"]);
     // Both claims equal the mean numerically at p = 1/2, but their `p` is
