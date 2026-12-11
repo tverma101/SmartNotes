@@ -2289,6 +2289,37 @@ fn dragging_out_a_question_frames_the_ink_inside() {
 }
 
 #[test]
+fn framing_existing_ink_checks_it_after_the_pause_and_after_redo() {
+    use smartnotes::reader::Read;
+
+    let mut d = Desk::new();
+    d.app.reader_available();
+    d.path(Kind::Pen, &[[400.0, 280.0], [450.0, 270.0], [500.0, 290.0]]);
+    d.path(Kind::Pen, &[[400.0, 330.0], [450.0, 320.0], [500.0, 340.0]]);
+    d.wait(2.0);
+    assert!(d.app.take_reader_batch().is_none());
+
+    d.app.tool = Tool::Question;
+    d.drag(Kind::Pen, [300.0, 200.0], [800.0, 410.0]);
+    for restore in [false, true] {
+        if restore {
+            d.app.undo();
+            d.wait(2.0);
+            assert!(d.app.take_reader_batch().is_none());
+            d.app.redo();
+        }
+        d.wait(2.0);
+        let batch = d.app.take_reader_batch().expect("the new question is read");
+        assert_eq!(batch.lines.len(), 2);
+        assert!(batch.lines.iter().all(Option::is_some));
+        assert!(d.app.finish_reader_batch(batch.id, vec![Read::sure("2x=8"), Read::sure("x=4")]));
+        assert_eq!(d.app.note().unwrap().lines(0)[1].state, State::Right);
+        d.wait(2.0);
+        assert_eq!(d.app.wake(), None);
+    }
+}
+
+#[test]
 fn frames_grow_and_push_the_next_one_down() {
     let mut d = Desk::new();
     d.app.tool = Tool::Question;
@@ -3178,6 +3209,22 @@ fn import_generated(dir: &Path, id: u64, sheet: &smartnotes::store::Bitmap, room
         }
         a.pages_ready(id, 1, "Generated worksheet");
     })
+}
+
+#[test]
+fn an_unnumbered_import_keeps_its_print_and_explains_manual_question_boxes() {
+    let dir = folder("worksheet-unnumbered-import");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = smartnotes::print::page(
+        &[smartnotes::print::print(65., 200., 24., "Solve x + 2 = 3")],
+        &[],
+    );
+    let d = import_generated(&dir, 1000, &sheet, true);
+    let note = d.app.note().unwrap();
+    assert_eq!(note.pages[0].back, Some(1000));
+    assert!(note.questions.is_empty());
+    assert_eq!(d.app.shown_toast(), Some("No questions found. Draw a box with the Question tool."));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Dark pixels in each row: the print's fingerprint, row by row.
