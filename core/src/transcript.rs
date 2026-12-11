@@ -110,10 +110,9 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
                 // subscript, an integral bound) are no whole part: the
                 // fraction after them is the next factor, as in a
                 // definite integrand right after `int_0^1`.
-                let before_fraction = command_token(chars, at).is_some_and(|(name, _)| {
-                    matches!(name.as_str(), "frac" | "dfrac") && integer_whole_before_frac(&out)
-                });
-                if before_fraction {
+                let fraction = command_token(chars, at)
+                    .is_some_and(|(name, _)| matches!(name.as_str(), "frac" | "dfrac"));
+                if fraction && integer_whole_before_frac(&out) {
                     return None;
                 }
                 let boundary = array_boundary(chars, at);
@@ -128,7 +127,14 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
                     }
                     None => {}
                 }
-                out.push_str(&piece);
+                if fraction && out.trim_end().ends_with(['/', '÷']) {
+                    // A stacked fraction used as a divisor is one operand.
+                    out.push('(');
+                    out.push_str(piece.trim_end());
+                    out.push(')');
+                } else {
+                    out.push_str(&piece);
+                }
                 at = next;
             }
             '^' => {
@@ -1333,6 +1339,16 @@ mod tests {
         // the slash must not escape the script onto the baseline.
         assert_eq!(canon("x_{\\frac{1}{2}}"), "x_{(1)/(2)}");
         assert_eq!(canon("x_{1}"), "x_1");
+    }
+
+    #[test]
+    fn a_stacked_fraction_used_as_a_divisor_stays_one_operand() {
+        for divisor in ["/", "\\div", "÷"] {
+            let written = format!("x {divisor} \\frac{{2}}{{3}}");
+            let current = canon(&written);
+            assert_eq!(check_step(&current, "3x/2"), Step::Right, "{written}: {current}");
+            assert!(matches!(check_step(&current, "x/6"), Step::Wrong { .. }), "{written}: {current}");
+        }
     }
 
     /// F2 witness: a spaced digit run followed by a fraction slash is a
