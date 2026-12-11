@@ -3935,3 +3935,47 @@ fn a_translated_line_marks_the_live_note_through_read_due() {
     assert!(matches!(n.line_states[&0][2], LineState::Proven));
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
 }
+
+#[test]
+fn ambiguous_unbraced_exponents_mark_nothing_on_the_live_note() {
+    use smartnotes::reader::TextFormat;
+
+    for lines in [
+        ["2^12=4096", "2^12=4", "x=0"],
+        ["2^1 2=4096", "2^1 2=4", "x=0"],
+    ] {
+        let mut d = live_desk();
+        draw_line(&mut d, 280.0);
+        let mut reader = format_reader(TextFormat::Latex, &lines);
+        assert!(d.app.read_due(&mut reader));
+        let n = d.app.note().unwrap();
+        assert_eq!(
+            n.line_states[&0][0],
+            LineState::Unsupported(smartnotes::math::StepError::Unreadable),
+            "{lines:?}"
+        );
+        assert_eq!(
+            n.line_states[&0][1],
+            LineState::Unsupported(smartnotes::math::StepError::NoContext),
+            "{lines:?}"
+        );
+        assert!(
+            n.line_states[&0].iter().all(|s| !matches!(s, LineState::Wrong { .. } | LineState::Proven)),
+            "{lines:?}"
+        );
+        assert!(n.line_texts[&0].is_empty(), "{lines:?}");
+    }
+}
+
+#[test]
+fn a_single_token_unbraced_exponent_still_reaches_the_checker() {
+    use smartnotes::reader::{Cache, TextFormat};
+
+    let n = three_line_note();
+    let mut reader = format_reader(TextFormat::Latex, &["2^x=8", "x=3", "x=4"]);
+    let outcome = Cache::new().read_question_with_text(&n, 0, &mut reader);
+    assert_eq!(outcome.texts, ["2^x=8", "x=3", "x=4"]);
+    assert_eq!(outcome.states[0], LineState::Premise);
+    assert_eq!(outcome.states[1], LineState::Proven);
+    assert!(matches!(outcome.states[2], LineState::Wrong { .. }));
+}
