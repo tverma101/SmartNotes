@@ -11,6 +11,7 @@ use crate::shapes::Shape;
 use crate::lock::Goal;
 use crate::settings::{Saved, MOST_PENS};
 use crate::check::LineState;
+use crate::math::{Continuity, LimitValue};
 use crate::store::{self, Folder, Shelf, Sort, View};
 use crate::theme::*;
 use crate::tools::{Gap, Live, Selection};
@@ -2732,7 +2733,37 @@ impl App {
                 format!("{}/{}", c.numer(), c.denom())
             }
         };
+        let limit = |value: LimitValue| match value {
+            LimitValue::Finite(value) => number(value),
+            LimitValue::PositiveInfinity => "+∞".to_string(),
+            LimitValue::NegativeInfinity => "-∞".to_string(),
+            LimitValue::DoesNotExist => "DNE".to_string(),
+        };
+        let limit_phrase = |value: LimitValue| match value {
+            LimitValue::DoesNotExist => "The limit does not exist.".to_string(),
+            other => format!("The limit is {}.", limit(other)),
+        };
+        let continuity_note = |value: Continuity| match value {
+            Continuity::ContinuousAt(at) => {
+                format!(" It is defined at x = {}, so it is continuous there.", number(at))
+            }
+            Continuity::NotContinuousAt(at) => {
+                format!(" It is undefined at x = {}, so it is not continuous there.", number(at))
+            }
+            Continuity::AtInfinity => String::new(),
+        };
         let witness = |c: &crate::math::Counterexample| {
+            if let Some((actual, claimed)) = c.limit_pair() {
+                return match (actual, claimed) {
+                    (LimitValue::DoesNotExist, _) => {
+                        format!("the limit does not exist, not {}", limit(claimed))
+                    }
+                    (_, LimitValue::DoesNotExist) => {
+                        format!("the limit is {}, not DNE", limit(actual))
+                    }
+                    _ => format!("the limit is {}, not {}", limit(actual), limit(claimed)),
+                };
+            }
             if c.is_identity() {
                 if let Some(at) = c.domain_point() {
                     return format!("one side is undefined at x = {}", number(at));
@@ -2755,6 +2786,10 @@ impl App {
             LineState::Premise => ("Grey context: this is the starting line.".into(), None),
             LineState::Proven => ("Proven from the last proven step.".into(), None),
             LineState::Recovered => ("Recovered from the last proven step.".into(), None),
+            LineState::Limit { value, continuity } => (
+                format!("{}{}", limit_phrase(value), continuity_note(continuity)),
+                None,
+            ),
             LineState::Unsupported(e) => {
                 let text = match e {
                     crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
@@ -2764,13 +2799,25 @@ impl App {
                     crate::math::StepError::Undefined => "Grey: that operation has no exact value.",
                     crate::math::StepError::NumericForm => "Grey: these numeric forms cannot be compared exactly.",
                     crate::math::StepError::MixedForms => "Grey: an expression and an equation are different written claims.",
+                    crate::math::StepError::LimitForm => "Grey: the limit notation is incomplete.",
+                    crate::math::StepError::LimitVariable => "Grey: limits here use x only.",
+                    crate::math::StepError::LimitPoint => "Grey: the approach value is not an exact number.",
+                    crate::math::StepError::LimitValue => "Grey: the claimed limit must be exact, +∞, -∞ or DNE.",
+                    crate::math::StepError::UnsupportedLimit => "Grey: this limit is outside the checker's exact forms.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)
             }
             LineState::Wrong { counterexample } => {
                 let numeric = counterexample.number_pair().is_some();
-                let base = if counterexample.is_identity() {
+                let limit_claim = counterexample.limit_pair().is_some();
+                let base = if limit_claim {
+                    format!(
+                        "Not the limit: {}.{}",
+                        witness(&counterexample),
+                        counterexample.limit_continuity().map(continuity_note).unwrap_or_default()
+                    )
+                } else if counterexample.is_identity() {
                     format!("Not identical: {}.", witness(&counterexample))
                 } else if numeric {
                     format!("Not equal: {}.", witness(&counterexample))
@@ -2786,7 +2833,7 @@ impl App {
                     .and_then(|k| texts.and_then(|t| t.get(k)))
                     .map(String::as_str);
                 let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-                let found = if numeric || identity { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current.and_then(|c| repair.apply(c));
@@ -2900,7 +2947,7 @@ impl App {
         let Screen::Note(i) = self.screen else { return None };
         let state = self.notes[i].line_states.get(&q)?.get(l)?;
         Some(match state {
-            LineState::Proven | LineState::Recovered => LiveMark::Check,
+            LineState::Proven | LineState::Recovered | LineState::Limit { .. } => LiveMark::Check,
             LineState::Wrong { .. } => LiveMark::Cross,
             LineState::Carried { .. } => LiveMark::Link,
             LineState::Unsupported(_) => LiveMark::Question,

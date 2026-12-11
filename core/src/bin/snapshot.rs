@@ -590,6 +590,19 @@ fn main() {
             pen(a, &[[240.0, 240.0]], true);
             "(x+1)(x-1)\nx^2-1\n(x+1)^2".chars().for_each(|c| a.key(c));
         }),
+        ("limits", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "lim_{x->1} (x^2-1)/(x-1) = 2\n\
+             lim_{x->2} 1/(x-2) = DNE\n\
+             lim_{x->0} sin(x)/x = 1\n\
+             lim_{x->1} (x^2-1)/(x-1) = 3\n\
+             lim_{x->0} sin(2x)/x = 2"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("rename", 2.0, |a| {
             a.open(1);
             a.tap(Hit::Rename(1));

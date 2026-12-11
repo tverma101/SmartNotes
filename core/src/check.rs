@@ -1,10 +1,11 @@
 //! Tracks a written derivation line by line: which line first went wrong,
 //! which later lines are carried by that mistake, and where work recovers.
 //!
-//! The first supported line is context, never automatically correct work.
+//! The first supported algebra line is context, never automatically correct
+//! work. A self-contained limit claim is checked on its own instead.
 //! Nothing here draws or writes a hint.
 
-use crate::math::{check_step, Counterexample, Step, StepError};
+use crate::math::{check_step, is_limit, limit_claim, Continuity, Counterexample, LimitValue, Step, StepError};
 
 /// One line's state in a derivation. Unsupported and carried lines never
 /// become green.
@@ -21,6 +22,9 @@ pub enum LineState {
     Carried { root: usize, counterexample: Counterexample },
     /// A line that agrees with the latest proven line after a wrong line.
     Recovered,
+    /// A self-contained limit claim was proven, with its exact value and
+    /// whether the written expression is defined at the approach point.
+    Limit { value: LimitValue, continuity: Continuity },
     /// The line could not be read or proven. It breaks the chain.
     Unsupported(StepError),
 }
@@ -39,6 +43,26 @@ pub fn check(lines: &[&str]) -> Derivation {
     let mut root: Option<usize> = None;
     let mut broken = false;
     for (i, line) in lines.iter().enumerate() {
+        // A limit claim is an exercise in itself, not a step from the line
+        // above. It is judged even when it is the first line, and it neither
+        // supplies nor breaks context for an algebra derivation.
+        if is_limit(line) {
+            match limit_claim(line) {
+                Ok(claim) if claim.holds() => states.push(LineState::Limit {
+                    value: claim.actual,
+                    continuity: claim.continuity,
+                }),
+                Ok(claim) => states.push(LineState::Wrong {
+                    counterexample: Counterexample::limit(
+                        claim.actual,
+                        claim.claimed,
+                        claim.continuity,
+                    ),
+                }),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
         if i == 0 {
             match check_step(line, line) {
                 Step::Right => {
@@ -157,6 +181,35 @@ mod tests {
             vec![
                 LineState::Premise,
                 LineState::Wrong { counterexample: Counterexample::x(Rational::new(707, 500).unwrap()) },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lone_limit_claim_is_checked_and_does_not_supply_context() {
+        assert_eq!(
+            check(&["lim_{x->1} (x^2-1)/(x-1) = 2"]).lines,
+            vec![LineState::Limit {
+                value: LimitValue::Finite(Rational::from_int(2)),
+                continuity: Continuity::NotContinuousAt(Rational::from_int(1)),
+            }]
+        );
+        assert!(matches!(
+            check(&["lim_{x->1} (x+1) = 3"]).lines.as_slice(),
+            [LineState::Wrong { .. }]
+        ));
+        assert_eq!(
+            check(&["2x+6=14", "lim_{x->1} (x^2-1)/(x-1) = 3", "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Wrong {
+                    counterexample: Counterexample::limit(
+                        LimitValue::Finite(Rational::from_int(2)),
+                        LimitValue::Finite(Rational::from_int(3)),
+                        Continuity::NotContinuousAt(Rational::from_int(1)),
+                    ),
+                },
+                LineState::Proven,
             ]
         );
     }

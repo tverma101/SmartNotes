@@ -618,6 +618,53 @@ fn typed_identity_rewrites_are_checked_and_marked() {
 }
 
 #[test]
+fn typed_limit_claims_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "lim_{x->1} (x^2-1)/(x-1) = 2\n\
+         lim_{x->1} (x^2-1)/(x-1) = 3\n\
+         lim_{x->0} sin(x)/x = 1\n\
+         lim_{x->0} sin(2x)/x = 2",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert_eq!(
+        states[0],
+        Some(LineState::Limit {
+            value: smartnotes::math::LimitValue::Finite(Rational::from_int(2)),
+            continuity: smartnotes::math::Continuity::NotContinuousAt(Rational::from_int(1)),
+        }),
+        "a removable hole has a limit without being continuous"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[1] else {
+        panic!("a false limit claim must be red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.limit_pair(),
+        Some((
+            smartnotes::math::LimitValue::Finite(Rational::from_int(2)),
+            smartnotes::math::LimitValue::Finite(Rational::from_int(3)),
+        ))
+    );
+    assert_eq!(
+        states[2],
+        Some(LineState::Limit {
+            value: smartnotes::math::LimitValue::Finite(Rational::ONE),
+            continuity: smartnotes::math::Continuity::NotContinuousAt(Rational::ZERO),
+        }),
+        "the documented special limit is proven"
+    );
+    assert!(
+        matches!(states[3], Some(LineState::Unsupported(_))),
+        "an unsupported special limit stays grey"
+    );
+}
+
+#[test]
 fn typed_numeric_work_is_checked_exactly_and_names_both_sides() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
@@ -2441,6 +2488,38 @@ fn a_wrong_live_identity_explains_the_differing_point() {
     assert!(tip.contains("Not identical"), "identity wording: {tip}");
     assert!(tip.contains("x = 0"), "the exact differing point: {tip}");
     assert!(!d.app.note().unwrap().solved(0), "a rewrite never closes the box");
+}
+
+#[test]
+fn live_limit_claims_explain_their_exact_value_and_continuity() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[
+            Read::sure("lim_{x->1} (x^2-1)/(x-1) = 2"),
+            Read::sure("lim_{x->1} (x^2-1)/(x-1) = 3"),
+            Read::sure("lim_{x->0} sin(2x)/x = 2"),
+        ],
+    );
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.live_mark(0, 0), Some(LiveMark::Check));
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Cross));
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Question));
+
+    tap_live_line(&mut d, 0, 0);
+    let tip = d.app.shown_live_tip().unwrap();
+    assert!(tip.contains("The limit is 2"), "the exact value is shown: {tip}");
+    assert!(tip.contains("undefined at x = 1"), "the hole is named: {tip}");
+    assert!(tip.contains("not continuous"), "continuity is distinguished: {tip}");
+
+    tap_live_line(&mut d, 0, 1);
+    let tip = d.app.shown_live_tip().unwrap();
+    assert!(tip.contains("the limit is 2, not 3"), "the false claim is corrected: {tip}");
+    assert!(!d.app.note().unwrap().solved(0), "a limit claim never closes the box");
 }
 
 #[test]
