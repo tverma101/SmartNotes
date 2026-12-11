@@ -16,7 +16,7 @@ use crate::theme::*;
 use crate::tools::{Gap, Live, Selection};
 use crate::words::{self, LEAD};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 pub const HEAD: f32 = 64.0;
@@ -612,6 +612,9 @@ pub struct App {
     pub(crate) ink_stale: bool,
     read: crate::read::Scheduler,
     read_cache: crate::reader::Cache,
+    reader_queue: VecDeque<crate::read::Job>,
+    reader_flight: Option<(u64, Option<crate::read::Job>, Vec<bool>)>,
+    reader_serial: u64,
 }
 
 impl App {
@@ -703,6 +706,9 @@ impl App {
             ink_stale: true,
             read: crate::read::Scheduler::new(),
             read_cache: crate::reader::Cache::new(),
+            reader_queue: VecDeque::new(),
+            reader_flight: None,
+            reader_serial: 0,
         }
     }
 
@@ -835,6 +841,8 @@ impl App {
         self.hits.clear();
         self.ink_stale = true;
         self.dirty = true;
+        self.invalidate_reader(false);
+        self.read.ink_changed(None, self.now);
     }
 
     pub(crate) fn say(&mut self, s: &str) {
@@ -1022,6 +1030,104 @@ impl App {
         self.ink_stale = true;
         self.dirty = true;
         true
+    }
+
+    /// Drops waiting reader work. A batch already out keeps its id until its
+    /// reply lands, so only one batch is ever outstanding; the reply finds
+    /// its job gone and is dropped. On an edit the dropped jobs' lines
+    /// become eligible again, since the scheduler already marked them seen;
+    /// on navigation they stay seen, so leaving never re-reads a note.
+    fn invalidate_reader(&mut self, retry: bool) {
+        for job in self.reader_queue.drain(..) {
+            if retry {
+                self.read.retry_question(&job);
+            }
+        }
+        if let Some((_, job, _)) = &mut self.reader_flight {
+            if let Some(job) = job.take().filter(|_| retry) {
+                self.read.retry_question(&job);
+            }
+        }
+    }
+
+    /// Takes one settled question for a reader outside core, if any is
+    /// waiting. One batch is out at a time; the shell calls again after
+    /// finishing it. Queued and in-flight work never schedules a wake.
+    pub fn take_reader_batch(&mut self) -> Option<crate::reader::Batch> {
+        self.reader_seen = true;
+        let current = match self.screen {
+            Screen::Note(i) => Some(self.notes[i].id),
+            _ => None,
+        };
+        for job in self.read.take() {
+            if Some(job.note) != current {
+                continue;
+            }
+            if let Some(at) = self
+                .reader_queue
+                .iter()
+                .position(|j| j.note == job.note && j.question == job.question)
+            {
+                self.reader_queue.remove(at);
+            }
+            self.reader_queue.push_back(job);
+            while self.reader_queue.len() > 64 {
+                self.reader_queue.pop_front();
+            }
+        }
+        if self.reader_flight.is_some() {
+            return None;
+        }
+        loop {
+            let job = self.reader_queue.pop_front()?;
+            let Screen::Note(i) = self.screen else { continue };
+            let note = &self.notes[i];
+            if note.id != job.note {
+                continue;
+            }
+            let Some(question) = note.questions.get(job.question) else { continue };
+            if !question.alive || question.script.is_some() {
+                continue;
+            }
+            if crate::read::stamp(note, job.question) != job.stamp {
+                continue;
+            }
+            let Some(lines) = crate::reader::inputs(note, job.question, 64) else { continue };
+            let missing: Vec<bool> = lines.iter().map(|l| l.is_none()).collect();
+            self.reader_serial = self.reader_serial.wrapping_add(1);
+            let id = self.reader_serial;
+            self.reader_flight = Some((id, Some(job), missing));
+            return Some(crate::reader::Batch { id, lines });
+        }
+    }
+
+    /// Delivers one batch's reads. Only a reply for the batch now in flight,
+    /// on exactly the ink it was taken for, can mark lines, and core's
+    /// checker decides every verdict from the transcripts.
+    pub fn finish_reader_batch(&mut self, id: u64, mut reads: Vec<crate::reader::Read>) -> bool {
+        if self.reader_flight.as_ref().is_none_or(|(f, _, _)| *f != id) {
+            return false;
+        }
+        let (_, job, missing) = self.reader_flight.take().expect("the batch in flight");
+        let Some(job) = job else { return false };
+        if reads.len() != missing.len() {
+            reads = vec![crate::reader::Read::unsure(); missing.len()];
+        } else {
+            for (read, miss) in reads.iter_mut().zip(&missing) {
+                if *miss {
+                    *read = crate::reader::Read::unsure();
+                }
+            }
+        }
+        let crate::reader::Outcome { states, texts } = crate::reader::outcome_from_reads(&reads);
+        if self.apply_read(&job, states) {
+            if let Screen::Note(i) = self.screen {
+                self.notes[i].line_texts.insert(job.question, texts);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// How long a line must rest before it is read.
@@ -2387,6 +2493,7 @@ impl App {
             self.notes[i].line_texts.clear();
         }
         self.live_tip = None;
+        self.invalidate_reader(true);
         let Screen::Note(i) = self.screen else {
             self.read.ink_changed(None, self.now);
             return;

@@ -124,6 +124,13 @@ pub struct Outcome {
     pub texts: Vec<String>,
 }
 
+/// One settled question handed to a reader outside core. A missing input is
+/// a line core could not build; its row still comes back unsure.
+pub struct Batch {
+    pub id: u64,
+    pub lines: Vec<Option<Input>>,
+}
+
 /// Bounded in-memory results. Keys cover the exact ink, question, reader and
 /// checker versions, so a changed line can never reuse an old mark.
 pub struct Cache {
@@ -178,35 +185,17 @@ impl Cache {
             let entry = self.entry((note.id, q));
             entry.ready(version);
             let mut texts = Vec::new();
-            let mut broken = groups.len();
-            for (i, input) in inputs.iter().enumerate() {
-                let Ok(input) = input else {
-                    broken = i;
-                    break;
-                };
+            for input in inputs.iter() {
+                let Ok(input) = input else { break };
                 let read = entry.read(input, reader, &mut reads);
-                let Some(text) = usable(&read) else {
-                    broken = i;
-                    break;
-                };
+                let Some(text) = usable(&read) else { break };
                 texts.push(text.to_string());
             }
             if let Some(states) = entry.proofs.get(&proof_key) {
                 (states.clone(), texts)
             } else {
                 proofs += 1;
-                let mut states = if texts.is_empty() {
-                    Vec::new()
-                } else {
-                    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-                    check(&refs).lines
-                };
-                if broken < groups.len() {
-                    states.push(LineState::Unsupported(StepError::Unreadable));
-                    while states.len() < groups.len() {
-                        states.push(LineState::Unsupported(StepError::NoContext));
-                    }
-                }
+                let states = states_for_texts(&texts, groups.len());
                 entry.remember(proof_key, &states);
                 (states, texts)
             }
@@ -277,6 +266,44 @@ impl Entry {
 /// evidence for the checker; it never carries a right or wrong mark itself.
 pub fn read_question(note: &Note, q: usize, reader: &mut dyn LineReader) -> Vec<LineState> {
     Cache::new().read_question(note, q, reader)
+}
+
+/// The checker states for the confident prefix `texts`, padded with grey
+/// through `count` lines when the prefix ends early.
+fn states_for_texts(texts: &[String], count: usize) -> Vec<LineState> {
+    let mut states = if texts.is_empty() {
+        Vec::new()
+    } else {
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        check(&refs).lines
+    };
+    if texts.len() < count {
+        states.push(LineState::Unsupported(StepError::Unreadable));
+        while states.len() < count {
+            states.push(LineState::Unsupported(StepError::NoContext));
+        }
+    }
+    states
+}
+
+/// The outcome for reads returned from outside core. Only confident
+/// transcripts reach the checker; the first unsure row ends the prefix and
+/// every row after it stays grey.
+pub(crate) fn outcome_from_reads(reads: &[Read]) -> Outcome {
+    let texts: Vec<String> = reads.iter().map_while(transcript).map(str::to_owned).collect();
+    let states = states_for_texts(&texts, reads.len());
+    Outcome { states, texts }
+}
+
+/// The reader inputs for one question, one per grouped line. A question
+/// with no lines, or more than `limit` lines, has none: the cap is checked
+/// before any line is rasterized.
+pub(crate) fn inputs(note: &Note, q: usize, limit: usize) -> Option<Vec<Option<Input>>> {
+    let (strokes, groups) = question_lines(note, q);
+    if groups.is_empty() || groups.len() > limit {
+        return None;
+    }
+    Some(groups.iter().map(|g| build(&strokes, g).ok()).collect())
 }
 
 fn question_lines(note: &Note, q: usize) -> (Vec<&Item>, Vec<Group>) {

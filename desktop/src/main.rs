@@ -1,6 +1,8 @@
 //! Desktop shell, for working on the app without a tablet.
 //! Mouse draws, right button pans, trackpad scrolls and pinches, Cmd/Ctrl+Z undoes.
 //! Notes are kept in SMARTNOTES_DIR, or ~/.smartnotes.
+mod reader;
+
 use smartnotes::app::{App, Kind, Phase, Pointer};
 use smartnotes::gpu::Screen;
 use std::path::PathBuf;
@@ -13,10 +15,15 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
+enum Event {
+    InkRead(u64, Vec<smartnotes::reader::Read>),
+}
+
 struct Shell {
     app: App,
     clock: Instant,
     out: Option<(Screen, Arc<Window>)>,
+    reader: Option<reader::Local>,
     at: (f32, f32),
     held: Option<Kind>,
     keys: ModifiersState,
@@ -30,6 +37,18 @@ impl Shell {
         let (x, y) = self.at;
         let time = self.now();
         self.app.pointer(&Pointer { id: 0, kind, phase, x, y, pressure: 0.5, time });
+    }
+    /// Hands one settled question to the reader worker, off the UI thread.
+    /// A batch the worker cannot take comes back unsure at once.
+    fn send_reads(&mut self) {
+        let Some(reader) = &self.reader else { return };
+        while let Some(batch) = self.app.take_reader_batch() {
+            let id = batch.id;
+            if reader.send(batch) {
+                break;
+            }
+            self.app.finish_reader_batch(id, Vec::new());
+        }
     }
     /// Draw if something changed, then sleep until the next thing is due.
     fn settle(&mut self, el: &ActiveEventLoop) {
@@ -46,7 +65,7 @@ impl Shell {
     }
 }
 
-impl ApplicationHandler for Shell {
+impl ApplicationHandler<Event> for Shell {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         let attrs = Window::default_attributes().with_title("SmartNotes").with_inner_size(LogicalSize::new(1200, 750));
         let window = Arc::new(el.create_window(attrs).expect("a window"));
@@ -60,6 +79,13 @@ impl ApplicationHandler for Shell {
     }
 
     fn new_events(&mut self, el: &ActiveEventLoop, _: StartCause) {
+        self.settle(el);
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, event: Event) {
+        let Event::InkRead(id, reads) = event;
+        self.app.finish_reader_batch(id, reads);
+        self.send_reads();
         self.settle(el);
     }
 
@@ -80,6 +106,7 @@ impl ApplicationHandler for Shell {
                     // Nothing here to answer them, and `can` says so.
                     self.app.asks.clear();
                 }
+                self.send_reads();
             }
             WindowEvent::Resized(s) => {
                 if let Some((screen, w)) = &mut self.out {
@@ -141,13 +168,16 @@ impl ApplicationHandler for Shell {
 fn main() {
     let home = || PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default()).join(".smartnotes");
     let dir = std::env::var_os("SMARTNOTES_DIR").map_or_else(home, PathBuf::from);
+    let event_loop = EventLoop::<Event>::with_user_event().build().expect("an event loop");
+    let reader = reader::Local::from_env(event_loop.create_proxy());
     let mut shell = Shell {
         app: App::load(1200.0, 750.0, 2.0, &dir),
         clock: Instant::now(),
         out: None,
+        reader,
         at: (0.0, 0.0),
         held: None,
         keys: ModifiersState::empty(),
     };
-    EventLoop::new().expect("an event loop").run_app(&mut shell).expect("the app to run");
+    event_loop.run_app(&mut shell).expect("the app to run");
 }
