@@ -959,4 +959,34 @@ fn main() {
         std::fs::rename(dir.join("export-1.pdf"), &path).expect("the clean copy landed");
         println!("{}", path.display());
     }
+    // One cramped generated worksheet, imported as it was and laid out
+    // with room. These need a folder behind the app, so they stand apart.
+    for (name, room) in [("cramped-before", false), ("cramped-after", true)] {
+        if !only.is_empty() && !only.iter().any(|o| o == name) {
+            continue;
+        }
+        let dir = Path::new(&out).join(format!(".{name}-data"));
+        let sheet = smartnotes::print::page(
+            &[
+                smartnotes::print::print(65., 150., 26., "1. Solve 3x + 5 = 20"),
+                smartnotes::print::print(65., 205., 26., "2. Solve 2x - 4 = 10"),
+                smartnotes::print::print(65., 260., 26., "3. Solve x/3 + 2 = 7"),
+                smartnotes::print::print(65., 315., 26., "4. Solve 5x - 1 = 24"),
+            ],
+            &[],
+        );
+        std::fs::create_dir_all(&dir).expect("the sheet's folder");
+        smartnotes::store::save_picture(&dir, 7000, &sheet).expect("the generated sheet");
+        let mut studio = Studio::open((w * d) as u32, (h * d) as u32);
+        let mut app = App::load(w, h, d, &dir);
+        app.frame(0.0);
+        app.new_note();
+        if !room {
+            app.tap(Hit::Set(Set::Room));
+        }
+        app.pages_ready(7000, 1, "Practice worksheet");
+        run(&mut app, 0.0, 1.2);
+        studio.shoot(&mut app, 1.2, &Path::new(&out).join(format!("{name}.png")));
+        app.save();
+    }
 }

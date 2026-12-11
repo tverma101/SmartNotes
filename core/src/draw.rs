@@ -1,6 +1,7 @@
 //! What the GPU draws: one flat list of shapes, plus the glyph atlas.
 use crate::theme::{alpha, dim, Rgba, CARD, INK, PICK, TEXT};
 use crate::model::Id;
+use crate::store::Bitmap;
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -438,8 +439,16 @@ pub struct Scene {
     pub ui: Layer,
     /// Pictures among the `ui`, each after that many of its shapes.
     pub ui_pictures: Vec<(usize, Picture)>,
+    /// Decoded pictures kept between frames, newest last, a few at a
+    /// time. A worksheet page is decoded and fitted once, when it comes
+    /// in; coming back to it never decodes or rescales it again.
+    pub decoded: Vec<(Id, Bitmap)>,
     pub text: Text,
 }
+
+/// How many decoded pictures the scene keeps. A fitted page is about
+/// twelve megabytes, so the cache is a handful of pages, not a library.
+const DECODED_KEEP: usize = 3;
 
 impl Scene {
     pub fn new() -> Self {
@@ -459,6 +468,7 @@ impl Scene {
             over: Layer::default(),
             ui: Layer::default(),
             ui_pictures: Vec::new(),
+            decoded: Vec::new(),
             text: Text::default(),
         }
     }
@@ -467,5 +477,29 @@ impl Scene {
 impl Default for Scene {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Scene {
+    /// A picture decoded earlier, marked newest. None if it must be
+    /// decoded now.
+    pub fn decoded(&mut self, id: Id) -> Option<Bitmap> {
+        let at = self.decoded.iter().position(|(kept, _)| *kept == id)?;
+        let (id, b) = self.decoded.remove(at);
+        let b = b.clone();
+        self.decoded.push((id, b.clone()));
+        Some(b)
+    }
+
+    /// Keeps a decoded picture for the next time it is needed, dropping
+    /// the oldest kept picture past a few.
+    pub fn remember(&mut self, id: Id, b: &Bitmap) {
+        if let Some(at) = self.decoded.iter().position(|(kept, _)| *kept == id) {
+            self.decoded.remove(at);
+        }
+        self.decoded.push((id, b.clone()));
+        while self.decoded.len() > DECODED_KEEP {
+            self.decoded.remove(0);
+        }
     }
 }

@@ -29,6 +29,12 @@ pub(crate) enum Live {
     Grab { from: [f32; 2], grip: Grip, before: Vec<(usize, Item)> },
     Words { from: [f32; 2] },
     Frame { from: [f32; 2], to: [f32; 2] },
+    /// A drag that started on a worksheet box's visible grow handle,
+    /// below its bottom edge. This is the only pen gesture that grows a
+    /// box: a pen stroke anywhere else, on or near the edge included, is
+    /// always ink, so writing at the last line of a box can never be
+    /// eaten by an invisible zone.
+    Grow { q: usize, from: [f32; 2], to: [f32; 2] },
 }
 
 /// How a selection is being held.
@@ -141,7 +147,12 @@ impl App {
             Some(Live::Draw { points: vec![Point { x, y, r }], start: [x, y - dy], nib, color, dy, still: (p.x, p.y, app.now), held: false })
         };
         let pen = SIZES[kit.sizes[kit.nib as usize % 4] as usize];
-        let live = match tool {
+        // Only a drag starting on a box's visible grow handle grows it.
+        // Every other pen stroke is ink, wherever it starts.
+        let on_handle = if tool == Tool::Pen { self.handle_question(p) } else { None };
+        let live = match on_handle {
+            Some(q) => Some(Live::Grow { q, from: [x, y], to: [x, y] }),
+            None => match tool {
             Tool::Pen => ink(self, kit.nib, kit.color, pen),
             Tool::Marker => ink(self, Nib::Marker, kit.marker, MARKER_SIZES[kit.marker_size as usize]),
             Tool::Shape if kit.shape == Shape::Any => ink(self, Nib::Ball, kit.color, pen),
@@ -150,10 +161,11 @@ impl App {
             Tool::Lasso => self.grab(p),
             Tool::Words => Some(Live::Words { from: [p.x, p.y] }),
             Tool::Question => Some(Live::Frame { from: [x, y], to: [x, y] }),
+            },
         };
         let Some(live) = live else { return };
         self.aid.starting();
-        let grab = matches!(live, Live::Grab { .. } | Live::Words { .. });
+        let grab = matches!(live, Live::Grab { .. } | Live::Words { .. } | Live::Grow { .. });
         self.live = Some((p.id, live));
         if !grab && self.shelf.prefs.hide {
             self.chrome_at = None;
@@ -239,6 +251,7 @@ impl App {
                 }
             }
             Live::Shape { to, .. } | Live::Frame { to, .. } => *to = [x, y],
+            Live::Grow { to, .. } => *to = [x, y],
             Live::Loop(path) => path.push([x, y]),
             Live::Words { .. } => {}
             Live::Grab { from, grip, before } => {
@@ -370,6 +383,17 @@ impl App {
         self.chrome_at = Some(self.now + CHROME_BACK);
         let (kit, tool) = (self.shelf.kit, self.tool);
         let heard = self.recording.map(|(id, since)| (id, (self.now - since) as f32));
+        if let Live::Grow { q, from, to } = &live {
+            let extra = (to[1] - from[1]).clamp(0.0, crate::room::ROOM_MAX);
+            if extra >= 8.0 {
+                self.add_room(*q, extra);
+            } else {
+                // The grip is not paper, so a stroke there is not ink;
+                // say what it does rather than drop it silently.
+                self.say("Drag the grip down to make room.");
+            }
+            return;
+        }
         let Some(n) = self.note_mut() else { return };
         match live {
             Live::Draw { mut points, start, nib, color, dy, .. } => {
@@ -423,6 +447,8 @@ impl App {
                 n.frame(Self::framed(from, to));
                 self.ink_changed();
             }
+            // Handled above, where the note is not borrowed yet.
+            Live::Grow { .. } => {}
         }
     }
 

@@ -22,6 +22,7 @@ pub mod lines;
 mod lock;
 pub mod read;
 pub mod reader;
+pub mod room;
 pub mod math;
 mod mathtext;
 mod menus;
