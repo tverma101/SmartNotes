@@ -906,7 +906,9 @@ enum MixedWork<'a> {
     Div,
     Pow(i32),
     Sqrt,
-    Inv(InvKind, &'a Expr),
+    /// The normalized argument, read before the argument's own walk so a
+    /// refused argument reports the same error the recursive walk did.
+    Inv(InvKind, RationalFunction),
 }
 
 /// The canonical form of one written expression, computed with an explicit
@@ -952,15 +954,15 @@ fn mixed_form(expr: &Expr) -> Result<MixedForm, StepError> {
                     work.push(MixedWork::Eval(inner));
                 }
                 Expr::Asin(arg) => {
-                    work.push(MixedWork::Inv(InvKind::Asin, arg));
+                    work.push(MixedWork::Inv(InvKind::Asin, inv_atom_arg(arg)?));
                     work.push(MixedWork::Eval(arg));
                 }
                 Expr::Acos(arg) => {
-                    work.push(MixedWork::Inv(InvKind::Acos, arg));
+                    work.push(MixedWork::Inv(InvKind::Acos, inv_atom_arg(arg)?));
                     work.push(MixedWork::Eval(arg));
                 }
                 Expr::Atan(arg) => {
-                    work.push(MixedWork::Inv(InvKind::Atan, arg));
+                    work.push(MixedWork::Inv(InvKind::Atan, inv_atom_arg(arg)?));
                     work.push(MixedWork::Eval(arg));
                 }
                 _ => done.push(mixed_leaf(node)?),
@@ -992,16 +994,20 @@ fn mixed_form(expr: &Expr) -> Result<MixedForm, StepError> {
                 let form = pop_form(&mut done)?;
                 done.push(mixed_sqrt(form)?);
             }
-            MixedWork::Inv(kind, arg) => {
+            MixedWork::Inv(kind, atom_arg) => {
                 let inner = pop_form(&mut done)?;
-                done.push(mixed_inv_form(kind, arg, inner)?);
+                done.push(mixed_inv_form(kind, atom_arg, inner)?);
             }
         }
     }
+    debug_assert_eq!(done.len(), 1, "mixed walk ended with surplus forms");
     pop_form(&mut done)
 }
 
 fn pop_form(done: &mut Vec<MixedForm>) -> Result<MixedForm, StepError> {
+    // Every combining step follows the walks of its own operands, so the
+    // stack never runs dry. Grey stays the answer if that ever breaks.
+    debug_assert!(!done.is_empty(), "mixed walk popped an empty stack");
     done.pop().ok_or(StepError::UnsupportedDerivative)
 }
 
@@ -1470,16 +1476,20 @@ fn ensure_open_domain(form: &MixedForm) -> Result<(), StepError> {
     Ok(())
 }
 
+/// The written argument of an inverse atom as a normalized rational
+/// function, read before the argument's own walk as the recursive walk did.
+fn inv_atom_arg(arg: &Expr) -> Result<RationalFunction, StepError> {
+    normalize_rf(&RationalFunction::from_expr(arg).map_err(rf_step)?)
+}
+
 /// An inverse-trigonometric atom over a rational argument. Arcsine and
 /// arccosine also record the `(1 - u²)` factor their derivative excludes;
 /// arctangent is defined everywhere its argument is.
 fn mixed_inv_form(
     kind: InvKind,
-    arg: &Expr,
+    atom_arg: RationalFunction,
     inner: MixedForm,
 ) -> Result<MixedForm, StepError> {
-    let written = RationalFunction::from_expr(arg).map_err(rf_step)?;
-    let atom_arg = normalize_rf(&written)?;
     let value = MixedCanon::from_atom(AtomPoly::inv_term(InvAtom {
         kind,
         arg: atom_arg.clone(),

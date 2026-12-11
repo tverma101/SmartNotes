@@ -1795,6 +1795,25 @@ fn mixed_trig_at_the_depth_cap_runs_on_a_1_mib_stack() {
 }
 
 #[test]
+fn inverse_trig_arguments_report_their_reading_error_first() {
+    // The argument is read as a rational function before its own walk, so
+    // an argument that is both unreadable and undefined or oversized keeps
+    // the same grey reason the recursive walk gave.
+    for line in [
+        "d/dx (asin(sqrt(-1-x^2))) = 0",
+        "d/dx (atan(asin(2+x^2))) = 0",
+        "d/dx (acos(acos(2))) = 0",
+        "d/dx (asin(sin(x)*100000000000000000000*100000000000000000000)) = 0",
+    ] {
+        assert_eq!(
+            derivative_claim(line),
+            Err(StepError::UnsupportedDerivative),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn wrong_mixed_trig_derivatives_report_exact_evidence_or_stay_grey() {
     match derivative_claim("d/dx (x*sin(x)) = cos(x)") {
         Ok(DerivativeCheck::Wrong {
