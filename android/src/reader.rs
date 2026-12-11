@@ -79,6 +79,7 @@ pub(crate) fn fixture_note() -> app::model::Note {
         alive: true,
         script: None,
         completed: false,
+        formatted: false,
     });
     let expected = ["2x+6=14", "2x=8", "x=4"];
     for (row, text) in expected.iter().enumerate() {
