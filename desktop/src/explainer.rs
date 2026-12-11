@@ -70,6 +70,7 @@ fn agent_for(timeout: Duration) -> ureq::Agent {
     )
 }
 
+#[cfg(target_os = "macos")]
 const SERVICE: &str = "SmartNotes explainer";
 const RETRYABLE: &[u16] = &[408, 429, 500, 502, 503, 504];
 
