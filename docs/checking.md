@@ -844,21 +844,46 @@ verdict.
 A transcript is either already in checker notation (`Exact`) or in the
 bounded recognized notation `Latex`, which `core` translates once for every
 shell. Translation preserves grouping and signs: `2^{x+1}` becomes
-`2^(x+1)` and is never read as `2^x+1`; an unbraced exponent binds one
-written token, so `2^3` and `2^x` stay exact while `2^12`, `2^1 2` and
-`12^34` are refused rather than read as a longer exponent; `\frac{a}{b}`
-becomes `(a)/(b)`;
-`\sqrt{a}` becomes `sqrt(a)`; `\cdot` and `\times` become `*`, `\div`
-becomes `/`, `\le`/`\leq` and `\ge`/`\geq` become `<=`/`>=`, `\ne`/`\neq`
-become `≠` (judged as not-equal over the supported polynomial relations,
-grey where the boundary is not rational), `\pi` becomes `pi`, and
-`\left`/`\right` brackets keep their bracket. Declared `Latex` spacing
-between digits is only formatting and is joined; spacing anywhere else is
-kept, so separate tokens are never merged. An unknown command, a stray or
-unbalanced brace, an argument that is not explicit, or a command where a
-token boundary is not guaranteed refuses the whole line. That line and every
-line after it in the chain stay grey, never guessed. The typed-input grammar
-is unchanged.
+`2^(x+1)` and is never read as `2^x+1`; an unbraced exponent or subscript
+binds one written token, so `2^3` and `2^x` stay exact while `2^12`,
+`2^1 2` and `12^34` are refused rather than read as a longer exponent;
+`\frac{a}{b}` becomes `(a)/(b)` and `\frac{d}{dx}` becomes the derivative
+operator; `\sqrt{a}` becomes `sqrt(a)`; `\int_{a}^{b}` becomes
+`int_a^b`, `\lim_{x\to a}` becomes `lim_{x->a}` (a one-sided `^+` stays
+inside the braces), and `\sum_{n=a}^{b}` becomes `sum_{n=a}^{b}`;
+`\sin`, `\cos`, `\tan`, `\sec`, `\csc` and `\cot` take the argument as
+written (parenthesized, braced, or one bare token at a clear boundary),
+with a power before the argument belonging to the function and `^{-1}`
+on `\sin`/`\cos`/`\tan` spelling the inverse name; `\ln` likewise, and
+`\log_{b}` becomes `log_(b)`; `\cdot` and `\times` become `*`, `\div`
+becomes `/`, `\le`/`\leq` and `\ge`/`\geq` become `<=`/`>=`,
+`\ne`/`\neq` become `≠` (judged as not-equal over the supported
+polynomial relations, grey where the boundary is not rational),
+`\approx` becomes `≈`, `\to` becomes `->`, `\infty` becomes `inf`, `\pi`
+becomes `pi`, other Greek letters and `\pm`, `\partial`, `\prod`,
+`\binom` and `\iint` keep spellings no lane judges yet, so they stay
+grey; `\left`/`\right` brackets keep their bracket (including `[...]` and
+absolute-value bars, also `\lvert`/`\rvert`), `^\circ` and `\degree`
+become `°`, primes pass through, spacing commands become one space,
+and `\mathrm`/`\operatorname`/`\text` wrappers spell word-only
+contents bare (letters, digits, spaces, and plain punctuation, with
+`/` in `\mathrm` for compound units such as `m/s`). Declared `Latex`
+spacing between digits is only formatting and is joined, by plain
+spaces or a spacing command, so `1\,000` reads as `1 000`; spacing
+anywhere else is kept (inside a wrapper it is meaning), so separate
+tokens are never merged. An unknown command, a stray or unbalanced
+brace, an unbalanced `array` environment, a third script after
+`\int`/`\sum` bounds, a wrapper holding checker syntax, a line over
+4096 bytes, nesting over 64 groups deep, an argument that is not
+explicit, a bare argument the next token would extend (`\sin x^2`,
+`\sin 2x`), an integer written against a fraction, or a command where
+a token boundary is not guaranteed refuses the whole line. Implicit
+multiplication before `\sqrt` (`3\sqrt{2}`), a sum over an index other
+than `n` (`\sum_{k=1}^{5}`), and a limit approaching through a variable
+other than `x` (`\lim_{y\to2}`) stay grey, as the typed spellings do.
+That line and every line after it in the chain stay grey, never
+guessed. The typed-input grammar is unchanged except that a unit
+exponent may be parenthesized (`m^(2)`), as transcripts spell it.
 
 ## Examples
 

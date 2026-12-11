@@ -2681,6 +2681,7 @@ fn exact_unit_conversions_are_checked_and_unsupported_units_stay_grey() {
     right("100 cm = 1 m");
     right("1 m = 100 cm");
     right("1 m^2 = 10000 cm^2");
+    right("1 m^(2) = 10000 cm^(2)");
     right("1 L = 1000 cm^3");
     right("1 mL = 1 cm^3");
     right("1 m^3 = 1000 L");
