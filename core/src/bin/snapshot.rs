@@ -752,6 +752,20 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("taylor", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "taylor x^2 at 1 degree 2 = 1 + 2(x-1) + (x-1)^2\n\
+             maclaurin e^x degree 3 = 1 + x + x^2/2 + x^3/3\n\
+             maclaurin ln(1+x) degree 3 = x - x^2/2 + x^3/3\n\
+             power series for e^x has radius infinity\n\
+             power series for ln(1+x) has radius 1\n\
+             power series for ln(1+x) converges at x = 1"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("rename", 2.0, |a| {
             a.open(1);
             a.tap(Hit::Rename(1));

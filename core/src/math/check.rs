@@ -8,6 +8,7 @@ pub fn is_relation(input: &str) -> bool {
         || is_application_claim(input)
         || is_integral_claim(input)
         || is_series_claim(input)
+        || is_taylor_claim(input)
     {
         return true;
     }
@@ -52,6 +53,7 @@ pub fn is_equation(input: &str) -> bool {
         || is_application_claim(input)
         || is_integral_claim(input)
         || is_series_claim(input)
+        || is_taylor_claim(input)
         || is_trig_claim(input)
         || is_unit_claim(input)
         || crate::system::shaped(input)
@@ -105,6 +107,21 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             | Ok(IntegralCheck::Area) => Step::Right,
             Ok(IntegralCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A Taylor polynomial or power-series claim is self-contained too. It
+    // asserts a coefficient, radius or endpoint verdict, not a step from the
+    // previous line.
+    if is_taylor_claim(previous) || is_taylor_claim(current) {
+        if !is_taylor_claim(current) {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match taylor_claim(current) {
+            Ok(SeriesCheck::Right(_)) => Step::Right,
+            Ok(SeriesCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::series(evidence),
             },
             Err(error) => Step::Unsupported(error),
         };

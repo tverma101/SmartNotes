@@ -2905,6 +2905,139 @@ fn alternating_p_series_separate_absolute_from_conditional() {
 }
 
 #[test]
+fn taylor_polynomials_and_power_series_are_exact_or_grey() {
+    for line in [
+        "taylor x^2 at 1 degree 2 = 1 + 2(x-1) + (x-1)^2",
+        "taylor (x+1)^2 at 0 degree 2 = 1 + 2x + x^2",
+        "maclaurin e^x degree 3 = 1 + x + x^2/2 + x^3/6",
+        "maclaurin sin(x) degree 3 = x - x^3/6",
+        "maclaurin cos(x) degree 4 = 1 - x^2/2 + x^4/24",
+        "maclaurin ln(1+x) degree 4 = x - x^2/2 + x^3/3 - x^4/4",
+        "maclaurin 1/(1-x) degree 3 = 1 + x + x^2 + x^3",
+        "taylor 1/(1-x) at 0 degree 2 = 1 + x + x^2",
+    ] {
+        assert!(
+            matches!(
+                taylor_claim(line),
+                Ok(SeriesCheck::Right(SeriesResult::Taylor { .. }))
+            ),
+            "{line}"
+        );
+    }
+    // An omitted factorial and a changed center are red with exact evidence.
+    assert_eq!(
+        taylor_claim("maclaurin e^x degree 3 = 1 + x + x^2/2 + x^3/3"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::TaylorCoefficient {
+                power: 3,
+                actual: Rational::new(1, 6).unwrap(),
+                claimed: Rational::new(1, 3).unwrap(),
+            }
+        })
+    );
+    assert_eq!(
+        taylor_claim("maclaurin x^3 degree 3 = (x-1)^3"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::TaylorCoefficient {
+                power: 0,
+                actual: Rational::ZERO,
+                claimed: Rational::new(-1, 1).unwrap(),
+            }
+        })
+    );
+    // Equality with the function, an omitted term, a remainder, a non-supported
+    // family or an undefined center stays grey rather than becoming red.
+    for line in [
+        "maclaurin e^x degree 3 = e^x",
+        "maclaurin sin(2x) degree 3 = x - (2x)^3/6",
+        "taylor 1/(x-1) at 1 degree 2 = 1 + x + x^2",
+        "maclaurin e^x degree 3 = 1 + x + x^2/2 + x^3/6 + R",
+        "taylor x^2 at 1 degree 2",
+        "taylor x^2 at 1 degree 13 = 1",
+    ] {
+        assert!(
+            taylor_claim(line).is_err(),
+            "{line} must be grey: {:?}",
+            taylor_claim(line)
+        );
+    }
+    assert!(matches!(
+        taylor_claim("taylor x^2 at 1 degree 2 = 1 + 2(x-1)"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::TaylorCoefficient { power: 0, .. }
+        })
+    ));
+    // Radius is checked separately from endpoints.
+    for line in [
+        "power series for e^x has radius infinity",
+        "power series for sin(x) has radius infinity",
+        "power series for x^2 has radius infinity",
+        "power series for 1/(1-x) has radius 1",
+        "power series for ln(1+x) has radius 1",
+    ] {
+        assert!(
+            matches!(
+                taylor_claim(line),
+                Ok(SeriesCheck::Right(SeriesResult::PowerSeriesRadius { .. }))
+            ),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        taylor_claim("power series for e^x has radius 1"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Radius {
+                actual: RadiusValue::Infinite,
+                claimed: RadiusValue::Finite(Rational::ONE),
+            }
+        })
+    );
+    assert_eq!(
+        taylor_claim("power series for ln(1+x) has radius 2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Radius {
+                actual: RadiusValue::Finite(Rational::ONE),
+                claimed: RadiusValue::Finite(Rational::from_int(2)),
+            }
+        })
+    );
+    for line in [
+        "power series for ln(1+x) converges at x = 1",
+        "power series for ln(1+x) diverges at x = -1",
+        "power series for 1/(1-x) diverges at x = 1",
+        "power series for 1/(1+x) diverges at x = -1",
+    ] {
+        assert!(
+            matches!(
+                taylor_claim(line),
+                Ok(SeriesCheck::Right(SeriesResult::PowerSeriesEndpoint { .. }))
+            ),
+            "{line}"
+        );
+    }
+    assert!(matches!(
+        taylor_claim("power series for ln(1+x) converges absolutely at x = 1"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Endpoint {
+                actual: SeriesVerdict::ConvergesConditionally,
+                ..
+            }
+        })
+    ));
+    assert!(matches!(
+        taylor_claim("power series for 1/(1-x) converges at x = 1"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Endpoint {
+                actual: SeriesVerdict::Diverges,
+                ..
+            }
+        })
+    ));
+    // There is no finite endpoint to judge for an everywhere-convergent series.
+    assert!(taylor_claim("power series for e^x converges at x = 1").is_err());
+}
+
+#[test]
 fn the_term_test_and_sequences_use_exact_limits() {
     for line in [
         "sum_{n=1}^inf n/(n+1) diverges",

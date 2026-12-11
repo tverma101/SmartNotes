@@ -1175,7 +1175,12 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
          sum_{n=1}^inf 1/2^n = 1\n\
          sum_{n=1}^inf 1/n diverges\n\
          sum_{n=1}^inf 1/n^2 = 1\n\
-         sequence 1/n converges to 0",
+         sequence 1/n converges to 0\n\
+         Taylor and power series:\n\
+         taylor x^2 at 1 degree 2 = 1 + 2(x-1) + (x-1)^2\n\
+         maclaurin e^x degree 3 = 1 + x + x^2/2 + x^3/3\n\
+         power series for ln(1+x) has radius 2\n\
+         power series for ln(1+x) converges at x = 1",
     );
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(2.0);
@@ -1327,6 +1332,36 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
         }),
         "the sequence is judged by its own lane: {states:?}"
     );
+    assert_eq!(states[38], None, "prose breaks the chain: {states:?}");
+    assert!(
+        matches!(
+            states[39],
+            Some(LineState::Series {
+                result: smartnotes::math::SeriesResult::Taylor { .. },
+            })
+        ),
+        "the Taylor polynomial is judged by its own lane: {states:?}"
+    );
+    assert!(
+        matches!(states[40], Some(LineState::Wrong { .. })),
+        "an omitted factorial is red with exact evidence: {states:?}"
+    );
+    assert!(
+        matches!(states[41], Some(LineState::Wrong { .. })),
+        "a wrong radius is red with exact evidence: {states:?}"
+    );
+    assert!(
+        matches!(
+            states[42],
+            Some(LineState::Series {
+                result: smartnotes::math::SeriesResult::PowerSeriesEndpoint {
+                    verdict: smartnotes::math::SeriesVerdict::ConvergesConditionally,
+                    ..
+                },
+            })
+        ),
+        "the endpoint is judged separately from the radius: {states:?}"
+    );
     assert!(
         !matches!(states[0], Some(LineState::Wrong { .. }))
             && !matches!(states[1], Some(LineState::Wrong { .. }))
@@ -1352,7 +1387,9 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
             && !matches!(states[32], Some(LineState::Wrong { .. }))
             && !matches!(states[34], Some(LineState::Wrong { .. }))
             && !matches!(states[35], Some(LineState::Wrong { .. }))
-            && !matches!(states[37], Some(LineState::Wrong { .. })),
+            && !matches!(states[37], Some(LineState::Wrong { .. }))
+            && !matches!(states[39], Some(LineState::Wrong { .. }))
+            && !matches!(states[42], Some(LineState::Wrong { .. })),
         "one lane's claim must not turn another lane red: {states:?}"
     );
 }
