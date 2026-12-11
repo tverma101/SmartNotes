@@ -776,6 +776,28 @@ fn a_worksheet_photo_stays_with_the_note_that_took_it() {
 }
 
 #[test]
+fn a_failed_pdf_request_is_cleaned_up() {
+    let dir = folder("import-failed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    d.app.import_pdf();
+    let id = pdf_ask(&d.app);
+    stage_page(&dir, id, "1. Failed sheet");
+    d.app.pdf_failed(id, PdfProblem::Tools);
+    assert_eq!(d.app.note().unwrap().pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![None]);
+    assert!(!smartnotes::store::asset(&dir, id).exists());
+    assert_eq!(d.app.shown_toast(), Some("This desktop needs Poppler's pdfinfo and pdftoppm to open PDFs."));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_failed_pdf_save_is_explained() {
+    let mut d = Desk::demo();
+    d.app.export_failed(SaveProblem::NoFolder);
+    assert_eq!(d.app.shown_toast(), Some("That folder isn't there."));
+}
+
+#[test]
 fn a_cancelled_or_late_pdf_changes_nothing() {
     let dir = folder("import-cancel");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1320,6 +1342,26 @@ fn the_bar_below_steps_through_questions() {
     assert_eq!(d.app.focus, Some(all[1]));
     d.tap(718.0, 614.0);
     assert_eq!(d.app.focus, None);
+}
+
+#[test]
+fn a_shell_only_sees_file_actions_it_offers() {
+    let mut d = Desk::demo();
+    d.app.can = Can { pdfs: true, export: true, ..Default::default() };
+    d.app.tap(Hit::Menu(Menu::Share));
+    d.wait(0.1);
+    assert!(d.app.place(Hit::Export).is_some());
+    assert!(d.app.place(Hit::Share).is_none());
+    assert!(d.app.place(Hit::SavePicture).is_none());
+    assert!(d.app.place(Hit::Print).is_none());
+    d.app.can = Can { pdfs: true, export: true, share: true, shot: true, print: true, ..Default::default() };
+    d.app.tap(Hit::Menu(Menu::Pen));
+    d.wait(0.1);
+    d.app.tap(Hit::Menu(Menu::Share));
+    d.wait(0.1);
+    for hit in [Hit::Share, Hit::Export, Hit::SavePicture, Hit::Print] {
+        assert!(d.app.place(hit).is_some(), "{hit:?} should be offered");
+    }
 }
 
 #[test]

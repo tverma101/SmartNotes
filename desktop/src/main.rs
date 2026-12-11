@@ -1,22 +1,26 @@
 //! Desktop shell, for working on the app without a tablet.
 //! Mouse draws, right button pans, trackpad scrolls and pinches, Cmd/Ctrl+Z undoes.
 //! Notes are kept in SMARTNOTES_DIR, or ~/.smartnotes.
+mod files;
 mod reader;
 
-use smartnotes::app::{App, Kind, Phase, Pointer};
+use smartnotes::app::{App, Ask, Can, Kind, PdfProblem, Phase, Pointer, SaveProblem};
 use smartnotes::gpu::Screen;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use rfd::FileDialog;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 enum Event {
     InkRead(u64, Vec<smartnotes::reader::Read>),
+    PdfOpened { id: u64, result: Result<files::Opened, PdfProblem> },
+    PdfSaved { result: Result<(), SaveProblem> },
 }
 
 struct Shell {
@@ -24,6 +28,8 @@ struct Shell {
     clock: Instant,
     out: Option<(Screen, Arc<Window>)>,
     reader: Option<reader::Local>,
+    dir: PathBuf,
+    proxy: EventLoopProxy<Event>,
     at: (f32, f32),
     held: Option<Kind>,
     keys: ModifiersState,
@@ -50,6 +56,39 @@ impl Shell {
             self.app.finish_reader_batch(id, Vec::new());
         }
     }
+    /// Answers the file requests the app makes. Dialogs run here; page
+    /// rendering and copying run on a worker thread.
+    fn answer(&mut self, ask: Ask) {
+        match ask {
+            Ask::Pdf(id) => {
+                let Some(path) = FileDialog::new().set_title("Open a worksheet").add_filter("PDF", &["pdf"]).pick_file() else {
+                    self.app.pdf_cancelled(id);
+                    return;
+                };
+                let (dir, proxy) = (self.dir.clone(), self.proxy.clone());
+                std::thread::spawn(move || {
+                    let result = files::open_pdf(&path, &dir, id);
+                    let _ = proxy.send_event(Event::PdfOpened { id, result });
+                });
+            }
+            Ask::Export(source, name) => {
+                let name: String = name.chars().map(|c| if matches!(c, '/' | '\\') { '_' } else { c }).collect();
+                let stem = if name.to_ascii_lowercase().ends_with(".pdf") { &name[..name.len() - 4] } else { &name };
+                let suggested = format!("{stem}.pdf");
+                let Some(destination) = FileDialog::new().set_title("Save worksheet as PDF").set_file_name(&suggested).add_filter("PDF", &["pdf"]).save_file() else {
+                    self.app.export_cancelled();
+                    return;
+                };
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let result = files::save_pdf(&source, &destination);
+                    let _ = proxy.send_event(Event::PdfSaved { result });
+                });
+            }
+            _ => {}
+        }
+    }
+
     /// Draw if something changed, then sleep until the next thing is due.
     fn settle(&mut self, el: &ActiveEventLoop) {
         let now = self.now();
@@ -83,8 +122,19 @@ impl ApplicationHandler<Event> for Shell {
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, event: Event) {
-        let Event::InkRead(id, reads) = event;
-        self.app.finish_reader_batch(id, reads);
+        match event {
+            Event::InkRead(id, reads) => {
+                self.app.finish_reader_batch(id, reads);
+            }
+            Event::PdfOpened { id, result } => match result {
+                Ok(opened) => self.app.pdf_ready(id, opened.count, opened.total, &opened.name),
+                Err(problem) => self.app.pdf_failed(id, problem),
+            },
+            Event::PdfSaved { result } => match result {
+                Ok(()) => self.app.export_saved(),
+                Err(problem) => self.app.export_failed(problem),
+            },
+        }
         self.send_reads();
         self.settle(el);
     }
@@ -103,8 +153,12 @@ impl ApplicationHandler<Event> for Shell {
                 let now = self.now();
                 if let Some((screen, _)) = &mut self.out {
                     screen.draw(self.app.frame(now));
-                    // Nothing here to answer them, and `can` says so.
-                    self.app.asks.clear();
+                }
+                // File dialogs come after the frame; rendering and copying
+                // are handed to a worker.
+                let asks = std::mem::take(&mut self.app.asks);
+                for ask in asks {
+                    self.answer(ask);
                 }
                 self.send_reads();
             }
@@ -169,12 +223,17 @@ fn main() {
     let home = || PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default()).join(".smartnotes");
     let dir = std::env::var_os("SMARTNOTES_DIR").map_or_else(home, PathBuf::from);
     let event_loop = EventLoop::<Event>::with_user_event().build().expect("an event loop");
-    let reader = reader::Local::from_env(event_loop.create_proxy());
+    let proxy = event_loop.create_proxy();
+    let reader = reader::Local::from_env(proxy.clone());
+    let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    app.can = Can { pdfs: true, export: true, ..Can::default() };
     let mut shell = Shell {
-        app: App::load(1200.0, 750.0, 2.0, &dir),
+        app,
         clock: Instant::now(),
         out: None,
         reader,
+        dir,
+        proxy,
         at: (0.0, 0.0),
         held: None,
         keys: ModifiersState::empty(),

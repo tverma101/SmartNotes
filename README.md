@@ -69,6 +69,9 @@ On a computer:
 cargo run --release --bin desktop
 ```
 
+Desktop PDF open and save need a native file dialog; opening also needs
+Poppler's `pdfinfo` and `pdftoppm` on `PATH`. See [the backend notes](docs/backend.md).
+
 ## How it's made
 
 Rust, drawn on the GPU with [wgpu](https://wgpu.rs). One shader draws every
