@@ -2895,6 +2895,18 @@ fn geometric_series_have_exact_sums_or_exact_divergence() {
         ),
         ("sum_{n=1}^inf 3*(1/2)^(n-1) = 6", Rational::from_int(6)),
         (
+            "sum_{n=0}^inf (1/2)^(2n) = 4/3",
+            Rational::new(4, 3).unwrap(),
+        ),
+        (
+            "sum_{n=0}^inf (1/2)^(2(n+1)) = 1/3",
+            Rational::new(1, 3).unwrap(),
+        ),
+        (
+            "sum_{n=0}^inf 2^(-2n) = 4/3",
+            Rational::new(4, 3).unwrap(),
+        ),
+        (
             "sum_{n=1}^inf (-1/2)^n = -1/3",
             Rational::new(-1, 3).unwrap(),
         ),
@@ -2914,6 +2926,15 @@ fn geometric_series_have_exact_sums_or_exact_divergence() {
         Ok(SeriesCheck::Wrong {
             evidence: SeriesEvidence::Value {
                 actual: Rational::ONE,
+                claimed: Rational::from_int(2),
+            }
+        })
+    );
+    assert_eq!(
+        series_claim("sum_{n=0}^inf (1/2)^(2n) = 2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Value {
+                actual: Rational::new(4, 3).unwrap(),
                 claimed: Rational::from_int(2),
             }
         })
@@ -2954,14 +2975,23 @@ fn geometric_series_have_exact_sums_or_exact_divergence() {
             }
         })
     ));
-    // An exact ratio is not enough to invent a sum for other families.
+    // The telescoping family has an exact partial-sum value, unlike a
+    // convergence proof alone.
     assert_eq!(
         series_claim("sum_{n=1}^inf 1/(n(n+1)) = 1"),
-        Err(StepError::UnsupportedSeries)
+        Ok(SeriesCheck::Right(SeriesResult::Series {
+            verdict: SeriesVerdict::ConvergesAbsolutely,
+            sum: Some(Rational::ONE),
+        }))
     );
     assert_eq!(
         series_claim("sum_{n=1}^inf 1/2^n = pi"),
         Err(StepError::UnsupportedSeries)
+    );
+    // An exponent edge that cannot be represented exactly stays grey rather
+    // than overflowing the affine exponent arithmetic.
+    assert!(
+        series_claim("sum_{n=0}^inf 2^((-2147483648n)/(-1)) converges").is_err()
     );
 }
 
@@ -3061,6 +3091,236 @@ fn alternating_p_series_separate_absolute_from_conditional() {
 }
 
 #[test]
+fn ratio_test_proves_verdicts_for_rational_times_geometric_terms() {
+    // The exact ratio limit is the geometric factor's magnitude: the
+    // rational factor's shifted ratio tends to 1.
+    for line in [
+        "sum_{n=1}^inf n^2/2^n converges",
+        "sum_{n=1}^inf n^2/2^n converges absolutely",
+        "sum_{n=1}^inf n/2^n converges absolutely",
+        "sum_{n=0}^inf n^2/2^n converges",
+        "sum_{n=1}^inf (n+1)/3^n converges absolutely",
+        "sum_{n=1}^inf n^2*(-1/2)^n converges absolutely",
+        "sum_{n=1}^inf n^2*2^(-2n) converges absolutely",
+        "sum_{n=1}^inf 1/(n*2^n) converges absolutely",
+        // Degree 16 is the cap; the shifted ratio must stay within it.
+        "sum_{n=1}^inf n^16/2^n converges absolutely",
+    ] {
+        assert_eq!(
+            series_claim(line),
+            Ok(SeriesCheck::Right(SeriesResult::Series {
+                verdict: SeriesVerdict::ConvergesAbsolutely,
+                sum: None,
+            })),
+            "{line}"
+        );
+    }
+    for line in [
+        "sum_{n=1}^inf 2^n/n diverges",
+        "sum_{n=1}^inf 3^n/n^2 diverges",
+        "sum_{n=1}^inf (-2)^n/n diverges",
+    ] {
+        assert_eq!(
+            series_claim(line),
+            Ok(SeriesCheck::Right(SeriesResult::Series {
+                verdict: SeriesVerdict::Diverges,
+                sum: None,
+            })),
+            "{line}"
+        );
+    }
+    // Planted-error twins are red with the proven verdict.
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf 2^n/n converges"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::Diverges,
+                claimed: SeriesClaim::Converges
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf 2^n/n converges conditionally"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::Diverges,
+                claimed: SeriesClaim::ConvergesConditionally
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf n^2/2^n diverges"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::ConvergesAbsolutely,
+                claimed: SeriesClaim::Diverges
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf n^2*2^(-2n) diverges"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::ConvergesAbsolutely,
+                claimed: SeriesClaim::Diverges
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf n^2/2^n converges conditionally"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::ConvergesAbsolutely,
+                claimed: SeriesClaim::ConvergesConditionally
+            }
+        })
+    ));
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf 2^n/n = 0"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::Diverges,
+                claimed: SeriesClaim::Sum(Rational::ZERO)
+            }
+        })
+    ));
+    // A ratio proof proves the verdict, never the sum.
+    assert_eq!(
+        series_claim("sum_{n=1}^inf n^2/2^n = 6"),
+        Err(StepError::UnsupportedSeriesSum)
+    );
+    // A ratio limit of exactly one, a non-rational factor and an irrational
+    // geometric base stay grey.
+    for line in [
+        "sum_{n=1}^inf 1/(n+1)^2 converges",
+        "sum_{n=1}^inf sqrt(n)/2^n converges",
+        "sum_{n=1}^inf n^2/e^n converges",
+    ] {
+        assert!(
+            series_claim(line).is_err(),
+            "{line} must be grey: {:?}",
+            series_claim(line)
+        );
+    }
+}
+
+#[test]
+fn telescoping_series_have_exact_partial_sum_values() {
+    for (line, sum) in [
+        ("sum_{n=1}^inf 1/(n(n+1)) = 1", Rational::ONE),
+        (
+            "sum_{n=2}^inf 1/(n(n+1)) = 1/2",
+            Rational::new(1, 2).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/((n+1)(n+2)) = 1/2",
+            Rational::new(1, 2).unwrap(),
+        ),
+        ("sum_{n=0}^inf 1/((n+1)(n+2)) = 1", Rational::ONE),
+        ("sum_{n=1}^inf 2/(n(n+1)) = 2", Rational::from_int(2)),
+        (
+            "sum_{n=1}^inf 1/(n(n+2)) = 3/4",
+            Rational::new(3, 4).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/((n+1)(n+3)) = 5/12",
+            Rational::new(5, 12).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/((n+1/2)(n+3/2)) = 2/3",
+            Rational::new(2, 3).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/((n-1/2)(n+1/2)) = 2",
+            Rational::from_int(2),
+        ),
+        (
+            "sum_{n=1}^inf 1/(2(n+1)(n+2)) = 1/4",
+            Rational::new(1, 4).unwrap(),
+        ),
+        (
+            "sum_{n=2}^inf (n-1)/((n-1)n(n+1)) = 1/2",
+            Rational::new(1, 2).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/(n(n+7)) = 363/980",
+            Rational::new(363, 980).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/(n(n+8)) = 761/2240",
+            Rational::new(761, 2240).unwrap(),
+        ),
+        (
+            "sum_{n=1}^inf 1/(n(n+16)) = 2436559/11531520",
+            Rational::new(2_436_559, 11_531_520).unwrap(),
+        ),
+        ("sum_{n=1}^inf 1/n - 1/(n+1) = 1", Rational::ONE),
+    ] {
+        assert_eq!(
+            series_claim(line),
+            Ok(SeriesCheck::Right(SeriesResult::Series {
+                verdict: SeriesVerdict::ConvergesAbsolutely,
+                sum: Some(sum),
+            })),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        series_claim("sum_{n=1}^inf 1/(n(n+1)) converges"),
+        Ok(SeriesCheck::Right(SeriesResult::Series {
+            verdict: SeriesVerdict::ConvergesAbsolutely,
+            sum: Some(Rational::ONE),
+        }))
+    );
+    // Wrong-value and wrong-verdict twins are red with exact evidence.
+    assert_eq!(
+        series_claim("sum_{n=1}^inf 1/(n(n+1)) = 3/2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Value {
+                actual: Rational::ONE,
+                claimed: Rational::new(3, 2).unwrap(),
+            }
+        })
+    );
+    assert_eq!(
+        series_claim("sum_{n=1}^inf 1/(n(n+2)) = 1"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Value {
+                actual: Rational::new(3, 4).unwrap(),
+                claimed: Rational::ONE,
+            }
+        })
+    );
+    assert!(matches!(
+        series_claim("sum_{n=1}^inf 1/(n(n+1)) diverges"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Verdict {
+                actual: SeriesVerdict::ConvergesAbsolutely,
+                claimed: SeriesClaim::Diverges
+            }
+        })
+    ));
+    // An undefined index, irrational poles and a non-rational value stay grey.
+    assert_eq!(
+        series_claim("sum_{n=1}^inf 1/(n(n+1)) = pi"),
+        Err(StepError::UnsupportedSeries)
+    );
+    for line in [
+        "sum_{n=0}^inf 1/(n(n+1)) = 1",
+        "sum_{n=1}^inf 1/(n(n-1)) = 1",
+        "sum_{n=1}^inf (n-1)/((n-1)n(n+1)) = 1",
+        "sum_{n=1}^inf 1/(n^2+1) converges",
+        "sum_{n=1}^inf 1/(n(n+17)) converges",
+    ] {
+        assert!(
+            series_claim(line).is_err(),
+            "{line} must be grey: {:?}",
+            series_claim(line)
+        );
+    }
+}
+
+#[test]
 fn taylor_polynomials_and_power_series_are_exact_or_grey() {
     for line in [
         "taylor x^2 at 1 degree 2 = 1 + 2(x-1) + (x-1)^2",
@@ -3105,7 +3365,6 @@ fn taylor_polynomials_and_power_series_are_exact_or_grey() {
     // family or an undefined center stays grey rather than becoming red.
     for line in [
         "maclaurin e^x degree 3 = e^x",
-        "maclaurin sin(2x) degree 3 = x - (2x)^3/6",
         "taylor 1/(x-1) at 1 degree 2 = 1 + x + x^2",
         "maclaurin e^x degree 3 = 1 + x + x^2/2 + x^3/6 + R",
         "taylor x^2 at 1 degree 2",
@@ -3191,6 +3450,142 @@ fn taylor_polynomials_and_power_series_are_exact_or_grey() {
     ));
     // There is no finite endpoint to judge for an everywhere-convergent series.
     assert!(taylor_claim("power series for e^x converges at x = 1").is_err());
+}
+
+#[test]
+fn affine_scaled_maclaurin_and_power_series_are_exact_or_grey() {
+    // An affine argument scales every coefficient by the matching power of
+    // the scale, exactly.
+    for line in [
+        "maclaurin sin(2x) degree 3 = 2x - 4x^3/3",
+        "maclaurin sin(2x) degree 5 = 2x - 4x^3/3 + 4x^5/15",
+        "maclaurin cos(2x) degree 4 = 1 - 2x^2 + 2x^4/3",
+        "maclaurin e^(2x) degree 3 = 1 + 2x + 2x^2 + 4x^3/3",
+        "maclaurin ln(1+2x) degree 3 = 2x - 2x^2 + 8x^3/3",
+        "maclaurin 1/(1-2x) degree 3 = 1 + 2x + 4x^2 + 8x^3",
+        "maclaurin 1/(1+2x) degree 3 = 1 - 2x + 4x^2 - 8x^3",
+        "maclaurin sin(x/2) degree 3 = x/2 - x^3/48",
+        "taylor sin(2x) at 0 degree 3 = 2x - 4x^3/3",
+    ] {
+        assert!(
+            matches!(
+                taylor_claim(line),
+                Ok(SeriesCheck::Right(SeriesResult::Taylor { .. }))
+            ),
+            "{line}"
+        );
+    }
+    // Unscaled coefficients are red with the exact scaled coefficient.
+    assert_eq!(
+        taylor_claim("maclaurin sin(2x) degree 3 = x - (2x)^3/6"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::TaylorCoefficient {
+                power: 1,
+                actual: Rational::from_int(2),
+                claimed: Rational::ONE,
+            }
+        })
+    );
+    assert_eq!(
+        taylor_claim("maclaurin sin(2x) degree 3 = 2x - x^3/6"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::TaylorCoefficient {
+                power: 3,
+                actual: Rational::new(-4, 3).unwrap(),
+                claimed: Rational::new(-1, 6).unwrap(),
+            }
+        })
+    );
+    assert_eq!(
+        taylor_claim("maclaurin ln(1+2x) degree 2 = 2x - x^2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::TaylorCoefficient {
+                power: 2,
+                actual: Rational::from_int(-2),
+                claimed: Rational::from_int(-1),
+            }
+        })
+    );
+    // A shifted argument, a nonlinear argument and a nonzero center for a
+    // scaled family would need a transcendental coefficient: grey.
+    for line in [
+        "maclaurin sin(2x+1) degree 3 = 2x - 4x^3/3",
+        "maclaurin ln(1+x^2) degree 2 = x^2",
+        "maclaurin sin(x^2) degree 3 = 0",
+        "taylor sin(2x) at 1 degree 3 = 2x - 4x^3/3",
+    ] {
+        assert!(
+            taylor_claim(line).is_err(),
+            "{line} must be grey: {:?}",
+            taylor_claim(line)
+        );
+    }
+    // The radius scales by the reciprocal of the argument scale.
+    for line in [
+        "power series for ln(1+2x) has radius 1/2",
+        "power series for 1/(1-2x) has radius 1/2",
+        "power series for 1/(1+2x) has radius 1/2",
+        "power series for sin(2x) has radius infinity",
+        "power series for e^(2x) has radius infinity",
+    ] {
+        assert!(
+            matches!(
+                taylor_claim(line),
+                Ok(SeriesCheck::Right(SeriesResult::PowerSeriesRadius { .. }))
+            ),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        taylor_claim("power series for ln(1+2x) has radius 1"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Radius {
+                actual: RadiusValue::Finite(Rational::new(1, 2).unwrap()),
+                claimed: RadiusValue::Finite(Rational::ONE),
+            }
+        })
+    );
+    assert_eq!(
+        taylor_claim("power series for 1/(1-2x) has radius 2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Radius {
+                actual: RadiusValue::Finite(Rational::new(1, 2).unwrap()),
+                claimed: RadiusValue::Finite(Rational::from_int(2)),
+            }
+        })
+    );
+    for line in [
+        "power series for ln(1+2x) converges conditionally at x = 1/2",
+        "power series for ln(1+2x) diverges at x = -1/2",
+        "power series for 1/(1-2x) diverges at x = 1/2",
+        "power series for 1/(1-2x) diverges at x = -1/2",
+    ] {
+        assert!(
+            matches!(
+                taylor_claim(line),
+                Ok(SeriesCheck::Right(SeriesResult::PowerSeriesEndpoint { .. }))
+            ),
+            "{line}"
+        );
+    }
+    assert!(matches!(
+        taylor_claim("power series for ln(1+2x) converges absolutely at x = 1/2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Endpoint {
+                actual: SeriesVerdict::ConvergesConditionally,
+                ..
+            }
+        })
+    ));
+    assert!(matches!(
+        taylor_claim("power series for 1/(1-2x) converges at x = 1/2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Endpoint {
+                actual: SeriesVerdict::Diverges,
+                ..
+            }
+        })
+    ));
 }
 
 #[test]
