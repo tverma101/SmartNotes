@@ -20,12 +20,16 @@
 //! `\sqrt[3]{}`) becomes that honest spelling, which the checker refuses,
 //! so the line stays grey rather than landing on a guessed meaning.
 //!
-//! Translation is syntactic only and never computes a verdict. Anything
-//! whose scope is not written down refuses the whole line: a function
-//! with a bare argument the next token would extend (`\sin x^2`,
-//! `\sin 2x`), digits run together where LaTeX binds one token, an
-//! integer written against a fraction (a mixed number is indistinguishable
-//! from multiplication), a command needing an explicit braced argument
+//! Translation is syntactic only and never computes a verdict. A script
+//! after a `\frac` groups the whole fraction (`\frac{x}{2}^2` reads
+//! `((x)/(2))^(2)`, never `x/2^2`), an unpowered fraction keeps its plain
+//! `(num)/(den)` spelling, and `\frac{\sin(x)}{x}` spells `sin(x)/x` for
+//! the limit lane's one special case. Anything whose scope is not written
+//! down refuses the whole line: a function with a bare argument the next
+//! token would extend (`\sin x^2`, `\sin 2x`), digits run together where
+//! LaTeX binds one token, an integer written against a fraction in
+//! braces or after a slash (a mixed number is indistinguishable from
+//! multiplication), a command needing an explicit braced argument
 //! given none, a stray or unbalanced brace, an unbalanced `array`
 //! environment, a third script after `\int`/`\sum`/`\prod` bounds, a
 //! wrapper holding anything but words, a line over 4096 bytes, nesting
@@ -47,7 +51,7 @@ pub enum TextFormat {
 
 /// Bumped when translation changes what a line means. Cached proofs include
 /// it, together with the reader and checker versions and the exact text.
-pub(crate) const VERSION: u64 = 3;
+pub(crate) const VERSION: u64 = 4;
 
 /// The longest declared-`Latex` line core will translate, in bytes.
 /// Longer lines refuse at once instead of being walked.
@@ -74,7 +78,7 @@ pub(crate) fn canonical(format: TextFormat, text: &str) -> Option<String> {
             if text.len() > MAX_INPUT_BYTES {
                 return None;
             }
-            let joined = join_digit_gaps(text);
+            let joined = join_digit_gaps(text)?;
             let chars: Vec<char> = joined.chars().collect();
             let out = translate(&chars, 0)?.trim().to_string();
             (!out.is_empty()).then_some(out)
@@ -91,19 +95,23 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
                 // A spacing command between two digits joins them, like
                 // plain spacing does (`1\,000` reads as `1 000`).
                 if spacing_joins_digits(chars, at, &out) {
+                    // A joined digit run ending at a fraction slash is a
+                    // mixed number, not one joined number over the slash.
+                    if fraction_follows(chars, spaces(chars, at + 2)) {
+                        return None;
+                    }
                     at = spaces(chars, at + 2);
                     continue;
                 }
                 // An integer written straight against a fraction is a
                 // mixed number or a product; the glyphs do not say which,
-                // so the whole line refuses instead of guessing.
+                // so the whole line refuses instead of guessing. Digits
+                // bound by a script just before it (an exponent, a
+                // subscript, an integral bound) are no whole part: the
+                // fraction after them is the next factor, as in a
+                // definite integrand right after `int_0^1`.
                 let before_fraction = command_token(chars, at).is_some_and(|(name, _)| {
-                    matches!(name.as_str(), "frac" | "dfrac")
-                        && out
-                            .chars()
-                            .rev()
-                            .find(|prev| !matches!(prev, ' ' | '\t'))
-                            .is_some_and(|prev| prev.is_ascii_digit())
+                    matches!(name.as_str(), "frac" | "dfrac") && integer_whole_before_frac(&out)
                 });
                 if before_fraction {
                     return None;
@@ -174,7 +182,15 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
             '_' => {
                 let (content, next) = script_at(chars, at, depth)?;
                 out.push('_');
-                out.push_str(&content);
+                // A braced fraction subscript keeps its braces, so the
+                // slash stays inside the script instead of escaping onto
+                // the baseline as a division by the subscripted whole.
+                let braced = chars.get(spaces(chars, at + 1)) == Some(&'{');
+                if braced && content.contains('/') {
+                    out.push_str(&format!("{{{content}}}"));
+                } else {
+                    out.push_str(&content);
+                }
                 at = next;
             }
             '&' => {
@@ -197,6 +213,54 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
         }
     }
     (array_depth == 0).then_some((out, at))
+}
+
+/// Whether `out` ends with a bare integer (optionally signed, decimal
+/// digits allowed in the run) that a following `\frac` would sit
+/// against as a mixed number. A `_` or `^` before the run (after its
+/// optional sign) means the digits are a script bound, not a whole
+/// part, so the fraction is simply the next factor.
+fn integer_whole_before_frac(out: &str) -> bool {
+    let chars: Vec<char> = out.chars().collect();
+    let mut at = chars.len();
+    while at > 0 && matches!(chars[at - 1], ' ' | '\t') {
+        at -= 1;
+    }
+    if at == 0 || !chars[at - 1].is_ascii_digit() {
+        return false;
+    }
+    while at > 0 && (chars[at - 1].is_ascii_digit() || chars[at - 1] == '.') {
+        at -= 1;
+    }
+    if at > 0 && matches!(chars[at - 1], '+' | '-') {
+        at -= 1;
+    }
+    !(at > 0 && matches!(chars[at - 1], '_' | '^'))
+}
+
+/// Whether the digit run starting at `at` ends at a fraction slash: the
+/// run itself (digits, spaced digits, one decimal point), then `/`, `÷`,
+/// or `\div`, with spaces allowed around the slash. Spaced digits in
+/// that shape are a mixed number (`2 1/2` is two and a half), never the
+/// joined product (`21/2`), so joining them would change the meaning.
+fn fraction_follows(chars: &[char], mut at: usize) -> bool {
+    loop {
+        match chars.get(at) {
+            Some(c) if c.is_ascii_digit() => at += 1,
+            Some('.') if chars.get(at + 1).is_some_and(|c| c.is_ascii_digit()) => at += 1,
+            _ => {
+                let probe = spaces(chars, at);
+                if probe > at && chars.get(probe).is_some_and(|c| c.is_ascii_digit()) {
+                    at = probe;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    let at = spaces(chars, at);
+    matches!(chars.get(at), Some('/' | '÷'))
+        || command_token(chars, at).is_some_and(|(name, _)| name == "div")
 }
 
 /// Whether the single-character spacing command at `at` sits between two
@@ -600,21 +664,35 @@ fn script_pair(
 }
 
 /// `\int` with its bounds spelled `int_lo^hi`, the form the integral
-/// lanes read. A space follows the bounds when the integrand letter
-/// would otherwise glue onto them.
+/// lanes read. A space follows when the integrand would otherwise glue
+/// onto the bounds or onto the bare `int` name: the integral lanes
+/// recognize the operator only at a word boundary, so a fraction
+/// integrand written straight against `\int` (`\int\frac{1}{x}`)
+/// separates by that space instead of falling out of the lane. A bound
+/// holding a slash keeps its grouping in parentheses, so the bound
+/// split on whitespace and `^` still reads the whole bound.
 fn integral_command(chars: &[char], end: usize, depth: usize) -> Option<(String, usize)> {
     let (lower, upper, at) = script_pair(chars, end, depth)?;
     let mut out = "int".to_string();
     if let Some(lower) = &lower {
-        out.push_str(&format!("_{lower}"));
+        out.push('_');
+        if lower.contains('/') {
+            out.push_str(&format!("({lower})"));
+        } else {
+            out.push_str(lower);
+        }
     }
     if let Some(upper) = &upper {
-        out.push_str(&format!("^{upper}"));
+        out.push('^');
+        if upper.contains('/') {
+            out.push_str(&format!("({upper})"));
+        } else {
+            out.push_str(upper);
+        }
     }
-    if (lower.is_some() || upper.is_some())
-        && chars
-            .get(at)
-            .is_some_and(|c| !matches!(c, ' ' | '\t' | '}'))
+    if chars
+        .get(at)
+        .is_some_and(|c| !matches!(c, ' ' | '\t' | '}'))
     {
         out.push(' ');
     }
@@ -735,7 +813,45 @@ fn frac_command(chars: &[char], end: usize, depth: usize) -> Option<(String, usi
     if compact(&numerator) == "d" && compact(&denominator) == "dx" {
         return Some(("((d)/(dx)) ".to_string(), after));
     }
-    Some((format!("({numerator})/({denominator})"), after))
+    // A script or tight postfix after `\frac` binds to the whole
+    // fraction in LaTeX (`\frac{x}{2}^2` is `(x/2)^2`), while the plain
+    // `(num)/(den)` spelling would hand the script to the denominator
+    // factor alone. Group only then, so an unpowered fraction keeps
+    // its plain spelling.
+    let postfixed = fraction_postfixed(chars, after);
+    // The one special limit spells `sin(x)/x`, the exact body the limit
+    // lane's special case reads; `(sin(x))/(x)` is the same quotient but
+    // reaches no lane. A postfix still groups the whole quotient.
+    if compact(&numerator) == "sin(x)" && compact(&denominator) == "x" {
+        return Some((
+            if postfixed {
+                "(sin(x)/x)".to_string()
+            } else {
+                "sin(x)/x".to_string()
+            },
+            after,
+        ));
+    }
+    if postfixed {
+        Some((format!("(({numerator})/({denominator}))"), after))
+    } else {
+        Some((format!("({numerator})/({denominator})"), after))
+    }
+}
+
+/// Whether a script or tight postfix at `at` would bind to the last
+/// factor of a fraction spelled `(num)/(den)` instead of to the whole
+/// fraction: a `^` or `_` script, a prime, a factorial or percent mark,
+/// a Unicode script digit, or `\prime`.
+fn fraction_postfixed(chars: &[char], at: usize) -> bool {
+    let at = spaces(chars, at);
+    match chars.get(at) {
+        Some('^' | '_' | '\'' | '%') => true,
+        Some('!') => chars.get(at + 1) != Some(&'='),
+        Some(c) if "⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉′".contains(*c) => true,
+        Some('\\') => command_token(chars, at).is_some_and(|(name, _)| name == "prime"),
+        _ => false,
+    }
 }
 
 fn sqrt_command(chars: &[char], end: usize, depth: usize) -> Option<(String, usize)> {
@@ -927,8 +1043,10 @@ fn wrapper_brace_at(chars: &[char], at: usize) -> Option<usize> {
 /// only between two digits; a gap inside a word or between tokens is
 /// left alone. Spaces inside a wrapper group are meaning and are never
 /// joined. This runs before the `latex` walk so a spaced exponent still
-/// reads as written numbers.
-fn join_digit_gaps(text: &str) -> String {
+/// reads as written numbers. A spaced digit run ending at a fraction
+/// slash is a mixed number, not one joined number, so the whole line
+/// refuses there instead of joining (`2 1/2` must not become `21/2`).
+fn join_digit_gaps(text: &str) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut last: Option<char> = None;
@@ -958,6 +1076,9 @@ fn join_digit_gaps(text: &str) -> String {
             continue;
         }
         let digit_gap = last.is_some_and(|prev| prev.is_ascii_digit()) && c.is_ascii_digit();
+        if digit_gap && fraction_follows(&chars, at) {
+            return None;
+        }
         if !digit_gap {
             out.push_str(&pending);
         }
@@ -973,7 +1094,7 @@ fn join_digit_gaps(text: &str) -> String {
         }
     }
     out.push_str(&pending);
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1177,6 +1298,163 @@ mod tests {
         for refused in ["\\begin{matrix}x\\end{matrix}", "\\mathrm{}", "\\text{}"] {
             assert_eq!(line(refused), None, "{refused}");
         }
+    }
+
+    /// F1 witness: a power after `\frac` belongs to the whole fraction in
+    /// LaTeX, so the transcript groups it before the script. An unpowered
+    /// fraction keeps its plain `(num)/(den)` spelling, and the derivative
+    /// operator keeps its special spelling above.
+    #[test]
+    fn powered_fractions_group_the_whole_fraction() {
+        assert_eq!(canon("\\frac{x}{2}"), "(x)/(2)");
+        assert_eq!(canon("\\frac{x}{2}^2"), "((x)/(2))^2");
+        assert_eq!(canon("\\frac{x}{2}^{2}"), "((x)/(2))^(2)");
+        assert_eq!(canon("\\frac{x+1}{2}^{2}"), "((x+1)/(2))^(2)");
+        assert_eq!(canon("\\frac{x}{2}_1"), "((x)/(2))_1");
+        assert_eq!(canon("\\frac{x}{2}!"), "((x)/(2))!");
+        assert_eq!(canon("\\frac{d}{dx}(x^2)"), "((d)/(dx)) (x^2)");
+        // The false verdict this prevents: `(x)/(2)^2` read as `x/4`.
+        verdict("\\frac{x}{2}^2", "((x)/(2))^2", "\\frac{x}{4}", "(x)/(4)", "wrong");
+        verdict(
+            "\\frac{x}{2}^2",
+            "((x)/(2))^2",
+            "\\frac{x^{2}}{4}",
+            "(x^(2))/(4)",
+            "right",
+        );
+        verdict(
+            "\\frac{x}{2}^{2}",
+            "((x)/(2))^(2)",
+            "\\frac{x^{2}}{4}",
+            "(x^(2))/(4)",
+            "right",
+        );
+        // A fraction in a subscript keeps its grouping in the spelling:
+        // the slash must not escape the script onto the baseline.
+        assert_eq!(canon("x_{\\frac{1}{2}}"), "x_{(1)/(2)}");
+        assert_eq!(canon("x_{1}"), "x_1");
+    }
+
+    /// F2 witness: a spaced digit run followed by a fraction slash is a
+    /// mixed number (`2 1/2` is two and a half), not the joined product
+    /// `21/2`. Digit-gap joining refuses the whole line there, so it
+    /// stays grey; plain spaced digits still join as written numbers.
+    #[test]
+    fn mixed_numbers_refuse_instead_of_joining_into_a_product() {
+        for refused in [
+            "x=2 1/2",
+            "x=2 12/5",
+            "x=2\\,1/2",
+            "x=2 1\\div 2",
+            "x=-2 1/2",
+        ] {
+            assert_eq!(line(refused), None, "{refused}");
+        }
+        // Spaced digits with no following fraction still join.
+        assert_eq!(canon("x=2 1"), "x=21");
+        assert_eq!(canon("1 000=1000"), "1000=1000");
+        // The exact grammar is untouched, and the checker already refuses
+        // a number written after a number, so an exact mixed number is
+        // grey rather than `21/2`.
+        assert!(matches!(
+            check_step("x=2 1/2", "x=21/2"),
+            Step::Unsupported(_)
+        ));
+    }
+
+    /// F3 witness: a fraction integrand written straight against `\int`
+    /// still routes to the integral lane (the transcript separates the
+    /// operator name from the integrand it would otherwise glue onto).
+    #[test]
+    fn fraction_integrands_route_to_the_integral_lane() {
+        assert_eq!(canon("\\int\\frac{1}{x}\\,dx"), "int (1)/(x) dx");
+        assert_eq!(
+            canon("\\int\\frac{x}{2}\\,dx=\\frac{x^{2}}{4}"),
+            "int (x)/(2) dx=(x^(2))/(4)"
+        );
+        verdict(
+            "\\int\\frac{x}{2}\\,dx=\\frac{x^{2}}{4}",
+            "int (x)/(2) dx=(x^(2))/(4)",
+            "\\int\\frac{x}{2}\\,dx=\\frac{x^{2}}{4}",
+            "int (x)/(2) dx=(x^(2))/(4)",
+            "right",
+        );
+        verdict(
+            "\\int\\frac{x}{2}\\,dx=\\frac{x^{2}}{4}",
+            "int (x)/(2) dx=(x^(2))/(4)",
+            "\\int\\frac{x}{2}\\,dx=\\frac{x^{2}}{2}",
+            "int (x)/(2) dx=(x^(2))/(2)",
+            "wrong",
+        );
+        verdict(
+            "\\int_{0}^{1}\\frac{x}{2}\\,dx=\\frac{1}{4}",
+            "int_0^1 (x)/(2) dx=(1)/(4)",
+            "\\int_{0}^{1}\\frac{x}{2}\\,dx=\\frac{1}{4}",
+            "int_0^1 (x)/(2) dx=(1)/(4)",
+            "right",
+        );
+        verdict(
+            "\\int_{0}^{1}\\frac{x}{2}\\,dx=\\frac{1}{4}",
+            "int_0^1 (x)/(2) dx=(1)/(4)",
+            "\\int_{0}^{1}\\frac{x}{2}\\,dx=\\frac{1}{2}",
+            "int_0^1 (x)/(2) dx=(1)/(2)",
+            "wrong",
+        );
+        // A fraction bound keeps its grouping on both scripts.
+        assert_eq!(
+            canon("\\int_{\\frac{1}{2}}^{1}x\\,dx"),
+            "int_((1)/(2))^1 x dx"
+        );
+        verdict(
+            "\\int_{\\frac{1}{2}}^{1}x\\,dx=\\frac{3}{8}",
+            "int_((1)/(2))^1 x dx=(3)/(8)",
+            "\\int_{\\frac{1}{2}}^{1}x\\,dx=\\frac{3}{8}",
+            "int_((1)/(2))^1 x dx=(3)/(8)",
+            "right",
+        );
+        verdict(
+            "\\int_{\\frac{1}{2}}^{1}x\\,dx=\\frac{3}{8}",
+            "int_((1)/(2))^1 x dx=(3)/(8)",
+            "\\int_{\\frac{1}{2}}^{1}x\\,dx=\\frac{1}{2}",
+            "int_((1)/(2))^1 x dx=(1)/(2)",
+            "wrong",
+        );
+    }
+
+    /// F6 witness: the one special limit, written with `\frac` in LaTeX,
+    /// spells `sin(x)/x` so the limit lane's exact special case routes
+    /// it. A powered `sin(x)/x` keeps the whole fraction grouped and
+    /// stays grey in that lane.
+    #[test]
+    fn latex_sin_over_x_routes_to_the_special_limit() {
+        assert_eq!(canon("\\frac{\\sin(x)}{x}"), "sin(x)/x");
+        assert_eq!(canon("\\frac{\\sin x}{x}"), "sin(x)/x");
+        assert_eq!(canon("\\frac{\\sin(x)}{x}^2"), "(sin(x)/x)^2");
+        assert_eq!(
+            canon("\\lim_{x\\to0}\\frac{\\sin(x)}{x}=1"),
+            "lim_{x->0}sin(x)/x=1"
+        );
+        verdict(
+            "\\lim_{x\\to0}\\frac{\\sin(x)}{x}=1",
+            "lim_{x->0}sin(x)/x=1",
+            "\\lim_{x\\to0}\\frac{\\sin(x)}{x}=1",
+            "lim_{x->0}sin(x)/x=1",
+            "right",
+        );
+        verdict(
+            "\\lim_{x\\to0}\\frac{\\sin(x)}{x}=1",
+            "lim_{x->0}sin(x)/x=1",
+            "\\lim_{x\\to0}\\frac{\\sin(x)}{x}=2",
+            "lim_{x->0}sin(x)/x=2",
+            "wrong",
+        );
+        verdict(
+            "\\lim_{x\\to0}\\frac{\\sin x}{x}=1",
+            "lim_{x->0}sin(x)/x=1",
+            "\\lim_{x\\to0}\\frac{\\sin x}{x}=1",
+            "lim_{x->0}sin(x)/x=1",
+            "right",
+        );
     }
 
     #[test]

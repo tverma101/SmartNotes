@@ -994,7 +994,10 @@ shell. Translation preserves grouping and signs: `2^{x+1}` becomes
 binds one written token, so `2^3` and `2^x` stay exact while `2^12`,
 `2^1 2` and `12^34` are refused rather than read as a longer exponent;
 `\frac{a}{b}` becomes `(a)/(b)` and `\frac{d}{dx}` becomes the derivative
-operator; `\sqrt{a}` becomes `sqrt(a)`; `\int_{a}^{b}` becomes
+operator; a script after a fraction groups the whole fraction, so
+`\frac{x}{2}^2` becomes `((x)/(2))^2` and is never read as `x/2^2`;
+`\frac{\sin(x)}{x}` becomes `sin(x)/x`, the one special limit's spelling;
+`\sqrt{a}` becomes `sqrt(a)`; `\int_{a}^{b}` becomes
 `int_a^b`, `\lim_{x\to a}` becomes `lim_{x->a}` (a one-sided `^+` stays
 inside the braces), and `\sum_{n=a}^{b}` becomes `sum_{n=a}^{b}`;
 `\sin`, `\cos`, `\tan`, `\sec`, `\csc` and `\cot` take the argument as
@@ -1015,14 +1018,17 @@ and `\mathrm`/`\operatorname`/`\text` wrappers spell word-only
 contents bare (letters, digits, spaces, and plain punctuation, with
 `/` in `\mathrm` for compound units such as `m/s`). Declared `Latex`
 spacing between digits is only formatting and is joined, by plain
-spaces or a spacing command, so `1\,000` reads as `1 000`; spacing
+spaces or a spacing command, so `1\,000` reads as `1 000`, except a
+spaced digit run ending at a fraction slash, which is a mixed number
+and refuses (`2 1/2` never reads as `21/2`); spacing
 anywhere else is kept (inside a wrapper it is meaning), so separate
 tokens are never merged. An unknown command, a stray or unbalanced
 brace, an unbalanced `array` environment, a third script after
 `\int`/`\sum` bounds, a wrapper holding checker syntax, a line over
 4096 bytes, nesting over 64 groups deep, an argument that is not
 explicit, a bare argument the next token would extend (`\sin x^2`,
-`\sin 2x`), an integer written against a fraction, or a command where
+`\sin 2x`), an integer written against a fraction in braces or after
+a slash, or a command where
 a token boundary is not guaranteed refuses the whole line. Implicit
 multiplication before `\sqrt` (`3\sqrt{2}`), a sum over an index other
 than `n` (`\sum_{k=1}^{5}`), and a limit approaching through a variable
