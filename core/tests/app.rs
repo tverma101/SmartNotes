@@ -2441,6 +2441,121 @@ fn an_ignore_never_mutes_a_different_line_after_an_edit() {
 }
 
 #[test]
+fn typed_wrong_calculus_claims_open_exact_evidence_without_a_prior_line() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("lim_{x->1} (x+1) = 3\nd/dx (x^2) = 3x\nint_0^1 x^2 dx = 1/2");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    let expected = [
+        "Not the limit: the limit is 2, not 3. It is defined at x = 1, so it is continuous there.",
+        "Not the derivative: at x = 1, the derivative is 2, not 3.",
+        "Not the integral: the integral is 1/3, not 1/2.",
+    ];
+    for (para, want) in expected.iter().enumerate() {
+        assert!(
+            matches!(d.app.paragraph_state(0, para), Some(LineState::Wrong { .. })),
+            "paragraph {para} is proven wrong on its own"
+        );
+        d.app.tap(Hit::Word(0, para));
+        assert_eq!(d.app.shown_hint(), Some(*want), "paragraph {para} shows its exact evidence");
+        assert_eq!(d.app.shown_live_tip(), None, "a typed card never becomes a handwritten tip");
+    }
+}
+
+#[test]
+fn typed_correct_and_unproved_calculus_claims_open_no_evidence_card() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("lim_{x->1} (x+1) = 2\nd/dx (x^2) = 2x\nsin(x) = 0");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    assert!(matches!(d.app.paragraph_state(0, 0), Some(LineState::Limit { .. })));
+    assert!(matches!(d.app.paragraph_state(0, 1), Some(LineState::Derivative { .. })));
+    assert!(matches!(d.app.paragraph_state(0, 2), Some(LineState::Unsupported(_))));
+    for para in 0..3 {
+        d.app.tap(Hit::Word(0, para));
+        assert_eq!(d.app.shown_hint(), None, "paragraph {para} has no wrong evidence to show");
+    }
+}
+
+#[test]
+fn typed_calculus_evidence_card_never_outlives_its_line() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("lim_{x->1} (x+1) = 3");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    d.app.tap(Hit::Word(0, 0));
+    assert_eq!(
+        d.app.shown_hint(),
+        Some("Not the limit: the limit is 2, not 3. It is defined at x = 1, so it is continuous there.")
+    );
+    // Fix the claim in a second typing session, so undo and redo each
+    // swap the whole line under whatever card is open.
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.app.key('\u{8}');
+    d.app.key('2');
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(0.5);
+    assert!(matches!(d.app.paragraph_state(0, 0), Some(LineState::Limit { .. })));
+    // Undoing the fix brings the wrong claim back; a fresh tap asks again.
+    d.app.undo();
+    d.wait(0.5);
+    assert!(matches!(d.app.paragraph_state(0, 0), Some(LineState::Wrong { .. })));
+    d.app.tap(Hit::Word(0, 0));
+    assert_eq!(
+        d.app.shown_hint(),
+        Some("Not the limit: the limit is 2, not 3. It is defined at x = 1, so it is continuous there.")
+    );
+    // Redoing the fix changes the line under the open card, so the card
+    // closes instead of naming a value the line no longer claims.
+    d.app.redo();
+    d.wait(0.5);
+    assert_eq!(d.app.shown_hint(), None);
+    assert!(matches!(d.app.paragraph_state(0, 0), Some(LineState::Limit { .. })));
+    // Undoing again brings the wrong claim back, but not the closed card.
+    d.app.undo();
+    d.wait(0.5);
+    assert_eq!(d.app.shown_hint(), None);
+    assert!(matches!(d.app.paragraph_state(0, 0), Some(LineState::Wrong { .. })));
+}
+
+#[test]
+fn typed_wrong_limit_evidence_survives_save_and_reopen() {
+    let dir = folder("typed-calculus-evidence");
+    let start = || App::load(1200.0, 750.0, 2.0, &dir);
+    let mut d = Desk::of(start(), |a| a.new_note());
+    let id = d.app.note().unwrap().id;
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("lim_{x->1} (x+1) = 3");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    d.app.tap(Hit::Word(0, 0));
+    assert!(d.app.shown_hint().is_some(), "the evidence opens before saving");
+    d.app.go_home();
+    let back = d.app.notes.iter().position(|n| n.id == id).unwrap();
+    d.app.open(back);
+    assert!(matches!(d.app.paragraph_state(0, 0), Some(LineState::Wrong { .. })));
+    drop(d);
+    let mut app = start();
+    let i = app.notes.iter().position(|n| n.id == id).unwrap();
+    app.open(i);
+    assert!(matches!(app.paragraph_state(0, 0), Some(LineState::Wrong { .. })));
+    app.tap(Hit::Word(0, 0));
+    assert_eq!(
+        app.shown_hint(),
+        Some("Not the limit: the limit is 2, not 3. It is defined at x = 1, so it is continuous there.")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn tapping_a_marked_paragraph_opens_its_hint_and_editing_still_works() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;

@@ -16,8 +16,8 @@ use crate::explainer::{
     ExplainerSink,
 };
 use crate::math::{
-    ApplicationEvidence, Continuity, DerivativeDomain, DerivativeEvidence, ExtremumKind, LimitValue,
-    SeriesResult, SeriesVerdict, TrigEvidence, TrigProof,
+    ApplicationEvidence, Continuity, Counterexample, DerivativeDomain, DerivativeEvidence, ExtremumKind,
+    LimitValue, SeriesResult, SeriesVerdict, TrigEvidence, TrigProof,
 };
 use crate::store::{self, Folder, Shelf, Sort, View};
 use crate::theme::*;
@@ -180,7 +180,11 @@ pub enum Sure {
     DropPin,
 }
 
-/// A proven hint on one typed paragraph.
+/// A proven hint on one typed paragraph: a repair computed from the last
+/// proven line, or the exact evidence of a self-contained wrong claim.
+/// Exactly one of `previous` and `evidence` is set, and either one pins
+/// the card to the derivation it was computed from, so an edit or undo
+/// that changes either closes the card instead of leaving it stale.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WordHint {
     pub item: usize,
@@ -188,10 +192,22 @@ pub(crate) struct WordHint {
     pub source: String,
     pub message: String,
     pub answer: Option<String>,
+    pub previous: Option<String>,
+    pub evidence: Option<Counterexample>,
     pub top: f32,
     pub bottom: f32,
     pub x: f32,
     pub w: f32,
+}
+
+/// The contents of a typed card before its place on the page is known.
+#[derive(Clone, Debug, PartialEq)]
+struct WordCard {
+    message: String,
+    answer: Option<String>,
+    source: String,
+    previous: Option<String>,
+    evidence: Option<Counterexample>,
 }
 
 /// A file import the shell is fetching. It is bound to its destination and
@@ -3867,6 +3883,33 @@ impl App {
             };
             return (text.into(), None);
         };
+        let texts = n.line_texts.get(&q);
+        let previous = (0..l)
+            .rev()
+            .find(|&k| {
+                matches!(
+                    n.line_states.get(&q).and_then(|s| s.get(k)),
+                    Some(LineState::Premise | LineState::Proven | LineState::Recovered)
+                )
+            })
+            .and_then(|k| texts.and_then(|t| t.get(k)))
+            .map(String::as_str);
+        let current = texts.and_then(|t| t.get(l)).map(String::as_str);
+        self.state_message(&state, previous, current)
+    }
+
+    /// What the writer should learn from one checked line: the exact witness
+    /// from the checker, plus a proven repair when `previous` is the last
+    /// proven line before this one. Shared by the handwritten live tip and
+    /// the typed evidence card, so a wrong claim reads the same way in ink
+    /// and in words; the caller supplies each lane's own texts and neither
+    /// path ever borrows the other's derivation.
+    fn state_message(
+        &self,
+        state: &LineState,
+        previous: Option<&str>,
+        current_text: Option<&str>,
+    ) -> (String, Option<String>) {
         let number = |c: crate::math::Rational| {
             if c.denom() == 1 {
                 c.numer().to_string()
@@ -4353,11 +4396,11 @@ impl App {
             LineState::Proven => ("Proven from the last proven step.".into(), None),
             LineState::Recovered => ("Recovered from the last proven step.".into(), None),
             LineState::Limit { value, continuity } => (
-                format!("{}{}", limit_phrase(value), continuity_note(continuity)),
+                format!("{}{}", limit_phrase(*value), continuity_note(*continuity)),
                 None,
             ),
             LineState::Derivative { domain } => (
-                format!("The derivative is correct.{}", domain_note(&domain)),
+                format!("The derivative is correct.{}", domain_note(domain)),
                 None,
             ),
             LineState::Trig { proof } => match proof {
@@ -4384,12 +4427,12 @@ impl App {
             LineState::Integral { family, domain } => (
                 format!(
                     "{}{}",
-                    if family {
+                    if *family {
                         "The antiderivative family is correct."
                     } else {
                         "The antiderivative is correct."
                     },
-                    integral_domain_note(&domain)
+                    integral_domain_note(domain)
                 ),
                 None,
             ),
@@ -4397,7 +4440,7 @@ impl App {
             LineState::Improper { verdict } => (
                 match verdict {
                     crate::math::ImproperVerdict::Converges { value } => {
-                        format!("The improper integral converges to {}.", number(value))
+                        format!("The improper integral converges to {}.", number(*value))
                     }
                     crate::math::ImproperVerdict::Diverges => {
                         "The improper integral diverges.".into()
@@ -4411,18 +4454,18 @@ impl App {
                     format!(
                         "The degree-{} Taylor polynomial centered at {} is exact.",
                         degree,
-                        number(center)
+                        number(*center)
                     ),
                     None,
                 ),
                 SeriesResult::PowerSeriesRadius { radius } => (
-                    format!("The radius of convergence is {}.", radius_text(radius)),
+                    format!("The radius of convergence is {}.", radius_text(*radius)),
                     None,
                 ),
                 SeriesResult::PowerSeriesEndpoint { at, verdict } => (
                     format!(
                         "At x = {}, the series {}.",
-                        number(at),
+                        number(*at),
                         match verdict {
                             SeriesVerdict::ConvergesAbsolutely => "converges absolutely",
                             SeriesVerdict::ConvergesConditionally => "converges conditionally",
@@ -4432,12 +4475,12 @@ impl App {
                     None,
                 ),
                 SeriesResult::FiniteSum { value } => {
-                    (format!("The finite sum is exact: {}.", number(value)), None)
+                    (format!("The finite sum is exact: {}.", number(*value)), None)
                 }
                 SeriesResult::Sequence { limit } => (
                     match limit {
                         LimitValue::Finite(value) => {
-                            format!("The sequence converges to {}.", number(value))
+                            format!("The sequence converges to {}.", number(*value))
                         }
                         LimitValue::PositiveInfinity => "The sequence diverges to +∞.".into(),
                         LimitValue::NegativeInfinity => "The sequence diverges to −∞.".into(),
@@ -4449,7 +4492,7 @@ impl App {
                     match (verdict, sum) {
                         (SeriesVerdict::ConvergesAbsolutely, Some(sum)) => format!(
                             "The series converges absolutely, with exact sum {}.",
-                            number(sum)
+                            number(*sum)
                         ),
                         (SeriesVerdict::ConvergesAbsolutely, None) => {
                             "The series converges absolutely.".into()
@@ -4557,13 +4600,13 @@ impl App {
                 let base = if limit_claim {
                     format!(
                         "Not the limit: {}.{}",
-                        witness(&counterexample),
+                        witness(counterexample),
                         counterexample.limit_continuity().map(continuity_note).unwrap_or_default()
                     )
                 } else if derivative_claim {
-                    format!("Not the derivative: {}.", witness(&counterexample))
+                    format!("Not the derivative: {}.", witness(counterexample))
                 } else if unit_claim {
-                    format!("Not a correct unit conversion: {}.", witness(&counterexample))
+                    format!("Not a correct unit conversion: {}.", witness(counterexample))
                 } else if integral_claim {
                     let prefix = match counterexample.integral_evidence() {
                         Some(crate::math::IntegralEvidence::Antiderivative(_)) => {
@@ -4575,7 +4618,7 @@ impl App {
                         }
                         _ => "Not the integral",
                     };
-                    format!("{prefix}: {}.", witness(&counterexample))
+                    format!("{prefix}: {}.", witness(counterexample))
                 } else if series_claim {
                     let prefix = match counterexample.series_evidence() {
                         Some(crate::math::SeriesEvidence::FiniteSum { .. }) => "Not the finite sum",
@@ -4596,9 +4639,9 @@ impl App {
                         }
                         _ => "Not the convergence verdict",
                     };
-                    format!("{prefix}: {}.", witness(&counterexample))
+                    format!("{prefix}: {}.", witness(counterexample))
                 } else if probability_claim {
-                    format!("Not the probability: {}.", witness(&counterexample))
+                    format!("Not the probability: {}.", witness(counterexample))
                 } else if application_claim {
                     let prefix = match counterexample.application_evidence() {
                         Some(ApplicationEvidence::Tangent { .. }) => "Not the tangent",
@@ -4608,37 +4651,29 @@ impl App {
                         }
                         _ => "Not the extremum",
                     };
-                    format!("{prefix}: {}.", witness(&counterexample))
+                    format!("{prefix}: {}.", witness(counterexample))
                 } else if trig_identity {
-                    format!("Not identical: {}.", witness(&counterexample))
+                    format!("Not identical: {}.", witness(counterexample))
                 } else if trig_solutions {
-                    format!("Not the same solution set: {}.", witness(&counterexample))
+                    format!("Not the same solution set: {}.", witness(counterexample))
                 } else if trig_claim {
-                    format!("Not the trigonometric value: {}.", witness(&counterexample))
+                    format!("Not the trigonometric value: {}.", witness(counterexample))
                 } else if discrete_claim {
-                    format!("Not so: {}.", witness(&counterexample))
+                    format!("Not so: {}.", witness(counterexample))
                 } else if stats_claim {
-                    format!("Not the descriptive statistic: {}.", witness(&counterexample))
+                    format!("Not the descriptive statistic: {}.", witness(counterexample))
                 } else if counterexample.is_identity() {
-                    format!("Not identical: {}.", witness(&counterexample))
+                    format!("Not identical: {}.", witness(counterexample))
                 } else if numeric {
-                    format!("Not equal: {}.", witness(&counterexample))
+                    format!("Not equal: {}.", witness(counterexample))
                 } else {
-                    format!("Not the same solutions: {}.", witness(&counterexample))
+                    format!("Not the same solutions: {}.", witness(counterexample))
                 };
                 let identity = counterexample.is_identity() || trig_claim || unit_claim;
-                let states = n.line_states.get(&q);
-                let texts = n.line_texts.get(&q);
-                let previous = (0..l)
-                    .rev()
-                    .find(|&k| states.is_some_and(|s| matches!(s.get(k), Some(LineState::Premise | LineState::Proven | LineState::Recovered))))
-                    .and_then(|k| texts.and_then(|t| t.get(k)))
-                    .map(String::as_str);
-                let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || series_claim || discrete_claim || probability_claim || stats_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || series_claim || discrete_claim || probability_claim || stats_claim { None } else { previous.zip(current_text).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
-                        let answer = current.and_then(|c| repair.apply(c));
+                        let answer = current_text.and_then(|c| repair.apply(c));
                         let message = crate::hint::Hint::Repair(repair.clone()).message();
                         (format!("{base} {message}"), answer)
                     }
@@ -4647,7 +4682,7 @@ impl App {
                 }
             }
             LineState::Carried { root, counterexample } => {
-                (format!("Follows the error on step {}: {}.", root + 1, witness(&counterexample)), None)
+                (format!("Follows the error on step {}: {}.", root + 1, witness(counterexample)), None)
             }
         }
     }
@@ -4660,7 +4695,7 @@ impl App {
                 !item.alive
                     || !matches!(&item.body, Body::Words { text, .. }
                         if words::paragraph(text, h.para) == Some(h.source.as_str())
-                            && words::context(text, h.para).is_some())
+                            && self.word_hint_still(text, h))
             })
         });
         if stale {
@@ -4669,33 +4704,82 @@ impl App {
         }
     }
 
+    /// Whether the derivation a typed card was computed from still stands:
+    /// the same proven predecessor for a repair, the same exact witness
+    /// for an evidence card. An edit or undo anywhere that changes either
+    /// makes the card stale, so it closes instead of naming a value the
+    /// line no longer claims.
+    fn word_hint_still(&self, text: &str, h: &WordHint) -> bool {
+        if let Some(evidence) = &h.evidence {
+            return matches!(
+                words::checks(text).get(h.para),
+                Some(Some(LineState::Wrong { counterexample })) if counterexample == evidence
+            );
+        }
+        words::context(text, h.para)
+            .is_some_and(|(previous, _)| h.previous.as_deref() == Some(previous))
+    }
+
+    /// The card a typed paragraph would show now: a proven algebra repair
+    /// when the paragraph follows a proven line, and otherwise the exact
+    /// evidence of a claim the checker proved wrong on its own, such as a
+    /// lone limit, derivative or definite integral with no line before it.
+    /// Correct and unproved paragraphs show nothing.
+    fn word_hint_content(&self, text: &str, para: usize) -> Option<WordCard> {
+        let source = words::paragraph(text, para)?.to_string();
+        if let Some((previous, current)) = words::context(text, para) {
+            if let Some(found) = crate::hint::hint(previous, current) {
+                let answer = match &found {
+                    crate::hint::Hint::Repair(r) => r.apply(current),
+                    crate::hint::Hint::Generic => None,
+                };
+                return Some(WordCard {
+                    message: found.message().to_string(),
+                    answer,
+                    source,
+                    previous: Some(previous.to_string()),
+                    evidence: None,
+                });
+            }
+        }
+        let state = words::checks(text).get(para).cloned().flatten()?;
+        let LineState::Wrong { counterexample } = &state else { return None };
+        let evidence = counterexample.clone();
+        let (previous, current) = match words::context(text, para) {
+            Some((previous, current)) => (Some(previous), Some(current)),
+            None => (None, Some(source.as_str())),
+        };
+        let (message, answer) = self.state_message(&state, previous, current);
+        Some(WordCard { message, answer, source, previous: None, evidence: Some(evidence) })
+    }
+
     /// Opens a checker-backed hint on a typed paragraph.
     fn open_word_hint(&mut self, k: usize, para: usize) {
         let Screen::Note(i) = self.screen else { return };
-        let item = &self.notes[i].items[k];
-        let Body::Words { text, size, look, ticks, .. } = &item.body else { return };
-        let Some((previous, current)) = words::context(text, para) else { return };
-        let Some(found) = crate::hint::hint(previous, current) else { return };
-        let answer = match &found {
-            crate::hint::Hint::Repair(r) => r.apply(current),
-            crate::hint::Hint::Generic => None,
+        let (card, top, bottom, x, w) = {
+            let item = &self.notes[i].items[k];
+            let Body::Words { text, size, look, ticks, .. } = &item.body else { return };
+            let Some(card) = self.word_hint_content(text, para) else { return };
+            let runs = words::runs(&self.scene.text, text, *size, look, *ticks, item.bounds.w, false);
+            let (Some(first), Some(last)) = (runs.iter().position(|r| r.para == para), runs.iter().rposition(|r| r.para == para)) else { return };
+            let top = item.bounds.y + first as f32 * size * LEAD;
+            let bottom = item.bounds.y + (last + 1) as f32 * size * LEAD;
+            (card, top, bottom, item.bounds.x, item.bounds.w)
         };
-        let runs = words::runs(&self.scene.text, text, *size, look, *ticks, item.bounds.w, false);
-        let (Some(first), Some(last)) = (runs.iter().position(|r| r.para == para), runs.iter().rposition(|r| r.para == para)) else { return };
-        let top = item.bounds.y + first as f32 * size * LEAD;
-        let bottom = item.bounds.y + (last + 1) as f32 * size * LEAD;
         self.hint = None;
         self.live_tip = None;
         self.word_hint = Some(WordHint {
             item: k,
             para,
-            source: current.to_string(),
-            message: found.message().to_string(),
-            answer,
+            source: card.source,
+            message: card.message,
+            answer: card.answer,
+            previous: card.previous,
+            evidence: card.evidence,
             top,
             bottom,
-            x: item.bounds.x,
-            w: item.bounds.w,
+            x,
+            w,
         });
         self.hint_open = Ease::at(0.0);
         self.hint_open.go(1.0, self.now, 0.32);

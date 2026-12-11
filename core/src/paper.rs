@@ -422,8 +422,8 @@ impl App {
         }
     }
 
-    /// The card under a wrong typed paragraph. Only ever shows a proven hint
-    /// or the plain request to check the step.
+    /// The card under a wrong typed paragraph. Only ever shows a proven
+    /// repair or the checker's exact evidence for that line.
     fn draw_word_hint(&mut self) {
         let Some(h) = self.word_hint.clone() else { return };
         let k = self.hint_open.now(self.now);
