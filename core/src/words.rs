@@ -1,7 +1,7 @@
-//! Lays out a text box: lists, sides, sums, and typed equation checks.
+//! Lays out a text box: lists, sides, sums, and typed math checks.
 use crate::check::{check, LineState};
 use crate::draw::{Face, Rect, Text};
-use crate::math::Rational;
+use crate::math::{is_equation, is_relation, Rational};
 use crate::model::{List, Look, Side};
 
 /// Line height, in letter sizes.
@@ -41,11 +41,18 @@ pub fn indent(look: &Look, size: f32) -> f32 {
     if look.list == List::None { 0.0 } else { size * 1.45 }
 }
 
-/// A line that could be part of a typed derivation: both sides of one `=`
-/// are present. A sum ending in `=` is left alone.
+/// A line that can carry an equation hint: one complete `=`, not an
+/// inequality. A sum ending in `=` is left alone.
 fn equation(para: &str) -> bool {
-    let Some((left, right)) = para.trim().split_once('=') else { return false };
-    !left.trim().is_empty() && !right.trim().is_empty()
+    let line = para.trim();
+    !line.is_empty() && is_equation(line)
+}
+
+/// A typed derivation line: a complete equation or inequality, with no empty
+/// side. Sums ending in `=` are still left alone.
+fn relation(para: &str) -> bool {
+    let line = para.trim();
+    !line.is_empty() && is_relation(line)
 }
 
 /// One paragraph of a typed box, trimmed.
@@ -96,18 +103,18 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     Some((paras[previous].trim(), current))
 }
 
-/// The checked state of each paragraph. Consecutive equation paragraphs form
+/// The checked state of each paragraph. Consecutive relation paragraphs form
 /// a derivation; a prose or sum line breaks the chain.
 pub fn checks(text: &str) -> Vec<Option<LineState>> {
     let paras: Vec<&str> = text.split('\n').collect();
     let mut out = vec![None; paras.len()];
     let mut at = 0;
     while at < paras.len() {
-        if !equation(paras[at]) {
+        if !relation(paras[at]) {
             at += 1;
             continue;
         }
-        let end = (at..paras.len()).find(|&i| !equation(paras[i])).unwrap_or(paras.len());
+        let end = (at..paras.len()).find(|&i| !relation(paras[i])).unwrap_or(paras.len());
         // One equation is a premise, not a step; leave it and lone graph
         // equations unmarked.
         if end - at > 1 {
@@ -317,7 +324,7 @@ pub fn answer(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, checks, ignore_key};
+    use super::{answer, checks, equation, ignore_key};
     use crate::check::LineState;
 
     #[test]
@@ -329,6 +336,15 @@ mod tests {
     }
 
     #[test]
+    fn typed_inequalities_join_the_checked_chain() {
+        let states = checks("2x+3<7\n2x<4\nx<2\nx<3");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Proven));
+        assert_eq!(states[2], Some(LineState::Proven));
+        assert!(matches!(states[3], Some(LineState::Wrong { .. })));
+    }
+
+    #[test]
     fn prose_and_sums_break_the_typed_chain() {
         let states = checks("2x+6=14\n2x=8\nthe working below\nx=4");
         assert_eq!(states[0], Some(LineState::Premise));
@@ -337,6 +353,15 @@ mod tests {
         assert_eq!(states[3], None);
         assert_eq!(checks("12 × 4 =\n2+2="), [None, None]);
         assert_eq!(checks("y = x^2"), [None]);
+    }
+
+    #[test]
+    fn hints_only_follow_equations() {
+        assert!(equation("x=1"));
+        assert!(equation("x=1 or x=2"));
+        assert!(!equation("x<=1"));
+        assert!(!equation("x<1"));
+        assert!(!equation("12 × 4 ="));
     }
 
     #[test]

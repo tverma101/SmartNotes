@@ -45,6 +45,15 @@ survive cancellation and `or` unions of equations. If the sets differ but no
 exact rational witness can be found, the line stays grey. Wider families are
 not supported here.
 
+Exact inequality checking covers one variable with rational interval
+boundaries: linear inequalities, chained comparisons such as `1 < x <= 3`,
+`or` unions, and polynomial inequalities whose boundary roots are all rational.
+Strictness and endpoints are compared exactly, so `x < 2` and `x <= 2` differ at
+`x = 2`. An inequality with an irrational boundary such as `x^2 < 2` stays grey,
+as do rational inequalities, mixed equation/inequality steps, and any input
+outside this slice. Typed inequality paragraphs join the same derivation chain
+as typed equations.
+
 ## Context and corrections
 
 The first line of a derivation is a premise, not correct work. It supplies
