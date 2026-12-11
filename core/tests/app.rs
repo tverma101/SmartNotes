@@ -1264,6 +1264,35 @@ fn the_finder_reads_a_grey_photo_too() {
 }
 
 #[test]
+fn the_worksheet_finder_boxes_a_short_card() {
+    use smartnotes::find::questions;
+    use smartnotes::print::page;
+    let sheet = page(
+        &[
+            smartnotes::print::print(65., 200., 24., "1. Solve x + 2 = 3"),
+            smartnotes::print::print(65., 250., 24., "2. Solve x + 1 = 5"),
+            smartnotes::print::print(65., 300., 24., "3. Solve x - 2 = 6"),
+        ],
+        &[],
+    );
+    let found = questions(&sheet, false);
+    assert_eq!(found.len(), 3);
+    assert!(found.iter().any(|r| r.h < 60.0), "a short card exists when the print fits");
+    assert!(found.windows(2).all(|w| w[0].bottom() <= w[1].y), "boxes don't overlap");
+    // The same sheet dimmed to a grey 185 on white: still three tight cards.
+    let mut dim = sheet;
+    for p in dim.rgba.chunks_mut(4) {
+        for c in &mut p[..3] {
+            *c = (*c as u16 * 185 / 255) as u8;
+        }
+    }
+    let dim_found = questions(&dim, false);
+    assert_eq!(dim_found.len(), 3);
+    assert!(dim_found.iter().any(|r| r.h < 60.0), "a short card survives dim paper");
+    assert!(dim_found.windows(2).all(|w| w[0].bottom() <= w[1].y), "dim boxes don't overlap");
+}
+
+#[test]
 fn a_worksheet_comes_in_with_its_questions_boxed_as_one_step() {
     use smartnotes::demo::BUILT_IN;
     let mut d = Desk::new();
@@ -1310,6 +1339,231 @@ fn writing_on_a_worksheet_never_moves_the_print() {
     assert!(after[0].bottom() > before[0].bottom() && after[0].bottom() < before[1].y, "grows only into the gap");
     assert_eq!(after[1..], before[1..], "nothing below moves");
     assert_eq!(n.pages.len(), 2);
+}
+
+#[test]
+fn a_worksheet_stroke_grows_its_card_or_stays_unassigned() {
+    use smartnotes::demo::BUILT_IN;
+    let mut d = Desk::new();
+    d.app.pdf_ready(BUILT_IN, 1, "Tight sheet");
+    d.wait(1.0);
+    let i = match d.app.screen {
+        Screen::Note(i) => i,
+        _ => panic!("a worksheet note is open"),
+    };
+    // Tight cards with free room to the right of the first and a close neighbour below it.
+    let tight = smartnotes::draw::rect(65.0, 180.0, 400.0, 80.0);
+    let neighbour = smartnotes::draw::rect(65.0, 300.0, 400.0, 80.0);
+    let adjacent = smartnotes::draw::rect(920.0, 180.0, 160.0, 80.0);
+    let backs: Vec<_> = d.app.notes[i].pages.iter().map(|p| p.back).collect();
+    d.app.notes[i].questions[0].frame = tight;
+    d.app.notes[i].questions[1].frame = neighbour;
+    d.app.notes[i].questions[2].frame = adjacent;
+    let before_growth: Vec<_> = d.app.notes[i].questions.iter().map(|q| q.frame).collect();
+    // Starts in question 1 and crosses its right and bottom edges into free room.
+    let (a, b, c) = (screen(&d, 100.0, 200.0), screen(&d, 900.0, 240.0), screen(&d, 900.0, 285.0));
+    d.path(Kind::Pen, &[a, b, c]);
+    let (grown_item, grown) = {
+        let n = d.app.note().unwrap();
+        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
+        let s = &n.items[item];
+        assert_eq!(s.question, Some(0), "the stroke keeps the question it starts in");
+        let [mx, my] = s.middle();
+        assert!(!tight.has(mx, my), "its old midpoint is outside the tight card");
+        let f = n.questions[0].frame;
+        assert!(f.right() > tight.right() && f.bottom() > tight.bottom(), "the card grows into free room");
+        assert_eq!((f.x, f.y), (tight.x, tight.y), "the printed prompt stays anchored");
+        assert!(
+            f.x <= s.bounds.x && s.bounds.right() <= f.right() && f.y <= s.bounds.y && s.bounds.bottom() <= f.bottom(),
+            "the grown card contains the whole stroke"
+        );
+        assert_eq!(n.questions[1].frame, neighbour, "the neighbour does not move");
+        assert_eq!(n.questions[2].frame, adjacent, "the same-row neighbour does not move");
+        assert_eq!(
+            n.questions.iter().skip(1).map(|q| q.frame).collect::<Vec<_>>(),
+            before_growth[1..],
+            "every other frame stays put"
+        );
+        let frames: Vec<_> = n.alive().map(|q| n.questions[q].frame).collect();
+        assert!(
+            (0..frames.len()).all(|a| (a + 1..frames.len()).all(|b| !frames[a].overlaps(&frames[b]))),
+            "no cards overlap"
+        );
+        assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), backs, "the print is untouched");
+        (item, f)
+    };
+    // Undo and redo of the growth restore the exact frames.
+    d.app.undo();
+    assert!(!d.app.note().unwrap().items[grown_item].alive);
+    assert_eq!(d.app.note().unwrap().questions[0].frame, tight);
+    d.app.redo();
+    assert!(d.app.note().unwrap().items[grown_item].alive);
+    assert_eq!(d.app.note().unwrap().questions[0].frame, grown);
+    assert_eq!(d.app.note().unwrap().items[grown_item].question, Some(0));
+    // Starts in the same card but crosses into the close neighbour: no room, so
+    // the ink stays on the page unassigned and nothing else moves.
+    let before: Vec<_> = d.app.note().unwrap().questions.iter().map(|q| q.frame).collect();
+    // Off the first stroke's line, so the pen starts a new stroke.
+    let (a, b) = (screen(&d, 70.0, 190.0), screen(&d, 200.0, 340.0));
+    d.drag(Kind::Pen, a, b);
+    let stuck = {
+        let n = d.app.note().unwrap();
+        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
+        assert_ne!(item, grown_item);
+        assert_eq!(n.items[item].question, None, "the stroke is left unassigned");
+        assert!(n.items[item].alive, "the stroke is still visible");
+        assert_eq!(n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), before, "no frame grows or moves");
+        assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), backs, "the print is untouched");
+        item
+    };
+    // Re-adopting must not hand the unassigned stroke to a neighbour.
+    d.app.notes[i].adopt();
+    let n = d.app.note().unwrap();
+    assert_eq!(n.items[stuck].question, None);
+    assert_eq!(n.items[grown_item].question, Some(0));
+    // Paste and shapes go through place, which must agree: a long stroke
+    // whose middle lands in the lower card stays unassigned there too,
+    // and placing it grows nothing.
+    use smartnotes::model::{Item, Point};
+    let frames_before: Vec<_> = d.app.notes[i].questions.iter().map(|q| q.frame).collect();
+    let pasted = d.app.notes[i].place(Item::ink(
+        vec![Point { x: 70.0, y: 190.0, r: 1.0 }, Point { x: 200.0, y: 460.0, r: 1.0 }],
+        Nib::Ball,
+        smartnotes::theme::INK,
+    ));
+    assert_eq!(d.app.notes[i].items[pasted].question, None, "place leaves the long stroke unassigned");
+    assert_eq!(
+        d.app.notes[i].questions.iter().map(|q| q.frame).collect::<Vec<_>>(),
+        frames_before,
+        "place grows no frame"
+    );
+    d.app.notes[i].adopt();
+    assert_eq!(d.app.notes[i].items[pasted].question, None, "adopt agrees with place");
+    assert_eq!(
+        d.app.notes[i].questions.iter().map(|q| q.frame).collect::<Vec<_>>(),
+        frames_before,
+        "adopt moves no frame"
+    );
+}
+
+#[test]
+fn ink_past_the_bottom_of_a_worksheet_gets_a_blank_page() {
+    use smartnotes::demo::BUILT_IN;
+    use smartnotes::model::page_rect;
+    let dir = folder("worksheet-overflow");
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| {
+        a.new_note();
+        a.pdf_ready(BUILT_IN, 1, "Overflow worksheet");
+    });
+    let i = match d.app.screen {
+        Screen::Note(i) => i,
+        _ => panic!("a worksheet note is open"),
+    };
+    let last = d.app.note().unwrap().alive().last().expect("a boxed question");
+    let frame = smartnotes::draw::rect(65.0, 1300.0, 400.0, 170.0);
+    d.app.notes[i].questions[last].frame = frame;
+    assert_eq!(d.app.note().unwrap().pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![Some(BUILT_IN)]);
+    // Scroll to the foot of the page and write past its bottom edge. The
+    // stroke's middle stays on page one, but its end crosses into page two.
+    d.app.scroll(0.0, -1800.0);
+    d.wait(0.1);
+    let (a, b) = (screen(&d, 150.0, 1390.0), screen(&d, 150.0, 1550.0));
+    d.drag(Kind::Pen, a, b);
+    let (bounds, frames) = {
+        let n = d.app.note().unwrap();
+        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
+        let s = &n.items[item];
+        assert!(s.alive, "the ink stays on the page");
+        assert_eq!(s.question, None, "ink that cannot fit its card is unassigned");
+        assert!(s.middle()[1] < page_rect(1).y, "its middle never leaves page one");
+        assert!(s.bounds.y < page_rect(1).y && s.bounds.bottom() > page_rect(1).y, "its end crosses onto page two");
+        assert_eq!(n.questions[last].frame, frame, "the card does not grow past the print");
+        assert_eq!(n.pages.len(), 2, "a blank page is added for the ink");
+        assert_eq!(n.pages[0].back, Some(BUILT_IN), "the print is untouched");
+        assert_eq!(n.pages[1].back, None, "the new page is blank");
+        (s.bounds, n.questions.iter().map(|q| q.frame).collect::<Vec<_>>())
+    };
+    d.app.save();
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    let n = app.notes.iter().find(|n| n.name == "Overflow worksheet").expect("the saved worksheet");
+    assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![Some(BUILT_IN), None]);
+    assert_eq!(n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), frames);
+    let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the saved stroke");
+    assert_eq!(n.items[item].bounds, bounds);
+    assert_eq!(n.items[item].question, None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_dense_worksheet_cards_import_grow_and_reopen() {
+    let dir = folder("worksheet-dense");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = smartnotes::print::page(
+        &[
+            smartnotes::print::print(65., 200., 24., "1. Solve x + 2 = 3"),
+            smartnotes::print::print(65., 250., 24., "2. Solve x + 1 = 5"),
+            smartnotes::print::print(65., 300., 24., "3. Solve x - 2 = 6"),
+        ],
+        &[],
+    );
+    smartnotes::store::save_picture(&dir, 1000, &sheet).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| {
+        a.new_note();
+        a.pdf_ready(1000, 1, "Dense worksheet");
+    });
+    d.wait(0.5);
+    assert!(matches!(d.app.screen, Screen::Note(_)), "a worksheet note is open");
+    let first = d.app.note().unwrap().alive().next().expect("a boxed question");
+    assert_eq!(d.app.note().unwrap().alive().count(), 3);
+    assert!(
+        d.app.note().unwrap().alive().all(|q| d.app.place(Hit::Question(q)).is_some()),
+        "every compact card can be tapped"
+    );
+    let before: Vec<_> = d.app.note().unwrap().questions.iter().map(|q| q.frame).collect();
+    let f0 = before[first];
+    assert!(
+        (0..before.len()).all(|a| (a + 1..before.len()).all(|b| !before[a].overlaps(&before[b]))),
+        "the imported cards do not overlap"
+    );
+    // Write from inside the first card just past its bottom edge, into the
+    // small gap before the next card: the card grows to hold the stroke.
+    let (a, b) = (screen(&d, f0.x + 30.0, f0.y + 12.0), screen(&d, f0.x + 30.0, f0.bottom() + 3.0));
+    d.drag(Kind::Pen, a, b);
+    let (item, grown) = {
+        let n = d.app.note().unwrap();
+        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
+        assert_eq!(n.items[item].question, Some(first), "the stroke belongs to the card it starts in");
+        let f = n.questions[first].frame;
+        assert!(f.bottom() > f0.bottom(), "the card grows");
+        assert_eq!(
+            n.questions.iter().enumerate().filter(|(q, _)| *q != first).map(|(_, q)| q.frame).collect::<Vec<_>>(),
+            before.iter().enumerate().filter(|(q, _)| *q != first).map(|(_, f)| *f).collect::<Vec<_>>(),
+            "no other card moves"
+        );
+        assert!(
+            n.alive().all(|q| q == first || !f.overlaps(&n.questions[q].frame)),
+            "the grown card covers no neighbour"
+        );
+        (item, f)
+    };
+    d.app.undo();
+    assert_eq!(d.app.note().unwrap().questions[first].frame, f0);
+    d.app.redo();
+    assert_eq!(d.app.note().unwrap().questions[first].frame, grown);
+    assert_eq!(d.app.note().unwrap().items[item].question, Some(first));
+    let (id, bounds, frames) = {
+        let n = d.app.note().unwrap();
+        (n.id, n.items[item].bounds, n.questions.iter().map(|q| q.frame).collect::<Vec<_>>())
+    };
+    d.app.save();
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    let n = app.notes.iter().find(|n| n.id == id).expect("the saved worksheet");
+    assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![Some(1000)]);
+    assert_eq!(n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), frames);
+    let saved = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the saved stroke");
+    assert_eq!(n.items[saved].question, Some(first), "the assignment survives reopening");
+    assert_eq!(n.items[saved].bounds, bounds);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

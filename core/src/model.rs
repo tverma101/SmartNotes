@@ -272,6 +272,8 @@ pub enum Undo {
     Flip(Vec<usize>),
     /// Items as they were.
     Swap(Vec<(usize, Item)>),
+    /// A drawn stroke and the worksheet frame it grew, kept only in memory.
+    WorksheetInk { item: usize, question: usize, frame: Rect },
     Frame(usize),
     All(Box<Content>),
 }
@@ -319,6 +321,10 @@ pub fn page_at(y: f32) -> usize {
 
 pub fn page_rect(i: usize) -> Rect {
     rect(0.0, i as f32 * STRIDE, PAGE_W, PAGE_H)
+}
+
+fn contains_ink(f: Rect, start: [f32; 2], b: Rect) -> bool {
+    f.has(start[0], start[1]) && f.x <= b.x && b.right() <= f.right() && f.y <= b.y && b.bottom() <= f.bottom()
 }
 
 impl Note {
@@ -416,10 +422,28 @@ impl Note {
     pub fn place(&mut self, mut s: Item) -> usize {
         let [x, y] = s.middle();
         s.question = if s.is_writing() { self.at(x, y) } else { None };
+        if s.is_writing() {
+            if let Some(first) = s.points().first() {
+                let page = page_at(first.y);
+                let printed = self.pages.get(page).is_some_and(|p| p.back.is_some());
+                if printed {
+                    s.question = self.at(first.x, first.y).filter(|&q| {
+                        let f = self.questions[q].frame;
+                        page_at(f.y) == page && contains_ink(f, [first.x, first.y], s.bounds)
+                    });
+                } else if s.question.is_some_and(|q| {
+                    self.pages.get(page_at(self.questions[q].frame.y)).is_some_and(|p| p.back.is_some())
+                }) {
+                    s.question = None;
+                }
+            }
+        }
         let (q, bottom) = (s.question, s.bounds.bottom());
         self.items.push(s);
         if let Some(q) = q {
-            self.make_room(q, bottom + ROOM);
+            if !self.pages.get(page_at(self.questions[q].frame.y)).is_some_and(|p| p.back.is_some()) {
+                self.make_room(q, bottom + ROOM);
+            }
         }
         self.cover();
         self.items.len() - 1
@@ -429,6 +453,68 @@ impl Note {
         let id = self.place(s);
         self.record(Undo::Flip(vec![id]));
         id
+    }
+
+    /// A stroke drawn by hand, starting at `start` in note coordinates.
+    /// On a printed page a writing stroke keeps the question it starts in,
+    /// growing that frame into free room when the stroke crosses its edges.
+    /// Returns the item and whether such a stroke could not fit safely.
+    pub(crate) fn add_drawn_ink(&mut self, mut s: Item, start: [f32; 2]) -> (usize, bool) {
+        let page = page_at(start[1]);
+        if !s.is_writing() || !self.pages.get(page).is_some_and(|p| p.back.is_some()) {
+            return (self.add(s), false);
+        }
+        let question = self.at(start[0], start[1]).filter(|&q| page_at(self.questions[q].frame.y) == page);
+        let resized = question.and_then(|q| self.worksheet_room(q, s.bounds));
+        s.question = question.filter(|_| resized.is_some());
+        let item = self.items.len();
+        let bottom = s.bounds.bottom();
+        self.items.push(s);
+        self.cover();
+        while bottom > page_rect(self.pages.len()).y {
+            self.pages.push(Page::default());
+        }
+        if let (Some(question), Some(next)) = (question, resized) {
+            let frame = std::mem::replace(&mut self.questions[question].frame, next);
+            self.record(Undo::WorksheetInk { item, question, frame });
+        } else {
+            self.record(Undo::Flip(vec![item]));
+        }
+        (item, question.is_some() && resized.is_none())
+    }
+
+    /// The frame a worksheet card would need for a stroke inside it, or
+    /// None when the stroke cannot fit without covering print or a neighbour.
+    /// The top stays put: the printed prompt is the anchor.
+    fn worksheet_room(&self, q: usize, b: Rect) -> Option<Rect> {
+        let f = self.questions[q].frame;
+        let page = page_rect(page_at(f.y));
+        if b.y < f.y {
+            return None;
+        }
+        let required = f.union(&b);
+        if required.x < page.x || required.right() > page.right() || required.bottom() > page.bottom() {
+            return None;
+        }
+        let left = f.x.min(b.x - 12.0).max(page.x);
+        let right = f.right().max(b.right() + 12.0).min(page.right());
+        let limit = self
+            .alive()
+            .filter(|&other| other != q)
+            .map(|other| self.questions[other].frame)
+            .filter(|g| g.y >= f.bottom() && g.x < right && left < g.right())
+            .map(|g| g.y - 8.0)
+            .fold(page.bottom(), f32::min);
+        let bottom = f.bottom().max(b.bottom() + ROOM).min(limit).max(required.bottom());
+        let preferred = rect(left, f.y, right - left, bottom - f.y);
+        let fits = |candidate: &Rect| self.alive().filter(|&other| other != q).all(|other| !candidate.overlaps(&self.questions[other].frame));
+        if fits(&preferred) {
+            return Some(preferred);
+        }
+        if fits(&required) {
+            return Some(required);
+        }
+        None
     }
 
     /// Enough pages for everything on them.
@@ -550,9 +636,36 @@ impl Note {
     /// Works out again which question each stroke belongs to.
     pub fn adopt(&mut self) {
         let frames: Vec<(usize, Rect)> = self.alive().map(|q| (q, self.questions[q].frame)).collect();
+        let pages = &self.pages;
         for s in self.items.iter_mut() {
             let [x, y] = s.middle();
-            s.question = if s.is_writing() { frames.iter().find(|(_, f)| f.has(x, y)).map(|f| f.0) } else { None };
+            let first_on_printed = s.points().first().is_some_and(|p| {
+                pages.get(page_at(p.y)).is_some_and(|pg| pg.back.is_some())
+            });
+            let has_first = !s.points().is_empty();
+            let by_middle = || {
+                frames
+                    .iter()
+                    .find(|(_, f)| {
+                        f.has(x, y)
+                            && !(has_first && !first_on_printed
+                                && pages.get(page_at(f.y)).is_some_and(|pg| pg.back.is_some()))
+                    })
+                    .map(|f| f.0)
+            };
+            s.question = if !s.is_writing() {
+                None
+            } else if let Some(first) = s.points().first() {
+                let (fx, fy, b) = (first.x, first.y, s.bounds);
+                let page = page_at(fy);
+                if pages.get(page).is_some_and(|p| p.back.is_some()) {
+                    frames.iter().find(|(_, f)| page_at(f.y) == page && contains_ink(*f, [fx, fy], b)).map(|f| f.0)
+                } else {
+                    by_middle()
+                }
+            } else {
+                by_middle()
+            };
         }
     }
 
@@ -560,6 +673,11 @@ impl Note {
         match u {
             Undo::Flip(ids) => ids.iter().for_each(|&i| self.items[i].alive ^= true),
             Undo::Swap(old) => old.iter_mut().for_each(|(i, o)| std::mem::swap(&mut self.items[*i], o)),
+            Undo::WorksheetInk { item, question, frame } => {
+                self.items[*item].alive ^= true;
+                std::mem::swap(&mut self.questions[*question].frame, frame);
+                self.items[*item].question = self.items[*item].alive.then_some(*question);
+            }
             Undo::Frame(q) => {
                 self.questions[*q].alive ^= true;
                 self.adopt();

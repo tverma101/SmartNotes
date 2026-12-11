@@ -11,6 +11,8 @@ use crate::words::{self, LEAD};
 pub(crate) enum Live {
     Draw {
         points: Vec<Point>,
+        /// Original pen-down position in note coordinates, before tidying.
+        start: [f32; 2],
         nib: Nib,
         color: Rgba,
         /// Vertical move caused by an open hint.
@@ -39,7 +41,8 @@ pub(crate) enum Grip {
 
 impl Live {
     pub fn replay(points: Vec<Point>) -> Live {
-        Live::Draw { points, nib: Nib::Ball, color: crate::theme::INK, dy: 0.0, still: (0.0, 0.0, 0.0), held: true }
+        let start = [points[0].x, points[0].y];
+        Live::Draw { points, start, nib: Nib::Ball, color: crate::theme::INK, dy: 0.0, still: (0.0, 0.0, 0.0), held: true }
     }
 }
 
@@ -135,7 +138,7 @@ impl App {
         let ink = |app: &App, nib: Nib, color: Rgba, size: f32| {
             let dy = app.note().and_then(|n| app.gap().unshift(n, x, y))?;
             let r = width(nib, size, p.pressure, [0.0, 0.0]);
-            Some(Live::Draw { points: vec![Point { x, y, r }], nib, color, dy, still: (p.x, p.y, app.now), held: false })
+            Some(Live::Draw { points: vec![Point { x, y, r }], start: [x, y - dy], nib, color, dy, still: (p.x, p.y, app.now), held: false })
         };
         let pen = SIZES[kit.sizes[kit.nib as usize % 4] as usize];
         let live = match tool {
@@ -369,14 +372,17 @@ impl App {
         let heard = self.recording.map(|(id, since)| (id, (self.now - since) as f32));
         let Some(n) = self.note_mut() else { return };
         match live {
-            Live::Draw { mut points, nib, color, dy, .. } => {
+            Live::Draw { mut points, start, nib, color, dy, .. } => {
                 if tool == Tool::Shape && nib != Nib::Marker {
                     points = shapes::tidy(&points).unwrap_or(points);
                 }
                 let mut s = Item { heard, ..Item::ink(points, nib, color) };
                 s.shift(0.0, -dy);
-                let id = n.add(s);
+                let (id, cramped) = n.add_drawn_ink(s, start);
                 self.ink_changed();
+                if cramped {
+                    self.say("No room in this question. Undo or move your ink.");
+                }
                 if nib != Nib::Marker && tool == Tool::Pen {
                     self.drew(id);
                 }
