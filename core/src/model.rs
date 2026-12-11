@@ -380,6 +380,7 @@ impl Note {
                         | LineState::Improper { .. }
                         | LineState::Area
                         | LineState::Series { .. }
+                        | LineState::Discrete
                         | LineState::Given => State::Right,
                         LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
                         LineState::Premise | LineState::Unsupported(_) => State::Unread,

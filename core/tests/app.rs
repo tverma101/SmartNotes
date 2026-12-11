@@ -668,6 +668,145 @@ fn typed_limit_claims_are_checked_exactly() {
 }
 
 #[test]
+fn typed_discrete_claims_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "2x+6=14\n\
+         2x=8\n\
+         (p ∧ q) ↔ (q ∧ p)\n\
+         ¬(p ∧ q) ↔ (¬p ∧ ¬q)\n\
+         {1,2} ∪ {3} = {1,2,3}\n\
+         {1,2} ⊆ {1,3}\n\
+         17 ≡ 5 (mod 6)\n\
+         17 ≡ 4 (mod 6)\n\
+         C(5,2) = 10\n\
+         C(5,2) = 12\n\
+         3n^2+2n+1 ∈ O(n^2)\n\
+         n^3 ∈ O(n^2)\n\
+         A' = B",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert_eq!(states[0], Some(LineState::Premise), "algebra keeps its chain: {states:?}");
+    assert_eq!(states[1], Some(LineState::Proven));
+    assert_eq!(states[2], Some(LineState::Discrete), "a true equivalence is green: {states:?}");
+    let Some(LineState::Wrong { counterexample }) = &states[3] else {
+        panic!("a false equivalence must be red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.discrete_evidence(),
+        Some(&smartnotes::math::DiscreteEvidence::Logic {
+            assignment: vec![('p', true), ('q', false)],
+            left: true,
+            right: false,
+        }),
+        "the truth-table assignment is the exact evidence"
+    );
+    assert_eq!(states[4], Some(LineState::Discrete));
+    let Some(LineState::Wrong { counterexample }) = &states[5] else {
+        panic!("a false subset claim must be red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.discrete_evidence(),
+        Some(&smartnotes::math::DiscreteEvidence::SetWitness {
+            element: smartnotes::math::DiscreteElement::Integer(2),
+            assignment: vec![],
+            in_left: true,
+            in_right: false,
+        })
+    );
+    assert_eq!(states[6], Some(LineState::Discrete));
+    let Some(LineState::Wrong { counterexample }) = &states[7] else {
+        panic!("a false congruence must be red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.discrete_evidence(),
+        Some(&smartnotes::math::DiscreteEvidence::Congruence {
+            at: 0,
+            modulus: 6,
+            left: 5,
+            right: 4,
+        })
+    );
+    assert_eq!(states[8], Some(LineState::Discrete));
+    let Some(LineState::Wrong { counterexample }) = &states[9] else {
+        panic!("a false counting claim must be red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.discrete_evidence(),
+        Some(&smartnotes::math::DiscreteEvidence::Values {
+            left: Rational::from_int(10),
+            right: Rational::from_int(12),
+        })
+    );
+    assert_eq!(states[10], Some(LineState::Discrete));
+    let Some(LineState::Wrong { counterexample }) = &states[11] else {
+        panic!("a false Big-O claim must be red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.discrete_evidence(),
+        Some(&smartnotes::math::DiscreteEvidence::BigO {
+            numerator_degree: 3,
+            denominator_degree: 2,
+        })
+    );
+    assert_eq!(
+        states[12],
+        Some(LineState::Unsupported(smartnotes::math::StepError::UnsupportedDiscrete)),
+        "a complement with no universe stays grey: {states:?}"
+    );
+}
+
+#[test]
+fn typed_discrete_scope_stays_in_its_box() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "U = {1,2,3}\n\
+         {1}' = {2,3}\n\
+         A = {1,2}\n\
+         A ⊆ {1,2,3}\n\
+         B ⊆ {1,2,3}",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert_eq!(states[0], None, "a set definition is context, not a claim: {states:?}");
+    assert_eq!(states[1], Some(LineState::Discrete), "the complement uses this box's universe");
+    assert_eq!(states[2], None);
+    assert_eq!(states[3], Some(LineState::Discrete), "a defined set can be checked finitely");
+    assert_eq!(
+        states[4],
+        Some(LineState::Unsupported(smartnotes::math::StepError::UnsupportedDiscrete)),
+        "an undefined set is not guessed about"
+    );
+
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("U = {1,2,3}\nU = {1,2}\n{1}' = {2,3}");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    for state in &states {
+        assert_eq!(
+            *state,
+            Some(LineState::Unsupported(
+                smartnotes::math::StepError::ConflictingDiscreteSet
+            )),
+            "conflicting universes stay grey everywhere they are used: {states:?}"
+        );
+    }
+}
+
+#[test]
 fn typed_derivative_claims_are_checked_exactly() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;

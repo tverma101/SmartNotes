@@ -6,13 +6,14 @@
 //! instead. Nothing here draws or writes a hint.
 
 use crate::math::{
-    application_claim, check_step, derivative_claim, improper_claim, integral_claim,
-    is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution, is_derivative,
-    is_improper_claim, is_integral_claim, is_limit, is_series_claim, is_taylor_claim,
-    is_trig_claim, is_unit_claim, limit_claim, series_claim, taylor_claim, trig_claim, unit_claim,
-    ApplicationCheck, Continuity, Counterexample, DerivativeCheck, DerivativeDomain, ImproperCheck,
-    ImproperVerdict, IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, Step,
-    StepError, TrigCheck, TrigProof, UnitCheck,
+    application_claim, check_step, derivative_claim, discrete_claim, improper_claim,
+    integral_claim, is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution,
+    is_derivative, is_discrete_claim, is_improper_claim, is_integral_claim, is_limit,
+    is_series_claim, is_taylor_claim, is_trig_claim, is_unit_claim, limit_claim, series_claim,
+    taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
+    DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
+    IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, Step, StepError,
+    TrigCheck, TrigProof, UnitCheck,
 };
 
 /// One line's state in a derivation. Unsupported and carried lines never
@@ -64,6 +65,9 @@ pub enum LineState {
     /// A claim that uses a function defined by `given` in this typed box was
     /// proven exactly. Givens never cross boxes.
     Given,
+    /// A self-contained logic, finite-set, congruence, counting or Big-O
+    /// claim was proven exactly within its documented bounds.
+    Discrete,
     /// The line could not be read or proven. It breaks the chain.
     Unsupported(StepError),
 }
@@ -213,6 +217,22 @@ pub fn check(lines: &[&str]) -> Derivation {
                 Ok(ApplicationCheck::Right) => states.push(LineState::Application),
                 Ok(ApplicationCheck::Wrong { evidence }) => states.push(LineState::Wrong {
                     counterexample: Counterexample::application(evidence),
+                }),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
+        // A logic, finite-set, congruence, counting or Big-O claim is
+        // self-contained too. It is judged on its own finite witness space
+        // and neither supplies nor breaks algebra context. Scoped set
+        // definitions are applied by the typed-box path in `words`.
+        if is_discrete_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            match discrete_claim(line) {
+                Ok(DiscreteCheck::Right) => states.push(LineState::Discrete),
+                Ok(DiscreteCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                    counterexample: Counterexample::discrete(evidence),
                 }),
                 Err(error) => states.push(LineState::Unsupported(error)),
             }
@@ -509,6 +529,38 @@ mod tests {
                             claimed: "1 s".into(),
                         }
                     )
+                },
+                LineState::Proven,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lone_discrete_claim_is_checked_and_does_not_supply_context() {
+        assert_eq!(check(&["5! = 120"]).lines, vec![LineState::Discrete]);
+        assert!(matches!(
+            check(&["5! = 24"]).lines.as_slice(),
+            [LineState::Wrong { .. }]
+        ));
+        // A complement with no universe in scope is grey here; the typed
+        // box path supplies definitions from the same box.
+        assert_eq!(
+            check(&["{1}' = {2,3}"]).lines,
+            vec![LineState::Unsupported(StepError::UnsupportedDiscrete)]
+        );
+        assert_eq!(
+            check(&["2x+6=14", "C(5,2) = 10", "2x=8"]).lines,
+            vec![LineState::Premise, LineState::Discrete, LineState::Proven]
+        );
+        assert_eq!(
+            check(&["2x+6=14", "C(5,2) = 12", "2x=8"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Wrong {
+                    counterexample: Counterexample::discrete(crate::math::DiscreteEvidence::Values {
+                        left: Rational::from_int(10),
+                        right: Rational::from_int(12),
+                    }),
                 },
                 LineState::Proven,
             ]

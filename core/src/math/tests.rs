@@ -3253,3 +3253,354 @@ fn the_term_test_and_sequences_use_exact_limits() {
         );
     }
 }
+
+#[test]
+fn discrete_logic_equivalences_use_exhaustive_truth_tables() {
+    for line in [
+        "(p ∧ q) ↔ (q ∧ p)",
+        "p ↔ p",
+        "¬¬p ↔ p",
+        "p ∨ q ∧ r ↔ q ∧ r ∨ p",
+        "(p → q) ↔ (¬q → ¬p)",
+        "p ∧ (q ∨ r) ↔ (p ∧ q) ∨ (p ∧ r)",
+        "p & q <-> q & p",
+        "p -> q ↔ ¬p ∨ q",
+    ] {
+        assert_eq!(discrete_claim(line), Ok(DiscreteCheck::Right), "{line}");
+    }
+    assert_eq!(
+        discrete_claim("¬(p ∧ q) ↔ (¬p ∧ ¬q)"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Logic {
+                assignment: vec![('p', true), ('q', false)],
+                left: true,
+                right: false,
+            },
+        })
+    );
+    assert!(matches!(
+        discrete_claim("(p → q) ↔ (q → p)"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Logic { left: true, right: false, .. } | DiscreteEvidence::Logic { left: false, right: true, .. }
+        })
+    ));
+    assert!(matches!(
+        discrete_claim("p ↔ ¬p"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Logic { .. }
+        })
+    ));
+    // Eleven variables exceed the documented truth-table cap.
+    let vars: Vec<char> = ('a'..='k').collect();
+    let chain = vars
+        .iter()
+        .map(char::to_string)
+        .collect::<Vec<_>>()
+        .join(" ↔ ");
+    assert_eq!(discrete_claim(&chain), Err(StepError::DiscreteRange));
+    // A bare formula and adjacent atoms are not equivalence claims.
+    assert!(!is_discrete_claim("p ∧ q"));
+    assert!(!is_discrete_claim("p → q"));
+    assert_eq!(discrete_claim("pq ↔ qp"), Err(StepError::DiscreteForm));
+    assert_eq!(discrete_claim("p ∧ q"), Err(StepError::UnsupportedDiscrete));
+}
+
+#[test]
+fn discrete_finite_sets_and_identities_are_exact() {
+    for line in [
+        "{1,2} ∪ {3} = {1,2,3}",
+        "{1,2} ⊆ {1,2,3}",
+        "{2,1} = {1,2}",
+        "∅ ∪ {1} = {1}",
+        "A ∪ B = B ∪ A",
+        "A ∩ (B ∪ C) = (A ∩ B) ∪ (A ∩ C)",
+        "A ∩ B ⊆ A",
+        "{1,2} ∖ {2} = {1}",
+        "{} = ∅",
+    ] {
+        assert_eq!(discrete_claim(line), Ok(DiscreteCheck::Right), "{line}");
+    }
+    assert_eq!(
+        discrete_claim("{1,2} ∪ {3} = {1,2,4}"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::SetWitness {
+                element: DiscreteElement::Integer(3),
+                assignment: vec![],
+                in_left: true,
+                in_right: false,
+            },
+        })
+    );
+    assert_eq!(
+        discrete_claim("A ∪ B = A ∩ B"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::SetWitness {
+                element: DiscreteElement::Fresh,
+                assignment: vec![('A', true), ('B', false)],
+                in_left: true,
+                in_right: false,
+            },
+        })
+    );
+    assert!(matches!(
+        discrete_claim("{1,2} ⊆ {1,3}"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::SetWitness {
+                element: DiscreteElement::Integer(2),
+                in_left: true,
+                in_right: false,
+                ..
+            }
+        })
+    ));
+    assert!(matches!(
+        discrete_claim("A ∖ B = B ∖ A"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::SetWitness { .. }
+        })
+    ));
+    // A subset claim between unconstrained sets is particular, not a law:
+    // it stays grey instead of becoming a false identity verdict.
+    assert_eq!(discrete_claim("A ⊆ B"), Err(StepError::UnsupportedDiscrete));
+    // Complement without a stated universe, and the ambiguous strict-subset
+    // spelling, stay grey.
+    assert_eq!(discrete_claim("A' = B"), Err(StepError::UnsupportedDiscrete));
+    assert_eq!(discrete_claim("{1}' = {2,3}"), Err(StepError::UnsupportedDiscrete));
+    assert_eq!(discrete_claim("A ⊂ B"), Err(StepError::UnsupportedDiscrete));
+    // More than 64 elements in one literal exceeds the exact bound.
+    let many = (1..=65)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        discrete_claim(&format!("{{{many}}} = {{{many}}}")),
+        Err(StepError::DiscreteRange)
+    );
+}
+
+#[test]
+fn discrete_set_definitions_are_scoped_to_one_box() {
+    let lines = [
+        "U = {1,2,3}",
+        "{1}' = {2,3}",
+        "{1}' = {2}",
+        "A = {1,2}",
+        "A ⊆ {1,2,3}",
+        "(A ∪ B)' = A' ∩ B'",
+    ];
+    let scope = DiscreteScope::new(&lines);
+    assert!(scope.is_definition(0));
+    assert_eq!(scope.definition_error(0), None);
+    assert!(scope.is_definition(3));
+    assert_eq!(scope.check(lines[1]), Ok(DiscreteCheck::Right));
+    assert!(matches!(
+        scope.check(lines[2]),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::SetWitness {
+                element: DiscreteElement::Integer(3),
+                in_left: true,
+                in_right: false,
+                ..
+            }
+        })
+    ));
+    assert_eq!(scope.check(lines[4]), Ok(DiscreteCheck::Right));
+    assert_eq!(scope.check(lines[5]), Ok(DiscreteCheck::Right));
+    // The same complement claim without the box's universe stays grey.
+    assert_eq!(
+        discrete_claim("{1}' = {2,3}"),
+        Err(StepError::UnsupportedDiscrete)
+    );
+    // Two different universes in one box conflict wherever they are used.
+    let conflict = DiscreteScope::new(&["U = {1,2,3}", "U = {1,2}", "{1}' = {2,3}"]);
+    assert_eq!(
+        conflict.definition_error(0),
+        Some(StepError::ConflictingDiscreteSet)
+    );
+    assert_eq!(
+        conflict.check("{1}' = {2,3}"),
+        Err(StepError::ConflictingDiscreteSet)
+    );
+    // A malformed definition is claimed by this lane and stays grey.
+    let malformed = DiscreteScope::new(&["U = {1,,2}"]);
+    assert!(malformed.is_definition(0));
+    assert_eq!(malformed.definition_error(0), Some(StepError::DiscreteForm));
+}
+
+#[test]
+fn discrete_congruences_are_checked_over_every_residue() {
+    for line in [
+        "17 ≡ 5 (mod 6)",
+        "3x ≡ x (mod 2)",
+        "x^2 ≡ x (mod 2)",
+        "x^2 + x ≡ 0 (mod 2)",
+        "5 ≡ 2 (mod 1)",
+        "2000006x ≡ 0 (mod 1000003)",
+    ] {
+        assert_eq!(discrete_claim(line), Ok(DiscreteCheck::Right), "{line}");
+    }
+    assert_eq!(
+        discrete_claim("17 ≡ 4 (mod 6)"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Congruence {
+                at: 0,
+                modulus: 6,
+                left: 5,
+                right: 4,
+            },
+        })
+    );
+    assert_eq!(
+        discrete_claim("2x ≡ x (mod 2)"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Congruence {
+                at: 1,
+                modulus: 2,
+                left: 0,
+                right: 1,
+            },
+        })
+    );
+    assert!(matches!(
+        discrete_claim("x ≡ 0 (mod 1000003)"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Congruence { at: 1, .. }
+        })
+    ));
+    // At a large modulus a small residue can still refute the claim.
+    assert_eq!(
+        discrete_claim("x^2 + x ≡ 0 (mod 1000003)"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Congruence {
+                at: 1,
+                modulus: 1000003,
+                left: 2,
+                right: 0,
+            },
+        })
+    );
+    // A modulus past the documented bound stays grey.
+    assert_eq!(
+        discrete_claim("x ≡ 0 (mod 1000000007)"),
+        Err(StepError::UnsupportedDiscrete)
+    );
+    for line in [
+        "17 ≡ 5 (mod 0)",
+        "17 ≡ 5 (mod 5/2)",
+        "17 ≡ 5 (mod -6)",
+        "x/2 ≡ 0 (mod 2)",
+    ] {
+        assert_eq!(
+            discrete_claim(line),
+            Err(StepError::UnsupportedDiscrete),
+            "{line}"
+        );
+    }
+    assert_eq!(discrete_claim("x ≡ 1"), Err(StepError::DiscreteForm));
+}
+
+#[test]
+fn discrete_counting_arithmetic_is_checked_and_bounded() {
+    for line in [
+        "5! = 120",
+        "0! = 1",
+        "C(5,2) = 10",
+        "binom(5,2) = 10",
+        "P(5,2) = 20",
+        "perm(5,2) = 20",
+        "factorial(5) = 120",
+        "C(2,5) = 0",
+        "P(2,5) = 0",
+        "C(5,2) + 3! = 16",
+        "(3+2)! = 120",
+    ] {
+        assert_eq!(discrete_claim(line), Ok(DiscreteCheck::Right), "{line}");
+    }
+    assert_eq!(
+        discrete_claim("C(5,2) = 12"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Values {
+                left: Rational::from_int(10),
+                right: Rational::from_int(12),
+            },
+        })
+    );
+    assert!(matches!(
+        discrete_claim("5! = 24"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::Values { .. }
+        })
+    ));
+    // Overflow, negative arguments and symbolic arguments stay grey.
+    assert_eq!(discrete_claim("34! = 1"), Err(StepError::Overflow));
+    assert_eq!(
+        discrete_claim("(-1)! = 1"),
+        Err(StepError::UnsupportedDiscrete)
+    );
+    assert_eq!(
+        discrete_claim("C(n,1) = n"),
+        Err(StepError::UnsupportedDiscrete)
+    );
+    assert_eq!(discrete_claim("C(5) = 1"), Err(StepError::DiscreteForm));
+}
+
+#[test]
+fn discrete_big_o_uses_exact_degree_comparison() {
+    for line in [
+        "3n^2+2n+1 ∈ O(n^2)",
+        "n ∈ O(n^2)",
+        "n^2 ∈ O(n^2)",
+        "5 ∈ O(1)",
+        "0 ∈ O(0)",
+        "3x^2+1 in O(x^2)",
+    ] {
+        assert_eq!(discrete_claim(line), Ok(DiscreteCheck::Right), "{line}");
+    }
+    assert_eq!(
+        discrete_claim("n^3 ∈ O(n^2)"),
+        Ok(DiscreteCheck::Wrong {
+            evidence: DiscreteEvidence::BigO {
+                numerator_degree: 3,
+                denominator_degree: 2,
+            },
+        })
+    );
+    // Exponential terms, a zero bound for a nonzero term, and a bound in a
+    // different variable stay grey.
+    for line in ["2^n ∈ O(n^5)", "n ∈ O(0)", "n ∈ O(x^2)", "sqrt(n) ∈ O(n)"] {
+        assert_eq!(
+            discrete_claim(line),
+            Err(StepError::UnsupportedDiscrete),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn discrete_lines_never_steal_algebra_lines() {
+    for line in [
+        "x = 4",
+        "2x+6=14",
+        "1/2 + 1/4 = 3/4",
+        "lim_{x->1} (x^2-1)/(x-1) = 2",
+        "sum_{n=1}^5 n = 15",
+        "f(2) = 5",
+        "sin(x) = 1/2",
+        "P = 5",
+    ] {
+        assert!(!is_discrete_claim(line), "{line}");
+    }
+    for line in ["5! = 120", "p ↔ p", "A ∪ B = B ∪ A", "17 ≡ 5 (mod 6)"] {
+        assert!(is_discrete_claim(line), "{line}");
+        assert!(is_relation(line), "{line}");
+    }
+    // A discrete claim is self-contained: it neither supplies algebra
+    // context nor is judged by the algebra lane.
+    assert_eq!(check_step("5! = 120", "5! = 120"), Step::Right);
+    assert_eq!(check_step("2x+6=14", "5! = 120"), Step::Right);
+    assert_eq!(
+        check_step("5! = 120", "2x=8"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+    assert_eq!(check_step("2x+6=14", "2x=8"), Step::Right);
+}

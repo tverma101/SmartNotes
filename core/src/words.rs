@@ -2,9 +2,9 @@
 use crate::check::{check, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::{
-    is_application_claim, is_bounded_trig_equation, is_derivative, is_equation, is_given_claim,
-    is_identity, is_integral_claim, is_relation, is_series_claim, is_trig_claim, GivenScope, Rational,
-    Step,
+    is_application_claim, is_bounded_trig_equation, is_derivative, is_discrete_claim, is_equation,
+    is_given_claim, is_identity, is_integral_claim, is_relation, is_series_claim, is_trig_claim,
+    Counterexample, DiscreteCheck, DiscreteScope, GivenScope, Rational, Step,
 };
 use crate::model::{List, Look, Side};
 
@@ -113,6 +113,7 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
 pub fn checks(text: &str) -> Vec<Option<LineState>> {
     let paras: Vec<&str> = text.split('\n').collect();
     let givens = GivenScope::new(&paras);
+    let discrete = DiscreteScope::new(&paras);
     let mut out = vec![None; paras.len()];
     let mut at = 0;
     while at < paras.len() {
@@ -120,6 +121,27 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
         // conflicting or circular declaration is grey where it is written.
         if givens.is_definition(at) {
             out[at] = givens.definition_error(at).map(LineState::Unsupported);
+            at += 1;
+            continue;
+        }
+        // A finite-set definition is context for its own box, not a graded
+        // claim. A malformed or conflicting declaration is grey in place.
+        if discrete.is_definition(at) {
+            out[at] = discrete.definition_error(at).map(LineState::Unsupported);
+            at += 1;
+            continue;
+        }
+        // A discrete claim is self-contained: it neither supplies nor
+        // breaks the algebra chain around it. Set claims may use this
+        // box's set definitions and universe.
+        if is_discrete_claim(paras[at]) {
+            out[at] = Some(match discrete.check(paras[at].trim()) {
+                Ok(DiscreteCheck::Right) => LineState::Discrete,
+                Ok(DiscreteCheck::Wrong { evidence }) => LineState::Wrong {
+                    counterexample: Counterexample::discrete(evidence),
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
             at += 1;
             continue;
         }
@@ -143,6 +165,8 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
             .find(|&i| {
                 !relation(paras[i])
                     || givens.is_definition(i)
+                    || discrete.is_definition(i)
+                    || is_discrete_claim(paras[i])
                     || is_given_claim(paras[i].trim())
             })
             .unwrap_or(paras.len());

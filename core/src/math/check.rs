@@ -12,7 +12,7 @@ pub fn is_relation(input: &str) -> bool {
     {
         return true;
     }
-    if is_trig_claim(input) || is_unit_claim(input) {
+    if is_trig_claim(input) || is_unit_claim(input) || is_discrete_claim(input) {
         return true;
     }
     if crate::system::shaped(input) {
@@ -212,6 +212,23 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             Ok(ApplicationCheck::Right) => Step::Right,
             Ok(ApplicationCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::application(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A logic, finite-set, congruence, counting or Big-O claim is
+    // self-contained too. It asserts a truth-table, membership, residue,
+    // value or degree verdict, not a step from the previous line. The
+    // previous line only refuses a mixed transition, so no line is judged
+    // twice.
+    if is_discrete_claim(previous) || is_discrete_claim(current) {
+        if !is_discrete_claim(current) {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match discrete_claim(current) {
+            Ok(DiscreteCheck::Right) => Step::Right,
+            Ok(DiscreteCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::discrete(evidence),
             },
             Err(error) => Step::Unsupported(error),
         };

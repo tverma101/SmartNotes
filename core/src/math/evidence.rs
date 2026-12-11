@@ -388,6 +388,60 @@ pub enum SeriesCheck {
     Wrong { evidence: SeriesEvidence },
 }
 
+/// One element named in a finite-set claim. Integer and letter elements sort
+/// before the one fresh element that stands for everything unnamed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiscreteElement {
+    Integer(i128),
+    Letter(char),
+    Fresh,
+}
+
+/// Exact evidence that a discrete claim is false. Every variant is a finite
+/// witness: a truth-table assignment, one element in exactly one set, one
+/// integer whose residues differ, two exact values, or two exact degrees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiscreteEvidence {
+    /// At this assignment the two sides of the equivalence differ.
+    Logic {
+        assignment: Vec<(char, bool)>,
+        left: bool,
+        right: bool,
+    },
+    /// At this element and assignment the two sides disagree about
+    /// membership. For a subset claim this is an element of the left side
+    /// that is not in the right side.
+    SetWitness {
+        element: DiscreteElement,
+        assignment: Vec<(char, bool)>,
+        in_left: bool,
+        in_right: bool,
+    },
+    /// At integer `at` the two sides have residues `left` and `right`
+    /// modulo `modulus`.
+    Congruence {
+        at: i128,
+        modulus: i128,
+        left: i128,
+        right: i128,
+    },
+    /// The two written counting values are different exact rationals.
+    Values { left: Rational, right: Rational },
+    /// The exact degree of the ratio's numerator exceeds the exact degree
+    /// of its denominator, so the ratio grows without bound.
+    BigO {
+        numerator_degree: i64,
+        denominator_degree: i64,
+    },
+}
+
+/// The exact verdict for one logic, set, congruence, counting or Big-O claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiscreteCheck {
+    Right,
+    Wrong { evidence: DiscreteEvidence },
+}
+
 /// Exact values that satisfy one line but not the other. A one-variable line
 /// names `x`; a linear system names every variable in sorted order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -414,6 +468,9 @@ pub struct Counterexample {
     pub(super) integral: Option<Box<IntegralEvidence>>,
     /// Exact evidence for a false sequence, finite sum or series claim.
     pub(super) series: Option<Box<SeriesEvidence>>,
+    /// Exact evidence for a false logic, set, congruence, counting or
+    /// Big-O claim.
+    pub(super) discrete: Option<Box<DiscreteEvidence>>,
 }
 
 impl Counterexample {
@@ -430,6 +487,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            discrete: None,
         }
     }
 
@@ -446,6 +504,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            discrete: None,
         }
     }
 
@@ -463,6 +522,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            discrete: None,
         }
     }
 
@@ -480,6 +540,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            discrete: None,
         }
     }
 
@@ -497,6 +558,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            discrete: None,
         }
     }
 
@@ -518,6 +580,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            discrete: None,
         }
     }
 
@@ -535,6 +598,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            discrete: None,
         }
     }
 
@@ -552,6 +616,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            discrete: None,
         }
     }
 
@@ -569,6 +634,7 @@ impl Counterexample {
             application: None,
             integral: None,
             series: None,
+            discrete: None,
         }
     }
 
@@ -586,6 +652,7 @@ impl Counterexample {
             application: Some(Box::new(evidence)),
             integral: None,
             series: None,
+            discrete: None,
         }
     }
 
@@ -603,6 +670,7 @@ impl Counterexample {
             application: None,
             integral: Some(Box::new(evidence)),
             series: None,
+            discrete: None,
         }
     }
 
@@ -620,6 +688,26 @@ impl Counterexample {
             application: None,
             integral: None,
             series: Some(Box::new(evidence)),
+            discrete: None,
+        }
+    }
+
+    /// Exact evidence for a false logic, set, congruence, counting or
+    /// Big-O claim.
+    pub fn discrete(evidence: DiscreteEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: None,
+            derivative: None,
+            trig: None,
+            unit: None,
+            application: None,
+            integral: None,
+            series: None,
+            discrete: Some(Box::new(evidence)),
         }
     }
 
@@ -681,6 +769,12 @@ impl Counterexample {
     /// The exact evidence for a false sequence, finite sum or series claim.
     pub fn series_evidence(&self) -> Option<&SeriesEvidence> {
         self.series.as_deref()
+    }
+
+    /// Exact evidence for a false logic, set, congruence, counting or
+    /// Big-O claim.
+    pub fn discrete_evidence(&self) -> Option<&DiscreteEvidence> {
+        self.discrete.as_deref()
     }
 }
 
@@ -819,4 +913,14 @@ pub enum StepError {
     PowerSeriesForm,
     /// The power series or its endpoint is outside the exact supported forms.
     UnsupportedPowerSeries,
+    /// Discrete notation is incomplete or mixes claim forms.
+    DiscreteForm,
+    /// A discrete operator, universe or form is outside the exact bounded
+    /// grammar, so no verdict is invented for it.
+    UnsupportedDiscrete,
+    /// A discrete variable count, element count or argument exceeds the
+    /// documented exact work bound.
+    DiscreteRange,
+    /// Two finite-set definitions for one name in this box disagree.
+    ConflictingDiscreteSet,
 }
