@@ -217,7 +217,7 @@ pub fn questions(page: &Bitmap, first: bool) -> Vec<Rect> {
             .filter(|&j| starts[j].1.y0 > s.1.y0 + s.1.h() * 0.5 && sides[j].0 < r && l < sides[j].1)
             .map(|j| starts[j].1.y0 - EDGE - 10.0)
             .fold(floor, f32::min);
-        if next - top > 60.0 {
+        if r > l && next >= s.1.y1 {
             out.push(rect(l, top, r - l, next - top));
         }
     }
@@ -302,7 +302,7 @@ fn blocks(body: &[Run], first: bool, tall: f32, right: f32, floor: f32) -> Vec<R
     for (i, b) in rows.iter().enumerate() {
         let top = b.y0 - EDGE;
         let bottom = rows.get(i + 1).map_or(floor, |n| n.y0 - EDGE - 10.0);
-        if bottom - top > 60.0 {
+        if right > left && bottom >= b.y1 {
             out.push(rect(left, top, right - left, bottom - top));
         }
     }
