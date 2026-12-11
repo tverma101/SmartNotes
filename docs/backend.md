@@ -52,8 +52,9 @@ Opt in with these environment variables:
   `\approx`, `\to`), `\left`/`\right` brackets including `[...]`,
   absolute value bars and `\lvert`/`\rvert`, degree signs (`^\circ`,
   `\degree`), primes (`'`, `\prime`), spacing (`\,`, `\;`, `\!`, `\quad`)
-  as one space, `\mathrm`/`\operatorname`/`\text` wrappers spelled as
-  their bare contents, and `\begin{array}` rows with `&` as one space and `\\`
+  as one space, word-only `\mathrm`/`\operatorname`/`\text` wrappers
+  spelled as their bare contents (checker syntax inside a wrapper
+  refuses), and `\begin{array}` rows with `&` as one space and `\\`
   spelled `;`. Commands with no checker lane yet (`\prod`, `\binom`,
   `\pm`, `\partial`, `\iint`, `\sqrt[3]{}`, Greek variables) keep that
   honest spelling, which the checker refuses, so those lines stay grey.
@@ -61,8 +62,11 @@ Opt in with these environment variables:
   argument the next token would extend (`\sin x^2`, `\sin 2x`), digits run
   together where LaTeX binds one token, an integer written against a
   fraction (a mixed number cannot be told from a product), an unknown
-  command, a stray or unbalanced brace, or a command without an explicit
-  argument. The line then stays grey. The transport declares the format
+  command, a stray or unbalanced brace, an unbalanced `array`
+  environment, a third script after `\int`/`\sum` bounds, a wrapper
+  holding checker syntax, a line over 4096 bytes, nesting over 64
+  groups deep, or a command without an explicit argument. The line
+  then stays grey. The transport declares the format
   once and `core` translates every line in the batch with it; a reply row
   carries no notation of its own, so shells cannot read the same transcript
   differently. Any other value disables the reader.

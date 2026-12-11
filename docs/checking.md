@@ -711,16 +711,25 @@ becomes `pi`, other Greek letters and `\pm`, `\partial`, `\prod`,
 grey; `\left`/`\right` brackets keep their bracket (including `[...]` and
 absolute-value bars, also `\lvert`/`\rvert`), `^\circ` and `\degree`
 become `°`, primes pass through, spacing commands become one space,
-and `\mathrm`/`\operatorname`/`\text` wrappers spell their bare
-contents. Declared `Latex` spacing between digits is only formatting and
-is joined; spacing anywhere else is kept, so separate tokens are never
-merged. An unknown command, a stray or unbalanced brace, an argument
-that is not explicit, a bare argument the next token would extend
-(`\sin x^2`, `\sin 2x`), an integer written against a fraction, or a
-command where a token boundary is not guaranteed refuses the whole
-line. That line and every line after it in the chain stay grey, never
-guessed. The typed-input grammar
-is unchanged.
+and `\mathrm`/`\operatorname`/`\text` wrappers spell word-only
+contents bare (letters, digits, spaces, and plain punctuation, with
+`/` in `\mathrm` for compound units such as `m/s`). Declared `Latex`
+spacing between digits is only formatting and is joined, by plain
+spaces or a spacing command, so `1\,000` reads as `1 000`; spacing
+anywhere else is kept (inside a wrapper it is meaning), so separate
+tokens are never merged. An unknown command, a stray or unbalanced
+brace, an unbalanced `array` environment, a third script after
+`\int`/`\sum` bounds, a wrapper holding checker syntax, a line over
+4096 bytes, nesting over 64 groups deep, an argument that is not
+explicit, a bare argument the next token would extend (`\sin x^2`,
+`\sin 2x`), an integer written against a fraction, or a command where
+a token boundary is not guaranteed refuses the whole line. Implicit
+multiplication before `\sqrt` (`3\sqrt{2}`), a sum over an index other
+than `n` (`\sum_{k=1}^{5}`), and a limit approaching through a variable
+other than `x` (`\lim_{y\to2}`) stay grey, as the typed spellings do.
+That line and every line after it in the chain stay grey, never
+guessed. The typed-input grammar is unchanged except that a unit
+exponent may be parenthesized (`m^(2)`), as transcripts spell it.
 
 ## Examples
 

@@ -10,8 +10,12 @@
 //! or `^-` stays inside the braces, as the limit lane writes it),
 //! `\int_{a}^{b}` to `int_a^b`, `\sum_{n=a}^{b}` to `sum_{n=a}^{b}`,
 //! `\log_{b}` to `log_(b)`, a powered function such as `\sin^{2}x` to
-//! `sin(x)^(2)`, and degrees, spacing, absolute-value and unit wrappers
-//! to the characters and bare words the checker already reads. A command
+//! `sin(x)^(2)`, and degrees, spacing, absolute-value bars, and word-only
+//! wrappers (`\text`, `\mathrm`, `\operatorname` holding letters, digits,
+//! spaces, and plain punctuation) to the characters and bare words the
+//! checker already reads. Wrappers never carry checker syntax: a wrapper
+//! holding a relation, a script, a bracket, or a nested command refuses,
+//! so an annotation cannot be judged as a math assertion. A command
 //! with no checker spelling yet (`\prod`, `\binom`, `\pm`, `\alpha`,
 //! `\sqrt[3]{}`) becomes that honest spelling, which the checker refuses,
 //! so the line stays grey rather than landing on a guessed meaning.
@@ -22,7 +26,10 @@
 //! `\sin 2x`), digits run together where LaTeX binds one token, an
 //! integer written against a fraction (a mixed number is indistinguishable
 //! from multiplication), a command needing an explicit braced argument
-//! given none, a stray or unbalanced brace, or an unknown command. Any
+//! given none, a stray or unbalanced brace, an unbalanced `array`
+//! environment, a third script after `\int`/`\sum`/`\prod` bounds, a
+//! wrapper holding anything but words, a line over 4096 bytes, nesting
+//! over 64 groups deep, or an unknown command. Any
 //! refusal returns `None`, and `reader.rs` then treats the line unreadable
 //! and its successors `NoContext`. [`VERSION`] is part of every proof
 //! key, so changing what a transcript means bumps it and old proofs are
@@ -40,7 +47,15 @@ pub enum TextFormat {
 
 /// Bumped when translation changes what a line means. Cached proofs include
 /// it, together with the reader and checker versions and the exact text.
-pub(crate) const VERSION: u64 = 2;
+pub(crate) const VERSION: u64 = 3;
+
+/// The longest declared-`Latex` line core will translate, in bytes.
+/// Longer lines refuse at once instead of being walked.
+const MAX_INPUT_BYTES: usize = 4096;
+
+/// The deepest group nesting translation will walk, matching the checker
+/// parser's own depth bound. Deeper lines refuse instead of recursing.
+const MAX_DEPTH: usize = 64;
 
 /// Turns one sure reader line into checker text under its declared format,
 /// or `None` when it is blank, spans lines, or cannot be translated
@@ -56,20 +71,29 @@ pub(crate) fn canonical(format: TextFormat, text: &str) -> Option<String> {
         // joining is part of what the `latex` declaration promises.
         TextFormat::Exact => Some(text.trim().to_string()),
         TextFormat::Latex => {
+            if text.len() > MAX_INPUT_BYTES {
+                return None;
+            }
             let joined = join_digit_gaps(text);
             let chars: Vec<char> = joined.chars().collect();
-            let (out, at) = scan(&chars, 0)?;
-            let out = out.trim().to_string();
-            (at == chars.len() && !out.is_empty()).then_some(out)
+            let out = translate(&chars, 0)?.trim().to_string();
+            (!out.is_empty()).then_some(out)
         }
     }
 }
 
-fn scan(chars: &[char], mut at: usize) -> Option<(String, usize)> {
+fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> {
     let mut out = String::new();
+    let mut array_depth = 0usize;
     while let Some(&c) = chars.get(at) {
         match c {
             '\\' => {
+                // A spacing command between two digits joins them, like
+                // plain spacing does (`1\,000` reads as `1 000`).
+                if spacing_joins_digits(chars, at, &out) {
+                    at = spaces(chars, at + 2);
+                    continue;
+                }
                 // An integer written straight against a fraction is a
                 // mixed number or a product; the glyphs do not say which,
                 // so the whole line refuses instead of guessing.
@@ -84,7 +108,18 @@ fn scan(chars: &[char], mut at: usize) -> Option<(String, usize)> {
                 if before_fraction {
                     return None;
                 }
-                let (piece, next) = command(chars, at)?;
+                let boundary = array_boundary(chars, at);
+                let (piece, next) = command(chars, at, depth)?;
+                match boundary {
+                    Some(true) => array_depth += 1,
+                    Some(false) => {
+                        if array_depth == 0 {
+                            return None;
+                        }
+                        array_depth -= 1;
+                    }
+                    None => {}
+                }
                 out.push_str(&piece);
                 at = next;
             }
@@ -92,7 +127,7 @@ fn scan(chars: &[char], mut at: usize) -> Option<(String, usize)> {
                 if chars.get(at + 1) == Some(&'{') {
                     let (raw, after) = argument(chars, at + 1)?;
                     let raw_text: String = raw.iter().collect();
-                    let exponent = translate(&raw)?;
+                    let exponent = translate(&raw, depth + 1)?;
                     if exponent.trim().is_empty() {
                         return None;
                     }
@@ -137,7 +172,7 @@ fn scan(chars: &[char], mut at: usize) -> Option<(String, usize)> {
                 }
             }
             '_' => {
-                let (content, next) = script_at(chars, at)?;
+                let (content, next) = script_at(chars, at, depth)?;
                 out.push('_');
                 out.push_str(&content);
                 at = next;
@@ -149,18 +184,58 @@ fn scan(chars: &[char], mut at: usize) -> Option<(String, usize)> {
                 at += 1;
             }
             '{' => return None,
-            '}' => return Some((out, at)),
+            '}' => {
+                if array_depth != 0 {
+                    return None;
+                }
+                return Some((out, at));
+            }
             _ => {
                 out.push(c);
                 at += 1;
             }
         }
     }
-    Some((out, at))
+    (array_depth == 0).then_some((out, at))
 }
 
-fn translate(chars: &[char]) -> Option<String> {
-    let (out, at) = scan(chars, 0)?;
+/// Whether the single-character spacing command at `at` sits between two
+/// digits: a digit already written and the next glyph after the command
+/// and any spaces. Such spacing joins the digits, as plain spacing does.
+fn spacing_joins_digits(chars: &[char], at: usize, out: &str) -> bool {
+    if !matches!(chars.get(at + 1), Some(',' | ';' | ':' | '!' | ' ')) {
+        return false;
+    }
+    let before = out
+        .chars()
+        .rev()
+        .find(|prev| !matches!(prev, ' ' | '\t'))
+        .is_some_and(|prev| prev.is_ascii_digit());
+    let after = chars
+        .get(spaces(chars, at + 2))
+        .is_some_and(|next| next.is_ascii_digit());
+    before && after
+}
+
+/// Whether the command at `at` opens (`Some(true)`) or closes
+/// (`Some(false)`) an `array` environment, or is neither. The caller
+/// tracks the balance; a stray close or an unclosed open refuses.
+fn array_boundary(chars: &[char], at: usize) -> Option<bool> {
+    let (name, after) = command_token(chars, at)?;
+    if !matches!(name.as_str(), "begin" | "end") {
+        return None;
+    }
+    let open = spaces(chars, after);
+    let (raw, _) = argument(chars, open)?;
+    let environment: String = raw.iter().collect();
+    (environment.trim() == "array").then_some(name == "begin")
+}
+
+fn translate(chars: &[char], depth: usize) -> Option<String> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let (out, at) = scan(chars, 0, depth)?;
     (at == chars.len()).then_some(out)
 }
 
@@ -233,11 +308,11 @@ fn value_command(name: &str) -> Option<String> {
 /// translated whole, or one signed token (a letter, a digit, `π`, or a
 /// value command). A second digit after a digit refuses, as after `^`
 /// in [`scan`], because LaTeX binds only the first digit.
-fn script_at(chars: &[char], marker: usize) -> Option<(String, usize)> {
+fn script_at(chars: &[char], marker: usize, depth: usize) -> Option<(String, usize)> {
     let start = spaces(chars, marker + 1);
     if chars.get(start) == Some(&'{') {
         let (raw, after) = argument(chars, start)?;
-        let inner = translate(&raw)?;
+        let inner = translate(&raw, depth + 1)?;
         if inner.trim().is_empty() {
             return None;
         }
@@ -339,7 +414,7 @@ fn at_boundary(chars: &[char], at: usize) -> bool {
 /// One bare function argument token at `at`: a single letter or digit,
 /// a value command, or a whole `\frac`/`\sqrt` whose own braces bound
 /// it. Multi-token arguments must be parenthesized as written.
-fn atom_at(chars: &[char], at: usize) -> Option<(String, usize)> {
+fn atom_at(chars: &[char], at: usize, depth: usize) -> Option<(String, usize)> {
     match chars.get(at) {
         Some(&c) if c.is_ascii_alphanumeric() || c == 'π' => {
             Some((c.to_string(), at + 1))
@@ -347,7 +422,7 @@ fn atom_at(chars: &[char], at: usize) -> Option<(String, usize)> {
         Some('\\') => {
             let (name, after) = command_token(chars, at)?;
             if matches!(name.as_str(), "frac" | "dfrac" | "sqrt") {
-                command(chars, at)
+                command(chars, at, depth)
             } else {
                 value_command(&name).map(|value| (value, after))
             }
@@ -358,32 +433,32 @@ fn atom_at(chars: &[char], at: usize) -> Option<(String, usize)> {
 
 /// A `\left...\right` group used as a function argument, returned as
 /// `(open, inner, close, after)` with the inside already translated.
-fn left_group(chars: &[char], at: usize) -> Option<(String, String, String, usize)> {
+fn left_group(chars: &[char], at: usize, depth: usize) -> Option<(String, String, String, usize)> {
     let (name, after) = command_token(chars, at)?;
     if name != "left" {
         return None;
     }
     let (open, content_start) = bracket_at(chars, after)?;
-    let mut depth = 0usize;
+    let mut nested = 0usize;
     let mut at = content_start;
     while at < chars.len() {
         if chars[at] == '\\' {
             if let Some((token, after_token)) = command_token(chars, at) {
                 match token.as_str() {
                     "left" => {
-                        depth += 1;
+                        nested += 1;
                         at = after_token;
                         continue;
                     }
-                    "right" if depth == 0 => {
+                    "right" if nested == 0 => {
                         let (close, after_close) = bracket_at(chars, after_token)?;
-                        let inner = translate(&chars[content_start..at])?;
+                        let inner = translate(&chars[content_start..at], depth + 1)?;
                         if inner.trim().is_empty() {
                             return None;
                         }
                         return Some((open, inner, close, after_close));
                     }
-                    "right" => depth -= 1,
+                    "right" => nested -= 1,
                     _ => {}
                 }
             }
@@ -400,7 +475,7 @@ fn left_group(chars: &[char], at: usize) -> Option<(String, String, String, usiz
 /// refuses. A `^` power between the name and the argument belongs to
 /// the function (`\sin^{2}x` reads `sin(x)^(2)`), except `-1` on
 /// `\sin`/`\cos`/`\tan`, which is the inverse name every reader means.
-fn function_command(chars: &[char], end: usize, name: &str) -> Option<(String, usize)> {
+fn function_command(chars: &[char], end: usize, name: &str, depth: usize) -> Option<(String, usize)> {
     let mut typed = match name {
         "arcsin" => "asin",
         "arccos" => "acos",
@@ -415,7 +490,7 @@ fn function_command(chars: &[char], end: usize, name: &str) -> Option<(String, u
         if name != "log" {
             return None;
         }
-        let (value, next) = script_at(chars, probe)?;
+        let (value, next) = script_at(chars, probe, depth)?;
         base = Some(value);
         at = next;
     }
@@ -428,7 +503,7 @@ fn function_command(chars: &[char], end: usize, name: &str) -> Option<(String, u
         ) {
             return None;
         }
-        let (value, next) = script_at(chars, probe)?;
+        let (value, next) = script_at(chars, probe, depth)?;
         at = next;
         if value.trim() == "-1" {
             typed = match name {
@@ -445,7 +520,7 @@ fn function_command(chars: &[char], end: usize, name: &str) -> Option<(String, u
     let (argument_text, after) = match chars.get(probe) {
         Some(&'(') => {
             let (raw, after) = paren_group(chars, probe)?;
-            let inner = translate(&raw)?;
+            let inner = translate(&raw, depth + 1)?;
             if inner.trim().is_empty() {
                 return None;
             }
@@ -453,14 +528,14 @@ fn function_command(chars: &[char], end: usize, name: &str) -> Option<(String, u
         }
         Some(&'{') => {
             let (raw, after) = argument(chars, probe)?;
-            let inner = translate(&raw)?;
+            let inner = translate(&raw, depth + 1)?;
             if inner.trim().is_empty() {
                 return None;
             }
             (inner, after)
         }
         Some('\\') if command_token(chars, probe).is_some_and(|(n, _)| n == "left") => {
-            let (open, inner, close, after) = left_group(chars, probe)?;
+            let (open, inner, close, after) = left_group(chars, probe, depth)?;
             // A parenthesized group is the argument itself; other
             // delimiters stay spelled inside the argument parentheses.
             let text = if open == "(" {
@@ -471,7 +546,7 @@ fn function_command(chars: &[char], end: usize, name: &str) -> Option<(String, u
             (text, after)
         }
         _ => {
-            let (atom, after) = atom_at(chars, probe)?;
+            let (atom, after) = atom_at(chars, probe, depth)?;
             if !at_boundary(chars, after) {
                 return None;
             }
@@ -496,18 +571,19 @@ fn function_command(chars: &[char], end: usize, name: &str) -> Option<(String, u
 fn script_pair(
     chars: &[char],
     mut at: usize,
+    depth: usize,
 ) -> Option<(Option<String>, Option<String>, usize)> {
     let (mut lower, mut upper) = (None, None);
     for _ in 0..2 {
         let probe = spaces(chars, at);
         match chars.get(probe) {
             Some('_') if lower.is_none() => {
-                let (value, next) = script_at(chars, probe)?;
+                let (value, next) = script_at(chars, probe, depth)?;
                 lower = Some(value);
                 at = next;
             }
             Some('^') if upper.is_none() => {
-                let (value, next) = script_at(chars, probe)?;
+                let (value, next) = script_at(chars, probe, depth)?;
                 upper = Some(value);
                 at = next;
             }
@@ -515,14 +591,19 @@ fn script_pair(
             _ => break,
         }
     }
+    // A third script after both bounds refuses too, instead of leaking
+    // past this command into the output.
+    if matches!(chars.get(spaces(chars, at)), Some('_' | '^')) {
+        return None;
+    }
     Some((lower, upper, at))
 }
 
 /// `\int` with its bounds spelled `int_lo^hi`, the form the integral
 /// lanes read. A space follows the bounds when the integrand letter
 /// would otherwise glue onto them.
-fn integral_command(chars: &[char], end: usize) -> Option<(String, usize)> {
-    let (lower, upper, at) = script_pair(chars, end)?;
+fn integral_command(chars: &[char], end: usize, depth: usize) -> Option<(String, usize)> {
+    let (lower, upper, at) = script_pair(chars, end, depth)?;
     let mut out = "int".to_string();
     if let Some(lower) = &lower {
         out.push_str(&format!("_{lower}"));
@@ -542,8 +623,8 @@ fn integral_command(chars: &[char], end: usize) -> Option<(String, usize)> {
 
 /// `\sum`/`\prod` with scripts spelled braced, as the series lane reads
 /// a sum. No lane reads a product yet, so that spelling stays grey.
-fn sum_like_command(chars: &[char], end: usize, name: &str) -> Option<(String, usize)> {
-    let (lower, upper, at) = script_pair(chars, end)?;
+fn sum_like_command(chars: &[char], end: usize, name: &str, depth: usize) -> Option<(String, usize)> {
+    let (lower, upper, at) = script_pair(chars, end, depth)?;
     let mut out = name.to_string();
     if let Some(lower) = &lower {
         out.push_str(&format!("_{{{lower}}}"));
@@ -592,7 +673,7 @@ fn following_side(chars: &[char], at: usize) -> Option<(char, usize)> {
 
 /// `\lim` with a braced subscript spelled `lim_{...}`. The one-sided
 /// suffix stays inside the braces, where the limit lane reads it.
-fn limit_command(chars: &[char], end: usize) -> Option<(String, usize)> {
+fn limit_command(chars: &[char], end: usize, depth: usize) -> Option<(String, usize)> {
     let probe = spaces(chars, end);
     if chars.get(probe) != Some(&'_') {
         return Some(("lim".to_string(), end));
@@ -608,7 +689,7 @@ fn limit_command(chars: &[char], end: usize) -> Option<(String, usize)> {
         Some((start, sign)) => (&raw[..start], Some(sign)),
         None => (&raw[..], None),
     };
-    let mut translated = translate(body)?;
+    let mut translated = translate(body, depth + 1)?;
     if translated.trim().is_empty() {
         return None;
     }
@@ -628,7 +709,7 @@ fn limit_command(chars: &[char], end: usize) -> Option<(String, usize)> {
     Some((format!("lim_{{{translated}}}"), at))
 }
 
-fn frac_command(chars: &[char], end: usize) -> Option<(String, usize)> {
+fn frac_command(chars: &[char], end: usize, depth: usize) -> Option<(String, usize)> {
     let open = spaces(chars, end);
     if chars.get(open) != Some(&'{') {
         return None;
@@ -639,8 +720,8 @@ fn frac_command(chars: &[char], end: usize) -> Option<(String, usize)> {
         return None;
     }
     let (denominator, after) = argument(chars, open)?;
-    let numerator = translate(&numerator)?;
-    let denominator = translate(&denominator)?;
+    let numerator = translate(&numerator, depth + 1)?;
+    let denominator = translate(&denominator, depth + 1)?;
     if numerator.trim().is_empty() || denominator.trim().is_empty() {
         return None;
     }
@@ -657,7 +738,7 @@ fn frac_command(chars: &[char], end: usize) -> Option<(String, usize)> {
     Some((format!("({numerator})/({denominator})"), after))
 }
 
-fn sqrt_command(chars: &[char], end: usize) -> Option<(String, usize)> {
+fn sqrt_command(chars: &[char], end: usize, depth: usize) -> Option<(String, usize)> {
     let mut at = spaces(chars, end);
     let mut index = None;
     if chars.get(at) == Some(&'[') {
@@ -668,7 +749,7 @@ fn sqrt_command(chars: &[char], end: usize) -> Option<(String, usize)> {
         if chars.get(close) != Some(&']') {
             return None;
         }
-        let value = translate(&chars[at + 1..close])?;
+        let value = translate(&chars[at + 1..close], depth + 1)?;
         if value.trim().is_empty() {
             return None;
         }
@@ -680,7 +761,7 @@ fn sqrt_command(chars: &[char], end: usize) -> Option<(String, usize)> {
         return None;
     }
     let (radicand, after) = argument(chars, open)?;
-    let radicand = translate(&radicand)?;
+    let radicand = translate(&radicand, depth + 1)?;
     if radicand.trim().is_empty() {
         return None;
     }
@@ -693,7 +774,7 @@ fn sqrt_command(chars: &[char], end: usize) -> Option<(String, usize)> {
     }
 }
 
-fn binom_command(chars: &[char], end: usize) -> Option<(String, usize)> {
+fn binom_command(chars: &[char], end: usize, depth: usize) -> Option<(String, usize)> {
     let open = spaces(chars, end);
     if chars.get(open) != Some(&'{') {
         return None;
@@ -704,8 +785,8 @@ fn binom_command(chars: &[char], end: usize) -> Option<(String, usize)> {
         return None;
     }
     let (bottom, after) = argument(chars, open)?;
-    let top = translate(&top)?;
-    let bottom = translate(&bottom)?;
+    let top = translate(&top, depth + 1)?;
+    let bottom = translate(&bottom, depth + 1)?;
     if top.trim().is_empty() || bottom.trim().is_empty() {
         return None;
     }
@@ -719,7 +800,7 @@ fn binom_command(chars: &[char], end: usize) -> Option<(String, usize)> {
 /// spelled as one space, escaped characters spelled plainly, and `\\`
 /// (an array row break) spelled `;`, which no lane reads as anything
 /// but a refusal.
-fn command(chars: &[char], at: usize) -> Option<(String, usize)> {
+fn command(chars: &[char], at: usize, depth: usize) -> Option<(String, usize)> {
     let mut end = at + 1;
     while chars.get(end).is_some_and(|c| c.is_ascii_alphabetic()) {
         end += 1;
@@ -739,16 +820,16 @@ fn command(chars: &[char], at: usize) -> Option<(String, usize)> {
     }
     let name: String = chars[at + 1..end].iter().collect();
     match name.as_str() {
-        "frac" | "dfrac" => frac_command(chars, end),
-        "sqrt" => sqrt_command(chars, end),
-        "binom" => binom_command(chars, end),
-        "int" => integral_command(chars, end),
+        "frac" | "dfrac" => frac_command(chars, end, depth),
+        "sqrt" => sqrt_command(chars, end, depth),
+        "binom" => binom_command(chars, end, depth),
+        "int" => integral_command(chars, end, depth),
         "iint" => Some(("iint".to_string(), end)),
-        "lim" => limit_command(chars, end),
-        "sum" => sum_like_command(chars, end, "sum"),
-        "prod" => sum_like_command(chars, end, "prod"),
+        "lim" => limit_command(chars, end, depth),
+        "sum" => sum_like_command(chars, end, "sum", depth),
+        "prod" => sum_like_command(chars, end, "prod", depth),
         "sin" | "cos" | "tan" | "sec" | "csc" | "cot" | "arcsin" | "arccos" | "arctan"
-        | "ln" | "log" | "exp" => function_command(chars, end, &name),
+        | "ln" | "log" | "exp" => function_command(chars, end, &name, depth),
         "left" | "right" => bracket_at(chars, end),
         "lvert" | "rvert" => Some(("|".to_string(), end)),
         "mathrm" | "operatorname" | "text" => {
@@ -760,10 +841,7 @@ fn command(chars: &[char], at: usize) -> Option<(String, usize)> {
                 return None;
             }
             let (raw, after) = argument(chars, open)?;
-            let inner = translate(&raw)?;
-            if inner.trim().is_empty() {
-                return None;
-            }
+            let inner = wrapper_words(&name, &raw)?;
             Some((inner, after))
         }
         "begin" | "end" => {
@@ -806,30 +884,95 @@ fn command(chars: &[char], at: usize) -> Option<(String, usize)> {
     }
 }
 
+/// The bare spelling of a wrapper group (`\text`, `\mathrm`,
+/// `\operatorname`) holding `raw`, or `None` unless the contents are
+/// words only: letters, digits, spaces, and plain punctuation no checker
+/// lane reads as syntax (`.` `,` `?` `"`). `/` is allowed only in
+/// `\mathrm`, where it joins compound units such as `m/s`; either way a
+/// backslash, brace, script, relation, or bracket refuses, so wrapper
+/// contents can never inject checker syntax.
+fn wrapper_words(name: &str, raw: &[char]) -> Option<String> {
+    if raw.iter().all(|c| matches!(c, ' ' | '\t')) {
+        return None;
+    }
+    for &c in raw {
+        let ok = c.is_alphabetic()
+            || c.is_ascii_digit()
+            || matches!(c, ' ' | '\t' | '.' | ',' | '?' | '"')
+            || (name == "mathrm" && c == '/');
+        if !ok {
+            return None;
+        }
+    }
+    Some(raw.iter().collect())
+}
+
+/// The index of the `{` opening a wrapper group whose command starts at
+/// `at`, mirroring how [`command`] reads `\text`/`\mathrm`/`\operatorname`
+/// (with the starred form for `\operatorname`).
+fn wrapper_brace_at(chars: &[char], at: usize) -> Option<usize> {
+    let (name, after) = command_token(chars, at)?;
+    if !matches!(name.as_str(), "text" | "mathrm" | "operatorname") {
+        return None;
+    }
+    let mut open = spaces(chars, after);
+    if name == "operatorname" && chars.get(open) == Some(&'*') {
+        open = spaces(chars, open + 1);
+    }
+    (chars.get(open) == Some(&'{')).then_some(open)
+}
+
 /// Joins digits separated only by spaces, as a reader may report one
-/// number in several glyphs. The spaces are dropped only between two
-/// digits; a gap inside a word or between tokens is left alone. This is
-/// the whole `exact` translation, and it also runs before the `latex`
-/// walk so a spaced exponent still reads as written numbers.
+/// number in several glyphs, in a single pass. A space run is dropped
+/// only between two digits; a gap inside a word or between tokens is
+/// left alone. Spaces inside a wrapper group are meaning and are never
+/// joined. This runs before the `latex` walk so a spaced exponent still
+/// reads as written numbers.
 fn join_digit_gaps(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    for (i, &c) in chars.iter().enumerate() {
-        if matches!(c, ' ' | '\t')
-            && chars[..i]
-                .iter()
-                .rev()
-                .find(|prev| !matches!(prev, ' ' | '\t'))
-                .is_some_and(|prev| prev.is_ascii_digit())
-            && chars[i + 1..]
-                .iter()
-                .find(|next| !matches!(next, ' ' | '\t'))
-                .is_some_and(|next| next.is_ascii_digit())
-        {
+    let mut last: Option<char> = None;
+    let mut pending = String::new();
+    let mut wrapper_brace: Option<usize> = None;
+    let mut wrapper_depth = 0usize;
+    let mut at = 0usize;
+    while at < chars.len() {
+        let c = chars[at];
+        let idx = at;
+        if wrapper_depth > 0 {
+            out.push(c);
+            match c {
+                '{' => wrapper_depth += 1,
+                '}' => wrapper_depth -= 1,
+                _ => {}
+            }
+            if !matches!(c, ' ' | '\t') {
+                last = Some(c);
+            }
+            at += 1;
             continue;
         }
+        if matches!(c, ' ' | '\t') {
+            pending.push(c);
+            at += 1;
+            continue;
+        }
+        let digit_gap = last.is_some_and(|prev| prev.is_ascii_digit()) && c.is_ascii_digit();
+        if !digit_gap {
+            out.push_str(&pending);
+        }
+        pending.clear();
         out.push(c);
+        last = Some(c);
+        at += 1;
+        if wrapper_brace == Some(idx) {
+            wrapper_depth = 1;
+            wrapper_brace = None;
+        } else if c == '\\' {
+            wrapper_brace = wrapper_brace_at(&chars, idx);
+        }
     }
+    out.push_str(&pending);
     out
 }
 
@@ -1429,5 +1572,116 @@ mod tests {
         assert_eq!(scope.check(&right_claim), Ok(Step::Right));
         let wrong_claim = canon("f(g(x))=x^{2}+1");
         assert!(matches!(scope.check(&wrong_claim), Ok(Step::Wrong { .. })));
+    }
+
+    #[test]
+    fn overlong_and_deeply_nested_lines_refuse_instead_of_aborting() {
+        // Past the length cap, every shape refuses at once.
+        assert_eq!(line(&"\\frac{".repeat(20000)), None);
+        assert_eq!(line(&"\\text{".repeat(5000)), None);
+        assert_eq!(line(&"\\sin(".repeat(3000)), None);
+        // Nesting exactly at the depth limit still translates; one
+        // level past it refuses.
+        let at_limit = format!("x={}1{}", "^{".repeat(64), "}".repeat(64));
+        assert_eq!(
+            canon(&at_limit),
+            format!("x={}1{}", "^(".repeat(64), ")".repeat(64))
+        );
+        let past_limit = format!("x={}1{}", "^{".repeat(65), "}".repeat(65));
+        assert_eq!(line(&past_limit), None);
+        // Deep nesting under the length cap refuses on depth alone,
+        // even on a thread with a small stack.
+        let deep_pow = format!("x={}1{}", "^{".repeat(1000), "}".repeat(1000));
+        let deep_frac = format!("{}1{}", "\\frac{".repeat(200), "}{2}".repeat(200));
+        let deep_sin = format!("{}x{}", "\\sin(".repeat(400), ")".repeat(400));
+        let inputs = [deep_pow, deep_frac, deep_sin];
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || inputs.iter().map(|text| line(text)).collect::<Vec<_>>())
+            .expect("small-stack thread");
+        assert_eq!(handle.join().expect("small-stack thread"), vec![None, None, None]);
+    }
+
+    #[test]
+    fn digit_gaps_join_in_one_pass_and_stay_out_of_wrappers() {
+        // A long-but-allowed gap still joins in one pass.
+        let spaced = format!("1{}0=10", " ".repeat(4000));
+        assert_eq!(canon(&spaced), "10=10");
+        // Past the length cap the line refuses before any pass runs.
+        assert_eq!(line(&format!("1{}0", " ".repeat(60000))), None);
+        // Spaces inside a wrapper are meaning and never join.
+        assert_eq!(canon("\\text{1 0}"), "1 0");
+        assert_eq!(canon("\\frac{\\text{1 0}}{2}"), "(1 0)/(2)");
+        assert_eq!(canon("1 0=\\text{ten}"), "10=ten");
+        // A spacing command between digits joins like plain spacing.
+        assert_eq!(canon("1\\,000"), "1000");
+        assert_eq!(canon("1 000"), "1000");
+        assert_eq!(canon("100\\,\\mathrm{cm}"), "100 cm");
+    }
+
+    #[test]
+    fn unbalanced_arrays_and_third_scripts_refuse() {
+        for refused in [
+            "\\begin{array}{c}x=1",
+            "x=1\\end{array}",
+            "\\begin{array}{c}x=1\\end{array}\\end{array}",
+            "\\begin{array}{c}\\begin{array}{c}x=1\\end{array}",
+            "\\frac{\\begin{array}{c}1}{2}\\end{array}",
+            "\\int_{0}^{1}^{2}x\\,dx",
+            "\\int_{0}^{1}_{2}x\\,dx",
+            "\\sum_{n=1}^{5}^{99}n=15",
+            "\\sum_{n=1}^{5}_{99}n=15",
+        ] {
+            assert_eq!(line(refused), None, "{refused}");
+        }
+        assert_eq!(canon("\\begin{array}{c}x=1\\end{array}"), "x=1");
+    }
+
+    #[test]
+    fn wrappers_spell_words_only_and_refuse_checker_syntax() {
+        // Unit and word wrappers keep working.
+        assert_eq!(canon("\\mathrm{m}"), "m");
+        assert_eq!(canon("\\mathrm{kg}"), "kg");
+        assert_eq!(canon("\\mathrm{m/s}"), "m/s");
+        assert_eq!(canon("5\\,\\mathrm{m}"), "5 m");
+        assert_eq!(canon("\\operatorname{sin}(x)"), "sin(x)");
+        assert_eq!(canon("\\text{ or }x=2"), "or x=2");
+        for refused in [
+            "\\text{lim_{x->2} (3x+1)=7}",
+            "\\text{\\frac{1}{2}}",
+            "x\\text{=1}",
+            "\\text{a_b}",
+            "\\text{a^b}",
+            "\\text{(x)}",
+            "\\text{a+b}",
+            "\\text{a-b}",
+            "\\text{m/s}",
+            "\\mathrm{a=b}",
+            "\\operatorname{\\sin}",
+        ] {
+            assert_eq!(line(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn documented_coverage_gaps_stay_grey() {
+        // Implicit multiplication before `sqrt` is not read yet.
+        assert_eq!(canon("3\\sqrt{2}"), "3sqrt(2)");
+        assert!(matches!(
+            check_step("3sqrt(2)", "3sqrt(2)"),
+            Step::Unsupported(_)
+        ));
+        // A sum over an index other than `n` stays grey.
+        assert_eq!(canon("\\sum_{k=1}^{5}k=15"), "sum_{k=1}^{5}k=15");
+        assert!(matches!(
+            check_step("sum_{k=1}^{5}k=15", "sum_{k=1}^{5}k=15"),
+            Step::Unsupported(_)
+        ));
+        // A limit approaching through another variable stays grey.
+        assert_eq!(canon("\\lim_{y\\to2}(3x+1)=7"), "lim_{y->2}(3x+1)=7");
+        assert!(matches!(
+            check_step("lim_{y->2}(3x+1)=7", "lim_{y->2}(3x+1)=7"),
+            Step::Unsupported(_)
+        ));
     }
 }
