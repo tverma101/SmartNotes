@@ -41,6 +41,18 @@ mod slot {
     pub const SET_INTER_THREADS: usize = 25;
     pub const CREATE_TENSOR: usize = 49;
     pub const GET_TENSOR_DATA: usize = 51;
+    // Tensor introspection, counted in the same 1.23.1 header between
+    // the verified anchors 49 (CreateTensorWithDataAsOrtValue) and 51
+    // (GetTensorMutableData): 60 GetTensorElementType, 61
+    // GetDimensionsCount, 62 GetDimensions, 64
+    // GetTensorShapeElementCount, 65 GetTensorTypeAndShape. The release
+    // for the info object sits at 99, before ReleaseSessionOptions (100).
+    pub const GET_TENSOR_ELEMENT_TYPE: usize = 60;
+    pub const GET_DIMENSIONS_COUNT: usize = 61;
+    pub const GET_DIMENSIONS: usize = 62;
+    pub const GET_TENSOR_SHAPE_ELEMENT_COUNT: usize = 64;
+    pub const GET_TENSOR_TYPE_AND_SHAPE: usize = 65;
+    pub const RELEASE_TENSOR_TYPE_AND_SHAPE_INFO: usize = 99;
     pub const RELEASE_VALUE: usize = 96;
     pub const CREATE_MEM_INFO: usize = 69;
     pub const RELEASE_MEM_INFO: usize = 94;
@@ -63,6 +75,10 @@ type CreateSession = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_voi
 type CreateMemInfo = unsafe extern "C" fn(c_int, c_int, *mut *mut c_void) -> Status;
 type CreateTensor = unsafe extern "C" fn(*const c_void, *mut c_void, usize, *const i64, usize, c_int, *mut *mut c_void) -> Status;
 type GetData = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> Status;
+type GetInfo = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> Status;
+type GetElemType = unsafe extern "C" fn(*const c_void, *mut c_int) -> Status;
+type GetDimCount = unsafe extern "C" fn(*const c_void, *mut usize) -> Status;
+type GetDims = unsafe extern "C" fn(*const c_void, *mut i64, usize) -> Status;
 type Run = unsafe extern "C" fn(
     *mut c_void,
     *const c_void,
@@ -87,6 +103,7 @@ struct DlInfo {
 extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
     #[cfg(any(target_os = "macos", target_os = "android", target_os = "linux"))]
     fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
 }
@@ -141,27 +158,32 @@ fn try_load(path: &str) -> Result<Library, String> {
         if handle.is_null() {
             return Err(format!("cannot load ONNX Runtime library: {path}"));
         }
+        // Every failure past this point closes the handle it opened;
+        // only a verified library stays loaded for the process life.
+        let refuse = |msg: String| {
+            dlclose(handle);
+            Err(msg)
+        };
         let raw = dlsym(handle, sym.as_ptr());
         if raw.is_null() {
-            return Err(format!("OrtGetApiBase not found in {path}"));
+            return refuse(format!("OrtGetApiBase not found in {path}"));
         }
         let base_fn: OrtGetApiBase = std::mem::transmute(raw);
         let base = base_fn();
         if base.is_null() {
-            return Err("OrtGetApiBase returned null".into());
+            return refuse("OrtGetApiBase returned null".into());
         }
         let get_api: GetApi = slot(base, 0);
         let get_version: GetVersion = slot(base, 1);
         let api = get_api(API_VERSION);
         if api.is_null() {
-            return Err("ONNX Runtime rejected API version 23".into());
+            return refuse("ONNX Runtime rejected API version 23".into());
         }
         let ver_ptr = get_version();
         let version = if ver_ptr.is_null() { String::new() } else { CStr::from_ptr(ver_ptr).to_string_lossy().into_owned() };
         if !version.starts_with(PINNED_VERSION) {
-            return Err(format!("ONNX Runtime {version} found; this reader needs {PINNED_VERSION}"));
+            return refuse(format!("ONNX Runtime {version} found; this reader needs {PINNED_VERSION}"));
         }
-        let _ = Box::leak(Box::new(handle));
         Ok(Library { api, version })
     }
 }
@@ -222,6 +244,66 @@ fn intra_threads() -> c_int {
     match std::env::var("SMARTNOTES_ONNX_THREADS").ok().and_then(|v| v.parse::<i32>().ok()) {
         Some(n) => n.clamp(1, 8),
         None => 2,
+    }
+}
+
+/// Pure check of a reported output tensor against the destination:
+/// float element type, a shape whose checked product equals the
+/// reported element count, and that count exactly the destination
+/// length. Anything else is a session failure (the line stays grey);
+/// a copy only ever happens after this passes, so a mismatched or
+/// spoofed runtime can never make the reader read out of bounds.
+fn validated_count(elem: c_int, dims: &[i64], element_count: usize, want: usize) -> Result<usize, String> {
+    if elem != ELEM_FLOAT {
+        return Err(format!("output tensor element type {elem} is not float"));
+    }
+    let mut product: usize = 1;
+    for dim in dims {
+        if *dim < 0 {
+            return Err("output tensor has a negative dimension".into());
+        }
+        product = product.checked_mul(*dim as usize).ok_or_else(|| "output tensor shape overflows".to_string())?;
+    }
+    if product != element_count {
+        return Err(format!("output tensor shape product {product} disagrees with element count {element_count}"));
+    }
+    if element_count != want {
+        return Err(format!("output tensor holds {element_count} floats, reader needs {want}"));
+    }
+    Ok(want)
+}
+
+/// Releases tracked `OrtValue` pointers on every exit path, including
+/// FFI error returns that bypass the manual release loops.
+struct ReleaseGuard {
+    api: *const c_void,
+    ptrs: Vec<*mut c_void>,
+}
+
+impl ReleaseGuard {
+    fn new(api: *const c_void) -> ReleaseGuard {
+        ReleaseGuard { api, ptrs: Vec::new() }
+    }
+
+    fn track(&mut self, ptr: *mut c_void) {
+        if !ptr.is_null() {
+            self.ptrs.push(ptr);
+        }
+    }
+
+    fn release_all(&mut self) {
+        unsafe {
+            let rel: ReleaseOne = slot(self.api, slot::RELEASE_VALUE);
+            for ptr in self.ptrs.drain(..) {
+                rel(ptr);
+            }
+        }
+    }
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        self.release_all();
     }
 }
 
@@ -307,7 +389,9 @@ impl Session {
             Ok(session)
         })(self);
         let rel: ReleaseOne = slot(api, slot::RELEASE_SESSION_OPTIONS);
-        rel(opts);
+        if !opts.is_null() {
+            rel(opts);
+        }
         result
     }
 
@@ -329,18 +413,45 @@ impl Session {
         Ok(ptr)
     }
 
-    unsafe fn copy_out(&mut self, value: *mut c_void, dst: &mut [f32]) {
-        let ptr = self.tensor_data(value).unwrap_or(std::ptr::null_mut());
-        if !ptr.is_null() {
-            std::ptr::copy_nonoverlapping(ptr as *const f32, dst.as_mut_ptr(), dst.len());
+    unsafe fn copy_out(&mut self, value: *mut c_void, dst: &mut [f32]) -> Result<(), String> {
+        if value.is_null() {
+            return Err("null output tensor".into());
         }
-    }
-
-    unsafe fn release(&mut self, value: *mut c_void) {
-        if !value.is_null() {
-            let rel: ReleaseOne = slot(self.api, slot::RELEASE_VALUE);
-            rel(value);
+        let get_info: GetInfo = slot(self.api, slot::GET_TENSOR_TYPE_AND_SHAPE);
+        let mut info: *mut c_void = std::ptr::null_mut();
+        self.check(get_info(value, &mut info))?;
+        if info.is_null() {
+            return Err("output tensor type info is null".into());
         }
+        // The info object is released on success and failure alike;
+        // the copy below runs only when every query checks out.
+        let checked = (|s: &mut Session| -> Result<usize, String> {
+            let get_elem: GetElemType = slot(s.api, slot::GET_TENSOR_ELEMENT_TYPE);
+            let mut elem: c_int = 0;
+            s.check(get_elem(info, &mut elem))?;
+            let get_ndims: GetDimCount = slot(s.api, slot::GET_DIMENSIONS_COUNT);
+            let mut ndims: usize = 0;
+            s.check(get_ndims(info, &mut ndims))?;
+            if ndims > 32 {
+                return Err(format!("output tensor rank {ndims} is implausible"));
+            }
+            let mut dims = vec![0i64; ndims];
+            let get_dims: GetDims = slot(s.api, slot::GET_DIMENSIONS);
+            s.check(get_dims(info, dims.as_mut_ptr(), ndims))?;
+            let get_count: GetDimCount = slot(s.api, slot::GET_TENSOR_SHAPE_ELEMENT_COUNT);
+            let mut count: usize = 0;
+            s.check(get_count(info, &mut count))?;
+            validated_count(elem, &dims, count, dst.len())
+        })(self);
+        let rel_info: ReleaseOne = slot(self.api, slot::RELEASE_TENSOR_TYPE_AND_SHAPE_INFO);
+        rel_info(info);
+        let count = checked?;
+        let ptr = self.tensor_data(value)?;
+        if ptr.is_null() {
+            return Err("output tensor data is null".into());
+        }
+        std::ptr::copy_nonoverlapping(ptr as *const f32, dst.as_mut_ptr(), count);
+        Ok(())
     }
 
     unsafe fn run(
@@ -355,7 +466,15 @@ impl Session {
         let out_ptrs: Vec<*const c_char> = out_names.iter().map(|n| n.as_ptr()).collect();
         let mut outputs = vec![std::ptr::null_mut(); out_names.len()];
         let st = run_fn(session, std::ptr::null(), in_ptrs.as_ptr(), inputs.as_ptr(), inputs.len(), out_ptrs.as_ptr(), outputs.len(), outputs.as_mut_ptr());
-        self.check(st)?;
+        if let Err(e) = self.check(st) {
+            // A failed run may still have allocated some outputs;
+            // release whatever landed in the array before grey-ing.
+            let mut guard = ReleaseGuard::new(self.api);
+            for ptr in &outputs {
+                guard.track(*ptr);
+            }
+            return Err(e);
+        }
         Ok(outputs)
     }
 }
@@ -393,17 +512,21 @@ impl Session {
         }
         unsafe {
             let shape = [1i64, 3, TARGET_H as i64, TARGET_W as i64];
+            let mut guard = ReleaseGuard::new(self.api);
             let input = self.tensor(pixels.as_ptr() as *mut c_void, pixels.len() * 4, &shape, ELEM_FLOAT)?;
+            guard.track(input);
             let names_in = [cstr("pixel_values")];
             let names_out: Vec<CString> = CROSS_NAMES.iter().map(|n| cstr(n)).collect();
-            let result = self.run(self.encoder, &names_in, &[input], &names_out);
-            self.release(input); let outputs = result?;
+            let outputs = self.run(self.encoder, &names_in, &[input], &names_out)?;
+            for out in &outputs {
+                guard.track(*out);
+            }
             let mut flat = vec![0.0f32; CROSS_LEN];
             let each = CROSS_LEN / 8;
             for (i, out) in outputs.iter().enumerate() {
-                self.copy_out(*out, &mut flat[i * each..(i + 1) * each]);
-                self.release(*out);
+                self.copy_out(*out, &mut flat[i * each..(i + 1) * each])?;
             }
+            guard.release_all();
             Ok(flat)
         }
     }
@@ -419,49 +542,41 @@ impl Session {
             let past_seq = (each_self / (16 * 24)) as i64;
             let each_cross = CROSS_LEN / 8;
             let mut inputs: Vec<*mut c_void> = Vec::new();
-            let mut created: Vec<*mut c_void> = Vec::new();
-            let make = |s: &mut Session, data: *mut c_void, bytes: usize, shape: &[i64], elem: c_int, created: &mut Vec<*mut c_void>| -> Result<*mut c_void, String> {
+            let mut guard = ReleaseGuard::new(self.api);
+            let make = |s: &mut Session, data: *mut c_void, bytes: usize, shape: &[i64], elem: c_int, guard: &mut ReleaseGuard, inputs: &mut Vec<*mut c_void>| -> Result<(), String> {
                 let v = s.tensor(data, bytes, shape, elem)?;
-                created.push(v);
-                Ok(v)
+                guard.track(v);
+                inputs.push(v);
+                Ok(())
             };
-            let t_tok = make(self, tok.as_mut_ptr() as *mut c_void, 8, &[1, 1], ELEM_INT64, &mut created)?;
-            let t_pos = make(self, pos.as_mut_ptr() as *mut c_void, 8, &[1], ELEM_INT64, &mut created)?;
-            let t_mask = make(self, mask.as_ptr() as *mut c_void, mask.len() * 4, &[1, 1, 1, mask.len() as i64], ELEM_FLOAT, &mut created)?;
-            inputs.push(t_tok);
-            inputs.push(t_pos);
-            inputs.push(t_mask);
+            make(self, tok.as_mut_ptr() as *mut c_void, 8, &[1, 1], ELEM_INT64, &mut guard, &mut inputs)?;
+            make(self, pos.as_mut_ptr() as *mut c_void, 8, &[1], ELEM_INT64, &mut guard, &mut inputs)?;
+            make(self, mask.as_ptr() as *mut c_void, mask.len() * 4, &[1, 1, 1, mask.len() as i64], ELEM_FLOAT, &mut guard, &mut inputs)?;
             for i in 0..8 {
                 let chunk = &past_self[i * each_self..(i + 1) * each_self];
-                let v = make(self, chunk.as_ptr() as *mut c_void, chunk.len() * 4, &[1, 16, past_seq, 24], ELEM_FLOAT, &mut created)?;
-                inputs.push(v);
+                make(self, chunk.as_ptr() as *mut c_void, chunk.len() * 4, &[1, 16, past_seq, 24], ELEM_FLOAT, &mut guard, &mut inputs)?;
             }
             for i in 0..8 {
                 let chunk = &cross[i * each_cross..(i + 1) * each_cross];
-                let v = make(self, chunk.as_ptr() as *mut c_void, chunk.len() * 4, &[1, 16, 512, 24], ELEM_FLOAT, &mut created)?;
-                inputs.push(v);
+                make(self, chunk.as_ptr() as *mut c_void, chunk.len() * 4, &[1, 16, 512, 24], ELEM_FLOAT, &mut guard, &mut inputs)?;
             }
             let mut names_in: Vec<CString> = vec![cstr("token_id"), cstr("step_pos"), cstr("self_attn_mask")];
             names_in.extend(PAST_NAMES.iter().map(|n| cstr(n)));
             names_in.extend(CROSS_NAMES.iter().map(|n| cstr(n)));
             let mut names_out: Vec<CString> = vec![cstr("logits")];
             names_out.extend(PRESENT_NAMES.iter().map(|n| cstr(n)));
-            let result = self.run(self.decoder, &names_in, &inputs, &names_out);
-            let outputs = result;
-            for v in &created {
-                self.release(*v);
+            let outputs = self.run(self.decoder, &names_in, &inputs, &names_out)?;
+            for out in &outputs {
+                guard.track(*out);
             }
-            let outputs = outputs?;
             let mut logits = vec![0.0f32; VOCAB];
-            self.copy_out(outputs[0], &mut logits);
+            self.copy_out(outputs[0], &mut logits)?;
             let each_present = each_self + 16 * 24;
             let mut present = vec![0.0f32; each_present * 8];
             for (i, out) in outputs[1..].iter().enumerate() {
-                self.copy_out(*out, &mut present[i * each_present..(i + 1) * each_present]);
+                self.copy_out(*out, &mut present[i * each_present..(i + 1) * each_present])?;
             }
-            for out in &outputs {
-                self.release(*out);
-            }
+            guard.release_all();
             Ok((logits, present))
         }
     }
@@ -510,8 +625,30 @@ mod tests {
 
     #[test]
     fn an_absent_library_is_no_reader_not_a_crash() {
-        let err = load_library(Some(Path::new("/nonexistent-smartnotes/libonnxruntime.so"))).unwrap_err();
+        // Hermetic: `try_load` on an explicit missing path fails on
+        // every machine. `load_library` itself falls back to loader
+        // search names and a sibling library, so on a machine with
+        // ONNX Runtime installed its result depends on the host (and
+        // on the process-global loaded cache); it is not asserted here.
+        let err = match try_load("/nonexistent-smartnotes/libonnxruntime.so") {
+            Ok(_) => panic!("a missing explicit library path must fail"),
+            Err(e) => e,
+        };
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn output_validation_requires_exact_float_shape_and_count() {
+        assert_eq!(validated_count(ELEM_FLOAT, &[1, 16, 512, 24], 196_608, 196_608), Ok(196_608));
+        assert_eq!(validated_count(ELEM_FLOAT, &[710], 710, 710), Ok(710));
+        // Wrong element type, short tensor (the guard-page stub case),
+        // shape/count disagreement, overflow and negative dims refuse.
+        assert!(validated_count(ELEM_INT64, &[710], 710, 710).is_err());
+        assert!(validated_count(ELEM_FLOAT, &[1], 1, 196_608).is_err());
+        assert!(validated_count(ELEM_FLOAT, &[2, 3], 7, 7).is_err());
+        assert!(validated_count(ELEM_FLOAT, &[710], 709, 710).is_err());
+        assert!(validated_count(ELEM_FLOAT, &[i64::MAX, 2], 0, 0).is_err());
+        assert!(validated_count(ELEM_FLOAT, &[-1], 0, 0).is_err());
     }
 
     #[test]
