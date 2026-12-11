@@ -7,7 +7,9 @@
 //! verdict, and the exact checker in core remains the authority.
 
 use app::reader::{Batch, BatchSink, Read, TextFormat};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
+use std::sync::Arc;
 
 #[cfg(feature = "reader-fixture")]
 use app::reader::{Fixture, LineReader};
@@ -17,9 +19,12 @@ use std::sync::mpsc::sync_channel;
 use std::thread;
 
 /// A worker handle. `send` is non-blocking and accepts one batch at a time.
+/// `cancel` marks the in-flight batch stale whenever newer ink is handed
+/// over; the worker polls it between decode steps.
 pub(crate) struct Reader {
     jobs: SyncSender<Batch>,
     format: TextFormat,
+    cancel: Arc<AtomicBool>,
 }
 
 impl BatchSink for Reader {
@@ -28,6 +33,7 @@ impl BatchSink for Reader {
     }
 
     fn send(&self, batch: Batch) -> bool {
+        self.cancel.store(true, Ordering::Relaxed);
         self.jobs.try_send(batch).is_ok()
     }
 }
@@ -40,17 +46,19 @@ impl Reader {
             .name("smartnotes-reader".into())
             .spawn(move || run(fixture(), requests, reply))
             .ok()?;
-        Some(Reader { jobs, format: TextFormat::Exact })
+        Some(Reader { jobs, format: TextFormat::Exact, cancel: Arc::new(AtomicBool::new(false)) })
     }
 
     #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
     pub(crate) fn new(reply: impl Fn(u64, Vec<Read>) + Send + 'static, note: impl Fn(String) + Send + 'static) -> Option<Self> {
         let (jobs, requests) = sync_channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
         thread::Builder::new()
             .name("smartnotes-reader".into())
-            .spawn(move || run_onnx(requests, reply, note))
+            .spawn(move || run_onnx(requests, reply, note, worker_cancel))
             .ok()?;
-        Some(Reader { jobs, format: TextFormat::Latex })
+        Some(Reader { jobs, format: TextFormat::Latex, cancel })
     }
 
     #[cfg(not(any(feature = "reader-fixture", feature = "onnx-reader")))]
@@ -79,27 +87,41 @@ extern "C" {
 /// lazily on the first batch, so app startup never waits for the bundle.
 /// Paths arrive in SMARTNOTES_READER_DIR / SMARTNOTES_READER_LIB, set by
 /// the Java provisioning thread once its bundle copy finishes. A batch that
-/// arrives before that answers unsure and retries on the next batch, so one
-/// early batch cannot disable the reader for the life of the process.
+/// arrives before that answers unsure. A failed load retries on later
+/// batches with bounded backoff (core `LoadRetry`), immediately when the
+/// provisioned paths change, so one transient failure cannot disable the
+/// reader for the life of the process. Attempts happen only when a batch
+/// arrives, so retrying never keeps the app awake.
 #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
-fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Vec<Read>) + Send + 'static, note: impl Fn(String) + Send + 'static) {
+fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Vec<Read>) + Send + 'static, note: impl Fn(String) + Send + 'static, cancel: Arc<AtomicBool>) {
     let mut reader: Option<app::reader_onnx::OnnxReader<smartnotes_onnx_reader::Session>> = None;
-    let mut failed = false;
+    let mut retry = app::reader::LoadRetry::new();
+    let mut last_key: Option<(std::ffi::OsString, Option<std::ffi::OsString>)> = None;
     while let Ok(batch) = jobs.recv() {
-        if reader.is_none() && !failed {
+        cancel.store(false, Ordering::Relaxed);
+        if reader.is_none() {
             if let Some(dir) = std::env::var_os("SMARTNOTES_READER_DIR") {
                 let lib = std::env::var_os("SMARTNOTES_READER_LIB");
-                let started = std::time::Instant::now();
-                match smartnotes_onnx_reader::open_reader(std::path::Path::new(&dir), lib.as_deref().map(std::path::Path::new)) {
-                    Ok(r) => {
-                        log_line(&format!("bundle loaded in {} ms", started.elapsed().as_millis()));
-                        note(format!("v2.1 line reader ready ({})", &r.bundle.digest[..16]));
-                        reader = Some(r);
-                    }
-                    Err(e) => {
-                        failed = true;
-                        log_line(&format!("bundle load failed in {} ms: {e}", started.elapsed().as_millis()));
-                        note(format!("Line reader unavailable: {e}"));
+                let key = (dir.clone(), lib.clone());
+                if last_key.as_ref() != Some(&key) {
+                    retry.reset();
+                    last_key = Some(key);
+                }
+                if retry.due(std::time::Instant::now()) {
+                    let started = std::time::Instant::now();
+                    match smartnotes_onnx_reader::open_reader(std::path::Path::new(&dir), lib.as_deref().map(std::path::Path::new)) {
+                        Ok(mut r) => {
+                            retry.succeeded();
+                            r.set_cancel(cancel.clone());
+                            log_line(&format!("bundle loaded in {} ms", started.elapsed().as_millis()));
+                            note(format!("v2.1 line reader ready ({})", &r.bundle.digest[..16]));
+                            reader = Some(r);
+                        }
+                        Err(e) => {
+                            retry.failed(std::time::Instant::now());
+                            log_line(&format!("bundle load failed in {} ms: {e}", started.elapsed().as_millis()));
+                            note(format!("Line reader unavailable: {e}"));
+                        }
                     }
                 }
             }
@@ -107,14 +129,19 @@ fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Vec<Read
         let reads = batch
             .lines
             .iter()
-            .map(|line| match (line, &mut reader) {
-                (Some(input), Some(reader)) => {
-                    let started = std::time::Instant::now();
-                    let d = reader.read_detailed(input);
-                    log_line(&format!("text={:?} min_p={:?} calibrated={:?} why={:?} ms={}", d.text, d.min_prob, d.calibrated, d.why, started.elapsed().as_millis()));
-                    d.read()
+            .map(|line| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Read::unsure();
                 }
-                _ => Read::unsure(),
+                match (line, &mut reader) {
+                    (Some(input), Some(reader)) => {
+                        let started = std::time::Instant::now();
+                        let d = reader.read_detailed(input);
+                        log_line(&format!("text={:?} min_p={:?} calibrated={:?} why={:?} ms={}", d.text, d.min_prob, d.calibrated, d.why, started.elapsed().as_millis()));
+                        d.read()
+                    }
+                    _ => Read::unsure(),
+                }
             })
             .collect();
         reply(batch.id, reads);
@@ -124,7 +151,7 @@ fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Vec<Read
 #[cfg(feature = "reader-fixture")]
 fn run(
     mut reader: Fixture,
-    jobs: Receiver<Batch>,
+    jobs: std::sync::mpsc::Receiver<Batch>,
     reply: impl Fn(u64, Vec<Read>) + Send + 'static,
 ) {
     while let Ok(batch) = jobs.recv() {

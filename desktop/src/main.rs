@@ -19,6 +19,9 @@ use winit::window::{Window, WindowId};
 
 enum Event {
     InkRead(u64, Vec<smartnotes::reader::Read>),
+    // Constructed only by the opt-in ONNX worker; the handler below
+    // stays compiled in ordinary builds so the event loop is unchanged.
+    #[allow(dead_code)]
     ReaderNote(String),
     PdfOpened { id: u64, result: Result<files::Opened, PdfProblem> },
     PdfSaved { result: Result<(), SaveProblem> },
