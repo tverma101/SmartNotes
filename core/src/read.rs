@@ -145,6 +145,11 @@ impl Scheduler {
         }
     }
 
+    /// A newly framed question may already contain ink that was outside it.
+    pub(crate) fn reframe(&mut self, note: Id, question: usize) {
+        self.seen.entry((note, question)).or_default().clear();
+    }
+
     /// Existing ink is context, not a new edit: seed it without reading it.
     fn prime(&mut self, n: &Note) {
         for q in n.alive() {

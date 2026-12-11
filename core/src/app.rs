@@ -3212,13 +3212,17 @@ impl App {
         // A completion mark is metadata, not ink: undoing it must not throw
         // away the checker's marks on every other line. The typeset choice
         // is the same kind of mark, and needs the ink redrawn either way.
-        let mark = self.note().is_some_and(|n| matches!(n.done.last(), Some(Undo::Completed(_) | Undo::Formatted(_))));
+        let undo = self.note().and_then(|n| n.done.last());
+        let mark = matches!(undo, Some(Undo::Completed(_) | Undo::Formatted(_)));
+        let frame = match undo { Some(Undo::Frame(q)) => Some(*q), _ => None };
         if self.note_mut().is_some_and(|n| n.undo()) {
             if mark {
                 self.ink_stale = true;
                 if let Screen::Note(i) = self.screen {
                     self.touch(i);
                 }
+            } else if let Some(q) = frame {
+                self.question_ink_changed(q);
             } else {
                 self.ink_changed();
             }
@@ -3228,13 +3232,17 @@ impl App {
     pub fn redo(&mut self) {
         self.selection = None;
         self.aid.forget();
-        let mark = self.note().is_some_and(|n| matches!(n.undone.last(), Some(Undo::Completed(_) | Undo::Formatted(_))));
+        let undo = self.note().and_then(|n| n.undone.last());
+        let mark = matches!(undo, Some(Undo::Completed(_) | Undo::Formatted(_)));
+        let frame = match undo { Some(Undo::Frame(q)) => Some(*q), _ => None };
         if self.note_mut().is_some_and(|n| n.redo()) {
             if mark {
                 self.ink_stale = true;
                 if let Screen::Note(i) = self.screen {
                     self.touch(i);
                 }
+            } else if let Some(q) = frame {
+                self.question_ink_changed(q);
             } else {
                 self.ink_changed();
             }
@@ -3267,6 +3275,13 @@ impl App {
             return false;
         }
         true
+    }
+
+    pub(crate) fn question_ink_changed(&mut self, q: usize) {
+        if let Some(note) = self.note() {
+            self.read.reframe(note.id, q);
+        }
+        self.ink_changed();
     }
 
     /// Call after any change to the page.

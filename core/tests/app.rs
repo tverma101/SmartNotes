@@ -2289,6 +2289,37 @@ fn dragging_out_a_question_frames_the_ink_inside() {
 }
 
 #[test]
+fn framing_existing_ink_checks_it_after_the_pause_and_after_redo() {
+    use smartnotes::reader::Read;
+
+    let mut d = Desk::new();
+    d.app.reader_available();
+    d.path(Kind::Pen, &[[400.0, 280.0], [450.0, 270.0], [500.0, 290.0]]);
+    d.path(Kind::Pen, &[[400.0, 330.0], [450.0, 320.0], [500.0, 340.0]]);
+    d.wait(2.0);
+    assert!(d.app.take_reader_batch().is_none());
+
+    d.app.tool = Tool::Question;
+    d.drag(Kind::Pen, [300.0, 200.0], [800.0, 410.0]);
+    for restore in [false, true] {
+        if restore {
+            d.app.undo();
+            d.wait(2.0);
+            assert!(d.app.take_reader_batch().is_none());
+            d.app.redo();
+        }
+        d.wait(2.0);
+        let batch = d.app.take_reader_batch().expect("the new question is read");
+        assert_eq!(batch.lines.len(), 2);
+        assert!(batch.lines.iter().all(Option::is_some));
+        assert!(d.app.finish_reader_batch(batch.id, vec![Read::sure("2x=8"), Read::sure("x=4")]));
+        assert_eq!(d.app.note().unwrap().lines(0)[1].state, State::Right);
+        d.wait(2.0);
+        assert_eq!(d.app.wake(), None);
+    }
+}
+
+#[test]
 fn frames_grow_and_push_the_next_one_down() {
     let mut d = Desk::new();
     d.app.tool = Tool::Question;
