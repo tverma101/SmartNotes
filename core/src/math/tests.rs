@@ -700,6 +700,36 @@ fn affine_radical_equations_isolate_the_sqrt_term() {
 }
 
 #[test]
+fn isolation_edge_shapes_keep_their_domains() {
+    // A polynomial factor times a radical keeps both roots.
+    assert_eq!(check_step("(x-1)*sqrt(x)=0", "x=0 or x=1"), Step::Right);
+    // A reciprocal half power excludes zero, so `x=0` is not its answer.
+    assert!(matches!(
+        check_step("x^(-1/2)=1/2", "x=0"),
+        Step::Wrong { .. }
+    ));
+    // A chain whose first link has a hole at zero is not all of the reals.
+    assert!(matches!(check_step("x/x=1=1", "x=x"), Step::Wrong { .. }));
+    // A division by a power term is a hidden domain, so it stays grey.
+    assert!(matches!(
+        check_step("8/2^x=2", "x=2"),
+        Step::Unsupported(_)
+    ));
+    // Up to six logarithm terms in all are solved; past that stays grey.
+    assert_eq!(
+        check_step("log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)=5", "x=2"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step(
+            "log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)=7",
+            "x=2"
+        ),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
 fn half_power_equations_use_principal_square_roots() {
     assert_eq!(check_step("x^(1/2)=2", "x=4"), Step::Right);
     assert_eq!(

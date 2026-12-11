@@ -613,6 +613,21 @@ fn typed_isolation_fraction_and_relation_lines_are_checked() {
         smartnotes::words::checks("2^x+1=8\nx=2")[1],
         Some(LineState::Unsupported(_))
     ));
+    for wrong in [
+        "log_2(x+3)+log_2(x-1)=5\nx=4",
+        "x^(1/2)=2\nx=2",
+        "x!=2\nx<2",
+        "x=2=2\nx=3",
+        "x<1 and x>0\n0<x<2",
+    ] {
+        assert!(
+            matches!(
+                smartnotes::words::checks(wrong)[1],
+                Some(LineState::Wrong { .. })
+            ),
+            "{wrong}"
+        );
+    }
 }
 
 #[test]

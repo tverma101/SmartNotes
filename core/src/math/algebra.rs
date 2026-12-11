@@ -1486,20 +1486,9 @@ pub(super) fn exp_decompose(expr: &Expr) -> Option<ExpDecomp> {
                 }
                 return scale_exp_decomp(exp_decompose(a)?, Rational::ONE.over(by)?);
             }
-            let numer = a.constant()?;
-            let y = exp_decompose(b)?;
-            if !y.rest.is_zero() {
-                return None;
-            }
-            let term = y.term?;
-            Some(ExpDecomp {
-                rest: Polynomial::constant(Rational::ZERO),
-                term: Some(ExpTerm {
-                    coeff: numer.over(term.coeff)?,
-                    base: term.base,
-                    exponent: term.exponent.neg().ok()?,
-                }),
-            })
+            // A division by a power term, such as `8/2^x`, is a written
+            // hidden domain, so `solve_special` refuses it before this point.
+            None
         }
         _ => Some(ExpDecomp {
             rest: plain_polynomial(expr)?,
@@ -1625,7 +1614,7 @@ pub(super) fn log_decompose(expr: &Expr) -> Option<LogDecomp> {
             let y = log_decompose(b)?;
             x.rest = x.rest.add(&y.rest).ok()?;
             x.terms.extend(y.terms);
-            if x.terms.len() > 4 {
+            if x.terms.len() > 6 {
                 return None;
             }
             Some(x)
@@ -1635,7 +1624,7 @@ pub(super) fn log_decompose(expr: &Expr) -> Option<LogDecomp> {
             let y = neg_log_decomp(log_decompose(b)?)?;
             x.rest = x.rest.add(&y.rest).ok()?;
             x.terms.extend(y.terms);
-            if x.terms.len() > 4 {
+            if x.terms.len() > 6 {
                 return None;
             }
             Some(x)
