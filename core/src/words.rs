@@ -117,8 +117,9 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
         }
         let end = (at..paras.len()).find(|&i| !relation(paras[i])).unwrap_or(paras.len());
         // One equation is a premise, not a step; leave it and lone graph
-        // equations unmarked.
-        if end - at > 1 {
+        // equations unmarked. A lone limit claim is complete, so it is checked
+        // on its own.
+        if end - at > 1 || crate::math::is_limit(paras[at]) {
             let lines: Vec<&str> = paras[at..end].iter().map(|s| s.trim()).collect();
             for (i, state) in check(&lines).lines.into_iter().enumerate() {
                 out[at + i] = Some(state);
@@ -325,8 +326,9 @@ pub fn answer(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, checks, equation, ignore_key};
+    use super::{answer, checks, context, equation, ignore_key};
     use crate::check::LineState;
+    use crate::math::is_equation;
 
     #[test]
     fn consecutive_equations_get_per_line_states() {
@@ -356,6 +358,20 @@ mod tests {
         let states = checks("2:3 = 4:6\n4:6 = 6:9");
         assert_eq!(states[0], Some(LineState::Premise));
         assert_eq!(states[1], Some(LineState::Proven));
+    }
+
+    #[test]
+    fn lone_limit_claims_are_checked_without_editing_an_equation_chain() {
+        let states = checks("lim_{x->1} (x^2-1)/(x-1) = 2");
+        assert!(matches!(states[0], Some(LineState::Limit { .. })));
+        let states = checks("2x+6=14\nlim_{x->1} (x+1) = 2\n2x=8");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert!(matches!(states[1], Some(LineState::Limit { .. })));
+        assert_eq!(states[2], Some(LineState::Proven));
+        let states = checks("lim_{x->0} sin(2x)/x = 2");
+        assert!(matches!(states[0], Some(LineState::Unsupported(_))));
+        assert_eq!(context("2x+6=14\nlim_{x->1} (x+1) = 3", 1), None);
+        assert!(!is_equation("lim_{x->1} (x+1) = 2"));
     }
 
     #[test]

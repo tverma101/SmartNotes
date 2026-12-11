@@ -1907,6 +1907,9 @@ fn parse_relation_line(input: &str) -> Result<LineSet, StepError> {
 /// Whether a typed paragraph is a complete relation that belongs in a
 /// derivation chain. A sum such as `12 × 4 =` has an empty side and is not.
 pub fn is_relation(input: &str) -> bool {
+    if is_limit(input) {
+        return true;
+    }
     if crate::system::shaped(input) {
         return crate::system::parses(input);
     }
@@ -1934,7 +1937,7 @@ pub fn is_identity(input: &str) -> bool {
 /// Whether a paragraph is one or more complete equations, with no inequality.
 /// This keeps equation-only hints away from inequality lines.
 pub fn is_equation(input: &str) -> bool {
-    if crate::system::shaped(input) {
+    if is_limit(input) || crate::system::shaped(input) {
         return false;
     }
     let Ok(pieces) = split_disjunction(input) else { return false };
@@ -1942,6 +1945,52 @@ pub fn is_equation(input: &str) -> bool {
         let ops = relation_ops(piece);
         ops.len() == 1 && ops[0].2 == Op::Eq && operands(piece, &ops).is_ok()
     })
+}
+
+/// The exact value a limit can have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitValue {
+    Finite(Rational),
+    PositiveInfinity,
+    NegativeInfinity,
+    DoesNotExist,
+}
+
+/// Whether the written expression is defined at a finite approach point.
+/// A limit can exist at a hole even when the expression is not continuous
+/// there, so continuity is reported separately from the limit's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Continuity {
+    ContinuousAt(Rational),
+    NotContinuousAt(Rational),
+    /// Continuity is not defined at an infinite approach point.
+    AtInfinity,
+}
+
+/// One checked limit claim. The claim compares the exact actual limit with
+/// the written value; both are kept so a wrong claim reports its exact
+/// evidence rather than only a boolean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitClaim {
+    pub actual: LimitValue,
+    pub claimed: LimitValue,
+    pub continuity: Continuity,
+}
+
+impl LimitClaim {
+    pub fn holds(self) -> bool {
+        self.actual == self.claimed
+    }
+}
+
+/// The exact actual limit, the written claim and continuity at the approach
+/// point. Boxed inside a counterexample so a limit verdict does not inflate
+/// every algebra step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LimitEvidence {
+    actual: LimitValue,
+    claimed: LimitValue,
+    continuity: Continuity,
 }
 
 /// Exact values that satisfy one line but not the other. A one-variable line
@@ -1955,30 +2004,43 @@ pub struct Counterexample {
     domain: Option<Rational>,
     /// This evidence is for an identity rewrite, not an equation's solutions.
     identity: bool,
+    /// Exact evidence for a false limit claim.
+    limit: Option<Box<LimitEvidence>>,
 }
 
 impl Counterexample {
     pub fn x(value: Rational) -> Self {
-        Counterexample { values: vec![('x', value)], sides: None, domain: None, identity: false }
+        Counterexample { values: vec![('x', value)], sides: None, domain: None, identity: false, limit: None }
     }
 
     pub fn point(values: Vec<(char, Rational)>) -> Self {
-        Counterexample { values, sides: None, domain: None, identity: false }
+        Counterexample { values, sides: None, domain: None, identity: false, limit: None }
     }
 
     /// Exact evidence for a numeric claim that does not name a variable.
     pub fn numbers(left: Rational, right: Rational) -> Self {
-        Counterexample { values: Vec::new(), sides: Some((left, right)), domain: None, identity: false }
+        Counterexample { values: Vec::new(), sides: Some((left, right)), domain: None, identity: false, limit: None }
     }
 
     /// A rational point where two rewritten expressions have different values.
     pub fn identity(value: Rational) -> Self {
-        Counterexample { values: vec![('x', value)], sides: None, domain: None, identity: true }
+        Counterexample { values: vec![('x', value)], sides: None, domain: None, identity: true, limit: None }
     }
 
     /// A rational point that only one of two rewritten expressions can use.
     pub fn domain(value: Rational) -> Self {
-        Counterexample { values: Vec::new(), sides: None, domain: Some(value), identity: true }
+        Counterexample { values: Vec::new(), sides: None, domain: Some(value), identity: true, limit: None }
+    }
+
+    /// Exact evidence for a false limit claim.
+    pub fn limit(actual: LimitValue, claimed: LimitValue, continuity: Continuity) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            identity: false,
+            limit: Some(Box::new(LimitEvidence { actual, claimed, continuity })),
+        }
     }
 
     pub fn values(&self) -> &[(char, Rational)] {
@@ -1997,6 +2059,16 @@ impl Counterexample {
     /// Whether this is evidence about an identity rewrite.
     pub fn is_identity(&self) -> bool {
         self.identity
+    }
+
+    /// The exact actual limit and the written claim, for a false limit claim.
+    pub fn limit_pair(&self) -> Option<(LimitValue, LimitValue)> {
+        self.limit.as_ref().map(|evidence| (evidence.actual, evidence.claimed))
+    }
+
+    /// Continuity at the approach point of a false limit claim.
+    pub fn limit_continuity(&self) -> Option<Continuity> {
+        self.limit.as_ref().map(|evidence| evidence.continuity)
     }
 }
 
@@ -2043,12 +2115,41 @@ pub enum StepError {
     NumericForm,
     /// An identity rewrite was compared with an equation or inequality.
     MixedForms,
+    /// Limit notation is incomplete or contains an unsupported relation.
+    LimitForm,
+    /// A limit names a variable other than `x`.
+    LimitVariable,
+    /// The approach point is not an exact rational or signed infinity.
+    LimitPoint,
+    /// The claimed limit is not an exact rational, signed infinity or DNE.
+    LimitValue,
+    /// The limit's expression or shape is outside the exact rational forms.
+    UnsupportedLimit,
 }
 
 /// Checks whether `current` has the same exact solution set as `previous`.
 /// `previous` is context, not proof that it is correct; a Right result says
 /// nothing about the first line of a derivation on its own.
 pub fn check_step(previous: &str, current: &str) -> Step {
+    // A limit claim is self-contained: it asserts an exact value, not a step
+    // from the previous line. The previous line is only used to refuse a line
+    // that mixes a limit with algebra, so two lanes never judge one line.
+    if is_limit(previous) || is_limit(current) {
+        if !is_limit(current) {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match limit_claim(current) {
+            Ok(claim) if claim.holds() => Step::Right,
+            Ok(claim) => Step::Wrong {
+                counterexample: Counterexample::limit(
+                    claim.actual,
+                    claim.claimed,
+                    claim.continuity,
+                ),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
     match check(previous, current) {
         Ok(step) => step,
         Err(e) => Step::Unsupported(e),
@@ -2206,6 +2307,390 @@ fn missing_point(poly: &Polynomial, other: &RationalFunction) -> Result<Option<R
         return Err(StepError::NoRationalRoots);
     }
     Ok(None)
+}
+
+/// Whether a line starts with limit notation. Malformed limit lines still
+/// count: they must be refused by the limit lane rather than fall through to
+/// an algebra or numeric lane that could judge them differently.
+pub fn is_limit(input: &str) -> bool {
+    limit_rest(input).is_some()
+}
+
+fn limit_rest(input: &str) -> Option<&str> {
+    let text = input.trim_start();
+    let rest = if let Some(rest) = text.strip_prefix("\\lim") {
+        rest
+    } else if text.get(..3).is_some_and(|word| word.eq_ignore_ascii_case("lim")) {
+        &text[3..]
+    } else {
+        return None;
+    };
+    match rest.chars().next() {
+        None => Some(rest),
+        Some(c) if c.is_whitespace() || c == '_' || c == '{' => Some(rest),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LimitPoint {
+    Finite(Rational),
+    PositiveInfinity,
+    NegativeInfinity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LimitSide {
+    Both,
+    Left,
+    Right,
+}
+
+/// Checks one written limit claim exactly. The supported forms are deliberate:
+/// a leading `lim_{x->a}` (or `lim x->a`) with an exact rational or signed
+/// infinite approach point, an optional one-sided suffix, and one rational
+/// expression compared with an exact rational, signed infinity or DNE. The one
+/// admitted special limit is `lim_{x->0} sin(x)/x = 1` in radians; every other
+/// special function is refused rather than approximated.
+pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
+    let rest = limit_rest(input).ok_or(StepError::LimitForm)?;
+    let mut rest = rest.trim_start();
+    if let Some(after) = rest.strip_prefix('_') {
+        rest = after.trim_start();
+    }
+    let (target, tail) = if let Some(after) = rest.strip_prefix('{') {
+        let end = after.find('}').ok_or(StepError::LimitForm)?;
+        (&after[..end], &after[end + 1..])
+    } else {
+        let end = rest.find(char::is_whitespace).ok_or(StepError::LimitForm)?;
+        (&rest[..end], &rest[end..])
+    };
+    let (variable, point, side) = parse_limit_target(target)?;
+    if variable != 'x' {
+        return Err(StepError::LimitVariable);
+    }
+    if matches!(point, LimitPoint::PositiveInfinity | LimitPoint::NegativeInfinity)
+        && side != LimitSide::Both
+    {
+        return Err(StepError::LimitForm);
+    }
+    let claim = tail.trim();
+    if claim.is_empty() {
+        return Err(StepError::LimitForm);
+    }
+    let (body, written) = split_limit_equality(claim)?;
+    let claimed = parse_limit_value(written)?;
+    let (actual, continuity) = if let Some(value) = special_limit(body, point) {
+        (value, Continuity::NotContinuousAt(Rational::ZERO))
+    } else {
+        let expression = parse(body).map_err(|_| StepError::UnsupportedLimit)?;
+        if expression.has_special() {
+            return Err(StepError::UnsupportedLimit);
+        }
+        let function = RationalFunction::from_expr(&expression).map_err(|error| match error {
+            CanonError::NotPolynomial => StepError::UnsupportedLimit,
+            other => StepError::Canon(other),
+        })?;
+        evaluate_limit(&function, point, side)?
+    };
+    Ok(LimitClaim { actual, claimed, continuity })
+}
+
+fn parse_limit_target(target: &str) -> Result<(char, LimitPoint, LimitSide), StepError> {
+    let target = target.trim();
+    let (at, arrow) = if let Some(at) = target.find("\\rightarrow") {
+        (at, "\\rightarrow".len())
+    } else if let Some(at) = target.find("\\to") {
+        (at, "\\to".len())
+    } else if let Some(at) = target.find("->") {
+        (at, "->".len())
+    } else if let Some(at) = target.find('→') {
+        (at, '→'.len_utf8())
+    } else {
+        return Err(StepError::LimitForm);
+    };
+    let variable = target[..at].trim();
+    let mut name = variable.chars();
+    let variable = name.next().ok_or(StepError::LimitForm)?;
+    if name.next().is_some() {
+        return Err(StepError::LimitForm);
+    }
+    let mut point_text = target[at + arrow..].trim();
+    let mut side = LimitSide::Both;
+    for (suffix, direction) in [
+        ("^{+}", LimitSide::Right),
+        ("^{-}", LimitSide::Left),
+        ("^+", LimitSide::Right),
+        ("^-", LimitSide::Left),
+    ] {
+        if let Some(base) = point_text.strip_suffix(suffix) {
+            point_text = base.trim();
+            side = direction;
+            break;
+        }
+    }
+    if side == LimitSide::Both {
+        if let Some(base) = point_text.strip_suffix('+') {
+            if matches!(parse_limit_point(base), Ok(LimitPoint::Finite(_))) {
+                point_text = base.trim();
+                side = LimitSide::Right;
+            }
+        } else if let Some(base) = point_text.strip_suffix('-') {
+            if matches!(parse_limit_point(base), Ok(LimitPoint::Finite(_))) {
+                point_text = base.trim();
+                side = LimitSide::Left;
+            }
+        }
+    }
+    Ok((variable, parse_limit_point(point_text)?, side))
+}
+
+fn parse_limit_point(text: &str) -> Result<LimitPoint, StepError> {
+    let word = text.trim().to_ascii_lowercase().replace('∞', "inf");
+    match word.as_str() {
+        "inf" | "+inf" | "infinity" | "+infinity" | "oo" | "+oo" => {
+            Ok(LimitPoint::PositiveInfinity)
+        }
+        "-inf" | "-infinity" | "-oo" => Ok(LimitPoint::NegativeInfinity),
+        _ => {
+            let expression = parse(text).map_err(|_| StepError::LimitPoint)?;
+            let value = expression.constant().ok_or(StepError::LimitPoint)?;
+            Ok(LimitPoint::Finite(value))
+        }
+    }
+}
+
+fn split_limit_equality(text: &str) -> Result<(&str, &str), StepError> {
+    let mut depth = 0i32;
+    let mut equals = None;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '<' | '>' | '≈' | '≤' | '≥' | '≠' if depth == 0 => {
+                return Err(StepError::LimitForm);
+            }
+            '=' if depth == 0 => {
+                if equals.is_some() {
+                    return Err(StepError::LimitForm);
+                }
+                equals = Some(at);
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            return Err(StepError::LimitForm);
+        }
+    }
+    if depth != 0 {
+        return Err(StepError::LimitForm);
+    }
+    let at = equals.ok_or(StepError::LimitForm)?;
+    let left = text[..at].trim();
+    let right = text[at + 1..].trim();
+    if left.is_empty() || right.is_empty() {
+        return Err(StepError::LimitForm);
+    }
+    Ok((left, right))
+}
+
+fn parse_limit_value(text: &str) -> Result<LimitValue, StepError> {
+    let word = text.trim().to_ascii_lowercase().replace('∞', "inf");
+    match word.as_str() {
+        "dne" | "does not exist" | "doesn't exist" | "doesnt exist" => {
+            Ok(LimitValue::DoesNotExist)
+        }
+        "inf" | "+inf" | "infinity" | "+infinity" | "oo" | "+oo" => {
+            Ok(LimitValue::PositiveInfinity)
+        }
+        "-inf" | "-infinity" | "-oo" => Ok(LimitValue::NegativeInfinity),
+        _ => {
+            let expression = parse(text).map_err(|_| StepError::LimitValue)?;
+            let value = expression.constant().ok_or(StepError::LimitValue)?;
+            Ok(LimitValue::Finite(value))
+        }
+    }
+}
+
+/// One documented exact special limit. Its preconditions are exact: the
+/// approach point is 0, the body is exactly `sin(x)/x` (or `sin x/x`), and the
+/// angle is in radians, the checker's only angle unit. Anything else is
+/// refused rather than inferred from a plot or a sample.
+fn special_limit(body: &str, point: LimitPoint) -> Option<LimitValue> {
+    if point != LimitPoint::Finite(Rational::ZERO) {
+        return None;
+    }
+    let compact: String = body
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(compact.as_str(), "sin(x)/x" | "sinx/x")
+        .then_some(LimitValue::Finite(Rational::ONE))
+}
+
+fn evaluate_limit(
+    function: &RationalFunction,
+    point: LimitPoint,
+    side: LimitSide,
+) -> Result<(LimitValue, Continuity), StepError> {
+    match point {
+        LimitPoint::PositiveInfinity => {
+            Ok((limit_at_infinity(function, true)?, Continuity::AtInfinity))
+        }
+        LimitPoint::NegativeInfinity => {
+            Ok((limit_at_infinity(function, false)?, Continuity::AtInfinity))
+        }
+        LimitPoint::Finite(at) => {
+            let defined = function
+                .denominator
+                .evaluate(at)
+                .is_some_and(|value| !value.is_zero())
+                && function
+                    .exclusions
+                    .iter()
+                    .all(|poly| poly.evaluate(at).is_some_and(|value| !value.is_zero()));
+            let continuity = if defined {
+                Continuity::ContinuousAt(at)
+            } else {
+                Continuity::NotContinuousAt(at)
+            };
+            let value = match side {
+                LimitSide::Both => {
+                    let left = one_sided_limit(function, at, false)?;
+                    let right = one_sided_limit(function, at, true)?;
+                    if left == right {
+                        left
+                    } else {
+                        LimitValue::DoesNotExist
+                    }
+                }
+                LimitSide::Left => one_sided_limit(function, at, false)?,
+                LimitSide::Right => one_sided_limit(function, at, true)?,
+            };
+            Ok((value, continuity))
+        }
+    }
+}
+
+fn limit_at_infinity(
+    function: &RationalFunction,
+    positive: bool,
+) -> Result<LimitValue, StepError> {
+    if function.denominator.is_zero() {
+        return Err(StepError::Undefined);
+    }
+    if function.numerator.is_zero() {
+        return Ok(LimitValue::Finite(Rational::ZERO));
+    }
+    let numerator = function.numerator.degree().unwrap_or(0);
+    let denominator = function.denominator.degree().unwrap_or(0);
+    if numerator < denominator {
+        return Ok(LimitValue::Finite(Rational::ZERO));
+    }
+    let ratio = function
+        .numerator
+        .leading()
+        .over(function.denominator.leading())
+        .ok_or(StepError::Overflow)?;
+    if numerator == denominator {
+        return Ok(LimitValue::Finite(ratio));
+    }
+    let odd = (numerator - denominator) % 2 == 1;
+    let sign = if ratio.numer() > 0 { 1 } else { -1 };
+    let sign = if !positive && odd { -sign } else { sign };
+    Ok(if sign > 0 {
+        LimitValue::PositiveInfinity
+    } else {
+        LimitValue::NegativeInfinity
+    })
+}
+
+fn one_sided_limit(
+    function: &RationalFunction,
+    at: Rational,
+    from_right: bool,
+) -> Result<LimitValue, StepError> {
+    if function.numerator.is_zero() {
+        return Ok(LimitValue::Finite(Rational::ZERO));
+    }
+    let numerator_power = multiplicity(&function.numerator, at)?;
+    let denominator_power = multiplicity(&function.denominator, at)?;
+    let linear = linear_factor(at)?;
+    if denominator_power <= numerator_power {
+        // Cancel only the denominator's factors, so a leftover numerator
+        // factor still evaluates to zero at the point.
+        let numerator = divide_repeatedly(&function.numerator, &linear, denominator_power)?;
+        let denominator = divide_repeatedly(&function.denominator, &linear, denominator_power)?;
+        let value = numerator
+            .evaluate(at)
+            .ok_or(StepError::Overflow)?
+            .over(denominator.evaluate(at).ok_or(StepError::Overflow)?)
+            .ok_or(StepError::Undefined)?;
+        return Ok(LimitValue::Finite(value));
+    }
+    // Remove every written factor from each side. Both remaining values at
+    // `a` are then nonzero, so the pole's sign and order are exact.
+    let numerator = divide_repeatedly(&function.numerator, &linear, numerator_power)?;
+    let denominator = divide_repeatedly(&function.denominator, &linear, denominator_power)?;
+    let ratio = numerator
+        .evaluate(at)
+        .ok_or(StepError::Overflow)?
+        .over(denominator.evaluate(at).ok_or(StepError::Overflow)?)
+        .ok_or(StepError::Undefined)?;
+    let power = denominator_power - numerator_power;
+    let positive = ratio.numer() > 0;
+    if power % 2 == 0 {
+        Ok(if positive {
+            LimitValue::PositiveInfinity
+        } else {
+            LimitValue::NegativeInfinity
+        })
+    } else if from_right == positive {
+        Ok(LimitValue::PositiveInfinity)
+    } else {
+        Ok(LimitValue::NegativeInfinity)
+    }
+}
+
+fn linear_factor(at: Rational) -> Result<Polynomial, StepError> {
+    Ok(Polynomial {
+        coeffs: vec![at.negated().ok_or(StepError::Overflow)?, Rational::ONE],
+    })
+}
+
+fn multiplicity(poly: &Polynomial, at: Rational) -> Result<usize, StepError> {
+    if poly.is_zero() {
+        return Err(StepError::Undefined);
+    }
+    let linear = linear_factor(at)?;
+    let mut current = poly.clone();
+    let mut count = 0;
+    while current.degree().unwrap_or(0) >= 1 {
+        let (quotient, remainder) = current.div_rem(&linear).map_err(StepError::Canon)?;
+        if !remainder.is_zero() {
+            break;
+        }
+        current = quotient;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn divide_repeatedly(
+    poly: &Polynomial,
+    by: &Polynomial,
+    times: usize,
+) -> Result<Polynomial, StepError> {
+    let mut current = poly.clone();
+    for _ in 0..times {
+        let (quotient, remainder) = current.div_rem(by).map_err(StepError::Canon)?;
+        if !remainder.is_zero() {
+            return Err(StepError::Canon(CanonError::NotDivisible));
+        }
+        current = quotient;
+    }
+    Ok(current)
 }
 
 /// Why an expression was not accepted. Every case is a refusal, never a guess.
@@ -3079,6 +3564,139 @@ mod tests {
         assert_eq!(
             check_step("x=4294967296", "x=4294967297"),
             Step::Wrong { counterexample: Counterexample::x(Rational::from_int(4294967296)) }
+        );
+    }
+
+    fn finite(n: i128, d: i128) -> LimitValue {
+        LimitValue::Finite(Rational::new(n, d).unwrap())
+    }
+
+    fn actual(line: &str) -> LimitClaim {
+        limit_claim(line).unwrap()
+    }
+
+    #[test]
+    fn limit_claims_use_exact_substitution_and_report_continuity() {
+        let claim = actual("lim_{x->2} (3x+1) = 7");
+        assert_eq!(claim.actual, finite(7, 1));
+        assert!(claim.holds());
+        assert_eq!(claim.continuity, Continuity::ContinuousAt(Rational::from_int(2)));
+        assert!(actual("lim x->2 (3x+1) = 7").holds());
+        assert!(!actual("lim_{x->2} (3x+1) = 8").holds());
+        assert_eq!(actual("lim_{x->-1} (x^2+3)/(x+2) = 4").actual, finite(4, 1));
+        assert_eq!(actual("lim_{x->2} (x^2+1)/(x-1) = 5").actual, finite(5, 1));
+        assert!(actual("lim_{x->2+} (3x+1) = 7").holds());
+        assert!(!actual("lim_{x->2} 1/(x-2)^2 = DNE").holds());
+        assert!(!actual("lim_{x->inf} 1/x = DNE").holds());
+    }
+
+    #[test]
+    fn removable_holes_have_a_limit_without_continuity() {
+        let claim = actual("lim_{x->1} (x^2-1)/(x-1) = 2");
+        assert_eq!(claim.actual, finite(2, 1));
+        assert!(claim.holds());
+        assert_eq!(claim.continuity, Continuity::NotContinuousAt(Rational::from_int(1)));
+
+        let claim = actual("lim_{x->0} x/x = 1");
+        assert_eq!(claim.actual, finite(1, 1));
+        assert_eq!(claim.continuity, Continuity::NotContinuousAt(Rational::ZERO));
+
+        let claim = actual("lim_{x->0} x^0 = 1");
+        assert_eq!(claim.actual, finite(1, 1));
+        assert_eq!(claim.continuity, Continuity::NotContinuousAt(Rational::ZERO));
+    }
+
+    #[test]
+    fn one_sided_limits_and_poles_keep_their_exact_sign_and_order() {
+        assert_eq!(actual("lim_{x->2} 1/(x-2)^2 = inf").actual, LimitValue::PositiveInfinity);
+        assert_eq!(actual("lim_{x->2} -1/(x-2)^2 = -inf").actual, LimitValue::NegativeInfinity);
+        assert_eq!(actual("lim_{x->2} 1/(x-2) = DNE").actual, LimitValue::DoesNotExist);
+        assert_eq!(actual("lim_{x->2+} 1/(x-2) = inf").actual, LimitValue::PositiveInfinity);
+        assert_eq!(actual("lim_{x->2-} 1/(x-2) = -inf").actual, LimitValue::NegativeInfinity);
+        assert!(!actual("lim_{x->2} 1/(x-2) = inf").holds());
+        assert_eq!(
+            actual("lim_{x->2} (x-2)^2/(x-2)^3 = DNE").actual,
+            LimitValue::DoesNotExist
+        );
+        assert_eq!(
+            actual("lim_{x->2+} (x-2)^2/(x-2)^3 = inf").actual,
+            LimitValue::PositiveInfinity
+        );
+        assert_eq!(
+            actual("lim_{x->2+} -1/(x-2) = -inf").actual,
+            LimitValue::NegativeInfinity
+        );
+        assert_eq!(
+            actual("lim_{x->2-} -1/(x-2) = inf").actual,
+            LimitValue::PositiveInfinity
+        );
+        assert_eq!(actual("lim_{x->2} (x-2)^3/(x-2)^2 = 0").actual, finite(0, 1));
+        assert_eq!(actual("lim_{x->2} 0/(x-2) = 0").actual, finite(0, 1));
+        assert_eq!(
+            actual("lim_{x->2} 0/(x-2) = 0").continuity,
+            Continuity::NotContinuousAt(Rational::from_int(2))
+        );
+    }
+
+    #[test]
+    fn limits_at_infinity_compare_degrees_and_leading_terms() {
+        assert_eq!(actual("lim_{x->inf} 1/x = 0").actual, finite(0, 1));
+        assert_eq!(actual("lim_{x->inf} (2x^2+1)/(x^2-3) = 2").actual, finite(2, 1));
+        assert_eq!(actual("lim_{x->inf} (x+1)/(2x-3) = 1/2").actual, Rational::new(1, 2).map(LimitValue::Finite).unwrap());
+        assert_eq!(actual("lim_{x->inf} (x^3+1)/x^2 = inf").actual, LimitValue::PositiveInfinity);
+        assert_eq!(actual("lim_{x->-inf} x^3 = -inf").actual, LimitValue::NegativeInfinity);
+        assert_eq!(actual("lim_{x->-inf} x^2 = inf").actual, LimitValue::PositiveInfinity);
+        assert_eq!(actual("lim_{x->-inf} (x^3+1)/x^2 = -inf").actual, LimitValue::NegativeInfinity);
+        assert_eq!(actual("lim_{x->inf} 1/x = 0").continuity, Continuity::AtInfinity);
+        assert_eq!(actual("lim_{x->inf} 5 = 5").actual, finite(5, 1));
+        assert_eq!(actual("lim_{x->-inf} -x^3 = inf").actual, LimitValue::PositiveInfinity);
+        assert_eq!(actual("lim_{x->inf} 1/x = DNE").actual, finite(0, 1));
+    }
+
+    #[test]
+    fn the_documented_special_limit_needs_its_exact_preconditions() {
+        let claim = actual("lim_{x->0} sin(x)/x = 1");
+        assert_eq!(claim.actual, finite(1, 1));
+        assert!(claim.holds());
+        assert_eq!(claim.continuity, Continuity::NotContinuousAt(Rational::ZERO));
+        assert!(actual("lim_{x->0} sin x / x = 1").holds());
+        assert!(!actual("lim_{x->0} sin(x)/x = 0").holds());
+        assert_eq!(limit_claim("lim_{x->0} sin(2x)/x = 2"), Err(StepError::UnsupportedLimit));
+        assert_eq!(limit_claim("lim_{x->0} cos(x) = 1"), Err(StepError::UnsupportedLimit));
+        assert_eq!(limit_claim("lim_{x->1} sqrt(x) = 1"), Err(StepError::UnsupportedLimit));
+    }
+
+    #[test]
+    fn unsupported_limit_shapes_stay_grey() {
+        assert_eq!(limit_claim("lim_{x->pi} x = 0"), Err(StepError::LimitPoint));
+        assert_eq!(limit_claim("lim_{t->1} t = 1"), Err(StepError::LimitVariable));
+        assert_eq!(limit_claim("lim_{x->1} (x+1) ="), Err(StepError::LimitForm));
+        assert_eq!(limit_claim("lim_{x->1} (x+1) = 2 = 3"), Err(StepError::LimitForm));
+        assert_eq!(limit_claim("lim_{x->1} (x+1) = 2x"), Err(StepError::LimitValue));
+        assert_eq!(limit_claim("lim_{x->inf+} x = inf"), Err(StepError::LimitPoint));
+        assert_eq!(limit_claim("lim_{x->1} 0/0 = 0"), Err(StepError::UnsupportedLimit));
+        assert_eq!(limit_claim("lim_{x->1} (x+1) < 2"), Err(StepError::LimitForm));
+    }
+
+    #[test]
+    fn limit_claims_do_not_share_a_lane_with_algebra() {
+        assert_eq!(
+            check_step("2x+6=14", "lim_{x->1} (x+1) = 2"),
+            Step::Right
+        );
+        assert_eq!(
+            check_step("lim_{x->1} (x+1) = 2", "2x=8"),
+            Step::Unsupported(StepError::MixedForms)
+        );
+        assert_eq!(
+            check_step("lim_{x->1} (x+1) = 2", "lim_{x->1} (x+1) = 3"),
+            Step::Wrong {
+                counterexample: Counterexample::limit(
+                    finite(2, 1),
+                    finite(3, 1),
+                    Continuity::ContinuousAt(Rational::from_int(1)),
+                ),
+            }
         );
     }
 

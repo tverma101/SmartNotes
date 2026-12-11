@@ -61,7 +61,37 @@ grey. An expression line is never compared with an equation or inequality:
 mixing the forms leaves the step grey, so one written line is never judged by
 two lanes.
 
-Exact numeric derivations cover arithmetic without a variable: integers,
+Exact limit checking covers one-variable polynomial and rational functions
+written as `lim_{x->a} expression = value`, with `->` or `→`, and an optional
+one-sided suffix such as `lim_{x->2+}`. The approach point must be an exact
+rational, `inf` or `-inf`; the claimed value must be an exact rational, signed
+infinity, `DNE` or `does not exist`. Direct substitution, removable holes,
+poles, opposite one-sided behavior and limits at infinity are decided by exact
+rational polynomial arithmetic. The checker cancels every written factor of
+`x - a` from the numerator and denominator, so a pole's sign and order are
+exact; it never substitutes first or samples points. Limits are only claimed
+for rational functions, so radicals, logarithms, written exponents and all
+trigonometric forms other than the one documented below stay grey. Irrational
+approach points or values and malformed notation also stay grey.
+
+The documented special limit is `lim_{x->0} sin(x)/x = 1`, with its exact
+preconditions: the approach point is 0, the body is exactly `sin(x)/x` or
+`sin x/x`, and the angle is in radians, the only angle unit this checker
+admits. Any other trigonometric special limit, including `sin(2x)/x`, is
+refused rather than inferred.
+
+A correct limit reports whether the written expression is defined at a finite
+approach point. Thus `lim_{x->1} (x^2-1)/(x-1) = 2` is green with the note that
+the expression is undefined at `x = 1`, so it is not continuous there, while
+`lim_{x->2} (3x+1) = 7` reports continuity. A wrong claim reports the exact
+actual limit and the written claim, for example `the limit is 2, not 3`; a
+`DNE` claim is compared exactly, not treated as missing evidence.
+
+A limit claim is a self-contained assertion, not a rewrite step. It is checked
+even when it is the first line, it does not supply context to an algebra
+derivation, and it neither breaks nor carries an earlier algebra error. A line
+that mixes a limit with an algebra relation is grey rather than judged by two
+lanes. Exact numeric derivations cover arithmetic without a variable: integers,
 fractions, terminating decimals, percentages and ratios. A line such as
 `1/2 + 1/4 = 3/4` is compared by its exact value, not by solving an equation
 with no variable; `=` is exact equality. Ratios compare as exact fractions, so
@@ -128,8 +158,10 @@ comparable and stay grey.
 
 ## Context and corrections
 
-The first line of a derivation is a premise, not correct work. It supplies
-context; it does not earn a green mark by itself.
+The first line of an algebra derivation is a premise, not correct work. It
+supplies context; it does not earn a green mark by itself. A self-contained
+limit claim is the exception: it is a complete assertion with its own exact
+value, so it is checked even as a lone line and does not become context.
 
 Each following line is checked against the latest proven line. When a line is
 proven wrong, later lines are compared with that last proven line, not with the
@@ -143,9 +175,11 @@ nothing green.
 
 A red mark must come with exact evidence: a value of the variable that
 satisfies one line but not the other, written as an exact rational. For a
-system the evidence is an exact point, naming every variable. "It looks
-different" is not evidence. If no exact counterexample is available, the line
-is grey.
+system the evidence is an exact point, naming every variable. For a limit the
+evidence is the exact actual limit (a rational, signed infinity or `DNE`)
+against the written claim, plus whether the expression was defined at the
+point. "It looks different" is not evidence. If no exact evidence is
+available, the line is grey.
 
 For example, `2x+6=14` and `2x+3=14` differ at `x=4`: it satisfies the first
 and not the second. `x²=9` and `x=3` differ at `x=-3`: it satisfies the first
@@ -209,6 +243,9 @@ transcript is not proof and never becomes a verdict.
 | `2(x+3)=14`, then `2x+3=14` | Red, with `x=4` as the counterexample |
 | `x²=9`, then `x=3` | Red, with `x=-3` as the lost solution |
 | `2x+6=14`, then `sin(x)=0` | Grey: unsupported |
+| `lim_{x->1} (x^2-1)/(x-1) = 2` | Green, with `x = 1` named as a hole |
+| `lim_{x->1} (x^2-1)/(x-1) = 3` | Red: the limit is `2`, not `3` |
+| `lim_{x->0} sin(2x)/x = 2` | Grey: outside the documented special limit |
 | A low-confidence reading of a correct line | Grey |
 | The first line of a derivation | Grey context, not green |
 
