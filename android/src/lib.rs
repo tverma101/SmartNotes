@@ -342,6 +342,9 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                             // files; sweep exactly those names at startup.
                             app::store::sweep_explainer_handoffs(&dir());
                             let mut a = App::load(dw, dh, density, &dir());
+                            if reader.is_some() {
+                                a.reader_available();
+                            }
                             let yes = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
                             a.can = Can {
                                 pictures: true,

@@ -67,6 +67,21 @@ impl Scheduler {
         std::mem::take(&mut self.jobs)
     }
 
+    /// Opening saved work schedules fresh checks of its handwritten questions.
+    pub(crate) fn reopen(&mut self, note: &Note, now: f64) {
+        self.open = Some(note.id);
+        self.jobs.clear();
+        self.seen.retain(|(id, _), _| *id != note.id);
+        let mut has_ink = false;
+        for item in note.live_items().filter(|item| item.is_writing()) {
+            if let Some(q) = item.question.filter(|&q| note.questions.get(q).is_some_and(|question| question.alive && question.script.is_none())) {
+                self.seen.entry((note.id, q)).or_default();
+                has_ink = true;
+            }
+        }
+        self.due = has_ink.then_some((note.id, now + self.pause));
+    }
+
     /// Notes a change to `note` and restarts the pause. Stale queued jobs for
     /// lines that no longer exist are dropped.
     pub fn ink_changed(&mut self, note: Option<&Note>, now: f64) {
