@@ -34,10 +34,10 @@ returns an exact counterexample. If either side is missing, the line stays
 grey.
 
 Unsupported input includes anything the checker cannot represent exactly:
-multiple variables, non-integer powers, division by zero, malformed input, or
-math outside the current slice. It stays grey. The app does not substitute a
-floating-point approximation, a model guess, or a cloud service for a proof.
-No floating-point value is ever evidence.
+multiple variables outside a small linear system, non-integer powers, division
+by zero, malformed input, or math outside the current slice. It stays grey. The
+app does not substitute a floating-point approximation, a model guess, or a
+cloud service for a proof. No floating-point value is ever evidence.
 
 Exact equation checking covers one variable. It compares capped real
 polynomial and rational solution sets, including written exclusions that
@@ -72,6 +72,21 @@ as do rational inequalities, mixed equation/inequality steps, and any input
 outside this slice. Typed inequality paragraphs join the same derivation chain
 as typed equations.
 
+Exact linear-system checking covers one to four equations in one to three
+variables, joined by `and` on one line: `x + y = 3 and x - y = 1` is compared
+with a unique solution line such as `x = 2 and y = 1`, a parameterized line such
+as `y = 3 - x`, or `0 = 1` for no solutions. The checker reduces each system to
+exact rational reduced row-echelon form, so parameterized solutions are compared
+as whole affine solution sets, never by sampling or approximation. An
+underdetermined system is therefore never equal to a single point. Two
+inconsistent systems both have the empty solution set and compare equal; a
+point claimed as the solution of an inconsistent system is wrong at that point.
+Systems with different variable sets, more than three variables or four
+equations, inequalities, products of variables, non-integer powers, and written
+division by a variable stay grey. A system line joins the same derivation chain
+as typed equations; a one-variable line and a multi-variable line are not
+comparable and stay grey.
+
 ## Context and corrections
 
 The first line of a derivation is a premise, not correct work. It supplies
@@ -88,7 +103,8 @@ nothing green.
 ## Counterexamples
 
 A red mark must come with exact evidence: a value of the variable that
-satisfies one line but not the other, written as an exact rational. "It looks
+satisfies one line but not the other, written as an exact rational. For a
+system the evidence is an exact point, naming every variable. "It looks
 different" is not evidence. If no exact counterexample is available, the line
 is grey.
 

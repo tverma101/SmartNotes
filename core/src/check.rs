@@ -4,7 +4,7 @@
 //! The first supported line is context, never automatically correct work.
 //! Nothing here draws or writes a hint.
 
-use crate::math::{check_step, Rational, Step, StepError};
+use crate::math::{check_step, Counterexample, Step, StepError};
 
 /// One line's state in a derivation. Unsupported and carried lines never
 /// become green.
@@ -15,10 +15,10 @@ pub enum LineState {
     /// This line agrees with the latest proven line.
     Proven,
     /// The first line that does not follow the latest proven line.
-    Wrong { counterexample: Rational },
+    Wrong { counterexample: Counterexample },
     /// A later line that still disagrees with the latest proven line, carried
     /// by the root error at line `root`.
-    Carried { root: usize, counterexample: Rational },
+    Carried { root: usize, counterexample: Counterexample },
     /// A line that agrees with the latest proven line after a wrong line.
     Recovered,
     /// The line could not be read or proven. It breaks the chain.
@@ -94,12 +94,13 @@ pub fn check(lines: &[&str]) -> Derivation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::Rational;
 
     fn wrong(x: i128) -> LineState {
-        LineState::Wrong { counterexample: Rational::from_int(x) }
+        LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(x)) }
     }
     fn carried(root: usize, x: i128) -> LineState {
-        LineState::Carried { root, counterexample: Rational::from_int(x) }
+        LineState::Carried { root, counterexample: Counterexample::x(Rational::from_int(x)) }
     }
 
     #[test]
@@ -155,7 +156,7 @@ mod tests {
             check(&["x^2=2", "x=1.414"]).lines,
             vec![
                 LineState::Premise,
-                LineState::Wrong { counterexample: Rational::new(707, 500).unwrap() },
+                LineState::Wrong { counterexample: Counterexample::x(Rational::new(707, 500).unwrap()) },
             ]
         );
     }

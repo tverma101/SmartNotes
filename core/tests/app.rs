@@ -1,6 +1,6 @@
 use smartnotes::app::*;
 use smartnotes::check::LineState;
-use smartnotes::math::Rational;
+use smartnotes::math::{Counterexample, Rational};
 use smartnotes::model::{page_at, Body, Nib, State};
 use smartnotes::shapes::Shape;
 use std::path::PathBuf;
@@ -516,7 +516,7 @@ fn typed_derivations_are_checked_after_a_restart() {
     assert_eq!(states.len(), 4);
     assert_eq!(states[0], Some(LineState::Premise));
     assert_eq!(states[1], Some(LineState::Proven));
-    assert_eq!(states[2], Some(LineState::Wrong { counterexample: Rational::from_int(1) }));
+    assert_eq!(states[2], Some(LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(1)) }));
     assert!(matches!(states[3], Some(LineState::Unsupported(_))));
     // What drawing gets is the same recomputed state.
     let runs = smartnotes::words::runs(&app.scene.text, &text, size, &look, ticks, w, false);
@@ -540,7 +540,30 @@ fn typed_radical_and_exponential_lines_are_checked() {
     assert_eq!(states[0], Some(LineState::Premise));
     assert_eq!(states[1], Some(LineState::Proven));
     assert_eq!(states[2], Some(LineState::Proven));
-    assert_eq!(states[3], Some(LineState::Wrong { counterexample: Rational::from_int(3) }));
+    assert_eq!(states[3], Some(LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(3)) }));
+}
+
+#[test]
+fn typed_linear_systems_are_checked_as_solution_sets() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("x+y=3 and x-y=1\nx=2 and y=1\nx=2 and y=2");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert_eq!(states[0], Some(LineState::Premise));
+    assert_eq!(states[1], Some(LineState::Proven));
+    assert_eq!(
+        states[2],
+        Some(LineState::Wrong {
+            counterexample: Counterexample::point(vec![
+                ('x', Rational::from_int(2)),
+                ('y', Rational::from_int(1)),
+            ]),
+        })
+    );
 }
 
 #[test]
@@ -556,7 +579,7 @@ fn typed_inequalities_are_checked_at_exact_boundaries() {
     assert_eq!(states[0], Some(LineState::Premise));
     assert_eq!(states[1], Some(LineState::Proven));
     assert_eq!(states[2], Some(LineState::Proven));
-    assert_eq!(states[3], Some(LineState::Wrong { counterexample: Rational::from_int(2) }));
+    assert_eq!(states[3], Some(LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(2)) }));
 }
 
 #[test]
@@ -2089,6 +2112,32 @@ fn a_wrong_live_step_explains_its_exact_witness() {
     assert_eq!(d.app.live_tip_answer(), Some("x=4"));
     assert_eq!(d.ink(), ink, "feedback never changes ink");
     assert_eq!(d.app.note().unwrap().state(0), State::Wrong);
+    assert!(!d.app.note().unwrap().solved(0), "feedback never closes the box");
+}
+
+#[test]
+fn a_wrong_live_system_explains_its_exact_point() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    draw_line(&mut d, 380.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[
+            Read::sure("x+y=3 and x-y=1"),
+            Read::sure("x=2 and y=1"),
+            Read::sure("x=2 and y=2"),
+            Read::sure("x+y=3"),
+        ],
+    );
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
+    tap_live_line(&mut d, 0, 2);
+    let tip = d.app.shown_live_tip().unwrap();
+    assert!(tip.contains("x = 2, y = 1"), "the exact point witness is shown: {tip}");
     assert!(!d.app.note().unwrap().solved(0), "feedback never closes the box");
 }
 

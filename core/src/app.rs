@@ -2563,12 +2563,19 @@ impl App {
             };
             return (text.into(), None);
         };
-        let witness = |c: crate::math::Rational| {
+        let number = |c: crate::math::Rational| {
             if c.denom() == 1 {
                 c.numer().to_string()
             } else {
                 format!("{}/{}", c.numer(), c.denom())
             }
+        };
+        let witness = |c: &crate::math::Counterexample| {
+            c.values()
+                .iter()
+                .map(|(name, value)| format!("{name} = {}", number(*value)))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         match state {
             LineState::Premise => ("Grey context: this is the starting line.".into(), None),
@@ -2583,7 +2590,7 @@ impl App {
                 (text.into(), None)
             }
             LineState::Wrong { counterexample } => {
-                let base = format!("Not the same solutions: x = {}.", witness(counterexample));
+                let base = format!("Not the same solutions: {}.", witness(&counterexample));
                 let states = n.line_states.get(&q);
                 let texts = n.line_texts.get(&q);
                 let previous = (0..l)
@@ -2604,7 +2611,7 @@ impl App {
                 }
             }
             LineState::Carried { root, counterexample } => {
-                (format!("Follows the error on step {}: x = {}.", root + 1, witness(counterexample)), None)
+                (format!("Follows the error on step {}: {}.", root + 1, witness(&counterexample)), None)
             }
         }
     }
