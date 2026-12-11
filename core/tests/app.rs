@@ -528,6 +528,22 @@ fn typed_derivations_are_checked_after_a_restart() {
 }
 
 #[test]
+fn typed_inequalities_are_checked_at_exact_boundaries() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2x+3<7\n2x<4\nx<2\nx<3");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert_eq!(states[0], Some(LineState::Premise));
+    assert_eq!(states[1], Some(LineState::Proven));
+    assert_eq!(states[2], Some(LineState::Proven));
+    assert_eq!(states[3], Some(LineState::Wrong { counterexample: Rational::from_int(2) }));
+}
+
+#[test]
 fn a_finger_can_type_and_move_things() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
