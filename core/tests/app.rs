@@ -1711,6 +1711,15 @@ fn draw_line(d: &mut Desk, page_y: f32) {
     d.wait(0.3);
 }
 
+fn tap_live_line(d: &mut Desk, q: usize, l: usize) {
+    let line = d.app.note().unwrap().lines(q)[l];
+    let c = d.app.scene.camera;
+    d.tap(
+        c.x + c.zoom * (line.left + line.right) / 2.0,
+        c.y + c.zoom * (line.top + line.bottom) / 2.0,
+    );
+}
+
 #[test]
 fn a_pen_pause_checks_a_wrong_live_step() {
     use smartnotes::reader::{Fixture, Read};
@@ -1728,6 +1737,7 @@ fn a_pen_pause_checks_a_wrong_live_step() {
     assert_eq!(lines[1].state, State::Right);
     assert_eq!(lines[2].state, State::Wrong);
     assert_eq!(lines[3].state, State::Right, "a recovered line is not carried by the wrong one");
+    assert_eq!(d.app.live_mark(0, 3), Some(LiveMark::Check));
     assert!(matches!(n.line_states[&0][2], LineState::Wrong { .. }), "the exact witness stays with the line");
     assert!(matches!(n.line_states[&0][3], LineState::Recovered));
     assert_eq!(n.state(0), State::Wrong);
@@ -1772,6 +1782,107 @@ fn a_live_uncertain_step_breaks_the_chain_in_grey() {
     let n = d.app.note().unwrap().clone();
     assert!(n.line_states[&0].iter().all(|s| matches!(s, LineState::Premise | LineState::Unsupported(_))));
     assert!(n.lines(0).iter().all(|l| l.state == State::Unread), "uncertain ink is grey, never red or green");
+}
+
+#[test]
+fn a_wrong_live_step_explains_its_exact_witness() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")]);
+    assert!(d.app.read_due(&mut reader));
+    let ink = d.ink();
+    assert_eq!(d.app.live_mark(0, 0), None);
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
+    assert!(d.app.place(Hit::LiveStep(0, 2)).is_some(), "the live row is tappable");
+    tap_live_line(&mut d, 0, 2);
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"), "the exact witness is shown");
+    assert!(d.app.shown_live_tip().unwrap().contains("Check this number."), "the proven repair is offered");
+    assert_eq!(d.app.live_tip_answer(), Some("x=4"));
+    assert_eq!(d.ink(), ink, "feedback never changes ink");
+    assert_eq!(d.app.note().unwrap().state(0), State::Wrong);
+    assert!(!d.app.note().unwrap().solved(0), "feedback never closes the box");
+}
+
+#[test]
+fn a_carried_live_step_points_back_to_its_root() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    draw_line(&mut d, 380.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5"), Read::sure("2x=10")]);
+    assert!(d.app.read_due(&mut reader));
+    let n = d.app.note().unwrap().clone();
+    assert!(matches!(n.line_states[&0][3], LineState::Carried { root: 2, .. }));
+    assert_eq!(d.app.live_mark(0, 3), Some(LiveMark::Link));
+    tap_live_line(&mut d, 0, 3);
+    assert!(d.app.shown_live_tip().unwrap().contains("step 3"), "the root mistake is named");
+    assert_eq!(d.app.note().unwrap().state(0), State::Wrong);
+    assert!(!d.app.note().unwrap().solved(0));
+}
+
+#[test]
+fn a_live_unsupported_line_explains_why_it_is_grey() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("sin(x)=0")]);
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Question));
+    tap_live_line(&mut d, 0, 2);
+    assert!(d.app.shown_live_tip().unwrap().contains("outside the checker"));
+    assert_eq!(d.app.note().unwrap().lines(0)[2].state, State::Unread);
+}
+
+#[test]
+fn a_live_unsure_line_explains_why_it_is_grey() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::unsure(), Read::sure("x=5")]);
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Question));
+    tap_live_line(&mut d, 0, 1);
+    assert!(d.app.shown_live_tip().unwrap().contains("could not be read"));
+    assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
+}
+
+#[test]
+fn a_live_line_without_a_reader_stays_grey_and_says_so() {
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    assert_eq!(d.app.live_mark(0, 2), None);
+    tap_live_line(&mut d, 0, 2);
+    assert!(d.app.shown_live_tip().unwrap().contains("unavailable"));
+    assert_eq!(d.app.note().unwrap().lines(0)[2].state, State::Unread);
+    assert_eq!(d.app.note().unwrap().line_states.get(&0), None);
+}
+
+#[test]
+fn read_mode_closes_live_feedback_without_erasing_the_verdict() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")]);
+    assert!(d.app.read_due(&mut reader));
+    tap_live_line(&mut d, 0, 2);
+    assert!(d.app.shown_live_tip().is_some());
+    d.press(Hit::ReadMode);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_live_tip(), None);
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
+    assert_eq!(d.app.note().unwrap().state(0), State::Wrong);
+    d.press(Hit::ReadMode);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_live_tip(), None);
+    tap_live_line(&mut d, 0, 2);
+    assert!(d.app.shown_live_tip().is_some(), "a fresh tap still asks for feedback");
 }
 
 #[test]

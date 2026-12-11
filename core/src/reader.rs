@@ -116,6 +116,14 @@ pub struct Stats {
     pub proofs: usize,
 }
 
+/// The checker states and the confident transcript lines they came from.
+/// Transcripts stay with the open note for feedback and are never saved.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub states: Vec<LineState>,
+    pub texts: Vec<String>,
+}
+
 /// Bounded in-memory results. Keys cover the exact ink, question, reader and
 /// checker versions, so a changed line can never reuse an old mark.
 pub struct Cache {
@@ -153,16 +161,20 @@ impl Cache {
     }
 
     pub fn read_question(&mut self, note: &Note, q: usize, reader: &mut dyn LineReader) -> Vec<LineState> {
+        self.read_question_with_text(note, q, reader).states
+    }
+
+    pub fn read_question_with_text(&mut self, note: &Note, q: usize, reader: &mut dyn LineReader) -> Outcome {
         let (strokes, groups) = question_lines(note, q);
         if groups.is_empty() {
-            return Vec::new();
+            return Outcome::default();
         }
         let inputs: Vec<Result<Input, crate::line_input::Error>> =
             groups.iter().map(|g| build(&strokes, g)).collect();
         let version = reader.version();
         let proof_key = proof_key(note.id, q, &groups, &inputs, version);
         let (mut reads, mut proofs) = (0, 0);
-        let states = {
+        let (states, texts) = {
             let entry = self.entry((note.id, q));
             entry.ready(version);
             let mut texts = Vec::new();
@@ -180,7 +192,7 @@ impl Cache {
                 texts.push(text.to_string());
             }
             if let Some(states) = entry.proofs.get(&proof_key) {
-                states.clone()
+                (states.clone(), texts)
             } else {
                 proofs += 1;
                 let mut states = if texts.is_empty() {
@@ -196,12 +208,12 @@ impl Cache {
                     }
                 }
                 entry.remember(proof_key, &states);
-                states
+                (states, texts)
             }
         };
         self.stats.reads += reads;
         self.stats.proofs += proofs;
-        states
+        Outcome { states, texts }
     }
 
     fn entry(&mut self, key: (Id, usize)) -> &mut Entry {

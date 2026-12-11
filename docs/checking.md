@@ -78,6 +78,14 @@ A reply for different ink is dropped. No reader means no handwriting marks, and
 typed text, pictures and worksheet print never enter the reader. A live
 transcript can mark lines but does not close a question as solved.
 
+A small shape beside each live line tells proven, wrong, carried and unsure
+apart without relying on colour. Tapping a line opens a read-only card: a wrong
+line shows its exact counterexample and, when the checker proves one, the same
+bounded repair a typed hint would offer; a carried line names its root, and a
+grey line says whether the reader is missing, the ink unreadable or the math
+unsupported. The card never edits ink, changes a verdict or closes the box, and
+it closes when the line is checked again or the note is left.
+
 ## Hints
 
 A hint is generated only after the checker has already proved a line wrong.
