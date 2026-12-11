@@ -80,6 +80,15 @@ pub enum DerivativeEvidence {
     /// A special trigonometric angle where the written side is undefined but
     /// the original function is differentiable.
     TrigDomain { at: TrigAngle },
+    /// A special trigonometric angle where a mixed rational-and-trigonometric
+    /// derivative and the written side have different exact values. The values
+    /// are canonical strings in the angle's own variable, such as `-4/π^2`;
+    /// they are exact forms, never decimals.
+    MixedTrigValue {
+        at: TrigAngle,
+        actual: String,
+        claimed: String,
+    },
     /// The exact symbolic derivative and the written side are different
     /// expressions. This is used only when both sides are fully normalized
     /// bounded forms with no variable or opaque logarithm, so a structural
@@ -105,6 +114,8 @@ impl DerivativeCheck {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrigProof {
     Value(Algebraic),
+    /// An exact angle, as produced by an inverse trigonometric value.
+    Angle(TrigAngle),
     Identity { exclusions: bool },
 }
 
@@ -127,6 +138,11 @@ pub enum TrigEvidence {
         at: TrigAngle,
         left: Option<Algebraic>,
         right: Option<Algebraic>,
+    },
+    /// An inverse trigonometric value is a different exact angle.
+    Angle {
+        actual: TrigAngle,
+        claimed: TrigAngle,
     },
     /// A bounded trig equation's exact solution set differs. At least one
     /// special angle is missing from the claim or present when it should not

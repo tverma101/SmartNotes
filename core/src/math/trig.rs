@@ -1,7 +1,10 @@
 use super::*;
 
 pub(super) fn has_trig_word(text: &str) -> bool {
-    ["sin", "cos", "tan", "sec", "csc", "cot"]
+    [
+        "sin", "cos", "tan", "sec", "csc", "cot", "asin", "acos", "atan", "arcsin", "arccos",
+        "arctan",
+    ]
         .iter()
         .any(|name| {
             text.match_indices(name).any(|(at, _)| {
@@ -481,9 +484,15 @@ pub(super) fn trig_cos(arg: &Expr) -> Result<TrigPoly, StepError> {
 pub(super) fn trig_rational(expr: &Expr) -> Result<RationalTrig, StepError> {
     match expr {
         Expr::Number(value) => Ok(RationalTrig::constant(Algebraic::from_rat(*value))),
-        Expr::X | Expr::Pi | Expr::E | Expr::Angle(_, _) | Expr::Exp(_, _) | Expr::Log { .. } => {
-            Err(StepError::UnsupportedTrig)
-        }
+        Expr::X
+        | Expr::Pi
+        | Expr::E
+        | Expr::Angle(_, _)
+        | Expr::Exp(_, _)
+        | Expr::Log { .. }
+        | Expr::Asin(_)
+        | Expr::Acos(_)
+        | Expr::Atan(_) => Err(StepError::UnsupportedTrig),
         Expr::Neg(inner) => Ok(RationalTrig {
             numerator: TrigPoly::zero().sub(&trig_rational(inner)?.numerator)?,
             denominator: trig_rational(inner)?.denominator,
@@ -576,9 +585,15 @@ pub(super) fn trig_form(expr: &Expr) -> Result<TrigForm, StepError> {
             poles: Vec::new(),
             zeros: Vec::new(),
         }),
-        Expr::X | Expr::Pi | Expr::E | Expr::Angle(_, _) | Expr::Exp(_, _) | Expr::Log { .. } => {
-            Err(StepError::UnsupportedTrig)
-        }
+        Expr::X
+        | Expr::Pi
+        | Expr::E
+        | Expr::Angle(_, _)
+        | Expr::Exp(_, _)
+        | Expr::Log { .. }
+        | Expr::Asin(_)
+        | Expr::Acos(_)
+        | Expr::Atan(_) => Err(StepError::UnsupportedTrig),
         Expr::Neg(inner) => {
             let form = trig_form(inner)?;
             Ok(TrigForm {
@@ -830,6 +845,102 @@ pub(super) fn has_decimal(text: &str) -> bool {
         .any(|w| w[0].is_ascii_digit() && w[1] == '.' && w[2].is_ascii_digit())
 }
 
+/// One exact constant value: an algebraic number, or an angle. Inverse
+/// trigonometric values are angles, so a claim such as `asin(1/2) = pi/6`
+/// compares two angles and never pretends an angle is an algebraic number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConstValue {
+    Num(Algebraic),
+    Angle(TrigAngle),
+}
+
+/// The exact constant value of an expression, when the bounded forms can
+/// prove one. An inverse trigonometric form counts only at an exactly
+/// special principal angle; every other inverse value is None and the claim
+/// stays grey.
+fn const_value(expr: &Expr) -> Option<ConstValue> {
+    if let Ok(value) = eval_constant(expr) {
+        return Some(ConstValue::Num(value));
+    }
+    match expr {
+        Expr::Asin(arg) => {
+            inverse_angle_value(InvKind::Asin, eval_constant(arg).ok()?).map(ConstValue::Angle)
+        }
+        Expr::Acos(arg) => {
+            inverse_angle_value(InvKind::Acos, eval_constant(arg).ok()?).map(ConstValue::Angle)
+        }
+        Expr::Atan(arg) => {
+            inverse_angle_value(InvKind::Atan, eval_constant(arg).ok()?).map(ConstValue::Angle)
+        }
+        Expr::Neg(inner) => match const_value(inner)? {
+            ConstValue::Num(value) => value.neg().map(ConstValue::Num),
+            ConstValue::Angle(angle) => Some(ConstValue::Angle(TrigAngle {
+                turns: angle.turns.negated()?,
+                unit: angle.unit,
+            })),
+        },
+        Expr::Add(a, b) => angle_sum(const_value(a)?, const_value(b)?, false),
+        Expr::Sub(a, b) => angle_sum(const_value(a)?, const_value(b)?, true),
+        Expr::Mul(a, b) => angle_scale(const_value(a)?, const_value(b)?),
+        Expr::Div(a, b) => angle_quotient(const_value(a)?, const_value(b)?),
+        Expr::Pow(base, 1) => const_value(base),
+        _ => const_angle(expr).ok().map(ConstValue::Angle),
+    }
+}
+
+fn angle_sum(left: ConstValue, right: ConstValue, subtract: bool) -> Option<ConstValue> {
+    let (ConstValue::Angle(left), ConstValue::Angle(right)) = (left, right) else {
+        return None;
+    };
+    let turns = if subtract {
+        left.turns.minus(right.turns)?
+    } else {
+        left.turns.plus(right.turns)?
+    };
+    Some(ConstValue::Angle(TrigAngle {
+        turns,
+        unit: left.unit,
+    }))
+}
+
+fn angle_scale(left: ConstValue, right: ConstValue) -> Option<ConstValue> {
+    let scaled = |angle: TrigAngle, factor: Algebraic| {
+        let factor = factor.rational()?;
+        Some(ConstValue::Angle(TrigAngle {
+            turns: angle.turns.times(factor)?,
+            unit: angle.unit,
+        }))
+    };
+    match (left, right) {
+        (ConstValue::Angle(angle), ConstValue::Num(factor)) => scaled(angle, factor),
+        (ConstValue::Num(factor), ConstValue::Angle(angle)) => scaled(angle, factor),
+        _ => None,
+    }
+}
+
+fn angle_quotient(left: ConstValue, right: ConstValue) -> Option<ConstValue> {
+    let (ConstValue::Angle(angle), ConstValue::Num(factor)) = (left, right) else {
+        return None;
+    };
+    Some(ConstValue::Angle(TrigAngle {
+        turns: angle.turns.over(factor.rational()?)?,
+        unit: angle.unit,
+    }))
+}
+
+/// The angle a constant side denotes, when it denotes one at all. A bare
+/// numeric zero is the zero angle; any other number is not an angle.
+fn angle_of(value: Option<ConstValue>) -> Option<TrigAngle> {
+    match value {
+        Some(ConstValue::Angle(angle)) => Some(angle),
+        Some(ConstValue::Num(value)) if value.is_zero() => Some(TrigAngle {
+            turns: Rational::ZERO,
+            unit: AngleUnit::Radians,
+        }),
+        _ => None,
+    }
+}
+
 /// Checks one trig value or identity claim. A variable equality is treated as
 /// an identity claim only when both sides carry trig structure, or one side is
 /// a constant and the other has at least two trig terms. That leaves a single
@@ -844,6 +955,22 @@ pub fn trig_claim(input: &str) -> Result<TrigCheck, StepError> {
         return Err(StepError::UnsupportedTrig);
     }
     if !left.names_x() && !right.names_x() {
+        let left_value = const_value(&left);
+        let right_value = const_value(&right);
+        let angle_claim = matches!(left_value, Some(ConstValue::Angle(_)))
+            || matches!(right_value, Some(ConstValue::Angle(_)));
+        if angle_claim {
+            let (Some(actual), Some(claimed)) = (angle_of(left_value), angle_of(right_value))
+            else {
+                return Err(StepError::UnsupportedTrig);
+            };
+            if actual.turns == claimed.turns {
+                return Ok(TrigCheck::Right(TrigProof::Angle(actual)));
+            }
+            return Ok(TrigCheck::Wrong {
+                evidence: TrigEvidence::Angle { actual, claimed },
+            });
+        }
         let actual = eval_constant(&left)?;
         let claimed = eval_constant(&right)?;
         if actual == claimed {

@@ -818,6 +818,52 @@ fn wrong_trig_derivatives_report_exact_angle_evidence() {
 }
 
 #[test]
+fn typed_inverse_and_mixed_trig_claims_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "asin(1/2) = pi/6\n\
+         d/dx (x*sin(x)) = sin(x) + x*cos(x)\n\
+         d/dx (atan(x)) = 1/(1+x^2)\n\
+         int sin(x)^2 dx = x/2 - sin(2x)/4\n\
+         d/dx (sin(x)/x) = cos(x)/x\n\
+         asin(1/2) = pi/3",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert!(
+        matches!(states[0], Some(LineState::Trig { .. })),
+        "an inverse special value is green: {states:?}"
+    );
+    assert!(
+        matches!(states[1], Some(LineState::Derivative { domain: DerivativeDomain::AllReals })),
+        "a mixed product derivative is green: {states:?}"
+    );
+    assert!(
+        matches!(states[2], Some(LineState::Derivative { domain: DerivativeDomain::AllReals })),
+        "an inverse derivative is green: {states:?}"
+    );
+    assert!(
+        matches!(
+            states[3],
+            Some(LineState::Integral { family: false, .. })
+        ),
+        "a trig antiderivative is green: {states:?}"
+    );
+    assert!(
+        matches!(states[4], Some(LineState::Wrong { .. })),
+        "a wrong mixed derivative twin is red: {states:?}"
+    );
+    assert!(
+        matches!(states[5], Some(LineState::Wrong { .. })),
+        "a wrong inverse angle is red: {states:?}"
+    );
+}
+
+#[test]
 fn typed_bounded_trig_solution_sets_are_checked_exactly() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
@@ -4081,7 +4127,7 @@ fn an_ambiguous_latex_fraction_stays_grey() {
     use smartnotes::reader::{Cache, TextFormat};
 
     let n = three_line_note();
-    for line in ["\\frac12 x=3", "\\frac{1}{2", "\\alpha=1"] {
+    for line in ["\\frac12 x=3", "\\frac{1}{2", "\\sin x^2=1"] {
         let mut reader = format_reader(TextFormat::Latex, &[line, "x=6", "x=7"]);
         let outcome = Cache::new().read_question_with_text(&n, 0, &mut reader);
         assert_eq!(outcome.states[0], LineState::Unsupported(smartnotes::math::StepError::Unreadable), "{line}");

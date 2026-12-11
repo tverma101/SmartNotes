@@ -206,6 +206,12 @@ pub enum Expr {
     Sec(Box<Expr>),
     Csc(Box<Expr>),
     Cot(Box<Expr>),
+    /// The principal arcsine of the argument.
+    Asin(Box<Expr>),
+    /// The principal arccosine of the argument.
+    Acos(Box<Expr>),
+    /// The principal arctangent of the argument.
+    Atan(Box<Expr>),
     /// The constant pi. It is exact only inside a supported trig angle.
     Pi,
     /// Euler's number. It is not a rational, so it is exact only as an
@@ -238,6 +244,9 @@ impl Expr {
             | Expr::Sec(_)
             | Expr::Csc(_)
             | Expr::Cot(_)
+            | Expr::Asin(_)
+            | Expr::Acos(_)
+            | Expr::Atan(_)
             | Expr::Pi
             | Expr::E
             | Expr::Angle(_, _) => None,
@@ -256,6 +265,9 @@ impl Expr {
             | Expr::Sec(a)
             | Expr::Csc(a)
             | Expr::Cot(a)
+            | Expr::Asin(a)
+            | Expr::Acos(a)
+            | Expr::Atan(a)
             | Expr::Angle(a, _) => a.contains_sqrt(),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
@@ -278,6 +290,9 @@ impl Expr {
             | Expr::Sec(a)
             | Expr::Csc(a)
             | Expr::Cot(a)
+            | Expr::Asin(a)
+            | Expr::Acos(a)
+            | Expr::Atan(a)
             | Expr::Angle(a, _) => a.contains_written_exponent(),
             Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
                 a.contains_written_exponent() || b.contains_written_exponent()
@@ -300,6 +315,9 @@ impl Expr {
             | Expr::Sec(a)
             | Expr::Csc(a)
             | Expr::Cot(a)
+            | Expr::Asin(a)
+            | Expr::Acos(a)
+            | Expr::Atan(a)
             | Expr::Angle(a, _) => a.contains_log(),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
@@ -316,7 +334,10 @@ impl Expr {
             | Expr::Tan(_)
             | Expr::Sec(_)
             | Expr::Csc(_)
-            | Expr::Cot(_) => true,
+            | Expr::Cot(_)
+            | Expr::Asin(_)
+            | Expr::Acos(_)
+            | Expr::Atan(_) => true,
             Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
             Expr::Neg(a) | Expr::Pow(a, _) | Expr::Sqrt(a) | Expr::Angle(a, _) => a.contains_trig(),
             Expr::Add(a, b)
@@ -341,6 +362,9 @@ impl Expr {
             | Expr::Sec(a)
             | Expr::Csc(a)
             | Expr::Cot(a)
+            | Expr::Asin(a)
+            | Expr::Acos(a)
+            | Expr::Atan(a)
             | Expr::Angle(a, _) => a.has_pi(),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
@@ -364,6 +388,9 @@ impl Expr {
             | Expr::Sec(a)
             | Expr::Csc(a)
             | Expr::Cot(a)
+            | Expr::Asin(a)
+            | Expr::Acos(a)
+            | Expr::Atan(a)
             | Expr::Angle(a, _) => a.contains_e(),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
@@ -401,6 +428,9 @@ impl Expr {
             | Expr::Sec(a)
             | Expr::Csc(a)
             | Expr::Cot(a)
+            | Expr::Asin(a)
+            | Expr::Acos(a)
+            | Expr::Atan(a)
             | Expr::Angle(a, _) => a.names_x(),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
@@ -421,6 +451,10 @@ impl Expr {
                 a.has_hidden_domain()
             }
             Expr::Tan(_) | Expr::Sec(_) | Expr::Csc(_) | Expr::Cot(_) => true,
+            // Arcsine and arccosine restrict their argument to [-1, 1]; the
+            // special solver does not model that interval.
+            Expr::Asin(_) | Expr::Acos(_) => true,
+            Expr::Atan(a) => a.has_hidden_domain(),
             Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Exp(a, b) => {
                 a.has_hidden_domain() || b.has_hidden_domain()
             }
@@ -968,6 +1002,115 @@ pub(super) fn cot_value(turns: Rational) -> Result<Algebraic, StepError> {
     cos.div(sin).ok_or(StepError::Overflow)
 }
 
+/// Which inverse trigonometric function an atom or value belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InvKind {
+    Asin,
+    Acos,
+    Atan,
+}
+
+/// The principal exact angle whose sine, cosine or tangent is `value`, when
+/// that angle is one of the special angles this checker represents. The
+/// candidates are the multiples of a twelfth of a turn inside the principal
+/// range, compared exactly in `Q(√2, √3)`. Every other value, including an
+/// out-of-domain one, is None: the caller stays grey rather than guessing.
+pub(super) fn inverse_angle_value(kind: InvKind, value: Algebraic) -> Option<TrigAngle> {
+    // Turns are counted in half-turns (`π` is 1), so twelfths below are
+    // twelfths of `π`: the grid hits every multiple of `π/6` and `π/4`, and
+    // `special_sin_cos` refuses the in-between steps.
+    let range: &[i32] = match kind {
+        InvKind::Asin => &[-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6],
+        InvKind::Acos => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        InvKind::Atan => &[-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5],
+    };
+    for twelfths in range {
+        let turns = Rational::new(i128::from(*twelfths), 12)?;
+        let Some((sin, cos)) = special_sin_cos(turns) else {
+            continue;
+        };
+        let hit = match kind {
+            InvKind::Asin => sin == value,
+            InvKind::Acos => cos == value,
+            InvKind::Atan => !cos.is_zero() && sin.div(cos) == Some(value),
+        };
+        if hit {
+            return Some(TrigAngle {
+                turns,
+                unit: AngleUnit::Radians,
+            });
+        }
+    }
+    None
+}
+
+/// Whether a derivative claim mixes a bare `x` or a variable square root
+/// with trigonometric or inverse-trigonometric forms. Those claims belong
+/// to the mixed calculus lane; a pure trigonometric claim, whose `x` occurs
+/// only inside trigonometric arguments, stays in the existing trig lane, and
+/// a plain rational claim stays in the rational lane.
+pub(super) fn needs_mixed_calculus(expr: &Expr) -> bool {
+    fn outside(expr: &Expr) -> bool {
+        match expr {
+            Expr::X | Expr::Asin(_) | Expr::Acos(_) | Expr::Atan(_) => true,
+            Expr::Number(_) | Expr::Pi | Expr::E => false,
+            Expr::Sqrt(arg) => arg.names_x() || outside(arg),
+            Expr::Sin(arg)
+            | Expr::Cos(arg)
+            | Expr::Tan(arg)
+            | Expr::Sec(arg)
+            | Expr::Csc(arg)
+            | Expr::Cot(arg)
+            | Expr::Angle(arg, _) => inside(arg),
+            Expr::Neg(arg) | Expr::Pow(arg, _) => outside(arg),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b)
+            | Expr::Exp(a, b) => outside(a) || outside(b),
+            Expr::Log { base, arg } => outside(base) || outside(arg),
+        }
+    }
+
+    fn inside(expr: &Expr) -> bool {
+        match expr {
+            Expr::Asin(_) | Expr::Acos(_) | Expr::Atan(_) => true,
+            Expr::Number(_) | Expr::Pi | Expr::E | Expr::X => false,
+            Expr::Sqrt(arg) => arg.names_x() || inside(arg),
+            Expr::Sin(arg)
+            | Expr::Cos(arg)
+            | Expr::Tan(arg)
+            | Expr::Sec(arg)
+            | Expr::Csc(arg)
+            | Expr::Cot(arg)
+            | Expr::Angle(arg, _) => inside(arg),
+            Expr::Neg(arg) | Expr::Pow(arg, _) => inside(arg),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b)
+            | Expr::Exp(a, b) => inside(a) || inside(b),
+            Expr::Log { base, arg } => inside(base) || inside(arg),
+        }
+    }
+
+    fn has_mixed_atom(expr: &Expr) -> bool {
+        match expr {
+            Expr::Sin(_)
+            | Expr::Cos(_)
+            | Expr::Tan(_)
+            | Expr::Sec(_)
+            | Expr::Csc(_)
+            | Expr::Cot(_)
+            | Expr::Asin(_)
+            | Expr::Acos(_)
+            | Expr::Atan(_) => true,
+            Expr::Sqrt(arg) => arg.names_x() || has_mixed_atom(arg),
+            Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
+            Expr::Neg(arg) | Expr::Pow(arg, _) | Expr::Angle(arg, _) => has_mixed_atom(arg),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b)
+            | Expr::Exp(a, b) => has_mixed_atom(a) || has_mixed_atom(b),
+            Expr::Log { base, arg } => has_mixed_atom(base) || has_mixed_atom(arg),
+        }
+    }
+
+    outside(expr) && has_mixed_atom(expr)
+}
+
 /// The exact value of a constant expression, including trig values at special
 /// angles. `pi` is only accepted inside a trig angle; a bare `pi` has no place
 /// in an exact rational value.
@@ -1005,6 +1148,7 @@ pub(super) fn eval_constant(expr: &Expr) -> Result<Algebraic, StepError> {
         Expr::Sec(arg) => sec_value(const_angle(arg)?.turns),
         Expr::Csc(arg) => csc_value(const_angle(arg)?.turns),
         Expr::Cot(arg) => cot_value(const_angle(arg)?.turns),
+        Expr::Asin(_) | Expr::Acos(_) | Expr::Atan(_) => Err(StepError::UnsupportedTrig),
         Expr::X | Expr::Exp(_, _) | Expr::Log { .. } | Expr::Pi | Expr::E | Expr::Angle(_, _) => {
             Err(StepError::UnsupportedTrig)
         }
