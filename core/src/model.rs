@@ -369,6 +369,7 @@ impl Note {
                         | LineState::Derivative { .. }
                         | LineState::Trig { .. }
                         | LineState::Unit
+                        | LineState::Application
                         | LineState::Given => State::Right,
                         LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
                         LineState::Premise | LineState::Unsupported(_) => State::Unread,

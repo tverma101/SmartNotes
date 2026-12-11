@@ -1292,6 +1292,215 @@ fn derivative_claims_do_not_share_a_lane_with_algebra_or_limits() {
     );
 }
 
+#[test]
+fn tangent_lines_are_verified_against_the_exact_derivative() {
+    for line in [
+        "tangent of x^2 at x = 3 is y = 6x - 9",
+        "tangent of 1/x at x = 2 is y = -x/4 + 1",
+        "tangent of x^2 at x = 0 is y = 0",
+        "tangent to x^3 - x at x = 1 is y = 2x - 2",
+        "tangent of (x^2+1)/(x-1) at x = 2 is y = -x + 7",
+    ] {
+        assert_eq!(
+            application_claim(line),
+            Ok(ApplicationCheck::Right),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        application_claim("tangent of x^2 at x = 3 is y = 6x - 8"),
+        Ok(ApplicationCheck::Wrong {
+            evidence: ApplicationEvidence::Tangent {
+                at: Rational::from_int(3),
+                slope: Rational::from_int(6),
+                intercept: Rational::from_int(-9),
+            }
+        })
+    );
+    // A zero slope is a horizontal tangent, not a failure.
+    assert_eq!(
+        application_claim("tangent of x^2 at x = 0 is y = x"),
+        Ok(ApplicationCheck::Wrong {
+            evidence: ApplicationEvidence::Tangent {
+                at: Rational::ZERO,
+                slope: Rational::ZERO,
+                intercept: Rational::ZERO,
+            }
+        })
+    );
+    // A non-linear claim and a body outside the exact forms stay grey.
+    assert_eq!(
+        application_claim("tangent of x^3 at x = 1 is y = 3x^2"),
+        Err(StepError::ApplicationForm)
+    );
+    assert_eq!(
+        application_claim("tangent of sin(x) at x = 0 is y = x"),
+        Err(StepError::UnsupportedApplication)
+    );
+    // A point outside the written domain has no tangent to check.
+    assert_eq!(
+        application_claim("tangent of 1/x at x = 0 is y = 1"),
+        Err(StepError::Undefined)
+    );
+}
+
+#[test]
+fn monotonic_intervals_are_checked_as_complete_exact_regions() {
+    for line in [
+        "x^2 - 4x + 3 decreases on x < 2",
+        "x^2 - 4x + 3 increases on x > 2",
+        "x^2 - 4x + 3 increases on x >= 2",
+        "1/x decreases on x < 0 or x > 0",
+        "x^3 increases on x < 0 or x > 0",
+        "x^3 + 3x increases on all real x",
+        "x^3 increases on all x",
+    ] {
+        assert_eq!(
+            application_claim(line),
+            Ok(ApplicationCheck::Right),
+            "{line}"
+        );
+    }
+    // A partial interval is a real miss, named at an exact point.
+    assert_eq!(
+        application_claim("x^2 - 4x + 3 increases on x > 3"),
+        Ok(ApplicationCheck::Wrong {
+            evidence: ApplicationEvidence::MonotonicMissing {
+                at: Rational::new(5, 2).unwrap(),
+                increases: true,
+            }
+        })
+    );
+    // An over-broad interval includes an exact point with the wrong sign.
+    assert_eq!(
+        application_claim("x^2 - 4x + 3 increases on x > 1"),
+        Ok(ApplicationCheck::Wrong {
+            evidence: ApplicationEvidence::MonotonicExtra {
+                at: Rational::new(3, 2).unwrap(),
+                increases: true,
+            }
+        })
+    );
+    // A single span across a domain hole would include the hole itself.
+    assert_eq!(
+        application_claim("1/x decreases on -1 < x < 1"),
+        Ok(ApplicationCheck::Wrong {
+            evidence: ApplicationEvidence::MonotonicExtra {
+                at: Rational::ZERO,
+                increases: false,
+            }
+        })
+    );
+    for line in [
+        "x^3 - 2x increases on x > 1",
+        "5 increases on x > 0",
+        "tan(x) increases on x > 0",
+    ] {
+        assert_eq!(
+            application_claim(line),
+            Err(StepError::UnsupportedApplication),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn local_extrema_need_a_critical_point_with_a_sign_change() {
+    for line in [
+        "x^2 - 4x + 3 has a minimum at x = 2",
+        "x^2 - 4x + 3 has a local minimum at x = 2",
+        "4x - x^2 has a maximum at x = 2",
+        "x^4 has a minimum at x = 0",
+    ] {
+        assert_eq!(
+            application_claim(line),
+            Ok(ApplicationCheck::Right),
+            "{line}"
+        );
+    }
+    // A zero derivative without a sign change is not an extremum.
+    assert_eq!(
+        application_claim("x^3 has a minimum at x = 0"),
+        Ok(ApplicationCheck::Wrong {
+            evidence: ApplicationEvidence::NoExtremum {
+                at: Rational::ZERO,
+            }
+        })
+    );
+    // A nonzero derivative cannot be a local extremum, even at a written point.
+    assert_eq!(
+        application_claim("x^2 has a minimum at x = 1"),
+        Ok(ApplicationCheck::Wrong {
+            evidence: ApplicationEvidence::NotCritical {
+                at: Rational::from_int(1),
+                slope: Rational::from_int(2),
+            }
+        })
+    );
+    // An undefined point is grey: there is no derivative to classify.
+    assert_eq!(
+        application_claim("1/x has a minimum at x = 0"),
+        Err(StepError::Undefined)
+    );
+}
+
+#[test]
+fn absolute_extrema_use_endpoints_and_every_exact_critical_point() {
+    for line in [
+        "x^2 - 4x + 3 on [0, 3] has minimum -1 at x = 2",
+        "x^2 - 4x + 3 on [0, 3] has maximum 3 at x = 0",
+        "1/x on [1, 2] has maximum 1 at x = 1",
+        "1/x on [1, 2] has minimum 1/2 at x = 2",
+        "x^2 on [-1, 1] has maximum 1 at x = -1",
+        "5 on [0, 1] has maximum 5 at x = 0",
+    ] {
+        assert_eq!(
+            application_claim(line),
+            Ok(ApplicationCheck::Right),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        application_claim("x^2 - 4x + 3 on [0, 2] has maximum 4 at x = 0"),
+        Ok(ApplicationCheck::Wrong {
+            evidence: ApplicationEvidence::ExtremumValue {
+                kind: ExtremumKind::Maximum,
+                value: Rational::from_int(3),
+            }
+        })
+    );
+    assert_eq!(
+        application_claim("x^2 - 4x + 3 on [0, 3] has minimum -1 at x = 1"),
+        Ok(ApplicationCheck::Wrong {
+            evidence: ApplicationEvidence::ExtremumPoint {
+                at: Rational::from_int(1),
+                value: Rational::ZERO,
+            }
+        })
+    );
+    assert_eq!(
+        application_claim("x^2 - 4x + 3 on [0, 2] has maximum 3 at x = 4"),
+        Ok(ApplicationCheck::Wrong {
+            evidence: ApplicationEvidence::ExtremumOutside {
+                at: Rational::from_int(4),
+            }
+        })
+    );
+    // A pole inside the interval, an irrational critical point, or a
+    // degenerate interval cannot be checked exactly.
+    for line in [
+        "1/x on [-1, 1] has maximum 1 at x = 1",
+        "x^3 - 2x on [-1, 1] has maximum 2 at x = -1",
+        "x^2 on [1, 1] has maximum 1 at x = 1",
+    ] {
+        assert_eq!(
+            application_claim(line),
+            Err(StepError::UnsupportedApplication),
+            "{line}"
+        );
+    }
+}
+
 fn right_value(line: &str) -> Algebraic {
     match trig_claim(line) {
         Ok(TrigCheck::Right(TrigProof::Value(value))) => value,

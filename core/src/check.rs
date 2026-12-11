@@ -6,10 +6,11 @@
 //! instead. Nothing here draws or writes a hint.
 
 use crate::math::{
-    check_step, derivative_claim, is_bounded_trig_equation, is_bounded_trig_solution,
-    is_derivative, is_limit, is_trig_claim, is_unit_claim, limit_claim, trig_claim, unit_claim,
-    Continuity, Counterexample, DerivativeCheck, DerivativeDomain, LimitValue, Step, StepError,
-    TrigCheck, TrigProof, UnitCheck,
+    application_claim, check_step, derivative_claim, is_application_claim,
+    is_bounded_trig_equation, is_bounded_trig_solution, is_derivative, is_limit, is_trig_claim,
+    is_unit_claim, limit_claim, trig_claim, unit_claim, ApplicationCheck, Continuity,
+    Counterexample, DerivativeCheck, DerivativeDomain, LimitValue, Step, StepError, TrigCheck,
+    TrigProof, UnitCheck,
 };
 
 /// One line's state in a derivation. Unsupported and carried lines never
@@ -38,6 +39,9 @@ pub enum LineState {
     /// A self-contained unit conversion or dimensional arithmetic claim was
     /// proven in exact base units.
     Unit,
+    /// A self-contained tangent, monotonic or extremum claim was proven
+    /// exactly on its stated function and interval.
+    Application,
     /// A claim that uses a function defined by `given` in this typed box was
     /// proven exactly. Givens never cross boxes.
     Given,
@@ -112,6 +116,20 @@ pub fn check(lines: &[&str]) -> Derivation {
                 }
                 Ok(DerivativeCheck::Wrong { evidence }) => states.push(LineState::Wrong {
                     counterexample: Counterexample::derivative(evidence),
+                }),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
+        // A tangent, monotonic or extremum claim is also self-contained. It is
+        // judged on its own and neither supplies nor breaks algebra context.
+        if is_application_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            match application_claim(line) {
+                Ok(ApplicationCheck::Right) => states.push(LineState::Application),
+                Ok(ApplicationCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                    counterexample: Counterexample::application(evidence),
                 }),
                 Err(error) => states.push(LineState::Unsupported(error)),
             }

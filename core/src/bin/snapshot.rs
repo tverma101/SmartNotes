@@ -713,6 +713,18 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("applications", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "tangent of x^2 at x = 3 is y = 6x - 8\n\
+             x^2 - 4x + 3 increases on x >= 2\n\
+             x^3 has a minimum at x = 0\n\
+             x^2 - 4x + 3 on [0, 2] has maximum 3 at x = 0"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("rename", 2.0, |a| {
             a.open(1);
             a.tap(Hit::Rename(1));

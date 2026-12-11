@@ -3,7 +3,7 @@ use super::*;
 /// Whether a typed paragraph is a complete relation that belongs in a
 /// derivation chain. A sum such as `12 × 4 =` has an empty side and is not.
 pub fn is_relation(input: &str) -> bool {
-    if is_limit(input) || is_derivative(input) {
+    if is_limit(input) || is_derivative(input) || is_application_claim(input) {
         return true;
     }
     if is_trig_claim(input) || is_unit_claim(input) {
@@ -44,6 +44,7 @@ pub fn is_identity(input: &str) -> bool {
 pub fn is_equation(input: &str) -> bool {
     if is_limit(input)
         || is_derivative(input)
+        || is_application_claim(input)
         || is_trig_claim(input)
         || is_unit_claim(input)
         || crate::system::shaped(input)
@@ -126,6 +127,20 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             Ok(DerivativeCheck::Right { .. }) => Step::Right,
             Ok(DerivativeCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::derivative(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A tangent, monotonic or extremum claim is self-contained: it asserts a
+    // verdict about one function, not a step from the previous line.
+    if is_application_claim(previous) || is_application_claim(current) {
+        if !is_application_claim(current) {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match application_claim(current) {
+            Ok(ApplicationCheck::Right) => Step::Right,
+            Ok(ApplicationCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::application(evidence),
             },
             Err(error) => Step::Unsupported(error),
         };

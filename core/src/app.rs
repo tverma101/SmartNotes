@@ -12,7 +12,8 @@ use crate::lock::Goal;
 use crate::settings::{Saved, MOST_PENS};
 use crate::check::LineState;
 use crate::math::{
-    Continuity, DerivativeDomain, DerivativeEvidence, LimitValue, TrigEvidence, TrigProof,
+    ApplicationEvidence, Continuity, DerivativeDomain, DerivativeEvidence, ExtremumKind, LimitValue,
+    TrigEvidence, TrigProof,
 };
 use crate::store::{self, Folder, Shelf, Sort, View};
 use crate::theme::*;
@@ -2735,6 +2736,32 @@ impl App {
                 format!("{}/{}", c.numer(), c.denom())
             }
         };
+        let application_line = |slope: crate::math::Rational, intercept: crate::math::Rational| {
+            let mut line = String::from("y = ");
+            if slope.is_zero() {
+                line.push_str(&number(intercept));
+                return line;
+            }
+            if slope == crate::math::Rational::ONE {
+                line.push('x');
+            } else if slope == crate::math::Rational::from_int(-1) {
+                line.push_str("-x");
+            } else {
+                line.push_str(&number(slope));
+                line.push('x');
+            }
+            if !intercept.is_zero() {
+                let negative = intercept.numer() < 0;
+                let magnitude = if negative {
+                    intercept.negated().unwrap_or(intercept)
+                } else {
+                    intercept
+                };
+                line.push_str(if negative { " - " } else { " + " });
+                line.push_str(&number(magnitude));
+            }
+            line
+        };
         let limit = |value: LimitValue| match value {
             LimitValue::Finite(value) => number(value),
             LimitValue::PositiveInfinity => "+∞".to_string(),
@@ -2819,6 +2846,55 @@ impl App {
                     _ => format!("the limit is {}, not {}", limit(actual), limit(claimed)),
                 };
             }
+            if let Some(evidence) = c.application_evidence() {
+                return match evidence {
+                    ApplicationEvidence::Tangent {
+                        at,
+                        slope,
+                        intercept,
+                    } => format!(
+                        "the tangent at x = {} is {}",
+                        number(*at),
+                        application_line(*slope, *intercept)
+                    ),
+                    ApplicationEvidence::MonotonicMissing { at, increases } => format!(
+                        "the function {} at x = {} too",
+                        if *increases { "increases" } else { "decreases" },
+                        number(*at)
+                    ),
+                    ApplicationEvidence::MonotonicExtra { at, increases } => format!(
+                        "the function does not {} at x = {}",
+                        if *increases { "increase" } else { "decrease" },
+                        number(*at)
+                    ),
+                    ApplicationEvidence::NotCritical { at, slope } => format!(
+                        "the derivative at x = {} is {}, not zero",
+                        number(*at),
+                        number(*slope)
+                    ),
+                    ApplicationEvidence::NoExtremum { at } => format!(
+                        "the derivative does not change sign at x = {}",
+                        number(*at)
+                    ),
+                    ApplicationEvidence::ExtremumValue { kind, value } => format!(
+                        "the {} is {}",
+                        match kind {
+                            ExtremumKind::Maximum => "maximum",
+                            ExtremumKind::Minimum => "minimum",
+                        },
+                        number(*value)
+                    ),
+                    ApplicationEvidence::ExtremumPoint { at, value } => format!(
+                        "the value at x = {} is {}",
+                        number(*at),
+                        number(*value)
+                    ),
+                    ApplicationEvidence::ExtremumOutside { at } => format!(
+                        "x = {} is outside the stated interval",
+                        number(*at)
+                    ),
+                };
+            }
             if let Some(evidence) = c.derivative_evidence() {
                 return match evidence {
                     DerivativeEvidence::Value { at, actual, claimed } => format!(
@@ -2891,6 +2967,7 @@ impl App {
                 ),
             },
             LineState::Unit => ("The unit conversion is exact.".into(), None),
+            LineState::Application => ("The calculus application is exact.".into(), None),
             LineState::Given => ("The given-dependent step is exact.".into(), None),
             LineState::Unsupported(e) => {
                 let text = match e {
@@ -2925,6 +3002,8 @@ impl App {
                     crate::math::StepError::UnsupportedGiven => "Grey: this given is outside the exact polynomial and rational forms.",
                     crate::math::StepError::AbsForm => "Grey: write an absolute value as |expression| with one relation.",
                     crate::math::StepError::UnsupportedAbs => "Grey: absolute values are checked for linear expressions with a constant bound.",
+                    crate::math::StepError::ApplicationForm => "Grey: write a tangent as `tangent of f at x = a is y = mx + b`, or an extremum claim with an explicit function and interval.",
+                    crate::math::StepError::UnsupportedApplication => "Grey: this application needs a polynomial or rational function with exact rational critical points and interval endpoints.",
                     crate::math::StepError::NoRationalBoundary => "Grey: a boundary is not rational, so no exact interval can be written.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
@@ -2936,6 +3015,7 @@ impl App {
                 let derivative_claim = counterexample.derivative_evidence().is_some();
                 let trig_claim = counterexample.trig_evidence().is_some();
                 let unit_claim = counterexample.unit_evidence().is_some();
+                let application_claim = counterexample.application_evidence().is_some();
                 let trig_identity = counterexample
                     .trig_evidence()
                     .is_some_and(TrigEvidence::is_identity);
@@ -2952,6 +3032,16 @@ impl App {
                     format!("Not the derivative: {}.", witness(&counterexample))
                 } else if unit_claim {
                     format!("Not a correct unit conversion: {}.", witness(&counterexample))
+                } else if application_claim {
+                    let prefix = match counterexample.application_evidence() {
+                        Some(ApplicationEvidence::Tangent { .. }) => "Not the tangent",
+                        Some(ApplicationEvidence::MonotonicMissing { .. })
+                        | Some(ApplicationEvidence::MonotonicExtra { .. }) => {
+                            "Not the monotonic interval"
+                        }
+                        _ => "Not the extremum",
+                    };
+                    format!("{prefix}: {}.", witness(&counterexample))
                 } else if trig_identity {
                     format!("Not identical: {}.", witness(&counterexample))
                 } else if trig_solutions {
@@ -2974,7 +3064,7 @@ impl App {
                     .and_then(|k| texts.and_then(|t| t.get(k)))
                     .map(String::as_str);
                 let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current.and_then(|c| repair.apply(c));
@@ -3094,6 +3184,7 @@ impl App {
             | LineState::Derivative { .. }
             | LineState::Trig { .. }
             | LineState::Unit
+            | LineState::Application
             | LineState::Given => LiveMark::Check,
             LineState::Wrong { .. } => LiveMark::Cross,
             LineState::Carried { .. } => LiveMark::Link,

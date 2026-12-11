@@ -1,7 +1,8 @@
 use smartnotes::app::*;
 use smartnotes::check::LineState;
 use smartnotes::math::{
-    Counterexample, DerivativeDomain, DerivativeEvidence, Rational, TrigEvidence, TrigProof,
+    ApplicationEvidence, Counterexample, DerivativeDomain, DerivativeEvidence, ExtremumKind,
+    Rational, TrigEvidence, TrigProof,
 };
 use smartnotes::model::{page_at, Body, Nib, State};
 use smartnotes::shapes::Shape;
@@ -871,6 +872,65 @@ fn a_grey_trig_line_before_a_bounded_equation_does_not_hide_its_solution_set() {
 }
 
 #[test]
+fn typed_calculus_applications_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "tangent of x^2 at x = 3 is y = 6x - 8\n\
+         x^2 - 4x + 3 increases on x >= 2\n\
+         x^3 has a minimum at x = 0\n\
+         x^2 - 4x + 3 on [0, 2] has maximum 4 at x = 0\n\
+         tangent of 1/x at x = 0 is y = 1",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let states = smartnotes::words::checks(&d.words().join("\n"));
+    let Some(LineState::Wrong { counterexample }) = &states[0] else {
+        panic!("a wrong tangent must be red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.application_evidence(),
+        Some(&ApplicationEvidence::Tangent {
+            at: Rational::from_int(3),
+            slope: Rational::from_int(6),
+            intercept: Rational::from_int(-9),
+        })
+    );
+    assert_eq!(
+        states[1],
+        Some(LineState::Application),
+        "the complete monotonic interval is proven: {states:?}"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[2] else {
+        panic!("a zero derivative without a sign change is red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.application_evidence(),
+        Some(&ApplicationEvidence::NoExtremum {
+            at: Rational::ZERO
+        })
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[3] else {
+        panic!("a wrong absolute maximum must be red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.application_evidence(),
+        Some(&ApplicationEvidence::ExtremumValue {
+            kind: ExtremumKind::Maximum,
+            value: Rational::from_int(3),
+        })
+    );
+    // A pole has no tangent to check, so it stays grey rather than red.
+    assert_eq!(
+        states[4],
+        Some(LineState::Unsupported(
+            smartnotes::math::StepError::Undefined
+        ))
+    );
+}
+
+#[test]
 fn typed_trig_values_and_identities_are_checked_exactly() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
@@ -986,7 +1046,11 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
          x >= 0\n\
          Bounded trig:\n\
          sin(x) = 1/2 for 0 <= x <= 2pi\n\
-         x = pi/6 or x = 5pi/6",
+         x = pi/6 or x = 5pi/6\n\
+         Calculus applications:\n\
+         tangent of x^2 at x = 1 is y = 2x - 1\n\
+         x^2 - 4x + 3 increases on x > 2\n\
+         x^2 - 4x + 3 on [0, 2] has maximum 4 at x = 0",
     );
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(2.0);
@@ -1086,6 +1150,21 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
         Some(LineState::Proven),
         "the complete bounded trig solution set is proven: {states:?}"
     );
+    assert_eq!(states[24], None, "prose breaks the chain: {states:?}");
+    assert_eq!(
+        states[25],
+        Some(LineState::Application),
+        "the tangent is judged by its own lane: {states:?}"
+    );
+    assert_eq!(
+        states[26],
+        Some(LineState::Application),
+        "the monotonic interval is judged by its own lane: {states:?}"
+    );
+    assert!(
+        matches!(states[27], Some(LineState::Wrong { .. })),
+        "the wrong absolute maximum is red: {states:?}"
+    );
     assert!(
         !matches!(states[0], Some(LineState::Wrong { .. }))
             && !matches!(states[1], Some(LineState::Wrong { .. }))
@@ -1103,7 +1182,9 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
             && !matches!(states[19], Some(LineState::Wrong { .. }))
             && !matches!(states[20], Some(LineState::Wrong { .. }))
             && !matches!(states[22], Some(LineState::Wrong { .. }))
-            && !matches!(states[23], Some(LineState::Wrong { .. })),
+            && !matches!(states[23], Some(LineState::Wrong { .. }))
+            && !matches!(states[25], Some(LineState::Wrong { .. }))
+            && !matches!(states[26], Some(LineState::Wrong { .. })),
         "one lane's claim must not turn another lane red: {states:?}"
     );
 }
