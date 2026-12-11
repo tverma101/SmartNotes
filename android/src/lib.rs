@@ -42,6 +42,10 @@ enum Msg {
     Save(SyncSender<()>),
     Key(char),
     Done { what: c_int, id: u64, count: u64 },
+    /// A worksheet import finished, with the source's total page count.
+    DonePages { what: c_int, id: u64, count: u64, total: i64 },
+    /// The picker was dismissed. Nothing was staged under this id.
+    Cancelled { what: c_int, id: u64 },
     /// The tablet went into dark mode, or out of it.
     Night(bool),
     /// Back in view.
@@ -81,6 +85,14 @@ fn dir() -> PathBuf {
 fn named(name: &str, what: i64) -> i64 {
     let _ = std::fs::write(dir().join("name.txt"), name);
     what
+}
+
+/// The source name belongs to one PDF request, not to whichever finished last.
+fn take_pdf_name(first: u64) -> String {
+    let path = dir().join(format!("name-{first}.txt"));
+    let name = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(path);
+    name
 }
 
 fn pass_on(asks: Vec<Ask>) {
@@ -224,12 +236,26 @@ fn run(rx: Receiver<Msg>) {
                         RESTORE => a.restored(),
                         OWNER => a.owner_here(),
                         PDF => {
-                            let name = std::fs::read_to_string(dir().join("name.txt")).unwrap_or_default();
-                            a.pdf_ready(id, count, &name);
+                            let name = take_pdf_name(id);
+                            a.pdf_ready(id, count, count, &name);
                         }
                         RECORD => a.recording_failed(),
                         PLAY => a.played(),
                         _ => {}
+                    }
+                }
+                Msg::DonePages { what, id, count, total } => {
+                    let Some(a) = &mut app else { break };
+                    if what as i64 == PDF {
+                        let name = take_pdf_name(id);
+                        a.pdf_ready(id, count, total.max(0) as u64, &name);
+                    }
+                }
+                Msg::Cancelled { what, id } => {
+                    if let Some(a) = &mut app {
+                        if what as i64 == PDF {
+                            a.pdf_cancelled(id);
+                        }
                     }
                 }
                 Msg::Night(on) => {
@@ -359,6 +385,26 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_key(_: *mut c_void, _: 
 #[no_mangle]
 pub extern "system" fn Java_com_tverma101_smartnotes_Pad_done(_: *mut c_void, _: *mut c_void, what: c_int, id: i64, count: c_int) {
     send(Msg::Done { what, id: id as u64, count: count as u64 });
+}
+
+/// A worksheet import finished. `total` is the source's page count, or -1 if
+/// it could not be opened at all.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_donePages(
+    _: *mut c_void,
+    _: *mut c_void,
+    what: c_int,
+    id: i64,
+    count: c_int,
+    total: c_int,
+) {
+    send(Msg::DonePages { what, id: id as u64, count: count as u64, total: total as i64 });
+}
+
+/// The picker was dismissed without a file.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_cancelled(_: *mut c_void, _: *mut c_void, what: c_int, id: i64) {
+    send(Msg::Cancelled { what, id: id as u64 });
 }
 
 /// Waits for the app to want something.
