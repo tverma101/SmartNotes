@@ -8,6 +8,7 @@ description = "ONNX Runtime step session for the v2.1 line reader bundle"
 
 [dependencies]
 smartnotes = { path = "../core", features = ["onnx-reader"] }
+serde_json = "1"
 
 [dev-dependencies]
 smartnotes = { path = "../core", features = ["onnx-reader"] }

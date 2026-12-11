@@ -1991,6 +1991,7 @@ dependencies = [
 name = "smartnotes-onnx-reader"
 version = "0.2.0"
 dependencies = [
+ "serde_json",
  "smartnotes",
 ]
 

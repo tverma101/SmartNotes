@@ -49,3 +49,7 @@ The JSON report contains per-sample results and aggregates:
 An unsure or malformed line is never counted as exact. The harness does not
 decide that a transcript is mathematically correct; that remains the exact
 checker's job.
+
+For the pinned bundle over generated Calc I ink (fractions, trig, limits,
+derivatives, integrals, with manually authored oracles and a pass bar),
+see [calc-qualification.md](calc-qualification.md).
