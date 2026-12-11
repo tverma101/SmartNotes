@@ -268,9 +268,17 @@ impl App {
                         l.frame(b.grow(10.0), 1.5, alpha(COBALT, 0.05), COBALT);
                     }
                     let sums = self.shelf.prefs.sums;
-                    let end = set(l, &mut self.scene.text, b, text, *size, look, *ticks, sums, c, paper, &muted);
-                    if editing == Some(k) {
-                        l.fill(rect(end.0 + 1.0, end.1 + size * 0.15, 2.0, size * 1.05), COBALT);
+                    let caret = match &self.typing {
+                        Some(t) => match &t.field {
+                            Field::Words(c, _) if *c == k => t.caret,
+                            _ => 0,
+                        },
+                        None => 0,
+                    };
+                    let spot = (editing == Some(k)).then(|| words::caret_spot(&self.scene.text, text, *size, look, &b, caret));
+                    set(l, &mut self.scene.text, b, text, *size, look, *ticks, sums, c, paper, &muted);
+                    if let Some((x, y)) = spot {
+                        l.fill(rect(x + 1.0, y, 2.0, *size * 1.05), COBALT);
                     }
                     let mut rows: Vec<Option<Rect>> = vec![None; text.split('\n').count()];
                     for (n, r) in words::runs(&self.scene.text, text, *size, look, *ticks, b.w, false).into_iter().enumerate() {

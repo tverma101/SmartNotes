@@ -153,6 +153,44 @@ pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32,
     out
 }
 
+/// Where a caret at a character offset is drawn, in page units.
+pub fn caret_spot(t: &Text, text: &str, size: f32, look: &Look, b: &Rect, caret: usize) -> (f32, f32) {
+    let runs = runs(t, text, size, look, 0, b.w, false);
+    if runs.is_empty() {
+        return (b.x, b.y + size * 0.15);
+    }
+    let (mut rest, mut para, mut local) = (caret.min(text.chars().count()), 0, 0);
+    for (i, p) in text.split('\n').enumerate() {
+        let n = p.chars().count();
+        if rest <= n {
+            (para, local) = (i, rest);
+            break;
+        }
+        rest -= n + 1;
+        (para, local) = (i + 1, rest);
+    }
+    let face = face(look);
+    let mut last = None;
+    let mut remaining = local;
+    for (n, r) in runs.iter().enumerate() {
+        if r.para != para {
+            continue;
+        }
+        last = Some(n);
+        let len = r.text.chars().count();
+        if remaining <= len {
+            let prefix: String = r.text.chars().take(remaining).collect();
+            return (b.x + r.x + t.width(face, size, &prefix), b.y + n as f32 * size * LEAD + size * 0.15);
+        }
+        remaining -= len;
+    }
+    if let Some(n) = last {
+        let r = &runs[n];
+        return (b.x + r.x + t.width(face, size, &r.text), b.y + n as f32 * size * LEAD + size * 0.15);
+    }
+    (b.x, b.y + size * 0.15)
+}
+
 /// Which checklist line has its box at (x, y).
 pub fn check_at(t: &Text, text: &str, size: f32, look: &Look, b: &Rect, x: f32, y: f32) -> Option<usize> {
     if look.list != List::Checks || x < b.x - 12.0 || x > b.x + indent(look, size) {
