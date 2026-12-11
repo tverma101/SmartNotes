@@ -373,6 +373,19 @@ impl Sum {
         Some(v)
     }
     fn sign(&mut self) -> Option<Rational> {
+        // Minus runs and `^` towers recurse here, so they share the
+        // parenthesis budget counted in `add`: past it the sum is refused
+        // instead of overflowing the stack. Flat `*` and `+` chains loop
+        // in `multiply` and `add`, so they never grow this counter.
+        self.deep += 1;
+        if self.deep > 40 {
+            return None;
+        }
+        let out = self.sign_inner();
+        self.deep -= 1;
+        out
+    }
+    fn sign_inner(&mut self) -> Option<Rational> {
         if self.eat("-−–").is_some() {
             let v = self.sign()?;
             return v.negated();
@@ -742,5 +755,19 @@ mod tests {
         assert_eq!(answer("2^10 =").as_deref(), Some("1024"));
         assert_eq!(answer("2^-3 =").as_deref(), Some("0.125"));
         assert_eq!(answer("1 ÷ 0 ="), None);
+    }
+
+    #[test]
+    fn deep_sign_runs_and_power_towers_are_refused() {
+        // Minus runs and `^` towers recurse in `sign`; past the shared
+        // depth budget the sum is refused, never a stack overflow.
+        let minuses = format!("{}1=", "-".repeat(30_000));
+        assert_eq!(answer(&minuses), None);
+        let tower = format!("1{}=", "^1".repeat(30_000));
+        assert_eq!(answer(&tower), None);
+        // Short runs and towers still compute.
+        assert_eq!(answer("--1=").as_deref(), Some("1"));
+        assert_eq!(answer("-2^2=").as_deref(), Some("−4"));
+        assert_eq!(answer("2^3^2=").as_deref(), Some("512"));
     }
 }
