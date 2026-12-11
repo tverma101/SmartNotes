@@ -1599,6 +1599,17 @@ fn unproven_lhopital_limits_stay_grey() {
 }
 
 #[test]
+fn lhopital_preserves_written_logarithmic_holes_at_the_approach_point() {
+    for line in [
+        "lim_{x->1} ln(x)/(((x-1)*ln(x))/ln(x)) = 1",
+        "lim_{x->1} ln(x)/(((x-1)*ln(x))/ln(x)) = 2",
+        "lim_{x->1} ln(x)/((x-1)*ln(x)^0) = 1",
+    ] {
+        assert_eq!(limit_claim(line), Err(StepError::UnsupportedLimit), "{line}");
+    }
+}
+
+#[test]
 fn radical_and_lhopital_limits_at_the_depth_cap_run_on_a_1_mib_stack() {
     // 120-fold flat sums stay inside the parser depth cap while driving
     // the radical builder and the mixed derivative conversion to their

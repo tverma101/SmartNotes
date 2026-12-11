@@ -1307,29 +1307,7 @@ pub(super) fn symbolic_as_rational(form: &Symbolic) -> Option<RationalFunction> 
 /// logarithmic argument is positive there. This is the written domain the
 /// derivative lane audits, read at one exact point.
 pub(super) fn exp_written_defined_at(expr: &Expr, at: Rational) -> bool {
-    let Ok(spec) = domain_spec(expr) else {
-        return false;
-    };
-    for poly in spec.divisions.iter().chain(&spec.implied_nonzero) {
-        if poly.evaluate(at).is_none_or(|v| v.is_zero()) {
-            return false;
-        }
-    }
-    for function in &spec.positive {
-        let Some(numerator) = function.numerator.evaluate(at) else {
-            return false;
-        };
-        let Some(denominator) = function.denominator.evaluate(at) else {
-            return false;
-        };
-        if numerator.is_zero()
-            || denominator.is_zero()
-            || (numerator.numer() > 0) != (denominator.numer() > 0)
-        {
-            return false;
-        }
-    }
-    true
+    domain_spec(expr).is_ok_and(|spec| spec.defined_at(at))
 }
 
 /// The written domain constraints: polynomial denominators that must be
