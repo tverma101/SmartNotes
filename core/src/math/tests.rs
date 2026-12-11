@@ -2618,6 +2618,161 @@ fn definite_integrals_use_an_exact_primitive_and_endpoints() {
 }
 
 #[test]
+fn improper_integrals_split_each_endpoint_and_never_use_a_principal_value() {
+    let right = |line: &str, verdict: ImproperVerdict| {
+        assert_eq!(
+            improper_claim(line),
+            Ok(ImproperCheck::Right(verdict)),
+            "{line}"
+        );
+    };
+    let converges = |value: Rational| ImproperVerdict::Converges { value };
+    let diverges = ImproperVerdict::Diverges;
+    // Power-law tails converge exactly only when the exponent is below -1.
+    right("int_1^inf 1/x^2 dx = 1", converges(Rational::ONE));
+    right("∫_1^∞ 1/x^2 dx = 1", converges(Rational::ONE));
+    right(
+        "int_1^inf 2/x^3 dx = 1",
+        converges(Rational::ONE),
+    );
+    right(
+        "int_-inf^-1 1/x^2 dx = 1",
+        converges(Rational::ONE),
+    );
+    right("int_-∞^-1 1/x^2 dx = 1", converges(Rational::ONE));
+    right(
+        "int_1^inf 1/x^2 dx converges",
+        converges(Rational::ONE),
+    );
+    // The harmonic tail and every endpoint pole in this family diverge.
+    for line in [
+        "int_1^inf 1/x dx diverges",
+        "int_1^inf 1/x dx = diverges",
+        "int_0^1 1/x dx diverges",
+        "int_0^1 1/x^2 dx diverges",
+        "int_-1^1 1/x dx diverges",
+        "int_-1^1 1/x^2 dx diverges",
+        "int_-inf^inf 1/x^2 dx diverges",
+    ] {
+        right(line, diverges);
+    }
+    // A removable written hole is not a divergent pole: the improper
+    // integral still has its exact limiting value.
+    right("int_0^1 0/x dx = 0", converges(Rational::ZERO));
+    right("int_0^1 x/x dx = 1", converges(Rational::ONE));
+    // Reversing the bounds negates the exact value.
+    right("int_inf^1 1/x^2 dx = -1", converges(Rational::from_int(-1)));
+    // The false result from treating the singularity as proper is red with
+    // the exact divergent verdict, never a fabricated finite value.
+    assert_eq!(
+        improper_claim("int_0^1 1/x^2 dx = -1"),
+        Ok(ImproperCheck::Wrong {
+            evidence: ImproperEvidence::Verdict {
+                actual: diverges,
+                claimed: ImproperClaim::Value(Rational::from_int(-1)),
+            },
+        })
+    );
+    assert_eq!(
+        improper_claim("int_-1^1 1/x dx = 0"),
+        Ok(ImproperCheck::Wrong {
+            evidence: ImproperEvidence::Verdict {
+                actual: diverges,
+                claimed: ImproperClaim::Value(Rational::ZERO),
+            },
+        })
+    );
+    assert_eq!(
+        improper_claim("int_1^inf 1/x dx = 5"),
+        Ok(ImproperCheck::Wrong {
+            evidence: ImproperEvidence::Verdict {
+                actual: diverges,
+                claimed: ImproperClaim::Value(Rational::from_int(5)),
+            },
+        })
+    );
+    assert_eq!(
+        improper_claim("int_1^inf 1/x^2 dx diverges"),
+        Ok(ImproperCheck::Wrong {
+            evidence: ImproperEvidence::Verdict {
+                actual: converges(Rational::ONE),
+                claimed: ImproperClaim::Diverges,
+            },
+        })
+    );
+    assert_eq!(
+        improper_claim("int_1^inf 1/x dx converges"),
+        Ok(ImproperCheck::Wrong {
+            evidence: ImproperEvidence::Verdict {
+                actual: diverges,
+                claimed: ImproperClaim::Converges,
+            },
+        })
+    );
+    // Each side of a symmetric pole is independently divergent; that is why
+    // the two divergent pieces must never be cancelled into a principal value.
+    right("int_-1^0 1/x dx diverges", diverges);
+    right("int_0^1 1/x dx diverges", diverges);
+    // A proper integral is not stolen by this lane.
+    assert_eq!(
+        improper_claim("int_0^1 x^2 dx = 1/3"),
+        Err(StepError::NotImproper)
+    );
+    // Fractional endpoint powers, rational integrands with non-monomial
+    // denominators, irrational bounds and uncertain claims stay grey.
+    for line in [
+        "int_0^1 1/sqrt(x) dx = 2",
+        "int_1^inf 1/(x^2+1) dx = pi/4",
+        "int_0^1 1/(x-1) dx = 0",
+        "int_pi^inf 1/x^2 dx = 1",
+        "int_1^inf 1/x^2 dx = sqrt(2)",
+        "int_1^inf 1/x^2 dx = DNE",
+        "int_1^inf 1/x^2 dx ≈ 1",
+        "int_0^0 1/x dx = 0",
+    ] {
+        assert!(
+            improper_claim(line).is_err(),
+            "{line} must stay grey: {:?}",
+            improper_claim(line)
+        );
+    }
+}
+
+#[test]
+fn improper_claims_do_not_share_a_lane_with_proper_integrals_or_algebra() {
+    assert_eq!(
+        check_step("int_1^inf 1/x^2 dx = 1", "int_1^inf 1/x^2 dx = 1"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("int_0^1 1/x dx diverges", "int_0^1 1/x dx = 0"),
+        Step::Wrong {
+            counterexample: Counterexample::integral(IntegralEvidence::Improper(
+                ImproperEvidence::Verdict {
+                    actual: ImproperVerdict::Diverges,
+                    claimed: ImproperClaim::Value(Rational::ZERO),
+                }
+            ))
+        }
+    );
+    for (previous, current) in [
+        ("int_0^1 x^2 dx = 1/3", "int_1^inf 1/x^2 dx = 1"),
+        ("int_1^inf 1/x^2 dx = 1", "int_0^1 x^2 dx = 1/3"),
+        ("int_1^inf 1/x^2 dx = 1", "2x=8"),
+    ] {
+        assert_eq!(
+            check_step(previous, current),
+            Step::Unsupported(StepError::MixedForms),
+            "{previous} -> {current}"
+        );
+    }
+    assert_eq!(
+        check_step("2x=8", "int_1^inf 1/x^2 dx = 1"),
+        Step::Right
+    );
+}
+
+#[test]
 fn area_claims_are_not_signed_integrals() {
     for line in [
         "area under x^2 from 0 to 1 = 1/3",

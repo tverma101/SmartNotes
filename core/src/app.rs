@@ -2887,6 +2887,23 @@ impl App {
                     crate::math::IntegralEvidence::Area { actual, claimed } => {
                         format!("the area is {}, not {}", number(*actual), number(*claimed))
                     }
+                    crate::math::IntegralEvidence::Improper(evidence) => {
+                        let crate::math::ImproperEvidence::Verdict { actual, claimed } = evidence;
+                        let actual = match actual {
+                            crate::math::ImproperVerdict::Converges { value } => {
+                                format!("converges to {}", number(*value))
+                            }
+                            crate::math::ImproperVerdict::Diverges => "diverges".to_string(),
+                        };
+                        let claimed = match claimed {
+                            crate::math::ImproperClaim::Value(value) => {
+                                format!("converges to {}", number(*value))
+                            }
+                            crate::math::ImproperClaim::Converges => "converges".to_string(),
+                            crate::math::ImproperClaim::Diverges => "diverges".to_string(),
+                        };
+                        format!("the improper integral {actual}, not {claimed}")
+                    }
                 };
             }
             if let Some(evidence) = c.series_evidence() {
@@ -3112,6 +3129,17 @@ impl App {
                 None,
             ),
             LineState::Definite => ("The definite integral is exact.".into(), None),
+            LineState::Improper { verdict } => (
+                match verdict {
+                    crate::math::ImproperVerdict::Converges { value } => {
+                        format!("The improper integral converges to {}.", number(value))
+                    }
+                    crate::math::ImproperVerdict::Diverges => {
+                        "The improper integral diverges.".into()
+                    }
+                },
+                None,
+            ),
             LineState::Area => ("The area is exact and positive.".into(), None),
             LineState::Series { result } => match result {
                 SeriesResult::Taylor { center, degree } => (
@@ -3208,7 +3236,10 @@ impl App {
                     crate::math::StepError::NoRationalBoundary => "Grey: a boundary is not rational, so no exact interval can be written.",
                     crate::math::StepError::IntegralForm => "Grey: write an antiderivative as `int f dx = F`, a definite integral as `int_0^1 f dx = value`, or an area as `area under f from a to b = value`.",
                     crate::math::StepError::UnsupportedIntegral => "Grey: this integral needs an exact primitive and rational bounds the checker can write.",
-                    crate::math::StepError::ImproperIntegral => "Grey: the integrand is undefined inside the interval, so the fundamental theorem does not apply.",
+                    crate::math::StepError::ImproperIntegral => "Grey: the integrand is undefined inside the interval, so the fundamental theorem does not apply to a proper integral.",
+                    crate::math::StepError::NotImproper => "Grey: this is a proper integral, not an improper one.",
+                    crate::math::StepError::ImproperForm => "Grey: write an improper integral as `int_1^inf f dx = value` or `int_0^1 f dx diverges`.",
+                    crate::math::StepError::UnsupportedImproper => "Grey: this improper integral needs an exact monomial primitive, rational bounds and finite one-sided limits.",
                     crate::math::StepError::UnsupportedArea => "Grey: the area needs an integrand with one exact sign on the interval.",
                     crate::math::StepError::SeriesForm => "Grey: write a finite sum as `sum_{n=1}^5 f = value`, an infinite series as `sum_{n=1}^inf f = value` or `sum_{n=1}^inf f converges|diverges`, or a sequence as `sequence f converges to value`.",
                     crate::math::StepError::SeriesVariable => "Grey: series here use index n with integer bounds.",
@@ -3255,6 +3286,9 @@ impl App {
                             "Not the antiderivative"
                         }
                         Some(crate::math::IntegralEvidence::Area { .. }) => "Not the area",
+                        Some(crate::math::IntegralEvidence::Improper(_)) => {
+                            "Not the improper integral"
+                        }
                         _ => "Not the integral",
                     };
                     format!("{prefix}: {}.", witness(&counterexample))
@@ -3434,6 +3468,7 @@ impl App {
             | LineState::Application
             | LineState::Integral { .. }
             | LineState::Definite
+            | LineState::Improper { .. }
             | LineState::Area
             | LineState::Series { .. }
             | LineState::Given => LiveMark::Check,

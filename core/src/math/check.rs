@@ -95,6 +95,23 @@ pub fn is_trig_claim(input: &str) -> bool {
 /// `previous` is context, not proof that it is correct; a Right result says
 /// nothing about the first line of a derivation on its own.
 pub fn check_step(previous: &str, current: &str) -> Step {
+    // An improper integral is self-contained and is routed before the proper
+    // integral lane, whose syntax it shares. A line that mixes it with another
+    // lane is refused, so no line is judged twice.
+    if is_improper_claim(previous) || is_improper_claim(current) {
+        if !is_improper_claim(current)
+            || (is_integral_claim(previous) && !is_improper_claim(previous))
+        {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match improper_claim(current) {
+            Ok(ImproperCheck::Right(_)) => Step::Right,
+            Ok(ImproperCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(IntegralEvidence::Improper(evidence)),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
     // An integration claim is self-contained. A line that mixes it with
     // another lane is refused, so no line is judged twice.
     if is_integral_claim(previous) || is_integral_claim(current) {

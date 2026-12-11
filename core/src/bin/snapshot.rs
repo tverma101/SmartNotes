@@ -738,6 +738,19 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("improper", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "int_1^inf 1/x^2 dx = 1\n\
+             int_1^inf 1/x dx = 5\n\
+             int_0^1 1/x dx diverges\n\
+             int_-1^1 1/x dx = 0\n\
+             int_0^1 1/sqrt(x) dx = 2"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("series", 2.0, |a| {
             a.new_note();
             a.frame(0.5);

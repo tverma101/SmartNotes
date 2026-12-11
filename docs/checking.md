@@ -14,8 +14,8 @@ lane shares; `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
-`exp_log.rs`, `applications.rs`, `integrals.rs`, `series.rs`, `taylor.rs` and
-`units.rs` are the lane rules; `relation.rs` parses a written
+`exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
+`taylor.rs` and `units.rs` are the lane rules; `relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -304,12 +304,36 @@ never the signed integral, and is checked only when the integrand has one exact
 sign on the interval. An even-multiplicity zero such as `x^2` at 0 only touches
 zero and keeps that sign; an odd-multiplicity zero inside the interval would
 need a split and stays grey. A pole, written hole or undefined point inside
-the interval makes the claim grey: the fundamental theorem is never applied to
-an improper integral, and cancellation never erases a singularity. Irrational
-bounds or values, partial fractions, radicals,
+the interval makes the proper claim grey: the fundamental theorem is never
+applied to a proper integral, and cancellation never erases a singularity.
+Irrational bounds or values, partial fractions, radicals,
 trigonometric/exponential/logarithmic primitive forms outside the derivative
 lane, and sign-changing area integrands stay grey. Integration claims are
 self-contained and are never judged by another lane.
+
+Exact improper-integral checking is the separate lane for an infinite endpoint
+or an integrand pole. A claim is `int_a^b f dx = value`, `int_a^b f dx converges`
+or `int_a^b f dx diverges`, with `a` and `b` exact rationals or signed infinity.
+The integrand must be rational over a monomial denominator, with no other
+written exclusion. The interval is split at every infinite endpoint and at
+`x = 0`; each piece is measured by its own exact one-sided primitive limit. Any
+divergent piece makes the whole integral divergent, so two divergent pieces
+are never cancelled into a principal value. Reversed bounds negate the exact
+value, and a zero-width interval at a pole stays grey rather than erasing the
+singularity. Power-law tails are exact: `int_1^inf 1/x^p dx` has the exact
+value `1/(p-1)` for integer `p > 1` and diverges for `p <= 1`. Endpoint poles
+such as `int_0^1 1/x^2 dx` diverge, while removable written holes such as
+`0/x` or `x/x` keep their exact limiting value. Every claimed `converges`,
+`diverges` or finite value is compared with that verdict; a divergence is never
+presented as a finite number.
+
+Grey boundary: fractional endpoint powers such as `1/sqrt(x)` need a
+half-integer primitive the tree does not represent; non-monomial
+denominators, partial fractions, trigonometric/exponential/logarithmic
+integrals, irrational bounds or values, `DNE` and approximate notation stay
+grey. A finite `1/x` interval without a pole is proper, belongs to the
+integration lane and stays grey there because its primitive is logarithmic.
+This lane is self-contained and no line is judged by two lanes.
 
 Exact sequence and series checking covers finite sums, infinite series and
 sequence limits. A finite sum is `sum_{n=a}^b f = value` with integer bounds
