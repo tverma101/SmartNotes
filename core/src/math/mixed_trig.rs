@@ -709,15 +709,16 @@ impl MixedCanon {
             return Err(StepError::UnsupportedDerivative);
         }
         if by == 0 {
+            // The constant 1 with the base's holes kept in both parts, so
+            // the value is 1 wherever the base is defined and nonzero.
             let denominator = self.num.mul(&self.den)?;
             if denominator.is_zero() {
                 return Err(StepError::Undefined);
             }
-            let (inv, sqrt) = self.num.keys()?;
-            let mut num = AtomPoly::one();
-            num.inv = inv;
-            num.sqrt = sqrt;
-            return Ok(Self { num, den: denominator });
+            return Ok(Self {
+                num: denominator.clone(),
+                den: denominator,
+            });
         }
         if by > 0 {
             return Ok(Self { num: self.num.pow(n)?, den: self.den.pow(n)? });

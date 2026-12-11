@@ -33,7 +33,7 @@ fn fixture_worker_checks_only_exact_synthetic_ink() {
     let (tx, rx) = channel();
     let worker = reader::Reader::new(move |id, reads| {
         let _ = tx.send((id, reads));
-    })
+    }, |_| {})
     .expect("fixture worker");
 
     let batch = Batch {

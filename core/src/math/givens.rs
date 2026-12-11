@@ -267,9 +267,9 @@ fn expand(
                     if stack.contains(&name) {
                         return Err(StepError::CircularGiven);
                     }
-                    stack.push(name);
                     let argument: String = chars[open + 1..close].iter().collect();
                     let argument = expand(&argument, definitions, conflicts, stack, depth + 1)?;
+                    stack.push(name);
                     let body = expand(body, definitions, conflicts, stack, depth + 1)?;
                     stack.pop();
                     // Refuse on the estimated substituted length before

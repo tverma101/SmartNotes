@@ -444,8 +444,9 @@ impl App {
                 }
             }
             Live::Frame { from, to } => {
-                n.frame(Self::framed(from, to));
-                self.ink_changed();
+                if let Some(q) = n.frame(Self::framed(from, to)) {
+                    self.question_ink_changed(q);
+                }
             }
             // Handled above, where the note is not borrowed yet.
             Live::Grow { .. } => {}

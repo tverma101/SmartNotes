@@ -104,7 +104,9 @@ Opt in with these environment variables:
   Anything ambiguous refuses the whole line instead: a bare function
   argument the next token would extend (`\sin x^2`, `\sin 2x`), digits run
   together where LaTeX binds one token, an integer written against a
-  fraction (a mixed number cannot be told from a product), an unknown
+  fraction in braces or after a slash (a mixed number cannot be told
+  from a product; a script after a fraction instead groups the whole
+  fraction, and `\frac{\sin(x)}{x}` spells `sin(x)/x`), an unknown
   command, a stray or unbalanced brace, an unbalanced `array`
   environment, a third script after `\int`/`\sum` bounds, a wrapper
   holding checker syntax, a line over 4096 bytes, nesting over 64
