@@ -13,7 +13,7 @@ use crate::model::{Id, Item, Note};
 use std::collections::{HashMap, VecDeque};
 
 /// Bumped when the proof meaning changes.
-const CHECKER_VERSION: u64 = 5;
+const CHECKER_VERSION: u64 = 6;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;

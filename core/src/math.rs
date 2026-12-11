@@ -1892,6 +1892,9 @@ fn parse_relation_line(input: &str) -> Result<LineSet, StepError> {
 /// Whether a typed paragraph is a complete relation that belongs in a
 /// derivation chain. A sum such as `12 × 4 =` has an empty side and is not.
 pub fn is_relation(input: &str) -> bool {
+    if crate::system::shaped(input) {
+        return crate::system::parses(input);
+    }
     let Ok(pieces) = split_disjunction(input) else { return false };
     pieces.iter().all(|piece| {
         let ops = relation_ops(piece);
@@ -1902,6 +1905,9 @@ pub fn is_relation(input: &str) -> bool {
 /// Whether a paragraph is one or more complete equations, with no inequality.
 /// This keeps equation-only hints away from inequality lines.
 pub fn is_equation(input: &str) -> bool {
+    if crate::system::shaped(input) {
+        return false;
+    }
     let Ok(pieces) = split_disjunction(input) else { return false };
     pieces.iter().all(|piece| {
         let ops = relation_ops(piece);
@@ -1909,11 +1915,32 @@ pub fn is_equation(input: &str) -> bool {
     })
 }
 
+/// Exact values that satisfy one line but not the other. A one-variable line
+/// names `x`; a linear system names every variable in sorted order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Counterexample {
+    values: Vec<(char, Rational)>,
+}
+
+impl Counterexample {
+    pub fn x(value: Rational) -> Self {
+        Counterexample { values: vec![('x', value)] }
+    }
+
+    pub fn point(values: Vec<(char, Rational)>) -> Self {
+        Counterexample { values }
+    }
+
+    pub fn values(&self) -> &[(char, Rational)] {
+        &self.values
+    }
+}
+
 /// The result of checking one written line against the previous line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     Right,
-    Wrong { counterexample: Rational },
+    Wrong { counterexample: Counterexample },
     Unsupported(StepError),
 }
 
@@ -1939,6 +1966,9 @@ pub enum StepError {
     Unreadable,
     /// More disjuncts than the list limit allows.
     ListTooLong,
+    /// Two nonempty systems use different variables, so their solution sets
+    /// live in different spaces and cannot be compared.
+    VariableMismatch,
 }
 
 /// Checks whether `current` has the same exact solution set as `previous`.
@@ -1952,13 +1982,16 @@ pub fn check_step(previous: &str, current: &str) -> Step {
 }
 
 fn check(previous: &str, current: &str) -> Result<Step, StepError> {
+    if crate::system::shaped(previous) || crate::system::shaped(current) {
+        return crate::system::check(previous, current);
+    }
     match (parse_relation_line(previous)?, parse_relation_line(current)?) {
         (LineSet::Equation(a), LineSet::Equation(b)) => {
             if same_solution_lists(&a, &b)? {
                 return Ok(Step::Right);
             }
             match rational_witness(&a, &b) {
-                Some(counterexample) => Ok(Step::Wrong { counterexample }),
+                Some(counterexample) => Ok(Step::Wrong { counterexample: Counterexample::x(counterexample) }),
                 None => Err(StepError::NoCounterexample),
             }
         }
@@ -1967,7 +2000,7 @@ fn check(previous: &str, current: &str) -> Result<Step, StepError> {
                 return Ok(Step::Right);
             }
             match inequality_witness(&a, &b)? {
-                Some(counterexample) => Ok(Step::Wrong { counterexample }),
+                Some(counterexample) => Ok(Step::Wrong { counterexample: Counterexample::x(counterexample) }),
                 None => Err(StepError::NoCounterexample),
             }
         }
@@ -2482,16 +2515,16 @@ mod tests {
     fn wrong_steps_come_with_exact_counterexamples() {
         assert_eq!(
             check_step("2(x+3)=14", "2x+3=14"),
-            Step::Wrong { counterexample: Rational::from_int(4) }
+            Step::Wrong { counterexample: Counterexample::x(Rational::from_int(4)) }
         );
         assert_eq!(
             check_step("2x+6=14", "2x=14"),
-            Step::Wrong { counterexample: Rational::from_int(4) }
+            Step::Wrong { counterexample: Counterexample::x(Rational::from_int(4)) }
         );
-        assert_eq!(check_step("x=4", "x=5"), Step::Wrong { counterexample: Rational::from_int(4) });
+        assert_eq!(check_step("x=4", "x=5"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(4)) });
         assert_eq!(
             check_step("3x=2", "x=0.6"),
-            Step::Wrong { counterexample: Rational::new(2, 3).unwrap() }
+            Step::Wrong { counterexample: Counterexample::x(Rational::new(2, 3).unwrap()) }
         );
     }
 
@@ -2510,10 +2543,10 @@ mod tests {
 
     #[test]
     fn lost_or_added_quadratic_roots_are_wrong_with_exact_evidence() {
-        assert_eq!(check_step("x^2=9", "x=3"), Step::Wrong { counterexample: Rational::from_int(-3) });
-        assert_eq!(check_step("x^2=9", "x=-3"), Step::Wrong { counterexample: Rational::from_int(3) });
-        assert_eq!(check_step("x^2-5x+6=0", "x=2"), Step::Wrong { counterexample: Rational::from_int(3) });
-        assert_eq!(check_step("x=3", "x^2=9"), Step::Wrong { counterexample: Rational::from_int(-3) });
+        assert_eq!(check_step("x^2=9", "x=3"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(-3)) });
+        assert_eq!(check_step("x^2=9", "x=-3"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(3)) });
+        assert_eq!(check_step("x^2-5x+6=0", "x=2"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(3)) });
+        assert_eq!(check_step("x=3", "x^2=9"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(-3)) });
     }
 
     #[test]
@@ -2521,15 +2554,15 @@ mod tests {
         assert_eq!(check_step("x^3=8", "x=2"), Step::Right);
         assert_eq!(
             check_step("x^2=2", "x=1.414"),
-            Step::Wrong { counterexample: Rational::new(707, 500).unwrap() }
+            Step::Wrong { counterexample: Counterexample::x(Rational::new(707, 500).unwrap()) }
         );
-        assert_eq!(check_step("x^2+1=0", "x=1"), Step::Wrong { counterexample: Rational::from_int(1) });
+        assert_eq!(check_step("x^2+1=0", "x=1"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(1)) });
         assert_eq!(check_step("1/x=2", "x=1/2"), Step::Right);
         assert_eq!(check_step("0=0", "0=0"), Step::Right);
         assert_eq!(check_step("2x+3", "2x=4"), Step::Unsupported(StepError::NoEquals));
         assert_eq!(check_step("x==3", "x=3"), Step::Unsupported(StepError::ManyEquals));
         assert_eq!(check_step("x=", "x=3"), Step::Unsupported(StepError::EmptySide));
-        assert_eq!(check_step("x+y=3", "x=3"), Step::Unsupported(StepError::Parse(ParseError::MultipleVariables)));
+        assert_eq!(check_step("x+y=3", "x=3"), Step::Unsupported(StepError::VariableMismatch));
         assert_eq!(check_step("x^0.5=2", "x=2"), Step::Unsupported(StepError::Parse(ParseError::NonIntegerPower)));
         assert_eq!(check_step("x^17=0", "x=0"), Step::Unsupported(StepError::Canon(CanonError::DegreeTooLarge)));
     }
@@ -2538,22 +2571,22 @@ mod tests {
     fn linear_inequalities_compare_exact_intervals() {
         assert_eq!(check_step("2x+3<7", "2x<4"), Step::Right);
         assert_eq!(check_step("2x<4", "x<2"), Step::Right);
-        assert_eq!(check_step("x<2", "x<3"), Step::Wrong { counterexample: Rational::from_int(2) });
-        assert_eq!(check_step("x<2", "x<=2"), Step::Wrong { counterexample: Rational::from_int(2) });
-        assert_eq!(check_step("x<=2", "x<2"), Step::Wrong { counterexample: Rational::from_int(2) });
-        assert_eq!(check_step("x>2", "x>=2"), Step::Wrong { counterexample: Rational::from_int(2) });
-        assert_eq!(check_step("x>=2", "x>2"), Step::Wrong { counterexample: Rational::from_int(2) });
+        assert_eq!(check_step("x<2", "x<3"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(2)) });
+        assert_eq!(check_step("x<2", "x<=2"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(2)) });
+        assert_eq!(check_step("x<=2", "x<2"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(2)) });
+        assert_eq!(check_step("x>2", "x>=2"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(2)) });
+        assert_eq!(check_step("x>=2", "x>2"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(2)) });
     }
 
     #[test]
     fn chained_and_disjunctive_inequalities_compare_exact_intervals() {
         assert_eq!(check_step("1<x<3", "1<x<3"), Step::Right);
-        assert_eq!(check_step("1<x<3", "1<x<=3"), Step::Wrong { counterexample: Rational::from_int(3) });
-        assert_eq!(check_step("1<x<3", "x<3"), Step::Wrong { counterexample: Rational::from_int(1) });
+        assert_eq!(check_step("1<x<3", "1<x<=3"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(3)) });
+        assert_eq!(check_step("1<x<3", "x<3"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(1)) });
         assert_eq!(check_step("x<1 or x>3", "(x-1)(x-3)>0"), Step::Right);
         assert_eq!(
             check_step("x<1 or x>3", "x<1 or x>=3"),
-            Step::Wrong { counterexample: Rational::from_int(3) }
+            Step::Wrong { counterexample: Counterexample::x(Rational::from_int(3)) }
         );
         assert_eq!(check_step("x<1 or x>3", "x>3 or x<1"), Step::Right);
     }
@@ -2567,9 +2600,9 @@ mod tests {
         assert_eq!(check_step("-x^2+4>0", "-2<x<2"), Step::Right);
         assert_eq!(check_step("-x^2+4<0", "x<-2 or x>2"), Step::Right);
         assert_eq!(check_step("x^3-4x<=0", "x<=-2 or 0<=x<=2"), Step::Right);
-        assert_eq!(check_step("x^2<4", "x<2"), Step::Wrong { counterexample: Rational::from_int(-2) });
-        assert_eq!(check_step("x^2<=4", "x<2"), Step::Wrong { counterexample: Rational::from_int(2) });
-        assert_eq!(check_step("x^2<=0", "x^2<0"), Step::Wrong { counterexample: Rational::ZERO });
+        assert_eq!(check_step("x^2<4", "x<2"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(-2)) });
+        assert_eq!(check_step("x^2<=4", "x<2"), Step::Wrong { counterexample: Counterexample::x(Rational::from_int(2)) });
+        assert_eq!(check_step("x^2<=0", "x^2<0"), Step::Wrong { counterexample: Counterexample::x(Rational::ZERO) });
         assert_eq!(check_step("(x-1)^2>0", "x<1 or x>1"), Step::Right);
         assert_eq!(check_step("(x-1)^2<=0", "1<=x<=1"), Step::Right);
         assert_eq!(check_step("(x-1)^2>=0", "0=0"), Step::Unsupported(StepError::MixedRelations));
@@ -2592,7 +2625,7 @@ mod tests {
         assert_eq!(check_step("sqrt(x+1)=x-1", "x=3"), Step::Right);
         assert_eq!(
             check_step("sqrt(x+1)=x-1", "x=0"),
-            Step::Wrong { counterexample: Rational::from_int(3) }
+            Step::Wrong { counterexample: Counterexample::x(Rational::from_int(3)) }
         );
         assert_eq!(check_step("sqrt(x)=x", "x=0 or x=1"), Step::Right);
         assert_eq!(check_step("sqrt(x)=-1", "0=1"), Step::Right);
@@ -2623,7 +2656,7 @@ mod tests {
         assert_eq!(check_step("2^x=-1", "0=1"), Step::Right);
         assert_eq!(
             check_step("2^x=8", "x=4"),
-            Step::Wrong { counterexample: Rational::from_int(3) }
+            Step::Wrong { counterexample: Counterexample::x(Rational::from_int(3)) }
         );
         assert!(matches!(check_step("2^x=3", "x=2"), Step::Unsupported(_)));
         assert!(matches!(check_step("1^x=1", "x=0"), Step::Unsupported(_)));
@@ -2662,13 +2695,78 @@ mod tests {
         assert_eq!(check_step("log_2(x)=log_2(x^2)", "x=1"), Step::Right);
         assert_eq!(
             check_step("log_2(x)=3", "x=9"),
-            Step::Wrong { counterexample: Rational::from_int(8) }
+            Step::Wrong { counterexample: Counterexample::x(Rational::from_int(8)) }
         );
         assert!(matches!(check_step("log_2(x)=1/2", "x=1"), Step::Unsupported(_)));
         assert!(matches!(check_step("log_2(x^2)=3", "x=2"), Step::Unsupported(_)));
         assert!(matches!(check_step("log_2(0)=x", "x=0"), Step::Unsupported(_)));
         assert!(matches!(check_step("log_1(x)=0", "x=1"), Step::Unsupported(_)));
         assert!(matches!(check_step("log_2(x^0)=0", "0=0"), Step::Unsupported(_)));
+    }
+
+    #[test]
+    fn small_linear_systems_compare_exact_solution_sets() {
+        assert_eq!(check_step("x+y=3 and x-y=1", "x=2 and y=1"), Step::Right);
+        assert_eq!(check_step("x+y=3", "y=3-x"), Step::Right);
+        assert_eq!(check_step("x+y=3", "2x+2y=6"), Step::Right);
+        assert_eq!(
+            check_step("x+y+z=6 and x-y=0 and z=2", "x=2 and y=2 and z=2"),
+            Step::Right
+        );
+        assert_eq!(check_step("x+y+z=6", "x=6-y-z"), Step::Right);
+        assert_eq!(check_step("2y=4", "y=2"), Step::Right);
+        assert_eq!(check_step("x+y=3 and x+y=4", "0=1"), Step::Right);
+        assert_eq!(
+            check_step("x+y=3 and x+y=4 and x-y=1 and x-y=2", "0=1"),
+            Step::Right
+        );
+    }
+
+    #[test]
+    fn linear_system_differences_carry_exact_points() {
+        assert_eq!(
+            check_step("x+y=3 and x-y=1", "x=2 and y=2"),
+            Step::Wrong {
+                counterexample: Counterexample::point(vec![
+                    ('x', Rational::from_int(2)),
+                    ('y', Rational::from_int(1)),
+                ]),
+            }
+        );
+        assert_eq!(
+            check_step("x+y=3", "x=2 and y=1"),
+            Step::Wrong {
+                counterexample: Counterexample::point(vec![
+                    ('x', Rational::from_int(3)),
+                    ('y', Rational::ZERO),
+                ]),
+            }
+        );
+        assert_eq!(
+            check_step("x+y=3 and x+y=4", "x=2 and y=1"),
+            Step::Wrong {
+                counterexample: Counterexample::point(vec![
+                    ('x', Rational::from_int(2)),
+                    ('y', Rational::from_int(1)),
+                ]),
+            }
+        );
+    }
+
+    #[test]
+    fn unsupported_linear_system_shapes_stay_grey() {
+        assert_eq!(
+            check_step("x+y=3", "x=3"),
+            Step::Unsupported(StepError::VariableMismatch)
+        );
+        assert!(matches!(check_step("x+y=3", "xy=1"), Step::Unsupported(_)));
+        assert!(matches!(check_step("x+y=3", "x/y=2"), Step::Unsupported(_)));
+        assert!(matches!(check_step("x+y=3", "x+y<4"), Step::Unsupported(_)));
+        assert!(matches!(
+            check_step("x+y=3", "x+y=3 and x+y=4 and x+y=5 and x+y=6 and x+y=7"),
+            Step::Unsupported(_)
+        ));
+        assert!(matches!(check_step("x+y+z+w=4", "x=1"), Step::Unsupported(_)));
     }
 
     #[test]
@@ -2683,18 +2781,18 @@ mod tests {
         assert_eq!(check_step("x=2 or x=3", "(x-2)(x-3)=0"), Step::Right);
         assert_eq!(
             check_step("x=2 or x=3", "x=2"),
-            Step::Wrong { counterexample: Rational::from_int(3) }
+            Step::Wrong { counterexample: Counterexample::x(Rational::from_int(3)) }
         );
         assert_eq!(check_step("(x-2)^2 * (x-3)=0", "(x-2)(x-3)=0"), Step::Right);
     }
 
     #[test]
     fn written_domains_survive_cancellation() {
-        assert_eq!(check_step("x/x=1", "1=1"), Step::Wrong { counterexample: Rational::ZERO });
-        assert_eq!(check_step("1/(1/x)=x", "x=x"), Step::Wrong { counterexample: Rational::ZERO });
+        assert_eq!(check_step("x/x=1", "1=1"), Step::Wrong { counterexample: Counterexample::x(Rational::ZERO) });
+        assert_eq!(check_step("1/(1/x)=x", "x=x"), Step::Wrong { counterexample: Counterexample::x(Rational::ZERO) });
         assert_eq!(
             check_step("(x^2-1)/(x-1)=2", "x=1"),
-            Step::Wrong { counterexample: Rational::from_int(1) }
+            Step::Wrong { counterexample: Counterexample::x(Rational::from_int(1)) }
         );
     }
 
@@ -2703,7 +2801,7 @@ mod tests {
         assert_eq!(check_step("x^2=2", "x^2=3"), Step::Unsupported(StepError::NoCounterexample));
         assert_eq!(
             check_step("x=4294967296", "x=4294967297"),
-            Step::Wrong { counterexample: Rational::from_int(4294967296) }
+            Step::Wrong { counterexample: Counterexample::x(Rational::from_int(4294967296)) }
         );
     }
 

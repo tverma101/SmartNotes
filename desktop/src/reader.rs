@@ -635,6 +635,6 @@ mod tests {
         assert_eq!(app.live_mark(0, 1), Some(LiveMark::Check));
         assert_eq!(app.live_mark(0, 2), Some(LiveMark::Cross));
         assert_eq!(app.live_mark(0, 3), Some(LiveMark::Question));
-        assert!(matches!(note.line_states[&0][2], LineState::Wrong { counterexample } if counterexample.numer() == 4 && counterexample.denom() == 1));
+        assert!(matches!(note.line_states[&0][2], LineState::Wrong { ref counterexample } if counterexample.values() == [('x', smartnotes::math::Rational::from_int(4))]));
     }
 }

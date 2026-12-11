@@ -31,6 +31,7 @@ pub mod settings;
 pub mod shapes;
 pub mod sketch;
 pub mod store;
+mod system;
 pub mod theme;
 mod tools;
 pub mod words;

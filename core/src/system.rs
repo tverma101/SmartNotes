@@ -1,0 +1,653 @@
+//! Small linear systems: one to four equations in at most three written
+//! variables, compared as exact affine solution sets. No floats, no sampling.
+
+use crate::math::{CanonError, Counterexample, ParseError, Rational, Step, StepError};
+
+const MAX_VARS: usize = 3;
+const MAX_EQUATIONS: usize = 4;
+const MAX_DEPTH: u8 = 32;
+
+/// Whether a typed line belongs to the system checker: it joins equations with
+/// `and`, or it names a variable other than the one-variable checker's `x`.
+pub(crate) fn shaped(text: &str) -> bool {
+    if has_and(text) {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    for (i, byte) in bytes.iter().enumerate() {
+        if matches!(*byte, b'y' | b'z')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphabetic())
+            && (i + 1 == bytes.len() || !bytes[i + 1].is_ascii_alphabetic())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a shaped line parses as a system. Used to decide if it joins a
+/// typed derivation chain.
+pub(crate) fn parses(text: &str) -> bool {
+    parse(text).is_ok()
+}
+
+pub(crate) fn check(previous: &str, current: &str) -> Result<Step, StepError> {
+    let a = parse(previous)?;
+    let b = parse(current)?;
+    compare(&a, &b)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Form {
+    constant: Rational,
+    terms: Vec<(char, Rational)>,
+    seen: Vec<char>,
+}
+
+impl Form {
+    fn constant(value: Rational) -> Self {
+        Form { constant: value, terms: Vec::new(), seen: Vec::new() }
+    }
+
+    fn variable(name: char) -> Self {
+        Form {
+            constant: Rational::ZERO,
+            terms: vec![(name, Rational::ONE)],
+            seen: vec![name],
+        }
+    }
+
+    fn constant_value(&self) -> Option<Rational> {
+        self.terms.is_empty().then_some(self.constant)
+    }
+
+    fn add(&self, other: &Self) -> Result<Self, StepError> {
+        let mut terms = self.terms.clone();
+        for (name, value) in &other.terms {
+            if let Some((_, existing)) = terms.iter_mut().find(|(n, _)| n == name) {
+                *existing = existing.plus(*value).ok_or(StepError::Overflow)?;
+            } else if !value.is_zero() {
+                terms.push((*name, *value));
+            }
+        }
+        terms.retain(|(_, value)| !value.is_zero());
+        terms.sort_by_key(|(name, _)| *name);
+        let mut seen = self.seen.clone();
+        seen.extend(&other.seen);
+        seen.sort_unstable();
+        seen.dedup();
+        Ok(Form {
+            constant: self.constant.plus(other.constant).ok_or(StepError::Overflow)?,
+            terms,
+            seen,
+        })
+    }
+
+    fn neg(&self) -> Result<Self, StepError> {
+        let mut terms = Vec::with_capacity(self.terms.len());
+        for (name, value) in &self.terms {
+            terms.push((*name, value.negated().ok_or(StepError::Overflow)?));
+        }
+        Ok(Form {
+            constant: self.constant.negated().ok_or(StepError::Overflow)?,
+            terms,
+            seen: self.seen.clone(),
+        })
+    }
+
+    fn sub(&self, other: &Self) -> Result<Self, StepError> {
+        self.add(&other.neg()?)
+    }
+
+    fn scale(&self, by: Rational) -> Result<Self, StepError> {
+        let mut terms = Vec::with_capacity(self.terms.len());
+        for (name, value) in &self.terms {
+            let value = value.times(by).ok_or(StepError::Overflow)?;
+            if !value.is_zero() {
+                terms.push((*name, value));
+            }
+        }
+        Ok(Form {
+            constant: self.constant.times(by).ok_or(StepError::Overflow)?,
+            terms,
+            seen: self.seen.clone(),
+        })
+    }
+
+    fn multiply(&self, other: &Self) -> Result<Self, StepError> {
+        if let Some(value) = self.constant_value() {
+            return other.scale(value);
+        }
+        if let Some(value) = other.constant_value() {
+            return self.scale(value);
+        }
+        Err(StepError::NotLinearOrQuadratic)
+    }
+
+    fn divide(&self, other: &Self) -> Result<Self, StepError> {
+        let Some(value) = other.constant_value() else {
+            return Err(StepError::Canon(CanonError::DivisorHasVariable));
+        };
+        if value.is_zero() {
+            return Err(StepError::Canon(CanonError::ZeroDivisor));
+        }
+        self.scale(Rational::ONE.over(value).ok_or(StepError::Overflow)?)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Equation {
+    rows: Vec<(char, Rational)>,
+    rhs: Rational,
+    seen: Vec<char>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct System {
+    vars: Vec<char>,
+    /// Reduced row-echelon form, augmented. Empty when the system has no
+    /// solutions or when every point is a solution.
+    rows: Vec<Vec<Rational>>,
+    pivots: Vec<usize>,
+    inconsistent: bool,
+}
+
+fn has_and(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'a' if depth == 0 && i + 3 <= bytes.len() && &bytes[i..i + 3] == b"and" => {
+                let left = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let right = i + 3 == bytes.len() || !bytes[i + 3].is_ascii_alphanumeric();
+                if left && right {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn split_and(text: &str) -> Result<Vec<&str>, StepError> {
+    let bytes = text.as_bytes();
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'a' if depth == 0 && i + 3 <= bytes.len() && &bytes[i..i + 3] == b"and" => {
+                let left = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let right = i + 3 == bytes.len() || !bytes[i + 3].is_ascii_alphanumeric();
+                if left && right {
+                    pieces.push(text[start..i].trim());
+                    i += 3;
+                    start = i;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    pieces.push(text[start..].trim());
+    if pieces.len() > MAX_EQUATIONS {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    if pieces.iter().any(|piece| piece.is_empty()) {
+        return Err(StepError::EmptySide);
+    }
+    Ok(pieces)
+}
+
+fn parse(text: &str) -> Result<System, StepError> {
+    let mut equations = Vec::new();
+    for piece in split_and(text)? {
+        equations.push(parse_equation(piece)?);
+    }
+    let mut vars: Vec<char> = equations.iter().flat_map(|e| e.seen.iter().copied()).collect();
+    vars.sort_unstable();
+    vars.dedup();
+    if vars.len() > MAX_VARS {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    if vars.is_empty() {
+        if equations.iter().all(|e| e.rhs.is_zero()) {
+            return Err(StepError::NotLinearOrQuadratic);
+        }
+        return Ok(System { vars, rows: Vec::new(), pivots: Vec::new(), inconsistent: true });
+    }
+    let mut rows = Vec::with_capacity(equations.len());
+    for equation in &equations {
+        let mut row = Vec::with_capacity(vars.len() + 1);
+        for name in &vars {
+            row.push(
+                equation
+                    .rows
+                    .iter()
+                    .find(|(variable, _)| variable == name)
+                    .map_or(Rational::ZERO, |(_, value)| *value),
+            );
+        }
+        row.push(equation.rhs);
+        rows.push(row);
+    }
+    reduce(vars, rows)
+}
+
+fn parse_equation(text: &str) -> Result<Equation, StepError> {
+    let mut equals = None;
+    let mut depth = 0i32;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '<' | '>' => return Err(StepError::NotLinearOrQuadratic),
+            '=' if depth == 0 => {
+                if equals.is_some() {
+                    return Err(StepError::ManyEquals);
+                }
+                equals = Some(i);
+            }
+            _ => {}
+        }
+    }
+    let at = equals.ok_or(StepError::NoEquals)?;
+    let left = text[..at].trim();
+    let right = text[at + 1..].trim();
+    if left.is_empty() || right.is_empty() {
+        return Err(StepError::EmptySide);
+    }
+    let left = parse_form(left)?;
+    let right = parse_form(right)?;
+    let delta = left.sub(&right)?;
+    let mut seen = left.seen.clone();
+    seen.extend(&right.seen);
+    seen.sort_unstable();
+    seen.dedup();
+    Ok(Equation {
+        rows: delta.terms,
+        rhs: delta.constant.negated().ok_or(StepError::Overflow)?,
+        seen,
+    })
+}
+
+fn reduce(vars: Vec<char>, mut rows: Vec<Vec<Rational>>) -> Result<System, StepError> {
+    let width = vars.len();
+    let mut pivots = Vec::new();
+    let mut pivot_row = 0;
+    for column in 0..width {
+        let Some(found) = (pivot_row..rows.len()).find(|&r| !rows[r][column].is_zero()) else {
+            continue;
+        };
+        rows.swap(pivot_row, found);
+        let pivot = rows[pivot_row][column];
+        for value in rows[pivot_row].iter_mut() {
+            *value = value.over(pivot).ok_or(StepError::Overflow)?;
+        }
+        for r in 0..rows.len() {
+            if r == pivot_row {
+                continue;
+            }
+            let factor = rows[r][column];
+            if factor.is_zero() {
+                continue;
+            }
+            for c in 0..=width {
+                let sub = factor.times(rows[pivot_row][c]).ok_or(StepError::Overflow)?;
+                rows[r][c] = rows[r][c].minus(sub).ok_or(StepError::Overflow)?;
+            }
+        }
+        pivots.push(column);
+        pivot_row += 1;
+        if pivot_row == rows.len() {
+            break;
+        }
+    }
+    let inconsistent = rows.iter().any(|row| {
+        row[..width].iter().all(|value| value.is_zero()) && !row[width].is_zero()
+    });
+    if inconsistent {
+        return Ok(System { vars, rows: Vec::new(), pivots: Vec::new(), inconsistent: true });
+    }
+    rows.retain(|row| !row.iter().all(|value| value.is_zero()));
+    Ok(System { vars, rows, pivots, inconsistent: false })
+}
+
+impl System {
+    fn point(&self) -> Vec<Rational> {
+        let mut point = vec![Rational::ZERO; self.vars.len()];
+        for (row, column) in self.pivots.iter().enumerate() {
+            point[*column] = self.rows[row][self.vars.len()];
+        }
+        point
+    }
+
+    fn directions(&self) -> Result<Vec<Vec<Rational>>, StepError> {
+        let mut out = Vec::new();
+        for column in 0..self.vars.len() {
+            if self.pivots.contains(&column) {
+                continue;
+            }
+            let mut direction = vec![Rational::ZERO; self.vars.len()];
+            direction[column] = Rational::ONE;
+            for (row, pivot) in self.pivots.iter().enumerate() {
+                direction[*pivot] = self.rows[row][column]
+                    .negated()
+                    .ok_or(StepError::Overflow)?;
+            }
+            out.push(direction);
+        }
+        Ok(out)
+    }
+
+    fn contains(&self, point: &[Rational]) -> Result<bool, StepError> {
+        if self.inconsistent {
+            return Ok(false);
+        }
+        if point.len() != self.vars.len() {
+            return Err(StepError::VariableMismatch);
+        }
+        for row in &self.rows {
+            let mut value = Rational::ZERO;
+            for (column, at) in point.iter().enumerate() {
+                value = row[column]
+                    .times(*at)
+                    .and_then(|term| value.plus(term))
+                    .ok_or(StepError::Overflow)?;
+            }
+            if value != row[self.vars.len()] {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn offset(point: &[Rational], direction: &[Rational]) -> Result<Vec<Rational>, StepError> {
+    point
+        .iter()
+        .zip(direction)
+        .map(|(at, step)| at.plus(*step).ok_or(StepError::Overflow))
+        .collect()
+}
+
+/// A point in `a` that is not in `b`, if the two spaces are comparable.
+fn witness_not_in(a: &System, b: &System) -> Result<Option<Vec<Rational>>, StepError> {
+    if a.inconsistent {
+        return Ok(None);
+    }
+    if b.inconsistent {
+        return Ok(Some(a.point()));
+    }
+    if a.vars != b.vars {
+        return Err(StepError::VariableMismatch);
+    }
+    let point = a.point();
+    if !b.contains(&point)? {
+        return Ok(Some(point));
+    }
+    for direction in a.directions()? {
+        let candidate = offset(&point, &direction)?;
+        if !b.contains(&candidate)? {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+fn wrong(system: &System, point: Vec<Rational>) -> Step {
+    Step::Wrong {
+        counterexample: Counterexample::point(
+            system.vars.iter().copied().zip(point).collect(),
+        ),
+    }
+}
+
+fn compare(a: &System, b: &System) -> Result<Step, StepError> {
+    if a.inconsistent || b.inconsistent {
+        if a.inconsistent && b.inconsistent {
+            return Ok(Step::Right);
+        }
+        let other = if a.inconsistent { b } else { a };
+        return Ok(wrong(other, other.point()));
+    }
+    if a.vars != b.vars {
+        return Err(StepError::VariableMismatch);
+    }
+    if a.rows == b.rows {
+        return Ok(Step::Right);
+    }
+    if let Some(point) = witness_not_in(a, b)? {
+        return Ok(wrong(a, point));
+    }
+    if let Some(point) = witness_not_in(b, a)? {
+        return Ok(wrong(b, point));
+    }
+    Err(StepError::NoCounterexample)
+}
+
+struct Parser {
+    s: Vec<char>,
+    at: usize,
+    deep: u8,
+}
+
+fn parse_form(text: &str) -> Result<Form, StepError> {
+    let mut parser = Parser { s: text.chars().collect(), at: 0, deep: 0 };
+    parser.space();
+    if parser.peek().is_none() {
+        return Err(StepError::Parse(ParseError::Empty));
+    }
+    let out = parser.expr()?;
+    parser.space();
+    if let Some(c) = parser.peek() {
+        return Err(if c.is_alphabetic() {
+            StepError::Parse(ParseError::UnsupportedVariable(c))
+        } else {
+            StepError::Parse(ParseError::Unexpected(c))
+        });
+    }
+    Ok(out)
+}
+
+impl Parser {
+    fn peek(&self) -> Option<char> {
+        self.s.get(self.at).copied()
+    }
+
+    fn space(&mut self) {
+        while self.peek().is_some_and(|c| c.is_whitespace()) {
+            self.at += 1;
+        }
+    }
+
+    fn eat(&mut self, any: &str) -> Option<char> {
+        let c = self.peek().filter(|c| any.contains(*c))?;
+        self.at += 1;
+        Some(c)
+    }
+
+    fn expr(&mut self) -> Result<Form, StepError> {
+        let mut left = self.term()?;
+        loop {
+            self.space();
+            match self.peek() {
+                Some('+') => {
+                    self.at += 1;
+                    left = left.add(&self.term()?)?;
+                }
+                Some(c) if "-−–".contains(c) => {
+                    self.at += 1;
+                    left = left.sub(&self.term()?)?;
+                }
+                _ => return Ok(left),
+            }
+        }
+    }
+
+    fn term(&mut self) -> Result<Form, StepError> {
+        let mut left = self.unary()?;
+        loop {
+            self.space();
+            match self.peek() {
+                Some(c) if "*×·".contains(c) => {
+                    self.at += 1;
+                    left = left.multiply(&self.unary()?)?;
+                }
+                Some(c) if "/÷".contains(c) => {
+                    self.at += 1;
+                    left = left.divide(&self.unary()?)?;
+                }
+                Some(c) if is_variable(c) || c == '(' => {
+                    left = left.multiply(&self.unary()?)?;
+                }
+                _ => return Ok(left),
+            }
+        }
+    }
+
+    fn unary(&mut self) -> Result<Form, StepError> {
+        self.deep += 1;
+        if self.deep > MAX_DEPTH {
+            self.deep -= 1;
+            return Err(StepError::Parse(ParseError::TooDeep));
+        }
+        self.space();
+        let out = match self.peek() {
+            Some('+') => {
+                self.at += 1;
+                self.unary()
+            }
+            Some(c) if "-−–".contains(c) => {
+                self.at += 1;
+                self.unary()?.neg()
+            }
+            _ => self.primary(),
+        };
+        self.deep -= 1;
+        out
+    }
+
+    fn primary(&mut self) -> Result<Form, StepError> {
+        self.space();
+        if self.eat("(").is_some() {
+            let out = self.expr()?;
+            self.space();
+            if self.eat(")").is_none() {
+                return Err(match self.peek() {
+                    Some(c) => StepError::Parse(ParseError::Unexpected(c)),
+                    None => StepError::Parse(ParseError::UnexpectedEnd),
+                });
+            }
+            return Ok(out);
+        }
+        if let Some(name) = self.peek().filter(|c| is_variable(*c)) {
+            self.at += 1;
+            return Ok(Form::variable(name));
+        }
+        if self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.') {
+            return self.number();
+        }
+        Err(match self.peek() {
+            Some(c) if c.is_alphabetic() => {
+                StepError::Parse(ParseError::UnsupportedVariable(c))
+            }
+            Some(c) => StepError::Parse(ParseError::Unexpected(c)),
+            None => StepError::Parse(ParseError::UnexpectedEnd),
+        })
+    }
+
+    fn number(&mut self) -> Result<Form, StepError> {
+        let (mut n, mut d) = (0i128, 1i128);
+        let (mut digits, mut dot, mut places) = (0, false, 0);
+        while let Some(c) = self.peek() {
+            match c {
+                '0'..='9' => {
+                    n = n
+                        .checked_mul(10)
+                        .and_then(|value| value.checked_add(c as i128 - '0' as i128))
+                        .ok_or(StepError::Parse(ParseError::Overflow))?;
+                    if dot {
+                        d = d
+                            .checked_mul(10)
+                            .ok_or(StepError::Parse(ParseError::Overflow))?;
+                        places += 1;
+                    }
+                    digits += 1;
+                    self.at += 1;
+                }
+                '.' if !dot => {
+                    dot = true;
+                    self.at += 1;
+                }
+                _ => break,
+            }
+        }
+        if digits == 0 {
+            return Err(StepError::Parse(ParseError::Unexpected('.')));
+        }
+        if dot && places == 0 {
+            return Err(StepError::Parse(ParseError::Unexpected('.')));
+        }
+        Rational::new(n, d)
+            .map(Form::constant)
+            .ok_or(StepError::Parse(ParseError::Overflow))
+    }
+}
+
+fn is_variable(c: char) -> bool {
+    matches!(c, 'x' | 'y' | 'z')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(values: &[(char, i128)]) -> Counterexample {
+        Counterexample::point(
+            values
+                .iter()
+                .map(|(name, value)| (*name, Rational::from_int(*value)))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_system_parses_and_reduces() {
+        let system = parse("x+y=3 and x-y=1").unwrap();
+        assert_eq!(system.vars, vec!['x', 'y']);
+        assert!(!system.inconsistent);
+        assert_eq!(system.rows.len(), 2);
+        assert_eq!(system.point(), vec![Rational::from_int(2), Rational::from_int(1)]);
+    }
+
+    #[test]
+    fn empty_and_underdetermined_systems_are_exact() {
+        assert!(parse("x+y=3 and x+y=4").unwrap().inconsistent);
+        let line = parse("x+y=3").unwrap();
+        assert_eq!(line.directions().unwrap().len(), 1);
+        assert_eq!(
+            compare(&line, &line).unwrap(),
+            Step::Right
+        );
+    }
+
+    #[test]
+    fn points_are_named_for_display() {
+        let a = parse("x+y=3 and x-y=1").unwrap();
+        let b = parse("x=2 and y=2").unwrap();
+        assert_eq!(
+            compare(&a, &b).unwrap(),
+            Step::Wrong { counterexample: point(&[('x', 2), ('y', 1)]) }
+        );
+    }
+}
