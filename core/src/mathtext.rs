@@ -434,6 +434,34 @@ fn subscript_digit(c: char) -> Option<char> {
     })
 }
 
+/// Whether a factor's head is one maximal-munch word of two or more
+/// letters, as `xx` is. The checker reads such a word letter by letter
+/// (`(x+1)/xx` divides by the first `x` only), and a postfix on the word
+/// binds to its last letter there (`x·x²`), so a word head must never be
+/// taken as one checker factor: not under a bar, not under a script, and
+/// not as a bare radical's body. Explicit groups (delimiters, braced
+/// stretches, function calls) are not word heads.
+fn bare_word(node: &Node) -> bool {
+    match node {
+        Node::Run(chars) => chars.len() > 1 && chars.iter().all(|c| c.is_ascii_alphabetic()),
+        Node::Script { base, .. } => bare_word(base),
+        Node::Seq(items) => {
+            // A function call (`sin(x)`, `log_2(x)`) is one factor already.
+            let func_call = items.len() == 2 && matches!(items[1].cls, Cls::Ord) && matches!(&items[1].node, Node::Delim { open: Some('('), .. });
+            if func_call {
+                return false;
+            }
+            // A tight postfix (`xy!`) heads with its base item.
+            if items.len() >= 2 && matches!(items.last().map(|i| &i.cls), Some(Cls::Tight)) {
+                return bare_word(&items[0].node);
+            }
+            matches!(items.as_slice(), [only] if bare_word(&only.node))
+        }
+        Node::Under { base, .. } => bare_word(base),
+        Node::Frac(..) | Node::Sqrt { .. } | Node::Delim { .. } => false,
+    }
+}
+
 impl Parser {
     fn peek(&self) -> Option<char> {
         self.s.get(self.at).copied()
@@ -599,7 +627,50 @@ impl Parser {
                         return None;
                     }
                     num.reverse();
-                    let (den, _) = self.factor()?;
+                    // A word just before a popped argument group
+                    // (`foo(x)/2`) would be left outside the bar while
+                    // its argument goes over it, reading `foo(x/2)`.
+                    // Refuse. A prose word before an ordinary numerator
+                    // (`sequence 1/n`) is fine: the bar starts after it.
+                    if matches!(items.last().map(|i| &i.cls), Some(Cls::Text))
+                        && matches!(num.first().map(|i| &i.node), Some(Node::Delim { open: Some('('), .. }))
+                    {
+                        return None;
+                    }
+                    // The denominator is exactly one checker factor, with
+                    // its optional sign (`1/-2`, `1/-x`): an implicit
+                    // product after it stays outside the bar, as the
+                    // checker reads `1/2x`. A word head (`/xx`), a scope
+                    // operator, or a letter whose `(...)` is its argument
+                    // (`/f(x)`, `/C(6,2)`) is not one such factor. The
+                    // checker's own `x` and `e` are the exceptions: there
+                    // a following group is an implicit product.
+                    self.space();
+                    let sign = match self.peek() {
+                        Some('+') => {
+                            self.at += 1;
+                            Some(run_str("+"))
+                        }
+                        Some('-' | '−' | '–') => {
+                            self.at += 1;
+                            Some(run_str("−"))
+                        }
+                        _ => None,
+                    };
+                    let (den, den_cls) = self.factor()?;
+                    if matches!(den_cls, Cls::Prefix | Cls::Big) {
+                        return None;
+                    }
+                    if den_cls != Cls::Unit && bare_word(&den) {
+                        return None;
+                    }
+                    if matches!(&den, Node::Run(chars) if chars.len() == 1 && chars[0].is_ascii_alphabetic() && chars[0] != 'x' && chars[0] != 'e') && self.peek() == Some('(') {
+                        return None;
+                    }
+                    let den = match sign {
+                        Some(s) => Node::Seq(vec![Item { node: s, cls: Cls::Tight }, Item { node: den, cls: Cls::Ord }]),
+                        None => den,
+                    };
                     items.push(Item { node: Node::Frac(Box::new(Node::Seq(num)), Box::new(den)), cls: Cls::Ord });
                     operand = false;
                 }
@@ -718,6 +789,18 @@ impl Parser {
             let save = self.at;
             self.space();
             let Some(c) = self.peek() else { break };
+            // A postfix binds to the last letter of a word, not to the
+            // whole word (`xx^2` is `x·x²` to the checker), so a word
+            // head takes no postfix here. Units are the exception: `cm^2`
+            // is the squared unit. Function calls already carry their
+            // scripts inside `function`.
+            let is_postfix = matches!(c, '^' | '_' | '\'' | '′' | '%' | '°')
+                || superscript_digit(c).is_some()
+                || subscript_digit(c).is_some()
+                || (c == '!' && self.peek_at(1) != Some('='));
+            if is_postfix && cls != Cls::Unit && bare_word(&base) {
+                return None;
+            }
             match c {
                 '^' => {
                     // A second superscript on one base is a stack the
@@ -788,6 +871,11 @@ impl Parser {
                     while let Some(d) = self.peek().and_then(subscript_digit) {
                         digits.push(d);
                         self.at += 1;
+                    }
+                    // As for ASCII `x_12`: an unbraced subscript is one
+                    // digit here, many only as a log base.
+                    if digits.len() > 1 {
+                        return None;
                     }
                     base = match base {
                         Node::Script { base: b, sup, sub: None } => Node::Script { base: b, sup, sub: Some(Box::new(run(&digits))) },
@@ -1059,12 +1147,11 @@ impl Parser {
             }
             _ => {
                 let (node, _) = self.factor()?;
-                // `√xy` would read as √(xy) over one maximal-munch word;
-                // the checker abstains on a bare root, so keep the ink.
-                if let Node::Run(chars) = &node {
-                    if chars.len() > 1 && chars.iter().all(|c| c.is_ascii_alphabetic()) {
-                        return None;
-                    }
+                // `√xy` would read as √(xy) over one maximal-munch word,
+                // and `√xy^2` as √(xy²) over a word with its postfix; the
+                // checker abstains on a bare root, so keep the ink.
+                if bare_word(&node) {
+                    return None;
                 }
                 node
             }
@@ -1087,12 +1174,51 @@ impl Parser {
         Some(Some(index))
     }
 
+    /// The inverse-trig marker after `sin`, `cos` or `tan`, exactly as
+    /// the checker reads it: `^-1`, `^(-1)` or `⁻¹`, directly after the
+    /// name (a space before it, as in the checker, is allowed).
+    fn inverse_marker(&mut self) -> bool {
+        let rest = &self.s[self.at..];
+        let width = if rest.starts_with(&['⁻', '¹']) {
+            2
+        } else if rest.starts_with(&['^', '-', '1']) || rest.starts_with(&['^', '−', '1']) {
+            3
+        } else if rest.starts_with(&['^', '(', '-', '1', ')']) || rest.starts_with(&['^', '(', '−', '1', ')']) {
+            5
+        } else {
+            return false;
+        };
+        self.at += width;
+        true
+    }
+
     /// A function name with its argument group, when one follows directly.
     fn function(&mut self, name: &str, cls: Cls) -> Option<(Node, Cls)> {
         let mut node = run_str(name);
         let save = self.at;
         self.space();
-        if self.peek() == Some('^') && name != "log" {
+        if matches!(name, "sin" | "cos" | "tan") && self.inverse_marker() {
+            // Only the inverse reading, and only with its `(...)`
+            // argument, exactly where the checker reads it so.
+            self.space();
+            if self.peek() != Some('(') {
+                return None;
+            }
+            node = Node::Script { base: Box::new(node), sup: Some(Box::new(run_str("−1"))), sub: None };
+        } else if self.peek() == Some('^') && name != "log" {
+            if matches!(name, "asin" | "acos" | "atan" | "arcsin" | "arccos" | "arctan") {
+                return None;
+            }
+            // `^-1` on any other name is not the checker's inverse
+            // marker; the parenthesised spelling would otherwise slip
+            // through `script` as a plain superscript.
+            if !matches!(name, "sin" | "cos" | "tan") {
+                let at = self.at;
+                if self.inverse_marker() {
+                    return None;
+                }
+                self.at = at;
+            }
             self.at += 1;
             let sup = self.script(ScriptKind::Sup)?;
             node = Node::Script { base: Box::new(node), sup: Some(Box::new(sup)), sub: None };
@@ -1124,12 +1250,15 @@ impl Parser {
             '(' => Some((self.delimited('(', ')')?, Cls::Ord)),
             '[' => Some((self.delimited('[', ']')?, Cls::Ord)),
             '{' => {
+                // Standalone braces are set braces, as in `{1, 2}`: drawn,
+                // never dropped. Braces that are only grouping syntax are
+                // consumed by `script` and `tex_arg`, not here.
                 self.at += 1;
                 let body = self.parse_seq(&['}'])?;
                 if !self.eat('}') {
                     return None;
                 }
-                Some((body, Cls::Ord))
+                Some((Node::Delim { open: Some('{'), body: Box::new(body), close: Some('}') }, Cls::Ord))
             }
             '|' => {
                 let inner = self.delimited('|', '|')?;
@@ -1190,7 +1319,7 @@ impl Parser {
     /// or a stretch of upright text (the claims spelled out in words).
     fn named(&mut self, w: &str) -> Option<(Node, Cls)> {
         match w {
-            "sin" | "cos" | "tan" | "sec" | "csc" | "cot" | "ln" | "exp" | "log" => self.function(w, Cls::Ord),
+            "sin" | "cos" | "tan" | "sec" | "csc" | "cot" | "ln" | "exp" | "log" | "asin" | "acos" | "atan" | "arcsin" | "arccos" | "arctan" => self.function(w, Cls::Ord),
             "sqrt" => {
                 let index = self.root_index()?;
                 self.space();
@@ -1265,7 +1394,7 @@ impl Parser {
             "int" => Some((run_str("∫"), Cls::Big)),
             "sum" => Some((run_str("∑"), Cls::Big)),
             "lim" => self.named("lim"),
-            "sin" | "cos" | "tan" | "sec" | "csc" | "cot" | "ln" | "exp" | "log" => self.function(&name, Cls::Ord),
+            "sin" | "cos" | "tan" | "sec" | "csc" | "cot" | "ln" | "exp" | "log" | "asin" | "acos" | "atan" | "arcsin" | "arccos" | "arctan" => self.function(&name, Cls::Ord),
             "left" => {
                 self.space();
                 match self.bump()? {
@@ -1281,7 +1410,7 @@ impl Parser {
                         if !self.eat('}') {
                             return None;
                         }
-                        Some((body, Cls::Ord))
+                        Some((Node::Delim { open: Some('{'), body: Box::new(body), close: Some('}') }, Cls::Ord))
                     }
                     _ => None,
                 }
@@ -1422,7 +1551,7 @@ mod tests {
         let tall = glyph(&lay("((x^2)/(x))"), '(').scale;
         assert!(tall > plain, "taller inside, taller brackets: {plain} {tall}");
         assert_eq!(chars(&lay("[0,2]")), "[0,2]");
-        assert_eq!(chars(&lay("{x}")), "x");
+        assert_eq!(chars(&lay("{x}")), "{x}", "standalone braces are set braces and stay drawn");
         assert_eq!(chars(&lay("abs(x)")), "|x|");
     }
 
@@ -1557,9 +1686,21 @@ mod tests {
         match node {
             Node::Run(_) => {
                 let t = run_text(node)?;
-                FUNCS.contains(&t.as_str()).then_some(t)
+                match t.as_str() {
+                    "arcsin" | "asin" => Some("asin".into()),
+                    "arccos" | "acos" => Some("acos".into()),
+                    "arctan" | "atan" => Some("atan".into()),
+                    _ => FUNCS.contains(&t.as_str()).then_some(t),
+                }
             }
             Node::Script { base, sup: None, sub: Some(s) } if run_text(base).as_deref() == Some("log") => Some(format!("log {}", mt_sexp(s))),
+            // `sin^-1(x)` and friends, as the checker reads them.
+            Node::Script { base, sup: Some(s), sub: None } if matches!(run_text(s).as_deref(), Some("−1")) => match run_text(base).as_deref() {
+                Some("sin") => Some("asin".into()),
+                Some("cos") => Some("acos".into()),
+                Some("tan") => Some("atan".into()),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -1716,6 +1857,22 @@ mod tests {
             "1/(x+1)",
             "(x^2-1)/(x-1)",
             "2pi",
+            "1/-2",
+            "1/-x",
+            "x/-2",
+            "1/-x^2",
+            "asin(x)",
+            "acos(x)/2",
+            "1/asin(x)",
+            "arcsin(x)",
+            "sin^-1(x)",
+            "sin⁻¹(x)",
+            "cos^(-1)(x)",
+            "tan^-1(x)",
+            "sin(x)^-1",
+            "1/2sin(x)",
+            "1/x(x+1)",
+            "1/e(x+1)",
         ] {
             let expr = checker_parse(text).unwrap_or_else(|e| panic!("checker refuses {text:?}: {e:?}"));
             assert_eq!(mt_sexp(&parse_mt(text)), ck_sexp(&expr), "{text:?}");
@@ -1727,7 +1884,7 @@ mod tests {
     #[test]
     fn checker_refusals_stay_ink() {
         let t = Text::default();
-        for s in ["2^3x", "e^2x", "x^2y", "2^-2x", "x_12", "x^2^3", "√xy"] {
+        for s in ["2^3x", "e^2x", "x^2y", "2^-2x", "x_12", "x₁₂", "x^2^3", "√xy", "√xy^2", "√xy!"] {
             assert!(checker_parse(s).is_err(), "the checker now parses {s:?}; move it to the agreement corpus");
             assert!(layout(s, &t).is_none(), "{s:?} must refuse");
         }
@@ -1791,5 +1948,95 @@ mod tests {
         }
         let g = l.glyphs.iter().find(|g| g.ch == 'm').unwrap();
         assert!(g.y < bar.y1 && g.x >= bar.x1 && g.x < bar.x2, "km over the bar: {g:?}");
+    }
+
+    /// The bar covers exactly one checker factor below it. A multi-letter
+    /// word there is read by the checker letter by letter (`(x+1)/xx=3`
+    /// divides by the first `x` only), so it must stay ink, as must a word
+    /// whose argument would be popped over the bar from under it.
+    #[test]
+    fn denominator_is_one_checker_factor() {
+        let t = Text::default();
+        for s in ["(x+1)/xx=3", "2/xx=1/2", "1/xy", "x/xx", "1/xx^2", "1/xy!", "1/xx'", "1/-xx", "1/sin", "1/log_10", "1/C(6,2)", "1/O(n^2)", "1/f(x)", "1/P(x)", "foo(x)/2"] {
+            assert!(layout(s, &t).is_none(), "{s:?} must refuse");
+        }
+        // The checker does judge `(x+1)/xx`, by its first letter only.
+        assert!(checker_parse("(x+1)/xx").is_ok());
+        // An implicit product after the denominator stays outside the bar.
+        let l = lay("1/2x");
+        assert_eq!(l.rules.len(), 1);
+        let bar = &l.rules[0];
+        let g = glyph(&l, 'x');
+        assert!(g.x >= bar.x2, "x stays outside the bar: {g:?} bar {bar:?}");
+        // Function and factorial denominators stay whole under the bar.
+        for (text, ch) in [("1/asin(x)", 'a'), ("1/n!", '!')] {
+            let l = lay(text);
+            assert_eq!(l.rules.len(), 1, "{text:?}");
+            let bar = &l.rules[0];
+            let g = glyph(&l, ch);
+            assert!(g.y > bar.y1 && g.x >= bar.x1 && g.x < bar.x2, "{text:?}: {g:?} under {bar:?}");
+        }
+        let l = lay("asin(x)/2");
+        let bar = &l.rules[0];
+        let g = glyph(&l, 'a');
+        assert!(g.y < bar.y1 && g.x >= bar.x1 && g.x < bar.x2, "asin(x) over the bar: {g:?}");
+        lay("1/12x");
+        lay("1/km");
+        lay("1/x(x+1)");
+        assert!(layout("xx/2", &t).is_none(), "a numerator word is not popped over the bar either");
+    }
+
+    /// A postfix binds to a word's last letter in the checker, never to
+    /// the whole maximal-munch word, so word heads take no postfix here.
+    /// Units keep theirs (`cm^2` is the squared unit).
+    #[test]
+    fn postfix_on_a_word_stays_ink() {
+        let t = Text::default();
+        for s in ["xx^2", "xy^2", "xx!", "xx'", "xx_1", "xx²", "xx₁", "xx^2/2", "sinx^2"] {
+            assert!(layout(s, &t).is_none(), "{s:?} must refuse");
+        }
+        lay("x^2");
+        lay("cm^2");
+        lay("sin(x)^2");
+        lay("n!");
+        assert!(layout("√(xy^2)", &t).is_none(), "a word postfix refuses even inside a group");
+        lay("√(x^2)");
+    }
+
+    #[test]
+    fn unicode_subscripts_match_ascii() {
+        let l = lay("x₁");
+        assert!(glyph(&l, '1').y > glyph(&l, 'x').y + 0.1, "one unicode subscript digit sits low");
+        assert!(layout("x₁₂", &Text::default()).is_none(), "two unicode subscript digits refuse, as x_12 does");
+    }
+
+    /// `sin^-1(x)` typesets as the inverse function exactly where the
+    /// checker reads the marker as one; elsewhere it stays ink.
+    #[test]
+    fn inverse_trig_typesets_where_the_checker_reads_it() {
+        let l = lay("sin^-1(1/2)=pi/6");
+        assert_eq!(chars(&l), "sin−1(12)=π6");
+        assert!(glyph(&l, '1').y < glyph(&l, 'n').y - 0.1, "the −1 rides as a superscript");
+        for s in ["cos^-1(x)", "tan⁻¹(x)", "sin^(-1)(x)", "asin(x)", "acos(x)", "atan(x)", "arcsin(x)", "arccos(x)", "arctan(x)", "sin(x)^-1"] {
+            lay(s);
+        }
+        let t = Text::default();
+        for s in ["sin^-1", "sin^-1x", "sin^-2(x)", "sec^-1(x)", "csc^(-1)(x)", "asin^-1(x)", "asin^2(x)"] {
+            assert!(layout(s, &t).is_none(), "{s:?} must refuse");
+        }
+    }
+
+    /// The discrete lanes' notation is drawn faithfully (set braces,
+    /// binomial `C(6,2)`, factorial) or not at all; operators with no
+    /// exact rendering here keep the whole line as ink.
+    #[test]
+    fn discrete_notation_never_misrenders() {
+        assert_eq!(chars(&lay("S={1,2}")), "S={1,2}");
+        lay("C(6,2)=15");
+        lay("5!=120");
+        let t = Text::default();
+        for s in ["{1,2}⊆{1,2,3}", "A∪B", "A∩B", "p∧q", "p∨q", "¬p", "17≡5 (mod 6)", "n∈O(n^2)"] {
+            assert!(layout(s, &t).is_none(), "{s:?} must refuse");
+        }
     }
 }

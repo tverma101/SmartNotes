@@ -608,8 +608,9 @@ struct Touches {
 /// each was laid out from.
 type TypesetCache = std::collections::HashMap<(Id, usize, usize), (String, Option<std::rc::Rc<crate::mathtext::Layout>>)>;
 
-/// Most typeset layouts kept; past this the cache starts over, so a long
-/// session (or many notes) cannot grow it without bound.
+/// Most typeset layouts kept; past this the least recently used entry is
+/// evicted, so a long session (or many notes) cannot grow the cache
+/// without bound, and the lines on screen stay cached.
 const MAX_TYPESET: usize = 512;
 
 pub struct App {
@@ -721,6 +722,9 @@ pub struct App {
     /// Typeset layouts by note, question and line, keyed with the transcript
     /// they were laid out from so a re-read line is laid out again.
     typeset_cache: TypesetCache,
+    /// Cache keys, least recently used first, so eviction drops one old
+    /// entry at a time instead of the whole cache.
+    typeset_order: std::collections::VecDeque<(Id, usize, usize)>,
     /// Clean copies being made off the drawing path, and their results.
     exports_pending: usize,
     export_tx: Option<std::sync::mpsc::Sender<ExportDone>>,
@@ -922,6 +926,7 @@ impl App {
             dirty: true,
             ink_stale: true,
             typeset_cache: Default::default(),
+            typeset_order: Default::default(),
             exports_pending: 0,
             export_tx: None,
             export_rx: None,
@@ -3841,17 +3846,41 @@ impl App {
     pub(crate) fn typeset_line(&mut self, i: usize, q: usize, l: usize) -> Option<std::rc::Rc<crate::mathtext::Layout>> {
         let text = self.line_transcript(i, q, l)?;
         let id = self.notes[i].id;
-        if let Some((held, lay)) = self.typeset_cache.get(&(id, q, l)) {
-            if *held == text {
-                return lay.clone();
-            }
+        let key = (id, q, l);
+        let hit = match self.typeset_cache.get(&key) {
+            Some((held, lay)) if *held == text => Some(lay.clone()),
+            _ => None,
+        };
+        if let Some(cached) = hit {
+            self.touch_typeset(key);
+            return cached;
         }
         let lay = crate::mathtext::layout(&text, &self.scene.text).map(std::rc::Rc::new);
-        if self.typeset_cache.len() >= MAX_TYPESET && !self.typeset_cache.contains_key(&(id, q, l)) {
-            self.typeset_cache.clear();
+        if self.typeset_cache.insert(key, (text, lay.clone())).is_some() {
+            self.touch_typeset(key);
+        } else {
+            self.typeset_order.push_back(key);
+            while self.typeset_cache.len() > MAX_TYPESET {
+                match self.typeset_order.pop_front() {
+                    Some(old) => {
+                        self.typeset_cache.remove(&old);
+                    }
+                    None => break,
+                }
+            }
         }
-        self.typeset_cache.insert((id, q, l), (text, lay.clone()));
         lay
+    }
+
+    /// Mark one cache entry most recently used.
+    fn touch_typeset(&mut self, key: (Id, usize, usize)) {
+        if let Some(at) = self.typeset_order.iter().position(|k| *k == key) {
+            if let Some(k) = self.typeset_order.remove(at) {
+                self.typeset_order.push_back(k);
+            }
+        } else {
+            self.typeset_order.push_back(key);
+        }
     }
 
     /// Whether any line of a question can be shown typeset.
@@ -4305,15 +4334,27 @@ mod tests {
         note.line_texts.insert(0, (0..MAX_TYPESET + 40).map(|n| format!("x+{n}")).collect());
         app.notes.push(note);
         let i = app.notes.len() - 1;
+        let mut held = None;
         for l in 0..MAX_TYPESET + 40 {
-            assert!(app.typeset_line(i, 0, l).is_some(), "line {l} lays out");
+            let lay = app.typeset_line(i, 0, l);
+            assert!(lay.is_some(), "line {l} lays out");
+            if l == MAX_TYPESET - 1 {
+                held = lay;
+            }
         }
         assert!(
             app.typeset_cache.len() <= MAX_TYPESET,
             "cache grew to {} entries",
             app.typeset_cache.len()
         );
-        // A layout past the bound still resolves after the restart.
+        // Eviction is one old entry at a time: a recent layout is still
+        // the very same cached Rc, not a re-layout after a full clear.
+        let again = app.typeset_line(i, 0, MAX_TYPESET - 1);
+        assert!(
+            std::rc::Rc::ptr_eq(held.as_ref().unwrap(), again.as_ref().unwrap()),
+            "a recent entry survives past the bound"
+        );
+        // A layout evicted past the bound still resolves.
         assert!(app.typeset_line(i, 0, 0).is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
