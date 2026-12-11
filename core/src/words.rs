@@ -719,7 +719,20 @@ mod tests {
         assert_eq!(states[0], Some(LineState::Premise));
         assert!(matches!(states[1], Some(LineState::Limit { .. })));
         assert_eq!(states[2], Some(LineState::Proven));
+        // `sin(2x)/x` is decided by the bounded L'Hopital lane, in the
+        // typed path as on the derivation path.
         let states = checks("lim_{x->0} sin(2x)/x = 2");
+        assert!(matches!(states[0], Some(LineState::Limit { .. })));
+        let states = checks("lim_{x->1} (sqrt(x)-1)/(x-1) = 1/2");
+        assert!(matches!(states[0], Some(LineState::Limit { .. })));
+        let states = checks("lim_{x->1} (sqrt(x)-1)/(x-1) = 1/3");
+        assert!(matches!(states[0], Some(LineState::Wrong { .. })));
+        let states = checks("lim_{x->0} (e^x-1-x)/x^2 = 1/2");
+        assert!(matches!(states[0], Some(LineState::Limit { .. })));
+        let states = checks("lim_{x->0} (e^x-1-x)/x^2 = 1");
+        assert!(matches!(states[0], Some(LineState::Wrong { .. })));
+        // An unproven radical limit stays grey in the typed path too.
+        let states = checks("lim_{x->1} sqrt(x^2+1) = 1");
         assert!(matches!(states[0], Some(LineState::Unsupported(_))));
         assert_eq!(context("2x+6=14\nlim_{x->1} (x+1) = 3", 1), None);
         assert!(!is_equation("lim_{x->1} (x+1) = 2"));

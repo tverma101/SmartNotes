@@ -738,9 +738,71 @@ fn typed_limit_claims_are_checked_exactly() {
         }),
         "the documented special limit is proven"
     );
+    assert_eq!(
+        states[3],
+        Some(LineState::Limit {
+            value: smartnotes::math::LimitValue::Finite(Rational::from_int(2)),
+            continuity: smartnotes::math::Continuity::NotContinuousAt(Rational::ZERO),
+        }),
+        "the bounded L'Hopital lane proves an ordinary trigonometric quotient"
+    );
+}
+
+#[test]
+fn typed_radical_and_lhopital_limit_claims_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "lim_{x->1} (sqrt(x)-1)/(x-1) = 1/2\n\
+         lim_{x->1} (sqrt(x)-1)/(x-1) = 1/3\n\
+         lim_{x->0} (e^x-1-x)/x^2 = 1/2\n\
+         lim_{x->0} (e^x-1-x)/x^2 = 1\n\
+         lim_{x->1} sqrt(x^2+1) = 1",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert_eq!(
+        states[0],
+        Some(LineState::Limit {
+            value: smartnotes::math::LimitValue::Finite(Rational::new(1, 2).unwrap()),
+            continuity: smartnotes::math::Continuity::NotContinuousAt(Rational::from_int(1)),
+        }),
+        "a radical limit is proven by exact rationalization"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[1] else {
+        panic!("a false radical limit claim must be red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.limit_pair(),
+        Some((
+            smartnotes::math::LimitValue::Finite(Rational::new(1, 2).unwrap()),
+            smartnotes::math::LimitValue::Finite(Rational::new(1, 3).unwrap()),
+        ))
+    );
+    assert_eq!(
+        states[2],
+        Some(LineState::Limit {
+            value: smartnotes::math::LimitValue::Finite(Rational::new(1, 2).unwrap()),
+            continuity: smartnotes::math::Continuity::NotContinuousAt(Rational::ZERO),
+        }),
+        "a bounded L'Hopital limit is proven with its preconditions"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[3] else {
+        panic!("a false L'Hopital limit claim must be red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.limit_pair(),
+        Some((
+            smartnotes::math::LimitValue::Finite(Rational::new(1, 2).unwrap()),
+            smartnotes::math::LimitValue::Finite(Rational::ONE),
+        ))
+    );
     assert!(
-        matches!(states[3], Some(LineState::Unsupported(_))),
-        "an unsupported special limit stays grey"
+        matches!(states[4], Some(LineState::Unsupported(_))),
+        "a quadratic radicand stays grey"
     );
 }
 
@@ -6127,7 +6189,9 @@ fn live_limit_claims_explain_their_exact_value_and_continuity() {
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 0), Some(LiveMark::Check));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Cross));
-    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Question));
+    // `sin(2x)/x` is proven by the bounded L'Hopital lane, so it is a
+    // green mark now rather than a grey question.
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Check));
 
     tap_live_line(&mut d, 0, 0);
     let tip = d.app.shown_live_tip().unwrap();

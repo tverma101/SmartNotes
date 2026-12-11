@@ -651,7 +651,7 @@ fn mixed_from_rf(rf: &RationalFunction) -> MixedCanon {
 /// A rational function in `x`, `sin(x)`, `cos(x)`, one inverse atom and one
 /// square-root atom, with a nonzero denominator.
 #[derive(Clone, Debug)]
-struct MixedCanon {
+pub(super) struct MixedCanon {
     num: AtomPoly,
     den: AtomPoly,
 }
@@ -2012,4 +2012,53 @@ pub(super) fn mixed_derivative_claim(
         Some(evidence) => Ok(DerivativeCheck::Wrong { evidence }),
         None => Err(StepError::UnprovenTrig),
     }
+}
+
+/// The canonical mixed form of one written expression, for the limit
+/// lane's bounded L'Hôpital path. The caller proves its own preconditions;
+/// this is only the conversion the derivative lane already accepts.
+pub(super) fn mixed_form_canon(expr: &Expr) -> Result<MixedCanon, StepError> {
+    Ok(mixed_form(expr)?.value)
+}
+
+/// The exact derivative of a canonical mixed form, for the limit lane.
+pub(super) fn mixed_canon_derivative(canon: &MixedCanon) -> Result<MixedCanon, StepError> {
+    canon.derivative()
+}
+
+/// The exact algebraic value at `x = 0`, the one rational point where the
+/// trigonometric values are also exact constants, when defined there.
+pub(super) fn mixed_canon_eval_zero(canon: &MixedCanon) -> Option<Algebraic> {
+    match eval_canon_zero(canon) {
+        ZeroEval::Defined(value) => Some(value),
+        ZeroEval::Undefined | ZeroEval::Unsupported => None,
+    }
+}
+
+/// Whether the canonical form is identically zero.
+pub(super) fn mixed_canon_is_zero(canon: &MixedCanon) -> bool {
+    canon.is_zero()
+}
+
+/// The rational function the form denotes, when it is purely rational.
+pub(super) fn mixed_canon_as_rational(canon: &MixedCanon) -> Option<RationalFunction> {
+    pure_rational_rf(canon).ok()
+}
+
+/// Whether the written expression is defined at `x = 0`: every written pole
+/// factor is defined and nonzero there.
+pub(super) fn mixed_written_defined_at_zero(expr: &Expr) -> bool {
+    let Ok(form) = mixed_form(expr) else {
+        return false;
+    };
+    let angle = angle_zero();
+    let Some((sin, cos)) = special_sin_cos(angle.turns) else {
+        return false;
+    };
+    form.poles.iter().all(|pole| {
+        matches!(
+            pi_eval_atom(pole, angle, sin, cos),
+            AtomEval::Defined(value) if !value.is_zero()
+        )
+    })
 }

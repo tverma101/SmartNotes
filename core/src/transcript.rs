@@ -1603,6 +1603,29 @@ mod tests {
             "lim_{x->2^+}(3x+1)=7",
             "right",
         );
+        // Radical and bounded L'Hopital bodies reach their lanes through
+        // the same translation.
+        verdict(
+            "\\lim_{x\\to1}\\frac{\\sqrt{x}-1}{x-1}=\\frac{1}{2}",
+            "lim_{x->1}(sqrt(x)-1)/(x-1)=(1)/(2)",
+            "\\lim_{x\\to1}\\frac{\\sqrt{x}-1}{x-1}=\\frac{1}{2}",
+            "lim_{x->1}(sqrt(x)-1)/(x-1)=(1)/(2)",
+            "right",
+        );
+        verdict(
+            "\\lim_{x\\to1}\\frac{\\sqrt{x}-1}{x-1}=\\frac{1}{2}",
+            "lim_{x->1}(sqrt(x)-1)/(x-1)=(1)/(2)",
+            "\\lim_{x\\to1}\\frac{\\sqrt{x}-1}{x-1}=\\frac{1}{3}",
+            "lim_{x->1}(sqrt(x)-1)/(x-1)=(1)/(3)",
+            "wrong",
+        );
+        verdict(
+            "\\lim_{x\\to0}\\frac{e^{x}-1-x}{x^{2}}=\\frac{1}{2}",
+            "lim_{x->0}(e^(x)-1-x)/(x^(2))=(1)/(2)",
+            "\\lim_{x\\to0}\\frac{e^{x}-1-x}{x^{2}}=\\frac{1}{2}",
+            "lim_{x->0}(e^(x)-1-x)/(x^(2))=(1)/(2)",
+            "right",
+        );
     }
 
     #[test]

@@ -50,9 +50,17 @@ mod tests;
 pub(in crate::math) use self::algebra::*;
 pub(in crate::math) use self::derivative::exact_value;
 pub(in crate::math) use self::exact::*;
-pub(in crate::math) use self::exp_log::exp_log_derivative_claim;
+pub(in crate::math) use self::exp_log::{
+    exp_log_derivative_claim, exp_written_defined_at, symbolic_as_rational, symbolic_derivative,
+    symbolic_eval_defined, symbolic_form, symbolic_is_zero,
+};
 pub(in crate::math) use self::inequality::*;
-pub(in crate::math) use self::mixed_trig::mixed_derivative_claim;
+pub(in crate::math) use self::mixed_trig::{
+    mixed_canon_as_rational, mixed_canon_derivative, mixed_canon_eval_zero, mixed_canon_is_zero,
+    mixed_derivative_claim, mixed_form_canon, mixed_written_defined_at_zero,
+};
+#[cfg(test)]
+pub(in crate::math) use self::limit::negate_limit;
 pub(in crate::math) use self::parser::*;
 pub(in crate::math) use self::relation::*;
 pub(in crate::math) use self::trig::*;

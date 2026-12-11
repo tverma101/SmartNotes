@@ -1379,18 +1379,258 @@ fn the_documented_special_limit_needs_its_exact_preconditions() {
     );
     assert!(actual("lim_{x->0} sin x / x = 1").holds());
     assert!(!actual("lim_{x->0} sin(x)/x = 0").holds());
-    assert_eq!(
-        limit_claim("lim_{x->0} sin(2x)/x = 2"),
-        Err(StepError::UnsupportedLimit)
-    );
+    // `sin(2x)/x` is no longer the documented special limit alone: the
+    // bounded L'Hopital lane proves it and its wrong neighbour.
+    let claim = actual("lim_{x->0} sin(2x)/x = 2");
+    assert_eq!(claim.actual, finite(2, 1));
+    assert!(claim.holds());
+    assert!(!actual("lim_{x->0} sin(2x)/x = 1").holds());
     assert_eq!(
         limit_claim("lim_{x->0} cos(x) = 1"),
         Err(StepError::UnsupportedLimit)
     );
+    // A plain square root at a positive point is a radical limit by
+    // continuity, with the point value decided exactly.
+    let claim = actual("lim_{x->1} sqrt(x) = 1");
+    assert_eq!(claim.actual, finite(1, 1));
+    assert!(claim.holds());
     assert_eq!(
-        limit_claim("lim_{x->1} sqrt(x) = 1"),
-        Err(StepError::UnsupportedLimit)
+        claim.continuity,
+        Continuity::ContinuousAt(Rational::from_int(1))
     );
+}
+
+#[test]
+fn radical_limits_hold_with_exact_evidence() {
+    let claim = actual("lim_{x->1} (sqrt(x)-1)/(x-1) = 1/2");
+    assert_eq!(claim.actual, finite(1, 2));
+    assert!(claim.holds());
+    assert_eq!(
+        claim.continuity,
+        Continuity::NotContinuousAt(Rational::from_int(1))
+    );
+    assert_eq!(
+        actual("lim_{x->1} (sqrt(x)-1)/(x-1) = 1/3").actual,
+        finite(1, 2)
+    );
+    assert!(!actual("lim_{x->1} (sqrt(x)-1)/(x-1) = 1/3").holds());
+    assert!(actual("lim_{x->0} x/(sqrt(x+4)-2) = 4").holds());
+    assert_eq!(
+        actual("lim_{x->0} x/(sqrt(x+4)-2) = 5").actual,
+        finite(4, 1)
+    );
+    assert!(actual("lim_{x->0} (sqrt(x+1)-1)/x = 1/2").holds());
+    assert!(actual("lim_{x->0} (sqrt(x+9)-3)/x = 1/6").holds());
+    assert!(actual("lim_{x->1} (sqrt(x)-1)/(sqrt(x)-1) = 1").holds());
+}
+
+#[test]
+fn radical_limits_cover_poles_sides_and_irrational_values() {
+    // A pole whose reduced value is irrational in sign only: the sign is
+    // still exact, so infinity is decided.
+    assert_eq!(
+        actual("lim_{x->1} 1/(sqrt(x)-1) = DNE").actual,
+        LimitValue::DoesNotExist
+    );
+    assert_eq!(
+        actual("lim_{x->1+} 1/(sqrt(x)-1) = inf").actual,
+        LimitValue::PositiveInfinity
+    );
+    assert_eq!(
+        actual("lim_{x->1-} 1/(sqrt(x)-1) = -inf").actual,
+        LimitValue::NegativeInfinity
+    );
+    assert_eq!(
+        actual("lim_{x->1} 1/(sqrt(x)-1)^2 = inf").actual,
+        LimitValue::PositiveInfinity
+    );
+    // One-sided limits at a radicand root, from the side where it holds.
+    let claim = actual("lim_{x->0+} sqrt(x)/x = inf");
+    assert_eq!(claim.actual, LimitValue::PositiveInfinity);
+    assert!(claim.holds());
+    assert_eq!(
+        actual("lim_{x->0+} sqrt(x) = 0").actual,
+        finite(0, 1)
+    );
+    assert!(actual("lim_{x->0-} sqrt(1-x) = 1").holds());
+}
+
+#[test]
+fn unproven_radical_limits_stay_grey() {
+    // The radicand is negative on the required side.
+    let grey = StepError::UnsupportedLimit;
+    assert_eq!(limit_claim("lim_{x->0} sqrt(x) = 0"), Err(grey));
+    assert_eq!(limit_claim("lim_{x->1} sqrt(1-x) = 0"), Err(grey));
+    assert_eq!(limit_claim("lim_{x->-1} sqrt(x+1) = 0"), Err(grey));
+    assert_eq!(limit_claim("lim_{x->0-} sqrt(x) = 0"), Err(grey));
+    // A quadratic radicand and two different radicands stay grey.
+    assert_eq!(limit_claim("lim_{x->1} sqrt(x^2+1) = 0"), Err(grey));
+    assert_eq!(limit_claim("lim_{x->1} sqrt(x)+sqrt(x+1) = 0"), Err(grey));
+    // A nested radical stays grey.
+    assert_eq!(limit_claim("lim_{x->1} sqrt(sqrt(x)+1) = 0"), Err(grey));
+    // An infinite approach point with a radical stays grey.
+    assert_eq!(limit_claim("lim_{x->inf} sqrt(x)/x = 0"), Err(grey));
+    // A conjugate denominator that is the zero function stays grey.
+    assert_eq!(limit_claim("lim_{x->1} 1/(sqrt(x)-sqrt(x)) = 0"), Err(grey));
+    // A finite irrational limit has no rational claim to decide against.
+    assert_eq!(limit_claim("lim_{x->2} sqrt(x) = 1"), Err(grey));
+    // A zero denominator function stays grey even in a product.
+    assert_eq!(limit_claim("lim_{x->1} (sqrt(x)-1)/(x-x) = 0"), Err(grey));
+}
+
+#[test]
+fn lhopital_limits_hold_with_exact_evidence() {
+    let claim = actual("lim_{x->0} (e^x-1)/x = 1");
+    assert_eq!(claim.actual, finite(1, 1));
+    assert!(claim.holds());
+    assert_eq!(
+        claim.continuity,
+        Continuity::NotContinuousAt(Rational::ZERO)
+    );
+    assert_eq!(actual("lim_{x->0} (e^x-1)/x = 2").actual, finite(1, 1));
+    assert!(!actual("lim_{x->0} (e^x-1)/x = 2").holds());
+    // Two applications: the first derivative quotient is still 0/0.
+    assert!(actual("lim_{x->0} (e^x-1-x)/x^2 = 1/2").holds());
+    assert_eq!(
+        actual("lim_{x->0} (e^x-1-x)/x^2 = 1").actual,
+        finite(1, 2)
+    );
+    assert!(!actual("lim_{x->0} (e^x-1-x)/x^2 = 1").holds());
+    // Trigonometric numerators and denominators.
+    assert!(actual("lim_{x->0} (1-cos(x))/x^2 = 1/2").holds());
+    assert!(actual("lim_{x->0} sin(3x)/(2x) = 3/2").holds());
+    assert!(actual("lim_{x->0} tan(x)/x = 1").holds());
+    // A logarithmic numerator whose derivative is rational.
+    assert!(actual("lim_{x->0} ln(1+x)/x = 1").holds());
+    assert_eq!(
+        actual("lim_{x->0} ln(1+x)/x = 2").actual,
+        finite(1, 1)
+    );
+    // Three applications, the bounded maximum.
+    assert!(actual("lim_{x->0} (x-sin(x))/x^3 = 1/6").holds());
+    // A mixed numerator: `x` outside the sine.
+    assert!(actual("lim_{x->0} (x*sin(x))/x^2 = 1").holds());
+}
+
+#[test]
+fn lhopital_limits_decide_infinite_and_dne_claims() {
+    // The derivative quotient `1/(2x(1+x))` is a rational pole: the
+    // existing machinery decides the sign and the two-sided reading.
+    assert_eq!(
+        actual("lim_{x->0+} ln(1+x)/x^2 = inf").actual,
+        LimitValue::PositiveInfinity
+    );
+    assert!(actual("lim_{x->0+} ln(1+x)/x^2 = inf").holds());
+    assert_eq!(
+        actual("lim_{x->0} ln(1+x)/x^2 = DNE").actual,
+        LimitValue::DoesNotExist
+    );
+    assert!(!actual("lim_{x->0} ln(1+x)/x^2 = inf").holds());
+}
+
+#[test]
+fn negated_exponential_and_logarithmic_limits_keep_their_sign() {
+    // Both signs, in the numerator and in the denominator: the correct
+    // (negated) value holds and the opposite sign is decided wrong with
+    // the negated exact value, never grey. The first four route through
+    // `Symbolic::neg` in the exponential/logarithmic canonical form.
+    for (right, wrong) in [
+        ("lim_{x->0} (-(e^x-1))/x = -1", "lim_{x->0} (-(e^x-1))/x = 1"),
+        ("lim_{x->1} (-ln(x))/(x-1) = -1", "lim_{x->1} (-ln(x))/(x-1) = 1"),
+        ("lim_{x->0} x/(-(e^x-1)) = -1", "lim_{x->0} x/(-(e^x-1)) = 1"),
+        ("lim_{x->1} (x-1)/(-ln(x)) = -1", "lim_{x->1} (x-1)/(-ln(x)) = 1"),
+        // A leading negation of the whole quotient takes the
+        // `negate_limit` path instead.
+        ("lim_{x->0} -((e^x-1)/x) = -1", "lim_{x->0} -((e^x-1)/x) = 1"),
+        ("lim_{x->0} -(ln(1+x)/x) = -1", "lim_{x->0} -(ln(1+x)/x) = 1"),
+    ] {
+        let claim = actual(right);
+        assert_eq!(claim.actual, finite(-1, 1), "{right}");
+        assert!(claim.holds(), "{right}");
+        let claim = actual(wrong);
+        assert_eq!(claim.actual, finite(-1, 1), "{wrong}");
+        assert!(!claim.holds(), "{wrong}");
+    }
+    // Negating a finite limit whose negation overflows the exact
+    // rational range abstains; it never fabricates `DNE`.
+    assert_eq!(
+        negate_limit(LimitValue::Finite(Rational::from_int(i128::MIN))),
+        None
+    );
+    assert_eq!(
+        negate_limit(LimitValue::Finite(Rational::ONE)),
+        Some(LimitValue::Finite(Rational::new(-1, 1).unwrap()))
+    );
+    assert_eq!(
+        negate_limit(LimitValue::PositiveInfinity),
+        Some(LimitValue::NegativeInfinity)
+    );
+    assert_eq!(
+        negate_limit(LimitValue::NegativeInfinity),
+        Some(LimitValue::PositiveInfinity)
+    );
+    assert_eq!(
+        negate_limit(LimitValue::DoesNotExist),
+        Some(LimitValue::DoesNotExist)
+    );
+}
+
+#[test]
+fn unproven_lhopital_limits_stay_grey() {
+    let grey = StepError::UnsupportedLimit;
+    // Not a 0/0 quotient: the numerator does not vanish at the point.
+    assert_eq!(limit_claim("lim_{x->0} (e^x+1)/x = 0"), Err(grey));
+    // The denominator does not vanish at the point.
+    assert_eq!(limit_claim("lim_{x->0} (e^x-1)/(x+1) = 0"), Err(grey));
+    // The denominator is the zero function, so its derivative is too.
+    assert_eq!(limit_claim("lim_{x->0} (e^x-1)/(x-x) = 0"), Err(grey));
+    // More than three applications would be needed.
+    assert_eq!(
+        limit_claim("lim_{x->0} (e^x-1-x-x^2/2-x^3/6)/x^4 = 0"),
+        Err(grey)
+    );
+    // The derivative quotient limit is `e` at `x = 1`, irrational, so no
+    // rational claim can be decided.
+    assert_eq!(limit_claim("lim_{x->1} (e^x-e)/(x-1) = 1"), Err(grey));
+    // A non-quotient body never enters the lane.
+    assert_eq!(limit_claim("lim_{x->0} e^x-1 = 0"), Err(grey));
+    // An infinite approach point stays grey.
+    assert_eq!(limit_claim("lim_{x->inf} (e^x-1)/x = 0"), Err(grey));
+}
+
+#[test]
+fn lhopital_preserves_written_logarithmic_holes_at_the_approach_point() {
+    for line in [
+        "lim_{x->1} ln(x)/(((x-1)*ln(x))/ln(x)) = 1",
+        "lim_{x->1} ln(x)/(((x-1)*ln(x))/ln(x)) = 2",
+        "lim_{x->1} ln(x)/((x-1)*ln(x)^0) = 1",
+    ] {
+        assert_eq!(limit_claim(line), Err(StepError::UnsupportedLimit), "{line}");
+    }
+}
+
+#[test]
+fn radical_and_lhopital_limits_at_the_depth_cap_run_on_a_1_mib_stack() {
+    // 120-fold flat sums stay inside the parser depth cap while driving
+    // the radical builder and the mixed derivative conversion to their
+    // deepest shapes. Each claim must finish on the small stack with its
+    // exact verdict.
+    let radical_sum = vec!["sqrt(x)"; 120].join("+");
+    let radical_line = format!("lim_{{x->1}} ({radical_sum}) = 120");
+    let mixed_sum = vec!["x*sin(x)"; 120].join("+");
+    let lhopital_line = format!("lim_{{x->0}} ({mixed_sum})/x^2 = 120");
+    for line in [radical_line, lhopital_line] {
+        let handle = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || limit_claim(&line))
+            .expect("spawn the small-stack limit check");
+        let claim = handle
+            .join()
+            .expect("the small-stack limit check finished")
+            .expect("the deep limit claim is decided");
+        assert!(claim.holds());
+        assert_eq!(claim.actual, finite(120, 1));
+    }
 }
 
 #[test]
