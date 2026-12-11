@@ -318,7 +318,10 @@ fn has_zero_pow_zero(expr: &Expr) -> bool {
         | Expr::Tan(a)
         | Expr::Sec(a)
         | Expr::Csc(a)
-        | Expr::Cot(a) => has_zero_pow_zero(a),
+        | Expr::Cot(a)
+        | Expr::Asin(a)
+        | Expr::Acos(a)
+        | Expr::Atan(a) => has_zero_pow_zero(a),
     }
 }
 

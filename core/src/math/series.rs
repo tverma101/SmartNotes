@@ -148,6 +148,9 @@ fn evaluate_term(expression: &Expr, at: i32) -> Option<Rational> {
         | Expr::Log { .. }
         | Expr::Sin(_)
         | Expr::Cos(_)
+        | Expr::Asin(_)
+        | Expr::Acos(_)
+        | Expr::Atan(_)
         | Expr::Tan(_)
         | Expr::Sec(_)
         | Expr::Csc(_)
