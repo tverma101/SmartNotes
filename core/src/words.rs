@@ -345,6 +345,26 @@ mod tests {
     }
 
     #[test]
+    fn typed_numeric_rewrites_join_the_chain() {
+        let states = checks("1/2 + 1/4 = 3/4\n3/4 = 0.75");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Proven));
+        let states = checks("50% = 1/2\n1/2 = 0.5");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Proven));
+        let states = checks("2:3 = 4:6\n4:6 = 6:9");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Proven));
+    }
+
+    #[test]
+    fn rounded_numeric_work_does_not_supply_exact_context() {
+        let states = checks("1/3 ≈ 0.333\n333/1000 = 0.333");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Unsupported(crate::math::StepError::ApproximateContext)));
+    }
+
+    #[test]
     fn prose_and_sums_break_the_typed_chain() {
         let states = checks("2x+6=14\n2x=8\nthe working below\nx=4");
         assert_eq!(states[0], Some(LineState::Premise));

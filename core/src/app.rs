@@ -2733,6 +2733,9 @@ impl App {
             }
         };
         let witness = |c: &crate::math::Counterexample| {
+            if let Some((left, right)) = c.number_pair() {
+                return format!("{} ≠ {}", number(left), number(right));
+            }
             c.values()
                 .iter()
                 .map(|(name, value)| format!("{name} = {}", number(*value)))
@@ -2747,12 +2750,21 @@ impl App {
                 let text = match e {
                     crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
                     crate::math::StepError::NoContext => "Grey: an earlier line was not proven.",
+                    crate::math::StepError::UnclearPrecision => "Grey: write the rounded result as a decimal so its precision is clear.",
+                    crate::math::StepError::ApproximateContext => "Grey: a rounded line cannot supply exact context.",
+                    crate::math::StepError::Undefined => "Grey: that operation has no exact value.",
+                    crate::math::StepError::NumericForm => "Grey: these numeric forms cannot be compared exactly.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)
             }
             LineState::Wrong { counterexample } => {
-                let base = format!("Not the same solutions: {}.", witness(&counterexample));
+                let numeric = counterexample.number_pair().is_some();
+                let base = if numeric {
+                    format!("Not equal: {}.", witness(&counterexample))
+                } else {
+                    format!("Not the same solutions: {}.", witness(&counterexample))
+                };
                 let states = n.line_states.get(&q);
                 let texts = n.line_texts.get(&q);
                 let previous = (0..l)
@@ -2761,7 +2773,7 @@ impl App {
                     .and_then(|k| texts.and_then(|t| t.get(k)))
                     .map(String::as_str);
                 let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-                let found = previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c));
+                let found = if numeric { None } else { previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current.and_then(|c| repair.apply(c));

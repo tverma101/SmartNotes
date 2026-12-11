@@ -13,7 +13,7 @@ use crate::model::{Id, Item, Note};
 use std::collections::{HashMap, VecDeque};
 
 /// Bumped when the proof meaning changes.
-const CHECKER_VERSION: u64 = 6;
+const CHECKER_VERSION: u64 = 7;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
@@ -364,6 +364,7 @@ fn usable(read: &Read) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::draw::rect;
+    use crate::math::Rational;
     use crate::model::{Body, Nib, Point, Question};
     use crate::theme::INK;
 
@@ -411,6 +412,27 @@ mod tests {
         );
         let mut reader = fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")]);
         assert!(matches!(read_question(&n, 0, &mut reader)[2], LineState::Wrong { .. }));
+    }
+
+    #[test]
+    fn confident_numeric_transcripts_are_checked_exactly() {
+        let n = note();
+        let mut reader = fixture(
+            &n,
+            &[Read::sure("1/2 + 1/4 = 3/4"), Read::sure("3/4 = 0.75"), Read::sure("0.75 = 75%")],
+        );
+        assert_eq!(
+            read_question(&n, 0, &mut reader),
+            [LineState::Premise, LineState::Proven, LineState::Proven]
+        );
+        let mut reader = fixture(&n, &[Read::sure("1/2 = 0.5"), Read::sure("1/2 = 0.6"), Read::sure("1/2 = 0.5")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert!(matches!(
+            &states[1],
+            LineState::Wrong { counterexample }
+                if counterexample.number_pair() == Some((Rational::new(1, 2).unwrap(), Rational::new(3, 5).unwrap()))
+        ));
+        assert_eq!(states[2], LineState::Recovered);
     }
 
     #[test]
