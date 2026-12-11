@@ -534,10 +534,6 @@ fn inexact_or_mixed_inequalities_stay_grey() {
         check_step("x^2<2", "x<2"),
         Step::Unsupported(StepError::NoRationalBoundary)
     );
-    assert_eq!(
-        check_step("1/(x-1)<0", "x>1"),
-        Step::Unsupported(StepError::Canon(CanonError::DivisorHasVariable))
-    );
     assert!(matches!(
         check_step("sin(x)<0", "x<0"),
         Step::Unsupported(_)
@@ -546,7 +542,6 @@ fn inexact_or_mixed_inequalities_stay_grey() {
         check_step("x<1 and x>0", "0<x<1"),
         Step::Unsupported(_)
     ));
-    assert!(matches!(check_step("x^0<=1", "0<=0"), Step::Unsupported(_)));
 }
 
 #[test]
@@ -1819,4 +1814,165 @@ fn givens_refuse_conflicts_cycles_malformed_and_inexact_definitions() {
     assert!(!is_definition_line("givenchy = 1"));
     assert!(is_given_claim("f(2) = 5"));
     assert!(!is_given_claim("sin(x) = 1"));
+}
+
+#[test]
+fn rational_inequalities_exclude_written_denominator_zeros() {
+    // The cancelled factor still leaves a hole at x = 1, so the true set is
+    // (-1, 1) union (1, infinity), not every x > -1.
+    assert_eq!(
+        check_step("(x^2-1)/(x-1) > 0", "x > -1"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(1))
+        }
+    );
+    assert_eq!(
+        check_step("(x^2-1)/(x-1) > 0", "-1 < x < 1 or x > 1"),
+        Step::Right
+    );
+    assert_eq!(check_step("1/x < 2", "x < 0 or x > 1/2"), Step::Right);
+    assert_eq!(
+        check_step("1/x < 2", "x > 1/2"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(-1))
+        }
+    );
+    assert_eq!(check_step("1/(x-1) <= 0", "x < 1"), Step::Right);
+    assert_eq!(check_step("(x-1)^2/(x-1) <= 0", "x < 1"), Step::Right);
+    assert_eq!(check_step("(x-1)^2/(x-1) >= 0", "x > 1"), Step::Right);
+    assert_eq!(
+        check_step("1/x^2 < 0", "x < 0"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(-1))
+        }
+    );
+    assert_eq!(check_step("1/x^2 > 0", "x < 0 or x > 0"), Step::Right);
+    assert_eq!(
+        check_step("x^2/(x^2+1) < 0", "x < 0"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(-1))
+        }
+    );
+    // 0^0 is excluded, so x^0 is 1 everywhere except zero.
+    assert_eq!(
+        check_step("x^0 <= 1", "0 <= 0"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::ZERO)
+        }
+    );
+    // A denominator with only irrational zeros has no exact real-interval
+    // answer, so the step stays grey rather than guessing.
+    assert_eq!(
+        check_step("1/(x^2-2) < 0", "-2 < x < 2"),
+        Step::Unsupported(StepError::NoRationalBoundary)
+    );
+}
+
+#[test]
+fn absolute_value_relations_compare_both_exact_branches() {
+    assert_eq!(
+        check_step("|2x-3| = 5", "x = 4 or x = -1"),
+        Step::Right
+    );
+    // Dropping a branch is caught with the missing root as exact evidence.
+    assert_eq!(
+        check_step("|2x-3| = 5", "x = 4"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(-1))
+        }
+    );
+    // An invented root is caught at the real root the claim dropped.
+    assert_eq!(
+        check_step("|x| = 2", "x = 2 or x = 3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(-2))
+        }
+    );
+    assert_eq!(check_step("|x-1| < 2", "-1 < x < 3"), Step::Right);
+    assert_eq!(
+        check_step("|x-1| < 2", "-1 <= x <= 3"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(-1))
+        }
+    );
+    assert_eq!(check_step("|x| > 2", "x < -2 or x > 2"), Step::Right);
+    assert_eq!(check_step("|x| >= 2", "x <= -2 or x >= 2"), Step::Right);
+    // An absolute value on the right reverses the written relation.
+    assert_eq!(check_step("2 < |x|", "x < -2 or x > 2"), Step::Right);
+    assert_eq!(check_step("2 <= |x|", "x <= -2 or x >= 2"), Step::Right);
+    assert_eq!(
+        check_step("5 = |2x-3|", "x = 4 or x = -1"),
+        Step::Right
+    );
+    assert_eq!(check_step("|x| > 0", "x < 0 or x > 0"), Step::Right);
+    assert_eq!(check_step("|x| <= 0", "0 <= x <= 0"), Step::Right);
+    assert_eq!(check_step("|x| >= 0", "x <= 0 or x >= 0"), Step::Right);
+    assert_eq!(check_step("|0| = 0", "0 = 0"), Step::Right);
+    assert_eq!(
+        check_step("|2| = 1", "x = 1"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(1))
+        }
+    );
+    // A negative bound has no solutions.
+    assert_eq!(
+        check_step("|x| = -1", "x = 1"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(1))
+        }
+    );
+    assert_eq!(
+        check_step("|x| < -2", "x < 0"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(-1))
+        }
+    );
+}
+
+#[test]
+fn unsupported_absolute_forms_stay_grey() {
+    for line in ["|x^2-1| = 3", "|x| = x"] {
+        assert_eq!(
+            check_step(line, "x = 1"),
+            Step::Unsupported(StepError::UnsupportedAbs),
+            "{line}"
+        );
+    }
+    for line in ["|x| + 1 = 2", "||x|| = 1"] {
+        assert_eq!(
+            check_step(line, "x = 1"),
+            Step::Unsupported(StepError::AbsForm),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        check_step("|x| = 1 or |x| = 2", "x = 1"),
+        Step::Unsupported(StepError::UnsupportedAbs)
+    );
+    assert_eq!(
+        check_step("|x = 2", "x = 2"),
+        Step::Unsupported(StepError::AbsForm)
+    );
+}
+
+#[test]
+fn absolute_and_rational_empty_or_full_sets_are_exact() {
+    let interval = |line: &str| match rational_abs::line_set(line) {
+        Ok(LineSet::Inequality(set)) => set,
+        other => panic!("expected an exact interval set for {line}: {other:?}"),
+    };
+    assert_eq!(interval("|x| < -2"), InequalitySet::empty());
+    assert_eq!(interval("|x| <= -2"), InequalitySet::empty());
+    assert_eq!(interval("1/x^2 < 0"), InequalitySet::empty());
+    assert_eq!(interval("x^2/(x^2+1) < 0"), InequalitySet::empty());
+    assert_eq!(interval("(x-1)/(x-1) < 0"), InequalitySet::empty());
+    assert_eq!(interval("|x| >= -2"), InequalitySet::all());
+
+    let equation = |line: &str| match rational_abs::line_set(line) {
+        Ok(LineSet::Equation(list)) => list,
+        other => panic!("expected an exact solution list for {line}: {other:?}"),
+    };
+    let none = equation("|x| = -1");
+    assert!(!none.everything);
+    assert_eq!(none.roots, Polynomial::constant(Rational::ONE));
 }

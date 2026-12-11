@@ -140,6 +140,12 @@ fn check_relations(previous: &str, current: &str) -> Result<Step, StepError> {
     if crate::system::shaped(previous) || crate::system::shaped(current) {
         return crate::system::check(previous, current);
     }
+    // Absolute values and rational inequalities are one relation lane. It
+    // reconciles its own lines with ordinary solution-set and interval lines
+    // through the same exact representations, so no line is judged twice.
+    if rational_abs::is_claim(previous) || rational_abs::is_claim(current) {
+        return rational_abs::check(previous, current);
+    }
     let (left_identity, right_identity) = (is_identity(previous), is_identity(current));
     if left_identity || right_identity {
         if !(left_identity && right_identity) {

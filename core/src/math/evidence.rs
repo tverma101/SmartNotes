@@ -450,4 +450,9 @@ pub enum StepError {
     CircularGiven,
     /// A given's expression is outside the exact polynomial or rational forms.
     UnsupportedGiven,
+    /// Absolute-value notation is incomplete or mixes relation forms.
+    AbsForm,
+    /// An absolute-value relation is outside a linear argument with a constant
+    /// bound.
+    UnsupportedAbs,
 }

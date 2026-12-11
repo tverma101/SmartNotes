@@ -4,8 +4,9 @@
 //!
 //! The implementation is split by checker lane so each rule family can be
 //! read and tested on its own: `exact` holds numbers and expression values,
-//! `parser` the one grammar every lane shares, `algebra`, `trig`, `limit`,
-//! `derivative` and `units` the lane rules, `relation` equation/inequality
+//! `parser` the one grammar every lane shares, `algebra`, `inequality`,
+//! `rational_abs`, `trig`, `limit`, `derivative` and `units` the lane rules,
+//! `relation` equation/inequality
 //! parsing, `evidence` the reported reasons, and `check` the lane
 //! classification and dispatch that keeps a line in exactly one lane. Sibling
 //! modules reach each other through this facade; only the public items below
@@ -23,6 +24,7 @@ mod givens;
 mod inequality;
 mod limit;
 mod parser;
+mod rational_abs;
 mod relation;
 mod trig;
 mod units;

@@ -659,6 +659,25 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("rational", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "1/(x-1) < 0\n\
+             x < 1\n\
+             Rational and absolute:\n\
+             (x^2-1)/(x-1) > 0\n\
+             -1 < x < 1 or x > 1\n\
+             Absolute:\n\
+             |x-1| = 2\n\
+             x = 3\n\
+             Quadratic absolute:\n\
+             |x^2-1| = 3\n\
+             x = 2"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("units", 2.0, |a| {
             a.new_note();
             a.frame(0.5);
