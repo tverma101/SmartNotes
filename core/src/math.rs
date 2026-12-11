@@ -1013,6 +1013,42 @@ fn poly_eval(poly: &[Algebraic], at: Algebraic) -> Result<Algebraic, StepError> 
     Ok(out)
 }
 
+fn poly_derivative(poly: &[Algebraic]) -> Result<Vec<Algebraic>, StepError> {
+    if poly.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(poly.len() - 1);
+    for (i, value) in poly.iter().enumerate().skip(1) {
+        let degree = Algebraic::from_rat(Rational::from_int(i as i128));
+        out.push(value.mul(degree).ok_or(StepError::Overflow)?);
+    }
+    Ok(trim(out))
+}
+
+fn poly_times_s(poly: &[Algebraic]) -> Result<Vec<Algebraic>, StepError> {
+    if poly.is_empty() {
+        return Ok(Vec::new());
+    }
+    if poly.len() + 1 > MAX_TRIG_TERMS {
+        return Err(StepError::UnsupportedTrig);
+    }
+    let mut out = vec![Algebraic::ZERO; poly.len() + 1];
+    out[1..].copy_from_slice(poly);
+    Ok(trim(out))
+}
+
+fn poly_times_one_minus_s2(poly: &[Algebraic]) -> Result<Vec<Algebraic>, StepError> {
+    if poly.is_empty() {
+        return Ok(Vec::new());
+    }
+    if poly.len() + 2 > MAX_TRIG_TERMS {
+        return Err(StepError::UnsupportedTrig);
+    }
+    let mut shifted = vec![Algebraic::ZERO; poly.len() + 2];
+    shifted[2..].copy_from_slice(poly);
+    poly_sub(poly, &shifted)
+}
+
 /// A polynomial in `s = sin(x)` and `c = cos(x)`, reduced with `c² = 1 - s²`
 /// so every equivalent polynomial has one canonical `A(s) + c B(s)` form.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1079,6 +1115,26 @@ impl TrigPoly {
             }
         }
         Ok(out)
+    }
+
+    fn neg(&self) -> Result<Self, StepError> {
+        let neg = |values: &[Algebraic]| {
+            values
+                .iter()
+                .map(|value| value.neg().ok_or(StepError::Overflow))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(Self { a: trim(neg(&self.a)?), b: trim(neg(&self.b)?) })
+    }
+
+    /// The exact derivative with respect to `x`, keeping the canonical
+    /// `A(sin x) + cos x B(sin x)` form. No float or sample is involved.
+    fn derivative(&self) -> Result<Self, StepError> {
+        let a_prime = poly_derivative(&self.a)?;
+        let b_prime = poly_derivative(&self.b)?;
+        let b_shift = poly_times_one_minus_s2(&b_prime)?;
+        let s_b = poly_times_s(&self.b)?;
+        Ok(Self { a: poly_sub(&b_shift, &s_b)?, b: a_prime })
     }
 
     fn is_zero(&self) -> bool {
@@ -1193,6 +1249,23 @@ impl RationalTrig {
         Ok(Self {
             numerator: self.numerator.mul(&o.denominator)?,
             denominator: self.denominator.mul(&o.numerator)?,
+        })
+    }
+
+    fn neg(&self) -> Result<Self, StepError> {
+        Ok(Self { numerator: self.numerator.neg()?, denominator: self.denominator.clone() })
+    }
+
+    /// The exact quotient-rule derivative. The denominator is squared, so the
+    /// original written exclusions stay in the derivative's denominator.
+    fn derivative(&self) -> Result<Self, StepError> {
+        let numerator = self.numerator.derivative()?;
+        let denominator = self.denominator.derivative()?;
+        Ok(Self {
+            numerator: numerator
+                .mul(&self.denominator)?
+                .sub(&self.numerator.mul(&denominator)?)?,
+            denominator: self.denominator.mul(&self.denominator)?,
         })
     }
 
@@ -1322,6 +1395,260 @@ fn trig_rational(expr: &Expr) -> Result<RationalTrig, StepError> {
             RationalTrig::from_poly(trig_cos(arg)?).div(&sin)
         }
     }
+}
+
+/// One written factor whose zeros can make an expression undefined. Products
+/// are split so a power such as `cos(x)^3` still matches the same zero set as
+/// `cos(x)`; sums stay whole because their zero set is not a union.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TrigFactor {
+    Sin(i32, Rational),
+    Cos(i32, Rational),
+    Poly(TrigPoly),
+}
+
+impl TrigFactor {
+    fn poly(&self) -> Result<TrigPoly, StepError> {
+        match self {
+            TrigFactor::Sin(multiple, offset) => Ok(sin_cos_m(*multiple, *offset)?.0),
+            TrigFactor::Cos(multiple, offset) => Ok(sin_cos_m(*multiple, *offset)?.1),
+            TrigFactor::Poly(poly) => Ok(poly.clone()),
+        }
+    }
+
+    fn is_constant(&self) -> bool {
+        matches!(self, TrigFactor::Poly(poly) if poly.is_constant())
+    }
+
+    /// Whether every zero of `other` is also a zero of this factor. Proportional
+    /// trig polynomials have the same zero set; equal function factors are an
+    /// exact shortcut. This is a proof, not a sampled check.
+    fn covers(&self, other: &Self) -> Result<bool, StepError> {
+        if self == other {
+            return Ok(true);
+        }
+        self.poly()?.proportional(&other.poly()?)
+    }
+}
+
+fn merge_factors(mut left: Vec<TrigFactor>, right: Vec<TrigFactor>) -> Vec<TrigFactor> {
+    for factor in right {
+        if !left.contains(&factor) {
+            left.push(factor);
+        }
+    }
+    left
+}
+
+/// The exact value of a trigonometric expression together with the written
+/// factors that make it undefined (`poles`) and the factors that make it zero
+/// (`zeros`). The value is still the single-angle rational trig form, so all
+/// arithmetic stays exact.
+struct TrigForm {
+    value: RationalTrig,
+    poles: Vec<TrigFactor>,
+    zeros: Vec<TrigFactor>,
+}
+
+fn trig_form(expr: &Expr) -> Result<TrigForm, StepError> {
+    match expr {
+        Expr::Number(_) | Expr::Sqrt(_) => Ok(TrigForm {
+            value: trig_rational(expr)?,
+            poles: Vec::new(),
+            zeros: Vec::new(),
+        }),
+        Expr::X | Expr::Pi | Expr::Angle(_, _) | Expr::Exp(_, _) | Expr::Log { .. } => {
+            Err(StepError::UnsupportedTrig)
+        }
+        Expr::Neg(inner) => {
+            let form = trig_form(inner)?;
+            Ok(TrigForm { value: form.value.neg()?, poles: form.poles, zeros: form.zeros })
+        }
+        Expr::Add(a, b) | Expr::Sub(a, b) => {
+            let left = trig_form(a)?;
+            let right = trig_form(b)?;
+            let value = if matches!(expr, Expr::Add(_, _)) {
+                left.value.add(&right.value)?
+            } else {
+                left.value.sub(&right.value)?
+            };
+            let zeros = if value.numerator.is_zero() || value.numerator.is_constant() {
+                Vec::new()
+            } else {
+                vec![TrigFactor::Poly(value.numerator.clone())]
+            };
+            Ok(TrigForm { value, poles: merge_factors(left.poles, right.poles), zeros })
+        }
+        Expr::Mul(a, b) => {
+            let left = trig_form(a)?;
+            let right = trig_form(b)?;
+            Ok(TrigForm {
+                value: left.value.mul(&right.value)?,
+                poles: merge_factors(left.poles, right.poles),
+                zeros: merge_factors(left.zeros, right.zeros),
+            })
+        }
+        Expr::Div(a, b) => {
+            let left = trig_form(a)?;
+            let right = trig_form(b)?;
+            let value = left.value.div(&right.value)?;
+            Ok(TrigForm {
+                value,
+                poles: merge_factors(
+                    merge_factors(left.poles, right.poles),
+                    right.zeros,
+                ),
+                // A quotient's zeros are a subset of its numerator's zeros.
+                // Keeping the numerator factors is a conservative overestimate.
+                zeros: left.zeros,
+            })
+        }
+        Expr::Pow(base, by) => {
+            let form = trig_form(base)?;
+            let value = form.value.pow(*by)?;
+            let base_zeros = form.zeros;
+            let poles = if *by <= 0 {
+                merge_factors(form.poles, base_zeros.clone())
+            } else {
+                form.poles
+            };
+            let zeros = if *by > 0 { base_zeros } else { Vec::new() };
+            Ok(TrigForm { value, poles, zeros })
+        }
+        Expr::Sin(arg) => {
+            let (multiple, offset) = trig_argument(arg)?;
+            Ok(TrigForm {
+                value: trig_rational(expr)?,
+                poles: Vec::new(),
+                zeros: vec![TrigFactor::Sin(multiple, offset)],
+            })
+        }
+        Expr::Cos(arg) => {
+            let (multiple, offset) = trig_argument(arg)?;
+            Ok(TrigForm {
+                value: trig_rational(expr)?,
+                poles: Vec::new(),
+                zeros: vec![TrigFactor::Cos(multiple, offset)],
+            })
+        }
+        Expr::Tan(arg) => {
+            let (multiple, offset) = trig_argument(arg)?;
+            Ok(TrigForm {
+                value: trig_rational(expr)?,
+                poles: vec![TrigFactor::Cos(multiple, offset)],
+                zeros: vec![TrigFactor::Sin(multiple, offset)],
+            })
+        }
+        Expr::Sec(arg) => {
+            let (multiple, offset) = trig_argument(arg)?;
+            Ok(TrigForm {
+                value: trig_rational(expr)?,
+                poles: vec![TrigFactor::Cos(multiple, offset)],
+                zeros: Vec::new(),
+            })
+        }
+        Expr::Csc(arg) => {
+            let (multiple, offset) = trig_argument(arg)?;
+            Ok(TrigForm {
+                value: trig_rational(expr)?,
+                poles: vec![TrigFactor::Sin(multiple, offset)],
+                zeros: Vec::new(),
+            })
+        }
+        Expr::Cot(arg) => {
+            let (multiple, offset) = trig_argument(arg)?;
+            Ok(TrigForm {
+                value: trig_rational(expr)?,
+                poles: vec![TrigFactor::Sin(multiple, offset)],
+                zeros: vec![TrigFactor::Cos(multiple, offset)],
+            })
+        }
+    }
+}
+
+fn poles_covered(claimed: &[TrigFactor], original: &[TrigFactor]) -> Result<bool, StepError> {
+    for factor in claimed {
+        if factor.is_constant() {
+            continue;
+        }
+        let mut covered = false;
+        for known in original {
+            if known.covers(factor)? {
+                covered = true;
+                break;
+            }
+        }
+        if !covered {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn derivative_trig_error(error: StepError) -> StepError {
+    match error {
+        StepError::UnsupportedTrig | StepError::TrigEquation => StepError::UnsupportedDerivative,
+        other => other,
+    }
+}
+
+/// Check a derivative claim whose body or written side uses trigonometric
+/// functions. The derivative is symbolic and exact; a wrong claim needs an
+/// exact special-angle witness, and a claim that is only narrower on its
+/// written domain stays grey rather than borrowing an angle it cannot prove.
+fn trig_derivative_claim(expression: &Expr, written: &Expr) -> Result<DerivativeCheck, StepError> {
+    let function = trig_form(expression).map_err(derivative_trig_error)?;
+    let claimed = trig_form(written).map_err(derivative_trig_error)?;
+    if function.value.denominator.is_zero() || claimed.value.denominator.is_zero() {
+        return Err(StepError::Undefined);
+    }
+    let derivative = function.value.derivative().map_err(derivative_trig_error)?;
+    let domain = if function.poles.is_empty() {
+        DerivativeDomain::AllReals
+    } else {
+        DerivativeDomain::Unlisted
+    };
+    let difference = derivative
+        .numerator
+        .mul(&claimed.value.denominator)
+        .map_err(derivative_trig_error)?
+        .sub(
+            &claimed
+                .value
+                .numerator
+                .mul(&derivative.denominator)
+                .map_err(derivative_trig_error)?,
+        )
+        .map_err(derivative_trig_error)?;
+    if difference.is_zero() {
+        if poles_covered(&claimed.poles, &function.poles)? {
+            return Ok(DerivativeCheck::Right { domain });
+        }
+        for angle in trig_witness_angles() {
+            if derivative.value_at(angle)?.is_some() && claimed.value.value_at(angle)?.is_none() {
+                return Ok(DerivativeCheck::Wrong {
+                    evidence: DerivativeEvidence::TrigDomain { at: angle },
+                });
+            }
+        }
+        return Err(StepError::UnprovenTrigDomain);
+    }
+    for angle in trig_witness_angles() {
+        if let (Some(actual), Some(shown)) =
+            (derivative.value_at(angle)?, claimed.value.value_at(angle)?)
+        {
+            if actual != shown {
+                return Ok(DerivativeCheck::Wrong {
+                    evidence: DerivativeEvidence::TrigValue {
+                        at: angle,
+                        actual: Box::new(actual),
+                        claimed: Box::new(shown),
+                    },
+                });
+            }
+        }
+    }
+    Err(StepError::UnprovenTrig)
 }
 
 fn trig_witness_angles() -> Vec<TrigAngle> {
@@ -3159,7 +3486,7 @@ pub enum DerivativeDomain {
 }
 
 /// Exact evidence that a derivative claim is false.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DerivativeEvidence {
     /// The original function is defined at `at`, but the derivative and the
     /// written side have different exact values there.
@@ -3167,6 +3494,12 @@ pub enum DerivativeEvidence {
     /// The written side is undefined at `at`, where the original function is
     /// defined and therefore differentiable.
     Domain { at: Rational },
+    /// A special trigonometric angle where the derivative and the written side
+    /// have different exact algebraic values.
+    TrigValue { at: TrigAngle, actual: Box<Algebraic>, claimed: Box<Algebraic> },
+    /// A special trigonometric angle where the written side is undefined but
+    /// the original function is differentiable.
+    TrigDomain { at: TrigAngle },
 }
 
 /// The exact verdict for one derivative claim.
@@ -3366,7 +3699,7 @@ impl Counterexample {
 
     /// Exact evidence for a false derivative claim.
     pub fn derivative_evidence(&self) -> Option<DerivativeEvidence> {
-        self.derivative.as_deref().copied()
+        self.derivative.as_deref().cloned()
     }
 
     /// Exact evidence for a false trig value or identity claim.
@@ -4560,14 +4893,18 @@ pub fn derivative_claim(input: &str) -> Result<DerivativeCheck, StepError> {
         return Err(StepError::DerivativeForm);
     }
     let expression = parse(body).map_err(derivative_parse_error)?;
+    if expression.contains_trig() {
+        let written = parse(right).map_err(derivative_parse_error)?;
+        return trig_derivative_claim(&expression, &written);
+    }
     if expression.has_special() {
         return Err(StepError::UnsupportedDerivative);
     }
-    let function = RationalFunction::from_expr(&expression).map_err(derivative_canon_error)?;
     let written = parse(right).map_err(derivative_parse_error)?;
-    if written.has_special() {
+    if written.contains_trig() || written.has_special() {
         return Err(StepError::UnsupportedDerivative);
     }
+    let function = RationalFunction::from_expr(&expression).map_err(derivative_canon_error)?;
     let claimed = RationalFunction::from_expr(&written).map_err(derivative_canon_error)?;
     let derivative = function.derivative().map_err(StepError::Canon)?;
     let domain = derivative_domain(&function);
@@ -5486,9 +5823,91 @@ mod tests {
     }
 
     #[test]
+    fn trig_derivative_claims_follow_exact_rules_and_show_their_domain() {
+        let right = |line: &str, domain: DerivativeDomain| {
+            assert_eq!(derivative_claim(line), Ok(DerivativeCheck::Right { domain }), "{line}");
+        };
+        right("d/dx (sin(x)) = cos(x)", DerivativeDomain::AllReals);
+        right("d/dx (cos(x)) = -sin(x)", DerivativeDomain::AllReals);
+        right("d/dx (sin(2x)) = 2cos(2x)", DerivativeDomain::AllReals);
+        right("d/dx (cos(3x)) = -3sin(3x)", DerivativeDomain::AllReals);
+        right("d/dx (sin(x+pi/2)) = cos(x+pi/2)", DerivativeDomain::AllReals);
+        right("d/dx (sin(x)^2) = 2sin(x)cos(x)", DerivativeDomain::AllReals);
+        right("d/dx (sin(x)cos(x)) = cos(2x)", DerivativeDomain::AllReals);
+        right("d/dx (sin(x)^2 + cos(x)^2) = 0", DerivativeDomain::AllReals);
+        right("d/dx (tan(x)) = sec(x)^2", DerivativeDomain::Unlisted);
+        right("d/dx (tan(x)) = 1 + tan(x)^2", DerivativeDomain::Unlisted);
+        right("d/dx (sec(x)) = sec(x)tan(x)", DerivativeDomain::Unlisted);
+        right("d/dx (csc(x)) = -csc(x)cot(x)", DerivativeDomain::Unlisted);
+        right("d/dx (cot(x)) = -csc(x)^2", DerivativeDomain::Unlisted);
+        right("d/dx (sin(x)/cos(x)) = 1/cos(x)^2", DerivativeDomain::Unlisted);
+        right("d/dx (tan(x)^2) = 2tan(x)sec(x)^2", DerivativeDomain::Unlisted);
+        right("d/dx (sin(x)/sin(x)) = 0", DerivativeDomain::Unlisted);
+        right("d/dx (tan(x)) = sec(x)^2*cos(x)/cos(x)", DerivativeDomain::Unlisted);
+    }
+
+    #[test]
+    fn a_trig_domain_that_cannot_be_proven_stays_grey() {
+        assert_eq!(
+            derivative_claim("d/dx (sin(x)) = cos(x) + 0/(sin(x)-1/3)"),
+            Err(StepError::UnprovenTrigDomain)
+        );
+    }
+
+    #[test]
+    fn wrong_trig_derivatives_report_exact_angle_and_domain_evidence() {
+        match derivative_claim("d/dx (sin(x)) = -cos(x)") {
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::TrigValue { at, actual, claimed },
+            }) => {
+                assert_eq!(at.turns(), Rational::ZERO);
+                assert_eq!(*actual, Algebraic::ONE);
+                assert_eq!(*claimed, Algebraic::ONE.neg().unwrap());
+            }
+            other => panic!("expected an exact angle witness: {other:?}"),
+        }
+        match derivative_claim("d/dx (sin(2x)) = cos(2x)") {
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::TrigValue { at, actual, claimed },
+            }) => {
+                assert_eq!(at.turns(), Rational::ZERO);
+                assert_eq!(*actual, Algebraic::from_rat(Rational::from_int(2)));
+                assert_eq!(*claimed, Algebraic::ONE);
+            }
+            other => panic!("expected a chain-factor witness: {other:?}"),
+        }
+        match derivative_claim("d/dx (tan(x)) = 1") {
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::TrigValue { at, actual, claimed },
+            }) => {
+                assert_eq!(at.turns(), Rational::new(1, 6).unwrap());
+                assert_eq!(*actual, Algebraic::from_rat(Rational::new(4, 3).unwrap()));
+                assert_eq!(*claimed, Algebraic::ONE);
+            }
+            other => panic!("expected an exact tangent witness: {other:?}"),
+        }
+        match derivative_claim("d/dx (sin(x)) = cos(x) + 0/sin(x)") {
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::TrigDomain { at },
+            }) => assert_eq!(at.turns(), Rational::ZERO),
+            other => panic!("expected a missing-domain witness: {other:?}"),
+        }
+        match derivative_claim("d/dx (sin(x)) = cos(x)*sin(x)/sin(x)") {
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::TrigDomain { at },
+            }) => assert_eq!(at.turns(), Rational::ZERO),
+            other => panic!("expected a cancellation-domain witness: {other:?}"),
+        }
+    }
+
+    #[test]
     fn unsupported_derivative_forms_stay_grey() {
         assert_eq!(
-            derivative_claim("d/dx (sin(x)) = cos(x)"),
+            derivative_claim("d/dx (sin(x^2)) = 2*x*cos(x^2)"),
+            Err(StepError::UnsupportedDerivative)
+        );
+        assert_eq!(
+            derivative_claim("d/dx (sin(x) + x) = cos(x) + 1"),
             Err(StepError::UnsupportedDerivative)
         );
         assert_eq!(
