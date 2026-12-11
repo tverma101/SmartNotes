@@ -4,6 +4,20 @@ This is the agreement between reading, checking, hints, and the screen. It says
 what may be marked and who may decide. Algorithms and course coverage are
 deliberately out of scope.
 
+## Code map
+
+The exact checker lives in `core/src/math/`, one module per concern. `mod.rs`
+is the facade: it owns the public API and lets sibling modules share exact
+types without reaching into each other's files. `exact.rs` holds rationals,
+expression values and special angles; `parser.rs` is the one grammar every
+lane shares; `algebra.rs` holds polynomials, rational functions, solution sets
+and identity/equation comparison; `inequality.rs`, `trig.rs`, `limit.rs` and
+`derivative.rs` are the lane rules; `relation.rs` parses a written relation
+into an equation or inequality; `evidence.rs` holds the reported reasons;
+`check.rs` classifies a line into one lane and routes it there; and `tests.rs`
+keeps the behavior tests next to the math they cover. A new checker family
+gets its own module and a routing arm, not another block in an existing lane.
+
 ## One authority
 
 Only the exact checker may turn a math line green or red. A reader only

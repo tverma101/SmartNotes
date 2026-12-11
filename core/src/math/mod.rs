@@ -1,0 +1,49 @@
+//! Exact one-variable expressions: rational numbers, canonical polynomials,
+//! and step checking. No value is ever a float, and unsupported input is a
+//! refusal rather than a guess.
+//!
+//! The implementation is split by checker lane so each rule family can be
+//! read and tested on its own: `exact` holds numbers and expression values,
+//! `parser` the one grammar every lane shares, `algebra`, `trig`, `limit` and
+//! `derivative` the lane rules, `relation` equation/inequality parsing,
+//! `evidence` the reported reasons, and `check` the lane classification and
+//! dispatch that keeps a line in exactly one lane. Sibling modules reach
+//! each other through this facade; only the public items below leave `math`.
+
+use std::cmp::Ordering;
+
+mod algebra;
+mod check;
+mod derivative;
+mod evidence;
+mod exact;
+mod inequality;
+mod limit;
+mod parser;
+mod relation;
+mod trig;
+
+#[cfg(test)]
+mod tests;
+
+// Lane implementations share exact types and helpers through this facade.
+// The glob re-exports stay inside `math`; only the `pub use` list below is
+// reachable from the rest of the crate.
+pub(in crate::math) use self::algebra::*;
+pub(in crate::math) use self::exact::*;
+pub(in crate::math) use self::inequality::*;
+pub(in crate::math) use self::parser::*;
+pub(in crate::math) use self::relation::*;
+pub(in crate::math) use self::trig::*;
+
+pub use self::algebra::{equivalent, CanonError, Polynomial};
+pub use self::check::{check_step, is_equation, is_identity, is_relation, is_trig_claim};
+pub use self::derivative::{derivative_claim, is_derivative};
+pub use self::evidence::{
+    Continuity, Counterexample, DerivativeCheck, DerivativeDomain, DerivativeEvidence, LimitClaim,
+    LimitValue, Step, StepError, TrigCheck, TrigEvidence, TrigProof,
+};
+pub use self::exact::{Algebraic, AngleUnit, Expr, Rational, TrigAngle};
+pub use self::limit::{is_limit, limit_claim};
+pub use self::parser::{parse, ParseError};
+pub use self::trig::trig_claim;

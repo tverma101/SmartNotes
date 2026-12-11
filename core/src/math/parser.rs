@@ -1,0 +1,531 @@
+use super::*;
+
+/// Splits one exact `left = right` claim at the top level. Relation signs,
+/// repeated equals, unbalanced brackets and empty sides are refused; callers
+/// choose the lane-specific error for that refusal.
+pub(super) fn split_exact_equality(text: &str) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    let mut equals = None;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '<' | '>' | '≈' | '≤' | '≥' | '≠' if depth == 0 => return None,
+            '=' if depth == 0 => {
+                if equals.is_some() {
+                    return None;
+                }
+                equals = Some(at);
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let at = equals?;
+    let left = text[..at].trim();
+    let right = text[at + 1..].trim();
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    Some((left, right))
+}
+
+/// Why an expression was not accepted. Every case is a refusal, never a guess.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParseError {
+    Empty,
+    UnexpectedEnd,
+    Unexpected(char),
+    UnsupportedVariable(char),
+    MultipleVariables,
+    NonIntegerPower,
+    PowerTooLarge,
+    DivisionByZero,
+    Overflow,
+    TooDeep,
+}
+
+pub(super) const DEEP: u8 = 64;
+
+/// Parses one-variable expressions in `x`, using exact rationals throughout.
+pub fn parse(input: &str) -> Result<Expr, ParseError> {
+    let mut p = Parser {
+        s: input.chars().collect(),
+        at: 0,
+        deep: 0,
+        saw_x: false,
+    };
+    p.space();
+    if p.peek().is_none() {
+        return Err(ParseError::Empty);
+    }
+    let out = p.expr()?;
+    p.space();
+    if let Some(c) = p.peek() {
+        return Err(if c.is_alphabetic() {
+            if p.saw_x {
+                ParseError::MultipleVariables
+            } else {
+                ParseError::UnsupportedVariable(c)
+            }
+        } else {
+            ParseError::Unexpected(c)
+        });
+    }
+    Ok(out)
+}
+
+pub(super) struct Parser {
+    pub(super) s: Vec<char>,
+    pub(super) at: usize,
+    pub(super) deep: u8,
+    pub(super) saw_x: bool,
+}
+
+impl Parser {
+    pub(super) fn peek(&self) -> Option<char> {
+        self.s.get(self.at).copied()
+    }
+
+    pub(super) fn space(&mut self) {
+        while self.peek().is_some_and(|c| c.is_whitespace()) {
+            self.at += 1;
+        }
+    }
+
+    pub(super) fn eat(&mut self, any: &str) -> Option<char> {
+        let c = self.peek().filter(|c| any.contains(*c))?;
+        self.at += 1;
+        Some(c)
+    }
+
+    pub(super) fn expr(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.term()?;
+        loop {
+            self.space();
+            match self.peek() {
+                Some('+') => {
+                    self.at += 1;
+                    left = Expr::Add(Box::new(left), Box::new(self.term()?));
+                }
+                Some(c) if "-−–".contains(c) => {
+                    self.at += 1;
+                    left = Expr::Sub(Box::new(left), Box::new(self.term()?));
+                }
+                _ => return Ok(left),
+            }
+        }
+    }
+
+    pub(super) fn term(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.unary()?;
+        loop {
+            self.space();
+            match self.peek() {
+                Some(c) if "*×·".contains(c) => {
+                    self.at += 1;
+                    left = Expr::Mul(Box::new(left), Box::new(self.unary()?));
+                }
+                Some(c) if "/÷".contains(c) => {
+                    self.at += 1;
+                    let right = self.unary()?;
+                    if right.constant().is_some_and(|v| v.is_zero()) {
+                        return Err(ParseError::DivisionByZero);
+                    }
+                    left = Expr::Div(Box::new(left), Box::new(right));
+                }
+                // Implicit multiplication only where it is unambiguous: 2x,
+                // 2(x+1), (x+1)(x-2), 2pi, 2sin(x). A number after a number
+                // stays invalid.
+                _ if self.at_implicit_factor() => {
+                    left = Expr::Mul(Box::new(left), Box::new(self.unary()?));
+                }
+                _ => return Ok(left),
+            }
+        }
+    }
+
+    pub(super) fn unary(&mut self) -> Result<Expr, ParseError> {
+        self.deep += 1;
+        if self.deep > DEEP {
+            self.deep -= 1;
+            return Err(ParseError::TooDeep);
+        }
+        let out = self.unary_inner();
+        self.deep -= 1;
+        out
+    }
+
+    pub(super) fn unary_inner(&mut self) -> Result<Expr, ParseError> {
+        self.space();
+        match self.peek() {
+            Some('+') => {
+                self.at += 1;
+                self.unary()
+            }
+            Some(c) if "-−–".contains(c) => {
+                self.at += 1;
+                Ok(Expr::Neg(Box::new(self.unary()?)))
+            }
+            _ => self.power(),
+        }
+    }
+
+    pub(super) fn power(&mut self) -> Result<Expr, ParseError> {
+        let base = self.primary()?;
+        self.space();
+        if self.eat("^").is_some() {
+            return self.written_power(base);
+        }
+        if self.peek().is_some_and(is_superscript) {
+            return Ok(Expr::Pow(Box::new(base), self.superscript()?));
+        }
+        if self.peek() == Some('%') && self.s.get(self.at + 1).is_none_or(|c| !c.is_ascii_digit()) {
+            self.at += 1;
+            return Ok(Expr::Div(
+                Box::new(base),
+                Box::new(Expr::Number(Rational::from_int(100))),
+            ));
+        }
+        Ok(base)
+    }
+
+    /// An integer exponent stays polynomial; a written one with a variable
+    /// becomes `Exp`. Constant non-integer exponents keep being refused, as
+    /// they were before radicals and logarithms were added.
+    pub(super) fn written_power(&mut self, base: Expr) -> Result<Expr, ParseError> {
+        self.space();
+        let start = self.at;
+        match self.exponent() {
+            Ok(by) => Ok(Expr::Pow(Box::new(base), by)),
+            Err(ParseError::NonIntegerPower) => {
+                self.at = start;
+                self.space();
+                let exponent = match self.peek() {
+                    Some('x' | '(') => self.primary()?,
+                    _ => return Err(ParseError::NonIntegerPower),
+                };
+                if exponent.constant().is_some() {
+                    return Err(ParseError::NonIntegerPower);
+                }
+                Ok(Expr::Exp(Box::new(base), Box::new(exponent)))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn primary(&mut self) -> Result<Expr, ParseError> {
+        self.space();
+        if self.eat("(").is_some() {
+            let out = self.expr()?;
+            self.space();
+            if self.eat(")").is_none() {
+                return Err(match self.peek() {
+                    Some(c) => ParseError::Unexpected(c),
+                    None => ParseError::UnexpectedEnd,
+                });
+            }
+            return Ok(out);
+        }
+        if self.keyword("sqrt") {
+            return Ok(Expr::Sqrt(Box::new(self.call_arg()?)));
+        }
+        if self.keyword("log") {
+            if self.eat("_").is_none() {
+                return Err(ParseError::UnsupportedVariable('l'));
+            }
+            let base = self.primary()?;
+            return Ok(Expr::Log {
+                base: Box::new(base),
+                arg: Box::new(self.call_arg()?),
+            });
+        }
+        if self.keyword("sin") {
+            return Ok(Expr::Sin(Box::new(self.trig_arg()?)));
+        }
+        if self.keyword("cos") {
+            return Ok(Expr::Cos(Box::new(self.trig_arg()?)));
+        }
+        if self.keyword("tan") {
+            return Ok(Expr::Tan(Box::new(self.trig_arg()?)));
+        }
+        if self.keyword("sec") {
+            return Ok(Expr::Sec(Box::new(self.trig_arg()?)));
+        }
+        if self.keyword("csc") {
+            return Ok(Expr::Csc(Box::new(self.trig_arg()?)));
+        }
+        if self.keyword("cot") {
+            return Ok(Expr::Cot(Box::new(self.trig_arg()?)));
+        }
+        if self.keyword("pi") {
+            return Ok(Expr::Pi);
+        }
+        if self.eat("π").is_some() {
+            return Ok(Expr::Pi);
+        }
+        if self.eat("\\").is_some() {
+            if self.keyword("pi") {
+                return Ok(Expr::Pi);
+            }
+            return Err(ParseError::Unexpected('\\'));
+        }
+        if self.eat("x").is_some() {
+            self.saw_x = true;
+            return Ok(Expr::X);
+        }
+        if self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.') {
+            return self.number();
+        }
+        Err(match self.peek() {
+            Some(c) if c.is_alphabetic() => {
+                if self.saw_x {
+                    ParseError::MultipleVariables
+                } else {
+                    ParseError::UnsupportedVariable(c)
+                }
+            }
+            Some(c) => ParseError::Unexpected(c),
+            None => ParseError::UnexpectedEnd,
+        })
+    }
+
+    pub(super) fn keyword(&mut self, word: &str) -> bool {
+        if !self.word_at(word) {
+            return false;
+        }
+        self.at += word.chars().count();
+        true
+    }
+
+    pub(super) fn word_at(&self, word: &str) -> bool {
+        let chars: Vec<char> = word.chars().collect();
+        if !self.s[self.at..].starts_with(&chars) {
+            return false;
+        }
+        !self
+            .s
+            .get(self.at + chars.len())
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    }
+
+    pub(super) fn keyword_ci(&mut self, word: &str) -> bool {
+        let chars: Vec<char> = word.chars().collect();
+        if self.s.len() < self.at + chars.len() {
+            return false;
+        }
+        let same = self.s[self.at..self.at + chars.len()]
+            .iter()
+            .zip(chars.iter())
+            .all(|(left, right)| left.eq_ignore_ascii_case(right));
+        if !same {
+            return false;
+        }
+        if self
+            .s
+            .get(self.at + chars.len())
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            return false;
+        }
+        self.at += chars.len();
+        true
+    }
+
+    pub(super) fn at_trig_name(&self) -> bool {
+        ["sin", "cos", "tan", "sec", "csc", "cot"]
+            .iter()
+            .any(|name| self.word_at(name))
+    }
+
+    pub(super) fn at_pi(&self) -> bool {
+        self.word_at("pi")
+            || self.peek() == Some('π')
+            || (self.peek() == Some('\\')
+                && self.s[self.at..].starts_with(&['\\', 'p', 'i'])
+                && !self
+                    .s
+                    .get(self.at + 3)
+                    .is_some_and(|c| c.is_ascii_alphanumeric()))
+    }
+
+    pub(super) fn at_implicit_factor(&self) -> bool {
+        self.peek().is_some_and(|c| c == 'x' || c == '(') || self.at_pi() || self.at_trig_name()
+    }
+
+    pub(super) fn trig_arg(&mut self) -> Result<Expr, ParseError> {
+        self.space();
+        if self.eat("(").is_none() {
+            return Err(match self.peek() {
+                Some(c) => ParseError::Unexpected(c),
+                None => ParseError::UnexpectedEnd,
+            });
+        }
+        let value = self.expr()?;
+        self.space();
+        let unit = if self.eat("°").is_some()
+            || self.keyword_ci("degrees")
+            || self.keyword_ci("degree")
+            || self.keyword_ci("deg")
+        {
+            Some(AngleUnit::Degrees)
+        } else if self.keyword_ci("radians") || self.keyword_ci("radian") || self.keyword_ci("rad")
+        {
+            Some(AngleUnit::Radians)
+        } else {
+            None
+        };
+        self.space();
+        if self.eat(")").is_none() {
+            return Err(match self.peek() {
+                Some(c) => ParseError::Unexpected(c),
+                None => ParseError::UnexpectedEnd,
+            });
+        }
+        Ok(match unit {
+            Some(unit) => Expr::Angle(Box::new(value), unit),
+            None => value,
+        })
+    }
+
+    pub(super) fn call_arg(&mut self) -> Result<Expr, ParseError> {
+        self.space();
+        if self.eat("(").is_none() {
+            return Err(match self.peek() {
+                Some(c) => ParseError::Unexpected(c),
+                None => ParseError::UnexpectedEnd,
+            });
+        }
+        let out = self.expr()?;
+        self.space();
+        if self.eat(")").is_none() {
+            return Err(match self.peek() {
+                Some(c) => ParseError::Unexpected(c),
+                None => ParseError::UnexpectedEnd,
+            });
+        }
+        Ok(out)
+    }
+
+    pub(super) fn number(&mut self) -> Result<Expr, ParseError> {
+        let (mut n, mut d) = (0i128, 1i128);
+        let (mut digits, mut dot, mut places) = (0, false, 0);
+        while let Some(c) = self.peek() {
+            match c {
+                '0'..='9' => {
+                    n = n
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(c as i128 - '0' as i128))
+                        .ok_or(ParseError::Overflow)?;
+                    if dot {
+                        d = d.checked_mul(10).ok_or(ParseError::Overflow)?;
+                        places += 1;
+                    }
+                    digits += 1;
+                    self.at += 1;
+                }
+                '.' if !dot => {
+                    dot = true;
+                    self.at += 1;
+                }
+                _ => break,
+            }
+        }
+        if digits == 0 {
+            return Err(ParseError::Unexpected('.'));
+        }
+        if dot && places == 0 {
+            return Err(ParseError::Unexpected('.'));
+        }
+        Rational::new(n, d)
+            .map(Expr::Number)
+            .ok_or(ParseError::Overflow)
+    }
+
+    pub(super) fn exponent(&mut self) -> Result<i32, ParseError> {
+        self.space();
+        let paren = self.eat("(").is_some();
+        self.space();
+        let sign = if self.eat("+").is_some() {
+            1
+        } else if self.eat("-−–").is_some() {
+            -1
+        } else {
+            1
+        };
+        self.space();
+        let mut n = 0i64;
+        let mut any = false;
+        while let Some(c) = self.peek() {
+            let Some(v) = c.to_digit(10) else { break };
+            n = n
+                .checked_mul(10)
+                .and_then(|n| n.checked_add(v as i64))
+                .ok_or(ParseError::PowerTooLarge)?;
+            any = true;
+            self.at += 1;
+        }
+        if !any {
+            return Err(if self.peek().is_none() {
+                ParseError::UnexpectedEnd
+            } else {
+                ParseError::NonIntegerPower
+            });
+        }
+        // Only a character touching the exponent makes it non-integer. A
+        // space can start implicit multiplication, as in `2^3 x`.
+        let next = self.peek();
+        self.space();
+        if paren {
+            if self.peek() != Some(')') {
+                return Err(ParseError::NonIntegerPower);
+            }
+            self.at += 1;
+        } else if next.is_some_and(|c| c == '.' || c == '(' || c == '^' || c.is_alphabetic()) {
+            return Err(ParseError::NonIntegerPower);
+        }
+        i32::try_from(sign * n).map_err(|_| ParseError::PowerTooLarge)
+    }
+
+    pub(super) fn superscript(&mut self) -> Result<i32, ParseError> {
+        let mut n = 0i64;
+        let mut any = false;
+        while let Some(v) = self.peek().and_then(superscript_digit) {
+            n = n
+                .checked_mul(10)
+                .and_then(|n| n.checked_add(v as i64))
+                .ok_or(ParseError::PowerTooLarge)?;
+            any = true;
+            self.at += 1;
+        }
+        if !any {
+            return Err(ParseError::NonIntegerPower);
+        }
+        i32::try_from(n).map_err(|_| ParseError::PowerTooLarge)
+    }
+}
+
+pub(super) fn is_superscript(c: char) -> bool {
+    superscript_digit(c).is_some()
+}
+
+pub(super) fn superscript_digit(c: char) -> Option<u32> {
+    Some(match c {
+        '⁰' => 0,
+        '¹' => 1,
+        '²' => 2,
+        '³' => 3,
+        '⁴' => 4,
+        '⁵' => 5,
+        '⁶' => 6,
+        '⁷' => 7,
+        '⁸' => 8,
+        '⁹' => 9,
+        _ => return None,
+    })
+}
