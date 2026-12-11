@@ -272,9 +272,13 @@ impl App {
             Field::FolderName(_) => "Rename folder",
             Field::NewFolder(_) => "New folder",
             Field::Tags(_) => "Tags",
+            Field::ExplainerEndpoint => "Provider address",
+            Field::ExplainerModel => "Model",
+            Field::ExplainerKey => "API key",
             Field::Search | Field::Words(..) => return,
         };
         let text = t.text.clone();
+        let masking = t.field == Field::ExplainerKey;
         self.scene.ui.fill(rect(0.0, 0.0, self.w, self.h), alpha(INK, 0.45));
         self.hit(rect(0.0, 0.0, self.w, self.h), Hit::Dismiss);
         let w = 420f32.min(self.w - 40.0);
@@ -284,6 +288,14 @@ impl App {
         l.text(t, Face::SemiBold, 19.0, b.x + 28.0, b.y + 44.0, TEXT, title);
         let field = rect(b.x + 28.0, b.y + 64.0, b.w - 56.0, 48.0);
         l.fill(rect(field.x, field.bottom() - 2.0, field.w, 2.0), COBALT);
+        // A typed API key is masked as it goes in and never shown again.
+        let masked;
+        let text = if masking {
+            masked = "•".repeat(text.chars().count());
+            &masked
+        } else {
+            &text
+        };
         // The end being typed stays in view.
         let mut shown = text.as_str();
         while t.width(Face::Regular, 19.0, shown) > field.w - 12.0 {

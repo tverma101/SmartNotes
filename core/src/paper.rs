@@ -1,5 +1,5 @@
 //! Draws a note's pages: paper, pictures, words, question frames and ink.
-use crate::app::{App, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
+use crate::app::{App, ExplainUi, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
 use crate::draw::{rect, Camera, Face, Layer, Pattern, Rect, Shape as Mark, Text};
 use crate::graph::Drawn;
 use crate::check::LineState;
@@ -568,10 +568,95 @@ impl App {
         let x = h.x;
         let y = h.bottom + 6.0;
         let w = h.w.clamp(180.0, 620.0);
+        // Only a step the checker proved wrong itself may be explained
+        // online; carried and grey lines point at their root instead.
+        let (can_explain, paper) = match self.screen {
+            Screen::Note(i) => (
+                matches!(
+                    self.notes[i].line_states.get(&h.q).and_then(|s| s.get(h.line)),
+                    Some(LineState::Wrong { .. })
+                ),
+                TINTS[self.notes[i].tint as usize % TINTS.len()],
+            ),
+            _ => (false, PAPER),
+        };
         let t = &mut self.scene.text;
+        let lines = t.wrap(Face::Regular, 21.0, &text, w);
         let l = &mut self.scene.over;
         l.fill(rect(x, y + 4.0, w, 1.0), alpha(LINE, k));
-        l.text(t, Face::Regular, 21.0, x, y + 40.0, alpha(PLUM, k), &text);
+        for (i, line) in lines.iter().enumerate() {
+            l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(PLUM, k), line.trim_end());
+        }
+        let mut yy = y + 40.0 + lines.len() as f32 * 27.0;
+        if can_explain {
+            // An underlined text button, like Ignore on a typed hint.
+            let button = |app: &mut App, bx: f32, baseline: f32, label: &str, bold: bool, hit: Hit| {
+                let t = &mut app.scene.text;
+                let l = &mut app.scene.over;
+                let face = if bold { Face::SemiBold } else { Face::Regular };
+                let end = l.text(t, face, 18.0, bx, baseline, alpha(TEXT, k), label);
+                l.fill(rect(bx, baseline + 4.0, end - bx, 1.0), alpha(SOFT, k));
+                let r = app.camera.to_screen(rect(bx - 6.0, baseline - 17.0, end - bx + 12.0, 26.0));
+                app.hit(r, hit);
+                end
+            };
+            match &h.explain {
+                None => {
+                    yy += 4.0;
+                    button(self, x, yy + 18.0, "Explain online", false, Hit::ExplainOnline);
+                }
+                Some(ExplainUi::Consent { host, preview, .. }) => {
+                    let t = &mut self.scene.text;
+                    let l = &mut self.scene.over;
+                    let rows: Vec<String> =
+                        preview.split('\n').flat_map(|part| t.wrap(Face::Regular, 16.0, part, w)).collect();
+                    // The preview can run past the lines below; clear the
+                    // ink under it so what will be sent stays readable.
+                    let bottom = yy + 14.0 + 32.0 + 21.0 * rows.len() as f32 + 16.0 + 30.0 + 8.0;
+                    l.fill(rect(x - 8.0, yy + 10.0, w + 16.0, bottom - yy - 10.0), alpha(paper, k));
+                    yy += 14.0;
+                    l.text(t, Face::SemiBold, 18.0, x, yy + 22.0, alpha(TEXT, k), &format!("Send this to {host}?"));
+                    yy += 32.0;
+                    for line in &rows {
+                        yy += 21.0;
+                        l.text(t, Face::Regular, 16.0, x, yy, alpha(TEXT, k), line.trim_end());
+                    }
+                    yy += 16.0;
+                    l.text(t, Face::Regular, 15.0, x, yy, alpha(SOFT, k), "Only the step above is sent.");
+                    yy += 30.0;
+                    let end = button(self, x, yy, "Send", true, Hit::ExplainSend);
+                    button(self, end + 40.0, yy, "Cancel", false, Hit::ExplainCancel);
+                }
+                Some(ExplainUi::Waiting { host, .. }) => {
+                    yy += 18.0;
+                    let l = &mut self.scene.over;
+                    let t = &mut self.scene.text;
+                    l.text(t, Face::Regular, 18.0, x, yy + 22.0, alpha(SOFT, k), &format!("Asking {host}…"));
+                }
+                Some(ExplainUi::Done(text)) => {
+                    let t = &mut self.scene.text;
+                    let l = &mut self.scene.over;
+                    let rows = t.wrap(Face::Regular, 18.0, text, w);
+                    let bottom = yy + 16.0 + 28.0 + 24.0 * rows.len() as f32 + 8.0;
+                    l.fill(rect(x - 8.0, yy + 12.0, w + 16.0, bottom - yy - 12.0), alpha(paper, k));
+                    yy += 16.0;
+                    // The model's words, labelled as its own and kept apart
+                    // from the checker's witness above.
+                    l.text(t, Face::SemiBold, 17.0, x, yy + 22.0, alpha(TEXT, k), "From the explainer - may be wrong:");
+                    yy += 28.0;
+                    for line in &rows {
+                        yy += 24.0;
+                        l.text(t, Face::Regular, 18.0, x, yy, alpha(TEXT, k), line.trim_end());
+                    }
+                }
+                Some(ExplainUi::Failed(error)) => {
+                    yy += 18.0;
+                    let l = &mut self.scene.over;
+                    let t = &mut self.scene.text;
+                    l.text(t, Face::Regular, 17.0, x, yy + 22.0, alpha(SOFT, k), &error.message());
+                }
+            }
+        }
     }
 
     /// A shape for right, wrong, carried or unsure, independent of colour.

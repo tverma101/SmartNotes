@@ -285,6 +285,29 @@ impl App {
                 self.shelf_changed();
                 self.say("Settings reset");
             }
+            Hit::ExplainerEndpoint => {
+                let current = self
+                    .explain_endpoint
+                    .clone()
+                    .unwrap_or_else(|| self.explainer.base_url.clone());
+                self.explainer_error.clear();
+                self.type_into(Field::ExplainerEndpoint, current);
+            }
+            Hit::ExplainerModel => {
+                let current = self
+                    .explain_model
+                    .clone()
+                    .unwrap_or_else(|| self.explainer.model.clone());
+                self.explainer_error.clear();
+                self.type_into(Field::ExplainerModel, current);
+            }
+            Hit::ExplainerKey => {
+                // A saved key is never shown again, so this starts empty.
+                self.explainer_error.clear();
+                self.type_into(Field::ExplainerKey, String::new());
+            }
+            Hit::ExplainerSaveSettings => self.save_explainer_settings(),
+            Hit::ExplainerRemoveKey => self.remove_explainer_key(),
             Hit::PlayDemo => self.play_demo(),
             Hit::GoQuestion(n, q) => {
                 self.visit(n);

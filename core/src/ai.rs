@@ -55,6 +55,28 @@ impl App {
         self.group(c, "Worksheets", vec![line("Box the questions", "When a PDF or photo comes in", End::Switch(Set::Find))]);
         self.group(c, "Typing", vec![line("Work out sums", "Type 12 × 4 = in a text box", End::Switch(Set::Sums))]);
         self.draw_questions(c);
+        // Online explaining is opt-in and bring-your-own-key: core holds the
+        // address and model here, the shell holds the key in its secure
+        // store. Nothing is sent until the writer taps Explain on a step the
+        // checker has already proved wrong, and checks the consent card.
+        let mut rows = vec![
+            line("Provider address", &self.explain_endpoint_word(), End::Go(Hit::ExplainerEndpoint)),
+            line("Model", &self.explain_model_word(), End::Go(Hit::ExplainerModel)),
+            line("API key", &self.explain_key_word(), End::Go(Hit::ExplainerKey)),
+            line("Save explainer settings", "The key is kept in this device's secure store", End::Go(Hit::ExplainerSaveSettings)),
+        ];
+        if self.explainer.key_saved || !self.explain_key.is_empty() {
+            rows.push(line("Remove saved key", "Online explanations turn off until a new key is saved", End::Go(Hit::ExplainerRemoveKey)));
+        }
+        self.group(c, "Online explanations", rows);
+        if !self.explainer_error.is_empty() {
+            let error = self.explainer_error.clone();
+            self.note_under(c, &error);
+        }
+        self.note_under(
+            c,
+            "Only when you tap Explain on a proven-wrong step does SmartNotes send that step to this address. Reading and checking stay offline, and the reply never changes a mark.",
+        );
         let soon = |name: &str, sub: &str| line(name, sub, End::Soon);
         self.group(
             c,
@@ -62,7 +84,6 @@ impl App {
             vec![
                 soon("Read your handwriting", "So your own questions can be checked"),
                 soon("Check each line", "Marks appear as you finish a line"),
-                soon("Explain a mistake", "Why a line is wrong, in plain words"),
                 soon("Search handwriting", "Find a word you wrote by hand"),
             ],
         );
