@@ -80,6 +80,11 @@ pub enum DerivativeEvidence {
     /// A special trigonometric angle where the written side is undefined but
     /// the original function is differentiable.
     TrigDomain { at: TrigAngle },
+    /// The exact symbolic derivative and the written side are different
+    /// expressions. This is used only when both sides are fully normalized
+    /// bounded forms with no variable or opaque logarithm, so a structural
+    /// difference is a real difference.
+    Symbolic { expected: String, claimed: String },
 }
 
 /// The exact verdict for one derivative claim.
@@ -377,4 +382,9 @@ pub enum StepError {
     UnprovenTrig,
     /// The two written trig sides cannot be proven to share a domain.
     UnprovenTrigDomain,
+    /// The exponential or logarithmic derivative has no exact witness.
+    UnprovenExpLog,
+    /// The claimed exponential or logarithmic side cannot be proven to share
+    /// the original function's written domain.
+    UnprovenExpLogDomain,
 }

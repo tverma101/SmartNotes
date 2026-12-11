@@ -2823,6 +2823,9 @@ impl App {
                         "the claimed side is undefined at x = {}, where the original function is differentiable",
                         at.display()
                     ),
+                    DerivativeEvidence::Symbolic { expected, claimed } => format!(
+                        "the exact derivative is {expected}, not {claimed}"
+                    ),
                 };
             }
             if c.is_identity() {
@@ -2885,12 +2888,14 @@ impl App {
                     crate::math::StepError::UnsupportedLimit => "Grey: this limit is outside the checker's exact forms.",
                     crate::math::StepError::DerivativeForm => "Grey: the derivative notation is incomplete.",
                     crate::math::StepError::DerivativeVariable => "Grey: derivatives here use x only.",
-                    crate::math::StepError::UnsupportedDerivative => "Grey: this derivative is outside the checker's exact polynomial and rational forms.",
+                    crate::math::StepError::UnsupportedDerivative => "Grey: this derivative is outside the checker's exact polynomial, rational, exponential and logarithmic forms.",
                     crate::math::StepError::TrigForm => "Grey: the trigonometric claim is incomplete.",
                     crate::math::StepError::UnsupportedTrig => "Grey: this trigonometric form is outside the checker's exact values and bounded identities.",
                     crate::math::StepError::TrigEquation => "Grey: trigonometric equations are not solved here; write an exact value or an identity.",
                     crate::math::StepError::UnprovenTrig => "Grey: the trigonometric identity has no exact special-angle witness.",
                     crate::math::StepError::UnprovenTrigDomain => "Grey: the two sides' written domains cannot be proven the same.",
+                    crate::math::StepError::UnprovenExpLog => "Grey: this exponential or logarithmic derivative has no exact witness.",
+                    crate::math::StepError::UnprovenExpLogDomain => "Grey: the claimed side's written domain cannot be proven to cover the original function.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)

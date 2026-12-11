@@ -17,6 +17,7 @@ mod check;
 mod derivative;
 mod evidence;
 mod exact;
+mod exp_log;
 mod inequality;
 mod limit;
 mod parser;
@@ -31,6 +32,7 @@ mod tests;
 // reachable from the rest of the crate.
 pub(in crate::math) use self::algebra::*;
 pub(in crate::math) use self::exact::*;
+pub(in crate::math) use self::exp_log::exp_log_derivative_claim;
 pub(in crate::math) use self::inequality::*;
 pub(in crate::math) use self::parser::*;
 pub(in crate::math) use self::relation::*;

@@ -1255,10 +1255,12 @@ fn unsupported_derivative_forms_stay_grey() {
         derivative_claim("d/dx (sqrt(x)) = 1/(2sqrt(x))"),
         Err(StepError::UnsupportedDerivative)
     );
-    assert_eq!(
+    assert!(matches!(
         derivative_claim("d/dx (2^x) = 2^x"),
-        Err(StepError::UnsupportedDerivative)
-    );
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Symbolic { .. }
+        })
+    ));
     assert_eq!(
         derivative_claim("d/dt (t^2) = 2t"),
         Err(StepError::DerivativeVariable)
@@ -1510,6 +1512,164 @@ fn trig_claims_do_not_share_a_lane_with_algebra_limits_or_derivatives() {
     assert_eq!(
         check_step("d/dx (sin(x)) = cos(x)", "sin(pi/6) = 1/2"),
         Step::Unsupported(StepError::MixedForms)
+    );
+}
+
+#[test]
+fn exponential_and_logarithmic_derivatives_are_exact_or_refused() {
+    let right = |line: &str, domain: DerivativeDomain| {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right { domain }),
+            "{line}"
+        );
+    };
+    right("d/dx (2^x) = 2^x ln(2)", DerivativeDomain::AllReals);
+    right("d/dx (e^x) = e^x", DerivativeDomain::AllReals);
+    right("d/dx (e^(2x)) = 2e^(2x)", DerivativeDomain::AllReals);
+    right("d/dx (2^(3x)) = 3*2^(3x) ln(2)", DerivativeDomain::AllReals);
+    right("d/dx (2^(x+1)) = 2*2^x ln(2)", DerivativeDomain::AllReals);
+    right("d/dx (2^x * 3^x) = 6^x (ln(2)+ln(3))", DerivativeDomain::AllReals);
+    right("d/dx (6^x) = 6^x ln(6)", DerivativeDomain::AllReals);
+    right("d/dx (2^x * 3^x) = 6^x ln(6)", DerivativeDomain::AllReals);
+    right("d/dx (6^x) = 2^x * 3^x ln(6)", DerivativeDomain::AllReals);
+    right("d/dx (36^x) = 36^x ln(36)", DerivativeDomain::AllReals);
+    right("d/dx (6^(2x)) = 2*6^(2x) ln(6)", DerivativeDomain::AllReals);
+    right("d/dx (e^(x ln(6))) = 6^x ln(6)", DerivativeDomain::AllReals);
+    right("d/dx (x*2^x) = 2^x + x*2^x ln(2)", DerivativeDomain::AllReals);
+    right("d/dx (ln(x)) = 1/x", DerivativeDomain::Unlisted);
+    right("d/dx (ln(x^2)) = 2/x", DerivativeDomain::Unlisted);
+    right("d/dx (ln(2x)) = 1/x", DerivativeDomain::Unlisted);
+    right("d/dx (log_2(x)) = 1/(x ln(2))", DerivativeDomain::Unlisted);
+    right("d/dx (log_10(x)) = 1/(x ln(10))", DerivativeDomain::Unlisted);
+    right("d/dx (x ln(x)) = ln(x) + 1", DerivativeDomain::Unlisted);
+    right("d/dx (ln(x)^2) = 2 ln(x)/x", DerivativeDomain::Unlisted);
+    right("d/dx (ln(x^2+1)) = 2x/(x^2+1)", DerivativeDomain::Unlisted);
+    right("d/dx (ln(2)) = 0", DerivativeDomain::AllReals);
+    right("d/dx (log_2(8)) = 0", DerivativeDomain::AllReals);
+    right("d/dx (e^(x ln(2))) = 2^x ln(2)", DerivativeDomain::AllReals);
+
+    assert!(matches!(
+        derivative_claim("d/dx (2^x) = 2^x"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Symbolic { .. }
+        })
+    ));
+    assert_eq!(
+        derivative_claim("d/dx (e^(2x)) = e^(2x)"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Value {
+                at: Rational::ZERO,
+                actual: Rational::from_int(2),
+                claimed: Rational::ONE,
+            }
+        })
+    );
+    assert!(matches!(
+        derivative_claim("d/dx (2^x) = 3^x ln(2)"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Symbolic { .. }
+        })
+    ));
+    assert!(matches!(
+        derivative_claim("d/dx (2^x) = 2^x ln(4)"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Symbolic { .. }
+        })
+    ));
+    assert_eq!(
+        derivative_claim("d/dx (ln(x)) = 2/x"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Value {
+                at: Rational::ONE,
+                actual: Rational::ONE,
+                claimed: Rational::from_int(2),
+            }
+        })
+    );
+    assert_eq!(
+        derivative_claim("d/dx (ln(x)) = 1/x^2"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Value {
+                at: Rational::from_int(2),
+                actual: Rational::new(1, 2).unwrap(),
+                claimed: Rational::new(1, 4).unwrap(),
+            }
+        })
+    );
+    assert_eq!(
+        derivative_claim("d/dx (x ln(x)) = ln(x) + 2"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Value {
+                at: Rational::ONE,
+                actual: Rational::ONE,
+                claimed: Rational::from_int(2),
+            }
+        })
+    );
+    assert_eq!(
+        derivative_claim("d/dx (ln(x)) = 1/x + 0/(x-1)"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Domain {
+                at: Rational::ONE
+            }
+        })
+    );
+    assert_eq!(
+        derivative_claim("d/dx (ln(x)) = 1/(x ln(x))"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Domain {
+                at: Rational::ONE
+            }
+        })
+    );
+    assert_eq!(
+        derivative_claim("d/dx (ln(x)) = 1/x + 0/ln(x-2)"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Domain {
+                at: Rational::ONE
+            }
+        })
+    );
+    assert_eq!(
+        derivative_claim("d/dx (ln(x)) = 1/x + 0/(x^2-2)"),
+        Err(StepError::UnprovenExpLogDomain)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (2^(x^2)) = 2^(x^2) ln(2)"),
+        Err(StepError::UnsupportedDerivative)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (ln(ln(x))) = 1/(x ln(x))"),
+        Err(StepError::UnsupportedDerivative)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (ln 2x) = ln(2)"),
+        Err(StepError::DerivativeForm)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (e^(x^2)) = 2x e^(x^2)"),
+        Err(StepError::UnsupportedDerivative)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (ln(2^x)) = ln(2)"),
+        Err(StepError::UnsupportedDerivative)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (ln(sin(x))) = cot(x)"),
+        Err(StepError::UnsupportedDerivative)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (log_10(x)) = 1/x"),
+        Err(StepError::UnprovenExpLog)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (6^x) = 6^x"),
+        Err(StepError::UnprovenExpLog)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (6^x) = 6^x ln(2)"),
+        Err(StepError::UnprovenExpLog)
     );
 }
 

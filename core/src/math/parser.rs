@@ -235,6 +235,12 @@ impl Parser {
         if self.keyword("sqrt") {
             return Ok(Expr::Sqrt(Box::new(self.call_arg()?)));
         }
+        if self.keyword("ln") {
+            return Ok(Expr::Log {
+                base: Box::new(Expr::E),
+                arg: Box::new(self.call_arg()?),
+            });
+        }
         if self.keyword("log") {
             if self.eat("_").is_none() {
                 return Err(ParseError::UnsupportedVariable('l'));
@@ -265,6 +271,9 @@ impl Parser {
         }
         if self.keyword("pi") {
             return Ok(Expr::Pi);
+        }
+        if self.keyword("e") {
+            return Ok(Expr::E);
         }
         if self.eat("π").is_some() {
             return Ok(Expr::Pi);
@@ -355,7 +364,15 @@ impl Parser {
     }
 
     pub(super) fn at_implicit_factor(&self) -> bool {
-        self.peek().is_some_and(|c| c == 'x' || c == '(') || self.at_pi() || self.at_trig_name()
+        self.peek().is_some_and(|c| c == 'x' || c == '(')
+            || self.at_pi()
+            || self.at_trig_name()
+            || self.at_log_name()
+            || self.word_at("e")
+    }
+
+    pub(super) fn at_log_name(&self) -> bool {
+        self.word_at("ln") || self.word_at("log")
     }
 
     pub(super) fn trig_arg(&mut self) -> Result<Expr, ParseError> {

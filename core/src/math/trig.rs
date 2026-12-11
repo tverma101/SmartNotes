@@ -481,7 +481,7 @@ pub(super) fn trig_cos(arg: &Expr) -> Result<TrigPoly, StepError> {
 pub(super) fn trig_rational(expr: &Expr) -> Result<RationalTrig, StepError> {
     match expr {
         Expr::Number(value) => Ok(RationalTrig::constant(Algebraic::from_rat(*value))),
-        Expr::X | Expr::Pi | Expr::Angle(_, _) | Expr::Exp(_, _) | Expr::Log { .. } => {
+        Expr::X | Expr::Pi | Expr::E | Expr::Angle(_, _) | Expr::Exp(_, _) | Expr::Log { .. } => {
             Err(StepError::UnsupportedTrig)
         }
         Expr::Neg(inner) => Ok(RationalTrig {
@@ -576,7 +576,7 @@ pub(super) fn trig_form(expr: &Expr) -> Result<TrigForm, StepError> {
             poles: Vec::new(),
             zeros: Vec::new(),
         }),
-        Expr::X | Expr::Pi | Expr::Angle(_, _) | Expr::Exp(_, _) | Expr::Log { .. } => {
+        Expr::X | Expr::Pi | Expr::E | Expr::Angle(_, _) | Expr::Exp(_, _) | Expr::Log { .. } => {
             Err(StepError::UnsupportedTrig)
         }
         Expr::Neg(inner) => {
