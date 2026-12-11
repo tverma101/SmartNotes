@@ -2,10 +2,11 @@
 use crate::check::{check, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::{
-    is_application_claim, is_bounded_trig_equation, is_derivative, is_equation, is_given_claim,
-    is_identity, is_integral_claim, is_probability_claim, is_relation, is_series_claim,
-    is_stats_claim, is_trig_claim, GivenScope, ProbabilityCheck, ProbabilityScope, Rational,
-    StatsScope, Step,
+    is_application_claim, is_bounded_trig_equation, is_derivative, is_discrete_claim,
+    is_discrete_set_claim, is_equation, is_given_claim, is_identity, is_integral_claim,
+    is_probability_claim, is_relation, is_series_claim, is_stats_claim, is_trig_claim,
+    Counterexample, DiscreteCheck, DiscreteScope, GivenScope, ProbabilityCheck,
+    ProbabilityScope, Rational, StatsScope, Step,
 };
 use crate::model::{List, Look, Side};
 
@@ -162,7 +163,8 @@ pub fn ignore_key(text: &str, para: usize) -> Option<u64> {
 }
 
 /// The proven context for a wrong typed paragraph, if there is one. Prose
-/// breaks the chain, so only the consecutive equation run counts.
+/// breaks the chain, so only the consecutive equation run counts, with
+/// transparent context lines skipped over.
 pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     let paras: Vec<&str> = text.split('\n').collect();
     let current = paragraph(text, para)?;
@@ -173,7 +175,27 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     if !matches!(states.get(para), Some(Some(LineState::Wrong { .. } | LineState::Carried { .. }))) {
         return None;
     }
-    let start = paras[..para].iter().rposition(|p| !equation(p)).map_or(0, |i| i + 1);
+    // Transparent lines carry no algebra context but do not break it: the
+    // same set definitions and claims, discrete claims, givens and data
+    // declarations that `checks` splices around the derivation. The scan
+    // skips them instead of stopping, so a wrong line after one still
+    // finds its proven predecessor.
+    let givens = GivenScope::new(&paras);
+    let discrete = DiscreteScope::new(&paras);
+    let stats = StatsScope::new(&paras);
+    let transparent = |at: usize| -> bool {
+        (discrete.is_definition(at) && discrete.definition_error(at).is_none())
+            || (!discrete.is_definition(at) && is_discrete_claim(paras[at].trim()))
+            || givens.is_definition(at)
+            || (is_given_claim(paras[at].trim())
+                && !is_series_claim(paras[at].trim())
+                && !is_discrete_claim(paras[at].trim()))
+            || stats.is_declaration(at)
+    };
+    let start = (0..para)
+        .rev()
+        .find(|&i| !equation(paras[i]) && !transparent(i))
+        .map_or(0, |i| i + 1);
     let previous = (start..para).rev().find(|&i| {
         equation(paras[i])
             && matches!(states.get(i), Some(Some(LineState::Premise | LineState::Proven | LineState::Recovered)))
@@ -192,9 +214,34 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
 fn checks_inner(text: &str) -> Vec<Option<LineState>> {
     let paras: Vec<&str> = text.split('\n').collect();
     let givens = GivenScope::new(&paras);
+    let discrete = DiscreteScope::new(&paras);
     let probs = ProbabilityScope::new(&paras);
     let stats = StatsScope::new(&paras);
     let mut out = vec![None; paras.len()];
+    // A finite-set definition is context for its own box, not a graded
+    // claim; a malformed or conflicting declaration is grey in place. A
+    // set claim is judged with this box's definitions and universe. Both
+    // are spliced back around the algebra derivation below, so neither
+    // breaks the chain.
+    for at in 0..paras.len() {
+        if discrete.is_definition(at) {
+            out[at] = discrete.definition_error(at).map(LineState::Unsupported);
+        } else if is_discrete_set_claim(paras[at]) {
+            out[at] = Some(match discrete.check(paras[at].trim()) {
+                Ok(DiscreteCheck::Right) => LineState::Discrete,
+                Ok(DiscreteCheck::Wrong { evidence }) => LineState::Wrong {
+                    counterexample: Counterexample::discrete(evidence),
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+        }
+    }
+    // Lines left out of the derivation group: a valid set definition and a
+    // scoped set claim. A malformed definition still breaks the chain.
+    let transparent = |at: usize| -> bool {
+        (discrete.is_definition(at) && discrete.definition_error(at).is_none())
+            || (!discrete.is_definition(at) && is_discrete_set_claim(paras[at]))
+    };
     let mut at = 0;
     while at < paras.len() {
         // A probability model is context for its own box, not a graded
@@ -227,6 +274,10 @@ fn checks_inner(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
+        if transparent(at) || discrete.is_definition(at) {
+            at += 1;
+            continue;
+        }
         // A data declaration is context for its own box, not a graded
         // claim, exactly like a given. A malformed or conflicting list is
         // grey where it is written.
@@ -235,11 +286,36 @@ fn checks_inner(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
+        // A probability model is context for its own box, not a graded
+        // claim. A malformed, out-of-range or conflicting model is grey
+        // where it is written.
+        if probs.is_model(at) {
+            out[at] = probs.model_error(at).map(LineState::Unsupported);
+            at += 1;
+            continue;
+        }
+        // A probability claim this box has a model for is checked before
+        // any other lane sees the line, so it is never judged twice. A bare
+        // `E(x)` or `P(x)` call with no model belongs to the givens lane.
+        let line = paras[at].trim();
+        if probs.claims_line(line) {
+            out[at] = Some(match probs.check(line) {
+                Ok(ProbabilityCheck::Right) => LineState::Probability,
+                Ok(ProbabilityCheck::Wrong { evidence }) => LineState::Wrong {
+                    counterexample: Counterexample::probability(evidence),
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            at += 1;
+            continue;
+        }
         // A line that calls a given function is self-contained: it neither
         // supplies nor breaks the algebra chain around it. A series claim
         // keeps its own lane even when its term writes implicit products
-        // such as `n(n+1)`, which are not function calls.
-        if is_given_claim(line) && !is_series_claim(line) {
+        // such as `n(n+1)`, which are not function calls, and a discrete
+        // claim keeps its lane first, so a counting call such as `C(5,2)`
+        // is never read as a given-function call.
+        if is_given_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) {
             out[at] = Some(match givens.check(line) {
                 Ok(Step::Right) => LineState::Given,
                 Ok(Step::Wrong { counterexample }) => LineState::Wrong { counterexample },
@@ -254,37 +330,45 @@ fn checks_inner(text: &str) -> Vec<Option<LineState>> {
         }
         // A data declaration rides along inside a run so the derivation
         // checker sees the whole box context; prose still breaks the run.
+        // Non-set discrete claims are relations here, exactly like limit and
+        // derivative lines, so the derivation checker judges them on their
+        // own without breaking the algebra chain around them.
         let end = (at..paras.len())
             .find(|&i| {
-                (!relation(paras[i]) && !stats.is_declaration(i))
-                    || givens.is_definition(i)
-                    || probs.is_model(i)
-                    || is_probability_claim(paras[i].trim())
-                    || (is_given_claim(paras[i].trim()) && !is_series_claim(paras[i].trim()))
-            })
+                !transparent(i)
+                    && ((!relation(paras[i]) && !stats.is_declaration(i))
+                        || givens.is_definition(i)
+                        || discrete.is_definition(i)
+                        || probs.is_model(i)
+                        || is_probability_claim(paras[i].trim())
+                        || (is_given_claim(paras[i].trim())
+                            && !is_series_claim(paras[i].trim())
+                            && !is_discrete_claim(paras[i].trim())))            })
             .unwrap_or(paras.len());
+        let group: Vec<usize> = (at..end).filter(|&i| !transparent(i)).collect();
         // One equation is a premise, not a step; leave it and lone graph
         // equations unmarked. A lone limit, derivative, application,
-        // trigonometric claim, bounded trigonometric equation or
-        // descriptive-statistics claim is complete, so it is checked on
-        // its own.
-        if end - at > 1
-            || crate::math::is_limit(paras[at])
-            || is_derivative(paras[at])
-            || is_application_claim(paras[at])
-            || is_integral_claim(paras[at])
-            || is_series_claim(paras[at])
-            || is_stats_claim(paras[at])
-            || is_trig_claim(paras[at])
-            || is_bounded_trig_equation(paras[at])
+        // trigonometric claim, bounded trigonometric equation,
+        // descriptive-statistics claim or discrete claim is complete, so it
+        // is checked on its own.
+        if group.len() > 1
+            || crate::math::is_limit(paras[group[0]])
+            || is_derivative(paras[group[0]])
+            || is_application_claim(paras[group[0]])
+            || is_integral_claim(paras[group[0]])
+            || is_series_claim(paras[group[0]])
+            || is_stats_claim(paras[group[0]])
+            || is_trig_claim(paras[group[0]])
+            || is_bounded_trig_equation(paras[group[0]])
+            || is_discrete_claim(paras[group[0]])
         {
-            let mut lines: Vec<&str> = paras[at..end].iter().map(|s| s.trim()).collect();
+            let mut lines: Vec<&str> = group.iter().map(|&i| paras[i].trim()).collect();
             // A scoped statistics claim reads its list from the whole box,
             // so carry every declaration of the box in the same call. They
             // ride at the end, where the scope scan still sees them, and
             // their states are dropped again below.
             let segment_len = lines.len();
-            if (at..end).any(|i| is_stats_claim(paras[i].trim())) {
+            if group.iter().any(|&i| is_stats_claim(paras[i].trim())) {
                 lines.extend(
                     paras
                         .iter()
@@ -293,15 +377,15 @@ fn checks_inner(text: &str) -> Vec<Option<LineState>> {
                         .map(|(_, s)| s.trim()),
                 );
             }
-            for (i, state) in check(&lines).lines.into_iter().enumerate() {
-                if i >= segment_len {
+            for (slot, state) in check(&lines).lines.into_iter().enumerate() {
+                if slot >= segment_len {
                     continue;
                 }
-                let at_line = at + i;
+                let i = group[slot];
                 // A declaration inside the run keeps the bare-context
                 // state it gets on its own line, not a derivation mark.
-                out[at_line] = if stats.is_declaration(at_line) {
-                    stats.declaration_error(at_line).map(LineState::Unsupported)
+                out[i] = if stats.is_declaration(i) {
+                    stats.declaration_error(i).map(LineState::Unsupported)
                 } else {
                     Some(state)
                 };
@@ -480,6 +564,19 @@ impl Sum {
         Some(v)
     }
     fn sign(&mut self) -> Option<Rational> {
+        // Minus runs and `^` towers recurse here, so they share the
+        // parenthesis budget counted in `add`: past it the sum is refused
+        // instead of overflowing the stack. Flat `*` and `+` chains loop
+        // in `multiply` and `add`, so they never grow this counter.
+        self.deep += 1;
+        if self.deep > 40 {
+            return None;
+        }
+        let out = self.sign_inner();
+        self.deep -= 1;
+        out
+    }
+    fn sign_inner(&mut self) -> Option<Rational> {
         if self.eat("-−–").is_some() {
             let v = self.sign()?;
             return v.negated();
@@ -757,6 +854,78 @@ mod tests {
         assert!(!equation("x<=1"));
         assert!(!equation("x<1"));
         assert!(!equation("12 × 4 ="));
+        assert!(!equation("5! = 120"));
+        assert!(!equation("C(5,2) = 10"));
+    }
+
+    #[test]
+    fn discrete_claims_do_not_break_a_typed_algebra_chain() {
+        // A non-set discrete claim flows through the derivation group, so
+        // the algebra step after it keeps its proven state.
+        let states = checks("2x+6=14\nC(5,2) = 10\n2x=8\nx=4");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Discrete));
+        assert_eq!(states[2], Some(LineState::Proven));
+        assert_eq!(states[3], Some(LineState::Proven));
+        // A set definition is transparent context, not a chain break.
+        let states = checks("2x+6=14\nU = {1,2,3}\n2x=8");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], None);
+        assert_eq!(states[2], Some(LineState::Proven));
+        // A scoped set claim is spliced back without breaking the chain.
+        let states = checks("2x+6=14\n{1,2} ∪ {3} = {1,2,3}\n2x=8");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Discrete));
+        assert_eq!(states[2], Some(LineState::Proven));
+    }
+
+    #[test]
+    fn non_discrete_lines_keep_their_main_behaviour() {
+        for line in [
+            "f'(x) = 2x",
+            "2^{x+1} = 8",
+            "x^{2} = 4",
+            "x^c = 5",
+            "A = (1,2)",
+            "F'(x) = 2x",
+            "P'(x) = 3x^2",
+            "(x+1)' = 2x",
+            "3! != 7",
+        ] {
+            assert_eq!(checks(line), vec![None], "{line}");
+        }
+        // The derivative keeps its mark: `{d}` is not a set literal.
+        let states = checks("\\frac{d}{dx}(x^2) = 2x");
+        assert!(matches!(states[0], Some(LineState::Derivative { .. })));
+        // A second LaTeX brace group is not a set literal either: the
+        // `{2}` of `\frac{1}{2}` follows the group `{1}`.
+        for line in [
+            "\\frac{1}{2}=0.5",
+            "\\frac{x}{2}=1",
+            "\\frac{1}{x}=2",
+            "2 + \\frac{1}{2} = 1.5",
+            "\\binom{5}{2}=10",
+        ] {
+            assert_eq!(checks(line), vec![None], "{line}");
+        }
+        // An inline statistics list keeps the statistics lane's grey.
+        assert_eq!(
+            checks("mean of [{}] = 1"),
+            vec![Some(LineState::Unsupported(crate::math::StepError::StatsForm))]
+        );
+    }
+
+    #[test]
+    fn hint_context_skips_transparent_discrete_lines() {
+        // A wrong algebra line after a discrete claim or a set definition
+        // still finds its proven predecessor for a word hint.
+        let text = "2x+6=14\nC(5,2) = 10\n2x=9";
+        assert_eq!(context(text, 2), Some(("2x+6=14", "2x=9")));
+        let text = "2x+6=14\nU = {1,2,3}\n2x=9";
+        assert_eq!(context(text, 2), Some(("2x+6=14", "2x=9")));
+        // Prose still breaks the scan.
+        let text = "2x+6=14\nsome prose\n2x=9";
+        assert_eq!(context(text, 2), None);
     }
 
     #[test]
@@ -875,5 +1044,19 @@ mod tests {
         let laid = runs(&t, &text, 20.0, &look, 0, 400.0, false);
         assert!(laid.len() > 60_000, "the layout itself still works");
         assert_eq!(laid_out_bytes(), 0, "a layout over the budget is never retained");
+    }
+
+    #[test]
+    fn deep_sign_runs_and_power_towers_are_refused() {
+        // Minus runs and `^` towers recurse in `sign`; past the shared
+        // depth budget the sum is refused, never a stack overflow.
+        let minuses = format!("{}1=", "-".repeat(30_000));
+        assert_eq!(answer(&minuses), None);
+        let tower = format!("1{}=", "^1".repeat(30_000));
+        assert_eq!(answer(&tower), None);
+        // Short runs and towers still compute.
+        assert_eq!(answer("--1=").as_deref(), Some("1"));
+        assert_eq!(answer("-2^2=").as_deref(), Some("−4"));
+        assert_eq!(answer("2^3^2=").as_deref(), Some("512"));
     }
 }

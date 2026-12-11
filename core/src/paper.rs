@@ -182,6 +182,7 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
                 | LineState::Improper { .. }
                 | LineState::Area
                 | LineState::Series { .. }
+                | LineState::Discrete
                 | LineState::Given
                 | LineState::Probability
                 | LineState::Stats => icon(l, CHECK, cx, cy, size * 0.04, mix(OK, paper, 0.1)),
@@ -677,7 +678,8 @@ impl App {
                         | LineState::Series { .. }
                         | LineState::Given
                         | LineState::Probability
-                        | LineState::Stats => Some(LiveMark::Check),
+                        | LineState::Stats
+                        | LineState::Discrete => Some(LiveMark::Check),
                         LineState::Wrong { .. } => Some(LiveMark::Cross),
                         LineState::Carried { .. } => Some(LiveMark::Link),
                         LineState::Unsupported(_) => Some(LiveMark::Question),
