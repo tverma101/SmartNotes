@@ -54,8 +54,9 @@ a linear exponent; `2^x = 8` and `4^x = 8` are exact, while `2^x = 3` stays
 grey. A logarithm must have a positive constant base other than 1 and a linear
 or quadratic argument; its domain is checked at every candidate root, so
 `log_2(x) = log_2(x^2)` keeps only `x = 1`. Irrational values, negative or
-undefined domains, nested or arithmetic radicals, variable bases, and any
-other shape are refused rather than approximated. Because the exact value at
+undefined domains, written divisions or zero powers of a variable, nested or
+arithmetic radicals, variable bases, and any other shape are refused rather
+than approximated. Because the exact value at
 a candidate may be irrational, only equations whose candidates are rational
 and whose domains are decidable by rational arithmetic are proven.
 

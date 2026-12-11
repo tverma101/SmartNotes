@@ -245,6 +245,29 @@ impl Expr {
     fn has_special(&self) -> bool {
         self.contains_sqrt() || self.contains_log() || self.contains_written_exponent()
     }
+
+    /// A written division or a zero/negative power of a variable excludes
+    /// points that the special solver does not model. It refuses instead of
+    /// dropping those exclusions.
+    fn has_hidden_domain(&self) -> bool {
+        match self {
+            Expr::Number(_) | Expr::X => false,
+            Expr::Neg(a) | Expr::Sqrt(a) => a.has_hidden_domain(),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Exp(a, b) => a.has_hidden_domain() || b.has_hidden_domain(),
+            Expr::Div(a, b) => {
+                !b.constant().is_some_and(|v| !v.is_zero())
+                    || a.has_hidden_domain()
+                    || b.has_hidden_domain()
+            }
+            Expr::Pow(base, by) => {
+                (*by <= 0 && base.constant().is_none()) || base.has_hidden_domain()
+            }
+            Expr::Log { base, arg } => base.has_hidden_domain() || arg.has_hidden_domain(),
+        }
+    }
 }
 
 /// An exact power at a rational exponent, or None when the result is not
@@ -1168,6 +1191,9 @@ fn solve_logarithm(left: &Expr, right: &Expr) -> Result<Solutions, StepError> {
 /// bounded shapes above. A constant side against a plain polynomial keeps the
 /// existing exact polynomial path.
 fn solve_special(left: &Expr, right: &Expr) -> Result<Solutions, StepError> {
+    if left.has_hidden_domain() || right.has_hidden_domain() {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
     if let (Some(a), Some(b)) = (left.constant(), right.constant()) {
         return Ok(if a == b { all_solutions() } else { no_solutions() });
     }
@@ -2583,6 +2609,7 @@ mod tests {
         assert!(matches!(check_step("sqrt(x^2)=x", "x=1"), Step::Unsupported(_)));
         assert!(matches!(check_step("sqrt(x)+1=2", "x=1"), Step::Unsupported(_)));
         assert!(matches!(check_step("sqrt(-1)=x", "x=0"), Step::Unsupported(_)));
+        assert!(matches!(check_step("sqrt(x^0)=1", "0=0"), Step::Unsupported(_)));
     }
 
     #[test]
@@ -2601,6 +2628,7 @@ mod tests {
         assert!(matches!(check_step("1^x=1", "x=0"), Step::Unsupported(_)));
         assert!(matches!(check_step("(-2)^x=4", "x=2"), Step::Unsupported(_)));
         assert!(matches!(check_step("2^(x^2)=4", "x=2"), Step::Unsupported(_)));
+        assert!(matches!(check_step("2^(x^0)=2", "0=0"), Step::Unsupported(_)));
     }
 
     #[test]
@@ -2621,6 +2649,7 @@ mod tests {
         assert!(matches!(check_step("log_2(x^2)=3", "x=2"), Step::Unsupported(_)));
         assert!(matches!(check_step("log_2(0)=x", "x=0"), Step::Unsupported(_)));
         assert!(matches!(check_step("log_1(x)=0", "x=1"), Step::Unsupported(_)));
+        assert!(matches!(check_step("log_2(x^0)=0", "0=0"), Step::Unsupported(_)));
     }
 
     #[test]
