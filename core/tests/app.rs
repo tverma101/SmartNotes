@@ -966,6 +966,38 @@ fn tapping_a_wrong_middle_line_edits_that_line_not_the_end() {
 }
 
 #[test]
+fn read_mode_closes_a_typed_hint_and_leaves_it_closed() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2x+6=14\n2x=8\nx=5");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    d.app.tap(Hit::Word(0, 2));
+    assert_eq!(d.app.shown_hint(), Some("Check this number."));
+    d.wait(1.0);
+    assert!(d.app.place(Hit::Ignore).is_some());
+
+    d.app.tap(Hit::ReadMode);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_hint(), None);
+    assert_eq!(d.app.place(Hit::Ignore), None);
+    // Read mode still shows the verdict itself.
+    assert!(matches!(d.app.paragraph_state(0, 2), Some(LineState::Wrong { .. })));
+
+    // A change made while reading must not let the old card come back.
+    d.app.undo();
+    d.wait(0.3);
+    d.app.redo();
+    d.wait(0.3);
+    d.app.tap(Hit::ReadMode);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_hint(), None);
+    assert_eq!(d.app.place(Hit::Ignore), None);
+    assert!(matches!(d.app.paragraph_state(0, 2), Some(LineState::Wrong { .. })));
+}
+
+#[test]
 fn the_demo_ends_solved_and_can_be_played_again() {
     let mut d = Desk::demo();
     for _ in 0..2 {

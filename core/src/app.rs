@@ -1540,6 +1540,13 @@ impl App {
                 self.selection = None;
                 self.panel = false;
                 self.chrome.go(1.0, self.now, 0.2);
+                if self.reading {
+                    // Reading is for looking. A hint card left open would keep
+                    // an Ignore action that changes the note.
+                    self.hint = None;
+                    self.word_hint = None;
+                    self.hint_open = Ease::at(0.0);
+                }
             }
             Hit::Panel => {
                 self.panel ^= true;
