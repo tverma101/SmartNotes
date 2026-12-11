@@ -1003,23 +1003,34 @@ fn read_mode_closes_a_handwritten_hint_and_leaves_it_closed() {
     assert_eq!(d.app.note().unwrap().state(1), State::Wrong);
     let l = d.app.note().unwrap().lines(1)[1];
     let c = d.app.scene.camera;
-    d.tap(c.x + c.zoom * 520.0, c.y + c.zoom * (l.top + l.bottom) / 2.0);
+    let line = [c.x + c.zoom * 520.0, c.y + c.zoom * (l.top + l.bottom) / 2.0];
+    d.tap(line[0], line[1]);
     assert_eq!(d.app.shown_hint(), Some("hint"));
-    assert!(d.app.place(Hit::Ignore).is_some());
+    let ignore = d.find(Hit::Ignore);
 
-    d.app.tap(Hit::ReadMode);
+    d.press(Hit::ReadMode);
     d.wait(0.6);
     assert_eq!(d.app.shown_hint(), None);
     assert_eq!(d.app.place(Hit::Ignore), None);
     // Reading still shows the verdict.
     assert_eq!(d.app.note().unwrap().state(1), State::Wrong);
 
+    // The old card's action is unreachable, not merely absent from the hit
+    // list: a real tap where Ignore was must change nothing.
+    d.tap(ignore[0], ignore[1]);
+    assert_eq!(d.app.shown_hint(), None);
+    assert_eq!(d.app.note().unwrap().state(1), State::Wrong);
+
     // Editing again must not restore the card that was closed.
-    d.app.tap(Hit::ReadMode);
+    d.press(Hit::ReadMode);
     d.wait(0.6);
     assert_eq!(d.app.shown_hint(), None);
     assert_eq!(d.app.place(Hit::Ignore), None);
     assert_eq!(d.app.note().unwrap().state(1), State::Wrong);
+
+    // Read mode must not permanently suppress the card.
+    d.tap(line[0], line[1]);
+    assert_eq!(d.app.shown_hint(), Some("hint"));
 }
 
 #[test]
