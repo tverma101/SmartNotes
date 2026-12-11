@@ -134,6 +134,174 @@ fn overflow_and_depth_fail_closed() {
 }
 
 #[test]
+fn flat_chains_fail_closed() {
+    // A flat chain builds a left-deep tree as deep as its term count, so the
+    // node cap refuses it as TooDeep long before any walker could overflow.
+    for chain in [
+        format!("1{}", "+1".repeat(30_000)),
+        format!("x{}", "+1".repeat(30_000)),
+        format!("1{}", "*1".repeat(30_000)),
+        format!("1{}", "+1*2".repeat(15_000)),
+        format!("1{}", "/1".repeat(30_000)),
+    ] {
+        assert_eq!(parse(&chain), Err(ParseError::TooDeep));
+    }
+    // A long line at the depth budget still parses and evaluates, and one
+    // step past it is refused as TooDeep. Minus runs spend from the same
+    // budget as flat terms, and power towers are bounded with nesting.
+    let under = format!("1{}", "+1".repeat(MAX_TREE_DEPTH - 1));
+    assert_eq!(
+        parse(&under).unwrap().constant(),
+        Some(Rational::from_int(MAX_TREE_DEPTH as i128))
+    );
+    let over = format!("1{}", "+1".repeat(MAX_TREE_DEPTH));
+    assert_eq!(parse(&over), Err(ParseError::TooDeep));
+    let wrapped = |adds: usize| format!("{}x{}", "-".repeat(60), "+1".repeat(adds));
+    assert!(parse(&wrapped(MAX_TREE_DEPTH - 61)).is_ok());
+    assert_eq!(
+        parse(&wrapped(MAX_TREE_DEPTH - 60)),
+        Err(ParseError::TooDeep)
+    );
+    let mut tower = "x".to_string();
+    for _ in 0..70 {
+        tower = format!("x^({tower})");
+    }
+    assert_eq!(parse(&tower), Err(ParseError::TooDeep));
+
+    // The numeric and algebra lanes stay grey on an oversized flat line.
+    let numeric = format!("{} = 30001", "1".to_string() + &"+1".repeat(30_000));
+    assert!(matches!(check_step("1 + 1 = 2", &numeric), Step::Unsupported(_)));
+    let algebra = format!("x{} = 30001", "+1".repeat(30_000));
+    assert!(matches!(check_step("x = 1", &algebra), Step::Unsupported(_)));
+
+    // The series lane refuses a term built from 100,001 flat additions.
+    let term = format!("1/2^n{}", "+1/2^n".repeat(100_000));
+    let series = format!("sum_{{n=1}}^inf {term} diverges");
+    assert!(series_claim(&series).is_err());
+}
+
+#[test]
+fn realistic_long_lines_still_prove() {
+    // A degree-16 polynomial written out in full, against its factored form.
+    let coefficients = [
+        1i128, 16, 120, 560, 1820, 4368, 8008, 11440, 12870, 11440, 8008, 4368, 1820, 560, 120, 16,
+        1,
+    ];
+    let mut terms = Vec::new();
+    for (at, coeff) in coefficients.iter().enumerate() {
+        let power = 16 - at;
+        terms.push(match (power, *coeff) {
+            (0, 1) => "1".to_string(),
+            (0, c) => format!("{c}"),
+            (1, 1) => "x".to_string(),
+            (1, c) => format!("{c}x"),
+            (_, 1) => format!("x^{power}"),
+            (_, c) => format!("{c}x^{power}"),
+        });
+    }
+    assert_eq!(check_step("(x+1)^16", &terms.join("+")), Step::Right);
+
+    // A finite series summed to 10,000.
+    assert!(matches!(
+        series_claim("sum_{n=1}^{10000} n = 50005000"),
+        Ok(SeriesCheck::Right(_))
+    ));
+
+    // A 48-term trigonometric line, collected.
+    let terms48 = format!("sin(x){}", "+sin(x)".repeat(47));
+    assert!(matches!(
+        trig_claim(&format!("{terms48} = 48sin(x)")),
+        Ok(TrigCheck::Right(_))
+    ));
+
+    // A worked arithmetic line of a hundred terms.
+    let hundred = format!("1{}", "+1".repeat(99));
+    let worked = format!("{hundred} = 100");
+    assert_eq!(check_step(&worked, &worked), Step::Right);
+    assert_eq!(
+        crate::words::answer(&format!("{hundred}=")).as_deref(),
+        Some("100")
+    );
+}
+
+#[test]
+fn deepest_accepted_line_survives_every_lane_on_a_small_stack() {
+    // The deepest tree the parser accepts, and the same depth reached with
+    // a run of unary minuses in front of it.
+    let flat = format!("x{}", "+1".repeat(MAX_TREE_DEPTH - 1));
+    let wrapped = format!("{}x{}", "-".repeat(60), "+1".repeat(MAX_TREE_DEPTH - 61));
+    let flat_n = format!("n{}", "+1".repeat(MAX_TREE_DEPTH - 1));
+    let equation = format!("{flat}={MAX_TREE_DEPTH}");
+    let inequality = format!("{flat}<{}", MAX_TREE_DEPTH + 1);
+    let numeric = format!("1{}={MAX_TREE_DEPTH}", "+1".repeat(MAX_TREE_DEPTH - 1));
+    let trig_sum = format!("sin(x){}", "+sin(x)".repeat(100));
+    let trig_derivative = format!("sin(x){}", "+sin(x)".repeat(60));
+    let trig_derivative_right = format!("cos(x){}", "+cos(x)".repeat(60));
+    let trig_short = format!("sin(x){}", "+sin(x)".repeat(10));
+    let trig_short_right = format!("cos(x){}", "+cos(x)".repeat(10));
+    let units = format!("1 m{} = {} m", "+1 m".repeat(5_000), 5_001);
+    let givens = format!("given f(x) = {flat}");
+    let deep_minuses = format!("{}1=", "-".repeat(30_000));
+    let deep_tower = format!("1{}=", "^1".repeat(30_000));
+
+    let run = move || {
+        assert!(parse(&flat).is_ok());
+        assert!(parse(&wrapped).is_ok());
+        assert_eq!(
+            crate::check::check(&[&equation, &equation]).lines[1],
+            crate::check::LineState::Proven
+        );
+        assert_eq!(check_step(&equation, &equation), Step::Right);
+        assert_eq!(check_step(&flat, &flat), Step::Right);
+        assert_eq!(check_step(&inequality, &inequality), Step::Right);
+        assert_eq!(check_step(&numeric, &numeric), Step::Right);
+        assert!(derivative_claim(&format!("d/dx ({flat}) = 0")).is_ok());
+        assert!(integral_claim(&format!("int {flat} dx = 0")).is_ok());
+        assert!(limit_claim(&format!("lim_{{x->1}} ({flat}) = 0")).is_ok());
+        assert!(taylor_claim(&format!("maclaurin {flat} degree 2 = 0")).is_ok());
+        assert!(series_claim(&format!("sum_{{n=1}}^3 {flat_n} = 0")).is_ok());
+        assert_eq!(unit_claim(&units), Ok(UnitCheck::Right));
+        // The trig walkers refuse past their own depth bounds, grey rather
+        // than overflowed; inside the bound the claim is judged.
+        assert_eq!(
+            trig_claim(&format!("{trig_sum} = {trig_sum}")),
+            Err(StepError::UnsupportedTrig)
+        );
+        assert_eq!(
+            derivative_claim(&format!(
+                "d/dx ({trig_derivative}) = {trig_derivative_right}"
+            )),
+            Err(StepError::UnsupportedDerivative)
+        );
+        assert!(derivative_claim(&format!("d/dx ({trig_short}) = {trig_short_right}")).is_ok());
+        let states = crate::words::checks(&format!("{flat}\n{flat}"));
+        assert_eq!(states.len(), 2);
+        assert!(states.iter().all(Option::is_some));
+        let scope = GivenScope::new(&[&givens]);
+        assert!(scope.check("f(2) = 3").is_ok());
+        assert_eq!(crate::words::answer(&deep_minuses), None);
+        assert_eq!(crate::words::answer(&deep_tower), None);
+    };
+    let thread = std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(run)
+        .expect("spawn the small-stack lane run");
+    if let Err(error) = thread.join() {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[test]
+fn runs_of_minus_signs_walk_trig_operands_once() {
+    // Each minus sign used to walk its operand twice, doubling the work at
+    // every level, so 30 signs never finished. Now the run is linear.
+    let even = format!("{}sin(x) = sin(x)", "-".repeat(30));
+    let odd = format!("{}sin(x) = sin(x)", "-".repeat(31));
+    assert!(matches!(trig_claim(&even), Ok(TrigCheck::Right(_))));
+    assert!(!matches!(trig_claim(&odd), Ok(TrigCheck::Right(_))));
+}
+
+#[test]
 fn whitespace_and_operator_spellings() {
     assert_eq!(value(" 2 × ( 3 − 1 ) ÷ 2 "), Rational::from_int(2));
     assert_eq!(parse("x² − 9"), Ok(sub(pow(x(), 2), n(9, 1))));
@@ -754,10 +922,17 @@ fn half_power_equations_use_principal_square_roots() {
         check_step("x^(1/3)=2", "x=8"),
         Step::Unsupported(StepError::Parse(ParseError::NonIntegerPower))
     ));
+    // The radical derivative lane reads a half power as a square root, so
+    // the principal-root derivative is exact on its open domain `x > 0`.
     assert_eq!(
         derivative_claim("d/dx (x^(1/2)) = 1/(2sqrt(x))"),
-        Err(StepError::UnsupportedDerivative)
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::Unlisted
+        })
     );
+    // A missing factor of 2 is never green. No exact witness is found
+    // for it, so it stays grey rather than red.
+    assert!(!derivative_claim("d/dx (x^(1/2)) = 1/sqrt(x)").is_ok_and(|c| c.holds()));
 }
 
 #[test]
@@ -1459,19 +1634,334 @@ fn wrong_trig_derivatives_report_exact_angle_and_domain_evidence() {
 }
 
 #[test]
+fn mixed_trig_derivatives_follow_exact_product_and_quotient_rules() {
+    let right = |line: &str, domain: DerivativeDomain| {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right { domain }),
+            "{line}"
+        );
+    };
+    right(
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x)",
+        DerivativeDomain::AllReals,
+    );
+    right(
+        "d/dx (sin(x)/x) = (x*cos(x)-sin(x))/x^2",
+        DerivativeDomain::Unlisted,
+    );
+    right("d/dx (sin(x) + x) = cos(x) + 1", DerivativeDomain::AllReals);
+    right(
+        "d/dx (x^2*sin(x)) = 2x*sin(x) + x^2*cos(x)",
+        DerivativeDomain::AllReals,
+    );
+    right(
+        "d/dx (sin(x)/x^2) = (x^2*cos(x)-2*x*sin(x))/x^4",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (x*sin(2x)) = sin(2x) + 2x*cos(2x)",
+        DerivativeDomain::AllReals,
+    );
+    right("d/dx (atan(x)) = 1/(1+x^2)", DerivativeDomain::AllReals);
+    right("d/dx (atan(2x)) = 2/(1+4x^2)", DerivativeDomain::AllReals);
+    right(
+        "d/dx (asin(x)) = 1/sqrt(1-x^2)",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (acos(x)) = -1/sqrt(1-x^2)",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (asin(2x)) = 2/sqrt(1-4x^2)",
+        DerivativeDomain::Unlisted,
+    );
+    right(
+        "d/dx (x*atan(x)) = atan(x) + x/(1+x^2)",
+        DerivativeDomain::AllReals,
+    );
+    right(
+        "d/dx (sqrt(x)) = 1/(2sqrt(x))",
+        DerivativeDomain::Unlisted,
+    );
+}
+
+#[test]
+fn wrong_mixed_trig_derivatives_report_exact_evidence_or_stay_grey() {
+    match derivative_claim("d/dx (x*sin(x)) = cos(x)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(*actual, Algebraic::ZERO);
+            assert_eq!(*claimed, Algebraic::ONE);
+        }
+        other => panic!("expected an exact mixed witness at zero: {other:?}"),
+    }
+    match derivative_claim("d/dx (sin(x)/x) = cos(x)/x") {
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::MixedTrigValue { at, .. },
+        }) => assert_eq!(at.turns(), Rational::new(1, 6).unwrap()),
+        other => panic!("expected an exact special-angle witness: {other:?}"),
+    }
+    assert!(matches!(
+        derivative_claim("d/dx (atan(x)) = 1/(1+x)"),
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::MixedTrigValue { .. }
+        })
+    ));
+    match derivative_claim("d/dx (asin(x)) = 1/sqrt(x^2-1)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Domain { at },
+        }) => assert_eq!(at, Rational::ZERO),
+        other => panic!("expected a domain witness at zero: {other:?}"),
+    }
+    match derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0/x") {
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Domain { at },
+        }) => assert_eq!(at, Rational::ZERO),
+        other => panic!("expected a narrower-domain witness: {other:?}"),
+    }
+    // No exact witness exists in the bounded set, so the line stays grey
+    // even though the symbolic forms differ.
+    assert_eq!(
+        derivative_claim("d/dx (x*atan(x)) = x/(1+x^2)"),
+        Err(StepError::UnprovenTrig)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (e^x*sin(x)) = e^x*sin(x) + e^x*cos(x)"),
+        Err(StepError::UnsupportedDerivative)
+    );
+    assert_eq!(
+        derivative_claim("d/dx (sin(x°)) = cos(x°)"),
+        Err(StepError::UnsupportedDerivative)
+    );
+}
+
+#[test]
+fn undefined_constant_inverse_trig_terms_never_turn_green() {
+    // `asin(2)` has no real value; a zero factor must not erase it.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2)",
+        "d/dx (sqrt(x)) = 1/(2sqrt(x)) + 0*asin(2)",
+        "d/dx (asin(2)) = 0",
+        "d/dx (x*sin(x) + 0*acos(-3/2)) = sin(x) + x*cos(x)",
+        // Constants reached only after cancellation: the decision is made
+        // on the normalized argument, not the written expression.
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin((x+2)-x)",
+        "d/dx (asin((x+2)-x)) = 0",
+        "d/dx (x*sin(x) + 0*asin((x+2)-x)) = sin(x) + x*cos(x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*acos((x-2)-x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(((x+2)-x)^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(0*x+2)",
+        "d/dx (asin((x+2)-x)^0) = 0",
+    ] {
+        assert!(derivative_claim(line).is_err(), "{line}");
+    }
+    assert!(integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*asin(2)").is_err());
+    assert!(
+        integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*asin((x+2)-x)").is_err()
+    );
+    // Constants inside [-1, 1] are still defined.
+    assert_eq!(
+        derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(1/2)"),
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::AllReals
+        })
+    );
+}
+
+#[test]
+fn always_undefined_radicands_never_turn_green() {
+    // A radicand that is never positive has no open domain, so the atom is
+    // refused at construction on either side, behind any factor.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*acos(2+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(-2-x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2*(2+x^2)/(1+x^2))",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(2+x^2)^2",
+        "d/dx (x*sin(x) + 0*asin(2+x^2)) = sin(x) + x*cos(x)",
+        "d/dx (asin(2+x^2)) = 2*x/sqrt(1-(2+x^2)^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*sqrt(-1-x^2)",
+        "d/dx (x*sin(x) + 0*sqrt(-1-x^2)) = sin(x) + x*cos(x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*sqrt(-(x^2)-1)",
+        "d/dx (0*sqrt(-(x-1)^2)) = 0",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*acos(1+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(x^2+1)/1",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(1+x^2/(x^2+1))",
+        // Each side is defined somewhere, but their domains never overlap
+        // on an open interval.
+        "d/dx (0*asin(x) + 0*sqrt(x-2)) = 0",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(x) + 0*sqrt(x-2)",
+    ] {
+        assert!(derivative_claim(line).is_err(), "{line}");
+    }
+    assert!(
+        integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*asin(2+x^2)").is_err()
+    );
+    assert!(
+        integral_claim("int x*sin(x) dx = sin(x) - x*cos(x) + 0*sqrt(-1-x^2)").is_err()
+    );
+    assert!(integral_claim("int asin(2+x^2) dx = 0").is_err());
+    // Positive controls stay green: the radicand is positive on an open
+    // interval, and `atan` is defined wherever its argument is.
+    for (line, domain) in [
+        (
+            "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*asin(x^2/(1+x^2))",
+            DerivativeDomain::AllReals,
+        ),
+        (
+            "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*sqrt(1+x^2)",
+            DerivativeDomain::AllReals,
+        ),
+        (
+            "d/dx (sqrt(1+x^2)) = x/sqrt(1+x^2)",
+            DerivativeDomain::Unlisted,
+        ),
+        (
+            "d/dx (atan(2+x^2)) = 2*x/(1+(2+x^2)^2)",
+            DerivativeDomain::AllReals,
+        ),
+        (
+            "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0*atan(2+x^2)",
+            DerivativeDomain::AllReals,
+        ),
+        ("d/dx (asin(x)) = 1/sqrt(1-x^2)", DerivativeDomain::Unlisted),
+        (
+            "d/dx (0*asin(x) + 0*sqrt(1-x)) = 0",
+            DerivativeDomain::Unlisted,
+        ),
+    ] {
+        assert_eq!(
+            derivative_claim(line),
+            Ok(DerivativeCheck::Right { domain }),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn red_witnesses_never_cite_undefined_zero_coefficient_atoms() {
+    // The claimed side is undefined at `x = 0`, so the evidence is a domain
+    // point there, never an invented value at `x = 0`.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*asin(2+x)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*sqrt(x-1)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + sin(x) + 0*asin(2+x)",
+    ] {
+        match derivative_claim(line) {
+            Ok(DerivativeCheck::Wrong {
+                evidence: DerivativeEvidence::Domain { at },
+            }) => assert_eq!(at, Rational::ZERO, "{line}"),
+            other => panic!("expected a domain witness at zero: {line}: {other:?}"),
+        }
+    }
+    // Everywhere-undefined atoms are refused outright, never red either.
+    for line in [
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*asin(2+x^2)",
+        "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*sqrt(-1-x^2)",
+    ] {
+        assert!(derivative_claim(line).is_err(), "{line}");
+    }
+    // A zero-coefficient atom that is defined at the witness still allows
+    // an exact value witness there.
+    match derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*asin(x)") {
+        Ok(DerivativeCheck::Wrong {
+            evidence:
+                DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(*actual, Algebraic::ZERO);
+            assert_eq!(*claimed, Algebraic::ONE);
+        }
+        other => panic!("expected an exact value witness at zero: {other:?}"),
+    }
+}
+
+#[test]
+fn inverse_trig_notation_is_unambiguous_in_the_parser() {
+    assert_eq!(
+        parse("sin(x)^-1"),
+        Ok(Expr::Pow(
+            Box::new(Expr::Sin(Box::new(Expr::X))),
+            -1
+        ))
+    );
+    assert_eq!(parse("sin^-1(x)"), Ok(Expr::Asin(Box::new(Expr::X))));
+    assert_eq!(parse("sin⁻¹(x)"), Ok(Expr::Asin(Box::new(Expr::X))));
+    assert_eq!(parse("asin(x)"), Ok(Expr::Asin(Box::new(Expr::X))));
+    assert_eq!(parse("acos(x)"), Ok(Expr::Acos(Box::new(Expr::X))));
+    assert_eq!(parse("arctan(x)"), Ok(Expr::Atan(Box::new(Expr::X))));
+    assert!(is_trig_claim("asin(1/2) = pi/6"));
+    assert!(is_trig_claim("sin⁻¹(1/2) = pi/6"));
+}
+
+#[test]
+fn inverse_trig_values_are_exact_at_special_angles_only() {
+    let angle = |line: &str, turns: Rational| match trig_claim(line) {
+        Ok(TrigCheck::Right(TrigProof::Angle(at))) => assert_eq!(at.turns(), turns, "{line}"),
+        other => panic!("expected an exact inverse angle: {line}: {other:?}"),
+    };
+    angle("asin(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("acos(1/2) = pi/3", Rational::new(1, 3).unwrap());
+    angle("atan(1) = pi/4", Rational::new(1, 4).unwrap());
+    angle("asin(sqrt(3)/2) = pi/3", Rational::new(1, 3).unwrap());
+    angle("acos(0) = pi/2", Rational::new(1, 2).unwrap());
+    angle("asin(-1/2) = -pi/6", Rational::new(-1, 6).unwrap());
+    angle("sin^-1(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("sin⁻¹(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("arcsin(1/2) = pi/6", Rational::new(1, 6).unwrap());
+    angle("atan(0) = 0", Rational::ZERO);
+    match trig_claim("asin(1/2) = pi/3") {
+        Ok(TrigCheck::Wrong {
+            evidence:
+                TrigEvidence::Angle {
+                    actual,
+                    claimed,
+                },
+        }) => {
+            assert_eq!(actual.turns(), Rational::new(1, 6).unwrap());
+            assert_eq!(claimed.turns(), Rational::new(1, 3).unwrap());
+        }
+        other => panic!("expected a wrong exact angle: {other:?}"),
+    }
+    // Non-special values, undefined inputs and a bare radian amount have no
+    // exact proof either way, so they stay grey rather than turning red.
+    for line in [
+        "asin(1/3) = pi/6",
+        "asin(2) = pi/2",
+        "acos(2) = 0",
+        "atan(2) = pi/3",
+        "asin(1/2) = 30",
+        "asin(1/2) = 1/2",
+    ] {
+        assert_eq!(
+            trig_claim(line),
+            Err(StepError::UnsupportedTrig),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn unsupported_derivative_forms_stay_grey() {
     assert_eq!(
         derivative_claim("d/dx (sin(x^2)) = 2*x*cos(x^2)"),
         Err(StepError::UnsupportedDerivative)
     );
-    assert_eq!(
-        derivative_claim("d/dx (sin(x) + x) = cos(x) + 1"),
-        Err(StepError::UnsupportedDerivative)
-    );
-    assert_eq!(
-        derivative_claim("d/dx (sqrt(x)) = 1/(2sqrt(x))"),
-        Err(StepError::UnsupportedDerivative)
-    );
+    // `sin(x) + x` and `sqrt(x)` are proved by the mixed lane now; see
+    // `mixed_trig_derivatives_follow_exact_product_and_quotient_rules`.
     assert!(matches!(
         derivative_claim("d/dx (2^x) = 2^x"),
         Ok(DerivativeCheck::Wrong {
@@ -2359,6 +2849,7 @@ fn exact_unit_conversions_are_checked_and_unsupported_units_stay_grey() {
     right("100 cm = 1 m");
     right("1 m = 100 cm");
     right("1 m^2 = 10000 cm^2");
+    right("1 m^(2) = 10000 cm^(2)");
     right("1 L = 1000 cm^3");
     right("1 mL = 1 cm^3");
     right("1 m^3 = 1000 L");
@@ -2399,6 +2890,9 @@ fn exact_unit_conversions_are_checked_and_unsupported_units_stay_grey() {
         unit_claim("0 °C = 32 °F"),
         Err(StepError::UnitForm)
     );
+    // Parenthesis nesting far past any written quantity stays grey.
+    let deep = format!("{}1 m{} = 100 cm", "(".repeat(5_000), ")".repeat(5_000));
+    assert_eq!(unit_claim(&deep), Err(StepError::UnitForm));
     assert!(is_unit_claim("100 cm = 1 m"));
     assert!(!is_unit_claim("1 m = 1"));
     assert!(!is_unit_claim("m = 2"));
@@ -2497,6 +2991,19 @@ fn givens_refuse_conflicts_cycles_malformed_and_inexact_definitions() {
     assert!(!is_definition_line("givenchy = 1"));
     assert!(is_given_claim("f(2) = 5"));
     assert!(!is_given_claim("sin(x) = 1"));
+}
+
+#[test]
+fn givens_refuse_oversized_substitution_before_building_it() {
+    // Thousands of `x`s times a long argument is refused on the estimated
+    // substituted length, before the product text is built.
+    let body = format!("given f(x) = {}x", "x+".repeat(2_000));
+    let argument = format!("{}1", "1+".repeat(2_000));
+    let scope = GivenScope::new(&[&body]);
+    assert_eq!(
+        scope.check(&format!("f({argument}) = 1")),
+        Err(StepError::GivenForm)
+    );
 }
 
 #[test]
@@ -2772,6 +3279,22 @@ fn probability_rhs_digits_never_fuse_across_tokens() {
         two.check("P(X = 1) = (1/2)^1 0"),
         Err(StepError::UnsupportedProbability)
     );
+}
+
+#[test]
+fn expanded_givens_count_against_the_node_cap() {
+    // Each written line is short, but the substituted text is long: the
+    // parser cap applies to the expanded parse, so this stays grey. A
+    // smaller expansion inside the cap still proves.
+    let body = format!("x{}", "+x".repeat(29));
+    let ones = format!("1{}", "+1".repeat(29));
+    let scope = GivenScope::new(&[&format!("given f(x) = {body}")]);
+    assert_eq!(
+        scope.check(&format!("f({ones}) = 900")),
+        Err(StepError::Parse(ParseError::TooDeep))
+    );
+    let small = GivenScope::new(&["given f(x) = x+x+x"]);
+    assert_eq!(small.check("f(1+1+1) = 9"), Ok(Step::Right));
 }
 
 #[test]
@@ -3190,15 +3713,75 @@ fn antiderivatives_are_checked_by_exact_differentiation() {
             evidence: IntegralEvidence::Antiderivative(_)
         })
     ));
-    // Forms outside the derivative lane stay grey, never red.
-    assert_eq!(
-        integral_claim("int sqrt(x) dx = x"),
-        Err(StepError::UnsupportedIntegral)
-    );
+    // The mixed lane proves this one false at `x = 0`: the derivative of
+    // the claimed `x` is 1 there, while `sqrt(0)` is 0.
+    match integral_claim("int sqrt(x) dx = x") {
+        Ok(IntegralCheck::Wrong {
+            evidence:
+                IntegralEvidence::Antiderivative(DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                }),
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(*actual, Algebraic::ONE);
+            assert_eq!(*claimed, Algebraic::ZERO);
+        }
+        other => panic!("expected exact sqrt evidence: {other:?}"),
+    }
     assert_eq!(
         integral_claim("int x^2 dx ="),
         Err(StepError::IntegralForm)
     );
+}
+
+#[test]
+fn mixed_antiderivatives_are_checked_by_exact_differentiation() {
+    for line in [
+        "int sin(x)^2 dx = x/2 - sin(2x)/4",
+        "int cos(x)^2 dx = x/2 + sin(2x)/4",
+        "int x*sin(x) dx = sin(x) - x*cos(x)",
+        "int 1/(1+x^2) dx = atan(x)",
+        "int 1/sqrt(1-x^2) dx = asin(x)",
+    ] {
+        assert!(
+            matches!(
+                integral_claim(line),
+                Ok(IntegralCheck::Antiderivative { family: false, .. })
+            ),
+            "{line}"
+        );
+    }
+    assert!(matches!(
+        integral_claim("int sin(x)^2 dx = x/2 - sin(2x)/4 + C"),
+        Ok(IntegralCheck::Antiderivative { family: true, .. })
+    ));
+    // A planted coefficient error is red with the exact angle evidence.
+    match integral_claim("int sin(x)^2 dx = x/2 - sin(2x)/3") {
+        Ok(IntegralCheck::Wrong {
+            evidence:
+                IntegralEvidence::Antiderivative(DerivativeEvidence::TrigValue {
+                    at,
+                    actual,
+                    claimed,
+                }),
+        }) => {
+            assert_eq!(at.turns(), Rational::ZERO);
+            assert_eq!(
+                *actual,
+                Algebraic::from_rat(Rational::new(-1, 6).unwrap())
+            );
+            assert_eq!(*claimed, Algebraic::ZERO);
+        }
+        other => panic!("expected exact antiderivative evidence: {other:?}"),
+    }
+    assert!(matches!(
+        integral_claim("int x*sin(x) dx = -cos(x)"),
+        Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::Antiderivative(_)
+        })
+    ));
 }
 
 #[test]

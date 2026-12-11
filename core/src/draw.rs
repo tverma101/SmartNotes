@@ -4,8 +4,10 @@ use crate::model::Id;
 use crate::store::Bitmap;
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
@@ -221,8 +223,26 @@ struct Glyph {
     advance: f32,
 }
 
+const REGULAR_BYTES: &[u8] = include_bytes!("../../assets/fonts/Geist-Regular.ttf");
+const SEMI_BYTES: &[u8] = include_bytes!("../../assets/fonts/Geist-SemiBold.ttf");
+
+/// The bundled faces, parsed once per process instead of once per scene.
+/// Tests and the snapshot tool make a scene per screen; parsing the same
+/// font bytes every time was most of `App::new`.
+fn font_of(face: Face) -> &'static fontdue::Font {
+    static REGULAR: OnceLock<fontdue::Font> = OnceLock::new();
+    static SEMI: OnceLock<fontdue::Font> = OnceLock::new();
+    match face {
+        Face::Regular => REGULAR.get_or_init(|| fontdue::Font::from_bytes(REGULAR_BYTES, fontdue::FontSettings::default()).expect("bundled font")),
+        Face::SemiBold => SEMI.get_or_init(|| fontdue::Font::from_bytes(SEMI_BYTES, fontdue::FontSettings::default()).expect("bundled font")),
+    }
+}
+
 pub struct Text {
-    fonts: [fontdue::Font; 2],
+    /// Advances and kerns measured once, then reused. Widths are asked for
+    /// the same strings at the same sizes on every frame.
+    advances: RefCell<HashMap<(Face, char, u32), f32>>,
+    kerns: RefCell<HashMap<(Face, char, char, u32), f32>>,
     glyphs: HashMap<(Face, char, u16), Glyph>,
     pub pixels: Vec<u8>,
     pub changed: bool,
@@ -235,12 +255,13 @@ pub struct Text {
 
 impl Default for Text {
     fn default() -> Self {
-        let load = |b: &[u8]| fontdue::Font::from_bytes(b, fontdue::FontSettings::default()).expect("bundled font");
+        // Parse both faces now, so the first frame never pays for it. Later
+        // scenes reuse them through `font_of`.
+        font_of(Face::Regular);
+        font_of(Face::SemiBold);
         Text {
-            fonts: [
-                load(include_bytes!("../../assets/fonts/Geist-Regular.ttf")),
-                load(include_bytes!("../../assets/fonts/Geist-SemiBold.ttf")),
-            ],
+            advances: RefCell::new(HashMap::new()),
+            kerns: RefCell::new(HashMap::new()),
             glyphs: HashMap::new(),
             pixels: vec![0; (ATLAS * ATLAS) as usize],
             changed: true,
@@ -254,16 +275,38 @@ impl Default for Text {
 
 impl Text {
     fn kern(&self, face: Face, a: char, b: char, px: f32) -> f32 {
-        self.fonts[face as usize].horizontal_kern(a, b, px).unwrap_or(0.0)
+        let key = (face, a, b, px.to_bits());
+        if let Some(&v) = self.kerns.borrow().get(&key) {
+            return v;
+        }
+        let v = font_of(face).horizontal_kern(a, b, px).unwrap_or(0.0);
+        let mut cache = self.kerns.borrow_mut();
+        if cache.len() >= 8192 {
+            cache.clear();
+        }
+        cache.insert(key, v);
+        v
+    }
+    fn advance(&self, face: Face, c: char, size: f32) -> f32 {
+        let key = (face, c, size.to_bits());
+        if let Some(&v) = self.advances.borrow().get(&key) {
+            return v;
+        }
+        let v = font_of(face).metrics(c, size).advance_width;
+        let mut cache = self.advances.borrow_mut();
+        if cache.len() >= 8192 {
+            cache.clear();
+        }
+        cache.insert(key, v);
+        v
     }
     pub fn width(&self, face: Face, size: f32, s: &str) -> f32 {
-        let f = &self.fonts[face as usize];
         let mut prev = None;
         s.chars()
             .map(|c| {
                 let k = prev.map_or(0.0, |p| self.kern(face, p, c, size));
                 prev = Some(c);
-                k + f.metrics(c, size).advance_width
+                k + self.advance(face, c, size)
             })
             .sum()
     }
@@ -272,11 +315,25 @@ impl Text {
         if self.width(face, size, s) <= room {
             return s.into();
         }
-        let mut s: String = s.into();
-        while !s.is_empty() && self.width(face, size, &s) + size > room {
-            s.pop();
+        // The width of every prefix, summed in the same order `width` sums
+        // them, so the cut lands where measuring each prefix would.
+        let mut ends: Vec<usize> = Vec::with_capacity(s.len() + 1);
+        let mut widths: Vec<f32> = Vec::with_capacity(s.len() + 1);
+        ends.push(0);
+        widths.push(0.0);
+        let (mut prev, mut total) = (None::<char>, 0.0f32);
+        for (end, c) in s.char_indices() {
+            let k = prev.map_or(0.0, |p| self.kern(face, p, c, size));
+            total += k + self.advance(face, c, size);
+            prev = Some(c);
+            ends.push(end + c.len_utf8());
+            widths.push(total);
         }
-        s.trim_end().to_string() + "…"
+        let cut = widths
+            .iter()
+            .rposition(|&w| w + size <= room)
+            .map_or(0, |i| ends[i]);
+        s[..cut].trim_end().to_string() + "…"
     }
     /// Breaks text into lines no wider than `room`.
     pub fn wrap(&self, face: Face, size: f32, s: &str, room: f32) -> Vec<String> {
@@ -300,7 +357,7 @@ impl Text {
         if let Some(g) = self.glyphs.get(&(face, ch, px)) {
             return *g;
         }
-        let (m, bits) = self.fonts[face as usize].rasterize(ch, px as f32);
+        let (m, bits) = font_of(face).rasterize(ch, px as f32);
         let (w, h) = (m.width as u32, m.height as u32);
         if self.x + w + 1 > ATLAS {
             self.x = 0;

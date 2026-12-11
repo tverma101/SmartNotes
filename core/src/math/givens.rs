@@ -272,6 +272,15 @@ fn expand(
                     let argument = expand(&argument, definitions, conflicts, stack, depth + 1)?;
                     let body = expand(body, definitions, conflicts, stack, depth + 1)?;
                     stack.pop();
+                    // Refuse on the estimated substituted length before
+                    // building it: a body with thousands of `x`s times a
+                    // long argument would otherwise allocate megabytes
+                    // past the cap before the check below could refuse.
+                    let copies = count_x(&body);
+                    let substituted = body.len() + copies * (argument.len() + 2);
+                    if out.len() + 2 + substituted > MAX_EXPANDED {
+                        return Err(StepError::GivenForm);
+                    }
                     let body = replace_x(&body, &argument);
                     out.push('(');
                     out.push_str(&body);
@@ -294,6 +303,28 @@ fn expand(
     } else {
         Ok(out)
     }
+}
+
+/// How many standalone `x` words `replace_x` would substitute. Mirrors the
+/// word scan there so the caller can bound the product before building it.
+fn count_x(text: &str) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut count = 0;
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at].is_ascii_alphabetic() {
+            let start = at;
+            while at < chars.len() && chars[at].is_ascii_alphabetic() {
+                at += 1;
+            }
+            if chars[start..at] == ['x'] {
+                count += 1;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    count
 }
 
 fn replace_x(text: &str, argument: &str) -> String {

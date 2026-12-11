@@ -802,15 +802,23 @@ pub(crate) fn check_state(note: &Note, q: usize, reader_seen: bool) -> CheckStat
 impl App {
     /// With sample notes and nothing saved.
     pub fn new(w: f32, h: f32, density: f32) -> Self {
-        let (shelf, notes) = demo::samples();
+        let mut app = App::blank(w, h, density);
+        (app.shelf, app.notes) = demo::samples();
+        app
+    }
+
+    /// An empty shell, with neither samples nor saved notes. `load` fills
+    /// this from disk so opening a real library never builds the samples
+    /// only to throw them away.
+    fn blank(w: f32, h: f32, density: f32) -> Self {
         let mut scene = Scene::new();
         scene.density = density;
         App {
             w,
             h,
             screen: Screen::Library,
-            notes,
-            shelf,
+            notes: Vec::new(),
+            shelf: Shelf::default(),
             section: Section::All,
             search: String::new(),
             tool: Tool::Pen,
@@ -898,14 +906,16 @@ impl App {
 
     /// Opens the notes kept in `dir`, or starts there with the samples.
     pub fn load(w: f32, h: f32, density: f32, dir: &Path) -> Self {
-        let mut app = App::new(w, h, density);
+        let mut app = App::blank(w, h, density);
         match store::load(dir) {
             Ok(Some((shelf, notes))) => (app.shelf, app.notes) = (shelf, notes),
             Ok(None) => {
+                (app.shelf, app.notes) = demo::samples();
                 app.notes.iter_mut().for_each(|n| n.unsaved = true);
                 app.shelf_unsaved = true;
             }
             Err(_) => {
+                (app.shelf, app.notes) = demo::samples();
                 app.say("Notes can't be saved on this device");
                 return app;
             }
@@ -3035,6 +3045,9 @@ impl App {
                 ),
                 _ => format!("the written domains differ at x = {}", at.display()),
             },
+            TrigEvidence::Angle { actual, claimed } => {
+                format!("the angle is {}, not {}", actual.display(), claimed.display())
+            }
             TrigEvidence::Solutions { missing, extra } => match (missing, extra) {
                 (Some(at), _) => format!("x = {} is a solution, but it is missing", at.display()),
                 (None, Some(at)) => format!("x = {} is not a solution", at.display()),
@@ -3083,6 +3096,12 @@ impl App {
                             at.display(),
                             actual.display(),
                             claimed.display()
+                        ),
+                        DerivativeEvidence::MixedTrigValue { at, actual, claimed } => format!(
+                            "at x = {}, the derivative of the claimed antiderivative is {}, not {}",
+                            at.display(),
+                            actual,
+                            claimed
                         ),
                         DerivativeEvidence::Symbolic { expected, claimed } => format!(
                             "the exact derivative of the claimed antiderivative is {expected}, not {claimed}"
@@ -3313,6 +3332,12 @@ impl App {
                         "the claimed side is undefined at x = {}, where the original function is differentiable",
                         at.display()
                     ),
+                    DerivativeEvidence::MixedTrigValue { at, actual, claimed } => format!(
+                        "at x = {}, the derivative is {}, not {}",
+                        at.display(),
+                        actual,
+                        claimed
+                    ),
                     DerivativeEvidence::Symbolic { expected, claimed } => format!(
                         "the exact derivative is {expected}, not {claimed}"
                     ),
@@ -3351,6 +3376,10 @@ impl App {
             LineState::Trig { proof } => match proof {
                 TrigProof::Value(value) => (
                     format!("The trigonometric value is exact: {}.", value.display()),
+                    None,
+                ),
+                TrigProof::Angle(angle) => (
+                    format!("The trigonometric value is exact: {}.", angle.display()),
                     None,
                 ),
                 TrigProof::Identity { exclusions: false } => {
