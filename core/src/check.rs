@@ -6,11 +6,12 @@
 //! instead. Nothing here draws or writes a hint.
 
 use crate::math::{
-    application_claim, check_step, derivative_claim, integral_claim, is_application_claim,
-    is_bounded_trig_equation, is_bounded_trig_solution, is_derivative, is_integral_claim, is_limit,
-    is_series_claim, is_taylor_claim, is_trig_claim, is_unit_claim, limit_claim, series_claim,
-    taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
-    DerivativeCheck, DerivativeDomain, IntegralCheck, LimitValue, SeriesCheck, SeriesResult, Step,
+    application_claim, check_step, derivative_claim, improper_claim, integral_claim,
+    is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution, is_derivative,
+    is_improper_claim, is_integral_claim, is_limit, is_series_claim, is_taylor_claim,
+    is_trig_claim, is_unit_claim, limit_claim, series_claim, taylor_claim, trig_claim, unit_claim,
+    ApplicationCheck, Continuity, Counterexample, DerivativeCheck, DerivativeDomain, ImproperCheck,
+    ImproperVerdict, IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, Step,
     StepError, TrigCheck, TrigProof, UnitCheck,
 };
 
@@ -51,6 +52,9 @@ pub enum LineState {
     },
     /// A proper definite integral was evaluated exactly.
     Definite,
+    /// An improper integral was split at every infinite endpoint or pole and
+    /// each one-sided limit was proven exactly.
+    Improper { verdict: ImproperVerdict },
     /// An area claim was evaluated as an exact positive area, not a signed
     /// integral.
     Area,
@@ -131,6 +135,22 @@ pub fn check(lines: &[&str]) -> Derivation {
                 }
                 Ok(DerivativeCheck::Wrong { evidence }) => states.push(LineState::Wrong {
                     counterexample: Counterexample::derivative(evidence),
+                }),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
+        // An improper integral is checked before the proper integral lane,
+        // whose notation it shares. Each piece is measured by its own limit.
+        if is_improper_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            match improper_claim(line) {
+                Ok(ImproperCheck::Right(verdict)) => {
+                    states.push(LineState::Improper { verdict })
+                }
+                Ok(ImproperCheck::Wrong { evidence }) => states.push(LineState::Wrong {
+                    counterexample: Counterexample::integral(IntegralEvidence::Improper(evidence)),
                 }),
                 Err(error) => states.push(LineState::Unsupported(error)),
             }

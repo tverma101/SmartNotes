@@ -940,6 +940,7 @@ fn typed_integrals_are_checked_exactly() {
          int sin(x) dx = cos(x)\n\
          int_0^1 x^2 dx = 1/3\n\
          int_-1^1 1/x^2 dx = -2\n\
+         int_-1^1 1/(x-1) dx = 0\n\
          area under x^2 from 0 to 1 = 1/3",
     );
     d.app.tap(Hit::Tool(Tool::Pen));
@@ -968,15 +969,28 @@ fn typed_integrals_are_checked_exactly() {
         Some(LineState::Definite),
         "the proper definite integral is exact: {states:?}"
     );
+    let Some(LineState::Wrong { counterexample }) = &states[3] else {
+        panic!("a pole inside the interval must be red with divergence: {states:?}");
+    };
     assert_eq!(
-        states[3],
-        Some(LineState::Unsupported(
-            smartnotes::math::StepError::ImproperIntegral
+        counterexample.integral_evidence(),
+        Some(&smartnotes::math::IntegralEvidence::Improper(
+            smartnotes::math::ImproperEvidence::Verdict {
+                actual: smartnotes::math::ImproperVerdict::Diverges,
+                claimed: smartnotes::math::ImproperClaim::Value(Rational::from_int(-2)),
+            }
         )),
-        "a pole inside the interval stays grey: {states:?}"
+        "the tempting proper value is rejected by the divergent verdict: {states:?}"
     );
     assert_eq!(
         states[4],
+        Some(LineState::Unsupported(
+            smartnotes::math::StepError::ImproperIntegral
+        )),
+        "a non-monomial pole stays grey rather than being evaluated: {states:?}"
+    );
+    assert_eq!(
+        states[5],
         Some(LineState::Area),
         "the area is its own claim: {states:?}"
     );
@@ -1180,7 +1194,11 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
          taylor x^2 at 1 degree 2 = 1 + 2(x-1) + (x-1)^2\n\
          maclaurin e^x degree 3 = 1 + x + x^2/2 + x^3/3\n\
          power series for ln(1+x) has radius 2\n\
-         power series for ln(1+x) converges at x = 1",
+         power series for ln(1+x) converges at x = 1\n\
+         Improper integrals:\n\
+         int_1^inf 1/x^2 dx = 1\n\
+         int_0^1 1/x dx diverges\n\
+         int_-1^1 1/x dx = 0",
     );
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(2.0);
@@ -1362,6 +1380,27 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
         ),
         "the endpoint is judged separately from the radius: {states:?}"
     );
+    assert_eq!(states[43], None, "prose breaks the chain: {states:?}");
+    assert_eq!(
+        states[44],
+        Some(LineState::Improper {
+            verdict: smartnotes::math::ImproperVerdict::Converges {
+                value: Rational::ONE,
+            },
+        }),
+        "the convergent improper integral is judged by its own lane: {states:?}"
+    );
+    assert_eq!(
+        states[45],
+        Some(LineState::Improper {
+            verdict: smartnotes::math::ImproperVerdict::Diverges,
+        }),
+        "the divergent endpoint singularity is judged by its own lane: {states:?}"
+    );
+    assert!(
+        matches!(states[46], Some(LineState::Wrong { .. })),
+        "the principal value is red, not green: {states:?}"
+    );
     assert!(
         !matches!(states[0], Some(LineState::Wrong { .. }))
             && !matches!(states[1], Some(LineState::Wrong { .. }))
@@ -1389,7 +1428,9 @@ fn a_page_mixes_all_checker_lanes_without_conflicts() {
             && !matches!(states[35], Some(LineState::Wrong { .. }))
             && !matches!(states[37], Some(LineState::Wrong { .. }))
             && !matches!(states[39], Some(LineState::Wrong { .. }))
-            && !matches!(states[42], Some(LineState::Wrong { .. })),
+            && !matches!(states[42], Some(LineState::Wrong { .. }))
+            && !matches!(states[44], Some(LineState::Wrong { .. }))
+            && !matches!(states[45], Some(LineState::Wrong { .. })),
         "one lane's claim must not turn another lane red: {states:?}"
     );
 }

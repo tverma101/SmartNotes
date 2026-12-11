@@ -235,6 +235,45 @@ pub enum IntegralEvidence {
     Value { actual: Rational, claimed: Rational },
     /// An area claim has a different exact positive area.
     Area { actual: Rational, claimed: Rational },
+    /// An improper integral has a different exact convergence verdict.
+    Improper(ImproperEvidence),
+}
+
+/// What an improper-integral line claims. A value claim names one finite
+/// number; `Converges` claims only that the limiting process has a finite
+/// value, and `Diverges` claims that it does not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImproperClaim {
+    Value(Rational),
+    Converges,
+    Diverges,
+}
+
+/// The exact verdict for one improper integral. A convergent value is always
+/// an exact rational in this bounded lane; a divergent integral has no finite
+/// value, so no number is invented for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImproperVerdict {
+    Converges { value: Rational },
+    Diverges,
+}
+
+/// Exact evidence that an improper-integral claim is false: the actual
+/// convergence verdict and the written claim. The evidence names divergence
+/// explicitly, never a principal value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImproperEvidence {
+    Verdict {
+        actual: ImproperVerdict,
+        claimed: ImproperClaim,
+    },
+}
+
+/// The exact verdict for one improper-integral claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImproperCheck {
+    Right(ImproperVerdict),
+    Wrong { evidence: ImproperEvidence },
 }
 
 /// The exact verdict for one integration claim. `family` records an explicit
@@ -751,6 +790,13 @@ pub enum StepError {
     /// The integrand is undefined inside the closed interval, so the
     /// fundamental theorem cannot be applied to a proper integral.
     ImproperIntegral,
+    /// A definite integral is proper, so it belongs to the integration lane.
+    NotImproper,
+    /// Improper-integral notation is incomplete or has an unsupported bound.
+    ImproperForm,
+    /// The improper integrand or claimed verdict is outside the exact
+    /// monomial primitive and rational one-sided-limit forms.
+    UnsupportedImproper,
     /// An area claim needs a constant exact sign on the interval.
     UnsupportedArea,
     /// Sequence or series notation is incomplete or mixes claim forms.

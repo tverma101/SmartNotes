@@ -372,6 +372,7 @@ impl Note {
                         | LineState::Application
                         | LineState::Integral { .. }
                         | LineState::Definite
+                        | LineState::Improper { .. }
                         | LineState::Area
                         | LineState::Series { .. }
                         | LineState::Given => State::Right,
