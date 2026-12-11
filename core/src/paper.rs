@@ -1,5 +1,5 @@
 //! Draws a note's pages: paper, pictures, words, question frames and ink.
-use crate::app::{App, Field, Hit, Screen, Tool, HINT, RUB_SIZES, SIZES};
+use crate::app::{App, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
 use crate::draw::{rect, Camera, Face, Layer, Pattern, Rect, Shape as Mark, Text};
 use crate::graph::Drawn;
 use crate::check::LineState;
@@ -236,6 +236,7 @@ impl App {
             self.draw_hint(id, &gap);
         }
         self.draw_word_hint();
+        self.draw_live_tip();
         self.draw_aid(id, chrome);
         self.draw_chrome(id, chrome);
     }
@@ -507,13 +508,72 @@ impl App {
         let size = if printed { 17.0 } else { 20.0 };
         l.text_mid(&mut self.scene.text, Face::SemiBold, size, tab.x + tab.w / 2.0, y + tab.h / 2.0 + size * 0.35, if close > 0.5 { PAPER } else { paper }, &number);
 
-        if chrome > 0.5 && !self.reading {
+        if !scripted {
+            for (i, line) in lines.iter().enumerate() {
+                let Some(mark) = self.live_mark(q, i) else { continue };
+                let c = colors.get(i).copied().unwrap_or(tone(edge));
+                self.live_marker(mark, line.right + 18.0, (line.top + line.bottom) / 2.0, c);
+            }
+        }
+
+        if !self.reading {
             let c: Camera = self.camera;
-            self.hit(c.to_screen(tab), Hit::Question(q));
+            if chrome > 0.5 {
+                self.hit(c.to_screen(tab), Hit::Question(q));
+            }
             if scripted {
-                for (r, i) in targets {
-                    self.hit(c.to_screen(r), Hit::Line(q, i));
+                if chrome > 0.5 {
+                    for (r, i) in targets {
+                        self.hit(c.to_screen(r), Hit::Line(q, i));
+                    }
                 }
+            } else {
+                // Feedback stays reachable after the tools tuck away.
+                for (i, line) in lines.iter().enumerate() {
+                    let r = rect(line.left - 16.0, line.top - 4.0, (line.right - line.left) + 48.0, (line.bottom - line.top) + 8.0);
+                    self.hit(c.to_screen(r), Hit::LiveStep(q, i));
+                }
+            }
+        }
+    }
+
+    /// A small read-only explanation under a live handwritten line.
+    fn draw_live_tip(&mut self) {
+        let Some(h) = self.live_tip.clone() else { return };
+        let k = self.hint_open.now(self.now);
+        if k <= 0.0 {
+            return;
+        }
+        let text = match (&h.answer, self.shelf.prefs.answers) {
+            (Some(answer), true) => format!("{} Try {}.", h.message, answer),
+            _ => h.message.clone(),
+        };
+        let x = h.x;
+        let y = h.bottom + 6.0;
+        let w = h.w.clamp(180.0, 620.0);
+        let t = &mut self.scene.text;
+        let l = &mut self.scene.over;
+        l.fill(rect(x, y + 4.0, w, 1.0), alpha(LINE, k));
+        l.text(t, Face::Regular, 21.0, x, y + 40.0, alpha(PLUM, k), &text);
+    }
+
+    /// A shape for right, wrong, carried or unsure, independent of colour.
+    fn live_marker(&mut self, mark: LiveMark, x: f32, y: f32, c: Rgba) {
+        let l = &mut self.scene.over;
+        match mark {
+            LiveMark::Check => l.path(&[[x - 7.0, y], [x - 2.0, y + 5.0], [x + 7.0, y - 7.0]], 2.2, c),
+            LiveMark::Cross => {
+                l.line(x - 6.0, y - 6.0, x + 6.0, y + 6.0, 2.2, c);
+                l.line(x - 6.0, y + 6.0, x + 6.0, y - 6.0, 2.2, c);
+            }
+            LiveMark::Link => {
+                l.path(&[[x - 9.0, y - 5.0], [x - 3.0, y - 5.0], [x - 3.0, y + 5.0], [x - 9.0, y + 5.0]], 2.0, c);
+                l.path(&[[x + 3.0, y - 5.0], [x + 9.0, y - 5.0], [x + 9.0, y + 5.0], [x + 3.0, y + 5.0]], 2.0, c);
+                l.line(x - 3.0, y, x + 3.0, y, 2.0, c);
+            }
+            LiveMark::Question => {
+                l.path(&[[x - 5.0, y - 5.0], [x + 3.0, y - 5.0], [x + 5.0, y - 2.0], [x + 3.0, y + 2.0], [x, y + 2.0], [x, y + 4.0]], 2.0, c);
+                l.line(x, y + 6.0, x, y + 7.0, 2.0, c);
             }
         }
     }

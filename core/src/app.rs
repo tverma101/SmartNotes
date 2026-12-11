@@ -183,6 +183,27 @@ pub(crate) struct WordHint {
     pub w: f32,
 }
 
+/// A read-only explanation of one live handwritten line.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LiveTip {
+    pub q: usize,
+    pub line: usize,
+    pub bottom: f32,
+    pub x: f32,
+    pub w: f32,
+    pub message: String,
+    pub answer: Option<String>,
+}
+
+/// A non-colour mark for a live handwritten verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveMark {
+    Check,
+    Cross,
+    Link,
+    Question,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
     // Library
@@ -270,6 +291,8 @@ pub enum Hit {
     Replay,
     Question(usize),
     Line(usize, usize),
+    /// A live handwritten line: `.0` is the question, `.1` its row.
+    LiveStep(usize, usize),
     /// The red mark on a typed paragraph: `.0` is the text box, `.1` its paragraph.
     Word(usize, usize),
     Ignore,
@@ -560,6 +583,10 @@ pub struct App {
     pub(crate) hint: Option<(usize, usize)>,
     /// A checker-backed hint on a typed paragraph.
     pub(crate) word_hint: Option<WordHint>,
+    /// The read-only explanation shown for a live handwritten line.
+    pub(crate) live_tip: Option<LiveTip>,
+    /// Whether this session has a reader at all; without one, live lines stay grey.
+    pub(crate) reader_seen: bool,
     pub(crate) hint_open: Ease,
     /// When each question was solved, for its closing animation.
     pub(crate) solved: HashMap<usize, f64>,
@@ -652,6 +679,8 @@ impl App {
             faded: None,
             hint: None,
             word_hint: None,
+            live_tip: None,
+            reader_seen: false,
             hint_open: Ease::at(0.0),
             solved: HashMap::new(),
             live: None,
@@ -774,6 +803,7 @@ impl App {
     fn leave(&mut self) {
         if let Screen::Note(i) = self.screen {
             self.notes[i].line_states.clear();
+            self.notes[i].line_texts.clear();
         }
         self.stop_typing(true);
         self.stop_recording();
@@ -782,6 +812,7 @@ impl App {
         self.focus_fade = Ease::at(0.0);
         self.hint = None;
         self.word_hint = None;
+        self.live_tip = None;
         self.hint_open = Ease::at(0.0);
         self.player = None;
         self.live = None;
@@ -894,6 +925,9 @@ impl App {
         if self.word_hint.is_some() && self.hint_open.to == 0.0 && !self.hint_open.moving(now) {
             self.word_hint = None;
         }
+        if self.live_tip.is_some() && self.hint_open.to == 0.0 && !self.hint_open.moving(now) {
+            self.live_tip = None;
+        }
         self.refresh_word_hint();
         if let Some((from, to, start)) = self.travel {
             let k = ((now - start) / 0.38).clamp(0.0, 1.0) as f32;
@@ -940,6 +974,7 @@ impl App {
     /// Checks the open note's changed lines with this reader. The shell can
     /// pass a local reader here; without one, no handwriting is marked.
     pub fn read_due(&mut self, reader: &mut dyn crate::reader::LineReader) -> bool {
+        self.reader_seen = true;
         let jobs = self.read.take();
         let Screen::Note(i) = self.screen else { return false };
         let id = self.notes[i].id;
@@ -958,8 +993,12 @@ impl App {
             }
             let stamp = crate::read::stamp(note, q);
             let Some(job) = jobs.iter().find(|j| j.note == id && j.question == q && j.stamp == stamp).cloned() else { continue };
-            let states = self.read_cache.read_question(note, q, reader);
-            read |= self.apply_read(&job, states);
+            let outcome = self.read_cache.read_question_with_text(note, q, reader);
+            let crate::reader::Outcome { states, texts } = outcome;
+            if self.apply_read(&job, states) {
+                self.notes[i].line_texts.insert(q, texts);
+                read = true;
+            }
         }
         read
     }
@@ -978,6 +1017,8 @@ impl App {
             return false;
         }
         self.notes[i].line_states.insert(job.question, states);
+        self.notes[i].line_texts.remove(&job.question);
+        self.live_tip = None;
         self.ink_stale = true;
         self.dirty = true;
         true
@@ -1001,7 +1042,7 @@ impl App {
             || self.flip.is_some_and(|f| f.1.moving(t))
             || self.focus_fade.moving(t)
             || self.hint_open.moving(t)
-            || (self.hint.is_some() && self.hint_open.to == 0.0)
+            || ((self.hint.is_some() || self.live_tip.is_some()) && self.hint_open.to == 0.0)
             || self.aid.moving()
             || self.travel.is_some()
             || self.fling.is_some()
@@ -1552,6 +1593,13 @@ impl App {
                     self.open_hint(q, l);
                 }
             }
+            Hit::LiveStep(q, l) => {
+                if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l) && self.hint_open.to == 1.0 {
+                    self.hint_open.go(0.0, self.now, 0.25);
+                } else {
+                    self.open_live_tip(q, l);
+                }
+            }
             Hit::Word(k, para) => {
                 if self.typing.is_some() {
                     self.stop_typing(true);
@@ -1596,6 +1644,7 @@ impl App {
                     // an Ignore action that changes the note.
                     self.hint = None;
                     self.word_hint = None;
+                    self.live_tip = None;
                     self.hint_open = Ease::at(0.0);
                 }
             }
@@ -2335,7 +2384,9 @@ impl App {
         self.dirty = true;
         if let Screen::Note(i) = self.screen {
             self.notes[i].line_states.clear();
+            self.notes[i].line_texts.clear();
         }
+        self.live_tip = None;
         let Screen::Note(i) = self.screen else {
             self.read.ink_changed(None, self.now);
             return;
@@ -2370,9 +2421,85 @@ impl App {
             return;
         }
         self.word_hint = None;
+        self.live_tip = None;
         self.hint = Some((q, l));
         self.hint_open = Ease::at(0.0);
         self.hint_open.go(1.0, self.now, 0.32);
+    }
+
+    fn open_live_tip(&mut self, q: usize, l: usize) {
+        let Screen::Note(i) = self.screen else { return };
+        if self.notes[i].questions.get(q).is_none_or(|q| !q.alive || q.script.is_some()) {
+            return;
+        }
+        let Some(line) = self.notes[i].lines(q).get(l).copied() else { return };
+        let frame = self.notes[i].questions[q].frame;
+        let (message, answer) = self.live_message(i, q, l);
+        let x = line.left.max(frame.x + 16.0);
+        let w = (frame.right() - x - 24.0).max(180.0);
+        self.hint = None;
+        self.word_hint = None;
+        self.live_tip = Some(LiveTip { q, line: l, bottom: line.bottom, x, w, message, answer });
+        self.hint_open = Ease::at(0.0);
+        self.hint_open.go(1.0, self.now, 0.32);
+    }
+
+    /// What the writer should learn from one live line. The exact witness comes
+    /// from the checker; the correction comes from the proven hint generator.
+    fn live_message(&self, i: usize, q: usize, l: usize) -> (String, Option<String>) {
+        let n = &self.notes[i];
+        let Some(state) = n.line_states.get(&q).and_then(|s| s.get(l)).cloned() else {
+            let text = if self.reader_seen {
+                "This line has not been checked yet."
+            } else {
+                "Handwriting checking is unavailable on this device."
+            };
+            return (text.into(), None);
+        };
+        let witness = |c: crate::math::Rational| {
+            if c.denom() == 1 {
+                c.numer().to_string()
+            } else {
+                format!("{}/{}", c.numer(), c.denom())
+            }
+        };
+        match state {
+            LineState::Premise => ("Grey context: this is the starting line.".into(), None),
+            LineState::Proven => ("Proven from the last proven step.".into(), None),
+            LineState::Recovered => ("Recovered from the last proven step.".into(), None),
+            LineState::Unsupported(e) => {
+                let text = match e {
+                    crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
+                    crate::math::StepError::NoContext => "Grey: an earlier line was not proven.",
+                    _ => "Grey: this step is outside the checker's math.",
+                };
+                (text.into(), None)
+            }
+            LineState::Wrong { counterexample } => {
+                let base = format!("Not the same solutions: x = {}.", witness(counterexample));
+                let states = n.line_states.get(&q);
+                let texts = n.line_texts.get(&q);
+                let previous = (0..l)
+                    .rev()
+                    .find(|&k| states.is_some_and(|s| matches!(s.get(k), Some(LineState::Premise | LineState::Proven | LineState::Recovered))))
+                    .and_then(|k| texts.and_then(|t| t.get(k)))
+                    .map(String::as_str);
+                let current = texts.and_then(|t| t.get(l)).map(String::as_str);
+                let found = previous.zip(current).and_then(|(p, c)| crate::hint::hint(p, c));
+                match found {
+                    Some(crate::hint::Hint::Repair(repair)) => {
+                        let answer = current.and_then(|c| repair.apply(c));
+                        let message = crate::hint::Hint::Repair(repair.clone()).message();
+                        (format!("{base} {message}"), answer)
+                    }
+                    Some(crate::hint::Hint::Generic) => (format!("{base} Check this step."), None),
+                    None => (base, None),
+                }
+            }
+            LineState::Carried { root, counterexample } => {
+                (format!("Follows the error on step {}: x = {}.", root + 1, witness(counterexample)), None)
+            }
+        }
     }
 
     /// Closes a typed hint once its line is fixed, gone, or no longer proven wrong.
@@ -2408,6 +2535,7 @@ impl App {
         let top = item.bounds.y + first as f32 * size * LEAD;
         let bottom = item.bounds.y + (last + 1) as f32 * size * LEAD;
         self.hint = None;
+        self.live_tip = None;
         self.word_hint = Some(WordHint {
             item: k,
             para,
@@ -2430,6 +2558,28 @@ impl App {
             return Some(shown);
         }
         self.hint.filter(|_| self.hint_open.to > 0.0).map(|_| "hint")
+    }
+
+    /// The visible live feedback, for tests and accessibility.
+    pub fn shown_live_tip(&self) -> Option<&str> {
+        self.live_tip.as_ref().map(|t| t.message.as_str())
+    }
+
+    pub fn live_tip_answer(&self) -> Option<&str> {
+        self.live_tip.as_ref().and_then(|t| t.answer.as_deref())
+    }
+
+    /// A shape that tells right, wrong, carried and unsure apart without colour.
+    pub fn live_mark(&self, q: usize, l: usize) -> Option<LiveMark> {
+        let Screen::Note(i) = self.screen else { return None };
+        let state = self.notes[i].line_states.get(&q)?.get(l)?;
+        Some(match state {
+            LineState::Proven | LineState::Recovered => LiveMark::Check,
+            LineState::Wrong { .. } => LiveMark::Cross,
+            LineState::Carried { .. } => LiveMark::Link,
+            LineState::Unsupported(_) => LiveMark::Question,
+            LineState::Premise => return None,
+        })
     }
 
     /// A typed paragraph's verdict, with ignored ones greyed.
