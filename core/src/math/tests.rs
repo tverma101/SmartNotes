@@ -2947,6 +2947,18 @@ fn trig_claims_do_not_share_a_lane_with_algebra_limits_or_derivatives() {
 }
 
 #[test]
+fn exponential_and_logarithmic_derivatives_keep_unary_negation() {
+    for (right, wrong) in [
+        ("d/dx (-e^x) = -e^x", "d/dx (-e^x) = e^x"),
+        ("d/dx (-ln(x)) = -1/x", "d/dx (-ln(x)) = 1/x"),
+        ("d/dx (-(e^x-x)) = 1-e^x", "d/dx (-(e^x-x)) = e^x-1"),
+    ] {
+        assert_eq!(check_step("", right), Step::Right, "{right}");
+        assert!(matches!(check_step("", wrong), Step::Wrong { .. }), "{wrong}");
+    }
+}
+
+#[test]
 fn exponential_and_logarithmic_derivatives_are_exact_or_refused() {
     let right = |line: &str, domain: DerivativeDomain| {
         assert_eq!(

@@ -615,7 +615,7 @@ impl Symbolic {
     }
 
     fn neg(&self) -> Result<Self, StepError> {
-        self.add(&Symbolic::empty(), true)
+        Symbolic::empty().add(self, true)
     }
 
     fn mul(&self, other: &Self) -> Result<Self, StepError> {
