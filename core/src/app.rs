@@ -2813,6 +2813,16 @@ impl App {
                         "the claimed side is undefined at x = {}, where the original function is differentiable",
                         number(at)
                     ),
+                    DerivativeEvidence::TrigValue { at, actual, claimed } => format!(
+                        "at x = {}, the derivative is {}, not {}",
+                        at.display(),
+                        actual.display(),
+                        claimed.display()
+                    ),
+                    DerivativeEvidence::TrigDomain { at } => format!(
+                        "the claimed side is undefined at x = {}, where the original function is differentiable",
+                        at.display()
+                    ),
                 };
             }
             if c.is_identity() {

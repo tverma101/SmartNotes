@@ -95,36 +95,51 @@ lanes.
 
 Exact derivative checking covers one first-derivative claim written as
 `d/dx body = expression`, with `(d/dx)`, `\frac{d}{dx}` and the reader's
-`((d)/(dx))` form also accepted. The body and the claimed side must be
-polynomial or rational expressions in `x`; the derivative is built
-symbolically by the power, sum, product and quotient rules, and the two sides
-are compared as exact rational functions. No value is sampled and no float is
-ever evidence. `d/dx (x^2+1) = 2x` is green; `d/dx (x^2) = 3x` is red with the
-exact point and values (`at x = 1, the derivative is 2, not 3`), as are sign
+`((d)/(dx))` form also accepted. The body and the claimed side may be
+polynomial or rational expressions in `x`, or trigonometric expressions built
+from `sin`, `cos`, `tan`, `sec`, `csc` and `cot` with the arguments documented
+below. The derivative is built symbolically by the power, sum, product and
+quotient rules. The elementary trigonometric rules are applied symbolically:
+`sin' = cos`, `cos' = -sin`, `tan' = sec²`, `sec' = sec tan`,
+`csc' = -csc cot` and `cot' = -csc²`. A supported linear argument contributes
+its exact constant chain factor, so `d/dx (sin(2x)) = 2cos(2x)`. No value is
+sampled and no float is ever evidence. Polynomial and rational sides are
+compared as exact rational functions; trigonometric sides are compared as
+exact rational functions of `sin x` and `cos x`, cross-multiplied and reduced
+with `sin²x + cos²x = 1`. `d/dx (x^2+1) = 2x` and
+`d/dx (sin(x)^2 + cos(x)^2) = 0` are green; `d/dx (x^2) = 3x` and
+`d/dx (sin(2x)) = cos(2x)` are red with an exact point and values, as are sign
 and chain-factor mistakes.
 
 The claim is proven on the original written function's domain, not on the
 whole real line. Written divisions keep their exclusions, so
 `d/dx ((x^2-1)/(x-1)) = 1` is green only on `x != 1`, and
-`d/dx (1/x) = -1/x^2` is green only on `x != 0`. The claimed side must be
-defined everywhere the original function is; otherwise the claim is red with
-the exact point, as in `d/dx (x) = x/x`, which is undefined at `x = 0`. A
-claimed side that is restricted at a point the original function also excludes
-is not a mismatch. If the original domain has irrational excluded points, the
-derivative can still be proven, but the domain is reported as unlisted rather
-than guessed into a rational list; if the only mismatch is an irrational point
-where the claimed side is undefined, the line stays grey because no exact
-rational point can witness the error.
+`d/dx (1/x) = -1/x^2` is green only on `x != 0`. Trigonometric `tan` and `sec`
+carry the exclusions where `cos` is zero, and `csc` and `cot` carry the
+exclusions where `sin` is zero; those exclusions are tracked as written factors,
+not guessed from samples. A trigonometric derivative therefore reports its
+domain as unlisted rather than pretending the exclusions are a finite rational
+list. The claimed side must be defined everywhere the original function is;
+otherwise the claim is red with exact evidence, as in
+`d/dx (sin(x)) = cos(x) + 0/sin(x)`, which is undefined at `x = 0` where the
+derivative exists. A claimed side that is restricted at a point the original
+function also excludes is not a mismatch. If the claimed side is narrower only
+at a point the checker cannot name exactly, the line stays grey rather than
+turning green or red, as with `d/dx (sin(x)) = cos(x) + 0/(sin(x)-1/3)`.
 
 Only the first derivative is supported. Prime and Leibniz notation (`f'(x)`,
-`dy/dx`) need a page-level function definition and stay grey here. Radicals,
-logarithms, written exponents and all trigonometric forms stay grey until a
-verified special-function rule is part of the checker; they are never
-approximated from a plot or a sample. A derivative claim is self-contained:
-it is checked even as the first line, it does not supply context to an algebra
-derivation, and it neither breaks nor carries an earlier algebra error. A line
-that mixes a derivative with algebra or a limit is grey rather than judged by
-two lanes.
+`dy/dx`) need a page-level function definition and stay grey here. Exponential
+and logarithmic derivatives, radicals and written exponents stay grey; they
+still need an exact symbolic rule representation and are never approximated
+from a plot or a sample. Trigonometric derivative arguments are limited to
+`x`, a small integer multiple such as `2x` or `3x`, and `x` plus a special
+offset such as `x + pi/2`; `sin(x^2)`, `sin(x + 1)` and `cos(x/2)` stay grey.
+An expression that mixes a bare `x` with a trigonometric term, such as
+`x sin(x)`, is outside this bounded lane and stays grey. A derivative claim is
+self-contained: it is checked even as the first line, it does not supply
+context to an algebra derivation, and it neither breaks nor carries an earlier
+algebra error. A line that mixes a derivative with algebra or a limit is grey
+rather than judged by two lanes.
 
 Exact trigonometric checking covers values and identities of `sin`, `cos`,
 `tan`, `sec`, `csc` and `cot`. A value claim such as `sin(pi/6) = 1/2` is
@@ -255,7 +270,9 @@ against the written claim, plus whether the expression was defined at the
 point. For a derivative the evidence is either an exact point where the
 original function is defined and the two sides have different rational values,
 or an exact point where the claimed side is undefined but the original
-function is defined. For a trigonometric value the evidence is the two exact
+function is defined. A trigonometric derivative uses the same rule at an exact
+special angle, with exact algebraic values or the exact angle where the claimed
+side is undefined. For a trigonometric value the evidence is the two exact
 algebraic values. For a trigonometric identity it is an exact special angle
 where both sides are defined and differ, or where exactly one written side is
 defined. "It looks different" is not evidence. If no exact evidence is
@@ -331,6 +348,9 @@ transcript is not proof and never becomes a verdict.
 | `sin(x)^2 + cos(x)^2 = 1` | Green, proven symbolically |
 | `sin(x) = cos(x)` | Red at `x = 0`, an exact differing angle |
 | `sin(x) = 1/2` | Grey: an equation, not an identity claim |
+| `d/dx (tan(x)) = sec(x)^2` | Green, with the unlisted tangent domain |
+| `d/dx (sin(2x)) = cos(2x)` | Red: chain factor is `2`, proven at `x = 0` |
+| `d/dx (sin(x)) = cos(x) + 0/sin(x)` | Red: the claimed side is undefined at `x = 0` |
 | A low-confidence reading of a correct line | Grey |
 | The first line of a derivation | Grey context, not green |
 

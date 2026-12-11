@@ -1,6 +1,8 @@
 use smartnotes::app::*;
 use smartnotes::check::LineState;
-use smartnotes::math::{Counterexample, DerivativeDomain, Rational, TrigEvidence, TrigProof};
+use smartnotes::math::{
+    Counterexample, DerivativeDomain, DerivativeEvidence, Rational, TrigEvidence, TrigProof,
+};
 use smartnotes::model::{page_at, Body, Nib, State};
 use smartnotes::shapes::Shape;
 use std::path::{Path, PathBuf};
@@ -673,7 +675,8 @@ fn typed_derivative_claims_are_checked_exactly() {
         "d/dx (x^2+1) = 2x\n\
          d/dx (x^2) = 3x\n\
          d/dx (1/x) = -1/x^2\n\
-         d/dx (sin(x)) = cos(x)",
+         d/dx (sin(x)) = cos(x)\n\
+         d/dx (tan(x)) = sec(x)^2",
     );
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(2.0);
@@ -696,8 +699,58 @@ fn typed_derivative_claims_are_checked_exactly() {
         "a reciprocal derivative keeps its domain: {states:?}"
     );
     assert!(
-        matches!(states[3], Some(LineState::Unsupported(_))),
-        "an unverified trig derivative stays grey: {states:?}"
+        matches!(states[3], Some(LineState::Derivative { domain: DerivativeDomain::AllReals })),
+        "an elementary trig derivative is green: {states:?}"
+    );
+    assert!(
+        matches!(states[4], Some(LineState::Derivative { domain: DerivativeDomain::Unlisted })),
+        "a tangent derivative reports its unlisted domain: {states:?}"
+    );
+}
+
+#[test]
+fn wrong_trig_derivatives_report_exact_angle_evidence() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "d/dx (sin(x)) = -cos(x)\n\
+         d/dx (sin(2x)) = cos(2x)\n\
+         d/dx (sin(x)) = cos(x) + 0/sin(x)",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    let Some(LineState::Wrong { counterexample }) = &states[0] else {
+        panic!("a sign error must be red: {states:?}");
+    };
+    assert!(
+        matches!(
+            counterexample.derivative_evidence(),
+            Some(DerivativeEvidence::TrigValue { at, .. }) if at.turns() == Rational::ZERO
+        ),
+        "the exact differing angle is named: {counterexample:?}"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[1] else {
+        panic!("a chain-factor error must be red: {states:?}");
+    };
+    assert!(
+        matches!(
+            counterexample.derivative_evidence(),
+            Some(DerivativeEvidence::TrigValue { at, .. }) if at.turns() == Rational::ZERO
+        ),
+        "the exact chain-factor angle is named: {counterexample:?}"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[2] else {
+        panic!("a missing domain must be red: {states:?}");
+    };
+    assert!(
+        matches!(
+            counterexample.derivative_evidence(),
+            Some(DerivativeEvidence::TrigDomain { at }) if at.turns() == Rational::ZERO
+        ),
+        "the exact missing-domain angle is named: {counterexample:?}"
     );
 }
 
@@ -757,6 +810,7 @@ fn a_page_mixes_derivative_identity_limit_and_trig_lanes_without_conflicts() {
          x^2-1\n\
          sin(x)^2 + cos(x)^2 = 1\n\
          lim_{x->0} sin(x)/x = 1\n\
+         d/dx (tan(x)) = sec(x)^2\n\
          sin(pi/6) = sqrt(3)/2\n\
          d/dx (x^2) = 3x",
     );
@@ -783,13 +837,18 @@ fn a_page_mixes_derivative_identity_limit_and_trig_lanes_without_conflicts() {
         ),
         "a limit that contains trig stays in the limit lane: {states:?}"
     );
-    assert!(matches!(states[4], Some(LineState::Wrong { .. })), "{states:?}");
+    assert!(
+        matches!(states[4], Some(LineState::Derivative { domain: DerivativeDomain::Unlisted })),
+        "the derivative with trig stays in the derivative lane: {states:?}"
+    );
     assert!(matches!(states[5], Some(LineState::Wrong { .. })), "{states:?}");
+    assert!(matches!(states[6], Some(LineState::Wrong { .. })), "{states:?}");
     assert!(
         !matches!(states[0], Some(LineState::Wrong { .. }))
             && !matches!(states[1], Some(LineState::Wrong { .. }))
             && !matches!(states[2], Some(LineState::Wrong { .. }))
-            && !matches!(states[3], Some(LineState::Wrong { .. })),
+            && !matches!(states[3], Some(LineState::Wrong { .. }))
+            && !matches!(states[4], Some(LineState::Wrong { .. })),
         "one lane's claim must not turn another lane red: {states:?}"
     );
 }
@@ -2673,7 +2732,7 @@ fn live_derivative_claims_explain_their_exact_domain_and_evidence() {
     assert_eq!(d.app.live_mark(0, 0), Some(LiveMark::Check));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Cross));
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Check));
-    assert_eq!(d.app.live_mark(0, 3), Some(LiveMark::Question));
+    assert_eq!(d.app.live_mark(0, 3), Some(LiveMark::Check));
 
     tap_live_line(&mut d, 0, 0);
     let tip = d.app.shown_live_tip().unwrap();
@@ -2690,6 +2749,38 @@ fn live_derivative_claims_explain_their_exact_domain_and_evidence() {
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("x ≠ 0"), "the original domain is preserved: {tip}");
     assert!(!d.app.note().unwrap().solved(0), "a derivative claim never closes the box");
+}
+
+#[test]
+fn live_trig_derivative_claims_show_exact_angle_evidence() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    draw_line(&mut d, 380.0);
+    draw_line(&mut d, 480.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[
+            Read::sure("d/dx (sin(x)) = cos(x)"),
+            Read::sure("d/dx (sin(x)) = -cos(x)"),
+            Read::sure("d/dx (sin(x)) = cos(x) + 0/sin(x)"),
+        ],
+    );
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.live_mark(0, 0), Some(LiveMark::Check));
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Cross));
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
+
+    tap_live_line(&mut d, 0, 1);
+    let tip = d.app.shown_live_tip().unwrap();
+    assert!(tip.contains("at x = 0"), "the exact angle is shown: {tip}");
+    assert!(tip.contains("1, not -1"), "the exact values are shown: {tip}");
+
+    tap_live_line(&mut d, 0, 2);
+    let tip = d.app.shown_live_tip().unwrap();
+    assert!(tip.contains("undefined at x = 0"), "the missing domain is named: {tip}");
 }
 
 #[test]

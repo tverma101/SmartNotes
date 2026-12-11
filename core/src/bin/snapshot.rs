@@ -618,6 +618,19 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("trigderiv", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "d/dx (sin(x)) = cos(x)\n\
+             d/dx (sin(2x)) = cos(2x)\n\
+             d/dx (tan(x)) = sec(x)^2\n\
+             d/dx (sin(x)) = -cos(x)\n\
+             d/dx (sin(x)) = cos(x) + 0/sin(x)"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("trig", 2.0, |a| {
             a.new_note();
             a.frame(0.5);
