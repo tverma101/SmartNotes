@@ -1165,6 +1165,19 @@ impl App {
         }
     }
 
+    /// Hands settled questions to a shell transport, one batch at a time.
+    /// A refused batch is retired as unsure so the next one can be taken;
+    /// the transport never chooses a verdict, only whether it can accept work.
+    pub fn pump_reader(&mut self, sink: &dyn crate::reader::BatchSink) {
+        while let Some(batch) = self.take_reader_batch() {
+            let id = batch.id;
+            if sink.send(batch) {
+                break;
+            }
+            self.finish_reader_batch(id, Vec::new());
+        }
+    }
+
     /// Delivers one batch's reads. Only a reply for the batch now in flight,
     /// on exactly the ink it was taken for, can mark lines, and core's
     /// checker decides every verdict from the transcripts.

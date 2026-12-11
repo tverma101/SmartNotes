@@ -18,11 +18,15 @@ The rules for what may be marked, and who decides, are in
 It will be Rust, inside `core`. If the app can't read or prove
 a line, the line stays grey. It never guesses.
 
-## Desktop reader pilot (experimental, Unix only)
+## Reader wiring (experimental)
 
 The desktop shell can hand settled handwriting to a local reader program
-you supply. It is off unless you opt in, and it exists only on Unix. There
-is no reader on Android and no claim is made for one.
+you supply. It is off unless you opt in, and it exists only on Unix.
+
+The ordinary Android build has no reader and no claim is made for one. A
+test-only `reader-fixture` feature builds the same shell transport around a
+deterministic worker over generated ink; it is not a model, is not in the
+ordinary APK, and exists so the Android batch path can be exercised end to end.
 
 Opt in with these environment variables:
 
