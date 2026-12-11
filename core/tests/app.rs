@@ -3501,8 +3501,7 @@ fn dragging_the_grow_handle_opens_room() {
 
 #[test]
 fn spreading_fingers_astride_a_worksheet_edge_opens_room_under_it() {
-    let dir = std::env::temp_dir().join("smartnotes-pinch-open");
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = folder("pinch-open");
     std::fs::create_dir_all(&dir).unwrap();
     let sheet = roomy_sheet();
     let mut d = import_generated(&dir, 1000, &sheet, true);
@@ -3593,8 +3592,7 @@ fn spreading_fingers_astride_a_worksheet_edge_opens_room_under_it() {
 type PinchSheet = (Desk, [(f32, f32, f32, f32); 2], Vec<usize>, std::path::PathBuf);
 
 fn pinch_sheet(name: &str) -> PinchSheet {
-    let dir = std::env::temp_dir().join(name);
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = folder(name);
     std::fs::create_dir_all(&dir).unwrap();
     let sheet = roomy_sheet();
     let mut d = import_generated(&dir, 1000, &sheet, true);
@@ -3628,7 +3626,7 @@ fn frame_tuples(d: &Desk) -> Vec<(f32, f32, f32, f32)> {
 
 #[test]
 fn pinch_in_and_sideways_spreads_still_zoom_over_a_worksheet_edge() {
-    let (mut d, [f1, _], _, dir) = pinch_sheet("smartnotes-pinch-zoom");
+    let (mut d, [f1, _], _, dir) = pinch_sheet("pinch-zoom");
     let before = frame_tuples(&d);
     let z0 = d.app.scene.camera.zoom;
     let a = screen(&d, f1.0 + 200.0, f1.1 + f1.3 - 40.0);
@@ -3649,7 +3647,7 @@ fn pinch_in_and_sideways_spreads_still_zoom_over_a_worksheet_edge() {
 
 #[test]
 fn a_vertical_spread_inside_a_question_still_zooms() {
-    let (mut d, [f1, _], _, dir) = pinch_sheet("smartnotes-pinch-inside");
+    let (mut d, [f1, _], _, dir) = pinch_sheet("pinch-inside");
     let before = frame_tuples(&d);
     let z0 = d.app.scene.camera.zoom;
     // Both fingers well inside the first box: ordinary zoom.
@@ -3663,7 +3661,7 @@ fn a_vertical_spread_inside_a_question_still_zooms() {
 
 #[test]
 fn pinching_in_reading_mode_still_zooms() {
-    let (mut d, [f1, _], _, dir) = pinch_sheet("smartnotes-pinch-reading");
+    let (mut d, [f1, _], _, dir) = pinch_sheet("pinch-reading");
     d.app.tap(Hit::ReadMode);
     assert!(d.app.reading);
     let before = frame_tuples(&d);
@@ -3678,7 +3676,7 @@ fn pinching_in_reading_mode_still_zooms() {
 
 #[test]
 fn a_slow_small_spread_snaps_back_without_a_step() {
-    let (mut d, [f1, _], _, dir) = pinch_sheet("smartnotes-pinch-small");
+    let (mut d, [f1, _], _, dir) = pinch_sheet("pinch-small");
     let before = frame_tuples(&d);
     let pages: Vec<Option<u64>> = d.app.note().unwrap().pages.iter().map(|p| p.back).collect();
     let steps = d.app.note().unwrap().done.len();
@@ -3698,7 +3696,7 @@ fn a_slow_small_spread_snaps_back_without_a_step() {
 
 #[test]
 fn a_fast_flick_opens_room_below_a_question() {
-    let (mut d, [f1, _], alive, dir) = pinch_sheet("smartnotes-pinch-flick");
+    let (mut d, [f1, _], alive, dir) = pinch_sheet("pinch-flick");
     let before = frame_tuples(&d);
     let z = d.app.scene.camera.zoom;
     let a = screen(&d, f1.0 + 200.0, f1.1 + f1.3 - 40.0);
@@ -3715,7 +3713,7 @@ fn a_fast_flick_opens_room_below_a_question() {
 
 #[test]
 fn cancelling_a_claimed_pinch_opens_nothing() {
-    let (mut d, [f1, _], _, dir) = pinch_sheet("smartnotes-pinch-cancel");
+    let (mut d, [f1, _], _, dir) = pinch_sheet("pinch-cancel");
     let before = frame_tuples(&d);
     let steps = d.app.note().unwrap().done.len();
     let z0 = d.app.scene.camera.zoom;
@@ -3741,7 +3739,7 @@ fn cancelling_a_claimed_pinch_opens_nothing() {
 
 #[test]
 fn a_third_finger_lets_the_opening_go_and_keeps_the_zoom() {
-    let (mut d, [f1, _], _, dir) = pinch_sheet("smartnotes-pinch-third");
+    let (mut d, [f1, _], _, dir) = pinch_sheet("pinch-third");
     let before = frame_tuples(&d);
     let steps = d.app.note().unwrap().done.len();
     let z0 = d.app.scene.camera.zoom;
@@ -3770,7 +3768,7 @@ fn a_third_finger_lets_the_opening_go_and_keeps_the_zoom() {
 
 #[test]
 fn an_undecided_pinch_that_lingers_is_handed_back_to_zoom() {
-    let (mut d, [f1, _], _, dir) = pinch_sheet("smartnotes-pinch-linger");
+    let (mut d, [f1, _], _, dir) = pinch_sheet("pinch-linger");
     let before = frame_tuples(&d);
     let z0 = d.app.scene.camera.zoom;
     let a = screen(&d, f1.0 + 200.0, f1.1 + f1.3 - 40.0);
@@ -3801,7 +3799,7 @@ fn an_undecided_pinch_that_lingers_is_handed_back_to_zoom() {
 
 #[test]
 fn the_pen_writes_before_and_through_a_pinch() {
-    let (mut d, [f1, _], alive, dir) = pinch_sheet("smartnotes-pinch-pen");
+    let (mut d, [f1, _], alive, dir) = pinch_sheet("pinch-pen");
     // Ink in the first question, above the edge the fingers will pull.
     let p0 = screen(&d, f1.0 + 80.0, f1.1 + 40.0);
     let p1 = screen(&d, f1.0 + 260.0, f1.1 + 60.0);
@@ -3843,6 +3841,34 @@ fn the_pen_writes_before_and_through_a_pinch() {
     assert_eq!(d.app.scene.camera.zoom, z0, "and did not zoom");
     d.wait(3.0);
     assert!(d.app.wake().is_none(), "settled idle");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_pen_starting_on_unchecked_ink_interrupts_an_opening_pinch() {
+    let (mut d, [frame, _], questions, dir) = pinch_sheet("pinch-pen-on-ink");
+    let existing_start = screen(&d, frame.0 + 80.0, frame.1 + 80.0);
+    let existing_end = screen(&d, frame.0 + 260.0, frame.1 + 90.0);
+    d.drag(Kind::Pen, existing_start, existing_end);
+    d.wait(0.8);
+    let before = frame_tuples(&d);
+    let [x, y] = d.app.place(Hit::LiveStep(questions[0], 0)).expect("unchecked line is visible");
+    let upper = screen(&d, frame.0 + 360.0, frame.1 + frame.3 - 40.0);
+    let lower = screen(&d, frame.0 + 360.0, frame.1 + frame.3 + 40.0);
+    d.send(1, Kind::Finger, Phase::Down, upper[0], upper[1]);
+    d.send(2, Kind::Finger, Phase::Down, lower[0], lower[1]);
+    d.send(1, Kind::Finger, Phase::Move, upper[0], upper[1] - 50.0);
+    d.send(2, Kind::Finger, Phase::Move, lower[0], lower[1] + 130.0);
+    d.send(9, Kind::Pen, Phase::Down, x, y);
+    d.send(9, Kind::Pen, Phase::Move, x + 80.0, y + 10.0);
+    d.send(1, Kind::Finger, Phase::Up, upper[0], upper[1] - 50.0);
+    d.send(2, Kind::Finger, Phase::Up, lower[0], lower[1] + 130.0);
+    d.send(9, Kind::Pen, Phase::Up, x + 80.0, y + 10.0);
+
+    assert_eq!(frame_tuples(&d), before, "the pen interrupted the room change");
+    assert_eq!(d.app.note().unwrap().live_items().count(), 2, "both pen strokes remain");
+    d.wait(3.0);
+    assert_eq!(d.app.wake(), None);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

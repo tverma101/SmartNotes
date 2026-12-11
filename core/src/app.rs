@@ -1751,6 +1751,12 @@ impl App {
     pub fn pointer(&mut self, p: &Pointer) {
         self.now = self.now.max(p.time);
         let finger = p.kind == Kind::Finger;
+        if p.phase == Phase::Down && !finger && self.pinch.is_some() {
+            // The pen takes over even on a line that first waits to see
+            // whether the contact is a tap or a stroke.
+            self.forget_touches();
+            self.dirty = true;
+        }
         if self.aid_pointer(p) {
             return;
         }
@@ -1900,9 +1906,6 @@ impl App {
         let draws = !self.reading && (!finger || fresh && (self.shelf.kit.finger || self.on_selection(p.x, p.y)));
         if draws {
             self.touches = Touches::default();
-            // A pen stroke takes over from any two-finger gesture: the
-            // fingers still down are forgotten, as zoom's were.
-            self.pinch = None;
             self.begin(p);
             if finger {
                 self.touch_down(p);
