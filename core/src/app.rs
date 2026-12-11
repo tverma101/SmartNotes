@@ -2918,6 +2918,9 @@ impl App {
                     crate::math::StepError::ConflictingGiven => "Grey: two definitions for this function disagree.",
                     crate::math::StepError::CircularGiven => "Grey: given definitions depend on each other.",
                     crate::math::StepError::UnsupportedGiven => "Grey: this given is outside the exact polynomial and rational forms.",
+                    crate::math::StepError::AbsForm => "Grey: write an absolute value as |expression| with one relation.",
+                    crate::math::StepError::UnsupportedAbs => "Grey: absolute values are checked for linear expressions with a constant bound.",
+                    crate::math::StepError::NoRationalBoundary => "Grey: a boundary is not rational, so no exact interval can be written.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)

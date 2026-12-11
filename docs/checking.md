@@ -12,8 +12,9 @@ types without reaching into each other's files. `exact.rs` holds rationals,
 expression values and special angles; `parser.rs` is the one grammar every
 lane shares; `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
-function definitions and their exact claims; `inequality.rs`, `trig.rs`,
-`limit.rs`, `derivative.rs` and `units.rs` are the lane rules; `relation.rs` parses a written relation into an equation or
+function definitions and their exact claims; `inequality.rs`,
+`rational_abs.rs`, `trig.rs`, `limit.rs`, `derivative.rs` and `units.rs` are the
+lane rules; `relation.rs` parses a written relation into an equation or
 inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -329,9 +330,30 @@ boundaries: linear inequalities, chained comparisons such as `1 < x <= 3`,
 `or` unions, and polynomial inequalities whose boundary roots are all rational.
 Strictness and endpoints are compared exactly, so `x < 2` and `x <= 2` differ at
 `x = 2`. An inequality with an irrational boundary such as `x^2 < 2` stays grey,
-as do rational inequalities, mixed equation/inequality steps, and any input
-outside this slice. Typed inequality paragraphs join the same derivation chain
-as typed equations.
+as do mixed equation/inequality steps and any input outside this slice. Typed
+inequality paragraphs join the same derivation chain as typed equations.
+
+Rational inequalities are checked by exact sign intervals over their written
+denominator. Every written denominator zero and every written exclusion is a
+boundary even after a numerator factor cancels, so `(x^2-1)/(x-1) > 0` is
+`-1 < x < 1 or x > 1`, not every `x > -1`; the hole at `x = 1` is reported as
+an exact counterexample. Zero powers of `x` keep their `x = 0` exclusion, and
+`1/(x^2-2) < 0` stays grey because its only boundaries are irrational. Strict
+and inclusive endpoints are preserved, repeated roots are handled by the same
+sign chart, and `or` unions and chained comparisons use the existing exact
+interval machinery.
+
+Absolute values are checked for one linear expression with a constant bound.
+`|2x-3| = 5` is solved as both branches, `2x-3 = 5` and `2x-3 = -5`, and a
+missing branch such as `x = 4` is red with `x = -1` as the exact witness.
+`|x-1| < 2` becomes the exact interval `-1 < x < 3`; `|x| > 2` becomes
+`x < -2 or x > 2`; a negative bound correctly yields no solutions or all reals
+depending on the relation. Nested or multiple absolute values, a quadratic
+inside the bars, and a variable right-hand bound such as `|x| = x` stay grey.
+Absolute-value and rational lines are reconciled with ordinary solution-set
+and interval lines through the same exact representations, so a correct
+solution written as plain equations is still compared, while an equation and
+an inequality are never treated as one step.
 
 Exact linear-system checking covers one to four equations in one to three
 variables, joined by `and` on one line: `x + y = 3 and x - y = 1` is compared
@@ -455,6 +477,12 @@ transcript is not proof and never becomes a verdict.
 | `given f(x) = x^2 + 1`, then `f(2) = 5` | Green: exact function value |
 | `given f(x) = x^2`, then `f(x) = x` | Grey: an equation, not an identity claim |
 | `f(2) = 5` in a box with no definition | Grey: no given in this box |
+| `(x^2-1)/(x-1) > 0`, then `x > -1` | Red at `x = 1`: the cancelled denominator still excludes it |
+| `1/x < 2`, then `x < 0 or x > 1/2` | Green: exact rational sign intervals |
+| `|2x-3| = 5`, then `x = 4 or x = -1` | Green: both absolute-value branches |
+| `|2x-3| = 5`, then `x = 4` | Red at `x = -1`: missing branch |
+| `|x| < -2`, then `x < 0` | Red: a negative strict bound has no solutions |
+| `|x| = x` | Grey: variable bound, not a constant |
 | `d/dx (tan(x)) = sec(x)^2` | Green, with the unlisted tangent domain |
 | `d/dx (sin(2x)) = cos(2x)` | Red: chain factor is `2`, proven at `x = 0` |
 | `d/dx (sin(x)) = cos(x) + 0/sin(x)` | Red: the claimed side is undefined at `x = 0` |

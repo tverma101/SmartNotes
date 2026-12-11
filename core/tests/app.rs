@@ -842,7 +842,7 @@ fn typed_givens_stay_inside_their_own_text_box() {
 }
 
 #[test]
-fn a_page_mixes_derivative_identity_limit_and_trig_lanes_without_conflicts() {
+fn a_page_mixes_all_checker_lanes_without_conflicts() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
     d.tap(300.0, 240.0);
@@ -859,7 +859,12 @@ fn a_page_mixes_derivative_identity_limit_and_trig_lanes_without_conflicts() {
          sin(pi/6) = sqrt(3)/2\n\
          d/dx (x^2) = 3x\n\
          given f(x) = x^2\n\
-         f(2) = 4",
+         f(2) = 4\n\
+         1/(x-1) < 0\n\
+         x < 1\n\
+         Rational and absolute:\n\
+         |x-1| = 2\n\
+         x = 3 or x = -1",
     );
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(2.0);
@@ -916,6 +921,27 @@ fn a_page_mixes_derivative_identity_limit_and_trig_lanes_without_conflicts() {
         Some(LineState::Given),
         "the given-dependent line is judged by its own lane: {states:?}"
     );
+    assert_eq!(
+        states[13],
+        Some(LineState::Premise),
+        "the rational inequality starts its own chain: {states:?}"
+    );
+    assert_eq!(
+        states[14],
+        Some(LineState::Proven),
+        "the rational sign interval is judged by its own lane: {states:?}"
+    );
+    assert_eq!(states[15], None, "prose breaks the chain: {states:?}");
+    assert_eq!(
+        states[16],
+        Some(LineState::Premise),
+        "the absolute-value equation starts its own chain: {states:?}"
+    );
+    assert_eq!(
+        states[17],
+        Some(LineState::Proven),
+        "both absolute-value branches reconcile exactly: {states:?}"
+    );
     assert!(
         !matches!(states[0], Some(LineState::Wrong { .. }))
             && !matches!(states[1], Some(LineState::Wrong { .. }))
@@ -925,7 +951,11 @@ fn a_page_mixes_derivative_identity_limit_and_trig_lanes_without_conflicts() {
             && !matches!(states[5], Some(LineState::Wrong { .. }))
             && !matches!(states[7], Some(LineState::Wrong { .. }))
             && !matches!(states[11], Some(LineState::Wrong { .. }))
-            && !matches!(states[12], Some(LineState::Wrong { .. })),
+            && !matches!(states[12], Some(LineState::Wrong { .. }))
+            && !matches!(states[13], Some(LineState::Wrong { .. }))
+            && !matches!(states[14], Some(LineState::Wrong { .. }))
+            && !matches!(states[16], Some(LineState::Wrong { .. }))
+            && !matches!(states[17], Some(LineState::Wrong { .. })),
         "one lane's claim must not turn another lane red: {states:?}"
     );
 }
