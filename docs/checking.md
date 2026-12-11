@@ -39,6 +39,12 @@ math outside the current slice. It stays grey. The app does not substitute a
 floating-point approximation, a model guess, or a cloud service for a proof.
 No floating-point value is ever evidence.
 
+Exact equation checking covers one variable. It compares capped real
+polynomial and rational solution sets, including written exclusions that
+survive cancellation and `or` unions of equations. If the sets differ but no
+exact rational witness can be found, the line stays grey. Wider families are
+not supported here.
+
 ## Context and corrections
 
 The first line of a derivation is a premise, not correct work. It supplies

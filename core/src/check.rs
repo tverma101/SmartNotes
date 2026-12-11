@@ -144,8 +144,19 @@ mod tests {
         assert!(matches!(states[2], LineState::Unsupported(_)));
         assert_eq!(states[3], LineState::Unsupported(StepError::NoContext));
         assert_eq!(
+            check(&["x^2=2", "x^2=3", "x=2"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Unsupported(StepError::NoCounterexample),
+                LineState::Unsupported(StepError::NoContext),
+            ]
+        );
+        assert_eq!(
             check(&["x^2=2", "x=1.414"]).lines,
-            vec![LineState::Unsupported(StepError::NoRationalRoots), LineState::Unsupported(StepError::NoContext)]
+            vec![
+                LineState::Premise,
+                LineState::Wrong { counterexample: Rational::new(707, 500).unwrap() },
+            ]
         );
     }
 

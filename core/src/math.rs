@@ -105,6 +105,25 @@ fn isqrt(n: u128) -> u128 {
     lo
 }
 
+/// Greatest common divisor, always nonnegative. None when it cannot be
+/// represented as an `i128`; Euclid runs on unsigned values so `i128::MIN`
+/// cannot overflow it.
+fn gcd(a: i128, b: i128) -> Option<i128> {
+    let (mut x, mut y) = (a.unsigned_abs(), b.unsigned_abs());
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    i128::try_from(x).ok()
+}
+
+/// Least common multiple, always nonnegative. None on overflow.
+fn lcm(a: i128, b: i128) -> Option<i128> {
+    if a == 0 || b == 0 {
+        return Some(0);
+    }
+    (a / gcd(a, b)?).checked_mul(b)?.checked_abs()
+}
+
 /// A parsed expression. Division and subtraction stay visible so a later
 /// checker can reject forms this parser accepts but cannot prove.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,6 +172,14 @@ pub enum CanonError {
     PowerTooLarge,
     DegreeTooLarge,
     Overflow,
+    /// More distinct written denominator factors than the limit allows.
+    DomainTooLarge,
+    /// A polynomial division left a remainder; this is an internal invariant.
+    NotDivisible,
+    /// A Sturm chain ended early; the polynomial was not squarefree.
+    NotSquarefree,
+    /// The rational-root search space is too large to enumerate.
+    RootSearchLimit,
 }
 
 const MAX_DEGREE: usize = 16;
@@ -293,6 +320,162 @@ impl Polynomial {
         }
         Ok(out)
     }
+
+    /// The coefficient of the highest power, or zero for the zero polynomial.
+    fn leading(&self) -> Rational {
+        self.coeffs.last().copied().unwrap_or(Rational::ZERO)
+    }
+
+    fn is_constant(&self) -> bool {
+        self.coeffs.len() <= 1
+    }
+
+    fn variable() -> Self {
+        Polynomial { coeffs: vec![Rational::ZERO, Rational::ONE] }
+    }
+
+    /// One term, or zero when the value is zero.
+    fn monomial(power: usize, value: Rational) -> Result<Self, CanonError> {
+        if value.is_zero() {
+            return Ok(Self::constant(Rational::ZERO));
+        }
+        if power > MAX_DEGREE {
+            return Err(CanonError::DegreeTooLarge);
+        }
+        let mut coeffs = vec![Rational::ZERO; power + 1];
+        coeffs[power] = value;
+        Ok(Polynomial { coeffs })
+    }
+
+    fn derivative(&self) -> Result<Self, CanonError> {
+        let mut out = Self::constant(Rational::ZERO);
+        for (power, value) in self.coeffs.iter().enumerate() {
+            if power == 0 || value.is_zero() {
+                continue;
+            }
+            let factor = Rational::from_int(power as i128);
+            let term = value.times(factor).ok_or(CanonError::Overflow)?;
+            out = out.add(&Self::monomial(power - 1, term)?)?;
+        }
+        Ok(out)
+    }
+
+    /// Positive rescaling to coprime integer coefficients. Keeps every sign
+    /// and root, and keeps Euclid's remainders small.
+    fn scaled(&self) -> Result<Self, CanonError> {
+        if self.is_zero() {
+            return Ok(self.clone());
+        }
+        let mut denominators = 1i128;
+        let mut numerators = 0i128;
+        for value in &self.coeffs {
+            denominators = lcm(denominators, value.denom()).ok_or(CanonError::Overflow)?;
+            numerators = gcd(numerators, value.numer()).ok_or(CanonError::Overflow)?;
+        }
+        let mut out = Self::constant(Rational::ZERO);
+        for (power, value) in self.coeffs.iter().enumerate() {
+            if value.is_zero() {
+                continue;
+            }
+            let factor = (value.numer() / numerators.max(1))
+                .checked_mul(denominators / value.denom())
+                .ok_or(CanonError::Overflow)?;
+            out = out.add(&Self::monomial(power, Rational::from_int(factor))?)?;
+        }
+        Ok(out)
+    }
+
+    fn div_rem(&self, by: &Self) -> Result<(Self, Self), CanonError> {
+        if by.is_zero() {
+            return Err(CanonError::ZeroDivisor);
+        }
+        let mut remainder = self.clone();
+        let mut quotient = Self::constant(Rational::ZERO);
+        let divisor_degree = by.degree().unwrap_or(0);
+        let divisor_leading = by.leading();
+        while let Some(degree) = remainder.degree() {
+            if degree < divisor_degree {
+                break;
+            }
+            let shift = degree - divisor_degree;
+            let factor = remainder.leading().over(divisor_leading).ok_or(CanonError::Overflow)?;
+            quotient = quotient.add(&Self::monomial(shift, factor)?)?;
+            for (power, value) in by.coeffs.iter().enumerate() {
+                if value.is_zero() {
+                    continue;
+                }
+                let term = factor.times(*value).ok_or(CanonError::Overflow)?;
+                remainder = remainder.sub(&Self::monomial(power + shift, term)?)?;
+            }
+        }
+        Ok((quotient, remainder))
+    }
+
+    fn div_exact(&self, by: &Self) -> Result<Self, CanonError> {
+        let (quotient, remainder) = self.div_rem(by)?;
+        if !remainder.is_zero() {
+            return Err(CanonError::NotDivisible);
+        }
+        Ok(quotient)
+    }
+
+    /// The monic-up-to-scale greatest common divisor by Euclid's algorithm.
+    fn gcd_poly(&self, o: &Self) -> Result<Self, CanonError> {
+        let mut a = self.scaled()?;
+        let mut b = o.scaled()?;
+        while !b.is_zero() {
+            let remainder = a.div_rem(&b)?.1.scaled()?;
+            a = b;
+            b = remainder;
+        }
+        a.scaled()
+    }
+
+    fn squarefree(&self) -> Result<Self, CanonError> {
+        if self.degree().unwrap_or(0) < 1 {
+            return Ok(self.clone());
+        }
+        let shared = self.gcd_poly(&self.derivative()?)?;
+        self.div_exact(&shared)
+    }
+
+    /// Number of distinct real roots (Sturm's theorem). Exact, no root finding.
+    fn real_roots(&self) -> Result<usize, CanonError> {
+        if self.degree().unwrap_or(0) < 1 {
+            return Ok(0);
+        }
+        let mut chain = vec![self.scaled()?, self.derivative()?.scaled()?];
+        while chain.last().and_then(|p| p.degree()).unwrap_or(0) > 0 {
+            let n = chain.len();
+            let remainder = chain[n - 2].div_rem(&chain[n - 1])?.1;
+            if remainder.is_zero() {
+                return Err(CanonError::NotSquarefree);
+            }
+            chain.push(remainder.neg()?.scaled()?);
+        }
+        let (mut at_minus, mut at_plus, mut last_minus, mut last_plus) = (0, 0, 0, 0);
+        for link in &chain {
+            let plus = link.leading().numer().signum() as i32;
+            let minus = if link.degree().unwrap_or(0) % 2 == 1 { -plus } else { plus };
+            if last_plus != 0 && plus != last_plus {
+                at_plus += 1;
+            }
+            if last_minus != 0 && minus != last_minus {
+                at_minus += 1;
+            }
+            last_plus = plus;
+            last_minus = minus;
+        }
+        Ok((at_minus - at_plus) as usize)
+    }
+
+    fn evaluate(&self, at: Rational) -> Option<Rational> {
+        let mut value = Rational::ZERO;
+        for power in (0..self.coeffs.len()).rev() {
+            value = value.times(at)?.plus(self.coeffs[power])?;
+        }
+        Some(value)
+    }
 }
 
 /// Whether two expressions are the same polynomial. Unsupported input returns
@@ -301,60 +484,447 @@ pub fn equivalent(a: &Expr, b: &Expr) -> Result<bool, CanonError> {
     Ok(Polynomial::from_expr(a)? == Polynomial::from_expr(b)?)
 }
 
-/// A linear equation in `x`, held as the polynomial `left - right = 0`.
-struct Equation {
-    poly: Polynomial,
+const MAX_EXCLUSIONS: usize = 32;
+const MAX_DISJUNCTS: usize = 8;
+const MAX_ROOT_CANDIDATES: usize = 20_000;
+
+/// A quotient of two polynomials together with every nonzero-domain
+/// requirement its written form introduced. A division adds its divisor, and
+/// that requirement survives cancellation, multiplication by zero and nested
+/// reciprocals, so `x/x` and `1` stay distinguishable.
+#[derive(Clone, Debug)]
+struct RationalFunction {
+    numerator: Polynomial,
+    denominator: Polynomial,
+    exclusions: Vec<Polynomial>,
 }
 
-impl Equation {
-    fn parse(s: &str) -> Result<Self, StepError> {
-        let mut parts = s.split('=');
-        let left = parts.next().unwrap_or_default().trim();
-        let right = parts.next().ok_or(StepError::NoEquals)?.trim();
-        if parts.next().is_some() {
-            return Err(StepError::ManyEquals);
+fn proportional(a: &Polynomial, b: &Polynomial) -> Result<bool, CanonError> {
+    if a.is_zero() || b.is_zero() {
+        return Ok(a.is_zero() && b.is_zero());
+    }
+    if a.coeffs.len() != b.coeffs.len() {
+        return Ok(false);
+    }
+    let (a_leading, b_leading) = (a.leading(), b.leading());
+    for (power, value) in a.coeffs.iter().enumerate() {
+        let left = value.times(b_leading).ok_or(CanonError::Overflow)?;
+        let right = b.coeff(power).times(a_leading).ok_or(CanonError::Overflow)?;
+        if left != right {
+            return Ok(false);
         }
-        if left.is_empty() || right.is_empty() {
-            return Err(StepError::EmptySide);
+    }
+    Ok(true)
+}
+
+/// Records that `poly` must be nonzero. A nonzero monomial has the same real
+/// zero set as `x`, so `x^-8` and `1/x^8` prove the same domain.
+fn add_exclusion(constraints: &mut Vec<Polynomial>, poly: &Polynomial) -> Result<(), CanonError> {
+    if poly.is_zero() {
+        return Err(CanonError::ZeroDivisor);
+    }
+    if poly.is_constant() {
+        return Ok(());
+    }
+    let nonzero_terms = poly.coeffs.iter().filter(|c| !c.is_zero()).count();
+    let normalized = if nonzero_terms == 1 { Polynomial::variable() } else { poly.clone() };
+    for existing in constraints.iter() {
+        if proportional(existing, &normalized)? {
+            return Ok(());
         }
-        let left = parse(left).map_err(StepError::Parse)?;
-        let right = parse(right).map_err(StepError::Parse)?;
-        let poly = Polynomial::from_expr(&Expr::Sub(Box::new(left), Box::new(right))).map_err(StepError::Canon)?;
-        Ok(Equation { poly })
+    }
+    if constraints.len() >= MAX_EXCLUSIONS {
+        return Err(CanonError::DomainTooLarge);
+    }
+    constraints.push(normalized);
+    Ok(())
+}
+
+fn join_exclusions(a: &RationalFunction, b: &RationalFunction) -> Result<Vec<Polynomial>, CanonError> {
+    let mut result = a.exclusions.clone();
+    for poly in &b.exclusions {
+        add_exclusion(&mut result, poly)?;
+    }
+    Ok(result)
+}
+
+impl RationalFunction {
+    fn constant(value: Rational) -> Self {
+        RationalFunction {
+            numerator: Polynomial::constant(value),
+            denominator: Polynomial::constant(Rational::ONE),
+            exclusions: Vec::new(),
+        }
     }
 
-    /// Every exact solution, for a linear or factorable quadratic equation.
-    /// Anything else is outside this slice and stays grey.
-    fn solutions(&self) -> Result<Vec<Rational>, StepError> {
-        match self.poly.degree() {
-            Some(1) => {
-                let (a, b) = (self.poly.coeff(1), self.poly.coeff(0));
-                let root = b.negated().and_then(|b| b.over(a)).ok_or(StepError::Overflow)?;
-                Ok(vec![root])
-            }
-            Some(2) => {
-                let (a, b, c) = (self.poly.coeff(2), self.poly.coeff(1), self.poly.coeff(0));
-                let discriminant = b
-                    .times(b)
-                    .and_then(|b2| a.times(c).and_then(|ac| ac.times(Rational::from_int(4))).and_then(|ac4| b2.minus(ac4)))
-                    .ok_or(StepError::Overflow)?;
-                let root = discriminant.exact_sqrt().ok_or(StepError::NoRationalRoots)?;
-                let two_a = a.times(Rational::from_int(2)).ok_or(StepError::Overflow)?;
-                let negative_b = b.negated().ok_or(StepError::Overflow)?;
-                let one = negative_b.plus(root).and_then(|v| v.over(two_a)).ok_or(StepError::Overflow)?;
-                if root.is_zero() {
-                    return Ok(vec![one]);
+    fn variable() -> Self {
+        RationalFunction {
+            numerator: Polynomial::variable(),
+            denominator: Polynomial::constant(Rational::ONE),
+            exclusions: Vec::new(),
+        }
+    }
+
+    fn from_expr(e: &Expr) -> Result<Self, CanonError> {
+        Ok(match e {
+            Expr::Number(v) => Self::constant(*v),
+            Expr::X => Self::variable(),
+            Expr::Neg(v) => {
+                let inner = Self::from_expr(v)?;
+                RationalFunction {
+                    numerator: inner.numerator.neg()?,
+                    denominator: inner.denominator,
+                    exclusions: inner.exclusions,
                 }
-                let two = negative_b.minus(root).and_then(|v| v.over(two_a)).ok_or(StepError::Overflow)?;
-                Ok(vec![one, two])
             }
-            _ => Err(StepError::NotLinearOrQuadratic),
+            Expr::Add(a, b) => Self::from_expr(a)?.add(&Self::from_expr(b)?, false)?,
+            Expr::Sub(a, b) => Self::from_expr(a)?.add(&Self::from_expr(b)?, true)?,
+            Expr::Mul(a, b) => Self::from_expr(a)?.mul(&Self::from_expr(b)?)?,
+            Expr::Div(a, b) => Self::from_expr(a)?.div(&Self::from_expr(b)?)?,
+            Expr::Pow(base, by) => Self::from_expr(base)?.pow(*by)?,
+        })
+    }
+
+    fn add(&self, o: &Self, subtract: bool) -> Result<Self, CanonError> {
+        let exclusions = join_exclusions(self, o)?;
+        let left = self.numerator.mul(&o.denominator)?;
+        let right = o.numerator.mul(&self.denominator)?;
+        let numerator = if subtract { left.sub(&right)? } else { left.add(&right)? };
+        Ok(RationalFunction {
+            numerator,
+            denominator: self.denominator.mul(&o.denominator)?,
+            exclusions,
+        })
+    }
+
+    fn mul(&self, o: &Self) -> Result<Self, CanonError> {
+        Ok(RationalFunction {
+            numerator: self.numerator.mul(&o.numerator)?,
+            denominator: self.denominator.mul(&o.denominator)?,
+            exclusions: join_exclusions(self, o)?,
+        })
+    }
+
+    fn div(&self, o: &Self) -> Result<Self, CanonError> {
+        let mut exclusions = join_exclusions(self, o)?;
+        add_exclusion(&mut exclusions, &o.numerator)?;
+        Ok(RationalFunction {
+            numerator: self.numerator.mul(&o.denominator)?,
+            denominator: self.denominator.mul(&o.numerator)?,
+            exclusions,
+        })
+    }
+
+    fn pow(&self, by: i32) -> Result<Self, CanonError> {
+        if by.unsigned_abs() > MAX_POWER {
+            return Err(CanonError::PowerTooLarge);
         }
+        let mut base = self.clone();
+        if by == 0 {
+            // 0^0 is not universally defined; require a nonzero base.
+            add_exclusion(&mut base.exclusions, &base.numerator)?;
+        }
+        let mut exponent = by;
+        if exponent < 0 {
+            add_exclusion(&mut base.exclusions, &base.numerator)?;
+            std::mem::swap(&mut base.numerator, &mut base.denominator);
+            exponent = -exponent;
+        }
+        let mut result = RationalFunction {
+            numerator: Polynomial::constant(Rational::ONE),
+            denominator: Polynomial::constant(Rational::ONE),
+            exclusions: base.exclusions.clone(),
+        };
+        for _ in 0..exponent {
+            result.numerator = result.numerator.mul(&base.numerator)?;
+            result.denominator = result.denominator.mul(&base.denominator)?;
+        }
+        Ok(result)
     }
 }
 
-fn same_solutions(a: &[Rational], b: &[Rational]) -> bool {
-    a.len() == b.len() && a.iter().all(|x| b.contains(x))
+/// The real solution set of one equation: either exactly the roots of
+/// `roots`, or every real except the roots of `roots`.
+#[derive(Clone, Debug)]
+struct Solutions {
+    everything: bool,
+    roots: Polynomial,
+}
+
+/// The union of several disjuncts. A union of "every real except E" sets keeps
+/// only points excluded by all of them.
+#[derive(Clone, Debug)]
+struct SolutionList {
+    everything: bool,
+    excluded: Polynomial,
+    roots: Polynomial,
+}
+
+/// Splits on a top-level `or`, as in `x = 2 or x = -2`. The word must stand
+/// alone, so `sqrt` and `error` are not separators.
+fn split_disjunction(input: &str) -> Result<Vec<&str>, StepError> {
+    let bytes = input.as_bytes();
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'o' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'r' => {
+                let left = i == 0 || !(bytes[i - 1] as char).is_ascii_alphanumeric();
+                let right = i + 2 >= bytes.len() || !(bytes[i + 2] as char).is_ascii_alphanumeric();
+                if left && right {
+                    pieces.push(&input[start..i]);
+                    i += 2;
+                    start = i;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    pieces.push(&input[start..]);
+    if pieces.len() > MAX_DISJUNCTS {
+        return Err(StepError::ListTooLong);
+    }
+    Ok(pieces)
+}
+
+/// Solves one written equation exactly: the real roots of `left - right`,
+/// minus every point where a written division is undefined.
+fn solve_equation(input: &str) -> Result<Solutions, StepError> {
+    let mut equals = None;
+    let mut depth = 0i32;
+    for (i, c) in input.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '=' if depth == 0 => {
+                if equals.is_some() {
+                    return Err(StepError::ManyEquals);
+                }
+                equals = Some(i);
+            }
+            _ => {}
+        }
+    }
+    let at = equals.ok_or(StepError::NoEquals)?;
+    let left = input[..at].trim();
+    let right = input[at + 1..].trim();
+    if left.is_empty() || right.is_empty() {
+        return Err(StepError::EmptySide);
+    }
+    let left = parse(left).map_err(StepError::Parse)?;
+    let right = parse(right).map_err(StepError::Parse)?;
+    let delta = RationalFunction::from_expr(&left)
+        .map_err(StepError::Canon)?
+        .add(&RationalFunction::from_expr(&right).map_err(StepError::Canon)?, true)
+        .map_err(StepError::Canon)?;
+    let mut undefined_at = Polynomial::constant(Rational::ONE);
+    for poly in &delta.exclusions {
+        undefined_at = undefined_at.mul(poly).map_err(StepError::Canon)?;
+    }
+    let undefined_at = undefined_at.squarefree().map_err(StepError::Canon)?;
+    if delta.numerator.is_zero() {
+        return Ok(Solutions { everything: true, roots: undefined_at });
+    }
+    // Drop every root at which a written division is undefined.
+    let candidates = delta.numerator.squarefree().map_err(StepError::Canon)?;
+    let shared = candidates.gcd_poly(&undefined_at).map_err(StepError::Canon)?;
+    let roots = candidates.div_exact(&shared).map_err(StepError::Canon)?;
+    Ok(Solutions { everything: false, roots })
+}
+
+fn add_finite(list: &mut SolutionList, roots: &Polynomial) -> Result<(), StepError> {
+    if !list.everything {
+        list.roots = list.roots.mul(roots).map_err(StepError::Canon)?.squarefree().map_err(StepError::Canon)?;
+        return Ok(());
+    }
+    // A finite set only removes excluded points that it actually contains.
+    let shared = list.excluded.gcd_poly(roots).map_err(StepError::Canon)?;
+    list.excluded = list.excluded.div_exact(&shared).map_err(StepError::Canon)?.squarefree().map_err(StepError::Canon)?;
+    Ok(())
+}
+
+fn add_everything(list: &mut SolutionList, excluded: &Polynomial) -> Result<(), StepError> {
+    if !list.everything {
+        // The union covers every x, so the finite roots stop being exclusions.
+        let shared = excluded.gcd_poly(&list.roots).map_err(StepError::Canon)?;
+        list.excluded = excluded.div_exact(&shared).map_err(StepError::Canon)?.squarefree().map_err(StepError::Canon)?;
+        list.everything = true;
+        return Ok(());
+    }
+    // R\E1 adds R\E2, so only points excluded by both stay excluded.
+    list.excluded = list.excluded.gcd_poly(excluded).map_err(StepError::Canon)?.squarefree().map_err(StepError::Canon)?;
+    Ok(())
+}
+
+fn solve_list(input: &str) -> Result<SolutionList, StepError> {
+    let mut list = SolutionList {
+        everything: false,
+        excluded: Polynomial::constant(Rational::ZERO),
+        roots: Polynomial::constant(Rational::ONE),
+    };
+    for piece in split_disjunction(input)? {
+        let solved = solve_equation(piece)?;
+        if solved.everything {
+            add_everything(&mut list, &solved.roots)?;
+        } else {
+            add_finite(&mut list, &solved.roots)?;
+        }
+    }
+    Ok(list)
+}
+
+fn same_real_roots(a: &Polynomial, b: &Polynomial) -> Result<bool, StepError> {
+    let shared = a.gcd_poly(b).map_err(StepError::Canon)?;
+    let a_only = a.div_exact(&shared).map_err(StepError::Canon)?;
+    let b_only = b.div_exact(&shared).map_err(StepError::Canon)?;
+    Ok(a_only.real_roots().map_err(StepError::Canon)? == 0
+        && b_only.real_roots().map_err(StepError::Canon)? == 0)
+}
+
+fn same_solution_lists(a: &SolutionList, b: &SolutionList) -> Result<bool, StepError> {
+    if a.everything != b.everything {
+        return Ok(false);
+    }
+    let (a_poly, b_poly) = if a.everything {
+        (&a.excluded, &b.excluded)
+    } else {
+        (&a.roots, &b.roots)
+    };
+    same_real_roots(a_poly, b_poly)
+}
+
+fn contains(list: &SolutionList, value: Rational) -> Option<bool> {
+    if list.everything {
+        Some(!list.excluded.evaluate(value)?.is_zero())
+    } else {
+        Some(list.roots.evaluate(value)?.is_zero())
+    }
+}
+
+fn positive_divisors(value: i128) -> Result<Vec<i128>, CanonError> {
+    let magnitude = value.unsigned_abs();
+    if magnitude == 0 {
+        return Ok(Vec::new());
+    }
+    // A capped scan, not an approximation: beyond the cap the caller abstains.
+    if magnitude >= (1u128 << 32) {
+        return Err(CanonError::RootSearchLimit);
+    }
+    let mut divisors = Vec::new();
+    let mut divisor = 1u128;
+    while divisor * divisor <= magnitude {
+        if magnitude.is_multiple_of(divisor) {
+            divisors.push(divisor as i128);
+            let quotient = magnitude / divisor;
+            if quotient != divisor {
+                divisors.push(quotient as i128);
+            }
+        }
+        divisor += 1;
+    }
+    Ok(divisors)
+}
+
+/// Every rational root of a polynomial by the rational-root theorem: `u/v`
+/// with `u` dividing the constant coefficient and `v` the leading one.
+fn rational_roots(poly: &Polynomial) -> Result<Vec<Rational>, CanonError> {
+    // Linear and quadratic roots are exact by formula, so large coefficients
+    // never reach the capped divisor scan below.
+    match poly.degree() {
+        None | Some(0) => return Ok(Vec::new()),
+        Some(1) => {
+            let (a, b) = (poly.coeff(1), poly.coeff(0));
+            let root = b.negated().and_then(|b| b.over(a)).ok_or(CanonError::Overflow)?;
+            return Ok(vec![root]);
+        }
+        Some(2) => {
+            let (a, b, c) = (poly.coeff(2), poly.coeff(1), poly.coeff(0));
+            let discriminant = b
+                .times(b)
+                .and_then(|b2| a.times(c).and_then(|ac| ac.times(Rational::from_int(4))).and_then(|ac4| b2.minus(ac4)))
+                .ok_or(CanonError::Overflow)?;
+            let Some(root) = discriminant.exact_sqrt() else {
+                return Ok(Vec::new());
+            };
+            let two_a = a.times(Rational::from_int(2)).ok_or(CanonError::Overflow)?;
+            let negative_b = b.negated().ok_or(CanonError::Overflow)?;
+            let one = negative_b.plus(root).and_then(|v| v.over(two_a)).ok_or(CanonError::Overflow)?;
+            if root.is_zero() {
+                return Ok(vec![one]);
+            }
+            let two = negative_b.minus(root).and_then(|v| v.over(two_a)).ok_or(CanonError::Overflow)?;
+            return Ok(vec![one, two]);
+        }
+        _ => {}
+    }
+    let mut poly = poly.scaled()?;
+    let mut roots = Vec::new();
+    let x = Polynomial::variable();
+    while poly.degree().unwrap_or(0) >= 1 && poly.coeff(0).is_zero() {
+        roots.push(Rational::ZERO);
+        poly = poly.div_exact(&x)?;
+    }
+    if poly.degree().unwrap_or(0) < 1 {
+        return Ok(roots);
+    }
+    let numerators = positive_divisors(poly.coeff(0).numer())?;
+    let denominators = positive_divisors(poly.leading().numer())?;
+    if numerators.len().checked_mul(denominators.len()).ok_or(CanonError::Overflow)? > MAX_ROOT_CANDIDATES {
+        return Err(CanonError::RootSearchLimit);
+    }
+    for numerator in numerators {
+        for denominator in &denominators {
+            for sign in [1i128, -1] {
+                let Some(candidate) = Rational::new(sign * numerator, *denominator) else { continue };
+                if poly.evaluate(candidate).is_some_and(|value| value.is_zero()) {
+                    roots.push(candidate);
+                }
+            }
+        }
+    }
+    Ok(roots)
+}
+
+/// A rational value where the two solution sets disagree, when one is found.
+/// The sets are already known to differ, so this only supplies evidence.
+fn rational_witness(a: &SolutionList, b: &SolutionList) -> Option<Rational> {
+    let mut candidates = Vec::new();
+    let a_poly = if a.everything { &a.excluded } else { &a.roots };
+    let b_poly = if b.everything { &b.excluded } else { &b.roots };
+    if let Ok(roots) = rational_roots(a_poly) {
+        candidates.extend(roots);
+    }
+    if let Ok(roots) = rational_roots(b_poly) {
+        candidates.extend(roots);
+    }
+    // A set that is everything (or empty) has no roots to offer; probe small
+    // exact values instead.
+    for n in 0..=8i128 {
+        for d in [1i128, 2, 3] {
+            if let Some(value) = Rational::new(n, d) {
+                candidates.push(value);
+            }
+            if n != 0 {
+                if let Some(value) = Rational::new(-n, d) {
+                    candidates.push(value);
+                }
+            }
+        }
+    }
+    for candidate in candidates {
+        if let (Some(in_a), Some(in_b)) = (contains(a, candidate), contains(b, candidate)) {
+            if in_a != in_b {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// The result of checking one written line against the previous line.
@@ -381,6 +951,8 @@ pub enum StepError {
     NoContext,
     /// The reader could not produce a confident, well-formed transcript.
     Unreadable,
+    /// More disjuncts than the list limit allows.
+    ListTooLong,
 }
 
 /// Checks whether `current` has the same exact solution set as `previous`.
@@ -394,20 +966,15 @@ pub fn check_step(previous: &str, current: &str) -> Step {
 }
 
 fn check(previous: &str, current: &str) -> Result<Step, StepError> {
-    let previous = Equation::parse(previous)?;
-    let current = Equation::parse(current)?;
-    let (a, b) = (previous.solutions()?, current.solutions()?);
-    if same_solutions(&a, &b) {
+    let a = solve_list(previous)?;
+    let b = solve_list(current)?;
+    if same_solution_lists(&a, &b)? {
         return Ok(Step::Right);
     }
-    // Prefer a root the previous line has and the current one lost; if the
-    // step added a root instead, that root is the distinguishing value.
-    let counterexample = a
-        .iter()
-        .find(|x| !b.contains(x))
-        .or_else(|| b.iter().find(|x| !a.contains(x)))
-        .ok_or(StepError::NoCounterexample)?;
-    Ok(Step::Wrong { counterexample: *counterexample })
+    match rational_witness(&a, &b) {
+        Some(counterexample) => Ok(Step::Wrong { counterexample }),
+        None => Err(StepError::NoCounterexample),
+    }
 }
 
 /// Why an expression was not accepted. Every case is a refusal, never a guess.
@@ -888,15 +1455,56 @@ mod tests {
 
     #[test]
     fn unsupported_steps_stay_unsupported() {
-        assert_eq!(check_step("x^3=8", "x=2"), Step::Unsupported(StepError::NotLinearOrQuadratic));
-        assert_eq!(check_step("x^2=2", "x=1.414"), Step::Unsupported(StepError::NoRationalRoots));
-        assert_eq!(check_step("x^2+1=0", "x=1"), Step::Unsupported(StepError::NoRationalRoots));
+        assert_eq!(check_step("x^3=8", "x=2"), Step::Right);
+        assert_eq!(
+            check_step("x^2=2", "x=1.414"),
+            Step::Wrong { counterexample: Rational::new(707, 500).unwrap() }
+        );
+        assert_eq!(check_step("x^2+1=0", "x=1"), Step::Wrong { counterexample: Rational::from_int(1) });
+        assert_eq!(check_step("1/x=2", "x=1/2"), Step::Right);
+        assert_eq!(check_step("0=0", "0=0"), Step::Right);
         assert_eq!(check_step("2x+3", "2x=4"), Step::Unsupported(StepError::NoEquals));
         assert_eq!(check_step("x==3", "x=3"), Step::Unsupported(StepError::ManyEquals));
         assert_eq!(check_step("x=", "x=3"), Step::Unsupported(StepError::EmptySide));
         assert_eq!(check_step("x+y=3", "x=3"), Step::Unsupported(StepError::Parse(ParseError::MultipleVariables)));
-        assert_eq!(check_step("1/x=2", "x=1/2"), Step::Unsupported(StepError::Canon(CanonError::DivisorHasVariable)));
-        assert_eq!(check_step("0=0", "0=0"), Step::Unsupported(StepError::NotLinearOrQuadratic));
+        assert_eq!(check_step("x^0.5=2", "x=2"), Step::Unsupported(StepError::Parse(ParseError::NonIntegerPower)));
+        assert_eq!(check_step("x^17=0", "x=0"), Step::Unsupported(StepError::Canon(CanonError::DegreeTooLarge)));
+    }
+
+    #[test]
+    fn cubic_and_real_only_solution_sets_compare_exactly() {
+        assert_eq!(check_step("(x-1)(x-2)(x-3)=0", "x^3-6x^2+11x-6=0"), Step::Right);
+        assert_eq!(check_step("x^3=8", "x=2"), Step::Right);
+        assert_eq!(check_step("x^2+1=0", "x^2+2=0"), Step::Right);
+    }
+
+    #[test]
+    fn repeated_roots_and_unions_compare_exactly() {
+        assert_eq!(check_step("x=2 or x=3", "(x-2)(x-3)=0"), Step::Right);
+        assert_eq!(
+            check_step("x=2 or x=3", "x=2"),
+            Step::Wrong { counterexample: Rational::from_int(3) }
+        );
+        assert_eq!(check_step("(x-2)^2 * (x-3)=0", "(x-2)(x-3)=0"), Step::Right);
+    }
+
+    #[test]
+    fn written_domains_survive_cancellation() {
+        assert_eq!(check_step("x/x=1", "1=1"), Step::Wrong { counterexample: Rational::ZERO });
+        assert_eq!(check_step("1/(1/x)=x", "x=x"), Step::Wrong { counterexample: Rational::ZERO });
+        assert_eq!(
+            check_step("(x^2-1)/(x-1)=2", "x=1"),
+            Step::Wrong { counterexample: Rational::from_int(1) }
+        );
+    }
+
+    #[test]
+    fn no_rational_witness_stays_grey_and_large_linears_are_exact() {
+        assert_eq!(check_step("x^2=2", "x^2=3"), Step::Unsupported(StepError::NoCounterexample));
+        assert_eq!(
+            check_step("x=4294967296", "x=4294967297"),
+            Step::Wrong { counterexample: Rational::from_int(4294967296) }
+        );
     }
 
     #[test]
