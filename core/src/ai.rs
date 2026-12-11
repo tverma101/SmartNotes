@@ -88,7 +88,7 @@ impl App {
         }
         self.note_under(
             c,
-            "Only when you tap Explain on a proven-wrong step does SmartNotes send that step to this address. Reading and checking stay offline, and the reply never changes a mark.",
+            "On a proven-wrong step, tap Send on the consent card to request an explanation. Reading and checking stay offline, and the reply never changes a mark.",
         );
         if self.explainer.key_from_environment {
             self.note_under(
@@ -96,17 +96,12 @@ impl App {
                 "A key from the environment is used for the address above as-is. Saving or removing here never saves or removes that key.",
             );
         }
-        let soon = |name: &str, sub: &str| line(name, sub, End::Soon);
         self.group(
             c,
             "Coming later",
-            vec![
-                soon("Read your handwriting", "So your own questions can be checked"),
-                soon("Check each line", "Marks appear as you finish a line"),
-                soon("Search handwriting", "Find a word you wrote by hand"),
-            ],
+            vec![line("Search handwriting", "Find a word you wrote by hand", End::Soon)],
         );
-        self.note_under(c, "Reading and checking will happen on this tablet. A line the app isn't sure about stays grey.");
+        self.note_under(c, "A line the checker can't decide stays grey.");
     }
 
     /// What checking looks like, with the marks as they're set.
@@ -119,7 +114,7 @@ impl App {
         l.card(r, 20.0);
         let t = &mut self.scene.text;
         l.text(t, Face::SemiBold, 24.0, r.x + 24.0, r.y + 46.0, TEXT, "Checks your math as you write");
-        l.text(t, Face::Regular, 16.0, r.x + 24.0, r.y + 72.0, SOFT, "For now this only works in the sample note.");
+        l.text(t, Face::Regular, 16.0, r.x + 24.0, r.y + 72.0, SOFT, "Box your work and use a compatible offline reader.");
 
         // A strip of page with a question or two on it.
         let page = rect(r.x + EDGE, r.y + 94.0, r.w - 2.0 * EDGE, 186.0);

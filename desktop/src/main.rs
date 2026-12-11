@@ -250,6 +250,9 @@ fn main() {
     let (reader, reader_note) = reader::Reader::from_env(proxy.clone());
     let explainer = explainer::start(proxy.clone());
     let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    if reader.is_some() {
+        app.reader_available();
+    }
     app.set_reader_note(reader_note);
     app.apply_explainer_settings(explainer::load_settings(&dir));
     app.can = Can { pdfs: true, export: true, ..Can::default() };

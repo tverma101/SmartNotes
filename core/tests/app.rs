@@ -6112,6 +6112,42 @@ fn a_late_live_read_cannot_mark_revised_ink() {
 }
 
 #[test]
+fn a_saved_question_is_checked_after_opening_with_a_reader() {
+    use smartnotes::reader::Read;
+    let dir = folder("reader-reopen");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut note = live_note();
+    note.questions[0].formatted = true;
+    smartnotes::store::save_note(&dir, &note).unwrap();
+
+    let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    let index = app.notes.iter().position(|n| n.id == note.id).expect("the saved worksheet");
+    app.reader_available();
+    app.open(index);
+    app.frame(0.4);
+    assert!(app.take_reader_batch().is_none(), "opening waits for the reader pause");
+    app.frame(1.0);
+    let first = app.take_reader_batch().expect("saved ink is queued without an edit");
+    assert_eq!(first.lines.len(), 2);
+    let reads = vec![Read::sure("x=5"), Read::sure("x=6")];
+    assert!(app.finish_reader_batch(first.id, reads.clone()));
+    assert_eq!(app.live_mark(0, 1), Some(LiveMark::Cross));
+    assert!(app.note().unwrap().questions[0].formatted);
+
+    app.go_home();
+    app.open(index);
+    assert!(!app.finish_reader_batch(first.id, reads.clone()), "a previous open cannot supply a new verdict");
+    app.frame(2.0);
+    let reopened = app.take_reader_batch().expect("reopened ink is checked again");
+    assert!(app.finish_reader_batch(reopened.id, reads));
+    app.frame(4.0);
+    assert_eq!(app.live_mark(0, 1), Some(LiveMark::Cross));
+    assert_eq!(app.wake(), None);
+    assert!(app.take_reader_batch().is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn live_reader_batch_waits_for_pause_and_drops_stale_replies() {
     use smartnotes::reader::Read;
     let mut d = live_desk();

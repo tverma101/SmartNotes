@@ -1251,6 +1251,9 @@ impl App {
         self.screen = Screen::Note(i);
         let n = &self.notes[i];
         self.solved = n.alive().filter(|&q| n.solved(q)).map(|q| (q, -10.0)).collect();
+        if self.reader_seen {
+            self.read.reopen(n, self.now);
+        }
         self.camera = self.rest();
     }
 
@@ -1523,8 +1526,8 @@ impl App {
     /// Drops waiting reader work. A batch already out keeps its id until its
     /// reply lands, so only one batch is ever outstanding; the reply finds
     /// its job gone and is dropped. On an edit the dropped jobs' lines
-    /// become eligible again, since the scheduler already marked them seen;
-    /// on navigation they stay seen, so leaving never re-reads a note.
+    /// become eligible again, since the scheduler already marked them seen.
+    /// On navigation the next open schedules a fresh check.
     fn invalidate_reader(&mut self, retry: bool) {
         for job in self.reader_queue.drain(..) {
             if retry {
@@ -1545,6 +1548,12 @@ impl App {
             self.reader_note = note;
             self.dirty = true;
         }
+    }
+
+    /// The shell has a handwriting worker. Report it before opening notes
+    /// so saved ink gets checked without waiting for another stroke.
+    pub fn reader_available(&mut self) {
+        self.reader_seen = true;
     }
 
     /// Takes one settled question for a caller that answers with exact-format
