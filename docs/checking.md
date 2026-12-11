@@ -665,7 +665,10 @@ verdict.
 A transcript is either already in checker notation (`Exact`) or in the
 bounded recognized notation `Latex`, which `core` translates once for every
 shell. Translation preserves grouping and signs: `2^{x+1}` becomes
-`2^(x+1)` and is never read as `2^x+1`; `\frac{a}{b}` becomes `(a)/(b)`;
+`2^(x+1)` and is never read as `2^x+1`; an unbraced exponent binds one
+written token, so `2^3` and `2^x` stay exact while `2^12`, `2^1 2` and
+`12^34` are refused rather than read as a longer exponent; `\frac{a}{b}`
+becomes `(a)/(b)`;
 `\sqrt{a}` becomes `sqrt(a)`; `\cdot` and `\times` become `*`, `\div`
 becomes `/`, `\le`/`\leq` and `\ge`/`\geq` become `<=`/`>=`, `\ne`/`\neq`
 become `≠` (recognized but not judgeable, so grey), `\pi` becomes `pi`, and

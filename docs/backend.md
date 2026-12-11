@@ -39,6 +39,7 @@ Opt in with these environment variables:
   reader's text as already in checker notation; `latex` declares recognized
   math notation whose spacing between digits is only formatting and whose
   braced exponents, explicit `\frac{...}{...}` and `\sqrt{...}` arguments,
+  one-token unbraced exponents (a following digit refuses the line),
   `\cdot`/`\times`, `\div`, `\le`/`\leq`, `\ge`/`\geq`, `\ne`/`\neq`, `\pi`
   and `\left`/`\right` brackets are translated exactly. An unknown command,
   a stray or unbalanced brace, or a command without an explicit argument

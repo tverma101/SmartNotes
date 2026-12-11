@@ -62,14 +62,22 @@ fn scan(chars: &[char], mut at: usize) -> Option<(String, usize)> {
                     out.push_str(&exponent);
                     out.push(')');
                     at = next;
-                } else if chars.get(at + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == 'π') {
-                    // One written atom stays one written atom; a command after
-                    // `^` would bind differently, so it is refused below.
-                    out.push('^');
-                    out.push(chars[at + 1]);
-                    at += 2;
                 } else {
-                    return None;
+                    let &exponent = chars.get(at + 1)?;
+                    if !(exponent.is_ascii_alphanumeric() || exponent == 'π') {
+                        // A command after `^` would bind differently; refuse it.
+                        return None;
+                    }
+                    // `^` binds one written token. `2^12` is two tokens under
+                    // the declared notation and a twelve exponent under the
+                    // checker grammar; digit-gap joining can create the same
+                    // shape from `2^1 2`. Refuse rather than choose either.
+                    if exponent.is_ascii_digit() && chars.get(at + 2).is_some_and(char::is_ascii_digit) {
+                        return None;
+                    }
+                    out.push('^');
+                    out.push(exponent);
+                    at += 2;
                 }
             }
             '{' => return None,
@@ -225,6 +233,20 @@ mod tests {
         assert_eq!(line("x^{-2}=4").as_deref(), Some("x^(-2)=4"));
         assert_ne!(line("2^{x+1}"), line("2^x+1"), "the two boundaries must not collapse");
         assert_eq!(line("2^{x+1}"), Some("2^(x+1)".to_string()));
+    }
+
+    #[test]
+    fn an_unbraced_exponent_never_absorbs_following_digits() {
+        // LaTeX binds one written token to `^`. Reading `2^12` as exponent
+        // twelve would change what the reader wrote, so the line abstains
+        // instead of guessing. The digit-gap join can produce the same shape.
+        for text in ["2^12=4", "2^12=4096", "2^1 2=4", "12^34=1", "2^123"] {
+            assert_eq!(line(text), None, "{text}");
+        }
+        // One written token is still exact and stays translated.
+        for text in ["2^3=8", "x^2+1", "2^x=8", "x^{-2}=4"] {
+            assert_ne!(line(text), None, "{text}");
+        }
     }
 
     #[test]
