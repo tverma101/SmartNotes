@@ -19,7 +19,11 @@ enum Claim {
 /// `=` or `≈`, no variable, and no inequality or comparison ladder.
 pub fn is_relation(input: &str) -> bool {
     let s = input.trim();
-    if s.is_empty() || s.contains('x') || s.chars().any(|c| matches!(c, '<' | '>' | '≠' | '≤' | '≥')) {
+    if s.is_empty()
+        || s.contains('x')
+        || s.contains("!=")
+        || s.chars().any(|c| matches!(c, '<' | '>' | '≠' | '≤' | '≥'))
+    {
         return false;
     }
     let Some((sides, ops)) = split_relations(s) else { return false };
