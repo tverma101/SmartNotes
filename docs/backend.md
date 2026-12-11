@@ -53,6 +53,33 @@ confident transcript reaches the exact checker in `core`. SmartNotes makes
 no network requests for this feature, but it does not sandbox the child.
 Use only a trusted program that runs entirely offline.
 
+## Desktop PDF files (experimental)
+
+On macOS and Linux the desktop shell can open a local PDF and save an
+annotated worksheet as a PDF. Page rendering is local: it uses Poppler's
+`pdfinfo` and `pdftoppm`, which must be on `PATH`. Linux CI installs
+`poppler-utils`; macOS users can install Poppler with their package manager.
+Linux also needs a running `xdg-desktop-portal` backend for the native file
+dialog.
+There is no network request, and no PDF is copied into the notes folder
+beyond the rendered page images. Windows PDF open is not supported or
+tested.
+
+Opening a PDF from the library creates a worksheet; opening it from an
+existing note appends the rendered pages. Pages are rendered at the shared
+1504 x 2000 page size, in source order, before core applies them. A
+cancelled picker, unreadable or protected PDF, partial render, failed copy
+or source over 1,000 pages leaves the note unchanged and reports why.
+`Save as PDF` uses the native save dialog and copies the shared exporter's
+PDF. Share, print and save-page-as-picture remain Android-only and are not
+shown on desktop.
+
+The headless desktop tests generate a two-page PDF with the shared exporter
+and drive rendering, import, undo, save, reopen and atomic copy without a
+window. They do not open the native dialogs; a desktop run is still needed
+to check dialog presentation on a target. CI builds and runs the headless
+path with Poppler installed.
+
 The ignored desktop smoke test drives generated ink through a configured
 reader. Run it with your own local reader selected, for example:
 

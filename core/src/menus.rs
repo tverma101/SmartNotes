@@ -302,7 +302,7 @@ impl App {
                     row(FOLDER, "Move to folder", Hit::MoveNote(i)),
                     row(LOCK, if n.locked { "Unlock" } else { "Lock" }, Hit::LockNote(i)),
                 ];
-                if self.can.export {
+                if self.can.export || self.can.share || self.can.shot || self.can.print {
                     v.push(row(SHARE, "Share and save", Hit::Menu(Menu::Share)));
                 }
                 v.push(Row { on: kit.finger, ..row(HAND, "Draw with finger", Hit::Finger) });
@@ -315,12 +315,19 @@ impl App {
                 self.rows(v, self.w, under);
             }
             Menu::Share => {
-                let v = vec![
-                    row(SHARE, "Share PDF", Hit::Share),
-                    row(EXPORT, "Save as PDF", Hit::Export),
-                    row(PICTURE, "Save page as picture", Hit::SavePicture),
-                    row(PRINT, "Print", Hit::Print),
-                ];
+                let mut v = Vec::new();
+                if self.can.share {
+                    v.push(row(SHARE, "Share PDF", Hit::Share));
+                }
+                if self.can.export {
+                    v.push(row(EXPORT, "Save as PDF", Hit::Export));
+                }
+                if self.can.shot {
+                    v.push(row(PICTURE, "Save page as picture", Hit::SavePicture));
+                }
+                if self.can.print {
+                    v.push(row(PRINT, "Print", Hit::Print));
+                }
                 self.rows(v, self.w, under);
             }
             Menu::Info(i) => self.draw_info(i),

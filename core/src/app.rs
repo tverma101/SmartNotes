@@ -441,7 +441,14 @@ pub struct Can {
     pub pictures: bool,
     pub pdfs: bool,
     pub audio: bool,
+    /// Can save the note as a PDF.
     pub export: bool,
+    /// Can share the generated PDF.
+    pub share: bool,
+    /// Can save one page as a picture.
+    pub shot: bool,
+    /// Can send the generated PDF to a printer.
+    pub print: bool,
     pub camera: bool,
     /// Knows whether the tablet is in dark mode.
     pub dark: bool,
@@ -449,6 +456,33 @@ pub struct Can {
     pub backup: bool,
     /// Can check that it's really them, with the tablet's own lock.
     pub owner: bool,
+}
+
+/// Why the shell could not stage a PDF. The shell reports the live error;
+/// what the writer is told stays here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdfProblem {
+    /// Poppler's `pdfinfo` or `pdftoppm` is not on the path.
+    Tools,
+    /// The source is missing, encrypted or damaged.
+    Unreadable,
+    /// The source reports no pages.
+    Empty,
+    /// A rendered page could not be kept.
+    Keep,
+}
+
+/// Why the shell could not save a generated PDF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveProblem {
+    /// The generated PDF is no longer there.
+    Gone,
+    /// The chosen destination is the source itself.
+    SameName,
+    /// The chosen folder does not exist.
+    NoFolder,
+    /// The copy could not be written.
+    Write,
 }
 
 /// A value on its way somewhere.
@@ -2371,6 +2405,19 @@ impl App {
         }
     }
 
+    /// The shell could not read a PDF. Remove its request and say why.
+    pub fn pdf_failed(&mut self, first: Id, problem: PdfProblem) {
+        let Some(at) = self.imports.iter().position(|i| i.first == first) else { return };
+        self.imports.remove(at);
+        self.discard(first, MAX_IMPORT_PAGES);
+        self.say(match problem {
+            PdfProblem::Tools => "This desktop needs Poppler's pdfinfo and pdftoppm to open PDFs.",
+            PdfProblem::Unreadable => "That PDF won't open. It may be protected or damaged.",
+            PdfProblem::Empty => "That PDF has no pages.",
+            PdfProblem::Keep => "Couldn't keep a rendered page.",
+        });
+    }
+
     /// The picker was cancelled. Nothing changes, and any staged pages go.
     pub fn pdf_cancelled(&mut self, first: Id) {
         let Some(at) = self.imports.iter().position(|i| i.first == first) else { return };
@@ -2793,6 +2840,26 @@ impl App {
     /// The short notice the app is showing, for tests and accessibility.
     pub fn shown_toast(&self) -> Option<&str> {
         self.toast.as_ref().map(|t| t.0.as_str())
+    }
+
+    /// The shell finished offering a saved PDF.
+    pub fn export_saved(&mut self) {
+        self.say("Saved");
+    }
+
+    /// The writer dismissed the save picker. The note and generated PDF stay.
+    pub fn export_cancelled(&mut self) {
+        self.say("Save cancelled");
+    }
+
+    /// The shell could not write the chosen PDF.
+    pub fn export_failed(&mut self, problem: SaveProblem) {
+        self.say(match problem {
+            SaveProblem::Gone => "That worksheet PDF is gone.",
+            SaveProblem::SameName => "Choose another file name.",
+            SaveProblem::NoFolder => "That folder isn't there.",
+            SaveProblem::Write => "Couldn't save that PDF.",
+        });
     }
 
     pub fn live_tip_answer(&self) -> Option<&str> {
