@@ -621,6 +621,8 @@ pub struct App {
     scanning: Option<Scan>,
     /// PDF requests the shell is fetching, bound to their destination.
     imports: Vec<Import>,
+    /// Each export gets its own file so overlapping saves cannot mix notes.
+    exports: u64,
     hits: Vec<(Area, Hit)>,
     pub(crate) now: f64,
     pub(crate) camera: Camera,
@@ -723,6 +725,7 @@ impl App {
             toast: None,
             scanning: None,
             imports: Vec::new(),
+            exports: 0,
             hits: Vec::new(),
             now: 0.0,
             camera: Camera { x: 0.0, y: 0.0, zoom: 1.0 },
@@ -2551,7 +2554,8 @@ impl App {
     fn export(&mut self, i: usize, how: Hit) {
         let Some(dir) = self.store.clone() else { return };
         self.save();
-        let path = dir.join("export.pdf");
+        self.exports = self.exports.wrapping_add(1);
+        let path = dir.join(format!("export-{}.pdf", self.exports));
         match crate::export::pdf(&self.notes[i], &self.scene.text, self.shelf.prefs.sums, &dir).and_then(|b| std::fs::write(&path, b)) {
             Ok(()) => {
                 let name = self.notes[i].name.clone();

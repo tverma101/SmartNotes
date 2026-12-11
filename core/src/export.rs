@@ -58,6 +58,68 @@ fn ink(out: &mut String, pts: &[Point], top: f32, c: Rgba) {
     }
 }
 
+/// Characters the PDF Symbol font carries, as its own single-byte encoding.
+fn symbol_code(ch: char) -> Option<u8> {
+    Some(match ch {
+        '√' => 0xd6,
+        '≤' => 0xa3,
+        '≥' => 0xb3,
+        '≠' => 0xb9,
+        '≈' => 0xbb,
+        '∞' => 0xa5,
+        '±' => 0xb1,
+        '−' => 0x2d,
+        'π' => 0x70,
+        'θ' => 0x71,
+        'α' => 0x61,
+        'β' => 0x62,
+        'χ' => 0x63,
+        'δ' => 0x64,
+        'ε' => 0x65,
+        'φ' => 0x66,
+        'γ' => 0x67,
+        'η' => 0x68,
+        'ι' => 0x69,
+        'κ' => 0x6b,
+        'λ' => 0x6c,
+        'μ' => 0x6d,
+        'ν' => 0x6e,
+        'ο' => 0x6f,
+        'ρ' => 0x72,
+        'σ' => 0x73,
+        'τ' => 0x74,
+        'υ' => 0x75,
+        'ω' => 0x77,
+        'ξ' => 0x78,
+        'ψ' => 0x79,
+        'ζ' => 0x7a,
+        '∑' => 0xe5,
+        '∫' => 0xf2,
+        '∂' => 0xb6,
+        '∇' => 0xd1,
+        '→' => 0xae,
+        '←' => 0xac,
+        '↔' => 0xab,
+        '⇒' => 0xde,
+        '⇔' => 0xdb,
+        '∈' => 0xce,
+        '∉' => 0xcf,
+        '⊂' => 0xcc,
+        '⊃' => 0xc9,
+        '∪' => 0xc8,
+        '∩' => 0xc7,
+        '∧' => 0xd9,
+        '∨' => 0xda,
+        '¬' => 0xd8,
+        '∀' => 0x22,
+        '∃' => 0x24,
+        '∅' => 0xc6,
+        '∠' => 0xd0,
+        '⊥' => 0x5e,
+        _ => return None,
+    })
+}
+
 fn words(out: &mut String, s: &str) {
     out.push('(');
     for ch in s.chars() {
@@ -77,6 +139,36 @@ fn words(out: &mut String, s: &str) {
         }
     }
     out.push(')');
+}
+
+fn symbols(out: &mut String, s: &str) {
+    out.push('(');
+    for ch in s.chars() {
+        let _ = write!(out, "\\{:03o}", ch as u32);
+    }
+    out.push(')');
+}
+
+/// Splits one line into Symbol-font and ordinary runs.
+fn segments(s: &str) -> Vec<(bool, String)> {
+    let mut out = Vec::new();
+    let mut run = String::new();
+    let mut symbol = false;
+    let mut started = false;
+    for ch in s.chars() {
+        let code = symbol_code(ch);
+        let here = code.is_some();
+        if started && here != symbol && !run.is_empty() {
+            out.push((symbol, std::mem::take(&mut run)));
+        }
+        symbol = here;
+        started = true;
+        run.push(code.map_or(ch, char::from));
+    }
+    if !run.is_empty() {
+        out.push((symbol, run));
+    }
+    out
 }
 
 fn rules(out: &mut String, t: Template, paper: Rgba) {
@@ -118,17 +210,19 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
     p.add("<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>", None);
     p.add("<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold/Encoding/WinAnsiEncoding>>", None);
     p.add(if dark(TINTS[n.tint as usize % TINTS.len()]) { "<</BM/Lighten/CA 0.4>>" } else { "<</BM/Multiply>>" }, None);
+    // F3 carries radical, comparison and Greek glyphs that WinAnsi lacks.
+    p.add("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", None);
 
     let mut images: Vec<(Id, usize)> = Vec::new();
-    let mut image = |p: &mut Pdf, id: Id| -> Option<usize> {
+    let mut image = |p: &mut Pdf, id: Id| -> io::Result<usize> {
         if let Some(i) = images.iter().find(|i| i.0 == id) {
-            return Some(i.1);
+            return Ok(i.1);
         }
-        let b = store::picture(dir, id)?;
+        let b = store::picture(dir, id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing picture {id}")))?;
         let flat: Vec<u8> = b.rgba.chunks(4).flat_map(|c| [0, 1, 2].map(|i| (c[i] as u32 * c[3] as u32 / 255 + 255 - c[3] as u32) as u8)).collect();
         let obj = p.add(&format!("/Type/XObject/Subtype/Image/Width {}/Height {}/ColorSpace/DeviceRGB/BitsPerComponent 8", b.w, b.h), Some(&flat));
         images.push((id, obj));
-        Some(obj)
+        Ok(obj)
     };
 
     let paper = TINTS[n.tint as usize % TINTS.len()];
@@ -138,14 +232,14 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
         let here = |b: &Rect| b.bottom() > top && b.y < top + PAGE_H;
         let mut out = format!("q {K:.5} 0 0 -{K:.5} 0 {:.3} cm 1 J 1 j\n", PAGE_H * K);
         let mut used = Vec::new();
-        let mut picture = |out: &mut String, p: &mut Pdf, id: Id, r: Rect| {
-            if let Some(obj) = image(p, id) {
-                let _ = writeln!(out, "q {:.2} 0 0 {:.2} {:.2} {:.2} cm /I{obj} Do Q", r.w, -r.h, r.x, r.y - top + r.h);
-                used.push(obj);
-            }
+        let mut picture = |out: &mut String, p: &mut Pdf, id: Id, r: Rect| -> io::Result<()> {
+            let obj = image(p, id)?;
+            let _ = writeln!(out, "q {:.2} 0 0 {:.2} {:.2} {:.2} cm /I{obj} Do Q", r.w, -r.h, r.x, r.y - top + r.h);
+            used.push(obj);
+            Ok(())
         };
         match page.back {
-            Some(id) => picture(&mut out, &mut p, id, page_rect(i)),
+            Some(id) => picture(&mut out, &mut p, id, page_rect(i))?,
             None => {
                 let _ = writeln!(out, "{} rg 0 0 {PAGE_W} {PAGE_H} re f", rgb_of(paper));
                 rules(&mut out, n.template, paper);
@@ -153,20 +247,8 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
         }
         for s in n.live_items().filter(|s| here(&s.bounds)) {
             if let Body::Picture(id) = s.body {
-                picture(&mut out, &mut p, id, s.bounds);
+                picture(&mut out, &mut p, id, s.bounds)?;
             }
-        }
-        for q in n.alive() {
-            let f = n.questions[q].frame;
-            // A printed page goes out as it was printed, with only your writing on it.
-            if !here(&f) || page.back.is_some() {
-                continue;
-            }
-            let y = f.y - top;
-            let _ = writeln!(out, "{0} RG {0} rg 2 w {1} {y} {2} {3} re S {1} {y} 54 40 re f", rgb_of(seen(INK, paper)), f.x, f.w, f.h);
-            let _ = write!(out, "{} rg BT /F2 20 Tf 1 0 0 -1 {} {} Tm ", rgb_of(paper), f.x + 20.0, y + 27.0);
-            words(&mut out, &n.number(q).to_string());
-            out.push_str(" Tj ET\n");
         }
         // Ink goes on top of everything else.
         let ink_last = |want: bool| n.live_items().filter(move |s| matches!(s.body, Body::Ink { .. }) == want);
@@ -176,9 +258,14 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
                     let font = if look.bold { "F2" } else { "F1" };
                     let c = seen(*color, paper);
                     let say = |out: &mut String, font: &str, x: f32, y: f32, c: Rgba, s: &str| {
-                        let _ = write!(out, "{} rg BT /{font} {:.2} Tf 1 0 0 -1 {x:.2} {y:.2} Tm ", rgb_of(c), size * 0.96);
-                        words(out, s);
-                        out.push_str(" Tj ET\n");
+                        let _ = write!(out, "{} rg BT 1 0 0 -1 {x:.2} {y:.2} Tm ", rgb_of(c));
+                        for (symbol, run) in segments(s) {
+                            let font = if symbol { "F3" } else { font };
+                            let _ = write!(out, "/{font} {:.2} Tf ", size * 0.96);
+                            if symbol { symbols(out, &run); } else { words(out, &run); }
+                            out.push_str(" Tj ");
+                        }
+                        out.push_str("ET\n");
                     };
                     let mut ticked = false;
                     for (k, r) in set::runs(text, t, *size, look, *ticks, s.bounds.w, sums).iter().enumerate() {
@@ -260,7 +347,7 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
         }
         pages.push(p.add(
             &format!(
-                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 {:.2}]/Contents {content} 0 R/Resources<</Font<</F1 3 0 R/F2 4 0 R>>/ExtGState<</M 5 0 R>>/XObject<<{x}>>>>>>",
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 {:.2}]/Contents {content} 0 R/Resources<</Font<</F1 3 0 R/F2 4 0 R/F3 6 0 R>>/ExtGState<</M 5 0 R>>/XObject<<{x}>>>>>>",
                 PAGE_H * K
             ),
             None,
@@ -278,4 +365,116 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
     let _ = write!(tail, "trailer\n<</Size {}/Root 1 0 R>>\nstartxref\n{at}\n%%EOF\n", p.offsets.len() + 1);
     p.bytes.extend(tail.bytes());
     Ok(p.bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::draw::{rect, Text};
+    use crate::model::{Body, Item, Nib, Page, Point, Question};
+    use crate::theme::INK;
+    use std::path::PathBuf;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("smartnotes-export-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The decompressed streams of a PDF, including text content and images.
+    fn streams(pdf: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(i) = pdf[at..].windows(7).position(|w| w == b"stream\n") {
+            let start = at + i + 7;
+            let Some(j) = pdf[start..].windows(9).position(|w| w == b"endstream") else { break };
+            if let Ok(bytes) = miniz_oxide::inflate::decompress_to_vec_zlib(&pdf[start..start + j]) {
+                out.push(bytes);
+            }
+            at = start + j + 9;
+        }
+        out
+    }
+
+    fn text(pdf: &[u8]) -> String {
+        streams(pdf).into_iter().filter_map(|b| String::from_utf8(b).ok()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn note_with(text: &str) -> Note {
+        let mut n = Note::blank(1, "export test", INK);
+        n.items.push(Item::new(
+            Body::Words { text: text.into(), size: 30.0, color: INK, look: Default::default(), ticks: 0 },
+            rect(60.0, 100.0, 400.0, 120.0),
+        ));
+        n
+    }
+
+    #[test]
+    fn math_symbols_use_the_pdf_symbol_font() {
+        let dir = folder("math");
+        let n = note_with("√x ≤ 2 ≥ 1 ≠ 3; 2² + π + θ");
+        let bytes = pdf(&n, &Text::default(), false, &dir).unwrap();
+        let content = text(&bytes);
+        for (what, code) in [("radical", "\\326"), ("less-or-equal", "\\243"), ("greater-or-equal", "\\263"), ("not-equal", "\\271"), ("superscript", "\\262")] {
+            assert!(content.contains(code), "{what} is missing from the content: {content}");
+        }
+        assert!(content.contains("/F3"), "symbol font is not selected: {content}");
+        assert!(!content.contains('?'), "a math glyph became a question mark: {content}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn page_backgrounds_keep_their_order() {
+        let dir = folder("background-order");
+        let sheet = |r: u8, g: u8, b: u8| crate::store::Bitmap { w: 150, h: 200, rgba: [r, g, b, 255].repeat(150 * 200) };
+        crate::store::save_picture(&dir, 1, &crate::store::on_page(&sheet(255, 0, 0))).unwrap();
+        crate::store::save_picture(&dir, 2, &crate::store::on_page(&sheet(0, 0, 255))).unwrap();
+        let mut n = Note::blank(3, "two pages", INK);
+        n.pages = vec![Page { back: Some(1), starred: false }, Page { back: Some(2), starred: false }];
+        let bytes = pdf(&n, &Text::default(), false, &dir).unwrap();
+        let content = text(&bytes);
+        assert_eq!(content.matches(" Do").count(), 2, "both background pages are drawn: {content}");
+        assert!(content.contains("q 1128.00 0 0 -1500.00 0.00 1500.00 cm /I"), "the page background is not page-aligned: {content}");
+        let ids: Vec<usize> = content.split("/I").skip(1).filter_map(|s| s.split(' ').next()?.parse().ok()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids[0] < ids[1], "page order is wrong: {ids:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pen_ink_stays_vector_in_the_export() {
+        let dir = folder("ink-vector");
+        let mut n = note_with("");
+        n.items.push(Item::ink(
+            vec![Point { x: 80.0, y: 240.0, r: 2.0 }, Point { x: 140.0, y: 260.0, r: 2.0 }, Point { x: 200.0, y: 250.0, r: 2.0 }],
+            Nib::Ball,
+            INK,
+        ));
+        let bytes = pdf(&n, &Text::default(), false, &dir).unwrap();
+        let content = text(&bytes);
+        assert!(content.contains(" c S"), "pen ink was not written as a vector path: {content}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_page_background_fails_the_export() {
+        let dir = folder("missing-back");
+        let mut n = Note::blank(2, "missing back", INK);
+        n.pages[0].back = Some(9999);
+        assert!(pdf(&n, &Text::default(), false, &dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn question_frames_are_not_drawn_in_the_default_pdf() {
+        let dir = folder("frames");
+        let mut n = note_with("answer");
+        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None });
+        let bytes = pdf(&n, &Text::default(), false, &dir).unwrap();
+        let content = text(&bytes);
+        assert!(!content.contains(" re S"), "a question frame reached the PDF: {content}");
+        assert!(!content.contains("(1.) Tj"), "a question number reached the PDF: {content}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
