@@ -4271,7 +4271,7 @@ impl App {
                         "the written terms give {claimed}, not {expected}"
                     ),
                     crate::math::IntegralEvidence::MethodDomain(at) => format!(
-                        "the written result is not defined at x = {}",
+                        "the two sides are not defined at the same points (x = {})",
                         number(*at)
                     ),
                     crate::math::IntegralEvidence::MethodBounds {
