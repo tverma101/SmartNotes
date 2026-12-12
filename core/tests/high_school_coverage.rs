@@ -361,13 +361,29 @@ fn cases() -> Vec<Case> {
             1,
             Grey,
         ),
-        // Trigonometry: values, bounded equations. Sum and difference
-        // identities are #148 and are recorded grey below.
+        // Trigonometry: values, bounded equations, and sum and difference
+        // identities written as one line (#148). Writing only the expansion
+        // under a bare `sin(x+y)` is not an identity claim, so it stays grey.
         one("Trigonometry", "sin(pi/6) = 1/2", Green),
         one("Trigonometry", "sin(pi/6) = 1/3", Red),
         one("Trigonometry", "sin(30°) = 1/2", Green),
         one("Trigonometry", "sin(30°) = 1/3", Red),
         twice("Trigonometry", "sin(x)^2 + cos(x)^2 = 1", Green),
+        one(
+            "Trigonometry",
+            "sin(x + y) = sin(x)cos(y) + cos(x)sin(y)",
+            Green,
+        ),
+        one(
+            "Trigonometry",
+            "sin(x - y) = sin(x)cos(y) + cos(x)sin(y)",
+            Red,
+        ),
+        one(
+            "Trigonometry",
+            "cos(x + y) = cos(x)cos(y) - sin(x)sin(y)",
+            Green,
+        ),
         two(
             "Trigonometry",
             "sin(x+y)",

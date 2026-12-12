@@ -36,8 +36,9 @@ How to read a row:
 - **Correct-but-partial solutions are red.** A step that is one true root
   of a quadratic, the positive root in a Pythagoras step, or one solution
   of a bounded trig equation is marked red because the checker compares
-  full solution sets and the set changed. Whether a proper subset of true
-  solutions should be grey (incomplete) instead is an owner decision:
+  full solution sets and the set changed. The owner has decided that a
+  nonempty proper subset of true solutions should be grey (incomplete), not
+  red. That change is
   [#210](https://github.com/tverma101/SmartNotes/issues/210).
 - **One typed-box bug fixed in the audit PR.** A lone unit claim such as
   `100 cm = 1 m` was proven by the derivation checker but never shown in a
@@ -204,14 +205,16 @@ student notation (`a_n = ...`) stay grey. **Next step:**
 
 ## Trigonometry
 
-**Summary:** partly covered. Special-angle values (radians and degrees)
-and bounded equations with complete solution sets are covered. Sum and
-difference identities stay grey; that lane is
-[#148](https://github.com/tverma101/SmartNotes/issues/148), worked on
-separately, and is not touched here. The incomplete-solution row is the
-partial-set caveat in [Notable findings](#notable-findings). **Next step:**
-[#148](https://github.com/tverma101/SmartNotes/issues/148) for identities,
-[#210](https://github.com/tverma101/SmartNotes/issues/210) for partial sets.
+**Summary:** partly covered. Special-angle values (radians and degrees),
+bounded equations with complete solution sets, and two-angle sum and
+difference identities written as one line
+([#148](https://github.com/tverma101/SmartNotes/issues/148)) are covered.
+Writing only an expansion under a bare `sin(x+y)` is not an identity claim
+and stays grey. The incomplete-solution row is the partial-set caveat in
+[Notable findings](#notable-findings). **Next step:**
+[#210](https://github.com/tverma101/SmartNotes/issues/210) for partial sets,
+[#224](https://github.com/tverma101/SmartNotes/issues/224) for domain-only
+rewrites such as the tangent-atom sum formula.
 
 | Step | Verdict today |
 | --- | --- |
@@ -220,6 +223,9 @@ partial-set caveat in [Notable findings](#notable-findings). **Next step:**
 | sin(30°) = 1/2 | green |
 | sin(30°) = 1/3 | red |
 | sin(x)^2 + cos(x)^2 = 1 | green |
+| sin(x + y) = sin(x)cos(y) + cos(x)sin(y) | green |
+| sin(x - y) = sin(x)cos(y) + cos(x)sin(y) | red |
+| cos(x + y) = cos(x)cos(y) - sin(x)sin(y) | green |
 | sin(x+y) → sin(x)cos(y) + cos(x)sin(y) | grey |
 | sin(x+y) → sin(x)cos(y) - cos(x)sin(y) | grey |
 | sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 or x = 5pi/6 | green |
