@@ -536,6 +536,84 @@ fn wrong_ink(a: &mut App, tint: u8) {
     a.tap(Hit::LiveStep(0, 1));
 }
 
+/// Loose handwriting with no box: generated ink lines on a plain page.
+fn loose_note(id: u64, lines: &[(&str, f32, f32, u32)]) -> smartnotes::model::Note {
+    use smartnotes::model::{Item, Nib, Note, Point};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(id, "loose", INK);
+    for &(text, x, y, seed) in lines {
+        for (_, strokes) in hand::write(text, x, y, 48.0, seed) {
+            for s in strokes {
+                let points = s.iter().map(|p| Point { x: p.x, y: p.y, r: p.r }).collect();
+                n.items.push(Item::ink(points, Nib::Ball, INK));
+            }
+        }
+        n.rev += 1;
+    }
+    n
+}
+
+/// Opens the note with a reader available and reads its loose lines with
+/// the given confident transcripts, in reading order.
+fn read_loose(a: &mut App, reads: &[smartnotes::reader::Read]) {
+    use smartnotes::reader::Fixture;
+    a.reader_available();
+    a.set_read_pause(0.1);
+    a.open(a.notes.len() - 1);
+    a.frame(1.0);
+    let note = a.note().unwrap().clone();
+    let mut fixture = Fixture::new();
+    let mut it = reads.iter();
+    for spec in smartnotes::auto::find(&note) {
+        let refs: Vec<&smartnotes::model::Item> = spec.strokes().iter().map(|&k| &note.items[k]).collect();
+        for g in spec.groups() {
+            let input = smartnotes::line_input::build(&refs, &g).expect("a loose line builds");
+            if let Some(read) = it.next() {
+                fixture.set(input.fingerprint, read.clone());
+            }
+        }
+    }
+    a.read_due(&mut fixture);
+}
+
+fn strong(text: &str) -> smartnotes::reader::Read {
+    smartnotes::reader::Read::sure(text).with_min_prob(0.99)
+}
+
+/// A plain page, loose lines checked with no box: the second line is
+/// right, the third is wrong, and nothing else is drawn.
+fn loose_marks(a: &mut App) {
+    a.notes.push(loose_note(991, &[("2x+6=14", 100.0, 200.0, 7), ("2x=8", 100.0, 310.0, 11), ("x=5", 100.0, 420.0, 13)]));
+    read_loose(a, &[strong("2x+6=14"), strong("2x=8"), strong("x=5")]);
+}
+
+/// A page of typed words and a doodle: nothing is read, nothing marked.
+fn loose_words(a: &mut App) {
+    use smartnotes::model::{Body, Item, Nib, Note, Point};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(992, "words", INK);
+    n.items.push(Item::new(
+        Body::Words { text: "The water cycle\nEvaporation\nCondensation\nPrecipitation".into(), size: 30.0, color: INK, look: Default::default(), ticks: 0 },
+        smartnotes::draw::rect(80.0, 120.0, 520.0, 340.0),
+    ));
+    let circle: Vec<Point> = (0..=28)
+        .map(|i| {
+            let t = i as f32 / 28.0 * std::f32::consts::TAU;
+            Point { x: 640.0 + t.cos() * 58.0, y: 240.0 + t.sin() * 58.0, r: 2.0 }
+        })
+        .collect();
+    n.items.push(Item::ink(circle, Nib::Ball, INK));
+    a.notes.push(n);
+    read_loose(a, &[]);
+}
+
+/// A handwritten sum ending in a bare '=' with its grey answer beside it.
+fn live_answer(a: &mut App) {
+    a.shelf.prefs.live_sums = true;
+    a.notes.push(loose_note(993, &[("12x4=", 100.0, 220.0, 7)]));
+    read_loose(a, &[smartnotes::reader::Read::sure("12×4=")]);
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let out = args.next().unwrap_or_else(|| "target/snapshots".into());
@@ -1262,6 +1340,24 @@ fn main() {
                     transport: smartnotes::explainer::Transport::None,
                 },
             );
+        }),
+        ("loose-marks", 3.0, loose_marks),
+        ("loose-words", 3.0, loose_words),
+        ("live-answer", 3.0, live_answer),
+        ("loose-marks-night", 3.0, |a| {
+            a.can = ALL;
+            a.tap(Hit::Set(Set::Theme(Theme::Dark)));
+            loose_marks(a);
+        }),
+        ("loose-words-night", 3.0, |a| {
+            a.can = ALL;
+            a.tap(Hit::Set(Set::Theme(Theme::Dark)));
+            loose_words(a);
+        }),
+        ("live-answer-night", 3.0, |a| {
+            a.can = ALL;
+            a.tap(Hit::Set(Set::Theme(Theme::Dark)));
+            live_answer(a);
         }),
     ];
     for (name, at, set) in scenes {

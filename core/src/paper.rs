@@ -1,5 +1,5 @@
 //! Draws a note's pages: paper, pictures, words, question frames and ink.
-use crate::app::{App, CachedInk, ExplainUi, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
+use crate::app::{state_live_mark, App, CachedInk, ExplainUi, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
 use crate::draw::{rect, Camera, Face, Layer, Pattern, Rect, Shape as Mark, Text};
 use crate::graph::Drawn;
 use crate::check::LineState;
@@ -305,6 +305,7 @@ impl App {
             let under = self.notes[id].paper_at(self.notes[id].questions[q].frame.y);
             self.draw_question(id, q, &gap, chrome, under, number);
         }
+        self.draw_auto_marks(id);
         let word_hint_anchor = self.draw_placed(id, &gap);
         let full_ink = self.ink_stale
             || self.hint.is_some()
@@ -571,6 +572,17 @@ impl App {
         self.ink_stale = false;
     }
 
+    /// Whether the line help is open on is one the checker itself proved
+    /// wrong, in a box or loose on the page.
+    fn tip_is_wrong(&self, tip: &crate::app::LiveTip) -> bool {
+        let Some(n) = self.note() else { return false };
+        let states = match tip.auto {
+            Some(key) => n.auto_states.get(&key),
+            None => n.line_states.get(&tip.q),
+        };
+        matches!(states.and_then(|s| s.get(tip.line)), Some(LineState::Wrong { .. }))
+    }
+
     /// The strokes the open help is about, drawn in a colour of their own
     /// until it closes: the very characters that slipped when their strokes
     /// are certain, or else the whole line the checker proved wrong.
@@ -581,8 +593,13 @@ impl App {
         }
         let Some(tip) = self.live_tip.as_ref().filter(|_| self.hint_open.to > 0.0) else { return Default::default() };
         // Only the step that went wrong, not the ones it carried along.
-        if !matches!(n.line_states.get(&tip.q).and_then(|s| s.get(tip.line)), Some(LineState::Wrong { .. })) {
+        if !self.tip_is_wrong(tip) {
             return Default::default();
+        }
+        if let Some(key) = tip.auto {
+            let Some((_, _, specs)) = self.auto_now.as_ref().filter(|(id, ..)| *id == n.id) else { return Default::default() };
+            let Some(line) = crate::auto::at(n, specs, key).and_then(|s| s.lines.get(tip.line)) else { return Default::default() };
+            return line.strokes.iter().copied().collect();
         }
         let Some((rows, group)) = self.rows.get(tip.q).and_then(|r| Some((r, r.groups.get(tip.line)?))) else { return Default::default() };
         let ids: Vec<usize> = group.strokes.iter().map(|&k| rows.ids[k]).collect();
@@ -652,7 +669,7 @@ impl App {
                     Body::Ink { color, .. } => seen(*color, n.paper_at(line.y + line.h / 2.0)),
                     _ => continue,
                 };
-                let tip = self.live_tip.as_ref().is_some_and(|t| (t.q, t.line) == (q, l)) && n.lines(q).get(l).is_some_and(|l| l.state == State::Wrong);
+                let tip = self.live_tip.as_ref().is_some_and(|t| (t.auto, t.q, t.line) == (None, q, l)) && n.lines(q).get(l).is_some_and(|l| l.state == State::Wrong);
                 let color = if self.hint == Some((q, l)) || tip { self.pointed_ink(id, color, *line) } else { color };
                 let (em, x, baseline) = typeset_place(*line, lay);
                 done.push(DoneLine { lay: std::rc::Rc::clone(lay), q, em, x, baseline, color, pieces: pieces.clone() });
@@ -948,14 +965,16 @@ impl App {
                     },
                     None => Some(if self.reader_seen { LiveMark::Pending } else { LiveMark::Unavailable }),
                 };
-                let Some(mark) = mark else { continue };
                 let right = wide.get(i).copied().unwrap_or(line.right);
-                let mut c = self.mark_on(line.state, self.notes[id].paper_at(line.bottom));
-                let lit = self.highlights(id, rect(right + 11.0, (line.top + line.bottom) / 2.0 - 7.0, 14.0, 14.0));
-                if line.state != State::Unread && !lit.is_empty() {
-                    c = stand_out(c, &lit, 3.0);
-                }
-                let c = tone(c);
+                let Some(mark) = mark else {
+                    if self.shelf.prefs.live_sums {
+                        if let Some(answer) = self.notes[id].line_answers.get(&q).and_then(|a| a.get(i)).cloned().flatten() {
+                            self.live_answer_at(id, right, line.top, line.bottom, &answer);
+                        }
+                    }
+                    continue;
+                };
+                let c = tone(self.line_mark(id, line.state, right, line.top, line.bottom));
                 self.live_marker(mark, right + 18.0, (line.top + line.bottom) / 2.0, c);
             }
         }
@@ -987,6 +1006,80 @@ impl App {
                 self.hit(c.to_screen(abs.grow(6.0)), Hit::PrintLine(q, *si));
             }
         }
+    }
+
+    /// The colour of the mark beside a line whose ink ends at `right`: it
+    /// reads on the page, and on any highlighter swiped past the line.
+    fn line_mark(&self, id: usize, state: State, right: f32, top: f32, bottom: f32) -> Rgba {
+        let c = self.mark_on(state, self.notes[id].paper_at(bottom));
+        let lit = self.highlights(id, rect(right + 11.0, (top + bottom) / 2.0 - 7.0, 14.0, 14.0));
+        if state == State::Unread || lit.is_empty() { c } else { stand_out(c, &lit, 3.0) }
+    }
+
+    /// The marks of loose handwriting grouped without a box. Nothing is
+    /// drawn for an automatic question until the checker decided a line:
+    /// no box, bar, chip or grey stretch, and no room is reserved. A
+    /// decided line takes the same mark beside its ink as a boxed one,
+    /// and the same tap feedback. A live answer may show on an undecided
+    /// line ending in a bare '='.
+    fn draw_auto_marks(&mut self, id: usize) {
+        let Some((nid, _, specs)) = self.auto_now.clone() else { return };
+        if nid != self.notes[id].id {
+            return;
+        }
+        let cam: Camera = self.camera;
+        for spec in &specs {
+            if self.notes[id].auto_stamps.get(&spec.key) != Some(&spec.stamp) {
+                continue;
+            }
+            let Some(states) = self.notes[id].auto_states.get(&spec.key).cloned() else { continue };
+            if states.len() != spec.lines.len() {
+                continue;
+            }
+            for (i, line) in spec.lines.iter().enumerate() {
+                let state = &states[i];
+                match state_live_mark(state) {
+                    Some(mark) => {
+                        // Work that only follows from a wrong line is not right.
+                        let s = if matches!(state, LineState::Wrong { .. } | LineState::Carried { .. }) { State::Wrong } else { State::Right };
+                        let c = self.line_mark(id, s, line.right, line.top, line.bottom);
+                        self.live_marker(mark, line.right + 18.0, (line.top + line.bottom) / 2.0, c);
+                        if !self.reading {
+                            let r = rect(line.left - 16.0, line.top - 4.0, (line.right - line.left) + 48.0, (line.bottom - line.top) + 8.0);
+                            self.hit(cam.to_screen(r), Hit::LiveStepAuto(spec.key, i));
+                        }
+                    }
+                    None => {
+                        if self.shelf.prefs.live_sums {
+                            if let Some(answer) = self.notes[id].auto_answers.get(&spec.key).and_then(|a| a.get(i)).cloned().flatten() {
+                                self.live_answer_at(id, line.right, line.top, line.bottom, &answer);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A live answer after a bare '=': soft grey typeset text just past
+    /// the ink, never green or red, never saved. Shown only with room
+    /// beside the line: if any ink stands where the words would go, the
+    /// answer is not drawn.
+    fn live_answer_at(&mut self, id: usize, right: f32, top: f32, bottom: f32, answer: &str) {
+        if self.reading {
+            return;
+        }
+        let size = ((bottom - top) * 0.75).clamp(9.0, 30.0);
+        let x = right + 12.0;
+        let w = self.scene.text.width(Face::Regular, size, answer);
+        let zone = rect(x - 4.0, top, w + 8.0, (bottom - top).max(1.0));
+        let page = page_at(top + (bottom - top) / 2.0);
+        let blocked = self.notes[id].live_items().any(|it| page_at(it.bounds.y + it.bounds.h / 2.0) == page && it.bounds.overlaps(&zone));
+        if blocked {
+            return;
+        }
+        let c = if self.scene.night { dim(SOFT) } else { SOFT };
+        self.scene.live.text(&mut self.scene.text, Face::Regular, size, x, bottom - size * 0.18, c, answer);
     }
 
     /// The accepted printed premise stays outlined so its binding is
@@ -1080,9 +1173,7 @@ impl App {
         let [paper, plum, plain, soft, rule] = self.help_inks(h.bottom);
         // Only a step the checker proved wrong itself may be explained
         // online; carried and grey lines point at their root instead.
-        let can_explain = self
-            .note()
-            .is_some_and(|n| matches!(n.line_states.get(&h.q).and_then(|s| s.get(h.line)), Some(LineState::Wrong { .. })));
+        let can_explain = self.tip_is_wrong(&h);
         let t = &mut self.scene.text;
         let lines = t.wrap(Face::Regular, 21.0, &text, w);
         let l = &mut self.scene.over;

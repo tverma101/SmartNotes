@@ -2876,6 +2876,9 @@ fn framing_existing_ink_checks_it_after_the_pause_and_after_redo() {
 
     let mut d = Desk::new();
     d.app.reader_available();
+    // Loose ink is read without a box now; this test is about the boxed
+    // flow alone, so the automatic check stays off here.
+    d.app.shelf.prefs.auto_check = false;
     d.path(Kind::Pen, &[[400.0, 280.0], [450.0, 270.0], [500.0, 290.0]]);
     d.path(Kind::Pen, &[[400.0, 330.0], [450.0, 320.0], [500.0, 340.0]]);
     d.wait(2.0);
@@ -12032,4 +12035,445 @@ fn ink_on_a_worksheet_stays_dark_in_a_note_on_night_paper() {
     let n = d.app.note().unwrap();
     let blank = n.pages.iter().rposition(|p| p.back.is_none()).expect("a blank page");
     assert_eq!(n.paper_at(smartnotes::model::page_rect(blank).y + 40.0), NIGHT, "a blank page keeps the note's paper");
+}
+
+// ---- automatic questions and live answers ----
+
+fn auto_write(n: &mut smartnotes::model::Note, text: &str, x: f32, baseline: f32, seed: u32) {
+    use smartnotes::model::{Item, Nib, Point};
+    use smartnotes::theme::INK;
+    for (_, strokes) in smartnotes::hand::write(text, x, baseline, 48.0, seed) {
+        for s in strokes {
+            let points = s.iter().map(|p| Point { x: p.x, y: p.y, r: p.r }).collect();
+            n.items.push(Item::ink(points, Nib::Ball, INK));
+        }
+    }
+    n.rev += 1;
+}
+
+/// A note of loose handwriting, no box anywhere: (text, x, baseline, seed).
+fn auto_note(id: u64, lines: &[(&str, f32, f32, u32)]) -> smartnotes::model::Note {
+    use smartnotes::theme::INK;
+    let mut n = smartnotes::model::Note::blank(id, "loose", INK);
+    for &(text, x, y, seed) in lines {
+        auto_write(&mut n, text, x, y, seed);
+    }
+    n
+}
+
+/// The note open, a reader available, reads due at once.
+fn auto_desk(n: smartnotes::model::Note) -> Desk {
+    Desk::with(|a| {
+        a.set_read_pause(0.1);
+        a.reader_available();
+        a.notes.push(n.clone());
+        a.open(a.notes.len() - 1);
+    })
+}
+
+/// Reads the loose lines in reading order through a fixture reader.
+fn auto_read(d: &mut Desk, reads: Vec<smartnotes::reader::Read>) -> bool {
+    use smartnotes::reader::Fixture;
+    let n = d.app.note().unwrap().clone();
+    let mut fixture = Fixture::new();
+    let mut it = reads.into_iter();
+    for spec in d.app.auto_specs() {
+        let refs: Vec<&smartnotes::model::Item> = spec.strokes().iter().map(|&k| &n.items[k]).collect();
+        for g in spec.groups() {
+            let input = smartnotes::line_input::build(&refs, &g).expect("a loose line builds");
+            if let Some(read) = it.next() {
+                fixture.set(input.fingerprint, read);
+            }
+        }
+    }
+    d.app.read_due(&mut fixture)
+}
+
+fn auto_states(d: &Desk, key: u64) -> Vec<LineState> {
+    d.app.note().unwrap().auto_states.get(&key).cloned().unwrap_or_default()
+}
+
+#[test]
+fn loose_lines_are_checked_without_a_box_and_count_nothing() {
+    let n = auto_note(910, &[("2x+6=14", 100.0, 200.0, 7), ("2x=8", 100.0, 310.0, 11), ("x=4", 100.0, 420.0, 13)]);
+    let mut d = auto_desk(n);
+    assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")]));
+    let n = d.app.note().unwrap();
+    assert!(n.questions.is_empty(), "no box was drawn or implied");
+    assert_eq!(n.completed_count(), 0, "loose verdicts never count as completed work");
+    assert!(!n.worksheet(), "a plain page is not a worksheet");
+    let key = d.app.auto_specs()[0].key;
+    let states = auto_states(&d, key);
+    assert_eq!(states.len(), 3);
+    assert!(matches!(states[0], LineState::Premise));
+    assert!(matches!(states[1], LineState::Proven), "{states:?}");
+    assert!(matches!(states[2], LineState::Proven), "{states:?}");
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None, "a settled loose page draws nothing");
+}
+
+#[test]
+fn a_wrong_loose_step_is_wrong_and_typed_words_show_nothing() {
+    let n = auto_note(911, &[("2x+6=14", 100.0, 200.0, 7), ("2x=8", 100.0, 310.0, 11), ("x=5", 100.0, 420.0, 13)]);
+    let mut d = auto_desk(n);
+    assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]));
+    let key = d.app.auto_specs()[0].key;
+    let states = auto_states(&d, key);
+    assert!(matches!(states[2], LineState::Wrong { .. }), "{states:?}");
+    assert_eq!(d.app.note().unwrap().auto_texts[&key][2], "x=5");
+
+    // The same words typed, not written: nothing is read or marked.
+    use smartnotes::model::{Body, Item};
+    use smartnotes::theme::INK;
+    let mut words = smartnotes::model::Note::blank(912, "words", INK);
+    words.items.push(Item::new(
+        Body::Words { text: "2x+6=14\n2x=8\nx=5".into(), size: 28.0, color: INK, look: Default::default(), ticks: 0 },
+        smartnotes::draw::rect(80.0, 120.0, 400.0, 300.0),
+    ));
+    let mut d = auto_desk(words);
+    assert!(d.app.auto_specs().is_empty(), "typed words are not loose handwriting");
+    assert!(!auto_read(&mut d, vec![strong_read("x=5")]));
+    assert!(d.app.note().unwrap().auto_states.is_empty());
+}
+
+#[test]
+fn writing_below_never_changes_the_loose_question_above() {
+    let n = auto_note(913, &[("2x+6=14", 100.0, 200.0, 7), ("2x=8", 100.0, 310.0, 11), ("x=4", 100.0, 420.0, 13)]);
+    let mut d = auto_desk(n);
+    assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")]));
+    let above = d.app.auto_specs()[0].clone();
+    assert!(matches!(auto_states(&d, above.key)[2], LineState::Proven));
+
+    draw_line(&mut d, 700.0);
+    draw_line(&mut d, 810.0);
+    d.wait(0.5);
+    let specs = d.app.auto_specs();
+    assert_eq!(specs[0].key, above.key, "the question above keeps its identity");
+    assert_eq!(specs[0].stamp, above.stamp, "and its reading is untouched by the writing below");
+    assert!(matches!(auto_states(&d, above.key)[2], LineState::Proven), "its verdict stands without a re-read");
+}
+
+#[test]
+fn two_columns_of_loose_writing_stay_separate() {
+    let n = auto_note(
+        914,
+        &[
+            ("2x+6=14", 80.0, 200.0, 7),
+            ("x+5=9", 620.0, 206.0, 11),
+            ("2x=8", 80.0, 310.0, 13),
+            ("x=4", 620.0, 316.0, 17),
+        ],
+    );
+    let mut d = auto_desk(n);
+    assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x+5=9"), strong_read("x=4")]));
+    let specs = d.app.auto_specs();
+    assert_eq!(specs.len(), 2, "{specs:?}");
+    assert!(specs[0].lines[0].left < specs[1].lines[0].left, "left column first");
+    for spec in &specs {
+        assert_eq!(spec.lines.len(), 2);
+        assert!(matches!(auto_states(&d, spec.key)[1], LineState::Proven), "{:?}", auto_states(&d, spec.key));
+    }
+}
+
+#[test]
+fn a_box_over_loose_ink_hands_it_to_the_box() {
+    let n = auto_note(915, &[("2x+6=14", 100.0, 200.0, 7), ("2x=8", 100.0, 310.0, 11)]);
+    let mut d = auto_desk(n);
+    assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=8")]));
+    let spec = d.app.auto_specs()[0].clone();
+    assert!(matches!(auto_states(&d, spec.key)[1], LineState::Proven));
+
+    // Box wins: one undo step, and the loose verdicts for that ink drop.
+    let line = &spec.lines[0];
+    let a = screen(&d, line.left - 24.0, line.top - 24.0);
+    let b = screen(&d, line.right + 24.0, line.bottom + 24.0);
+    d.app.tool = Tool::Question;
+    d.drag(Kind::Pen, a, b);
+    d.wait(0.5);
+    let n = d.app.note().unwrap();
+    assert_eq!(n.alive().count(), 1, "the drawn box is the one question now");
+    assert!(n.items[spec.lines[0].strokes[0]].question.is_some(), "the ink belongs to the box");
+    assert!(!n.auto_states.contains_key(&spec.key), "loose verdicts never stand on boxed ink");
+    assert!(d.app.auto_specs().iter().all(|s| s.key != spec.key));
+
+    // Undoing the box hands the ink back, and it is read loose again.
+    d.app.undo();
+    d.wait(0.5);
+    assert!(d.app.note().unwrap().questions.iter().all(|q| !q.alive));
+    assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=8")]));
+    assert!(matches!(auto_states(&d, spec.key)[1], LineState::Proven));
+}
+
+#[test]
+fn undo_and_redo_of_a_lasso_move_drop_and_restore_loose_verdicts() {
+    let n = auto_note(916, &[("2x+6=14", 100.0, 200.0, 7), ("2x=8", 100.0, 310.0, 11)]);
+    let mut d = auto_desk(n);
+    assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=8")]));
+    let spec = d.app.auto_specs()[0].clone();
+    assert!(matches!(auto_states(&d, spec.key)[1], LineState::Proven));
+
+    let line = &spec.lines[1];
+    let (x0, y0) = (line.left - 16.0, line.top - 16.0);
+    let (x1, y1) = (line.right + 16.0, line.bottom + 16.0);
+    d.app.tool = Tool::Lasso;
+    d.path(Kind::Pen, &[
+        screen(&d, x0, y0),
+        screen(&d, x1, y0),
+        screen(&d, x1, y1),
+        screen(&d, x0, y1),
+        screen(&d, x0, y0 + 8.0),
+    ]);
+    d.wait(2.0);
+    // The drag takes hold of the selection just above the line: on the
+    // decided line's own ink the press belongs to its tap feedback, as
+    // it does for a boxed line.
+    let a = screen(&d, line.left + 4.0, line.top - 10.0);
+    d.drag(Kind::Pen, a, [a[0], a[1] + 160.0]);
+    d.wait(0.5);
+    assert!(!d.app.note().unwrap().auto_states.contains_key(&spec.key), "moved ink is a new question until re-read");
+
+    d.app.undo();
+    d.wait(0.5);
+    assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=8")]));
+    assert!(matches!(auto_states(&d, spec.key)[1], LineState::Proven), "undo puts the verdicts back");
+
+    d.app.redo();
+    d.wait(0.5);
+    assert!(!d.app.note().unwrap().auto_states.contains_key(&spec.key), "redo moves the ink again, verdicts drop again");
+}
+
+#[test]
+fn erasing_loose_ink_drops_only_its_verdicts() {
+    let n = auto_note(917, &[("2x+6=14", 100.0, 200.0, 7), ("2x=8", 100.0, 310.0, 11), ("x+5=9", 100.0, 560.0, 13)]);
+    let mut d = auto_desk(n);
+    assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x+5=9")]));
+    let specs = d.app.auto_specs();
+    assert_eq!(specs.len(), 2, "{specs:?}");
+    let (first, second) = (specs[0].clone(), specs[1].clone());
+    assert!(matches!(auto_states(&d, first.key)[1], LineState::Proven));
+
+    // Rub out the first line of the first question.
+    let line = &first.lines[0];
+    let (top, bottom) = (line.top + 4.0, line.bottom - 4.0);
+    let steps = 10;
+    let rub: Vec<[f32; 2]> = (0..=steps)
+        .map(|i| {
+            let x = line.left + 4.0 + (line.right - line.left - 8.0) * i as f32 / steps as f32;
+            screen(&d, x, if i % 2 == 0 { top } else { bottom })
+        })
+        .collect();
+    d.path(Kind::Eraser, &rub);
+    d.wait(0.5);
+    let n = d.app.note().unwrap();
+    assert!(!n.auto_states.contains_key(&first.key), "the erased question's verdicts are gone");
+    assert!(n.auto_states.contains_key(&second.key), "the other question is untouched: {:?}", n.auto_states.keys().collect::<Vec<_>>());
+}
+
+#[test]
+fn page_reorder_and_clear_keep_loose_checks_honest() {
+    use smartnotes::model::Page;
+    use smartnotes::theme::INK;
+    let h = smartnotes::model::PAGE_H;
+    let mut n = smartnotes::model::Note::blank(918, "pages", INK);
+    n.pages.push(Page::default());
+    auto_write(&mut n, "2x+6=14", 100.0, 200.0, 7);
+    auto_write(&mut n, "2x=8", 100.0, 310.0, 11);
+    auto_write(&mut n, "x+5=9", 100.0, h + 200.0, 13);
+    auto_write(&mut n, "x=4", 100.0, h + 310.0, 17);
+    let mut d = auto_desk(n);
+    let reads = || vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x+5=9"), strong_read("x=4")];
+    assert!(auto_read(&mut d, reads()));
+    assert_eq!(d.app.auto_specs().len(), 2);
+
+    // The second page comes first; both questions are still found and read.
+    d.app.tap(Hit::PageDown(0));
+    d.wait(0.5);
+    assert!(auto_read(&mut d, reads()));
+    let specs = d.app.auto_specs();
+    assert_eq!(specs.len(), 2, "{specs:?}");
+    for spec in &specs {
+        assert!(matches!(auto_states(&d, spec.key)[1], LineState::Proven));
+    }
+
+    // Clearing the page on screen takes its question with it; the other stands.
+    d.app.tap(Hit::ClearPage);
+    d.wait(0.5);
+    let specs = d.app.auto_specs();
+    assert_eq!(specs.len(), 1, "{specs:?}");
+    assert!(d.app.note().unwrap().auto_states.contains_key(&specs[0].key));
+}
+
+#[test]
+fn the_auto_check_setting_off_keeps_loose_ink_unread() {
+    let n = auto_note(919, &[("2x+6=14", 100.0, 200.0, 7), ("2x=8", 100.0, 310.0, 11)]);
+    let mut d = Desk::with(|a| {
+        a.set_read_pause(0.1);
+        a.reader_available();
+        a.shelf.prefs.auto_check = false;
+        a.notes.push(n.clone());
+        a.open(a.notes.len() - 1);
+    });
+    assert!(d.app.auto_specs().is_empty(), "nothing is derived while the setting is off");
+    assert!(!auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=8")]));
+    assert!(d.app.note().unwrap().auto_states.is_empty());
+}
+
+#[test]
+fn without_a_reader_loose_ink_is_never_read() {
+    let n = auto_note(920, &[("2x+6=14", 100.0, 200.0, 7), ("2x=8", 100.0, 310.0, 11)]);
+    let mut d = Desk::with(|a| {
+        a.set_read_pause(0.1);
+        a.notes.push(n.clone());
+        a.open(a.notes.len() - 1);
+    });
+    assert!(d.app.auto_specs().is_empty(), "no reader, no automatic questions");
+    assert!(!auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=8")]));
+    assert!(d.app.note().unwrap().auto_states.is_empty());
+}
+
+#[test]
+fn a_stale_reply_after_an_edit_is_dropped() {
+    let n = auto_note(921, &[("2x+6=14", 100.0, 200.0, 7), ("2x=8", 100.0, 310.0, 11)]);
+    let mut d = auto_desk(n);
+    let spec = d.app.auto_specs()[0].clone();
+    let batch = d.app.take_reader_batch().expect("the loose question is handed to the reader");
+    assert!(batch.auto, "the batch says its lines are loose handwriting");
+    assert_eq!(batch.lines.len(), 2);
+
+    // The ink changes while the reply is away.
+    let line = &spec.lines[0];
+    let (top, bottom) = (line.top + 4.0, line.bottom - 4.0);
+    let steps = 10;
+    let rub: Vec<[f32; 2]> = (0..=steps)
+        .map(|i| {
+            let x = line.left + 4.0 + (line.right - line.left - 8.0) * i as f32 / steps as f32;
+            screen(&d, x, if i % 2 == 0 { top } else { bottom })
+        })
+        .collect();
+    d.path(Kind::Eraser, &rub);
+    d.wait(0.5);
+
+    assert!(!d.app.finish_reader_batch(batch.id, vec![strong_read("2x+6=14"), strong_read("2x=8")]), "a reply for other ink never lands");
+    assert!(!d.app.note().unwrap().auto_states.contains_key(&spec.key));
+}
+
+#[test]
+fn a_written_question_number_is_set_aside_on_loose_lines() {
+    let n = auto_note(922, &[("1. 2x+6=14", 100.0, 200.0, 7), ("2x=8", 100.0, 310.0, 11)]);
+    let mut d = auto_desk(n);
+    assert!(auto_read(&mut d, vec![strong_read("1. 2x+6=14"), strong_read("2x=8")]));
+    let key = d.app.auto_specs()[0].key;
+    assert!(matches!(auto_states(&d, key)[1], LineState::Proven), "{:?}", auto_states(&d, key));
+    assert_eq!(d.app.note().unwrap().auto_texts[&key][0], "2x+6=14", "feedback shows the mathematics, not the number");
+
+    // A numbered line further down starts a fresh derivation in the same group.
+    let n = auto_note(923, &[("2x+6=14", 100.0, 200.0, 7), ("2) 2x=8", 100.0, 310.0, 11), ("x=4", 100.0, 420.0, 13)]);
+    let mut d = auto_desk(n);
+    assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2) 2x=8"), strong_read("x=4")]));
+    let key = d.app.auto_specs()[0].key;
+    let n = d.app.note().unwrap();
+    assert_eq!(n.auto_texts[&key][1], "2x=8");
+    assert!(matches!(n.auto_states[&key][2], LineState::Proven), "{:?}", n.auto_states[&key]);
+}
+
+#[test]
+fn live_answers_match_the_typed_sums_and_drop_on_ambiguity() {
+    use smartnotes::reader::Read;
+    let live_desk_with = |id: u64| {
+        let n = auto_note(id, &[("12x4=", 100.0, 200.0, 7)]);
+        Desk::with(|a| {
+            a.set_read_pause(0.1);
+            a.reader_available();
+            a.shelf.prefs.live_sums = true;
+            a.notes.push(n.clone());
+            a.open(a.notes.len() - 1);
+        })
+    };
+
+    // A confident reading ending in a bare '=': the typed sum's answer.
+    let mut d = live_desk_with(924);
+    assert!(auto_read(&mut d, vec![strong_read("12×4=")]));
+    let key = d.app.auto_specs()[0].key;
+    assert_eq!(d.app.note().unwrap().auto_answers[&key][0].as_deref(), Some("48"));
+
+    // Every alternative must agree: a rival reading drops the answer.
+    let mut d = live_desk_with(925);
+    assert!(auto_read(&mut d, vec![Read::sure_with_alternatives("12×4=", vec!["12×9=".into()])]));
+    let key = d.app.auto_specs()[0].key;
+    assert_eq!(d.app.note().unwrap().auto_answers[&key][0], None, "12×9 is also possible, so no answer is drawn");
+
+    // An alternative that only respaces the same sum keeps it.
+    let mut d = live_desk_with(926);
+    assert!(auto_read(&mut d, vec![Read::sure_with_alternatives("12×4=", vec!["12×4 =".into()])]));
+    let key = d.app.auto_specs()[0].key;
+    assert_eq!(d.app.note().unwrap().auto_answers[&key][0].as_deref(), Some("48"));
+
+    // The answer belongs to the ink: erase the line and it is gone.
+    let line = d.app.auto_specs()[0].lines[0].clone();
+    let (top, bottom) = (line.top + 4.0, line.bottom - 4.0);
+    let steps = 10;
+    let rub: Vec<[f32; 2]> = (0..=steps)
+        .map(|i| {
+            let x = line.left + 4.0 + (line.right - line.left - 8.0) * i as f32 / steps as f32;
+            screen(&d, x, if i % 2 == 0 { top } else { bottom })
+        })
+        .collect();
+    d.path(Kind::Eraser, &rub);
+    d.wait(0.5);
+    assert!(!d.app.note().unwrap().auto_answers.contains_key(&key), "no ink, no answer");
+}
+
+#[test]
+fn checking_loose_ink_changes_no_saved_byte() {
+    let dir = folder("loose-save");
+    std::fs::create_dir_all(&dir).unwrap();
+    let saved = |dir: &Path| -> Vec<(String, Vec<u8>)> {
+        let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap()))
+            .collect();
+        v.sort();
+        v
+    };
+    let n = auto_note(928, &[("2x+6=14", 100.0, 200.0, 7), ("2x=8", 100.0, 310.0, 11)]);
+    smartnotes::store::save_note(&dir, &n).unwrap();
+    let before = saved(&dir);
+
+    let mut d = auto_desk(n);
+    assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=8")]));
+    let checked = d.app.note().unwrap().clone();
+    smartnotes::store::save_note(&dir, &checked).unwrap();
+
+    assert_eq!(before, saved(&dir), "automatic verdicts are derived, never saved");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn help_on_loose_writing_points_at_that_line_alone() {
+    use smartnotes::theme::{BAD, INK, OK};
+
+    let n = auto_note(940, &[("2x+6=14", 100.0, 200.0, 7), ("2x=20", 100.0, 310.0, 11), ("x=10", 100.0, 420.0, 13)]);
+    let mut d = auto_desk(n);
+    assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=20"), strong_read("x=10")]));
+    d.wait(0.5);
+    let key = d.app.auto_specs()[0].key;
+    let marks: Vec<_> = (0..3).map(|l| d.app.live_mark_auto(key, l)).collect();
+    use smartnotes::app::LiveMark;
+    assert_eq!(marks, [None, Some(LiveMark::Cross), Some(LiveMark::Link)]);
+    // Neither the wrong line nor the one that follows from it is green.
+    let colours: Vec<_> = d.app.scene.over.shapes.iter().map(|s| s.fill).collect();
+    assert!(colours.contains(&BAD) && !colours.contains(&OK), "only red is shown: {colours:?}");
+    assert_eq!(ink_colours(&d).into_iter().collect::<Vec<_>>(), vec![INK]);
+    d.app.tap(Hit::LiveStepAuto(key, 1));
+    d.wait(1.0);
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 10"));
+    assert_eq!(ink_colours(&d).len(), 2, "the wrong line alone changes colour");
+    assert!(d.app.place(Hit::ExplainOnline).is_some(), "a proven wrong line can be explained");
+    // The line carried along from it is not the one that slipped.
+    d.app.tap(Hit::LiveStepAuto(key, 2));
+    d.wait(1.0);
+    assert_eq!(ink_colours(&d).into_iter().collect::<Vec<_>>(), vec![INK]);
+    assert!(d.app.place(Hit::ExplainOnline).is_none());
+    assert_eq!(d.app.wake(), None);
 }

@@ -9,7 +9,8 @@ A fast handwritten notes app for Android tablets.
 | | |
 |---|---|
 | Worksheets | Open a PDF, share one from another app, or photograph a page. Box the questions and add working room where the page has a safe blank cut. The library shows how many you've marked done |
-| Check handwritten math | Enable an experimental offline reader to check supported work in a question box. Uncertain lines stay grey |
+| Check handwritten math | Enable an experimental offline reader to check supported work in a question box, or loose on a plain page with no box drawn. Uncertain lines stay grey |
+| Answer sums as you write | With “Answer sums as I write” on, a confident handwritten sum ending in “=” shows its answer in grey beside the ink |
 | Format checked work | Show recognized math in typeset form and export a clean copy of a question |
 | Write | Ball pen, fountain pen, brush and pencil, in five widths and 18 colours |
 | Highlight | Freehand or ruler-straight |
@@ -40,6 +41,17 @@ If an import finds no questions, use the Question tool to draw a box. Write the
 starting equation or claim inside the box so the checker can use it. Imported
 print stays visible as a reference. A question's **Clean copy** exports recognized
 handwriting. Use the whole note's **PDF** action to include typed text.
+
+On a plain page the same reader also checks handwriting loose, with no box
+drawn, while **Check math as you write** is on (Settings → SmartNotes AI, on by
+default; it does nothing without a reader). Lines are grouped into questions by
+the gaps between them, and only a line the checker has decided, right or wrong,
+gets a mark beside it — words, doodles and unreadable ink show nothing, and
+loose verdicts never count in the worksheet totals, the question tray or
+exports. Drawing a box over loose writing hands it to the box. Loose checking
+never runs on an imported page. A written question number at the start of a
+line (“1.”, “2)”) is set aside before checking where the transcript separates
+it reliably; where it cannot be, the line stays grey.
 
 ## Not yet
 

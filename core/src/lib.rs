@@ -1,5 +1,6 @@
 //! SmartNotes: the whole app. Platform shells only feed it input and a surface.
 mod ai;
+pub mod auto;
 pub mod app;
 pub mod bench;
 pub mod check;
@@ -21,6 +22,7 @@ pub mod hint;
 mod icons;
 mod library;
 pub mod line_input;
+pub mod live;
 pub mod lines;
 mod lock;
 pub mod math;

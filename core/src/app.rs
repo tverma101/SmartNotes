@@ -247,6 +247,8 @@ struct Scan {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LiveTip {
     pub q: usize,
+    /// The automatic question's key when the tip is on loose handwriting.
+    pub auto: Option<u64>,
     pub line: usize,
     pub bottom: f32,
     pub x: f32,
@@ -291,6 +293,7 @@ pub(crate) struct ExplainFlight {
     id: u64,
     note: Id,
     q: usize,
+    auto: Option<u64>,
     line: usize,
     fingerprint: u64,
     cache_key: u64,
@@ -462,6 +465,9 @@ pub enum Hit {
     Line(usize, usize),
     /// A live handwritten line: `.0` is the question, `.1` its row.
     LiveStep(usize, usize),
+    /// A live handwritten line on loose handwriting grouped without a
+    /// box: `.0` is the automatic question's key, `.1` its row.
+    LiveStepAuto(u64, usize),
     /// A printed row on the question's page: `.0` the question, `.1` the
     /// row's index in the page's proven text layer.
     PrintLine(usize, usize),
@@ -823,6 +829,7 @@ enum StepArm {
 #[derive(Clone, Copy)]
 struct StepTarget {
     q: usize,
+    auto: Option<u64>,
     line: usize,
     anchor: f32,
     open: Option<StepArm>,
@@ -845,6 +852,8 @@ struct PinchRoom {
     kind: PinchKind,
     /// The step row for `PinchKind::Step`; unused for `PinchKind::Room`.
     line: usize,
+    /// The automatic question's key for a step on loose handwriting.
+    auto: Option<u64>,
     /// The level a spread reaches, for `PinchKind::Step`.
     step_open: Option<StepArm>,
     /// The level a closing reaches, for `PinchKind::Step`.
@@ -1035,6 +1044,9 @@ pub struct App {
     reader_queue: VecDeque<crate::read::Job>,
     reader_flight: Option<ReaderFlight>,
     reader_serial: u64,
+    /// The open note's derived automatic questions and the revision they
+    /// were derived at. Derived, never saved; recomputed when ink settles.
+    pub(crate) auto_now: Option<(crate::model::Id, u32, Vec<crate::auto::AutoSpec>)>,
     /// Online explaining: provider address, model and whether a key is
     /// stored. The key itself lives only in the shell's secure store.
     pub(crate) explainer: ExplainerSettings,
@@ -1172,6 +1184,33 @@ pub(crate) fn check_state(note: &Note, q: usize, rows: Option<&crate::model::Row
     }
 }
 
+/// The shape a decided line state carries beside its ink, without
+/// colour. Premise and unsupported lines take no mark.
+pub(crate) fn state_live_mark(state: &LineState) -> Option<LiveMark> {
+    match state {
+        LineState::Proven
+        | LineState::Recovered
+        | LineState::Limit { .. }
+        | LineState::Derivative { .. }
+        | LineState::Trig { .. }
+        | LineState::Unit
+        | LineState::Application
+        | LineState::Integral { .. }
+        | LineState::Definite
+        | LineState::Improper { .. }
+        | LineState::Area
+        | LineState::Series { .. }
+        | LineState::Discrete
+        | LineState::Given
+        | LineState::Probability
+        | LineState::Stats
+        | LineState::LongDivision => Some(LiveMark::Check),
+        LineState::Wrong { .. } => Some(LiveMark::Cross),
+        LineState::Carried { .. } => Some(LiveMark::Link),
+        LineState::Unsupported(_) | LineState::Premise => None,
+    }
+}
+
 /// Drops verdicts whose ink is no longer exactly as it was when they were
 /// made. An unchanged sibling keeps its marks; the edited question waits
 /// for the scheduler to read its live ink again.
@@ -1179,6 +1218,7 @@ fn prune_verdicts(n: &mut Note) -> Vec<usize> {
     if n.line_sigs.is_empty() {
         n.line_states.clear();
         n.line_texts.clear();
+        n.line_answers.clear();
         return Vec::new();
     }
     let had: Vec<usize> = n.line_sigs.keys().copied().collect();
@@ -1192,6 +1232,7 @@ fn prune_verdicts(n: &mut Note) -> Vec<usize> {
         .collect();
     n.line_states.retain(|q, _| keep.contains(q));
     n.line_texts.retain(|q, _| keep.contains(q));
+    n.line_answers.retain(|q, _| keep.contains(q));
     n.line_sigs.retain(|q, _| keep.contains(q));
     had.into_iter().filter(|q| !keep.contains(q)).collect()
 }
@@ -1202,7 +1243,7 @@ fn prune_verdicts(n: &mut Note) -> Vec<usize> {
 /// left for the stamp checks to drop.
 fn retarget_jobs(queue: &mut std::collections::VecDeque<crate::read::Job>, flight: &mut Option<ReaderFlight>, note: &Note) {
     let retarget = |job: &mut crate::read::Job| {
-        if note.id != job.note {
+        if note.id != job.note || job.auto.is_some() {
             return;
         }
         for q in note.alive() {
@@ -1343,6 +1384,7 @@ impl App {
             reader_queue: VecDeque::new(),
             reader_flight: None,
             reader_serial: 0,
+            auto_now: None,
             explainer: ExplainerSettings::default(),
             explain_endpoint: None,
             explain_model: None,
@@ -1556,10 +1598,123 @@ impl App {
 
     // ---- time ----
 
+    /// Whether loose handwriting on this note may be grouped and checked:
+    /// the setting is on, a line reader is available, and the note is a
+    /// plain writable one (never the scripted demo, a locked or trashed
+    /// note). It does nothing without a reader.
+    fn auto_enabled(&self, note: &Note) -> bool {
+        self.shelf.prefs.auto_check && self.reader_active() && !note.demo && !note.locked && note.trashed.is_none()
+    }
+
+    /// The open note's automatic questions as last derived, when the ink
+    /// behind them is still the ink on screen.
+    pub fn auto_specs(&self) -> Vec<crate::auto::AutoSpec> {
+        let Some((id, rev, specs)) = &self.auto_now else { return Vec::new() };
+        let Some(note) = self.note() else { return Vec::new() };
+        if note.id != *id || note.rev != *rev {
+            return Vec::new();
+        }
+        specs.clone()
+    }
+
+    /// Recomputes the open note's automatic questions once its ink has
+    /// settled (never per point or per frame while writing). Verdicts and
+    /// live answers whose question's stamp moved are dropped here, and
+    /// the scheduler forgets those questions' seen lines so the settled
+    /// pause re-reads exactly the changed groups. Writing below leaves
+    /// the questions above untouched: their stamps still match.
+    fn refresh_auto(&mut self, now: f64) {
+        let Screen::Note(i) = self.screen else { return };
+        let id = self.notes[i].id;
+        if !self.auto_enabled(&self.notes[i]) {
+            if self.auto_now.as_ref().is_some_and(|(x, _, _)| *x == id) {
+                self.auto_now = None;
+                self.read.set_auto_specs(id, Vec::new());
+                let note = &mut self.notes[i];
+                note.auto_states.clear();
+                note.auto_texts.clear();
+                note.auto_answers.clear();
+                note.auto_stamps.clear();
+                self.dirty = true;
+            }
+            return;
+        }
+        let rev = self.notes[i].rev;
+        if self.auto_now.as_ref().is_some_and(|(x, r, _)| *x == id && *r == rev) {
+            return;
+        }
+        if self.read.due().is_some_and(|due| now < due) {
+            return;
+        }
+        // The first derivation since this note opened reads its ink
+        // like boxed ink on open: a question with no stamp stored yet
+        // is stale below and its lines are scheduled, never primed as
+        // already seen. A stamp left over from an earlier open that
+        // still matches keeps its verdicts without a fresh read.
+        let specs = crate::auto::find(&self.notes[i]);
+        let mut changed: Vec<u64> = Vec::new();
+        {
+            let note = &mut self.notes[i];
+            let stamps: std::collections::HashMap<u64, u64> = specs.iter().map(|s| (s.key, s.stamp)).collect();
+            let mut dropped = false;
+            let before = note.auto_states.len();
+            note.auto_states.retain(|key, _| stamps.get(key) == note.auto_stamps.get(key));
+            dropped |= note.auto_states.len() != before;
+            let before = note.auto_texts.len();
+            note.auto_texts.retain(|key, _| stamps.contains_key(key) && note.auto_stamps.get(key) == stamps.get(key));
+            dropped |= note.auto_texts.len() != before;
+            let before = note.auto_answers.len();
+            note.auto_answers.retain(|key, _| stamps.get(key) == note.auto_stamps.get(key));
+            dropped |= note.auto_answers.len() != before;
+            for (key, stamp) in &stamps {
+                let stored = note.auto_stamps.get(key);
+                let stale = stored != Some(stamp);
+                if stale {
+                    changed.push(*key);
+                }
+            }
+            note.auto_stamps.retain(|key, _| stamps.contains_key(key));
+            if dropped {
+                self.dirty = true;
+            }
+        }
+        self.auto_now = Some((id, rev, specs.clone()));
+        self.read.set_auto_specs(id, specs);
+        for key in changed {
+            self.read.invalidate_auto(id, key);
+        }
+    }
+
+    /// Drops automatic verdicts and live answers whose ink just stopped
+    /// deriving the spec they were read from (erased, moved, boxed over),
+    /// so a stale mark never stands a frame longer than the edit. The
+    /// settled recompute in [`App::refresh_auto`] handles the rest.
+    fn prune_auto(&mut self) {
+        let Screen::Note(i) = self.screen else { return };
+        let Some((id, _, specs)) = self.auto_now.clone() else { return };
+        if self.notes[i].id != id {
+            return;
+        }
+        let mut dropped = false;
+        for spec in &specs {
+            if !crate::auto::valid(&self.notes[i], spec) {
+                let note = &mut self.notes[i];
+                dropped |= note.auto_states.remove(&spec.key).is_some();
+                note.auto_texts.remove(&spec.key);
+                note.auto_answers.remove(&spec.key);
+                note.auto_stamps.remove(&spec.key);
+            }
+        }
+        if dropped {
+            self.dirty = true;
+        }
+    }
+
     /// Advances animations and lays out the next frame.
     pub fn frame(&mut self, now: f64) -> &mut Scene {
         self.now = now;
         self.expire_explain_flight();
+        self.refresh_auto(now);
         let note = match self.screen {
             Screen::Note(i) => Some(&self.notes[i]),
             _ => None,
@@ -1650,25 +1805,50 @@ impl App {
         let jobs = self.read.take();
         let Screen::Note(i) = self.screen else { return false };
         let id = self.notes[i].id;
-        let mut questions = Vec::new();
+        let mut due: Vec<crate::read::Job> = Vec::new();
         for job in jobs.iter().filter(|j| j.note == id) {
-            if !questions.contains(&job.question) {
-                questions.push(job.question);
+            if due.iter().any(|j| j.auto == job.auto && j.question == job.question) {
+                continue;
+            }
+            if let Some(key) = job.auto {
+                if self.auto_now.as_ref().is_some_and(|(x, _, specs)| *x == id && specs.iter().any(|s| s.key == key && s.stamp == job.stamp && crate::auto::valid(&self.notes[i], s))) {
+                    due.push(job.clone());
+                }
+            } else if self.notes[i].questions.get(job.question).is_some_and(|q| q.alive && q.script.is_none())
+                && job.stamp == crate::read::stamp(&self.notes[i], job.question)
+            {
+                due.push(job.clone());
             }
         }
         let mut read = false;
-        for q in questions {
+        for job in due {
+            if let Some(key) = job.auto {
+                let Some(spec) = self.auto_now.as_ref().and_then(|(x, _, specs)| (*x == id).then(|| specs.iter().find(|s| s.key == key).cloned()).flatten()) else { continue };
+                let note = &self.notes[i];
+                if !crate::auto::valid(note, &spec) || spec.stamp != job.stamp {
+                    continue;
+                }
+                let outcome = self.read_cache.read_auto_with_text(note, &spec, reader);
+                let crate::reader::Outcome { states, texts, answers } = outcome;
+                if self.apply_read_full(&job, states, texts, answers) {
+                    read = true;
+                }
+                continue;
+            }
+            let q = job.question;
             let note = &self.notes[i];
             let Some(question) = note.questions.get(q) else { continue };
             if !question.alive || question.script.is_some() {
                 continue;
             }
-            let stamp = crate::read::stamp(note, q);
-            let Some(job) = jobs.iter().find(|j| j.note == id && j.question == q && j.stamp == stamp).cloned() else { continue };
+            if crate::read::stamp(note, q) != job.stamp {
+                continue;
+            }
             let outcome = self.read_cache.read_question_with_text(note, q, reader);
-            let crate::reader::Outcome { states, texts } = outcome;
-            if self.apply_read(&job, states) {
+            let crate::reader::Outcome { states, texts, answers } = outcome;
+            if self.apply_read_full(&job, states, texts.clone(), answers.clone()) {
                 self.notes[i].line_texts.insert(q, texts);
+                self.notes[i].line_answers.insert(q, answers);
                 read = true;
             }
         }
@@ -1679,7 +1859,49 @@ impl App {
     /// screen now. A late reply for another note or an older derivation is
     /// dropped rather than drawn.
     pub fn apply_read(&mut self, job: &crate::read::Job, states: Vec<LineState>) -> bool {
+        self.apply_read_full(job, states, Vec::new(), Vec::new())
+    }
+
+    /// [`App::apply_read`] with the outcome's texts and live answers, for
+    /// both boxed and automatic questions. A reply lands only for exactly
+    /// the ink it was made for: the boxed stamp, or the automatic spec's
+    /// stamp recomputed against the ink now on screen.
+    pub(crate) fn apply_read_full(
+        &mut self,
+        job: &crate::read::Job,
+        states: Vec<LineState>,
+        texts: Vec<String>,
+        answers: Vec<Option<String>>,
+    ) -> bool {
         let Screen::Note(i) = self.screen else { return false };
+        if let Some(key) = job.auto {
+            let note = &self.notes[i];
+            if note.id != job.note || note.demo || note.locked || note.trashed.is_some() {
+                return false;
+            }
+            let Some(spec) = self.auto_now.as_ref().and_then(|(x, _, specs)| (*x == job.note).then(|| specs.iter().find(|s| s.key == key)).flatten()) else { return false };
+            if spec.stamp != job.stamp || spec.lines.len() != states.len() || !crate::auto::valid(note, spec) {
+                return false;
+            }
+            let stamp = spec.stamp;
+            let note = &mut self.notes[i];
+            note.auto_states.insert(key, states);
+            note.auto_stamps.insert(key, stamp);
+            if texts.is_empty() {
+                note.auto_texts.remove(&key);
+            } else {
+                note.auto_texts.insert(key, texts);
+            }
+            if answers.is_empty() {
+                note.auto_answers.remove(&key);
+            } else {
+                note.auto_answers.insert(key, answers);
+            }
+            self.live_tip = None;
+            self.ink_stale = true;
+            self.dirty = true;
+            return true;
+        }
         let note = &self.notes[i];
         if note.id != job.note {
             return false;
@@ -1691,7 +1913,11 @@ impl App {
         let sig = crate::read::signature(note, job.question);
         self.notes[i].line_states.insert(job.question, states);
         self.notes[i].line_sigs.insert(job.question, sig);
+        // As with [`App::apply_read`]: the caller that holds the full
+        // outcome stores its texts and answers right after a success
+        // here, so a bare states-only apply leaves neither behind.
         self.notes[i].line_texts.remove(&job.question);
+        self.notes[i].line_answers.remove(&job.question);
         self.live_tip = None;
         self.ink_stale = true;
         self.dirty = true;
@@ -1713,17 +1939,22 @@ impl App {
             }
             return;
         }
-        let redo: Vec<(crate::model::Id, usize)> = {
+        let redo: Vec<crate::read::Job> = {
             let current = self.note();
             let mut redo = Vec::new();
-            let consider = |job: &crate::read::Job, redo: &mut Vec<(crate::model::Id, usize)>| {
+            let consider = |job: &crate::read::Job, redo: &mut Vec<crate::read::Job>| {
                 let stale = current.is_none_or(|n| {
-                    n.id != job.note
-                        || !n.questions.get(job.question).is_some_and(|q| q.alive && q.script.is_none())
-                        || crate::read::stamp(n, job.question) != job.stamp
+                    if let Some(key) = job.auto {
+                        n.id != job.note
+                            || !self.read.auto_specs(job.note).iter().any(|s| s.key == key && s.stamp == job.stamp && crate::auto::stamp_of(n, s) == job.stamp)
+                    } else {
+                        n.id != job.note
+                            || !n.questions.get(job.question).is_some_and(|q| q.alive && q.script.is_none())
+                            || crate::read::stamp(n, job.question) != job.stamp
+                    }
                 });
                 if stale {
-                    redo.push((job.note, job.question));
+                    redo.push(job.clone());
                 }
             };
             for job in &self.reader_queue {
@@ -1734,10 +1965,11 @@ impl App {
             }
             redo
         };
+        let redo_for = |job: &crate::read::Job| redo.iter().any(|r| r.note == job.note && r.auto == job.auto && r.question == job.question);
         let mut at = 0;
         while at < self.reader_queue.len() {
             let job = &self.reader_queue[at];
-            if redo.contains(&(job.note, job.question)) {
+            if redo_for(job) {
                 let job = self.reader_queue.remove(at).expect("queued job");
                 self.read.retry_question(&job);
             } else {
@@ -1745,7 +1977,7 @@ impl App {
             }
         }
         if let Some(flight) = &mut self.reader_flight {
-            if flight.job.as_ref().is_some_and(|job| redo.contains(&(job.note, job.question))) {
+            if flight.job.as_ref().is_some_and(redo_for) {
                 let job = flight.job.take().expect("the batch in flight");
                 self.read.retry_question(&job);
             }
@@ -1776,6 +2008,9 @@ impl App {
         if self.reader_download == ReaderDownload::Off {
             self.reader_download = ReaderDownload::Ready;
         }
+        // A reader arriving makes loose handwriting checkable; derive its
+        // questions again under the same open-prime rule as boxed ink.
+        self.auto_now = None;
     }
 
     /// Whether handwritten lines may be handed to a reader now. On a
@@ -1798,7 +2033,13 @@ impl App {
             n.line_states.clear();
             n.line_texts.clear();
             n.line_sigs.clear();
+            n.line_answers.clear();
+            n.auto_states.clear();
+            n.auto_texts.clear();
+            n.auto_answers.clear();
+            n.auto_stamps.clear();
         }
+        self.auto_now = None;
         self.read_cache = crate::reader::Cache::new();
         self.invalidate_reader(false);
         self.live_tip = None;
@@ -2014,7 +2255,7 @@ impl App {
             if let Some(at) = self
                 .reader_queue
                 .iter()
-                .position(|j| j.note == job.note && j.question == job.question)
+                .position(|j| j.note == job.note && j.auto == job.auto && j.question == job.question)
             {
                 self.reader_queue.remove(at);
             }
@@ -2032,6 +2273,25 @@ impl App {
             let note = &self.notes[i];
             if note.id != job.note {
                 continue;
+            }
+            if let Some(key) = job.auto {
+                let Some(spec) = self.auto_now.as_ref().and_then(|(x, _, specs)| (*x == job.note).then(|| specs.iter().find(|s| s.key == key)).flatten()) else { continue };
+                if spec.stamp != job.stamp || !crate::auto::valid(note, spec) {
+                    self.requeue_reader_job(&job);
+                    continue;
+                }
+                let Some(lines) = crate::reader::auto_inputs(note, spec, 64) else { continue };
+                let missing: Vec<bool> = lines.iter().map(|l| l.is_none()).collect();
+                self.reader_serial = self.reader_serial.wrapping_add(1);
+                let id = self.reader_serial;
+                self.reader_flight = Some(ReaderFlight {
+                    id,
+                    job: Some(job.clone()),
+                    missing,
+                    format,
+                    premise: None,
+                });
+                return Some(crate::reader::Batch { id, lines, premise: None, scaffold: None, auto: true });
             }
             let Some(question) = note.questions.get(job.question) else { continue };
             if !question.alive || question.script.is_some() {
@@ -2063,7 +2323,7 @@ impl App {
                 format,
                 premise: premise.clone(),
             });
-            return Some(crate::reader::Batch { id, lines, premise, scaffold });
+            return Some(crate::reader::Batch { id, lines, premise, scaffold, auto: false });
         }
     }
 
@@ -2108,14 +2368,17 @@ impl App {
         }
         // A scaffold question is judged cell by cell (CHK-10); every other
         // question goes through the derivation, with its accepted premise.
-        let scaffold = self
-            .reader_flight
+        let flight_job = self.reader_flight.as_ref().and_then(|flight| flight.job.clone());
+        let scaffold = flight_job
             .as_ref()
-            .and_then(|flight| flight.job.as_ref())
+            .filter(|job| job.auto.is_none())
             .and_then(|job| self.note().and_then(|note| crate::reader::scaffold_batch(note, job.question)))
             .map(|(_, scaffold)| scaffold);
         let outcome = match scaffold {
             Some(scaffold) => crate::reader::scaffold_outcome(&reads, format, &scaffold),
+            None if flight_job.as_ref().is_some_and(|job| job.auto.is_some()) => {
+                crate::reader::outcome_auto_from_reads_cached(&reads, format, &mut crate::check::CheckCache::new())
+            }
             None => crate::reader::outcome_with_premise_cached(
                 &reads,
                 format,
@@ -2149,10 +2412,16 @@ impl App {
         }
         let ReaderFlight { job, .. } = self.reader_flight.take().expect("the batch in flight");
         let Some(job) = job else { return false };
-        let crate::reader::Outcome { states, texts } = outcome;
-        if self.apply_read(&job, states) {
-            if let Screen::Note(i) = self.screen {
-                self.notes[i].line_texts.insert(job.question, texts);
+        let crate::reader::Outcome { states, texts, answers } = outcome;
+        if self.apply_read_full(&job, states, texts.clone(), answers.clone()) {
+            // A boxed question's texts and answers are stored here, as
+            // they were when apply only took states; an automatic
+            // question's were stored by the apply itself.
+            if job.auto.is_none() {
+                if let Screen::Note(i) = self.screen {
+                    self.notes[i].line_texts.insert(job.question, texts);
+                    self.notes[i].line_answers.insert(job.question, answers);
+                }
             }
             true
         } else {
@@ -2167,7 +2436,14 @@ impl App {
     fn requeue_reader_job(&mut self, job: &crate::read::Job) {
         let Screen::Note(i) = self.screen else { return };
         let note = &self.notes[i];
-        if note.id != job.note || !note.questions.get(job.question).is_some_and(|q| q.alive && q.script.is_none()) {
+        if note.id != job.note {
+            return;
+        }
+        if let Some(key) = job.auto {
+            if !self.read.auto_specs(job.note).iter().any(|s| s.key == key) {
+                return;
+            }
+        } else if !note.questions.get(job.question).is_some_and(|q| q.alive && q.script.is_none()) {
             return;
         }
         self.read.retry_question(job);
@@ -2367,7 +2643,8 @@ impl App {
                     (Kind::Button, Button::Select | Button::Highlight) => false,
                     _ => self.tool == Tool::Eraser,
                 };
-                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(q, l), _, _)) if id == p.id && (erasing || !self.line_judged(q, l)));
+                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(q, l), _, _)) if id == p.id && (erasing || !self.line_judged(q, l)))
+                    || matches!(self.pressed, Some((id, Hit::LiveStepAuto(key, l), _, _)) if id == p.id && (erasing || !self.line_judged_auto(key, l)));
                 let on_print =
                     matches!(self.pressed, Some((id, Hit::PrintLine(..), _, _)) if id == p.id);
                 let write = ink
@@ -2845,10 +3122,17 @@ impl App {
                 }
             }
             Hit::LiveStep(q, l) => {
-                if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l) && self.hint_open.to == 1.0 {
+                if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.auto.is_none() && t.line == l) && self.hint_open.to == 1.0 {
                     self.hint_open.go(0.0, self.now, 0.25);
                 } else {
                     self.open_live_tip(q, l);
+                }
+            }
+            Hit::LiveStepAuto(key, l) => {
+                if self.live_tip.as_ref().is_some_and(|t| t.auto == Some(key) && t.line == l) && self.hint_open.to == 1.0 {
+                    self.hint_open.go(0.0, self.now, 0.25);
+                } else {
+                    self.open_live_tip_auto(key, l);
                 }
             }
             Hit::Word(k, para) => {
@@ -3890,6 +4174,7 @@ impl App {
                 self.read.invalidate_question(self.notes[i].id, q);
             }
         }
+        self.prune_auto();
         self.live_tip = None;
         self.invalidate_reader(true);
         let Screen::Note(i) = self.screen else {
@@ -3944,7 +4229,30 @@ impl App {
         let w = (frame.right() - x - 24.0).max(180.0);
         self.hint = None;
         self.word_hint = None;
-        self.live_tip = Some(LiveTip { q, line: l, bottom: line.bottom, x, w, message, answer, explain: None });
+        self.live_tip = Some(LiveTip { q, auto: None, line: l, bottom: line.bottom, x, w, message, answer, explain: None });
+        self.hint_open = Ease::at(0.0);
+        self.hint_open.go(1.0, self.now, 0.32);
+    }
+
+    /// The same tap feedback on a decided line of loose handwriting: the
+    /// checker's own words for that line, in a tip anchored to the line.
+    fn open_live_tip_auto(&mut self, key: u64, l: usize) {
+        let Screen::Note(i) = self.screen else { return };
+        let Some(spec) = self.auto_now.as_ref().and_then(|(x, _, specs)| (*x == self.notes[i].id).then(|| specs.iter().find(|s| s.key == key)).flatten()).cloned() else { return };
+        if !crate::auto::valid(&self.notes[i], &spec) {
+            return;
+        }
+        let Some(line) = spec.lines.get(l) else { return };
+        if self.live_mark_auto(key, l).is_none() {
+            return;
+        }
+        let (message, answer) = self.live_message_auto(i, key, l);
+        let x = line.left.min(PAGE_W - 204.0);
+        // With no box to stay in, the words may run to the page's edge.
+        let w = (PAGE_W - x - 24.0).clamp(180.0, 620.0);
+        self.hint = None;
+        self.word_hint = None;
+        self.live_tip = Some(LiveTip { q: 0, auto: Some(key), line: l, bottom: line.bottom, x, w, message, answer, explain: None });
         self.hint_open = Ease::at(0.0);
         self.hint_open.go(1.0, self.now, 0.32);
     }
@@ -4163,12 +4471,20 @@ impl App {
 
     /// The sendable context for one line: only a step the checker proved
     /// wrong, with the last checked step before it and the exact witness.
-    fn explain_context_for(&self, i: usize, q: usize, l: usize) -> Option<ExplainContext> {
+    fn explain_context_for(&self, i: usize, q: usize, l: usize, auto: Option<u64>) -> Option<ExplainContext> {
         let n = &self.notes[i];
-        let state = n.line_states.get(&q)?.get(l)?;
+        let (state, texts, states) = match auto {
+            Some(key) => {
+                let states = n.auto_states.get(&key)?;
+                (states.get(l)?, n.auto_texts.get(&key)?, states)
+            }
+            None => {
+                let states = n.line_states.get(&q)?;
+                (states.get(l)?, n.line_texts.get(&q)?, states)
+            }
+        };
         let LineState::Wrong { counterexample } = state else { return None };
         let lane = explainer::lane_of(counterexample);
-        let texts = n.line_texts.get(&q)?;
         let current = texts.get(l)?.clone();
         if current.trim().is_empty() {
             return None;
@@ -4176,7 +4492,7 @@ impl App {
         let mut previous = None;
         for j in (0..l).rev() {
             let checked = matches!(
-                n.line_states.get(&q).and_then(|s| s.get(j)),
+                states.get(j),
                 Some(
                     LineState::Premise
                         | LineState::Proven
@@ -4202,7 +4518,10 @@ impl App {
                 break;
             }
         }
-        let witness = self.live_message(i, q, l).0;
+        let witness = match auto {
+            Some(key) => self.live_message_auto(i, key, l).0,
+            None => self.live_message(i, q, l).0,
+        };
         Some(ExplainContext {
             previous,
             current,
@@ -4216,8 +4535,8 @@ impl App {
     fn open_explain_consent(&mut self) {
         let Screen::Note(i) = self.screen else { return };
         let Some(tip) = &self.live_tip else { return };
-        let (q, l) = (tip.q, tip.line);
-        let Some(ctx) = self.explain_context_for(i, q, l) else { return };
+        let (q, l, auto) = (tip.q, tip.line, tip.auto);
+        let Some(ctx) = self.explain_context_for(i, q, l, auto) else { return };
         let fingerprint = explainer::fingerprint(&self.explainer, &ctx);
         // A cache hit needs a key still present. The cache key binds the
         // full destination, model, checker version and context, so a hit
@@ -4267,7 +4586,7 @@ impl App {
         else {
             return;
         };
-        let (q, l) = (self.live_tip.as_ref().unwrap().q, self.live_tip.as_ref().unwrap().line);
+        let (q, l, auto) = (self.live_tip.as_ref().unwrap().q, self.live_tip.as_ref().unwrap().line, self.live_tip.as_ref().unwrap().auto);
         let refuse = |app: &mut App, explain: Option<ExplainUi>| {
             if let Some(tip) = &mut app.live_tip {
                 tip.explain = explain;
@@ -4284,7 +4603,7 @@ impl App {
         if !self.explainer.has_key() {
             return refuse(self, Some(ExplainUi::Failed(ExplainerError::NoKey)));
         }
-        let Some(now) = self.explain_context_for(i, q, l) else {
+        let Some(now) = self.explain_context_for(i, q, l, auto) else {
             return refuse(self, None);
         };
         if explainer::fingerprint(&self.explainer, &now) != fingerprint {
@@ -4306,6 +4625,7 @@ impl App {
             id,
             note,
             q,
+            auto,
             line: l,
             fingerprint,
             cache_key,
@@ -4348,7 +4668,7 @@ impl App {
         }
         let waiting = matches!(
             &self.live_tip,
-            Some(tip) if tip.q == flight.q && tip.line == flight.line
+            Some(tip) if tip.q == flight.q && tip.auto == flight.auto && tip.line == flight.line
                 && matches!(&tip.explain, Some(ExplainUi::Waiting { fingerprint, .. }) if *fingerprint == flight.fingerprint)
         );
         if waiting {
@@ -4387,7 +4707,7 @@ impl App {
         };
         let waiting = matches!(
             &self.live_tip,
-            Some(tip) if tip.q == flight.q && tip.line == flight.line
+            Some(tip) if tip.q == flight.q && tip.auto == flight.auto && tip.line == flight.line
                 && matches!(&tip.explain, Some(ExplainUi::Waiting { fingerprint, .. }) if *fingerprint == flight.fingerprint)
         );
         if !waiting {
@@ -4403,7 +4723,7 @@ impl App {
             clear(self);
             return false;
         };
-        let Some(ctx) = self.explain_context_for(i, flight.q, flight.line) else {
+        let Some(ctx) = self.explain_context_for(i, flight.q, flight.line, flight.auto) else {
             clear(self);
             return false;
         };
@@ -4496,6 +4816,34 @@ impl App {
         let (mut message, answer) = self.state_message(&state, previous, current);
         // A red handwritten line names what was read, so a misread can be
         // spotted at once: the red came from this transcript, not the ink.
+        if matches!(state, LineState::Wrong { .. } | LineState::Carried { .. }) {
+            if let Some(current) = current {
+                message.push_str(&format!(" Read as {current}."));
+            }
+        }
+        (message, answer)
+    }
+
+    /// [`App::live_message`] for a line of loose handwriting, reading the
+    /// automatic question's own states and texts.
+    fn live_message_auto(&self, i: usize, key: u64, l: usize) -> (String, Option<String>) {
+        let n = &self.notes[i];
+        let Some(state) = n.auto_states.get(&key).and_then(|s| s.get(l)).cloned() else {
+            return ("This line has not been checked yet.".into(), None);
+        };
+        let texts = n.auto_texts.get(&key);
+        let previous = (0..l)
+            .rev()
+            .find(|&k| {
+                matches!(
+                    n.auto_states.get(&key).and_then(|s| s.get(k)),
+                    Some(LineState::Premise | LineState::Proven | LineState::Recovered)
+                )
+            })
+            .and_then(|k| texts.and_then(|t| t.get(k)))
+            .map(String::as_str);
+        let current = texts.and_then(|t| t.get(l)).map(String::as_str);
+        let (mut message, answer) = self.state_message(&state, previous, current);
         if matches!(state, LineState::Wrong { .. } | LineState::Carried { .. }) {
             if let Some(current) = current {
                 message.push_str(&format!(" Read as {current}."));
@@ -5775,6 +6123,11 @@ impl App {
         self.notes[i].line_states.get(&q).and_then(|s| s.get(l)).is_some()
     }
 
+    fn line_judged_auto(&self, key: u64, l: usize) -> bool {
+        let Screen::Note(i) = self.screen else { return false };
+        self.notes[i].auto_states.get(&key).and_then(|s| s.get(l)).is_some()
+    }
+
     /// The confident transcript of one handwritten line, if it has been read.
     pub(crate) fn line_transcript(&self, i: usize, q: usize, l: usize) -> Option<String> {
         self.notes[i].line_texts.get(&q).and_then(|t| t.get(l)).cloned()
@@ -5982,30 +6335,18 @@ impl App {
             return None;
         }
         if let Some(state) = note.line_states.get(&q).and_then(|s| s.get(l)) {
-            return match state {
-                LineState::Proven
-                | LineState::Recovered
-                | LineState::Limit { .. }
-                | LineState::Derivative { .. }
-                | LineState::Trig { .. }
-                | LineState::Unit
-                | LineState::Application
-                | LineState::Integral { .. }
-                | LineState::Definite
-                | LineState::Improper { .. }
-                | LineState::Area
-                | LineState::Series { .. }
-                | LineState::Discrete
-                | LineState::Given
-                | LineState::Probability
-                | LineState::Stats
-                | LineState::LongDivision => Some(LiveMark::Check),
-                LineState::Wrong { .. } => Some(LiveMark::Cross),
-                LineState::Carried { .. } => Some(LiveMark::Link),
-                LineState::Unsupported(_) | LineState::Premise => None,
-            };
+            return state_live_mark(state);
         }
         Some(if self.reader_seen { LiveMark::Pending } else { LiveMark::Unavailable })
+    }
+
+    /// The mark a decided loose line carries, if any. Unlike a boxed
+    /// question, an automatic one shows nothing at all until the checker
+    /// has decided the line: no pending or unavailable shape, no grey.
+    pub fn live_mark_auto(&self, key: u64, l: usize) -> Option<LiveMark> {
+        let Screen::Note(i) = self.screen else { return None };
+        let note = &self.notes[i];
+        note.auto_states.get(&key).and_then(|s| s.get(l)).and_then(state_live_mark)
     }
 
     /// A typed paragraph's verdict, with ignored ones greyed.
@@ -6151,27 +6492,32 @@ impl App {
         let (a, b) = ([down[0].2, down[0].3], [down[1].2, down[1].3]);
         let room_q = self.pinch_target(a, b);
         let step = self.step_pinch_target(a, b);
-        let (kind, q, line, step_open, step_close) = match (room_q, step) {
+        let (kind, q, line, auto, step_open, step_close) = match (room_q, step) {
             (Some(q), Some(st)) => {
                 let cam = self.camera;
                 let (wa, wb) = (cam.to_world(a[0], a[1]), cam.to_world(b[0], b[1]));
                 let mid_y = (wa[1] + wb[1]) / 2.0;
                 let room_anchor = self.note().map_or(f32::INFINITY, |n| n.questions[q].frame.bottom());
                 if (mid_y - st.anchor).abs() <= (mid_y - room_anchor).abs() {
-                    (PinchKind::Step, st.q, st.line, st.open, st.close)
+                    (PinchKind::Step, st.q, st.line, st.auto, st.open, st.close)
                 } else {
-                    (PinchKind::Room, q, 0, None, None)
+                    (PinchKind::Room, q, 0, None, None, None)
                 }
             }
-            (Some(q), None) => (PinchKind::Room, q, 0, None, None),
-            (None, Some(st)) => (PinchKind::Step, st.q, st.line, st.open, st.close),
+            (Some(q), None) => (PinchKind::Room, q, 0, None, None, None),
+            (None, Some(st)) => (PinchKind::Step, st.q, st.line, st.auto, st.open, st.close),
             (None, None) => return,
         };
         let Some(n) = self.note() else { return };
-        let max_extra = crate::room::ROOM_MAX.min(crate::room::room_left(n.questions[q].frame));
+        let max_extra = if auto.is_some() {
+            0.0
+        } else {
+            crate::room::ROOM_MAX.min(crate::room::room_left(n.questions[q].frame))
+        };
         self.pinch = Some(PinchRoom {
             kind,
             line,
+            auto,
             step_open,
             step_close,
             q,
@@ -6201,12 +6547,21 @@ impl App {
             && n.lines(q).get(l).is_some_and(|line| matches!(line.state, State::Right | State::Wrong))
     }
 
+    /// [`App::step_tip_eligible`] for a line of loose handwriting.
+    fn step_tip_eligible_auto(&self, i: usize, key: u64, l: usize) -> bool {
+        let Some(spec) = self.auto_now.as_ref().and_then(|(x, _, specs)| (*x == self.notes[i].id).then(|| specs.iter().find(|s| s.key == key)).flatten()) else { return false };
+        if !crate::auto::valid(&self.notes[i], spec) || spec.lines.get(l).is_none() {
+            return false;
+        }
+        matches!(self.live_mark_auto(key, l), Some(LiveMark::Check | LiveMark::Cross))
+    }
+
     /// Whether a spread on the open local tip may reveal the online
     /// layer: exactly what opening consent by tap can show (a cached
     /// answer, or the consent card), never a failed setup. Revealing
     /// it sends nothing; only the card's own Send does.
-    fn step_explain_eligible(&self, i: usize, q: usize, l: usize) -> bool {
-        let Some(ctx) = self.explain_context_for(i, q, l) else { return false };
+    fn step_explain_eligible(&self, i: usize, q: usize, l: usize, auto: Option<u64>) -> bool {
+        let Some(ctx) = self.explain_context_for(i, q, l, auto) else { return false };
         if self.explainer.has_key() && self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)).is_some() {
             return true;
         }
@@ -6217,24 +6572,31 @@ impl App {
     /// release: ink, proof and camera are never touched here, and no
     /// request is queued. Closing the consent layer only hides it, so
     /// a spread can reveal the same card again.
-    fn apply_step_arm(&mut self, q: usize, l: usize, arm: StepArm) {
+    fn apply_step_arm(&mut self, q: usize, l: usize, auto: Option<u64>, arm: StepArm) {
         let Screen::Note(i) = self.screen else { return };
+        let same = |t: &LiveTip| t.q == q && t.auto == auto && t.line == l;
         match arm {
-            StepArm::OpenTip => {
-                if self.step_tip_eligible(i, q, l) {
-                    self.open_live_tip(q, l);
+            StepArm::OpenTip => match auto {
+                Some(key) => {
+                    if self.step_tip_eligible_auto(i, key, l) {
+                        self.open_live_tip_auto(key, l);
+                    }
                 }
-            }
+                None => {
+                    if self.step_tip_eligible(i, q, l) {
+                        self.open_live_tip(q, l);
+                    }
+                }
+            },
             StepArm::OpenExplain => {
-                let open = self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l && t.explain.is_none());
-                if open && self.step_explain_eligible(i, q, l) {
+                let open = self.live_tip.as_ref().is_some_and(|t| same(t) && t.explain.is_none());
+                if open && self.step_explain_eligible(i, q, l, auto) {
                     self.open_explain_consent();
                 }
             }
             StepArm::CloseExplain => {
                 if let Some(tip) = &mut self.live_tip {
-                    if tip.q == q
-                        && tip.line == l
+                    if same(tip)
                         && matches!(tip.explain, Some(ExplainUi::Consent { .. } | ExplainUi::Done(_) | ExplainUi::Failed(_)))
                     {
                         tip.explain = None;
@@ -6243,7 +6605,7 @@ impl App {
                 }
             }
             StepArm::CloseTip => {
-                if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l) {
+                if self.live_tip.as_ref().is_some_and(same) {
                     self.hint_open.go(0.0, self.now, 0.25);
                     self.dirty = true;
                 }
@@ -6277,9 +6639,10 @@ impl App {
         // gesture: claiming it below lifts that press, so its release
         // settles the gesture instead of tapping the tip. Any other
         // press — a button, a card, consent's Send — guards the gesture.
-        let pressed_live = match self.pressed {
-            None => None,
-            Some((_, Hit::LiveStep(q, l), _, _)) => Some((q, l)),
+        let (pressed_boxed, pressed_auto) = match self.pressed {
+            None => (None, None),
+            Some((_, Hit::LiveStep(q, l), _, _)) => (Some((q, l)), None),
+            Some((_, Hit::LiveStepAuto(key, l), _, _)) => (None, Some((key, l))),
             Some(_) => return None,
         };
         let Screen::Note(i) = self.screen else { return None };
@@ -6296,7 +6659,7 @@ impl App {
             .live_tip
             .as_ref()
             .filter(|_| self.hint_open.to == 1.0)
-            .map(|t| (t.q, t.line));
+            .map(|t| (t.auto, t.q, t.line));
         let mut best: Option<(f32, StepTarget)> = None;
         for q in n.alive() {
             let frame = n.questions[q].frame;
@@ -6311,17 +6674,17 @@ impl App {
                 continue;
             }
             for (l, line) in n.lines(q).iter().enumerate() {
-                if !matches!(line.state, State::Right | State::Wrong) || pressed_live.is_some_and(|p| p != (q, l)) {
+                if !matches!(line.state, State::Right | State::Wrong) || pressed_boxed.is_some_and(|p| p != (q, l)) || pressed_auto.is_some() {
                     continue;
                 }
                 if !(lo < line.bottom && hi >= line.bottom) {
                     continue;
                 }
-                let is_open = open_tip == Some((q, l));
+                let is_open = open_tip == Some((None, q, l));
                 let (open, close) = if is_open {
                     match &self.live_tip.as_ref().unwrap().explain {
                         None => (
-                            self.step_explain_eligible(i, q, l).then_some(StepArm::OpenExplain),
+                            self.step_explain_eligible(i, q, l, None).then_some(StepArm::OpenExplain),
                             Some(StepArm::CloseTip),
                         ),
                         Some(ExplainUi::Waiting { .. }) => continue,
@@ -6345,7 +6708,53 @@ impl App {
                 }
                 let d = (mid_y - line.bottom).abs();
                 if best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, StepTarget { q, line: l, anchor: line.bottom, open, close }));
+                    best = Some((d, StepTarget { q, auto: None, line: l, anchor: line.bottom, open, close }));
+                }
+            }
+        }
+        // The same gesture on a decided line of loose handwriting, with
+        // the question's ink bounds standing in for a box frame.
+        for spec in self.auto_specs() {
+            if !crate::auto::valid(n, &spec) {
+                continue;
+            }
+            let frame = spec.bounds();
+            let inside_x = |x: f32| x >= frame.x - margin && x <= frame.right() + margin;
+            if !inside_x(wa[0]) || !inside_x(wb[0]) || lo < frame.y - margin {
+                continue;
+            }
+            if n.alive().any(|o| n.questions[o].frame.has(wa[0], wa[1]) || n.questions[o].frame.has(wb[0], wb[1])) {
+                continue;
+            }
+            for (l, line) in spec.lines.iter().enumerate() {
+                if !matches!(self.live_mark_auto(spec.key, l), Some(LiveMark::Check | LiveMark::Cross)) || pressed_auto.is_some_and(|p| p != (spec.key, l)) || pressed_boxed.is_some() {
+                    continue;
+                }
+                if !(lo < line.bottom && hi >= line.bottom) {
+                    continue;
+                }
+                let is_open = open_tip == Some((Some(spec.key), 0, l));
+                let (open, close) = if is_open {
+                    match &self.live_tip.as_ref().unwrap().explain {
+                        None => (
+                            self.step_explain_eligible(i, 0, l, Some(spec.key)).then_some(StepArm::OpenExplain),
+                            Some(StepArm::CloseTip),
+                        ),
+                        Some(ExplainUi::Waiting { .. }) => continue,
+                        Some(_) => (None, Some(StepArm::CloseExplain)),
+                    }
+                } else {
+                    (Some(StepArm::OpenTip), None)
+                };
+                if !is_open {
+                    let (lx, lx1) = (line.left - 16.0 - margin, line.right + 32.0 + margin);
+                    if !(lx <= wa[0] && wa[0] <= lx1 && lx <= wb[0] && wb[0] <= lx1) || hi > frame.bottom() + margin {
+                        continue;
+                    }
+                }
+                let d = (mid_y - line.bottom).abs();
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, StepTarget { q: 0, auto: Some(spec.key), line: l, anchor: line.bottom, open, close }));
                 }
             }
         }
@@ -6451,7 +6860,7 @@ impl App {
                                 // so the release settles this gesture
                                 // instead of tapping the tip.
                                 if pr.kind == PinchKind::Step
-                                    && self.pressed.is_some_and(|(_, h, ..)| h == Hit::LiveStep(pr.q, pr.line))
+                                    && self.pressed.is_some_and(|(_, h, ..)| h == Hit::LiveStep(pr.q, pr.line) || pr.auto.is_some_and(|key| h == Hit::LiveStepAuto(key, pr.line)))
                                 {
                                     self.pressed = None;
                                 }
@@ -6512,7 +6921,7 @@ impl App {
                 PinchKind::Step => {
                     let arm = if span_change > 0.0 { pr.step_open } else { pr.step_close };
                     if let Some(arm) = arm.filter(|_| crate::room::pinch_settles_step(span_change, pr.velocity)) {
-                        self.apply_step_arm(pr.q, pr.line, arm);
+                        self.apply_step_arm(pr.q, pr.line, pr.auto, arm);
                     }
                 }
             }

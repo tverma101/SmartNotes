@@ -519,6 +519,22 @@ pub struct Note {
     /// matches, so editing one question never drops an unchanged sibling.
     #[serde(skip)]
     pub line_sigs: HashMap<usize, crate::read::Sig>,
+    /// Live answers for boxed lines, aligned with `line_states`. Never saved.
+    #[serde(skip)]
+    pub line_answers: HashMap<usize, Vec<Option<String>>>,
+    /// Reader results for loose handwriting, per automatic question key.
+    /// Never saved, and the keys are derived from the ink each session.
+    #[serde(skip)]
+    pub auto_states: HashMap<u64, Vec<LineState>>,
+    /// Confident transcript lines behind the automatic results. Never saved.
+    #[serde(skip)]
+    pub auto_texts: HashMap<u64, Vec<String>>,
+    /// Live answers for loose lines, aligned with `auto_states`. Never saved.
+    #[serde(skip)]
+    pub auto_answers: HashMap<u64, Vec<Option<String>>>,
+    /// The stamp each automatic verdict was made for, per question key.
+    #[serde(skip)]
+    pub auto_stamps: HashMap<u64, u64>,
 }
 
 pub fn page_at(y: f32) -> usize {
@@ -1614,6 +1630,11 @@ impl Note {
         n.line_states.clear();
         n.line_texts.clear();
         n.line_sigs.clear();
+        n.line_answers.clear();
+        n.auto_states.clear();
+        n.auto_texts.clear();
+        n.auto_answers.clear();
+        n.auto_stamps.clear();
         n
     }
 
@@ -1630,6 +1651,7 @@ impl Note {
         let mut used = vec![false; after.len()];
         let mut states: HashMap<usize, Vec<LineState>> = HashMap::new();
         let mut texts: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut answers: HashMap<usize, Vec<Option<String>>> = HashMap::new();
         let mut sigs: HashMap<usize, crate::read::Sig> = HashMap::new();
         for (old_q, sig) in std::mem::take(&mut self.line_sigs) {
             if !before.get(old_q).is_some_and(|b| b.as_ref() == Some(&sig)) {
@@ -1645,10 +1667,14 @@ impl Note {
             if let Some(t) = self.line_texts.remove(&old_q) {
                 texts.insert(new_q, t);
             }
+            if let Some(a) = self.line_answers.remove(&old_q) {
+                answers.insert(new_q, a);
+            }
             sigs.insert(new_q, sig);
         }
         self.line_states = states;
         self.line_texts = texts;
+        self.line_answers = answers;
         self.line_sigs = sigs;
     }
 
