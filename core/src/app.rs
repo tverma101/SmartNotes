@@ -4050,7 +4050,15 @@ impl App {
             .and_then(|k| texts.and_then(|t| t.get(k)))
             .map(String::as_str);
         let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-        self.state_message(&state, previous, current)
+        let (mut message, answer) = self.state_message(&state, previous, current);
+        // A red handwritten line names what was read, so a misread can be
+        // spotted at once: the red came from this transcript, not the ink.
+        if matches!(state, LineState::Wrong { .. } | LineState::Carried { .. }) {
+            if let Some(current) = current {
+                message.push_str(&format!(" Read as {current}."));
+            }
+        }
+        (message, answer)
     }
 
     /// What the writer should learn from one checked line: the exact witness
@@ -4669,6 +4677,8 @@ impl App {
                 let text = match e {
                     crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
                     crate::math::StepError::AmbiguousReading => "Grey: the ink could be read two ways, and they do not agree.",
+                    crate::math::StepError::WeakReading => "Grey: this may be wrong, but the reading is not certain enough to mark it.",
+                    crate::math::StepError::IsolatedWrong => "Grey: the next line recovers from the line before this one, so this may have been misread or already corrected.",
                     crate::math::StepError::NoContext => "Grey: an earlier line was not proven.",
                     crate::math::StepError::UnclearPrecision => "Grey: write the rounded result as a decimal so its precision is clear.",
                     crate::math::StepError::ApproximateContext => "Grey: a rounded line cannot supply exact context.",

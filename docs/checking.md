@@ -84,6 +84,35 @@ evidence, stand. The comparison is bounded, and a full 64-line batch with
 four readings per line fits. A question that would need more comparisons
 is not partly checked: every line in it stays grey.
 
+Red is stricter than green. The reader calls a read sure at a minimum
+token probability of 0.90, but a line shows red only when its own read
+and the read of the last proven line it was judged against both reach
+0.95. On a public held-out real-handwriting test set, 11.7% of sure
+reads are misreads, 8.4% of reads at 0.93 or above are, and 6.2% of
+reads at 0.95 or above are, while about half of the correct sure reads
+clear 0.95. A misread red turns correct work red, the worst mark this
+app can show, so a proven-wrong line whose own read, or whose context
+line's read, stays below 0.95 is grey instead, with a tip saying the
+reading is not certain enough to mark it. A reader that reports no
+token probability at all — a test fixture that does not declare one,
+the desktop external reader — can never show red. Green has no extra
+bar: a weak-but-sure read that the checker proves right is still green.
+These restrictions live in the reader layer, where the evidence reads
+arrive, not in the checker: `check()` still reports the pure derivation
+states, so typed work and the checkbench are unchanged.
+
+An isolated wrong line is grey too. The checker judges each line
+against the last proven line, so when a wrong line is directly followed
+by a recovered line, the recovered line follows from the line before
+the wrong one: the wrong may be a misread, or the writer already
+corrected it on the next line. Either way the red adds little and may
+be false, so that wrong line shows grey, with a tip saying so. Only
+the line directly followed by the recovery greys: a wrong line whose
+error is carried on by the next line stays red, and the last line
+stays red while its reads are strong, because there is no next line
+yet. A red handwritten line's tip also names what was read ("read as
+..."), so a misread behind a red can be spotted at once.
+
 Unsupported input includes anything the checker cannot represent exactly:
 multiple variables outside a small linear system, non-integer powers other
 than the parenthesized half powers below, division

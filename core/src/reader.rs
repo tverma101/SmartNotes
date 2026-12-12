@@ -6,8 +6,12 @@
 //! read may also carry a small bounded set of plausible alternative
 //! transcripts (see [`Read::alternatives`]): a line is shown right or wrong
 //! only when the main read and every alternative get the same verdict from
-//! the checker, otherwise it stays grey. Read and proof results are cached
-//! by content, so an unchanged line or derivation is never reprocessed.
+//! the checker, otherwise it stays grey. Red is stricter than green: a line
+//! shows red only when its own read and the read of the last proven line it
+//! was judged against both clear [`RED_MIN_PROB`], and an isolated wrong
+//! line that the next line recovers from stays grey (see
+//! [`states_for_texts`]). Read and proof results are cached by content, so
+//! an unchanged line or derivation is never reprocessed.
 
 use crate::check::{check_with_cache, CheckCache, LineState};
 use crate::line_input::{build, Input};
@@ -35,6 +39,21 @@ pub const MAX_ALTERNATIVES_PER_LINE: usize = 4;
 /// question that would need more is not partly checked: every line in it
 /// is grey, so no unchecked reading can leave a line green or red.
 const MAX_VARIANT_DERIVATIONS: usize = 1280;
+/// The minimum token probability a read must reach before a line it
+/// proves wrong may show red, and before the last proven line a wrong
+/// line was judged against may support a red either. Green has no such
+/// bar beyond the reader's own sure gate.
+///
+/// Measured on a public held-out real-handwriting test set (7,644
+/// samples, full-resolution input): among reads the reader calls sure
+/// (minimum token probability at least 0.90), 11.7% are misreads; at
+/// least 0.93, 8.4% are; at least 0.95, 6.2% are. About half of the
+/// correct sure reads clear 0.95, so red keeps roughly half of its
+/// current reach and a misread must survive a far stricter gate to
+/// turn correct student work red. A misread that makes wrong work look
+/// right is much rarer, which is why only red carries this extra bar.
+/// A read with no declared probability never clears it.
+pub const RED_MIN_PROB: f64 = 0.95;
 
 /// A range in a transcript that the reader could not resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,11 +68,16 @@ pub enum Confidence {
     Unsure,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Read {
     pub text: Option<String>,
     pub confidence: Confidence,
     pub unreadable: Option<Span>,
+    /// The read's minimum token probability, when the reader measured
+    /// one. A sure read that declares none may still show green, but it
+    /// can never support a red line: unknown strength fails safe (see
+    /// [`RED_MIN_PROB`]).
+    pub min_prob: Option<f64>,
     /// Plausible alternative transcripts for this line, in the same
     /// declared notation as [`Read::text`], most plausible first. Bounded
     /// to [`MAX_ALTERNATIVES_PER_LINE`], never repeating the main text.
@@ -66,9 +90,18 @@ pub struct Read {
 }
 
 impl Read {
-    /// A confident line, in the notation its transport declared.
+    /// A confident line, in the notation its transport declared. It
+    /// declares no token probability, so it can never show red.
     pub fn sure(text: impl Into<String>) -> Self {
-        Read { text: Some(text.into()), confidence: Confidence::Sure, unreadable: None, alternatives: Vec::new() }
+        Read { text: Some(text.into()), confidence: Confidence::Sure, unreadable: None, min_prob: None, alternatives: Vec::new() }
+    }
+
+    /// Declares the minimum token probability this read measured, in
+    /// `0.0..=1.0`. Anything else (including a non-finite value) declares
+    /// nothing, exactly like a reader that measured no probability.
+    pub fn with_min_prob(mut self, min_prob: f64) -> Self {
+        self.min_prob = if min_prob.is_finite() && (0.0..=1.0).contains(&min_prob) { Some(min_prob) } else { None };
+        self
     }
 
     /// A confident line with plausible alternative transcripts, in the
@@ -81,11 +114,12 @@ impl Read {
             text: Some(text),
             confidence: Confidence::Sure,
             unreadable: None,
+            min_prob: None,
         }
     }
 
     pub fn unsure() -> Self {
-        Read { text: None, confidence: Confidence::Unsure, unreadable: None, alternatives: Vec::new() }
+        Read { text: None, confidence: Confidence::Unsure, unreadable: None, min_prob: None, alternatives: Vec::new() }
     }
 }
 
@@ -285,13 +319,16 @@ pub struct Cache {
 }
 
 /// A full proof-cache key: the reader and format that produced the texts,
-/// the checker version, the exact transcript texts themselves, and the
-/// raw alternative transcripts aligned with them. The alternatives are
-/// part of the proof because a verdict depends on whether they agree, so
-/// the same main texts with different alternatives are different proofs.
-/// A hit compares every text, so a hash collision can never serve one
-/// line's proof for another. Entries already separate questions, so the
-/// question id needs no place in the key.
+/// the checker version, the exact transcript texts themselves, the raw
+/// alternative transcripts aligned with them, and each line's declared
+/// minimum token probability (as bits, `None` apart). The alternatives
+/// are part of the proof because a verdict depends on whether they
+/// agree, and the probabilities are part of it because a red verdict
+/// depends on whether both reads clear [`RED_MIN_PROB`], so the same
+/// main texts with different alternatives or strengths are different
+/// proofs. A hit compares every text, so a hash collision can never
+/// serve one line's proof for another. Entries already separate
+/// questions, so the question id needs no place in the key.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ProofKey {
     reader: u32,
@@ -300,6 +337,7 @@ struct ProofKey {
     checker: u64,
     texts: Vec<String>,
     alternatives: Vec<Vec<String>>,
+    min_probs: Vec<Option<u64>>,
 }
 
 struct Entry {
@@ -363,12 +401,14 @@ impl Cache {
             entry.ready(version, format);
             let mut texts = Vec::new();
             let mut raw_alternatives: Vec<Vec<String>> = Vec::new();
+            let mut min_probs: Vec<Option<f64>> = Vec::new();
             for input in inputs.iter() {
                 let Ok(input) = input else { break };
                 let read = entry.read(input, reader, &mut reads);
                 let Some(text) = transcript(&read, format) else { break };
                 texts.push(text);
                 raw_alternatives.push(read.alternatives.iter().take(MAX_ALTERNATIVES_PER_LINE).cloned().collect());
+                min_probs.push(read.min_prob);
             }
             // The proof depends only on the exact ordered transcripts and
             // their alternatives, the reader's one declared format, and
@@ -379,12 +419,12 @@ impl Cache {
                 .enumerate()
                 .map(|(i, text)| translated_alternatives(&raw_alternatives[i], format, text))
                 .collect();
-            let key = proof_key(version, format, &texts, &raw_alternatives);
+            let key = proof_key(version, format, &texts, &raw_alternatives, &min_probs);
             if let Some(states) = entry.proofs.get(&key) {
                 (states.clone(), texts)
             } else {
                 proofs += 1;
-                let states = states_for_texts(&texts, &alternatives, groups.len(), &mut entry.steps);
+                let states = states_for_texts(&texts, &alternatives, &min_probs, groups.len(), &mut entry.steps);
                 entry.remember(key, &states);
                 (states, texts)
             }
@@ -469,10 +509,15 @@ pub fn read_question(note: &Note, q: usize, reader: &mut dyn LineReader) -> Vec<
 /// whose readings disagree is grey (`AmbiguousReading`) instead of green or red.
 /// Premise is its own verdict here: a premise that another reading would
 /// leave unsupported is grey, and a later line judged differently under
-/// an earlier line's alternative is grey too.
+/// an earlier line's alternative is grey too. `min_probs` is aligned with
+/// `texts` as well: after the agreement check, [`apply_red_restrictions`]
+/// greys every red whose own read, or whose context line's read, does not
+/// clear [`RED_MIN_PROB`], and every wrong line the next line recovers
+/// from. Green is never restricted this way.
 fn states_for_texts(
     texts: &[String],
     alternatives: &[Vec<Option<String>>],
+    min_probs: &[Option<f64>],
     count: usize,
     cache: &mut CheckCache,
 ) -> Vec<LineState> {
@@ -489,6 +534,7 @@ fn states_for_texts(
         }
     }
     if texts.is_empty() || alternatives.iter().all(|alts| alts.is_empty()) {
+        apply_red_restrictions(&mut states, texts.len(), min_probs);
         return states;
     }
     let main: Vec<Verdict> = states[..texts.len()].iter().map(verdict_of).collect();
@@ -556,7 +602,51 @@ fn states_for_texts(
             *state = LineState::Unsupported(StepError::AmbiguousReading);
         }
     }
+    apply_red_restrictions(&mut states, texts.len(), min_probs);
     states
+}
+
+/// Whether the read at `at` supports a red line: it declared a minimum
+/// token probability and that probability clears [`RED_MIN_PROB`]. An
+/// undeclared, non-finite or out-of-range probability never does.
+fn strong_enough(min_probs: &[Option<f64>], at: usize) -> bool {
+    matches!(min_probs.get(at), Some(Some(p)) if p.is_finite() && (0.0..=1.0).contains(p) && *p >= RED_MIN_PROB)
+}
+
+/// Red is stricter than green. A `Wrong` or `Carried` line keeps its red
+/// only when its own read clears [`RED_MIN_PROB`] and so does the read of
+/// the line it was judged against: the last premise, proven or recovered
+/// line before it, the context the checker judged it from (a self-contained
+/// claim with no such line before it is judged on its own strength alone).
+/// Otherwise it is grey as `WeakReading`. Then an isolated wrong gives way
+/// too: a `Wrong` line directly followed by a `Recovered` line is grey as
+/// `IsolatedWrong`, because the next line follows from the last proven
+/// line before it, so this line was misread or the writer already
+/// corrected it. A `Wrong` followed by `Carried` stays red, and the last
+/// line has no next line yet, so it stays red when its reads are strong.
+/// This lives here, not in `check::check`, so the checker keeps reporting
+/// the pure derivation states the typed path and checkbench rely on; only
+/// what a handwriting read may show is restricted. Green lines are never
+/// touched.
+fn apply_red_restrictions(states: &mut [LineState], texts: usize, min_probs: &[Option<f64>]) {
+    for line in 0..texts {
+        if matches!(states[line], LineState::Wrong { .. } | LineState::Carried { .. }) {
+            let context = (0..line).rev().find(|&at| {
+                matches!(states[at], LineState::Premise | LineState::Proven | LineState::Recovered)
+            });
+            let context_strong = context.is_none_or(|at| strong_enough(min_probs, at));
+            if !strong_enough(min_probs, line) || !context_strong {
+                states[line] = LineState::Unsupported(StepError::WeakReading);
+            }
+        }
+    }
+    for line in 0..texts {
+        if matches!(states[line], LineState::Wrong { .. })
+            && matches!(states.get(line + 1), Some(LineState::Recovered))
+        {
+            states[line] = LineState::Unsupported(StepError::IsolatedWrong);
+        }
+    }
 }
 
 /// How a line may be shown, grouped for the agreement check. Every
@@ -631,13 +721,15 @@ fn translated_alternatives(raw: &[String], format: TextFormat, main: &str) -> Ve
 pub fn outcome_from_reads_cached(reads: &[Read], format: TextFormat, cache: &mut CheckCache) -> Outcome {
     let mut texts = Vec::new();
     let mut alternatives: Vec<Vec<Option<String>>> = Vec::new();
+    let mut min_probs: Vec<Option<f64>> = Vec::new();
     for read in reads {
         let Some(text) = transcript(read, format) else { break };
         let raw: Vec<String> = read.alternatives.iter().take(MAX_ALTERNATIVES_PER_LINE).cloned().collect();
         alternatives.push(translated_alternatives(&raw, format, &text));
         texts.push(text);
+        min_probs.push(read.min_prob);
     }
-    let states = states_for_texts(&texts, &alternatives, reads.len(), cache);
+    let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len(), cache);
     Outcome { states, texts }
 }
 
@@ -667,7 +759,13 @@ fn question_lines(note: &Note, q: usize) -> (Vec<&Item>, Vec<Group>) {
     (strokes, groups)
 }
 
-fn proof_key(reader: u32, format: TextFormat, texts: &[String], alternatives: &[Vec<String>]) -> ProofKey {
+fn proof_key(
+    reader: u32,
+    format: TextFormat,
+    texts: &[String],
+    alternatives: &[Vec<String>],
+    min_probs: &[Option<f64>],
+) -> ProofKey {
     ProofKey {
         reader,
         format: match format {
@@ -678,6 +776,7 @@ fn proof_key(reader: u32, format: TextFormat, texts: &[String], alternatives: &[
         checker: CHECKER_VERSION,
         texts: texts.to_vec(),
         alternatives: alternatives.to_vec(),
+        min_probs: min_probs.iter().map(|p| p.map(f64::to_bits)).collect(),
     }
 }
 
@@ -721,6 +820,13 @@ mod tests {
 
     fn fixture(note: &Note, reads: &[Read]) -> Fixture {
         Fixture::for_lines(note, 0, reads)
+    }
+
+    /// A sure read that declares a strength clearing [`RED_MIN_PROB`], so
+    /// a line it proves wrong may show red. Plain `Read::sure` reads
+    /// declare no probability and can never show red.
+    fn strong(text: &str) -> Read {
+        Read::sure(text).with_min_prob(0.99)
     }
 
     fn move_line(n: &mut Note, line: usize, dx: f32, dy: f32) {
@@ -771,7 +877,7 @@ mod tests {
             read_question(&n, 0, &mut reader),
             [LineState::Premise, LineState::Proven, LineState::Proven]
         );
-        let mut reader = fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")]);
+        let mut reader = fixture(&n, &[strong("2x+6=14"), strong("2x=8"), strong("x=5")]);
         assert!(matches!(read_question(&n, 0, &mut reader)[2], LineState::Wrong { .. }));
     }
 
@@ -786,14 +892,17 @@ mod tests {
             read_question(&n, 0, &mut reader),
             [LineState::Premise, LineState::Proven, LineState::Proven]
         );
-        let mut reader = fixture(&n, &[Read::sure("1/2 = 0.5"), Read::sure("1/2 = 0.6"), Read::sure("1/2 = 0.5")]);
+        // The third line is wrong another way, so the second line is a
+        // carried root, not an isolated wrong the third line recovers
+        // from (which would grey it).
+        let mut reader = fixture(&n, &[strong("1/2 = 0.5"), strong("1/2 = 0.6"), strong("1/2 = 0.7")]);
         let states = read_question(&n, 0, &mut reader);
         assert!(matches!(
             &states[1],
             LineState::Wrong { counterexample }
                 if counterexample.number_pair() == Some((Rational::new(1, 2).unwrap(), Rational::new(3, 5).unwrap()))
         ));
-        assert_eq!(states[2], LineState::Recovered);
+        assert!(matches!(states[2], LineState::Carried { .. }));
     }
 
     #[test]
@@ -801,7 +910,7 @@ mod tests {
         let n = note();
         let mut reader = fixture(
             &n,
-            &[Read::sure("(x+1)(x-1)"), Read::sure("x^2-1"), Read::sure("(x+1)^2")],
+            &[strong("(x+1)(x-1)"), strong("x^2-1"), strong("(x+1)^2")],
         );
         let states = read_question(&n, 0, &mut reader);
         assert_eq!(states[0], LineState::Premise);
@@ -860,7 +969,7 @@ mod tests {
         let mut n = note();
         n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false });
         add_line(&mut n, 1, 60.0);
-        let mut reader = fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]);
+        let mut reader = fixture(&n, &[strong("2x+6=14"), strong("2x=8"), strong("x=4")]);
         assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
         let mut cache = Cache::new();
         let first = cache.read_question(&n, 0, &mut reader);
@@ -869,7 +978,7 @@ mod tests {
         assert_eq!(cache.stats(), Stats { reads: 4, proofs: 2 });
 
         move_line(&mut n, 2, 25.0, 0.0);
-        assert!(reader.set_line(&n, 0, 2, Read::sure("x=5")));
+        assert!(reader.set_line(&n, 0, 2, strong("x=5")));
         let edited = cache.read_question(&n, 0, &mut reader);
         assert!(matches!(edited[2], LineState::Wrong { .. }));
         assert_eq!(cache.stats().reads, 5);
@@ -885,7 +994,7 @@ mod tests {
     #[test]
     fn erase_and_reorder_never_show_a_stale_state() {
         let mut n = note();
-        let mut reader = fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")]);
+        let mut reader = fixture(&n, &[strong("2x+6=14"), strong("2x=8"), strong("x=5")]);
         let mut cache = Cache::new();
         let before = cache.read_question(&n, 0, &mut reader);
         assert!(matches!(before[2], LineState::Wrong { .. }));
@@ -897,7 +1006,7 @@ mod tests {
 
         // Move the wrong line to the top; its transcript follows its ink.
         move_line(&mut n, 2, 0.0, -180.0);
-        assert!(reader.set_line(&n, 0, 0, Read::sure("x=5")));
+        assert!(reader.set_line(&n, 0, 0, strong("x=5")));
         let reordered = cache.read_question(&n, 0, &mut reader);
         assert_eq!(reordered[0], LineState::Premise);
         assert!(matches!(reordered[1], LineState::Wrong { .. }), "{reordered:?}");
@@ -939,7 +1048,7 @@ mod tests {
     #[test]
     fn a_declared_format_change_rereads_and_reproves() {
         let n = note();
-        let texts = [Read::sure("2^{x+1}=8"), Read::sure("x=2"), Read::sure("x=3")];
+        let texts = [strong("2^{x+1}=8"), strong("x=2"), strong("x=3")];
         let mut exact = fixture(&n, &texts);
         let mut cache = Cache::new();
         assert!(matches!(
@@ -979,18 +1088,22 @@ mod tests {
     fn proof_keys_carry_the_full_texts_so_collisions_cannot_cross() {
         let texts = vec!["2x+6=14".to_string(), "2x=8".to_string()];
         let none: Vec<Vec<String>> = vec![Vec::new(), Vec::new()];
-        let key = proof_key(1, TextFormat::Exact, &texts, &none);
-        assert_eq!(key, proof_key(1, TextFormat::Exact, &texts, &none));
-        // Any change to the texts, the alternatives, the reader or the
-        // format is another key, compared in full rather than by a bare hash.
+        let probs: Vec<Option<f64>> = vec![None, None];
+        let key = proof_key(1, TextFormat::Exact, &texts, &none, &probs);
+        assert_eq!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs));
+        // Any change to the texts, the alternatives, the reader, the
+        // format or a declared strength is another key, compared in full
+        // rather than by a bare hash.
         assert_ne!(
             key,
-            proof_key(1, TextFormat::Exact, &["2x+6=14".to_string(), "2x=9".to_string()], &none)
+            proof_key(1, TextFormat::Exact, &["2x+6=14".to_string(), "2x=9".to_string()], &none, &probs)
         );
         let with_alt = vec![Vec::new(), vec!["x=4".to_string()]];
-        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &with_alt));
-        assert_ne!(key, proof_key(2, TextFormat::Exact, &texts, &none));
-        assert_ne!(key, proof_key(1, TextFormat::Latex, &texts, &none));
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &with_alt, &probs));
+        assert_ne!(key, proof_key(2, TextFormat::Exact, &texts, &none, &probs));
+        assert_ne!(key, proof_key(1, TextFormat::Latex, &texts, &none, &probs));
+        let strong: Vec<Option<f64>> = vec![Some(0.99), Some(0.99)];
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &strong));
         assert_eq!(key.checker, CHECKER_VERSION);
     }
 
@@ -1070,13 +1183,97 @@ mod tests {
         let mut reader = fixture(
             &n,
             &[
-                Read::sure("2x+6=14"),
-                Read::sure("2x=8"),
-                Read::sure_with_alternatives("x=5", vec!["x=6".into()]),
+                strong("2x+6=14"),
+                strong("2x=8"),
+                Read::sure_with_alternatives("x=5", vec!["x=6".into()]).with_min_prob(0.99),
             ],
         );
         let states = read_question(&n, 0, &mut reader);
         assert!(matches!(states[2], LineState::Wrong { .. }), "{states:?}");
+    }
+
+    #[test]
+    fn a_weak_wrong_read_is_grey_and_a_strong_one_is_red() {
+        // The wrong read is sure (above the readable bound) but below the
+        // red bar, so the line stays grey however wrong it looks.
+        let weak = [
+            strong("2x+6=14"),
+            strong("2x=8"),
+            Read::sure("x=5").with_min_prob(0.92),
+        ];
+        let outcome = outcome_from_reads(&weak, TextFormat::Exact);
+        assert_eq!(outcome.states[2], LineState::Unsupported(StepError::WeakReading));
+        // Exactly at the bar counts as strong.
+        let at_bar = [
+            strong("2x+6=14"),
+            strong("2x=8"),
+            Read::sure("x=5").with_min_prob(RED_MIN_PROB),
+        ];
+        let outcome = outcome_from_reads(&at_bar, TextFormat::Exact);
+        assert!(matches!(outcome.states[2], LineState::Wrong { .. }), "{:?}", outcome.states);
+    }
+
+    #[test]
+    fn a_wrong_read_with_no_declared_strength_is_never_red() {
+        // Unknown strength fails safe, as for a transport reader that
+        // reports no probabilities.
+        let reads = [strong("2x+6=14"), strong("2x=8"), Read::sure("x=5")];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(outcome.states[2], LineState::Unsupported(StepError::WeakReading));
+    }
+
+    #[test]
+    fn a_weak_previous_line_greys_the_red_it_supports() {
+        // The wrong line is read strongly, but it is judged against the
+        // proven line above it, whose read is weak: a misread there
+        // would condemn correct work, so the red stays grey.
+        let reads = [
+            strong("2x+6=14"),
+            Read::sure("2x=8").with_min_prob(0.92),
+            strong("x=5"),
+        ];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(outcome.states[1], LineState::Proven, "green has no extra bar");
+        assert_eq!(outcome.states[2], LineState::Unsupported(StepError::WeakReading));
+    }
+
+    #[test]
+    fn green_is_unaffected_by_read_strength() {
+        let reads = [
+            Read::sure("2x+6=14").with_min_prob(0.91),
+            Read::sure("2x=8").with_min_prob(0.91),
+            Read::sure("x=4").with_min_prob(0.91),
+        ];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(
+            outcome.states,
+            [LineState::Premise, LineState::Proven, LineState::Proven]
+        );
+    }
+
+    #[test]
+    fn a_wrong_line_followed_by_recovery_is_grey_but_carried_work_stays_red() {
+        // The next line follows from the last proven line before the
+        // wrong one, so the wrong may be a misread or already corrected.
+        let reads = [strong("2x+6=14"), strong("2x=8"), strong("x=5"), strong("x=4")];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(outcome.states[2], LineState::Unsupported(StepError::IsolatedWrong));
+        assert_eq!(outcome.states[3], LineState::Recovered);
+        // Continued wrong work corroborates the root: it stays red.
+        let reads = [strong("2x+6=14"), strong("2x=8"), strong("x=5"), strong("x=6")];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert!(matches!(outcome.states[2], LineState::Wrong { .. }), "{:?}", outcome.states);
+        assert!(matches!(outcome.states[3], LineState::Carried { .. }), "{:?}", outcome.states);
+    }
+
+    #[test]
+    fn declared_strengths_are_sanitized_to_a_probability_or_nothing() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 1.1] {
+            assert_eq!(Read::sure("x=4").with_min_prob(bad).min_prob, None, "{bad}");
+        }
+        assert_eq!(Read::sure("x=4").with_min_prob(0.95).min_prob, Some(0.95));
+        assert_eq!(Read::sure("x=4").min_prob, None);
+        assert_eq!(Read::unsure().min_prob, None);
     }
 
     #[test]

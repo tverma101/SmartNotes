@@ -308,10 +308,14 @@ fn wrong_line(a: &mut App) {
         }
     }
     let note = a.note().unwrap().clone();
+    // Strong reads, and the last line carries the error rather than
+    // recovering from it: a recovered line would grey the wrong line
+    // above it, and this scene needs its red.
+    let strong = |text: &str| Read::sure(text).with_min_prob(0.99);
     let mut reader = Fixture::for_lines(
         &note,
         0,
-        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5"), Read::sure("x=4")],
+        &[strong("2x+6=14"), strong("2x=8"), strong("x=5"), strong("x=6")],
     );
     a.read_due(&mut reader);
     a.apply_explainer_settings(smartnotes::explainer::ExplainerSettings {

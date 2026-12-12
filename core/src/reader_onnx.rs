@@ -862,11 +862,19 @@ impl Detailed {
 
     pub fn read(&self) -> Read {
         match (&self.text, self.why) {
-            (Some(text), None) => Read::sure_with_alternatives(text.clone(), self.alternatives.clone()),
+            (Some(text), None) => {
+                let mut read = Read::sure_with_alternatives(text.clone(), self.alternatives.clone());
+                // The measured minimum token probability travels with
+                // the sure read, so core can demand more of it for red
+                // than for a readable line (see `RED_MIN_PROB`).
+                read.min_prob = self.min_prob;
+                read
+            }
             (Some(_), Some(_)) => Read {
                 text: self.text.clone(),
                 confidence: Confidence::Unsure,
                 unreadable: self.uncertain.first().map(|u| u.span),
+                min_prob: self.min_prob,
                 alternatives: Vec::new(),
             },
             _ => Read::unsure(),
@@ -2075,6 +2083,9 @@ mod tests {
         assert_eq!(d.text.as_deref(), Some("2x=8"));
         assert!(d.min_prob.unwrap() > 0.98);
         assert_eq!(d.read().text.as_deref(), Some("2x=8"));
+        // The measured strength travels onto the sure read, so core can
+        // hold red to a higher bar than green.
+        assert_eq!(d.read().min_prob, d.min_prob);
         assert_eq!(r.format(), TextFormat::Latex);
         assert_eq!(r.version(), r.bundle.version());
     }

@@ -993,6 +993,14 @@ pub enum StepError {
     /// Plausible readings of the line exist, but they do not all get the
     /// same verdict, so no mark may be shown.
     AmbiguousReading,
+    /// The checker proved the line wrong, but the reading (or the line it
+    /// was judged against) was not certain enough to show red, so no mark
+    /// may be shown.
+    WeakReading,
+    /// The checker proved the line wrong, but the next line recovers from
+    /// the last proven line before it, so the wrong may be a misread or
+    /// already corrected and no mark may be shown.
+    IsolatedWrong,
     /// More disjuncts than the list limit allows.
     ListTooLong,
     /// Two nonempty systems use different variables, so their solution sets
