@@ -276,6 +276,10 @@ pub enum IntegralEvidence {
     /// An integration-method step's written result drops this exact point
     /// from the domain.
     MethodDomain(Rational),
+    /// A two-variable claim differs from the exact result; each side is
+    /// rendered exactly, and the expected side carries the point it is
+    /// evaluated at when the claim is a value.
+    TwoVariable { expected: String, claimed: String },
     /// An integration-method step's transformed bounds are not the ones the
     /// substitution maps the original bounds to.
     MethodBounds {
@@ -1186,6 +1190,8 @@ pub enum StepError {
     Undefined,
     /// A numeric line mixes forms that cannot be compared exactly.
     NumericForm,
+    /// A two-variable claim is outside the bounded polynomial slice.
+    UnsupportedMultivar,
     /// An identity rewrite was compared with an equation or inequality.
     MixedForms,
     /// Limit notation is incomplete or contains an unsupported relation.

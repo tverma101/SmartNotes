@@ -7,6 +7,7 @@ pub fn is_relation(input: &str) -> bool {
         || is_derivative(input)
         || is_application_claim(input)
         || is_integral_claim(input)
+        || is_multivar_claim(input)
         || is_series_claim(input)
         || is_taylor_claim(input)
         || is_stats_claim(input)
@@ -53,6 +54,7 @@ pub fn is_equation(input: &str) -> bool {
         || is_derivative(input)
         || is_application_claim(input)
         || is_integral_claim(input)
+        || is_multivar_claim(input)
         || is_series_claim(input)
         || is_taylor_claim(input)
         || is_trig_claim(input)
@@ -112,6 +114,22 @@ pub const MAX_LINE_BYTES: usize = 8192;
 pub fn check_step(previous: &str, current: &str) -> Step {
     if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
+    }
+    // A two-variable claim states its whole result, so it is judged on its
+    // own and is never compared with another lane's line.
+    let prev_two = is_multivar_claim(previous);
+    let cur_two = is_multivar_claim(current);
+    if prev_two || cur_two {
+        if !cur_two {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match multivar_claim(current) {
+            Ok(MethodCheck::Right) => Step::Right,
+            Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
     }
     // An integration-method step is self-contained too: it states the whole
     // method result, so it is never compared with another lane's line.
