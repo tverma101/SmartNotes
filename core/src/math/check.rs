@@ -339,6 +339,11 @@ fn check_relations(previous: &str, current: &str) -> Result<Step, StepError> {
         }
         return crate::numeric::check(previous, current);
     }
+    // A quadratic root or boundary written with a square root is judged on
+    // its exact value. A rounded decimal never stands in for an exact root.
+    if let Some(step) = quadratic::check(previous, current) {
+        return Ok(step);
+    }
     // A constant log or radical equation can reduce to all real solutions.
     // Comparing it to a variable equation would report a spurious lost root.
     if (previous.contains('x') && constant_special_equality(current))

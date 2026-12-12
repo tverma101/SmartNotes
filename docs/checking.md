@@ -822,14 +822,54 @@ boundaries: linear inequalities, chained comparisons such as `1 < x <= 3`,
 `or` unions, and polynomial inequalities whose boundary roots are all rational.
 `!=` and `≠` compare as the exact complement of the equality roots, so
 `x != 2` is `x < 2 or x > 2` and `x^2 != 4` excludes both `2` and `-2`; a
-not-equal boundary that is irrational, such as in `x^2 != 2`, stays grey.
+not-equal boundary that is irrational, such as in `x^2 != 2`, stays grey,
+because not-equal is outside the exact-root slice below.
 Top-level `and` intersects supported inequalities, so `x < 1 and x > 0` is
 `0 < x < 1` and `and` binds tighter than `or`. Equality and inequality
 conjuncts never mix in one `and`, and mixed equation/inequality steps stay
 grey. Strictness and endpoints are compared exactly, so `x < 2` and `x <= 2` differ at
-`x = 2`. An inequality with an irrational boundary such as `x^2 < 2` stays grey,
-as do mixed equation/inequality steps and any input outside this slice. Typed
-inequality paragraphs join the same derivation chain as typed equations.
+`x = 2`. Mixed equation/inequality steps and any input outside this slice stay
+grey. Typed inequality paragraphs join the same derivation chain as typed
+equations.
+
+Exact quadratic roots are read as `a + b*sqrt(d)` with a square-free integer
+radicand `d` and rational `a` and `b`, in the written forms this slice reads:
+`sqrt(8)/2`, `2^(1/2)` and `sqrt(2)` are one value, and so are `sqrt(1/2)`,
+`1/sqrt(2)` and `sqrt(2)/2`. Comparisons and ordering use exact rational
+arithmetic, never a rounded decimal: `sqrt(2) = 1.414` is red with both exact
+values, and `sqrt(2) < 3/2` is green. A written radical that reduces to a
+rational is still judged exactly, so `sqrt(2)/sqrt(2) = 1`, `sqrt(2)^2 = 2` and
+`sqrt(4) = 2` are green; a claim with no radical at all belongs to the exact
+numeric lane. Two different radicands, such as `sqrt(2) + sqrt(3) = sqrt(5)`,
+a radicand above the supported bound, a written union of two constant claims
+and an equality chain of them are outside this slice and stay grey, never
+right. A power of a radical is read up to the eighth power.
+
+A quadratic equation such as `x^2 = 2` or `x^2 - 4x + 1 = 0` is compared with
+a written solution set of exact points: `x = sqrt(2) or x = -sqrt(2)`, in any
+order and with repeats, is the same set, and a lost root is red with that exact
+root as the witness (`x = sqrt(2)` alone names `-√2`). A written decimal is
+never taken as a root. A quadratic inequality is compared with exact interval
+chains and rays, so `x^2 < 2` is `-sqrt(2) < x < sqrt(2)`, `x^2 <= 2` is the
+closed chain, and `x^2 - 2 >= 0` is `x <= -sqrt(2) or x >= sqrt(2)`. Strictness
+is preserved (`x^2 < 2` against the closed chain is red at `-√2`), and a
+repeated root is one point. A witness is always exact and may be algebraic,
+as in `x = 1 + √2`.
+
+Broader algebraic degrees stay grey: an equation whose numerator has degree
+three or more, a not-equal claim, a line mixing an equation with an inequality,
+and a radicand outside the supported bound are all refused rather than
+approximated. So is a quadratic whose roots the slice cannot write exactly.
+A reversed chain such as `sqrt(2) >= x >= -sqrt(2)`, and a conjunction of two
+rays such as `x <= sqrt(2) and x >= -sqrt(2)`, stay grey here even though the
+rational lane reads those shapes; write the chain in increasing order.
+An equation and an inequality are never one step here either, whatever the
+bounds: `x^2 <= 2` against `x = sqrt(2)`, `x^2 = 2 and x > 0` against
+`x = sqrt(2)`, and an equation whose solution set is intervals against a
+written interval chain all stay grey, exactly as the rational lane refuses
+them. A gap whose midpoint cannot be formed exactly
+refuses the comparison instead of skipping it, so a huge bound never turns a
+different set green.
 
 Rational inequalities are checked by exact sign intervals over their written
 denominator. Every written denominator zero and every written exclusion is a

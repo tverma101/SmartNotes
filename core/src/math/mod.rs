@@ -5,7 +5,7 @@
 //! The implementation is split by checker lane so each rule family can be
 //! read and tested on its own: `exact` holds numbers and expression values,
 //! `parser` the one grammar every lane shares, `algebra`, `inequality`,
-//! `rational_abs`, `trig`, `trig_solutions`, `limit`, `derivative`, `exp_log`,
+//! `rational_abs`, `quadratic`, `trig`, `trig_solutions`, `limit`, `derivative`, `exp_log`,
 //! `applications`, `integrals`, `improper`, `series`, `taylor`, `discrete`,
 //! `units`, `probability` and `stats` are the lane rules, `relation`
 //! equation/inequality parsing, `evidence` the
@@ -32,6 +32,7 @@ mod limit;
 mod mixed_trig;
 mod parser;
 mod probability;
+mod quadratic;
 mod rational_abs;
 mod relation;
 mod series;
@@ -81,7 +82,8 @@ pub use self::discrete::{
     DiscreteScope,
 };
 pub use self::evidence::{
-    ApplicationCheck, ApplicationEvidence, Continuity, Counterexample, DerivativeCheck,
+    AlgebraicEvidence, ApplicationCheck, ApplicationEvidence, Continuity, Counterexample,
+    DerivativeCheck,
     DerivativeDomain, DerivativeEvidence, DiscreteCheck, DiscreteElement, DiscreteEvidence,
     ExtremumKind, ImproperCheck, ImproperClaim, ImproperEvidence, ImproperVerdict, IntegralCheck,
     IntegralEvidence, LimitClaim, LimitValue, ProbabilityCheck, ProbabilityEvidence, RadiusValue,
@@ -97,5 +99,6 @@ pub use self::probability::{
 };
 pub use self::limit::{is_limit, limit_claim};
 pub use self::parser::{parse, ParseError};
+pub use self::quadratic::Surd;
 pub use self::trig::trig_claim;
 pub use self::units::{is_unit_claim, unit_claim};

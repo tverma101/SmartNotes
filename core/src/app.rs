@@ -4541,6 +4541,20 @@ impl App {
                     ),
                 };
             }
+            if let Some(evidence) = c.algebraic() {
+                return match evidence {
+                    crate::math::AlgebraicEvidence::Values { left, right } => {
+                        format!("{} is not {}", left.written(), right.written())
+                    }
+                    crate::math::AlgebraicEvidence::Point {
+                        at,
+                        missing: true,
+                    } => format!("x = {} also solves the line above", at.written()),
+                    crate::math::AlgebraicEvidence::Point { at, missing: false } => {
+                        format!("x = {} does not solve the line above", at.written())
+                    }
+                };
+            }
             if c.is_identity() {
                 if let Some(at) = c.domain_point() {
                     return format!("one side is undefined at x = {}", number(at));
@@ -4721,6 +4735,7 @@ impl App {
                     crate::math::StepError::ApplicationForm => "Grey: write a tangent as `tangent of f at x = a is y = mx + b`, or an extremum claim with an explicit function and interval.",
                     crate::math::StepError::UnsupportedApplication => "Grey: this application needs a polynomial or rational function with exact rational critical points and interval endpoints.",
                     crate::math::StepError::NoRationalBoundary => "Grey: a boundary is not rational, so no exact interval can be written.",
+                    crate::math::StepError::UnsupportedRadical => "Grey: this radical claim is outside the checker's exact roots.",
                     crate::math::StepError::IntegralForm => "Grey: write an antiderivative as `int f dx = F`, a definite integral as `int_0^1 f dx = value`, or an area as `area under f from a to b = value`.",
                     crate::math::StepError::UnsupportedIntegral => "Grey: this integral needs an exact primitive and rational bounds the checker can write.",
                     crate::math::StepError::ImproperIntegral => "Grey: the integrand is undefined inside the interval, so the fundamental theorem does not apply to a proper integral.",
@@ -4905,12 +4920,33 @@ impl App {
     /// Correct and unproved paragraphs show nothing.
     fn word_hint_content(&self, text: &str, para: usize) -> Option<WordCard> {
         let source = words::paragraph(text, para)?.to_string();
+        let state = words::checks(text).get(para).cloned().flatten();
         if let Some((previous, current)) = words::context(text, para) {
             if let Some(found) = crate::hint::hint(previous, current) {
                 let answer = match &found {
                     crate::hint::Hint::Repair(r) => r.apply(current),
                     crate::hint::Hint::Generic => None,
                 };
+                // A generic hint gives way to the exact algebraic witness,
+                // which names the value the line leaves out or adds.
+                let algebraic = matches!(found, crate::hint::Hint::Generic)
+                    && matches!(
+                        &state,
+                        Some(LineState::Wrong { counterexample })
+                            if counterexample.algebraic().is_some()
+                    );
+                if algebraic {
+                    let state = state.as_ref()?;
+                    let (message, answer) =
+                        self.state_message(state, Some(previous), Some(current));
+                    return Some(WordCard {
+                        message,
+                        answer,
+                        source,
+                        previous: None,
+                        evidence: None,
+                    });
+                }
                 return Some(WordCard {
                     message: found.message().to_string(),
                     answer,
@@ -4920,7 +4956,7 @@ impl App {
                 });
             }
         }
-        let state = words::checks(text).get(para).cloned().flatten()?;
+        let state = state?;
         let LineState::Wrong { counterexample } = &state else { return None };
         let evidence = counterexample.clone();
         let (previous, current) = match words::context(text, para) {

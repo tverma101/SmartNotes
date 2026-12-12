@@ -46,6 +46,17 @@ pub(super) struct LimitEvidence {
     pub(super) continuity: Continuity,
 }
 
+/// Exact evidence for a false claim about quadratic roots or boundaries. An
+/// irrational value is kept in its exact form, never as a rounded decimal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AlgebraicEvidence {
+    /// The two exact sides of a false constant claim.
+    Values { left: Surd, right: Surd },
+    /// One exact point where the two solution sets differ, and whether the
+    /// proven line has it while the written one does not.
+    Point { at: Surd, missing: bool },
+}
+
 /// The written domain on which a derivative claim was proven. `Excludes` is
 /// the exact sorted list of rational points where the original function is
 /// undefined; `Unlisted` means some restriction has real but irrational roots,
@@ -605,6 +616,8 @@ pub struct Counterexample {
     pub(super) sides: Option<Box<(Rational, Rational)>>,
     /// A point the two written expressions cannot both use.
     pub(super) domain: Option<Rational>,
+    /// Exact evidence for a false quadratic-root or boundary claim.
+    pub(super) algebraic: Option<Box<AlgebraicEvidence>>,
     /// This evidence is for an identity rewrite, not an equation's solutions.
     pub(super) identity: bool,
     /// Exact evidence for a false limit claim.
@@ -636,6 +649,7 @@ impl Counterexample {
             values: vec![('x', value)],
             sides: None,
             domain: None,
+            algebraic: None,
             identity: false,
             limit: None,
             derivative: None,
@@ -655,6 +669,7 @@ impl Counterexample {
             values,
             sides: None,
             domain: None,
+            algebraic: None,
             identity: false,
             limit: None,
             derivative: None,
@@ -675,6 +690,7 @@ impl Counterexample {
             values: Vec::new(),
             sides: Some(Box::new((left, right))),
             domain: None,
+            algebraic: None,
             identity: false,
             limit: None,
             derivative: None,
@@ -695,6 +711,7 @@ impl Counterexample {
             values: vec![('x', value)],
             sides: None,
             domain: None,
+            algebraic: None,
             identity: true,
             limit: None,
             derivative: None,
@@ -715,7 +732,29 @@ impl Counterexample {
             values: Vec::new(),
             sides: None,
             domain: Some(value),
+            algebraic: None,
             identity: true,
+            limit: None,
+            derivative: None,
+            trig: None,
+            unit: None,
+            application: None,
+            integral: None,
+            series: None,
+            probability: None,
+            stats: None,
+            discrete: None,
+        }
+    }
+
+    /// Exact evidence for a false quadratic-root or boundary claim.
+    pub fn quadratic(evidence: AlgebraicEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            sides: None,
+            domain: None,
+            algebraic: Some(Box::new(evidence)),
+            identity: false,
             limit: None,
             derivative: None,
             trig: None,
@@ -735,6 +774,7 @@ impl Counterexample {
             values: Vec::new(),
             sides: None,
             domain: None,
+            algebraic: None,
             identity: false,
             limit: Some(Box::new(LimitEvidence {
                 actual,
@@ -759,6 +799,7 @@ impl Counterexample {
             values: Vec::new(),
             sides: None,
             domain: None,
+            algebraic: None,
             identity: false,
             limit: None,
             derivative: Some(Box::new(evidence)),
@@ -779,6 +820,7 @@ impl Counterexample {
             values: Vec::new(),
             sides: None,
             domain: None,
+            algebraic: None,
             identity: false,
             limit: None,
             derivative: None,
@@ -799,6 +841,7 @@ impl Counterexample {
             values: Vec::new(),
             sides: None,
             domain: None,
+            algebraic: None,
             identity: false,
             limit: None,
             derivative: None,
@@ -819,6 +862,7 @@ impl Counterexample {
             values: Vec::new(),
             sides: None,
             domain: None,
+            algebraic: None,
             identity: false,
             limit: None,
             derivative: None,
@@ -839,6 +883,7 @@ impl Counterexample {
             values: Vec::new(),
             sides: None,
             domain: None,
+            algebraic: None,
             identity: false,
             limit: None,
             derivative: None,
@@ -859,6 +904,7 @@ impl Counterexample {
             values: Vec::new(),
             sides: None,
             domain: None,
+            algebraic: None,
             identity: false,
             limit: None,
             derivative: None,
@@ -879,6 +925,7 @@ impl Counterexample {
             values: Vec::new(),
             sides: None,
             domain: None,
+            algebraic: None,
             identity: false,
             limit: None,
             derivative: None,
@@ -900,6 +947,7 @@ impl Counterexample {
             values: Vec::new(),
             sides: None,
             domain: None,
+            algebraic: None,
             identity: false,
             limit: None,
             derivative: None,
@@ -920,6 +968,7 @@ impl Counterexample {
             values: Vec::new(),
             sides: None,
             domain: None,
+            algebraic: None,
             identity: false,
             limit: None,
             derivative: None,
@@ -945,6 +994,11 @@ impl Counterexample {
     /// Where a rewrite changed the written domain.
     pub fn domain_point(&self) -> Option<Rational> {
         self.domain
+    }
+
+    /// Exact evidence about a quadratic root or boundary.
+    pub fn algebraic(&self) -> Option<&AlgebraicEvidence> {
+        self.algebraic.as_deref()
     }
 
     /// Whether this is evidence about an identity rewrite.
@@ -1035,6 +1089,9 @@ pub enum StepError {
     MixedRelations,
     /// A polynomial interval boundary is not rational, so no exact span exists.
     NoRationalBoundary,
+    /// A written radical claim is outside the exact quadratic slice, so it
+    /// must not fall through to a lane that compares solution sets.
+    UnsupportedRadical,
     /// A previous unreadable line left no proven line to check against.
     NoContext,
     /// The reader could not produce a confident, well-formed transcript.

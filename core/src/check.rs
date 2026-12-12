@@ -846,13 +846,19 @@ mod tests {
                 LineState::Unsupported(StepError::NoContext),
             ]
         );
-        assert_eq!(
-            check(&["x^2=2", "x=1.414"]).lines,
-            vec![
-                LineState::Premise,
-                LineState::Wrong { counterexample: Counterexample::x(Rational::new(707, 500).unwrap()) },
-            ]
-        );
+        // A rounded decimal is not the root, so the mark names the exact
+        // missing root instead.
+        let lines = check(&["x^2=2", "x=1.414"]).lines;
+        assert_eq!(lines[0], LineState::Premise);
+        let LineState::Wrong { counterexample } = &lines[1] else {
+            panic!("a rounded root must be red: {lines:?}");
+        };
+        let Some(crate::math::AlgebraicEvidence::Point { at, missing: true }) =
+            counterexample.algebraic()
+        else {
+            panic!("the missing exact root must be named: {lines:?}");
+        };
+        assert_eq!(at.text(), "-√2");
     }
 
     #[test]
