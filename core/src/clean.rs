@@ -61,6 +61,51 @@ pub fn tidy(strokes: &[(usize, &Item)]) -> Vec<(usize, Vec<Point>)> {
     out
 }
 
+/// The steepest a line may climb and still be meant as level.
+const SLOPE: f32 = 0.16;
+/// The largest a stroke may move when a whole line is turned level, as a
+/// share of the line's height.
+const TURN: f32 = 0.5;
+
+/// New points for one written line that climbs or falls across the page.
+/// Every stroke moves straight up or down by what the baseline is off by
+/// where it stands, so equals signs, powers and fraction bars keep their
+/// place beside their neighbours. Nothing moves when the strokes agree on no
+/// one baseline, or the line is level already.
+pub fn level(strokes: &[(usize, &Item)]) -> Vec<(usize, Vec<Point>)> {
+    let ink: Vec<(usize, &Item)> = strokes.iter().copied().filter(|(_, i)| !i.points().is_empty()).collect();
+    let tallest = ink.iter().map(|(_, i)| i.bounds.h).fold(0.0, f32::max);
+    // Signs, dots and powers say nothing about where the line stands.
+    let feet: Vec<(f32, f32)> = ink.iter().filter(|(_, i)| i.bounds.h >= tallest * 0.55).map(|(_, i)| (i.bounds.x + i.bounds.w / 2.0, i.bounds.bottom())).collect();
+    let (left, right) = feet.iter().fold((f32::MAX, f32::MIN), |(a, b), f| (a.min(f.0), b.max(f.0)));
+    if feet.len() < 3 || right - left < tallest * 1.5 {
+        return Vec::new();
+    }
+    // The middle slope of every pair, so a tail or a raised character does
+    // not turn the line.
+    let mut slopes = Vec::new();
+    for (k, a) in feet.iter().enumerate() {
+        slopes.extend(feet[k + 1..].iter().filter(|b| (b.0 - a.0).abs() > tallest * 0.5).map(|b| (b.1 - a.1) / (b.0 - a.0)));
+    }
+    if slopes.is_empty() {
+        return Vec::new();
+    }
+    let slope = median(&slopes);
+    let foot = median(&feet.iter().map(|f| f.1 - slope * f.0).collect::<Vec<_>>());
+    let off = median(&feet.iter().map(|f| (f.1 - slope * f.0 - foot).abs()).collect::<Vec<_>>());
+    let reach = slope.abs() * (right - left) / 2.0;
+    if slope.abs() > SLOPE || off > tallest * 0.15 || reach > tallest * TURN || reach < LEAST {
+        return Vec::new();
+    }
+    let middle = (left + right) / 2.0;
+    ink.iter()
+        .map(|(k, i)| {
+            let dy = slope * (middle - (i.bounds.x + i.bounds.w / 2.0));
+            (*k, i.points().iter().map(|p| Point { y: p.y + dy, ..*p }).collect())
+        })
+        .collect()
+}
+
 fn median(v: &[f32]) -> f32 {
     let mut v = v.to_vec();
     v.sort_by(f32::total_cmp);

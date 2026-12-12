@@ -632,6 +632,165 @@ fn seed_progress(a: &mut App) {
     a.progress.events = events;
 }
 
+/// Two fingers astride a screen point, spreading vertically out.
+fn finger_spread(a: &mut App, mid: [f32; 2]) {
+    finger_spread_at(a, mid, 30.0);
+}
+
+fn finger_spread_at(a: &mut App, mid: [f32; 2], start: f64) {
+    let mut t = start;
+    let mut send = |id, phase, x, y| {
+        t += 0.03;
+        a.pointer(&Pointer { id, kind: Kind::Finger, phase, x, y, pressure: 0.5, time: t });
+        a.frame(t);
+    };
+    send(1, Phase::Down, mid[0], mid[1] - 35.0);
+    send(2, Phase::Down, mid[0], mid[1] + 35.0);
+    for i in 1..=6 {
+        let span = 35.0 + 60.0 * i as f32 / 6.0;
+        send(1, Phase::Move, mid[0], mid[1] - span);
+        send(2, Phase::Move, mid[0], mid[1] + span);
+    }
+    send(1, Phase::Up, mid[0], mid[1] - 95.0);
+    send(2, Phase::Up, mid[0], mid[1] + 95.0);
+}
+
+/// Screen point for a world point under the app's current camera.
+fn scr(a: &App, x: f32, y: f32) -> [f32; 2] {
+    let c = a.scene.camera;
+    [x * c.zoom + c.x, y * c.zoom + c.y]
+}
+
+/// Two proven handwritten lines with work skipped between them, the
+/// spread that opens the gap already made.
+fn between_steps(a: &mut App) {
+    use smartnotes::model::{Body, Item, Nib, Note, Point, Question};
+    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(902, "between", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    for y in [80.0, 180.0] {
+        let points = vec![
+            Point { x: 40.0, y, r: 2.0 },
+            Point { x: 140.0, y: y - 4.0, r: 2.0 },
+            Point { x: 240.0, y: y + 3.0, r: 2.0 },
+        ];
+        let mut item = Item::ink(points, Nib::Ball, INK);
+        item.question = Some(0);
+        n.items.push(item);
+    }
+    let mut typed = Item::new(
+        Body::Words { text: "x=4".into(), size: 20.0, color: INK, look: Default::default(), ticks: 0 },
+        smartnotes::draw::rect(320.0, 60.0, 220.0, 40.0),
+    );
+    typed.question = Some(0);
+    n.items.push(typed);
+    a.notes.push(n);
+    a.open(a.notes.len() - 1);
+    a.set_read_pause(0.1);
+    let mut t = 0.0;
+    for _ in 0..30 {
+        a.frame(t);
+        t += 1.0 / 60.0;
+    }
+    let c = a.scene.camera;
+    for page_y in [280.0, 380.0] {
+        let pts = [
+            (c.x + c.zoom * 40.0, c.y + c.zoom * page_y),
+            (c.x + c.zoom * 140.0, c.y + c.zoom * (page_y - 4.0)),
+            (c.x + c.zoom * 240.0, c.y + c.zoom * (page_y + 3.0)),
+        ];
+        let mut send = |phase, p: (f32, f32), pressure: f32, t: &mut f64| {
+            *t += 0.008;
+            a.pointer(&Pointer { id: 1, kind: Kind::Pen, phase, x: p.0, y: p.1, pressure, time: *t });
+        };
+        send(Phase::Down, pts[0], 0.5, &mut t);
+        for i in 1..=12 {
+            let k = i as f32 / 12.0;
+            let (p, q) = if k < 0.5 { (pts[0], pts[1]) } else { (pts[1], pts[2]) };
+            let f = if k < 0.5 { k * 2.0 } else { (k - 0.5) * 2.0 };
+            send(Phase::Move, (p.0 + (q.0 - p.0) * f, p.1 + (q.1 - p.1) * f), 0.5, &mut t);
+        }
+        send(Phase::Up, pts[2], 0.5, &mut t);
+        for _ in 0..18 {
+            t += 1.0 / 60.0;
+            a.frame(t);
+        }
+    }
+    let note = a.note().unwrap().clone();
+    let strong = |text: &str| Read::sure(text).with_min_prob(0.99);
+    let mut reader = Fixture::for_lines(
+        &note,
+        0,
+        &[strong("3(x-2)+4=13"), strong("x=5"), strong("x=5"), strong("x=5")],
+    );
+    a.read_due(&mut reader);
+    let line = a.note().unwrap().lines(0)[1];
+    finger_spread_at(a, scr(a, line.left + 60.0, line.top), 2.2);
+    run(a, 2.7, 3.4);
+}
+
+/// A climbing handwritten line, read and proven. With the tidy `on` the
+/// idle pause it waits for has passed, so the line is level.
+fn tidy_auto(a: &mut App, on: bool) {
+    use smartnotes::model::{Item, Nib, Note, Question};
+    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(903, "tidy", smartnotes::theme::BLOCKS[0]);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    // Three lines by the demo hand; the middle one climbs as it goes.
+    for (k, text) in ["2x+6=14", "2x=4+4"].into_iter().enumerate() {
+        for (_, strokes) in hand::write(text, 60.0, 130.0 + 110.0 * k as f32, 46.0, 11 + k as u32) {
+            for mut points in strokes {
+                points.iter_mut().for_each(|p| p.y -= k as f32 * (p.x - 60.0) * 0.09);
+                let mut item = Item::ink(points, Nib::Ball, INK);
+                item.question = Some(0);
+                n.items.push(item);
+            }
+        }
+    }
+    a.notes.push(n);
+    a.open(a.notes.len() - 1);
+    a.set_read_pause(0.1);
+    if on {
+        a.tap(Hit::Set(Set::TidyLines));
+    }
+    let mut t = 0.0;
+    for _ in 0..30 {
+        a.frame(t);
+        t += 1.0 / 60.0;
+    }
+    let c = a.scene.camera;
+    let pts = [
+        (c.x + c.zoom * 40.0, c.y + c.zoom * 340.0),
+        (c.x + c.zoom * 140.0, c.y + c.zoom * 336.0),
+        (c.x + c.zoom * 240.0, c.y + c.zoom * 343.0),
+    ];
+    let mut send = |phase, p: (f32, f32), pressure: f32, t: &mut f64| {
+        *t += 0.008;
+        a.pointer(&Pointer { id: 1, kind: Kind::Pen, phase, x: p.0, y: p.1, pressure, time: *t });
+    };
+    send(Phase::Down, pts[0], 0.5, &mut t);
+    for i in 1..=12 {
+        let k = i as f32 / 12.0;
+        let (p, q) = if k < 0.5 { (pts[0], pts[1]) } else { (pts[1], pts[2]) };
+        let f = if k < 0.5 { k * 2.0 } else { (k - 0.5) * 2.0 };
+        send(Phase::Move, (p.0 + (q.0 - p.0) * f, p.1 + (q.1 - p.1) * f), 0.5, &mut t);
+    }
+    send(Phase::Up, pts[2], 0.5, &mut t);
+    for _ in 0..18 {
+        t += 1.0 / 60.0;
+        a.frame(t);
+    }
+    let note = a.note().unwrap().clone();
+    let strong = |text: &str| Read::sure(text).with_min_prob(0.99);
+    let mut reader = Fixture::for_lines(&note, 0, &[strong("2x+6=14"), strong("2x=4+4"), strong("x=4")]);
+    a.read_due(&mut reader);
+    if on {
+        run(a, 2.0, 7.0);
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let out = args.next().unwrap_or_else(|| "target/snapshots".into());
@@ -1360,6 +1519,26 @@ fn main() {
             a.frame(0.5);
             a.scroll(0.0, -1610.0);
         }),
+        ("wrong-hint", 2.0, wrong_line),
+        ("wrong-hint-dark", 2.0, |a| {
+            a.can = ALL;
+            a.tap(Hit::Set(Set::Theme(Theme::Dark)));
+            wrong_line(a);
+        }),
+        ("wrong-evidence", 2.0, |a| {
+            wrong_line(a);
+            run(a, 0.0, 1.8);
+            let line = a.note().unwrap().lines(0)[2];
+            finger_spread(a, scr(a, line.left + 60.0, line.bottom));
+        }),
+        ("between-steps", 4.0, between_steps),
+        ("between-steps-dark", 4.0, |a| {
+            a.can = ALL;
+            a.tap(Hit::Set(Set::Theme(Theme::Dark)));
+            between_steps(a);
+        }),
+        ("tidy-auto-before", 2.0, |a| tidy_auto(a, false)),
+        ("tidy-auto-after", 8.0, |a| tidy_auto(a, true)),
         ("wrong-explain", 2.0, |a| {
             wrong_line(a);
             a.tap(Hit::ExplainOnline);
