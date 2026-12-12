@@ -171,7 +171,8 @@ fn cases() -> Vec<Case> {
             "x = sqrt(2) or x = -sqrt(2)",
             Green,
         ),
-        // Systems of equations: one `and` line is the supported shape.
+        // Systems of equations: one `and` line, or the same equations on
+        // consecutive lines judged against the system as a whole (CHK-51).
         two(
             "Systems of equations",
             "x + y = 5 and x - y = 1",
@@ -195,7 +196,42 @@ fn cases() -> Vec<Case> {
             "x + y = 5, then x - y = 1, then x = 3 (three separate lines)",
             "x + y = 5\nx - y = 1\nx = 3",
             2,
-            Grey,
+            Green,
+        ),
+        at(
+            "Systems of equations",
+            "x + y = 5, then x - y = 1, then x = 3 and y = 2 (three separate lines)",
+            "x + y = 5\nx - y = 1\nx = 3 and y = 2",
+            2,
+            Green,
+        ),
+        at(
+            "Systems of equations",
+            "x + y = 5, then x - y = 1, then x = 3, then y = 2 (four separate lines)",
+            "x + y = 5\nx - y = 1\nx = 3\ny = 2",
+            3,
+            Green,
+        ),
+        at(
+            "Systems of equations",
+            "x + y = 5, then x - y = 1, then 2x = 6 (elimination step)",
+            "x + y = 5\nx - y = 1\n2x = 6",
+            2,
+            Green,
+        ),
+        at(
+            "Systems of equations",
+            "x + y = 5, then x - y = 1, then x = 4 (three separate lines)",
+            "x + y = 5\nx - y = 1\nx = 4",
+            2,
+            Red,
+        ),
+        at(
+            "Systems of equations",
+            "x + y = 5, then x - y = 1, then 2x = 7 (elimination step)",
+            "x + y = 5\nx - y = 1\n2x = 7",
+            2,
+            Red,
         ),
         // Inequalities.
         two("Inequalities", "2x < 8", "x < 4", Green),

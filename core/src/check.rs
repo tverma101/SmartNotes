@@ -253,6 +253,9 @@ fn check_inner_with_deps(
     // algebra context untouched.
     let mut bounded: Option<usize> = None;
     let mut bounded_root: Option<usize> = None;
+    // Premise lines of a consecutive-line system (CHK-51): linear equations
+    // joined so far, judged as one context by the lines that follow them.
+    let mut system_premises: Vec<usize> = Vec::new();
     // One explicit data list may serve every statistics claim in this
     // box or question, before or after the declaration line.
     let stats_scope = StatsScope::new(lines);
@@ -718,6 +721,11 @@ fn check_inner_with_deps(
                 Step::Right => {
                     states.push(LineState::Premise);
                     last_proven = Some(i);
+                    // A linear equation first line may be the first equation
+                    // of a consecutive-line system; later lines decide.
+                    if crate::system::context(&[line]).is_ok() {
+                        system_premises = vec![i];
+                    }
                 }
                 Step::Unsupported(e) => {
                     states.push(LineState::Unsupported(e));
@@ -740,6 +748,107 @@ fn check_inner_with_deps(
             states.push(LineState::Unsupported(StepError::NoContext));
             continue;
         };
+        // A run of consecutive linear-equation lines can be one system
+        // written over several lines (CHK-51): while the lines joined so
+        // far do not determine their variables, a further equation that
+        // does not follow from them yet still holds together with them is
+        // another premise of the system, not a wrong step — the two
+        // readings cannot be told apart, so it stays grey. Once the joined
+        // lines determine every variable,
+        // each following line is judged against the whole system: green
+        // when it follows (a partial solution, an elimination step or the
+        // full solution), red at an exact point of the system otherwise.
+        // Runs naming one variable never take this path, so ordinary
+        // one-variable derivations keep their pairwise meaning exactly.
+        // The verdict depends on every premise line, so it is computed
+        // fresh and never cached by a pair of lines.
+        if !system_premises.is_empty() {
+            let premise_lines: Vec<&str> =
+                system_premises.iter().map(|&at| lines[at]).collect();
+            let handled = (|| -> Option<()> {
+                let ctx = crate::system::context(&premise_lines).ok()?;
+                let line_system = crate::system::parse_line(line).ok()?;
+                let mut vars: Vec<char> = ctx.vars().to_vec();
+                for name in line_system.vars() {
+                    if !vars.contains(name) {
+                        vars.push(*name);
+                    }
+                }
+                if !(2..=3).contains(&vars.len()) {
+                    return None;
+                }
+                let new_variable =
+                    line_system.vars().iter().any(|name| !ctx.vars().contains(name));
+                if new_variable {
+                    if root.is_some() {
+                        return None;
+                    }
+                    let mut joined = premise_lines.clone();
+                    joined.push(line);
+                    // Only a line the premises can still satisfy together
+                    // joins the system; one that contradicts them is judged
+                    // pairwise below, exactly as a wrong step is today.
+                    if crate::system::context(&joined).ok()?.is_inconsistent() {
+                        return None;
+                    }
+                    system_premises.push(i);
+                    states.push(LineState::Premise);
+                    return Some(());
+                }
+                let line_over = crate::system::over(line, ctx.vars()).ok()?;
+                let witness = crate::system::entails(&ctx, &line_over).ok()?;
+                if witness.is_some()
+                    && root.is_none()
+                    && !ctx.is_inconsistent()
+                    && !ctx.is_determined()
+                {
+                    // Another equation of a still-open system, when the
+                    // lines still hold together: a premise, grey exactly
+                    // as the first line is. One that contradicts them is
+                    // a wrong rewrite, judged below and red at an exact
+                    // point, as it was before this lane existed.
+                    let mut joined = premise_lines.clone();
+                    joined.push(line);
+                    if !crate::system::context(&joined).ok()?.is_inconsistent() {
+                        system_premises.push(i);
+                        states.push(LineState::Premise);
+                        return Some(());
+                    }
+                }
+                match witness {
+                    None => {
+                        states.push(if root.is_some() {
+                            LineState::Recovered
+                        } else {
+                            LineState::Proven
+                        });
+                        root = None;
+                    }
+                    Some(witness) => {
+                        let counterexample = Counterexample::point(witness);
+                        if let Some(root_at) = root {
+                            let mut used = system_premises.clone();
+                            used.push(root_at);
+                            deps[i] = Some(used);
+                            states.push(LineState::Carried {
+                                root: root_at,
+                                counterexample,
+                            });
+                        } else {
+                            deps[i] = Some(system_premises.clone());
+                            states.push(LineState::Wrong { counterexample });
+                            root = Some(i);
+                        }
+                    }
+                }
+                Some(())
+            })();
+            if handled.is_some() {
+                continue;
+            }
+        }
+        // Any line the pairwise checker handles ends the system run.
+        system_premises.clear();
         match cached_step(&mut cache, lines[last], line) {
             Step::Right => {
                 states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
@@ -859,6 +968,131 @@ mod tests {
         // Non-red lines record no dependency set.
         let (_, deps) = check_with_deps(&["2x+6=14", "2x=8", "x=4"]);
         assert_eq!(deps, vec![None, None, None]);
+    }
+
+    #[test]
+    fn a_consecutive_line_system_judges_against_the_whole_system() {
+        // The usual student shape: each equation on its own line, then the
+        // solution. Both equations are premises; the solution follows.
+        assert_eq!(
+            check(&["x + y = 5", "x - y = 1", "x = 3"]).lines,
+            vec![LineState::Premise, LineState::Premise, LineState::Proven]
+        );
+        assert_eq!(
+            check(&["x + y = 5", "x - y = 1", "x = 3", "y = 2"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Premise,
+                LineState::Proven,
+                LineState::Proven
+            ]
+        );
+        assert_eq!(
+            check(&["x + y = 5", "x - y = 1", "x = 3 and y = 2"]).lines,
+            vec![LineState::Premise, LineState::Premise, LineState::Proven]
+        );
+        // An elimination step follows from the system as a whole, even
+        // though it says less than the system does.
+        assert_eq!(
+            check(&["x + y = 5", "x - y = 1", "2x = 6"]).lines,
+            vec![LineState::Premise, LineState::Premise, LineState::Proven]
+        );
+        // A wrong solution is red at the system's exact point.
+        let lines = check(&["x + y = 5", "x - y = 1", "x = 4"]).lines;
+        assert_eq!(lines[0], LineState::Premise);
+        assert_eq!(lines[1], LineState::Premise);
+        let LineState::Wrong { counterexample } = &lines[2] else {
+            panic!("a wrong system solution must be red: {lines:?}");
+        };
+        assert_eq!(
+            counterexample.values(),
+            vec![
+                ('x', Rational::from_int(3)),
+                ('y', Rational::from_int(2)),
+            ]
+        );
+        let lines = check(&["x + y = 5", "x - y = 1", "2x = 7"]).lines;
+        assert!(matches!(lines[2], LineState::Wrong { .. }), "{lines:?}");
+        // A wrong step does not end the system: a line that follows again
+        // recovers, and a line that still fails is carried by the root.
+        let lines = check(&["x + y = 5", "x - y = 1", "x = 4", "x = 3"]).lines;
+        assert_eq!(lines[3], LineState::Recovered);
+        let lines = check(&["x + y = 5", "x - y = 1", "x = 4", "y = 9"]).lines;
+        assert!(matches!(lines[3], LineState::Carried { root: 2, .. }), "{lines:?}");
+        // Three variables: three premise lines, then the solution.
+        assert_eq!(
+            check(&["x + y + z = 6", "x - y + z = 4", "y + z = 3", "x = 3 and y = 1 and z = 2"])
+                .lines,
+            vec![
+                LineState::Premise,
+                LineState::Premise,
+                LineState::Premise,
+                LineState::Proven
+            ]
+        );
+    }
+
+    #[test]
+    fn a_system_wrong_line_depends_on_every_premise_line() {
+        let (states, deps) = check_with_deps(&["x + y = 5", "x - y = 1", "x = 4"]);
+        assert!(matches!(states.lines[2], LineState::Wrong { .. }));
+        assert_eq!(deps[2], Some(vec![0, 1]));
+        let (_, deps) = check_with_deps(&["x + y = 5", "x - y = 1", "x = 4", "y = 9"]);
+        assert_eq!(deps[3], Some(vec![0, 1, 2]));
+        // Green lines record no dependency set, premises included.
+        let (_, deps) = check_with_deps(&["x + y = 5", "x - y = 1", "x = 3"]);
+        assert_eq!(deps, vec![None, None, None]);
+    }
+
+    #[test]
+    fn system_shapes_keep_their_exact_old_meanings_elsewhere() {
+        // A dependent second line is an equivalent rewrite, proven exactly
+        // as before, and one equation alone leaves the next value grey:
+        // x is not determined yet.
+        assert_eq!(
+            check(&["x + y = 5", "2x + 2y = 10", "x = 3"]).lines,
+            vec![LineState::Premise, LineState::Proven, LineState::Premise]
+        );
+        // A contradicting second line is not taken as a premise: like a
+        // wrong rewrite it is red at an exact point of the first line, so
+        // an inconsistent system written line by line keeps its pairwise
+        // meaning, and claiming a point after it stays red.
+        let lines = check(&["x + y = 3", "x + y = 4", "x = 2 and y = 2"]).lines;
+        assert_eq!(lines[0], LineState::Premise);
+        let LineState::Wrong { counterexample } = &lines[1] else {
+            panic!("a contradicting equation must be red: {lines:?}");
+        };
+        assert_eq!(
+            counterexample.values(),
+            vec![
+                ('x', Rational::from_int(3)),
+                ('y', Rational::ZERO),
+            ]
+        );
+        assert!(matches!(lines[2], LineState::Carried { root: 1, .. }), "{lines:?}");
+        // An inconsistent one-line premise keeps the empty-set meaning for
+        // what follows: a claimed point is red at that point, and an
+        // inconsistent line follows from it.
+        let lines = check(&["x + y = 3 and x + y = 4", "x = 2 and y = 2"]).lines;
+        let LineState::Wrong { counterexample } = &lines[1] else {
+            panic!("a point claimed for an inconsistent system must be red: {lines:?}");
+        };
+        assert_eq!(
+            counterexample.values(),
+            vec![
+                ('x', Rational::from_int(2)),
+                ('y', Rational::from_int(2)),
+            ]
+        );
+        assert_eq!(
+            check(&["x + y = 3 and x + y = 4", "x + y = 3 and x + y = 4"]).lines,
+            vec![LineState::Premise, LineState::Proven]
+        );
+        // One-variable runs are untouched: a weakening step is still red
+        // with its exact missing witness, never entailed green.
+        let lines = check(&["x = 2", "x^2 = 4"]).lines;
+        assert_eq!(lines[0], LineState::Premise);
+        assert_eq!(lines[1], wrong(-2));
     }
 
     #[test]

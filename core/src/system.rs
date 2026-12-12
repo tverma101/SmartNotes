@@ -145,13 +145,29 @@ struct Equation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct System {
+pub(crate) struct System {
     vars: Vec<char>,
     /// Reduced row-echelon form, augmented. Empty when the system has no
     /// solutions or when every point is a solution.
     rows: Vec<Vec<Rational>>,
     pivots: Vec<usize>,
     inconsistent: bool,
+}
+
+impl System {
+    pub(crate) fn vars(&self) -> &[char] {
+        &self.vars
+    }
+
+    pub(crate) fn is_inconsistent(&self) -> bool {
+        self.inconsistent
+    }
+
+    /// Whether the system pins every one of its variables: consistent, with
+    /// a pivot in every column, so its solution set is a single point.
+    pub(crate) fn is_determined(&self) -> bool {
+        !self.inconsistent && !self.vars.is_empty() && self.pivots.len() == self.vars.len()
+    }
 }
 
 fn has_inequality_relation(text: &str) -> bool {
@@ -210,26 +226,47 @@ fn split_and(text: &str) -> Result<Vec<&str>, StepError> {
 }
 
 fn parse(text: &str) -> Result<System, StepError> {
+    let equations = equations_of(text)?;
+    let mut vars: Vec<char> = equations.iter().flat_map(|e| e.seen.iter().copied()).collect();
+    vars.sort_unstable();
+    vars.dedup();
+    build(&equations, &vars)
+}
+
+/// The equations of one line: its `and` pieces, each parsed on its own.
+fn equations_of(text: &str) -> Result<Vec<Equation>, StepError> {
     let mut equations = Vec::new();
     for piece in split_and(text)? {
         equations.push(parse_equation(piece)?);
     }
-    let mut vars: Vec<char> = equations.iter().flat_map(|e| e.seen.iter().copied()).collect();
-    vars.sort_unstable();
-    vars.dedup();
-    if vars.len() > MAX_VARS {
+    Ok(equations)
+}
+
+/// Reduces equations over a fixed variable set. An equation naming a
+/// variable outside the set is a mismatch; the bounds of the one-line lane
+/// (at most three variables and four equations) apply to the whole set.
+fn build(equations: &[Equation], vars: &[char]) -> Result<System, StepError> {
+    if vars.len() > MAX_VARS || equations.len() > MAX_EQUATIONS {
         return Err(StepError::NotLinearOrQuadratic);
+    }
+    if equations.iter().flat_map(|e| e.seen.iter()).any(|name| !vars.contains(name)) {
+        return Err(StepError::VariableMismatch);
     }
     if vars.is_empty() {
         if equations.iter().all(|e| e.rhs.is_zero()) {
             return Err(StepError::NotLinearOrQuadratic);
         }
-        return Ok(System { vars, rows: Vec::new(), pivots: Vec::new(), inconsistent: true });
+        return Ok(System {
+            vars: Vec::new(),
+            rows: Vec::new(),
+            pivots: Vec::new(),
+            inconsistent: true,
+        });
     }
     let mut rows = Vec::with_capacity(equations.len());
-    for equation in &equations {
+    for equation in equations {
         let mut row = Vec::with_capacity(vars.len() + 1);
-        for name in &vars {
+        for name in vars {
             row.push(
                 equation
                     .rows
@@ -241,7 +278,53 @@ fn parse(text: &str) -> Result<System, StepError> {
         row.push(equation.rhs);
         rows.push(row);
     }
-    reduce(vars, rows)
+    reduce(vars.to_vec(), rows)
+}
+
+/// The system one line states on its own, as [`parse`] reads it.
+pub(crate) fn parse_line(text: &str) -> Result<System, StepError> {
+    parse(text)
+}
+
+/// The conjunction of several consecutive lines, reduced over the union of
+/// their variables: the system context a run of equation lines forms.
+pub(crate) fn context(lines: &[&str]) -> Result<System, StepError> {
+    let mut equations = Vec::new();
+    for line in lines {
+        equations.extend(equations_of(line)?);
+    }
+    let mut vars: Vec<char> = equations.iter().flat_map(|e| e.seen.iter().copied()).collect();
+    vars.sort_unstable();
+    vars.dedup();
+    build(&equations, &vars)
+}
+
+/// One line read over a fixed variable set, so it can be compared with a
+/// context over the same variables.
+pub(crate) fn over(text: &str, vars: &[char]) -> Result<System, StepError> {
+    let equations = equations_of(text)?;
+    build(&equations, vars)
+}
+
+/// Whether every point of `context` satisfies `line`, both read over the
+/// same variables. `Ok(None)` means the line follows from the context.
+/// `Ok(Some(point))` is an exact point of the context that the line
+/// excludes — or, when the context is inconsistent and the line is not, a
+/// point of the line, exactly as the one-line lane names it. Two
+/// inconsistent systems entail each other, keeping the empty-set meaning.
+pub(crate) fn entails(
+    context: &System,
+    line: &System,
+) -> Result<Option<Vec<(char, Rational)>>, StepError> {
+    if context.inconsistent || line.inconsistent {
+        if context.inconsistent && line.inconsistent {
+            return Ok(None);
+        }
+        let other = if context.inconsistent { line } else { context };
+        return Ok(Some(other.vars.iter().copied().zip(other.point()).collect()));
+    }
+    Ok(witness_not_in(context, line)?
+        .map(|point| context.vars.iter().copied().zip(point).collect()))
 }
 
 fn parse_equation(text: &str) -> Result<Equation, StepError> {
@@ -659,6 +742,91 @@ mod tests {
         assert_eq!(
             compare(&a, &b).unwrap(),
             Step::Wrong { counterexample: point(&[('x', 2), ('y', 1)]) }
+        );
+    }
+
+    #[test]
+    fn a_context_joins_consecutive_lines() {
+        let both = context(&["x + y = 5", "x - y = 1"]).unwrap();
+        let joined = parse("x + y = 5 and x - y = 1").unwrap();
+        assert_eq!(both, joined);
+        assert!(both.is_determined());
+        assert_eq!(
+            both.point(),
+            vec![Rational::from_int(3), Rational::from_int(2)]
+        );
+        // A dependent line leaves a one-equation context underdetermined.
+        let one = context(&["x + y = 5"]).unwrap();
+        assert!(!one.is_determined());
+        assert!(!one.is_inconsistent());
+    }
+
+    #[test]
+    fn entailment_names_the_exact_witness() {
+        let ctx = context(&["x + y = 5", "x - y = 1"]).unwrap();
+        // A partial solution and an elimination step both follow.
+        assert_eq!(entails(&ctx, &over("x = 3", ctx.vars()).unwrap()).unwrap(), None);
+        assert_eq!(entails(&ctx, &over("2x = 6", ctx.vars()).unwrap()).unwrap(), None);
+        assert_eq!(
+            entails(&ctx, &over("x = 3 and y = 2", ctx.vars()).unwrap()).unwrap(),
+            None
+        );
+        // A wrong value is excluded at the system's own point.
+        assert_eq!(
+            entails(&ctx, &over("x = 4", ctx.vars()).unwrap()).unwrap(),
+            Some(vec![
+                ('x', Rational::from_int(3)),
+                ('y', Rational::from_int(2)),
+            ])
+        );
+        // An underdetermined context excludes a particular value at an
+        // exact point of its line: (5, 0) satisfies x + y = 5, not x = 3.
+        let open = context(&["x + y = 5"]).unwrap();
+        assert_eq!(
+            entails(&open, &over("x = 3", open.vars()).unwrap()).unwrap(),
+            Some(vec![
+                ('x', Rational::from_int(5)),
+                ('y', Rational::ZERO),
+            ])
+        );
+        // An equivalent rewrite still follows.
+        assert_eq!(
+            entails(&open, &over("y = 5 - x", open.vars()).unwrap()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn inconsistent_contexts_keep_the_empty_set_meaning() {
+        let ctx = context(&["x + y = 3", "x + y = 4"]).unwrap();
+        assert!(ctx.is_inconsistent());
+        assert!(!ctx.is_determined());
+        // A claimed point is wrong at that point.
+        assert_eq!(
+            entails(&ctx, &over("x = 2 and y = 2", ctx.vars()).unwrap()).unwrap(),
+            Some(vec![
+                ('x', Rational::from_int(2)),
+                ('y', Rational::from_int(2)),
+            ])
+        );
+        // An inconsistent line follows from an inconsistent context.
+        assert_eq!(
+            entails(&ctx, &over("x + y = 3 and x + y = 4", ctx.vars()).unwrap()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_line_outside_the_context_variables_is_a_mismatch() {
+        let ctx = context(&["x + y = 5"]).unwrap();
+        assert_eq!(
+            over("x + z = 1", ctx.vars()),
+            Err(StepError::VariableMismatch)
+        );
+        // Bounds apply to the whole context: a fifth equation is refused.
+        assert_eq!(
+            context(&["x+y=1", "x+y=2", "x+y=3", "x+y=4", "x+y=5"]),
+            Err(StepError::NotLinearOrQuadratic)
         );
     }
 }

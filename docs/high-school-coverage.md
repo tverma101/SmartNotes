@@ -88,16 +88,22 @@ single-root row.
 
 ## Systems of equations
 
-**Summary:** partly covered. The supported typed shape is one line joining
-the equations with `and`. **Next step:**
-[#211](https://github.com/tverma101/SmartNotes/issues/211).
+**Summary:** covered for small linear systems. The supported typed shapes
+are one line joining the equations with `and`, and the same equations on
+consecutive lines with the solution judged against the system as a whole.
+**Next step:** none.
 
 | Step | Verdict today |
 | --- | --- |
 | x + y = 5 and x - y = 1 → 2x = 6 and x - y = 1 | green |
 | x + y = 5 and x - y = 1 → x = 3 and y = 2 | green |
 | x + y = 5 and x - y = 1 → x = 4 and y = 2 | red |
-| x + y = 5, then x - y = 1, then x = 3 (three separate lines) | grey |
+| x + y = 5, then x - y = 1, then x = 3 (three separate lines) | green |
+| x + y = 5, then x - y = 1, then x = 3 and y = 2 (three separate lines) | green |
+| x + y = 5, then x - y = 1, then x = 3, then y = 2 (four separate lines) | green |
+| x + y = 5, then x - y = 1, then 2x = 6 (elimination step) | green |
+| x + y = 5, then x - y = 1, then x = 4 (three separate lines) | red |
+| x + y = 5, then x - y = 1, then 2x = 7 (elimination step) | red |
 
 ## Inequalities
 

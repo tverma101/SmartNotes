@@ -88,7 +88,8 @@ Red is stricter than green. The reader calls a read sure at a minimum
 token probability of 0.90, but a line shows red only when its own read
 reaches 0.95 and so does the read of every other line its verdict
 depended on. The checker reports those lines with each derivation: for
-an algebra step, the last proven line it was judged against — never a
+an algebra step, the proven line or lines it was judged against (every
+premise line of a consecutive-line system) — never a
 `data` declaration, a set definition or a self-contained line in between,
 which do not set that reference; for a scoped statistics or finite-set
 claim, every declaration or definition line the claim used, wherever it
@@ -1058,6 +1059,30 @@ equations, inequalities, products of variables, non-integer powers, and written
 division by a variable stay grey. A system line joins the same derivation chain
 as typed equations; a one-variable line and a multi-variable line are not
 comparable and stay grey.
+
+The same system written on consecutive lines is judged as a whole. While the
+equations joined so far do not determine their variables, a further equation
+that does not follow from them, still holds together with them, or that first
+names a further variable is another premise of the system and stays grey:
+whether such a line is a second equation or a wrong step cannot be told apart,
+so it is never guessed red. A line that contradicts the equations so far is
+never taken as a premise: it is judged against them, red at an exact point,
+exactly as a wrong rewrite is today, so an inconsistent system written line
+by line keeps its pairwise meaning. An equivalent rewrite in between is
+still proven exactly as before. Once the
+joined equations determine every variable, each following line is judged
+against the whole system instead of the line above: it is green when every
+point of the system satisfies it, so a partial solution such as `x = 3`, an
+elimination step such as `2x = 6` and the full solution line are all green
+after `x + y = 5` and `x - y = 1`, and it is red at an exact point of the
+system that it excludes otherwise, as `x = 4` is red at `(3, 2)`. A red mark
+here depends on every premise line of the system. An underdetermined context
+never entails a particular point, and an inconsistent one-line premise keeps
+its empty-set meaning above: a claimed point is wrong at that point, and an
+inconsistent line follows from it. The bounds are the lane bounds over the
+whole run — at most three variables and four equations across the premise
+lines and the judged line — and a run naming one variable never takes this
+path, so one-variable derivations keep their pairwise meaning exactly.
 
 Exact discrete checking (`discrete.rs`) covers bounded claims whose truth
 turns on a finite witness space: propositional equivalences, finite-set

@@ -7101,7 +7101,10 @@ fn a_wrong_live_system_explains_its_exact_point() {
             strong_read("x+y=3 and x-y=1"),
             strong_read("x=2 and y=1"),
             strong_read("x=2 and y=2"),
-            strong_read("x+y=3"),
+            // Still wrong against the system, so the first wrong line is
+            // carried rather than recovered-from greying (CHK-51 judged
+            // following lines against the whole system).
+            strong_read("x=2 and y=3"),
         ],
     );
     assert!(d.app.read_due(&mut reader));
@@ -7110,6 +7113,38 @@ fn a_wrong_live_system_explains_its_exact_point() {
     tap_live_line(&mut d, 0, 2);
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("x = 2, y = 1"), "the exact point witness is shown: {tip}");
+    assert!(!d.app.note().unwrap().solved(0), "feedback never closes the box");
+}
+
+#[test]
+fn a_consecutive_line_system_checks_against_the_whole_system() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    draw_line(&mut d, 380.0);
+    draw_line(&mut d, 480.0);
+    draw_line(&mut d, 580.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[
+            strong_read("x+y=5"),
+            strong_read("x-y=1"),
+            strong_read("x=3"),
+            strong_read("x=4"),
+        ],
+    );
+    assert!(d.app.read_due(&mut reader));
+    // The second equation is a premise of the system, not a wrong step,
+    // and the partial solution follows from the system as a whole.
+    assert_eq!(d.app.live_mark(0, 1), None);
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Check));
+    // A wrong value is red at the system's exact point.
+    assert_eq!(d.app.live_mark(0, 3), Some(LiveMark::Cross));
+    tap_live_line(&mut d, 0, 3);
+    let tip = d.app.shown_live_tip().unwrap();
+    assert!(tip.contains("x = 3, y = 2"), "the exact point witness is shown: {tip}");
     assert!(!d.app.note().unwrap().solved(0), "feedback never closes the box");
 }
 
