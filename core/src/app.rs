@@ -881,6 +881,14 @@ struct PinchRoom {
     velocity: f32,
 }
 
+/// A page copy, kept for one ink revision, width and tint.
+pub(crate) struct Mini {
+    pub(crate) rev: u32,
+    pub(crate) width: u32,
+    pub(crate) tint: u8,
+    pub(crate) ink: Vec<Mark>,
+}
+
 pub struct App {
     pub w: f32,
     pub h: f32,
@@ -990,7 +998,7 @@ pub struct App {
     pub(crate) recording: Option<(Id, f64)>,
     /// Which recording is playing, and since when.
     pub(crate) playing: Option<(usize, f64)>,
-    pub(crate) minis: HashMap<(Id, usize), (u32, u32, Vec<Mark>)>,
+    pub(crate) minis: HashMap<(Id, usize), Mini>,
     /// Finished strokes' shapes by (note, item), rebuilt only on a miss.
     pub(crate) ink_cache: HashMap<(Id, usize), CachedInk>,
     /// Bytes the ink cache retains; bounded in `draw_ink`, not just entries.
@@ -1000,10 +1008,10 @@ pub struct App {
     /// move that changes the view rebuilds them from the tessellation
     /// cache instead of trusting a bounding box of past views.
     pub(crate) ink_view: Option<(Id, Rect)>,
-    /// Each note's name, lowered, kept per revision. `Sort::Name` orders
-    /// by it, and a library of 2000 notes must not lower every name again
-    /// on every frame.
-    names: std::cell::RefCell<std::collections::HashMap<Id, (u32, std::sync::Arc<str>)>>,
+    /// Each note's name, lowered, kept per name. `Sort::Name` orders by
+    /// it, and a library of 2000 notes must not lower every name again on
+    /// every frame.
+    names: std::cell::RefCell<std::collections::HashMap<Id, (String, std::sync::Arc<str>)>>,
     pub(crate) pressed: Option<(i32, Hit, f32, f32)>,
     /// Path of a press inside an unjudged line, kept until it is clear
     /// whether the press is a tap or the start of a stroke.
@@ -1544,10 +1552,7 @@ impl App {
 
     /// Note `i` changed.
     pub(crate) fn touch(&mut self, i: usize) {
-        let n = &mut self.notes[i];
-        n.unsaved = true;
-        // The one edit door, so caches keyed on the revision refresh.
-        n.items_mut();
+        self.notes[i].unsaved = true;
         self.save_at = Some(self.now + 0.8);
         self.dirty = true;
     }
@@ -3113,17 +3118,17 @@ impl App {
     }
 
     /// The lowered name `Sort::Name` orders by. It is computed once per
-    /// note revision and kept, so a frame only reads it.
+    /// name and kept, so a frame only reads it.
     fn sort_name(&self, i: usize) -> std::sync::Arc<str> {
         let n = &self.notes[i];
-        if let Some((rev, name)) = self.names.borrow().get(&n.id) {
-            if *rev == n.rev() {
-                return name.clone();
+        if let Some((name, lowered)) = self.names.borrow().get(&n.id) {
+            if *name == n.name {
+                return lowered.clone();
             }
         }
-        let name: std::sync::Arc<str> = n.name.to_lowercase().into();
-        self.names.borrow_mut().insert(n.id, (n.rev(), name.clone()));
-        name
+        let lowered: std::sync::Arc<str> = n.name.to_lowercase().into();
+        self.names.borrow_mut().insert(n.id, (n.name.clone(), lowered.clone()));
+        lowered
     }
 
     /// Every tag in use, in order. Each tag is copied once, not once per
@@ -6794,6 +6799,30 @@ mod tests {
         );
         // A layout evicted past the bound still resolves.
         assert!(app.typeset_line(i, 0, 0).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_note_change_keeps_the_grouped_rows() {
+        let dir = folder("rename-rows");
+        let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+        let mut note = Note::blank(92, "rows", crate::theme::INK);
+        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        let mut ink = crate::model::Item::ink(
+            vec![crate::model::Point { x: 30.0, y: 40.0, r: 1.5 }, crate::model::Point { x: 80.0, y: 45.0, r: 1.5 }],
+            crate::model::Nib::Ball,
+            crate::theme::INK,
+        );
+        ink.question = Some(0);
+        note.items_mut().push(ink);
+        app.notes.push(note);
+        let i = app.notes.len() - 1;
+        app.open(i);
+        let warm = app.notes[i].rows(0);
+        let rev = app.notes[i].rev();
+        app.touch(i);
+        assert_eq!(app.notes[i].rev(), rev, "a note change is not an ink edit");
+        assert!(std::sync::Arc::ptr_eq(&warm, &app.notes[i].rows(0)), "the grouped rows stay warm");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

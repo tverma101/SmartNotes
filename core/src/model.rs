@@ -539,8 +539,9 @@ pub struct Note {
     pub done: Vec<Undo>,
     #[serde(skip)]
     pub undone: Vec<Undo>,
-    /// Goes up through the one edit door, so caches keyed on it never
-    /// see ink that has since moved.
+    /// Goes up with every ink edit, through the one edit door, so caches
+    /// keyed on it never see ink that has since moved. Other note changes
+    /// leave it alone and keep their warm caches.
     #[serde(skip)]
     rev: u32,
     #[serde(skip)]
@@ -557,7 +558,7 @@ pub struct Note {
     #[serde(skip)]
     pub line_sigs: HashMap<usize, crate::read::Sig>,
     /// Every question's ids and box for the revision they were built for.
-    /// Never saved. An edit bumps `rev`, so a stale row can never be seen.
+    /// Never saved. An ink edit bumps `rev`, so a stale row can never be seen.
     #[serde(skip)]
     pub rows: RefCell<RowCache>,
 }
@@ -670,8 +671,9 @@ impl Note {
         &self.items
     }
 
-    /// The revision caches were built for. It cannot be written from
-    /// outside: `items_mut` is the only door that moves it.
+    /// The ink revision caches were built for. It moves only when ink is
+    /// edited; `items_mut` is the only door, and it cannot be written from
+    /// outside the model.
     pub fn rev(&self) -> u32 {
         self.rev
     }
