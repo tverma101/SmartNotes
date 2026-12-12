@@ -13,7 +13,8 @@ use crate::math::{
     is_stats_claim,
     is_trig_claim, is_unit_claim,
     Counterexample, DiscreteCheck, DiscreteScope, GivenScope, ProbabilityCheck,
-    ProbabilityScope, Rational, SequenceScope, SequenceVerdict, SeriesResult, StatsScope, Step,
+    MethodCheck, ProbabilityScope, Rational, SequenceScope, SequenceVerdict, SeriesResult,
+    StatsScope, Step, TriangleScope,
     StepError, MAX_LINE_BYTES,
 };
 use std::cell::RefCell;
@@ -217,6 +218,7 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     let discrete = DiscreteScope::new(&paras);
     let sequences = SequenceScope::new(&paras);
     let stats = StatsScope::new(&paras);
+    let triangles = TriangleScope::new(&paras);
     let transparent = |at: usize| -> bool {
         (discrete.is_definition(at) && discrete.definition_error(at).is_none())
             || (!discrete.is_definition(at) && is_discrete_claim(paras[at].trim()))
@@ -230,6 +232,8 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
                 && !is_series_claim(paras[at].trim())
                 && !is_discrete_claim(paras[at].trim()))
             || stats.is_declaration(at)
+            || triangles.is_given_line(at)
+            || triangles.claims_line(paras[at].trim())
     };
     let start = (0..para)
         .rev()
@@ -270,6 +274,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     let probs = ProbabilityScope::new(&paras);
     let sequences = SequenceScope::new(&paras);
     let stats = StatsScope::new(&paras);
+    let triangles = TriangleScope::new(&paras);
     let mut out = vec![None; paras.len()];
     // A finite-set definition is context for its own box, not a graded
     // claim; a malformed or conflicting declaration is grey in place. A
@@ -336,6 +341,17 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
+        // Triangle numbers are context for their own box too, and are
+        // read before the function-givens lane sees the `given` prefix.
+        if triangles.is_given_line(at) {
+            out[at] = if over_budget(paras[at]) {
+                Some(LineState::Unsupported(StepError::Overflow))
+            } else {
+                triangles.given_error(at).map(LineState::Unsupported)
+            };
+            at += 1;
+            continue;
+        }
         // A given is context for its own box, not a graded claim. A malformed,
         // conflicting or circular declaration is grey where it is written.
         if givens.is_definition(at) {
@@ -369,6 +385,23 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         // such as `n(n+1)`, which are not function calls, and a discrete
         // claim keeps its lane first, so a counting call such as `C(5,2)`
         // is never read as a given-function call.
+        // A triangle claim is judged against this box's stated numbers
+        // before any other lane sees the line.
+        if triangles.claims_line(line) {
+            out[at] = Some(if over_budget(line) {
+                LineState::Unsupported(StepError::Overflow)
+            } else {
+                match triangles.check(line) {
+                    Ok(MethodCheck::Right) => LineState::Proven,
+                    Ok(MethodCheck::Wrong { evidence }) => LineState::Wrong {
+                        counterexample: Counterexample::integral(evidence),
+                    },
+                    Err(error) => LineState::Unsupported(error),
+                }
+            });
+            at += 1;
+            continue;
+        }
         if is_given_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) && !is_polar_relation_line(line) {
             out[at] = Some(if over_budget(line) {
                 LineState::Unsupported(StepError::Overflow)
@@ -433,6 +466,8 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                 !transparent(i)
                     && ((!relation(paras[i]) && !stats.is_declaration(i))
                         || givens.is_definition(i)
+                        || triangles.is_given_line(i)
+                        || triangles.claims_line(paras[i].trim())
                         || discrete.is_definition(i)
                         || probs.is_model(i)
                         || sequences.is_list(i)

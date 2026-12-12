@@ -42,6 +42,24 @@ impl Surd {
         }
     }
 
+    /// The normal-form parts `(a, b, d)` of `a + b*sqrt(d)`.
+    pub(super) fn parts(self) -> (Rational, Rational, u128) {
+        (self.a, self.b, self.d)
+    }
+
+    /// Builds `a + b*sqrt(d)` in normal form; only the radicands the
+    /// four-term algebraic basis can hold are accepted.
+    pub(super) fn from_parts(a: Rational, b: Rational, d: u128) -> Option<Surd> {
+        if b.is_zero() || d == 1 {
+            let value = if d == 1 { a.plus(b)? } else { a };
+            return Some(Surd::of_rational(value));
+        }
+        if !matches!(d, 2 | 3 | 6) {
+            return None;
+        }
+        Some(Surd { a, b, d })
+    }
+
     pub(super) fn is_rational(self) -> bool {
         self.b.is_zero()
     }

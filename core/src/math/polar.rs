@@ -23,7 +23,7 @@ use super::conics::{equation_poly, poly_from_terms, polys_proportional};
 use super::*;
 
 /// An exact angle as a rational number of turns.
-fn parse_turns(text: &str) -> Option<Rational> {
+pub(super) fn parse_turns(text: &str) -> Option<Rational> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 128 {
         return None;
@@ -301,7 +301,7 @@ fn point_alg_text(x: Algebraic, y: Algebraic) -> String {
 
 /// Sine and cosine at a rational number of true turns. The shared
 /// helper counts half-turns, so double first.
-fn sin_cos(turns: Rational) -> Option<(Algebraic, Algebraic)> {
+pub(super) fn sin_cos(turns: Rational) -> Option<(Algebraic, Algebraic)> {
     special_sin_cos(turns.times(Rational::from_int(2))?)
 }
 

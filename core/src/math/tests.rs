@@ -9866,3 +9866,166 @@ fn polar_randomised_cross_check() {
     }
 }
 
+
+fn triangle_scope(lines: &[&str]) -> TriangleScope {
+    TriangleScope::new(lines)
+}
+
+fn triangle_verdict(lines: &[&str], claim: &str) -> Result<MethodCheck, StepError> {
+    triangle_scope(lines).check(claim)
+}
+
+#[test]
+fn triangle_ratios_and_laws_are_exact() {
+    // SAS with a special included angle: c^2 = 49 exactly.
+    let lines = ["given a = 5, b = 8, C = 60 deg"];
+    assert!(matches!(triangle_verdict(&lines, "c^2 = 49"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&lines, "c = 7"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&lines, "c = sqrt(49)"), Ok(MethodCheck::Right)));
+    // A planted wrong step is red with the exact actual value.
+    match triangle_verdict(&lines, "c = 8") {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::TriangleValue { ref actual, ref claimed, .. }) if actual == "7" && claimed == "8"), "{evidence:?}");
+        }
+        _other => panic!("expected Wrong (non-right verdict)"),
+    }
+    assert!(matches!(
+        triangle_verdict(&lines, "c^2 = 50"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // Area 1/2 * 5 * 8 * sin(60deg) = 10 sqrt(3).
+    assert!(matches!(triangle_verdict(&lines, "area = 10sqrt(3)"), Ok(MethodCheck::Right)));
+    assert!(matches!(
+        triangle_verdict(&lines, "area = 20"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // A decimal with `=` is not the irrational exact value.
+    assert!(matches!(
+        triangle_verdict(&lines, "area = 17.32"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // The given angle itself, in degrees or pi form.
+    assert!(matches!(triangle_verdict(&lines, "C = 60 deg"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&lines, "C = pi/3"), Ok(MethodCheck::Right)));
+    assert!(matches!(
+        triangle_verdict(&lines, "C = 90 deg"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // Right-triangle ratios from the 3-4-5 triangle fed through SSS.
+    let right = ["given a = 3, b = 4, c = 5"];
+    assert!(matches!(triangle_verdict(&right, "sin(A) = 3/5"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&right, "cos(A) = 4/5"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&right, "tan(A) = 3/4"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&right, "area = 6"), Ok(MethodCheck::Right)));
+    assert!(matches!(
+        triangle_verdict(&right, "sin(A) = 4/5"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // ASA: angles and a side scale the rest by the sine law.
+    let asa = ["given A = 30 deg, B = 60 deg, c = 2"];
+    assert!(matches!(triangle_verdict(&asa, "C = 90 deg"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&asa, "a = 1"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&asa, "b = sqrt(3)"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&asa, "area = sqrt(3)/2"), Ok(MethodCheck::Right)));
+    // SSS with a special angle hides in Heron too.
+    let sss = ["given a = 5, b = 8, c = 7"];
+    assert!(matches!(triangle_verdict(&sss, "area = 10sqrt(3)"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&sss, "C = 60 deg"), Ok(MethodCheck::Right)));
+}
+
+#[test]
+fn triangle_ambiguous_ssa_needs_both_answers() {
+    // a = 3 opposite A = 30deg, b = 4: sin(B) = 2/3 is not special, so
+    // the case stays grey rather than guessing a branch.
+    let grey = ["given a = 2, b = 3, A = 30 deg"];
+    // sin(B) = 3/4: also not special.
+    assert!(triangle_verdict(&grey, "b = 3").is_err());
+    // A classic two-triangle case with special branches through the
+    // supplement: A = 30deg, a = 5, b = 5*sqrt(3) gives sin(B) = sqrt(3)/2,
+    // B = 60deg or 120deg; both are valid triangles (C = 90deg or 30deg).
+    let both = ["given a = 5, b = 5sqrt(3), A = 30 deg"];
+    // One valid answer out of two is grey, never green, never red.
+    assert!(matches!(triangle_verdict(&both, "C = 90 deg"), Err(StepError::UnsupportedTriangle)));
+    assert!(matches!(triangle_verdict(&both, "C = 30 deg"), Err(StepError::UnsupportedTriangle)));
+    // An answer neither triangle has is red with both actuals.
+    match triangle_verdict(&both, "C = 45 deg") {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::TriangleValue { ref actual, .. }) if actual == "30° or 90°" || actual == "90° or 30°"), "{evidence:?}");
+        }
+        _other => panic!("expected Wrong (non-right verdict)"),
+    }
+    // An impossible SSA (sin(B) > 1) contradicts itself: grey, not red.
+    let none = ["given a = 1, b = 5, A = 90 deg"];
+    assert!(triangle_verdict(&none, "c = 2").is_err());
+}
+
+#[test]
+fn triangle_malformed_huge_and_conflicting_stay_grey() {
+    // Malformed givens are grey where written and poison claims.
+    let bad = ["given a = , b = 2, C = 60 deg"];
+    assert_eq!(triangle_scope(&bad).given_error(0), Some(StepError::UnsupportedTriangle));
+    assert!(triangle_verdict(&bad, "c = 3").is_err());
+    // Conflicting restatements are grey; agreeing ones are fine.
+    let conflict = ["given a = 5", "given a = 6, b = 8, C = 60 deg"];
+    assert!(triangle_verdict(&conflict, "c = 7").is_err());
+    let agree = ["given a = 5", "given a = 5, b = 8, C = 60 deg"];
+    assert!(matches!(triangle_verdict(&agree, "c = 7"), Ok(MethodCheck::Right)));
+    // A non-special given angle decides nothing through sin/cos.
+    let plain = ["given a = 5, b = 8, C = 50 deg"];
+    assert!(triangle_verdict(&plain, "c = 7").is_err());
+    assert!(matches!(triangle_verdict(&plain, "C = 50 deg"), Ok(MethodCheck::Right)));
+    // Huge numbers and deep nesting stay bounded and grey.
+    let huge = ["given a = 999999999999999999999999999999, b = 8, C = 60 deg"];
+    assert!(triangle_verdict(&huge, "c = 7").is_err());
+    let deep = format!("given a = {}, b = 8, C = 60 deg", "(".repeat(400) + "5" + &")".repeat(400));
+    let deep_lines = [deep.as_str()];
+    assert!(triangle_verdict(&deep_lines, "c = 7").is_err());
+    // A claim with no givens in the box is not this lane's.
+    assert!(!triangle_scope(&["x = 3"]).claims_line("c = 7"));
+    // Function givens keep their own lane.
+    assert!(!triangle_scope(&["given f(x) = x^2"]).is_given_line(0));
+    // Negative or zero stated sides are malformed.
+    let neg = ["given a = -3, b = 4, C = 60 deg"];
+    assert!(triangle_verdict(&neg, "c = 3").is_err());
+}
+
+#[test]
+fn triangle_randomised_cross_check() {
+    // Seeded generator: SAS triangles with a special included angle.
+    // Truth is computed independently with integer/rational arithmetic
+    // (c^2 = a^2 + b^2 - ab for 60deg, a^2 + b^2 + ab for 120deg).
+    let mut state: u64 = 0x5eed_1234_5678_9abc;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) % 900 + 1
+    };
+    for case in 0..2000u32 {
+        let a = next() as i64;
+        let b = next() as i64;
+        let (degrees, sign) = if case % 2 == 0 { (60i64, -1i64) } else { (120, 1) };
+        let c_sq = a * a + b * b + sign * a * b;
+        let given = format!("given a = {a}, b = {b}, C = {degrees} deg");
+        let lines = [given.as_str()];
+        // The exact c^2 claim is always green.
+        let claim = format!("c^2 = {c_sq}");
+        assert!(
+            matches!(triangle_verdict(&lines, &claim), Ok(MethodCheck::Right)),
+            "case {case}: {given} then {claim}"
+        );
+        // A perturbed claim is always red (never green, never grey).
+        let claim = format!("c^2 = {}", c_sq + 1);
+        assert!(
+            matches!(triangle_verdict(&lines, &claim), Ok(MethodCheck::Wrong { .. })),
+            "case {case}: {given} then {claim}"
+        );
+        // The included angle claim is green in degrees and pi form.
+        let claim = format!("C = {degrees}°");
+        assert!(
+            matches!(triangle_verdict(&lines, &claim), Ok(MethodCheck::Right)),
+            "case {case}"
+        );
+    }
+}
+

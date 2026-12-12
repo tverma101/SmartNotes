@@ -128,6 +128,11 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
     }
+    // A triangle `given` line is box context, judged by its scope, and
+    // never an algebra step against the line after it.
+    if triangles::is_given_shape(previous) || triangles::is_given_shape(current) {
+        return Step::Unsupported(StepError::UnsupportedTriangle);
+    }
     // A bracket-matrix claim states its whole result, so it is judged on
     // its own and is never compared with another lane's line. It is routed
     // before the vector lane, whose detector also matches a nested

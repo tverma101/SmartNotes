@@ -42,6 +42,7 @@ mod mixed_trig;
 mod multivar;
 mod parser;
 mod polar;
+mod triangles;
 mod probability;
 mod quadratic;
 mod rational_abs;
@@ -84,6 +85,7 @@ pub(in crate::math) use self::trig::*;
 
 pub use self::algebra::{equivalent, CanonError, Polynomial};
 pub use self::polar::is_relation_line as is_polar_relation_line;
+pub use self::triangles::TriangleScope;
 pub use self::applications::{application_claim, is_application_claim};
 pub use self::improper::{improper_claim, is_improper_claim};
 pub use self::integrals::{integral_claim, is_integral_claim};

@@ -16,7 +16,7 @@ use crate::math::{
     MethodCheck,
     is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
     is_sequence_claim, limit_claim, series_claim, DiscreteScope, SequenceScope, SequenceVerdict,
-    StatsScope,
+    StatsScope, TriangleScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
@@ -262,6 +262,9 @@ fn check_inner_with_deps(
     // One explicit data list may serve every statistics claim in this
     // box or question, before or after the declaration line.
     let stats_scope = StatsScope::new(lines);
+    // Triangle numbers scope every triangle claim in this box or
+    // question, exactly as in a typed box.
+    let triangle_scope = TriangleScope::new(lines);
     // Finite-set definitions scope every set claim in this box or question,
     // exactly as in a typed box, so both paths judge a claim the same way.
     let discrete_scope = DiscreteScope::new(lines);
@@ -293,6 +296,35 @@ fn check_inner_with_deps(
                 broken = true;
                 last_proven = None;
                 root = None;
+            }
+            continue;
+        }
+        // Triangle numbers are context for this box, like a `data`
+        // declaration; a malformed or conflicting one is grey where
+        // written. Neither supplies nor breaks algebra context.
+        if triangle_scope.is_given_line(i) {
+            bounded = None;
+            bounded_root = None;
+            states.push(match triangle_scope.given_error(i) {
+                Some(error) => LineState::Unsupported(error),
+                None => LineState::Premise,
+            });
+            continue;
+        }
+        // A triangle claim is judged against this box's stated numbers
+        // on its own, exactly as in a typed box.
+        if triangle_scope.claims_line(line) {
+            bounded = None;
+            bounded_root = None;
+            match triangle_scope.check(line) {
+                Ok(MethodCheck::Right) => states.push(LineState::Proven),
+                Ok(MethodCheck::Wrong { evidence }) => {
+                    deps[i] = Some(triangle_scope.claim_given_lines(line));
+                    states.push(LineState::Wrong {
+                        counterexample: Counterexample::integral(evidence),
+                    });
+                }
+                Err(error) => states.push(LineState::Unsupported(error)),
             }
             continue;
         }
