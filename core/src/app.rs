@@ -4646,6 +4646,7 @@ impl App {
             LineState::Unsupported(e) => {
                 let text = match e {
                     crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
+                    crate::math::StepError::AmbiguousReading => "Grey: the ink could be read two ways, and they do not agree.",
                     crate::math::StepError::NoContext => "Grey: an earlier line was not proven.",
                     crate::math::StepError::UnclearPrecision => "Grey: write the rounded result as a decimal so its precision is clear.",
                     crate::math::StepError::ApproximateContext => "Grey: a rounded line cannot supply exact context.",

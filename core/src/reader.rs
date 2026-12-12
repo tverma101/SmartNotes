@@ -2,9 +2,12 @@
 //!
 //! A reader returns a transcript and confidence, never a verdict. Only a
 //! confident transcript, translated from its declared format, reaches
-//! `check::check`; anything else is grey and breaks the derivation. Read and
-//! proof results are cached by content, so an unchanged line or derivation is
-//! never reprocessed.
+//! `check::check`; anything else is grey and breaks the derivation. A sure
+//! read may also carry a small bounded set of plausible alternative
+//! transcripts (see [`Read::alternatives`]): a line is shown right or wrong
+//! only when the main read and every alternative get the same verdict from
+//! the checker, otherwise it stays grey. Read and proof results are cached
+//! by content, so an unchanged line or derivation is never reprocessed.
 
 use crate::check::{check_with_cache, CheckCache, LineState};
 use crate::line_input::{build, Input};
@@ -17,10 +20,19 @@ use std::collections::{HashMap, VecDeque};
 pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
-pub(crate) const CHECKER_VERSION: u64 = 20;
+pub(crate) const CHECKER_VERSION: u64 = 21;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
+/// The most plausible alternative transcripts one line may carry into the
+/// agreement check. Readers bound themselves to this; core also caps any
+/// reader that does not, so checking cost stays bounded.
+pub const MAX_ALTERNATIVES_PER_LINE: usize = 4;
+/// Cap on the extra checker derivations one question spends comparing
+/// alternative readings (single-line substitutions first, then adjacent
+/// pairs, in line order). Beyond the cap a line keeps the main verdict;
+/// the cap only bounds work, never correctness of the checked variants.
+const MAX_VARIANT_DERIVATIONS: usize = 512;
 
 /// A range in a transcript that the reader could not resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,17 +52,56 @@ pub struct Read {
     pub text: Option<String>,
     pub confidence: Confidence,
     pub unreadable: Option<Span>,
+    /// Plausible alternative transcripts for this line, in the same
+    /// declared notation as [`Read::text`], most plausible first. Bounded
+    /// to [`MAX_ALTERNATIVES_PER_LINE`], never repeating the main text.
+    /// Empty for readers that offer none. Alternatives only matter on a
+    /// sure read: the line is shown right or wrong only when the main
+    /// read and every alternative agree in the checker (see the module
+    /// docs); an alternative the declared format cannot translate counts
+    /// as a reading with no verdict, so it blocks a verdict too.
+    pub alternatives: Vec<String>,
 }
 
 impl Read {
     /// A confident line, in the notation its transport declared.
     pub fn sure(text: impl Into<String>) -> Self {
-        Read { text: Some(text.into()), confidence: Confidence::Sure, unreadable: None }
+        Read { text: Some(text.into()), confidence: Confidence::Sure, unreadable: None, alternatives: Vec::new() }
+    }
+
+    /// A confident line with plausible alternative transcripts, in the
+    /// same notation. Duplicates of the main text and of each other are
+    /// dropped and the set is capped at [`MAX_ALTERNATIVES_PER_LINE`].
+    pub fn sure_with_alternatives(text: impl Into<String>, alternatives: Vec<String>) -> Self {
+        let text = text.into();
+        Read {
+            alternatives: sanitized_alternatives(&text, alternatives),
+            text: Some(text),
+            confidence: Confidence::Sure,
+            unreadable: None,
+        }
     }
 
     pub fn unsure() -> Self {
-        Read { text: None, confidence: Confidence::Unsure, unreadable: None }
+        Read { text: None, confidence: Confidence::Unsure, unreadable: None, alternatives: Vec::new() }
     }
+}
+
+/// The alternatives worth keeping: at most the cap, in the reader's
+/// order, with the main text and later duplicates removed. Texts are
+/// kept exactly as supplied; translation and its refusals happen in
+/// core when the alternatives are aligned with the main transcripts.
+fn sanitized_alternatives(main: &str, alternatives: Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for alt in alternatives {
+        if kept.len() >= MAX_ALTERNATIVES_PER_LINE {
+            break;
+        }
+        if alt != main && !kept.contains(&alt) {
+            kept.push(alt);
+        }
+    }
+    kept
 }
 
 /// A reader sees one bounded line and returns text it believes it saw.
@@ -232,10 +283,13 @@ pub struct Cache {
 }
 
 /// A full proof-cache key: the reader and format that produced the texts,
-/// the checker version, and the exact transcript texts themselves. A hit
-/// compares every text, so a hash collision can never serve one line's
-/// proof for another. Entries already separate questions, so the question
-/// id needs no place in the key.
+/// the checker version, the exact transcript texts themselves, and the
+/// raw alternative transcripts aligned with them. The alternatives are
+/// part of the proof because a verdict depends on whether they agree, so
+/// the same main texts with different alternatives are different proofs.
+/// A hit compares every text, so a hash collision can never serve one
+/// line's proof for another. Entries already separate questions, so the
+/// question id needs no place in the key.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ProofKey {
     reader: u32,
@@ -243,6 +297,7 @@ struct ProofKey {
     transcript: u64,
     checker: u64,
     texts: Vec<String>,
+    alternatives: Vec<Vec<String>>,
 }
 
 struct Entry {
@@ -305,22 +360,29 @@ impl Cache {
             let entry = self.entry((note.id, q));
             entry.ready(version, format);
             let mut texts = Vec::new();
+            let mut raw_alternatives: Vec<Vec<String>> = Vec::new();
             for input in inputs.iter() {
                 let Ok(input) = input else { break };
                 let read = entry.read(input, reader, &mut reads);
                 let Some(text) = transcript(&read, format) else { break };
                 texts.push(text);
+                raw_alternatives.push(read.alternatives.iter().take(MAX_ALTERNATIVES_PER_LINE).cloned().collect());
             }
-            // The proof depends only on the exact ordered transcripts, the
-            // reader's one declared format, and the reader, transcript and
-            // checker versions: the same ink under another format is another
-            // proof.
-            let key = proof_key(version, format, &texts);
+            // The proof depends only on the exact ordered transcripts and
+            // their alternatives, the reader's one declared format, and
+            // the reader, transcript and checker versions: the same ink
+            // under another format is another proof.
+            let alternatives: Vec<Vec<Option<String>>> = texts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| translated_alternatives(&raw_alternatives[i], format, text))
+                .collect();
+            let key = proof_key(version, format, &texts, &raw_alternatives);
             if let Some(states) = entry.proofs.get(&key) {
                 (states.clone(), texts)
             } else {
                 proofs += 1;
-                let states = states_for_texts(&texts, groups.len(), &mut entry.steps);
+                let states = states_for_texts(&texts, &alternatives, groups.len(), &mut entry.steps);
                 entry.remember(key, &states);
                 (states, texts)
             }
@@ -397,8 +459,21 @@ pub fn read_question(note: &Note, q: usize, reader: &mut dyn LineReader) -> Vec<
 }
 
 /// The checker states for the confident prefix `texts`, padded with grey
-/// through `count` lines when the prefix ends early.
-fn states_for_texts(texts: &[String], count: usize, cache: &mut CheckCache) -> Vec<LineState> {
+/// through `count` lines when the prefix ends early. `alternatives` is
+/// aligned with `texts`: each entry holds that line's plausible readings
+/// after translation (`None` for one the declared format cannot translate,
+/// a reading with no verdict). A line keeps the main verdict only when
+/// every checked alternative reading gives it the same verdict; a line
+/// whose readings disagree is grey (`AmbiguousReading`) instead of green or red.
+/// Premise is its own verdict here: a premise that another reading would
+/// leave unsupported is grey, and a later line judged differently under
+/// an earlier line's alternative is grey too.
+fn states_for_texts(
+    texts: &[String],
+    alternatives: &[Vec<Option<String>>],
+    count: usize,
+    cache: &mut CheckCache,
+) -> Vec<LineState> {
     let mut states = if texts.is_empty() {
         Vec::new()
     } else {
@@ -411,15 +486,142 @@ fn states_for_texts(texts: &[String], count: usize, cache: &mut CheckCache) -> V
             states.push(LineState::Unsupported(StepError::NoContext));
         }
     }
+    if texts.is_empty() || alternatives.iter().all(|alts| alts.is_empty()) {
+        return states;
+    }
+    let main: Vec<Verdict> = states[..texts.len()].iter().map(verdict_of).collect();
+    let mut greyed = vec![false; texts.len()];
+    let mut budget = MAX_VARIANT_DERIVATIONS;
+    // One substituted line at a time, in line order. Each variant is a
+    // whole derivation, so an alternative for an early line is judged
+    // with the chain, scopes and context it would actually supply to
+    // the lines after it, not only against its own line.
+    let mut at = 0usize;
+    while at < texts.len() && budget > 0 && !greyed.iter().all(|g| *g) {
+        for alt in alternatives.get(at).map(Vec::as_slice).unwrap_or(&[]) {
+            if budget == 0 || greyed.iter().all(|g| *g) {
+                break;
+            }
+            budget -= 1;
+            let mut variant: Vec<&str> = texts.iter().map(String::as_str).collect();
+            variant[at] = alt.as_deref().unwrap_or("");
+            let variant_states = check_with_cache(&variant, cache).lines;
+            for (line, state) in variant_states.iter().enumerate() {
+                if verdict_of(state) != main[line] {
+                    greyed[line] = true;
+                }
+            }
+        }
+        at += 1;
+    }
+    // Adjacent pairs together: a step is judged against the previous
+    // line, so both readings of a step and its context can matter at
+    // once even when neither alone changes the verdict.
+    let mut at = 0usize;
+    while at + 1 < texts.len() && budget > 0 && !greyed.iter().all(|g| *g) {
+        let here = alternatives.get(at).map(Vec::as_slice).unwrap_or(&[]);
+        let next = alternatives.get(at + 1).map(Vec::as_slice).unwrap_or(&[]);
+        for first in here {
+            if budget == 0 || greyed.iter().all(|g| *g) {
+                break;
+            }
+            for second in next {
+                if budget == 0 || greyed.iter().all(|g| *g) {
+                    break;
+                }
+                budget -= 1;
+                let mut variant: Vec<&str> = texts.iter().map(String::as_str).collect();
+                variant[at] = first.as_deref().unwrap_or("");
+                variant[at + 1] = second.as_deref().unwrap_or("");
+                let variant_states = check_with_cache(&variant, cache).lines;
+                for (line, state) in variant_states.iter().enumerate() {
+                    if verdict_of(state) != main[line] {
+                        greyed[line] = true;
+                    }
+                }
+            }
+        }
+        at += 1;
+    }
+    for (line, state) in states[..texts.len()].iter_mut().enumerate() {
+        if greyed[line] && verdict_of(state) != Verdict::Grey {
+            *state = LineState::Unsupported(StepError::AmbiguousReading);
+        }
+    }
     states
+}
+
+/// How a line may be shown, grouped for the agreement check. Every
+/// right-proof variant is one verdict (green), `Wrong` and `Carried` are
+/// red, a premise is context, and every unsupported line is grey. Two
+/// readings agree only when they land in the same group, so a right
+/// reading never agrees with an unsupported one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    Right,
+    Wrong,
+    Premise,
+    Grey,
+}
+
+fn verdict_of(state: &LineState) -> Verdict {
+    match state {
+        LineState::Proven
+        | LineState::Recovered
+        | LineState::Limit { .. }
+        | LineState::Derivative { .. }
+        | LineState::Trig { .. }
+        | LineState::Unit
+        | LineState::Application
+        | LineState::Integral { .. }
+        | LineState::Definite
+        | LineState::Improper { .. }
+        | LineState::Area
+        | LineState::Series { .. }
+        | LineState::Given
+        | LineState::Discrete
+        | LineState::Probability
+        | LineState::Stats => Verdict::Right,
+        LineState::Wrong { .. } | LineState::Carried { .. } => Verdict::Wrong,
+        LineState::Premise => Verdict::Premise,
+        LineState::Unsupported(_) => Verdict::Grey,
+    }
+}
+
+/// One line's alternatives after translation under the declared format,
+/// aligned with its main transcript. An alternative that translates to
+/// the main text is formatting-only and drops out; duplicates drop out;
+/// one that cannot be translated stays as `None`, a plausible reading
+/// the checker cannot judge at all. At most
+/// [`MAX_ALTERNATIVES_PER_LINE`] entries survive, in reader order.
+fn translated_alternatives(raw: &[String], format: TextFormat, main: &str) -> Vec<Option<String>> {
+    let mut kept: Vec<Option<String>> = Vec::new();
+    for alt in raw.iter().take(MAX_ALTERNATIVES_PER_LINE) {
+        let translated = canonical(format, alt);
+        if translated.as_deref() == Some(main) {
+            continue;
+        }
+        if !kept.contains(&translated) {
+            kept.push(translated);
+        }
+    }
+    kept
 }
 
 /// The outcome for reads returned from outside core. Only confident
 /// transcripts reach the checker; the first unsure row ends the prefix and
-/// every row after it stays grey.
+/// every row after it stays grey. Alternatives on the confident prefix
+/// take part in the agreement check exactly as on the cached path.
 pub(crate) fn outcome_from_reads(reads: &[Read], format: TextFormat) -> Outcome {
-    let texts: Vec<String> = reads.iter().map_while(|read| transcript(read, format)).collect();
-    let states = states_for_texts(&texts, reads.len(), &mut CheckCache::new());
+    let mut texts = Vec::new();
+    let mut alternatives: Vec<Vec<Option<String>>> = Vec::new();
+    for read in reads {
+        let Some(text) = transcript(read, format) else { break };
+        let raw: Vec<String> = read.alternatives.iter().take(MAX_ALTERNATIVES_PER_LINE).cloned().collect();
+        alternatives.push(translated_alternatives(&raw, format, &text));
+        texts.push(text);
+    }
+    let states = states_for_texts(&texts, &alternatives, reads.len(), &mut CheckCache::new());
     Outcome { states, texts }
 }
 
@@ -443,7 +645,7 @@ fn question_lines(note: &Note, q: usize) -> (Vec<&Item>, Vec<Group>) {
     (strokes, groups)
 }
 
-fn proof_key(reader: u32, format: TextFormat, texts: &[String]) -> ProofKey {
+fn proof_key(reader: u32, format: TextFormat, texts: &[String], alternatives: &[Vec<String>]) -> ProofKey {
     ProofKey {
         reader,
         format: match format {
@@ -453,6 +655,7 @@ fn proof_key(reader: u32, format: TextFormat, texts: &[String]) -> ProofKey {
         transcript: TRANSCRIPT_VERSION,
         checker: CHECKER_VERSION,
         texts: texts.to_vec(),
+        alternatives: alternatives.to_vec(),
     }
 }
 
@@ -753,16 +956,19 @@ mod tests {
     #[test]
     fn proof_keys_carry_the_full_texts_so_collisions_cannot_cross() {
         let texts = vec!["2x+6=14".to_string(), "2x=8".to_string()];
-        let key = proof_key(1, TextFormat::Exact, &texts);
-        assert_eq!(key, proof_key(1, TextFormat::Exact, &texts));
-        // Any change to the texts, the reader or the format is another key,
-        // compared in full rather than by a bare hash.
+        let none: Vec<Vec<String>> = vec![Vec::new(), Vec::new()];
+        let key = proof_key(1, TextFormat::Exact, &texts, &none);
+        assert_eq!(key, proof_key(1, TextFormat::Exact, &texts, &none));
+        // Any change to the texts, the alternatives, the reader or the
+        // format is another key, compared in full rather than by a bare hash.
         assert_ne!(
             key,
-            proof_key(1, TextFormat::Exact, &["2x+6=14".to_string(), "2x=9".to_string()])
+            proof_key(1, TextFormat::Exact, &["2x+6=14".to_string(), "2x=9".to_string()], &none)
         );
-        assert_ne!(key, proof_key(2, TextFormat::Exact, &texts));
-        assert_ne!(key, proof_key(1, TextFormat::Latex, &texts));
+        let with_alt = vec![Vec::new(), vec!["x=4".to_string()]];
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &with_alt));
+        assert_ne!(key, proof_key(2, TextFormat::Exact, &texts, &none));
+        assert_ne!(key, proof_key(1, TextFormat::Latex, &texts, &none));
         assert_eq!(key.checker, CHECKER_VERSION);
     }
 
@@ -785,5 +991,112 @@ mod tests {
         let mut two = Versioned(fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]), 2);
         cache.read_question(&n, 0, &mut two);
         assert_eq!(cache.stats().reads, 6);
+    }
+
+    #[test]
+    fn alternatives_are_sanitized_to_the_bound() {
+        let read = Read::sure_with_alternatives(
+            "x=4",
+            vec!["x=4".into(), "x=5".into(), "x=5".into(), "x=6".into(), "x=7".into(), "x=8".into(), "x=9".into()],
+        );
+        assert_eq!(read.alternatives, ["x=5", "x=6", "x=7", "x=8"]);
+        assert_eq!(Read::sure("x=4").alternatives, Vec::<String>::new());
+        assert_eq!(Read::unsure().alternatives, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_agreeing_alternative_keeps_the_verdict() {
+        let n = note();
+        // Both readings of the second line follow from the premise, and
+        // the third line follows from either, so nothing turns grey.
+        let mut reader = fixture(
+            &n,
+            &[
+                Read::sure("2x+6=14"),
+                Read::sure_with_alternatives("2x=8", vec!["6+2x=14".into()]),
+                Read::sure("x=4"),
+            ],
+        );
+        assert_eq!(
+            read_question(&n, 0, &mut reader),
+            [LineState::Premise, LineState::Proven, LineState::Proven]
+        );
+    }
+
+    #[test]
+    fn a_disagreeing_alternative_turns_a_misread_grey_not_red() {
+        let n = note();
+        // The main read of the last line is wrong; the true reading is
+        // among the alternatives, so the line must not show red.
+        let mut reader = fixture(
+            &n,
+            &[
+                Read::sure("2x+6=14"),
+                Read::sure("2x=8"),
+                Read::sure_with_alternatives("x=5", vec!["x=4".into()]),
+            ],
+        );
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise);
+        assert_eq!(states[1], LineState::Proven);
+        assert_eq!(states[2], LineState::Unsupported(StepError::AmbiguousReading));
+    }
+
+    #[test]
+    fn a_wrong_line_with_only_wrong_alternatives_stays_red() {
+        let n = note();
+        let mut reader = fixture(
+            &n,
+            &[
+                Read::sure("2x+6=14"),
+                Read::sure("2x=8"),
+                Read::sure_with_alternatives("x=5", vec!["x=6".into()]),
+            ],
+        );
+        let states = read_question(&n, 0, &mut reader);
+        assert!(matches!(states[2], LineState::Wrong { .. }), "{states:?}");
+    }
+
+    #[test]
+    fn an_alternative_for_an_earlier_line_greys_later_lines_it_changes() {
+        let n = note();
+        // The premise could equally read 2x+6=15; under that reading the
+        // next steps no longer follow, so they stay grey even though
+        // their own readings are sure and unchanged.
+        let mut reader = fixture(
+            &n,
+            &[
+                Read::sure_with_alternatives("2x+6=14", vec!["2x+6=15".into()]),
+                Read::sure("2x=8"),
+                Read::sure("x=4"),
+            ],
+        );
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise);
+        assert_eq!(states[1], LineState::Unsupported(StepError::AmbiguousReading), "{states:?}");
+        assert_eq!(states[2], LineState::Unsupported(StepError::AmbiguousReading), "{states:?}");
+    }
+
+    #[test]
+    fn an_untranslatable_alternative_blocks_the_verdict() {
+        // The alternative is a plausible token reading the declared
+        // format cannot translate exactly, so it has no verdict to agree
+        // with the main proven line.
+        let reads = [
+            Read::sure("\\frac{1}{2}=0.5"),
+            Read::sure_with_alternatives("0.5=50%", vec!["\\frac12=0.5".into()]),
+        ];
+        let outcome = outcome_from_reads(&reads, TextFormat::Latex);
+        assert_eq!(outcome.states[0], LineState::Premise);
+        assert_eq!(outcome.states[1], LineState::Unsupported(StepError::AmbiguousReading), "{:?}", outcome.states);
+    }
+
+    #[test]
+    fn a_respacing_alternative_does_not_block_the_verdict() {
+        // The alternative respells the same equation; judged either way
+        // it is the premise, so the verdict agrees.
+        let reads = [Read::sure_with_alternatives("1/2=0.5", vec!["1/2 = 0.5".into()])];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(outcome.states, [LineState::Premise]);
     }
 }

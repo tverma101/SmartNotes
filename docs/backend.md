@@ -141,7 +141,12 @@ editable ink in a settled question. A reply is one line,
 as read only when it has
 `{"status": "ok", "text": "...", "symbol_confidence_available": true, "uncertain_spans": []}`.
 Anything else, a failure, a timeout or an oversized frame leaves the line
-grey. A reader returns text and confidence, never a verdict: only a
+grey. A row may also carry `"alternatives": ["...", ...]`, plausible
+alternative transcripts in the same declared format; core keeps at most
+four and shows a verdict only when the main reading and every alternative
+agree in the checker (see the checking contract). A malformed
+`alternatives` field — not an array of short, single-line strings — fails
+the whole row closed. A reader returns text and confidence, never a verdict: only a
 confident transcript reaches the exact checker in `core`. SmartNotes makes
 no network requests for this feature, but it does not sandbox the child.
 Use only a trusted program that runs entirely offline.

@@ -990,6 +990,9 @@ pub enum StepError {
     NoContext,
     /// The reader could not produce a confident, well-formed transcript.
     Unreadable,
+    /// Plausible readings of the line exist, but they do not all get the
+    /// same verdict, so no mark may be shown.
+    AmbiguousReading,
     /// More disjuncts than the list limit allows.
     ListTooLong,
     /// Two nonempty systems use different variables, so their solution sets
