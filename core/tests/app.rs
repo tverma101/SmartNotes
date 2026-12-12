@@ -1146,8 +1146,8 @@ fn typed_bounded_trig_solution_sets_are_checked_exactly() {
     );
     assert_eq!(
         states[5],
-        Some(LineState::Recovered),
-        "the corrected tangent family recovers: {states:?}"
+        Some(LineState::Proven),
+        "the corrected tangent family follows: {states:?}"
     );
     assert_eq!(states[6], None, "prose breaks the chain: {states:?}");
     assert_eq!(
@@ -1162,8 +1162,8 @@ fn typed_bounded_trig_solution_sets_are_checked_exactly() {
     );
     assert_eq!(
         states[9],
-        Some(LineState::Recovered),
-        "the corrected cosine family recovers: {states:?}"
+        Some(LineState::Proven),
+        "the corrected cosine family follows: {states:?}"
     );
 }
 
@@ -1198,8 +1198,8 @@ fn a_grey_trig_line_before_a_bounded_equation_does_not_hide_its_solution_set() {
     );
     assert_eq!(
         states[3],
-        Some(LineState::Recovered),
-        "the complete set recovers inside its own exercise: {states:?}"
+        Some(LineState::Proven),
+        "the complete set follows inside its own exercise: {states:?}"
     );
 }
 

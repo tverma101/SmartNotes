@@ -659,15 +659,12 @@ fn check_inner_with_deps(
                     }
                     Step::Unsupported(error) => {
                         states.push(LineState::Unsupported(error));
-                        if error == StepError::IncompleteSolutions {
-                            // A partial solution set is grey but does not
-                            // end the exercise: later solution lines are
-                            // still judged against this equation, exactly
-                            // as after a wrong line.
-                            if bounded_root.is_none() {
-                                bounded_root = Some(i);
-                            }
-                        } else {
+                        // A partial solution set is grey but does not end
+                        // the exercise: later solution lines are still
+                        // judged against this equation. It is not an
+                        // error, so a later false line is never blamed on
+                        // it.
+                        if error != StepError::IncompleteSolutions {
                             bounded = None;
                             bounded_root = None;
                         }
@@ -879,14 +876,11 @@ fn check_inner_with_deps(
             }
             Step::Unsupported(e) => {
                 states.push(LineState::Unsupported(e));
-                if e == StepError::IncompleteSolutions {
-                    // A partial solution set is grey but does not break
-                    // the chain: later lines are still judged against the
-                    // last proven line, exactly as after a wrong line.
-                    if root.is_none() {
-                        root = Some(i);
-                    }
-                } else {
+                // A partial solution set is grey but does not break the
+                // chain: later lines are still judged against the last
+                // proven line. It is not an error, so a later false line
+                // is never blamed on it.
+                if e != StepError::IncompleteSolutions {
                     last_proven = None;
                     root = None;
                     broken = true;
@@ -1395,25 +1389,25 @@ mod tests {
     #[test]
     fn a_partial_solution_set_is_grey_and_completion_recovers() {
         // One true root writes nothing false: grey, not red. Completing
-        // the set on the next line recovers against the proven premise.
+        // the set on the next line follows from the proven premise.
         assert_eq!(
             check(&["x^2=9", "x=3", "(x-3)(x+3)=0"]).lines,
             vec![
                 LineState::Premise,
                 LineState::Unsupported(StepError::IncompleteSolutions),
-                LineState::Recovered,
+                LineState::Proven,
             ]
         );
-        // Continued partial work stays grey against the last proven line,
-        // a later false value is carried red from the partial root, and
-        // the complete set still recovers.
+        // Continued partial work stays grey against the last proven line.
+        // A partial line is not an error, so a later false value is red on
+        // its own, never blamed on it; the complete set then recovers.
         assert_eq!(
             check(&["x^2-5x+6=0", "x=2", "x=3", "x=9", "x=2 or x=3"]).lines,
             vec![
                 LineState::Premise,
                 LineState::Unsupported(StepError::IncompleteSolutions),
                 LineState::Unsupported(StepError::IncompleteSolutions),
-                carried(1, 9),
+                wrong(9),
                 LineState::Recovered,
             ]
         );
@@ -1431,8 +1425,8 @@ mod tests {
             lines[1],
             LineState::Unsupported(StepError::IncompleteSolutions)
         );
-        let LineState::Carried { root: 1, counterexample } = &lines[2] else {
-            panic!("a false angle after a partial set must be carried: {lines:?}");
+        let LineState::Wrong { counterexample } = &lines[2] else {
+            panic!("a false angle after a partial set must be red on its own: {lines:?}");
         };
         let Some(TrigEvidence::Solutions { missing: None, extra: Some(at) }) =
             counterexample.trig_evidence()

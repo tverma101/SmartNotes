@@ -1299,10 +1299,10 @@ proven line. Continued work that still follows the earlier mistake is
 error. An unsupported or unreadable line breaks that chain and turns
 nothing green. One grey does not break it: a partial solution set (one
 true root, one true angle) is grey as incomplete, but later lines are
-still checked against the last proven line, exactly as after a wrong
-line. Writing the complete set next recovers green against that proven
-line; work that continues the partial set stays grey, and a later false
-value is red as carried work rooted at the partial line.
+still checked against the last proven line. Writing the complete set
+next is green against that proven line; work that continues the partial
+set stays grey. A partial set is not an error, so a later false value is
+red as its own root, never carried from the partial line.
 
 ## Counterexamples
 

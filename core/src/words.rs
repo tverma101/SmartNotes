@@ -710,14 +710,14 @@ mod tests {
     fn a_partial_solution_set_is_grey_in_a_typed_box() {
         // One true root writes nothing false: grey as incomplete, never
         // red and never green. Completing the set on the next line
-        // recovers against the proven premise.
+        // follows from the proven premise.
         let states = checks("x^2-5x+6=0\nx=2\nx=2 or x=3");
         assert_eq!(states[0], Some(LineState::Premise));
         assert_eq!(
             states[1],
             Some(LineState::Unsupported(crate::math::StepError::IncompleteSolutions))
         );
-        assert_eq!(states[2], Some(LineState::Recovered));
+        assert_eq!(states[2], Some(LineState::Proven));
         // A false solution in the set is red in the typed box too.
         let states = checks("x^2-5x+6=0\nx=2 or x=9");
         assert!(matches!(states[1], Some(LineState::Wrong { .. })));
