@@ -614,17 +614,38 @@ fn cases() -> Vec<Case> {
         twice("Area, perimeter and volume", "pi*2^2*5 = 21pi", Red),
         twice("Area, perimeter and volume", "A = pi*r^2", Grey),
         twice("Area, perimeter and volume", "2*3 + 2*4 = 14", Green),
-        // Complex numbers: no lane today, correct and wrong alike.
-        twice("Complex numbers", "(1+2i) + (3+4i) = 4+6i", Grey),
+        // Complex numbers: exact rational arithmetic in Q(i), with the
+        // imaginary unit only in a coefficient, power, product or division
+        // position. Modulus, argument and a bare variable `i` stay grey.
+        twice("Complex numbers", "(1+2i) + (3+4i) = 4+6i", Green),
         two(
             "Complex numbers",
             "(1+2i) + (3+4i) = 4+6i",
             "(1+2i) + (3+4i) = 4+5i",
-            Grey,
+            Red,
         ),
-        twice("Complex numbers", "(1+i)(1-i) = 2", Grey),
-        twice("Complex numbers", "i^2 = -1", Grey),
-        twice("Complex numbers", "(1+2i)(1-2i) = 5", Grey),
+        twice("Complex numbers", "(3+4i) - (1+2i) = 2+2i", Green),
+        two(
+            "Complex numbers",
+            "(3+4i) - (1+2i) = 2+2i",
+            "(3+4i) - (1+2i) = 2+3i",
+            Red,
+        ),
+        twice("Complex numbers", "(1+i)(1-i) = 2", Green),
+        twice("Complex numbers", "i^2 = -1", Green),
+        twice("Complex numbers", "i^3 = -i", Green),
+        two("Complex numbers", "i^3 = -i", "i^3 = i", Red),
+        twice("Complex numbers", "(1+2i)(1-2i) = 5", Green),
+        twice("Complex numbers", "(1+i)/(1-i) = i", Green),
+        two(
+            "Complex numbers",
+            "(1+i)/(1-i) = i",
+            "(1+i)/(1-i) = -i",
+            Red,
+        ),
+        one("Complex numbers", "|1+i| = 2", Grey),
+        one("Complex numbers", "arg(1+i) = pi/4", Grey),
+        twice("Complex numbers", "i + 1 = 3", Grey),
         // Vectors and matrices: bracket vectors are covered, matrices not.
         twice("Vectors and matrices", "[1, 2] + [3, 4] = [4, 6]", Green),
         two(

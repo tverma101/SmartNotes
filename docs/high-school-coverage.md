@@ -320,17 +320,27 @@ claims with a named radius stay grey.
 
 ## Complex numbers
 
-**Summary:** grey. There is no complex lane today, so correct and wrong
-claims alike get no verdict. **Next step:**
-[#205](https://github.com/tverma101/SmartNotes/issues/205).
+**Summary:** covered for exact arithmetic over the rationals, including
+powers of `i`, conjugate products and exact division. Modulus, argument,
+complex roots of equations and a bare variable `i` stay grey by name.
+**Next step:** none.
 
 | Step | Verdict today |
 | --- | --- |
-| (1+2i) + (3+4i) = 4+6i | grey |
-| (1+2i) + (3+4i) = 4+6i → (1+2i) + (3+4i) = 4+5i | grey |
-| (1+i)(1-i) = 2 | grey |
-| i^2 = -1 | grey |
-| (1+2i)(1-2i) = 5 | grey |
+| (1+2i) + (3+4i) = 4+6i | green |
+| (1+2i) + (3+4i) = 4+6i → (1+2i) + (3+4i) = 4+5i | red |
+| (3+4i) - (1+2i) = 2+2i | green |
+| (3+4i) - (1+2i) = 2+2i → (3+4i) - (1+2i) = 2+3i | red |
+| (1+i)(1-i) = 2 | green |
+| i^2 = -1 | green |
+| i^3 = -i | green |
+| i^3 = -i → i^3 = i | red |
+| (1+2i)(1-2i) = 5 | green |
+| (1+i)/(1-i) = i | green |
+| (1+i)/(1-i) = i → (1+i)/(1-i) = -i | red |
+| \|1+i\| = 2 | grey |
+| arg(1+i) = pi/4 | grey |
+| i + 1 = 3 | grey |
 
 ## Vectors and matrices
 

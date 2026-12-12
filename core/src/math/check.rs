@@ -18,6 +18,7 @@ pub fn is_relation(input: &str) -> bool {
         || is_unit_claim(input)
         || is_discrete_claim(input)
         || is_coord_claim(input)
+        || is_complex_claim(input)
     {
         return true;
     }
@@ -66,6 +67,7 @@ pub fn is_equation(input: &str) -> bool {
         || is_discrete_claim(input)
         || is_stats_claim(input)
         || is_coord_claim(input)
+        || is_complex_claim(input)
         || crate::system::shaped(input)
     {
         return false;
@@ -390,6 +392,16 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             },
             Err(error) => Step::Unsupported(error),
         };
+    }
+    // An exact complex-arithmetic claim states both exact sides, so it is
+    // judged on its own and never compared with another lane's line.
+    let prev_complex = is_complex_claim(previous);
+    let cur_complex = is_complex_claim(current);
+    if prev_complex || cur_complex {
+        if !cur_complex {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return complex_claim(current);
     }
     match check_relations(previous, current) {
         Ok(step) => step,

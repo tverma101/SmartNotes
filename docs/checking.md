@@ -23,8 +23,8 @@ function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `trig_two.rs`, `limit.rs`, `derivative.rs`,
 `mixed_trig.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
-`taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs`, `stats.rs` and
-`coord.rs` are the lane rules; `relation.rs` parses a written
+`taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs`, `stats.rs`, `coord.rs`
+and `complex.rs` are the lane rules; `relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -979,6 +979,35 @@ by a decimal, and an ordering that would need a bound on `pi` stays grey.
 state, so it stays grey by name and is never green unconditionally. Any
 other exact constant claim outside these forms is grey as an unsupported
 constant claim, never compared by solution sets against itself.
+
+Exact complex arithmetic covers single equality claims over the rationals
+with the imaginary unit `i`. Each side is read as an exact value `a + bi`
+with rational `a` and `b`, built from integers, fractions and terminating
+decimals with `+`, `-`, `*`, `/`, parentheses, implicit multiplication as in
+`2i` and `(1+i)(1-i)`, and integer powers whose absolute exponent is at most
+64. Addition, subtraction, multiplication and division are exact, so
+`(1+2i) + (3+4i) = 4+6i`, `(1+i)(1-i) = 2`, `(1+i)/(1-i) = i`, `i^2 = -1` and
+`i^3 = -i` are green, a conjugate product such as `(1+2i)(1-2i) = 5` is green,
+and a wrong twin such as `(1+2i) + (3+4i) = 4+5i` is red with both exact
+sides. Division by `0 + 0i` is undefined and stays grey, as does any overflow
+or `0^0`.
+
+Only the shapes above read `i` as the imaginary unit: the `i` must carry a
+coefficient, a power, a product or a division, as in `2i`, `i^2` and `1/i`. A
+bare `i` with none of those, as in `i + 1 = 3`, is not claimed here and stays
+grey, and so does every other use of the letter: an index as in
+`sum_{i=1}^n i`, a function name as in `i(2)`, a subscript, or an `i` beside
+another variable as in `x + i = 2`. Those lines keep the verdict their own
+lane gives them; this lane never changes their meaning. Complex roots of
+equations, as in `x^2 + 1 = 0` answered with `x = i`, stay grey because the
+equation lanes compare real solution sets. Modulus and argument claims,
+written with bars as in `|1 + i| = 2` or as `arg(1 + i)`, stay grey by name:
+no exact modulus or argument is represented here, and neither is ever
+approximated. A `conj(...)` spelling, and radicals, logarithms, trigonometric
+forms, `pi` and `e` beside `i`, also stay grey, as do equality chains, a
+not-equal sign and every ordering. A complex claim is self-contained, like a
+constant claim: it is judged on its own line, green or red without a line
+above it, and it neither supplies nor breaks algebra context around it.
 
 A quadratic equation such as `x^2 = 2` or `x^2 - 4x + 1 = 0` is compared with
 a written solution set of exact points: `x = sqrt(2) or x = -sqrt(2)`, in any
