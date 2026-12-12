@@ -926,9 +926,13 @@ A bracket-vector claim is self-contained, so one line states the whole
 result and is judged on its own. Components are exact rationals, up to five
 of them, and these forms are read: `[1, 2] = [1, 2]`, `[1, 2] + [3, 4]`,
 `3*[1, 2]`, the dot product `[1, 2] . [3, 4]`, the crossed product
-`[1, 2, 3] x [4, 5, 6]` in three dimensions, and the magnitude `|[3, 4]|` or
-`|[3, 4]|^2`. A wrong component is red with its 1-based index and both exact
-values, two vectors of different dimensions are red with both dimensions,
+`[1, 2, 3] x [4, 5, 6]` (also written with `×`) in three dimensions, and the magnitude `|[3, 4]|` or
+`|[3, 4]|^2`. Square brackets always mean a vector here and never a set; a
+set is written with braces. Spacing around an operator is free, so
+`[1,2]+[3,4]` reads the same as `[1, 2] + [3, 4]`. Subtraction is outside
+this slice, so `[1, 2] - [3, 4]` stays grey. A wrong component is red with
+its 1-based index and both exact values, two vectors of different dimensions
+are red with both dimensions,
 and a dot product written as a componentwise product is red with the exact
 value and the written vector. A magnitude is judged only when its exact
 squared norm is a rational square: an irrational norm and a rounded decimal

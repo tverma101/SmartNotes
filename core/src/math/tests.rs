@@ -1077,6 +1077,14 @@ fn vector_claims_are_proven_exactly() {
         "|[1, 1]|^2 = 2",
         "|[1/2, 1/2]|^2 = 1/2",
         "|[0, 0]| = 0",
+        // Spacing around an operator is free.
+        "[1,2]+[3,4] = [4,6]",
+        "[1, 2].[3, 4] = 11",
+        "[1, 2, 3]x[4, 5, 6] = [-3, 6, -3]",
+        "[1, 2, 3] \u{00d7} [4, 5, 6] = [-3, 6, -3]",
+        // A written sign and loose spacing are exact.
+        "[+1, -2] = [1, -2]",
+        "[ 1 , 2 ] = [1, 2]",
     ] {
         assert_eq!(check_step(line, line), Step::Right, "{line}");
     }
@@ -1156,6 +1164,10 @@ fn unsupported_vector_claims_stay_grey() {
         "[1, 2, 3, 4, 5, 6] = [1, 2, 3, 4, 5, 6]",
         "[1, 2] = 1",
         "[1, 2 + [3] = [4, 2]",
+        // Subtraction is outside the slice.
+        "[1, 2] - [3, 4] = [-2, -2]",
+        // An overflow of the squared norm is refused, never measured.
+        "|[99999999999999999999, 99999999999999999999]|^2 = 0",
     ] {
         assert!(
             matches!(check_step(line, line), Step::Unsupported(_)),

@@ -248,73 +248,92 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
             wrong_value(root, written)
         });
     }
-    // A crossed product, in three dimensions only.
-    for separator in [" x ", " × "] {
-        if let Some((a, b)) = left.split_once(separator) {
-            let first = vector(a)?;
-            let second = vector(b)?;
-            if first.parts.len() != 3 || second.parts.len() != 3 {
+    // A scaled vector reads its exact factor first, as in `3*[1, 2]`.
+    let (first, operator, second) = match left.split_once('*') {
+        Some((factor, rest)) => {
+            let (base, _op, tail) = first_vector(rest)?;
+            if tail.is_some_and(|rest| !rest.is_empty()) {
+                return Err(StepError::UnsupportedVector);
+            }
+            (base.scale(component(factor)?)?, None, None)
+        }
+        None => first_vector(left)?,
+    };
+    match operator {
+        None => {
+            let written = match right {
+                Result_::Vector(written) => written,
+                Result_::Value(_) => return Err(StepError::UnsupportedVector),
+            };
+            Ok(check_vectors(&first, &written))
+        }
+        Some('+') => {
+            let rest = second.ok_or(StepError::UnsupportedVector)?;
+            let (other, _op, tail) = first_vector(&rest)?;
+            if tail.is_some_and(|rest| !rest.is_empty()) {
+                return Err(StepError::UnsupportedVector);
+            }
+            if first.parts.len() != other.parts.len() {
+                // The sum itself is undefined, so no mark is shown.
                 return Err(StepError::UnsupportedVector);
             }
             let Result_::Vector(written) = right else {
                 return Err(StepError::UnsupportedVector);
             };
-            return Ok(check_vectors(&first.cross(&second)?, &written));
+            Ok(check_vectors(&first.add(&other)?, &written))
         }
-    }
-    // A dot product.
-    if let Some((a, b)) = left.split_once(" . ") {
-        let first = vector(a)?;
-        let second = vector(b)?;
-        if first.parts.len() != second.parts.len() {
-            return Err(StepError::UnsupportedVector);
-        }
-        let actual = first.dot(&second)?;
-        // A dot product is one value. A written vector here is a
-        // componentwise product, and it is red with both exact forms.
-        let written = match right {
-            Result_::Value(written) => written,
-            Result_::Vector(written) => {
-                return Ok(MethodCheck::Wrong {
-                    evidence: IntegralEvidence::Vector(VectorEvidence::Vector {
-                        actual: rational_text(actual),
-                        claimed: written.render(),
-                    }),
-                })
+        Some('.') => {
+            let rest = second.ok_or(StepError::UnsupportedVector)?;
+            let (other, _op, tail) = first_vector(&rest)?;
+            if tail.is_some_and(|rest| !rest.is_empty()) || first.parts.len() != other.parts.len() {
+                return Err(StepError::UnsupportedVector);
             }
-        };
-        return Ok(if actual == written {
-            MethodCheck::Right
-        } else {
-            wrong_value(actual, written)
-        });
-    }
-    // A sum of two vectors.
-    if let Some((a, b)) = left.split_once(" + ") {
-        let first = vector(a)?;
-        let second = vector(b)?;
-        if first.parts.len() != second.parts.len() {
-            // The sum itself is undefined, so no mark is shown.
-            return Err(StepError::UnsupportedVector);
+            let actual = first.dot(&other)?;
+            // A dot product is one value. A written vector here is a
+            // componentwise product, and it is red with both exact forms.
+            let written = match right {
+                Result_::Value(written) => written,
+                Result_::Vector(written) => {
+                    return Ok(MethodCheck::Wrong {
+                        evidence: IntegralEvidence::Vector(VectorEvidence::Vector {
+                            actual: rational_text(actual),
+                            claimed: written.render(),
+                        }),
+                    })
+                }
+            };
+            Ok(if actual == written {
+                MethodCheck::Right
+            } else {
+                wrong_value(actual, written)
+            })
         }
-        let Result_::Vector(written) = right else {
-            return Err(StepError::UnsupportedVector);
-        };
-        return Ok(check_vectors(&first.add(&second)?, &written));
+        Some('x') | Some('\u{d7}') => {
+            let rest = second.ok_or(StepError::UnsupportedVector)?;
+            let (other, _op, tail) = first_vector(&rest)?;
+            if tail.is_some_and(|rest| !rest.is_empty()) || first.parts.len() != 3 || other.parts.len() != 3 {
+                return Err(StepError::UnsupportedVector);
+            }
+            let Result_::Vector(written) = right else {
+                return Err(StepError::UnsupportedVector);
+            };
+            Ok(check_vectors(&first.cross(&other)?, &written))
+        }
+        // A subtraction or any other operator is outside this slice.
+        Some(_) => Err(StepError::UnsupportedVector),
     }
-    // A scaled vector, `3*[1, 2]`.
-    if let Some((factor, rest)) = left.split_once('*') {
-        let factor = component(factor)?;
-        let base = vector(rest)?;
-        let Result_::Vector(written) = right else {
-            return Err(StepError::UnsupportedVector);
-        };
-        return Ok(check_vectors(&base.scale(factor)?, &written));
-    }
-    // A plain equality of two vectors.
-    let written = match right {
-        Result_::Vector(written) => written,
-        Result_::Value(_) => return Err(StepError::UnsupportedVector),
+}
+
+/// Reads one vector at the start of `text`, with the trimmed rest after it:
+/// its first character is the operator, or the rest is empty.
+fn first_vector(text: &str) -> Result<(Vector, Option<char>, Option<String>), StepError> {
+    let text = text.trim();
+    let close = text.find(']').ok_or(StepError::UnsupportedVector)?;
+    let parsed = vector(&text[..=close])?;
+    let rest = text[close + 1..].trim();
+    let Some(operator) = rest.chars().next() else {
+        return Ok((parsed, None, None));
     };
-    Ok(check_vectors(&vector(left)?, &written))
+    let tail: String = rest.chars().skip(1).collect();
+    Ok((parsed, Some(operator), Some(tail.trim().to_string())))
 }

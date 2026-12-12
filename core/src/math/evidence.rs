@@ -660,8 +660,8 @@ pub enum VectorEvidence {
     },
     /// Two vectors are compared across different dimensions.
     Dimension { actual: usize, claimed: usize },
-    /// Two vectors differ and no single component is named, as in a crossed
-    /// product or a scaled vector.
+    /// A claim of one kind is written as the other, as in a dot product
+    /// written as a componentwise product vector.
     Vector { actual: String, claimed: String },
     /// One exact value differs, as in a dot product or a squared magnitude.
     Value { actual: Rational, claimed: Rational },
