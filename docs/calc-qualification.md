@@ -146,6 +146,23 @@ limit read, so the two-pass stays. The bundle declares only its
 512x256 tensor shape; neither variant earned a contract change on
 26 synthetic lines.
 
+## Native-resolution raster (product)
+
+The grouped-line rasterizer now draws at the reader's own 512x256
+(input format 3, 8-pixel pad, near-constant 2-pixel pen) instead of
+160x64 upscaled afterwards by preprocessing. On a 509-sample held-out
+subset of a public real-handwriting set, exact reads through
+`line_input::build` rose from 23% to 63%, matching a direct
+full-resolution draw of the same strokes. On this synthetic set,
+canonical exact rose from 10/26 to 12/26 and abstentions fell from
+16 to 12, but two integral lines now pass the confidence bound with
+non-canonical transcripts (one of them a hard negative), where the
+old raster abstained on both. Pen radius sweeps from 1.0 to 3.0 px
+left the real-handwriting accuracy essentially flat and did not
+change those two reads; the confidence bound and layout guards are
+unchanged, so closing that gap is reader-side work, not a raster
+change.
+
 ## Failure taxonomy
 
 - **Limits abstain on correct text (blocker).** With bars restored,

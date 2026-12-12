@@ -10,7 +10,7 @@ This was a screening pass, not an accuracy claim about real handwriting.
 
 - Six generated fixtures from `bench::generated()` (`add-six`,
   `divide-three`, `parentheses`, `square`, `minus`, `plain-sum`), each a fixed
-  160×64 black-on-white line.
+  512×256 black-on-white line.
 - Each candidate ran locally on an Apple-silicon Mac, CPU only, in a temporary
   Python 3.12 environment outside the repository. Model files stayed in
   out-of-Git caches and were not committed.

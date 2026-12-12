@@ -6689,6 +6689,38 @@ fn a_shell_transport_gets_one_batch_and_a_refusal_is_retired() {
     assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
 }
 
+#[test]
+fn reader_batches_carry_the_native_full_resolution_format() {
+    use smartnotes::line_input::{FORMAT, HEIGHT, WIDTH};
+    use smartnotes::reader::{Batch, BatchSink, Read};
+    use std::cell::RefCell;
+
+    struct Sink(RefCell<Option<Batch>>);
+    impl BatchSink for Sink {
+        fn send(&self, batch: Batch) -> bool {
+            *self.0.borrow_mut() = Some(batch);
+            true
+        }
+    }
+
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let sink = Sink(RefCell::new(None));
+    d.app.pump_reader(&sink);
+    let batch = sink.0.borrow_mut().take().expect("one batch");
+    assert!(!batch.lines.is_empty());
+    for line in batch.lines.iter().flatten() {
+        assert_eq!(line.format, FORMAT);
+        assert_eq!((line.width, line.height), (WIDTH, HEIGHT));
+        assert_eq!(line.pixels.len(), WIDTH * HEIGHT);
+        assert!(!line.strokes.is_empty(), "the grouped strokes ride along at native scale");
+    }
+    let unsure = vec![Read::unsure(); batch.lines.len()];
+    assert!(d.app.finish_reader_batch(batch.id, unsure));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "a settled reader batch keeps the idle app still");
+}
+
 /// A reader that states one notation once and returns the scripted lines in
 /// order. The format is a declaration; core alone translates it.
 fn format_reader(format: smartnotes::reader::TextFormat, texts: &[&str]) -> impl smartnotes::reader::LineReader {
