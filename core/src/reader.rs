@@ -1214,7 +1214,7 @@ mod tests {
         ];
         let mut item = Item::ink(points, Nib::Ball, INK);
         item.question = Some(q);
-        n.items.push(item);
+        n.items_mut().push(item);
     }
 
     fn fixture(note: &Note, reads: &[Read]) -> Fixture {
@@ -1234,13 +1234,14 @@ mod tests {
     }
 
     fn move_line(n: &mut Note, line: usize, dx: f32, dy: f32) {
-        let Body::Ink { points, .. } = &mut n.items[line].body else { panic!("ink") };
+        let items = n.items_mut();
+        let Body::Ink { points, .. } = &mut items[line].body else { panic!("ink") };
         for p in points {
             p.x += dx;
             p.y += dy;
         }
-        n.items[line].bounds.x += dx;
-        n.items[line].bounds.y += dy;
+        items[line].bounds.x += dx;
+        items[line].bounds.y += dy;
     }
 
     #[test]
@@ -1403,9 +1404,9 @@ mod tests {
         let before = cache.read_question(&n, 0, &mut reader);
         assert!(matches!(before[2], LineState::Wrong { .. }));
 
-        n.items[2].alive = false;
+        n.items_mut()[2].alive = false;
         assert_eq!(cache.read_question(&n, 0, &mut reader), [LineState::Premise, LineState::Proven]);
-        n.items[2].alive = true;
+        n.items_mut()[2].alive = true;
         assert_eq!(cache.read_question(&n, 0, &mut reader), before);
 
         // Move the wrong line to the top; its transcript follows its ink.

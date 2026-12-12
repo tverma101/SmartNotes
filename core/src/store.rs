@@ -119,7 +119,7 @@ fn read_note(path: &Path) -> Option<Note> {
     // is not there. Keep the ink and leave it unassigned, as `place` does
     // for a stroke outside every frame, rather than losing the note.
     let count = note.questions.len();
-    for item in &mut note.items {
+    for item in note.items_mut() {
         if item.question.is_some_and(|q| q >= count) {
             item.question = None;
         }
@@ -366,7 +366,7 @@ fn content(dir: &Path, n: &Note) -> Option<(u64, Vec<u8>)> {
     for p in &mut c.pages {
         p.back = p.back.map(pic);
     }
-    for i in &mut c.items {
+    for i in c.items_mut() {
         if let Body::Picture(id) = &mut i.body {
             *id = pic(*id);
         }
@@ -376,7 +376,7 @@ fn content(dir: &Path, n: &Note) -> Option<(u64, Vec<u8>)> {
     }
     let clips = c.clips.iter().map(|k| k.seconds).collect();
     let key = content_key(&c);
-    let bytes = postcard::to_stdvec(&Content { name: &c.name, pages: c.pages, items: c.items, clips, pictures }).ok()?;
+    let bytes = postcard::to_stdvec(&Content { name: &c.name, pages: c.pages, items: c.items.into_vec(), clips, pictures }).ok()?;
     Some((key, bytes))
 }
 
@@ -435,7 +435,7 @@ pub fn restore(dir: &Path, from: &Path, shelf: &mut Shelf, have: &[Note]) -> io:
                 p.fingerprint = crate::model::premise_hash(page, back, layer, region, &text);
             }
         }
-        for i in &mut n.items {
+        for i in n.items_mut() {
             if let Body::Picture(id) = &mut i.body {
                 *id = new(*id);
             }
@@ -444,7 +444,7 @@ pub fn restore(dir: &Path, from: &Path, shelf: &mut Shelf, have: &[Note]) -> io:
             let (old, id) = (n.clips[k].id, fresh(shelf));
             let _ = fs::copy(clip(from, old), clip(dir, id));
             n.clips[k].id = id;
-            n.items.iter_mut().filter_map(|i| i.heard.as_mut()).filter(|h| h.0 == old).for_each(|h| h.0 = id);
+            n.items_mut().iter_mut().filter_map(|i| i.heard.as_mut()).filter(|h| h.0 == old).for_each(|h| h.0 = id);
         }
         if let Some(f) = n.folder.and_then(|f| theirs.folders.iter().find(|o| o.id == f)) {
             let known = folders.iter().find(|k| k.0 == f.id).map(|k| k.1);
@@ -524,7 +524,7 @@ mod v5 {
                 tint: n.tint,
                 demo: n.demo,
                 pages: n.pages,
-                items: n.items,
+                items: model::Items::from_vec(n.items),
                 questions: n
                     .questions
                     .into_iter()
@@ -601,7 +601,7 @@ mod v4 {
                     .into_iter()
                     .map(|p| model::Page { back: p.back, starred: p.starred, text: None })
                     .collect(),
-                items: n.items,
+                items: model::Items::from_vec(n.items),
                 questions: n
                     .questions
                     .into_iter()
@@ -670,7 +670,7 @@ mod v3 {
                     .into_iter()
                     .map(|p| model::Page { back: p.back, starred: p.starred, text: None })
                     .collect(),
-                items: n.items,
+                items: model::Items::from_vec(n.items),
                 questions: n
                     .questions
                     .into_iter()
@@ -738,7 +738,7 @@ mod v2 {
                     .into_iter()
                     .map(|p| model::Page { back: p.back, starred: p.starred, text: None })
                     .collect(),
-                items: n.items,
+                items: model::Items::from_vec(n.items),
                 questions: n
                     .questions
                     .into_iter()
@@ -831,7 +831,7 @@ mod old {
                     .into_iter()
                     .map(|p| model::Page { back: p.back, starred: false, text: None })
                     .collect(),
-                items: n.items.into_iter().map(item).collect(),
+                items: model::Items::from_vec(n.items.into_iter().map(item).collect()),
                 questions: n
                     .questions
                     .into_iter()
@@ -1282,9 +1282,9 @@ mod tests {
             i
         };
         let mut n = Note::blank(3, "t", crate::theme::INK);
-        n.items.push(ink(0.0, true));
-        n.items.push(ink(5.0, false));
-        n.items.push(ink(9.0, true));
+        n.items_mut().push(ink(0.0, true));
+        n.items_mut().push(ink(5.0, false));
+        n.items_mut().push(ink(9.0, true));
         n.rev = 7;
         n.unsaved = true;
         let got = postcard::to_extend(&Save(&n), vec![VERSION]).unwrap();
@@ -1325,9 +1325,9 @@ mod tests {
         let (from, to) = (temp_folder("same-key-from"), temp_folder("same-key-to"));
         let ink = |x: f32| Item::ink(vec![Point { x, y: 1.0, r: 2.0 }, Point { x: x + 1.0, y: 2.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
         let mut a = Note::blank(1, "sheet", crate::theme::INK);
-        a.items.push(ink(10.0));
+        a.items_mut().push(ink(10.0));
         let mut b = Note::blank(2, "sheet", crate::theme::INK);
-        b.items.push(ink(20.0));
+        b.items_mut().push(ink(20.0));
         save_note(&from, &a).unwrap();
         save_note(&from, &b).unwrap();
         let mut shelf = Shelf::default();

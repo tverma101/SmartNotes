@@ -182,7 +182,7 @@ fn main() {
                     }
                     let mut item = Item::ink(points, Nib::Ball, INK);
                     item.question = Some(q);
-                    n.items.push(item);
+                    n.items_mut().push(item);
                 }
             }
             for s in 0..24 {
@@ -195,7 +195,7 @@ fn main() {
                     .collect();
                 let mut item = Item::ink(points, Nib::Ball, INK);
                 item.question = Some(q);
-                n.items.push(item);
+                n.items_mut().push(item);
             }
         }
         // Typed boxes with derivations (the words checker runs per frame).
@@ -208,7 +208,7 @@ fn main() {
         for (k, text) in words.iter().enumerate() {
             let x = 80.0 + (k % 2) as f32 * 560.0;
             let y = 1300.0 + (k / 2) as f32 * 80.0;
-            n.items.push(Item::new(
+            n.items_mut().push(Item::new(
                 Body::Words { text: (*text).into(), size: 24.0, color: INK, look: Look::default(), ticks: 0 },
                 smartnotes::draw::rect(x, y, 440.0, 150.0),
             ));
@@ -222,7 +222,7 @@ fn main() {
                     Point { x: x + a.cos() * 8.0 + i as f32, y: y + a.sin() * 6.0, r: 1.2 }
                 })
                 .collect();
-            n.items.push(Item::ink(points, Nib::Ball, INK));
+            n.items_mut().push(Item::ink(points, Nib::Ball, INK));
         }
         let _ = (PAGE_W, PAGE_H);
     }

@@ -346,7 +346,7 @@ pub(crate) fn fixture_note() -> app::model::Note {
             for points in strokes.into_iter().filter(|p| !p.is_empty()) {
                 let mut item = Item::ink(points, Nib::Ball, INK);
                 item.question = Some(0);
-                note.items.push(item);
+                note.items_mut().push(item);
             }
         }
     }

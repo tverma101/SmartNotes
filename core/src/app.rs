@@ -1000,11 +1000,6 @@ pub struct App {
     /// move that changes the view rebuilds them from the tessellation
     /// cache instead of trusting a bounding box of past views.
     pub(crate) ink_view: Option<(Id, Rect)>,
-    /// Each question's ink, grouped into rows once per note revision. An
-    /// edit bumps the revision, so a stale row can never be drawn.
-    pub(crate) rows: Vec<crate::model::Rows>,
-    /// The note and revision `rows` was built for.
-    pub(crate) rows_key: Option<(Id, u32)>,
     /// Each note's name, lowered, kept per revision. `Sort::Name` orders
     /// by it, and a library of 2000 notes must not lower every name again
     /// on every frame.
@@ -1333,8 +1328,6 @@ impl App {
             ink_cache: HashMap::new(),
             ink_cache_bytes: 0,
             ink_view: None,
-            rows: Vec::new(),
-            rows_key: None,
             names: Default::default(),
             pressed: None,
             pressed_path: Vec::new(),
@@ -2681,7 +2674,7 @@ impl App {
                 let id = self.new_id();
                 let mut n = self.notes[i].tidy();
                 (n.id, n.edited, n.made, n.name) = (id, store::now(), store::now(), format!("{} copy", n.name));
-                n.items.iter_mut().for_each(|i| i.heard = None);
+                n.items_mut().iter_mut().for_each(|i| i.heard = None);
                 // Recordings stay with the original.
                 n.clips.clear();
                 n.done.clear();
@@ -2799,7 +2792,8 @@ impl App {
                 let page = page_at(self.camera.to_world(0.0, self.h / 2.0)[1]);
                 let n = &mut self.notes[i];
                 let ids: Vec<usize> = (0..n.items.len()).filter(|&k| n.items[k].alive && page_at(n.items[k].middle()[1]) == page).collect();
-                ids.iter().for_each(|&k| n.items[k].alive = false);
+                let items = n.items_mut();
+                ids.iter().for_each(|&k| items[k].alive = false);
                 if !ids.is_empty() {
                     n.record(Undo::Flip(ids));
                 }
@@ -2984,7 +2978,7 @@ impl App {
             Hit::DropClip(k) => {
                 self.stop_playing();
                 let c = self.notes[i].clips.remove(k);
-                self.notes[i].items.iter_mut().filter(|i| i.heard.is_some_and(|h| h.0 == c.id)).for_each(|i| i.heard = None);
+                self.notes[i].items_mut().iter_mut().filter(|i| i.heard.is_some_and(|h| h.0 == c.id)).for_each(|i| i.heard = None);
                 if let Some(dir) = &self.store {
                     let _ = std::fs::remove_file(dir.join(format!("clip-{}.m4a", c.id)));
                 }
@@ -5831,15 +5825,8 @@ impl App {
     /// What is known about one box. Never whether the writer marked it done.
     pub fn question_check(&self, q: usize) -> CheckState {
         let Screen::Note(i) = self.screen else { return CheckState::NotStarted };
-        let rows = self.rows_now(i, q);
-        check_state(&self.notes[i], q, rows, self.reader_seen)
-    }
-
-    /// Question `q`'s cached rows, when they are the ones for this note now.
-    /// The `groups` in them may be empty until `check_state` asks for them.
-    pub(crate) fn rows_now(&self, id: usize, q: usize) -> Option<&crate::model::Rows> {
-        let fresh = self.rows_key == Some((self.notes[id].id, self.notes[id].rev));
-        if fresh { self.rows.get(q) } else { None }
+        let rows = self.notes[i].row(q);
+        check_state(&self.notes[i], q, rows.as_deref(), self.reader_seen)
     }
 
     /// What is known about one written line, including whether checking is
@@ -6744,7 +6731,8 @@ impl App {
                     if let Some(n) = self.note_mut() {
                         let wrong = |s: &Item| s.alive && s.question == Some(q) && s.reading.is_some_and(|r| r.wrong);
                         let ids: Vec<usize> = (0..n.items.len()).filter(|&i| wrong(&n.items[i])).collect();
-                        ids.iter().for_each(|&i| n.items[i].alive = false);
+                        let items = n.items_mut();
+                        ids.iter().for_each(|&i| items[i].alive = false);
                         n.record(Undo::Flip(ids));
                     }
                     self.ink_changed();

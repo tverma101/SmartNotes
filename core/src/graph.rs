@@ -384,19 +384,20 @@ impl App {
         let (mut swap, mut morph) = (Vec::new(), Vec::new());
         for page in pages {
             let Some(t) = sketch::tidy(&strokes(n, page), &|k| fresh.contains(&k)) else { continue };
+            let items = n.items_mut();
             for (k, points) in t.lines {
-                let was = n.items[k].clone();
+                let was = items[k].clone();
                 morph.push((k, was.points().to_vec()));
                 swap.push((k, was));
-                n.items[k].retrace(points);
+                items[k].retrace(points);
             }
             for (like, points) in t.labels {
-                let mut i = Item { reading: None, ..n.items[like].clone() };
+                let mut i = Item { reading: None, ..items[like].clone() };
                 i.retrace(points);
-                let k = n.items.len();
+                let k = items.len();
                 swap.push((k, Item { alive: false, ..i.clone() }));
                 morph.push((k, Vec::new()));
-                n.items.push(i);
+                items.push(i);
             }
         }
         let kept = fresh.into_iter().filter(|k| swap.iter().all(|s| s.0 != *k)).collect();
@@ -505,7 +506,7 @@ impl App {
     /// Changes how a graph is looked at.
     fn turn_plot(&mut self, k: usize, change: impl FnOnce(&mut Graph, Rect)) {
         let Screen::Note(i) = self.screen else { return };
-        let item = &mut self.notes[i].items[k];
+        let item = &mut self.notes[i].items_mut()[k];
         let b = item.bounds;
         if let Body::Graph(g) = &mut item.body {
             change(g, b);
@@ -548,7 +549,7 @@ impl App {
         (self.aid.lift, self.aid.carry) = (None, None);
         if let (Some(k), Some(was)) = (self.plot(), self.aid.was.take()) {
             if let Some(n) = self.note_mut() {
-                n.items[k] = was;
+                n.items_mut()[k] = was;
             }
         }
     }
@@ -736,7 +737,7 @@ impl App {
             Hit::Worth(k) => {
                 let n = &mut self.notes[i];
                 let was = n.items[k].clone();
-                if let Body::Link { worth, .. } = &mut n.items[k].body {
+                if let Body::Link { worth, .. } = &mut n.items_mut()[k].body {
                     let at = WORTHS.iter().position(|w| w == worth).unwrap_or(0);
                     *worth = WORTHS[(at + 1) % WORTHS.len()];
                 }
@@ -745,7 +746,7 @@ impl App {
             }
             Hit::Unlink(k) => {
                 let n = &mut self.notes[i];
-                n.items[k].alive = false;
+                n.items_mut()[k].alive = false;
                 n.record(Undo::Flip(vec![k]));
                 self.ink_changed();
             }
@@ -762,7 +763,8 @@ impl App {
         let Some(n) = self.note_mut() else { return };
         let old = |i: &Item| i.alive && matches!(i.body, Body::Link { .. }) && i.bounds.overlaps(&area);
         let mut ids: Vec<usize> = (0..n.items.len()).filter(|&i| old(&n.items[i])).collect();
-        ids.iter().for_each(|&i| n.items[i].alive = false);
+        let items = n.items_mut();
+        ids.iter().for_each(|&i| items[i].alive = false);
         let at = [((on[0] - area.x) / area.w).clamp(0.0, 1.0), ((on[1] - area.y) / area.h).clamp(0.0, 1.0)];
         let worth = if f.waves() { std::f32::consts::FRAC_PI_2 } else { 1.0 };
         ids.push(n.place(Item::new(Body::Link { text, at, worth }, area)));

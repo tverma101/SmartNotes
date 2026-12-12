@@ -106,8 +106,8 @@ impl Scheduler {
         self.seen.retain(|(id, _), _| *id != note.id);
         self.emitted.retain(|(id, _), _| *id != note.id);
         let mut has_ink = false;
-        for item in note.live_items().filter(|item| item.is_writing()) {
-            if let Some(q) = item.question.filter(|&q| note.questions.get(q).is_some_and(|question| question.alive && question.script.is_none())) {
+        for (q, _) in note.writing() {
+            if note.questions.get(q).is_some_and(|question| question.alive && question.script.is_none()) {
                 self.seen.entry((note.id, q)).or_default();
                 has_ink = true;
             }
@@ -278,7 +278,7 @@ mod tests {
     fn blank() -> Note {
         let mut n = Note::blank(7, "test", INK);
         n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
-        n.items.push(stroke(40.0, 50.0));
+        n.items_mut().push(stroke(40.0, 50.0));
         n
     }
 
@@ -290,11 +290,12 @@ mod tests {
     }
 
     fn move_ink(n: &mut Note, x: f32) {
-        let Body::Ink { points, .. } = &mut n.items[0].body else { panic!("ink") };
+        let items = n.items_mut();
+        let Body::Ink { points, .. } = &mut items[0].body else { panic!("ink") };
         for p in points {
             p.x += x;
         }
-        n.items[0].bounds.x += x;
+        items[0].bounds.x += x;
     }
 
     #[test]
@@ -371,15 +372,16 @@ mod tests {
         n.questions.push(Question { frame: rect(20.0, 300.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
         let mut second = stroke(40.0, 350.0);
         second.question = Some(1);
-        n.items.push(second);
+        n.items_mut().push(second);
         let mut s = Scheduler::new();
         s.set_pause(0.2);
         s.frame(Some(&n), 0.0);
-        let Body::Ink { points, .. } = &mut n.items[1].body else { panic!("ink") };
+        let items = n.items_mut();
+        let Body::Ink { points, .. } = &mut items[1].body else { panic!("ink") };
         for p in points {
             p.x += 10.0;
         }
-        n.items[1].bounds.x += 10.0;
+        items[1].bounds.x += 10.0;
         s.ink_changed(Some(&n), 0.1);
         s.frame(Some(&n), 0.35);
         let jobs = s.take();
