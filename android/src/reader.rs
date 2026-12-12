@@ -14,8 +14,7 @@ use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 
 #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
-use app::reader::outcome_with_premise_cached;
-#[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
+use app::reader::outcome_from_batch_cached;
 #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
 use std::sync::mpsc::sync_channel;
 #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
@@ -169,7 +168,7 @@ fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Outcome)
             .collect();
         // Checking runs here, on the worker; the render thread only
         // applies the outcome.
-        let outcome = outcome_with_premise_cached(&reads, TextFormat::Latex, &mut cache, batch.premise.as_deref());
+        let outcome = outcome_from_batch_cached(&batch, &reads, TextFormat::Latex, &mut cache);
         log_line(&format!("reply batch {} texts={:?} states={:?}", batch.id, outcome.texts, outcome.states));
         reply(batch.id, outcome);
     }
@@ -276,7 +275,7 @@ fn run(
             .collect();
         // Checking runs here, on the worker; the render thread only
         // applies the outcome.
-        let outcome = outcome_with_premise_cached(&reads, TextFormat::Exact, &mut cache, batch.premise.as_deref());
+        let outcome = outcome_from_batch_cached(&batch, &reads, TextFormat::Exact, &mut cache);
         log_line(&format!("reply batch {} texts={:?} states={:?}", batch.id, outcome.texts, outcome.states));
         // The fixture pauses before replying, as a slow real reader would,
         // so lane runs can edit, navigate away or supersede the batch while
@@ -299,7 +298,7 @@ pub(crate) fn fixture_note() -> app::model::Note {
     use app::theme::INK;
 
     let mut note = app::model::Note::blank(9, "reader", INK);
-    note.questions.push(Question { frame: rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false, premise: None });
+    note.questions.push(Question { frame: rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
     let expected = ["2x+6=14", "2x=8", "x=4"];
     for (row, text) in expected.iter().enumerate() {
         let y = 100.0 + row as f32 * 100.0;

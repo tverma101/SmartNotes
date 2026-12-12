@@ -1189,6 +1189,7 @@ mod tests {
             Series { .. } => "series",
             Given => "given",
             Discrete => "discrete",
+            LongDivision => "long-division",
             Probability => "probability",
             Stats => "stats",
             Unsupported(_) => "unsupported",

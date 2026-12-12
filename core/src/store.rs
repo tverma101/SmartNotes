@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-const VERSION: u8 = 5;
+const VERSION: u8 = 6;
 const SHELF: &str = "library.json";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -104,6 +104,8 @@ fn read_note(path: &Path) -> Option<Note> {
     let bytes = fs::read(path).ok()?;
     let mut note = match bytes.split_first()? {
         (&VERSION, rest) => postcard::from_bytes(rest).ok(),
+        // Version 5 notes had no long-division scaffolds.
+        (5, rest) => postcard::from_bytes::<v5::Note>(rest).ok().map(Note::from),
         // Version 4 notes had no printed premises or page text layers.
         (4, rest) => postcard::from_bytes::<v4::Note>(rest).ok().map(Note::from),
         // Version 3 notes had no typeset choice on their questions.
@@ -354,6 +356,83 @@ pub fn room(dir: &Path) -> u64 {
     fs::read_dir(dir).map_or(0, |d| d.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
 }
 
+/// How a note was kept in version 5, before questions could carry a
+/// long-division scaffold.
+mod v5 {
+    use crate::draw::Rect;
+    use crate::model::{self, Clip, Id, Script, Template};
+    use crate::theme::Rgba;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Question {
+        pub frame: Rect,
+        pub alive: bool,
+        pub script: Option<Script>,
+        pub completed: bool,
+        pub formatted: bool,
+        pub premise: Option<model::Premise>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Note {
+        pub id: Id,
+        pub name: String,
+        pub color: Rgba,
+        pub folder: Option<Id>,
+        pub starred: bool,
+        pub edited: u64,
+        pub made: u64,
+        pub tags: Vec<String>,
+        pub locked: bool,
+        pub trashed: Option<u64>,
+        pub template: Template,
+        pub tint: u8,
+        pub demo: bool,
+        pub pages: Vec<model::Page>,
+        pub items: Vec<model::Item>,
+        pub questions: Vec<Question>,
+        pub clips: Vec<Clip>,
+    }
+
+    impl From<Note> for model::Note {
+        fn from(n: Note) -> Self {
+            model::Note {
+                id: n.id,
+                name: n.name,
+                color: n.color,
+                folder: n.folder,
+                starred: n.starred,
+                edited: n.edited,
+                made: n.made,
+                tags: n.tags,
+                locked: n.locked,
+                trashed: n.trashed,
+                template: n.template,
+                tint: n.tint,
+                demo: n.demo,
+                pages: n.pages,
+                items: n.items,
+                questions: n
+                    .questions
+                    .into_iter()
+                    .map(|q| model::Question {
+                        frame: q.frame,
+                        alive: q.alive,
+                        script: q.script,
+                        completed: q.completed,
+                        formatted: q.formatted,
+                        premise: q.premise,
+                        division: None,
+                    })
+                    .collect(),
+                clips: n.clips,
+                ..Default::default()
+            }
+        }
+    }
+}
+
 /// How a note was kept in version 4, before questions could carry a
 /// printed premise and pages a proven text layer.
 mod v4 {
@@ -414,7 +493,7 @@ mod v4 {
                 questions: n
                     .questions
                     .into_iter()
-                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: q.completed, formatted: q.formatted, premise: None })
+                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: q.completed, formatted: q.formatted, premise: None, division: None })
                     .collect(),
                 clips: n.clips,
                 ..Default::default()
@@ -483,7 +562,7 @@ mod v3 {
                 questions: n
                     .questions
                     .into_iter()
-                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: q.completed, formatted: false, premise: None })
+                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: q.completed, formatted: false, premise: None, division: None })
                     .collect(),
                 clips: n.clips,
                 ..Default::default()
@@ -551,7 +630,7 @@ mod v2 {
                 questions: n
                     .questions
                     .into_iter()
-                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: false, formatted: false, premise: None })
+                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: false, formatted: false, premise: None, division: None })
                     .collect(),
                 clips: n.clips,
                 ..Default::default()
@@ -644,7 +723,7 @@ mod old {
                 questions: n
                     .questions
                     .into_iter()
-                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script.map(script), completed: false, formatted: false, premise: None })
+                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script.map(script), completed: false, formatted: false, premise: None, division: None })
                     .collect(),
                 clips: n.clips,
                 ..Default::default()
@@ -934,6 +1013,7 @@ mod tests {
             completed: false,
             formatted: true,
             premise: None,
+            division: None,
         });
         save_note(&dir, &n).unwrap();
         let path = note_file(&dir, 78);
@@ -981,6 +1061,46 @@ mod tests {
     }
 
     #[test]
+    fn a_version_5_note_opens_without_a_scaffold() {
+        let dir = temp_folder("v5-file");
+        let old = v5::Note {
+            id: 56,
+            name: "before scaffolds".into(),
+            color: crate::theme::INK,
+            folder: None,
+            starred: false,
+            edited: 2,
+            made: 1,
+            tags: vec![],
+            locked: false,
+            trashed: None,
+            template: crate::model::Template::Blank,
+            tint: 0,
+            demo: false,
+            pages: vec![crate::model::Page { back: Some(9), starred: true, text: None }],
+            items: vec![],
+            questions: vec![v5::Question {
+                frame: Rect { x: 10.0, y: 20.0, w: 300.0, h: 120.0 },
+                alive: true,
+                script: None,
+                completed: true,
+                formatted: true,
+                premise: None,
+            }],
+            clips: vec![],
+        };
+        let mut bytes = vec![5u8];
+        bytes.extend(postcard::to_stdvec(&old).unwrap());
+        fs::write(note_file(&dir, 56), bytes).unwrap();
+        let back = read_note(&note_file(&dir, 56)).expect("the v5 note reopens");
+        assert_eq!(back.name, "before scaffolds");
+        assert!(back.questions[0].completed && back.questions[0].formatted);
+        assert!(back.questions[0].division.is_none());
+        assert!(back.pages[0].starred);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_premise_and_page_text_round_trip() {
         let dir = temp_folder("v5-premise");
         let mut n = Note::blank(79, "worksheet", crate::theme::INK);
@@ -995,6 +1115,7 @@ mod tests {
             completed: false,
             formatted: false,
             premise: None,
+            division: None,
         });
         n.set_premise(0, 0).expect("the row is accepted");
         save_note(&dir, &n).unwrap();

@@ -667,6 +667,39 @@ pub enum VectorEvidence {
     Value { actual: Rational, claimed: Rational },
 }
 
+/// Exact evidence for one wrong cell of a structured long-division
+/// scaffold record (CHK-10). `step` counts work rows from the top of
+/// the scaffold, starting at 0. Values are the exact whole numbers the
+/// reading and the canonical division give for that cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LongDivisionEvidence {
+    /// The divisor cell reads zero: division by zero.
+    DivisorZero { dividend: i64 },
+    /// The claimed quotient differs from the exact quotient.
+    Quotient { expected: i64, claimed: i64 },
+    /// A bracket product row differs from quotient digit times divisor.
+    Product { step: usize, expected: i64, claimed: i64 },
+    /// A bracket remainder row differs from the exact remainder with
+    /// the next digit brought down (the final remainder on the last row).
+    Remainder { step: usize, expected: i64, claimed: i64 },
+    /// Work was written in a row after the division had finished.
+    ExtraStep { step: usize, claimed: i64 },
+    /// A partial-quotients chunk is not a multiple of the divisor.
+    ChunkNotMultiple { step: usize, chunk: i64, divisor: i64, remainder: i64 },
+    /// A partial-quotients chunk subtracts nothing.
+    ChunkZero { step: usize },
+    /// A partial-quotients chunk exceeds what remains to divide.
+    ChunkTooLarge { step: usize, chunk: i64, remaining: i64 },
+    /// A running remainder is not the dividend less the chunks so far.
+    RunningRemainder { step: usize, expected: i64, claimed: i64 },
+    /// The chunks sum to a different quotient than the one claimed.
+    ChunkSum { expected: i64, claimed: i64 },
+    /// The claimed final remainder is not what is left.
+    FinalRemainder { expected: i64, claimed: i64 },
+    /// The claimed final remainder is not below the divisor.
+    RemainderTooLarge { claimed: i64, divisor: i64 },
+}
+
 /// The exact verdict for one logic, set, congruence, counting or Big-O claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiscreteCheck {
@@ -711,6 +744,8 @@ pub struct Counterexample {
     pub(super) discrete: Option<Box<DiscreteEvidence>>,
     /// Exact evidence for a false quotient-and-remainder claim.
     pub(super) division: Option<Box<DivisionEvidence>>,
+    /// Exact evidence for one wrong scaffold cell of a long division.
+    pub(super) long_division: Option<Box<LongDivisionEvidence>>,
 }
 
 impl Counterexample {
@@ -718,6 +753,15 @@ impl Counterexample {
         Counterexample {
             values: Vec::new(),
             division: Some(Box::new(evidence)),
+            ..Counterexample::x(Rational::ZERO)
+        }
+    }
+
+    /// Exact evidence for one wrong cell of a structured long division.
+    pub fn long_division(evidence: LongDivisionEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            long_division: Some(Box::new(evidence)),
             ..Counterexample::x(Rational::ZERO)
         }
     }
@@ -740,6 +784,7 @@ impl Counterexample {
             stats: None,
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -761,6 +806,7 @@ impl Counterexample {
             stats: None,
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -783,6 +829,7 @@ impl Counterexample {
             stats: None,
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -805,6 +852,7 @@ impl Counterexample {
             stats: None,
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -827,6 +875,7 @@ impl Counterexample {
             stats: None,
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -849,6 +898,7 @@ impl Counterexample {
             stats: None,
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -875,6 +925,7 @@ impl Counterexample {
             stats: None,
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -897,6 +948,7 @@ impl Counterexample {
             stats: None,
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -919,6 +971,7 @@ impl Counterexample {
             stats: None,
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -941,6 +994,7 @@ impl Counterexample {
             stats: None,
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -963,6 +1017,7 @@ impl Counterexample {
             stats: None,
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -985,6 +1040,7 @@ impl Counterexample {
             stats: None,
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -1007,6 +1063,7 @@ impl Counterexample {
             stats: None,
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -1029,6 +1086,7 @@ impl Counterexample {
             stats: None,
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -1050,6 +1108,7 @@ impl Counterexample {
             series: None,
             discrete: Some(Box::new(evidence)),
             division: None,
+            long_division: None,
             stats: None,
             probability: None,
         }
@@ -1074,6 +1133,7 @@ impl Counterexample {
             stats: Some(Box::new(evidence)),
             discrete: None,
             division: None,
+            long_division: None,
         }
     }
 
@@ -1143,6 +1203,10 @@ impl Counterexample {
     }
 
     /// The exact evidence for a false quotient-and-remainder claim.
+    pub fn long_division_evidence(&self) -> Option<&LongDivisionEvidence> {
+        self.long_division.as_deref()
+    }
+
     pub fn division_evidence(&self) -> Option<&DivisionEvidence> {
         self.division.as_deref()
     }
@@ -1193,6 +1257,9 @@ pub enum StepError {
     UnsupportedRadical,
     /// A quotient-and-remainder claim is incomplete or malformed.
     DivisionForm,
+    /// A long-division scaffold record is incomplete: skipped or
+    /// stopped work, an empty cell, or ink outside the scaffold cells.
+    LongDivisionForm,
     /// A previous unreadable line left no proven line to check against.
     NoContext,
     /// The reader could not produce a confident, well-formed transcript.

@@ -7,7 +7,7 @@
 //! `parser` the one grammar every lane shares, `algebra`, `inequality`,
 //! `rational_abs`, `quadratic`, `division`, `methods`, `trig`, `trig_solutions`, `limit`, `derivative`, `exp_log`,
 //! `applications`, `integrals`, `improper`, `series`, `taylor`, `discrete`,
-//! `units`, `probability` and `stats` are the lane rules, `relation`
+//! `units`, `probability`, `stats` and `long_division` are the lane rules, `relation`
 //! equation/inequality parsing, `evidence` the
 //! reported reasons, and `check` the lane
 //! classification and dispatch that keeps a line in exactly one lane. Sibling
@@ -30,6 +30,7 @@ mod improper;
 mod inequality;
 mod integrals;
 mod limit;
+mod long_division;
 mod methods;
 mod mixed_trig;
 mod multivar;
@@ -99,12 +100,14 @@ pub use self::evidence::{
     DerivativeDomain, DerivativeEvidence, DiscreteCheck, DiscreteElement, DiscreteEvidence,
     DivisionEvidence,
     ExtremumKind, ImproperCheck, ImproperClaim, ImproperEvidence, ImproperVerdict, IntegralCheck,
-    IntegralEvidence, LimitClaim, LimitValue, ProbabilityCheck, ProbabilityEvidence, RadiusValue,
+    IntegralEvidence, LimitClaim, LimitValue, LongDivisionEvidence, ProbabilityCheck,
+    ProbabilityEvidence, RadiusValue,
     SequenceClaim, SeriesCheck, SeriesClaim, SeriesEvidence, SeriesResult, SeriesVerdict, StatKind,
     StatsCheck, StatsEvidence, Step, StepError, TrigCheck, TrigEvidence, TrigProof, UnitCheck,
     UnitEvidence,
 };
 pub use self::stats::{is_stats_claim, is_stats_declaration, stats_claim, StatsScope};
+pub use self::long_division::{check_bracket, check_partial, parse_cell, CellVerdict, DivKind};
 pub use self::exact::{Algebraic, AngleUnit, Expr, Rational, TrigAngle};
 pub use self::givens::{is_claim as is_given_claim, is_definition_line, GivenScope};
 pub use self::probability::{

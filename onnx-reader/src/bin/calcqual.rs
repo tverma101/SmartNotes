@@ -35,6 +35,7 @@ fn state_label(state: &LineState) -> &'static str {
         LineState::Discrete => "discrete",
         LineState::Probability => "probability",
         LineState::Stats => "stats",
+        LineState::LongDivision => "long division",
         LineState::Unsupported(_) => "unsupported",
     }
 }

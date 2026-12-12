@@ -380,7 +380,7 @@ enum CleanMark {
 fn clean_mark(state: &crate::check::LineState) -> Option<CleanMark> {
     use crate::check::LineState::*;
     Some(match state {
-        Proven | Recovered | Given | Unit | Application | Probability | Stats | Discrete | Integral { .. } | Definite | Improper { .. } | Area | Series { .. } | Limit { .. } | Derivative { .. } | Trig { .. } => CleanMark::Right,
+        Proven | Recovered | Given | Unit | Application | Probability | Stats | Discrete | LongDivision | Integral { .. } | Definite | Improper { .. } | Area | Series { .. } | Limit { .. } | Derivative { .. } | Trig { .. } => CleanMark::Right,
         Wrong { .. } | Carried { .. } => CleanMark::Wrong,
         Unsupported(_) => CleanMark::Grey,
         Premise => return None,
@@ -611,7 +611,7 @@ mod tests {
     fn question_frames_are_not_drawn_in_the_default_pdf() {
         let dir = folder("frames");
         let mut n = note_with("answer");
-        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
         let bytes = pdf(&n, &Text::default(), false, &dir).unwrap();
         let content = text(&bytes);
         assert!(!content.contains(" re S"), "a question frame reached the PDF: {content}");
@@ -623,7 +623,7 @@ mod tests {
         use crate::check::LineState;
         use crate::math::{Counterexample, Rational};
         let mut n = Note::blank(4, "clean copy", INK);
-        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
         n.line_texts.insert(
             0,
             vec![

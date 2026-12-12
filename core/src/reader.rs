@@ -16,7 +16,7 @@
 use crate::check::{check_with_cache, check_with_cache_and_deps, CheckCache, LineState};
 use crate::line_input::{build, Input};
 use crate::lines::{group, Group};
-use crate::math::StepError;
+use crate::math::{check_bracket, check_partial, parse_cell, CellVerdict, DivKind, StepError};
 use crate::model::{Id, Item, Note};
 use crate::transcript::{canonical, VERSION as TRANSCRIPT_VERSION};
 use std::collections::{HashMap, VecDeque};
@@ -24,7 +24,7 @@ use std::collections::{HashMap, VecDeque};
 pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
-pub(crate) const CHECKER_VERSION: u64 = 21;
+pub(crate) const CHECKER_VERSION: u64 = 22;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
@@ -247,6 +247,25 @@ pub struct Batch {
     /// against exactly the premise the job was stamped with; the app
     /// drops the outcome if the premise has since changed.
     pub premise: Option<String>,
+    /// Present when the batch's inputs are long-division scaffold
+    /// cells rather than grouped lines (CHK-10): the layout, the
+    /// grouped line each cell touches, and whether the cell holds ink.
+    pub scaffold: Option<ScaffoldBatch>,
+}
+
+/// How a scaffold batch's cell reads assemble into line states. Cell
+/// order is the scaffold's read order ([`crate::scaffold::DivScaffold::cells`]).
+#[derive(Clone, Debug)]
+pub struct ScaffoldBatch {
+    pub kind: DivKind,
+    /// Grouped lines in the question: the length of the outcome.
+    pub lines: usize,
+    /// The grouped lines each cell's ink belongs to (usually one; the
+    /// divisor and dividend cells normally share the header line).
+    pub cell_lines: Vec<Vec<usize>>,
+    /// Whether each cell holds any ink at all: an empty cell is an
+    /// incomplete record, ink that could not be read is unreadable.
+    pub cell_ink: Vec<bool>,
 }
 
 /// Bounded retry policy for a shell reader that failed to load. The
@@ -395,6 +414,29 @@ impl Cache {
         let (strokes, groups) = question_lines(note, q);
         if groups.is_empty() {
             return Outcome::default();
+        }
+        // A scaffold question is read cell by cell through the same
+        // reader seam and assembled into a record (CHK-10); its cells
+        // are never grouped into derivation lines. Reads are cached by
+        // cell fingerprint like line reads; the record check itself is
+        // cheap and bounded, so it is not proof-cached.
+        if let Some((cell_inputs, scaffold)) = scaffold_batch(note, q) {
+            let version = reader.version();
+            let format = reader.format();
+            let mut reads = 0;
+            let cell_reads: Vec<Read> = {
+                let entry = self.entry((note.id, q));
+                entry.ready(version, format);
+                cell_inputs
+                    .iter()
+                    .map(|input| match input {
+                        Some(input) => entry.read(input, reader, &mut reads),
+                        None => Read::unsure(),
+                    })
+                    .collect()
+            };
+            self.stats.reads += reads;
+            return scaffold_outcome(&cell_reads, format, &scaffold);
         }
         let inputs: Vec<Result<Input, crate::line_input::Error>> =
             groups.iter().map(|g| build(&strokes, g)).collect();
@@ -770,7 +812,8 @@ fn verdict_of(state: &LineState) -> Verdict {
         | LineState::Given
         | LineState::Discrete
         | LineState::Probability
-        | LineState::Stats => Verdict::Right,
+        | LineState::Stats
+        | LineState::LongDivision => Verdict::Right,
         LineState::Wrong { .. } | LineState::Carried { .. } => Verdict::Wrong,
         LineState::Premise => Verdict::Premise,
         LineState::Unsupported(_) => Verdict::Grey,
@@ -912,11 +955,195 @@ pub(crate) fn outcome_from_reads(reads: &[Read], format: TextFormat) -> Outcome 
 /// with no lines, or more than `limit` lines, has none: the cap is checked
 /// before any line is rasterized.
 pub(crate) fn inputs(note: &Note, q: usize, limit: usize) -> Option<Vec<Option<Input>>> {
+    if let Some((cell_inputs, _)) = scaffold_batch(note, q) {
+        return Some(cell_inputs);
+    }
     let (strokes, groups) = question_lines(note, q);
     if groups.is_empty() || groups.len() > limit {
         return None;
     }
     Some(groups.iter().map(|g| build(&strokes, g).ok()).collect())
+}
+
+/// The per-cell reader inputs for a question's long-division scaffold,
+/// with the assembly descriptor a shell batch carries. Each cell's
+/// input rasterizes only that cell's ink at the cell's own bounds, so
+/// the reader sees one number at a time and the cell the user placed
+/// it in supplies its role. A stroke belongs to the cell holding its
+/// middle. `None` outside a scaffold question (scripts never carry one).
+pub fn scaffold_batch(note: &Note, q: usize) -> Option<(Vec<Option<Input>>, ScaffoldBatch)> {
+    let question = note.questions.get(q)?;
+    if !question.alive || question.script.is_some() {
+        return None;
+    }
+    let scaffold = question.division?;
+    let (strokes, groups) = question_lines(note, q);
+    let cells = scaffold.cells(question.frame);
+    // Which grouped line each stroke fell into, for the descriptor.
+    let mut line_of = vec![usize::MAX; strokes.len()];
+    for (l, g) in groups.iter().enumerate() {
+        for &i in &g.strokes {
+            line_of[i] = l;
+        }
+    }
+    let mut cell_strokes: Vec<Vec<usize>> = vec![Vec::new(); cells.len()];
+    for (i, s) in strokes.iter().enumerate() {
+        let [x, y] = s.middle();
+        if let Some(c) = scaffold.cell_at(question.frame, x, y) {
+            cell_strokes[c].push(i);
+        }
+    }
+    let mut cell_inputs = Vec::with_capacity(cells.len());
+    let mut cell_lines = Vec::with_capacity(cells.len());
+    let mut cell_ink = Vec::with_capacity(cells.len());
+    for (c, (_, rect)) in cells.iter().enumerate() {
+        cell_ink.push(!cell_strokes[c].is_empty());
+        let mut touching: Vec<usize> = cell_strokes[c].iter().map(|&i| line_of[i]).filter(|&l| l != usize::MAX).collect();
+        touching.sort_unstable();
+        touching.dedup();
+        cell_lines.push(touching);
+        let group = Group {
+            strokes: cell_strokes[c].clone(),
+            left: rect.x,
+            right: rect.x + rect.w,
+            top: rect.y,
+            bottom: rect.y + rect.h,
+            fingerprint: 0,
+        };
+        cell_inputs.push(build(&strokes, &group).ok());
+    }
+    Some((
+        cell_inputs,
+        ScaffoldBatch { kind: scaffold.kind, lines: groups.len(), cell_lines, cell_ink },
+    ))
+}
+
+/// Judges one scaffold batch's cell reads exactly (CHK-10) and maps the
+/// cell verdicts onto the question's grouped lines. A grouped line
+/// takes the first wrong cell touching it, else grey if any touching
+/// cell is grey, else green when a touching cell is right; a line no
+/// cell touches (ink outside the scaffold) is grey. Red needs every
+/// inked cell's read at [`RED_MIN_PROB`] or better, and every cell's
+/// plausible alternatives must leave the whole record's verdicts
+/// unchanged, or the affected cells stay grey.
+pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatch) -> Outcome {
+    fn parsed_of(reads: &[Read], format: TextFormat) -> Vec<Option<(i64, String)>> {
+        reads.iter().map(|r| transcript(r, format).and_then(|t| parse_cell(&t))).collect()
+    }
+    fn judge(parsed: &[Option<(i64, String)>], kind: DivKind) -> Vec<CellVerdict> {
+        let value = |i: usize| parsed.get(i).and_then(|p| p.as_ref().map(|(v, _)| *v));
+        match kind {
+            DivKind::Bracket => {
+                let dividend = parsed.get(1).and_then(|p| p.as_ref().map(|(v, d)| (*v, d.as_str())));
+                let steps: Vec<(Option<i64>, Option<i64>)> =
+                    (0..).map(|i| (value(3 + 2 * i), value(4 + 2 * i))).take(parsed.len().saturating_sub(3) / 2).collect();
+                check_bracket(value(0), dividend, value(2), &steps)
+            }
+            DivKind::Partial => {
+                let chunks: Vec<(Option<i64>, Option<i64>)> =
+                    (0..).map(|i| (value(4 + 2 * i), value(5 + 2 * i))).take(parsed.len().saturating_sub(4) / 2).collect();
+                check_partial(value(0), value(1), value(2), value(3), &chunks)
+            }
+        }
+    }
+    let texts_of = |reads: &[Read]| -> Vec<Option<String>> {
+        reads.iter().map(|r| transcript(r, format)).collect()
+    };
+    let transcripts = texts_of(reads);
+    let parsed = parsed_of(reads, format);
+    let mut verdicts = judge(&parsed, batch.kind);
+    // Alternative readings: a single cell read another way may change
+    // the record (a divisor of 7 read as 1 changes every expectation),
+    // so any cell whose alternatives move any verdict stays grey.
+    let mut ambiguous = vec![false; reads.len()];
+    for (i, read) in reads.iter().enumerate() {
+        if read.alternatives.is_empty() {
+            continue;
+        }
+        if read.alternatives.len() > 16 {
+            ambiguous[i] = true;
+            continue;
+        }
+        for alt in &read.alternatives {
+            let mut variant = parsed.clone();
+            variant[i] = canonical(format, alt).and_then(|t| parse_cell(&t));
+            if judge(&variant, batch.kind) != verdicts {
+                ambiguous[i] = true;
+                break;
+            }
+        }
+    }
+    // Red's confidence bar, applied to the whole record: one weak cell
+    // can change what every other cell should hold.
+    let strong = reads.iter().zip(&batch.cell_ink).zip(&transcripts).all(|((r, ink), text)| {
+        !ink || text.is_none() || r.min_prob.is_some_and(|prob| prob >= RED_MIN_PROB)
+    });
+    let weak_red: Vec<bool> = verdicts
+        .iter()
+        .map(|v| !strong && matches!(v, CellVerdict::Wrong(_)))
+        .collect();
+    for (i, v) in verdicts.iter_mut().enumerate() {
+        if weak_red[i] || ambiguous[i] {
+            *v = CellVerdict::Grey;
+        }
+    }
+    let grey_reason = |i: usize| -> StepError {
+        if ambiguous[i] {
+            StepError::AmbiguousReading
+        } else if weak_red[i] {
+            StepError::WeakReading
+        } else if !batch.cell_ink[i] {
+            StepError::LongDivisionForm
+        } else if transcripts[i].is_none() || parsed[i].is_none() {
+            StepError::Unreadable
+        } else {
+            StepError::LongDivisionForm
+        }
+    };
+    let mut states = vec![LineState::Unsupported(StepError::LongDivisionForm); batch.lines];
+    let mut texts = vec![String::new(); batch.lines];
+    for (l, state) in states.iter_mut().enumerate() {
+        let touching: Vec<usize> = batch
+            .cell_lines
+            .iter()
+            .enumerate()
+            .filter(|(_, lines)| lines.contains(&l))
+            .map(|(i, _)| i)
+            .collect();
+        if touching.is_empty() {
+            continue;
+        }
+        texts[l] = touching
+            .iter()
+            .filter_map(|&i| transcripts[i].clone())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if let Some(i) = touching.iter().copied().find(|&i| matches!(verdicts[i], CellVerdict::Wrong(_))) {
+            let CellVerdict::Wrong(evidence) = &verdicts[i] else { unreachable!() };
+            *state = LineState::Wrong { counterexample: crate::math::Counterexample::long_division(evidence.clone()) };
+        } else if let Some(i) = touching.iter().copied().find(|&i| matches!(verdicts[i], CellVerdict::Grey)) {
+            *state = LineState::Unsupported(grey_reason(i));
+        } else {
+            *state = LineState::LongDivision;
+        }
+    }
+    Outcome { states, texts }
+}
+
+/// The checked outcome for one shell batch: a scaffold batch assembles
+/// from its cell reads, every other batch goes through the line
+/// derivation exactly as [`outcome_from_reads_cached`] does. Shells
+/// decide nothing here; they hand core the batch and its reads.
+pub fn outcome_from_batch_cached(
+    batch: &Batch,
+    reads: &[Read],
+    format: TextFormat,
+    cache: &mut CheckCache,
+) -> Outcome {
+    match &batch.scaffold {
+        Some(scaffold) => scaffold_outcome(reads, format, scaffold),
+        None => outcome_with_premise_cached(reads, format, cache, batch.premise.as_deref()),
+    }
 }
 
 fn question_lines(note: &Note, q: usize) -> (Vec<&Item>, Vec<Group>) {
@@ -969,7 +1196,7 @@ mod tests {
 
     fn note() -> Note {
         let mut n = Note::blank(9, "reader", INK);
-        n.questions.push(Question { frame: rect(20.0, 20.0, 400.0, 300.0), alive: true, script: None, completed: false, formatted: false, premise: None });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 400.0, 300.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
         for i in 0..3 {
             add_line(&mut n, 0, 40.0 + i as f32 * 70.0);
         }
@@ -1141,7 +1368,7 @@ mod tests {
     #[test]
     fn a_changed_line_reuses_siblings_and_undo_restores_exact_states() {
         let mut n = note();
-        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None });
+        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
         add_line(&mut n, 1, 60.0);
         let mut reader = fixture(&n, &[strong("2x+6=14"), strong("2x=8"), strong("x=4")]);
         assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
@@ -1211,7 +1438,7 @@ mod tests {
             &n,
             &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
         );
-        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None });
+        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
         add_line(&mut n, 1, 60.0);
         assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
         let mut cache = Cache::new();

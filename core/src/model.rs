@@ -218,6 +218,11 @@ pub struct Question {
     /// `valid_premise`); a stale premise is never used.
     #[serde(default)]
     pub premise: Option<Premise>,
+    /// A long-division scaffold placed inside this box (CHK-10). Its
+    /// cells are the verified source of each role in the division
+    /// record; a worksheet (script) question never carries one.
+    #[serde(default)]
+    pub division: Option<crate::scaffold::DivScaffold>,
 }
 
 /// One verified printed row on a page: exact text-layer text and its
@@ -524,9 +529,14 @@ impl Note {
         }
         let strokes: Vec<&Item> = self.in_question(q).collect();
         let groups = crate::lines::group(&strokes);
+        // A division scaffold's placement is part of what a reading
+        // means: mixing it into every fingerprint makes installing,
+        // replacing or removing one change the question's stamp, so
+        // the scheduler re-reads the same ink under the new roles.
+        let scaffold_hash = self.questions[q].division.map(|d| d.hash()).unwrap_or(0);
         let mut lines: Vec<Line> = groups
             .iter()
-            .map(|g| Line { top: g.top, bottom: g.bottom, left: g.left, right: g.right, state: State::Unread, fingerprint: g.fingerprint })
+            .map(|g| Line { top: g.top, bottom: g.bottom, left: g.left, right: g.right, state: State::Unread, fingerprint: g.fingerprint ^ scaffold_hash })
             .collect();
         let Some(script) = &self.questions[q].script else {
             if let Some(states) = self.line_states.get(&q) {
@@ -547,6 +557,7 @@ impl Note {
                         | LineState::Discrete
                         | LineState::Given
                         | LineState::Probability
+                        | LineState::LongDivision
                         | LineState::Stats => State::Right,
                         LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
                         LineState::Premise | LineState::Unsupported(_) => State::Unread,
@@ -948,7 +959,7 @@ impl Note {
         if self.alive().any(|q| self.questions[q].frame.overlaps(&r)) {
             return None;
         }
-        self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None });
+        self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
         let q = self.questions.len() - 1;
         self.adopt();
         self.cover();
@@ -966,7 +977,7 @@ impl Note {
             if self.alive().any(|q| self.questions[q].frame.overlaps(&r)) {
                 continue;
             }
-            self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None });
+            self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
             made += 1;
         }
         if made > 0 {
