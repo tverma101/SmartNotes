@@ -217,7 +217,7 @@ public final class Main extends Activity {
     private void answer(int what, long id) {
         switch (what) {
             case Pad.KEYBOARD:
-                pad.type(id != 0);
+                pad.type((int) id);
                 break;
             case Pad.PICTURE:
                 pick(what, id, new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*"));

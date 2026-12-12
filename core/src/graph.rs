@@ -477,6 +477,8 @@ impl App {
             let k = *k;
             self.aid.equation = true;
             self.set_words(k, "y = ".into());
+            // A suggestion must never land inside an equation.
+            self.asks.push(Ask::Keyboard(Keys::Literal));
         }
     }
 

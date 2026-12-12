@@ -6333,6 +6333,22 @@ fn a_graph_moves_under_your_finger_and_comes_back() {
     assert_eq!(d.app.wake(), None);
 }
 
+/// An equation is taken exactly as typed: the keyboard is asked for no
+/// suggestions or corrections there, while words keep them.
+#[test]
+fn an_equation_asks_for_a_literal_keyboard() {
+    let mut d = Desk::new();
+    d.app.tap(Hit::Equation);
+    let last = d.app.asks.iter().rev().find(|a| matches!(a, Ask::Keyboard(_)));
+    assert_eq!(last, Some(&Ask::Keyboard(Keys::Literal)));
+    d.write("x + 1\n");
+    assert_eq!(d.app.asks.iter().rev().find(|a| matches!(a, Ask::Keyboard(_))), Some(&Ask::Keyboard(Keys::Off)));
+    let mut d = Desk::new();
+    d.type_at(800.0, 250.0, "notes");
+    assert!(d.app.asks.contains(&Ask::Keyboard(Keys::Text)));
+    assert!(!d.app.asks.contains(&Ask::Keyboard(Keys::Literal)));
+}
+
 #[test]
 fn changing_the_equation_changes_the_graph() {
     let mut d = Desk::new();

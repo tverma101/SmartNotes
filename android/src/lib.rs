@@ -4,7 +4,7 @@
 #![cfg(target_os = "android")]
 #![allow(non_snake_case)]
 
-use app::app::{App, Ask, Can, ExplainerSave, Kind, Phase, Pointer};
+use app::app::{App, Ask, Can, ExplainerSave, Keys, Kind, Phase, Pointer};
 use app::explainer::{
     ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink, Transport,
 };
@@ -153,7 +153,14 @@ fn pass_on(asks: Vec<Ask>) {
     for (i, ask) in asks.into_iter().enumerate() {
         let (what, id) = match ask {
             Ask::Keyboard(_) if keyboard != Some(i) => continue,
-            Ask::Keyboard(on) => (KEYBOARD, on as u64),
+            Ask::Keyboard(keys) => (
+                KEYBOARD,
+                match keys {
+                    Keys::Off => 0,
+                    Keys::Text => 1,
+                    Keys::Literal => 2,
+                },
+            ),
             Ask::Picture(id) => (PICTURE, id),
             Ask::Pdf(id) => (PDF, id),
             // Each export has its own PDF; Java reads this request's path and name by token.
