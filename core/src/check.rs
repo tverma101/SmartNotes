@@ -900,9 +900,6 @@ mod tests {
     fn wrong(x: i128) -> LineState {
         LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(x)) }
     }
-    fn carried(root: usize, x: i128) -> LineState {
-        LineState::Carried { root, counterexample: Counterexample::x(Rational::from_int(x)) }
-    }
 
     #[test]
     fn a_correct_chain_is_premise_then_proven() {
