@@ -533,6 +533,19 @@ fn exact_quadratic_roots_compare_and_order_written_forms() {
 }
 
 #[test]
+fn constant_radical_claims_are_self_contained() {
+    assert!(is_radical_claim("sqrt(2) = 1.414"));
+    assert!(is_radical_claim("sqrt(2) < 3/2"));
+    assert!(is_radical_claim("2^(1/2) = sqrt(2)"));
+    // A variable makes it an equation to solve, not a constant claim.
+    assert!(!is_radical_claim("sqrt(x) = 2"));
+    assert!(!is_radical_claim("x^2 = 2"));
+    assert!(!is_radical_claim("2 + 2 = 4"));
+    // A written union is outside the slice and keeps its grey.
+    assert!(!is_radical_claim("sqrt(2) = 1.414 or sqrt(2) = 1.42"));
+}
+
+#[test]
 fn quadratic_solution_sets_keep_every_irrational_root() {
     assert_eq!(check_step("x^2=2", "x=sqrt(2) or x=-sqrt(2)"), Step::Right);
     assert_eq!(check_step("x^2=2", "x=-sqrt(2) or x=sqrt(2)"), Step::Right);
@@ -5668,6 +5681,11 @@ fn finite_sums_are_exact_over_the_written_range() {
     // The index is n, integer bounds only, and the range is bounded.
     assert_eq!(
         series_claim("sum_{k=1}^3 k = 6"),
+        Err(StepError::SeriesVariable)
+    );
+    // The index is checked before the upper bound is read.
+    assert_eq!(
+        series_claim("sum_{k=1} n"),
         Err(StepError::SeriesVariable)
     );
     assert_eq!(

@@ -563,16 +563,21 @@ impl App {
         let mut done = Vec::new();
         let questions: Vec<usize> = self.notes[id].alive().filter(|&q| self.notes[id].formatted(q)).collect();
         for q in questions {
-            // Layouts first, while no borrow of the note is held.
-            let rects = self.notes[id].lines(q);
+            // Group once: the rows are the same rows `Note::lines` would
+            // build, and grouping them twice per frame was pure waste.
+            let (groups, ids) = {
+                let n = &self.notes[id];
+                let strokes: Vec<(usize, &Item)> = n.items.iter().enumerate().filter(|(_, s)| s.alive && s.question == Some(q) && s.is_writing()).collect();
+                let refs: Vec<&Item> = strokes.iter().map(|(_, s)| *s).collect();
+                (crate::lines::group(&refs), strokes.iter().map(|(k, _)| *k).collect::<Vec<usize>>())
+            };
+            let rects: Vec<Rect> = groups.iter().map(|g| rect(g.left, g.top, g.right - g.left, g.bottom - g.top)).collect();
+            // Layouts next, while no borrow of the note is held.
             let lays: Vec<Option<std::rc::Rc<crate::mathtext::Layout>>> = (0..rects.len()).map(|l| self.typeset_line(id, q, l)).collect();
             let n = &self.notes[id];
-            let strokes: Vec<(usize, &Item)> = n.items.iter().enumerate().filter(|(_, s)| s.alive && s.question == Some(q) && s.is_writing()).collect();
-            let refs: Vec<&Item> = strokes.iter().map(|(_, s)| *s).collect();
-            let groups = crate::lines::group(&refs);
             for (l, ((g, line), lay)) in groups.iter().zip(&rects).zip(&lays).enumerate() {
                 let Some(lay) = lay else { continue };
-                let pieces: Vec<usize> = g.strokes.iter().map(|&k| strokes[k].0).collect();
+                let pieces: Vec<usize> = g.strokes.iter().map(|&k| ids[k]).collect();
                 let settled = pieces.iter().all(|&i| {
                     let s = &n.items[i];
                     !self.aid.morphing(i, self.now).is_some()
@@ -586,7 +591,7 @@ impl App {
                     _ => continue,
                 };
                 let color = if self.hint == Some((q, l)) { PLUM } else { color };
-                let (em, x, baseline) = typeset_place(rect(line.left, line.top, line.right - line.left, line.bottom - line.top), lay);
+                let (em, x, baseline) = typeset_place(*line, lay);
                 done.push(DoneLine { lay: std::rc::Rc::clone(lay), q, em, x, baseline, color, pieces });
             }
         }
@@ -649,10 +654,10 @@ impl App {
 
     fn draw_question(&mut self, id: usize, q: usize, gap: &Gap, chrome: f32, paper: Rgba, number: usize) {
         // Typeset lines may run wider than their ink; their marks sit past
-        // the typeset edge instead. Worked out before the note is borrowed.
+        // the typeset edge instead. The rows are grouped once and reused.
+        let lines = self.notes[id].lines(q);
         let wide: Vec<f32> = if self.notes[id].formatted(q) {
-            let rects = self.notes[id].lines(q);
-            rects
+            lines
                 .iter()
                 .enumerate()
                 .map(|(l, r)| match self.typeset_line(id, q, l) {
@@ -676,7 +681,6 @@ impl App {
         if hinted {
             f.h += gap.by;
         }
-        let lines = n.lines(q);
         let scripted = n.questions[q].script.is_some();
         let number = number.to_string();
         let fade = self.fade(Some(q));
@@ -1245,14 +1249,16 @@ impl App {
         let n = &self.notes[i];
         let paper = TINTS[n.tint as usize % TINTS.len()];
         let k = r.w / PAGE_W;
-        let Some(p) = n.pages.get(page).cloned() else { return };
+        // Only the page's picture number is needed here; cloning the page
+        // would copy its whole text layer on every frame.
+        let Some(back) = n.pages.get(page).map(|p| p.back) else { return };
         let pictures: Vec<(u64, Rect)> = n
             .live_items()
             .filter_map(|s| match s.body {
                 Body::Picture(id) => Some((id, s.bounds)),
                 _ => None,
             })
-            .chain(p.back.map(|b| (b, page_rect(page))))
+            .chain(back.map(|b| (b, page_rect(page))))
             .collect();
         let template = n.template;
         if n.locked && !ui {
@@ -1263,9 +1269,9 @@ impl App {
         }
         let s = &mut self.scene;
         let l = if ui { &mut s.ui } else { &mut s.under };
-        l.fill(r, if p.back.is_some() { PAPER } else { paper });
+        l.fill(r, if back.is_some() { PAPER } else { paper });
         // Too small to read as a pattern.
-        if p.back.is_none() && r.w > 100.0 {
+        if back.is_none() && r.w > 100.0 {
             rule(l, r, template, k, paper);
         }
         for (id, b) in pictures.into_iter().rev() {

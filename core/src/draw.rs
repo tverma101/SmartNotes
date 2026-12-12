@@ -329,23 +329,17 @@ impl Text {
             return s.into();
         }
         // The width of every prefix, summed in the same order `width` sums
-        // them, so the cut lands where measuring each prefix would.
-        let mut ends: Vec<usize> = Vec::with_capacity(s.len() + 1);
-        let mut widths: Vec<f32> = Vec::with_capacity(s.len() + 1);
-        ends.push(0);
-        widths.push(0.0);
-        let (mut prev, mut total) = (None::<char>, 0.0f32);
+        // them, so the cut lands where measuring each prefix would. The last
+        // prefix that leaves room for the ellipsis wins, in one pass.
+        let (mut prev, mut total, mut cut) = (None::<char>, 0.0f32, 0usize);
         for (end, c) in s.char_indices() {
             let k = prev.map_or(0.0, |p| self.kern(face, p, c, size));
             total += k + self.advance(face, c, size);
             prev = Some(c);
-            ends.push(end + c.len_utf8());
-            widths.push(total);
+            if total + size <= room {
+                cut = end + c.len_utf8();
+            }
         }
-        let cut = widths
-            .iter()
-            .rposition(|&w| w + size <= room)
-            .map_or(0, |i| ends[i]);
         s[..cut].trim_end().to_string() + "…"
     }
     /// Breaks text into lines no wider than `room`.

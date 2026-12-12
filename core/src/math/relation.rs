@@ -119,3 +119,33 @@ pub(super) fn parse_relation_line(input: &str) -> Result<LineSet, StepError> {
     }
     Ok(LineSet::Inequality(inequalities))
 }
+
+/// A constant claim with a radical on either side, such as `sqrt(2) = 1.414`
+/// or `sqrt(2) < 3/2`. It names no variable, so it is a self-contained
+/// exercise rather than a step in a derivation. A written union, a mixed
+/// radicand or any other shape the radical lane refuses stays out of this
+/// predicate, so it keeps its grey.
+pub fn is_radical_claim(input: &str) -> bool {
+    // Past the budget the line is grey anyway; do not parse it here.
+    if input.trim().len() > MAX_LINE_BYTES {
+        return false;
+    }
+    let ops = relation_ops(input);
+    if ops.is_empty() {
+        return false;
+    }
+    let Ok(parts) = operands(input, &ops) else {
+        return false;
+    };
+    let mut radical = false;
+    for part in parts {
+        let Ok(expr) = parse(part) else {
+            return false;
+        };
+        if expr.names_x() {
+            return false;
+        }
+        radical |= expr.contains_sqrt();
+    }
+    radical
+}

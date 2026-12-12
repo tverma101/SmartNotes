@@ -4,7 +4,7 @@ use crate::model::{Id, Note};
 use crate::settings::Prefs;
 use crate::theme::Rgba;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -254,7 +254,7 @@ pub fn collect_orphans(dir: &Path, notes: &[Note]) {
     if entries.iter().any(|e| e.file_name().to_string_lossy().ends_with(".unreadable")) {
         return;
     }
-    let kept: Vec<Id> = notes
+    let kept: HashSet<Id> = notes
         .iter()
         .flat_map(|n| {
             n.pages.iter().filter_map(|p| p.back).chain(n.items.iter().filter_map(|i| if let Body::Picture(id) = i.body { Some(id) } else { None }))
@@ -275,7 +275,7 @@ fn clip(dir: &Path, id: Id) -> PathBuf {
 
 /// Deletes a note and its pictures and recordings, keeping any another note uses.
 pub fn remove(dir: &Path, n: &Note, others: &[Note]) {
-    let kept: Vec<Id> = others.iter().flat_map(pictures).chain(others.iter().flat_map(|o| o.clips.iter().map(|c| c.id))).collect();
+    let kept: HashSet<Id> = others.iter().flat_map(pictures).chain(others.iter().flat_map(|o| o.clips.iter().map(|c| c.id))).collect();
     let _ = fs::remove_file(note_file(dir, n.id));
     for id in pictures(n).into_iter().filter(|i| !kept.contains(i)) {
         let _ = fs::remove_file(asset(dir, id));
@@ -285,16 +285,102 @@ pub fn remove(dir: &Path, n: &Note, others: &[Note]) {
     }
 }
 
+/// Every picture the note names, in the order it first names one.
+fn picture_order(n: &Note) -> Vec<Id> {
+    let mut out: Vec<Id> = Vec::new();
+    let mut add = |id: Id| {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    };
+    for p in &n.pages {
+        if let Some(id) = p.back {
+            add(id);
+        }
+    }
+    for i in n.live_items() {
+        if let crate::model::Body::Picture(id) = i.body {
+            add(id);
+        }
+    }
+    for q in &n.questions {
+        if let Some(p) = &q.premise {
+            add(p.back);
+        }
+    }
+    out
+}
+
+/// What makes two notes the same note: its name, its pages, its live items
+/// and its recordings, with every picture and recording number replaced by
+/// its place in the note's own lists. Two copies of one note compare equal
+/// however their files were numbered, so a backup restored twice is seen as
+/// the same note the second time.
+#[derive(Serialize)]
+struct Content<'a> {
+    name: &'a str,
+    pages: Vec<crate::model::Page>,
+    items: Vec<crate::model::Item>,
+    clips: Vec<u32>,
+    /// The bytes of each picture, in `picture_order`, so two notes that
+    /// differ only in which picture they show are not called the same note.
+    pictures: Vec<u64>,
+}
+
+fn hash_file(path: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let Ok(bytes) = fs::read(path) else { return 0 };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn content(dir: &Path, n: &Note) -> Option<Vec<u8>> {
+    use crate::model::Body;
+    let mut c = n.tidy();
+    let pics = picture_order(&c);
+    let clips: Vec<Id> = c.clips.iter().map(|k| k.id).collect();
+    // Built-in pages have no file and keep their number, so two notes that
+    // show different built-in sheets stay different notes.
+    let pic = |id: Id| {
+        if id >= crate::demo::BUILT_IN {
+            id
+        } else {
+            pics.iter().position(|&p| p == id).unwrap_or(usize::MAX) as u64
+        }
+    };
+    let clip = |id: Id| clips.iter().position(|&k| k == id).unwrap_or(usize::MAX) as u64;
+    let pictures = pics.iter().map(|&id| hash_file(&asset(dir, id))).collect();
+    for p in &mut c.pages {
+        p.back = p.back.map(pic);
+    }
+    for i in &mut c.items {
+        if let Body::Picture(id) = &mut i.body {
+            *id = pic(*id);
+        }
+        if let Some(h) = &mut i.heard {
+            h.0 = clip(h.0);
+        }
+    }
+    let clips = c.clips.iter().map(|k| k.seconds).collect();
+    postcard::to_stdvec(&Content { name: &c.name, pages: c.pages, items: c.items, clips, pictures }).ok()
+}
+
 /// Brings notes from a backup unpacked in `from` into `dir`, beside the ones
 /// already there. Returns the ones that are new.
 pub fn restore(dir: &Path, from: &Path, shelf: &mut Shelf, have: &[Note]) -> io::Result<Vec<Note>> {
     use crate::model::Body;
     let (theirs, notes) = load(from)?.ok_or_else(|| io::Error::other("not a backup"))?;
+    // Compare content, not file numbers: a note restored once has new
+    // picture and recording numbers, so a second restore of the same
+    // backup must still see it as the note it already has. Each note here
+    // is canonicalised once, not once per backup note.
+    let have: Vec<Option<Vec<u8>>> = have.iter().map(|n| content(dir, n)).collect();
     let mut folders: Vec<(Id, Id)> = Vec::new();
     let mut made = Vec::new();
     for mut n in notes {
-        let same = |o: &Note| o.name == n.name && o.pages == n.pages && o.clips == n.clips && o.live_items().eq(n.live_items());
-        if have.iter().any(same) {
+        let same = content(from, &n);
+        if same.is_some() && have.contains(&same) {
             continue;
         }
         let fresh = |shelf: &mut Shelf| {
@@ -966,6 +1052,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn notes_that_show_different_built_in_pages_are_not_the_same_note() {
+        let dir = temp_folder("content-built-in");
+        let note = |back: Id| Note {
+            id: 1,
+            name: "sheet".into(),
+            pages: vec![crate::model::Page { back: Some(back), ..Default::default() }],
+            ..Default::default()
+        };
+        let first = crate::demo::BUILT_IN;
+        assert_ne!(content(&dir, &note(first)), content(&dir, &note(first + 1)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn notes_that_show_different_pictures_are_not_the_same_note() {
+        let dir = temp_folder("content-pictures");
+        fs::write(asset(&dir, 500), b"one").unwrap();
+        fs::write(asset(&dir, 501), b"two").unwrap();
+        let note = |back: Id| Note {
+            id: 1,
+            name: "sheet".into(),
+            pages: vec![crate::model::Page { back: Some(back), ..Default::default() }],
+            ..Default::default()
+        };
+        // The same picture under another number is the same note.
+        assert_eq!(content(&dir, &note(500)), content(&dir, &note(500)));
+        // A different picture is not, even with the same layout.
+        assert_ne!(content(&dir, &note(500)), content(&dir, &note(501)));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

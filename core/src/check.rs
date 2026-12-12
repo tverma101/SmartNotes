@@ -9,7 +9,8 @@ use crate::math::{
     application_claim, check_step, derivative_claim, discrete_claim, improper_claim,
     integral_claim, is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution,
     is_derivative, is_discrete_claim, is_discrete_set_claim, is_division_claim, division_claim,
-    is_improper_claim, is_integral_claim, is_method_claim, is_multivar_claim, is_vector_claim,
+    is_improper_claim, is_integral_claim, is_method_claim, is_multivar_claim, is_radical_claim,
+    is_vector_claim,
     method_claim, multivar_claim, vector_claim, DivisionCheck, MethodCheck,
     is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
     limit_claim, series_claim, DiscreteScope, StatsScope,
@@ -679,6 +680,23 @@ fn check_inner_with_deps(
             states.push(state);
             continue;
         }
+        // A constant radical claim, such as `sqrt(2) = 1.414`, is a
+        // self-contained exercise too: it names no variable, so it is judged
+        // on its own and neither supplies nor breaks algebra context.
+        if is_radical_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            let state = cached_line(&mut cache, line, |line| match check_step(line, line) {
+                Step::Right => LineState::Proven,
+                Step::Wrong { counterexample } => LineState::Wrong { counterexample },
+                Step::Unsupported(error) => LineState::Unsupported(error),
+            });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
+            states.push(state);
+            continue;
+        }
         // The first supported algebra line is the premise, wherever it
         // sits: valid definitions and data declarations before it are
         // context lines and do not take its place. A self-contained claim
@@ -770,6 +788,20 @@ mod tests {
         );
         assert_eq!(check(&["x=4"]).lines, vec![LineState::Premise]);
         assert!(check(&[]).lines.is_empty());
+    }
+
+    #[test]
+    fn a_constant_radical_claim_is_judged_on_its_own() {
+        assert!(matches!(
+            check(&["sqrt(2) = 1.414"]).lines[0],
+            LineState::Wrong { .. }
+        ));
+        assert_eq!(check(&["sqrt(2) < 3/2"]).lines, vec![LineState::Proven]);
+        // It neither supplies nor breaks algebra context around it.
+        assert_eq!(
+            check(&["x=1", "sqrt(2) < 3/2", "2x=2"]).lines,
+            vec![LineState::Premise, LineState::Proven, LineState::Proven]
+        );
     }
 
     #[test]

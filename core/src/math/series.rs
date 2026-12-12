@@ -169,43 +169,45 @@ struct Header<'a> {
     body: &'a str,
 }
 
-fn parse_header(rest: &str) -> Result<Header<'_>, StepError> {
+/// Splits one written bound: `{...}` or `(...)`, else up to the first
+/// character `stop` accepts. The rest starts at the terminator.
+fn split_bound(text: &str, stop: impl Fn(char) -> bool) -> Option<(&str, &str)> {
+    if let Some(after) = text.strip_prefix('{') {
+        let end = after.find('}')?;
+        Some((&after[..end], &after[end + 1..]))
+    } else if let Some(after) = text.strip_prefix('(') {
+        let end = after.find(')')?;
+        Some((&after[..end], &after[end + 1..]))
+    } else {
+        let end = text.find(stop)?;
+        Some((&text[..end], &text[end..]))
+    }
+}
+
+/// Splits the lower bound from the rest of a series header, after an
+/// optional `_`. The rest starts at the `^`.
+fn split_lower(rest: &str) -> Option<(&str, &str)> {
     let mut rest = rest.trim_start();
     if let Some(after) = rest.strip_prefix('_') {
         rest = after.trim_start();
     }
-    let (lower, after_lower) = if let Some(after) = rest.strip_prefix('{') {
-        let end = after.find('}').ok_or(StepError::SeriesForm)?;
-        (&after[..end], &after[end + 1..])
-    } else if let Some(after) = rest.strip_prefix('(') {
-        let end = after.find(')').ok_or(StepError::SeriesForm)?;
-        (&after[..end], &after[end + 1..])
-    } else {
-        let end = rest.find('^').ok_or(StepError::SeriesForm)?;
-        (&rest[..end], &rest[end..])
-    };
+    split_bound(rest, |c| c == '^')
+}
+
+/// Splits the upper bound from the rest of a series header, after `^`.
+fn split_upper(rest: &str) -> Option<(&str, &str)> {
+    let upper = rest.trim_start().strip_prefix('^')?.trim_start();
+    split_bound(upper, char::is_whitespace)
+}
+
+fn parse_header(rest: &str) -> Result<Header<'_>, StepError> {
+    let (lower, after_lower) = split_lower(rest).ok_or(StepError::SeriesForm)?;
     let (variable, bound) = lower.split_once('=').ok_or(StepError::SeriesForm)?;
     if variable.trim() != "n" {
         return Err(StepError::SeriesVariable);
     }
     let lo = integer(bound.trim())?;
-    let after_lower = after_lower.trim_start();
-    let upper = after_lower
-        .strip_prefix('^')
-        .ok_or(StepError::SeriesForm)?
-        .trim_start();
-    let (upper_text, body) = if let Some(after) = upper.strip_prefix('{') {
-        let end = after.find('}').ok_or(StepError::SeriesForm)?;
-        (&after[..end], &after[end + 1..])
-    } else if let Some(after) = upper.strip_prefix('(') {
-        let end = after.find(')').ok_or(StepError::SeriesForm)?;
-        (&after[..end], &after[end + 1..])
-    } else {
-        match upper.find(char::is_whitespace) {
-            Some(end) => (&upper[..end], &upper[end..]),
-            None => return Err(StepError::SeriesForm),
-        }
-    };
+    let (upper_text, body) = split_upper(after_lower).ok_or(StepError::SeriesForm)?;
     let hi = match upper_text.trim().to_ascii_lowercase().replace('∞', "inf") {
         word if word.is_empty() => return Err(StepError::SeriesForm),
         word if matches!(word.as_str(), "inf" | "infinity" | "oo") => None,
@@ -1065,20 +1067,7 @@ fn free_letter(text: &str) -> Option<char> {
 /// Reads a symbolic header, or None when the written header belongs to the
 /// numeric and series paths instead.
 fn parse_symbolic_header(rest: &str) -> Option<SymbolicSum<'_>> {
-    let mut rest = rest.trim_start();
-    if let Some(after) = rest.strip_prefix('_') {
-        rest = after.trim_start();
-    }
-    let (lower, after_lower) = if let Some(after) = rest.strip_prefix('{') {
-        let end = after.find('}')?;
-        (&after[..end], &after[end + 1..])
-    } else if let Some(after) = rest.strip_prefix('(') {
-        let end = after.find(')')?;
-        (&after[..end], &after[end + 1..])
-    } else {
-        let end = rest.find('^')?;
-        (&rest[..end], &rest[end..])
-    };
+    let (lower, after_lower) = split_lower(rest)?;
     let (variable, bound) = lower.split_once('=')?;
     let index = free_letter(variable)?;
     let lo = integer(bound.trim()).ok()?;
@@ -1086,18 +1075,7 @@ fn parse_symbolic_header(rest: &str) -> Option<SymbolicSum<'_>> {
         // The numeric lane owns the bound check; fall through to its refusal.
         return None;
     }
-    let after_lower = after_lower.trim_start();
-    let upper = after_lower.strip_prefix('^')?.trim_start();
-    let (upper_text, body) = if let Some(after) = upper.strip_prefix('{') {
-        let end = after.find('}')?;
-        (&after[..end], &after[end + 1..])
-    } else if let Some(after) = upper.strip_prefix('(') {
-        let end = after.find(')')?;
-        (&after[..end], &after[end + 1..])
-    } else {
-        let end = upper.find(char::is_whitespace)?;
-        (&upper[..end], &upper[end..])
-    };
+    let (upper_text, body) = split_upper(after_lower)?;
     let bound = free_letter(upper_text)?;
     if bound == index {
         // `sum_{n=a}^{n}` mixes the index and the bound; the older lanes own
