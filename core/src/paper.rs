@@ -569,6 +569,7 @@ impl App {
             // The rows come from the same cache `draw_question` uses, so a
             // formatted question is grouped once per revision, not twice
             // per frame.
+            crate::model::group_rows(&mut self.rows, &self.notes[id].items, q);
             let (rects, members) = {
                 let rows = &self.rows[q];
                 (
@@ -657,6 +658,9 @@ impl App {
     }
 
     fn draw_question(&mut self, id: usize, q: usize, gap: &Gap, chrome: f32, paper: Rgba, number: usize) {
+        // The rows are grouped the first time the box is drawn, from the
+        // ids the one walk already filled.
+        crate::model::group_rows(&mut self.rows, &self.notes[id].items, q);
         // Typeset lines may run wider than their ink; their marks sit past
         // the typeset edge instead. The rows are grouped once and reused.
         let lines = self.lines_of(id, q);
@@ -1307,8 +1311,30 @@ impl App {
 mod tests {
     use super::{MAX_INK_BYTES, MAX_INK_ENTRIES};
     use crate::app::App;
-    use crate::model::{Body, Item, Nib, Note, Point};
+    use crate::model::{Body, Item, Nib, Note, Point, Question};
     use crate::theme::INK;
+
+    #[test]
+    fn a_question_is_grouped_when_it_is_first_drawn() {
+        let mut n = Note::blank(986, "lazy rows", INK);
+        // Forty boxes, one per screen-height, so only the first is drawn.
+        for k in 0..40 {
+            let y = 60.0 + k as f32 * 3000.0;
+            n.questions.push(Question { frame: crate::draw::rect(60.0, y, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+            let mut item = Item::ink(vec![Point { x: 100.0, y: y + 60.0, r: 2.0 }, Point { x: 300.0, y: y + 70.0, r: 2.0 }], Nib::Ball, INK);
+            item.question = Some(k);
+            n.items.push(item);
+        }
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.notes.push(n);
+        let i = app.notes.len() - 1;
+        app.open(i);
+        app.frame(1.0);
+        assert!(app.rows[0].grouped(), "the box on screen is grouped");
+        assert!(!app.rows[10].grouped(), "a tab for a box off the screen needs no rows");
+        assert!(!app.rows[39].grouped(), "a box that was never drawn is not grouped");
+        assert_eq!(app.rows[0].groups.len(), app.notes[i].rows(0).groups.len(), "and it groups the same rows");
+    }
 
     #[test]
     fn ink_cache_stays_within_its_byte_budget() {

@@ -1107,9 +1107,21 @@ fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<Chec
     Some(if reader_seen { CheckState::Pending } else { CheckState::Unavailable })
 }
 
+/// Whether a script or a saved verdict can make question `q` right or wrong.
+pub(crate) fn checkable(note: &Note, q: usize) -> bool {
+    note.questions.get(q).is_some_and(|q| q.script.is_some()) || note.line_states.contains_key(&q)
+}
+
 /// What is known about one box. `rows` may be the caller's cached grouping
 /// of the question; when it is None the question is grouped here.
 pub(crate) fn check_state(note: &Note, q: usize, rows: Option<&crate::model::Rows>, reader_seen: bool) -> CheckState {
+    // Nothing can be right or wrong without a script or a saved verdict,
+    // and a box with neither is unstarted or waiting, so its rows need no
+    // grouping: `ids` already says whether it has ink.
+    if !checkable(note, q) {
+        let ink = rows.map_or_else(|| note.in_question(q).next().is_some(), |r| !r.ids.is_empty());
+        return if !ink { CheckState::NotStarted } else if reader_seen { CheckState::Pending } else { CheckState::Unavailable };
+    }
     // A question that was never drawn has its ids but no groups, so it is
     // grouped here: a box scrolled off the page must keep its mark.
     let own;
