@@ -11514,3 +11514,39 @@ fn typed_checking_needs_no_reader_download() {
     d.wait(1.0);
     assert!(matches!(d.app.paragraph_state(0, 2), Some(LineState::Wrong { .. })), "typed lines still check with no reader installed");
 }
+
+#[test]
+fn the_name_sort_matches_the_plain_lowered_key() {
+    // Every shape of name the sort has to agree on: ASCII, mixed case,
+    // non-ASCII, empty, and pairs that lower to the same text.
+    let names = ["banana", "Apple", "apple", "École", "école", "zeta", "", "ZZ", "zz", "Ápple", "3", "#1", "  lead", "ÉCOLE"];
+    let d = Desk::with(|a| {
+        a.notes.clear();
+        for (k, name) in names.iter().enumerate() {
+            a.notes.push(smartnotes::model::Note::blank(100 + k as u64, name, smartnotes::theme::INK));
+        }
+        a.shelf.sort = smartnotes::store::Sort::Name;
+        a.go_home();
+    });
+    // The order the plain key has always given.
+    let mut want: Vec<usize> = (0..names.len()).collect();
+    want.sort_by_key(|&i| names[i].to_lowercase());
+    assert_eq!(d.app.shown(), want, "the kept key sorts exactly as the plain one");
+}
+
+#[test]
+fn a_renamed_note_moves_in_the_name_order() {
+    let mut d = Desk::with(|a| {
+        a.notes.clear();
+        for (k, name) in ["alpha", "mike", "zulu"].iter().enumerate() {
+            a.notes.push(smartnotes::model::Note::blank(100 + k as u64, name, smartnotes::theme::INK));
+        }
+        a.shelf.sort = smartnotes::store::Sort::Name;
+        a.go_home();
+    });
+    assert_eq!(d.app.shown(), [0, 1, 2], "alpha, mike, zulu");
+    // An edit bumps the revision, which is what a rename does.
+    d.app.notes[2].name = "aaa".into();
+    d.app.notes[2].rev += 1;
+    assert_eq!(d.app.shown(), [2, 0, 1], "the kept name follows the note");
+}

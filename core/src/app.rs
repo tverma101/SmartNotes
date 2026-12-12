@@ -998,6 +998,10 @@ pub struct App {
     pub(crate) rows: Vec<Option<crate::model::Rows>>,
     /// The note and revision `rows` was built for.
     pub(crate) rows_key: Option<(Id, u32)>,
+    /// Each note's name, lowered, kept per revision. `Sort::Name` orders
+    /// by it, and a library of 2000 notes must not lower every name again
+    /// on every frame.
+    names: std::cell::RefCell<std::collections::HashMap<Id, (u32, std::sync::Arc<str>)>>,
     pub(crate) pressed: Option<(i32, Hit, f32, f32)>,
     /// Path of a press inside an unjudged line, kept until it is clear
     /// whether the press is a tap or the start of a stroke.
@@ -1311,6 +1315,7 @@ impl App {
             q_extent: Vec::new(),
             rows: Vec::new(),
             rows_key: None,
+            names: Default::default(),
             pressed: None,
             pressed_path: Vec::new(),
             held: None,
@@ -3079,7 +3084,7 @@ impl App {
             })
             .collect();
         match self.shelf.sort {
-            Sort::Name => v.sort_by_key(|&i| self.notes[i].name.to_lowercase()),
+            Sort::Name => v.sort_by_cached_key(|&i| self.sort_name(i)),
             Sort::Edited => v.sort_by_key(|&i| std::cmp::Reverse((self.notes[i].edited, self.notes[i].id))),
             Sort::Made => v.sort_by_key(|&i| std::cmp::Reverse((self.notes[i].made, self.notes[i].id))),
         }
@@ -3090,6 +3095,20 @@ impl App {
             v.sort_by_key(|&i| !self.notes[i].starred);
         }
         v
+    }
+
+    /// The lowered name `Sort::Name` orders by. It is computed once per
+    /// note revision and kept, so a frame only reads it.
+    fn sort_name(&self, i: usize) -> std::sync::Arc<str> {
+        let n = &self.notes[i];
+        if let Some((rev, name)) = self.names.borrow().get(&n.id) {
+            if *rev == n.rev {
+                return name.clone();
+            }
+        }
+        let name: std::sync::Arc<str> = n.name.to_lowercase().into();
+        self.names.borrow_mut().insert(n.id, (n.rev, name.clone()));
+        name
     }
 
     /// Every tag in use, in order. Each tag is copied once, not once per
