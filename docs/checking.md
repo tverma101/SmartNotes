@@ -1230,7 +1230,38 @@ has no reader, `Work proven` only from exact checker results, `A line is wrong`
 or `Some lines stay grey` otherwise. Pending and unavailable lines carry their
 own shapes beside the ink. No transcript, grey line or intermediate equality
 marks a question done, and marking one done never claims its printed prompt was
-verified. Prompt-role verification remains #56.
+verified.
+
+## Printed premises
+
+Printed worksheet text may serve as the first line of a question only when
+both its text and its role are verified; otherwise print is never context
+and the student's first ink line stays a premise of its own.
+
+Text is verified only from a born-digital PDF's own text layer: the exact
+characters the file carries, tied to the page and region they were shown
+in. A page offers nothing when its text cannot be proven exactly — scanned
+or image-only pages, OCR or otherwise invisible layers, glyphs that cannot
+be mapped to Unicode, unknown widths, rotated or mirrored text, and rows
+whose extraction is ambiguous (overlapping rows, or one baseline carrying
+columns far apart) are all rejected row by row.
+
+Role is verified only by the writer's explicit act: tapping a printed row
+inside a question frame and choosing "use as premise". Rows labelled
+Answer, Solution, Key or Example, rows in a worked-example block, and rows
+outside the frame are refused even then. Nothing printed is a premise
+without that act.
+
+An accepted premise is bound to its source page, its exact region, a
+fingerprint of the page picture and of the text layer, and the frame that
+contains it. Replacing the page, re-importing the PDF, moving the region
+or the frame, or removing the premise drops the binding and the question
+is checked from ink again. The premise reaches the checker as the previous
+line at full certainty — it is file text, not a reading — and is translated
+through the reader's format like ink, so print in a script the reader
+cannot carry stays grey. If the premise does not parse as supported math,
+the ink after it stays grey: never right or wrong without a checker's
+answer.
 
 ## Hints
 
@@ -1400,5 +1431,5 @@ exponent may be parenthesized (`m^(2)`), as transcripts spell it.
 This contract does not add cloud checking, accounts, sending note data away, a
 second device, converting stored ink into text, adaptive dashboards, graph
 checking, or broad course coverage. Printed worksheet prompts are not context
-until their reading is independently proven; a guessed prompt must never
-affect a verdict.
+until their text and role are both verified as above; a guessed prompt
+must never affect a verdict.

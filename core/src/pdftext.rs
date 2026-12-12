@@ -1,0 +1,1841 @@
+//! Exact text from a born-digital PDF's own text layer.
+//!
+//! A printed premise may only ever be built from this: glyphs the file
+//! itself maps to Unicode, at positions the file itself states. Nothing
+//! here OCRs, guesses a width it does not know, or reads invisible text.
+//! A show (one `Tj`/`TJ` operation) is verified only when every glyph
+//! decoded exactly, its width is known, the text is not rotated, mirrored
+//! or invisibly rendered, and the page is not rotated. A row is kept only
+//! when its verified shows do not overlap, hold no wide column-like gap,
+//! and no unverified show sits on the same baseline inside it. Anything
+//! else on the page simply yields no premise; the picture still imports.
+//!
+//! Supported subset, fail-closed outside it: classic and cross-reference
+//! stream files (via `lopdf`, MIT, pure Rust), `FlateDecode` content
+//! streams, simple fonts decoded through a complete `ToUnicode` CMap or an
+//! explicit `WinAnsiEncoding`/`Differences` encoding, and CID fonts only
+//! with a `ToUnicode` CMap. Rotated pages, non-unit `UserUnit`, vertical
+//! writing, horizontal scaling other than 100%, and encrypted files yield
+//! no verified rows.
+
+use crate::draw::{rect, Rect};
+use crate::model::{PAGE_H, PAGE_W};
+use std::collections::HashMap;
+
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STREAM: usize = 16 * 1024 * 1024;
+const MAX_SHOWS: usize = 20_000;
+const MAX_SPANS: usize = 2_000;
+const MAX_SHOW_CHARS: usize = 4_096;
+/// A gap this wide between shows on one baseline reads as two columns:
+/// the row's reading order cannot be proven, so the row is dropped.
+const COLUMN_GAP: f32 = 120.0;
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn put(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(FNV_PRIME);
+}
+
+/// One verified printed row, in PDF points (origin at the page box's
+/// bottom-left, y up). `region` covers the glyphs' advance width and a
+/// generous ascent/descent band around the baseline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtractedSpan {
+    pub text: String,
+    pub region: Rect,
+}
+
+/// One PDF page's verified rows, plus a fingerprint of the whole text
+/// layer as read (verified or not), so a changed layer is detectable.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtractedPage {
+    pub width: f32,
+    pub height: f32,
+    pub spans: Vec<ExtractedSpan>,
+    pub fingerprint: u64,
+}
+
+impl ExtractedPage {
+    fn empty(width: f32, height: f32, fingerprint: u64) -> Self {
+        ExtractedPage {
+            width,
+            height,
+            spans: Vec::new(),
+            fingerprint,
+        }
+    }
+}
+
+/// Extracts every page in reading order. An unreadable or encrypted file
+/// yields no pages at all; a page whose text cannot be proven yields an
+/// entry with no spans. The caller aligns pages with rendered pictures by
+/// index and treats a missing or short result as "no text layer".
+pub fn extract(bytes: &[u8]) -> Vec<ExtractedPage> {
+    if bytes.len() > MAX_BYTES {
+        return Vec::new();
+    }
+    let Ok(doc) = lopdf::Document::load_mem(bytes) else {
+        return Vec::new();
+    };
+    let pages = doc.get_pages();
+    pages.values().map(|&id| extract_page(&doc, id)).collect()
+}
+
+/// The fitted placement of a PDF page inside the 1504x2000 page picture:
+/// both shells render the whole page at one scale, centred, never
+/// stretched (desktop via `store::on_page`, Android via its render
+/// matrix), so this one formula serves both.
+fn fitted(width: f32, height: f32) -> (f32, f32, f32) {
+    let (pw, ph) = (1504.0f32, 2000.0f32);
+    if width <= 0.0 || height <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let k = (pw / width).min(ph / height);
+    ((pw - width * k) / 2.0, (ph - height * k) / 2.0, k)
+}
+
+/// A page's verified rows in page units (the note's own coordinates,
+/// page-relative, y down from the page top), ready to store on the page.
+pub fn to_page_text(page: &ExtractedPage) -> crate::model::PageText {
+    let (ox, oy, k) = fitted(page.width, page.height);
+    let sx = PAGE_W / 1504.0;
+    let sy = PAGE_H / 2000.0;
+    let spans = page
+        .spans
+        .iter()
+        .map(|s| {
+            // PDF y is up from the box bottom; page units are down from
+            // the top. The fitted picture's PDF-page rect starts at
+            // (ox, oy) in picture pixels.
+            let top = oy + (page.height - s.region.bottom()) * k;
+            let region = rect(
+                (ox + s.region.x * k) * sx,
+                top * sy,
+                s.region.w * k * sx,
+                s.region.h * k * sy,
+            );
+            crate::model::SpanText {
+                text: s.text.clone(),
+                region,
+            }
+        })
+        .collect();
+    crate::model::PageText {
+        spans,
+        fingerprint: page.fingerprint,
+    }
+}
+
+// ---- page structure ----
+
+type Obj<'a> = &'a lopdf::Object;
+
+fn num(o: Obj) -> Option<f64> {
+    match o {
+        lopdf::Object::Integer(v) => Some(*v as f64),
+        lopdf::Object::Real(v) => Some(*v),
+        _ => o.as_f32().ok().map(|v| v as f64),
+    }
+}
+
+fn deref<'a>(doc: &'a lopdf::Document, mut o: Obj<'a>) -> Option<Obj<'a>> {
+    for _ in 0..8 {
+        match o {
+            lopdf::Object::Reference(id) => o = doc.get_object(*id).ok()?,
+            _ => return Some(o),
+        }
+    }
+    Some(o)
+}
+
+fn dict_of<'a>(doc: &'a lopdf::Document, o: Obj<'a>) -> Option<&'a lopdf::Dictionary> {
+    match deref(doc, o)? {
+        lopdf::Object::Dictionary(d) => Some(d),
+        lopdf::Object::Stream(s) => Some(&s.dict),
+        _ => None,
+    }
+}
+
+/// Follows `/Parent` links (bounded) for an inherited page entry.
+fn inherited<'a>(
+    doc: &'a lopdf::Document,
+    page: &'a lopdf::Dictionary,
+    key: &[u8],
+) -> Option<Obj<'a>> {
+    let mut cur = page;
+    for _ in 0..12 {
+        if let Ok(o) = cur.get(key) {
+            return Some(o);
+        }
+        let parent = cur.get(b"Parent").ok()?;
+        cur = dict_of(doc, parent)?;
+    }
+    None
+}
+
+fn extract_page(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> ExtractedPage {
+    let mut seed = FNV_OFFSET;
+    let Some(page_dict) = doc
+        .get_object(page_id)
+        .ok()
+        .and_then(|o| dict_of(doc, o).cloned())
+    else {
+        return ExtractedPage::empty(0.0, 0.0, seed);
+    };
+    let media = inherited(doc, &page_dict, b"MediaBox")
+        .and_then(|o| deref(doc, o))
+        .and_then(|o| o.as_array().ok())
+        .and_then(|arr| {
+            if arr.len() == 4 {
+                Some([num(&arr[0])?, num(&arr[1])?, num(&arr[2])?, num(&arr[3])?])
+            } else {
+                None
+            }
+        })
+        .unwrap_or([0.0; 4]);
+    let crop = inherited(doc, &page_dict, b"CropBox").and_then(|o| {
+        let arr = deref(doc, o)?.as_array().ok()?;
+        if arr.len() == 4 {
+            Some([num(&arr[0])?, num(&arr[1])?, num(&arr[2])?, num(&arr[3])?])
+        } else {
+            None
+        }
+    });
+    let bx = crop.unwrap_or(media);
+    let (x0, y0) = (bx[0].max(media[0]), bx[1].max(media[1]));
+    let (x1, y1) = (bx[2].min(media[2]), bx[3].min(media[3]));
+    let (w, h) = ((x1 - x0) as f32, (y1 - y0) as f32);
+    put(&mut seed, w.to_bits() as u64);
+    put(&mut seed, h.to_bits() as u64);
+    if w <= 0.0 || h <= 0.0 {
+        return ExtractedPage::empty(w.max(0.0), h.max(0.0), seed);
+    }
+    let rejected = |seed: u64| ExtractedPage::empty(w, h, seed);
+    let rotate = inherited(doc, &page_dict, b"Rotate")
+        .and_then(|o| deref(doc, o))
+        .and_then(num)
+        .unwrap_or(0.0)
+        .rem_euclid(360.0);
+    put(&mut seed, rotate as u64);
+    if rotate != 0.0 {
+        return rejected(seed);
+    }
+    if let Some(u) = inherited(doc, &page_dict, b"UserUnit")
+        .and_then(|o| deref(doc, o))
+        .and_then(num)
+    {
+        if (u - 1.0).abs() > 1e-9 {
+            return rejected(seed);
+        }
+    }
+    // Page contents, decoded, in order.
+    let mut content: Vec<u8> = Vec::new();
+    for id in doc.get_page_contents(page_id) {
+        let Ok(obj) = doc.get_object(id) else {
+            continue;
+        };
+        if let lopdf::Object::Stream(s) = obj {
+            match s.decompressed_content_with_limit(MAX_STREAM) {
+                Ok(bytes) => {
+                    content.extend_from_slice(&bytes);
+                    content.push(b'\n');
+                }
+                Err(_) => return rejected(seed),
+            }
+        }
+        if content.len() > MAX_STREAM {
+            return rejected(seed);
+        }
+    }
+    let fonts = page_fonts(doc, &page_dict, page_id);
+    let mut walk = Walk::default();
+    walk.run(&content, &fonts, (x0 as f32, y0 as f32));
+    if walk.overflow {
+        return rejected(fingerprint(&walk.shows, w, h, 0.0));
+    }
+    let spans = assemble(&walk.shows);
+    if spans.len() > MAX_SPANS {
+        return rejected(fingerprint(&walk.shows, w, h, 0.0));
+    }
+    ExtractedPage {
+        width: w,
+        height: h,
+        spans,
+        fingerprint: fingerprint(&walk.shows, w, h, rotate),
+    }
+}
+
+fn fingerprint(shows: &[Show], w: f32, h: f32, rotate: f64) -> u64 {
+    let mut fp = FNV_OFFSET;
+    put(&mut fp, w.to_bits() as u64);
+    put(&mut fp, h.to_bits() as u64);
+    put(&mut fp, rotate as u64);
+    for s in shows {
+        put(&mut fp, (s.x * 64.0).round() as i64 as u64);
+        put(&mut fp, (s.y * 64.0).round() as i64 as u64);
+        put(&mut fp, (s.size * 64.0).round() as i64 as u64);
+        put(&mut fp, s.verified as u64);
+        for b in s.text.bytes() {
+            put(&mut fp, b as u64);
+        }
+        put(&mut fp, 0xff);
+    }
+    fp
+}
+
+// ---- fonts ----
+
+struct Font {
+    /// Bytes per character code: 1 for simple fonts, from the ToUnicode
+    /// codespace (default 2) for CID fonts.
+    code_len: usize,
+    to_unicode: HashMap<u32, String>,
+    widths: HashMap<u32, f32>,
+    default_width: Option<f32>,
+    /// Simple-font fallback when there is no ToUnicode: code -> text from
+    /// an explicit WinAnsiEncoding or Differences array. Empty for CID
+    /// fonts, which cannot be proven without a ToUnicode CMap.
+    encoding: HashMap<u32, String>,
+}
+
+impl Font {
+    /// Decodes one show's bytes. None when any code or width is unproven.
+    fn decode(&self, bytes: &[u8]) -> Option<(String, f32)> {
+        if bytes.is_empty() || bytes.len() % self.code_len != 0 {
+            return None;
+        }
+        let mut text = String::new();
+        let mut advance = 0.0f32;
+        for chunk in bytes.chunks(self.code_len) {
+            let mut code = 0u32;
+            for &b in chunk {
+                code = code * 256 + b as u32;
+            }
+            let piece = self
+                .to_unicode
+                .get(&code)
+                .or_else(|| self.encoding.get(&code))?;
+            if piece.is_empty() || piece.chars().any(|c| c.is_control()) {
+                return None;
+            }
+            text.push_str(piece);
+            let w = self.widths.get(&code).or(self.default_width.as_ref())?;
+            if !w.is_finite() || *w < 0.0 {
+                return None;
+            }
+            advance += *w;
+            if text.chars().count() > MAX_SHOW_CHARS {
+                return None;
+            }
+        }
+        Some((text, advance))
+    }
+}
+
+fn stream_text(doc: &lopdf::Document, o: Obj) -> Option<Vec<u8>> {
+    match deref(doc, o)? {
+        lopdf::Object::Stream(s) => s.decompressed_content_with_limit(MAX_STREAM).ok(),
+        _ => None,
+    }
+}
+
+/// Parses a ToUnicode CMap: `<src> <dst>` in bfchar, ranges in bfrange.
+/// Returns the code length from codespacerange and code -> text.
+fn to_unicode(bytes: &[u8]) -> (usize, HashMap<u32, String>) {
+    let text = String::from_utf8_lossy(bytes);
+    let val = |b: &[u8]| b.iter().fold(0u32, |a, &x| a * 256 + x as u32);
+    let uni = |b: &[u8]| -> Option<String> {
+        // Destination strings are UTF-16BE.
+        if b.len() % 2 != 0 {
+            return None;
+        }
+        let units: Vec<u16> = b
+            .chunks(2)
+            .map(|p| ((p[0] as u16) << 8) | p[1] as u16)
+            .collect();
+        let s = String::from_utf16(&units).ok()?;
+        if s.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        Some(s)
+    };
+    let mut map = HashMap::new();
+    let mut code_len = 0usize;
+    // codespacerange: the first hex pair inside it sets the code length.
+    if let Some(at) = text.find("begincodespacerange") {
+        let seg = &text[at..];
+        if let Some(lt) = seg.find('<') {
+            if let Some(gt) = seg[lt..].find('>') {
+                code_len = seg[lt + 1..lt + gt]
+                    .split_whitespace()
+                    .next()
+                    .map_or(0, |h| h.len() / 2);
+            }
+        }
+    }
+    // Walk bfchar/bfrange sections as flat hex tokens.
+    for section in ["beginbfchar", "beginbfrange"] {
+        let Some(start) = text.find(section) else {
+            continue;
+        };
+        let end_word = if section.contains("char") {
+            "endbfchar"
+        } else {
+            "endbfrange"
+        };
+        let seg = &text[start
+            ..text[start..]
+                .find(end_word)
+                .map_or(text.len(), |e| start + e)];
+        let toks: Vec<Vec<u8>> = {
+            let mut v: Vec<Vec<u8>> = Vec::new();
+            let bytes = seg.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'<' {
+                    if let Some(rel) = seg[i..].find('>') {
+                        let inner: String = seg[i + 1..i + rel]
+                            .chars()
+                            .filter(|c| c.is_ascii_hexdigit())
+                            .collect();
+                        if !inner.is_empty() {
+                            // Pairs of nibbles; an odd trailing nibble is
+                            // the high half of a final zero-padded byte.
+                            let mut decoded = Vec::with_capacity(inner.len() / 2 + 1);
+                            let mut acc: Option<u8> = None;
+                            for &nb in inner.as_bytes() {
+                                let v = hex_val(nb).unwrap_or(0);
+                                match acc.take() {
+                                    Some(hi) => decoded.push(hi * 16 + v),
+                                    None => acc = Some(v),
+                                }
+                            }
+                            if let Some(hi) = acc {
+                                decoded.push(hi * 16);
+                            }
+                            v.push(decoded);
+                        }
+                        i += rel + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            v
+        };
+        if section.contains("char") {
+            for pair in toks.chunks(2) {
+                if pair.len() == 2 {
+                    if let Some(u) = uni(&pair[1]) {
+                        map.insert(val(&pair[0]), u);
+                    }
+                    code_len = code_len.max(pair[0].len());
+                }
+            }
+        } else {
+            for triple in toks.chunks(3) {
+                if triple.len() == 3 {
+                    let (lo, hi) = (val(&triple[0]), val(&triple[1]));
+                    if hi < lo || hi - lo > 4096 {
+                        continue;
+                    }
+                    if let Some(first) = uni(&triple[2]) {
+                        // Range destinations advance the last code unit.
+                        let base: Vec<u16> = first.encode_utf16().collect();
+                        for (k, code) in (lo..=hi).enumerate() {
+                            let mut units = base.clone();
+                            let last = units.len().saturating_sub(1);
+                            let v = units[last].wrapping_add(k as u16);
+                            units[last] = v;
+                            if let Ok(s) = String::from_utf16(&units) {
+                                if !s.chars().any(|c| c.is_control()) {
+                                    map.insert(code, s);
+                                }
+                            }
+                        }
+                    }
+                    code_len = code_len.max(triple[0].len());
+                }
+            }
+        }
+    }
+    (if code_len == 0 { 2 } else { code_len }, map)
+}
+
+/// A glyph name's Unicode, for the names Differences arrays use. Covers
+/// Latin letters, digits and the operators and Greek letters classroom
+/// worksheets print; an unknown name proves nothing (the caller then
+/// leaves that code undecoded, so shows using it stay unverified).
+fn glyph_unicode(name: &str) -> Option<String> {
+    let one = |c: char| Some(c.to_string());
+    if name.len() == 1 {
+        let c = name.chars().next()?;
+        return one(c);
+    }
+    if let Some(rest) = name.strip_prefix("uni") {
+        if rest.len() == 4 {
+            if let Ok(v) = u32::from_str_radix(rest, 16) {
+                return char::from_u32(v).map(|c| c.to_string());
+            }
+        }
+    }
+    let named: Option<char> = match name {
+        "space" => Some(' '),
+        "exclam" => Some('!'),
+        "quotedbl" => Some('"'),
+        "numbersign" => Some('#'),
+        "dollar" => Some('$'),
+        "percent" => Some('%'),
+        "ampersand" => Some('&'),
+        "quotesingle" | "quoteright" => Some('\''),
+        "parenleft" => Some('('),
+        "parenright" => Some(')'),
+        "asterisk" => Some('*'),
+        "plus" => Some('+'),
+        "comma" => Some(','),
+        "hyphen" | "minus" => Some('-'),
+        "period" => Some('.'),
+        "slash" => Some('/'),
+        "zero" => Some('0'),
+        "one" => Some('1'),
+        "two" => Some('2'),
+        "three" => Some('3'),
+        "four" => Some('4'),
+        "five" => Some('5'),
+        "six" => Some('6'),
+        "seven" => Some('7'),
+        "eight" => Some('8'),
+        "nine" => Some('9'),
+        "colon" => Some(':'),
+        "semicolon" => Some(';'),
+        "less" => Some('<'),
+        "equal" => Some('='),
+        "greater" => Some('>'),
+        "question" => Some('?'),
+        "at" => Some('@'),
+        "bracketleft" => Some('['),
+        "backslash" => Some('\\'),
+        "bracketright" => Some(']'),
+        "asciicircum" => Some('^'),
+        "underscore" => Some('_'),
+        "grave" => Some('`'),
+        "braceleft" => Some('{'),
+        "bar" => Some('|'),
+        "braceright" => Some('}'),
+        "asciitilde" => Some('~'),
+        "bullet" => Some('•'),
+        "ellipsis" => Some('…'),
+        "minus.alt" => Some('−'),
+        "times" => Some('×'),
+        "divide" => Some('÷'),
+        "plusminus" => Some('±'),
+        "lessequal" => Some('≤'),
+        "greaterequal" => Some('≥'),
+        "notequal" => Some('≠'),
+        "infinity" => Some('∞'),
+        "similar" => Some('∼'),
+        "approxequal" => Some('≈'),
+        "proportional" => Some('∝'),
+        "element" => Some('∈'),
+        "aleph" => Some('ℵ'),
+        "Ifraktur" => Some('ℑ'),
+        "Rfraktur" => Some('ℜ'),
+        "real" => Some('ℝ'),
+        "prime" => Some('′'),
+        "degree" => Some('°'),
+        "Alpha" => Some('Α'),
+        "Beta" => Some('Β'),
+        "Gamma" => Some('Γ'),
+        "Delta" => Some('Δ'),
+        "Epsilon" => Some('Ε'),
+        "Zeta" => Some('Ζ'),
+        "Eta" => Some('Η'),
+        "Theta" => Some('Θ'),
+        "Iota" => Some('Ι'),
+        "Kappa" => Some('Κ'),
+        "Lambda" => Some('Λ'),
+        "Mu" => Some('Μ'),
+        "Nu" => Some('Ν'),
+        "Xi" => Some('Ξ'),
+        "Omicron" => Some('Ο'),
+        "Pi" => Some('Π'),
+        "Rho" => Some('Ρ'),
+        "Sigma" => Some('Σ'),
+        "Tau" => Some('Τ'),
+        "Upsilon" => Some('Υ'),
+        "Phi" => Some('Φ'),
+        "Chi" => Some('Χ'),
+        "Psi" => Some('Ψ'),
+        "Omega" => Some('Ω'),
+        "alpha" => Some('α'),
+        "beta" => Some('β'),
+        "gamma" => Some('γ'),
+        "delta" => Some('δ'),
+        "epsilon" => Some('ε'),
+        "zeta" => Some('ζ'),
+        "eta" => Some('η'),
+        "theta" => Some('θ'),
+        "iota" => Some('ι'),
+        "kappa" => Some('κ'),
+        "lambda" => Some('λ'),
+        "mu" => Some('μ'),
+        "nu" => Some('ν'),
+        "xi" => Some('ξ'),
+        "omicron" => Some('ο'),
+        "pi" => Some('π'),
+        "rho" => Some('ρ'),
+        "sigma" => Some('σ'),
+        "tau" => Some('τ'),
+        "upsilon" => Some('υ'),
+        "phi" => Some('φ'),
+        "chi" => Some('χ'),
+        "psi" => Some('ψ'),
+        "omega" => Some('ω'),
+        "integral" => Some('∫'),
+        "summation" => Some('∑'),
+        "product" => Some('∏'),
+        "radical" => Some('√'),
+        "arrowright" => Some('→'),
+        "arrowleft" => Some('←'),
+        _ => None,
+    };
+    named.map(|c| c.to_string())
+}
+
+/// Windows-1252 (WinAnsiEncoding): ASCII identity, 160..=255 Latin-1,
+/// and the printable specials in 128..=159.
+fn winansi(code: u32) -> Option<String> {
+    let c = match code {
+        32..=126 | 160..=255 => char::from_u32(code)?,
+        128 => '€',
+        130 => '‚',
+        131 => 'ƒ',
+        132 => '„',
+        133 => '…',
+        134 => '†',
+        135 => '‡',
+        136 => 'ˆ',
+        137 => '‰',
+        138 => 'Š',
+        139 => '‹',
+        140 => 'Œ',
+        142 => 'Ž',
+        145 => '‘',
+        146 => '’',
+        147 => '“',
+        148 => '”',
+        149 => '•',
+        150 => '–',
+        151 => '—',
+        152 => '˜',
+        153 => '™',
+        154 => 'š',
+        155 => '›',
+        156 => 'œ',
+        158 => 'ž',
+        159 => 'Ÿ',
+        _ => return None,
+    };
+    Some(c.to_string())
+}
+
+fn name_of(doc: &lopdf::Document, o: Obj) -> Option<Vec<u8>> {
+    deref(doc, o)
+        .and_then(|o| o.as_name().ok())
+        .map(|n| n.to_vec())
+}
+
+/// Widths of a CID font: `/W` holds `cfirst clast w` triples and
+/// `c [w w ...]` runs; `/DW` is the default.
+fn cid_widths(doc: &lopdf::Document, d: &lopdf::Dictionary) -> (HashMap<u32, f32>, Option<f32>) {
+    let mut widths = HashMap::new();
+    let default = d
+        .get(b"DW")
+        .ok()
+        .and_then(|o| deref(doc, o))
+        .and_then(num)
+        .map(|v| v as f32);
+    let Some(warr) = d
+        .get(b"W")
+        .ok()
+        .and_then(|o| deref(doc, o))
+        .and_then(|o| o.as_array().ok())
+    else {
+        return (widths, default);
+    };
+    let mut i = 0;
+    while i < warr.len() {
+        let Some(first) = deref(doc, &warr[i]).and_then(num) else {
+            break;
+        };
+        if i + 1 >= warr.len() {
+            break;
+        }
+        match deref(doc, &warr[i + 1]) {
+            Some(lopdf::Object::Array(ws)) => {
+                for (k, wo) in ws.iter().enumerate() {
+                    if let Some(w) = deref(doc, wo).and_then(num) {
+                        widths.insert(first as u32 + k as u32, w as f32);
+                    }
+                }
+                i += 2;
+            }
+            Some(other) => {
+                let wobj = if i + 2 < warr.len() {
+                    deref(doc, &warr[i + 2])
+                } else {
+                    None
+                };
+                let (Some(last), Some(w)) = (num(other), wobj.and_then(num)) else {
+                    break;
+                };
+                let (lo, hi) = (first as u32, last as u32);
+                if hi >= lo && hi - lo <= 65_536 {
+                    for c in lo..=hi {
+                        widths.insert(c, w as f32);
+                    }
+                }
+                i += 3;
+            }
+            None => break,
+        }
+    }
+    (widths, default)
+}
+
+fn build_font(doc: &lopdf::Document, d: &lopdf::Dictionary) -> Font {
+    let subtype = d
+        .get(b"Subtype")
+        .ok()
+        .and_then(|o| name_of(doc, o))
+        .unwrap_or_default();
+    let tu = d
+        .get(b"ToUnicode")
+        .ok()
+        .and_then(|o| stream_text(doc, o))
+        .map(|b| to_unicode(&b));
+    if subtype == b"Type0" {
+        let mut widths = HashMap::new();
+        let mut default = None;
+        if let Some(desc) = d
+            .get(b"DescendantFonts")
+            .ok()
+            .and_then(|o| deref(doc, o))
+            .and_then(|o| o.as_array().ok())
+            .and_then(|a| a.first())
+            .and_then(|o| dict_of(doc, o).cloned())
+        {
+            let (w, dw) = cid_widths(doc, &desc);
+            widths = w;
+            default = dw;
+        }
+        let (code_len, map) = tu.unwrap_or((2, HashMap::new()));
+        return Font {
+            code_len: if code_len == 0 { 2 } else { code_len },
+            to_unicode: map,
+            widths,
+            default_width: default,
+            encoding: HashMap::new(),
+        };
+    }
+    // Simple font: one-byte codes.
+    let mut widths = HashMap::new();
+    let first = d
+        .get(b"FirstChar")
+        .ok()
+        .and_then(|o| deref(doc, o))
+        .and_then(num)
+        .unwrap_or(0.0) as u32;
+    if let Some(ws) = d
+        .get(b"Widths")
+        .ok()
+        .and_then(|o| deref(doc, o))
+        .and_then(|o| o.as_array().ok())
+    {
+        for (k, wo) in ws.iter().enumerate() {
+            if let Some(w) = deref(doc, wo).and_then(num) {
+                widths.insert(first + k as u32, w as f32);
+            }
+        }
+    }
+    let mut encoding: HashMap<u32, String> = HashMap::new();
+    if tu.is_none() {
+        let enc = d.get(b"Encoding").ok().and_then(|o| deref(doc, o).cloned());
+        let mut base_ascii_only = false;
+        match &enc {
+            Some(lopdf::Object::Name(n)) if n == b"WinAnsiEncoding" => {
+                for c in 32..=255u32 {
+                    if let Some(s) = winansi(c) {
+                        encoding.insert(c, s);
+                    }
+                }
+            }
+            Some(lopdf::Object::Name(n))
+                if n == b"StandardEncoding"
+                    || n == b"MacRomanEncoding"
+                    || n == b"MacExpertEncoding" =>
+            {
+                base_ascii_only = true;
+            }
+            Some(lopdf::Object::Dictionary(ed)) => {
+                match ed.get(b"BaseEncoding").ok().and_then(|o| name_of(doc, o)) {
+                    Some(n) if n == b"WinAnsiEncoding" => {
+                        for c in 32..=255u32 {
+                            if let Some(s) = winansi(c) {
+                                encoding.insert(c, s);
+                            }
+                        }
+                    }
+                    Some(_) => base_ascii_only = true,
+                    None => base_ascii_only = true,
+                }
+                if let Some(diffs) = ed
+                    .get(b"Differences")
+                    .ok()
+                    .and_then(|o| deref(doc, o))
+                    .and_then(|o| o.as_array().ok())
+                {
+                    let mut code: Option<u32> = None;
+                    for item in diffs {
+                        match deref(doc, item) {
+                            Some(lopdf::Object::Integer(v)) => code = Some(*v as u32),
+                            Some(lopdf::Object::Real(v)) => code = Some(*v as u32),
+                            Some(lopdf::Object::Name(n)) => {
+                                if let Some(c) = code {
+                                    let gname = String::from_utf8_lossy(n).into_owned();
+                                    match glyph_unicode(&gname) {
+                                        Some(s) => {
+                                            encoding.insert(c, s);
+                                        }
+                                        None => {
+                                            encoding.remove(&c);
+                                        }
+                                    }
+                                    code = Some(c + 1);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if base_ascii_only && encoding.is_empty() {
+            for c in 32..=126u32 {
+                if let Some(s) = char::from_u32(c).map(|ch| ch.to_string()) {
+                    encoding.insert(c, s);
+                }
+            }
+        }
+    }
+    let (code_len, map) = tu.unwrap_or((1, HashMap::new()));
+    Font {
+        code_len: code_len.max(1),
+        to_unicode: map,
+        widths,
+        default_width: None,
+        encoding,
+    }
+}
+
+/// The page's fonts by resource name, from its own resources and the
+/// inherited ones.
+fn page_fonts(
+    doc: &lopdf::Document,
+    page: &lopdf::Dictionary,
+    page_id: lopdf::ObjectId,
+) -> HashMap<Vec<u8>, Font> {
+    let mut fonts = HashMap::new();
+    let mut dicts: Vec<lopdf::Dictionary> = Vec::new();
+    if let Ok((Some(res), parents)) = doc.get_page_resources(page_id) {
+        dicts.push(res.clone());
+        for pid in parents {
+            if let Ok(o) = doc.get_object(pid) {
+                if let Some(p) = dict_of(doc, o) {
+                    dicts.push(p.clone());
+                }
+            }
+        }
+    }
+    if let Some(res) = page
+        .get(b"Resources")
+        .ok()
+        .and_then(|o| dict_of(doc, o).cloned())
+    {
+        dicts.push(res);
+    }
+    for res in &dicts {
+        let Some(font_dict) = res.get(b"Font").ok().and_then(|o| dict_of(doc, o).cloned()) else {
+            continue;
+        };
+        for (name, _) in font_dict.iter() {
+            if fonts.contains_key(name.as_slice()) {
+                continue;
+            }
+            let Some(fd) = font_dict
+                .get(name.as_slice())
+                .ok()
+                .and_then(|o| dict_of(doc, o).cloned())
+            else {
+                continue;
+            };
+            fonts.insert(name.to_vec(), build_font(doc, &fd));
+        }
+    }
+    fonts
+}
+
+// ---- content stream ----
+
+#[derive(Clone, Copy, Debug)]
+struct Mat {
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    e: f32,
+    f: f32,
+}
+
+impl Default for Mat {
+    fn default() -> Self {
+        Mat {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: 0.0,
+            f: 0.0,
+        }
+    }
+}
+
+impl Mat {
+    /// `self` then `o` (PDF row-vector convention: p * self * o promotes
+    /// text space to user space when self is the text matrix and o the CTM).
+    fn then(self, o: Mat) -> Mat {
+        Mat {
+            a: self.a * o.a + self.b * o.c,
+            b: self.a * o.b + self.b * o.d,
+            c: self.c * o.a + self.d * o.c,
+            d: self.c * o.b + self.d * o.d,
+            e: self.e * o.a + self.f * o.c + o.e,
+            f: self.e * o.b + self.f * o.d + o.f,
+        }
+    }
+}
+
+fn moved(m: Mat, tx: f32, ty: f32) -> Mat {
+    // Translation in m's own space, applied to the origin: tm = T * tm
+    // in row-vector order is `then` with the translation first.
+    Mat {
+        e: tx,
+        f: ty,
+        ..Default::default()
+    }
+    .then(m)
+}
+
+#[derive(Clone, Debug)]
+struct Show {
+    text: String,
+    x: f32,
+    y: f32,
+    x1: f32,
+    size: f32,
+    verified: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Operand {
+    Num(f32),
+    Name(Vec<u8>),
+    Str(Vec<u8>),
+    Array(Vec<Operand>),
+    Dict,
+}
+
+#[derive(Default)]
+struct Walk {
+    shows: Vec<Show>,
+    overflow: bool,
+}
+
+#[derive(Clone)]
+struct TextState {
+    tm: Mat,
+    tlm: Mat,
+    font: Option<Vec<u8>>,
+    size: f32,
+    leading: f32,
+    char_space: f32,
+    word_space: f32,
+    scale_h: f32,
+    render: i64,
+    rise: f32,
+}
+
+impl Default for TextState {
+    fn default() -> Self {
+        TextState {
+            tm: Mat::default(),
+            tlm: Mat::default(),
+            font: None,
+            size: 0.0,
+            leading: 0.0,
+            char_space: 0.0,
+            word_space: 0.0,
+            scale_h: 100.0,
+            render: 0,
+            rise: 0.0,
+        }
+    }
+}
+
+enum Tok {
+    Num(f32),
+    Name(Vec<u8>),
+    Str(Vec<u8>),
+    Arr(Vec<Operand>),
+    Dict,
+    Op(String),
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Scans one token starting at `i` (whitespace and comments already
+/// skipped by the caller). Returns the token and the next index.
+fn scan(content: &[u8], mut i: usize) -> Option<(Tok, usize)> {
+    let b = *content.get(i)?;
+    match b {
+        b'(' => {
+            i += 1;
+            let mut out = Vec::new();
+            let mut depth = 1i32;
+            while i < content.len() && depth > 0 {
+                let c = content[i];
+                i += 1;
+                match c {
+                    b'\\' => {
+                        let e = *content.get(i)?;
+                        i += 1;
+                        match e {
+                            b'n' => out.push(b'\n'),
+                            b'r' => out.push(b'\r'),
+                            b't' => out.push(b'\t'),
+                            b'b' => out.push(8),
+                            b'f' => out.push(12),
+                            b'(' => out.push(b'('),
+                            b')' => out.push(b')'),
+                            b'\\' => out.push(b'\\'),
+                            b'\n' => {}
+                            b'\r' => {
+                                if content.get(i) == Some(&b'\n') {
+                                    i += 1;
+                                }
+                            }
+                            b'0'..=b'7' => {
+                                let mut v = (e - b'0') as u32;
+                                for _ in 0..2 {
+                                    match content.get(i) {
+                                        Some(&d @ b'0'..=b'7') => {
+                                            v = v * 8 + (d - b'0') as u32;
+                                            i += 1;
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                out.push(v.min(255) as u8);
+                            }
+                            _ => out.push(e),
+                        }
+                    }
+                    b'(' => {
+                        depth += 1;
+                        out.push(c);
+                    }
+                    b')' => {
+                        depth -= 1;
+                        if depth > 0 {
+                            out.push(c);
+                        }
+                    }
+                    b'\r' => {
+                        if content.get(i) == Some(&b'\n') {
+                            i += 1;
+                        }
+                        out.push(b'\n');
+                    }
+                    _ => out.push(c),
+                }
+            }
+            Some((Tok::Str(out), i))
+        }
+        b'<' => {
+            if content.get(i + 1) == Some(&b'<') {
+                // Inline dictionary: skip to the matching >>, counting nesting.
+                let mut depth = 0i32;
+                let mut j = i;
+                while j + 1 < content.len() {
+                    if content[j] == b'<' && content[j + 1] == b'<' {
+                        depth += 1;
+                        j += 2;
+                    } else if content[j] == b'>' && content[j + 1] == b'>' {
+                        depth -= 1;
+                        j += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else if content[j] == b'(' {
+                        // Skip a literal string so >> inside it does not count.
+                        let mut d2 = 1i32;
+                        j += 1;
+                        while j < content.len() && d2 > 0 {
+                            match content[j] {
+                                b'\\' => j += 1,
+                                b'(' => d2 += 1,
+                                b')' => d2 -= 1,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                    } else {
+                        j += 1;
+                    }
+                }
+                Some((Tok::Dict, j))
+            } else {
+                let mut out = Vec::new();
+                let mut nibble: Option<u8> = None;
+                let mut j = i + 1;
+                while j < content.len() && content[j] != b'>' {
+                    if let Some(v) = hex_val(content[j]) {
+                        match nibble.take() {
+                            Some(hi) => out.push(hi * 16 + v),
+                            None => nibble = Some(v),
+                        }
+                    }
+                    j += 1;
+                }
+                if let Some(hi) = nibble {
+                    out.push(hi * 16);
+                }
+                Some((Tok::Str(out), (j + 1).min(content.len())))
+            }
+        }
+        b'[' => {
+            let mut items: Vec<Operand> = Vec::new();
+            let mut j = i + 1;
+            loop {
+                j = skip_ws(content, j);
+                let Some(c) = content.get(j) else {
+                    return Some((Tok::Arr(items), j));
+                };
+                if *c == b']' {
+                    return Some((Tok::Arr(items), j + 1));
+                }
+                let (tok, next) = scan(content, j)?;
+                match tok {
+                    Tok::Num(v) => items.push(Operand::Num(v)),
+                    Tok::Name(n) => items.push(Operand::Name(n)),
+                    Tok::Str(s) => items.push(Operand::Str(s)),
+                    Tok::Arr(a) => items.push(Operand::Array(a)),
+                    Tok::Dict => items.push(Operand::Dict),
+                    Tok::Op(_) => return Some((Tok::Arr(items), next)),
+                }
+                j = next;
+            }
+        }
+        b'/' => {
+            let mut j = i + 1;
+            let mut name = Vec::new();
+            while j < content.len() {
+                let c = content[j];
+                if c.is_ascii_whitespace()
+                    || matches!(
+                        c,
+                        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+                    )
+                {
+                    break;
+                }
+                if c == b'#' && j + 2 < content.len() {
+                    if let (Some(h), Some(l)) = (hex_val(content[j + 1]), hex_val(content[j + 2])) {
+                        name.push(h * 16 + l);
+                        j += 3;
+                        continue;
+                    }
+                }
+                name.push(c);
+                j += 1;
+            }
+            Some((Tok::Name(name), j))
+        }
+        b']' | b'>' => Some((Tok::Op(String::new()), i + 1)),
+        _ => {
+            let mut j = i;
+            while j < content.len() {
+                let c = content[j];
+                if c.is_ascii_whitespace()
+                    || matches!(
+                        c,
+                        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+                    )
+                {
+                    break;
+                }
+                j += 1;
+            }
+            if j == i {
+                return Some((Tok::Op((b as char).to_string()), i + 1));
+            }
+            let word = std::str::from_utf8(&content[i..j]).unwrap_or("");
+            if let Ok(v) = word.parse::<f32>() {
+                Some((Tok::Num(v), j))
+            } else {
+                Some((Tok::Op(word.to_string()), j))
+            }
+        }
+    }
+}
+
+fn skip_ws(content: &[u8], mut i: usize) -> usize {
+    loop {
+        match content.get(i) {
+            Some(&c) if c.is_ascii_whitespace() => i += 1,
+            Some(b'%') => {
+                while let Some(&c) = content.get(i) {
+                    if c == b'\n' || c == b'\r' {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => return i,
+        }
+    }
+}
+
+impl Walk {
+    fn run(&mut self, content: &[u8], fonts: &HashMap<Vec<u8>, Font>, origin: (f32, f32)) {
+        let mut ts = TextState::default();
+        let mut ctm = Mat::default();
+        // (ctm, text params without tm/tlm) saved by q.
+        let mut stack: Vec<(Mat, TextState)> = Vec::new();
+        let mut ops: Vec<Operand> = Vec::new();
+        let mut i = skip_ws(content, 0);
+        while i < content.len() {
+            let Some((tok, next)) = scan(content, i) else {
+                break;
+            };
+            i = skip_ws(content, next);
+            match tok {
+                Tok::Num(v) => ops.push(Operand::Num(v)),
+                Tok::Name(n) => ops.push(Operand::Name(n)),
+                Tok::Str(s) => ops.push(Operand::Str(s)),
+                Tok::Arr(a) => ops.push(Operand::Array(a)),
+                Tok::Dict => ops.push(Operand::Dict),
+                Tok::Op(op) => {
+                    if op == "BI" {
+                        // Inline image: raw bytes until a whitespace-
+                        // delimited EI. Never interpreted as text.
+                        if let Some(end) = find_ei(content, i) {
+                            i = skip_ws(content, end);
+                        } else {
+                            break;
+                        }
+                        ops.clear();
+                        continue;
+                    }
+                    self.apply(&op, &ops, &mut ts, &mut ctm, &mut stack, fonts, origin);
+                    ops.clear();
+                    if self.shows.len() > MAX_SHOWS {
+                        self.overflow = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn num(ops: &[Operand], at: usize) -> f32 {
+        match ops.get(ops.len().saturating_sub(at)) {
+            Some(Operand::Num(v)) => *v,
+            _ => 0.0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply(
+        &mut self,
+        op: &str,
+        ops: &[Operand],
+        ts: &mut TextState,
+        ctm: &mut Mat,
+        stack: &mut Vec<(Mat, TextState)>,
+        fonts: &HashMap<Vec<u8>, Font>,
+        origin: (f32, f32),
+    ) {
+        match op {
+            "BT" => {
+                ts.tm = Mat::default();
+                ts.tlm = Mat::default();
+            }
+            "ET" => {}
+            "q" => stack.push((*ctm, ts.clone())),
+            "Q" => {
+                if let Some((c, saved)) = stack.pop() {
+                    *ctm = c;
+                    let tm = ts.tm;
+                    let tlm = ts.tlm;
+                    *ts = saved;
+                    ts.tm = tm;
+                    ts.tlm = tlm;
+                }
+            }
+            "cm" => {
+                let m = Mat {
+                    a: Self::num(ops, 6),
+                    b: Self::num(ops, 5),
+                    c: Self::num(ops, 4),
+                    d: Self::num(ops, 3),
+                    e: Self::num(ops, 2),
+                    f: Self::num(ops, 1),
+                };
+                *ctm = m.then(*ctm);
+            }
+            "Tf" => {
+                if let Some(Operand::Name(n)) = ops.get(ops.len().saturating_sub(2)) {
+                    ts.font = Some(n.clone());
+                }
+                ts.size = Self::num(ops, 1);
+            }
+            "Tc" => ts.char_space = Self::num(ops, 1),
+            "Tw" => ts.word_space = Self::num(ops, 1),
+            "Tz" => ts.scale_h = Self::num(ops, 1),
+            "TL" => ts.leading = Self::num(ops, 1),
+            "Tr" => ts.render = Self::num(ops, 1) as i64,
+            "Ts" => ts.rise = Self::num(ops, 1),
+            "Td" | "TD" => {
+                let (tx, ty) = (Self::num(ops, 2), Self::num(ops, 1));
+                if op == "TD" {
+                    ts.leading = -ty;
+                }
+                ts.tlm = moved(ts.tlm, tx, ty);
+                ts.tm = ts.tlm;
+            }
+            "Tm" => {
+                let m = Mat {
+                    a: Self::num(ops, 6),
+                    b: Self::num(ops, 5),
+                    c: Self::num(ops, 4),
+                    d: Self::num(ops, 3),
+                    e: Self::num(ops, 2),
+                    f: Self::num(ops, 1),
+                };
+                ts.tm = m;
+                ts.tlm = m;
+            }
+            "T*" => {
+                ts.tlm = moved(ts.tlm, 0.0, -ts.leading);
+                ts.tm = ts.tlm;
+            }
+            "Tj" => {
+                if let Some(Operand::Str(s)) = ops.last() {
+                    let s = s.clone();
+                    self.show(&s, ts, *ctm, fonts, origin);
+                }
+            }
+            "TJ" => {
+                if let Some(Operand::Array(items)) = ops.last() {
+                    let items = items.clone();
+                    self.show_array(&items, ts, *ctm, fonts, origin);
+                }
+            }
+            "'" => {
+                ts.tlm = moved(ts.tlm, 0.0, -ts.leading);
+                ts.tm = ts.tlm;
+                if let Some(Operand::Str(s)) = ops.last() {
+                    let s = s.clone();
+                    self.show(&s, ts, *ctm, fonts, origin);
+                }
+            }
+            "\"" => {
+                ts.word_space = Self::num(ops, 3);
+                ts.char_space = Self::num(ops, 2);
+                ts.tlm = moved(ts.tlm, 0.0, -ts.leading);
+                ts.tm = ts.tlm;
+                if let Some(Operand::Str(s)) = ops.last() {
+                    let s = s.clone();
+                    self.show(&s, ts, *ctm, fonts, origin);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Combined text-to-user matrix (without font size) and the show's
+    /// user-space origin, size and horizontal scale factor.
+    fn geometry(ts: &TextState, ctm: Mat) -> (Mat, f32, f32, f32) {
+        let rise = Mat {
+            f: ts.rise,
+            ..Default::default()
+        };
+        let m = ts.tm.then(ctm);
+        let origin_m = rise.then(m);
+        (
+            m,
+            origin_m.e,
+            origin_m.f,
+            ts.size * (m.c * m.c + m.d * m.d).sqrt(),
+        )
+    }
+
+    fn record(
+        &mut self,
+        text: String,
+        ts: &TextState,
+        ctm: Mat,
+        advance: f32,
+        decoded: bool,
+        origin: (f32, f32),
+    ) {
+        let (m, ox, oy, size) = Self::geometry(ts, ctm);
+        let scale = (m.a * m.a + m.c * m.c).sqrt();
+        let rotated = m.a < 0.0
+            || m.d < 0.0
+            || m.b.abs() > 1e-4 * (m.a.abs() + m.d.abs() + 1e-9)
+            || m.c.abs() > 1e-4 * (m.a.abs() + m.d.abs() + 1e-9);
+        let verified = decoded
+            && ts.render == 0
+            && (ts.scale_h - 100.0).abs() < 0.01
+            && ts.size > 0.0
+            && ts.size.is_finite()
+            && !rotated
+            && size > 0.0
+            && size < 1000.0
+            && !text.is_empty();
+        let x = ox - origin.0;
+        let y = oy - origin.1;
+        self.shows.push(Show {
+            text,
+            x,
+            y,
+            x1: x + advance * scale.max(0.0),
+            size,
+            verified,
+        });
+    }
+
+    fn show(
+        &mut self,
+        bytes: &[u8],
+        ts: &mut TextState,
+        ctm: Mat,
+        fonts: &HashMap<Vec<u8>, Font>,
+        origin: (f32, f32),
+    ) {
+        let font = ts.font.as_ref().and_then(|n| fonts.get(n));
+        let decoded = font.and_then(|f| f.decode(bytes));
+        let (text, advance) = match &decoded {
+            Some((t, w1000)) => {
+                let glyphs = (bytes.len() / font.map(|f| f.code_len.max(1)).unwrap_or(1)) as f32;
+                let spaces = t.chars().filter(|&c| c == ' ').count() as f32;
+                let adv =
+                    (*w1000 / 1000.0 * ts.size + ts.char_space * glyphs + ts.word_space * spaces)
+                        * ts.scale_h
+                        / 100.0;
+                (t.clone(), adv)
+            }
+            None => (String::new(), 0.0),
+        };
+        self.record(text, ts, ctm, advance, decoded.is_some(), origin);
+        if decoded.is_some() {
+            ts.tm = moved(ts.tm, advance, 0.0);
+        }
+    }
+
+    fn show_array(
+        &mut self,
+        items: &[Operand],
+        ts: &mut TextState,
+        ctm: Mat,
+        fonts: &HashMap<Vec<u8>, Font>,
+        origin: (f32, f32),
+    ) {
+        let font = ts.font.as_ref().and_then(|n| fonts.get(n));
+        let mut text = String::new();
+        let mut advance = 0.0f32;
+        let mut ok = font.is_some();
+        let mut gap = 0.0f32;
+        for item in items {
+            match item {
+                Operand::Str(bytes) => {
+                    let Some(f) = font else {
+                        ok = false;
+                        break;
+                    };
+                    let Some((t, w1000)) = f.decode(bytes) else {
+                        ok = false;
+                        break;
+                    };
+                    if gap > 0.22 * ts.size
+                        && !text.is_empty()
+                        && !text.ends_with(' ')
+                        && !t.starts_with(' ')
+                    {
+                        text.push(' ');
+                    }
+                    gap = 0.0;
+                    let glyphs = (bytes.len() / f.code_len.max(1)) as f32;
+                    let spaces = t.chars().filter(|&c| c == ' ').count() as f32;
+                    advance += (w1000 / 1000.0 * ts.size
+                        + ts.char_space * glyphs
+                        + ts.word_space * spaces)
+                        * ts.scale_h
+                        / 100.0;
+                    text.push_str(&t);
+                }
+                Operand::Num(n) => {
+                    let adj = -n / 1000.0 * ts.size * ts.scale_h / 100.0;
+                    advance += adj;
+                    gap += adj;
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            self.record(String::new(), ts, ctm, 0.0, false, origin);
+            return;
+        }
+        self.record(text, ts, ctm, advance, true, origin);
+        ts.tm = moved(ts.tm, advance, 0.0);
+    }
+}
+
+/// Groups verified shows into rows. A row is dropped when its shows
+/// overlap, when a column-like gap splits it, or when an unverified show
+/// shares its baseline inside its span: in each case the exact printed
+/// row cannot be proven.
+fn assemble(shows: &[Show]) -> Vec<ExtractedSpan> {
+    struct Line {
+        y: f32,
+        size: f32,
+        x0: f32,
+        x1: f32,
+        frags: Vec<usize>,
+    }
+    let mut frags: Vec<&Show> = shows.iter().filter(|s| s.verified).collect();
+    frags.sort_by(|a, b| {
+        b.y.partial_cmp(&a.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let mut lines: Vec<Line> = Vec::new();
+    for (fi, f) in frags.iter().enumerate() {
+        let mut best: Option<usize> = None;
+        let mut best_d = f32::MAX;
+        for (li, line) in lines.iter().enumerate() {
+            let tol = 0.5 * line.size.max(f.size);
+            let dy = (f.y - line.y).abs();
+            let near_x = f.x <= line.x1 + 60.0 && f.x1 >= line.x0 - 60.0;
+            if dy <= tol && near_x && dy < best_d {
+                best = Some(li);
+                best_d = dy;
+            }
+        }
+        match best {
+            Some(li) => {
+                let line = &mut lines[li];
+                line.frags.push(fi);
+                line.size = line.size.max(f.size);
+                line.x0 = line.x0.min(f.x);
+                line.x1 = line.x1.max(f.x1);
+            }
+            None => lines.push(Line {
+                y: f.y,
+                size: f.size,
+                x0: f.x,
+                x1: f.x1,
+                frags: vec![fi],
+            }),
+        }
+    }
+    let poison: Vec<&Show> = shows.iter().filter(|s| !s.verified).collect();
+    // Two rows on one baseline, far apart in x, are columns: neither
+    // row's place in the reading order can be proven, so both drop.
+    let mut column_bad = vec![false; lines.len()];
+    for (i, a) in lines.iter().enumerate() {
+        for (j, b) in lines.iter().enumerate().skip(i + 1) {
+            let tol = 0.5 * a.size.max(b.size);
+            if (a.y - b.y).abs() > tol {
+                continue;
+            }
+            let gap = if a.x1 < b.x0 {
+                b.x0 - a.x1
+            } else if b.x1 < a.x0 {
+                a.x0 - b.x1
+            } else {
+                0.0
+            };
+            if gap > COLUMN_GAP {
+                column_bad[i] = true;
+                column_bad[j] = true;
+            }
+        }
+    }
+    let mut spans = Vec::new();
+    for (li, line) in lines.iter().enumerate() {
+        if column_bad[li] {
+            continue;
+        }
+        let mut parts: Vec<&Show> = line.frags.iter().map(|&i| frags[i]).collect();
+        parts.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        let mut bad = false;
+        for w in parts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if b.x < a.x1 - 0.75 {
+                bad = true;
+            }
+            if b.x - a.x1 > COLUMN_GAP {
+                bad = true;
+            }
+        }
+        if !bad {
+            for p in &poison {
+                let tol = 0.5 * line.size.max(p.size);
+                if (p.y - line.y).abs() <= tol && p.x < line.x1 && p.x1.max(p.x + 1.0) > line.x0 {
+                    bad = true;
+                    break;
+                }
+            }
+        }
+        if bad {
+            continue;
+        }
+        let mut text = String::new();
+        let mut region: Option<Rect> = None;
+        let mut prev_end: Option<f32> = None;
+        let mut prev_size = 0.0f32;
+        for part in &parts {
+            if let Some(end) = prev_end {
+                let gap = part.x - end;
+                if gap > 0.18 * prev_size.max(part.size)
+                    && !text.ends_with(' ')
+                    && !part.text.starts_with(' ')
+                {
+                    text.push(' ');
+                }
+            }
+            text.push_str(&part.text);
+            prev_end = Some(part.x1);
+            prev_size = part.size;
+            let b = rect(
+                part.x,
+                part.y - 0.3 * part.size,
+                (part.x1 - part.x).max(0.0),
+                1.2 * part.size,
+            );
+            region = Some(match region {
+                Some(r) => r.union(&b),
+                None => b,
+            });
+        }
+        let text = text.trim().to_string();
+        if text.is_empty() || spans.len() >= MAX_SPANS {
+            continue;
+        }
+        spans.push(ExtractedSpan {
+            text,
+            region: region.expect("a line has fragments"),
+        });
+    }
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn widths() -> String {
+        vec!["600"; 95].join(" ")
+    }
+
+    /// A born-digital PDF whose pages show `content` in a WinAnsi font
+    /// with known widths, like the desktop tests' generated files.
+    fn pdf(contents: &[&str]) -> Vec<u8> {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!("<< /Type /Pages /Kids [{}] /Count {} >>", (0..contents.len()).map(|i| format!("{} 0 R", 4 + i)).collect::<Vec<_>>().join(" "), contents.len()),
+            format!("<< /Type /Font /Subtype /TrueType /BaseFont /Synthetic /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [{}] >>", widths()),
+        ];
+        for (i, _) in contents.iter().enumerate() {
+            objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {} 0 R /Resources << /Font << /F1 3 0 R >> >> >>", 4 + contents.len() + i));
+        }
+        for content in contents {
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ));
+        }
+        assemble_pdf(&objects)
+    }
+
+    fn assemble_pdf(objects: &[String]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
+        }
+        let start = pdf.len();
+        pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        for offset in &offsets {
+            pdf.extend(format!("{offset:010} 00000 n \n").bytes());
+        }
+        pdf.extend(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .bytes(),
+        );
+        pdf
+    }
+
+    fn texts(bytes: &[u8]) -> Vec<String> {
+        extract(bytes)[0]
+            .spans
+            .iter()
+            .map(|s| s.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn visible_rows_extract_exactly_in_reading_order() {
+        let bytes = pdf(&["BT /F1 12 Tf 14 TL 72 720 Td (2x = 4) Tj T* (x = 2) Tj ET"]);
+        assert_eq!(texts(&bytes), ["2x = 4", "x = 2"]);
+        let page = &extract(&bytes)[0];
+        assert_eq!((page.width, page.height), (612.0, 792.0));
+        // The first row sits high on the PDF page (y up from the bottom).
+        assert!(page.spans[0].region.y > page.spans[1].region.y);
+        let local = to_page_text(page);
+        assert!(
+            local.spans[0].region.y < local.spans[1].region.y,
+            "page units run downward"
+        );
+        assert!(local.spans[0].region.bottom() <= PAGE_H);
+    }
+
+    #[test]
+    fn invisible_text_is_never_a_row() {
+        let bytes = pdf(&["BT /F1 12 Tf 14 TL 72 720 Td (2x = 4) Tj T* 3 Tr (hidden) Tj 0 Tr ET"]);
+        assert_eq!(texts(&bytes), ["2x = 4"]);
+    }
+
+    #[test]
+    fn rotated_text_is_never_a_row() {
+        // 90-degree text matrix: glyphs run up the page.
+        let bytes = pdf(&["BT /F1 12 Tf 0 1 -1 0 200 200 Tm (2x = 4) Tj ET"]);
+        assert!(texts(&bytes).is_empty());
+    }
+
+    #[test]
+    fn overlapping_shows_drop_the_row() {
+        let bytes =
+            pdf(&["BT /F1 12 Tf 1 0 0 1 72 720 Tm (2x = 4) Tj 1 0 0 1 72 720 Tm (x = 2) Tj ET"]);
+        assert!(texts(&bytes).is_empty());
+    }
+
+    #[test]
+    fn a_column_gap_drops_the_row() {
+        let bytes =
+            pdf(&["BT /F1 12 Tf 1 0 0 1 36 720 Tm (2x = 4) Tj 1 0 0 1 480 720 Tm (x = 2) Tj ET"]);
+        assert!(texts(&bytes).is_empty());
+    }
+
+    #[test]
+    fn a_scan_with_only_a_picture_has_no_rows() {
+        let bytes = pdf(&["q 612 0 0 792 0 0 cm /Im1 Do Q"]);
+        assert!(texts(&bytes).is_empty());
+    }
+
+    #[test]
+    fn tj_gaps_become_spaces_only_when_wide() {
+        let bytes = pdf(&["BT /F1 12 Tf 72 720 Td [(2x) -250 (=) 30 (4)] TJ ET"]);
+        assert_eq!(texts(&bytes), ["2x =4"]);
+    }
+
+    #[test]
+    fn to_unicode_cid_text_extracts_by_code() {
+        // Type0 font, two-byte codes, ToUnicode maps 1->x, 2->=, 3->2.
+        let cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n3 beginbfchar\n<0001> <0078>\n<0002> <003D>\n<0003> <0032>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend";
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+            format!("<< /Type /Font /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 6 0 R >>"),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 7 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_string(),
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Synthetic /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 600 >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
+            "<< /Length 44 >>\nstream\nBT /F1 12 Tf 72 720 Td <000100020003> Tj ET\nendstream".to_string(),
+        ];
+        objects[6] = format!(
+            "<< /Length {} >>\nstream\nBT /F1 12 Tf 72 720 Td <000100020003> Tj ET\nendstream",
+            "BT /F1 12 Tf 72 720 Td <000100020003> Tj ET".len()
+        );
+        let _ = &mut objects;
+        let bytes = assemble_pdf(&objects);
+        assert_eq!(texts(&bytes), ["x=2"]);
+    }
+
+    #[test]
+    fn a_code_without_unicode_proves_nothing() {
+        // Code 1 is shown but the CMap above does not cover it here: use a
+        // WinAnsi font at a code outside 32..126 with no mapping.
+        let bytes = pdf(&["BT /F1 12 Tf 72 720 Td <01> Tj ET"]);
+        assert!(texts(&bytes).is_empty());
+    }
+
+    #[test]
+    fn the_fingerprint_covers_the_layer() {
+        let a = pdf(&["BT /F1 12 Tf 72 720 Td (2x = 4) Tj ET"]);
+        let b = pdf(&["BT /F1 12 Tf 72 720 Td (2x = 5) Tj ET"]);
+        assert_eq!(extract(&a)[0].fingerprint, extract(&a)[0].fingerprint);
+        assert_ne!(extract(&a)[0].fingerprint, extract(&b)[0].fingerprint);
+    }
+
+    #[test]
+    fn garbage_is_no_text_layer() {
+        assert!(extract(b"not a pdf").is_empty());
+        assert!(extract(&[]).is_empty());
+    }
+}
+
+fn find_ei(content: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i + 1 < content.len() {
+        if content[i] == b'E' && content[i + 1] == b'I' {
+            let before = i == 0 || content[i - 1].is_ascii_whitespace();
+            let after = content.get(i + 2).map_or(true, |c| c.is_ascii_whitespace());
+            if before && after {
+                return Some(i + 2);
+            }
+        }
+        i += 1;
+    }
+    None
+}

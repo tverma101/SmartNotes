@@ -5,7 +5,9 @@
 #![allow(non_snake_case)]
 
 use app::app::{App, Ask, Can, ExplainerSave, Kind, Phase, Pointer};
-use app::explainer::{ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink, Transport};
+use app::explainer::{
+    ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink, Transport,
+};
 use app::gpu::Screen;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle};
 use std::ffi::{c_char, c_int, c_void, CString};
@@ -38,18 +40,38 @@ impl Drop for Window {
 }
 
 enum Msg {
-    Surface { window: Window, w: u32, h: u32, density: f32 },
+    Surface {
+        window: Window,
+        w: u32,
+        h: u32,
+        density: f32,
+    },
     Gone(SyncSender<()>),
-    Touch { p: Pointer, age: f32 },
+    Touch {
+        p: Pointer,
+        age: f32,
+    },
     Hover,
     Back(SyncSender<bool>),
     Save(SyncSender<()>),
     Key(char),
-    Done { what: c_int, id: u64, count: u64 },
+    Done {
+        what: c_int,
+        id: u64,
+        count: u64,
+    },
     /// A worksheet import finished, with the source's total page count.
-    DonePages { what: c_int, id: u64, count: u64, total: i64 },
+    DonePages {
+        what: c_int,
+        id: u64,
+        count: u64,
+        total: i64,
+    },
     /// The picker was dismissed. Nothing was staged under this id.
-    Cancelled { what: c_int, id: u64 },
+    Cancelled {
+        what: c_int,
+        id: u64,
+    },
     /// The tablet went into dark mode, or out of it.
     Night(bool),
     /// Back in view.
@@ -92,7 +114,9 @@ static ASKED: Condvar = Condvar::new();
 
 /// The notes folder, set by Main.java.
 fn dir() -> PathBuf {
-    std::env::var_os("SMARTNOTES_DIR").unwrap_or_default().into()
+    std::env::var_os("SMARTNOTES_DIR")
+        .unwrap_or_default()
+        .into()
 }
 
 /// One export request's name, PDF and page, keyed by a token Java receives.
@@ -102,7 +126,10 @@ fn remember(path: &Path, name: &str) -> u64 {
     let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
     let dir = dir();
     let _ = std::fs::write(dir.join(format!("ask-name-{id}.txt")), name);
-    let _ = std::fs::write(dir.join(format!("ask-path-{id}.txt")), path.as_os_str().to_string_lossy().as_bytes());
+    let _ = std::fs::write(
+        dir.join(format!("ask-path-{id}.txt")),
+        path.as_os_str().to_string_lossy().as_bytes(),
+    );
     id
 }
 
@@ -173,20 +200,30 @@ static KEYS_CLASS: OnceLock<jni::objects::GlobalRef> = OnceLock::new();
 fn explain_save_thread(save: ExplainerSave) {
     let tx = SAVE_QUEUE.get_or_init(|| {
         let (tx, rx) = channel::<ExplainerSave>();
-        let _ = std::thread::Builder::new().name("explainer-save".into()).spawn(move || {
+        let _ = std::thread::Builder::new()
+            .name("explainer-save".into())
+            .spawn(move || {
             while let Ok(mut save) = rx.recv() {
                 let ok = explain_save_now(&save);
                 if let Some(key) = &mut save.key {
                     // Best effort: overwrite the bytes before the String drops.
                     unsafe { key.as_mut_vec() }.fill(0);
                 }
-                send(Msg::Done { what: EXPLAIN_SAVE as c_int, id: 1, count: ok as u64 });
+                    send(Msg::Done {
+                        what: EXPLAIN_SAVE as c_int,
+                        id: 1,
+                        count: ok as u64,
+                    });
             }
         });
         tx
     });
     if tx.send(save).is_err() {
-        send(Msg::Done { what: EXPLAIN_SAVE as c_int, id: 1, count: 0 });
+        send(Msg::Done {
+            what: EXPLAIN_SAVE as c_int,
+            id: 1,
+            count: 0,
+        });
     }
 }
 
@@ -206,7 +243,8 @@ fn explain_save_now(save: &ExplainerSave) -> bool {
     // A Rust panic must never unwind out of the save thread (and never
     // anywhere near the FFI): catch it, clear any Java exception it left
     // pending, and report the save as failed.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| explain_save_inner(save)));
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| explain_save_inner(save)));
     match result {
         Ok(ok) => ok,
         Err(_) => {
@@ -221,10 +259,13 @@ fn explain_save_now(save: &ExplainerSave) -> bool {
 }
 
 fn explain_save_inner(save: &ExplainerSave) -> bool {
-    let (Some(vm), Some(context), Some(class)) = (JVM.get(), CONTEXT.get(), KEYS_CLASS.get()) else {
+    let (Some(vm), Some(context), Some(class)) = (JVM.get(), CONTEXT.get(), KEYS_CLASS.get())
+    else {
         return false;
     };
-    let Ok(mut env) = vm.attach_current_thread() else { return false };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
     let key = match &save.key {
         Some(key) => match env.new_string(key) {
             Ok(s) => Some(s),
@@ -262,7 +303,12 @@ fn explain_save_inner(save: &ExplainerSave) -> bool {
         key_value,
         jni::objects::JValue::Bool(save.remove_key as jni::sys::jboolean),
     ];
-    match env.call_static_method(jclass, "applySave", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Z", &args) {
+    match env.call_static_method(
+        jclass,
+        "applySave",
+        "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Z",
+        &args,
+    ) {
         Ok(out) => {
             if env.exception_check().unwrap_or(false) {
                 clear_pending_exception(&env);
@@ -287,7 +333,10 @@ fn send(m: Msg) {
         std::panic::set_hook(Box::new(|e| log(&e.to_string())));
         let (tx, rx) = channel();
         let reply = tx.clone();
-        std::thread::Builder::new().name("smartnotes".into()).spawn(move || run(rx, reply)).expect("render thread");
+        std::thread::Builder::new()
+            .name("smartnotes".into())
+            .spawn(move || run(rx, reply))
+            .expect("render thread");
         tx
     });
     let _ = tx.send(m);
@@ -326,12 +375,19 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                 Ok(m) => Some(m),
                 Err(_) => return,
             },
-            Some(t) => rx.recv_timeout(Duration::from_secs_f64((t - now()).max(0.0))).ok(),
+            Some(t) => rx
+                .recv_timeout(Duration::from_secs_f64((t - now()).max(0.0)))
+                .ok(),
         };
         // Take everything that has arrived, then draw once.
         while let Some(m) = next {
             match m {
-                Msg::Surface { window, w, h, density } => {
+                Msg::Surface {
+                    window,
+                    w,
+                    h,
+                    density,
+                } => {
                     drop(out.take());
                     let (dw, dh) = (w as f32 / density, h as f32 / density);
                     match &mut app {
@@ -362,8 +418,10 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                                 owner: yes("SMARTNOTES_SECURE"),
                             };
                             a.apply_explainer_settings(ExplainerSettings {
-                                base_url: std::env::var("SMARTNOTES_EXPLAIN_URL").unwrap_or_default(),
-                                model: std::env::var("SMARTNOTES_EXPLAIN_MODEL").unwrap_or_default(),
+                                base_url: std::env::var("SMARTNOTES_EXPLAIN_URL")
+                                    .unwrap_or_default(),
+                                model: std::env::var("SMARTNOTES_EXPLAIN_MODEL")
+                                    .unwrap_or_default(),
                                 // Main.java re-verifies this from the Keystore
                                 // store on every start; it is never trusted
                                 // from a file.
@@ -426,11 +484,25 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                         _ => {}
                     }
                 }
-                Msg::DonePages { what, id, count, total } => {
+                Msg::DonePages {
+                    what,
+                    id,
+                    count,
+                    total,
+                } => {
                     let Some(a) = &mut app else { break };
                     if what as i64 == PDF {
                         let name = take_pdf_name(id);
-                        a.pdf_ready(id, count, total.max(0) as u64, &name);
+                        // The source bytes Java copied over, read once and
+                        // removed: core extracts the proven text layer
+                        // from them. Missing or unreadable means the
+                        // pages import as pictures only, like a scan.
+                        let text_path = dir().join(format!("pdftext-{id}.bin"));
+                        let layers = std::fs::read(&text_path)
+                            .map(|b| app::pdftext::extract(&b))
+                            .unwrap_or_default();
+                        let _ = std::fs::remove_file(&text_path);
+                        a.pdf_ready_with_text(id, count, total.max(0) as u64, &name, &layers);
                     }
                 }
                 Msg::Cancelled { what, id } => {
@@ -486,7 +558,9 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
         }
         let Some(a) = &mut app else { continue };
         pass_on(std::mem::take(&mut a.asks));
-        let Some((screen, _)) = &mut out else { continue };
+        let Some((screen, _)) = &mut out else {
+            continue;
+        };
         let t = now();
         if a.wake().is_some_and(|w| w <= t) {
             screen.draw(a.frame(t));
@@ -559,7 +633,6 @@ fn take_explain_result(id: u64) -> ExplainerReply {
     }
 }
 
-
 fn show(instance: &wgpu::Instance, window: &Window, w: u32, h: u32) -> Result<Screen, String> {
     let surface = unsafe {
         instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -571,7 +644,10 @@ fn show(instance: &wgpu::Instance, window: &Window, w: u32, h: u32) -> Result<Sc
 }
 
 #[no_mangle]
-pub extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) -> jni::sys::jint {
+pub extern "system" fn JNI_OnLoad(
+    vm: *mut jni::sys::JavaVM,
+    _reserved: *mut c_void,
+) -> jni::sys::jint {
     match unsafe { jni::JavaVM::from_raw(vm) } {
         Ok(vm) => {
             let _ = JVM.set(vm);
@@ -603,9 +679,21 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_setContext(
 // ---- called from Java (Pad.java) ----
 
 #[no_mangle]
-pub extern "system" fn Java_com_tverma101_smartnotes_Pad_surface(env: *mut c_void, _: *mut c_void, surface: *mut c_void, w: c_int, h: c_int, density: f32) {
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_surface(
+    env: *mut c_void,
+    _: *mut c_void,
+    surface: *mut c_void,
+    w: c_int,
+    h: c_int,
+    density: f32,
+) {
     if let Some(window) = NonNull::new(unsafe { ANativeWindow_fromSurface(env, surface) }) {
-        send(Msg::Surface { window: Window(window), w: w as u32, h: h as u32, density });
+        send(Msg::Surface {
+            window: Window(window),
+            w: w as u32,
+            h: h as u32,
+            density,
+        });
     }
 }
 
@@ -628,9 +716,26 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_touch(
     pressure: f32,
     age: f32,
 ) {
-    let kind = [Kind::Finger, Kind::Pen, Kind::Eraser, Kind::Mouse, Kind::Button][kind.clamp(0, 4) as usize];
+    let kind = [
+        Kind::Finger,
+        Kind::Pen,
+        Kind::Eraser,
+        Kind::Mouse,
+        Kind::Button,
+    ][kind.clamp(0, 4) as usize];
     let phase = [Phase::Down, Phase::Move, Phase::Up, Phase::Cancel][phase.clamp(0, 3) as usize];
-    send(Msg::Touch { p: Pointer { id, kind, phase, x, y, pressure, time: 0.0 }, age });
+    send(Msg::Touch {
+        p: Pointer {
+            id,
+            kind,
+            phase,
+            x,
+            y,
+            pressure,
+            time: 0.0,
+        },
+        age,
+    });
 }
 
 #[no_mangle]
@@ -644,11 +749,18 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_hover(_: *mut c_void, _
 /// reader worker loads the bundle lazily on its first read, so startup
 /// stays fast. The worker replaces this note once loading finishes.
 #[no_mangle]
-pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(_: *mut c_void, _: *mut c_void) {
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(
+    _: *mut c_void,
+    _: *mut c_void,
+) {
     #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
     {
         let found = std::env::var_os("SMARTNOTES_READER_DIR")
-            .map(|dir| std::path::Path::new(&dir).join("encoder_int8.onnx").is_file())
+            .map(|dir| {
+                std::path::Path::new(&dir)
+                    .join("encoder_int8.onnx")
+                    .is_file()
+            })
             .unwrap_or(false);
         let note = if found {
             "v2.1 line reader bundle found; loads on first read".to_string()
@@ -659,7 +771,9 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(_: *mut c_vo
     }
     #[cfg(not(all(feature = "onnx-reader", not(feature = "reader-fixture"))))]
     {
-        send(Msg::ReaderNote("Line reader unavailable in this build".to_string()));
+        send(Msg::ReaderNote(
+            "Line reader unavailable in this build".to_string(),
+        ));
     }
 }
 
@@ -670,7 +784,10 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(_: *mut c_vo
 /// import keeps the last working bundle installed. Returns 0 installed,
 /// 1 no import offered, 2 refused, 3 failed, -1 no reader in this build.
 #[no_mangle]
-pub extern "system" fn Java_com_tverma101_smartnotes_Pad_provisionReader(_: *mut c_void, _: *mut c_void) -> c_int {
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_provisionReader(
+    _: *mut c_void,
+    _: *mut c_void,
+) -> c_int {
     #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
     {
         use app::reader_onnx::{install_bundle, InstallError, InstallOutcome};
@@ -693,14 +810,21 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_provisionReader(_: *mut
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_tverma101_smartnotes_Pad_back(_: *mut c_void, _: *mut c_void) -> u8 {
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_back(
+    _: *mut c_void,
+    _: *mut c_void,
+) -> u8 {
     let (tx, rx) = sync_channel(1);
     send(Msg::Back(tx));
     rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false) as u8
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_tverma101_smartnotes_Pad_night(_: *mut c_void, _: *mut c_void, on: u8) {
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_night(
+    _: *mut c_void,
+    _: *mut c_void,
+    on: u8,
+) {
     send(Msg::Night(on != 0));
 }
 
@@ -723,7 +847,11 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_save(_: *mut c_void, _:
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_tverma101_smartnotes_Pad_key(_: *mut c_void, _: *mut c_void, c: c_int) {
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_key(
+    _: *mut c_void,
+    _: *mut c_void,
+    c: c_int,
+) {
     if let Some(c) = char::from_u32(c as u32) {
         send(Msg::Key(c));
     }
@@ -731,8 +859,18 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_key(_: *mut c_void, _: 
 
 /// Something Java was asked for is ready, or failed.
 #[no_mangle]
-pub extern "system" fn Java_com_tverma101_smartnotes_Pad_done(_: *mut c_void, _: *mut c_void, what: c_int, id: i64, count: c_int) {
-    send(Msg::Done { what, id: id as u64, count: count as u64 });
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_done(
+    _: *mut c_void,
+    _: *mut c_void,
+    what: c_int,
+    id: i64,
+    count: c_int,
+) {
+    send(Msg::Done {
+        what,
+        id: id as u64,
+        count: count as u64,
+    });
 }
 
 /// A worksheet import finished. `total` is the source's page count, or -1 if
@@ -746,24 +884,46 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_donePages(
     count: c_int,
     total: c_int,
 ) {
-    send(Msg::DonePages { what, id: id as u64, count: count as u64, total: total as i64 });
+    send(Msg::DonePages {
+        what,
+        id: id as u64,
+        count: count as u64,
+        total: total as i64,
+    });
 }
 
 /// The picker was dismissed without a file.
 #[no_mangle]
-pub extern "system" fn Java_com_tverma101_smartnotes_Pad_cancelled(_: *mut c_void, _: *mut c_void, what: c_int, id: i64) {
-    send(Msg::Cancelled { what, id: id as u64 });
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_cancelled(
+    _: *mut c_void,
+    _: *mut c_void,
+    what: c_int,
+    id: i64,
+) {
+    send(Msg::Cancelled {
+        what,
+        id: id as u64,
+    });
 }
 
 /// An online explainer reply is ready.
 #[no_mangle]
-pub extern "system" fn Java_com_tverma101_smartnotes_Pad_explained(_: *mut c_void, _: *mut c_void, id: i64) {
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_explained(
+    _: *mut c_void,
+    _: *mut c_void,
+    id: i64,
+) {
     send(Msg::Explained(id as u64));
 }
 
 /// Waits for the app to want something.
 #[no_mangle]
-pub extern "system" fn Java_com_tverma101_smartnotes_Pad_next(_: *mut c_void, _: *mut c_void) -> i64 {
-    let mut asks = ASKED.wait_while(ASKS.lock().unwrap(), |a| a.is_empty()).unwrap();
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_next(
+    _: *mut c_void,
+    _: *mut c_void,
+) -> i64 {
+    let mut asks = ASKED
+        .wait_while(ASKS.lock().unwrap(), |a| a.is_empty())
+        .unwrap();
     asks.remove(0)
 }

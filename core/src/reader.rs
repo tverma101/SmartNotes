@@ -242,6 +242,11 @@ pub struct Outcome {
 pub struct Batch {
     pub id: u64,
     pub lines: Vec<Option<Input>>,
+    /// The question's accepted printed premise, captured when the batch
+    /// was taken. It travels with the batch so the outcome is judged
+    /// against exactly the premise the job was stamped with; the app
+    /// drops the outcome if the premise has since changed.
+    pub premise: Option<String>,
 }
 
 /// Bounded retry policy for a shell reader that failed to load. The
@@ -410,23 +415,72 @@ impl Cache {
                 raw_alternatives.push(read.alternatives.iter().take(MAX_ALTERNATIVES_PER_LINE).cloned().collect());
                 min_probs.push(read.min_prob);
             }
+            // An accepted printed premise is the previous line the ink is
+            // judged against: exact text-layer text, translated like a
+            // reader line in this reader's format, with no alternatives.
+            // It takes part only when at least one ink line was read, and
+            // its own state is stripped before the outcome is returned:
+            // the premise is print, not student work. Untranslatable
+            // print simply never becomes context, so the ink stays grey.
+            let premise = note.premise_text(q).and_then(|t| canonical(format, t));
+            let (full_texts, full_alts, full_probs, count) = match &premise {
+                Some(p) if !texts.is_empty() => {
+                    let mut ft = vec![p.clone()];
+                    ft.extend(texts.iter().cloned());
+                    let mut fa: Vec<Vec<Option<String>>> = vec![Vec::new()];
+                    fa.extend(
+                        raw_alternatives
+                .iter()
+                .enumerate()
+                            .map(|(i, raw)| translated_alternatives(raw, format, &texts[i])),
+                    );
+                    let mut fp = vec![Some(1.0)];
+                    fp.extend(min_probs.iter().copied());
+                    (ft, fa, fp, groups.len() + 1)
+                }
+                _ => {
+                    let fa: Vec<Vec<Option<String>>> = texts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, text)| {
+                            translated_alternatives(&raw_alternatives[i], format, text)
+                        })
+                .collect();
+                    (texts.clone(), fa, min_probs.clone(), groups.len())
+                }
+            };
             // The proof depends only on the exact ordered transcripts and
             // their alternatives, the reader's one declared format, and
             // the reader, transcript and checker versions: the same ink
-            // under another format is another proof.
-            let alternatives: Vec<Vec<Option<String>>> = texts
-                .iter()
-                .enumerate()
-                .map(|(i, text)| translated_alternatives(&raw_alternatives[i], format, text))
-                .collect();
-            let key = proof_key(version, format, &texts, &raw_alternatives, &min_probs);
-            if let Some(states) = entry.proofs.get(&key) {
-                (states.clone(), texts)
+            // under another format is another proof. The premise text is
+            // part of the key, so verdicts made under another premise are
+            // never reused.
+            let full_raw: Vec<Vec<String>> = match &premise {
+                Some(_) if !texts.is_empty() => {
+                    let mut fr = vec![Vec::new()];
+                    fr.extend(raw_alternatives.iter().cloned());
+                    fr
+                }
+                _ => raw_alternatives.clone(),
+            };
+            let key = proof_key(version, format, &full_texts, &full_raw, &full_probs);
+            let states = if let Some(states) = entry.proofs.get(&key) {
+                states.clone()
             } else {
                 proofs += 1;
-                let states = states_for_texts(&texts, &alternatives, &min_probs, groups.len(), &mut entry.steps);
+                let states = states_for_texts(
+                    &full_texts,
+                    &full_alts,
+                    &full_probs,
+                    count,
+                    &mut entry.steps,
+                );
                 entry.remember(key, &states);
-                (states, texts)
+                states
+            };
+            match premise {
+                Some(_) if !texts.is_empty() => (strip_premise(states), texts),
+                _ => (states, texts),
             }
         };
         self.stats.reads += reads;
@@ -755,7 +809,63 @@ fn translated_alternatives(raw: &[String], format: TextFormat, main: &str) -> Ve
 /// texts, so a warm cache gives the same states as a fresh one; it stays
 /// bounded by its own caps. A worker keeps one cache for its lifetime and
 /// passes it to every batch.
-pub fn outcome_from_reads_cached(reads: &[Read], format: TextFormat, cache: &mut CheckCache) -> Outcome {
+pub fn outcome_from_reads_cached(
+    reads: &[Read],
+    format: TextFormat,
+    cache: &mut CheckCache,
+) -> Outcome {
+    outcome_with_premise_cached(reads, format, cache, None)
+}
+
+/// [`outcome_from_reads_cached`] with the question's accepted printed
+/// premise as the previous line. The premise is exact text-layer text:
+/// it is translated in the reader's format like any other line, carries
+/// probability 1.0 (it is read from the file, not recognised), and its
+/// own state is stripped from the outcome. When no ink line was read, or
+/// the premise cannot be translated, it takes no part and the ink stays
+/// grey exactly as without one.
+pub fn outcome_with_premise_cached(
+    reads: &[Read],
+    format: TextFormat,
+    cache: &mut CheckCache,
+    premise: Option<&str>,
+) -> Outcome {
+    let premise = premise.and_then(|t| canonical(format, t)).filter(|_| {
+        reads
+            .iter()
+            .next()
+            .is_some_and(|r| transcript(r, format).is_some())
+    });
+    let Some(premise) = premise else {
+        return outcome_inner(reads, format, cache);
+    };
+    // Full path: premise (already canonical) first, then the ink reads.
+    let mut texts = vec![premise];
+    let mut alternatives: Vec<Vec<Option<String>>> = vec![Vec::new()];
+    let mut min_probs: Vec<Option<f64>> = vec![Some(1.0)];
+    for read in reads {
+        let Some(text) = transcript(read, format) else {
+            break;
+        };
+        let raw: Vec<String> = read
+            .alternatives
+            .iter()
+            .take(MAX_ALTERNATIVES_PER_LINE)
+            .cloned()
+            .collect();
+        alternatives.push(translated_alternatives(&raw, format, &text));
+        texts.push(text);
+        min_probs.push(read.min_prob);
+    }
+    let ink_texts: Vec<String> = texts[1..].to_vec();
+    let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len() + 1, cache);
+    Outcome {
+        states: strip_premise(states),
+        texts: ink_texts,
+    }
+}
+
+fn outcome_inner(reads: &[Read], format: TextFormat, cache: &mut CheckCache) -> Outcome {
     let mut texts = Vec::new();
     let mut alternatives: Vec<Vec<Option<String>>> = Vec::new();
     let mut min_probs: Vec<Option<f64>> = Vec::new();
@@ -770,8 +880,30 @@ pub fn outcome_from_reads_cached(reads: &[Read], format: TextFormat, cache: &mut
     Outcome { states, texts }
 }
 
+/// Drops the premise's own state (index 0) from a derivation made with
+/// the premise prepended, renumbering carried roots onto the ink lines.
+/// A line carried by the premise's own wrongness has no ink root left
+/// and goes grey instead.
+fn strip_premise(states: Vec<LineState>) -> Vec<LineState> {
+    let mut iter = states.into_iter();
+    let _ = iter.next();
+    iter.map(|s| match s {
+        LineState::Carried { root: 0, .. } => LineState::Unsupported(StepError::WeakReading),
+        LineState::Carried {
+            root,
+            counterexample,
+        } => LineState::Carried {
+            root: root - 1,
+            counterexample,
+        },
+        other => other,
+    })
+    .collect()
+}
+
 /// [`outcome_from_reads_cached`] with a fresh cache, for callers that
 /// check on the spot. Same states either way; only the reuse differs.
+#[allow(dead_code)] // kept for tests and shells without a premise
 pub(crate) fn outcome_from_reads(reads: &[Read], format: TextFormat) -> Outcome {
     outcome_from_reads_cached(reads, format, &mut CheckCache::new())
 }
@@ -837,7 +969,7 @@ mod tests {
 
     fn note() -> Note {
         let mut n = Note::blank(9, "reader", INK);
-        n.questions.push(Question { frame: rect(20.0, 20.0, 400.0, 300.0), alive: true, script: None, completed: false, formatted: false });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 400.0, 300.0), alive: true, script: None, completed: false, formatted: false, premise: None });
         for i in 0..3 {
             add_line(&mut n, 0, 40.0 + i as f32 * 70.0);
         }
@@ -1009,7 +1141,7 @@ mod tests {
     #[test]
     fn a_changed_line_reuses_siblings_and_undo_restores_exact_states() {
         let mut n = note();
-        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false });
+        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None });
         add_line(&mut n, 1, 60.0);
         let mut reader = fixture(&n, &[strong("2x+6=14"), strong("2x=8"), strong("x=4")]);
         assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
@@ -1075,8 +1207,11 @@ mod tests {
     #[test]
     fn eviction_is_only_a_miss() {
         let mut n = note();
-        let mut reader = fixture(&n, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]);
-        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false });
+        let mut reader = fixture(
+            &n,
+            &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+        );
+        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None });
         add_line(&mut n, 1, 60.0);
         assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
         let mut cache = Cache::new();

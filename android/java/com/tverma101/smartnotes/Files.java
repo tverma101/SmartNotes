@@ -74,6 +74,26 @@ final class Files {
                 return;
             }
             java.nio.file.Files.write(new File(c.getFilesDir(), "name-" + first + ".txt").toPath(), title(c, from).getBytes("UTF-8"));
+            // The file's own bytes, for core's proven-text extraction.
+            // Core decides what the text means; this shell only hands the
+            // file over. Over the cap: no file, so no premises (a scan
+            // behaves the same). The copy is deleted once read.
+            try (InputStream in = c.getContentResolver().openInputStream(from)) {
+                File copy = new File(c.getFilesDir(), "pdftext-" + first + ".bin");
+                long copied = 0;
+                try (OutputStream out = java.nio.file.Files.newOutputStream(copy.toPath())) {
+                    byte[] buf = new byte[65536];
+                    int r;
+                    while ((r = in.read(buf)) > 0) {
+                        copied += r;
+                        if (copied > 64L * 1024 * 1024) break;
+                        out.write(buf, 0, r);
+                    }
+                }
+                if (copied > 64L * 1024 * 1024) copy.delete();
+            } catch (IOException | RuntimeException e) {
+                new File(c.getFilesDir(), "pdftext-" + first + ".bin").delete();
+            }
             Bitmap b = Bitmap.createBitmap(PAGE_W, PAGE_H, Bitmap.Config.ARGB_8888);
             int pages = total;
             for (int i = 0; i < pages; i++) {
