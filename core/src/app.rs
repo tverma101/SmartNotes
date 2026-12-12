@@ -554,10 +554,21 @@ pub enum Screen {
     Note(usize),
 }
 
+/// What the on-screen keyboard is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keys {
+    Off,
+    /// Words, where suggestions and capitals help.
+    Text,
+    /// Taken exactly as typed, such as an equation: no suggestions,
+    /// corrections or capitals.
+    Literal,
+}
+
 /// Something only the shell can do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
-    Keyboard(bool),
+    Keyboard(Keys),
     /// Save the chosen picture as this asset, then call `picture_ready`.
     Picture(Id),
     /// Save PDF pages as this asset and the ones after it, then `pdf_ready`.
@@ -2959,7 +2970,7 @@ impl App {
         self.stop_typing(true);
         let caret = caret.min(text.chars().count());
         self.typing = Some(Typing { field, text, caret });
-        self.asks.push(Ask::Keyboard(true));
+        self.asks.push(Ask::Keyboard(Keys::Text));
         self.dirty = true;
     }
 
@@ -3028,7 +3039,7 @@ impl App {
 
     pub(crate) fn stop_typing(&mut self, keep: bool) {
         let Some(t) = self.typing.take() else { return };
-        self.asks.push(Ask::Keyboard(false));
+        self.asks.push(Ask::Keyboard(Keys::Off));
         self.dirty = true;
         let text = t.text.trim().to_string();
         match t.field {
