@@ -925,8 +925,10 @@ variable. Finite numeric sums such as `sum_{n=1}^5 n = 15` remain with the
 series lane above; symbolic closed forms over a variable bound stay grey
 in this bounded slice rather than being guessed.
 Exact descriptive statistics covers mean, median, unique mode, range,
-median-of-halves quartiles Q1 and Q3, the interquartile range, and the
-1.5×IQR fences, over one explicit list of exact rational values.
+median-of-halves quartiles Q1 and Q3, the interquartile range, the
+1.5×IQR fences, population and sample variance, population and sample
+standard deviation, and the weighted mean, over one explicit list of exact
+rational values.
 Decimals are exact rationals (`0.1` is `1/10`), never floating-point
 measurements, so no tolerance is ever applied. A list may be written
 inline in the claim, `mean of [2, 3, 3, 7, 10] = (2+3+3+7+10)/5 = 5`, or
@@ -957,9 +959,27 @@ other than the signed `3/2`, with the exact fence reported. Overflow in
 any exact computation stays grey. Statistics lines neither supply nor
 break the algebra chain around them, in typed boxes and handwritten
 questions alike; a handwritten list must still be read confidently, or
-the claims stay grey like any low-confidence reading. Weighted means,
-variance, inferential statistics and any data not written explicitly are
-outside this slice.
+the claims stay grey like any low-confidence reading.
+
+Variance and standard deviation name their divisor convention. A
+`population variance` divides the exact sum of squared deviations by `n`;
+a `sample variance` divides it by `n - 1` and needs at least two values. A
+bare `variance` or `standard deviation` does not say whether the divisor is
+`n` or `n - 1`, so it is claimed by this lane and stays grey. A standard
+deviation is proven only when the exact variance is the square of a
+rational, so `population standard deviation` of `[0, 2]` is `1`, while an
+irrational one stays grey and a rounded decimal claim is never a value.
+The planted `n` versus `n - 1` swap is red with both exact rational values.
+
+A weighted mean needs one explicit same-length rational weights list,
+`weights = [1, 3]`, declared once per typed box or handwritten question
+alongside the data list, and then `data = [2, 4]` with `weights = [3, 1]`
+gives the exact weighted mean `5/2`. Weights applied to the wrong
+positions are red with the exact value those weights give. A missing,
+malformed, conflicting or different-length weights list, an empty data
+list, a zero total weight and any exact overflow stay grey. Weights never
+change a statistic that does not use them. Inferential statistics and any
+data not written explicitly are outside this slice.
 
 ## Context and corrections
 

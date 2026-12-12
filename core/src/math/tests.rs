@@ -5880,13 +5880,20 @@ fn stats_claim_shapes_belong_to_one_lane() {
         "mean of [1,2 = 2",
         "mean of[1, 2] = 3/2",
         "median of   [1, 2] = 3/2",
+        // A variance or standard deviation without a stated divisor is
+        // claimed here so it stays grey instead of falling to algebra.
+        "variance of [1, 2] = 1",
+        "variance = 1/4",
+        "standard deviation = 1/2",
+        "population variance of [1, 2, 3, 4] = 5/4",
+        "sample variance = 5/3",
+        "weighted mean = 7/2",
     ] {
         assert!(is_stats_claim(line), "{line}");
     }
     for line in [
         "mean",
         "the mean is 2",
-        "variance of [1, 2] = 1",
         "2x = 4",
         "data [1, 2]",
         "range of motion = 5",
@@ -5899,6 +5906,9 @@ fn stats_claim_shapes_belong_to_one_lane() {
     assert!(is_stats_declaration("data = [1, 2]"));
     assert!(is_stats_declaration("data=[1,2]"));
     assert!(is_stats_declaration("data = [1,"));
+    assert!(is_stats_declaration("weights = [1, 3]"));
+    assert!(is_stats_declaration("weights=[1,3]"));
+    assert!(!is_stats_declaration("weighted mean = 7/2"));
     assert!(!is_stats_declaration("database = [1, 2]"));
     assert!(!is_stats_declaration("mean = 2"));
 }
@@ -5994,6 +6004,263 @@ fn stats_lines_route_as_one_self_contained_lane() {
     );
     assert!(is_relation("mean of [1, 2, 3] = 2"));
     assert!(!is_equation("mean of [1, 2, 3] = 2"));
+}
+
+#[test]
+fn stats_variance_and_sample_variance_are_exact() {
+    let scope = StatsScope::new(&["data = [1, 2, 3, 4]"]);
+    for line in ["population variance = 5/4", "population variance = 1.25"] {
+        assert_eq!(scope.check(line), Ok(StatsCheck::Right), "{line}");
+    }
+    assert_eq!(
+        scope.check("population variance = 5/3"),
+        Ok(StatsCheck::Wrong {
+            evidence: StatsEvidence::Value {
+                statistic: StatKind::PopulationVariance,
+                actual: Rational::new(5, 4).unwrap(),
+                claimed: Rational::new(5, 3).unwrap(),
+            }
+        })
+    );
+    assert_eq!(
+        scope.check("sample variance = 5/3"),
+        Ok(StatsCheck::Right)
+    );
+    // The classic `n` versus `n - 1` swap is red with both exact values.
+    assert_eq!(
+        scope.check("sample variance = 5/4"),
+        Ok(StatsCheck::Wrong {
+            evidence: StatsEvidence::Value {
+                statistic: StatKind::SampleVariance,
+                actual: Rational::new(5, 3).unwrap(),
+                claimed: Rational::new(5, 4).unwrap(),
+            }
+        })
+    );
+    // Even, odd, negative and decimal lists stay exact.
+    assert_eq!(
+        StatsScope::new(&["data = [0.1, 0.2]"]).check("population variance = 1/400"),
+        Ok(StatsCheck::Right)
+    );
+    assert_eq!(
+        StatsScope::new(&["data = [-1, 1]"]).check("population variance = 1"),
+        Ok(StatsCheck::Right)
+    );
+    assert_eq!(
+        StatsScope::new(&["data = [5]"]).check("population variance = 0"),
+        Ok(StatsCheck::Right)
+    );
+    // A chain of exact values is judged link by link, like every other
+    // statistic.
+    assert_eq!(
+        StatsScope::new(&["data = [2, 4, 6]"]).check("population variance = 8/3 = 2*(4/3)"),
+        Ok(StatsCheck::Right)
+    );
+    // An odd-length list has an exact sample variance too.
+    assert_eq!(
+        StatsScope::new(&["data = [2, 4, 6]"]).check("sample variance = 4"),
+        Ok(StatsCheck::Right)
+    );
+    assert_eq!(
+        StatsScope::new(&["data = [2, 4, 6]"]).check("sample variance = 8/3"),
+        Ok(StatsCheck::Wrong {
+            evidence: StatsEvidence::Value {
+                statistic: StatKind::SampleVariance,
+                actual: Rational::from_int(4),
+                claimed: Rational::new(8, 3).unwrap(),
+            }
+        })
+    );
+}
+
+#[test]
+fn stats_weighted_means_use_one_exact_weights_list() {
+    let scope = StatsScope::new(&["data = [2, 4]", "weights = [1, 3]"]);
+    assert_eq!(scope.check("weighted mean = 7/2"), Ok(StatsCheck::Right));
+    assert_eq!(
+        scope.check("weighted mean = 3"),
+        Ok(StatsCheck::Wrong {
+            evidence: StatsEvidence::Value {
+                statistic: StatKind::WeightedMean,
+                actual: Rational::new(7, 2).unwrap(),
+                claimed: Rational::from_int(3),
+            }
+        })
+    );
+    // The same data with the weights applied to the wrong positions is red
+    // with the exact value those weights give.
+    let swapped = StatsScope::new(&["data = [2, 4]", "weights = [3, 1]"]);
+    assert_eq!(
+        swapped.check("weighted mean = 7/2"),
+        Ok(StatsCheck::Wrong {
+            evidence: StatsEvidence::Value {
+                statistic: StatKind::WeightedMean,
+                actual: Rational::new(5, 2).unwrap(),
+                claimed: Rational::new(7, 2).unwrap(),
+            }
+        })
+    );
+    // Odd counts and negative data are still exact.
+    assert_eq!(
+        StatsScope::new(&["data = [-2, 0, 4]", "weights = [1, 2, 1]"])
+            .check("weighted mean = 1/2"),
+        Ok(StatsCheck::Right)
+    );
+    // Weights bind to the written positions, so a descending list pairs the
+    // weights the other way round.
+    assert_eq!(
+        StatsScope::new(&["data = [4, 2]", "weights = [3, 1]"]).check("weighted mean = 7/2"),
+        Ok(StatsCheck::Right)
+    );
+    assert_eq!(
+        StatsScope::new(&["data = [4, 2]", "weights = [1, 3]"]).check("weighted mean = 7/2"),
+        Ok(StatsCheck::Wrong {
+            evidence: StatsEvidence::Value {
+                statistic: StatKind::WeightedMean,
+                actual: Rational::new(5, 2).unwrap(),
+                claimed: Rational::new(7, 2).unwrap(),
+            }
+        })
+    );
+    // Decimal data and decimal weights are still exact rationals.
+    assert_eq!(
+        StatsScope::new(&["data = [0.1, 0.2]", "weights = [1, 3]"])
+            .check("weighted mean = 7/40"),
+        Ok(StatsCheck::Right)
+    );
+    // Weights do not change any other statistic.
+    assert_eq!(scope.check("mean = 3"), Ok(StatsCheck::Right));
+    assert_eq!(scope.check("population variance = 1"), Ok(StatsCheck::Right));
+}
+
+#[test]
+fn stats_standard_deviation_needs_an_exact_rational_square() {
+    let scope = StatsScope::new(&["data = [0, 2]"]);
+    assert_eq!(
+        scope.check("population standard deviation = 1"),
+        Ok(StatsCheck::Right)
+    );
+    assert_eq!(
+        scope.check("population standard deviation = 2"),
+        Ok(StatsCheck::Wrong {
+            evidence: StatsEvidence::Value {
+                statistic: StatKind::PopulationStdDev,
+                actual: Rational::ONE,
+                claimed: Rational::from_int(2),
+            }
+        })
+    );
+    // The sample variance of `[1, 2]` is `2`, whose square root is not a
+    // rational, so every claim about it stays grey, including a rounded
+    // decimal.
+    for line in [
+        "sample standard deviation = 1",
+        "sample standard deviation = 1.41",
+    ] {
+        assert_eq!(
+            StatsScope::new(&["data = [1, 2]"]).check(line),
+            Err(StepError::UnsupportedStats),
+            "{line}"
+        );
+    }
+    for line in [
+        "population standard deviation = 0.82",
+        "population standard deviation = 4/5",
+    ] {
+        assert_eq!(
+            StatsScope::new(&["data = [1, 2, 3]"]).check(line),
+            Err(StepError::UnsupportedStats),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn stats_divisor_conventions_and_bad_weights_stay_grey() {
+    let scope = StatsScope::new(&["data = [1, 2, 3, 4]"]);
+    // A bare name does not state whether the divisor is `n` or `n - 1`.
+    assert_eq!(scope.check("variance = 5/4"), Err(StepError::StatsForm));
+    assert_eq!(
+        scope.check("standard deviation = 1"),
+        Err(StepError::StatsForm)
+    );
+    // A one-value sample variance has a zero divisor.
+    assert_eq!(
+        StatsScope::new(&["data = [5]"]).check("sample variance = 1"),
+        Err(StepError::UnsupportedStats)
+    );
+    // Missing, mismatched and zero-total weights are not judged.
+    assert_eq!(
+        StatsScope::new(&["data = [2, 4]"]).check("weighted mean = 3"),
+        Err(StepError::StatsContext)
+    );
+    assert_eq!(
+        StatsScope::new(&["data = [2, 4]", "weights = [1, 2, 3]"])
+            .check("weighted mean = 3"),
+        Err(StepError::StatsContext)
+    );
+    assert_eq!(
+        StatsScope::new(&["data = [2, 4]", "weights = [0, 0]"]).check("weighted mean = 3"),
+        Err(StepError::UnsupportedStats)
+    );
+    // Conflicting data lists and conflicting weights lists each keep the
+    // dependent claims grey.
+    assert_eq!(
+        StatsScope::new(&["data = [1, 2]", "data = [1, 2, 3]"]).check("population variance = 1"),
+        Err(StepError::StatsContext)
+    );
+    assert_eq!(
+        StatsScope::new(&["data = [1, 2]", "weights = [1, 1]", "weights = [2, 1]"])
+            .check("weighted mean = 1"),
+        Err(StepError::StatsContext)
+    );
+    // An unreadable or empty list is grey, never a guessed value.
+    assert_eq!(
+        StatsScope::new(&["data = [1, x]"]).check("population variance = 0"),
+        Err(StepError::StatsContext)
+    );
+    assert_eq!(
+        StatsScope::new(&["data = [1, 2]", "weights = [1, y]"]).check("weighted mean = 1"),
+        Err(StepError::StatsContext)
+    );
+    assert_eq!(
+        StatsScope::new(&["data = []"]).check("population variance = 0"),
+        Err(StepError::StatsContext)
+    );
+    // Exact arithmetic that overflows stays grey.
+    assert_eq!(
+        StatsScope::new(&["data = [170141183460469231731687303715884105727, 0, 0]"])
+            .check("population variance = 1"),
+        Err(StepError::Overflow)
+    );
+}
+
+#[test]
+fn stats_variance_lines_route_as_one_self_contained_lane() {
+    for line in [
+        "population variance = 5/4",
+        "sample variance = 5/3",
+        "weighted mean = 7/2",
+        "variance = 5/4",
+    ] {
+        assert!(is_stats_claim(line), "{line}");
+        assert!(is_relation(line), "{line}");
+        assert!(!is_equation(line), "{line}");
+        assert!(!is_identity(line), "{line}");
+    }
+    assert!(is_stats_declaration("weights = [1, 3]"));
+    assert!(is_stats_declaration("weights [1, 3]"));
+    assert!(!is_stats_declaration("weighted mean = 7/2"));
+    // A scoped variance claim without a list is grey, never guessed.
+    assert_eq!(
+        check_step("2x+6=14", "population variance = 5/4"),
+        Step::Unsupported(StepError::StatsContext)
+    );
+    // An inline list is checked on its own.
+    assert_eq!(
+        check_step("2x+6=14", "population variance of [1, 2, 3, 4] = 5/4"),
+        Step::Right
+    );
 }
 
 
