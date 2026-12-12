@@ -6,7 +6,7 @@ use crate::math::{
     is_discrete_set_claim, is_division_claim, is_equation, is_given_claim, is_identity,
     is_integral_claim, is_method_claim, is_multivar_claim, is_two_var_identity, is_vector_claim,
     is_probability_claim, is_radical_claim, is_relation, is_series_claim, is_stats_claim,
-    is_trig_claim,
+    is_trig_claim, is_unit_claim,
     Counterexample, DiscreteCheck, DiscreteScope, GivenScope, ProbabilityCheck,
     ProbabilityScope, Rational, StatsScope, Step, StepError, MAX_LINE_BYTES,
 };
@@ -407,6 +407,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             || is_division_claim(paras[group[0]])
             || is_series_claim(paras[group[0]])
             || is_stats_claim(paras[group[0]])
+            || is_unit_claim(paras[group[0]])
             || is_trig_claim(paras[group[0]])
             || is_bounded_trig_equation(paras[group[0]])
             || is_radical_claim(paras[group[0]])
@@ -723,6 +724,16 @@ mod tests {
         let states = checks("2:3 = 4:6\n4:6 = 6:9");
         assert_eq!(states[0], Some(LineState::Premise));
         assert_eq!(states[1], Some(LineState::Proven));
+    }
+
+    #[test]
+    fn lone_unit_claims_are_checked_on_their_own() {
+        let states = checks("100 cm = 1 m");
+        assert_eq!(states[0], Some(LineState::Unit));
+        let states = checks("100 cm = 2 m");
+        assert!(matches!(states[0], Some(LineState::Wrong { .. })));
+        let states = checks("2 m * 3 m = 6 m^2");
+        assert_eq!(states[0], Some(LineState::Unit));
     }
 
     #[test]

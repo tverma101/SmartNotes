@@ -1,0 +1,361 @@
+# High-school coverage audit (CHK-43)
+
+**Roadmap:** [#2](https://github.com/tverma101/SmartNotes/issues/2) ·
+**Audit issue:** [#203](https://github.com/tverma101/SmartNotes/issues/203)
+
+This page records what the exact checker answers today for ordinary
+high-school steps. Every verdict below comes from a test, not from reading
+the code by hand: `core/tests/high_school_coverage.rs` runs the real
+typed-box entry point (`words::checks`) over each step and asserts the
+verdict class recorded here. The sync test there fails if this page and the
+table drift apart, so update both together.
+
+How to read a row:
+
+- `green` means the checker proved the step right, `red` means it proved it
+  wrong, and `grey` means it could not prove either (premise, unsupported,
+  or unmarked). Grey is the default everywhere in this app.
+- A row with `→` is a two-line derivation: the left side is the premise
+  line in the box and the right side is the judged line.
+- A row with no arrow is a single claim. Self-contained claims (limits,
+  derivatives, trig values, unit conversions, sums) are judged on their own
+  line. A plain equation claim is judged as a step from itself written as
+  the premise, because a lone equation in a typed box is context, not a
+  step. Givens (`given f(x) = ...`), probability models and `data` lists
+  ride in the same box, as they do for a student.
+- Wrong steps are planted wrong on purpose: a sign slip, a dropped
+  exclusion, an off-by-one, a flipped inequality. A correct step coming out
+  red, or a wrong step coming out green, would be a bug. None was found
+  among the wrong steps; the correct-but-partial reds are called out under
+  [Notable findings](#notable-findings).
+
+## Notable findings
+
+- **No false greens.** Every planted wrong step above is red or grey today,
+  never green.
+- **Correct-but-partial solutions are red.** A step that is one true root
+  of a quadratic, the positive root in a Pythagoras step, or one solution
+  of a bounded trig equation is marked red because the checker compares
+  full solution sets and the set changed. The owner has decided that a
+  nonempty proper subset of true solutions should be grey (incomplete), not
+  red. That change is
+  [#210](https://github.com/tverma101/SmartNotes/issues/210).
+- **One typed-box bug fixed in the audit PR.** A lone unit claim such as
+  `100 cm = 1 m` was proven by the derivation checker but never shown in a
+  typed box on its own line. `words::checks` now routes lone unit claims
+  like every other self-contained claim, with a regression test.
+
+## Arithmetic and fractions
+
+**Summary:** covered. **Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| 2/3 + 1/6 = 5/6 | green |
+| 2/3 + 1/6 = 5/6 → 2/3 + 1/6 = 3/9 | red |
+| 12/18 = 2/3 | green |
+| 12/18 = 2/3 → 12/18 = 1/3 | red |
+| 0.25 + 0.5 = 0.75 | green |
+| 50% = 1/2 | green |
+| 50% = 1/2 → 50% = 1/5 | red |
+
+## Linear equations
+
+**Summary:** covered. **Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| 2x + 6 = 14 → 2x = 8 | green |
+| 2x + 6 = 14 → 2x = 20 | red |
+| 2x + 6 = 14 → x = 4 | green |
+| 2x + 6 = 14 → x = 5 | red |
+
+## Quadratic equations
+
+**Summary:** covered, with the partial-solution caveat below. **Next step:**
+[#210](https://github.com/tverma101/SmartNotes/issues/210) for the
+single-root row.
+
+| Step | Verdict today |
+| --- | --- |
+| x^2 - 5x + 6 = 0 → (x-2)(x-3) = 0 | green |
+| x^2 - 5x + 6 = 0 → (x+2)(x+3) = 0 | red |
+| (x+2)(x+3) → x^2 + 5x + 6 | green |
+| (x+2)(x+3) → x^2 + 5x - 6 | red |
+| x^2 - 5x + 6 = 0 → x = 2 or x = 3 | green |
+| x^2 - 5x + 6 = 0 → x = 2 | red |
+| x^2 - 2 = 0 → x = sqrt(2) or x = -sqrt(2) | green |
+
+## Systems of equations
+
+**Summary:** partly covered. The supported typed shape is one line joining
+the equations with `and`. **Next step:**
+[#211](https://github.com/tverma101/SmartNotes/issues/211).
+
+| Step | Verdict today |
+| --- | --- |
+| x + y = 5 and x - y = 1 → 2x = 6 and x - y = 1 | green |
+| x + y = 5 and x - y = 1 → x = 3 and y = 2 | green |
+| x + y = 5 and x - y = 1 → x = 4 and y = 2 | red |
+| x + y = 5, then x - y = 1, then x = 3 (three separate lines) | grey |
+
+## Inequalities
+
+**Summary:** covered, including the sign flip when multiplying by a
+negative and compound inequalities. **Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| 2x < 8 → x < 4 | green |
+| -2x > 6 → x < -3 | green |
+| -2x > 6 → x > -3 | red |
+| 1 < x + 2 < 4 → -1 < x < 2 | green |
+| 1 < x + 2 < 4 → -1 < x < 6 | red |
+| \|x\| < 3 → -3 < x < 3 | green |
+
+## Polynomials and rational expressions
+
+**Summary:** covered. An identity rewrite that drops a written exclusion
+is red on purpose: `(x^2-1)/(x-1)` rewritten as `x+1` changes the domain
+at `x = 1`. **Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| (x+1)^2 → x^2 + 2x + 1 | green |
+| (x+1)^2 → x^2 + 1 | red |
+| x^2 - 9 → (x-3)(x+3) | green |
+| (x^2-1)/(x-1) → x+1 | red |
+| (x^2-1)/(x-1) = x+1 | green |
+| (x^2-1)/(x-1) = x+1 → (x^2-1)/(x-1) = x+2 | red |
+
+## Radicals and surds
+
+**Summary:** partly covered. Correct simplifications and surd arithmetic
+are green and the common wrong surd sum is red, but a wrong radical
+simplification (`sqrt(50) = 2sqrt(5)`) is only grey, and `sqrt(x^2) = x`
+is grey because it needs the `x >= 0` side condition. **Next step:**
+[#208](https://github.com/tverma101/SmartNotes/issues/208).
+
+| Step | Verdict today |
+| --- | --- |
+| sqrt(50) = 5sqrt(2) | green |
+| sqrt(50) = 5sqrt(2) → sqrt(50) = 2sqrt(5) | grey |
+| 2sqrt(3) + 3sqrt(3) = 5sqrt(3) | green |
+| 2sqrt(3) + 3sqrt(3) = 5sqrt(3) → 2sqrt(3) + 3sqrt(3) = 5sqrt(9) | red |
+| sqrt(2)*sqrt(8) = 4 | green |
+| sqrt(x) = 3 → x = 9 | green |
+| sqrt(x^2) = x | grey |
+
+## Exponents and logarithms
+
+**Summary:** partly covered. Exponent equations and log-base equations are
+green/red as expected, but fractional-power values and constant-logarithm
+claims stay grey. **Next step:**
+[#208](https://github.com/tverma101/SmartNotes/issues/208).
+
+| Step | Verdict today |
+| --- | --- |
+| 2^3 * 2^4 = 2^7 | green |
+| 2^3 * 2^4 = 2^7 → 2^3 * 2^4 = 2^12 | red |
+| 10^(-2) = 1/100 | green |
+| 8^(1/3) = 2 | grey |
+| 2^x = 16 → x = 4 | green |
+| 2^x = 16 → x = 8 | red |
+| log_2(x) = 3 → x = 8 | green |
+| log_10(x) = 2 → x = 100 | green |
+| ln(2) + ln(3) = ln(6) | grey |
+
+## Functions, composition and inverses
+
+**Summary:** partly covered. Point values, composition and numeric
+inverse values through a written branch are covered. Symbolic arithmetic
+of two given functions and solving for the inverse function itself stay
+grey. **Next step:**
+[#209](https://github.com/tverma101/SmartNotes/issues/209).
+
+| Step | Verdict today |
+| --- | --- |
+| given f(x) = x^2 + 1, then f(2) = 5 | green |
+| given f(x) = x^2 + 1, then f(2) = 6 | red |
+| given f(x) = x + 1 and g(x) = x^2, then f(g(x)) = x^2 + 1 | green |
+| given f(x) = x + 1 and g(x) = x^2, then f(g(x)) = 2x^2 | red |
+| given f(x) = 2x + 1 with x >= 0, then f^-1(9) = 4 | green |
+| given f(x) = 2x + 1 with x >= 0, then f^-1(9) = 5 | red |
+| given f(x) = x^2 and g(x) = 2x, then f(x) + g(x) = x^2 + 2x | grey |
+| given f(x) = 2x + 1 with x >= 0, then f^-1(x) = (x-1)/2 | grey |
+
+## Sequences and series
+
+**Summary:** partly covered. Finite sums, symbolic closed forms,
+geometric series sums and sequence limits are covered. Nth-term claims in
+student notation (`a_n = ...`) stay grey. **Next step:**
+[#207](https://github.com/tverma101/SmartNotes/issues/207).
+
+| Step | Verdict today |
+| --- | --- |
+| sum_{n=1}^100 n = 5050 | green |
+| sum_{n=1}^100 n = 5000 | red |
+| sum_{k=1}^n k = n(n+1)/2 | green |
+| sum_{k=1}^n k = n(n-1)/2 | red |
+| sum_{n=0}^inf (1/2)^n = 2 | green |
+| sum_{n=0}^inf (1/2)^n = 3 | red |
+| sequence 1/n converges to 0 | green |
+| 2, 5, 8, 11, then a_n = 3n - 1 | grey |
+| 3, 6, 12, 24, then a_n = 3*2^(n-1) | grey |
+
+## Trigonometry
+
+**Summary:** partly covered. Special-angle values (radians and degrees),
+bounded equations with complete solution sets, and two-angle sum and
+difference identities written as one line
+([#148](https://github.com/tverma101/SmartNotes/issues/148)) are covered.
+Writing only an expansion under a bare `sin(x+y)` is not an identity claim
+and stays grey. The incomplete-solution row is the partial-set caveat in
+[Notable findings](#notable-findings). **Next step:**
+[#210](https://github.com/tverma101/SmartNotes/issues/210) for partial sets,
+[#224](https://github.com/tverma101/SmartNotes/issues/224) for domain-only
+rewrites such as the tangent-atom sum formula.
+
+| Step | Verdict today |
+| --- | --- |
+| sin(pi/6) = 1/2 | green |
+| sin(pi/6) = 1/3 | red |
+| sin(30°) = 1/2 | green |
+| sin(30°) = 1/3 | red |
+| sin(x)^2 + cos(x)^2 = 1 | green |
+| sin(x + y) = sin(x)cos(y) + cos(x)sin(y) | green |
+| sin(x - y) = sin(x)cos(y) + cos(x)sin(y) | red |
+| cos(x + y) = cos(x)cos(y) - sin(x)sin(y) | green |
+| sin(x+y) → sin(x)cos(y) + cos(x)sin(y) | grey |
+| sin(x+y) → sin(x)cos(y) - cos(x)sin(y) | grey |
+| sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 or x = 5pi/6 | green |
+| sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 | red |
+| sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 or x = pi/2 | red |
+
+## Coordinate geometry
+
+**Summary:** partly covered. Numeric distance and slope substitutions and
+line equations through a point are covered. The generic formulas, a
+midpoint written as a point pair, and circle equations stay grey.
+**Next step:**
+[#204](https://github.com/tverma101/SmartNotes/issues/204).
+
+| Step | Verdict today |
+| --- | --- |
+| sqrt((4-1)^2 + (6-2)^2) = 5 | green |
+| sqrt((x2-x1)^2 + (y2-y1)^2) | grey |
+| ((1+5)/2, (2+6)/2) = (3, 4) | grey |
+| (6-2)/(4-1) = 4/3 | green |
+| (y2-y1)/(x2-x1) | grey |
+| y - 2 = 3(x - 1) → y = 3x - 1 | green |
+| y - 2 = 3(x - 1) → y = 3x + 1 | red |
+| (x-1)^2 + (y-2)^2 = 9 | grey |
+
+## Right triangles and Pythagoras
+
+**Summary:** partly covered. The unknown must be written as `x`: with `a`
+the same work is grey. The positive-root-alone row is the partial-set
+caveat in [Notable findings](#notable-findings). **Next step:**
+[#210](https://github.com/tverma101/SmartNotes/issues/210).
+
+| Step | Verdict today |
+| --- | --- |
+| 3^2 + 4^2 = 5^2 | green |
+| x^2 + 3^2 = 5^2 → x = 4 or x = -4 | green |
+| x^2 + 3^2 = 5^2 → x = 4 | red |
+| x^2 + 3^2 = 5^2 → x = 6 or x = -6 | red |
+| a^2 + 3^2 = 5^2 → a = 4 | grey |
+
+## Area, perimeter and volume
+
+**Summary:** partly covered. Unit arithmetic is covered (including a lone
+unit claim, fixed in the audit PR). Claims whose value is a multiple of
+`pi`, and generic formula claims with a named radius, stay grey because
+constant `pi` arithmetic has no lane yet. **Next step:**
+[#208](https://github.com/tverma101/SmartNotes/issues/208).
+
+| Step | Verdict today |
+| --- | --- |
+| 3 m * 4 m = 12 m^2 | green |
+| 3 m * 4 m = 13 m^2 | red |
+| pi*3^2 = 9pi | grey |
+| pi*2^2*5 = 20pi | grey |
+| A = pi*r^2 | grey |
+| 2*3 + 2*4 = 14 | green |
+
+## Complex numbers
+
+**Summary:** grey. There is no complex lane today, so correct and wrong
+claims alike get no verdict. **Next step:**
+[#205](https://github.com/tverma101/SmartNotes/issues/205).
+
+| Step | Verdict today |
+| --- | --- |
+| (1+2i) + (3+4i) = 4+6i | grey |
+| (1+2i) + (3+4i) = 4+6i → (1+2i) + (3+4i) = 4+5i | grey |
+| (1+i)(1-i) = 2 | grey |
+| i^2 = -1 | grey |
+| (1+2i)(1-2i) = 5 | grey |
+
+## Vectors and matrices
+
+**Summary:** partly covered. Bracket vectors (add, dot, scalar multiple)
+are covered. Matrices written as nested brackets stay grey, correct or
+wrong. **Next step:**
+[#206](https://github.com/tverma101/SmartNotes/issues/206).
+
+| Step | Verdict today |
+| --- | --- |
+| [1, 2] + [3, 4] = [4, 6] | green |
+| [1, 2] + [3, 4] = [4, 6] → [1, 2] + [3, 4] = [5, 6] | red |
+| [1, 2] . [3, 4] = 11 | green |
+| 2*[1, 2] = [2, 4] | green |
+| [[1,2],[3,4]] + [[1,1],[1,1]] = [[2,3],[4,5]] | grey |
+| [[1,2],[3,4]] + [[1,1],[1,1]] = [[2,3],[4,5]] → [[1,2],[3,4]] + [[1,1],[1,1]] = [[3,3],[4,5]] | grey |
+
+## Probability and statistics
+
+**Summary:** covered for explicitly stated Bernoulli and binomial models
+and for descriptive statistics over a written list. A bare `variance`
+claim stays grey on purpose because it does not say whether the divisor
+is `n` or `n - 1`; write `population variance` or `sample variance`.
+**Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| X ~ Binomial(10, 1/2), then E[X] = 5 | green |
+| X ~ Binomial(10, 1/2), then E[X] = 6 | red |
+| X ~ Binomial(10, 1/2), then P(X = 0) = 1/1024 | green |
+| X ~ Binomial(10, 1/2), then P(X <= 0) = 1/1024 | green |
+| X ~ Bernoulli(1/4), then E[X] = 1/4 | green |
+| mean of [1, 2, 3] = 2 | green |
+| mean of [1, 2, 3] = 3 | red |
+| data = [2, 3, 3, 7, 10], then median = 3 | green |
+| data = [1, 2, 3], then population variance = 2/3 | green |
+| data = [1, 2, 3], then population variance = 1 | red |
+| data = [1, 2, 3], then variance = 2/3 | grey |
+
+## Introductory calculus
+
+**Summary:** covered for the written claim shapes the lanes document:
+limits, first derivatives (polynomial, trigonometric chain rule, `ln`),
+antiderivatives, definite integrals and tangent lines. **Next step:**
+none.
+
+| Step | Verdict today |
+| --- | --- |
+| lim_{x->2} (x+1) = 3 | green |
+| lim_{x->2} (x+1) = 4 | red |
+| lim_{x->0} sin(x)/x = 1 | green |
+| d/dx (x^2+1) = 2x | green |
+| d/dx (x^2) = 3x | red |
+| d/dx (sin(2x)) = 2cos(2x) | green |
+| d/dx (sin(2x)) = cos(2x) | red |
+| d/dx (ln(x)) = 1/x | green |
+| d/dx (ln(x)) = 1/x^2 | red |
+| int x^2 dx = x^3/3 | green |
+| int x^2 dx = x^3/2 | red |
+| int_0^1 x dx = 1/2 | green |
+| int_0^1 x dx = 1 | red |
+| tangent of x^2 at x = 2 is y = 4x - 4 | green |
+| tangent of x^2 at x = 2 is y = 2x - 4 | red |
