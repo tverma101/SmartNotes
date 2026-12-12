@@ -6,7 +6,7 @@ fn algebraic_witness(step: &Step) -> Option<(String, bool)> {
     match step {
         Step::Wrong { counterexample } => match counterexample.algebraic()? {
             AlgebraicEvidence::Point { at, missing } => Some((at.text(), *missing)),
-            AlgebraicEvidence::Values { .. } => None,
+            AlgebraicEvidence::Values { .. } | AlgebraicEvidence::ConstantValues { .. } => None,
         },
         _ => None,
     }
@@ -543,6 +543,192 @@ fn constant_radical_claims_are_self_contained() {
     assert!(!is_radical_claim("2 + 2 = 4"));
     // A written union is outside the slice and keeps its grey.
     assert!(!is_radical_claim("sqrt(2) = 1.414 or sqrt(2) = 1.42"));
+}
+
+/// The two exact sides a false exact-constant claim names, in canonical
+/// text (`9pi`, `ln(6)`), never as decimals.
+fn constant_values(step: &Step) -> Option<(String, String)> {
+    match step {
+        Step::Wrong { counterexample } => match counterexample.algebraic()? {
+            AlgebraicEvidence::ConstantValues { left, right } => {
+                Some((left.clone(), right.clone()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[test]
+fn exact_constant_claims_are_self_contained() {
+    assert!(is_constant_claim("8^(1/3) = 2"));
+    assert!(is_constant_claim("ln(2) + ln(3) = ln(6)"));
+    assert!(is_constant_claim("log_10(100) = 2"));
+    assert!(is_constant_claim("pi*3^2 = 9pi"));
+    assert!(is_constant_claim("sqrt(2) = 1.414"));
+    // A variable keeps the line with the equation lane.
+    assert!(!is_constant_claim("sqrt(x^2) = x"));
+    assert!(!is_constant_claim("log_10(x) = 2"));
+    assert!(!is_constant_claim("x = 2"));
+    // A trig value stays with the trig lane.
+    assert!(!is_constant_claim("sin(pi/6) = 1/2"));
+    // Plain arithmetic stays with the numeric lane.
+    assert!(!is_constant_claim("2 + 2 = 4"));
+    // A chain is outside the one-relation slice.
+    assert!(!is_constant_claim("ln(2) = ln(2) = ln(2)"));
+}
+
+#[test]
+fn fractional_powers_land_on_exact_rationals() {
+    for line in [
+        "8^(1/3) = 2",
+        "16^(1/4) = 2",
+        "27^(2/3) = 9",
+        "8^(-1/3) = 1/2",
+        "32^(1/5) = 2",
+        "(8)^(1/3) = 2",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    // A wrong twin is red with both exact values, never a decimal.
+    let Step::Wrong { counterexample } = check_step("8^(1/3) = 3", "8^(1/3) = 3") else {
+        panic!("8^(1/3) = 3 must be red");
+    };
+    assert_eq!(
+        counterexample.number_pair(),
+        Some((Rational::from_int(2), Rational::from_int(3)))
+    );
+    // An irrational constant power and a variable base keep their refusal.
+    assert_eq!(parse("2^(1/3)"), Err(ParseError::NonIntegerPower));
+    assert_eq!(parse("x^(1/3)"), Err(ParseError::NonIntegerPower));
+}
+
+#[test]
+fn radical_equality_across_radicands_is_exact() {
+    // Each side is one exact value and the square-free radicands differ,
+    // so the values are provably different: red with both exact values.
+    for step in [
+        check_step("sqrt(50) = 2sqrt(5)", "sqrt(50) = 2sqrt(5)"),
+        check_step("sqrt(50) = 5sqrt(2)", "sqrt(50) = 2sqrt(5)"),
+    ] {
+        let values = match &step {
+            Step::Wrong { counterexample } => match counterexample.algebraic() {
+                Some(AlgebraicEvidence::Values { left, right }) => {
+                    Some((left.text(), right.text()))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        assert_eq!(values, Some(("5√2".to_string(), "2√5".to_string())));
+    }
+    // Not-equal across radicands is the same exact decision, negated.
+    assert_eq!(check_step("sqrt(2) != sqrt(3)", "sqrt(2) != sqrt(3)"), Step::Right);
+    assert!(matches!(
+        check_step("sqrt(2) != sqrt(2)", "sqrt(2) != sqrt(2)"),
+        Step::Wrong { .. }
+    ));
+    // An ordering between different radicands is still outside the slice.
+    assert!(matches!(
+        check_step("sqrt(2) < sqrt(3)", "sqrt(2) < sqrt(3)"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn constant_logarithms_fold_exactly() {
+    for line in [
+        "ln(2) + ln(3) = ln(6)",
+        "2ln(2) + ln(3) = ln(12)",
+        "ln(2) - ln(3) = ln(2/3)",
+        "ln(4) = 2ln(2)",
+        "ln(8) = 3ln(2)",
+        "ln(1) = 0",
+        "log_10(100) = 2",
+        "log_2(8) = 3",
+        "ln(6) != ln(5)",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    // Wrong twins are red with both exact sides in folded form.
+    assert_eq!(
+        constant_values(&check_step("ln(2) + ln(3) = ln(5)", "ln(2) + ln(3) = ln(5)")),
+        Some(("ln(6)".to_string(), "ln(5)".to_string()))
+    );
+    assert_eq!(
+        constant_values(&check_step("ln(2) = 1", "ln(2) = 1")),
+        Some(("ln(2)".to_string(), "1".to_string()))
+    );
+    let Step::Wrong { counterexample } = check_step("log_10(100) = 3", "log_10(100) = 3")
+    else {
+        panic!("log_10(100) = 3 must be red");
+    };
+    assert_eq!(
+        counterexample.number_pair(),
+        Some((Rational::from_int(2), Rational::from_int(3)))
+    );
+    // A decimal stand-in for a logarithm is refuted exactly, never met.
+    assert_eq!(
+        constant_values(&check_step("ln(2) = 0.693", "ln(2) = 0.693")),
+        Some(("ln(2)".to_string(), "693/1000".to_string()))
+    );
+    // A product of logarithms and an ordering of logarithms stay grey.
+    for line in ["ln(2)*ln(3) = ln(6)", "ln(2) < ln(3)"] {
+        match check_step(line, line) {
+            Step::Unsupported(StepError::UnsupportedConstant) => {}
+            other => panic!("{line} must stay grey by name, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn pi_polynomial_claims_compare_coefficients_exactly() {
+    for line in [
+        "pi*3^2 = 9pi",
+        "pi*2^2*5 = 20pi",
+        "2pi + pi = 3pi",
+        "pi^2 = pi*pi",
+        "(pi+1)^2 = pi^2 + 2pi + 1",
+        "pi != 9pi",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    // A differing coefficient is red with both exact forms; `pi` itself is
+    // never replaced by a decimal.
+    assert_eq!(
+        constant_values(&check_step("pi*3^2 = 8pi", "pi*3^2 = 8pi")),
+        Some(("9pi".to_string(), "8pi".to_string()))
+    );
+    assert_eq!(
+        constant_values(&check_step("pi*2^2*5 = 21pi", "pi*2^2*5 = 21pi")),
+        Some(("20pi".to_string(), "21pi".to_string()))
+    );
+    assert_eq!(
+        constant_values(&check_step("pi != pi", "pi != pi")),
+        Some(("pi".to_string(), "pi".to_string()))
+    );
+    // Ordering against a decimal-free bound still needs a bound on `pi`;
+    // this slice proves none, so the claim stays grey by name.
+    assert_eq!(
+        check_step("pi > 3", "pi > 3"),
+        Step::Unsupported(StepError::UnsupportedConstant)
+    );
+    // `e` has no exact decimal stand-in either.
+    assert_eq!(
+        check_step("e = 2.718", "e = 2.718"),
+        Step::Unsupported(StepError::UnsupportedConstant)
+    );
+}
+
+#[test]
+fn sqrt_of_a_square_stays_grey_without_its_domain() {
+    // `sqrt(x^2) = x` holds only for `x >= 0`. No lane here can state that
+    // side condition, so the claim is neither proven right nor wrong as
+    // written: it stays grey, never green unconditionally.
+    assert!(matches!(
+        check_step("sqrt(x^2) = x", "sqrt(x^2) = x"),
+        Step::Unsupported(_)
+    ));
 }
 
 #[test]

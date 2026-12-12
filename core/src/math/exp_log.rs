@@ -1202,6 +1202,74 @@ fn linear_scalar(expr: &Expr) -> Option<(LogScalar, LogScalar)> {
     }
 }
 
+/// Rewrites a logarithm of a closed rational argument to that argument as
+/// a number, so `linear_scalar` can read it: `ln(2^2)` becomes `ln(4)`, and
+/// `ln(1)` becomes the number `0`, which `linear_scalar` refuses on its own.
+/// An undefined argument (a nonpositive value, or one still holding `x`)
+/// refuses the whole side.
+fn constant_log_expr(expr: &Expr) -> Option<Expr> {
+    match expr {
+        Expr::Log { base, arg } => {
+            let value = arg.constant()?;
+            if value.numer() <= 0 {
+                return None;
+            }
+            if matches!(base.as_ref(), Expr::E) && value == Rational::ONE {
+                return Some(Expr::Number(Rational::ZERO));
+            }
+            Some(Expr::Log {
+                base: base.clone(),
+                arg: Box::new(Expr::Number(value)),
+            })
+        }
+        Expr::Neg(inner) => Some(Expr::Neg(Box::new(constant_log_expr(inner)?))),
+        Expr::Add(a, b) => Some(Expr::Add(
+            Box::new(constant_log_expr(a)?),
+            Box::new(constant_log_expr(b)?),
+        )),
+        Expr::Sub(a, b) => Some(Expr::Sub(
+            Box::new(constant_log_expr(a)?),
+            Box::new(constant_log_expr(b)?),
+        )),
+        Expr::Mul(a, b) => Some(Expr::Mul(
+            Box::new(constant_log_expr(a)?),
+            Box::new(constant_log_expr(b)?),
+        )),
+        Expr::Div(a, b) => Some(Expr::Div(
+            Box::new(constant_log_expr(a)?),
+            Box::new(constant_log_expr(b)?),
+        )),
+        Expr::Pow(base, by) => Some(Expr::Pow(Box::new(constant_log_expr(base)?), *by)),
+        other => Some(other.clone()),
+    }
+}
+
+/// The exact constant-logarithm value of one side with no variable: a
+/// rational plus a folded linear sum of constant logarithms, read through
+/// the same `linear_scalar` folding the derivative lane uses, so `ln(2)` +
+/// `ln(3)` and `ln(6)` share one normal form. None outside that slice
+/// (a product of logarithms, `sqrt`, `pi`, an undefined argument, ...).
+fn constant_log_value(expr: &Expr) -> Option<LogScalar> {
+    let expr = constant_log_expr(expr)?;
+    let (slope, constant) = linear_scalar(&expr)?;
+    if !slope.is_zero() {
+        return None;
+    }
+    Some(constant)
+}
+
+/// Whether two constant sides have the same exact rational-and-logarithm
+/// value, or None when either side is outside the folded slice.
+pub(super) fn constant_log_equal(left: &Expr, right: &Expr) -> Option<bool> {
+    Some(constant_log_value(left)? == constant_log_value(right)?)
+}
+
+/// The canonical exact text of one constant side, such as `ln(6)`, or None
+/// outside the folded slice.
+pub(super) fn constant_log_text(expr: &Expr) -> Option<String> {
+    constant_log_value(expr).map(|value| value.text())
+}
+
 fn exp_from_expression(base: &Expr, exponent: &Expr) -> Result<Symbolic, StepError> {
     let (slope, constant) = match base {
         Expr::E => linear_scalar(exponent).ok_or(StepError::UnsupportedDerivative)?,

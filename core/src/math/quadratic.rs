@@ -304,6 +304,12 @@ pub(super) fn from_expr(expr: &Expr) -> Option<Surd> {
             from_expr(base)?.pow(*by)
         }
         Expr::Sqrt(inner) => Surd::sqrt(inner.constant()?),
+        // A written power of constants whose exact value is rational, as in
+        // `8^(1/3)` when it reaches here unfolded.
+        Expr::Exp(base, exponent) => {
+            let value = rational_power(base.constant()?, exponent.constant()?)?;
+            Some(Surd::of_rational(value))
+        }
         _ => None,
     }
 }
@@ -939,6 +945,21 @@ fn mentions_radical(line: &str) -> bool {
     line.contains("sqrt") || line.contains('√') || line.contains("^(1/2)")
 }
 
+/// Whether two exact values are the same number, even when their forms
+/// cannot be ordered against each other. A value with a nonzero radical
+/// coefficient is irrational, and distinct square-free radicands above one
+/// are independent over the rationals, so equality needs the same radicand
+/// and the same coefficients; two rationals compare by value alone.
+fn same_value(left: Surd, right: Surd) -> bool {
+    if left.b.is_zero() && right.b.is_zero() {
+        return left.a == right.a;
+    }
+    if left.b.is_zero() || right.b.is_zero() {
+        return false;
+    }
+    left.d == right.d && left.a == right.a && left.b == right.b
+}
+
 /// One exact constant claim, judged on its own exact values. None when either
 /// side is not one exact value or both are already rational.
 fn constant_claim(line: &str) -> Option<Step> {
@@ -957,14 +978,25 @@ fn constant_claim(line: &str) -> Option<Step> {
     if left.is_rational() && right.is_rational() && !mentions_radical(line) {
         return None;
     }
-    let order = left.compare(right)?;
+    // Equality is decidable even when the two forms cannot be ordered, as
+    // in `sqrt(50) = 2sqrt(5)`; an ordering between different radicands is
+    // not, and stays grey.
     let holds = match ops[0].2 {
-        Op::Eq => order == Ordering::Equal,
-        Op::Lt => order == Ordering::Less,
-        Op::Le => order != Ordering::Greater,
-        Op::Gt => order == Ordering::Greater,
-        Op::Ge => order != Ordering::Less,
-        Op::Ne => return None,
+        Op::Eq => match left.compare(right) {
+            Some(order) => order == Ordering::Equal,
+            None => same_value(left, right),
+        },
+        Op::Ne => !same_value(left, right),
+        op => {
+            let order = left.compare(right)?;
+            match op {
+                Op::Lt => order == Ordering::Less,
+                Op::Le => order != Ordering::Greater,
+                Op::Gt => order == Ordering::Greater,
+                Op::Ge => order != Ordering::Less,
+                Op::Eq | Op::Ne => unreachable!("handled above"),
+            }
+        }
     };
     Some(if holds {
         Step::Right

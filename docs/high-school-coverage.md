@@ -137,15 +137,15 @@ at `x = 1`. **Next step:** none.
 ## Radicals and surds
 
 **Summary:** partly covered. Correct simplifications and surd arithmetic
-are green and the common wrong surd sum is red, but a wrong radical
-simplification (`sqrt(50) = 2sqrt(5)`) is only grey, and `sqrt(x^2) = x`
-is grey because it needs the `x >= 0` side condition. **Next step:**
-[#208](https://github.com/tverma101/SmartNotes/issues/208).
+are green, the common wrong surd sum is red, and a wrong radical
+simplification (`sqrt(50) = 2sqrt(5)`) is red with both exact values.
+`sqrt(x^2) = x` stays grey by name because it needs the `x >= 0` side
+condition, which no lane here can state.
 
 | Step | Verdict today |
 | --- | --- |
 | sqrt(50) = 5sqrt(2) | green |
-| sqrt(50) = 5sqrt(2) → sqrt(50) = 2sqrt(5) | grey |
+| sqrt(50) = 5sqrt(2) → sqrt(50) = 2sqrt(5) | red |
 | 2sqrt(3) + 3sqrt(3) = 5sqrt(3) | green |
 | 2sqrt(3) + 3sqrt(3) = 5sqrt(3) → 2sqrt(3) + 3sqrt(3) = 5sqrt(9) | red |
 | sqrt(2)*sqrt(8) = 4 | green |
@@ -155,21 +155,25 @@ is grey because it needs the `x >= 0` side condition. **Next step:**
 ## Exponents and logarithms
 
 **Summary:** partly covered. Exponent equations and log-base equations are
-green/red as expected, but fractional-power values and constant-logarithm
-claims stay grey. **Next step:**
-[#208](https://github.com/tverma101/SmartNotes/issues/208).
+green/red as expected, and fractional-power values and constant-logarithm
+claims are now judged on their exact values: `8^(1/3) = 2` and
+`ln(2) + ln(3) = ln(6)` are green, with their wrong twins red.
 
 | Step | Verdict today |
 | --- | --- |
 | 2^3 * 2^4 = 2^7 | green |
 | 2^3 * 2^4 = 2^7 → 2^3 * 2^4 = 2^12 | red |
 | 10^(-2) = 1/100 | green |
-| 8^(1/3) = 2 | grey |
+| 8^(1/3) = 2 | green |
+| 8^(1/3) = 3 | red |
 | 2^x = 16 → x = 4 | green |
 | 2^x = 16 → x = 8 | red |
 | log_2(x) = 3 → x = 8 | green |
 | log_10(x) = 2 → x = 100 | green |
-| ln(2) + ln(3) = ln(6) | grey |
+| log_10(100) = 2 | green |
+| log_10(100) = 3 | red |
+| ln(2) + ln(3) = ln(6) | green |
+| ln(2) + ln(3) = ln(5) | red |
 
 ## Functions, composition and inverses
 
@@ -275,17 +279,19 @@ caveat in [Notable findings](#notable-findings). **Next step:**
 ## Area, perimeter and volume
 
 **Summary:** partly covered. Unit arithmetic is covered (including a lone
-unit claim, fixed in the audit PR). Claims whose value is a multiple of
-`pi`, and generic formula claims with a named radius, stay grey because
-constant `pi` arithmetic has no lane yet. **Next step:**
-[#208](https://github.com/tverma101/SmartNotes/issues/208).
+unit claim, fixed in the audit PR). Claims whose value is a polynomial in
+`pi` with exact rational coefficients are green or red by their
+coefficients, with `pi` never replaced by a decimal; generic formula
+claims with a named radius stay grey.
 
 | Step | Verdict today |
 | --- | --- |
 | 3 m * 4 m = 12 m^2 | green |
 | 3 m * 4 m = 13 m^2 | red |
-| pi*3^2 = 9pi | grey |
-| pi*2^2*5 = 20pi | grey |
+| pi*3^2 = 9pi | green |
+| pi*3^2 = 8pi | red |
+| pi*2^2*5 = 20pi | green |
+| pi*2^2*5 = 21pi | red |
 | A = pi*r^2 | grey |
 | 2*3 + 2*4 = 14 | green |
 

@@ -52,6 +52,10 @@ pub(super) struct LimitEvidence {
 pub enum AlgebraicEvidence {
     /// The two exact sides of a false constant claim.
     Values { left: Surd, right: Surd },
+    /// The two exact sides of a false constant claim in canonical exact
+    /// text, such as `9pi` or `ln(6)`: values with no surd form, kept exact
+    /// and never replaced by a decimal.
+    ConstantValues { left: String, right: String },
     /// One exact point where the two solution sets differ, and whether the
     /// proven line has it while the written one does not.
     Point { at: Surd, missing: bool },
@@ -1285,6 +1289,10 @@ pub enum StepError {
     /// A written radical claim is outside the exact quadratic slice, so it
     /// must not fall through to a lane that compares solution sets.
     UnsupportedRadical,
+    /// An exact constant claim (pi, a constant logarithm, a fractional
+    /// power) is outside the bounded slice, so it must not fall through to
+    /// a lane that compares solution sets.
+    UnsupportedConstant,
     /// A quotient-and-remainder claim is incomplete or malformed.
     DivisionForm,
     /// A long-division scaffold record is incomplete: skipped or

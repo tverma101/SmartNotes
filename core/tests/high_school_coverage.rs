@@ -282,7 +282,7 @@ fn cases() -> Vec<Case> {
             "Radicals and surds",
             "sqrt(50) = 5sqrt(2)",
             "sqrt(50) = 2sqrt(5)",
-            Grey,
+            Red,
         ),
         twice(
             "Radicals and surds",
@@ -307,7 +307,8 @@ fn cases() -> Vec<Case> {
             Red,
         ),
         twice("Exponents and logarithms", "10^(-2) = 1/100", Green),
-        twice("Exponents and logarithms", "8^(1/3) = 2", Grey),
+        twice("Exponents and logarithms", "8^(1/3) = 2", Green),
+        twice("Exponents and logarithms", "8^(1/3) = 3", Red),
         two("Exponents and logarithms", "2^x = 16", "x = 4", Green),
         two("Exponents and logarithms", "2^x = 16", "x = 8", Red),
         two("Exponents and logarithms", "log_2(x) = 3", "x = 8", Green),
@@ -317,7 +318,10 @@ fn cases() -> Vec<Case> {
             "x = 100",
             Green,
         ),
-        twice("Exponents and logarithms", "ln(2) + ln(3) = ln(6)", Grey),
+        twice("Exponents and logarithms", "log_10(100) = 2", Green),
+        twice("Exponents and logarithms", "log_10(100) = 3", Red),
+        twice("Exponents and logarithms", "ln(2) + ln(3) = ln(6)", Green),
+        twice("Exponents and logarithms", "ln(2) + ln(3) = ln(5)", Red),
         // Functions, composition and inverses (question-scoped givens).
         at(
             "Functions, composition and inverses",
@@ -493,8 +497,10 @@ fn cases() -> Vec<Case> {
         // Area, perimeter and volume.
         one("Area, perimeter and volume", "3 m * 4 m = 12 m^2", Green),
         one("Area, perimeter and volume", "3 m * 4 m = 13 m^2", Red),
-        twice("Area, perimeter and volume", "pi*3^2 = 9pi", Grey),
-        twice("Area, perimeter and volume", "pi*2^2*5 = 20pi", Grey),
+        twice("Area, perimeter and volume", "pi*3^2 = 9pi", Green),
+        twice("Area, perimeter and volume", "pi*3^2 = 8pi", Red),
+        twice("Area, perimeter and volume", "pi*2^2*5 = 20pi", Green),
+        twice("Area, perimeter and volume", "pi*2^2*5 = 21pi", Red),
         twice("Area, perimeter and volume", "A = pi*r^2", Grey),
         twice("Area, perimeter and volume", "2*3 + 2*4 = 14", Green),
         // Complex numbers: no lane today, correct and wrong alike.

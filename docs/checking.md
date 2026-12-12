@@ -130,7 +130,8 @@ yet. A red handwritten line's tip also names what was read ("read as
 
 Unsupported input includes anything the checker cannot represent exactly:
 multiple variables outside a small linear system, non-integer powers other
-than the parenthesized half powers below, division
+than the parenthesized half powers below and constant fractional powers
+whose exact value is rational, division
 by zero, malformed input, or math outside the current slice.
 It stays grey. The
 app does not substitute a floating-point approximation, a model guess, or a
@@ -872,10 +873,38 @@ arithmetic, never a rounded decimal: `sqrt(2) = 1.414` is red with both exact
 values, and `sqrt(2) < 3/2` is green. A written radical that reduces to a
 rational is still judged exactly, so `sqrt(2)/sqrt(2) = 1`, `sqrt(2)^2 = 2` and
 `sqrt(4) = 2` are green; a claim with no radical at all belongs to the exact
-numeric lane. Two different radicands, such as `sqrt(2) + sqrt(3) = sqrt(5)`,
+numeric lane. Equality between two single-radicand values is decidable even
+when their radicands differ (distinct square-free radicands above one are
+independent over the rationals), so `sqrt(50) = 2sqrt(5)` is red with both
+exact values (`5√2` and `2√5`), and the same decision negated judges
+`sqrt(2) != sqrt(3)`. An ordering between different radicands is not decided
+here. A sum of two different radicands, such as `sqrt(2) + sqrt(3) = sqrt(5)`,
 a radicand above the supported bound, a written union of two constant claims
 and an equality chain of them are outside this slice and stay grey, never
 right. A power of a radical is read up to the eighth power.
+
+An exact constant claim with no variable is a self-contained exercise,
+judged on its own exact values like a radical claim: it neither supplies
+nor breaks algebra context around it. A written fractional power of a
+constant whose exact value is rational folds to that rational at parse
+time, so `8^(1/3) = 2`, `16^(1/4) = 2` and `27^(2/3) = 9` are green and a
+wrong twin such as `8^(1/3) = 3` is red with the exact values `2` and `3`;
+a fractional power whose value is irrational, and any fractional power of
+a variable beyond the half powers, keep their refusal and stay grey.
+Constant logarithms fold through the same exact folding the derivative
+lane uses, so `ln(2) + ln(3) = ln(6)`, `2ln(2) + ln(3) = ln(12)` and
+`ln(4) = 2ln(2)` are green, `ln(2) = 0.693` is red with the exact sides
+`ln(2)` and `693/1000`, and a written-base claim whose value is its exact
+power, such as `log_10(100) = 2`, is compared as that rational. A product
+of logarithms and an ordering between logarithms stay grey. A polynomial
+in `pi` with exact rational coefficients is compared coefficient by
+coefficient, so `pi*3^2 = 9pi` and `pi*2^2*5 = 20pi` are green and a
+differing coefficient is red with both exact forms; `pi` is never replaced
+by a decimal, and an ordering that would need a bound on `pi` stays grey.
+`sqrt(x^2) = x` holds only for `x >= 0`, a side condition no lane here can
+state, so it stays grey by name and is never green unconditionally. Any
+other exact constant claim outside these forms is grey as an unsupported
+constant claim, never compared by solution sets against itself.
 
 A quadratic equation such as `x^2 = 2` or `x^2 - 4x + 1 = 0` is compared with
 a written solution set of exact points: `x = sqrt(2) or x = -sqrt(2)`, in any
@@ -889,7 +918,7 @@ repeated root is one point. A witness is always exact and may be algebraic,
 as in `x = 1 + √2`.
 
 Broader algebraic degrees stay grey: an equation whose numerator has degree
-three or more, a not-equal claim, a line mixing an equation with an inequality,
+three or more, a variable not-equal claim, a line mixing an equation with an inequality,
 and a radicand outside the supported bound are all refused rather than
 approximated. So is a quadratic whose roots the slice cannot write exactly.
 A reversed chain such as `sqrt(2) >= x >= -sqrt(2)`, and a conjunction of two

@@ -9,7 +9,8 @@ use crate::math::{
     application_claim, check_step, derivative_claim, discrete_claim, improper_claim,
     integral_claim, is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution,
     is_derivative, is_discrete_claim, is_discrete_set_claim, is_division_claim, division_claim,
-    is_improper_claim, is_integral_claim, is_method_claim, is_multivar_claim, is_radical_claim,
+    is_constant_claim, is_improper_claim, is_integral_claim, is_method_claim, is_multivar_claim,
+    is_radical_claim,
     is_vector_claim,
     method_claim, multivar_claim, vector_claim, DivisionCheck, MethodCheck,
     is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
@@ -683,10 +684,11 @@ fn check_inner_with_deps(
             states.push(state);
             continue;
         }
-        // A constant radical claim, such as `sqrt(2) = 1.414`, is a
+        // A constant radical or exact constant claim, such as
+        // `sqrt(2) = 1.414`, `ln(2) + ln(3) = ln(6)` or `pi*3^2 = 9pi`, is a
         // self-contained exercise too: it names no variable, so it is judged
         // on its own and neither supplies nor breaks algebra context.
-        if is_radical_claim(line) {
+        if is_radical_claim(line) || is_constant_claim(line) {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match check_step(line, line) {

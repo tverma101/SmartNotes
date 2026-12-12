@@ -8,8 +8,9 @@
 //! `rational_abs`, `quadratic`, `division`, `methods`, `trig`, `trig_solutions`, `trig_two`, `limit`, `derivative`, `exp_log`,
 //! `applications`, `integrals`, `improper`, `series`, `taylor`, `discrete`,
 //! `units`, `probability`, `stats` and `long_division` are the lane rules, `relation`
-//! equation/inequality parsing, `evidence` the
-//! reported reasons, and `check` the lane
+//! equation/inequality parsing, `constants` exact constant claims
+//! (polynomials in `pi`, folded constant logarithms, written fractional
+//! powers), `evidence` the reported reasons, and `check` the lane
 //! classification and dispatch that keeps a line in exactly one lane. Sibling
 //! modules reach each other through this facade; only the public items below
 //! leave `math`.
@@ -19,6 +20,7 @@ use std::cmp::Ordering;
 mod algebra;
 mod applications;
 mod check;
+mod constants;
 mod derivative;
 mod discrete;
 mod division;
@@ -58,8 +60,9 @@ pub(in crate::math) use self::algebra::*;
 pub(in crate::math) use self::derivative::exact_value;
 pub(in crate::math) use self::exact::*;
 pub(in crate::math) use self::exp_log::{
-    exp_log_derivative_claim, exp_written_defined_at, symbolic_as_rational, symbolic_derivative,
-    symbolic_eval_defined, symbolic_form, symbolic_is_zero,
+    constant_log_equal, constant_log_text, exp_log_derivative_claim, exp_written_defined_at,
+    symbolic_as_rational, symbolic_derivative, symbolic_eval_defined, symbolic_form,
+    symbolic_is_zero,
 };
 pub(in crate::math) use self::inequality::*;
 pub(in crate::math) use self::mixed_trig::{
@@ -82,7 +85,7 @@ pub use self::check::{
     check_step, is_bounded_trig_equation, is_bounded_trig_solution, is_equation, is_identity,
     is_relation, is_trig_claim, MAX_LINE_BYTES,
 };
-pub use self::relation::is_radical_claim;
+pub use self::relation::{is_constant_claim, is_radical_claim};
 pub use self::derivative::{derivative_claim, is_derivative};
 pub use self::discrete::{
     discrete_claim, is_discrete_claim, is_discrete_definition, is_discrete_set_claim,
