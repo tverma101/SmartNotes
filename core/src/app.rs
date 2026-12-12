@@ -4290,7 +4290,7 @@ impl App {
                         number(*claimed)
                     ),
                     crate::math::IntegralEvidence::TwoVariableDomain { at_x, at_y } => format!(
-                        "the two sides are not defined at the same points ((x, y) = ({}, {}))",
+                        "the two sides are not defined at the same points (x, y) = ({}, {})",
                         number(*at_x),
                         number(*at_y)
                     ),

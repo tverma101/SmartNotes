@@ -1044,6 +1044,16 @@ fn unsupported_two_variable_identities_stay_grey() {
             "{left} = {right} must stay grey"
         );
     }
+    // A false identity whose difference vanishes at every point of the grid
+    // is never red on appearance: one exact witness is proof, its absence is
+    // not.
+    assert_eq!(
+        check_step(
+            "x*y",
+            "x*y + (x^2)(x^2-1)(x^2-4)(x^2-9)*(y^2)(y^2-1)(y^2-4)(y^2-9)"
+        ),
+        Step::Unsupported(StepError::NoCounterexample)
+    );
     // One side in `x` and `y` and one side in `x` alone is not a rewrite of
     // the same kind, so no mark is shown.
     assert_eq!(

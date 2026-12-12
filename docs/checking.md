@@ -937,10 +937,17 @@ linear-system lane keeps every equation it has today.
 A boxed definition may take two arguments: `given f(x, y) = x^2 + y` is
 context for its own box, and `f(2, 3) = 7` is judged at the exact point.
 A wrong value is red with both exact values. The body must be one rational
-function in `x` and `y` with a written branch and no call to another name,
+function in `x` and `y`, with no written branch and no call to another name,
 so a missing, conflicting, circular or unsupported definition stays grey,
 as does a point where the body is undefined and a claim this slice cannot
 read exactly.
+
+Two forms are safe but conservative here, and stay grey rather than guess: a
+pair of written domains whose denominators differ by more than a nonzero
+constant, even when the two domains are in fact equal, and a false identity
+whose difference is nonzero at no point of the fixed grid. The grid is small
+on purpose: one exact witness is proof, and a missing witness is never
+appearance.
 
 Polynomial division claims are self-contained, so one line states the whole
 result: `quotient of P by D is Q remainder R`, with any exact point where the
