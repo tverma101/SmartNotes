@@ -113,6 +113,22 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
     }
+    // A quotient-and-remainder claim is self-contained: it asserts an identity
+    // and a degree rule, not a step from the previous line.
+    let prev_division = is_division_claim(previous);
+    let cur_division = is_division_claim(current);
+    if prev_division || cur_division {
+        if !cur_division {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match division_claim(current) {
+            Ok(division::DivisionCheck::Right) => Step::Right,
+            Ok(division::DivisionCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::division(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
     // An improper integral is self-contained and is routed before the proper
     // integral lane, whose syntax it shares. A line that mixes it with another
     // lane is refused, so no line is judged twice.

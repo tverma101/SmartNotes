@@ -4207,6 +4207,23 @@ impl App {
                     _ => format!("the limit is {}, not {}", limit(actual), limit(claimed)),
                 };
             }
+            if let Some(evidence) = c.division_evidence() {
+                return match evidence {
+                    crate::math::DivisionEvidence::Point(at) => {
+                        format!("the two sides differ at x = {}", number(*at))
+                    }
+                    crate::math::DivisionEvidence::Degree { remainder, divisor } => format!(
+                        "the remainder has degree {remainder}, not below the divisor's degree {divisor}"
+                    ),
+                    crate::math::DivisionEvidence::Excluded(at) => {
+                        format!("the divisor is zero at x = {}, and the claim does not say so", number(*at))
+                    }
+                    crate::math::DivisionEvidence::NotExcluded(at) => format!(
+                        "the divisor is not zero at x = {}, so that exclusion is not part of the division",
+                        number(*at)
+                    ),
+                };
+            }
             if let Some(evidence) = c.integral_evidence() {
                 return match evidence {
                     crate::math::IntegralEvidence::Antiderivative(evidence) => match evidence {
@@ -4736,6 +4753,7 @@ impl App {
                     crate::math::StepError::UnsupportedApplication => "Grey: this application needs a polynomial or rational function with exact rational critical points and interval endpoints.",
                     crate::math::StepError::NoRationalBoundary => "Grey: a boundary is not rational, so no exact interval can be written.",
                     crate::math::StepError::UnsupportedRadical => "Grey: this radical claim is outside the checker's exact roots.",
+                    crate::math::StepError::DivisionForm => "Grey: write a division claim as `quotient of P by D is Q remainder R`, with any missing divisor zero written as `for x != r`.",
                     crate::math::StepError::IntegralForm => "Grey: write an antiderivative as `int f dx = F`, a definite integral as `int_0^1 f dx = value`, or an area as `area under f from a to b = value`.",
                     crate::math::StepError::UnsupportedIntegral => "Grey: this integral needs an exact primitive and rational bounds the checker can write.",
                     crate::math::StepError::ImproperIntegral => "Grey: the integrand is undefined inside the interval, so the fundamental theorem does not apply to a proper integral.",
@@ -4777,6 +4795,7 @@ impl App {
                 let unit_claim = counterexample.unit_evidence().is_some();
                 let application_claim = counterexample.application_evidence().is_some();
                 let integral_claim = counterexample.integral_evidence().is_some();
+                let division_claim = counterexample.division_evidence().is_some();
                 let series_claim = counterexample.series_evidence().is_some();
                 let discrete_claim = counterexample.discrete_evidence().is_some();
                 let probability_claim = counterexample.probability_evidence().is_some();
@@ -4833,6 +4852,8 @@ impl App {
                         _ => "Not the convergence verdict",
                     };
                     format!("{prefix}: {}.", witness(counterexample))
+                } else if division_claim {
+                    format!("Not the division: {}.", witness(counterexample))
                 } else if probability_claim {
                     format!("Not the probability: {}.", witness(counterexample))
                 } else if application_claim {
@@ -4863,7 +4884,7 @@ impl App {
                     format!("Not the same solutions: {}.", witness(counterexample))
                 };
                 let identity = counterexample.is_identity() || trig_claim || unit_claim;
-                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || series_claim || discrete_claim || probability_claim || stats_claim { None } else { previous.zip(current_text).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || division_claim || series_claim || discrete_claim || probability_claim || stats_claim { None } else { previous.zip(current_text).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current_text.and_then(|c| repair.apply(c));

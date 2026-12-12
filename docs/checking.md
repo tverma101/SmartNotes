@@ -871,6 +871,25 @@ them. A gap whose midpoint cannot be formed exactly
 refuses the comparison instead of skipping it, so a huge bound never turns a
 different set green.
 
+Polynomial division claims are self-contained, so one line states the whole
+result: `quotient of P by D is Q remainder R`, with any exact point where the
+divisor is zero written after it as `for x != r` (several points join with
+`and`). All four parts are one-variable polynomials with rational
+coefficients, and the checker proves three things by exact polynomial
+arithmetic only: `P = D*Q + R` as an identity, `deg R < deg D` with `D` not
+the zero polynomial, and that every exact point where `D` vanishes is
+written, with no other point excluded. A wrong quotient is red at an exact
+point where the two sides differ, a remainder that is not smaller than the
+divisor is red with both degrees, a dropped divisor zero is red at that
+point, and an invented exclusion is red at the point it names. A zero
+divisor, a missing remainder, a variable other than `x`, a divisor with an
+irrational zero, a degree past the polynomial cap and overflow all stay
+grey. A division claim is checked on its own, like an integral claim, so one
+finished division in its own box is green or red without a line above it. A
+degree past the polynomial cap stays grey: the identity is refused before it
+is multiplied out. A division claim is never compared with another lane's
+line.
+
 Rational inequalities are checked by exact sign intervals over their written
 denominator. Every written denominator zero and every written exclusion is a
 boundary even after a numerator factor cancels, so `(x^2-1)/(x-1) > 0` is

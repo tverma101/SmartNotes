@@ -745,6 +745,17 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("division", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "quotient of x^3 - 1 by x - 1 is x^2 + x + 1 remainder 0 for x != 1\n\
+             quotient of x^2 + 1 by x + 1 is x - 1 remainder 2 for x != -1\n\
+             quotient of x^3 - 1 by x - 1 is x^2 + 3x + 3 remainder 0 for x != 1"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("identities", 2.0, |a| {
             a.new_note();
             a.frame(0.5);
