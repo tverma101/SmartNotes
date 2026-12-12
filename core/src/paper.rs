@@ -328,6 +328,18 @@ impl App {
                 }
             }
         }
+        if cold {
+            // The tabs and the stepper ask about questions the page may
+            // not draw, so every question is grouped once here rather
+            // than on each frame that asks.
+            let (notes, rows) = (&self.notes, &mut self.rows);
+            let items = &notes[id].items;
+            for r in rows.iter_mut().flatten() {
+                if !r.grouped() {
+                    r.group(items);
+                }
+            }
+        }
         let mut number = 0;
         for q in 0..qcount {
             if !self.notes[id].questions[q].alive {
