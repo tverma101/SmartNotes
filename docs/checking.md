@@ -80,7 +80,9 @@ substituted together, so an alternative for an earlier line also greys a
 later line whose verdict changes under it: a step judged against that
 line, or a claim judged against a scope it declares. Only when every
 checked reading agrees does the original verdict, with its exact
-evidence, stand.
+evidence, stand. The comparison is bounded, and a full 64-line batch with
+four readings per line fits. A question that would need more comparisons
+is not partly checked: every line in it stays grey.
 
 Unsupported input includes anything the checker cannot represent exactly:
 multiple variables outside a small linear system, non-integer powers other

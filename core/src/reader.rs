@@ -28,11 +28,13 @@ const MAX_PROOFS: usize = 16;
 /// agreement check. Readers bound themselves to this; core also caps any
 /// reader that does not, so checking cost stays bounded.
 pub const MAX_ALTERNATIVES_PER_LINE: usize = 4;
-/// Cap on the extra checker derivations one question spends comparing
-/// alternative readings (single-line substitutions first, then adjacent
-/// pairs, in line order). Beyond the cap a line keeps the main verdict;
-/// the cap only bounds work, never correctness of the checked variants.
-const MAX_VARIANT_DERIVATIONS: usize = 512;
+/// Cap on the extra checker derivations one question may spend comparing
+/// alternative readings: every single-line substitution plus every
+/// adjacent pair. It covers a full reader batch (64 lines with
+/// [`MAX_ALTERNATIVES_PER_LINE`] each: 64 * 4 + 63 * 16 = 1264). A
+/// question that would need more is not partly checked: every line in it
+/// is grey, so no unchecked reading can leave a line green or red.
+const MAX_VARIANT_DERIVATIONS: usize = 1280;
 
 /// A range in a transcript that the reader could not resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -491,18 +493,25 @@ fn states_for_texts(
     }
     let main: Vec<Verdict> = states[..texts.len()].iter().map(verdict_of).collect();
     let mut greyed = vec![false; texts.len()];
-    let mut budget = MAX_VARIANT_DERIVATIONS;
+    // Count the whole comparison first. Checking only part of it would
+    // let a line past the cut keep a verdict that an unchecked reading
+    // contradicts, so a question that does not fit is grey throughout.
+    let alts = |at: usize| alternatives.get(at).map_or(0, Vec::len);
+    let needed: usize = (0..texts.len()).map(alts).sum::<usize>()
+        + (1..texts.len()).map(|at| alts(at - 1) * alts(at)).sum::<usize>();
+    if needed > MAX_VARIANT_DERIVATIONS {
+        greyed.fill(true);
+    }
     // One substituted line at a time, in line order. Each variant is a
     // whole derivation, so an alternative for an early line is judged
     // with the chain, scopes and context it would actually supply to
     // the lines after it, not only against its own line.
     let mut at = 0usize;
-    while at < texts.len() && budget > 0 && !greyed.iter().all(|g| *g) {
+    while at < texts.len() && !greyed.iter().all(|g| *g) {
         for alt in alternatives.get(at).map(Vec::as_slice).unwrap_or(&[]) {
-            if budget == 0 || greyed.iter().all(|g| *g) {
+            if greyed.iter().all(|g| *g) {
                 break;
             }
-            budget -= 1;
             let mut variant: Vec<&str> = texts.iter().map(String::as_str).collect();
             variant[at] = alt.as_deref().unwrap_or("");
             let variant_states = check_with_cache(&variant, cache).lines;
@@ -518,18 +527,17 @@ fn states_for_texts(
     // line, so both readings of a step and its context can matter at
     // once even when neither alone changes the verdict.
     let mut at = 0usize;
-    while at + 1 < texts.len() && budget > 0 && !greyed.iter().all(|g| *g) {
+    while at + 1 < texts.len() && !greyed.iter().all(|g| *g) {
         let here = alternatives.get(at).map(Vec::as_slice).unwrap_or(&[]);
         let next = alternatives.get(at + 1).map(Vec::as_slice).unwrap_or(&[]);
         for first in here {
-            if budget == 0 || greyed.iter().all(|g| *g) {
+            if greyed.iter().all(|g| *g) {
                 break;
             }
             for second in next {
-                if budget == 0 || greyed.iter().all(|g| *g) {
+                if greyed.iter().all(|g| *g) {
                     break;
                 }
-                budget -= 1;
                 let mut variant: Vec<&str> = texts.iter().map(String::as_str).collect();
                 variant[at] = first.as_deref().unwrap_or("");
                 variant[at + 1] = second.as_deref().unwrap_or("");
@@ -1055,6 +1063,48 @@ mod tests {
         );
         let states = read_question(&n, 0, &mut reader);
         assert!(matches!(states[2], LineState::Wrong { .. }), "{states:?}");
+    }
+
+    #[test]
+    fn a_pair_reading_late_in_a_long_question_is_still_compared() {
+        // Many agreeing lines come first. The last two lines only
+        // disagree when both are read their other way at once, so the
+        // pair must still be checked this far down.
+        let mut reads = vec![Read::sure_with_alternatives(
+            "2x+6=14",
+            vec!["14=2x+6".into(), "6+2x=14".into(), "2(x+3)=14".into(), "2x=14-6".into()],
+        )];
+        for _ in 1..38 {
+            reads.push(Read::sure_with_alternatives(
+                "2x=8",
+                vec!["8=2x".into(), "2x-8=0".into(), "x+x=8".into(), "8=x+x".into()],
+            ));
+        }
+        reads.push(Read::sure_with_alternatives("A = {1,2}", vec!["A = {1,2,3}".into(), "A = {2,1}".into()]));
+        reads.push(Read::sure_with_alternatives("A ∪ {3} = {1,2,3}", vec!["A ∩ {2,3} = {2}".into()]));
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(outcome.states.len(), 40);
+        assert_eq!(outcome.states[39], LineState::Unsupported(StepError::AmbiguousReading), "{:?}", &outcome.states[37..]);
+    }
+
+    #[test]
+    fn a_question_too_big_to_compare_is_grey_not_partly_checked() {
+        // 120 lines with four readings each need more comparisons than
+        // the cap allows, so no line may keep a green or red.
+        let mut reads = vec![Read::sure("2x+6=14")];
+        for _ in 1..120 {
+            reads.push(Read::sure_with_alternatives(
+                "2x=8",
+                vec!["8=2x".into(), "2x-8=0".into(), "x+x=8".into(), "8=x+x".into()],
+            ));
+        }
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(outcome.states.len(), 120);
+        assert!(
+            outcome.states.iter().all(|s| matches!(s, LineState::Unsupported(_))),
+            "{:?}",
+            &outcome.states[..4]
+        );
     }
 
     #[test]
