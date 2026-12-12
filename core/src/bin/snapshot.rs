@@ -425,7 +425,7 @@ fn plotted(a: &mut App, s: &str) {
     run(a, 1.0, 5.0);
 }
 
-const ALL: Can = Can { pictures: true, pdfs: true, audio: true, export: true, share: true, shot: true, print: true, camera: true, dark: true, awake: true, backup: true, owner: true };
+const ALL: Can = Can { pictures: true, pdfs: true, audio: true, export: true, share: true, shot: true, print: true, camera: true, dark: true, awake: true, backup: true, owner: true, reader_download: false };
 
 
 fn division_cells() -> [(smartnotes::scaffold::DivCell, &'static str); 9] {
