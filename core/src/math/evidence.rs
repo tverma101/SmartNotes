@@ -599,6 +599,19 @@ pub enum DiscreteEvidence {
     },
 }
 
+/// The exact evidence for a false quotient-and-remainder claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DivisionEvidence {
+    /// The two sides differ at this exact point.
+    Point(Rational),
+    /// The remainder's degree is not below the divisor's.
+    Degree { remainder: usize, divisor: usize },
+    /// The divisor is zero at this point, and the claim does not say so.
+    Excluded(Rational),
+    /// The claim excludes a point where the divisor is not zero.
+    NotExcluded(Rational),
+}
+
 /// The exact verdict for one logic, set, congruence, counting or Big-O claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiscreteCheck {
@@ -641,9 +654,19 @@ pub struct Counterexample {
     /// Exact evidence for a false logic, set, congruence, counting or
     /// Big-O claim.
     pub(super) discrete: Option<Box<DiscreteEvidence>>,
+    /// Exact evidence for a false quotient-and-remainder claim.
+    pub(super) division: Option<Box<DivisionEvidence>>,
 }
 
 impl Counterexample {
+    pub fn division(evidence: DivisionEvidence) -> Self {
+        Counterexample {
+            values: Vec::new(),
+            division: Some(Box::new(evidence)),
+            ..Counterexample::x(Rational::ZERO)
+        }
+    }
+
     pub fn x(value: Rational) -> Self {
         Counterexample {
             values: vec![('x', value)],
@@ -661,6 +684,7 @@ impl Counterexample {
             probability: None,
             stats: None,
             discrete: None,
+            division: None,
         }
     }
 
@@ -681,6 +705,7 @@ impl Counterexample {
             probability: None,
             stats: None,
             discrete: None,
+            division: None,
         }
     }
 
@@ -702,6 +727,7 @@ impl Counterexample {
             probability: None,
             stats: None,
             discrete: None,
+            division: None,
         }
     }
 
@@ -723,6 +749,7 @@ impl Counterexample {
             probability: None,
             stats: None,
             discrete: None,
+            division: None,
         }
     }
 
@@ -744,6 +771,7 @@ impl Counterexample {
             probability: None,
             stats: None,
             discrete: None,
+            division: None,
         }
     }
 
@@ -765,6 +793,7 @@ impl Counterexample {
             probability: None,
             stats: None,
             discrete: None,
+            division: None,
         }
     }
 
@@ -790,6 +819,7 @@ impl Counterexample {
             probability: None,
             stats: None,
             discrete: None,
+            division: None,
         }
     }
 
@@ -811,6 +841,7 @@ impl Counterexample {
             probability: None,
             stats: None,
             discrete: None,
+            division: None,
         }
     }
 
@@ -832,6 +863,7 @@ impl Counterexample {
             probability: None,
             stats: None,
             discrete: None,
+            division: None,
         }
     }
 
@@ -853,6 +885,7 @@ impl Counterexample {
             probability: None,
             stats: None,
             discrete: None,
+            division: None,
         }
     }
 
@@ -874,6 +907,7 @@ impl Counterexample {
             probability: None,
             stats: None,
             discrete: None,
+            division: None,
         }
     }
 
@@ -895,6 +929,7 @@ impl Counterexample {
             probability: None,
             stats: None,
             discrete: None,
+            division: None,
         }
     }
 
@@ -916,6 +951,7 @@ impl Counterexample {
             probability: None,
             stats: None,
             discrete: None,
+            division: None,
         }
     }
 
@@ -937,6 +973,7 @@ impl Counterexample {
             probability: Some(Box::new(evidence)),
             stats: None,
             discrete: None,
+            division: None,
         }
     }
 
@@ -957,6 +994,7 @@ impl Counterexample {
             integral: None,
             series: None,
             discrete: Some(Box::new(evidence)),
+            division: None,
             stats: None,
             probability: None,
         }
@@ -980,6 +1018,7 @@ impl Counterexample {
             probability: None,
             stats: Some(Box::new(evidence)),
             discrete: None,
+            division: None,
         }
     }
 
@@ -1048,6 +1087,11 @@ impl Counterexample {
         self.series.as_deref()
     }
 
+    /// The exact evidence for a false quotient-and-remainder claim.
+    pub fn division_evidence(&self) -> Option<&DivisionEvidence> {
+        self.division.as_deref()
+    }
+
     /// The exact evidence for a false Bernoulli or binomial claim.
     pub fn probability_evidence(&self) -> Option<&ProbabilityEvidence> {
         self.probability.as_deref()
@@ -1092,6 +1136,8 @@ pub enum StepError {
     /// A written radical claim is outside the exact quadratic slice, so it
     /// must not fall through to a lane that compares solution sets.
     UnsupportedRadical,
+    /// A quotient-and-remainder claim is incomplete or malformed.
+    DivisionForm,
     /// A previous unreadable line left no proven line to check against.
     NoContext,
     /// The reader could not produce a confident, well-formed transcript.

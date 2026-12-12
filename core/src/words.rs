@@ -3,7 +3,8 @@ use crate::check::{check_with_cache, CheckCache, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::{
     is_application_claim, is_bounded_trig_equation, is_derivative, is_discrete_claim,
-    is_discrete_set_claim, is_equation, is_given_claim, is_identity, is_integral_claim,
+    is_discrete_set_claim, is_division_claim, is_equation, is_given_claim, is_identity,
+    is_integral_claim,
     is_probability_claim, is_relation, is_series_claim, is_stats_claim, is_trig_claim,
     Counterexample, DiscreteCheck, DiscreteScope, GivenScope, ProbabilityCheck,
     ProbabilityScope, Rational, StatsScope, Step, StepError, MAX_LINE_BYTES,
@@ -136,7 +137,9 @@ fn equation(para: &str) -> bool {
 /// itself `Overflow`, exactly as in a derivation.
 fn relation(para: &str) -> bool {
     let line = para.trim();
-    !line.is_empty() && (is_relation(line) || is_identity(line))
+    // A division claim is self-contained and writes no relation operator in
+    // its plain form, so it counts as a graded line on its own.
+    !line.is_empty() && (is_relation(line) || is_identity(line) || is_division_claim(line))
 }
 
 /// Whether a paragraph is past the per-line input budget.
@@ -384,14 +387,16 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         let group: Vec<usize> = (at..end).filter(|&i| !transparent(i)).collect();
         // One equation is a premise, not a step; leave it and lone graph
         // equations unmarked. A lone limit, derivative, application,
-        // trigonometric claim, bounded trigonometric equation,
-        // descriptive-statistics claim or discrete claim is complete, so it
-        // is checked on its own. A lone over-budget relation is grey too.
+        // integral, division, trigonometric claim, bounded trigonometric
+        // equation, descriptive-statistics claim or discrete claim is
+        // complete, so it is checked on its own. A lone over-budget relation
+        // is grey too.
         if group.len() > 1
             || crate::math::is_limit(paras[group[0]])
             || is_derivative(paras[group[0]])
             || is_application_claim(paras[group[0]])
             || is_integral_claim(paras[group[0]])
+            || is_division_claim(paras[group[0]])
             || is_series_claim(paras[group[0]])
             || is_stats_claim(paras[group[0]])
             || is_trig_claim(paras[group[0]])

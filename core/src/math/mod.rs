@@ -5,7 +5,7 @@
 //! The implementation is split by checker lane so each rule family can be
 //! read and tested on its own: `exact` holds numbers and expression values,
 //! `parser` the one grammar every lane shares, `algebra`, `inequality`,
-//! `rational_abs`, `quadratic`, `trig`, `trig_solutions`, `limit`, `derivative`, `exp_log`,
+//! `rational_abs`, `quadratic`, `division`, `trig`, `trig_solutions`, `limit`, `derivative`, `exp_log`,
 //! `applications`, `integrals`, `improper`, `series`, `taylor`, `discrete`,
 //! `units`, `probability` and `stats` are the lane rules, `relation`
 //! equation/inequality parsing, `evidence` the
@@ -21,6 +21,7 @@ mod applications;
 mod check;
 mod derivative;
 mod discrete;
+mod division;
 mod evidence;
 mod exact;
 mod exp_log;
@@ -81,10 +82,12 @@ pub use self::discrete::{
     discrete_claim, is_discrete_claim, is_discrete_definition, is_discrete_set_claim,
     DiscreteScope,
 };
+pub use self::division::{claim as division_claim, is_claim as is_division_claim, DivisionCheck};
 pub use self::evidence::{
     AlgebraicEvidence, ApplicationCheck, ApplicationEvidence, Continuity, Counterexample,
     DerivativeCheck,
     DerivativeDomain, DerivativeEvidence, DiscreteCheck, DiscreteElement, DiscreteEvidence,
+    DivisionEvidence,
     ExtremumKind, ImproperCheck, ImproperClaim, ImproperEvidence, ImproperVerdict, IntegralCheck,
     IntegralEvidence, LimitClaim, LimitValue, ProbabilityCheck, ProbabilityEvidence, RadiusValue,
     SequenceClaim, SeriesCheck, SeriesClaim, SeriesEvidence, SeriesResult, SeriesVerdict, StatKind,

@@ -681,6 +681,88 @@ fn quadratic_lane_refuses_mixed_kinds_and_unformable_points() {
 }
 
 #[test]
+fn division_claims_prove_the_identity_and_the_degree_rule() {
+    for line in [
+        "quotient of x^3 - 1 by x - 1 is x^2 + x + 1 remainder 0 for x != 1",
+        "quotient of x^2 + 1 by x + 1 is x - 1 remainder 2 for x != -1",
+        "quotient of x^2 + x by x^2 + 1 is 1 remainder x - 1",
+        "quotient of 2x^2 + 3x + 1 by 2x + 1 is x + 1 remainder 0 for x != -1/2",
+        "quotient of x^2 by x^2 - 2x + 1 is 1 remainder 2x - 1 for x != 1",
+        "quotient of x^2 - 2 by x - 1 is x + 1 remainder -1 for x != 1",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+}
+
+#[test]
+fn a_wrong_division_result_is_red_with_exact_evidence() {
+    let wrong = |line: &str| match check_step(line, line) {
+        Step::Wrong { counterexample } => counterexample.division_evidence().cloned(),
+        other => panic!("{line} must be red: {other:?}"),
+    };
+    // A planted quotient coefficient differs from the dividend at an exact
+    // point.
+    assert_eq!(
+        wrong("quotient of x^3 - 1 by x - 1 is x^2 + 2x + 1 remainder 0 for x != 1"),
+        Some(DivisionEvidence::Point(Rational::from_int(-1)))
+    );
+    // A remainder at or above the divisor's degree is red even though the
+    // identity happens to hold.
+    assert_eq!(
+        wrong("quotient of x^2 + 1 by x + 1 is x - 1 remainder x + 2 for x != -1"),
+        Some(DivisionEvidence::Degree {
+            remainder: 1,
+            divisor: 1
+        })
+    );
+    // A claim that drops the divisor's zero point is red at that point.
+    assert_eq!(
+        wrong("quotient of x^2 - 1 by x - 1 is x + 1 remainder 0"),
+        Some(DivisionEvidence::Excluded(Rational::from_int(1)))
+    );
+    // An exclusion the divisor does not have is red at that point.
+    assert_eq!(
+        wrong("quotient of x^2 - 1 by x - 1 is x + 1 remainder 0 for x != 1 and x != 2"),
+        Some(DivisionEvidence::NotExcluded(Rational::from_int(2)))
+    );
+    // A constant divisor allows only a zero remainder.
+    assert_eq!(
+        wrong("quotient of 3x^2 + 1 by 3 is x^2 remainder 1/3"),
+        Some(DivisionEvidence::Degree {
+            remainder: 0,
+            divisor: 0
+        })
+    );
+}
+
+#[test]
+fn malformed_or_unsupported_division_claims_stay_grey() {
+    for line in [
+        "quotient of x^2 - 1 by x - 1 is x + 1",
+        "quotient of x by 0 is 0 remainder 1",
+        "quotient of x^2 - 1 by x - 1 is x + 1 remainder 0 for y != 1",
+        "quotient of x^2 + 1 by x + 1 is x - 1 remainder 1 extra for x != -1",
+        "quotient of x^2 by x - 1",
+        "quotient of x^2 by x - sqrt(2) is x remainder 0",
+        "quotient of x^17 by x - 1 is x^16 remainder 1 for x != 1",
+        "quotient of x^32 by x^16 is x^16 remainder 0",
+    ] {
+        assert!(
+            matches!(check_step(line, line), Step::Unsupported(_)),
+            "{line} must stay grey"
+        );
+    }
+    // A division claim and another lane are never one step.
+    assert_eq!(
+        check_step(
+            "quotient of x^2 - 1 by x - 1 is x + 1 remainder 0 for x != 1",
+            "x^2 - 1 = (x-1)(x+1)"
+        ),
+        Step::Unsupported(StepError::MixedForms)
+    );
+}
+
+#[test]
 fn exact_numeric_rewrites_compare_values() {
     assert_eq!(check_step("1/2 + 1/4 = 3/4", "3/4 = 0.75"), Step::Right);
     assert_eq!(

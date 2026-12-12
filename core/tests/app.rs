@@ -1255,6 +1255,87 @@ fn typed_calculus_applications_are_checked_exactly() {
 }
 
 #[test]
+fn a_lone_division_claim_is_judged_on_its_own() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("quotient of x^3 - 1 by x - 1 is x^2 + x + 1 remainder 0 for x != 1");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    let states = smartnotes::words::checks(&d.words().join("\n"));
+    assert_eq!(
+        states[0],
+        Some(LineState::Proven),
+        "a lone correct claim is green: {states:?}"
+    );
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 640.0);
+    d.write("quotient of x^2 + 2 by x + 1 is x - 1 remainder 3 for x != 2");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    let boxes = d.words();
+    let states = smartnotes::words::checks(&boxes[1]);
+    assert!(
+        matches!(states[0], Some(LineState::Wrong { .. })),
+        "a lone false claim is red on its own: {states:?}"
+    );
+    // A claim with no exclusion clause is graded on its own too, both ways.
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 900.0);
+    d.write("quotient of x^2 + x by x^2 + 1 is 1 remainder x - 1");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    d.app.tool = Tool::Words;
+    d.tap(1150.0, 900.0);
+    d.write("quotient of x^2 - 1 by x - 1 is x + 1 remainder 0");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    let boxes = d.words();
+    assert_eq!(
+        smartnotes::words::checks(&boxes[2]),
+        vec![Some(LineState::Proven)],
+        "a plain correct claim is green: {:?}",
+        smartnotes::words::checks(&boxes[2])
+    );
+    let dropped = smartnotes::words::checks(&boxes[3]);
+    assert!(
+        matches!(dropped[0], Some(LineState::Wrong { .. })),
+        "a plain claim that drops the divisor zero is red: {dropped:?}"
+    );
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn typed_division_claims_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "quotient of x^3 - 1 by x - 1 is x^2 + x + 1 remainder 0 for x != 1\n\
+         quotient of x^2 + 1 by x + 1 is x - 1 remainder 2 for x != -1\n\
+         quotient of x^3 - 1 by x - 1 is x^2 + 3x + 3 remainder 0 for x != 1",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let states = smartnotes::words::checks(&d.words().join("\n"));
+    assert_eq!(
+        states[1],
+        Some(LineState::Proven),
+        "the correct quotient and remainder are green: {states:?}"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[2] else {
+        panic!("the wrong quotient must be red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.division_evidence(),
+        Some(&smartnotes::math::DivisionEvidence::Point(
+            smartnotes::math::Rational::from_int(0)
+        ))
+    );
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn typed_integrals_are_checked_exactly() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
