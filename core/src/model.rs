@@ -539,9 +539,10 @@ pub struct Note {
     pub done: Vec<Undo>,
     #[serde(skip)]
     pub undone: Vec<Undo>,
-    /// Goes up with every change.
+    /// Goes up through the one edit door, so caches keyed on it never
+    /// see ink that has since moved.
     #[serde(skip)]
-    pub rev: u32,
+    rev: u32,
     #[serde(skip)]
     pub unsaved: bool,
     /// Reader results for the open note, per question. Never saved.
@@ -667,6 +668,12 @@ impl Note {
     /// through `items_mut`, which bumps the revision.
     pub fn items(&self) -> &[Item] {
         &self.items
+    }
+
+    /// The revision caches were built for. It cannot be written from
+    /// outside: `items_mut` is the only door that moves it.
+    pub fn rev(&self) -> u32 {
+        self.rev
     }
 
     /// The note's ink, ready to change. Bumps `rev` in the same call, so

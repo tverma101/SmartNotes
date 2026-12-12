@@ -1264,7 +1264,6 @@ mod tests {
         n.items_mut().push(ink(0.0, true));
         n.items_mut().push(ink(5.0, false));
         n.items_mut().push(ink(9.0, true));
-        n.rev = 7;
         n.unsaved = true;
         let got = postcard::to_extend(&Save(&n), vec![VERSION]).unwrap();
         let mut want = vec![VERSION];

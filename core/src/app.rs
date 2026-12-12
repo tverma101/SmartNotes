@@ -1546,7 +1546,8 @@ impl App {
     pub(crate) fn touch(&mut self, i: usize) {
         let n = &mut self.notes[i];
         n.unsaved = true;
-        n.rev += 1;
+        // The one edit door, so caches keyed on the revision refresh.
+        n.items_mut();
         self.save_at = Some(self.now + 0.8);
         self.dirty = true;
     }
@@ -3116,12 +3117,12 @@ impl App {
     fn sort_name(&self, i: usize) -> std::sync::Arc<str> {
         let n = &self.notes[i];
         if let Some((rev, name)) = self.names.borrow().get(&n.id) {
-            if *rev == n.rev {
+            if *rev == n.rev() {
                 return name.clone();
             }
         }
         let name: std::sync::Arc<str> = n.name.to_lowercase().into();
-        self.names.borrow_mut().insert(n.id, (n.rev, name.clone()));
+        self.names.borrow_mut().insert(n.id, (n.rev(), name.clone()));
         name
     }
 
