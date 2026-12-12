@@ -1332,6 +1332,9 @@ pub enum StepError {
     /// power) is outside the bounded slice, so it must not fall through to
     /// a lane that compares solution sets.
     UnsupportedConstant,
+    /// An exact complex-arithmetic claim is outside the bounded slice, so
+    /// it must not fall through to a lane that compares solution sets.
+    UnsupportedComplex,
     /// A quotient-and-remainder claim is incomplete or malformed.
     DivisionForm,
     /// A long-division scaffold record is incomplete: skipped or

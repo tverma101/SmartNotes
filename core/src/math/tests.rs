@@ -736,6 +736,148 @@ fn pi_polynomial_claims_compare_coefficients_exactly() {
 }
 
 #[test]
+fn complex_arithmetic_claims_are_proved_exactly() {
+    for line in [
+        "(1+2i) + (3+4i) = 4+6i",
+        "(3+4i) - (1+2i) = 2+2i",
+        "(1+2i)(1-2i) = 5",
+        "(1+i)(1-i) = 2",
+        "i^2 = -1",
+        "i² = -1",
+        "i^3 = -i",
+        "i^4 = 1",
+        "(1+i)^2 = 2i",
+        "(1+i)/(1-i) = i",
+        "1/i = -i",
+        "2i * 3i = -6",
+        "(1/2 + i/2) + (1/2 - i/2) = 1",
+        "0.5i + 0.5i = i",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    // A wrong twin is red with both exact sides, never a decimal.
+    assert_eq!(
+        constant_values(&check_step(
+            "(1+2i) + (3+4i) = 4+5i",
+            "(1+2i) + (3+4i) = 4+5i"
+        )),
+        Some(("4 + 6i".to_string(), "4 + 5i".to_string()))
+    );
+    assert_eq!(
+        constant_values(&check_step("i^2 = 1", "i^2 = 1")),
+        Some(("-1".to_string(), "1".to_string()))
+    );
+    assert_eq!(
+        constant_values(&check_step("i^3 = i", "i^3 = i")),
+        Some(("-i".to_string(), "i".to_string()))
+    );
+    assert_eq!(
+        constant_values(&check_step("(1+i)/(1-i) = -i", "(1+i)/(1-i) = -i")),
+        Some(("i".to_string(), "-i".to_string()))
+    );
+}
+
+#[test]
+fn unsupported_complex_forms_stay_grey_by_name() {
+    // Modulus, argument and conjugate spellings are outside this slice:
+    // claimed here only to be refused by name, never approximated.
+    for line in ["|1+i| = 2", "arg(1+i) = pi/4", "conj(1+i) = 1-i"] {
+        assert!(is_complex_claim(line), "{line}");
+        assert_eq!(
+            check_step(line, line),
+            Step::Unsupported(StepError::UnsupportedComplex),
+            "{line}"
+        );
+    }
+    // Division by zero complex, `0^0` and an oversized power stay grey.
+    for line in ["1/(1-1)i = 1", "0^0i = 0", "i^65 = i"] {
+        assert!(
+            matches!(check_step(line, line), Step::Unsupported(_)),
+            "{line}"
+        );
+    }
+    // Only a single equality is claimed: a chain, a not-equal sign and an
+    // ordering stay grey.
+    for line in ["i^2 = -1 = -1", "i^2 != 1", "i^2 < 0"] {
+        assert!(!is_complex_claim(line), "{line}");
+        assert!(
+            matches!(check_step(line, line), Step::Unsupported(_)),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn i_keeps_every_other_meaning() {
+    // A bare `i` with no coefficient, power, product or division is not the
+    // imaginary unit of this lane: it stays grey, as before.
+    assert!(!is_complex_claim("i + 1 = 3"));
+    assert!(matches!(
+        check_step("i + 1 = 3", "i + 1 = 3"),
+        Step::Unsupported(_)
+    ));
+    // Another variable beside `i`, an index and a function name keep their
+    // own lanes' verdicts.
+    assert!(!is_complex_claim("x + i = 2"));
+    assert!(!is_complex_claim("sum_{i=1}^n i = n(n+1)/2"));
+    // The series lane keeps its own verdict for an `i` index, unchanged.
+    assert_eq!(
+        check_step("sum_{i=1}^3 i = 6", "sum_{i=1}^3 i = 6"),
+        Step::Unsupported(StepError::SeriesVariable)
+    );
+    assert!(!is_complex_claim("sin(pi/6) = 1/2"));
+    assert!(!is_complex_claim("2 + 2 = 4"));
+    // A complex claim next to another lane's line is a mixed transition.
+    assert_eq!(
+        check_step("(1+2i) + (3+4i) = 4+6i", "x = 2"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+}
+
+#[test]
+fn complex_claims_are_self_contained_in_a_derivation() {
+    // Judged on its own line, green even first, and it neither supplies
+    // nor breaks the algebra context around it.
+    assert_eq!(
+        crate::check::check(&["(1+2i) + (3+4i) = 4+6i"]).lines,
+        vec![crate::check::LineState::Proven]
+    );
+    assert_eq!(
+        crate::check::check(&["x=1", "(1+i)(1-i) = 2", "2x=2"]).lines,
+        vec![
+            crate::check::LineState::Premise,
+            crate::check::LineState::Proven,
+            crate::check::LineState::Proven
+        ]
+    );
+    assert!(matches!(
+        crate::check::check(&["(1+2i) + (3+4i) = 4+5i"]).lines[0],
+        crate::check::LineState::Wrong { .. }
+    ));
+}
+
+#[test]
+fn complex_claims_are_judged_in_a_typed_box() {
+    let states = crate::words::checks("(1+2i) + (3+4i) = 4+6i");
+    assert!(matches!(
+        states[0],
+        Some(crate::check::LineState::Proven)
+    ));
+    let states = crate::words::checks("(1+2i) + (3+4i) = 4+6i\n(1+2i) + (3+4i) = 4+5i");
+    assert!(matches!(
+        states[1],
+        Some(crate::check::LineState::Wrong { .. })
+    ));
+    let states = crate::words::checks("|1+i| = 2");
+    assert!(matches!(
+        states[0],
+        Some(crate::check::LineState::Unsupported(
+            StepError::UnsupportedComplex
+        ))
+    ));
+}
+
+#[test]
 fn sqrt_of_a_square_stays_grey_without_its_domain() {
     // `sqrt(x^2) = x` holds only for `x >= 0`. No lane here can state that
     // side condition, so the claim is neither proven right nor wrong as

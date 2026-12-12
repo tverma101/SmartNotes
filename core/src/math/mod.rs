@@ -7,7 +7,7 @@
 //! `parser` the one grammar every lane shares, `algebra`, `inequality`,
 //! `rational_abs`, `quadratic`, `division`, `methods`, `trig`, `trig_solutions`, `trig_two`, `limit`, `derivative`, `exp_log`,
 //! `applications`, `integrals`, `improper`, `series`, `taylor`, `discrete`,
-//! `units`, `probability`, `stats`, `long_division` and `coord` are the lane rules, `relation`
+//! `units`, `probability`, `stats`, `long_division`, `coord` and `complex` are the lane rules, `relation`
 //! equation/inequality parsing, `constants` exact constant claims
 //! (polynomials in `pi`, folded constant logarithms, written fractional
 //! powers), `evidence` the reported reasons, and `check` the lane
@@ -20,6 +20,7 @@ use std::cmp::Ordering;
 mod algebra;
 mod applications;
 mod check;
+mod complex;
 mod constants;
 mod coord;
 mod derivative;
@@ -100,6 +101,7 @@ pub use self::coord::{
     claim as coord_claim, is_bare_formula as is_coord_formula, is_claim as is_coord_claim,
     is_value_claim as is_coord_value_claim, step_pair as coord_step_pair,
 };
+pub use self::complex::{claim as complex_claim, is_claim as is_complex_claim};
 pub use self::evidence::CoordEvidence;
 pub use self::multivar::{
     check_identity as two_var_identity, claim as multivar_claim, is_claim as is_multivar_claim,

@@ -11,7 +11,7 @@ use crate::math::{
     is_derivative, is_discrete_claim, is_discrete_set_claim, is_division_claim, division_claim,
     is_constant_claim, is_improper_claim, is_integral_claim, is_method_claim, is_multivar_claim,
     is_radical_claim,
-    is_vector_claim, coord_claim, is_coord_value_claim,
+    is_vector_claim, coord_claim, is_coord_value_claim, complex_claim, is_complex_claim,
     method_claim, multivar_claim, vector_claim, DivisionCheck, MethodCheck,
     is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
     limit_claim, series_claim, DiscreteScope, StatsScope,
@@ -702,6 +702,22 @@ fn check_inner_with_deps(
                     counterexample: Counterexample::trig(evidence),
                 },
                 Err(error) => LineState::Unsupported(error),
+            });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
+            states.push(state);
+            continue;
+        }
+        // An exact complex-arithmetic claim states both exact sides, so it
+        // is judged on its own and neither supplies nor breaks context.
+        if is_complex_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            let state = cached_line(&mut cache, line, |line| match complex_claim(line) {
+                Step::Right => LineState::Proven,
+                Step::Wrong { counterexample } => LineState::Wrong { counterexample },
+                Step::Unsupported(error) => LineState::Unsupported(error),
             });
             if matches!(state, LineState::Wrong { .. }) {
                 deps[i] = Some(Vec::new());
