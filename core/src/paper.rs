@@ -1172,12 +1172,13 @@ impl App {
 
     // ---- small copies of pages ----
 
-    /// A page's ink, shrunk to `w` wide. Kept until the note changes.
+    /// A page's ink, shrunk to `w` wide. Kept until the ink or the tint
+    /// changes.
     fn mini_ink(&mut self, i: usize, page: usize, w: f32) -> &[Mark] {
         let n = &self.notes[i];
         let key = (n.id, page);
-        let stamp = (n.rev(), w as u32);
-        if self.minis.get(&key).is_none_or(|m| (m.0, m.1) != stamp) {
+        let stamp = (n.rev(), w as u32, n.tint);
+        if self.minis.get(&key).is_none_or(|m| (m.rev, m.width, m.tint) != stamp) {
             let k = w / PAGE_W;
             let top = page_rect(page).y;
             let paper = TINTS[n.tint as usize % TINTS.len()];
@@ -1246,9 +1247,9 @@ impl App {
                     Body::Picture(_) | Body::Link { .. } => {}
                 }
             }
-            self.minis.insert(key, (stamp.0, stamp.1, l.shapes));
+            self.minis.insert(key, crate::app::Mini { rev: stamp.0, width: stamp.1, tint: stamp.2, ink: l.shapes });
         }
-        &self.minis[&key].2
+        &self.minis[&key].ink
     }
 
     /// Draws page `page` of note `i` in `r`, which shows its top part.
@@ -1337,6 +1338,26 @@ mod tests {
         assert_eq!(grouped, 1, "no other box is grouped, tab or not");
         let rows = app.notes[i].rows(0);
         assert_eq!((rows.ids.as_slice(), rows.groups.len()), (&[0][..], 1), "and its stroke is one row");
+    }
+
+    #[test]
+    fn a_tint_change_rebuilds_the_page_copy() {
+        let mut n = Note::blank(985, "tint copy", INK);
+        n.questions.push(Question { frame: crate::draw::rect(60.0, 60.0, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        let mut item = Item::ink(vec![Point { x: 100.0, y: 100.0, r: 2.0 }, Point { x: 300.0, y: 110.0, r: 2.0 }], Nib::Ball, INK);
+        item.question = Some(0);
+        n.items_mut().push(item);
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.notes.push(n);
+        let i = app.notes.len() - 1;
+        let before = app.mini_ink(i, 0, 200.0).to_vec();
+        app.notes[i].tint = 4;
+        app.touch(i);
+        let after = app.mini_ink(i, 0, 200.0).to_vec();
+        assert!(
+            before.iter().zip(&after).any(|(a, b)| a.fill != b.fill || a.edge != b.edge),
+            "a tint change recolours the page copy"
+        );
     }
 
     #[test]

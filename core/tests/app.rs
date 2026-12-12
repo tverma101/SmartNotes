@@ -11690,8 +11690,7 @@ fn a_renamed_note_moves_in_the_name_order() {
         a.go_home();
     });
     assert_eq!(d.app.shown(), [0, 1, 2], "alpha, mike, zulu");
-    // An edit bumps the revision, which is what a rename does.
+    // A rename shows in the order without an ink edit.
     d.app.notes[2].name = "aaa".into();
-    d.app.notes[2].items_mut();
     assert_eq!(d.app.shown(), [2, 0, 1], "the kept name follows the note");
 }
