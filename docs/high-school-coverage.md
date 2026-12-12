@@ -182,8 +182,9 @@ claims are now judged on their exact values: `8^(1/3) = 2` and
 **Summary:** covered. Point values, composition, numeric inverse values
 through a written branch, symbolic arithmetic of given functions on their
 written domains, and inverse-function claims proved by a one-to-one branch
-plus both composition identities are covered. Inverse claims the slice
-cannot prove (a quadratic with no branch, a rational body, a radical
+plus both composition identities are covered, with any one-letter definition
+parameter read as written (`given f(n) = ...` included). Inverse claims the
+slice cannot prove (a quadratic with no branch, a rational body, a radical
 claimed side) stay grey. **Next step:** none.
 
 | Step | Verdict today |
@@ -194,6 +195,8 @@ claimed side) stay grey. **Next step:** none.
 | given f(x) = x + 1 and g(x) = x^2, then f(g(x)) = 2x^2 | red |
 | given f(x) = 2x + 1 with x >= 0, then f^-1(9) = 4 | green |
 | given f(x) = 2x + 1 with x >= 0, then f^-1(9) = 5 | red |
+| given f(n) = n^2, then f(3) = 9 | green |
+| given f(n) = n^2, then f(3) = 8 | red |
 | given f(x) = x^2 and g(x) = 2x, then f(x) + g(x) = x^2 + 2x | green |
 | given f(x) = x^2 and g(x) = 2x, then f(x) + g(x) = x^2 + 3x | red |
 | given f(x) = x^2 and g(x) = 2x, then f(x) - g(x) = x^2 - 2x | green |
@@ -208,10 +211,12 @@ claimed side) stay grey. **Next step:** none.
 
 ## Sequences and series
 
-**Summary:** partly covered. Finite sums, symbolic closed forms,
-geometric series sums and sequence limits are covered. Nth-term claims in
-student notation (`a_n = ...`) stay grey. **Next step:**
-[#207](https://github.com/tverma101/SmartNotes/issues/207).
+**Summary:** covered. Finite sums over any admissible index letter,
+symbolic closed forms, geometric series sums, sequence limits and nth-term
+claims in student notation (`a_n = ...`) against a listed start, a stated
+first term with common difference or ratio, or a given general term are
+covered. A list fitting neither an arithmetic nor a geometric pattern states
+no general term and stays grey. **Next step:** none.
 
 | Step | Verdict today |
 | --- | --- |
@@ -222,8 +227,24 @@ student notation (`a_n = ...`) stay grey. **Next step:**
 | sum_{n=0}^inf (1/2)^n = 2 | green |
 | sum_{n=0}^inf (1/2)^n = 3 | red |
 | sequence 1/n converges to 0 | green |
-| 2, 5, 8, 11, then a_n = 3n - 1 | grey |
-| 3, 6, 12, 24, then a_n = 3*2^(n-1) | grey |
+| sum_{k=1}^10 k = 55 | green |
+| sum_{k=1}^10 k = 54 | red |
+| sum_{k=0}^inf (1/2)^k = 2 | green |
+| sum_{k=0}^inf (1/2)^k = 3 | red |
+| sum_{e=1}^10 e = 55 | grey |
+| 2, 5, 8, 11, then a_n = 3n - 1 | green |
+| 2, 5, 8, 11, then a_n = 3n | red |
+| 3, 6, 12, 24, then a_n = 3*2^(n-1) | green |
+| 3, 6, 12, 24, then a_n = 3*2^n | red |
+| a_1 = 2 and d = 3, then a_n = 3n - 1 | green |
+| a_1 = 2 and d = 3, then a_n = 3n | red |
+| a_1 = 3 and r = 2, then a_n = 3*2^(n-1) | green |
+| a_1 = 3 and r = 2, then a_n = 3*2^n | red |
+| given a(n) = 3n - 1, then a_n = 3n - 1 | green |
+| given a(n) = 3n - 1, then a_n = 3n | red |
+| 2, 5, 8, 11, then a_2 = 5 | green |
+| 2, 5, 8, 11, then a_2 = 6 | red |
+| 1, 2, 4, 7, then a_n = n^2 - n + 1 | grey |
 
 ## Trigonometry
 

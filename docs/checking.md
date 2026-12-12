@@ -685,8 +685,13 @@ Euler's number; a letter a unit name owns, such as `m`, is read by the unit
 lane before this one and so stays grey. A claimed form that does not mention
 the bound is still a constant polynomial in it, so `sum_{k=1}^n k = 15` is
 red at `n = 1` as an identity claim, never read as solving for `n`. The
-numeric `sum_{n=a}^b` lane is unchanged. A series sum is
-`sum_{n=a}^inf f = value`; it is proven only for the geometric family
+numeric finite-sum lane binds any admissible index letter inside the term by
+the same rule, as in `sum_{k=1}^{10} k = 55`, and sums exactly over its range;
+an index or bound letter `e` is Euler's number, never the summation index,
+so `sum_{e=1}^{10} e = 55` stays grey, and a literal `x` in the summand still
+refuses the lane. A series sum is
+`sum_{i=a}^inf f = value` over any admissible index letter, as in
+`sum_{k=0}^inf (1/2)^k = 2`; it is proven only for the geometric family
 `c*r^n` with rational `c`, `r` and `|r| < 1`, whose exact sum is
 `c*r^a/(1-r)`. A convergence claim is
 `sum_{n=a}^inf f converges`, `converges absolutely`, `converges conditionally`
@@ -720,6 +725,45 @@ limit, unknown closed forms, and irrational or unrepresentable values stay
 grey. A finite hole at an index at or after the start makes the
 written series undefined and grey rather than silently judged on its tail.
 These claims are self-contained and no line is judged by two lanes.
+
+A sequence nth-term claim is judged against sequence context stated in the
+same box or question, never across boxes. A claim is a subscript line with a
+one-letter name other than `x`: a general claim `a_n = F(n)`, whose index is
+one letter other than `x` and `e` (braces around the subscript are allowed),
+or a point claim `a_m = value` at one integer index `m`. Context takes four
+forms. A listed start is a line of comma-separated exact rationals, as in
+`2, 5, 8, 11`, whose first listed value is the first term. A stated term is a
+point line `a_s = value`; stated terms at index 0 or 1 together with the
+common difference line `d = value` state an arithmetic sequence, and together
+with the ratio line `r = value`, with `r` nonzero, state a geometric one. A
+`given a(p) = body` definition with parameter `p` states the general term
+directly when the body is an exact polynomial or geometric form in `p`. Every
+context source in the box must state the same exact general term: disagreement
+between sources is conflicting context and every dependent claim stays grey.
+A listed start states a general term only when the whole list fits one family
+exactly, every difference equal or every ratio equal with all terms nonzero;
+a two-term list that fits both families with different continuations states
+no general term, and a constant list states the constant term. A list that
+fits neither family states no general term, and the checker never guesses a
+pattern from it. A general claim is green only on exact identity with the
+stated general term, polynomial coefficients compared exactly or the
+geometric coefficient and ratio compared exactly, never on matching the
+listed points alone. A wrong general claim is red at the first exact index
+from the sequence start where the written and stated values differ, with
+both values: after `2, 5, 8, 11`, `a_n = 3n` is red at `n = 1`, where the
+stated term is 2 and the written value is 3. A difference of two polynomials
+is searched only over enough consecutive indices to guarantee a differing
+point, and any other exact form is judged only when one exact differing
+index is found; without a proven identity or a witness the claim stays grey.
+A point claim is judged by exact substitution: the term comes from a stated
+term at that index, from its listed position, or from the stated general
+term evaluated exactly at that index, and a wrong value is red with the
+index and both values. An index the context does not decide stays grey.
+Stated-term, `d` and `r` lines are dual: judged when context from other lines
+decides them, otherwise they are unmarked context, and a listed start is
+always unmarked context. Recursive forms naming an earlier term, an index
+letter `x` or `e`, a literal `x` in the formula, a stated ratio of 0, a term
+undefined at the written index, and values past the exact bounds stay grey.
 
 Exact Taylor and power-series checking covers finite Taylor/Maclaurin
 polynomials and a bounded set of power series. A Taylor claim is
@@ -1665,9 +1709,10 @@ explicit, a bare argument the next token would extend (`\sin x^2`,
 `\sin 2x`), an integer written against a fraction in braces or after
 a slash, or a command where
 a token boundary is not guaranteed refuses the whole line. Implicit
-multiplication before `\sqrt` (`3\sqrt{2}`), a sum over an index other
-than `n` (`\sum_{k=1}^{5}`), and a limit approaching through a variable
-other than `x` (`\lim_{y\to2}`) stay grey, as the typed spellings do.
+multiplication before `\sqrt` (`3\sqrt{2}`) and a limit approaching through
+a variable other than `x` (`\lim_{y\to2}`) stay grey, as the typed spellings
+do. A sum over an index other than `n` (`\sum_{k=1}^{5}`) is translated and
+judged exactly as the typed spelling is.
 That line and every line after it in the chain stay grey, never
 guessed. The typed-input grammar is unchanged except that a unit
 exponent may be parenthesized (`m^(2)`), as transcripts spell it.

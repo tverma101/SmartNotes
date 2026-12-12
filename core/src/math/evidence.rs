@@ -444,6 +444,9 @@ pub enum SeriesResult {
     PowerSeriesRadius { radius: RadiusValue },
     /// Convergence at an endpoint, judged separately from the radius.
     PowerSeriesEndpoint { at: Rational, verdict: SeriesVerdict },
+    /// A sequence nth term, at one index or in general, proven exactly
+    /// against the sequence stated in the same box.
+    NthTerm { name: char },
 }
 
 /// Exact evidence that a sequence, finite sum or series claim is false.
@@ -489,6 +492,20 @@ pub enum SeriesEvidence {
         at: Rational,
         actual: SeriesVerdict,
         claimed: SeriesClaim,
+    },
+    /// A general nth-term claim differs from the stated general term at one
+    /// exact integer index, or a point term differs at its written index.
+    NthTerm {
+        at: i128,
+        actual: Rational,
+        claimed: Rational,
+    },
+    /// A stated common difference or ratio differs from the exact parameter
+    /// of the stated sequence.
+    NthTermParameter {
+        ratio: bool,
+        actual: Rational,
+        claimed: Rational,
     },
 }
 
@@ -1473,12 +1490,16 @@ pub enum StepError {
     UnsupportedArea,
     /// Sequence or series notation is incomplete or mixes claim forms.
     SeriesForm,
-    /// A series index is not `n`, or a bound is not an integer.
+    /// A series index is not one admissible letter, or a bound is not an
+    /// integer.
     SeriesVariable,
     /// A finite summation range is reversed, or too large to certify.
     SeriesRange,
     /// The sequence, term or claimed value is outside the exact forms.
     UnsupportedSeries,
+    /// Sequence context stated in one box disagrees with itself, so no
+    /// dependent claim can be decided.
+    ConflictingSequence,
     /// Convergence is proven, but the exact sum is not representable here.
     UnsupportedSeriesSum,
     /// A Taylor or Maclaurin claim is malformed.

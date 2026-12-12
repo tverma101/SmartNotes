@@ -59,15 +59,17 @@ fn integer(text: &str) -> Result<i32, StepError> {
     i32::try_from(value.numer()).map_err(|_| StepError::SeriesRange)
 }
 
-/// Rewrites the series index `n` to the parser's one variable `x`, without
-/// touching the `n` inside `ln`, `sin`, `tan`, `csc` or any word.
-fn term_as_x(term: &str) -> String {
+/// Rewrites the series index to the parser's one variable `x`, without
+/// touching the letter inside `ln`, `sin`, `tan`, `csc` or any word. The
+/// match is case-insensitive, so an uppercase index rewrites its lowercase
+/// occurrences in the term and the other way round.
+fn term_with_index(term: &str, index: char) -> String {
     let chars: Vec<char> = term.chars().collect();
     let mut out = String::with_capacity(term.len());
     for (at, c) in chars.iter().copied().enumerate() {
         let previous = at.checked_sub(1).and_then(|i| chars.get(i)).copied();
         let next = chars.get(at + 1).copied();
-        let replace = c == 'n'
+        let replace = c.to_ascii_lowercase() == index
             && previous.is_none_or(|p| !p.is_alphabetic() && p != '_')
             && next.is_none_or(|n| !n.is_ascii_alphanumeric() && n != '_');
         out.push(if replace { 'x' } else { c });
@@ -75,13 +77,13 @@ fn term_as_x(term: &str) -> String {
     out
 }
 
-fn term_expr(term: &str) -> Result<Expr, StepError> {
-    // The lane's index is `n`; a literal `x` would otherwise be conflated
-    // with it by the parser rewrite.
+fn term_expr(term: &str, index: char) -> Result<Expr, StepError> {
+    // The written index is rewritten to the parser's variable below; a
+    // literal `x` would be conflated with it, so it refuses the lane.
     if term.chars().any(|c| c == 'x' || c == 'X') {
         return Err(StepError::SeriesVariable);
     }
-    let rewritten = term_as_x(term.trim());
+    let rewritten = term_with_index(term.trim(), index);
     if rewritten.is_empty() {
         return Err(StepError::SeriesForm);
     }
@@ -92,6 +94,7 @@ fn term_expr(term: &str) -> Result<Expr, StepError> {
 fn check_finite_sum(
     lo: i32,
     hi: i32,
+    index: char,
     term: &str,
     claim: SeriesClaim,
 ) -> Result<SeriesCheck, StepError> {
@@ -105,7 +108,7 @@ fn check_finite_sum(
     let SeriesClaim::Sum(claimed) = claim else {
         return Err(StepError::SeriesForm);
     };
-    let expression = term_expr(term)?;
+    let expression = term_expr(term, index)?;
     let mut total = Rational::ZERO;
     for at in lo..=hi {
         let value = evaluate_term(&expression, at).ok_or(StepError::UnsupportedSeries)?;
@@ -126,7 +129,7 @@ fn check_finite_sum(
 /// Exact evaluation at one integer index. Every operation is rational; a
 /// non-integer variable exponent, a special function or an undefined value is
 /// refused rather than approximated.
-fn evaluate_term(expression: &Expr, at: i32) -> Option<Rational> {
+pub(super) fn evaluate_term(expression: &Expr, at: i32) -> Option<Rational> {
     let value = match expression {
         Expr::Number(value) => *value,
         Expr::X => Rational::from_int(i128::from(at)),
@@ -162,8 +165,9 @@ fn evaluate_term(expression: &Expr, at: i32) -> Option<Rational> {
     Some(value)
 }
 
-/// A written finite or infinite header: `sum_{n=a}^b` or `sum_{n=a}^inf`.
+/// A written finite or infinite header: `sum_{i=a}^b` or `sum_{i=a}^inf`.
 struct Header<'a> {
+    index: char,
     lo: i32,
     hi: Option<i32>,
     body: &'a str,
@@ -203,9 +207,9 @@ fn split_upper(rest: &str) -> Option<(&str, &str)> {
 fn parse_header(rest: &str) -> Result<Header<'_>, StepError> {
     let (lower, after_lower) = split_lower(rest).ok_or(StepError::SeriesForm)?;
     let (variable, bound) = lower.split_once('=').ok_or(StepError::SeriesForm)?;
-    if variable.trim() != "n" {
-        return Err(StepError::SeriesVariable);
-    }
+    // Any single-letter index other than `x` and `e`, exactly as the symbolic
+    // closed-form lane already reads its header. `e` stays Euler's number.
+    let index = free_letter(variable).ok_or(StepError::SeriesVariable)?;
     let lo = integer(bound.trim())?;
     let (upper_text, body) = split_upper(after_lower).ok_or(StepError::SeriesForm)?;
     let hi = match upper_text.trim().to_ascii_lowercase().replace('∞', "inf") {
@@ -225,7 +229,12 @@ fn parse_header(rest: &str) -> Result<Header<'_>, StepError> {
             return Err(StepError::SeriesRange);
         }
     }
-    Ok(Header { lo, hi, body })
+    Ok(Header {
+        index,
+        lo,
+        hi,
+        body,
+    })
 }
 
 /// Splits the term from its written verdict or claimed value.
@@ -256,9 +265,14 @@ fn split_claim(rest: &str) -> Result<(&str, SeriesClaim), StepError> {
     Ok((term, SeriesClaim::Sum(rational_value(value)?)))
 }
 
-fn check_series(lo: i32, term: &str, claim: SeriesClaim) -> Result<SeriesCheck, StepError> {
-    let expression = term_expr(term)?;
-    let proven = prove_series(&expression, term, lo)?;
+fn check_series(
+    lo: i32,
+    index: char,
+    term: &str,
+    claim: SeriesClaim,
+) -> Result<SeriesCheck, StepError> {
+    let expression = term_expr(term, index)?;
+    let proven = prove_series(&expression, term, index, lo)?;
     judge_series(proven, claim)
 }
 
@@ -266,6 +280,7 @@ fn check_series(lo: i32, term: &str, claim: SeriesClaim) -> Result<SeriesCheck, 
 fn prove_series(
     expression: &Expr,
     term: &str,
+    index: char,
     start: i32,
 ) -> Result<(SeriesVerdict, Option<Rational>), StepError> {
     if matches!(expression, Expr::Number(value) if value.is_zero()) {
@@ -274,7 +289,7 @@ fn prove_series(
     if let Some(geometric) = geometric(expression) {
         return geometric_series(geometric, start);
     }
-    if let Some(p) = alternating_p_series(term) {
+    if let Some(p) = alternating_p_series(term, index) {
         if start < 1 {
             return Err(StepError::UnsupportedSeries);
         }
@@ -783,6 +798,18 @@ fn geometric(expression: &Expr) -> Option<Geometric> {
     Some(factor)
 }
 
+/// The canonical geometric form `coefficient * ratio^n` of a geometric
+/// expression, for lanes that compare whole general terms exactly. Every
+/// builder above already folds its offset into the coefficient, so a nonzero
+/// offset is refused here rather than silently dropped.
+pub(super) fn geometric_form(expression: &Expr) -> Option<(Rational, Rational)> {
+    let form = geometric(expression)?;
+    if form.offset != 0 || form.ratio.is_zero() {
+        return None;
+    }
+    Some((form.coefficient, form.ratio))
+}
+
 /// Every builder folds its exponent offset into the coefficient, so offsets
 /// are zero here; a nonzero one would need a different formula, so refuse it.
 fn combine_geometric(left: Geometric, right: Geometric) -> Option<Geometric> {
@@ -859,7 +886,7 @@ fn affine(expression: &Expr) -> Option<(i32, i32)> {
 /// written `* 1/`. The sign phase does not affect convergence. The suffix must
 /// be a pure p-series denominator, so no monotonicity or sign assumption is
 /// inferred from a general rational term.
-fn alternating_p_series(term: &str) -> Option<i32> {
+fn alternating_p_series(term: &str, index: char) -> Option<i32> {
     let text = term.trim();
     let rest = text.strip_prefix("(-1)^")?.trim_start();
     let (exponent, tail) = if let Some(after) = rest.strip_prefix('(') {
@@ -869,8 +896,16 @@ fn alternating_p_series(term: &str) -> Option<i32> {
         let end = rest.find(['/', '*', ' ', '\t']).unwrap_or(rest.len());
         (&rest[..end], &rest[end..])
     };
-    let exponent: String = exponent.chars().filter(|c| !c.is_whitespace()).collect();
-    if exponent != "n" && !exponent.starts_with("n+") && !exponent.starts_with("n-") {
+    let exponent: String = exponent
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let head = index.to_string();
+    if exponent != head
+        && !exponent.starts_with(&format!("{index}+"))
+        && !exponent.starts_with(&format!("{index}-"))
+    {
         return None;
     }
     if exponent
@@ -885,8 +920,9 @@ fn alternating_p_series(term: &str) -> Option<i32> {
     } else {
         tail.strip_prefix('*')?.trim().strip_prefix("1/")?.trim()
     };
+    let denominator = denominator.to_ascii_lowercase();
     let p = denominator
-        .strip_prefix('n')
+        .strip_prefix(index)
         .map(|rest| rest.trim())
         .and_then(|rest| {
             if rest.is_empty() {
@@ -902,7 +938,7 @@ fn alternating_p_series(term: &str) -> Option<i32> {
 /// One written sequence claim, proven by the exact limit machinery or a
 /// geometric closed form.
 fn check_sequence(term: &str, claim: SequenceClaim) -> Result<SeriesCheck, StepError> {
-    let expression = term_expr(term)?;
+    let expression = term_expr(term, 'n')?;
     let limit = sequence_limit(&expression)?;
     let right = match claim {
         SequenceClaim::Value(claimed) => {
@@ -1232,8 +1268,8 @@ fn check_sum_claim(input: &str) -> Result<SeriesCheck, StepError> {
     let header = parse_header(rest)?;
     let (term, claim) = split_claim(header.body)?;
     match header.hi {
-        Some(hi) => check_finite_sum(header.lo, hi, term, claim),
-        None => check_series(header.lo, term, claim),
+        Some(hi) => check_finite_sum(header.lo, hi, header.index, term, claim),
+        None => check_series(header.lo, header.index, term, claim),
     }
 }
 

@@ -7,7 +7,8 @@ const MAX_EXPANDED: usize = 16_384;
 
 /// A written branch for a definition, as in `given f(x) = x^2, x >= 0`. Only
 /// one side of one exact rational point is expressed, which is all this slice
-/// can prove a single inverse branch on.
+/// can prove a single inverse branch on. The branch letter is the definition
+/// parameter, which need not be `x`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Restriction {
     bound: Rational,
@@ -36,6 +37,10 @@ impl Restriction {
 #[derive(Clone, Debug, Default)]
 pub struct GivenScope {
     definitions: HashMap<char, String>,
+    /// The parameter letter of each one-variable definition, as written in
+    /// `given f(p) = ...`. Bodies are stored in their own parameter letter
+    /// and rewritten only when expanded or validated.
+    params: HashMap<char, char>,
     /// The written branch of each definition, when it has one.
     restrictions: HashMap<char, Option<Restriction>>,
     /// Names whose body calls a restricted definition, so their value is only
@@ -88,7 +93,7 @@ impl GivenScope {
                 continue;
             }
             match parse_definition(line) {
-                Ok((name, body, branch)) => {
+                Ok((name, param, body, branch)) => {
                     scope.names[at] = Some(name);
                     let changed = scope
                         .definitions
@@ -97,11 +102,13 @@ impl GivenScope {
                         || scope
                             .restrictions
                             .get(&name)
-                            .is_some_and(|old| *old != branch);
+                            .is_some_and(|old| *old != branch)
+                        || scope.params.get(&name).is_some_and(|old| *old != param);
                     if changed {
                         scope.conflicts.insert(name);
                     } else {
                         scope.definitions.insert(name, body);
+                        scope.params.insert(name, param);
                         scope.restrictions.insert(name, branch);
                     }
                 }
@@ -120,7 +127,10 @@ impl GivenScope {
             let bodies: Vec<(char, Vec<char>)> = scope
                 .definitions
                 .iter()
-                .map(|(name, body)| (*name, called_names(body)))
+                .map(|(name, body)| {
+                    let param = scope.params.get(name).copied().unwrap_or('x');
+                    (*name, called_names(body, param))
+                })
                 .collect();
             let mut grown = false;
             for (name, calls) in bodies {
@@ -166,16 +176,20 @@ impl GivenScope {
             let Some(body) = scope.definitions.get(&name).cloned() else {
                 continue;
             };
+            let param = scope.params.get(&name).copied().unwrap_or('x');
             let mut stack = vec![name];
-            if let Err(error) = scope.validate(&body, &mut stack) {
+            if let Err(error) = scope.validate(&body, param, &mut stack) {
                 scope.issues[at] = Some(error);
             }
         }
         scope
     }
 
-    fn validate(&self, body: &str, stack: &mut Vec<char>) -> Result<(), StepError> {
-        let expanded = expand(body, &self.definitions, &self.conflicts, stack, 0)?;
+    fn validate(&self, body: &str, param: char, stack: &mut Vec<char>) -> Result<(), StepError> {
+        let expanded = expand(body, &self.definitions, &self.params, &self.conflicts, stack, 0)?;
+        // The body's own parameter is the only variable left after expansion;
+        // rewrite it to the parser's variable before reading the shape.
+        let expanded = rewrite_param(&expanded, param);
         let expr = parse(&expanded).map_err(StepError::Parse)?;
         if expr.has_special() {
             return Err(StepError::UnsupportedGiven);
@@ -234,6 +248,7 @@ impl GivenScope {
         let point = match outside_branch(
             left,
             &self.restrictions,
+            &self.params,
             &self.reaches_limit,
             &self.conflicts,
         )? {
@@ -241,6 +256,7 @@ impl GivenScope {
             None => outside_branch(
                 right,
                 &self.restrictions,
+                &self.params,
                 &self.reaches_limit,
                 &self.conflicts,
             )?,
@@ -253,8 +269,15 @@ impl GivenScope {
         let nested = has_nested_call(left) || has_nested_call(right);
         let arithmetic = is_function_arithmetic(left) || is_function_arithmetic(right);
         let mut stack = Vec::new();
-        let left = expand(left, &self.definitions, &self.conflicts, &mut stack, 0)?;
-        let right = expand(right, &self.definitions, &self.conflicts, &mut stack, 0)?;
+        let left = expand(left, &self.definitions, &self.params, &self.conflicts, &mut stack, 0)?;
+        let right = expand(
+            right,
+            &self.definitions,
+            &self.params,
+            &self.conflicts,
+            &mut stack,
+            0,
+        )?;
         let left = parse(&left).map_err(StepError::Parse)?;
         let right = parse(&right).map_err(StepError::Parse)?;
         if left.has_special() || right.has_special() {
@@ -303,8 +326,10 @@ impl GivenScope {
             return Err(StepError::UnknownGiven);
         };
         let branch = self.restrictions.get(&claim.name).copied().flatten();
+        let param = self.params.get(&claim.name).copied().unwrap_or('x');
         let mut stack = Vec::new();
-        let expanded = expand(body, &self.definitions, &self.conflicts, &mut stack, 0)?;
+        let expanded = expand(body, &self.definitions, &self.params, &self.conflicts, &mut stack, 0)?;
+        let expanded = rewrite_param(&expanded, param);
         let expr = parse(&expanded).map_err(StepError::Parse)?;
         if expr.has_special() {
             return Err(StepError::UnsupportedGiven);
@@ -357,8 +382,17 @@ impl GivenScope {
             return Err(StepError::UnknownGiven);
         };
         let branch = self.restrictions.get(&claim.name).copied().flatten();
+        let param = self.params.get(&claim.name).copied().unwrap_or('x');
         let mut stack = Vec::new();
-        let body_expanded = expand(body_text, &self.definitions, &self.conflicts, &mut stack, 0)?;
+        let body_expanded = expand(
+            body_text,
+            &self.definitions,
+            &self.params,
+            &self.conflicts,
+            &mut stack,
+            0,
+        )?;
+        let body_expanded = rewrite_param(&body_expanded, param);
         let body_expr = parse(&body_expanded).map_err(StepError::Parse)?;
         if body_expr.has_special() {
             return Err(StepError::UnsupportedGiven);
@@ -374,6 +408,7 @@ impl GivenScope {
         let claimed_expanded = expand(
             &claim.claimed,
             &self.definitions,
+            &self.params,
             &self.conflicts,
             &mut stack,
             0,
@@ -411,12 +446,17 @@ struct InverseClaim {
     claimed: Rational,
 }
 
-/// The one-letter names called in a definition body, as in `f(g(x))`.
-fn called_names(body: &str) -> Vec<char> {
+/// The one-letter names called in a definition body, as in `f(g(x))`. The
+/// body's own parameter is never a called name.
+fn called_names(body: &str, param: char) -> Vec<char> {
     let chars: Vec<char> = body.chars().collect();
     let mut names = Vec::new();
     for (at, c) in chars.iter().enumerate() {
-        if !c.is_ascii_alphabetic() || *c == 'x' || names.contains(c) {
+        if !c.is_ascii_alphabetic()
+            || c.to_ascii_lowercase() == param
+            || *c == 'x'
+            || names.contains(c)
+        {
             continue;
         }
         let mut next = at + 1;
@@ -436,6 +476,7 @@ fn called_names(body: &str) -> Vec<char> {
 fn outside_branch(
     line: &str,
     restrictions: &HashMap<char, Option<Restriction>>,
+    params: &HashMap<char, char>,
     reaches_limit: &HashSet<char>,
     conflicts: &HashSet<char>,
 ) -> Result<Option<Rational>, StepError> {
@@ -481,9 +522,14 @@ fn outside_branch(
         let argument: String = chars[open + 1..close].iter().collect();
         // Scan inside the argument too, so a nested restricted call is seen.
         at = open + 1;
-        // An argument with x belongs to the exact function comparison, which
-        // judges it as an identity in x.
-        if argument.contains('x') {
+        // An argument with x, or with this definition's own parameter,
+        // belongs to the exact function comparison, which judges it as an
+        // identity in that letter.
+        let param = params.get(&name).copied().unwrap_or('x');
+        if argument.contains('x')
+            || argument.contains(param)
+            || argument.contains(param.to_ascii_uppercase())
+        {
             continue;
         }
         let Some(point) = read_rational(&argument) else {
@@ -818,7 +864,7 @@ fn has_nested_call(line: &str) -> bool {
     false
 }
 
-fn parse_definition(line: &str) -> Result<(char, String, Option<Restriction>), StepError> {
+fn parse_definition(line: &str) -> Result<(char, char, String, Option<Restriction>), StepError> {
     let text = line
         .trim_start()
         .strip_prefix("given")
@@ -831,21 +877,69 @@ fn parse_definition(line: &str) -> Result<(char, String, Option<Restriction>), S
     if !name.is_ascii_alphabetic() || name == 'x' {
         return Err(StepError::GivenForm);
     }
-    if chars.next() != Some('(')
-        || chars.next() != Some('x')
+    // The parameter is any one letter other than `e`, which stays Euler's
+    // number. It is stored lowercase; bodies match it case-insensitively.
+    let written = chars.next().ok_or(StepError::GivenForm)?;
+    let param = chars.next().ok_or(StepError::GivenForm)?;
+    if written != '('
+        || !param.is_ascii_alphabetic()
+        || param.eq_ignore_ascii_case(&'e')
         || chars.next() != Some(')')
         || chars.next().is_some()
     {
         return Err(StepError::GivenForm);
     }
+    let param = param.to_ascii_lowercase();
     if right.trim().is_empty() {
         return Err(StepError::GivenForm);
     }
-    let (body, branch) = split_restriction(right.trim())?;
+    let (body, branch) = split_restriction(right.trim(), param)?;
     if body.trim().is_empty() {
         return Err(StepError::GivenForm);
     }
-    Ok((name, body.trim().to_string(), branch))
+    // A literal `x` variable word in a non-`x` body would be conflated with
+    // the parameter when the body is rewritten for the parser, so it refuses
+    // the definition. Call names are letter runs followed by `(`, never
+    // variable words.
+    if param != 'x' && body_has_x_word(body.trim()) {
+        return Err(StepError::GivenForm);
+    }
+    Ok((name, param, body.trim().to_string(), branch))
+}
+
+/// Whether a body holds a standalone one-letter `x` or `X` variable word.
+fn body_has_x_word(body: &str) -> bool {
+    let chars: Vec<char> = body.chars().collect();
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at].is_ascii_alphabetic() {
+            let start = at;
+            while at < chars.len() && chars[at].is_ascii_alphabetic() {
+                at += 1;
+            }
+            if at - start == 1 && chars[start].eq_ignore_ascii_case(&'x') {
+                let mut next = at;
+                while next < chars.len() && chars[next].is_whitespace() {
+                    next += 1;
+                }
+                if chars.get(next) != Some(&'(') {
+                    return true;
+                }
+            }
+        } else {
+            at += 1;
+        }
+    }
+    false
+}
+
+/// One one-variable definition without a branch: its name, parameter letter
+/// and body as written. The sequence lane reads whole general terms from
+/// such definitions; a branched body states a term only on its branch, so it
+/// never serves there.
+pub(super) fn one_var_definition(line: &str) -> Option<(char, char, String)> {
+    let (name, param, body, branch) = parse_definition(line).ok()?;
+    branch.is_none().then_some((name, param, body))
 }
 
 /// Splits a definition at its first top-level `=` and keeps everything after
@@ -870,10 +964,14 @@ fn split_definition(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Splits `body, x >= a` into the body and its written branch. A top-level
-/// comma introduces the branch; a branch that is not an exact relation in `x`
-/// refuses the whole definition instead of being ignored.
-fn split_restriction(right: &str) -> Result<(&str, Option<Restriction>), StepError> {
+/// Splits `body, p >= a` into the body and its written branch, where `p` is
+/// the definition parameter. A top-level comma introduces the branch; a
+/// branch that is not an exact relation in the parameter refuses the whole
+/// definition instead of being ignored.
+fn split_restriction(
+    right: &str,
+    param: char,
+) -> Result<(&str, Option<Restriction>), StepError> {
     let mut depth = 0i32;
     let mut split = None;
     // A byte offset, so a multi-byte character in the body cannot cut it.
@@ -891,14 +989,17 @@ fn split_restriction(right: &str) -> Result<(&str, Option<Restriction>), StepErr
     let Some(at) = split else {
         return Ok((right, None));
     };
-    Ok((&right[..at], Some(parse_restriction(&right[at + 1..])?)))
+    Ok((&right[..at], Some(parse_restriction(&right[at + 1..], param)?)))
 }
 
-/// One written branch, `x >= a`, `x > a`, `x <= a` or `x < a`, with an exact
-/// rational bound.
-fn parse_restriction(text: &str) -> Result<Restriction, StepError> {
+/// One written branch, `p >= a`, `p > a`, `p <= a` or `p < a` in the
+/// definition parameter `p`, with an exact rational bound.
+fn parse_restriction(text: &str, param: char) -> Result<Restriction, StepError> {
     let folded: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    let rest = folded.strip_prefix('x').ok_or(StepError::GivenForm)?;
+    let rest = folded
+        .strip_prefix(param)
+        .or_else(|| folded.strip_prefix(param.to_ascii_uppercase()))
+        .ok_or(StepError::GivenForm)?;
     let (above, strict, bound) = if let Some(rest) = rest.strip_prefix(">=") {
         (true, false, rest)
     } else if let Some(rest) = rest.strip_prefix('≥') {
@@ -925,11 +1026,13 @@ fn parse_restriction(text: &str) -> Result<Restriction, StepError> {
 }
 
 /// Expands every defined one-letter call to its definition, substituting the
-/// written argument for x. Undefined names, conflicts and cycles are errors;
-/// they are never treated as unknown functions that might cancel.
+/// written argument for the definition's own parameter. Undefined names,
+/// conflicts and cycles are errors; they are never treated as unknown
+/// functions that might cancel.
 fn expand(
     text: &str,
     definitions: &HashMap<char, String>,
+    params: &HashMap<char, char>,
     conflicts: &HashSet<char>,
     stack: &mut Vec<char>,
     depth: usize,
@@ -965,20 +1068,22 @@ fn expand(
                         return Err(StepError::CircularGiven);
                     }
                     let argument: String = chars[open + 1..close].iter().collect();
-                    let argument = expand(&argument, definitions, conflicts, stack, depth + 1)?;
+                    let argument =
+                        expand(&argument, definitions, params, conflicts, stack, depth + 1)?;
                     stack.push(name);
-                    let body = expand(body, definitions, conflicts, stack, depth + 1)?;
+                    let body = expand(body, definitions, params, conflicts, stack, depth + 1)?;
                     stack.pop();
+                    let param = params.get(&name).copied().unwrap_or('x');
                     // Refuse on the estimated substituted length before
-                    // building it: a body with thousands of `x`s times a
-                    // long argument would otherwise allocate megabytes
-                    // past the cap before the check below could refuse.
-                    let copies = count_x(&body);
+                    // building it: a body with thousands of parameter words
+                    // times a long argument would otherwise allocate
+                    // megabytes past the cap before the check below refuses.
+                    let copies = count_param(&body, param);
                     let substituted = body.len() + copies * (argument.len() + 2);
                     if out.len() + 2 + substituted > MAX_EXPANDED {
                         return Err(StepError::GivenForm);
                     }
-                    let body = replace_x(&body, &argument);
+                    let body = replace_param(&body, param, &argument);
                     out.push('(');
                     out.push_str(&body);
                     out.push(')');
@@ -1002,9 +1107,10 @@ fn expand(
     }
 }
 
-/// How many standalone `x` words `replace_x` would substitute. Mirrors the
-/// word scan there so the caller can bound the product before building it.
-fn count_x(text: &str) -> usize {
+/// How many standalone parameter words `replace_param` would substitute.
+/// Mirrors the word scan there so the caller can bound the product before
+/// building it.
+fn count_param(text: &str, param: char) -> usize {
     let chars: Vec<char> = text.chars().collect();
     let mut count = 0;
     let mut at = 0;
@@ -1014,7 +1120,7 @@ fn count_x(text: &str) -> usize {
             while at < chars.len() && chars[at].is_ascii_alphabetic() {
                 at += 1;
             }
-            if chars[start..at] == ['x'] {
+            if at - start == 1 && chars[start].to_ascii_lowercase() == param {
                 count += 1;
             }
         } else {
@@ -1028,11 +1134,11 @@ fn count_x(text: &str) -> usize {
 /// a composition `f(claimed(x))`, refusing on the estimated substituted
 /// length before building it, exactly as expansion does.
 fn substitute_variable(text: &str, replacement: &str) -> Result<String, StepError> {
-    let copies = count_x(text);
+    let copies = count_param(text, 'x');
     if text.len() + copies * (replacement.len() + 2) > MAX_EXPANDED {
         return Err(StepError::GivenForm);
     }
-    let out = replace_x(text, replacement);
+    let out = replace_param(text, 'x', replacement);
     if out.len() > MAX_EXPANDED {
         Err(StepError::GivenForm)
     } else {
@@ -1040,7 +1146,7 @@ fn substitute_variable(text: &str, replacement: &str) -> Result<String, StepErro
     }
 }
 
-fn replace_x(text: &str, argument: &str) -> String {
+fn replace_param(text: &str, param: char, argument: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut at = 0;
@@ -1051,12 +1157,37 @@ fn replace_x(text: &str, argument: &str) -> String {
                 at += 1;
             }
             let word: String = chars[start..at].iter().collect();
-            if word == "x" {
+            if word.chars().count() == 1 && word.to_ascii_lowercase() == param.to_string() {
                 out.push('(');
                 out.push_str(argument);
                 out.push(')');
             } else {
                 out.push_str(&word);
+            }
+        } else {
+            out.push(chars[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+/// Rewrites every standalone parameter word to the parser's variable `x`,
+/// without parentheses, for reading a validated body shape.
+fn rewrite_param(text: &str, param: char) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at].is_ascii_alphabetic() {
+            let start = at;
+            while at < chars.len() && chars[at].is_ascii_alphabetic() {
+                at += 1;
+            }
+            if at - start == 1 && chars[start].to_ascii_lowercase() == param {
+                out.push('x');
+            } else {
+                out.extend(&chars[start..at]);
             }
         } else {
             out.push(chars[at]);

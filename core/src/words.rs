@@ -5,14 +5,15 @@ use crate::math::{
     is_application_claim, is_bounded_trig_equation, is_coord_formula, is_coord_value_claim,
     is_derivative, is_discrete_claim,
     is_discrete_set_claim, is_division_claim, is_equation, is_given_claim, is_identity,
-    is_integral_claim, is_method_claim, is_multivar_claim, is_two_var_identity, is_vector_claim,
-    is_matrix_claim,
+    is_integral_claim, is_method_claim, is_multivar_claim, is_sequence_claim,
+    is_two_var_identity, is_vector_claim, is_matrix_claim,
     is_constant_claim, is_complex_claim, is_probability_claim, is_radical_claim, is_relation,
     is_series_claim,
     is_stats_claim,
     is_trig_claim, is_unit_claim,
     Counterexample, DiscreteCheck, DiscreteScope, GivenScope, ProbabilityCheck,
-    ProbabilityScope, Rational, StatsScope, Step, StepError, MAX_LINE_BYTES,
+    ProbabilityScope, Rational, SequenceScope, SequenceVerdict, SeriesResult, StatsScope, Step,
+    StepError, MAX_LINE_BYTES,
 };
 use std::cell::RefCell;
 use crate::model::{List, Look, Side};
@@ -213,12 +214,17 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     // finds its proven predecessor.
     let givens = GivenScope::new(&paras);
     let discrete = DiscreteScope::new(&paras);
+    let sequences = SequenceScope::new(&paras);
     let stats = StatsScope::new(&paras);
     let transparent = |at: usize| -> bool {
         (discrete.is_definition(at) && discrete.definition_error(at).is_none())
             || (!discrete.is_definition(at) && is_discrete_claim(paras[at].trim()))
             || givens.is_definition(at)
             || (is_given_claim(paras[at].trim())
+                && !is_series_claim(paras[at].trim())
+                && !is_discrete_claim(paras[at].trim()))
+            || sequences.is_list(at)
+            || (is_sequence_claim(paras[at].trim())
                 && !is_series_claim(paras[at].trim())
                 && !is_discrete_claim(paras[at].trim()))
             || stats.is_declaration(at)
@@ -260,6 +266,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     let givens = GivenScope::new(&paras);
     let discrete = DiscreteScope::new(&paras);
     let probs = ProbabilityScope::new(&paras);
+    let sequences = SequenceScope::new(&paras);
     let stats = StatsScope::new(&paras);
     let mut out = vec![None; paras.len()];
     // A finite-set definition is context for its own box, not a graded
@@ -373,6 +380,43 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
+        // A listed sequence start is context for its own box, not a graded
+        // claim. A second, different list is grey where it is written.
+        if sequences.is_list(at) {
+            out[at] = if over_budget(paras[at]) {
+                Some(LineState::Unsupported(StepError::Overflow))
+            } else {
+                sequences.list_error(at).map(LineState::Unsupported)
+            };
+            at += 1;
+            continue;
+        }
+        // An nth-term claim is self-contained against this box's stated
+        // sequence, exactly like a givens claim: it neither supplies nor
+        // breaks the algebra chain around it. A stated term or parameter
+        // line no other line decides stays unmarked context.
+        if is_sequence_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) {
+            out[at] = if over_budget(line) {
+                Some(LineState::Unsupported(StepError::Overflow))
+            } else {
+                match sequences.check_at(at, line) {
+                    Ok(SequenceVerdict::Right { name }) => {
+                        Some(LineState::Series {
+                            result: SeriesResult::NthTerm { name },
+                        })
+                    }
+                    Ok(SequenceVerdict::Wrong { evidence, .. }) => {
+                        Some(LineState::Wrong {
+                            counterexample: crate::math::Counterexample::series(evidence),
+                        })
+                    }
+                    Ok(SequenceVerdict::Context) => None,
+                    Err(error) => Some(LineState::Unsupported(error)),
+                }
+            };
+            at += 1;
+            continue;
+        }
         if !relation(paras[at]) {
             at += 1;
             continue;
@@ -389,8 +433,12 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                         || givens.is_definition(i)
                         || discrete.is_definition(i)
                         || probs.is_model(i)
+                        || sequences.is_list(i)
                         || is_probability_claim(paras[i].trim())
                         || (is_given_claim(paras[i].trim())
+                            && !is_series_claim(paras[i].trim())
+                            && !is_discrete_claim(paras[i].trim()))
+                        || (is_sequence_claim(paras[i].trim())
                             && !is_series_claim(paras[i].trim())
                             && !is_discrete_claim(paras[i].trim())))            })
             .unwrap_or(paras.len());
@@ -841,6 +889,34 @@ mod tests {
         let states = checks("1/3 ≈ 0.333\n333/1000 = 0.333");
         assert_eq!(states[0], Some(LineState::Premise));
         assert_eq!(states[1], Some(LineState::Unsupported(crate::math::StepError::ApproximateContext)));
+    }
+
+    #[test]
+    fn typed_nth_term_claims_are_exact_against_the_stated_sequence() {
+        // A listed start scopes the claim; the list itself is unmarked.
+        let states = checks("2, 5, 8, 11\na_n = 3n - 1\na_n = 3n");
+        assert_eq!(states[0], None);
+        assert!(matches!(
+            states[1],
+            Some(LineState::Series {
+                result: SeriesResult::NthTerm { .. }
+            })
+        ));
+        assert!(matches!(states[2], Some(LineState::Wrong { .. })));
+        // A stated first term and difference scope the claim in any order,
+        // and the stating lines stay unmarked context.
+        let states = checks("a_1 = 2\nd = 3\na_n = 3n - 1");
+        assert_eq!(states[0], None);
+        assert_eq!(states[1], None);
+        assert!(matches!(
+            states[2],
+            Some(LineState::Series {
+                result: SeriesResult::NthTerm { .. }
+            })
+        ));
+        // A wrong point claim against the list is red at its index.
+        let states = checks("2, 5, 8, 11\na_2 = 6");
+        assert!(matches!(states[1], Some(LineState::Wrong { .. })));
     }
 
     #[test]

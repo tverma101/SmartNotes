@@ -9,6 +9,7 @@ pub fn is_relation(input: &str) -> bool {
         || is_integral_claim(input)
         || is_multivar_claim(input)
         || is_series_claim(input)
+        || is_sequence_claim(input)
         || is_taylor_claim(input)
         || is_stats_claim(input)
     {
@@ -61,6 +62,7 @@ pub fn is_equation(input: &str) -> bool {
         || is_integral_claim(input)
         || is_multivar_claim(input)
         || is_series_claim(input)
+        || is_sequence_claim(input)
         || is_taylor_claim(input)
         || is_trig_claim(input)
         || is_unit_claim(input)
@@ -283,6 +285,26 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             Ok(SeriesCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::series(evidence),
             },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // An nth-term claim is judged against the sequence context of its two
+    // lines alone here: a listed start, a stated term with its parameter, or
+    // a given definition beside the claim. Box-scoped judging with more
+    // context lines lives in the derivation and typed-box paths.
+    let prev_sequence = is_sequence_claim(previous);
+    let cur_sequence = is_sequence_claim(current);
+    if prev_sequence || cur_sequence {
+        if !cur_sequence {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        let scope = SequenceScope::new(&[previous, current]);
+        return match scope.check_at(1, current) {
+            Ok(SequenceVerdict::Right { .. }) => Step::Right,
+            Ok(SequenceVerdict::Wrong { evidence, .. }) => Step::Wrong {
+                counterexample: Counterexample::series(evidence),
+            },
+            Ok(SequenceVerdict::Context) => Step::Unsupported(StepError::UnsupportedSeries),
             Err(error) => Step::Unsupported(error),
         };
     }

@@ -15,7 +15,8 @@ use crate::math::{
     is_complex_claim, method_claim, multivar_claim, vector_claim, matrix_claim, DivisionCheck,
     MethodCheck,
     is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
-    limit_claim, series_claim, DiscreteScope, StatsScope,
+    is_sequence_claim, limit_claim, series_claim, DiscreteScope, SequenceScope, SequenceVerdict,
+    StatsScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
@@ -103,9 +104,9 @@ pub struct Derivation {
 /// rechecks only the steps that touch it.
 ///
 /// Lane contract: a lane whose verdict depends on box scope must never use
-/// this cache. That covers givens, statistics, probability and the coming
-/// discrete definitions: build the scope from the full box, check the claim
-/// fresh and uncached, and keep it out of cached runs (statistics in this
+/// this cache. That covers givens, statistics, probability, discrete
+/// definitions and sequence context: build the scope from the full box,
+/// check the claim fresh and uncached, and keep it out of cached runs (statistics in this
 /// module and givens and probability in `words` already work this way).
 /// Only line-pure lanes, whose verdict is fixed by the line (and previous
 /// line) alone, may cache. Routing splits by scope dependence, not by lane
@@ -264,6 +265,9 @@ fn check_inner_with_deps(
     // Finite-set definitions scope every set claim in this box or question,
     // exactly as in a typed box, so both paths judge a claim the same way.
     let discrete_scope = DiscreteScope::new(lines);
+    // Listed starts and stated sequence terms scope every nth-term claim in
+    // this box or question, exactly as in a typed box.
+    let sequence_scope = SequenceScope::new(lines);
     for (i, line) in lines.iter().enumerate() {
         // Past the per-line input budget a line is grey, never parsed, so no
         // single line can force unbounded checker work. Context lines are
@@ -542,6 +546,41 @@ fn check_inner_with_deps(
                 deps[i] = Some(Vec::new());
             }
             states.push(state);
+            continue;
+        }
+        // A listed sequence start is context for this box or question, not a
+        // graded claim. A conflicting second list is grey where written.
+        // Either way it leaves the algebra chain untouched.
+        if sequence_scope.is_list(i) {
+            bounded = None;
+            bounded_root = None;
+            states.push(match sequence_scope.list_error(i) {
+                Some(error) => LineState::Unsupported(error),
+                None => LineState::Premise,
+            });
+            continue;
+        }
+        // An nth-term claim is judged against this box's stated sequence,
+        // fresh and uncached because its verdict depends on that scope. A
+        // stated term or parameter line no other line decides is context.
+        if is_sequence_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            match sequence_scope.check_at(i, line) {
+                Ok(SequenceVerdict::Right { name }) => {
+                    states.push(LineState::Series {
+                        result: SeriesResult::NthTerm { name },
+                    });
+                }
+                Ok(SequenceVerdict::Wrong { evidence, used }) => {
+                    deps[i] = Some(used);
+                    states.push(LineState::Wrong {
+                        counterexample: Counterexample::series(evidence),
+                    });
+                }
+                Ok(SequenceVerdict::Context) => states.push(LineState::Premise),
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
             continue;
         }
         // A `data` declaration is context for this box or question, not a
@@ -1002,6 +1041,30 @@ mod tests {
                 LineState::Recovered,
             ]
         );
+    }
+
+    #[test]
+    fn nth_term_claims_use_the_stated_sequence_lines_as_dependencies() {
+        // A listed start is premise context; the claim is proven against it.
+        let (states, _deps) = check_with_deps(&["2, 5, 8, 11", "a_n = 3n - 1"]);
+        assert_eq!(states.lines[0], LineState::Premise);
+        assert_eq!(
+            states.lines[1],
+            LineState::Series {
+                result: SeriesResult::NthTerm { name: 'a' }
+            }
+        );
+        // A wrong claim depends on the listed start it contradicts.
+        let (states, deps) = check_with_deps(&["2, 5, 8, 11", "a_n = 3n"]);
+        assert!(matches!(states.lines[1], LineState::Wrong { .. }));
+        assert_eq!(deps[1], Some(vec![0]));
+        // A stated first term and difference scope the claim wherever they
+        // stand in the box, and a wrong claim names both lines.
+        let (states, deps) = check_with_deps(&["a_n = 3n", "d = 3", "a_1 = 2"]);
+        assert!(matches!(states.lines[0], LineState::Wrong { .. }));
+        assert_eq!(deps[0], Some(vec![1, 2]));
+        assert_eq!(states.lines[1], LineState::Premise);
+        assert_eq!(states.lines[2], LineState::Premise);
     }
 
     #[test]
