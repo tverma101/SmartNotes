@@ -557,6 +557,9 @@ pub struct Note {
     /// matches, so editing one question never drops an unchanged sibling.
     #[serde(skip)]
     pub line_sigs: HashMap<usize, crate::read::Sig>,
+    /// Goes up when reader verdicts change, so page copies redraw.
+    #[serde(skip)]
+    states: u32,
     /// Every question's ids and box for the revision they were built for.
     /// Never saved. An ink edit bumps `rev`, so a stale row can never be seen.
     #[serde(skip)]
@@ -581,6 +584,32 @@ pub fn page_rect(i: usize) -> Rect {
 
 fn contains_ink(f: Rect, start: [f32; 2], b: Rect) -> bool {
     f.has(start[0], start[1]) && f.x <= b.x && b.right() <= f.right() && f.y <= b.y && b.bottom() <= f.bottom()
+}
+
+/// What a reader verdict means for the line it was made on.
+fn verdict(state: &LineState) -> State {
+    match state {
+        LineState::Proven
+        | LineState::Recovered
+        | LineState::Limit { .. }
+        | LineState::Derivative { .. }
+        | LineState::Trig { .. }
+        | LineState::Unit
+        | LineState::Application
+        | LineState::Integral { .. }
+        | LineState::Definite
+        | LineState::Improper { .. }
+        | LineState::Area
+        | LineState::Series { .. }
+        | LineState::Discrete
+        | LineState::Given
+        | LineState::Probability
+        | LineState::LongDivision
+        | LineState::Stats => State::Right,
+        LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
+        LineState::TrigDomainOnly { .. } => State::DomainOnly,
+        LineState::Premise | LineState::Unsupported(_) => State::Unread,
+    }
 }
 
 impl Note {
@@ -678,6 +707,24 @@ impl Note {
         self.rev
     }
 
+    /// The reader generation page copies key on.
+    pub(crate) fn states_rev(&self) -> u32 {
+        self.states
+    }
+
+    /// Notes that reader verdicts changed, so solved corners redraw.
+    pub(crate) fn states_changed(&mut self) {
+        self.states += 1;
+    }
+
+    /// Drops every reader verdict and the generation with it.
+    pub(crate) fn forget_verdicts(&mut self) {
+        self.line_states.clear();
+        self.line_texts.clear();
+        self.line_sigs.clear();
+        self.states_changed();
+    }
+
     /// The note's ink, ready to change. Bumps `rev` in the same call, so
     /// every cache keyed on it (the rows and the drawn ink) sees the edit.
     pub fn items_mut(&mut self) -> &mut Vec<Item> {
@@ -703,28 +750,7 @@ impl Note {
         let Some(script) = &self.questions[q].script else {
             if let Some(states) = self.line_states.get(&q) {
                 for (line, state) in lines.iter_mut().zip(states) {
-                    line.state = match state {
-                        LineState::Proven
-                        | LineState::Recovered
-                        | LineState::Limit { .. }
-                        | LineState::Derivative { .. }
-                        | LineState::Trig { .. }
-                        | LineState::Unit
-                        | LineState::Application
-                        | LineState::Integral { .. }
-                        | LineState::Definite
-                        | LineState::Improper { .. }
-                        | LineState::Area
-                        | LineState::Series { .. }
-                        | LineState::Discrete
-                        | LineState::Given
-                        | LineState::Probability
-                        | LineState::LongDivision
-                        | LineState::Stats => State::Right,
-                        LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
-                        LineState::TrigDomainOnly { .. } => State::DomainOnly,
-                        LineState::Premise | LineState::Unsupported(_) => State::Unread,
-                    };
+                    line.state = verdict(state);
                 }
             }
             return lines;
@@ -750,10 +776,22 @@ impl Note {
         lines
     }
 
+    /// Whether the reader proved every line of an unscripted question.
+    fn seen_solved(&self, q: usize) -> bool {
+        self.line_states
+            .get(&q)
+            .is_some_and(|states| !states.is_empty() && states.iter().all(|state| verdict(state) == State::Right))
+    }
+
     pub fn solved(&self, q: usize) -> bool {
-        let Some(s) = self.questions.get(q).and_then(|q| q.script.as_ref()) else { return false };
-        let l = self.lines(q);
-        l.len() == s.lines.len() && l.iter().all(|l| l.state == State::Right)
+        let Some(question) = self.questions.get(q) else { return false };
+        match &question.script {
+            Some(s) => {
+                let lines = self.lines(q);
+                lines.len() == s.lines.len() && lines.iter().all(|l| l.state == State::Right)
+            }
+            None => self.seen_solved(q),
+        }
     }
 
     pub fn state(&self, q: usize) -> State {
@@ -761,12 +799,7 @@ impl Note {
         if lines.iter().any(|l| l.state == State::Wrong) {
             return State::Wrong;
         }
-        let solved = self
-            .questions
-            .get(q)
-            .and_then(|q| q.script.as_ref())
-            .is_some_and(|s| lines.len() == s.lines.len() && lines.iter().all(|l| l.state == State::Right));
-        if solved {
+        if self.solved(q) {
             State::Right
         } else if lines.iter().any(|l| l.state != State::Unread) {
             State::Reading
@@ -1592,6 +1625,7 @@ impl Note {
         self.line_states = states;
         self.line_texts = texts;
         self.line_sigs = sigs;
+        self.states_changed();
     }
 
     /// Whether a search finds it. A locked note keeps what's in it to itself.
