@@ -309,7 +309,6 @@ pub enum LiveMark {
     Check,
     Cross,
     Link,
-    Question,
     /// Waiting for a reader that is available.
     Pending,
     /// No reader is available on this device.
@@ -5497,7 +5496,8 @@ impl App {
     }
 
     /// A shape that tells right, wrong, carried, pending and unavailable apart
-    /// without colour.
+    /// without colour. An unsure line takes no mark: its grey stretch of the
+    /// box's left edge already says so.
     pub fn live_mark(&self, q: usize, l: usize) -> Option<LiveMark> {
         let Screen::Note(i) = self.screen else { return None };
         let note = &self.notes[i];
@@ -5525,8 +5525,7 @@ impl App {
                 | LineState::LongDivision => Some(LiveMark::Check),
                 LineState::Wrong { .. } => Some(LiveMark::Cross),
                 LineState::Carried { .. } => Some(LiveMark::Link),
-                LineState::Unsupported(_) => Some(LiveMark::Question),
-                LineState::Premise => None,
+                LineState::Unsupported(_) | LineState::Premise => None,
             };
         }
         Some(if self.reader_seen { LiveMark::Pending } else { LiveMark::Unavailable })

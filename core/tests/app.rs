@@ -6919,7 +6919,7 @@ fn a_misread_correct_step_with_the_true_alternative_stays_grey() {
     assert_eq!(n.line_states[&0][1], LineState::Proven);
     assert_eq!(n.line_states[&0][2], LineState::Unsupported(StepError::AmbiguousReading));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
-    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Question), "a contested reading is grey, never red");
+    assert_eq!(d.app.live_mark(0, 2), None, "a contested reading is grey, never red");
     assert_eq!(n.lines(0)[2].state, State::Unread);
     assert_ne!(n.state(0), State::Wrong);
     d.wait(2.0);
@@ -6977,8 +6977,8 @@ fn an_alternative_premise_greys_the_steps_judged_against_it() {
     assert_eq!(n.line_states[&0][0], LineState::Premise);
     assert_eq!(n.line_states[&0][1], LineState::Unsupported(StepError::AmbiguousReading));
     assert_eq!(n.line_states[&0][2], LineState::Unsupported(StepError::AmbiguousReading));
-    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Question));
-    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Question));
+    assert_eq!(d.app.live_mark(0, 1), None);
+    assert_eq!(d.app.live_mark(0, 2), None);
     assert!(n.lines(0).iter().all(|l| l.state == State::Unread));
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
@@ -7195,7 +7195,7 @@ fn a_live_unsupported_line_explains_why_it_is_grey() {
     let n = d.app.note().unwrap().clone();
     let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("sin(x)=0")]);
     assert!(d.app.read_due(&mut reader));
-    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Question));
+    assert_eq!(d.app.live_mark(0, 2), None);
     tap_live_line(&mut d, 0, 2);
     assert!(
         d.app.shown_live_tip()
@@ -7214,7 +7214,7 @@ fn a_live_unsure_line_explains_why_it_is_grey() {
     let n = d.app.note().unwrap().clone();
     let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), Read::unsure(), strong_read("x=5")]);
     assert!(d.app.read_due(&mut reader));
-    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Question));
+    assert_eq!(d.app.live_mark(0, 1), None);
     assert_eq!(d.app.line_check(0, 1), Some(CheckState::Uncertain));
     assert_eq!(d.app.question_check(0), CheckState::Uncertain);
     tap_live_line(&mut d, 0, 1);
@@ -7863,7 +7863,7 @@ fn worksheet_questions_keep_their_own_scopes_through_batches() {
     );
     assert!(!n.line_states[&1].iter().any(|s| matches!(s, LineState::Stats | LineState::Wrong { .. } | LineState::Proven)));
     assert_eq!(d.app.question_check(1), CheckState::Uncertain);
-    assert_eq!(d.app.live_mark(1, 0), Some(LiveMark::Question));
+    assert_eq!(d.app.live_mark(1, 0), None);
     assert_eq!(d.app.question_check(0), CheckState::Proven, "the first question is untouched");
     assert_eq!(n.line_states[&0][1], LineState::Stats);
     assert!(!n.completed(1));
@@ -7943,8 +7943,8 @@ fn a_partly_unreadable_batch_row_stays_grey_and_breaks_the_chain() {
     assert_eq!(d.app.question_check(0), CheckState::Uncertain);
     assert_eq!(d.app.line_check(0, 1), Some(CheckState::Uncertain));
     assert_eq!(d.app.live_mark(0, 0), None);
-    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Question));
-    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Question));
+    assert_eq!(d.app.live_mark(0, 1), None);
+    assert_eq!(d.app.live_mark(0, 2), None);
     assert!(n.lines(0).iter().all(|l| l.state == State::Unread), "grey, never red or green");
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
@@ -8169,7 +8169,7 @@ fn a_refused_batch_retires_grey_and_the_next_question_still_pumps() {
     assert_eq!(n.line_states[&0].len(), 3);
     assert!(n.line_states[&0].iter().all(|s| matches!(s, LineState::Unsupported(_))));
     assert_eq!(d.app.question_check(0), CheckState::Uncertain);
-    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Question));
+    assert_eq!(d.app.live_mark(0, 1), None);
 
     let batch = sink.batch.borrow_mut().take().expect("the accepted batch");
     assert!(d.app.finish_reader_batch(

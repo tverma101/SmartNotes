@@ -869,8 +869,7 @@ impl App {
                         | LineState::LongDivision => Some(LiveMark::Check),
                         LineState::Wrong { .. } => Some(LiveMark::Cross),
                         LineState::Carried { .. } => Some(LiveMark::Link),
-                        LineState::Unsupported(_) => Some(LiveMark::Question),
-                        LineState::Premise => None,
+                        LineState::Unsupported(_) | LineState::Premise => None,
                     },
                     None => Some(if self.reader_seen { LiveMark::Pending } else { LiveMark::Unavailable }),
                 };
@@ -1108,7 +1107,7 @@ impl App {
         }
     }
 
-    /// A shape for right, wrong, carried or unsure, independent of colour.
+    /// A shape for right, wrong, carried, pending or unavailable, independent of colour.
     fn live_marker(&mut self, mark: LiveMark, x: f32, y: f32, c: Rgba) {
         let l = &mut self.scene.over;
         match mark {
@@ -1121,10 +1120,6 @@ impl App {
                 l.path(&[[x - 9.0, y - 5.0], [x - 3.0, y - 5.0], [x - 3.0, y + 5.0], [x - 9.0, y + 5.0]], 2.0, c);
                 l.path(&[[x + 3.0, y - 5.0], [x + 9.0, y - 5.0], [x + 9.0, y + 5.0], [x + 3.0, y + 5.0]], 2.0, c);
                 l.line(x - 3.0, y, x + 3.0, y, 2.0, c);
-            }
-            LiveMark::Question => {
-                l.path(&[[x - 5.0, y - 5.0], [x + 3.0, y - 5.0], [x + 5.0, y - 2.0], [x + 3.0, y + 2.0], [x, y + 2.0], [x, y + 4.0]], 2.0, c);
-                l.line(x, y + 6.0, x, y + 7.0, 2.0, c);
             }
             LiveMark::Pending => {
                 for dx in [-5.0, 0.0, 5.0] {
