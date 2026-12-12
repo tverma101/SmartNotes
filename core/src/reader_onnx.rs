@@ -1563,7 +1563,7 @@ pub fn sha256_file_hex(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::line_input::{Input, FORMAT as INPUT_FORMAT};
+    use crate::line_input::{Input, FORMAT as INPUT_FORMAT, HEIGHT, WIDTH};
 
     struct Fake {
         script: Vec<(i32, f64)>,
@@ -1642,10 +1642,10 @@ mod tests {
     }
 
     fn ink_input() -> Input {
-        let (w, h) = (160usize, 64usize);
+        let (w, h) = (WIDTH, HEIGHT);
         let mut pixels = vec![255u8; w * h];
-        for y in 22..42 {
-            for x in 30..110 {
+        for y in h * 11 / 32..h * 21 / 32 {
+            for x in w * 3 / 16..w * 11 / 16 {
                 pixels[y * w + x] = 0;
             }
         }
@@ -1673,22 +1673,22 @@ mod tests {
 
     #[test]
     fn preprocess_rejects_blank_speck_and_rule() {
-        assert!(preprocess(&vec![255u8; 160 * 64], 160, 64).is_none());
-        let mut speck = vec![255u8; 160 * 64];
-        for y in 30..32 {
-            for x in 80..82 {
-                speck[y * 160 + x] = 0;
+        assert!(preprocess(&vec![255u8; WIDTH * HEIGHT], WIDTH, HEIGHT).is_none());
+        let mut speck = vec![255u8; WIDTH * HEIGHT];
+        for y in HEIGHT / 2..HEIGHT / 2 + 2 {
+            for x in WIDTH / 2..WIDTH / 2 + 2 {
+                speck[y * WIDTH + x] = 0;
             }
         }
-        assert!(preprocess(&speck, 160, 64).is_none());
-        let mut rule = vec![255u8; 160 * 64];
-        for y in 30..34 {
-            for x in 20..140 {
-                rule[y * 160 + x] = 0;
+        assert!(preprocess(&speck, WIDTH, HEIGHT).is_none());
+        let mut rule = vec![255u8; WIDTH * HEIGHT];
+        for y in HEIGHT / 2..HEIGHT / 2 + 4 {
+            for x in WIDTH / 8..WIDTH * 7 / 8 {
+                rule[y * WIDTH + x] = 0;
             }
         }
-        assert!(preprocess(&rule, 160, 64).is_none());
-        let plane = preprocess(&ink_input().pixels, 160, 64).expect("real ink");
+        assert!(preprocess(&rule, WIDTH, HEIGHT).is_none());
+        let plane = preprocess(&ink_input().pixels, WIDTH, HEIGHT).expect("real ink");
         assert_eq!(plane.len(), TARGET_W * TARGET_H);
         assert_eq!(plane[0], PAD_VALUE);
         assert!(plane.iter().all(|v| v.is_finite()));
@@ -1727,7 +1727,7 @@ mod tests {
         bad.session.fail = true;
         assert_eq!(bad.read_detailed(&ink_input()).why, Some(Why::Session));
         let mut blank = ink_input();
-        blank.pixels = vec![255u8; 160 * 64];
+        blank.pixels = vec![255u8; WIDTH * HEIGHT];
         assert_eq!(reader(vec![(18, 0.99), (2, 0.99)]).read_detailed(&blank).why, Some(Why::Blank));
     }
 
@@ -1875,17 +1875,25 @@ mod tests {
         input
     }
 
+    /// Stroke geometry authored in the old 160-wide bitmap space, scaled
+    /// into the native bitmap space the guard measures: its thresholds
+    /// key on the input width, so the authored shape must move with it.
+    fn scaled_to_native(strokes: Vec<Vec<[f32; 2]>>) -> Vec<Vec<[f32; 2]>> {
+        let s = WIDTH as f32 / 160.0;
+        strokes.into_iter().map(|stroke| stroke.into_iter().map(|p| [p[0] * s, p[1] * s]).collect()).collect()
+    }
+
     /// A line-initial stacked fraction: tall numerator ink above a wide
     /// flat bar, tall denominator ink below it, nothing to its left.
     fn line_initial_frac_strokes() -> Vec<Vec<[f32; 2]>> {
-        vec![
+        scaled_to_native(vec![
             vec![[32.0, 14.0], [64.0, 14.0], [64.0, 29.0], [32.0, 29.0]],
             vec![[24.0, 33.0], [82.0, 33.0]],
             vec![[47.0, 37.0], [61.0, 37.0], [61.0, 52.0], [47.0, 52.0]],
             vec![[88.0, 26.0], [108.0, 26.0]],
             vec![[88.0, 35.0], [108.0, 35.0]],
             vec![[116.0, 12.0], [136.0, 34.0]],
-        ]
+        ])
     }
 
     #[test]
@@ -1929,7 +1937,7 @@ mod tests {
     fn authentic_minus_before_fraction_stays_sure() {
         // A genuine leading minus is its own stroke left of the bar, so
         // the bar is not line-initial and the guard must not fire.
-        let mut strokes = vec![vec![[10.0, 33.0], [28.0, 33.0]]];
+        let mut strokes = scaled_to_native(vec![vec![[10.0, 33.0], [28.0, 33.0]]]);
         strokes.extend(line_initial_frac_strokes());
         let mut r = reader(minus_frac_script());
         let d = r.read_detailed(&stroke_input(strokes));
@@ -1959,15 +1967,15 @@ mod tests {
         let d = r.read_detailed(&ink_input());
         assert_eq!(d.why, None, "{d:?}");
         // Ink below the bar missing: not a stacked fraction.
-        let strokes = vec![
+        let strokes = scaled_to_native(vec![
             vec![[32.0, 14.0], [64.0, 29.0]],
             vec![[24.0, 33.0], [82.0, 33.0]],
-        ];
+        ]);
         let mut r = reader(minus_frac_script());
         let d = r.read_detailed(&stroke_input(strokes));
         assert_eq!(d.why, None, "{d:?}");
         // Ink left of the bar: the fraction is not line-initial.
-        let mut strokes = vec![vec![[4.0, 12.0], [14.0, 52.0]]];
+        let mut strokes = scaled_to_native(vec![vec![[4.0, 12.0], [14.0, 52.0]]]);
         strokes.extend(line_initial_frac_strokes());
         let mut r = reader(minus_frac_script());
         let d = r.read_detailed(&stroke_input(strokes));

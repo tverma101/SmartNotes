@@ -7,10 +7,15 @@
 use crate::lines::Group;
 use crate::model::Item;
 
-pub const FORMAT: u16 = 2;
-pub const WIDTH: usize = 160;
-pub const HEIGHT: usize = 64;
-const PAD: usize = 4;
+pub const FORMAT: u16 = 3;
+pub const WIDTH: usize = 512;
+pub const HEIGHT: usize = 256;
+const PAD: usize = 8;
+/// The pen radius in bitmap pixels, near-constant at the reader's native
+/// resolution: the measured accuracy is flat across a wide radius range
+/// there, while a radius scaled from the sampled pen pressure made small
+/// features (exponents, limits, fractions) vanish at the old tiny size.
+const PEN_RADIUS: f32 = 2.0;
 const MAX_STROKES: usize = 256;
 const MAX_POINTS: usize = 8192;
 const MAX_SCALE: f32 = 8.0;
@@ -88,10 +93,7 @@ pub fn build(strokes: &[&Item], group: &Group) -> Result<Input, Error> {
     for stroke in points {
         let mapped: Vec<([f32; 2], f32)> = stroke
             .iter()
-            .map(|p| {
-                let r = (p.r * scale).clamp(0.6, 4.0);
-                ([p.x * scale + ox, p.y * scale + oy], r)
-            })
+            .map(|p| ([p.x * scale + ox, p.y * scale + oy], PEN_RADIUS))
             .collect();
         for (p, r) in &mapped {
             dot(&mut pixels, *p, *r);
@@ -225,13 +227,20 @@ mod tests {
         ];
         let input = one(&items).unwrap();
         assert_eq!(input.strokes.len(), 3, "fraction must stay one line");
+        let mid = WIDTH / 2;
         let bar_row = (0..HEIGHT)
-            .filter(|&y| input.pixels[y * WIDTH + 80] == 0)
+            .filter(|&y| input.pixels[y * WIDTH + mid] == 0)
             .map(|y| (y, (0..WIDTH).filter(|&x| input.pixels[y * WIDTH + x] == 0).count()))
             .max_by_key(|&(_, n)| n)
             .expect("bar row");
-        assert!(bar_row.1 > 100, "bar inked {} columns on row {}", bar_row.1, bar_row.0);
-        assert_eq!(input.pixels[bar_row.0 * WIDTH + 80], 0, "bar middle must be ink");
+        // The sampled bar slants a little, so its ink spreads over a few
+        // rows: together they must cover nearly the whole width, which
+        // two endpoint discs never could.
+        let lo = bar_row.0.saturating_sub(8);
+        let hi = (bar_row.0 + 8).min(HEIGHT - 1);
+        let cols = (0..WIDTH).filter(|&x| (lo..=hi).any(|y| input.pixels[y * WIDTH + x] == 0)).count();
+        assert!(cols > WIDTH - 40, "bar band inked {cols} columns near row {}", bar_row.0);
+        assert_eq!(input.pixels[bar_row.0 * WIDTH + mid], 0, "bar middle must be ink");
     }
 
     #[test]
@@ -239,10 +248,42 @@ mod tests {
         let items = [stroke(20.0, 10.0, 100.0, 44.0)];
         let input = one(&items).unwrap();
         // Every raster row between the ends carries ink near the diagonal.
-        for y in 6..58 {
-            let row_ink = (0..WIDTH).any(|x| input.pixels[y * WIDTH + x] == 0);
-            assert!(row_ink, "row {y} of the diagonal is empty");
+        let inked: Vec<usize> = (0..HEIGHT)
+            .filter(|&y| (0..WIDTH).any(|x| input.pixels[y * WIDTH + x] == 0))
+            .collect();
+        let (first, last) = (*inked.first().expect("ink"), *inked.last().expect("ink"));
+        assert_eq!(inked.len(), last + 1 - first, "diagonal rows {}..={} must all carry ink", first, last);
+    }
+
+    #[test]
+    fn the_bitmap_is_the_readers_native_size_with_a_paper_frame() {
+        assert_eq!((WIDTH, HEIGHT), (512, 256));
+        assert_eq!(FORMAT, 3);
+        // A tall line fills the height: its ink centres sit PAD from the
+        // edge, so the pen radius can reach in by PEN_RADIUS but no more.
+        let items = [stroke(20.0, 10.0, 20.0, 100.0)];
+        let input = one(&items).unwrap();
+        let frame = PAD - PEN_RADIUS as usize;
+        for y in 0..frame {
+            assert!(input.pixels[y * WIDTH..(y + 1) * WIDTH].iter().all(|p| *p == 255), "row {y} of the frame is inked");
         }
+        assert!(
+            (frame..frame + 6).any(|y| input.pixels[y * WIDTH..(y + 1) * WIDTH].contains(&0)),
+            "ink starts right inside the frame"
+        );
+    }
+
+    #[test]
+    fn the_pen_radius_does_not_follow_the_sampled_pressure() {
+        // At the native size the raster uses a near-constant pen: the same
+        // geometry sampled thin or thick draws the same pixels.
+        fn with_radius(r: f32) -> Input {
+            let points = vec![Point { x: 20.0, y: 20.0, r }, Point { x: 80.0, y: 40.0, r }];
+            let mut item = Item::new(Body::Ink { points, nib: Nib::Ball, color: INK }, rect(20.0, 20.0, 60.0, 20.0));
+            item.bounds = rect(20.0, 20.0, 60.0, 20.0);
+            one(&[item]).unwrap()
+        }
+        assert_eq!(with_radius(0.5).pixels, with_radius(6.0).pixels);
     }
 
     #[test]
