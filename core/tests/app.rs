@@ -11667,3 +11667,176 @@ fn a_renamed_note_moves_in_the_name_order() {
     d.app.notes[2].rev += 1;
     assert_eq!(d.app.shown(), [2, 0, 1], "the kept name follows the note");
 }
+
+// ---- practice and quizzes ----
+
+fn practice_wrong_of(answer: &str) -> String {
+    if let Ok(v) = answer.parse::<f64>() {
+        let w = v + 1.0;
+        return if w.fract() == 0.0 { format!("{}", w as i64) } else { format!("{w}") };
+    }
+    let mut cs: Vec<char> = answer.chars().collect();
+    for c in cs.iter_mut().rev() {
+        if let Some(d) = c.to_digit(10) {
+            *c = char::from_digit(if d == 9 { 8 } else { d + 1 }, 10).unwrap();
+            break;
+        }
+    }
+    cs.into_iter().collect()
+}
+
+fn practice_trial(d: &mut Desk, text: &str) {
+    d.press(Hit::PracticeAnswer);
+    d.write(text);
+    d.press(Hit::PracticeCheck);
+}
+
+#[test]
+fn practice_right_wrong_and_the_miss_comes_back() {
+    use smartnotes::app::Screen;
+    use smartnotes::concepts::Concept;
+    let mut d = Desk::new();
+    d.app.open_practice(Concept::Arithmetic);
+    d.wait(0.5);
+    assert_eq!(d.app.screen, Screen::Practice);
+    assert_eq!(d.app.practice.as_ref().unwrap().len(), 5);
+    let answer = d.app.practice.as_ref().unwrap().current_answer().unwrap();
+    practice_trial(&mut d, &answer);
+    d.wait(0.5);
+    assert!(d.app.place(Hit::PracticeNext).is_some(), "a right answer offers Next");
+    d.press(Hit::PracticeNext);
+    // Second question: a wrong answer offers Show answer, and showing
+    // the answer decides the question as a miss.
+    let missed_prompt = d.app.practice.as_ref().unwrap().current_prompt();
+    let answer2 = d.app.practice.as_ref().unwrap().current_answer().unwrap();
+    practice_trial(&mut d, &practice_wrong_of(&answer2));
+    d.wait(0.5);
+    assert!(d.app.place(Hit::PracticeShow).is_some(), "a wrong answer offers Show answer");
+    d.press(Hit::PracticeShow);
+    d.wait(0.5);
+    assert!(d.app.place(Hit::PracticeNext).is_some());
+    d.press(Hit::PracticeBack);
+    d.wait(0.5);
+    assert!(d.app.practice.is_none(), "back from a question lands on Practice home");
+    assert_eq!(d.app.screen, Screen::Practice);
+    // The missed question is due today, and served first in review.
+    assert!(d.app.place(Hit::PracticeDue).is_some(), "the miss is due today");
+    d.press(Hit::PracticeDue);
+    d.wait(0.5);
+    assert_eq!(d.app.practice.as_ref().unwrap().current_prompt(), missed_prompt);
+    // Answering it right clears the miss: nothing is due any more.
+    let answer3 = d.app.practice.as_ref().unwrap().current_answer().unwrap();
+    practice_trial(&mut d, &answer3);
+    d.wait(0.5);
+    d.press(Hit::PracticeBack);
+    d.wait(0.5);
+    assert!(d.app.place(Hit::PracticeDue).is_none(), "nothing due after the miss is answered right");
+    // And the app settles: an idle app draws nothing.
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn practice_empty_and_restated_answers_change_nothing() {
+    use smartnotes::concepts::Concept;
+    let mut d = Desk::new();
+    d.app.open_practice(Concept::LinearEquations);
+    d.wait(0.5);
+    // Empty input says so and changes nothing.
+    d.press(Hit::PracticeAnswer);
+    d.press(Hit::PracticeCheck);
+    d.wait(0.5);
+    assert!(d.app.place(Hit::PracticeNext).is_none());
+    assert!(d.app.place(Hit::PracticeAgain).is_none());
+    // Restating the equation is not an answer.
+    let prompt = d.app.practice.as_ref().unwrap().current_prompt();
+    d.write(&prompt);
+    d.press(Hit::PracticeCheck);
+    d.wait(0.5);
+    assert!(d.app.place(Hit::PracticeAgain).is_some(), "not there yet offers Try again");
+    assert!(d.app.place(Hit::PracticeNext).is_none(), "a restatement is not decided");
+    assert!(d.app.place(Hit::PracticeShow).is_none(), "a restatement is not a miss");
+    // The question is still there to answer.
+    for _ in 0..prompt.chars().count() {
+        d.app.key('\u{8}');
+    }
+    let answer = d.app.practice.as_ref().unwrap().current_answer().unwrap();
+    d.write(&answer);
+    d.press(Hit::PracticeCheck);
+    d.wait(0.5);
+    assert!(d.app.place(Hit::PracticeNext).is_some());
+}
+
+#[test]
+fn practice_back_climbs_one_level_at_a_time() {
+    use smartnotes::app::Screen;
+    use smartnotes::concepts::Concept;
+    let mut d = Desk::new();
+    d.app.open_practice(Concept::Geometry);
+    d.wait(0.5);
+    assert!(d.app.back());
+    assert_eq!(d.app.screen, Screen::Practice);
+    assert!(d.app.practice.is_none());
+    assert!(d.app.back());
+    assert_eq!(d.app.screen, Screen::Library);
+}
+
+fn note_with_typed_pairs(text_left: &str, text_right: &str) -> Desk {
+    let mut d = Desk::with(|a| {
+        a.notes.clear();
+        a.notes.push(smartnotes::model::Note::blank(900, "Study", smartnotes::theme::INK));
+    });
+    d.press(Hit::Card(0));
+    d.app.tool = smartnotes::app::Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(text_left);
+    d.app.key('\n');
+    d.write(text_right);
+    d.app.go_home();
+    d.wait(0.5);
+    d
+}
+
+#[test]
+fn quiz_from_a_notes_typed_text() {
+    let mut d = note_with_typed_pairs(
+        "Photosynthesis: the process by which green plants make food from sunlight",
+        "Gravity - the force that pulls objects toward Earth",
+    );
+    d.app.tap(Hit::QuizMe(0));
+    d.wait(0.5);
+    let session = d.app.practice.as_ref().expect("a quiz starts");
+    assert_eq!(session.len(), 2);
+    let answer = session.current_answer().unwrap();
+    assert_eq!(answer, "Photosynthesis");
+    assert!(!session.current_prompt().contains("Photosynthesis"));
+    // A wrong answer shows the right one and offers "I was right".
+    practice_trial(&mut d, "a wrong guess");
+    d.wait(0.5);
+    assert!(d.app.place(Hit::QuizRight).is_some());
+    d.press(Hit::QuizRight);
+    d.wait(0.5);
+    assert!(d.app.place(Hit::PracticeNext).is_some(), "I was right decides the card");
+    d.press(Hit::PracticeNext);
+    // The second card, answered straight.
+    let answer2 = d.app.practice.as_ref().unwrap().current_answer().unwrap();
+    assert_eq!(answer2, "Gravity");
+    practice_trial(&mut d, &answer2.to_lowercase());
+    d.wait(0.5);
+    assert!(d.app.place(Hit::PracticeNext).is_some());
+    d.press(Hit::PracticeNext);
+    d.wait(0.5);
+    assert!(d.app.practice.as_ref().unwrap().finished, "the set ends with a summary");
+}
+
+#[test]
+fn quiz_never_opens_for_a_locked_note() {
+    let mut d = note_with_typed_pairs(
+        "Photosynthesis: the process by which green plants make food from sunlight",
+        "Gravity - the force that pulls objects toward Earth",
+    );
+    d.app.notes[0].locked = true;
+    d.app.tap(Hit::QuizMe(0));
+    d.wait(0.5);
+    assert!(d.app.practice.is_none(), "a locked note's quiz stays shut");
+}

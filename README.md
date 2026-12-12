@@ -11,6 +11,8 @@ A fast handwritten notes app for Android tablets.
 | Worksheets | Open a PDF, share one from another app, or photograph a page. Box the questions and add working room where the page has a safe blank cut. The library shows how many you've marked done |
 | Check handwritten math | Enable an experimental offline reader to check supported work in a question box. Uncertain lines stay grey |
 | Format checked work | Show recognized math in typeset form and export a clean copy of a question |
+| Practice | Offline sets of five questions on every topic up to calculus 1, marked by the same checker as your written work. Questions you miss come back in later sets until you get them right |
+| Quizzes | Turn typed `Term: definition` lines in a note into questions, brought back on a spaced schedule |
 | Write | Ball pen, fountain pen, brush and pencil, in five widths and 18 colours |
 | Highlight | Freehand or ruler-straight |
 | Erase | Whole strokes, or just the part you rub |

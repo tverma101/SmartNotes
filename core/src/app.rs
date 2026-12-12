@@ -550,6 +550,18 @@ pub enum Hit {
     Delete,
     Paste,
     SelectAll,
+    // Practice
+    PracticeOpen,
+    PracticeTopic(crate::concepts::Concept),
+    PracticeDue,
+    PracticeBack,
+    PracticeAnswer,
+    PracticeCheck,
+    PracticeAgain,
+    PracticeShow,
+    PracticeNext,
+    QuizRight,
+    QuizMe(usize),
     // Anywhere
     Menu(Menu),
     Sure(Sure),
@@ -581,6 +593,7 @@ impl Area {
 pub enum Screen {
     Library,
     Settings,
+    Practice,
     Note(usize),
 }
 
@@ -742,6 +755,8 @@ pub(crate) enum Field {
     NewFolder(Option<Id>),
     Tags(usize),
     Search,
+    /// A practice answer, kept in the session, never in a note.
+    PracticeAnswer,
     /// A text box, and how it was before (None if it is new).
     Words(usize, Option<Box<Item>>),
     /// AI settings: the explainer provider address being edited.
@@ -1011,6 +1026,11 @@ pub struct App {
     pub(crate) last_pen: f64,
     player: Option<Player>,
     store: Option<PathBuf>,
+    /// The practice sitting in progress, on the practice screen.
+    pub practice: Option<crate::practice_view::PracticeSession>,
+    /// Practice misses and quiz-card schedules (`practice.json`).
+    pub(crate) pstore: crate::practice::Store,
+    pub(crate) practice_sets: u64,
     save_at: Option<f64>,
     shelf_unsaved: bool,
     pub(crate) dirty: bool,
@@ -1322,6 +1342,9 @@ impl App {
             last_pen: -10.0,
             player: None,
             store: None,
+            practice: None,
+            pstore: crate::practice::Store::default(),
+            practice_sets: 0,
             save_at: None,
             shelf_unsaved: false,
             dirty: true,
@@ -1373,6 +1396,7 @@ impl App {
                 return app;
             }
         }
+        app.pstore = crate::practice::Store::load(dir);
         app.store = Some(dir.into());
         app.scene.assets = Some(dir.into());
         app.sweep();
@@ -1451,12 +1475,12 @@ impl App {
         self.save();
     }
 
-    fn fade_in(&mut self) {
+    pub(crate) fn fade_in(&mut self) {
         self.enter = Ease::at(0.0);
         self.enter.go(1.0, self.now, 0.22);
     }
 
-    fn leave(&mut self) {
+    pub(crate) fn leave(&mut self) {
         if let Screen::Note(i) = self.screen {
             self.notes[i].line_states.clear();
             self.notes[i].line_texts.clear();
@@ -1519,6 +1543,16 @@ impl App {
         if self.shelf_unsaved {
             self.shelf_unsaved = store::save_shelf(&dir, &self.shelf).is_err();
             failed |= self.shelf_unsaved;
+        }
+        self.practice_cleanup();
+        if self.pstore.is_dirty() {
+            match self.pstore.save(&dir) {
+                Ok(()) => self.pstore.mark_saved(),
+                Err(_) => {
+                    failed = true;
+                    self.say("Couldn't save practice. Is the tablet full?");
+                }
+            }
         }
         if failed {
             self.say("Couldn't save. Is the tablet full?");
@@ -2229,6 +2263,7 @@ impl App {
         match self.screen {
             Screen::Library => self.draw_library(),
             Screen::Settings => self.draw_settings(),
+            Screen::Practice => self.draw_practice(),
             Screen::Note(_) => self.draw_note(),
         }
         self.draw_menu();
@@ -2557,11 +2592,12 @@ impl App {
                 | Hit::RubMarker | Hit::Set(_) | Hit::Style(_) | Hit::Ink(_) | Hit::UsePen(_) | Hit::SavePen | Hit::FolderColor(..)
         );
         let menu = if setting { self.menu } else { self.menu.take() };
-        if !matches!(h, Hit::Chrome | Hit::Save | Hit::Dismiss | Hit::Words(_) | Hit::Bold | Hit::Color(_) | Hit::Style(_) | Hit::Ink(_)) {
+        if !matches!(h, Hit::Chrome | Hit::Save | Hit::Dismiss | Hit::Words(_) | Hit::Bold | Hit::Color(_) | Hit::Style(_) | Hit::Ink(_) | Hit::PracticeCheck | Hit::PracticeAgain | Hit::PracticeAnswer | Hit::QuizRight) {
             self.stop_typing(true);
         }
         self.tap_library(h);
         self.tap_settings(h);
+        self.tap_practice(h);
         self.tap_note(h, menu);
     }
 
@@ -3326,6 +3362,7 @@ impl App {
                 t.text.pop();
             }
             '\u{1b}' => return self.stop_typing(false),
+            '\n' | '\r' if matches!(t.field, Field::PracticeAnswer) => return self.practice_check(),
             '\n' | '\r' if self.aid.equation || !matches!(t.field, Field::Words(..)) => return self.stop_typing(true),
             '\r' => Self::put(t, '\n'),
             c if c == '\n' || !c.is_control() => Self::put(t, c),
@@ -3396,6 +3433,11 @@ impl App {
                 let id = self.new_id();
                 let color = BLOCKS[self.shelf.folders.len() % BLOCKS.len()];
                 self.shelf.folders.push(Folder { id, name: text, color, parent });
+            }
+            Field::PracticeAnswer if keep => {
+                if let Some(s) = self.practice.as_mut() {
+                    s.draft = text;
+                }
             }
             Field::ExplainerEndpoint if keep => self.explain_endpoint = Some(text),
             Field::ExplainerModel if keep => self.explain_model = Some(text),
@@ -3735,6 +3777,7 @@ impl App {
             Ok(v) => {
                 let n = v.len();
                 self.notes.extend(v);
+                self.practice_merge_backup(&from);
                 self.shelf_changed();
                 self.save();
                 self.say(&match n {
@@ -3847,6 +3890,8 @@ impl App {
     pub fn back(&mut self) -> bool {
         self.dirty = true;
         if self.pad.take().is_some() || self.sure.take().is_some() {
+        } else if self.screen == Screen::Practice {
+            self.practice_back();
         } else if self.typing.is_some() {
             self.stop_typing(false);
         } else if self.menu.take().is_some() || self.selection.take().is_some() || self.picked.take().is_some() {

@@ -1231,6 +1231,43 @@ fn main() {
                 },
             );
         }),
+        ("practice-home", 2.0, |a| {
+            a.tap(Hit::PracticeOpen);
+        }),
+        ("practice-home-dark", 2.0, |a| {
+            a.can = ALL;
+            a.tap(Hit::Set(Set::Theme(Theme::Dark)));
+            a.tap(Hit::PracticeOpen);
+        }),
+        ("practice-question", 2.0, |a| {
+            a.open_practice(smartnotes::concepts::Concept::Quadratics);
+            let ans = a.practice.as_ref().unwrap().current_answer().unwrap();
+            a.tap(Hit::PracticeAnswer);
+            ans.chars().for_each(|c| a.key(c));
+            a.tap(Hit::PracticeCheck);
+        }),
+        ("practice-wrong", 2.0, |a| {
+            a.open_practice(smartnotes::concepts::Concept::LinearEquations);
+            a.tap(Hit::PracticeAnswer);
+            "x = 999".chars().for_each(|c| a.key(c));
+            a.tap(Hit::PracticeCheck);
+        }),
+        ("practice-quiz", 2.0, |a| {
+            use smartnotes::draw::rect;
+            use smartnotes::model::{Body, Item, Look};
+            let text = "Photosynthesis: the process by which green plants make food from sunlight in their leaves\nGravity - the force that pulls objects toward Earth";
+            a.notes[0].items.push(Item::new(
+                Body::Words {
+                    text: text.into(),
+                    size: 24.0,
+                    color: smartnotes::theme::TEXT,
+                    look: Look::default(),
+                    ticks: 0,
+                },
+                rect(100.0, 120.0, 640.0, 130.0),
+            ));
+            a.tap(Hit::QuizMe(0));
+        }),
     ];
     for (name, at, set) in scenes {
         if !only.is_empty() && !only.iter().any(|o| o == name) {

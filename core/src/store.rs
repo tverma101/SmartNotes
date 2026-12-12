@@ -996,6 +996,11 @@ pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Today as calendar days since the epoch, in the notes zone.
+pub fn today() -> i64 {
+    (now() as i64 + zone() * 60).div_euclid(86_400)
+}
+
 /// Minutes east of UTC. The shell sets SMARTNOTES_TZ.
 fn zone() -> i64 {
     std::env::var("SMARTNOTES_TZ").ok().and_then(|s| s.parse().ok()).unwrap_or(0)
