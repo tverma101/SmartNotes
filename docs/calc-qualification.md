@@ -277,3 +277,21 @@ per-case raw and canonical text, reasons, probabilities, checker
 states, and latencies; the stdout summary prints the aggregates and
 the gate verdict. No network, credentials, device, or training data
 are involved.
+
+## Re-run on current main (2026-12-12, issue #51)
+
+Re-measured with the same runner and the pinned v2.1 bundle
+(`docs/reader-qualification.md` records the bundle manifest, the
+owner ruling on it, and the scoped real-ink results):
+
+| Metric | Result | Gate |
+| --- | --- | --- |
+| Canonical exact | 12/26 = 46.2% (Wilson 95% 28.8–64.5%) | at least 0.80: fail |
+| Accepted | 14/26 | reported |
+| Confident-wrong | 2 (one wrong twin, one hard negative) | 0: fail |
+| Hard negatives exact | 2/3 (scribble read confidently) | 3/3: fail |
+| Latency (desktop CPU) | mean 34.5 ms, p50 34.8 ms, p95 66.2 ms, max 89.7 ms | p95 at most 1000 ms: pass |
+
+Verdict unchanged: **NO-GO** for Calc I standalone claims. The numbers
+above supersede the stage table's final row for current main only; the
+historical stages stand as recorded.

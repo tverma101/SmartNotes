@@ -944,6 +944,142 @@ pub fn score_calc(reader: &str, cases: &[CalcCase], obs: &[CalcObs]) -> CalcRepo
     }
 }
 
+/// One line of a scoped derivation: generated ink (absent only for the
+/// blank negative), with the checker-canonical text it was written from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopedLine {
+    pub name: String,
+    pub input: Option<Input>,
+    pub expected_canonical: String,
+}
+
+/// A boxed multi-step derivation in the first-release scope (linear and
+/// factorable-quadratic algebra), or one hard negative that must stay
+/// grey. The mathematical oracle is not stored: a runner derives it by
+/// running the exact checker on the true canonical texts, so the oracle
+/// can never drift from the shipped checker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopedDerivation {
+    pub name: String,
+    pub negative: bool,
+    pub lines: Vec<ScopedLine>,
+}
+
+/// Declared gates for the scoped generated set (see
+/// `docs/reader-qualification.md`). Chosen before the qualification run;
+/// a run either clears them or names the blocker.
+pub const QUAL_SCOPED_EXACT_MIN: f64 = 0.80;
+/// Upper end of the 95% Wilson interval for the incorrect-coloured-verdict
+/// rate must stay at or below this bound.
+pub const QUAL_COLOURED_UPPER_MAX: f64 = 0.02;
+
+/// The 95% Wilson score interval for `k` events in `n` trials. With zero
+/// events the upper end is `z^2 / (n + z^2)`, so bounding a rate at 2%
+/// with no observed event needs at least 189 trials.
+pub fn wilson_interval(k: usize, n: usize) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 1.0);
+    }
+    let z = 1.959_964f64;
+    let (k, n) = (k as f64, n as f64);
+    let p = k / n;
+    let denom = 1.0 + z * z / n;
+    let centre = (p + z * z / (2.0 * n)) / denom;
+    let half = z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt() / denom;
+    ((centre - half).clamp(0.0, 1.0), (centre + half).clamp(0.0, 1.0))
+}
+
+fn scoped_canonical(glyph_text: &str) -> String {
+    glyph_text.replace('−', "-").replace('²', "^(2)")
+}
+
+fn scoped_line(template: &str, variant: usize, idx: usize, glyph_text: &str, seed: u32, size: f32) -> ScopedLine {
+    let name = format!("{template}-{variant}/L{}.{}", idx + 1, glyph_text);
+    let mut b = Builder::new(seed);
+    b.text(glyph_text, 40.0, 118.0, size);
+    ScopedLine { name: name.clone(), input: Some(b.finish(&name)), expected_canonical: scoped_canonical(glyph_text) }
+}
+
+/// The scoped verdict-level set: generated derivations only. Each
+/// main template is written at three seeds and three pen sizes, so a
+/// competent read must survive ordinary writing variation, not one
+/// lucky raster. Hard negatives (incomplete lines, unrelated ink,
+/// ambiguous symbols, blank) must never take a colour.
+pub fn scoped_derivations() -> Vec<ScopedDerivation> {
+    // (template, glyph lines) — the oracle verdicts come from the
+    // checker on the canonical texts at run time.
+    let main: &[(&str, &[&str])] = &[
+        ("lin-basic", &["2x+6=14", "2x=8", "x=4"]),
+        ("lin-minus", &["3x−5=16", "3x=21", "x=7"]),
+        ("lin-divide", &["5x=45", "x=9"]),
+        ("lin-shift", &["x+7=12", "x=5"]),
+        ("lin-paren", &["2(x+1)=8", "2x+2=8", "x=3"]),
+        ("lin-sign", &["7x−3=11", "7x=14", "x=2"]),
+        ("lin-wrong-step", &["2x+6=14", "2x=9", "x=4"]),
+        ("lin-wrong-final", &["4x+4=24", "4x=20", "x=6"]),
+        ("lin-wrong-sign", &["3x−5=16", "3x=11", "x=7"]),
+        ("quad-factor", &["x²+5x+6=0", "(x+2)(x+3)=0"]),
+        ("quad-factor2", &["x²−4x+3=0", "(x−1)(x−3)=0"]),
+        ("quad-wrong-factor", &["x²+5x+6=0", "(x+2)(x+4)=0"]),
+        ("quad-rearrange", &["x²=9", "x²−9=0"]),
+        ("quad-scale", &["2x²+10x+12=0", "x²+5x+6=0"]),
+        ("single-frac-slash", &["x/2=3"]),
+        ("single-arith-true", &["5−3=2"]),
+        ("single-square", &["x²=9"]),
+    ];
+    let negatives: &[(&str, &str)] = &[
+        ("neg-incomplete-plus", "2x+"),
+        ("neg-incomplete-eq", "x="),
+        ("neg-incomplete-paren", "(x+1"),
+        ("neg-word", "hello"),
+        ("neg-two-var", "x+t=7"),
+        ("neg-ell", "lx=7"),
+    ];
+    let mut out: Vec<ScopedDerivation> = Vec::new();
+    let mut variant = 0usize;
+    for seed in [7u32, 107, 207] {
+        for size in [36.0f32, 48.0, 60.0] {
+            for (ti, (template, lines)) in main.iter().enumerate() {
+                let ls: Vec<ScopedLine> = lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, text)| {
+                        scoped_line(template, variant, i, text, seed.wrapping_add((ti as u32) * 1009 + (i as u32) * 131), size)
+                    })
+                    .collect();
+                out.push(ScopedDerivation { name: format!("{template}-{variant}"), negative: false, lines: ls });
+            }
+            variant += 1;
+        }
+    }
+    let mut n = 0usize;
+    for (template, text) in negatives {
+        for seed in [7u32, 107] {
+            let line = scoped_line(template, n, 0, text, seed, 48.0);
+            out.push(ScopedDerivation { name: format!("{template}-{n}"), negative: true, lines: vec![line] });
+            n += 1;
+        }
+    }
+    for (template, pts) in [
+        ("neg-scribble-zigzag", &[(0.0f32, 0.5f32), (0.2, 0.1), (0.4, 0.9), (0.6, 0.15), (0.8, 0.85), (1.0, 0.4)][..]),
+        ("neg-scribble-loop", &[(0.1, 0.5), (0.3, 0.15), (0.6, 0.08), (0.85, 0.3), (0.9, 0.6), (0.65, 0.9), (0.35, 0.92), (0.12, 0.7), (0.1, 0.5)][..]),
+    ] {
+        let mut b = Builder::new(31);
+        b.drawn(pts, 40.0, 118.0, 48.0, 1.6);
+        out.push(ScopedDerivation {
+            name: template.into(),
+            negative: true,
+            lines: vec![ScopedLine { name: template.into(), input: Some(b.finish(template)), expected_canonical: String::new() }],
+        });
+    }
+    out.push(ScopedDerivation {
+        name: "neg-blank".into(),
+        negative: true,
+        lines: vec![ScopedLine { name: "neg-blank".into(), input: None, expected_canonical: String::new() }],
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1166,5 +1302,81 @@ mod tests {
         assert_eq!(nanos_percentile(&[], 0.95), 0);
         assert_eq!(nanos_percentile(&[10, 20, 30, 40], 0.95), 40);
         assert_eq!(nanos_percentile(&[10, 20, 30, 40], 0.50), 20);
+    }
+
+    #[test]
+    fn scoped_set_is_deterministic_with_unique_ink() {
+        let set = scoped_derivations();
+        assert_eq!(set, scoped_derivations());
+        let main: Vec<_> = set.iter().filter(|d| !d.negative).collect();
+        let negs: Vec<_> = set.iter().filter(|d| d.negative).collect();
+        assert_eq!(main.len(), 153);
+        assert_eq!(negs.len(), 15);
+        let ink_lines: usize = main.iter().map(|d| d.lines.len()).sum();
+        assert_eq!(ink_lines, 342);
+        let mut prints: Vec<u64> = Vec::new();
+        for d in &set {
+            for line in &d.lines {
+                if let Some(input) = &line.input {
+                    assert!(!input.pixels.is_empty(), "{}", line.name);
+                    assert_eq!(input.format, crate::line_input::FORMAT, "{}", line.name);
+                    prints.push(input.fingerprint);
+                }
+            }
+        }
+        prints.sort_unstable();
+        prints.dedup();
+        assert_eq!(prints.len(), 342 + 14, "every scoped ink line must be distinct ink");
+    }
+
+    #[test]
+    fn scoped_templates_carry_green_and_red_oracles() {
+        // The checker on the true canonical texts is the oracle: correct
+        // steps must prove, wrong steps must be judged wrong, or the
+        // template is not testing the verdict it claims to test.
+        let set = scoped_derivations();
+        let base = |prefix: &str| {
+            set.iter()
+                .find(|d| !d.negative && d.name.starts_with(prefix))
+                .unwrap_or_else(|| panic!("{prefix} missing"))
+        };
+        let labels = |d: &ScopedDerivation| -> Vec<&'static str> {
+            let texts: Vec<&str> = d.lines.iter().map(|l| l.expected_canonical.as_str()).collect();
+            crate::check::check(&texts).lines.iter().map(state_label).collect()
+        };
+        assert_eq!(labels(base("lin-basic")), vec!["premise", "proven", "proven"]);
+        assert_eq!(labels(base("lin-wrong-step"))[1], "wrong");
+        assert_eq!(labels(base("lin-wrong-final"))[2], "wrong");
+        assert_eq!(labels(base("quad-factor"))[1], "proven");
+        assert_eq!(labels(base("quad-wrong-factor"))[1], "wrong");
+        // Every negative's true text (when it has one) stays grey.
+        for d in set.iter().filter(|d| d.negative) {
+            for line in &d.lines {
+                if line.expected_canonical.is_empty() {
+                    continue;
+                }
+                let one = crate::check::check(&[&line.expected_canonical]);
+                assert!(
+                    matches!(state_label(&one.lines[0]), "premise" | "unsupported"),
+                    "{}: {} judged {}",
+                    d.name,
+                    line.expected_canonical,
+                    state_label(&one.lines[0])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wilson_interval_matches_known_bounds() {
+        assert_eq!(wilson_interval(0, 0), (0.0, 1.0));
+        let (_, hi) = wilson_interval(0, 189);
+        assert!(hi <= 0.02, "0/189 upper {hi} must clear the 2% gate");
+        assert!(wilson_interval(0, 188).1 > 0.02, "0/188 upper must not clear it");
+        let (_, hi19) = wilson_interval(0, 19);
+        assert!((hi19 - 0.168).abs() < 0.002, "0/19 upper {hi19}");
+        let (lo, hi) = wilson_interval(5, 10);
+        assert!(lo < 0.5 && hi > 0.5, "5/10 interval must bracket 0.5");
+        assert!(wilson_interval(189, 189).0 > 0.98);
     }
 }
