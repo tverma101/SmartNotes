@@ -430,32 +430,34 @@ impl Rows {
     }
 }
 
-/// A note's ink. Read it through `Deref`; every change goes through
-/// `Note::items_mut`, which bumps the revision, so no cache can keep a
-/// grouping of ink that has since moved.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Items(Vec<Item>);
+/// A note's ink. Read it through `Deref`; the only way to change it is
+/// `Note::items_mut`, which bumps the revision in the same call.
+mod ink {
+    use super::Item;
+    use serde::{Deserialize, Serialize};
 
-impl Items {
-    /// The strokes, in item order.
-    pub fn into_vec(self) -> Vec<Item> {
-        self.0
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub(super) struct Items(Vec<Item>);
+
+    impl Items {
+        /// The strokes, ready to change. `rev` goes up in the same call,
+        /// so no cache can keep a grouping of ink that has since moved.
+        pub(super) fn edit<'a>(&'a mut self, rev: &'a mut u32) -> &'a mut Vec<Item> {
+            *rev += 1;
+            &mut self.0
+        }
     }
 
-    /// A note's ink, for loading and tests. An edit goes through
-    /// `Note::items_mut`, which bumps the revision.
-    pub(crate) fn from_vec(items: Vec<Item>) -> Self {
-        Items(items)
+    impl std::ops::Deref for Items {
+        type Target = [Item];
+        fn deref(&self) -> &[Item] {
+            &self.0
+        }
     }
 }
 
-impl std::ops::Deref for Items {
-    type Target = Vec<Item>;
-    fn deref(&self) -> &Vec<Item> {
-        &self.0
-    }
-}
+use ink::Items;
 
 /// A page, with the PDF page or picture behind it if it has one.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -492,7 +494,7 @@ pub struct Clip {
 #[derive(Clone, Debug)]
 pub struct Content {
     pages: Vec<Page>,
-    items: Items,
+    items: Vec<Item>,
     questions: Vec<Question>,
 }
 
@@ -530,7 +532,7 @@ pub struct Note {
     pub tint: u8,
     pub demo: bool,
     pub pages: Vec<Page>,
-    pub items: Items,
+    items: Items,
     pub questions: Vec<Question>,
     pub clips: Vec<Clip>,
     #[serde(skip)]
@@ -627,7 +629,7 @@ impl Note {
         let mut cache = self.fill_rows();
         let Some(rows) = cache.rows.get_mut(q) else { return Arc::default() };
         if !rows.grouped() {
-            Arc::make_mut(rows).group(self.items.as_slice());
+            Arc::make_mut(rows).group(&self.items);
         }
         Arc::clone(rows)
     }
@@ -648,7 +650,7 @@ impl Note {
                 }
             }
             for rows in &mut rows {
-                Arc::make_mut(rows).measure(self.items.as_slice());
+                Arc::make_mut(rows).measure(&self.items);
             }
             *cache = RowCache { rev: Some(self.rev), rows };
         }
@@ -661,11 +663,16 @@ impl Note {
         self.rows.borrow().rows.get(q).is_some_and(|r| r.grouped())
     }
 
-    /// The note's ink, ready to change. Bumps `rev`, so every cache keyed
-    /// on it (the rows and the drawn ink) sees the edit.
+    /// The note's ink, in item order. Read-only: every change goes
+    /// through `items_mut`, which bumps the revision.
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    /// The note's ink, ready to change. Bumps `rev` in the same call, so
+    /// every cache keyed on it (the rows and the drawn ink) sees the edit.
     pub fn items_mut(&mut self) -> &mut Vec<Item> {
-        self.rev += 1;
-        &mut self.items.0
+        self.items.edit(&mut self.rev)
     }
 
     /// The rows of question `q`, stamped with what is known about them.
@@ -787,14 +794,13 @@ impl Note {
             }
         }
         let (q, bottom) = (s.question, s.bounds.bottom());
-        self.items.0.push(s);
+        self.items.edit(&mut self.rev).push(s);
         if let Some(q) = q {
             if !self.pages.get(page_at(self.questions[q].frame.y)).is_some_and(|p| p.back.is_some()) {
                 self.make_room(q, bottom + ROOM);
             }
         }
         self.cover();
-        self.rev += 1;
         self.items.len() - 1
     }
 
@@ -821,7 +827,7 @@ impl Note {
         s.question = question.filter(|_| resized.is_some());
         let item = self.items.len();
         let bottom = s.bounds.bottom();
-        self.items.0.push(s);
+        self.items.edit(&mut self.rev).push(s);
         self.cover();
         while bottom > page_rect(self.pages.len()).y {
             self.pages.push(Page::default());
@@ -832,7 +838,6 @@ impl Note {
         } else {
             self.record(Undo::Flip(vec![item]));
         }
-        self.rev += 1;
         (item, question.is_some() && resized.is_none())
     }
 
@@ -1044,7 +1049,7 @@ impl Note {
                 }
             }
         }
-        for (k, s) in self.items.0.iter_mut().enumerate() {
+        for (k, s) in self.items.edit(&mut self.rev).iter_mut().enumerate() {
             if !s.alive {
                 continue;
             }
@@ -1058,7 +1063,6 @@ impl Note {
                 s.shift(0.0, dy);
             }
         }
-        self.rev += 1;
         Some((0..inserted).map(|j| page + 1 + j).collect())
     }
 
@@ -1096,7 +1100,7 @@ impl Note {
             let dy = f.bottom() + GAP - g.y;
             if dy > 0.0 && g.x < f.right() && f.x < g.right() {
                 self.questions[o].frame.y += dy;
-                self.items.0.iter_mut().filter(|s| s.question == Some(o)).for_each(|s| s.shift(0.0, dy));
+                self.items.edit(&mut self.rev).iter_mut().filter(|s| s.question == Some(o)).for_each(|s| s.shift(0.0, dy));
                 let end = self.questions[o].frame.bottom();
                 self.questions[o].frame.h -= 1.0;
                 self.make_room(o, end);
@@ -1160,7 +1164,7 @@ impl Note {
 
     /// Everything on the pages, to hand back to `changed_since` as one undo step.
     pub fn keep(&self) -> Content {
-        Content { pages: self.pages.clone(), items: self.items.clone(), questions: self.questions.clone() }
+        Content { pages: self.pages.clone(), items: self.items.to_vec(), questions: self.questions.clone() }
     }
 
     pub fn changed_since(&mut self, old: Content) {
@@ -1362,7 +1366,7 @@ impl Note {
         let fingerprint = premise_hash(page_no, back, fingerprint_layer, region, &text);
         let before = Content {
             pages: self.pages.clone(),
-            items: self.items.clone(),
+            items: self.items.to_vec(),
             questions: self.questions.clone(),
         };
         if let Some(question) = self.questions.get_mut(q) {
@@ -1383,7 +1387,7 @@ impl Note {
         }
         let before = Content {
             pages: self.pages.clone(),
-            items: self.items.clone(),
+            items: self.items.to_vec(),
             questions: self.questions.clone(),
         };
         if let Some(question) = self.questions.get_mut(q) {
@@ -1406,7 +1410,7 @@ impl Note {
     pub fn adopt(&mut self) {
         let frames: Vec<(usize, Rect)> = self.alive().map(|q| (q, self.questions[q].frame)).collect();
         let pages = &self.pages;
-        for s in self.items.0.iter_mut() {
+        for s in self.items.edit(&mut self.rev).iter_mut() {
             let [x, y] = s.middle();
             let first_on_printed = s.points().first().is_some_and(|p| {
                 pages.get(page_at(p.y)).is_some_and(|pg| pg.back.is_some())
@@ -1436,24 +1440,23 @@ impl Note {
                 by_middle()
             };
         }
-        self.rev += 1;
     }
 
     fn toggle(&mut self, u: &mut Undo) {
         match u {
             Undo::Flip(ids) => {
-                ids.iter().for_each(|&i| self.items.0[i].alive ^= true);
-                self.rev += 1;
+                let items = self.items.edit(&mut self.rev);
+                ids.iter().for_each(|&i| items[i].alive ^= true);
             }
             Undo::Swap(old) => {
-                old.iter_mut().for_each(|(i, o)| std::mem::swap(&mut self.items.0[*i], o));
-                self.rev += 1;
+                let items = self.items.edit(&mut self.rev);
+                old.iter_mut().for_each(|(i, o)| std::mem::swap(&mut items[*i], o));
             }
             Undo::WorksheetInk { item, question, frame } => {
-                self.items.0[*item].alive ^= true;
+                let items = self.items.edit(&mut self.rev);
+                items[*item].alive ^= true;
                 std::mem::swap(&mut self.questions[*question].frame, frame);
-                self.items.0[*item].question = self.items.0[*item].alive.then_some(*question);
-                self.rev += 1;
+                items[*item].question = items[*item].alive.then_some(*question);
             }
             Undo::Frame(q) => {
                 self.questions[*q].alive ^= true;
@@ -1473,9 +1476,8 @@ impl Note {
             }
             Undo::All(c) => {
                 std::mem::swap(&mut self.pages, &mut c.pages);
-                std::mem::swap(&mut self.items, &mut c.items);
+                std::mem::swap(&mut *self.items.edit(&mut self.rev), &mut c.items);
                 std::mem::swap(&mut self.questions, &mut c.questions);
-                self.rev += 1;
             }
         }
     }
@@ -1497,9 +1499,9 @@ impl Note {
     /// Rebuilds the note from a new order of its pages. None is a blank page,
     /// a page named twice is copied, and one left out is removed.
     pub fn arrange(&mut self, order: &[Option<usize>]) {
-        let old = Content { pages: self.pages.clone(), items: self.items.clone(), questions: self.questions.clone() };
+        let old = Content { pages: self.pages.clone(), items: self.items.to_vec(), questions: self.questions.clone() };
         self.pages.clear();
-        self.items.0.clear();
+        self.items.edit(&mut self.rev).clear();
         self.questions.clear();
         for (to, from) in order.iter().enumerate() {
             let Some(from) = *from else {
@@ -1532,18 +1534,16 @@ impl Note {
                 let mut i = i.clone();
                 i.shift(0.0, dy);
                 i.question = i.question.and_then(|q| moved[q]);
-                self.items.0.push(i);
+                self.items.edit(&mut self.rev).push(i);
             }
         }
-        self.rev += 1;
         self.record(Undo::All(Box::new(old)));
     }
 
     /// Drops everything undo was holding, for saving.
     pub fn tidy(&self) -> Note {
         let mut n = self.clone();
-        n.items.0.retain(|i| i.alive);
-        n.rev += 1;
+        n.items.edit(&mut n.rev).retain(|i| i.alive);
         n.line_states.clear();
         n.line_texts.clear();
         n.line_sigs.clear();

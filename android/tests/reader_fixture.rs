@@ -78,7 +78,7 @@ fn fixture_worker_checks_only_exact_synthetic_ink() {
     // replay through another camera, which the raster matcher allows;
     // moving a single stroke mangles the line itself.)
     let mut altered = note.clone();
-    altered.items[0].shift(40.0, 0.0);
+    altered.items_mut()[0].shift(40.0, 0.0);
     let altered = inputs(&altered);
     assert_ne!(altered[0].fingerprint, lines[0].fingerprint);
     let batch = Batch {

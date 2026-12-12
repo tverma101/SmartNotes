@@ -495,13 +495,10 @@ mod tests {
 
     #[test]
     fn the_drawer_counts_each_row_once_per_note() {
-        let note = |id: u64, folder: Option<u64>, tags: &[&str], starred: bool, trashed: Option<u64>| crate::model::Note {
-            id,
-            folder,
-            tags: tags.iter().map(|s| s.to_string()).collect(),
-            starred,
-            trashed,
-            ..Default::default()
+        let note = |id: u64, folder: Option<u64>, tags: &[&str], starred: bool, trashed: Option<u64>| {
+            let mut n = crate::model::Note::blank(id, "", crate::theme::INK);
+            (n.folder, n.tags, n.starred, n.trashed) = (folder, tags.iter().map(|s| s.to_string()).collect(), starred, trashed);
+            n
         };
         let notes = vec![
             note(1, Some(10), &["a", "b"], false, None),

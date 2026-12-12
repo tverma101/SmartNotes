@@ -29,7 +29,9 @@ impl App {
         let i = old.unwrap_or_else(|| {
             let id = self.new_id();
             let now = crate::store::now();
-            self.notes.push(crate::model::Note { id, edited: now, made: now, ..demo::equations() });
+            let mut note = demo::equations();
+            (note.id, note.edited, note.made) = (id, now, now);
+            self.notes.push(note);
             self.notes.len() - 1
         });
         self.touch(i);

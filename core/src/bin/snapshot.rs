@@ -169,7 +169,7 @@ impl Film<'_> {
         p.phase = Phase::Up;
         self.app.pointer(&p);
         self.wait(1.6);
-        let k = self.app.note().expect("a note").items.len() - 1;
+        let k = self.app.note().expect("a note").items().len() - 1;
         if let Some([x, y]) = self.app.place(Hit::Peek(k)) {
             (p.phase, p.x, p.y) = (Phase::Down, x, y);
             self.app.pointer(&p);
@@ -178,7 +178,7 @@ impl Film<'_> {
             self.app.pointer(&p);
             self.wait(0.5);
         }
-        let k = self.app.note().expect("a note").items.iter().position(|i| matches!(i.body, smartnotes::model::Body::Words { .. })).expect("an equation");
+        let k = self.app.note().expect("a note").items().iter().position(|i| matches!(i.body, smartnotes::model::Body::Words { .. })).expect("an equation");
         self.tap(Hit::GraphIt(k), 1.8);
     }
 }
@@ -408,7 +408,7 @@ fn checked(a: &mut App) {
     graph(a, &|x| if x < 0.6 { x * x - 2.0 } else { -1.64 + (x - 0.6) * 0.4 });
     run(a, 0.5, 8.0);
     say(a, "y = x^2 - 2");
-    let k = a.note().unwrap().items.len() - 1;
+    let k = a.note().unwrap().items().len() - 1;
     a.tap(Hit::CheckIt(k));
     a.tap(Hit::Tool(Tool::Pen));
 }
@@ -420,7 +420,7 @@ fn plotted(a: &mut App, s: &str) {
     a.tap(Hit::Tool(Tool::Words));
     pen(a, &[[220.0, 220.0]], true);
     s.chars().for_each(|c| a.key(c));
-    let k = a.note().unwrap().items.len() - 1;
+    let k = a.note().unwrap().items().len() - 1;
     a.tap(Hit::GraphIt(k));
     run(a, 1.0, 5.0);
 }
@@ -715,7 +715,7 @@ fn main() {
         ("graph-peek", 14.0, |a| {
             checked(a);
             run(a, 8.0, 10.0);
-            let k = a.note().unwrap().items.len() - 1;
+            let k = a.note().unwrap().items().len() - 1;
             let [x, y] = a.place(Hit::Peek(k)).unwrap();
             a.pointer(&Pointer { id: 1, kind: Kind::Finger, phase: Phase::Down, x, y, pressure: 0.5, time: 13.0 });
         }),
