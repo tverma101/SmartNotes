@@ -1473,12 +1473,65 @@ impl Note {
     }
 
     /// Whether a search finds it. A locked note keeps what's in it to itself.
+    /// A caller that scans the library lowers the word once and passes it
+    /// here; a raw word is lowered here, so both give the same answer.
     pub fn mentions(&self, word: &str) -> bool {
-        let word = word.trim().to_lowercase();
-        let has = |s: &str| s.to_lowercase().contains(&word);
-        if has(&self.name) || self.tags.iter().any(|t| format!("#{t}").contains(&word)) {
+        let lowered = if word.is_ascii() {
+            word.bytes().any(|b| b.is_ascii_uppercase())
+        } else {
+            word.chars().any(|c| c.to_lowercase().ne(std::iter::once(c)))
+        };
+        let word = if lowered { std::borrow::Cow::Owned(word.to_lowercase()) } else { std::borrow::Cow::Borrowed(word) };
+        let has = |s: &str| contains(s, &word);
+        // A tag is searched as `#tag`. A word without a `#` can only match
+        // inside the tag itself, so the `#` is not built for it.
+        let tag = |t: &str| if word.starts_with('#') { has(&format!("#{t}")) } else { has(t) };
+        if has(&self.name) || self.tags.iter().any(|t| tag(t)) {
             return true;
         }
         !self.locked && self.live_items().any(|i| matches!(&i.body, Body::Words { text, .. } if has(text)))
+    }
+}
+
+/// Whether `s`, lowered, contains `word`, which is already lowered. ASCII
+/// text is compared in place, so a scan of the library allocates nothing.
+fn contains(s: &str, word: &str) -> bool {
+    if s.is_ascii() && word.is_ascii() {
+        word.is_empty() || s.as_bytes().windows(word.len()).any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
+    } else {
+        s.to_lowercase().contains(word)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_ignores_case_and_the_hash_on_a_tag() {
+        let mut n = Note::blank(1, "Photosynthesis", crate::theme::INK);
+        n.tags = vec!["biology".into()];
+        assert!(n.mentions("photo"), "a name matches in any case");
+        assert!(n.mentions("synt"), "a name matches inside a word");
+        assert!(n.mentions("bio"), "a tag matches without its #");
+        assert!(n.mentions("#bio"), "a tag matches with its #");
+        assert!(!n.mentions("#photosynthesis"), "a name is not a tag");
+        assert!(!n.mentions("chemistry"));
+    }
+
+    #[test]
+    fn a_search_compares_non_ascii_text_lowered() {
+        let mut n = Note::blank(1, "ÉCOLE", crate::theme::INK);
+        n.tags = vec!["Été".into()];
+        assert!(n.mentions("école"), "a non-ASCII name is lowered");
+        assert!(n.mentions("été"), "a non-ASCII tag is lowered");
+        assert!(!n.mentions("ecole"), "an accent is not dropped");
+    }
+
+    #[test]
+    fn a_raw_search_word_is_lowered_here() {
+        let n = Note::blank(1, "ÉCOLE", crate::theme::INK);
+        assert!(n.mentions("École"), "a raw word is lowered by mentions itself");
+        assert!(n.mentions("ÉCOLE"));
     }
 }
