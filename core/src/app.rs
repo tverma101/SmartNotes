@@ -2777,6 +2777,8 @@ impl App {
         // search matches every note, so neither is built on a plain frame.
         let tags = matches!(self.section, Section::Tag(_)).then(|| self.tags());
         let searching = !self.search.trim().is_empty();
+        // The needle is lowered once for the whole scan, not once per note.
+        let needle = searching.then(|| self.search.trim().to_lowercase());
         let mut v: Vec<usize> = (0..self.notes.len())
             .filter(|&i| {
                 let n = &self.notes[i];
@@ -2787,7 +2789,7 @@ impl App {
                     Section::Tag(t) => n.trashed.is_none() && tags.as_ref().is_some_and(|tags| tags.get(t).is_some_and(|t| n.tags.contains(t))),
                     Section::Trash => n.trashed.is_some(),
                 };
-                here && (!searching || n.mentions(&self.search))
+                here && needle.as_ref().is_none_or(|w| n.mentions(w))
             })
             .collect();
         match self.shelf.sort {
