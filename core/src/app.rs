@@ -4277,6 +4277,23 @@ impl App {
                     crate::math::IntegralEvidence::TwoVariable { expected, claimed } => {
                         format!("the exact result is {expected}, not {claimed}")
                     }
+                    crate::math::IntegralEvidence::TwoVariableDifference {
+                        at_x,
+                        at_y,
+                        actual,
+                        claimed,
+                    } => format!(
+                        "at (x, y) = ({}, {}), the two sides are {} and {}",
+                        number(*at_x),
+                        number(*at_y),
+                        number(*actual),
+                        number(*claimed)
+                    ),
+                    crate::math::IntegralEvidence::TwoVariableDomain { at_x, at_y } => format!(
+                        "the two sides are not defined at the same points (x, y) = ({}, {})",
+                        number(*at_x),
+                        number(*at_y)
+                    ),
                     crate::math::IntegralEvidence::MethodBounds {
                         expected_lo,
                         expected_hi,
@@ -4864,9 +4881,11 @@ impl App {
                             | crate::math::IntegralEvidence::MethodDomain(_)
                             | crate::math::IntegralEvidence::MethodBounds { .. },
                         ) => "Not this method step",
-                        Some(crate::math::IntegralEvidence::TwoVariable { .. }) => {
-                            "Not this two-variable claim"
-                        }
+                        Some(
+                            crate::math::IntegralEvidence::TwoVariable { .. }
+                            | crate::math::IntegralEvidence::TwoVariableDifference { .. }
+                            | crate::math::IntegralEvidence::TwoVariableDomain { .. },
+                        ) => "Not this two-variable claim",
                         _ => "Not the integral",
                     };
                     format!("{prefix}: {}.", witness(counterexample))

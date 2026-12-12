@@ -976,6 +976,133 @@ fn unsupported_two_variable_claims_stay_grey() {
 }
 
 #[test]
+fn two_variable_identities_are_proven_exactly() {
+    for (left, right) in [
+        ("(x+y)^2", "x^2 + 2xy + y^2"),
+        ("(x+y)(x-y)", "x^2 - y^2"),
+        ("2*(x+y)", "2x + 2y"),
+        ("(x+1)/(y+1)", "(x+1)/(y+1)"),
+        ("x/y + x", "(x + x*y)/y"),
+        ("x^2*y - x*y^2", "x*y*(x - y)"),
+    ] {
+        assert_eq!(check_step(left, right), Step::Right, "{left} = {right}");
+        // A rewrite reads the same both ways.
+        assert_eq!(check_step(right, left), Step::Right, "{right} = {left}");
+    }
+}
+
+#[test]
+fn a_wrong_two_variable_identity_is_red_with_an_exact_point() {
+    let wrong = |left: &str, right: &str| match check_step(left, right) {
+        Step::Wrong { counterexample } => counterexample.integral_evidence().cloned(),
+        _ => None,
+    };
+    // A missing cross term differs at the first grid point, (-3, -3).
+    assert_eq!(
+        wrong("(x+y)^2", "x^2 + y^2"),
+        Some(IntegralEvidence::TwoVariableDifference {
+            at_x: Rational::from_int(-3),
+            at_y: Rational::from_int(-3),
+            actual: Rational::from_int(36),
+            claimed: Rational::from_int(18)
+        })
+    );
+    // A swapped coefficient differs at the same point.
+    assert_eq!(
+        wrong("(x+y)^2", "x^2 + 2x + y^2"),
+        Some(IntegralEvidence::TwoVariableDifference {
+            at_x: Rational::from_int(-3),
+            at_y: Rational::from_int(-3),
+            actual: Rational::from_int(36),
+            claimed: Rational::from_int(12)
+        })
+    );
+    // Cancelling `x + y` drops the excluded line, so it is red there.
+    assert_eq!(
+        wrong("(x+y)^2/(x+y)", "x+y"),
+        Some(IntegralEvidence::TwoVariableDomain {
+            at_x: Rational::from_int(-3),
+            at_y: Rational::from_int(3)
+        })
+    );
+}
+
+#[test]
+fn unsupported_two_variable_identities_stay_grey() {
+    for (left, right) in [
+        // Not a rational function, or a third variable.
+        ("sin(x)+y", "y"),
+        ("sqrt(x)+y", "y"),
+        ("x+y+z", "x+y"),
+        ("y^9", "y^9"),
+    ] {
+        assert!(
+            !matches!(
+                check_step(left, right),
+                Step::Right | Step::Wrong { .. }
+            ),
+            "{left} = {right} must stay grey"
+        );
+    }
+    // A false identity whose difference vanishes at every point of the grid
+    // is never red on appearance: one exact witness is proof, its absence is
+    // not.
+    assert_eq!(
+        check_step(
+            "x*y",
+            "x*y + (x^2)(x^2-1)(x^2-4)(x^2-9)*(y^2)(y^2-1)(y^2-4)(y^2-9)"
+        ),
+        Step::Unsupported(StepError::NoCounterexample)
+    );
+    // One side in `x` and `y` and one side in `x` alone is not a rewrite of
+    // the same kind, so no mark is shown.
+    assert_eq!(
+        check_step("(x+y)^2", "x^2 = 4"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+}
+
+#[test]
+fn given_two_variable_definitions_are_evaluated_exactly() {
+    let scope = GivenScope::new(&["given f(x, y) = x^2 + y", "given g(x, y) = x*y"]);
+    assert_eq!(scope.check("f(2, 3) = 7"), Ok(Step::Right));
+    assert_eq!(scope.check("g(2, 3) = 6"), Ok(Step::Right));
+    assert_eq!(scope.check("g(-2, 1/2) = -1"), Ok(Step::Right));
+    assert_eq!(
+        scope.check("f(2, 3) = 8"),
+        Ok(Step::Wrong {
+            counterexample: Counterexample::numbers(Rational::from_int(7), Rational::from_int(8))
+        })
+    );
+    // A point outside the written domain has no value, so it stays grey.
+    let pole = GivenScope::new(&["given h(x, y) = 1/(x-y)"]);
+    assert_eq!(pole.check("h(1, 1) = 1"), Err(StepError::UnsupportedGiven));
+    assert_eq!(pole.check("h(2, 1) = 1"), Ok(Step::Right));
+    // A missing definition, a conflict and a name defined both ways.
+    assert_eq!(scope.check("k(2, 3) = 1"), Err(StepError::UnknownGiven));
+    let conflict = GivenScope::new(&["given f(x, y) = x + y", "given f(x, y) = x - y"]);
+    assert!(conflict.definition_error(0).is_some());
+    assert_eq!(
+        conflict.check("f(1, 2) = 3"),
+        Err(StepError::ConflictingGiven)
+    );
+    let mixed = GivenScope::new(&["given f(x) = x^2", "given f(x, y) = x*y"]);
+    assert_eq!(
+        mixed.check("f(2, 3) = 6"),
+        Err(StepError::ConflictingGiven)
+    );
+    // A claim this lane cannot read exactly stays grey.
+    assert_eq!(
+        scope.check("f(2, 3) = x"),
+        Err(StepError::UnsupportedMultivar)
+    );
+    // A body outside the exact slice is refused where it is written.
+    let bad = GivenScope::new(&["given f(x, y) = sin(x) + y", "given g(x, y) = x, y >= 0"]);
+    assert!(bad.definition_error(0).is_some());
+    assert!(bad.definition_error(1).is_some());
+}
+
+#[test]
 fn exact_numeric_rewrites_compare_values() {
     assert_eq!(check_step("1/2 + 1/4 = 3/4", "3/4 = 0.75"), Step::Right);
     assert_eq!(

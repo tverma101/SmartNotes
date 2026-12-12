@@ -4,7 +4,7 @@ use crate::draw::{Face, Rect, Text};
 use crate::math::{
     is_application_claim, is_bounded_trig_equation, is_derivative, is_discrete_claim,
     is_discrete_set_claim, is_division_claim, is_equation, is_given_claim, is_identity,
-    is_integral_claim, is_method_claim, is_multivar_claim,
+    is_integral_claim, is_method_claim, is_multivar_claim, is_two_var_identity,
     is_probability_claim, is_relation, is_series_claim, is_stats_claim, is_trig_claim,
     Counterexample, DiscreteCheck, DiscreteScope, GivenScope, ProbabilityCheck,
     ProbabilityScope, Rational, StatsScope, Step, StepError, MAX_LINE_BYTES,
@@ -139,7 +139,11 @@ fn relation(para: &str) -> bool {
     let line = para.trim();
     // A division claim is self-contained and writes no relation operator in
     // its plain form, so it counts as a graded line on its own.
-    !line.is_empty() && (is_relation(line) || is_identity(line) || is_division_claim(line))
+    !line.is_empty()
+        && (is_relation(line)
+            || is_identity(line)
+            || is_two_var_identity(line)
+            || is_division_claim(line))
 }
 
 /// Whether a paragraph is past the per-line input budget.
