@@ -4277,6 +4277,45 @@ impl App {
                     crate::math::IntegralEvidence::TwoVariable { expected, claimed } => {
                         format!("the exact result is {expected}, not {claimed}")
                     }
+                    crate::math::IntegralEvidence::Vector(evidence) => match evidence {
+                        crate::math::VectorEvidence::Component {
+                            index,
+                            actual,
+                            claimed,
+                        } => format!(
+                            "component {index} is {}, not {}",
+                            number(*actual),
+                            number(*claimed)
+                        ),
+                        crate::math::VectorEvidence::Dimension { actual, claimed } => {
+                            format!("the vectors have {actual} components, not {claimed}")
+                        }
+                        crate::math::VectorEvidence::Vector { actual, claimed } => {
+                            format!("the result is {actual}, not {claimed}")
+                        }
+                        crate::math::VectorEvidence::Value { actual, claimed } => format!(
+                            "the value is {}, not {}",
+                            number(*actual),
+                            number(*claimed)
+                        ),
+                    },
+                    crate::math::IntegralEvidence::TwoVariableDifference {
+                        at_x,
+                        at_y,
+                        actual,
+                        claimed,
+                    } => format!(
+                        "at (x, y) = ({}, {}), the two sides are {} and {}",
+                        number(*at_x),
+                        number(*at_y),
+                        number(*actual),
+                        number(*claimed)
+                    ),
+                    crate::math::IntegralEvidence::TwoVariableDomain { at_x, at_y } => format!(
+                        "the two sides are not defined at the same points (x, y) = ({}, {})",
+                        number(*at_x),
+                        number(*at_y)
+                    ),
                     crate::math::IntegralEvidence::MethodBounds {
                         expected_lo,
                         expected_hi,
@@ -4864,9 +4903,12 @@ impl App {
                             | crate::math::IntegralEvidence::MethodDomain(_)
                             | crate::math::IntegralEvidence::MethodBounds { .. },
                         ) => "Not this method step",
-                        Some(crate::math::IntegralEvidence::TwoVariable { .. }) => {
-                            "Not this two-variable claim"
-                        }
+                        Some(crate::math::IntegralEvidence::Vector(_)) => "Not this vector claim",
+                        Some(
+                            crate::math::IntegralEvidence::TwoVariable { .. }
+                            | crate::math::IntegralEvidence::TwoVariableDifference { .. }
+                            | crate::math::IntegralEvidence::TwoVariableDomain { .. },
+                        ) => "Not this two-variable claim",
                         _ => "Not the integral",
                     };
                     format!("{prefix}: {}.", witness(counterexample))

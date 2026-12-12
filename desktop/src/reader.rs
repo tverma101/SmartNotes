@@ -28,7 +28,11 @@ fn format_from_env() -> Option<TextFormat> {
 /// the same declared format; core caps and deduplicates them and shows a
 /// verdict only when every one agrees with the main read. A malformed
 /// `alternatives` field fails the whole row closed, like any other
-/// malformed evidence.
+/// malformed evidence. A row may also carry an optional `min_prob`
+/// number: the read's minimum token probability, the strength core
+/// demands before a line may show red. Absent, the read declares no
+/// strength and can never support red; present but malformed, the row
+/// fails closed like any other malformed evidence.
 #[cfg(any(unix, test))]
 fn decode_row(row: &Value) -> Read {
     let confident = row.get("status").and_then(Value::as_str) == Some("ok")
@@ -64,7 +68,14 @@ fn decode_row(row: &Value) -> Read {
         }
         Some(_) => return Read::unsure(),
     };
-    Read::sure_with_alternatives(text, alternatives)
+    let read = Read::sure_with_alternatives(text, alternatives);
+    match row.get("min_prob") {
+        None => read,
+        Some(value) => match value.as_f64().filter(|p| p.is_finite() && (0.0..=1.0).contains(p)) {
+            Some(min_prob) => read.with_min_prob(min_prob),
+            None => Read::unsure(),
+        },
+    }
 }
 
 #[cfg(unix)]
@@ -649,6 +660,24 @@ mod tests {
         assert_eq!(read.alternatives, ["x=4", "x=6", "x=7", "x=8"]);
         // Rows without the field simply offer no alternatives.
         assert!(decode_row(&row("x=5")).alternatives.is_empty());
+    }
+
+    #[test]
+    fn a_row_may_carry_its_minimum_token_probability() {
+        let mut value = row("x=5");
+        value["min_prob"] = json!(0.99);
+        let read = decode_row(&value);
+        assert_eq!(read.confidence, Confidence::Sure);
+        assert_eq!(read.min_prob, Some(0.99));
+        // Rows without the field declare no strength: core keeps such
+        // reads out of red, whatever the text says.
+        assert_eq!(decode_row(&row("x=5")).min_prob, None);
+        // Present but malformed strength fails the row closed.
+        for bad in [json!("high"), json!(1.5), json!(-0.1), json!(null), json!(true)] {
+            let mut value = row("x=5");
+            value["min_prob"] = bad.clone();
+            assert_eq!(decode_row(&value), Read::unsure(), "min_prob {bad}");
+        }
     }
 
     #[test]

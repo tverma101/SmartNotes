@@ -13,8 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 
-#[cfg(feature = "reader-fixture")]
-use app::reader::{Fixture, LineReader};
 #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
 use app::reader::outcome_from_reads_cached;
 #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
@@ -37,6 +35,18 @@ impl BatchSink for Reader {
     }
 
     fn send(&self, batch: Batch) -> bool {
+        #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
+        {
+            let fps: Vec<String> = batch
+                .lines
+                .iter()
+                .map(|line| match line {
+                    Some(input) => format!("{:x}", input.fingerprint),
+                    None => "-".to_string(),
+                })
+                .collect();
+            log_line(&format!("submit batch {} lines={} fps={}", batch.id, batch.lines.len(), fps.join(",")));
+        }
         self.cancel.store(true, Ordering::Relaxed);
         self.jobs.try_send(batch).is_ok()
     }
@@ -48,7 +58,7 @@ impl Reader {
         let (jobs, requests) = sync_channel(1);
         thread::Builder::new()
             .name("smartnotes-reader".into())
-            .spawn(move || run(fixture(), requests, reply))
+            .spawn(move || run(templates(), requests, reply))
             .ok()?;
         Some(Reader { jobs, format: TextFormat::Exact, cancel: Arc::new(AtomicBool::new(false)) })
     }
@@ -72,7 +82,7 @@ impl Reader {
 }
 
 /// App stderr never reaches logcat, so reader timing goes through liblog.
-#[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
+#[cfg(all(any(feature = "reader-fixture", feature = "onnx-reader"), target_os = "android"))]
 fn log_line(message: &str) {
     let mut msg = message.as_bytes().to_vec();
     msg.push(0);
@@ -81,7 +91,14 @@ fn log_line(message: &str) {
     }
 }
 
-#[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
+/// Host builds of the fixture test have no liblog; the calls stay so the
+/// same worker code runs on device and host.
+#[cfg(all(any(feature = "reader-fixture", feature = "onnx-reader"), not(target_os = "android")))]
+fn log_line(message: &str) {
+    eprintln!("[reader] {message}");
+}
+
+#[cfg(all(any(feature = "reader-fixture", feature = "onnx-reader"), target_os = "android"))]
 #[link(name = "log")]
 extern "C" {
     fn __android_log_write(prio: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
@@ -152,13 +169,97 @@ fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Outcome)
         // Checking runs here, on the worker; the render thread only
         // applies the outcome.
         let outcome = outcome_from_reads_cached(&reads, TextFormat::Latex, &mut cache);
+        log_line(&format!("reply batch {} texts={:?} states={:?}", batch.id, outcome.texts, outcome.states));
         reply(batch.id, outcome);
+    }
+}
+
+/// One predetermined fixture line: the raster the generated ink builds
+/// and the transcript it must read as.
+#[cfg(feature = "reader-fixture")]
+struct Template {
+    pixels: Vec<u8>,
+    read: Read,
+    /// Mapped-stroke bounds, for lane logs comparing replayed ink to the
+    /// template it should match.
+    bounds: String,
+}
+
+#[cfg(feature = "reader-fixture")]
+fn stroke_bounds(strokes: &[app::line_input::Stroke]) -> String {
+    let pts: Vec<(f32, f32)> = strokes
+        .iter()
+        .flat_map(|s| s.points.iter().map(|p| (p[0], p[1])))
+        .collect();
+    if pts.is_empty() {
+        return "empty".to_string();
+    }
+    let (mut x0, mut y0) = (f32::MAX, f32::MAX);
+    let (mut x1, mut y1) = (f32::MIN, f32::MIN);
+    for (x, y) in &pts {
+        x0 = x0.min(*x);
+        y0 = y0.min(*y);
+        x1 = x1.max(*x);
+        y1 = y1.max(*y);
+    }
+    format!("strokes={} pts={} x={x0:.1}..{x1:.1} y={y0:.1}..{y1:.1}", strokes.len(), pts.len())
+}
+
+/// Ink overlap between two 512x256 rasters: ink pixels are the zeros in
+/// `line_input`'s black-on-white bitmap.
+#[cfg(feature = "reader-fixture")]
+fn ink_iou(a: &[u8], b: &[u8]) -> f64 {
+    let (mut both, mut either) = (0u64, 0u64);
+    for (x, y) in a.iter().zip(b.iter()) {
+        let (x, y) = (*x == 0, *y == 0);
+        if x && y {
+            both += 1;
+        }
+        if x || y {
+            either += 1;
+        }
+    }
+    if either == 0 { 0.0 } else { both as f64 / either as f64 }
+}
+
+/// The lowest ink overlap at which pen-replayed fixture ink still counts
+/// as the template line. Replay through the device (display pixels to
+/// density-scaled screen points to page points, sampled by the pen
+/// injector) cannot reproduce the template's exact quantized fingerprint,
+/// so this test-only matcher compares the normalized raster instead. A
+/// line must clear this overlap and lead every other template by
+/// [`TEMPLATE_MARGIN`], or it stays unsure: arbitrary ink is never guessed.
+#[cfg(feature = "reader-fixture")]
+const TEMPLATE_MIN_IOU: f64 = 0.75;
+#[cfg(feature = "reader-fixture")]
+const TEMPLATE_MARGIN: f64 = 0.05;
+
+#[cfg(feature = "reader-fixture")]
+fn template_read(templates: &[Template], input: &app::line_input::Input) -> Read {
+    let (mut best, mut second) = (0usize, 0.0f64);
+    let mut best_iou = 0.0f64;
+    for (i, template) in templates.iter().enumerate() {
+        let iou = ink_iou(&input.pixels, &template.pixels);
+        if iou > best_iou {
+            second = best_iou;
+            best_iou = iou;
+            best = i;
+        } else if iou > second {
+            second = iou;
+        }
+    }
+    if best_iou >= TEMPLATE_MIN_IOU && best_iou - second >= TEMPLATE_MARGIN {
+        log_line(&format!("fixture match fp={:x} iou={:.3} text={:?} input[{}] template[{}]", input.fingerprint, best_iou, templates[best].read.text, stroke_bounds(&input.strokes), templates[best].bounds));
+        templates[best].read.clone()
+    } else {
+        log_line(&format!("fixture no-match fp={:x} best_iou={:.3} second={:.3} input[{}] best_template[{}]", input.fingerprint, best_iou, second, stroke_bounds(&input.strokes), templates[best].bounds));
+        Read::unsure()
     }
 }
 
 #[cfg(feature = "reader-fixture")]
 fn run(
-    mut reader: Fixture,
+    templates: Vec<Template>,
     jobs: std::sync::mpsc::Receiver<Batch>,
     reply: impl Fn(u64, Outcome) + Send + 'static,
 ) {
@@ -168,20 +269,27 @@ fn run(
             .lines
             .iter()
             .map(|line| match line {
-                Some(input) => reader.read(input),
+                Some(input) => template_read(&templates, input),
                 None => Read::unsure(),
             })
             .collect();
         // Checking runs here, on the worker; the render thread only
         // applies the outcome.
         let outcome = outcome_from_reads_cached(&reads, TextFormat::Exact, &mut cache);
+        log_line(&format!("reply batch {} texts={:?} states={:?}", batch.id, outcome.texts, outcome.states));
+        // The fixture pauses before replying, as a slow real reader would,
+        // so lane runs can edit, navigate away or supersede the batch while
+        // it is in flight and watch the outcome land (or be dropped). The
+        // delay is the fixture's own; transport timing is in the logs.
+        std::thread::sleep(std::time::Duration::from_millis(3000));
         reply(batch.id, outcome);
     }
 }
 
 /// The exact generated ink the fixture may read. Each line is built with the
-/// same deterministic pen as the desktop smoke test; the fixture keys reads
-/// by input fingerprint, so arbitrary or altered ink is never guessed.
+/// same deterministic pen as the desktop smoke test; the fixture matcher
+/// compares rasters against these lines, so arbitrary or substantially
+/// altered ink is never guessed.
 #[cfg(feature = "reader-fixture")]
 pub(crate) fn fixture_note() -> app::model::Note {
     use app::draw::rect;
@@ -212,11 +320,19 @@ pub(crate) fn fixture_note() -> app::model::Note {
 }
 
 #[cfg(feature = "reader-fixture")]
-fn fixture() -> Fixture {
+fn templates() -> Vec<Template> {
+    use app::line_input::build;
+    use app::lines::group;
+
     let note = fixture_note();
-    Fixture::for_lines(
-        &note,
-        0,
-        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
-    )
+    let strokes: Vec<&app::model::Item> = note.in_question(0).collect();
+    let texts = ["2x+6=14", "2x=8", "x=4"];
+    group(&strokes)
+        .iter()
+        .zip(texts.iter())
+        .map(|(line, text)| {
+            let input = build(&strokes, line).expect("fixture line input");
+            Template { pixels: input.pixels, read: Read::sure(*text), bounds: stroke_bounds(&input.strokes) }
+        })
+        .collect()
 }
