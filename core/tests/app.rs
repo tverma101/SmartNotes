@@ -9660,6 +9660,54 @@ fn a_live_marker_shows_for_a_line_tail_outside_its_frame() {
     );
 }
 
+#[test]
+fn a_box_tail_uses_its_own_ink_and_not_the_next_box() {
+    use smartnotes::model::{Item, Note, Point, Question};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(978, "two tails", INK);
+    // Box 0 runs its ink far to the right; box 1 stays near the left and
+    // far below, so its own extent cannot stand in for box 0's.
+    for y in [20.0, 1100.0] {
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, y, 520.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    }
+    let mut far = Item::ink(vec![Point { x: 40.0, y: 100.0, r: 2.0 }, Point { x: 850.0, y: 110.0, r: 2.0 }], Nib::Ball, INK);
+    far.question = Some(0);
+    n.items.push(far);
+    let mut near = Item::ink(vec![Point { x: 40.0, y: 1150.0, r: 2.0 }, Point { x: 120.0, y: 1160.0, r: 2.0 }], Nib::Ball, INK);
+    near.question = Some(1);
+    n.items.push(near);
+    let mut d = desk_with_note(n);
+    // The right side of the page: box 0's frame is off-screen, its ink is
+    // not, and box 1's ink is nowhere near.
+    d.app.zoom(1100.0, 375.0, 3.5);
+    d.wait(1.0);
+    assert!(
+        d.app.scene.over.shapes.iter().any(|s| s.a[0] > 840.0),
+        "box 0's tail decides whether box 0 is drawn"
+    );
+}
+
+#[test]
+fn equal_names_keep_the_order_they_came_in() {
+    // Every name lowers to "same", so only a stable sort can give the
+    // library order back. There are enough notes for an unstable sort to
+    // shuffle them.
+    let d = Desk::with(|a| {
+        a.notes.clear();
+        for k in 0..200u64 {
+            // Two names, four spellings: every "a" ties with every other
+            // "a", so only a stable sort keeps the order they came in.
+            let name = ["b", "a", "B", "A"][(k % 4) as usize];
+            a.notes.push(smartnotes::model::Note::blank(100 + k, name, smartnotes::theme::INK));
+        }
+        a.shelf.sort = smartnotes::store::Sort::Name;
+        a.go_home();
+    });
+    let mut want: Vec<usize> = (0..200usize).collect();
+    want.sort_by_key(|&i| (i % 2 == 0) as u8);
+    assert_eq!(d.app.shown(), want, "equal names keep the order they came in");
+}
+
 // ---- PERF-1 round-2 review regressions ----
 
 #[test]
