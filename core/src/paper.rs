@@ -307,6 +307,7 @@ impl App {
         let word_hint_anchor = self.draw_placed(id, &gap, paper);
         let full_ink = self.ink_stale
             || self.hint.is_some()
+            || self.opened_gap.is_some()
             || self.focus_fade.moving(self.now)
             || self.ink_view.is_none_or(|(n, _)| n != self.notes[id].id);
         if full_ink {
@@ -330,6 +331,7 @@ impl App {
         if let Some(anchor) = word_hint_anchor {
             self.draw_word_hint(anchor);
         }
+        self.draw_opened_gap(id);
         self.draw_live_tip();
         self.draw_premise_pick();
         self.draw_aid(id, chrome);
@@ -392,7 +394,66 @@ impl App {
                         None => 0,
                     };
                     let spot = (editing == Some(k)).then(|| words::caret_spot(&self.scene.text, text, *size, look, &b, caret));
+                    // While the located hint is open, the slip's own
+                    // term carries a quiet tint: neither the error
+                    // colour nor the unsure grey, and only for now.
+                    let tint_rects: Vec<Rect> = match &self.word_hint {
+                        Some(h) if h.item == k && h.level == 1 => match &h.located {
+                            Some(loc) => {
+                                let face = words::face(look);
+                                let raw = text.split('\n').nth(h.para).unwrap_or("");
+                                let lead = raw.len() - raw.trim_start().len();
+                                let (mut lo, mut hi) = (lead + loc.start, lead + loc.end);
+                                if hi <= lo {
+                                    hi = (lo + 1).min(raw.len());
+                                }
+                                let mut off = 0usize;
+                                let mut last_para: Option<usize> = None;
+                                let mut rects = Vec::new();
+                                for (n, r) in runs.iter().enumerate() {
+                                    if last_para != Some(r.para) {
+                                        off = 0;
+                                        last_para = Some(r.para);
+                                    }
+                                    let start = off;
+                                    off += r.text.len() + 1;
+                                    if r.para != h.para {
+                                        continue;
+                                    }
+                                    let a = lo.saturating_sub(start).min(r.text.len());
+                                    let bnd = hi.saturating_sub(start).min(r.text.len());
+                                    if bnd <= a && !(lo == hi && a == bnd) {
+                                        continue;
+                                    }
+                                    let snap = |i: usize| {
+                                        let mut i = i.min(r.text.len());
+                                        while i > 0 && !r.text.is_char_boundary(i) {
+                                            i -= 1;
+                                        }
+                                        i
+                                    };
+                                    let (a, bnd) = (snap(a), snap(bnd));
+                                    let y = b.y + n as f32 * size * LEAD;
+                                    let x0 = b.x + r.x + self.scene.text.width(face, *size, &r.text[..a]);
+                                    let x1 = b.x + r.x + self.scene.text.width(face, *size, &r.text[..bnd]);
+                                    let w = (x1 - x0).max(size * 0.4);
+                                    rects.push(rect(x0, y, w, size * LEAD));
+                                }
+                                let _ = (&mut lo, &mut hi);
+                                rects
+                            }
+                            None => Vec::new(),
+                        },
+                        _ => Vec::new(),
+                    };
                     set(l, &mut self.scene.text, b, &runs, *size, look, c, paper, &muted);
+                    {
+                        let kk = self.hint_open.now(self.now);
+                        for r in &tint_rects {
+                            l.round(rect(r.x - 2.0, r.y + size * 0.08, r.w + 4.0, size * 1.15), 4.0, 0.0, alpha(PLUM, 0.16 * kk), alpha(PLUM, 0.16 * kk));
+                            l.fill(rect(r.x, r.y + size * 1.28, r.w, 2.0), alpha(PLUM, 0.5 * kk));
+                        }
+                    }
                     if let Some((x, y)) = spot {
                         l.fill(rect(x + 1.0, y, 2.0, *size * 1.05), COBALT);
                     }
@@ -437,15 +498,23 @@ impl App {
         hint_anchor
     }
 
-    /// The card under a wrong typed paragraph. Only ever shows a proven
-    /// repair or the checker's exact evidence for that line.
+    /// The card under a wrong typed paragraph. Level one is the
+    /// located hint (or the answer, when the writer asked for
+    /// answers); deeper levels are the evidence, then the online
+    /// consent card — nothing sent without tapping Send.
     fn draw_word_hint(&mut self, anchor: Rect) {
         let Some(h) = self.word_hint.clone() else { return };
         let k = self.hint_open.now(self.now);
         if k <= 0.0 {
             return;
         }
-        let text = if self.shelf.prefs.answers { h.answer.as_deref().unwrap_or(&h.message) } else { h.message.as_str() };
+        let text: &str = if h.level == 1 && !self.shelf.prefs.answers {
+            h.hint_text.as_deref().unwrap_or(&h.message)
+        } else if self.shelf.prefs.answers {
+            h.answer.as_deref().unwrap_or(&h.message)
+        } else {
+            h.message.as_str()
+        };
         let y = anchor.y + 6.0;
         let w = anchor.w.clamp(180.0, 520.0);
         let x = anchor.x.clamp(20.0, PAGE_W - w - 20.0);
@@ -456,12 +525,117 @@ impl App {
         for (i, row) in rows.iter().enumerate() {
             l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(PLUM, k), row.trim_end());
         }
-        let baseline = y + 40.0 + rows.len() as f32 * 27.0;
-        let e = l.text(t, Face::Regular, 18.0, x, baseline, alpha(SOFT, k), "Ignore");
-        l.fill(rect(x, baseline + 4.0, e - x, 1.0), alpha(SOFT, k));
-        let r = rect(x - 8.0, baseline - 20.0, e - x + 16.0, 40.0);
-        let r = self.camera.to_screen(r);
-        self.hit(r, Hit::Ignore);
+        let mut yy = y + 40.0 + rows.len() as f32 * 27.0;
+        let button = |app: &mut App, bx: f32, baseline: f32, label: &str, bold: bool, hit: Hit| {
+            let t = &mut app.scene.text;
+            let l = &mut app.scene.over;
+            let face = if bold { Face::SemiBold } else { Face::Regular };
+            let end = l.text(t, face, 18.0, bx, baseline, alpha(TEXT, k), label);
+            l.fill(rect(bx, baseline + 4.0, end - bx, 1.0), alpha(SOFT, k));
+            let r = app.camera.to_screen(rect(bx - 8.0, baseline - 20.0, end - bx + 16.0, 40.0));
+            app.hit(r, hit);
+            end
+        };
+        match &h.explain {
+            Some(ExplainUi::Consent { host, model, preview, .. }) => {
+                let paper = match self.screen {
+                    Screen::Note(i) => TINTS[self.notes[i].tint as usize % TINTS.len()],
+                    _ => PAPER,
+                };
+                let t = &mut self.scene.text;
+                let l = &mut self.scene.over;
+                let rows: Vec<String> = preview.split('\n').flat_map(|part| t.wrap(Face::Regular, 16.0, part, w)).collect();
+                let dest = t.wrap(Face::SemiBold, 18.0, &format!("Send this to {host}?"), w);
+                let model_rows = t.wrap(Face::Regular, 16.0, &format!("Model: {model}"), w);
+                let bottom = yy + 14.0 + 21.0 * dest.len() as f32 + 21.0 * model_rows.len() as f32 + 21.0 * rows.len() as f32 + 16.0 + 30.0 + 8.0;
+                l.fill(rect(x - 8.0, yy + 10.0, w + 16.0, bottom - yy - 10.0), alpha(paper, k));
+                yy += 14.0;
+                for line in &dest {
+                    yy += 21.0;
+                    l.text(t, Face::SemiBold, 18.0, x, yy, alpha(TEXT, k), line.trim_end());
+                }
+                for line in &model_rows {
+                    yy += 21.0;
+                    l.text(t, Face::Regular, 16.0, x, yy, alpha(TEXT, k), line.trim_end());
+                }
+                for line in &rows {
+                    yy += 21.0;
+                    l.text(t, Face::Regular, 16.0, x, yy, alpha(TEXT, k), line.trim_end());
+                }
+                yy += 16.0;
+                l.text(t, Face::Regular, 15.0, x, yy, alpha(SOFT, k), "Only the step above is sent.");
+                yy += 30.0;
+                let end = button(self, x, yy, "Send", true, Hit::WordExplainSend);
+                button(self, end + 40.0, yy, "Cancel", false, Hit::WordExplainCancel);
+            }
+            Some(ExplainUi::Waiting { host, .. }) => {
+                yy += 18.0;
+                let l = &mut self.scene.over;
+                let t = &mut self.scene.text;
+                l.text(t, Face::Regular, 18.0, x, yy + 22.0, alpha(SOFT, k), &format!("Asking {host}…"));
+            }
+            Some(ExplainUi::Done(text)) => {
+                yy += 18.0;
+                let t = &mut self.scene.text;
+                let l = &mut self.scene.over;
+                for (i, line) in t.wrap(Face::Regular, 17.0, text, w).iter().enumerate() {
+                    l.text(t, Face::Regular, 17.0, x, yy + 22.0 + i as f32 * 22.0, alpha(TEXT, k), line.trim_end());
+                }
+            }
+            Some(ExplainUi::Failed(error)) => {
+                yy += 18.0;
+                let l = &mut self.scene.over;
+                let t = &mut self.scene.text;
+                l.text(t, Face::Regular, 17.0, x, yy + 22.0, alpha(SOFT, k), &error.message());
+            }
+            None => {
+                let (item, para) = (h.item, h.para);
+                if self.word_explain_eligible(item, para) {
+                    yy += 4.0;
+                    button(self, x, yy + 18.0, "Explain online", false, Hit::WordExplainOnline);
+                    yy += 36.0;
+                }
+                let e = {
+                    let t = &mut self.scene.text;
+                    let l = &mut self.scene.over;
+                    let e = l.text(t, Face::Regular, 18.0, x, yy + 18.0, alpha(SOFT, k), "Ignore");
+                    l.fill(rect(x, yy + 22.0, e - x, 1.0), alpha(SOFT, k));
+                    e
+                };
+                let r = rect(x - 8.0, yy - 2.0, e - x + 16.0, 40.0);
+                let r = self.camera.to_screen(r);
+                self.hit(r, Hit::Ignore);
+            }
+        }
+    }
+
+    /// The proved steps between two right handwritten lines, typeset
+    /// soft in the space the page opens for them. Drawn only: never
+    /// saved, never exported.
+    fn draw_opened_gap(&mut self, id: usize) {
+        let Some(g) = self.opened_gap.clone() else { return };
+        let k = self.hint_open.now(self.now);
+        if k <= 0.0 {
+            return;
+        }
+        let n = &self.notes[id];
+        let Some(lines) = n.questions.get(g.q).map(|_| n.lines(g.q)) else { return };
+        let (Some(prev), Some(next)) = (lines.get(g.line - 1), lines.get(g.line)) else { return };
+        let x = prev.left.min(next.left);
+        let by = (g.lines.len() as f32 * 36.0 + 20.0) * k;
+        let first = prev.bottom + 34.0;
+        let last_max = next.top + by - 34.0;
+        let step = if g.lines.len() > 1 {
+            ((last_max - first) / (g.lines.len() - 1) as f32).clamp(18.0, 36.0)
+        } else {
+            0.0
+        };
+        let l = &mut self.scene.over;
+        let t = &mut self.scene.text;
+        for (i, line) in g.lines.iter().enumerate() {
+            let y = first + i as f32 * step;
+            l.text(t, Face::Regular, 24.0, x, y, alpha(SOFT, k), line);
+        }
     }
 
     /// Rebuilds the finished-ink layers for the current view: both layers
@@ -997,9 +1171,9 @@ impl App {
         if k <= 0.0 {
             return;
         }
-        let text = match (&h.answer, self.shelf.prefs.answers) {
-            (Some(answer), true) => format!("{} Try {}.", h.message, answer),
-            _ => h.message.clone(),
+        let text = match (&h.answer, self.shelf.prefs.answers, h.level) {
+            (Some(answer), true, 1) => format!("{} Try {}.", h.message, answer),
+            _ => h.shown.clone(),
         };
         let x = h.x;
         let y = h.bottom + 6.0;

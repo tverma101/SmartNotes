@@ -224,10 +224,12 @@ fn render_poly(p: &Poly) -> String {
 /// after the first carry their join sign.
 fn signed_term(p: &Poly, index: usize) -> String {
     let body = render_poly(p);
-    if index > 0 && !body.starts_with('-') {
-        format!("+{body}")
-    } else {
+    if index == 0 {
         body
+    } else if let Some(rest) = body.strip_prefix('-') {
+        format!(" - {rest}")
+    } else {
+        format!(" + {body}")
     }
 }
 
@@ -377,9 +379,7 @@ fn render_product(e: &Expr) -> String {
             }
             _ => expr_at(f, 3),
         };
-        if i == 0 {
-            out.push_str(&body);
-        } else if matches!(factors[0], Expr::Number(_)) && i == 1 {
+        if i == 0 || (i == 1 && matches!(factors[0], Expr::Number(_))) {
             out.push_str(&body);
         } else {
             out.push('*');
@@ -528,7 +528,7 @@ fn side_span(line: &str, eq: (usize, usize), side: Side) -> (usize, usize) {
     }
 }
 
-fn side_text<'a>(line: &'a str, eq: (usize, usize), side: Side) -> &'a str {
+fn side_text(line: &str, eq: (usize, usize), side: Side) -> &str {
     let (a, b) = side_span(line, eq, side);
     line[a..b].trim()
 }
@@ -778,7 +778,7 @@ pub fn locate(previous: &str, line: &str) -> Option<Located> {
             }
         }
         let lost = degree(&p) == Some(2)
-            && degree(&c).map_or(true, |d| d < 2)
+            && degree(&c).is_none_or(|d| d < 2)
             && pieces.len() == 1;
         for (i, piece) in pieces.iter().enumerate() {
             let Some((expr, pt)) = term_poly(text, piece) else { continue };

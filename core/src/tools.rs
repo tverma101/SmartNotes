@@ -164,6 +164,22 @@ impl App {
             },
         };
         let Some(live) = live else { return };
+        if matches!(live, Live::Draw { .. }) {
+            self.last_activity = self.now;
+            if self.opened_gap.is_some() {
+                self.opened_gap = None;
+                self.hint_open.go(0.0, self.now, 0.25);
+            }
+            if let Screen::Note(i) = self.screen {
+                let q_at = self.notes[i]
+                    .alive()
+                    .find(|&q| self.notes[i].questions[q].frame.has(x, y));
+                if let Some(q) = q_at {
+                    self.write_seen = Some((i, q));
+                    self.auto_tidy_question(i, q, Some(y));
+                }
+            }
+        }
         self.aid.starting();
         let grab = matches!(live, Live::Grab { .. } | Live::Words { .. } | Live::Grow { .. });
         self.live = Some((p.id, live));

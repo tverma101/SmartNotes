@@ -86,6 +86,8 @@ pub struct Prefs {
     pub pens: Vec<Saved>,
     /// Colours mixed lately.
     pub inks: Vec<Rgba>,
+    /// A finished handwritten line straightens itself.
+    pub tidy_lines: bool,
 }
 
 impl Default for Prefs {
@@ -116,6 +118,7 @@ impl Default for Prefs {
             room: true,
             pens: Vec::new(),
             inks: Vec::new(),
+            tidy_lines: false,
         }
     }
 }
@@ -129,6 +132,7 @@ pub enum Set {
     Dated(bool),
     Button(Button),
     Tidy,
+    TidyLines,
     Graphs,
     Hide,
     Steady(u8),
@@ -224,6 +228,7 @@ impl App {
         let p = &self.shelf.prefs;
         match s {
             Set::Tidy => p.tidy,
+            Set::TidyLines => p.tidy_lines,
             Set::Graphs => p.graphs,
             Set::Hide => p.hide,
             Set::Still => p.still,
@@ -255,6 +260,7 @@ impl App {
             Set::Answers(a) => p.answers = a,
             Set::Bar(k) => p.bar = k,
             Set::Tidy => p.tidy ^= true,
+            Set::TidyLines => p.tidy_lines ^= true,
             Set::Graphs => p.graphs ^= true,
             Set::Hide => p.hide ^= true,
             Set::Still => p.still ^= true,
@@ -562,6 +568,7 @@ impl App {
                 line("Pen button", "While you hold it down", End::Pick(vec![b(Button::Erase, "Erase"), b(Button::Select, "Select"), b(Button::Highlight, "Highlight"), b(Button::Nothing, "Nothing")])),
                 line("Steady my lines", "Smooths out a shaky hand", End::Pick(vec![s(0, "Off"), s(1, "Some"), s(2, "A lot")])),
                 line("Tidy shapes", "Hold the pen still at the end of a line or shape", End::Switch(Set::Tidy)),
+                line("Tidy lines as I write", "A finished line straightens itself", End::Switch(Set::TidyLines)),
                 line("Tidy graphs", "Rough axes and curves straighten themselves out", End::Switch(Set::Graphs)),
                 line("Draw with a finger", "Two fingers still scroll", End::Switch(Set::Finger)),
             ],

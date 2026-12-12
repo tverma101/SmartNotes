@@ -10,8 +10,9 @@ A fast handwritten notes app for Android tablets.
 |---|---|
 | Worksheets | Open a PDF, share one from another app, or photograph a page. Box the questions and add working room where the page has a safe blank cut. The library shows how many you've marked done |
 | Check handwritten math | Enable an experimental offline reader to check supported work in a question box. Uncertain lines stay grey |
+| Hints on a step | Spread across a wrong step to see where to look, then the exact evidence. Nothing is sent anywhere unless you tap Send on the consent card |
 | Format checked work | Show recognized math in typeset form and export a clean copy of a question |
-| Write | Ball pen, fountain pen, brush and pencil, in five widths and 18 colours |
+| Write | Ball pen, fountain pen, brush and pencil, in five widths and 18 colours. A finished line can straighten itself as you write (Settings → Writing) |
 | Highlight | Freehand or ruler-straight |
 | Erase | Whole strokes, or just the part you rub |
 | Draw shapes | Draw one roughly and it comes out tidy, or pick one and drag |
@@ -52,7 +53,7 @@ handwriting. Use the whole note's **PDF** action to include typed text.
 |---|---|
 | Move around | One finger to scroll, two to zoom |
 | Add worksheet room | On the page view, put one finger above a question's bottom edge and one below it. Spread vertically and release |
-| Open checked-step feedback | In the page view, spread vertically across a checked handwritten step. Spread again on a wrong step to show online explanation consent. Pinch inward to fold back one level |
+| Open checked-step feedback | In the page view, spread vertically across a checked step, handwritten or typed, or tap it. On a wrong step the spreads open one level at a time: where to look, then the checker's exact evidence, then online explanation consent if a provider is set. Spread between two right lines to see the steps between them in soft ink. Pinch inward to fold back one level |
 | Undo, redo | Two-finger tap, three-finger tap |
 | Erase quickly | Hold the pen's button (or choose what it does in Settings) |
 | Straighten a line | Hold the pen still at the end of it |
