@@ -1369,13 +1369,13 @@ mod tests {
     #[test]
     fn wilson_interval_matches_known_bounds() {
         assert_eq!(wilson_interval(0, 0), (0.0, 1.0));
-        let (lo, hi) = wilson_interval(0, 189);
+        let (_, hi) = wilson_interval(0, 189);
         assert!(hi <= 0.02, "0/189 upper {hi} must clear the 2% gate");
         assert!(wilson_interval(0, 188).1 > 0.02, "0/188 upper must not clear it");
         let (_, hi19) = wilson_interval(0, 19);
         assert!((hi19 - 0.168).abs() < 0.002, "0/19 upper {hi19}");
         let (lo, hi) = wilson_interval(5, 10);
         assert!(lo < 0.5 && hi > 0.5, "5/10 interval must bracket 0.5");
-        assert_eq!(wilson_interval(189, 189).0 > 0.98, true);
+        assert!(wilson_interval(189, 189).0 > 0.98);
     }
 }

@@ -21,6 +21,9 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::time::Instant;
 
+/// One line's raw read, canonical text, minimum token probability and latency in ms.
+type LineRead = (Option<String>, Option<String>, Option<f64>, u64);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 enum Colour {
     Green,
@@ -154,7 +157,7 @@ fn main() {
     for derivation in &set {
         totals.derivations += 1;
         let mut reads: Vec<Read> = Vec::new();
-        let mut per_line: Vec<(Option<String>, Option<String>, Option<f64>, u64)> = Vec::new();
+        let mut per_line: Vec<LineRead> = Vec::new();
         for line in &derivation.lines {
             match &line.input {
                 Some(input) => {
