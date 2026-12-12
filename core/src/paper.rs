@@ -1331,8 +1331,7 @@ mod tests {
         app.open(i);
         app.frame(1.0);
         assert!(app.rows[0].grouped(), "the box on screen is grouped");
-        assert!(!app.rows[10].grouped(), "a tab for a box off the screen needs no rows");
-        assert!(!app.rows[39].grouped(), "a box that was never drawn is not grouped");
+        assert_eq!(app.rows.iter().filter(|r| r.grouped()).count(), 1, "no other box is grouped, tab or not");
         assert_eq!(app.rows[0].groups.len(), app.notes[i].rows(0).groups.len(), "and it groups the same rows");
     }
 

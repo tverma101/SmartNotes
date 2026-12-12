@@ -1115,24 +1115,18 @@ pub(crate) fn checkable(note: &Note, q: usize) -> bool {
 /// What is known about one box. `rows` may be the caller's cached grouping
 /// of the question; when it is None the question is grouped here.
 pub(crate) fn check_state(note: &Note, q: usize, rows: Option<&crate::model::Rows>, reader_seen: bool) -> CheckState {
-    // Nothing can be right or wrong without a script or a saved verdict,
-    // and a box with neither is unstarted or waiting, so its rows need no
-    // grouping: `ids` already says whether it has ink.
-    if !checkable(note, q) {
-        let ink = rows.map_or_else(|| note.in_question(q).next().is_some(), |r| !r.ids.is_empty());
-        return if !ink { CheckState::NotStarted } else if reader_seen { CheckState::Pending } else { CheckState::Unavailable };
-    }
     // A question that was never drawn has its ids but no groups, so it is
-    // grouped here: a box scrolled off the page must keep its mark.
+    // grouped here: a box scrolled off the page must keep its mark. A box
+    // with no script and no saved verdict is answered from its ids alone.
     let own;
     let rows = match rows {
-        Some(rows) if rows.grouped() => rows,
+        Some(rows) if rows.grouped() || !checkable(note, q) => rows,
         _ => {
             own = note.rows(q);
             &own
         }
     };
-    if rows.groups.is_empty() {
+    if rows.ids.is_empty() {
         return CheckState::NotStarted;
     }
     if note.questions.get(q).is_some_and(|q| q.script.is_some()) {
@@ -5762,6 +5756,7 @@ impl App {
     }
 
     /// Question `q`'s cached rows, when they are the ones for this note now.
+    /// The `groups` in them may be empty until `check_state` asks for them.
     pub(crate) fn rows_now(&self, id: usize, q: usize) -> Option<&crate::model::Rows> {
         let fresh = self.rows_key == Some((self.notes[id].id, self.notes[id].rev));
         if fresh { self.rows.get(q) } else { None }
