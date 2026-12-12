@@ -11,6 +11,7 @@ import android.graphics.Insets;
 import android.hardware.biometrics.BiometricManager.Authenticators;
 import android.hardware.biometrics.BiometricPrompt;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.ParcelFileDescriptor;
@@ -25,6 +26,7 @@ import android.system.Os;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager.LayoutParams;
+import android.window.OnBackInvokedDispatcher;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 import java.io.File;
@@ -87,6 +89,19 @@ public final class Main extends Activity {
             return in;
         });
         setContentView(frame);
+        // Predictive back: apps targeting Android 16 run on Android 16+
+        // devices get system back animations and no onBackPressed call, so
+        // back goes through this callback (the manifest opts in via
+        // enableOnBackInvokedCallback). Same rule as onBackPressed below:
+        // Rust takes the back, or the task steps aside. The callback API
+        // needs Android 13; older devices keep using onBackPressed.
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    () -> {
+                        if (!Pad.back()) moveTaskToBack(true);
+                    });
+        }
         getWindow().setStatusBarColor(0);
         getWindow().setNavigationBarColor(0);
         getWindow().setNavigationBarContrastEnforced(false);
@@ -461,6 +476,9 @@ public final class Main extends Activity {
         super.onStop();
     }
 
+    // Pre-Android 13 path (and key events there): on Android 13+ with the
+    // manifest opt-in the OnBackInvokedCallback registered in onCreate
+    // takes the back instead, and this is not called.
     @Override
     public void onBackPressed() {
         if (!Pad.back()) moveTaskToBack(true);

@@ -1,0 +1,6 @@
+# versionName versionCode — the single source build.sh stamps into every
+# manifest it links (do not edit the attributes in AndroidManifest.xml).
+# For each Play upload: raise versionCode by 1 (never reuse one, never go
+# back) and versionName following semver. build.sh refuses a changed
+# versionCode that does not exceed the committed one.
+0.2.0 2
