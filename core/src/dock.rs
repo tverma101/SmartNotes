@@ -282,16 +282,25 @@ impl App {
                 // place; choosing it here is the only setup the scaffold
                 // needs, because its cells take their roles from where
                 // the user drags them.
-                let kinds = rect(s.x + 8.0, cy - 21.0, 290.0, 42.0);
+                // The settings strip is SET wide for every tool. The choice
+                // stays compact so a hint fits beside it, and on a worksheet
+                // "Find them all" keeps the right end.
+                let tail = if printed { 162.0 } else { 0.0 };
+                let kinds = rect(s.x + 8.0, cy - 21.0, 160.0, 42.0);
                 self.choices(kinds, &[
                     ("Bracket", Hit::DivKind(crate::math::DivKind::Bracket), self.div_kind == crate::math::DivKind::Bracket),
                     ("Partial", Hit::DivKind(crate::math::DivKind::Partial), self.div_kind == crate::math::DivKind::Partial),
                 ]);
-                let l = &mut self.scene.ui;
-                if !printed {
-                    l.text(&mut self.scene.text, Face::Regular, 15.0, s.x + 310.0, cy + 5.0, SOFT, "Drag a box, or inside one for division");
-                } else {
-                    l.text(&mut self.scene.text, Face::Regular, 15.0, s.x + 310.0, cy + 5.0, SOFT, "Drag a box, or a scaffold in one");
+                // The hint shows only where the tray has room for all of it:
+                // a narrow window drops it rather than drawing past the tray.
+                // The longest hint that fits whole, or none: never past the tray.
+                let (start, end) = (kinds.right() + 12.0, s.right() - 8.0 - tail);
+                let hints = ["Drag a box, or inside one for division", "Drag a box, or a scaffold in one", "Drag to make a box"];
+                if let Some(hint) = hints.into_iter().find(|h| self.scene.text.width(Face::Regular, 15.0, h) <= end - start) {
+                    let l = &mut self.scene.ui;
+                    l.text(&mut self.scene.text, Face::Regular, 15.0, start, cy + 5.0, SOFT, hint);
+                }
+                if printed {
                     let r = rect(s.right() - 154.0, cy - 21.0, 150.0, 42.0);
                     let l = &mut self.scene.ui;
                     l.round(r, 13.0, EDGE, CARD, TEXT);
