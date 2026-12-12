@@ -280,6 +280,18 @@ pub enum IntegralEvidence {
     /// rendered exactly, and the expected side carries the point it is
     /// evaluated at when the claim is a value.
     TwoVariable { expected: String, claimed: String },
+    /// A bracket-vector claim is false with exact evidence.
+    Vector(VectorEvidence),
+    /// The two sides of a two-variable identity differ at this exact point.
+    TwoVariableDifference {
+        at_x: Rational,
+        at_y: Rational,
+        actual: Rational,
+        claimed: Rational,
+    },
+    /// The two sides of a two-variable identity are not defined at the same
+    /// points, and this exact point is defined on only one side.
+    TwoVariableDomain { at_x: Rational, at_y: Rational },
     /// An integration-method step's transformed bounds are not the ones the
     /// substitution maps the original bounds to.
     MethodBounds {
@@ -634,6 +646,25 @@ pub enum DivisionEvidence {
     Excluded(Rational),
     /// The claim excludes a point where the divisor is not zero.
     NotExcluded(Rational),
+}
+
+/// Why a bracket-vector claim is false. Every case is exact: a component
+/// index with both rationals, two written dimensions, or one exact value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VectorEvidence {
+    /// The vectors differ at this 1-based component.
+    Component {
+        index: usize,
+        actual: Rational,
+        claimed: Rational,
+    },
+    /// Two vectors are compared across different dimensions.
+    Dimension { actual: usize, claimed: usize },
+    /// A claim of one kind is written as the other, as in a dot product
+    /// written as a componentwise product vector.
+    Vector { actual: String, claimed: String },
+    /// One exact value differs, as in a dot product or a squared magnitude.
+    Value { actual: Rational, claimed: Rational },
 }
 
 /// The exact verdict for one logic, set, congruence, counting or Big-O claim.
@@ -1192,6 +1223,8 @@ pub enum StepError {
     NumericForm,
     /// A two-variable claim is outside the bounded polynomial slice.
     UnsupportedMultivar,
+    /// A bracket-vector claim is malformed or outside the exact slice.
+    UnsupportedVector,
     /// An identity rewrite was compared with an equation or inequality.
     MixedForms,
     /// Limit notation is incomplete or contains an unsupported relation.

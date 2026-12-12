@@ -43,6 +43,10 @@ pub struct GivenScope {
     /// is carried by another function, not by the arguments written here.
     reaches_limit: HashSet<char>,
     conflicts: HashSet<char>,
+    /// Two-argument definitions, `given f(x, y) = ...`, kept apart from the
+    /// one-variable table so neither can change the other's verdicts.
+    two_var: HashMap<char, String>,
+    two_var_conflicts: HashSet<char>,
     given_lines: Vec<bool>,
     names: Vec<Option<char>>,
     issues: Vec<Option<StepError>>,
@@ -61,6 +65,28 @@ impl GivenScope {
                 continue;
             }
             scope.given_lines[at] = true;
+            // A two-argument definition is read by the two-variable slice. Its
+            // body must be one rational function in `x` and `y` with no call,
+            // so a cycle or an unknown function is refused, never guessed.
+            if let Some(parsed) = multivar::definition(line) {
+                match parsed {
+                    Ok((name, body)) => {
+                        let changed = scope
+                            .two_var
+                            .get(&name)
+                            .is_some_and(|old| old.trim() != body.trim());
+                        if changed || scope.definitions.contains_key(&name) {
+                            scope.two_var_conflicts.insert(name);
+                        } else if multivar::body_is_supported(&body) {
+                            scope.two_var.insert(name, body);
+                        } else {
+                            scope.issues[at] = Some(StepError::UnsupportedGiven);
+                        }
+                    }
+                    Err(error) => scope.issues[at] = Some(error),
+                }
+                continue;
+            }
             match parse_definition(line) {
                 Ok((name, body, branch)) => {
                     scope.names[at] = Some(name);
@@ -107,6 +133,28 @@ impl GivenScope {
                 break;
             }
         }
+        // A name defined both ways has no decided meaning, so both its
+        // definitions stay grey and every claim about it stays grey.
+        let both: Vec<char> = scope
+            .two_var
+            .keys()
+            .filter(|name| scope.definitions.contains_key(name))
+            .copied()
+            .collect();
+        for name in both {
+            scope.two_var_conflicts.insert(name);
+            scope.conflicts.insert(name);
+        }
+        for at in 0..lines.len() {
+            if !scope.given_lines[at] {
+                continue;
+            }
+            if let Some(Ok((name, _))) = multivar::definition(lines[at]) {
+                if scope.two_var_conflicts.contains(&name) {
+                    scope.issues[at] = Some(StepError::ConflictingGiven);
+                }
+            }
+        }
         for at in 0..lines.len() {
             let Some(name) = scope.names[at] else {
                 continue;
@@ -149,6 +197,28 @@ impl GivenScope {
     /// is fully expanded before it is judged, so definitions cannot smuggle a
     /// proposed answer into the checker as if it were a fresh fact.
     pub fn check(&self, line: &str) -> Result<Step, StepError> {
+        // A two-argument call is judged here, exactly, when this box defines
+        // it. A name this table does not hold falls through to the
+        // one-variable path, which refuses an unknown or mismatched one.
+        if let Some((name, at_x, at_y, written)) = multivar::call(line) {
+            if self.two_var_conflicts.contains(&name) {
+                return Err(StepError::ConflictingGiven);
+            }
+            if let Some(body) = self.two_var.get(&name) {
+                let Some(value) = multivar::evaluate(body, at_x, at_y)? else {
+                    // The written point is outside the written domain.
+                    return Err(StepError::UnsupportedGiven);
+                };
+                let claimed = multivar::value(&written)?;
+                return Ok(if value == claimed {
+                    Step::Right
+                } else {
+                    Step::Wrong {
+                        counterexample: Counterexample::numbers(value, claimed),
+                    }
+                });
+            }
+        }
         if let Some(claim) = parse_inverse_claim(line) {
             return self.check_inverse(claim?);
         }
