@@ -750,6 +750,32 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("vectors", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "[1, 2] + [3, 4] = [4, 6]\n\
+             [1, 2] . [3, 4] = 11\n\
+             [1, 2, 3] x [4, 5, 6] = [-3, 6, -3]\n\
+             [1, 2, 3] x [4, 5, 6] = [3, 6, -3]\n\
+             |[1, 2]| = 2"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
+        ("twovargiven", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "given f(x, y) = x^2 + y\n\
+             f(2, 3) = 7\n\
+             f(2, 3) = 8\n\
+             (x+y)^2\n\
+             x^2 + 2xy + y^2"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("twovar", 2.0, |a| {
             a.new_note();
             a.frame(0.5);

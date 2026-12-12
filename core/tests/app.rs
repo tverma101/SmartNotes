@@ -1342,6 +1342,92 @@ fn typed_integration_method_steps_are_checked_exactly() {
 }
 
 #[test]
+fn typed_vector_claims_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "[1, 2] + [3, 4] = [4, 6]\n\
+         [1, 2] . [3, 4] = 11\n\
+         [1, 2, 3] x [4, 5, 6] = [-3, 6, -3]\n\
+         [1, 2, 3] x [4, 5, 6] = [3, 6, -3]\n\
+         |[1, 2]| = 2",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let states = smartnotes::words::checks(&d.words().join("\n"));
+    assert_eq!(
+        states[0],
+        Some(LineState::Proven),
+        "the sum is green: {states:?}"
+    );
+    assert_eq!(
+        states[1],
+        Some(LineState::Proven),
+        "the dot product is green: {states:?}"
+    );
+    assert_eq!(
+        states[2],
+        Some(LineState::Proven),
+        "the crossed product is green: {states:?}"
+    );
+    assert!(
+        matches!(states[3], Some(LineState::Wrong { .. })),
+        "the sign swap is red: {states:?}"
+    );
+    assert!(
+        matches!(states[4], Some(LineState::Unsupported(_))),
+        "an irrational magnitude is grey: {states:?}"
+    );
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn typed_two_variable_identities_and_givens_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "given f(x, y) = x^2 + y\n\
+         f(2, 3) = 7\n\
+         f(2, 3) = 8\n\
+         (x+y)^2\n\
+         x^2 + 2xy + y^2",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let states = smartnotes::words::checks(&d.words().join("\n"));
+    assert_eq!(
+        states[0], None,
+        "a definition is context, not a claim: {states:?}"
+    );
+    assert_eq!(
+        states[1],
+        Some(LineState::Given),
+        "the exact evaluation is green: {states:?}"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[2] else {
+        panic!("the wrong evaluation is red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.number_pair(),
+        Some((Rational::from_int(7), Rational::from_int(8))),
+        "both exact values are the evidence: {states:?}"
+    );
+    assert_eq!(
+        states[3],
+        Some(LineState::Premise),
+        "the first expression is the premise: {states:?}"
+    );
+    assert_eq!(
+        states[4],
+        Some(LineState::Proven),
+        "the expansion is proven: {states:?}"
+    );
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn typed_two_variable_claims_are_checked_exactly() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;

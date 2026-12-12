@@ -922,6 +922,51 @@ polynomial, a negative or large power, a division by a variable, an
 incomplete point or rectangle, and any line that mixes a form with another
 lane.
 
+A bracket-vector claim is self-contained, so one line states the whole
+result and is judged on its own. Components are exact rationals, up to five
+of them, and these forms are read: `[1, 2] = [1, 2]`, `[1, 2] + [3, 4]`,
+`3*[1, 2]`, the dot product `[1, 2] . [3, 4]`, the crossed product
+`[1, 2, 3] x [4, 5, 6]` (also written with `×`) in three dimensions, and the magnitude `|[3, 4]|` or
+`|[3, 4]|^2`. Square brackets always mean a vector here and never a set; a
+set is written with braces. Spacing around an operator is free, so
+`[1,2]+[3,4]` reads the same as `[1, 2] + [3, 4]`. Subtraction is outside
+this slice, so `[1, 2] - [3, 4]` stays grey. A wrong component is red with
+its 1-based index and both exact values, two vectors of different dimensions
+are red with both dimensions,
+and a dot product written as a componentwise product is red with the exact
+value and the written vector. A magnitude is judged only when its exact
+squared norm is a rational square: an irrational norm and a rounded decimal
+both stay grey, while a squared magnitude is exact. A variable component, a
+dot or crossed product across mismatched dimensions, more than five
+components, a malformed list and any overflow stay grey.
+
+Two expressions in `x` and `y` written on consecutive lines are compared as
+an identity, exactly as one-variable rewrites are: `(x+y)^2` then
+`x^2 + 2xy + y^2` is green. The two sides are cross-multiplied as rational
+functions, so a wrong expansion is red at an exact point where both sides
+are defined and differ, and a rewrite that drops a written excluded line
+(such as cancelling `x + y`) is red at an exact point where only one side is
+defined. A witness comes from a fixed exact grid, never from a sample or a
+float, so the same two lines always give the same point; when no point of the
+grid shows the difference, the lines stay grey instead of turning red on
+appearance. A line with a relation operator is never read this way, so the
+linear-system lane keeps every equation it has today.
+
+A boxed definition may take two arguments: `given f(x, y) = x^2 + y` is
+context for its own box, and `f(2, 3) = 7` is judged at the exact point.
+A wrong value is red with both exact values. The body must be one rational
+function in `x` and `y`, with no written branch and no call to another name,
+so a missing, conflicting, circular or unsupported definition stays grey,
+as does a point where the body is undefined and a claim this slice cannot
+read exactly.
+
+Two forms are safe but conservative here, and stay grey rather than guess: a
+pair of written domains whose denominators differ by more than a nonzero
+constant, even when the two domains are in fact equal, and a false identity
+whose difference is nonzero at no point of the fixed grid. The grid is small
+on purpose: one exact witness is proof, and a missing witness is never
+appearance.
+
 Polynomial division claims are self-contained, so one line states the whole
 result: `quotient of P by D is Q remainder R`, with any exact point where the
 divisor is zero written after it as `for x != r` (several points join with
