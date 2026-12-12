@@ -886,6 +886,13 @@ fn two_variable_claims_are_proven_exactly() {
         "double integral of x*y over x from 0 to 2 and y from 0 to 3 = 9",
         "double integral of 1 over x from 0 to 2 and y from 0 to 3 = 6",
         "double integral of x^2*y over x from -1 to 1 and y from 0 to 2 = 4/3",
+        // Reversed bounds give the exact negative value.
+        "double integral of x*y over x from 2 to 0 and y from 0 to 3 = -9",
+        "double integral of y over x from 0 to 2 and y from 0 to 3 = 9",
+        // A zeroth power is one.
+        "partial dx of x^0*y = 0",
+        // The two bound pairs may be written in either order.
+        "double integral of x*y over y from 0 to 3 and x from 0 to 2 = 9",
     ] {
         assert_eq!(check_step(line, line), Step::Right, "{line}");
     }
@@ -945,6 +952,16 @@ fn unsupported_two_variable_claims_stay_grey() {
         "double integral of x*y over x from 0 to 2 and y from 0 to 3",
         "partial dx of x^2*y = 2x*y z",
         "partial dx of x^2*y = 2x*y = 1",
+        // A digit directly after a variable is ambiguous, so it is refused.
+        "partial dx of x2 = 2",
+        // Past the degree cap of 8.
+        "partial dx of y^9 = 9y^8",
+        // A coefficient sum that overflows is refused, never zero.
+        "partial dx of (10000000000000000000*10000000000000000000x \
+         + 10000000000000000000*10000000000000000000x)*x = 0",
+        "double integral of (10000000000000000000*10000000000000000000x \
+         + 10000000000000000000*10000000000000000000x) \
+         over x from 0 to 1 and y from 0 to 1 = 0",
     ] {
         assert!(
             matches!(check_step(line, line), Step::Unsupported(_)),

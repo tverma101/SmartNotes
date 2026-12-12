@@ -69,25 +69,28 @@ impl MultiPoly {
         }
     }
 
-    fn add_term(&mut self, ex: u32, ey: u32, value: Rational) {
+    /// Adds one term to the written coefficient. An overflowing sum is
+    /// refused, so no coefficient can ever silently become zero.
+    fn add_term(&mut self, ex: u32, ey: u32, value: Rational) -> Result<(), StepError> {
         if value.is_zero() {
-            return;
+            return Ok(());
         }
         if let Some(slot) = self.terms.iter_mut().find(|(x, y, _)| *x == ex && *y == ey) {
-            slot.2 = slot.2.plus(value).unwrap_or(Rational::ZERO);
+            slot.2 = slot.2.plus(value).ok_or(StepError::Overflow)?;
             if slot.2.is_zero() {
                 self.terms.retain(|(x, y, _)| !(*x == ex && *y == ey));
             }
-            return;
+            return Ok(());
         }
         self.terms.push((ex, ey, value));
         self.terms.sort_by_key(|(x, y, _)| (*x, *y));
+        Ok(())
     }
 
     fn add(&self, other: &Self) -> Result<Self, StepError> {
         let mut out = self.clone();
         for (ex, ey, value) in &other.terms {
-            out.add_term(*ex, *ey, *value);
+            out.add_term(*ex, *ey, *value)?;
         }
         Ok(out)
     }
@@ -107,7 +110,7 @@ impl MultiPoly {
     fn scale(&self, by: Rational) -> Result<Self, StepError> {
         let mut out = Self::zero();
         for (ex, ey, value) in &self.terms {
-            out.add_term(*ex, *ey, value.times(by).ok_or(StepError::Overflow)?);
+            out.add_term(*ex, *ey, value.times(by).ok_or(StepError::Overflow)?)?;
         }
         Ok(out)
     }
@@ -121,7 +124,7 @@ impl MultiPoly {
                     return Err(StepError::UnsupportedMultivar);
                 }
                 let value = a.times(*b).ok_or(StepError::Overflow)?;
-                out.add_term(ex, ey, value);
+                out.add_term(ex, ey, value)?;
             }
         }
         if out.terms.len() > MAX_TWO_VAR_TERMS {
@@ -150,7 +153,7 @@ impl MultiPoly {
             let scaled = value
                 .times(Rational::from_int(i128::from(*ex)))
                 .ok_or(StepError::Overflow)?;
-            out.add_term(ex - 1, *ey, scaled);
+            out.add_term(ex - 1, *ey, scaled)?;
         }
         Ok(out)
     }
@@ -164,7 +167,7 @@ impl MultiPoly {
             let scaled = value
                 .times(Rational::from_int(i128::from(*ey)))
                 .ok_or(StepError::Overflow)?;
-            out.add_term(*ex, ey - 1, scaled);
+            out.add_term(*ex, ey - 1, scaled)?;
         }
         Ok(out)
     }
@@ -201,7 +204,7 @@ impl MultiPoly {
                         .and_then(|second| first.minus(second))
                 })
                 .ok_or(StepError::Overflow)?;
-            out.add_term(0, *ey, difference);
+            out.add_term(0, *ey, difference)?;
         }
         Ok(out)
     }
@@ -353,8 +356,10 @@ impl Reader {
                     out = out.scale(inverse).map_err(|_| ReadError::Overflow)?;
                     return Ok(out);
                 }
-                Some(c) if c.is_ascii_alphanumeric() || c == '(' => {
-                    // Implicit multiplication, as in `2x` or `x y`.
+                Some(c) if c == 'x' || c == 'y' || c == '(' => {
+                    // Implicit multiplication, as in `2x` or `x y`. A digit
+                    // directly after a term is refused, so `x2` is never read
+                    // as `2x`.
                     out = out.mul(&self.unary()?).map_err(|_| ReadError::Overflow)?;
                 }
                 _ => return Ok(out),
@@ -599,11 +604,21 @@ fn check_double_integral(input: &str) -> Result<MethodCheck, StepError> {
     let (bounds, written) = rest
         .split_once('=')
         .ok_or(StepError::UnsupportedMultivar)?;
-    let (x_part, y_part) = bounds
+    let (first, second) = bounds
         .split_once(" and ")
         .ok_or(StepError::UnsupportedMultivar)?;
-    let (x0, x1) = bound_pair(x_part, 'x')?;
-    let (y0, y1) = bound_pair(y_part, 'y')?;
+    // Either pair may be written first, but each variable exactly once: the
+    // value of a rectangle integral does not depend on the order.
+    let (x0, x1) = match (bound_pair(first, 'x'), bound_pair(second, 'x')) {
+        (Ok(pair), Err(_)) => pair,
+        (Err(_), Ok(pair)) => pair,
+        _ => return Err(StepError::UnsupportedMultivar),
+    };
+    let (y0, y1) = match (bound_pair(first, 'y'), bound_pair(second, 'y')) {
+        (Ok(pair), Err(_)) => pair,
+        (Err(_), Ok(pair)) => pair,
+        _ => return Err(StepError::UnsupportedMultivar),
+    };
     let function = read(head)?;
     let claimed = number(written)?;
     let expected = function.integrate_rectangle(x0, x1, y0, y1)?;

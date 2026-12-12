@@ -913,7 +913,9 @@ line does not say whether it is normalised, and the checker never picks that
 convention for the writer.
 - `double integral of f over x from a to b and y from c to d = value`
 integrates exactly over the written rectangle. A region is never inferred and
-the bounds are never replaced.
+the bounds are never replaced. Both bound pairs must be written; the value of
+a rectangle integral does not depend on the order the two pairs are written
+in, so either order is accepted.
 
 Everything outside that slice stays grey: a function that is not a
 polynomial, a negative or large power, a division by a variable, an
