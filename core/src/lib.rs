@@ -18,6 +18,7 @@ mod graph;
 pub mod hand;
 pub mod hint;
 mod icons;
+pub mod insight;
 mod library;
 pub mod line_input;
 pub mod lines;
