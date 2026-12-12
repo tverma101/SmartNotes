@@ -301,43 +301,21 @@ impl App {
         // the question is drawn at all, so a visible tail keeps its live
         // marker and tap targets even when the frame itself is off-screen.
         let qcount = self.notes[id].questions.len();
-        // One walk over the page serves both: each question's ink extent,
-        // and, when the rows are cold, which strokes each question holds.
-        // Grouping them is lazy, so a question that is never drawn costs
-        // nothing.
+        // A question's rows name its strokes; the extent is the box round
+        // them. Both read `Note::rows`, so they cannot disagree about
+        // which strokes a question holds.
         let cold = self.rows_key != Some((self.notes[id].id, self.notes[id].rev));
         if cold {
-            self.rows.clear();
-            self.rows.resize(qcount, None);
-            for r in &mut self.rows {
-                *r = Some(crate::model::Rows::default());
-            }
+            let note = &self.notes[id];
+            self.rows = (0..qcount).map(|q| Some(note.rows(q))).collect();
             self.rows_key = Some((self.notes[id].id, self.notes[id].rev));
         }
         self.q_extent.clear();
         self.q_extent.resize(qcount, None);
-        for (k, item) in self.notes[id].items.iter().enumerate() {
-            if !item.alive || !item.is_writing() {
-                continue;
-            }
-            let Some(q) = item.question.filter(|&q| q < qcount) else { continue };
-            self.q_extent[q] = Some(self.q_extent[q].map_or(item.bounds, |e| e.union(&item.bounds)));
-            if cold {
-                if let Some(Some(r)) = self.rows.get_mut(q) {
-                    r.ids.push(k);
-                }
-            }
-        }
-        if cold {
-            // The tabs and the stepper ask about questions the page may
-            // not draw, so every question is grouped once here rather
-            // than on each frame that asks.
-            let (notes, rows) = (&self.notes, &mut self.rows);
-            let items = &notes[id].items;
-            for r in rows.iter_mut().flatten() {
-                if !r.grouped() {
-                    r.group(items);
-                }
+        for (q, rows) in self.rows.iter().take(qcount).enumerate() {
+            for &k in rows.as_ref().map_or(&[][..], |r| &r.ids[..]) {
+                let b = self.notes[id].items[k].bounds;
+                self.q_extent[q] = Some(self.q_extent[q].map_or(b, |e| e.union(&b)));
             }
         }
         let mut number = 0;

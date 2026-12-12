@@ -548,7 +548,14 @@ impl Note {
         self.alive().find(|&q| self.questions[q].frame.has(x, y))
     }
     pub fn in_question(&self, q: usize) -> impl Iterator<Item = &Item> {
-        self.items.iter().filter(move |s| s.alive && s.question == Some(q) && s.is_writing())
+        self.writing(q).map(|k| &self.items[k])
+    }
+
+    /// Item indices of question `q`'s live handwriting, in item order.
+    /// The rows, the extent walk and the reader all read this one list.
+    fn writing(&self, q: usize) -> impl Iterator<Item = usize> + '_ {
+        let q = Some(q);
+        self.items.iter().enumerate().filter(move |(_, s)| s.question == q && s.alive && s.is_writing()).map(|(k, _)| k)
     }
 
     /// Rows of handwriting, top to bottom. A fraction stays one row.
@@ -560,12 +567,7 @@ impl Note {
     /// `lines`, so a caller that draws the same page again can keep it and
     /// stamp the verdicts on a copy instead.
     pub fn rows(&self, q: usize) -> Rows {
-        let mut rows = Rows::default();
-        for (k, s) in self.items.iter().enumerate() {
-            if s.alive && s.question == Some(q) && s.is_writing() {
-                rows.ids.push(k);
-            }
-        }
+        let mut rows = Rows { ids: self.writing(q).collect(), ..Default::default() };
         rows.group(&self.items);
         rows
     }
@@ -1506,6 +1508,35 @@ fn contains(s: &str, word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_questions_rows_name_the_strokes_it_holds() {
+        let mut n = Note::blank(1, "sheet", crate::theme::INK);
+        n.questions = (0..2)
+            .map(|k| Question {
+                frame: crate::draw::rect(0.0, k as f32 * 400.0, 500.0, 300.0),
+                alive: true,
+                script: None,
+                completed: false,
+                formatted: false,
+                premise: None,
+                division: None,
+            })
+            .collect();
+        let ink = |x: f32, nib: Nib| Item::ink(vec![Point { x, y: 10.0, r: 2.0 }, Point { x: x + 1.0, y: 12.0, r: 2.0 }], nib, crate::theme::INK);
+        // Question 0 holds items 0 and 2. Item 3 is dead, item 4 is a
+        // highlighter, and item 1 belongs to question 1.
+        for (x, q, nib, alive) in [(10.0, 0, Nib::Ball, true), (20.0, 1, Nib::Ball, true), (30.0, 0, Nib::Ball, true), (40.0, 0, Nib::Ball, false), (50.0, 0, Nib::Marker, true)] {
+            let mut it = ink(x, nib);
+            it.question = Some(q);
+            it.alive = alive;
+            n.items.push(it);
+        }
+        assert_eq!(n.rows(0).ids, [0, 2], "the rows name the question's live handwriting");
+        assert_eq!(n.rows(1).ids, [1]);
+        assert_eq!(n.in_question(0).map(|s| s.bounds.x).collect::<Vec<_>>(), [10.0, 30.0], "the reader sees the same strokes");
+        assert_eq!(n.in_question(1).count(), 1);
+    }
 
     #[test]
     fn a_search_ignores_case_and_the_hash_on_a_tag() {
