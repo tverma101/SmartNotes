@@ -179,11 +179,12 @@ claims are now judged on their exact values: `8^(1/3) = 2` and
 
 ## Functions, composition and inverses
 
-**Summary:** partly covered. Point values, composition and numeric
-inverse values through a written branch are covered. Symbolic arithmetic
-of two given functions and solving for the inverse function itself stay
-grey. **Next step:**
-[#209](https://github.com/tverma101/SmartNotes/issues/209).
+**Summary:** covered. Point values, composition, numeric inverse values
+through a written branch, symbolic arithmetic of given functions on their
+written domains, and inverse-function claims proved by a one-to-one branch
+plus both composition identities are covered. Inverse claims the slice
+cannot prove (a quadratic with no branch, a rational body, a radical
+claimed side) stay grey. **Next step:** none.
 
 | Step | Verdict today |
 | --- | --- |
@@ -193,8 +194,17 @@ grey. **Next step:**
 | given f(x) = x + 1 and g(x) = x^2, then f(g(x)) = 2x^2 | red |
 | given f(x) = 2x + 1 with x >= 0, then f^-1(9) = 4 | green |
 | given f(x) = 2x + 1 with x >= 0, then f^-1(9) = 5 | red |
-| given f(x) = x^2 and g(x) = 2x, then f(x) + g(x) = x^2 + 2x | grey |
-| given f(x) = 2x + 1 with x >= 0, then f^-1(x) = (x-1)/2 | grey |
+| given f(x) = x^2 and g(x) = 2x, then f(x) + g(x) = x^2 + 2x | green |
+| given f(x) = x^2 and g(x) = 2x, then f(x) + g(x) = x^2 + 3x | red |
+| given f(x) = x^2 and g(x) = 2x, then f(x) - g(x) = x^2 - 2x | green |
+| given f(x) = x^2 and g(x) = 2x, then f(x) - g(x) = x^2 + 2x | red |
+| given f(x) = x^2 and g(x) = 2x, then f(x)*g(x) = 2x^3 | green |
+| given f(x) = x^2 and g(x) = 2x, then f(x)*g(x) = 2x^2 | red |
+| given f(x) = x^2 - 1 and g(x) = x - 1, then f(x)/g(x) = (x^2-1)/(x-1) | green |
+| given f(x) = x^2 - 1 and g(x) = x - 1, then f(x)/g(x) = x + 1 | red |
+| given f(x) = 2x + 1 with x >= 0, then f^-1(x) = (x-1)/2 | green |
+| given f(x) = 2x + 1 with x >= 0, then f^-1(x) = (x+1)/2 | red |
+| given f(x) = x^2, then f^-1(x) = x | grey |
 
 ## Sequences and series
 

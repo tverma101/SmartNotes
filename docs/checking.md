@@ -234,9 +234,32 @@ only that box.
 A value claim such as `f(2) = 5` is evaluated exactly at a rational point;
 a wrong value is red with both exact values. A composition claim such as
 `f(g(x)) = x^2 + 2x + 2` is compared as an exact rational function over its
-written domain. Only nested calls make an identity claim: `f(x) = x` is an
+written domain. Only nested calls and arithmetic combinations of calls
+make an identity claim: `f(x) = x` is an
 equation to solve, not proof that two functions are identical, so it stays
 grey, as does any claim with `x` on only one side.
+
+Symbolic arithmetic of given functions is compared as an identity the same
+way. A side built by adding, subtracting, multiplying or dividing given
+calls with constants, `x`, brackets and integer powers, as in
+`f(x) + g(x)`, `f(x) - g(x)`, `f(x)*g(x)`, `f(x)/g(x)` or `2*f(x)`, claimed
+equal to another expression in `x`, is proved by expanding every call to
+its definition and comparing the two sides as exact rational functions,
+never by sampling. A claim whose combined function differs is red with one
+exact rational point where both sides are defined and their values differ.
+The written domain is part of the claim: divisions inside a definition and,
+for a quotient, the divisor function itself must be nonzero, and those
+exclusions survive expansion and cancellation, so a quotient or product
+claimed as a simplified expression that drops an exclusion is red with the
+exact excluded point when that point is rational, and grey when the only
+domain difference is at irrational points. Dividing by a function that is
+identically zero stays grey. A written branch restricts point and inverse
+claims, not this identity comparison, exactly as for composition, and a
+definition that calls a restricted name stays grey here too. A bare single
+call is not arithmetic, so `f(x) = x^2 + 1` stays grey, as do a missing,
+conflicting or circular definition, an inverse call inside the arithmetic,
+and any form outside the exact polynomial or rational slice past the
+parser, expansion or degree caps.
 
 A definition may state one branch: `given f(x) = x^2, x >= 0`, with `x > a`,
 `x <= a` or `x < a` spelled the same way (the wide `≥` and `≤` too) and `a`
@@ -248,8 +271,10 @@ claimed value is on the written branch, the body maps it to the written
 argument, and the branch makes the body one-to-one. Only a linear body, or a
 quadratic body on the side of its vertex, is provably one-to-one. A quadratic
 with no written branch keeps both branches and stays grey, and so do cubic and
-other bodies, a constant body, a variable or nested inverse argument, and any
-branch the slice cannot prove. A wrong inverse value is red with the exact
+other bodies, a constant body, a nested inverse argument, and any
+branch the slice cannot prove. A variable inverse argument with a numeric
+other side stays grey as an equation to solve; with an expression in `x` on
+the other side it is the symbolic inverse claim judged below. A wrong inverse value is red with the exact
 body value and the written argument. A composition claim such as
 `f(g(x)) = (x + 1)^2` is still compared as an exact rational function over the
 composed domain; the written branch of `f` restricts point claims and inverse
@@ -259,9 +284,40 @@ call, so point and inverse claims about `g` stay grey. A one-letter inverse
 shape with no matching definition, such as `e^-1(2) = 1`, is claimed by this
 lane too and stays grey rather than being guessed at.
 
-Equations, piecewise definitions with more than one branch, and solving for the
-inverse function itself stay grey, as do missing definitions, conflicting
-definitions (including two different branches for one name), circular
+Solving for the inverse function itself is checked in the same slice. A
+claim `f^-1(x) = expression` (either side, also written `f^(-1)(x)`), where
+the inverse argument is exactly `x` and the other side is an expression in
+`x`, is green only when all three proofs hold. The body must be a polynomial,
+the same slice as the numeric inverse check, so a rational body such as
+`1/x` stays grey. The written branch must prove the body one-to-one by the
+same rule as above: a linear body always, and a quadratic body only on one
+side of its vertex. Both compositions must be the identity as exact
+rational functions on their written domains: the body of the claimed
+expression is `x`, and the claimed expression of the body is `x`, each
+proved symbolically and never by sampling. For example, with
+`given f(x) = 2x + 1, x >= 0`, the claim `f^-1(x) = (x-1)/2` is green: the
+linear body is one-to-one and both compositions expand to `x`. The claim is
+about the inverse expression; with a written branch the true inverse is
+that expression restricted to the image of the branch, and the checker
+proves the expression on its own written domain rather than a restated
+domain for it. When the body is proven one-to-one but a composition
+provably differs, the claim is red with the exact point where a composition
+differs from `x`, or where their written domains differ. Otherwise the
+claim stays grey as `UnsupportedGiven`, for a named reason: the body is not
+proven one-to-one on its written branch (a quadratic with no branch or a
+branch reaching past its vertex, a cubic or other higher body, a constant
+body), the body is rational rather than polynomial, the claimed side is
+radical or otherwise outside the exact forms (so a quadratic inverse
+written with a square root stays grey), the claimed side does not name `x`
+or itself uses an inverse call, the inverse argument is not exactly `x`, a
+definition is missing, conflicting or circular, the body calls a restricted
+name, or a composition identity cannot be decided exactly because the only
+domain difference is at irrational points or a cap is reached.
+
+Equations and piecewise definitions with more than one branch stay grey, as
+do inverse-function claims outside the conditions above and missing
+definitions, conflicting definitions (including two different branches for
+one name), circular
 definitions, malformed `given` lines, and definitions outside the exact
 polynomial or rational forms. A proposed answer is never treated
 as a definition; only a line beginning with `given` declares one. Claims are

@@ -5051,6 +5051,174 @@ fn unproven_given_inverses_and_branches_stay_grey() {
 }
 
 #[test]
+fn givens_check_symbolic_arithmetic_on_the_written_domain() {
+    let scope = GivenScope::new(&["given f(x) = x^2", "given g(x) = 2x"]);
+    for line in [
+        "f(x) + g(x) = x^2 + 2x",
+        "x^2 + 2x = f(x) + g(x)",
+        "f(x) - g(x) = x^2 - 2x",
+        "f(x)*g(x) = 2x^3",
+        "2*f(x) = 2x^2",
+        "f(x) + g(x) = g(x) + f(x)",
+        "f(x)^2 = x^4",
+        // A numeric point in arithmetic is still an exact value claim.
+        "f(2) + g(2) = 8",
+    ] {
+        assert_eq!(scope.check(line), Ok(Step::Right), "{line}");
+    }
+    // A wrong sum is red with the exact point where the values differ.
+    assert_eq!(
+        scope.check("f(x) + g(x) = x^2 + 2x + 1"),
+        Ok(Step::Wrong {
+            counterexample: Counterexample::identity(Rational::ZERO),
+        })
+    );
+    for line in ["f(x) - g(x) = x^2 + 2x", "f(x)*g(x) = 2x^2"] {
+        let Ok(Step::Wrong { counterexample }) = scope.check(line) else {
+            panic!("{line} must be red");
+        };
+        assert!(counterexample.is_identity(), "{line}");
+    }
+    // A bare single call is still an equation to solve, brackets included,
+    // even when the other side is the same function written out.
+    for line in ["f(x) = x^2", "(f(x)) = x^2", "f(x) = g(x)"] {
+        assert_eq!(
+            scope.check(line),
+            Err(StepError::UnsupportedGiven),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        scope.check("f(x) + h(x) = x^2 + 2x"),
+        Err(StepError::UnknownGiven)
+    );
+    assert_eq!(
+        scope.check("f(x) + sin(x) = x^2 + sin(x)"),
+        Err(StepError::UnsupportedGiven)
+    );
+    // An inverse call inside arithmetic is not an atom this lane judges.
+    let linear = GivenScope::new(&["given m(x) = 2x + 1"]);
+    assert!(matches!(
+        linear.check("m^-1(x) + m^-1(x) = x - 1"),
+        Err(StepError::Parse(_))
+    ));
+    // A quotient keeps the exclusions of both functions: dropping the
+    // divisor's zero is red with that exact point, never green.
+    let quotient = GivenScope::new(&["given f(x) = x^2 - 1", "given g(x) = x - 1"]);
+    assert_eq!(
+        scope.check("f(x)/g(x) = x/2"),
+        Ok(Step::Wrong {
+            counterexample: Counterexample::domain(Rational::ZERO),
+        })
+    );
+    assert_eq!(
+        quotient.check("f(x)/g(x) = (x^2 - 1)/(x - 1)"),
+        Ok(Step::Right)
+    );
+    assert_eq!(
+        quotient.check("f(x)/g(x) = x + 1"),
+        Ok(Step::Wrong {
+            counterexample: Counterexample::domain(Rational::ONE),
+        })
+    );
+    // A product keeps a definition's denominator exclusion the same way.
+    let product = GivenScope::new(&["given f(x) = x - 1", "given g(x) = (x + 1)/(x - 1)"]);
+    assert_eq!(
+        product.check("f(x)*g(x) = x + 1"),
+        Ok(Step::Wrong {
+            counterexample: Counterexample::domain(Rational::ONE),
+        })
+    );
+    // Dividing by a function that is identically zero has no verdict.
+    let zero = GivenScope::new(&["given f(x) = x^2", "given g(x) = 0"]);
+    assert!(matches!(
+        zero.check("f(x)/g(x) = x^2"),
+        Err(StepError::Parse(_) | StepError::Canon(_))
+    ));
+    // The written branch restricts point claims, not this identity, which
+    // is the composition rule; a definition calling a restricted name is
+    // still grey here.
+    let branched = GivenScope::new(&["given f(x) = x^2, x >= 0", "given g(x) = 2x"]);
+    assert_eq!(branched.check("f(x) + g(x) = x^2 + 2x"), Ok(Step::Right));
+    let alias = GivenScope::new(&["given f(x) = x^2, x >= 0", "given g(x) = f(x)"]);
+    assert_eq!(
+        alias.check("g(x) + g(x) = 2x^2"),
+        Err(StepError::UnsupportedGiven)
+    );
+    let conflicting = GivenScope::new(&["given f(x) = x^2", "given f(x) = x^3"]);
+    assert_eq!(
+        conflicting.check("f(x) + f(x) = 2x^2"),
+        Err(StepError::ConflictingGiven)
+    );
+    let cycle = GivenScope::new(&["given f(x) = g(x)", "given g(x) = f(x)"]);
+    assert_eq!(
+        cycle.check("f(x) + g(x) = 2x"),
+        Err(StepError::CircularGiven)
+    );
+}
+
+#[test]
+fn givens_check_symbolic_inverses_only_when_proven() {
+    // A linear body is one-to-one with or without a branch, in either
+    // spelling and on either side of the claim.
+    for lines in [
+        &["given m(x) = 2x + 1"][..],
+        &["given m(x) = 2x + 1, x >= 0"][..],
+    ] {
+        let scope = GivenScope::new(lines);
+        for line in [
+            "m^-1(x) = (x - 1)/2",
+            "m^(-1)(x) = (x - 1)/2",
+            "(x - 1)/2 = m^-1(x)",
+        ] {
+            assert_eq!(scope.check(line), Ok(Step::Right), "{line}");
+        }
+        // A provably wrong inverse expression is red with the exact point
+        // where a composition differs from x.
+        assert_eq!(
+            scope.check("m^-1(x) = (x + 1)/2"),
+            Ok(Step::Wrong {
+                counterexample: Counterexample::identity(Rational::ZERO),
+            })
+        );
+    }
+    // Without a proven one-to-one branch, or outside the polynomial slice,
+    // the claim stays grey even when the expression looks plausible.
+    for (lines, line) in [
+        (&["given h(x) = x^2"][..], "h^-1(x) = x"),
+        (&["given f(x) = x^2, x >= -1"][..], "f^-1(x) = x"),
+        (&["given f(x) = x^3"][..], "f^-1(x) = x"),
+        (&["given f(x) = 5"][..], "f^-1(x) = x"),
+        (&["given f(x) = 1/x, x > 0"][..], "f^-1(x) = x"),
+        (&["given f(x) = x^2, x >= 0"][..], "f^-1(x) = sqrt(x)"),
+        (&["given m(x) = 2x + 1"][..], "m^-1(x) = 3"),
+        (&["given m(x) = 2x + 1"][..], "m^-1(2x) = x"),
+        (&["given m(x) = 2x + 1"][..], "m^-1(m(x)) = x"),
+        (&["given m(x) = 2x + 1"][..], "m^-1(x) = m^-1(x)"),
+    ] {
+        assert_eq!(
+            GivenScope::new(lines).check(line),
+            Err(StepError::UnsupportedGiven),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        GivenScope::default().check("f^-1(x) = (x - 1)/2"),
+        Err(StepError::UnknownGiven)
+    );
+    let conflicting = GivenScope::new(&["given f(x) = 2x + 1", "given f(x) = 2x + 3"]);
+    assert_eq!(
+        conflicting.check("f^-1(x) = (x - 1)/2"),
+        Err(StepError::ConflictingGiven)
+    );
+    // A definition that calls a restricted name cannot be inverted here.
+    let alias = GivenScope::new(&["given f(x) = x^2, x >= 0", "given g(x) = f(x)"]);
+    assert_eq!(alias.check("g^-1(x) = x"), Err(StepError::UnsupportedGiven));
+    assert!(is_given_claim("f(x) + g(x) = x^2 + 2x"));
+    assert!(is_given_claim("f^-1(x) = (x - 1)/2"));
+}
+
+#[test]
 fn givens_refuse_oversized_substitution_before_building_it() {
     // Thousands of `x`s times a long argument is refused on the estimated
     // substituted length, before the product text is built.
