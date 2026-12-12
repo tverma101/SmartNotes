@@ -5,7 +5,7 @@
 //! The implementation is split by checker lane so each rule family can be
 //! read and tested on its own: `exact` holds numbers and expression values,
 //! `parser` the one grammar every lane shares, `algebra`, `inequality`,
-//! `rational_abs`, `quadratic`, `division`, `trig`, `trig_solutions`, `limit`, `derivative`, `exp_log`,
+//! `rational_abs`, `quadratic`, `division`, `methods`, `trig`, `trig_solutions`, `limit`, `derivative`, `exp_log`,
 //! `applications`, `integrals`, `improper`, `series`, `taylor`, `discrete`,
 //! `units`, `probability` and `stats` are the lane rules, `relation`
 //! equation/inequality parsing, `evidence` the
@@ -30,6 +30,7 @@ mod improper;
 mod inequality;
 mod integrals;
 mod limit;
+mod methods;
 mod mixed_trig;
 mod parser;
 mod probability;
@@ -83,6 +84,7 @@ pub use self::discrete::{
     DiscreteScope,
 };
 pub use self::division::{claim as division_claim, is_claim as is_division_claim, DivisionCheck};
+pub use self::methods::{claim as method_claim, is_claim as is_method_claim, MethodCheck};
 pub use self::evidence::{
     AlgebraicEvidence, ApplicationCheck, ApplicationEvidence, Continuity, Counterexample,
     DerivativeCheck,

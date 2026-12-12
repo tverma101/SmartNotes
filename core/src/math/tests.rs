@@ -763,6 +763,115 @@ fn malformed_or_unsupported_division_claims_stay_grey() {
 }
 
 #[test]
+fn integration_method_steps_are_proven_exactly() {
+    for line in [
+        "by parts int x*e^x dx = x*e^x - int e^x dx",
+        "by parts int x*cos(x) dx = x*sin(x) - int sin(x) dx",
+        "by parts int x^2 dx = x^3/3 - int 0 dx",
+        "partial fractions 1/(x^2-1) = 1/(2x-2) - 1/(2x+2)",
+        "partial fractions x/(x^2-1) = 1/(2x-2) + 1/(2x+2)",
+        "substitution u = 2x+1 in int 2*(2x+1)^3 dx = int u^3 du",
+        "substitution u = 2x+1 in int_0^1 2*(2x+1)^3 dx = int_1^3 u^3 du",
+        "substitution u = 1-x in int_0^1 -1 dx = int_1^0 1 du",
+        "substitution u = -2x+1 in int_1^-1 -2 dx = int_-1^3 1 du",
+        "partial fractions 2/(x^2-2x+1) = 2/(x-1)^2",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+}
+
+#[test]
+fn a_wrong_method_step_is_red_with_exact_evidence() {
+    let wrong = |line: &str| match check_step(line, line) {
+        Step::Wrong { counterexample } => counterexample.integral_evidence().cloned(),
+        other => panic!("{line} must be red: {other:?}"),
+    };
+    let at = Rational::from_int(0);
+    // A sign swap in a by-parts step breaks the exact identity.
+    assert_eq!(
+        wrong("by parts int x*e^x dx = x*e^x + int e^x dx"),
+        Some(IntegralEvidence::Method {
+            at,
+            actual: Rational::from_int(1),
+            claimed: Rational::from_int(-1)
+        })
+    );
+    // A swapped second integrand in a trig step is red at an exact angle.
+    assert!(matches!(
+        wrong("by parts int x*cos(x) dx = x*sin(x) - int x*sin(x) dx"),
+        Some(IntegralEvidence::MethodTrig { .. })
+    ));
+    // A wrong sign in a decomposition: the written side is 0, the fraction
+    // is -1.
+    assert_eq!(
+        wrong("partial fractions 1/(x^2-1) = 1/(2x-2) + 1/(2x+2)"),
+        Some(IntegralEvidence::Method {
+            at,
+            actual: Rational::from_int(0),
+            claimed: Rational::from_int(-1)
+        })
+    );
+    // A dropped excluded point is red at that point.
+    assert_eq!(
+        wrong("partial fractions (x+1)/(x^2-1) = 1/(x-1)"),
+        Some(IntegralEvidence::MethodDomain(Rational::from_int(-1)))
+    );
+    // A missing differential factor, and a wrong transformed bound.
+    assert_eq!(
+        wrong("substitution u = 2x+1 in int (2x+1)^3 dx = int u^3 du"),
+        Some(IntegralEvidence::Method {
+            at,
+            actual: Rational::from_int(2),
+            claimed: Rational::from_int(1)
+        })
+    );
+    assert_eq!(
+        wrong("substitution u = 2x+1 in int_0^1 2*(2x+1)^3 dx = int_0^3 u^3 du"),
+        Some(IntegralEvidence::MethodBounds {
+            expected_lo: Rational::from_int(1),
+            expected_hi: Rational::from_int(3),
+            written_lo: Rational::from_int(0),
+            written_hi: Rational::from_int(3)
+        })
+    );
+    // A step the exact lane can name only symbolically is still red.
+    assert!(matches!(
+        wrong("by parts int x*e^x dx = e^x - int e^x dx"),
+        Some(IntegralEvidence::MethodSymbolic { .. })
+    ));
+}
+
+#[test]
+fn unsupported_method_steps_stay_grey() {
+    for line in [
+        "by parts int sin(x^2) dx = sin(x^2)*x - int x dx",
+        "partial fractions 1/(x^2-2) = 1/(2x-2)",
+        "substitution u = x^2 in int 2x dx = int u du",
+        "substitution u = 2x+1 in int 0 dx",
+        "substitution v = 2x+1 in int 2 dx = int 1 dv",
+        "by parts x^2 = x^3/3 - int 0 dx",
+        "by parts int_0^1 x*e^x dx = x*e^x - int e^x dx",
+        "substitution u = 2x+1 in int_0^1 2*(2x+1)^3 dx = int u^3 du",
+        "substitution u = 2x+1 in int 2*(2x+1)^3 dx = int_1^3 u^3 du",
+        "substitution u = 2x+1 in int 2*(2x+1)^3 dx = int x^3 du",
+        "partial fractions 1 = 1",
+    ] {
+        assert!(
+            matches!(check_step(line, line), Step::Unsupported(_)),
+            "{line} must stay grey"
+        );
+    }
+    // A method step is never compared with another lane's line.
+    assert_eq!(
+        check_step(
+            "by parts int x*e^x dx = x*e^x - int e^x dx",
+            "x^2 = 4"
+        ),
+        Step::Unsupported(StepError::MixedForms)
+    );
+}
+
+#[test]
 fn exact_numeric_rewrites_compare_values() {
     assert_eq!(check_step("1/2 + 1/4 = 3/4", "3/4 = 0.75"), Step::Right);
     assert_eq!(

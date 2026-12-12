@@ -264,6 +264,26 @@ pub enum IntegralEvidence {
     Area { actual: Rational, claimed: Rational },
     /// An improper integral has a different exact convergence verdict.
     Improper(ImproperEvidence),
+    /// An integration-method step's written terms differ from the exact value
+    /// at this point.
+    Method { at: Rational, actual: Rational, claimed: Rational },
+    /// An integration-method step's written terms differ from the exact value
+    /// at this exact angle.
+    MethodTrig { at: TrigAngle, actual: String, claimed: String },
+    /// An integration-method step's written terms differ in every form the
+    /// exact lane can name only symbolically.
+    MethodSymbolic { expected: String, claimed: String },
+    /// An integration-method step's written result drops this exact point
+    /// from the domain.
+    MethodDomain(Rational),
+    /// An integration-method step's transformed bounds are not the ones the
+    /// substitution maps the original bounds to.
+    MethodBounds {
+        expected_lo: Rational,
+        expected_hi: Rational,
+        written_lo: Rational,
+        written_hi: Rational,
+    },
 }
 
 /// What an improper-integral line claims. A value claim names one finite

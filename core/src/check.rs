@@ -9,7 +9,8 @@ use crate::math::{
     application_claim, check_step, derivative_claim, discrete_claim, improper_claim,
     integral_claim, is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution,
     is_derivative, is_discrete_claim, is_discrete_set_claim, is_division_claim, division_claim,
-    is_improper_claim, is_integral_claim, DivisionCheck,
+    is_improper_claim, is_integral_claim, is_method_claim, method_claim, DivisionCheck,
+    MethodCheck,
     is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
     limit_claim, series_claim, DiscreteScope, StatsScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
@@ -376,6 +377,24 @@ fn check_inner_with_deps(
                 Ok(IntegralCheck::Definite) => LineState::Definite,
                 Ok(IntegralCheck::Area) => LineState::Area,
                 Ok(IntegralCheck::Wrong { evidence }) => LineState::Wrong {
+                    counterexample: Counterexample::integral(evidence),
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
+            states.push(state);
+            continue;
+        }
+        // An integration-method step states its own whole result, so it is
+        // judged on its own and neither supplies nor breaks algebra context.
+        if is_method_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            let state = cached_line(&mut cache, line, |line| match method_claim(line) {
+                Ok(MethodCheck::Right) => LineState::Proven,
+                Ok(MethodCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::integral(evidence),
                 },
                 Err(error) => LineState::Unsupported(error),

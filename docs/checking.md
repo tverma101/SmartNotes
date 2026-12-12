@@ -871,6 +871,31 @@ them. A gap whose midpoint cannot be formed exactly
 refuses the comparison instead of skipping it, so a huge bound never turns a
 different set green.
 
+Integration-method steps are self-contained too, so one line states the whole
+method result and is judged on its own:
+
+- `by parts int f dx = A - int B dx` holds when `A' - B = f` on the written
+domain, which the exact derivative lane decides. The `+` form is judged the
+same way. A sign swap is red at an exact point, in a rational, exponential or
+trigonometric step alike.
+- `partial fractions R = S` holds when `R - S` is the zero rational function
+and both sides are written with the same excluded points. A wrong sign is red
+at an exact point, and a dropped excluded point is red at that point.
+- `substitution u = g(x) in int f dx = int h du` holds when `h` at `g(x)`,
+times `g'`, gives `f` exactly. In the transformed integral `u` is the only
+variable. A definite form also proves its bounds: the written limits must be
+`g` of the original ones, in that order; bounds are written `int_a^b` or as
+an attached `int a^b` pair, exactly as the integral lane reads them. This slice takes a linear `g` and
+polynomial `f` and `h` only, so a missing differential factor and a wrong
+bound are both red with an exact point or an exact bound.
+
+Unsupported methods, a non-linear substitution, a rational integrand in a
+substitution, a decomposition with an irrational excluded point and any form
+that omits its side conditions stay grey. So do a definite by-parts step, a
+substitution that writes bounds on one side only, a transformed integrand
+written in `x`, and a decomposition whose left side has no denominator. A
+method step is never compared with another lane's line.
+
 Polynomial division claims are self-contained, so one line states the whole
 result: `quotient of P by D is Q remainder R`, with any exact point where the
 divisor is zero written after it as `for x != r` (several points join with
