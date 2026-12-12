@@ -7,13 +7,13 @@
 //! transcripts (see [`Read::alternatives`]): a line is shown right or wrong
 //! only when the main read and every alternative get the same verdict from
 //! the checker, otherwise it stays grey. Red is stricter than green: a line
-//! shows red only when its own read and the read of the last proven line it
-//! was judged against both clear [`RED_MIN_PROB`], and an isolated wrong
-//! line that the next line recovers from stays grey (see
-//! [`states_for_texts`]). Read and proof results are cached by content, so
-//! an unchanged line or derivation is never reprocessed.
+//! shows red only when its own read and the reads of every line its verdict
+//! depended on clear [`RED_MIN_PROB`], and an isolated wrong line that the
+//! next line recovers from stays grey (see [`states_for_texts`]). Read and
+//! proof results are cached by content, so an unchanged line or derivation
+//! is never reprocessed.
 
-use crate::check::{check_with_cache, CheckCache, LineState};
+use crate::check::{check_with_cache, check_with_cache_and_deps, CheckCache, LineState};
 use crate::line_input::{build, Input};
 use crate::lines::{group, Group};
 use crate::math::StepError;
@@ -40,9 +40,9 @@ pub const MAX_ALTERNATIVES_PER_LINE: usize = 4;
 /// is grey, so no unchecked reading can leave a line green or red.
 const MAX_VARIANT_DERIVATIONS: usize = 1280;
 /// The minimum token probability a read must reach before a line it
-/// proves wrong may show red, and before the last proven line a wrong
-/// line was judged against may support a red either. Green has no such
-/// bar beyond the reader's own sure gate.
+/// proves wrong may show red, and before every line that red verdict
+/// depended on may support a red either. Green has no such bar beyond
+/// the reader's own sure gate.
 ///
 /// Measured on a public held-out real-handwriting test set (7,644
 /// samples, full-resolution input): among reads the reader calls sure
@@ -324,7 +324,7 @@ pub struct Cache {
 /// minimum token probability (as bits, `None` apart). The alternatives
 /// are part of the proof because a verdict depends on whether they
 /// agree, and the probabilities are part of it because a red verdict
-/// depends on whether both reads clear [`RED_MIN_PROB`], so the same
+/// depends on whether every supporting read clears [`RED_MIN_PROB`], so the same
 /// main texts with different alternatives or strengths are different
 /// proofs. A hit compares every text, so a hash collision can never
 /// serve one line's proof for another. Entries already separate
@@ -511,9 +511,10 @@ pub fn read_question(note: &Note, q: usize, reader: &mut dyn LineReader) -> Vec<
 /// leave unsupported is grey, and a later line judged differently under
 /// an earlier line's alternative is grey too. `min_probs` is aligned with
 /// `texts` as well: after the agreement check, [`apply_red_restrictions`]
-/// greys every red whose own read, or whose context line's read, does not
-/// clear [`RED_MIN_PROB`], and every wrong line the next line recovers
-/// from. Green is never restricted this way.
+/// greys every red whose own read, or the read of any line its verdict
+/// depended on in the main derivation, does not clear [`RED_MIN_PROB`],
+/// and every wrong line the next line recovers from. Green is never
+/// restricted this way.
 fn states_for_texts(
     texts: &[String],
     alternatives: &[Vec<Option<String>>],
@@ -521,11 +522,16 @@ fn states_for_texts(
     count: usize,
     cache: &mut CheckCache,
 ) -> Vec<LineState> {
-    let mut states = if texts.is_empty() {
-        Vec::new()
+    // The dependencies come from the main-reading derivation, taken now,
+    // before any alternative reading greys a line: the lines a verdict
+    // was actually judged against are the main reads, whatever an
+    // alternative later does to those lines' displayed states.
+    let (mut states, main_deps) = if texts.is_empty() {
+        (Vec::new(), Vec::new())
     } else {
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        check_with_cache(&refs, cache).lines
+        let derivation = check_with_cache_and_deps(&refs, cache);
+        (derivation.0.lines, derivation.1)
     };
     if texts.len() < count {
         states.push(LineState::Unsupported(StepError::Unreadable));
@@ -534,7 +540,7 @@ fn states_for_texts(
         }
     }
     if texts.is_empty() || alternatives.iter().all(|alts| alts.is_empty()) {
-        apply_red_restrictions(&mut states, texts.len(), min_probs);
+        apply_red_restrictions(&mut states, texts.len(), min_probs, &main_deps);
         return states;
     }
     let main: Vec<Verdict> = states[..texts.len()].iter().map(verdict_of).collect();
@@ -602,7 +608,7 @@ fn states_for_texts(
             *state = LineState::Unsupported(StepError::AmbiguousReading);
         }
     }
-    apply_red_restrictions(&mut states, texts.len(), min_probs);
+    apply_red_restrictions(&mut states, texts.len(), min_probs, &main_deps);
     states
 }
 
@@ -615,11 +621,19 @@ fn strong_enough(min_probs: &[Option<f64>], at: usize) -> bool {
 
 /// Red is stricter than green. A `Wrong` or `Carried` line keeps its red
 /// only when its own read clears [`RED_MIN_PROB`] and so does the read of
-/// the line it was judged against: the last premise, proven or recovered
-/// line before it, the context the checker judged it from (a self-contained
-/// claim with no such line before it is judged on its own strength alone).
-/// Otherwise it is grey as `WeakReading`. Then an isolated wrong gives way
-/// too: a `Wrong` line directly followed by a `Recovered` line is grey as
+/// every line its verdict depended on in the main derivation (`deps`, from
+/// [`crate::check::check_with_cache_and_deps`] before any alternative
+/// greying): the last proven line an algebra step was judged against,
+/// every scope or declaration line a scoped claim used (before or after
+/// the claim), and the root of a `Carried` line. A self-contained claim
+/// depended on no other line, so only its own read gates it. Strength is
+/// tested on those lines whatever their displayed state. Unknown
+/// dependencies fail closed: a red line whose dependency set was not
+/// recorded is grey. A `Carried` line whose root is grey for any reason
+/// (weak, isolated, or an ambiguous reading) is grey too, never red
+/// attributed to a root that does not show. Otherwise a gated line is
+/// grey as `WeakReading`. Then an isolated wrong gives way too: a `Wrong`
+/// line directly followed by a `Recovered` line is grey as
 /// `IsolatedWrong`, because the next line follows from the last proven
 /// line before it, so this line was misread or the writer already
 /// corrected it. A `Wrong` followed by `Carried` stays red, and the last
@@ -627,15 +641,29 @@ fn strong_enough(min_probs: &[Option<f64>], at: usize) -> bool {
 /// This lives here, not in `check::check`, so the checker keeps reporting
 /// the pure derivation states the typed path and checkbench rely on; only
 /// what a handwriting read may show is restricted. Green lines are never
-/// touched.
-fn apply_red_restrictions(states: &mut [LineState], texts: usize, min_probs: &[Option<f64>]) {
+/// touched, and no colour is ever created or flipped: only red can
+/// become grey here.
+fn apply_red_restrictions(
+    states: &mut [LineState],
+    texts: usize,
+    min_probs: &[Option<f64>],
+    deps: &[Option<Vec<usize>>],
+) {
+    // In line order, so a root greyed here greys the `Carried` lines that
+    // blame it when their turn comes.
     for line in 0..texts {
         if matches!(states[line], LineState::Wrong { .. } | LineState::Carried { .. }) {
-            let context = (0..line).rev().find(|&at| {
-                matches!(states[at], LineState::Premise | LineState::Proven | LineState::Recovered)
-            });
-            let context_strong = context.is_none_or(|at| strong_enough(min_probs, at));
-            if !strong_enough(min_probs, line) || !context_strong {
+            let deps_strong = deps
+                .get(line)
+                .and_then(|known| known.as_ref())
+                .is_some_and(|set| set.iter().all(|&at| strong_enough(min_probs, at)));
+            let root_shown = match states[line] {
+                LineState::Carried { root, .. } => {
+                    !matches!(states.get(root), Some(LineState::Unsupported(_)))
+                }
+                _ => true,
+            };
+            if !strong_enough(min_probs, line) || !deps_strong || !root_shown {
                 states[line] = LineState::Unsupported(StepError::WeakReading);
             }
         }
@@ -645,6 +673,15 @@ fn apply_red_restrictions(states: &mut [LineState], texts: usize, min_probs: &[O
             && matches!(states.get(line + 1), Some(LineState::Recovered))
         {
             states[line] = LineState::Unsupported(StepError::IsolatedWrong);
+        }
+    }
+    // Fail safe to the end: no `Carried` line may stay red on a root that
+    // the passes above (or the agreement check before them) greyed.
+    for line in 0..texts {
+        if let LineState::Carried { root, .. } = states[line] {
+            if matches!(states.get(root), Some(LineState::Unsupported(_))) {
+                states[line] = LineState::Unsupported(StepError::WeakReading);
+            }
         }
     }
 }
@@ -827,6 +864,11 @@ mod tests {
     /// declare no probability and can never show red.
     fn strong(text: &str) -> Read {
         Read::sure(text).with_min_prob(0.99)
+    }
+
+    /// A sure read below the red bar: it may show green, never red.
+    fn weak(text: &str) -> Read {
+        Read::sure(text).with_min_prob(0.92)
     }
 
     fn move_line(n: &mut Note, line: usize, dx: f32, dy: f32) {
@@ -1264,6 +1306,178 @@ mod tests {
         let outcome = outcome_from_reads(&reads, TextFormat::Exact);
         assert!(matches!(outcome.states[2], LineState::Wrong { .. }), "{:?}", outcome.states);
         assert!(matches!(outcome.states[3], LineState::Carried { .. }), "{:?}", outcome.states);
+    }
+
+    #[test]
+    fn a_data_declaration_is_not_the_reference_for_an_algebra_wrong_line() {
+        // The wrong line is judged against the algebra premise, not the
+        // `data` declaration between them: the declaration is strong, the
+        // premise is weak, so the red must stay grey.
+        let reads = [weak("2x+6=14"), strong("data = [1, 2, 3]"), strong("x=5")];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(
+            outcome.states,
+            [
+                LineState::Premise,
+                LineState::Premise,
+                LineState::Unsupported(StepError::WeakReading)
+            ],
+            "{:?}",
+            outcome.states
+        );
+        // With a strong premise the same wrong line is red.
+        let reads = [strong("2x+6=14"), strong("data = [1, 2, 3]"), strong("x=5")];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert!(matches!(outcome.states[2], LineState::Wrong { .. }), "{:?}", outcome.states);
+    }
+
+    #[test]
+    fn a_scoped_stats_claim_is_gated_by_its_declaration_wherever_it_sits() {
+        // The claim comes before its declaration: the declaration is weak,
+        // so the wrong median stays grey.
+        let reads = [strong("median = 4"), weak("data = [2, 3, 3, 7, 10]")];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(
+            outcome.states,
+            [LineState::Unsupported(StepError::WeakReading), LineState::Premise],
+            "{:?}",
+            outcome.states
+        );
+        // A strong algebra premise between the declaration and the claim
+        // is not the claim's reference either.
+        let reads = [
+            weak("data = [2, 3, 3, 7, 10]"),
+            strong("2x+6=14"),
+            strong("median = 4"),
+        ];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(outcome.states[2], LineState::Unsupported(StepError::WeakReading), "{:?}", outcome.states);
+        // With a strong declaration the wrong median is red.
+        let reads = [strong("median = 4"), strong("data = [2, 3, 3, 7, 10]")];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert!(matches!(outcome.states[0], LineState::Wrong { .. }), "{:?}", outcome.states);
+    }
+
+    #[test]
+    fn a_scoped_discrete_claim_is_gated_by_its_definitions_in_either_order() {
+        // Definition first, claim second.
+        let reads = [weak("U = {1,2,3}"), strong("{1}' = {1,3}")];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(
+            outcome.states,
+            [LineState::Premise, LineState::Unsupported(StepError::WeakReading)],
+            "{:?}",
+            outcome.states
+        );
+        // Claim first, definition second: the scope scans every line.
+        let reads = [strong("{1}' = {1,3}"), weak("U = {1,2,3}")];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(
+            outcome.states,
+            [LineState::Unsupported(StepError::WeakReading), LineState::Premise],
+            "{:?}",
+            outcome.states
+        );
+        // A strong algebra premise between scope and claim changes nothing.
+        let reads = [
+            weak("A = {1,2}"),
+            strong("2x+6=14"),
+            strong("A ∪ {3} = {1,2}"),
+        ];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(outcome.states[2], LineState::Unsupported(StepError::WeakReading), "{:?}", outcome.states);
+        // With strong definitions the same wrong claim is red.
+        let reads = [strong("U = {1,2,3}"), strong("{1}' = {1,3}")];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert!(matches!(outcome.states[1], LineState::Wrong { .. }), "{:?}", outcome.states);
+    }
+
+    #[test]
+    fn a_reference_greyed_as_ambiguous_still_gates_red_by_its_main_read() {
+        // Line 1's alternative greys line 1 itself, but the wrong last
+        // line was judged against line 1's main read, which is weak: the
+        // greyed display of line 1 must not let an earlier strong line
+        // take its place as the reference.
+        let reads = [
+            strong("2x+6=14"),
+            Read::sure_with_alternatives("2x=8", vec!["2x=9".into()]).with_min_prob(0.92),
+            strong("x=5"),
+        ];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(outcome.states[1], LineState::Unsupported(StepError::AmbiguousReading), "{:?}", outcome.states);
+        assert_eq!(outcome.states[2], LineState::Unsupported(StepError::WeakReading), "{:?}", outcome.states);
+    }
+
+    #[test]
+    fn a_self_contained_limit_is_not_gated_by_an_earlier_weak_line() {
+        // The limit is judged on its own line alone, so the weak premise
+        // above it imposes no context: a strong wrong limit stays red.
+        let reads = [weak("2x+6=14"), strong("lim_{x->1} (x+1) = 3")];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(outcome.states[0], LineState::Premise);
+        assert!(matches!(outcome.states[1], LineState::Wrong { .. }), "{:?}", outcome.states);
+    }
+
+    #[test]
+    fn a_carried_line_on_a_greyed_root_is_grey() {
+        // The root reads weak, so it is grey itself; the carried line must
+        // not stay red attributed to that greyed root.
+        let reads = [
+            strong("2x+6=14"),
+            strong("2x=8"),
+            weak("x=5"),
+            strong("2x=10"),
+        ];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(outcome.states[2], LineState::Unsupported(StepError::WeakReading), "{:?}", outcome.states);
+        assert_eq!(outcome.states[3], LineState::Unsupported(StepError::WeakReading), "{:?}", outcome.states);
+    }
+
+    #[test]
+    fn a_bounded_trig_proven_line_is_not_the_algebra_reference() {
+        // The bounded solution is proven strong, but the algebra wrong
+        // line after it is still judged against the weak algebra premise:
+        // the bounded exercise never set the algebra `last_proven`.
+        let reads = [
+            weak("2x+6=14"),
+            strong("sin(x) = 1/2 for 0 <= x <= 2pi"),
+            strong("x = pi/6 or x = 5pi/6"),
+            strong("x=5"),
+        ];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(outcome.states[2], LineState::Proven, "{:?}", outcome.states);
+        assert_eq!(outcome.states[3], LineState::Unsupported(StepError::WeakReading), "{:?}", outcome.states);
+        // With a strong premise the same wrong line is red.
+        let mut reads = reads;
+        reads[0] = strong("2x+6=14");
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert!(matches!(outcome.states[3], LineState::Wrong { .. }), "{:?}", outcome.states);
+    }
+
+    #[test]
+    fn red_gating_fails_closed_on_unknown_deps_and_a_greyed_carried_root() {
+        let evidence = || crate::math::Counterexample::x(Rational::from_int(4));
+        let strong_probs = [Some(0.99), Some(0.99), Some(0.99)];
+        // Unknown dependencies fail closed for red, and never touch green.
+        let mut states = vec![
+            LineState::Premise,
+            LineState::Wrong { counterexample: evidence() },
+            LineState::Proven,
+        ];
+        let deps = vec![None, None, None];
+        apply_red_restrictions(&mut states, 3, &strong_probs, &deps);
+        assert_eq!(states[1], LineState::Unsupported(StepError::WeakReading));
+        assert_eq!(states[2], LineState::Proven, "green is never gated");
+        // A carried line on an ambiguous (greyed) root is grey even when
+        // every read is strong and every dependency is known.
+        let mut states = vec![
+            LineState::Premise,
+            LineState::Unsupported(StepError::AmbiguousReading),
+            LineState::Carried { root: 1, counterexample: evidence() },
+        ];
+        let deps = vec![None, None, Some(vec![0, 1])];
+        apply_red_restrictions(&mut states, 3, &strong_probs, &deps);
+        assert_eq!(states[2], LineState::Unsupported(StepError::WeakReading));
     }
 
     #[test]

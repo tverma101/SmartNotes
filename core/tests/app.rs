@@ -6299,6 +6299,44 @@ fn an_isolated_wrong_line_is_grey_and_the_recovery_stays_green() {
 }
 
 #[test]
+fn deleting_the_recovery_restores_red_only_after_rechecking() {
+    // Line 2 is an isolated wrong: line 3 recovers from the line before
+    // it, so line 2 stays grey while line 3 stands.
+    let mut d = checked_four_line_desk(&[
+        strong_read("2x+6=14"),
+        strong_read("2x=8"),
+        strong_read("x=5"),
+        strong_read("x=4"),
+    ]);
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.line_states[&0][2], LineState::Unsupported(smartnotes::math::StepError::IsolatedWrong));
+    assert_eq!(n.line_states[&0][3], LineState::Recovered);
+    // Delete the recovery line's ink. The edit clears every mark at once:
+    // the red is not restored from the stale verdict, only by rechecking
+    // the edited question.
+    let line = n.lines(0)[3];
+    let mid_x = (line.left + line.right) / 2.0;
+    let a = screen(&d, mid_x, line.top - 10.0);
+    let b = screen(&d, mid_x, line.bottom + 10.0);
+    d.drag(Kind::Eraser, a, b);
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.lines(0).len(), 3, "the recovery line is gone: {:?}", n.lines(0));
+    assert!(n.line_states.is_empty(), "marks wait for the recheck: {:?}", n.line_states);
+    assert!(n.lines(0).iter().all(|l| l.state == State::Unread), "no stale mark shows");
+    d.wait(0.5);
+    let batch = d.app.take_reader_batch().expect("the edited question is read again");
+    assert_eq!(batch.lines.len(), 3);
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")],
+    ));
+    let n = d.app.note().unwrap().clone();
+    assert!(matches!(n.line_states[&0][2], LineState::Wrong { .. }), "{:?}", n.line_states[&0]);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    assert_eq!(n.lines(0)[2].state, State::Wrong);
+}
+
+#[test]
 fn a_wrong_line_followed_by_carried_work_stays_red() {
     let d = checked_four_line_desk(&[
         strong_read("2x+6=14"),

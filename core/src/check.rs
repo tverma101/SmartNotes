@@ -197,18 +197,45 @@ fn cached_line(
 /// Checks an ordered derivation. Every line after the first is compared with
 /// the latest proven line, not with the line immediately above it.
 pub fn check(lines: &[&str]) -> Derivation {
-    check_inner(lines, None)
+    check_inner_with_deps(lines, None).0
 }
 
 /// Like [`check`], reusing results in `cache` for lines and steps already
 /// seen. The derivation is identical either way.
 pub fn check_with_cache(lines: &[&str], cache: &mut CheckCache) -> Derivation {
-    check_inner(lines, Some(cache))
+    check_inner_with_deps(lines, Some(cache)).0
 }
 
-fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation {
+/// Like [`check`], plus for each line the exact set of other line indices
+/// its verdict depended on. A `Wrong` or `Carried` line carries `Some`:
+/// the last proven line an algebra step (or a bounded trig solution) was
+/// judged against, every scope or declaration line a scoped claim used,
+/// the root of a `Carried` line, or an empty set for a claim judged on its
+/// own line alone. Every other line carries `None`: its verdict is not a
+/// red verdict, so no dependency set is recorded for it. The sets are
+/// computed in the same code paths that choose each reference, so they
+/// cannot drift from the verdicts; [`check`] discards them and reports
+/// exactly the derivation it always has.
+pub fn check_with_deps(lines: &[&str]) -> (Derivation, Vec<Option<Vec<usize>>>) {
+    check_inner_with_deps(lines, None)
+}
+
+/// Like [`check_with_deps`], reusing results in `cache`. The derivation
+/// and the dependency sets are identical either way.
+pub fn check_with_cache_and_deps(
+    lines: &[&str],
+    cache: &mut CheckCache,
+) -> (Derivation, Vec<Option<Vec<usize>>>) {
+    check_inner_with_deps(lines, Some(cache))
+}
+
+fn check_inner_with_deps(
+    lines: &[&str],
+    mut cache: Option<&mut CheckCache>,
+) -> (Derivation, Vec<Option<Vec<usize>>>) {
     let mut states = Vec::with_capacity(lines.len());
-    let mut last_proven: Option<&str> = None;
+    let mut deps: Vec<Option<Vec<usize>>> = vec![None; lines.len()];
+    let mut last_proven: Option<usize> = None;
     let mut root: Option<usize> = None;
     let mut broken = false;
     // An over-budget set claim keeps the chain (it is spliced, not a step),
@@ -218,7 +245,7 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
     // A bounded trig equation is the premise for its own solution set. The
     // exercise is self-contained, so it keeps its own root and leaves the
     // algebra context untouched.
-    let mut bounded: Option<&str> = None;
+    let mut bounded: Option<usize> = None;
     let mut bounded_root: Option<usize> = None;
     // One explicit data list may serve every statistics claim in this
     // box or question, before or after the declaration line.
@@ -267,6 +294,9 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
             states.push(state);
             continue;
         }
@@ -290,6 +320,9 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
             states.push(state);
             continue;
         }
@@ -305,6 +338,9 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
             states.push(state);
             continue;
         }
@@ -320,6 +356,9 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
             states.push(state);
             continue;
         }
@@ -340,6 +379,9 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
             states.push(state);
             continue;
         }
@@ -356,6 +398,9 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
             states.push(state);
             continue;
         }
@@ -371,6 +416,9 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
             states.push(state);
             continue;
         }
@@ -395,9 +443,12 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
             bounded_root = None;
             match stats_scope.check(line) {
                 Ok(StatsCheck::Right) => states.push(LineState::Stats),
-                Ok(StatsCheck::Wrong { evidence }) => states.push(LineState::Wrong {
-                    counterexample: Counterexample::stats(evidence),
-                }),
+                Ok(StatsCheck::Wrong { evidence }) => {
+                    deps[i] = Some(stats_scope.claim_data_lines(line));
+                    states.push(LineState::Wrong {
+                        counterexample: Counterexample::stats(evidence),
+                    });
+                }
                 Err(error) => states.push(LineState::Unsupported(error)),
             }
             continue;
@@ -414,6 +465,9 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
             states.push(state);
             continue;
         }
@@ -441,9 +495,12 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
             bounded_root = None;
             match discrete_scope.check(line) {
                 Ok(DiscreteCheck::Right) => states.push(LineState::Discrete),
-                Ok(DiscreteCheck::Wrong { evidence }) => states.push(LineState::Wrong {
-                    counterexample: Counterexample::discrete(evidence),
-                }),
+                Ok(DiscreteCheck::Wrong { evidence }) => {
+                    deps[i] = Some(discrete_scope.used_definition_lines(line));
+                    states.push(LineState::Wrong {
+                        counterexample: Counterexample::discrete(evidence),
+                    });
+                }
                 Err(error) => states.push(LineState::Unsupported(error)),
             }
             continue;
@@ -456,9 +513,12 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
             bounded_root = None;
             match discrete_claim(line) {
                 Ok(DiscreteCheck::Right) => states.push(LineState::Discrete),
-                Ok(DiscreteCheck::Wrong { evidence }) => states.push(LineState::Wrong {
-                    counterexample: Counterexample::discrete(evidence),
-                }),
+                Ok(DiscreteCheck::Wrong { evidence }) => {
+                    deps[i] = Some(Vec::new());
+                    states.push(LineState::Wrong {
+                        counterexample: Counterexample::discrete(evidence),
+                    });
+                }
                 Err(error) => states.push(LineState::Unsupported(error)),
             }
             continue;
@@ -470,7 +530,7 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
             match cached_step(&mut cache, line, line) {
                 Step::Right => {
                     states.push(LineState::Premise);
-                    bounded = Some(line);
+                    bounded = Some(i);
                     bounded_root = None;
                 }
                 Step::Unsupported(error) => {
@@ -494,7 +554,7 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
                 bounded = None;
                 bounded_root = None;
             } else {
-                match cached_step(&mut cache, equation, line) {
+                match cached_step(&mut cache, lines[equation], line) {
                     Step::Right => {
                         states.push(if bounded_root.is_some() {
                             LineState::Recovered
@@ -506,8 +566,10 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
                     }
                     Step::Wrong { counterexample } => {
                         if let Some(root) = bounded_root {
+                            deps[i] = Some(vec![equation, root]);
                             states.push(LineState::Carried { root, counterexample });
                         } else {
+                            deps[i] = Some(vec![equation]);
                             states.push(LineState::Wrong { counterexample });
                             bounded_root = Some(i);
                         }
@@ -533,6 +595,9 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
             states.push(state);
             continue;
         }
@@ -556,7 +621,7 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
             match cached_step(&mut cache, line, line) {
                 Step::Right => {
                     states.push(LineState::Premise);
-                    last_proven = Some(line);
+                    last_proven = Some(i);
                 }
                 Step::Unsupported(e) => {
                     states.push(LineState::Unsupported(e));
@@ -579,16 +644,18 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
             states.push(LineState::Unsupported(StepError::NoContext));
             continue;
         };
-        match cached_step(&mut cache, last, line) {
+        match cached_step(&mut cache, lines[last], line) {
             Step::Right => {
                 states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
-                last_proven = Some(line);
+                last_proven = Some(i);
                 root = None;
             }
             Step::Wrong { counterexample } => {
                 if let Some(root) = root {
+                    deps[i] = Some(vec![last, root]);
                     states.push(LineState::Carried { root, counterexample });
                 } else {
+                    deps[i] = Some(vec![last]);
                     states.push(LineState::Wrong { counterexample });
                     root = Some(i);
                 }
@@ -601,7 +668,8 @@ fn check_inner(lines: &[&str], mut cache: Option<&mut CheckCache>) -> Derivation
             }
         }
     }
-    Derivation { lines: states }
+    debug_assert_eq!(states.len(), deps.len(), "one dependency set per line");
+    (Derivation { lines: states }, deps)
 }
 
 #[cfg(test)]
@@ -640,6 +708,47 @@ mod tests {
             check(&["2x+6=14", "2x=14", "2x=15", "x=4"]).lines,
             vec![LineState::Premise, wrong(4), carried(1, 4), LineState::Recovered]
         );
+    }
+
+    #[test]
+    fn dependencies_name_the_actual_reference_of_each_wrong_verdict() {
+        // Algebra: the last proven line, never an intervening declaration.
+        let (states, deps) = check_with_deps(&["2x+6=14", "data = [1, 2, 3]", "x=5"]);
+        assert!(matches!(states.lines[2], LineState::Wrong { .. }));
+        assert_eq!(deps[2], Some(vec![0]));
+        // Carried work depends on the last proven line and on its root.
+        let (_, deps) = check_with_deps(&["2x+6=14", "2x=8", "x=5", "x=6"]);
+        assert_eq!(deps[2], Some(vec![1]));
+        assert_eq!(deps[3], Some(vec![1, 2]));
+        // A scoped stats claim uses its declaration, before or after it;
+        // an inline claim uses nothing but its own line.
+        let (_, deps) = check_with_deps(&["median = 4", "data = [2, 3, 3, 7, 10]"]);
+        assert_eq!(deps[0], Some(vec![1]));
+        let (_, deps) = check_with_deps(&["data = [2, 3, 3, 7, 10]", "median = 4"]);
+        assert_eq!(deps[1], Some(vec![0]));
+        let (states, deps) = check_with_deps(&["mean of [1, 2, 3] = 3"]);
+        assert!(matches!(states.lines[0], LineState::Wrong { .. }));
+        assert_eq!(deps[0], Some(Vec::<usize>::new()));
+        // A scoped discrete claim uses the definitions it referenced, in
+        // either order; a purely literal claim uses none.
+        let (_, deps) = check_with_deps(&["{1}' = {1,3}", "U = {1,2,3}"]);
+        assert_eq!(deps[0], Some(vec![1]));
+        let (_, deps) = check_with_deps(&["U = {1,2,3}", "{1}' = {1,3}"]);
+        assert_eq!(deps[1], Some(vec![0]));
+        let (states, deps) = check_with_deps(&["{1,2} ∪ {3} = {1,2}"]);
+        assert!(matches!(states.lines[0], LineState::Wrong { .. }));
+        assert_eq!(deps[0], Some(Vec::<usize>::new()));
+        // A bounded trig solution is judged against its equation line.
+        let (states, deps) =
+            check_with_deps(&["sin(x) = 1/2 for 0 <= x <= 2pi", "x = pi/6"]);
+        assert!(matches!(states.lines[1], LineState::Wrong { .. }));
+        assert_eq!(deps[1], Some(vec![0]));
+        // A self-contained limit depends on no other line.
+        let (_, deps) = check_with_deps(&["2x+6=14", "lim_{x->1} (x+1) = 3"]);
+        assert_eq!(deps[1], Some(Vec::<usize>::new()));
+        // Non-red lines record no dependency set.
+        let (_, deps) = check_with_deps(&["2x+6=14", "2x=8", "x=4"]);
+        assert_eq!(deps, vec![None, None, None]);
     }
 
     #[test]

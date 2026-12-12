@@ -86,20 +86,34 @@ is not partly checked: every line in it stays grey.
 
 Red is stricter than green. The reader calls a read sure at a minimum
 token probability of 0.90, but a line shows red only when its own read
-and the read of the last proven line it was judged against both reach
-0.95. On a public held-out real-handwriting test set, 11.7% of sure
-reads are misreads, 8.4% of reads at 0.93 or above are, and 6.2% of
-reads at 0.95 or above are, while about half of the correct sure reads
-clear 0.95. A misread red turns correct work red, the worst mark this
-app can show, so a proven-wrong line whose own read, or whose context
-line's read, stays below 0.95 is grey instead, with a tip saying the
-reading is not certain enough to mark it. A reader that reports no
-token probability at all — a test fixture that does not declare one,
-the desktop external reader — can never show red. Green has no extra
-bar: a weak-but-sure read that the checker proves right is still green.
-These restrictions live in the reader layer, where the evidence reads
-arrive, not in the checker: `check()` still reports the pure derivation
-states, so typed work and the checkbench are unchanged.
+reaches 0.95 and so does the read of every other line its verdict
+depended on. The checker reports those lines with each derivation: for
+an algebra step, the last proven line it was judged against — never a
+`data` declaration, a set definition or a self-contained line in between,
+which do not set that reference; for a scoped statistics or finite-set
+claim, every declaration or definition line the claim used, wherever it
+sits in the question, before or after the claim; and for a carried line,
+its root error as well. A self-contained claim — a limit, an inline
+statistic, a literal set claim — depended on no other line, so only its
+own read gates it. The references are taken from the main reading,
+before any alternative reading greys a line, and each referenced read is
+tested whatever that line's displayed state. A carried line whose root
+is grey for any reason stays grey too, and a red verdict with unknown
+references fails closed. On a public held-out real-handwriting test set,
+11.7% of sure reads are misreads, 8.4% of reads at 0.93 or above are, and
+6.2% of reads at 0.95 or above are, while about half of the correct sure
+reads clear 0.95. A misread red turns correct work red, the worst mark
+this app can show, so a proven-wrong line whose own read, or the read of
+any line it depended on, stays below 0.95 is grey instead, with a tip
+saying the reading is not certain enough to mark it. A reader that
+reports no token probability at all — a test fixture that does not
+declare one, the desktop external reader — can never show red. Green
+has no extra bar: a weak-but-sure read that the checker proves right is
+still green, and no colour is created or flipped here — only red can
+become grey. These restrictions live in the reader layer, where the
+evidence reads arrive: `check()` still reports the pure derivation
+states, so typed work and the checkbench are unchanged; the checker only
+additionally reports which lines each verdict used.
 
 An isolated wrong line is grey too. The checker judges each line
 against the last proven line, so when a wrong line is directly followed

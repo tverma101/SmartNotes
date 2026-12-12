@@ -1203,6 +1203,9 @@ pub struct DiscreteScope {
     conflicts: HashSet<char>,
     definition_lines: Vec<bool>,
     names: Vec<Option<char>>,
+    /// The name each definition-shaped line tried to define, kept even
+    /// when the definition is malformed and never entered `names`.
+    attempted: Vec<Option<char>>,
     issues: Vec<Option<StepError>>,
 }
 
@@ -1211,6 +1214,7 @@ impl DiscreteScope {
         let mut scope = DiscreteScope {
             definition_lines: vec![false; lines.len()],
             names: vec![None; lines.len()],
+            attempted: vec![None; lines.len()],
             issues: vec![None; lines.len()],
             ..Default::default()
         };
@@ -1219,6 +1223,7 @@ impl DiscreteScope {
                 continue;
             }
             scope.definition_lines[at] = true;
+            scope.attempted[at] = line.trim_start().chars().next().filter(|c| c.is_ascii_uppercase());
             match parse_definition(line) {
                 Ok((name, set)) => {
                     scope.names[at] = Some(name);
@@ -1252,6 +1257,39 @@ impl DiscreteScope {
     /// Why a finite-set definition cannot be used, or None when it is valid.
     pub fn definition_error(&self, at: usize) -> Option<StepError> {
         self.issues.get(at).copied().flatten()
+    }
+
+    /// The definition lines a set claim's verdict used: the lines defining
+    /// every name the claim references (before or after the claim), plus
+    /// the universe definition when the claim takes a complement. A line
+    /// whose malformed definition tried to define a referenced name counts
+    /// too, because the claim was judged without that definition. A claim
+    /// that cannot be parsed as a set claim uses no definition lines.
+    pub fn used_definition_lines(&self, line: &str) -> Vec<usize> {
+        let Ok((left, relation, right)) = parse_set_claim(line.trim()) else {
+            return Vec::new();
+        };
+        let Some(right) = right else {
+            return Vec::new();
+        };
+        if relation.is_none() {
+            return Vec::new();
+        }
+        let mut used_names = BTreeSet::new();
+        set_names(&left, &mut used_names);
+        set_names(&right, &mut used_names);
+        if set_has_complement(&left) || set_has_complement(&right) {
+            used_names.insert('U');
+        }
+        (0..self.names.len())
+            .filter(|at| {
+                let name = self.names[*at].or(self.attempted[*at]);
+                name.is_some_and(|name| {
+                    used_names.contains(&name)
+                        && (self.definitions.contains_key(&name) || self.issues[*at].is_some())
+                })
+            })
+            .collect()
     }
 
     /// Checks one claim that may use definitions from this scope. Set

@@ -30,6 +30,9 @@ fn three_halves() -> Rational {
 #[derive(Clone, Debug, Default)]
 pub struct StatsScope {
     data: Option<Vec<Rational>>,
+    /// Every valid `data` declaration line, in order. They all name the
+    /// same list or the scope is conflicting and data is None.
+    data_lines: Vec<usize>,
     declaration_lines: Vec<bool>,
     declaration_errors: Vec<Option<StepError>>,
 }
@@ -59,6 +62,7 @@ impl StatsScope {
         let conflict = valid
             .windows(2)
             .any(|pair| pair[0].1 != pair[1].1);
+        scope.data_lines = valid.iter().map(|(at, _)| *at).collect();
         if conflict {
             for (at, _) in &valid {
                 scope.declaration_errors[*at] = Some(StepError::StatsContext);
@@ -80,6 +84,17 @@ impl StatsScope {
     /// Why a `data` declaration cannot be used, or None when it is valid.
     pub fn declaration_error(&self, at: usize) -> Option<StepError> {
         self.declaration_errors.get(at).copied().flatten()
+    }
+
+    /// The declaration lines a claim's verdict used: every valid `data`
+    /// declaration when the claim is scoped (its list comes from this
+    /// scope, before or after the claim), and none when the claim carries
+    /// its own inline list or cannot be parsed at all.
+    pub fn claim_data_lines(&self, line: &str) -> Vec<usize> {
+        match parse_claim(line) {
+            Ok(claim) if claim.data().is_none() => self.data_lines.clone(),
+            _ => Vec::new(),
+        }
     }
 
     /// Checks one claim against this scope. An inline claim carries its own
