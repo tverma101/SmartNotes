@@ -5,7 +5,7 @@
 //! The implementation is split by checker lane so each rule family can be
 //! read and tested on its own: `exact` holds numbers and expression values,
 //! `parser` the one grammar every lane shares, `algebra`, `inequality`,
-//! `rational_abs`, `quadratic`, `division`, `methods`, `trig`, `trig_solutions`, `limit`, `derivative`, `exp_log`,
+//! `rational_abs`, `quadratic`, `division`, `methods`, `trig`, `trig_solutions`, `trig_two`, `limit`, `derivative`, `exp_log`,
 //! `applications`, `integrals`, `improper`, `series`, `taylor`, `discrete`,
 //! `units`, `probability`, `stats` and `long_division` are the lane rules, `relation`
 //! equation/inequality parsing, `evidence` the
@@ -44,6 +44,7 @@ mod stats;
 mod taylor;
 mod trig;
 mod trig_solutions;
+mod trig_two;
 mod units;
 mod vectors;
 
@@ -103,7 +104,8 @@ pub use self::evidence::{
     IntegralEvidence, LimitClaim, LimitValue, LongDivisionEvidence, ProbabilityCheck,
     ProbabilityEvidence, RadiusValue,
     SequenceClaim, SeriesCheck, SeriesClaim, SeriesEvidence, SeriesResult, SeriesVerdict, StatKind,
-    StatsCheck, StatsEvidence, Step, StepError, TrigCheck, TrigEvidence, TrigProof, UnitCheck,
+    StatsCheck, StatsEvidence, Step, StepError, TrigCheck, TrigEvidence, TrigPairDomain,
+    TrigPairEvidence, TrigProof, UnitCheck,
     UnitEvidence,
 };
 pub use self::stats::{is_stats_claim, is_stats_declaration, stats_claim, StatsScope};

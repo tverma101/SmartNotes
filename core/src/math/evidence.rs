@@ -150,6 +150,13 @@ pub enum TrigEvidence {
         left: Option<Algebraic>,
         right: Option<Algebraic>,
     },
+    /// At an exact pair of special angles, both sides are defined but
+    /// differ. `at_x` is the angle for `x` and `at_y` the angle for `y` in
+    /// a two-angle identity.
+    IdentityPair(Box<TrigPairEvidence>),
+    /// At an exact pair of special angles, exactly one written side of a
+    /// two-angle identity is defined.
+    DomainPair(Box<TrigPairDomain>),
     /// An inverse trigonometric value is a different exact angle.
     Angle {
         actual: TrigAngle,
@@ -168,13 +175,36 @@ impl TrigEvidence {
     pub fn is_identity(&self) -> bool {
         matches!(
             self,
-            TrigEvidence::Identity { .. } | TrigEvidence::Domain { .. }
+            TrigEvidence::Identity { .. }
+                | TrigEvidence::Domain { .. }
+                | TrigEvidence::IdentityPair { .. }
+                | TrigEvidence::DomainPair { .. }
         )
     }
 
     pub fn is_solutions(&self) -> bool {
         matches!(self, TrigEvidence::Solutions { .. })
     }
+}
+
+/// The exact pair of special angles and side values behind a two-angle
+/// identity counterexample where both sides are defined.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrigPairEvidence {
+    pub at_x: TrigAngle,
+    pub at_y: TrigAngle,
+    pub left: Algebraic,
+    pub right: Algebraic,
+}
+
+/// The exact pair of special angles and side values behind a two-angle
+/// identity counterexample where exactly one written side is defined.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrigPairDomain {
+    pub at_x: TrigAngle,
+    pub at_y: TrigAngle,
+    pub left: Option<Algebraic>,
+    pub right: Option<Algebraic>,
 }
 
 /// The exact verdict for one trig claim.

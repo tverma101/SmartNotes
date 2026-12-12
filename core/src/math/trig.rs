@@ -980,6 +980,13 @@ fn angle_of(value: Option<ConstValue>) -> Option<TrigAngle> {
 /// an equation false. Every red verdict carries an exact special angle or
 /// exact algebraic value; anything else is refused.
 pub fn trig_claim(input: &str) -> Result<TrigCheck, StepError> {
+    // A claim naming the second angle belongs to the two-angle lane: the
+    // shared parser accepts `x` only, so every such line was grey before
+    // that lane existed. The routing stays inside this one trig entry
+    // point, so a trig line is still judged by exactly one lane.
+    if super::trig_two::has_standalone_y(input) {
+        return super::trig_two::two_angle_claim(input);
+    }
     let (left_text, right_text) = split_exact_equality(input).ok_or(StepError::TrigForm)?;
     let left = parse(left_text).map_err(trig_parse_error)?;
     let right = parse(right_text).map_err(trig_parse_error)?;
