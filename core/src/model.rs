@@ -1565,9 +1565,11 @@ mod tests {
             it.alive = k != 3;
             n.items.push(it);
         }
-        n.items.push(ink(99.0, 99.0)); // answers no question
+        n.items.push(ink(900.0, 900.0)); // answers no question, and sits outside every box
         let all = n.all_rows();
         assert_eq!(all.len(), 3, "one entry per question");
+        assert_eq!(all[0].ids, [1], "only the strokes that answer question 0");
+        assert_eq!(all[2].ids, [0, 4, 5], "only the strokes that answer question 2");
         for (q, rows) in all.iter().enumerate() {
             let one = n.rows(q);
             let want = one.ids.iter().map(|&k| n.items[k].bounds).reduce(|a, b| a.union(&b));
