@@ -1,4 +1,4 @@
-//! The topics that progress and practice are sorted by. A topic is only a
+//! The topics that progress is sorted by. A topic is only a
 //! label: it never decides whether a line is right or wrong. The list stops at
 //! Calculus 1; later courses join once the checker covers them properly.
 

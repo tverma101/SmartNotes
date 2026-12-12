@@ -12,8 +12,6 @@ A fast handwritten notes app for Android tablets.
 | Check handwritten math | Enable an experimental offline reader to check supported work in a question box, or loose on a plain page with no box drawn. Uncertain lines stay grey |
 | Answer sums as you write | With “Answer sums as I write” on, a confident handwritten sum ending in “=” shows its answer in grey beside the ink |
 | Format checked work | Show recognized math in typeset form and export a clean copy of a question |
-| Practice | Offline sets of five questions on every topic up to calculus 1, marked by the same checker as your written work. Questions you miss come back until you get them right |
-| Quizzes | Turn typed `Term: definition` lines in a note into questions, brought back on a spaced schedule |
 | Write | Ball pen, fountain pen, brush and pencil, in five widths and 18 colours |
 | Highlight | Freehand or ruler-straight |
 | Erase | Whole strokes, or just the part you rub |
@@ -29,7 +27,7 @@ A fast handwritten notes app for Android tablets.
 | Share | Save, share or print a note as a PDF (a worksheet goes out clean, without its boxes), or save a page as a picture |
 | Lock | Keep notes behind a PIN. Forgot it? Your tablet's own lock resets it |
 | Back up | All your notes in one file, and back again without doubling up |
-| Progress | Checked lines and practice answers are counted by topic on this tablet only, weakest first. Tap a topic to practise it |
+| Progress | Checked lines are counted by topic on this tablet only, weakest first |
 | Settings | Light, dark or match the tablet, what the pen's button does, steadier lines, paper for new notes, and more |
 
 Notes save on the device. Handwriting recognition and checking run offline. With an

@@ -75,7 +75,7 @@ impl App {
                 };
                 let detail = self.scene.text.fit(Face::Regular, 15.0, &detail, r.w - 2.0 * PAD - 90.0);
                 l.text(&mut self.scene.text, Face::Regular, 15.0, r.x + PAD, ry + 58.0, SOFT, &detail);
-                let last = format!("Last practised {}", crate::store::when(s.last));
+                let last = format!("Last checked {}", crate::store::when(s.last));
                 let last = self.scene.text.fit(Face::Regular, 15.0, &last, r.w - 2.0 * PAD - 90.0);
                 l.text(&mut self.scene.text, Face::Regular, 15.0, r.x + PAD, ry + 79.0, SOFT, &last);
                 if let Some(score) = s.score {
@@ -87,8 +87,6 @@ impl App {
                         l.round(rect(bar.x, bar.y, fill_w, bar.h), 5.0, 0.0, PICK, PICK);
                     }
                 }
-                icon(l, NEXT, r.right() - PAD - 8.0, ry + 63.0, 0.75, SOFT);
-                self.hit(r, Hit::PracticeTopic(s.topic));
                 ry += ROW;
             }
             y = card.bottom() + 24.0;

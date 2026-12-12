@@ -307,9 +307,6 @@ impl App {
                 }
                 v.push(Row { on: kit.finger, ..row(HAND, "Draw with finger", Hit::Finger) });
                 v.push(Row { on: self.shelf.prefs.still, ..row(SEARCH, "Lock zoom", Hit::Set(Set::Still)) });
-                if self.quiz_gate(i) {
-                    v.push(row(BOOK, "Quiz me", Hit::QuizMe(i)));
-                }
                 v.push(row(INFO, "Details", Hit::Menu(Menu::Info(i))));
                 if !n.clips.is_empty() {
                     v.insert(0, row(MIC, &format!("Recordings ({})", n.clips.len()), Hit::Menu(Menu::Clips)));
@@ -371,7 +368,7 @@ impl App {
                 let v = if n.trashed.is_some() {
                     vec![row(UNDO, "Restore", Hit::Restore(i)), row(TRASH, "Delete forever", Hit::Sure(Sure::Destroy(i)))]
                 } else {
-                    let mut v = vec![
+                    vec![
                         row(RENAME, "Rename", Hit::Rename(i)),
                         row(STAR, if n.starred { "Remove favorite" } else { "Favorite" }, Hit::Star(i)),
                         row(TAG, "Tags", Hit::Tags(i)),
@@ -381,11 +378,7 @@ impl App {
                         row(CHECK, "Select", Hit::Select(i)),
                         row(INFO, "Details", Hit::Menu(Menu::Info(i))),
                         row(TRASH, "Delete", Hit::Trash(i)),
-                    ];
-                    if self.quiz_gate(i) {
-                        v.push(row(BOOK, "Quiz me", Hit::QuizMe(i)));
-                    }
-                    v
+                    ]
                 };
                 self.rows(v, mx - 20.0, my + 14.0);
             }

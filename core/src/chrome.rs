@@ -333,7 +333,7 @@ impl App {
             Field::ExplainerEndpoint => "Provider address",
             Field::ExplainerModel => "Model",
             Field::ExplainerKey => "API key",
-            Field::Search | Field::Words(..) | Field::PracticeAnswer => return,
+            Field::Search | Field::Words(..) => return,
         };
         let text = t.text.clone();
         let masking = t.field == Field::ExplainerKey;

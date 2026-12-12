@@ -116,7 +116,7 @@ impl App {
         }
         let over = self.drawer_over() && w > SHUT;
         let names = w > OPEN * 0.8;
-        let low = h - 4.0 * H - 24.0;
+        let low = h - 3.0 * H - 24.0;
         let l = &mut self.scene.ui;
         if over {
             l.shadow(rect(0.0, 0.0, w, h), 0.0, 24.0, alpha(INK, 0.2));
@@ -151,11 +151,9 @@ impl App {
         self.hit(rect(0.0, 0.0, w, HEAD), Hit::Chrome);
         self.hit(rect(0.0, low, w, h - low), Hit::Chrome);
         self.hit(rect(12.0, 8.0, 48.0, 48.0), Hit::Drawer);
-        let due = self.practice_due_count();
-        self.side_row(low + 12.0, w, names, 0.0, (BOOK, TEXT, "Practice"), (due > 0).then_some(due), false, Hit::PracticeOpen);
-        self.side_row(low + 12.0 + H, w, names, 0.0, (ALL, TEXT, "Progress"), None, false, Hit::Progress);
-        self.side_row(low + 12.0 + 2.0 * H, w, names, 0.0, (SPARK, TEXT, "SmartNotes AI"), None, false, Hit::Settings(Topic::Ai));
-        self.side_row(low + 12.0 + 3.0 * H, w, names, 0.0, (GEAR, TEXT, "Settings"), None, false, Hit::Settings(Topic::Look));
+        self.side_row(low + 12.0, w, names, 0.0, (ALL, TEXT, "Progress"), None, false, Hit::Progress);
+        self.side_row(low + 12.0 + H, w, names, 0.0, (SPARK, TEXT, "SmartNotes AI"), None, false, Hit::Settings(Topic::Ai));
+        self.side_row(low + 12.0 + 2.0 * H, w, names, 0.0, (GEAR, TEXT, "Settings"), None, false, Hit::Settings(Topic::Look));
     }
 
     #[allow(clippy::too_many_arguments)]

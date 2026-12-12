@@ -702,24 +702,6 @@ impl App {
         }
     }
 
-    /// Records the checker's verdict on a practice answer. The same answer
-    /// to the same question counts once a day.
-    pub(crate) fn record_practice(&mut self, topic: Concept, question: u64, typed: &str, right: bool, first_try: bool) {
-        if !self.shelf.prefs.progress {
-            return;
-        }
-        let time = crate::store::now();
-        let place = hash(&[0x7072_6163, question]);
-        let key = event_key(place, time / 86400, hash_text(typed.trim()), right);
-        if self.progress.events.iter().any(|e| e.key == key) {
-            return;
-        }
-        self.progress.events.push(Event { time, topic, right, first_try: right && first_try, help: false, key, step: place });
-        bound(&mut self.progress.events);
-        self.progress_dirty = true;
-        self.save_at = Some(self.now + 0.8);
-    }
-
     /// Marks help as opened on one handwritten step.
     pub(crate) fn note_help_handwritten(&mut self, i: usize, q: usize, l: usize) {
         if let Some(note) = self.notes.get(i) {
