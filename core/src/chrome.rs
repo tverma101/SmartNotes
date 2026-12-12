@@ -103,7 +103,7 @@ impl App {
         // costs a lookup, not a grouping.
         let rows = &self.rows;
         let fresh = self.rows_key == Some((note.id, note.rev));
-        let cached = |q: usize| if fresh { rows.get(q).and_then(|r| r.as_ref()) } else { None };
+        let cached = |q: usize| if fresh { rows.get(q) } else { None };
         let marks: Vec<Option<Rgba>> = (first..shown)
             .map(|k| match check_state(note, qs[k].0, cached(qs[k].0), reader) {
                 CheckState::Proven => Some(mark_right),
@@ -160,7 +160,7 @@ impl App {
         let Some(k) = all.iter().position(|&o| o == q) else { return };
         let rows = &self.rows;
         let fresh = self.rows_key == Some((note.id, note.rev));
-        let check = check_state(note, q, if fresh { rows.get(q).and_then(|r| r.as_ref()) } else { None }, self.reader_seen);
+        let check = check_state(note, q, if fresh { rows.get(q) } else { None }, self.reader_seen);
         let done = note.completed(q);
         let shown_typeset = note.formatted(q);
         let real = question.script.is_none();

@@ -221,33 +221,9 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
 }
 
 impl App {
-    /// Makes sure question `q`'s ink is grouped into rows for the current
-    /// note revision. Grouping is the expensive half of `lines`, and a page
-    /// that did not change gives the same rows every frame.
-    fn fill_rows(&mut self, id: usize, q: usize) {
-        let key = (self.notes[id].id, self.notes[id].rev);
-        if self.rows_key != Some(key) {
-            self.rows.clear();
-            self.rows.resize(self.notes[id].questions.len(), None);
-            self.rows_key = Some(key);
-        }
-        if self.rows.len() <= q {
-            self.rows.resize(q + 1, None);
-        }
-        if self.rows[q].is_none() {
-            self.rows[q] = Some(self.notes[id].rows(q));
-        }
-        let rows = self.rows[q].as_mut().expect("just filled");
-        if !rows.grouped() {
-            rows.group(&self.notes[id].items);
-        }
-    }
-
     /// The rows of question `q`, stamped with what is known about them.
-    fn lines_of(&mut self, id: usize, q: usize) -> Vec<crate::model::Line> {
-        self.fill_rows(id, q);
-        let rows = self.rows[q].as_ref().expect("just filled");
-        self.notes[id].stamped(q, rows)
+    fn lines_of(&self, id: usize, q: usize) -> Vec<crate::model::Line> {
+        self.notes[id].stamped(q, &self.rows[q])
     }
 
     pub(crate) fn draw_note(&mut self) {
@@ -301,22 +277,12 @@ impl App {
         // the question is drawn at all, so a visible tail keeps its live
         // marker and tap targets even when the frame itself is off-screen.
         let qcount = self.notes[id].questions.len();
-        // A question's rows name its strokes; the extent is the box round
-        // them. Both read `Note::rows`, so they cannot disagree about
-        // which strokes a question holds.
-        let cold = self.rows_key != Some((self.notes[id].id, self.notes[id].rev));
-        if cold {
-            let note = &self.notes[id];
-            self.rows = (0..qcount).map(|q| Some(note.rows(q))).collect();
-            self.rows_key = Some((self.notes[id].id, self.notes[id].rev));
-        }
-        self.q_extent.clear();
-        self.q_extent.resize(qcount, None);
-        for (q, rows) in self.rows.iter().take(qcount).enumerate() {
-            for &k in rows.as_ref().map_or(&[][..], |r| &r.ids[..]) {
-                let b = self.notes[id].items[k].bounds;
-                self.q_extent[q] = Some(self.q_extent[q].map_or(b, |e| e.union(&b)));
-            }
+        // A question's rows name its strokes, and its extent is the box
+        // round those rows. Both come from one pass over the ink, so they
+        // cannot disagree about which strokes a question holds.
+        let key = (self.notes[id].id, self.notes[id].rev);
+        if self.rows_key != Some(key) {
+            (self.rows, self.rows_key) = (self.notes[id].all_rows(), Some(key));
         }
         let mut number = 0;
         for q in 0..qcount {
@@ -332,7 +298,7 @@ impl App {
             }
             // The marker sits past the line's right end and its tap target
             // reaches further, so grow the tail before testing it.
-            let tail = self.q_extent[q].map(|e| rect(e.x, e.y + dy, e.w, e.h).grow(48.0));
+            let tail = self.rows.get(q).and_then(|r| r.bounds).map(|e| rect(e.x, e.y + dy, e.w, e.h).grow(48.0));
             if !f.overlaps(&wide) && !tail.is_some_and(|e| e.overlaps(&wide)) {
                 continue;
             }
@@ -603,9 +569,8 @@ impl App {
             // The rows come from the same cache `draw_question` uses, so a
             // formatted question is grouped once per revision, not twice
             // per frame.
-            self.fill_rows(id, q);
             let (rects, members) = {
-                let rows = self.rows[q].as_ref().expect("just filled");
+                let rows = &self.rows[q];
                 (
                     rows.groups.iter().map(|g| rect(g.left, g.top, g.right - g.left, g.bottom - g.top)).collect::<Vec<Rect>>(),
                     rows.groups.iter().map(|g| g.strokes.iter().map(|&k| rows.ids[k]).collect::<Vec<usize>>()).collect::<Vec<Vec<usize>>>(),
