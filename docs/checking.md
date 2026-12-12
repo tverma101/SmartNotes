@@ -50,7 +50,7 @@ depend on it.
 | Reading | A transcript is being produced. There is no verdict yet. | Grey |
 | Proven right | The checker proved the line follows from its context. | Green |
 | Proven wrong | The checker proved the line does not follow and can give an exact counterexample. | Red |
-| Unsure | The reading, parse, or proof is incomplete or low confidence. | Grey |
+| Unsure | The reading, parse, or proof is incomplete, low confidence, or contested between plausible readings. | Grey |
 | Unsupported | The line is outside the math this checker handles. | Grey |
 
 Grey is the default. A wrong-looking line is not red until it is proven wrong.
@@ -63,6 +63,26 @@ the reader is confident enough for this input and the checker proves the
 relation. A line may be red only when the checker proves a difference and
 returns an exact counterexample. If either side is missing, the line stays
 grey.
+
+A confident main reading is still not enough on its own. A reader may
+return a small bounded set of plausible alternative transcripts for a
+line (core keeps at most four). The line is green or red only when the
+main reading and every alternative get the same verdict: every reading
+proven right (by any right-proof lane), every reading proven wrong, or
+every reading the premise context. If the readings disagree — one proven
+and another wrong or unsupported, or one that cannot even be translated
+into checker notation — the line stays grey as `AmbiguousReading`,
+however confident the main reading was. An alternative that only
+respells the main reading, the same transcript after translation, is not
+a disagreement. Core checks whole derivations with one line's
+alternative substituted, and with adjacent lines' alternatives
+substituted together, so an alternative for an earlier line also greys a
+later line whose verdict changes under it: a step judged against that
+line, or a claim judged against a scope it declares. Only when every
+checked reading agrees does the original verdict, with its exact
+evidence, stand. The comparison is bounded, and a full 64-line batch with
+four readings per line fits. A question that would need more comparisons
+is not partly checked: every line in it stays grey.
 
 Unsupported input includes anything the checker cannot represent exactly:
 multiple variables outside a small linear system, non-integer powers other
@@ -963,6 +983,13 @@ so no row can claim another. The desktop transport is the optional local reader 
 Android `reader-fixture` feature is a test-only deterministic worker over
 generated ink; an ordinary Android build has no reader and stays grey.
 
+Alternatives travel with the reads, not beside them. Whether a line was
+read on the cached path or returned in a batch, core translates a line's
+alternatives with the same declared format and applies the same
+agreement check above before any mark is rendered. A contested line
+keeps the grey question shape; it never takes the check or the cross of
+any single reading.
+
 A small shape beside each live line tells proven, wrong, carried, unsure,
 pending and unavailable apart without relying on colour. Tapping a line opens a read-only card: a wrong
 line shows its exact counterexample and, when the checker proves one, the same
@@ -1011,7 +1038,10 @@ transcript-format and checker versions, and the ordered context used to prove
 it. If any of those change, the old verdict is stale and the line returns to
 grey until it is checked again. A cache may reuse a result only when all of
 that identity matches. A reader that changes the notation it declares changes
-that identity, so its recorded lines are read and proven again.
+that identity, so its recorded lines are read and proven again. Alternatives
+belong to the same identity: a proof is reused only when the main transcripts
+and their alternatives all match, because the verdict depends on whether the
+readings agree.
 
 Verdicts are not notes. They are recomputed or safely cached. Losing a cache
 must never change a note, and a stale green or red mark must never survive a
@@ -1022,7 +1052,12 @@ change to its input or context.
 A reader returns a transcript, a confidence or uncertainty detail, the
 notation it declares, and any spans it could not read. It does not return
 right or wrong. A low-confidence transcript is not proof and never becomes a
-verdict.
+verdict. For a confident line a reader may also return a bounded set of
+plausible alternative transcripts in the same notation; core caps the set
+(at most four per line), translates each alternative, and shows a verdict
+only when the readings agree, as above. Alternatives never carry a verdict
+of their own, and a reader that returns none simply offers its main reading
+only.
 
 A transcript is either already in checker notation (`Exact`) or in the
 bounded recognized notation `Latex`, which `core` translates once for every

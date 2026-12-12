@@ -7,9 +7,19 @@
 //! degenerate decode, missing confidence or a low minimum probability all
 //! stay grey: only a confident transcript reaches the exact checker, in the
 //! declared LaTeX format. No ONNX Runtime lives here; tests fake the trait.
+//!
+//! Alongside each chosen token the decode keeps the runner-up token and
+//! its probability. From those, at contested positions, it builds a
+//! small bounded set of alternative transcripts
+//! ([`Detailed::alternatives`], at most four): forced-runner-up
+//! continuations that re-decode the suffix after one contested token,
+//! plus single-token substitutions at positions where the runner-up was
+//! itself plausible ([`ALT_RUNNER_MIN`]). A sure read carries them to
+//! the checker agreement check in `reader.rs`, so a line is shown right
+//! or wrong only when every plausible reading gets the same verdict.
 
 use crate::line_input::Input;
-use crate::reader::{Confidence, LineReader, Read, Span};
+use crate::reader::{Confidence, LineReader, MAX_ALTERNATIVES_PER_LINE, Read, Span};
 use crate::transcript::TextFormat;
 use std::path::{Component, Path, PathBuf};
 
@@ -26,6 +36,19 @@ const MAX_REPEAT: usize = 16;
 /// trained with label smoothing, which caps raw probabilities well below
 /// one; 0.90 is the measured operating point for this bundle.
 pub const READABLE_BOUND: f64 = 0.90;
+/// Lowest runner-up probability at which substituting the runner-up token
+/// for the chosen one counts as a plausible alternative reading of the
+/// line. On a sure line every chosen token already has probability at
+/// least [`READABLE_BOUND`], so a runner-up at or above this floor is a
+/// genuinely contested position, not background probability mass.
+pub const ALT_RUNNER_MIN: f64 = 0.03;
+/// Lowest seed runner-up probability for a forced continuation: replace
+/// the contested token, then re-decode the suffix greedily. The seed
+/// floor is lower than [`ALT_RUNNER_MIN`] because the continuation as a
+/// whole must still detokenize to a complete, distinct line; at most
+/// three seeds (the most plausible positions) are continued.
+pub const CONTINUATION_RUNNER_MIN: f64 = 0.04;
+const MAX_CONTINUATION_SEEDS: usize = 3;
 /// Platt calibration fitted for this bundle on held-out generated rows.
 /// It only reports a calibrated correctness probability; the gate below
 /// compares the raw minimum with the verified calibration bound, or with
@@ -794,6 +817,26 @@ pub struct Detailed {
     pub text: Option<String>,
     pub token_ids: Vec<i32>,
     pub probs: Vec<f64>,
+    /// The runner-up token at each decoded step, aligned with
+    /// `token_ids`: the highest-probability token other than the chosen
+    /// one. `i32::MIN` where a step had no finite runner-up.
+    pub runner_ids: Vec<i32>,
+    /// The runner-up token's softmax probability at each step, aligned
+    /// with `token_ids`.
+    pub runner_probs: Vec<f64>,
+    /// Bounded plausible alternative transcripts: forced-runner-up
+    /// continuations first (replace one contested token by its runner-up,
+    /// then let the decoder continue greedily from there, so a repeated
+    /// glyph can change consistently), then single-token substitutions
+    /// of a chosen content token by its runner-up at positions where the
+    /// runner-up probability reached [`ALT_RUNNER_MIN`]. At most
+    /// [`MAX_ALTERNATIVES_PER_LINE`] survive, most plausible first.
+    pub alternatives: Vec<String>,
+    /// The forced-runner-up continuation transcripts alone, in seed
+    /// order (descending seed runner-up probability, then position),
+    /// before merging with the single-token substitutions. Evidence for
+    /// the alternatives above; the main greedy read never depends on them.
+    pub continuations: Vec<String>,
     pub min_prob: Option<f64>,
     pub calibrated: Option<f64>,
     pub uncertain: Vec<Uncertain>,
@@ -802,16 +845,29 @@ pub struct Detailed {
 
 impl Detailed {
     fn refused(why: Why) -> Detailed {
-        Detailed { text: None, token_ids: Vec::new(), probs: Vec::new(), min_prob: None, calibrated: None, uncertain: Vec::new(), why: Some(why) }
+        Detailed {
+            text: None,
+            token_ids: Vec::new(),
+            probs: Vec::new(),
+            runner_ids: Vec::new(),
+            runner_probs: Vec::new(),
+            alternatives: Vec::new(),
+            continuations: Vec::new(),
+            min_prob: None,
+            calibrated: None,
+            uncertain: Vec::new(),
+            why: Some(why),
+        }
     }
 
     pub fn read(&self) -> Read {
         match (&self.text, self.why) {
-            (Some(text), None) => Read::sure(text.clone()),
+            (Some(text), None) => Read::sure_with_alternatives(text.clone(), self.alternatives.clone()),
             (Some(_), Some(_)) => Read {
                 text: self.text.clone(),
                 confidence: Confidence::Unsure,
                 unreadable: self.uncertain.first().map(|u| u.span),
+                alternatives: Vec::new(),
             },
             _ => Read::unsure(),
         }
@@ -920,7 +976,7 @@ impl<S: StepSession> OnnxReader<S> {
         if cross.len() != CROSS_LEN {
             return Detailed::refused(Why::Session);
         }
-        let mut out = decode(&mut self.session, &cross, self.cancel.as_deref());
+        let mut out = decode(&mut self.session, &cross, self.cancel.as_deref(), &self.bundle.id_to_token);
         if matches!(out.why, Some(Why::Session | Why::Cancelled)) {
             return out;
         }
@@ -940,6 +996,7 @@ impl<S: StepSession> OnnxReader<S> {
             }
             return out;
         }
+        out.alternatives = plausible_alternatives(&out, &self.bundle.id_to_token, &text);
         let bound = match self.bound() {
             Err(why) => {
                 out.why = Some(why);
@@ -989,17 +1046,33 @@ impl<S: StepSession> LineReader for OnnxReader<S> {
 /// binary64 arithmetic over the f32 logits, matching the reference decoder.
 /// The final EOS token and its probability are recorded like every other
 /// step, so an unsure stop gates the line exactly as an unsure glyph does.
-/// `cancel`, when present, is polled before each step.
-fn decode<S: StepSession>(session: &mut S, cross: &[f32], cancel: Option<&std::sync::atomic::AtomicBool>) -> Detailed {
+/// Each step also records the runner-up token (the highest-probability
+/// token other than the chosen one) and its softmax probability, aligned
+/// with the chosen ids; ties keep the first index, so the evidence is
+/// deterministic. `cancel`, when present, is polled before each step.
+fn decode<S: StepSession>(
+    session: &mut S,
+    cross: &[f32],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    table: &[String],
+) -> Detailed {
     let mut out = Detailed {
         text: None,
         token_ids: Vec::new(),
         probs: Vec::new(),
+        runner_ids: Vec::new(),
+        runner_probs: Vec::new(),
+        alternatives: Vec::new(),
+        continuations: Vec::new(),
         min_prob: None,
         calibrated: None,
         uncertain: Vec::new(),
         why: None,
     };
+    // The present state returned by each greedy step, kept so a forced
+    // runner-up token can be continued from exactly the state the greedy
+    // prefix had reached. Bounded by the token cap.
+    let mut presents: Vec<Vec<f32>> = Vec::new();
     let mut past = vec![0.0f32; SELF_LEN];
     let mut cur = BOS;
     let mut prev = -1i32;
@@ -1025,6 +1098,7 @@ fn decode<S: StepSession>(session: &mut S, cross: &[f32], cancel: Option<&std::s
             return out;
         }
         past = present;
+        presents.push(past.clone());
         let mut best = 0usize;
         for i in 1..VOCAB {
             if logits[i] > logits[best] {
@@ -1038,15 +1112,33 @@ fn decode<S: StepSession>(session: &mut S, cross: &[f32], cancel: Option<&std::s
         }
         let sum: f64 = logits.iter().map(|v| (*v as f64 - peak).exp()).sum();
         let prob = if sum > 0.0 && sum.is_finite() { (1.0 / sum).clamp(0.0, 1.0) } else { 0.0 };
+        // Runner-up evidence for this step, from the same softmax: the
+        // best logit among every token other than the chosen one. A
+        // non-finite runner-up logit records no candidate (id MIN, prob 0).
+        let mut runner = usize::MAX;
+        for i in 0..VOCAB {
+            if i != best && (runner == usize::MAX || logits[i] > logits[runner]) {
+                runner = i;
+            }
+        }
+        let (runner_id, runner_prob) = if runner != usize::MAX && (logits[runner] as f64).is_finite() && sum > 0.0 && sum.is_finite() {
+            (runner as i32, ((logits[runner] as f64 - peak).exp() / sum).clamp(0.0, 1.0))
+        } else {
+            (i32::MIN, 0.0)
+        };
         if best as i64 == EOS {
             out.token_ids.push(EOS as i32);
             out.probs.push(prob);
+            out.runner_ids.push(runner_id);
+            out.runner_probs.push(runner_prob);
             reached_eos = true;
             break;
         }
         if best as i64 == BOS || best as i64 == PAD || best as i64 == UNK {
             out.token_ids.push(best as i32);
             out.probs.push(prob);
+            out.runner_ids.push(runner_id);
+            out.runner_probs.push(runner_prob);
             out.why = Some(Why::UnknownToken);
             return out;
         }
@@ -1057,6 +1149,8 @@ fn decode<S: StepSession>(session: &mut S, cross: &[f32], cancel: Option<&std::s
                 out.why = Some(Why::Degenerate);
                 out.token_ids.push(id);
                 out.probs.push(prob);
+                out.runner_ids.push(runner_id);
+                out.runner_probs.push(runner_prob);
                 return out;
             }
         } else {
@@ -1065,12 +1159,145 @@ fn decode<S: StepSession>(session: &mut S, cross: &[f32], cancel: Option<&std::s
         }
         out.token_ids.push(id);
         out.probs.push(prob);
+        out.runner_ids.push(runner_id);
+        out.runner_probs.push(runner_prob);
         cur = best as i64;
+    }
+    if reached_eos {
+        out.continuations = continuations(session, cross, cancel, table, &out, &presents);
     }
     if !reached_eos {
         out.why = Some(Why::NoEos);
     }
     out
+}
+
+/// Whether a token id names a content glyph an alternative may use: not
+/// a special id and with a nonempty, non-special table entry.
+fn nameable_content(table: &[String], id: i32) -> bool {
+    if id < 0 || id == BOS as i32 || id == PAD as i32 || id == EOS as i32 || id == UNK as i32 {
+        return false;
+    }
+    match table.get(id as usize).map(String::as_str) {
+        Some(token) => !token.is_empty() && !matches!(token, "<s>" | "<pad>" | "</s>" | "<unk>"),
+        None => false,
+    }
+}
+
+/// Forced-runner-up continuation transcripts for one greedy decode. For
+/// each of the most plausible contested positions (runner-up probability
+/// at least [`CONTINUATION_RUNNER_MIN`], at most
+/// [`MAX_CONTINUATION_SEEDS`] seeds), the runner-up token replaces the
+/// chosen one and the suffix is re-decoded greedily from the state the
+/// greedy prefix had reached, so a repeated glyph can change
+/// consistently instead of one occurrence at a time. A continuation that
+/// cancels, fails, degenerates or never stops offers no alternative. The
+/// greedy read itself is already complete when this runs and never
+/// depends on the outcome.
+fn continuations<S: StepSession>(
+    session: &mut S,
+    cross: &[f32],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    table: &[String],
+    greedy: &Detailed,
+    presents: &[Vec<f32>],
+) -> Vec<String> {
+    let mut seeds: Vec<(f64, usize, i32)> = Vec::new();
+    for pos in 0..greedy.token_ids.len() {
+        if greedy.token_ids[pos] == EOS as i32 {
+            continue;
+        }
+        let Some(&runner) = greedy.runner_ids.get(pos) else { continue };
+        let rprob = greedy.runner_probs.get(pos).copied().unwrap_or(0.0);
+        if !rprob.is_finite() || rprob < CONTINUATION_RUNNER_MIN || !nameable_content(table, runner) {
+            continue;
+        }
+        seeds.push((rprob, pos, runner));
+    }
+    seeds.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+    seeds.truncate(MAX_CONTINUATION_SEEDS);
+    let (main, _) = detokenize(&greedy.token_ids, &greedy.probs, table);
+    let mut kept: Vec<String> = Vec::new();
+    for (_, pos, runner) in seeds {
+        let Some(ids) = continue_from(session, cross, cancel, greedy, presents, pos, runner) else { continue };
+        let dummy = vec![1.0f64; ids.len()];
+        let (text, _) = detokenize(&ids, &dummy, table);
+        if text.trim().is_empty() || text == main || kept.contains(&text) {
+            continue;
+        }
+        kept.push(text);
+    }
+    kept
+}
+
+/// Re-decodes the suffix after forcing `runner` at `pos`: the prefix
+/// before `pos` and the decoder state at `pos` are the greedy ones, then
+/// each next token is the greedy choice for the forced prefix. Returns
+/// the full token sequence including the final stop, or `None` when the
+/// continuation cannot complete cleanly.
+fn continue_from<S: StepSession>(
+    session: &mut S,
+    cross: &[f32],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    greedy: &Detailed,
+    presents: &[Vec<f32>],
+    pos: usize,
+    runner: i32,
+) -> Option<Vec<i32>> {
+    let mut ids: Vec<i32> = greedy.token_ids[..pos].to_vec();
+    ids.push(runner);
+    let mut past = presents.get(pos).cloned()?;
+    let mut cur = runner as i64;
+    let mut prev = runner;
+    let mut run = 1usize;
+    for at in ids.iter().rev().skip(1) {
+        if *at == runner {
+            run += 1;
+        } else {
+            break;
+        }
+    }
+    for next_pos in (pos + 1)..MAX_TOKENS {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
+        }
+        let mut mask = vec![0.0f32; next_pos + 2];
+        mask[0] = -1.0e9;
+        let (logits, present) = session.step(cur, next_pos as i64, &mask, &past, cross)?;
+        if logits.len() != VOCAB || present.is_empty() || present.len() % SELF_LEN != 0 {
+            return None;
+        }
+        past = present;
+        let mut best = 0usize;
+        for i in 1..VOCAB {
+            if logits[i] > logits[best] {
+                best = i;
+            }
+        }
+        if !(logits[best] as f64).is_finite() {
+            return None;
+        }
+        if best as i64 == EOS {
+            ids.push(EOS as i32);
+            return Some(ids);
+        }
+        if best as i64 == BOS || best as i64 == PAD || best as i64 == UNK {
+            return None;
+        }
+        let id = best as i32;
+        if id == prev {
+            run += 1;
+            if run >= MAX_REPEAT {
+                return None;
+            }
+        } else {
+            prev = id;
+            run = 1;
+        }
+        ids.push(id);
+        cur = best as i64;
+    }
+    None
 }
 
 /// Every emitted token counts toward the line confidence, including
@@ -1108,6 +1335,62 @@ fn has_unknown_token(ids: &[i32], table: &[String]) -> bool {
         }
     }
     false
+}
+
+/// The bounded plausible alternative transcripts for one decoded line.
+/// Forced continuations (see [`continuations`]) come first, in seed
+/// order. Then single-token substitutions: each candidate substitutes
+/// exactly one chosen content token with that step's runner-up and
+/// detokenizes the whole sequence again, so spacing and token spellings
+/// follow the same rules as the main text. A substitution position
+/// counts only when its runner-up probability reaches
+/// [`ALT_RUNNER_MIN`]; the stop step itself is never substituted (a
+/// continuing reading has no complete transcript to offer), and a runner
+/// that is a special id or has no nameable token is skipped, as is an
+/// alternative that detokenizes to the main text or to nothing.
+/// Substitution candidates are ordered by descending runner-up
+/// probability, then by position. The merged set is deduplicated and
+/// capped at [`MAX_ALTERNATIVES_PER_LINE`]; the construction is a pure
+/// function of the recorded evidence and the recorded continuations, so
+/// the same decode always yields the same alternatives.
+fn plausible_alternatives(out: &Detailed, table: &[String], main: &str) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for text in &out.continuations {
+        if kept.len() >= MAX_ALTERNATIVES_PER_LINE {
+            break;
+        }
+        if !text.trim().is_empty() && text != main && !kept.contains(text) {
+            kept.push(text.clone());
+        }
+    }
+    let mut candidates: Vec<(f64, usize, String)> = Vec::new();
+    for pos in 0..out.token_ids.len() {
+        if out.token_ids[pos] == EOS as i32 {
+            continue;
+        }
+        let Some(&runner) = out.runner_ids.get(pos) else { continue };
+        let rprob = out.runner_probs.get(pos).copied().unwrap_or(0.0);
+        if !rprob.is_finite() || rprob < ALT_RUNNER_MIN || !nameable_content(table, runner) {
+            continue;
+        }
+        let mut ids = out.token_ids.clone();
+        ids[pos] = runner;
+        let (text, _) = detokenize(&ids, &out.probs, table);
+        if text.trim().is_empty() || text == main {
+            continue;
+        }
+        candidates.push((rprob, pos, text));
+    }
+    candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+    for (_, _, text) in candidates {
+        if kept.len() >= MAX_ALTERNATIVES_PER_LINE {
+            break;
+        }
+        if !kept.contains(&text) {
+            kept.push(text);
+        }
+    }
+    kept
 }
 
 /// Detokenizes emitted ids and returns each kept token's byte span in the
@@ -1622,6 +1905,96 @@ mod tests {
         }
     }
 
+    /// A session whose steps name the runner-up explicitly, so tests can
+    /// place a genuinely contested position at a chosen token. Each script
+    /// entry is (chosen id, chosen prob, runner-up id, runner-up prob);
+    /// the remaining mass spreads evenly over the rest of the vocabulary.
+    struct Rigged {
+        script: Vec<(i32, f64, i32, f64)>,
+    }
+
+    fn logits_rigged(id: i32, prob: f64, runner: i32, runner_prob: f64) -> Vec<f32> {
+        assert!(prob > runner_prob && prob + runner_prob < 1.0);
+        let rest = ((1.0 - prob - runner_prob) / (VOCAB - 2) as f64 / prob).ln() as f32;
+        let mut v = vec![rest; VOCAB];
+        v[id as usize] = 0.0;
+        v[runner as usize] = (runner_prob / prob).ln() as f32;
+        v
+    }
+
+    impl StepSession for Rigged {
+        fn encode(&mut self, pixels: &[f32]) -> Option<Vec<f32>> {
+            assert_eq!(pixels.len(), 3 * TARGET_W * TARGET_H);
+            Some(vec![0.0; CROSS_LEN])
+        }
+
+        fn step(
+            &mut self,
+            _t: i64,
+            pos: i64,
+            mask: &[f32],
+            past: &[f32],
+            cross: &[f32],
+        ) -> Option<(Vec<f32>, Vec<f32>)> {
+            assert_eq!(mask[0], -1.0e9);
+            assert_eq!(mask.len(), pos as usize + 2);
+            assert_eq!(past.len(), SELF_LEN);
+            assert_eq!(cross.len(), CROSS_LEN);
+            // Indexed by output position, not by call order, so the
+            // extra step calls a forced continuation makes at an
+            // already-seen position replay the greedy logits there and
+            // the continuation matches the single-token substitution.
+            let idx = (pos as usize).min(self.script.len() - 1);
+            let (id, p, runner, rp) = self.script[idx];
+            Some((logits_rigged(id, p, runner, rp), vec![0.0; SELF_LEN]))
+        }
+    }
+
+    fn rigged_reader(script: Vec<(i32, f64, i32, f64)>) -> OnnxReader<Rigged> {
+        OnnxReader::new(bundle(), Rigged { script })
+    }
+
+    /// A session whose next token depends on the feeding token and on
+    /// the state the previous step returned (the fake state is just the
+    /// feeding token repeated), so a forced prefix re-decodes its suffix
+    /// differently from the greedy one: after a forced 8 where x stood,
+    /// the continuation goes on to = 2 and stops, not = 8.
+    struct ContFake;
+
+    impl StepSession for ContFake {
+        fn encode(&mut self, pixels: &[f32]) -> Option<Vec<f32>> {
+            assert_eq!(pixels.len(), 3 * TARGET_W * TARGET_H);
+            Some(vec![0.0; CROSS_LEN])
+        }
+
+        fn step(
+            &mut self,
+            t: i64,
+            pos: i64,
+            mask: &[f32],
+            past: &[f32],
+            cross: &[f32],
+        ) -> Option<(Vec<f32>, Vec<f32>)> {
+            assert_eq!(mask[0], -1.0e9);
+            assert_eq!(mask.len(), pos as usize + 2);
+            assert_eq!(past.len(), SELF_LEN);
+            assert_eq!(cross.len(), CROSS_LEN);
+            let prev = past[0] as i64;
+            let entry = match (pos, t, prev) {
+                (0, 0, _) => (18, 0.99, 19, 0.001),
+                (1, 18, _) => (678, 0.92, 24, 0.06),
+                (2, 678, _) => (29, 0.99, 19, 0.001),
+                (2, 24, _) => (29, 0.99, 19, 0.001),
+                (3, 29, 678) => (24, 0.99, 18, 0.001),
+                (3, 29, 24) => (18, 0.99, 19, 0.001),
+                (4, 18, 29) => (2, 0.99, 19, 0.001),
+                _ => (2, 0.99, 18, 0.001),
+            };
+            let (id, p, runner, rp) = entry;
+            Some((logits_rigged(id, p, runner, rp), vec![t as f32; SELF_LEN]))
+        }
+    }
+
     fn table() -> Vec<String> {
         let mut t = vec![String::new(); VOCAB];
         t[0] = "<s>".into();
@@ -1704,6 +2077,107 @@ mod tests {
         assert_eq!(d.read().text.as_deref(), Some("2x=8"));
         assert_eq!(r.format(), TextFormat::Latex);
         assert_eq!(r.version(), r.bundle.version());
+    }
+
+    #[test]
+    fn a_contested_position_yields_its_runner_up_as_an_alternative() {
+        // The x step is close: x at 0.92, the runner-up 8 at 0.06. The
+        // sure main read is unchanged, and 28=8 rides along as the one
+        // plausible alternative the agreement check will judge.
+        let mut r = rigged_reader(vec![
+            (18, 0.99, 19, 0.001),
+            (678, 0.92, 24, 0.06),
+            (29, 0.99, 19, 0.001),
+            (24, 0.99, 18, 0.001),
+            (2, 0.99, 18, 0.001),
+        ]);
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, None, "{d:?}");
+        assert_eq!(d.text.as_deref(), Some("2x=8"));
+        assert_eq!(d.runner_ids.len(), d.token_ids.len());
+        assert_eq!(d.runner_probs.len(), d.token_ids.len());
+        assert_eq!(d.runner_ids[1], 24);
+        assert!((d.runner_probs[1] - 0.06).abs() < 0.01, "{d:?}");
+        assert_eq!(d.alternatives, ["28=8"]);
+        assert_eq!(d.read().alternatives, ["28=8"]);
+        assert_eq!(d.read().text.as_deref(), Some("2x=8"));
+    }
+
+    #[test]
+    fn a_distant_runner_up_yields_no_alternative() {
+        let mut r = reader(vec![(18, 0.99), (678, 0.99), (29, 0.99), (24, 0.99), (2, 0.99)]);
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, None, "{d:?}");
+        assert_eq!(d.runner_ids.len(), d.token_ids.len());
+        assert!(d.runner_probs.iter().all(|p| *p < ALT_RUNNER_MIN), "{d:?}");
+        assert!(d.alternatives.is_empty(), "{d:?}");
+        assert!(d.read().alternatives.is_empty());
+    }
+
+    #[test]
+    fn alternatives_are_ordered_by_runner_up_probability() {
+        // Two contested positions: the last token's runner-up (0.09) is
+        // more plausible than the first token's (0.06), so its
+        // alternative comes first regardless of position.
+        let mut r = rigged_reader(vec![
+            (18, 0.91, 19, 0.06),
+            (678, 0.99, 19, 0.001),
+            (29, 0.99, 19, 0.001),
+            (24, 0.90, 18, 0.09),
+            (2, 0.99, 18, 0.001),
+        ]);
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, None, "{d:?}");
+        assert_eq!(d.text.as_deref(), Some("2x=8"));
+        assert_eq!(d.alternatives, ["2x=2", "3x=8"], "{d:?}");
+    }
+
+    #[test]
+    fn alternatives_are_capped_at_the_bound() {
+        // Six equally contested positions yield six candidates; only the
+        // first four (here the earliest positions, on the tie) survive.
+        let mut script: Vec<(i32, f64, i32, f64)> = vec![(18, 0.92, 19, 0.06); 6];
+        script.push((2, 0.99, 18, 0.001));
+        let mut r = rigged_reader(script);
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, None, "{d:?}");
+        assert_eq!(d.text.as_deref(), Some("222222"));
+        assert_eq!(d.alternatives.len(), MAX_ALTERNATIVES_PER_LINE, "{d:?}");
+        assert_eq!(d.alternatives[0], "322222");
+    }
+
+    #[test]
+    fn special_runner_ups_and_the_stop_step_yield_no_alternative() {
+        // An unknown runner-up names no glyph, an end-of-line runner-up
+        // would only truncate, and substituting the stop step has no
+        // complete transcript: none of them is an alternative.
+        let mut r = rigged_reader(vec![
+            (18, 0.99, 19, 0.001),
+            (678, 0.92, 3, 0.06),
+            (29, 0.99, 19, 0.001),
+            (24, 0.92, 2, 0.06),
+            (2, 0.99, 18, 0.001),
+        ]);
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, None, "{d:?}");
+        assert_eq!(d.text.as_deref(), Some("2x=8"));
+        assert_eq!(d.runner_ids[1], 3);
+        assert_eq!(d.runner_ids[3], 2);
+        assert!(d.alternatives.is_empty(), "{d:?}");
+    }
+
+    #[test]
+    fn a_forced_continuation_redecodes_the_suffix() {
+        // Forcing the runner-up 8 at the x position re-decodes the rest
+        // of the line as 28 = 2, a complete alternative no single-token
+        // substitution of the greedy suffix could produce.
+        let mut r = OnnxReader::new(bundle(), ContFake);
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, None, "{d:?}");
+        assert_eq!(d.text.as_deref(), Some("2x=8"));
+        assert_eq!(d.continuations, ["28=2"], "{d:?}");
+        assert_eq!(d.alternatives.first().map(String::as_str), Some("28=2"), "{d:?}");
+        assert!(d.alternatives.contains(&"28=8".to_string()), "{d:?}");
     }
 
     #[test]

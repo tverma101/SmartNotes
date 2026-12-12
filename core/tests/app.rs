@@ -6271,6 +6271,121 @@ fn a_wrong_live_step_explains_its_exact_witness() {
 }
 
 #[test]
+fn an_agreeing_alternative_keeps_a_correct_step_green() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    // The second line could also read 6+2x=14; under either reading the
+    // step (and the one after it) is correct, so the marks stay green.
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[
+            Read::sure("2x+6=14"),
+            Read::sure_with_alternatives("2x=8", vec!["6+2x=14".into()]),
+            Read::sure("x=4"),
+        ],
+    );
+    assert!(d.app.read_due(&mut reader));
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.line_states[&0], [LineState::Premise, LineState::Proven, LineState::Proven]);
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Check));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_misread_correct_step_with_the_true_alternative_stays_grey() {
+    use smartnotes::math::StepError;
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    // The last line is misread as x=5 (which would be red), but the true
+    // reading x=4 is among its alternatives, so it must stay grey.
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[
+            Read::sure("2x+6=14"),
+            Read::sure("2x=8"),
+            Read::sure_with_alternatives("x=5", vec!["x=4".into()]),
+        ],
+    );
+    assert!(d.app.read_due(&mut reader));
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.line_states[&0][0], LineState::Premise);
+    assert_eq!(n.line_states[&0][1], LineState::Proven);
+    assert_eq!(n.line_states[&0][2], LineState::Unsupported(StepError::AmbiguousReading));
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Question), "a contested reading is grey, never red");
+    assert_eq!(n.lines(0)[2].state, State::Unread);
+    assert_ne!(n.state(0), State::Wrong);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_wrong_step_with_only_wrong_alternatives_stays_red() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    // Every plausible reading of the last line is a wrong step, so the
+    // red mark stands with its exact witness.
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[
+            Read::sure("2x+6=14"),
+            Read::sure("2x=8"),
+            Read::sure_with_alternatives("x=5", vec!["x=6".into()]),
+        ],
+    );
+    assert!(d.app.read_due(&mut reader));
+    let n = d.app.note().unwrap().clone();
+    assert!(matches!(n.line_states[&0][2], LineState::Wrong { .. }), "the exact witness stays: {:?}", n.line_states[&0]);
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
+    assert_eq!(n.lines(0)[2].state, State::Wrong);
+    assert_eq!(n.state(0), State::Wrong);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn an_alternative_premise_greys_the_steps_judged_against_it() {
+    use smartnotes::math::StepError;
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    // The premise could equally read 2x+6=15. The steps after it are
+    // sure reads judged against the premise, so under the alternative
+    // premise they no longer follow and stay grey, never green or red.
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[
+            Read::sure_with_alternatives("2x+6=14", vec!["2x+6=15".into()]),
+            Read::sure("2x=8"),
+            Read::sure("x=4"),
+        ],
+    );
+    assert!(d.app.read_due(&mut reader));
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.line_states[&0][0], LineState::Premise);
+    assert_eq!(n.line_states[&0][1], LineState::Unsupported(StepError::AmbiguousReading));
+    assert_eq!(n.line_states[&0][2], LineState::Unsupported(StepError::AmbiguousReading));
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Question));
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Question));
+    assert!(n.lines(0).iter().all(|l| l.state == State::Unread));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn a_second_stroke_begins_inside_a_fresh_line() {
     let mut d = live_desk();
     draw_line(&mut d, 280.0);

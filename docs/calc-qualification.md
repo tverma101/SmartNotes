@@ -237,6 +237,31 @@ diagnostic ink, plus a genuine separate minus stroke, a minus
 without a fraction, a fraction without a minus, and inconclusive
 geometry.
 
+## Agreeing readings (runner-up alternatives)
+
+The greedy decode now records, at every step, the runner-up token and its
+probability. From contested positions the reader builds a small bounded
+set of plausible alternative transcripts (at most four per line): forced
+runner-up continuations that re-decode the suffix after one contested
+token (seed runner-up at least 0.04, at most three seeds), plus
+single-token substitutions where the runner-up reached 0.03. A sure read
+carries these to core, which shows a line right or wrong only when the
+main reading and every alternative get the same checker verdict; a
+contested line stays grey. The main greedy read, its confidence gate and
+this qualification's per-case results are unchanged by construction, and
+re-running this diagnostic after the change gave the same 10/26 canonical
+exact and 0 confident wrong, case for case.
+
+Measured locally on a public held-out real-handwriting test set (7,644
+samples, full-resolution input, formatting-only differences removed),
+over sure reads that reached the checker (2,023 reads, of which 228 were
+misreads): the true label was among a misread line's alternatives for
+39 of 228 misreads (17.1%, so those lines would go grey instead of
+showing the main read's verdict), and 335 of 1,795 correct sure reads
+(18.7%) gained at least one alternative — the worst-case share that
+could lose a verdict to disagreement. Stricter floors catch fewer
+misreads; looser floors gain alternatives on far more correct reads.
+
 ## Reproduce
 
 Set `SMARTNOTES_ONNX_BUNDLE` to a verified local bundle directory and

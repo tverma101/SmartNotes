@@ -23,7 +23,12 @@ fn format_from_env() -> Option<TextFormat> {
 /// Decodes one untrusted reply row, failing closed unless every confidence
 /// requirement is present and exact. The row keeps its text exactly as read;
 /// the transport declares one format and core translates it, so no shell can
-/// interpret the same transcript differently.
+/// interpret the same transcript differently. A row may also carry an
+/// optional `alternatives` array of plausible alternative transcripts in
+/// the same declared format; core caps and deduplicates them and shows a
+/// verdict only when every one agrees with the main read. A malformed
+/// `alternatives` field fails the whole row closed, like any other
+/// malformed evidence.
 #[cfg(any(unix, test))]
 fn decode_row(row: &Value) -> Read {
     let confident = row.get("status").and_then(Value::as_str) == Some("ok")
@@ -40,7 +45,26 @@ fn decode_row(row: &Value) -> Read {
     if text.is_empty() {
         return Read::unsure();
     }
-    Read::sure(text)
+    let alternatives = match row.get("alternatives") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut kept = Vec::new();
+            for item in items {
+                let Some(alt) = item.as_str() else { return Read::unsure() };
+                if alt.contains('\n') || alt.contains('\r') || alt.len() > 1024 {
+                    return Read::unsure();
+                }
+                let alt = alt.trim();
+                if alt.is_empty() {
+                    return Read::unsure();
+                }
+                kept.push(alt.to_string());
+            }
+            kept
+        }
+        Some(_) => return Read::unsure(),
+    };
+    Read::sure_with_alternatives(text, alternatives)
 }
 
 #[cfg(unix)]
@@ -603,6 +627,37 @@ mod tests {
         // The exact format does not translate: the same words reach the
         // checker untouched, which then refuses the braced form.
         assert_eq!(transcript(&read, TextFormat::Exact).as_deref(), Some("x^{2}=4"));
+    }
+
+    #[test]
+    fn a_row_may_carry_bounded_alternative_transcripts() {
+        let mut value = row("x=5");
+        value["alternatives"] = json!(["x=4", "x=5", "x=6", "x=7", "x=8"]);
+        let read = decode_row(&value);
+        assert_eq!(read.confidence, Confidence::Sure);
+        assert_eq!(read.text.as_deref(), Some("x=5"));
+        // The main text repeated as an alternative drops out, and the
+        // set is capped at core's bound, in the reader's order.
+        assert_eq!(read.alternatives, ["x=4", "x=6", "x=7", "x=8"]);
+        // Rows without the field simply offer no alternatives.
+        assert!(decode_row(&row("x=5")).alternatives.is_empty());
+    }
+
+    #[test]
+    fn malformed_alternatives_are_unsure() {
+        let mut not_array = row("x=4");
+        not_array["alternatives"] = json!("x=5");
+        let mut typed_entry = row("x=4");
+        typed_entry["alternatives"] = json!([4]);
+        let mut newline_entry = row("x=4");
+        newline_entry["alternatives"] = json!(["x=5\n"]);
+        let mut empty_entry = row("x=4");
+        empty_entry["alternatives"] = json!([" "]);
+        let mut long_entry = row("x=4");
+        long_entry["alternatives"] = json!(["1".repeat(1025)]);
+        for value in [not_array, typed_entry, newline_entry, empty_entry, long_entry] {
+            assert_eq!(decode_row(&value), Read::unsure());
+        }
     }
 
     #[test]

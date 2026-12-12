@@ -50,6 +50,12 @@ An unsure or malformed line is never counted as exact. The harness does not
 decide that a transcript is mathematically correct; that remains the exact
 checker's job.
 
+Benchmark scoring counts a reader's main read only, so the aggregates above
+are unchanged by alternatives. In the app a sure read may also carry
+plausible alternative transcripts, and a line is marked only when the main
+reading and every alternative get the same checker verdict; see the
+agreement check in [checking.md](checking.md).
+
 For the pinned bundle over generated Calc I ink (fractions, trig, limits,
 derivatives, integrals, with manually authored oracles and a pass bar),
 see [calc-qualification.md](calc-qualification.md).
