@@ -4304,6 +4304,32 @@ impl App {
                 ),
                 _ => format!("the written domains differ at x = {}", at.display()),
             },
+            TrigEvidence::IdentityPair(pair) => format!(
+                "at x = {}, y = {}, the sides are {} and {}",
+                pair.at_x.display(),
+                pair.at_y.display(),
+                pair.left.display(),
+                pair.right.display()
+            ),
+            TrigEvidence::DomainPair(pair) => match (pair.left, pair.right) {
+                (None, Some(value)) => format!(
+                    "the left side is undefined at x = {}, y = {}, where the right side is {}",
+                    pair.at_x.display(),
+                    pair.at_y.display(),
+                    value.display()
+                ),
+                (Some(value), None) => format!(
+                    "the right side is undefined at x = {}, y = {}, where the left side is {}",
+                    pair.at_x.display(),
+                    pair.at_y.display(),
+                    value.display()
+                ),
+                _ => format!(
+                    "the written domains differ at x = {}, y = {}",
+                    pair.at_x.display(),
+                    pair.at_y.display()
+                ),
+            },
             TrigEvidence::Angle { actual, claimed } => {
                 format!("the angle is {}, not {}", actual.display(), claimed.display())
             }

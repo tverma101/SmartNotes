@@ -3929,6 +3929,173 @@ fn trig_equations_and_unsupported_forms_stay_grey() {
 }
 
 #[test]
+fn two_angle_trig_identities_are_proved_symbolically() {
+    for line in [
+        "sin(x+y) = sin(x)cos(y) + cos(x)sin(y)",
+        "sin(x-y) = sin(x)cos(y) - cos(x)sin(y)",
+        "cos(x+y) = cos(x)cos(y) - sin(x)sin(y)",
+        "cos(x-y) = cos(x)cos(y) + sin(x)sin(y)",
+        "sin(y+x) = sin(y)cos(x) + cos(y)sin(x)",
+        "sin(x)cos(y) + cos(x)sin(y) = sin(x+y)",
+        "sin(x+y)^2 + cos(x+y)^2 = 1",
+        "sin(x)^2 + cos(x)^2 + sin(y)^2 + cos(y)^2 = 2",
+        "sec(x+y) = 1/cos(x+y)",
+    ] {
+        assert!(right_identity(line), "expected an exact identity: {line}");
+    }
+    // The tangent sum identity, expanded in sine and cosine, holds on its
+    // written domain: both sides exclude exactly where cos(x + y) is zero.
+    match trig_claim(
+        "tan(x+y) = (sin(x)cos(y)+cos(x)sin(y))/(cos(x)cos(y)-sin(x)sin(y))",
+    ) {
+        Ok(TrigCheck::Right(TrigProof::Identity { exclusions })) => {
+            assert!(exclusions);
+        }
+        other => panic!("expected the tangent sum identity: {other:?}"),
+    }
+    match trig_claim(
+        "tan(x-y) = (sin(x)cos(y)-cos(x)sin(y))/(cos(x)cos(y)+sin(x)sin(y))",
+    ) {
+        Ok(TrigCheck::Right(TrigProof::Identity { exclusions })) => {
+            assert!(exclusions);
+        }
+        other => panic!("expected the tangent difference identity: {other:?}"),
+    }
+    assert_eq!(
+        check_step("", "sin(x+y) = sin(x)cos(y) + cos(x)sin(y)"),
+        Step::Right
+    );
+}
+
+#[test]
+fn false_two_angle_trig_claims_carry_exact_pair_evidence() {
+    // The sign swap: the x + y expansion claimed for sin(x - y).
+    match trig_claim("sin(x-y) = sin(x)cos(y) + cos(x)sin(y)") {
+        Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::IdentityPair(pair),
+        }) => {
+            assert_eq!(pair.at_x.turns(), Rational::ZERO);
+            assert_eq!(pair.at_y.turns(), Rational::new(1, 6).unwrap());
+            assert_eq!(pair.left, Algebraic::from_rat(Rational::new(-1, 2).unwrap()));
+            assert_eq!(pair.right, Algebraic::from_rat(Rational::new(1, 2).unwrap()));
+        }
+        other => panic!("expected a sign-swap pair: {other:?}"),
+    }
+    // The swapped factor: a cosine expansion claimed for sin(x + y).
+    match trig_claim("sin(x+y) = cos(x)cos(y) + sin(x)sin(y)") {
+        Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::IdentityPair(pair),
+        }) => {
+            assert_eq!(pair.at_x.turns(), Rational::ZERO);
+            assert_eq!(pair.at_y.turns(), Rational::ZERO);
+            assert_eq!(pair.left, Algebraic::ZERO);
+            assert_eq!(pair.right, Algebraic::ONE);
+        }
+        other => panic!("expected a swapped-factor pair: {other:?}"),
+    }
+    // The cosine sign swap.
+    match trig_claim("cos(x+y) = cos(x)cos(y) + sin(x)sin(y)") {
+        Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::IdentityPair(pair),
+        }) => {
+            assert_eq!(pair.at_x.turns(), Rational::new(1, 6).unwrap());
+            assert_eq!(pair.at_y.turns(), Rational::new(1, 6).unwrap());
+            assert_eq!(pair.left, Algebraic::from_rat(Rational::new(1, 2).unwrap()));
+            assert_eq!(pair.right, Algebraic::ONE);
+        }
+        other => panic!("expected a cosine sign-swap pair: {other:?}"),
+    }
+    assert!(matches!(
+        check_step("", "sin(x-y) = sin(x)cos(y) + cos(x)sin(y)"),
+        Step::Wrong { .. }
+    ));
+}
+
+#[test]
+fn two_angle_domain_only_rewrites_are_red_with_exact_pair() {
+    // Cancelling cos(y) excludes y = pi/2, where the right side is defined.
+    match trig_claim("(sin(x+y)*cos(y))/cos(y) = sin(x+y)") {
+        Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::DomainPair(pair),
+        }) => {
+            assert_eq!(pair.at_x.turns(), Rational::ZERO);
+            assert_eq!(pair.at_y.turns(), Rational::new(1, 2).unwrap());
+            assert_eq!(pair.left, None);
+            assert_eq!(pair.right, Some(Algebraic::ONE));
+        }
+        other => panic!("expected a cancellation pair: {other:?}"),
+    }
+    match trig_claim("sin(x+y)/sin(x+y) = 1") {
+        Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::DomainPair(pair),
+        }) => {
+            assert_eq!(pair.at_x.turns(), Rational::ZERO);
+            assert_eq!(pair.at_y.turns(), Rational::ZERO);
+            assert_eq!(pair.left, None);
+            assert_eq!(pair.right, Some(Algebraic::ONE));
+        }
+        other => panic!("expected a domain pair: {other:?}"),
+    }
+    // The tangent-atom form narrows the written domain: its right side is
+    // undefined at x = pi/6, y = pi/2 (tan(y) has no value there) where
+    // tan(x + y) is defined, mirroring tan(x)cos(x) = sin(x) in one angle.
+    match trig_claim("tan(x+y) = (tan(x)+tan(y))/(1-tan(x)tan(y))") {
+        Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::DomainPair(pair),
+        }) => {
+            assert_eq!(pair.at_x.turns(), Rational::new(1, 6).unwrap());
+            assert_eq!(pair.at_y.turns(), Rational::new(1, 2).unwrap());
+            assert_eq!(
+                pair.left,
+                Some(Algebraic::sqrt_rational(Rational::from_int(3)).unwrap().neg().unwrap())
+            );
+            assert_eq!(pair.right, None);
+        }
+        other => panic!("expected a tangent domain pair: {other:?}"),
+    }
+}
+
+#[test]
+fn two_angle_trig_equations_and_unsupported_forms_stay_grey() {
+    assert_eq!(trig_claim("sin(x+y) = 0"), Err(StepError::TrigEquation));
+    assert_eq!(trig_claim("sin(x+y) = 1/2"), Err(StepError::TrigEquation));
+    for claim in [
+        // Three angles.
+        "sin(x+y+z) = sin(x+y)",
+        "sin(x+y) + sin(z) = sin(x+y) + sin(z)",
+        // Arguments other than x, y, x + y and x - y.
+        "sin(x+2y) = sin(x)cos(2y) + cos(x)sin(2y)",
+        "sin(2x+2y) = sin(2x)cos(2y) + cos(2x)sin(2y)",
+        "sin(x+y+pi/2) = cos(x+y)",
+        "sin(x*y) = sin(x)sin(y)",
+        "sin(x+1) = sin(x+y)",
+        // Bare polynomial terms mixed into the identity.
+        "sin(x+y) + x = sin(x)cos(y) + cos(x)sin(y) + x",
+        "sin(x)^2 + cos(x)^2 + y = 1 + y",
+    ] {
+        assert_eq!(
+            trig_claim(claim),
+            Err(StepError::UnsupportedTrig),
+            "{claim}"
+        );
+    }
+    // A false identity whose difference vanishes at every special-angle
+    // pair has no exact witness, so it stays grey instead of turning red.
+    assert_eq!(
+        trig_claim(
+            "sin(x)^2*(sin(x)^2-1/4)*(sin(x)^2-1/2)*(sin(x)^2-3/4)*(sin(x)^2-1) + sin(x+y) = sin(x+y)"
+        ),
+        Err(StepError::UnprovenTrig)
+    );
+    // A domain-only rewrite whose excluded angle is not a special pair
+    // also stays grey.
+    assert_eq!(
+        trig_claim("(sin(x+y)*(sin(x)^2-1/3))/(sin(x)^2-1/3) = sin(x+y)"),
+        Err(StepError::UnprovenTrigDomain)
+    );
+}
+
+#[test]
 fn trig_claims_do_not_share_a_lane_with_algebra_limits_or_derivatives() {
     assert!(is_trig_claim("sin(pi/6) = 1/2"));
     assert!(is_relation("sin(pi/6) = 1/2"));

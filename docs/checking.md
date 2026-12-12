@@ -20,7 +20,7 @@ walker instead walks its tree on a heap stack, so it takes the full parser
 depth on a 1 MiB thread in every profile. `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
-`rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `limit.rs`, `derivative.rs`,
+`rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `trig_two.rs`, `limit.rs`, `derivative.rs`,
 `mixed_trig.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
 `taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs` and `stats.rs` are the lane rules; `relation.rs` parses a written
@@ -727,6 +727,37 @@ both sides are defined and differ (`sin(x)=cos(x)` is red at `x = 0`). A
 single trigonometric term equal to a constant, such as `sin(x) = 1/2` or
 `tan(x) = 1`, is an equation, not an identity claim, and stays grey.
 
+A two-angle identity rewrites both sides into exact rational functions of
+`sin x`, `cos x`, `sin y` and `cos y`. The shared parser accepts one
+variable only, so this lane reads its own bounded expressions in `x` and
+`y`. Supported arguments are `x` and `y` with the same bounds as above (a
+small integer multiple and a special offset), and `x + y` or `x - y` with
+unit coefficients and no offset, in either order and with either sign. A
+sum or difference atom is expanded with the exact sum rules into the four
+symbols, each angle is reduced with `sin² + cos² = 1` separately, and the
+sides are compared by cross-multiplication; no angle is sampled and no
+float is evidence. Thus `sin(x + y) = sin(x)cos(y) + cos(x)sin(y)`,
+`sin(x - y) = sin(x)cos(y) - cos(x)sin(y)`,
+`cos(x + y) = cos(x)cos(y) - sin(x)sin(y)`, and the tangent sum identity
+`tan(x + y) = (sin(x)cos(y) + cos(x)sin(y))/(cos(x)cos(y) - sin(x)sin(y))`
+on its written domain are proven. The written denominators are tracked
+exactly as in one angle: an identity is green only when the denominators
+are proportional, and a rewrite that only changes the written domain, such
+as `(sin(x + y)cos(y))/cos(y) = sin(x + y)`, is red with the exact pair of
+special angles where one side is undefined and the other is defined. The
+tangent form written with tangent atoms,
+`tan(x + y) = (tan(x) + tan(y))/(1 - tan(x)tan(y))`, narrows that domain:
+its right side is undefined at `x = pi/6`, `y = pi/2`, where `tan(x + y)`
+is defined, so it is red at that pair, mirroring `tan(x)cos(x) = sin(x)`
+in one angle. A false identity is red only with an exact pair of special
+angles where both sides are defined and differ, as the sign swap
+`sin(x - y) = sin(x)cos(y) + cos(x)sin(y)` is red at `x = 0`, `y = pi/6`.
+Three or more angles, any other argument (such as `x + 2y`, `2x + 2y` or
+`x + y + pi/2`), a bare `x` or `y` polynomial term mixed into the identity,
+and a false identity with no exact special-angle pair witness stay grey,
+never red on appearance, and a single sum term against a constant remains
+an equation rather than an identity claim.
+
 Bounded trigonometric equations are solved exactly on an explicit finite
 interval. A line such as `sin(x) = 1/2 for 0 <= x <= 2pi` is a premise, and the
 next line must repeat it or claim the complete finite solution set as
@@ -1210,7 +1241,9 @@ special angle, with exact algebraic values or the exact angle where the claimed
 side is undefined. For a trigonometric value the evidence is the two exact
 algebraic values. For a trigonometric identity it is an exact special angle
 where both sides are defined and differ, or where exactly one written side is
-defined. For a discrete claim the evidence is a truth-table assignment where
+defined. For a two-angle trigonometric identity it is an exact pair of
+special angles, one for `x` and one for `y`, with the same rule. For a
+discrete claim the evidence is a truth-table assignment where
 the sides differ, one element in exactly one set (with the membership
 assignment for named sets), one integer whose residues differ modulo the
 written modulus, the two exact counting values, or the two exact ratio

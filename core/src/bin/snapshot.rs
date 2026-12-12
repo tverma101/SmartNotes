@@ -1005,6 +1005,20 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("trigsum", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "sin(x+y) = sin(x)cos(y) + cos(x)sin(y)\n\
+             sin(x-y) = sin(x)cos(y) + cos(x)sin(y)\n\
+             cos(x+y) = cos(x)cos(y) - sin(x)sin(y)\n\
+             tan(x+y) = (sin(x)cos(y)+cos(x)sin(y))/(cos(x)cos(y)-sin(x)sin(y))\n\
+             (sin(x+y)cos(y))/cos(y) = sin(x+y)\n\
+             sin(x+2y) = sin(x)cos(2y) + cos(x)sin(2y)"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("applications", 2.0, |a| {
             a.new_note();
             a.frame(0.5);
