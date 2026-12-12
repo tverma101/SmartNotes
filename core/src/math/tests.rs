@@ -3566,6 +3566,186 @@ fn givens_refuse_conflicts_cycles_malformed_and_inexact_definitions() {
 }
 
 #[test]
+fn givens_check_restricted_values_and_inverses_exactly() {
+    let scope = GivenScope::new(&["given f(x) = x^2, x >= 0"]);
+    assert_eq!(scope.check("f(3) = 9"), Ok(Step::Right));
+    assert_eq!(scope.check("f^-1(9) = 3"), Ok(Step::Right));
+    // A point outside the written branch has no value at all, so both a
+    // value claim and an inverse claim there are red with that exact point.
+    for line in ["f(-3) = 9", "f^-1(9) = -3"] {
+        let Ok(Step::Wrong { counterexample }) = scope.check(line) else {
+            panic!("{line} must be red");
+        };
+        assert_eq!(counterexample.domain_point(), Some(Rational::from_int(-3)));
+    }
+    // A wrong inverse value is red with the exact body value and the written
+    // argument.
+    assert_eq!(
+        scope.check("f^-1(9) = 4"),
+        Ok(Step::Wrong {
+            counterexample: Counterexample::numbers(
+                Rational::from_int(16),
+                Rational::from_int(9)
+            ),
+        })
+    );
+    // A strict branch below zero proves the other branch, and a non-strict
+    // branch above a point does too.
+    let below = GivenScope::new(&["given g(x) = x^2, x < 0"]);
+    assert_eq!(below.check("g^-1(4) = -2"), Ok(Step::Right));
+    assert!(matches!(below.check("g^-1(4) = 2"), Ok(Step::Wrong { .. })));
+    let capped = GivenScope::new(&["given c(x) = x^2, x <= 0"]);
+    assert_eq!(capped.check("c^-1(1) = -1"), Ok(Step::Right));
+    assert!(matches!(capped.check("c^-1(1) = 1"), Ok(Step::Wrong { .. })));
+    // A branch that reaches past the vertex keeps both branches.
+    assert_eq!(
+        GivenScope::new(&["given c(x) = x^2, x <= 2"]).check("c^-1(1) = -1"),
+        Err(StepError::UnsupportedGiven)
+    );
+    // The vertex exactly on the bound is still one branch, and a negative
+    // leading coefficient does not change the rule.
+    assert_eq!(
+        GivenScope::new(&["given v(x) = x^2 + 2x, x >= -1"]).check("v^-1(0) = 0"),
+        Ok(Step::Right)
+    );
+    assert_eq!(
+        GivenScope::new(&["given w(x) = -x^2, x >= 0"]).check("w^-1(-4) = 2"),
+        Ok(Step::Right)
+    );
+    // A linear body is one-to-one without any branch, in both spellings.
+    let line = GivenScope::new(&["given m(x) = 2x + 1"]);
+    assert_eq!(line.check("m^-1(7) = 3"), Ok(Step::Right));
+    assert_eq!(line.check("m^(-1)(7) = 3"), Ok(Step::Right));
+    // A multi-byte character in the body must not shift the branch cut.
+    let squared = GivenScope::new(&["given s(x) = x², x >= 0"]);
+    assert_eq!(squared.definition_error(0), None);
+    assert_eq!(squared.check("s^-1(9) = 3"), Ok(Step::Right));
+    // A non-strict branch admits its own endpoint; a strict one does not.
+    assert_eq!(
+        GivenScope::new(&["given h(x) = x^2, x >= 0"]).check("h^-1(0) = 0"),
+        Ok(Step::Right)
+    );
+    let strict = GivenScope::new(&["given h(x) = x^2, x > 0"]);
+    assert_eq!(
+        strict.check("h^-1(0) = 0"),
+        Ok(Step::Wrong {
+            counterexample: Counterexample::domain(Rational::ZERO)
+        })
+    );
+}
+
+#[test]
+fn unproven_given_inverses_and_branches_stay_grey() {
+    for (lines, line) in [
+        // A quadratic without a written branch has two branches.
+        (&["given h(x) = x^2"][..], "h^-1(4) = 2"),
+        // The written branch contains the vertex, so the body is not
+        // one-to-one on it.
+        (&["given f(x) = x^2, x >= -1"][..], "f^-1(4) = 2"),
+        // A body this slice cannot prove one-to-one.
+        (&["given f(x) = 1/x, x > 0"][..], "f^-1(2) = 1/2"),
+        (&["given f(x) = x^3"][..], "f^-1(8) = 2"),
+        (&["given f(x) = 5"][..], "f^-1(5) = 1"),
+        // A variable or nested argument is not an exact point.
+        (&["given f(x) = x^2, x >= 0"][..], "f^-1(x) = 2"),
+        (&["given f(x) = x^2, x >= 0"][..], "f^-1(f(2)) = 2"),
+    ] {
+        assert_eq!(
+            GivenScope::new(lines).check(line),
+            Err(StepError::UnsupportedGiven),
+            "{line}"
+        );
+    }
+    // A restricted name inside a composite claim is still bound by its branch,
+    // so a value there is red with that exact point, not green by evaluation.
+    let scope = GivenScope::new(&["given f(x) = x^2, x >= 0"]);
+    for line in [
+        "2*f(-3) = 18",
+        "1 + f(-3) = 10",
+        "f(2)*f(-2) = 16",
+        "18 = 2*f(-3)",
+    ] {
+        let Ok(Step::Wrong { counterexample }) = scope.check(line) else {
+            panic!("{line} must be red");
+        };
+        assert!(counterexample.domain_point().is_some(), "{line}");
+    }
+    assert_eq!(scope.check("2*f(3) = 18"), Ok(Step::Right));
+    assert_eq!(scope.check("f(1/2) = 1/4"), Ok(Step::Right));
+    // A restricted call whose argument is not one exact point stays grey.
+    let nested_scope = GivenScope::new(&["given f(x) = x^2, x >= 0", "given g(x) = x - 3"]);
+    assert_eq!(
+        nested_scope.check("f(g(2)) = 1"),
+        Err(StepError::UnsupportedGiven)
+    );
+    // An inverse call is read by its own path, not as a restricted argument.
+    assert_eq!(scope.check("f^(-1)(9) = 3"), Ok(Step::Right));
+    // A half-written line is not a claim, so it stays grey, not red.
+    for line in ["f(-3)", "2*f(-3)", "f(-3) =", "= f(-3)"] {
+        assert_eq!(scope.check(line), Err(StepError::GivenForm), "{line}");
+    }
+    // The wide comparison signs spell a branch the same way.
+    assert_eq!(scope.check("2*f(-3) = 18"), Ok(Step::Wrong {
+        counterexample: Counterexample::domain(Rational::from_int(-3)),
+    }));
+    let wide = GivenScope::new(&["given f(x) = x^2, x ≥ 0"]);
+    assert_eq!(wide.definition_error(0), None);
+    assert_eq!(wide.check("f^-1(9) = 3"), Ok(Step::Right));
+    // A definition that calls a restricted name is limited by that name's
+    // branch, so a claim about it stays grey instead of green.
+    let alias = GivenScope::new(&["given f(x) = x^2, x >= 0", "given g(x) = f(x)"]);
+    assert_eq!(alias.definition_error(1), None);
+    for line in ["g(-3) = 9", "g(2) = 4", "g^-1(9) = 3"] {
+        assert_eq!(
+            alias.check(line),
+            Err(StepError::UnsupportedGiven),
+            "{line}"
+        );
+    }
+    assert_eq!(alias.check("2*g(2) = 8"), Err(StepError::UnsupportedGiven));
+    let line_alias = GivenScope::new(&["given m(x) = 2x + 1, x >= 0", "given n(x) = m(x)"]);
+    for line in ["n(-3) = -5", "n^-1(-5) = -3", "2*n(2) = 10"] {
+        assert_eq!(
+            line_alias.check(line),
+            Err(StepError::UnsupportedGiven),
+            "{line}"
+        );
+    }
+    // An inverse claim without a definition in its box is unknown.
+    assert_eq!(
+        GivenScope::default().check("f^-1(2) = 1"),
+        Err(StepError::UnknownGiven)
+    );
+    // A branch that is not an exact relation in x refuses the definition, so
+    // its dependents stay grey too.
+    let malformed = GivenScope::new(&["given f(x) = x^2, y >= 0"]);
+    assert_eq!(malformed.definition_error(0), Some(StepError::GivenForm));
+    assert_eq!(malformed.check("f(2) = 4"), Err(StepError::UnknownGiven));
+    // Two different branches for one name conflict, and a dependent line
+    // stays grey rather than taking a colour from either branch.
+    let conflicting = GivenScope::new(&["given f(x) = x^2, x >= 0", "given f(x) = x^2, x < 0"]);
+    assert_eq!(
+        conflicting.definition_error(1),
+        Some(StepError::ConflictingGiven)
+    );
+    for line in ["f(2) = 4", "f(-3) = 9", "f^-1(9) = 3"] {
+        assert_eq!(
+            conflicting.check(line),
+            Err(StepError::ConflictingGiven),
+            "{line}"
+        );
+    }
+    // The same branch written twice is one definition.
+    let repeated = GivenScope::new(&["given f(x) = x^2, x >= 0", "given f(x) = x^2, x >= 0"]);
+    assert_eq!(repeated.definition_error(1), None);
+    assert_eq!(repeated.check("f^-1(9) = 3"), Ok(Step::Right));
+    // The inverse shape belongs to this lane, and the bare variable does not.
+    assert!(is_given_claim("f^-1(9) = 3"));
+    assert!(is_given_claim("f^(-1)(9) = 3"));
+    assert!(!is_given_claim("x^-1 = 2"));
+}
+
+#[test]
 fn givens_refuse_oversized_substitution_before_building_it() {
     // Thousands of `x`s times a long argument is refused on the estimated
     // substituted length, before the product text is built.

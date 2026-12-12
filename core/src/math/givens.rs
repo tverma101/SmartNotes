@@ -5,12 +5,43 @@ use super::*;
 const MAX_DEPTH: usize = 24;
 const MAX_EXPANDED: usize = 16_384;
 
+/// A written branch for a definition, as in `given f(x) = x^2, x >= 0`. Only
+/// one side of one exact rational point is expressed, which is all this slice
+/// can prove a single inverse branch on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Restriction {
+    bound: Rational,
+    /// True for a strict endpoint (`x > a` or `x < a`).
+    strict: bool,
+    /// True for `x >= a` or `x > a`; false for `x <= a` or `x < a`.
+    above: bool,
+}
+
+impl Restriction {
+    /// Whether the exact value is on the written side, or None on overflow.
+    fn contains(self, value: Rational) -> Option<bool> {
+        let order = compare(value, self.bound).ok()?;
+        Some(match (self.above, self.strict) {
+            (true, false) => order != Ordering::Less,
+            (true, true) => order == Ordering::Greater,
+            (false, false) => order != Ordering::Greater,
+            (false, true) => order == Ordering::Less,
+        })
+    }
+}
+
 /// The `given` definitions in one typed box, and the exact checks that use
 /// them. A scope never crosses a box: changing or removing a definition
 /// recomputes only its own box.
 #[derive(Clone, Debug, Default)]
 pub struct GivenScope {
     definitions: HashMap<char, String>,
+    /// The written branch of each definition, when it has one.
+    restrictions: HashMap<char, Option<Restriction>>,
+    /// Names whose body calls a restricted definition, so their value is only
+    /// defined where that branch reaches. Such a claim stays grey: the branch
+    /// is carried by another function, not by the arguments written here.
+    reaches_limit: HashSet<char>,
     conflicts: HashSet<char>,
     given_lines: Vec<bool>,
     names: Vec<Option<char>>,
@@ -31,19 +62,49 @@ impl GivenScope {
             }
             scope.given_lines[at] = true;
             match parse_definition(line) {
-                Ok((name, body)) => {
+                Ok((name, body, branch)) => {
                     scope.names[at] = Some(name);
-                    if scope
+                    let changed = scope
                         .definitions
                         .get(&name)
                         .is_some_and(|old| old.trim() != body.trim())
-                    {
+                        || scope
+                            .restrictions
+                            .get(&name)
+                            .is_some_and(|old| *old != branch);
+                    if changed {
                         scope.conflicts.insert(name);
                     } else {
                         scope.definitions.insert(name, body);
+                        scope.restrictions.insert(name, branch);
                     }
                 }
                 Err(error) => scope.issues[at] = Some(error),
+            }
+        }
+        // A definition that calls a restricted name is limited by that name's
+        // branch, transitively, so a claim about it cannot be decided here.
+        let mut limited: HashSet<char> = scope
+            .restrictions
+            .iter()
+            .filter(|(_, branch)| branch.is_some())
+            .map(|(name, _)| *name)
+            .collect();
+        loop {
+            let bodies: Vec<(char, Vec<char>)> = scope
+                .definitions
+                .iter()
+                .map(|(name, body)| (*name, called_names(body)))
+                .collect();
+            let mut grown = false;
+            for (name, calls) in bodies {
+                if calls.iter().any(|called| limited.contains(called)) && limited.insert(name) {
+                    scope.reaches_limit.insert(name);
+                    grown = true;
+                }
+            }
+            if !grown {
+                break;
             }
         }
         for at in 0..lines.len() {
@@ -88,7 +149,34 @@ impl GivenScope {
     /// is fully expanded before it is judged, so definitions cannot smuggle a
     /// proposed answer into the checker as if it were a fresh fact.
     pub fn check(&self, line: &str) -> Result<Step, StepError> {
+        if let Some(claim) = parse_inverse_claim(line) {
+            return self.check_inverse(claim?);
+        }
+        // A half-written line is not a claim, so the split comes first.
         let (left, right) = split_exact_equality(line).ok_or(StepError::GivenForm)?;
+        // A value at a point outside the written branch has no value, so the
+        // claim is wrong with that exact point, not green by evaluation. Both
+        // sides are scanned, so a restricted name cannot earn a colour
+        // compositely, as in `2*f(-3) = 18`.
+        let point = match outside_branch(
+            left,
+            &self.restrictions,
+            &self.reaches_limit,
+            &self.conflicts,
+        )? {
+            Some(point) => Some(point),
+            None => outside_branch(
+                right,
+                &self.restrictions,
+                &self.reaches_limit,
+                &self.conflicts,
+            )?,
+        };
+        if let Some(point) = point {
+            return Ok(Step::Wrong {
+                counterexample: Counterexample::domain(point),
+            });
+        }
         let nested = has_nested_call(left) || has_nested_call(right);
         let mut stack = Vec::new();
         let left = expand(left, &self.definitions, &self.conflicts, &mut stack, 0)?;
@@ -123,6 +211,273 @@ impl GivenScope {
             _ => Err(StepError::UnsupportedGiven),
         }
     }
+
+    /// Checks `f^-1(value) = value` for one given function. The claim is
+    /// green only when the claimed value is on the written branch, the body
+    /// maps it to the written argument, and the branch makes the body
+    /// one-to-one. Anything the slice cannot prove stays grey.
+    fn check_inverse(&self, claim: InverseClaim) -> Result<Step, StepError> {
+        if self.conflicts.contains(&claim.name) {
+            return Err(StepError::ConflictingGiven);
+        }
+        // A body that calls a restricted name inherits a limit this lane does
+        // not carry through the call, so the claim stays grey.
+        if self.reaches_limit.contains(&claim.name) {
+            return Err(StepError::UnsupportedGiven);
+        }
+        let Some(body) = self.definitions.get(&claim.name) else {
+            return Err(StepError::UnknownGiven);
+        };
+        let branch = self.restrictions.get(&claim.name).copied().flatten();
+        let mut stack = Vec::new();
+        let expanded = expand(body, &self.definitions, &self.conflicts, &mut stack, 0)?;
+        let expr = parse(&expanded).map_err(StepError::Parse)?;
+        if expr.has_special() {
+            return Err(StepError::UnsupportedGiven);
+        }
+        let body = Polynomial::from_expr(&expr).map_err(|_| StepError::UnsupportedGiven)?;
+        // The claimed inverse value must sit in the written domain.
+        if let Some(branch) = branch {
+            match branch.contains(claim.claimed) {
+                Some(true) => {}
+                Some(false) => {
+                    return Ok(Step::Wrong {
+                        counterexample: Counterexample::domain(claim.claimed),
+                    });
+                }
+                None => return Err(StepError::Overflow),
+            }
+        }
+        // The body must map the claimed value to the written argument, or
+        // the claim is wrong with both exact values.
+        let value = poly_value(&body, claim.claimed).ok_or(StepError::Overflow)?;
+        if value != claim.argument {
+            return Ok(Step::Wrong {
+                counterexample: Counterexample::numbers(value, claim.argument),
+            });
+        }
+        if inverse_is_unique(&body, branch)? {
+            Ok(Step::Right)
+        } else {
+            Err(StepError::UnsupportedGiven)
+        }
+    }
+}
+
+/// One written inverse claim, `f^-1(argument) = claimed`.
+struct InverseClaim {
+    name: char,
+    argument: Rational,
+    claimed: Rational,
+}
+
+/// The one-letter names called in a definition body, as in `f(g(x))`.
+fn called_names(body: &str) -> Vec<char> {
+    let chars: Vec<char> = body.chars().collect();
+    let mut names = Vec::new();
+    for (at, c) in chars.iter().enumerate() {
+        if !c.is_ascii_alphabetic() || *c == 'x' || names.contains(c) {
+            continue;
+        }
+        let mut next = at + 1;
+        while next < chars.len() && chars[next].is_whitespace() {
+            next += 1;
+        }
+        if chars.get(next) == Some(&'(') {
+            names.push(*c);
+        }
+    }
+    names
+}
+
+/// The first written point of a restricted name that lies outside its own
+/// branch, or a refusal when a restricted call cannot be read as one exact
+/// point. Every call in the line is scanned, on both sides.
+fn outside_branch(
+    line: &str,
+    restrictions: &HashMap<char, Option<Restriction>>,
+    reaches_limit: &HashSet<char>,
+    conflicts: &HashSet<char>,
+) -> Result<Option<Rational>, StepError> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut at = 0;
+    let mut outside = None;
+    while at < chars.len() {
+        if !chars[at].is_ascii_alphabetic() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < chars.len() && chars[at].is_ascii_alphabetic() {
+            at += 1;
+        }
+        // Only a one-letter name is this lane's function, and an inverse call
+        // such as `f^-1(` is read by its own path.
+        if at - start != 1 || chars[start] == 'x' || chars.get(at) == Some(&'^') {
+            continue;
+        }
+        let name = chars[start];
+        let mut open = at;
+        while open < chars.len() && chars[open].is_whitespace() {
+            open += 1;
+        }
+        if chars.get(open) != Some(&'(') {
+            continue;
+        }
+        // A conflicting name has no decided definition, and a name limited by
+        // another definition's branch cannot be judged from here.
+        if conflicts.contains(&name) {
+            return Err(StepError::ConflictingGiven);
+        }
+        if reaches_limit.contains(&name) {
+            return Err(StepError::UnsupportedGiven);
+        }
+        let Some(branch) = restrictions.get(&name).copied().flatten() else {
+            continue;
+        };
+        let Some(close) = matching_close(&chars, open) else {
+            return Err(StepError::GivenForm);
+        };
+        let argument: String = chars[open + 1..close].iter().collect();
+        // Scan inside the argument too, so a nested restricted call is seen.
+        at = open + 1;
+        // An argument with x belongs to the exact function comparison, which
+        // judges it as an identity in x.
+        if argument.contains('x') {
+            continue;
+        }
+        let Some(point) = read_rational(&argument) else {
+            return Err(StepError::UnsupportedGiven);
+        };
+        match branch.contains(point) {
+            Some(true) => {}
+            Some(false) => outside = outside.or(Some(point)),
+            None => return Err(StepError::Overflow),
+        }
+    }
+    Ok(outside)
+}
+
+/// Reads an inverse call at the start of a claim, or None when the left side
+/// is some other shape.
+fn parse_inverse_claim(line: &str) -> Option<Result<InverseClaim, StepError>> {
+    let (left, right) = split_exact_equality(line)?;
+    let left = left.trim();
+    let chars: Vec<char> = left.chars().collect();
+    let name = *chars.first()?;
+    if !name.is_ascii_alphabetic() || name == 'x' {
+        return None;
+    }
+    let open = inverse_argument_open(&chars, 1)?;
+    let close = matching_close(&chars, open)?;
+    if chars[close + 1..].iter().any(|c| !c.is_whitespace()) {
+        return None;
+    }
+    let argument_text: String = chars[open + 1..close].iter().collect();
+    let Some(argument) = read_rational(&argument_text) else {
+        return Some(Err(StepError::UnsupportedGiven));
+    };
+    let Some(claimed) = read_rational(right) else {
+        return Some(Err(StepError::UnsupportedGiven));
+    };
+    Some(Ok(InverseClaim {
+        name,
+        argument,
+        claimed,
+    }))
+}
+
+/// The index of the argument bracket of an inverse call starting after the
+/// function letter: `^-1(` or `^(-1)(`, with optional spaces.
+fn inverse_argument_open(chars: &[char], from: usize) -> Option<usize> {
+    let mut at = from;
+    let skip = |at: &mut usize| {
+        while *at < chars.len() && chars[*at].is_whitespace() {
+            *at += 1;
+        }
+    };
+    skip(&mut at);
+    if chars.get(at) != Some(&'^') {
+        return None;
+    }
+    at += 1;
+    skip(&mut at);
+    if chars.get(at) == Some(&'(') {
+        at += 1;
+        skip(&mut at);
+        if chars.get(at) != Some(&'-') {
+            return None;
+        }
+        at += 1;
+        if chars.get(at) != Some(&'1') {
+            return None;
+        }
+        at += 1;
+        skip(&mut at);
+        if chars.get(at) != Some(&')') {
+            return None;
+        }
+        at += 1;
+    } else {
+        if chars.get(at) != Some(&'-') {
+            return None;
+        }
+        at += 1;
+        if chars.get(at) != Some(&'1') {
+            return None;
+        }
+        at += 1;
+    }
+    skip(&mut at);
+    (chars.get(at) == Some(&'(')).then_some(at)
+}
+
+/// One exact rational written in the shared grammar, or None.
+fn read_rational(text: &str) -> Option<Rational> {
+    let expr = parse(text.trim()).ok()?;
+    if expr.names_x() {
+        return None;
+    }
+    rational_constant(&expr)
+}
+
+/// The exact value of a polynomial at one rational point, by Horner's rule.
+fn poly_value(poly: &Polynomial, at: Rational) -> Option<Rational> {
+    let degree = poly.degree().unwrap_or(0);
+    let mut value = Rational::ZERO;
+    for power in (0..=degree).rev() {
+        value = value.times(at)?.plus(poly.coeff(power))?;
+    }
+    Some(value)
+}
+
+/// Whether the body is one-to-one on the written branch. Only a linear body,
+/// or a quadratic body on the side of its vertex, can be proven so; anything
+/// else is not judged. A quadratic with no written branch is two branches, so
+/// its inverse is ambiguous and stays grey.
+fn inverse_is_unique(body: &Polynomial, branch: Option<Restriction>) -> Result<bool, StepError> {
+    match body.degree() {
+        Some(1) => Ok(!body.coeff(1).is_zero()),
+        Some(2) => {
+            let Some(branch) = branch else {
+                return Ok(false);
+            };
+            let doubled = body.coeff(2).times(Rational::from_int(2)).ok_or(StepError::Overflow)?;
+            let vertex = body
+                .coeff(1)
+                .negated()
+                .ok_or(StepError::Overflow)?
+                .over(doubled)
+                .ok_or(StepError::Overflow)?;
+            let order = compare(vertex, branch.bound)?;
+            Ok(if branch.above {
+                order != Ordering::Greater
+            } else {
+                order != Ordering::Less
+            })
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Whether a paragraph is a `given` declaration. A malformed declaration is
@@ -154,6 +509,10 @@ pub fn is_claim(line: &str) -> bool {
                     open += 1;
                 }
                 if chars.get(open) == Some(&'(') {
+                    return true;
+                }
+                // An inverse call, `f^-1(` or `f^(-1)(`.
+                if inverse_argument_open(&chars, at).is_some() {
                     return true;
                 }
             }
@@ -201,13 +560,13 @@ fn has_nested_call(line: &str) -> bool {
     false
 }
 
-fn parse_definition(line: &str) -> Result<(char, String), StepError> {
+fn parse_definition(line: &str) -> Result<(char, String, Option<Restriction>), StepError> {
     let text = line
         .trim_start()
         .strip_prefix("given")
         .ok_or(StepError::GivenForm)?
         .trim();
-    let (left, right) = split_exact_equality(text).ok_or(StepError::GivenForm)?;
+    let (left, right) = split_definition(text).ok_or(StepError::GivenForm)?;
     let left: String = left.chars().filter(|c| !c.is_whitespace()).collect();
     let mut chars = left.chars();
     let name = chars.next().ok_or(StepError::GivenForm)?;
@@ -224,7 +583,87 @@ fn parse_definition(line: &str) -> Result<(char, String), StepError> {
     if right.trim().is_empty() {
         return Err(StepError::GivenForm);
     }
-    Ok((name, right.trim().to_string()))
+    let (body, branch) = split_restriction(right.trim())?;
+    if body.trim().is_empty() {
+        return Err(StepError::GivenForm);
+    }
+    Ok((name, body.trim().to_string(), branch))
+}
+
+/// Splits a definition at its first top-level `=` and keeps everything after
+/// it, so a written branch such as `x >= 0` is not read as a second equality.
+fn split_definition(text: &str) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '=' if depth == 0 => {
+                let left = text[..at].trim();
+                let right = text[at + 1..].trim();
+                return (!left.is_empty() && !right.is_empty()).then_some((left, right));
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Splits `body, x >= a` into the body and its written branch. A top-level
+/// comma introduces the branch; a branch that is not an exact relation in `x`
+/// refuses the whole definition instead of being ignored.
+fn split_restriction(right: &str) -> Result<(&str, Option<Restriction>), StepError> {
+    let mut depth = 0i32;
+    let mut split = None;
+    // A byte offset, so a multi-byte character in the body cannot cut it.
+    for (at, c) in right.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => split = Some(at),
+            _ => {}
+        }
+        if depth < 0 {
+            return Err(StepError::GivenForm);
+        }
+    }
+    let Some(at) = split else {
+        return Ok((right, None));
+    };
+    Ok((&right[..at], Some(parse_restriction(&right[at + 1..])?)))
+}
+
+/// One written branch, `x >= a`, `x > a`, `x <= a` or `x < a`, with an exact
+/// rational bound.
+fn parse_restriction(text: &str) -> Result<Restriction, StepError> {
+    let folded: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let rest = folded.strip_prefix('x').ok_or(StepError::GivenForm)?;
+    let (above, strict, bound) = if let Some(rest) = rest.strip_prefix(">=") {
+        (true, false, rest)
+    } else if let Some(rest) = rest.strip_prefix('≥') {
+        (true, false, rest)
+    } else if let Some(rest) = rest.strip_prefix('>') {
+        (true, true, rest)
+    } else if let Some(rest) = rest.strip_prefix("<=") {
+        (false, false, rest)
+    } else if let Some(rest) = rest.strip_prefix('≤') {
+        (false, false, rest)
+    } else if let Some(rest) = rest.strip_prefix('<') {
+        (false, true, rest)
+    } else {
+        return Err(StepError::GivenForm);
+    };
+    let Some(bound) = read_rational(bound) else {
+        return Err(StepError::GivenForm);
+    };
+    Ok(Restriction {
+        bound,
+        strict,
+        above,
+    })
 }
 
 /// Expands every defined one-letter call to its definition, substituting the
