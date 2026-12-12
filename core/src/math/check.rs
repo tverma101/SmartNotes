@@ -113,6 +113,22 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
     }
+    // An integration-method step is self-contained too: it states the whole
+    // method result, so it is never compared with another lane's line.
+    let prev_method = is_method_claim(previous);
+    let cur_method = is_method_claim(current);
+    if prev_method || cur_method {
+        if !cur_method {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match method_claim(current) {
+            Ok(MethodCheck::Right) => Step::Right,
+            Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
     // A quotient-and-remainder claim is self-contained: it asserts an identity
     // and a degree rule, not a step from the previous line.
     let prev_division = is_division_claim(previous);

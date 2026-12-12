@@ -4,7 +4,7 @@ use crate::draw::{Face, Rect, Text};
 use crate::math::{
     is_application_claim, is_bounded_trig_equation, is_derivative, is_discrete_claim,
     is_discrete_set_claim, is_division_claim, is_equation, is_given_claim, is_identity,
-    is_integral_claim,
+    is_integral_claim, is_method_claim,
     is_probability_claim, is_relation, is_series_claim, is_stats_claim, is_trig_claim,
     Counterexample, DiscreteCheck, DiscreteScope, GivenScope, ProbabilityCheck,
     ProbabilityScope, Rational, StatsScope, Step, StepError, MAX_LINE_BYTES,
@@ -396,6 +396,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             || is_derivative(paras[group[0]])
             || is_application_claim(paras[group[0]])
             || is_integral_claim(paras[group[0]])
+            || is_method_claim(paras[group[0]])
             || is_division_claim(paras[group[0]])
             || is_series_claim(paras[group[0]])
             || is_stats_claim(paras[group[0]])

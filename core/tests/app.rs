@@ -1306,6 +1306,42 @@ fn a_lone_division_claim_is_judged_on_its_own() {
 }
 
 #[test]
+fn typed_integration_method_steps_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "by parts int x*e^x dx = x*e^x - int e^x dx\n\
+         by parts int x*e^x dx = x*e^x + int e^x dx\n\
+         partial fractions 1/(x^2-1) = 1/(2x-2) - 1/(2x+2)",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let states = smartnotes::words::checks(&d.words().join("\n"));
+    assert_eq!(
+        states[0],
+        Some(LineState::Proven),
+        "the correct by-parts step is green: {states:?}"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[1] else {
+        panic!("the sign swap must be red: {states:?}");
+    };
+    assert!(
+        matches!(
+            counterexample.integral_evidence(),
+            Some(smartnotes::math::IntegralEvidence::Method { .. })
+        ),
+        "the witness is an exact point: {states:?}"
+    );
+    assert_eq!(
+        states[2],
+        Some(LineState::Proven),
+        "a decomposition is judged on its own: {states:?}"
+    );
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn typed_division_claims_are_checked_exactly() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;

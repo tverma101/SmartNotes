@@ -4257,6 +4257,35 @@ impl App {
                     crate::math::IntegralEvidence::Area { actual, claimed } => {
                         format!("the area is {}, not {}", number(*actual), number(*claimed))
                     }
+                    crate::math::IntegralEvidence::Method { at, actual, claimed } => format!(
+                        "at x = {}, the written step does not match ({} against {})",
+                        number(*at),
+                        number(*actual),
+                        number(*claimed)
+                    ),
+                    crate::math::IntegralEvidence::MethodTrig { at, actual, claimed } => format!(
+                        "at x = {}, the written terms give {claimed}, not {actual}",
+                        at.display()
+                    ),
+                    crate::math::IntegralEvidence::MethodSymbolic { expected, claimed } => format!(
+                        "the written terms give {claimed}, not {expected}"
+                    ),
+                    crate::math::IntegralEvidence::MethodDomain(at) => format!(
+                        "the two sides are not defined at the same points (x = {})",
+                        number(*at)
+                    ),
+                    crate::math::IntegralEvidence::MethodBounds {
+                        expected_lo,
+                        expected_hi,
+                        written_lo,
+                        written_hi,
+                    } => format!(
+                        "the transformed bounds are {} to {}, not {} to {}",
+                        number(*expected_lo),
+                        number(*expected_hi),
+                        number(*written_lo),
+                        number(*written_hi)
+                    ),
                     crate::math::IntegralEvidence::Improper(evidence) => {
                         let crate::math::ImproperEvidence::Verdict { actual, claimed } = evidence;
                         let actual = match actual {
@@ -4825,6 +4854,13 @@ impl App {
                         Some(crate::math::IntegralEvidence::Improper(_)) => {
                             "Not the improper integral"
                         }
+                        Some(
+                            crate::math::IntegralEvidence::Method { .. }
+                            | crate::math::IntegralEvidence::MethodTrig { .. }
+                            | crate::math::IntegralEvidence::MethodSymbolic { .. }
+                            | crate::math::IntegralEvidence::MethodDomain(_)
+                            | crate::math::IntegralEvidence::MethodBounds { .. },
+                        ) => "Not this method step",
                         _ => "Not the integral",
                     };
                     format!("{prefix}: {}.", witness(counterexample))

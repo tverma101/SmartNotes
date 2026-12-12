@@ -745,6 +745,17 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("methods", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "by parts int x*e^x dx = x*e^x - int e^x dx\n\
+             by parts int x*e^x dx = x^2*e^x - int e^x dx\n\
+             partial fractions 1/(x^2-1) = 1/(2x-2) - 1/(2x+2)"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("division", 2.0, |a| {
             a.new_note();
             a.frame(0.5);
