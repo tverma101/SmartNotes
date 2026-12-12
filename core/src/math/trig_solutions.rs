@@ -329,18 +329,8 @@ fn compare_solutions(
     if claimed.iter().any(|angle| angle.unit != equation.unit) {
         return Err(StepError::UnsupportedTrig);
     }
-    if let Some(at) = equation
-        .solutions
-        .iter()
-        .find(|angle| !claimed.contains(angle))
-    {
-        return Ok(Step::Wrong {
-            counterexample: Counterexample::trig(TrigEvidence::Solutions {
-                missing: Some(*at),
-                extra: None,
-            }),
-        });
-    }
+    // A false angle as written is red with that exact angle, even when
+    // the claim also omits true ones.
     if let Some(at) = claimed
         .iter()
         .find(|angle| !equation.solutions.contains(angle))
@@ -351,6 +341,15 @@ fn compare_solutions(
                 extra: Some(*at),
             }),
         });
+    }
+    // No false angle, but the complete set is not claimed: grey as
+    // incomplete, never red. The claimed list is nonempty by construction.
+    if equation
+        .solutions
+        .iter()
+        .any(|angle| !claimed.contains(angle))
+    {
+        return Ok(Step::Unsupported(StepError::IncompleteSolutions));
     }
     Ok(Step::Right)
 }

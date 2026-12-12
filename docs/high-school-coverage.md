@@ -14,7 +14,8 @@ How to read a row:
 
 - `green` means the checker proved the step right, `red` means it proved it
   wrong, and `grey` means it could not prove either (premise, unsupported,
-  or unmarked). Grey is the default everywhere in this app.
+  unmarked, or a partial solution set: true solutions only, with the rest
+  missing). Grey is the default everywhere in this app.
 - A row with `→` is a two-line derivation: the left side is the premise
   line in the box and the right side is the judged line.
 - A row with no arrow is a single claim. Self-contained claims (limits,
@@ -26,20 +27,22 @@ How to read a row:
 - Wrong steps are planted wrong on purpose: a sign slip, a dropped
   exclusion, an off-by-one, a flipped inequality. A correct step coming out
   red, or a wrong step coming out green, would be a bug. None was found
-  among the wrong steps; the correct-but-partial reds are called out under
-  [Notable findings](#notable-findings).
+  among the wrong steps. A correct-but-partial solution set is grey
+  (incomplete), not red; see [Notable findings](#notable-findings).
 
 ## Notable findings
 
 - **No false greens.** Every planted wrong step above is red or grey today,
   never green.
-- **Correct-but-partial solutions are red.** A step that is one true root
+- **Correct-but-partial solutions are grey.** A step that is one true root
   of a quadratic, the positive root in a Pythagoras step, or one solution
-  of a bounded trig equation is marked red because the checker compares
-  full solution sets and the set changed. The owner has decided that a
-  nonempty proper subset of true solutions should be grey (incomplete), not
-  red. That change is
-  [#210](https://github.com/tverma101/SmartNotes/issues/210).
+  of a bounded trig equation writes nothing false, so it is grey
+  (incomplete, with a tip that solutions are missing), never red. Only the
+  complete set is green, and a set containing any false solution stays red
+  with that exact false solution as the counterexample. This is the owner
+  decision in [#210](https://github.com/tverma101/SmartNotes/issues/210),
+  now implemented across the equation, quadratic and bounded-trigonometric
+  lanes; the three partial rows below flipped from red to grey.
 - **One typed-box bug fixed in the audit PR.** A lone unit claim such as
   `100 cm = 1 m` was proven by the derivation checker but never shown in a
   typed box on its own line. `words::checks` now routes lone unit claims
@@ -72,9 +75,8 @@ How to read a row:
 
 ## Quadratic equations
 
-**Summary:** covered, with the partial-solution caveat below. **Next step:**
-[#210](https://github.com/tverma101/SmartNotes/issues/210) for the
-single-root row.
+**Summary:** covered. A single true root alone is grey (incomplete), not
+red. **Next step:** none.
 
 | Step | Verdict today |
 | --- | --- |
@@ -83,7 +85,7 @@ single-root row.
 | (x+2)(x+3) → x^2 + 5x + 6 | green |
 | (x+2)(x+3) → x^2 + 5x - 6 | red |
 | x^2 - 5x + 6 = 0 → x = 2 or x = 3 | green |
-| x^2 - 5x + 6 = 0 → x = 2 | red |
+| x^2 - 5x + 6 = 0 → x = 2 | grey |
 | x^2 - 2 = 0 → x = sqrt(2) or x = -sqrt(2) | green |
 
 ## Systems of equations
@@ -220,9 +222,8 @@ bounded equations with complete solution sets, and two-angle sum and
 difference identities written as one line
 ([#148](https://github.com/tverma101/SmartNotes/issues/148)) are covered.
 Writing only an expansion under a bare `sin(x+y)` is not an identity claim
-and stays grey. The incomplete-solution row is the partial-set caveat in
+and stays grey. One true angle alone is grey (incomplete), not red; see
 [Notable findings](#notable-findings). **Next step:**
-[#210](https://github.com/tverma101/SmartNotes/issues/210) for partial sets,
 [#224](https://github.com/tverma101/SmartNotes/issues/224) for domain-only
 rewrites such as the tangent-atom sum formula.
 
@@ -239,7 +240,7 @@ rewrites such as the tangent-atom sum formula.
 | sin(x+y) → sin(x)cos(y) + cos(x)sin(y) | grey |
 | sin(x+y) → sin(x)cos(y) - cos(x)sin(y) | grey |
 | sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 or x = 5pi/6 | green |
-| sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 | red |
+| sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 | grey |
 | sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 or x = pi/2 | red |
 
 ## Coordinate geometry
@@ -264,15 +265,14 @@ midpoint written as a point pair, and circle equations stay grey.
 ## Right triangles and Pythagoras
 
 **Summary:** partly covered. The unknown must be written as `x`: with `a`
-the same work is grey. The positive-root-alone row is the partial-set
-caveat in [Notable findings](#notable-findings). **Next step:**
-[#210](https://github.com/tverma101/SmartNotes/issues/210).
+the same work is grey. The positive root alone is grey (incomplete), not
+red; see [Notable findings](#notable-findings). **Next step:** none.
 
 | Step | Verdict today |
 | --- | --- |
 | 3^2 + 4^2 = 5^2 | green |
 | x^2 + 3^2 = 5^2 → x = 4 or x = -4 | green |
-| x^2 + 3^2 = 5^2 → x = 4 | red |
+| x^2 + 3^2 = 5^2 → x = 4 | grey |
 | x^2 + 3^2 = 5^2 → x = 6 or x = -6 | red |
 | a^2 + 3^2 = 5^2 → a = 4 | grey |
 

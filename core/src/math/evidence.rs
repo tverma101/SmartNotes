@@ -1282,6 +1282,11 @@ pub enum StepError {
     NoRationalRoots,
     Overflow,
     NoCounterexample,
+    /// The line claims a nonempty proper subset of the proven solution
+    /// set: every value written is a true solution, but the full set is
+    /// missing. Nothing written is false, so the line is grey, never red;
+    /// only the complete set is green.
+    IncompleteSolutions,
     /// An equation and an inequality cannot be compared as one step.
     MixedRelations,
     /// A polynomial interval boundary is not rational, so no exact span exists.

@@ -1106,7 +1106,7 @@ fn join_digit_gaps(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::{check_step, GivenScope, Step};
+    use crate::math::{check_step, GivenScope, Step, StepError};
 
     fn line(text: &str) -> Option<String> {
         canonical(crate::reader::TextFormat::Latex, text)
@@ -1136,6 +1136,11 @@ mod tests {
             "wrong" => assert!(
                 matches!(step, Step::Wrong { .. }),
                 "{previous} -> {current}: {step:?}"
+            ),
+            "incomplete" => assert_eq!(
+                step,
+                Step::Unsupported(StepError::IncompleteSolutions),
+                "{previous} -> {current}"
             ),
             _ => panic!("unknown verdict kind {expected}"),
         }
@@ -1505,7 +1510,7 @@ mod tests {
             "wrong",
         );
         verdict("\\lvert x\\rvert=2", "| x|=2", "x=2\\text{ or }x=-2", "x=2 or x=-2", "right");
-        verdict("\\lvert x\\rvert=2", "| x|=2", "x=2", "x=2", "wrong");
+        verdict("\\lvert x\\rvert=2", "| x|=2", "x=2", "x=2", "incomplete");
     }
 
     #[test]
@@ -1561,7 +1566,7 @@ mod tests {
             "sin(x)=(1)/(2) for 0<=x<=2pi",
             "x=\\frac{\\pi}{6}",
             "x=(pi)/(6)",
-            "wrong",
+            "incomplete",
         );
     }
 

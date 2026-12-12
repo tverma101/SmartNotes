@@ -56,6 +56,20 @@ depend on it.
 Grey is the default. A wrong-looking line is not red until it is proven wrong.
 A right-looking line is not green until it is proven right.
 
+A partial solution set is grey, not red. When a line claims a nonempty
+proper subset of the proven solution set — one true root of a quadratic,
+the positive root of a Pythagoras equation, one angle of a bounded
+trigonometric equation — nothing written is false, so the line is grey
+with a tip that solutions are missing. Only the complete set is green:
+green always means the full proven equivalence. A claimed set containing
+any false solution stays red, with that exact false solution as the
+counterexample. Red only ever means that something written is false. An
+empty claimed set is not incomplete in this sense: against a nonempty
+proven set it keeps a missing witness and stays red. This applies to
+equation solution sets in the equation, quadratic-root and
+bounded-trigonometric lanes (including an absolute-value equation read
+through the same solution sets); inequality steps are unchanged.
+
 ## Trust before colour
 
 A line may be green only when both the reading and the proof are trustworthy:
@@ -186,7 +200,9 @@ polynomial and rational solution sets, including written exclusions that
 survive cancellation and `or` unions of equations. An equality chain such as
 `x = 2 = 2` reads as every adjacent pair holding at once, so it compares as
 `x = 2`, and `x = 2 = 3` has no solution. If the sets differ but no
-exact rational witness can be found, the line stays grey. Wider families are
+exact rational witness can be found, the line stays grey. A step that
+keeps only some of the proven solutions and adds no false one is grey as
+incomplete, as described under States. Wider families are
 not supported here.
 
 Exact identity checking covers written expression rewrites: two or more
@@ -772,9 +788,10 @@ multiple of `pi` and is grey, never approximated. The checker takes the exact
 base angles where the function attains the claimed value and adds whole
 periods (`2pi` for sine and cosine, `pi` for tangent) that land inside the
 interval. Endpoint inclusion is part of the set, and a tangent pole is not a
-solution. A claim that omits a solution, adds a non-solution or crosses the
-unit boundary is red with the exact missing or extra angle; a lost period on a
-wider interval is caught at the first omitted angle. Mixed units, a
+solution. A claim that adds a non-solution or crosses the
+unit boundary is red with the exact extra angle. A claim that only omits
+solutions — a lost period on a wider interval included — is grey as
+incomplete, never red, because every angle written is a true solution. Mixed units, a
 non-special value such as `sin(x) = 1/3`, a non-linear argument such as
 `sin(2x)`, other trigonometric functions such as `sec`, an equation without
 `for <interval>`, a reversed or variable endpoint, any general periodic family
@@ -908,8 +925,10 @@ constant claim, never compared by solution sets against itself.
 
 A quadratic equation such as `x^2 = 2` or `x^2 - 4x + 1 = 0` is compared with
 a written solution set of exact points: `x = sqrt(2) or x = -sqrt(2)`, in any
-order and with repeats, is the same set, and a lost root is red with that exact
-root as the witness (`x = sqrt(2)` alone names `-√2`). A written decimal is
+order and with repeats, is the same set, and a lost root alone is grey as
+incomplete (`x = sqrt(2)` alone misses `-√2` but writes nothing false); a
+set that also adds a false value is red with that exact false value as
+the witness. A written decimal is
 never taken as a root. A quadratic inequality is compared with exact interval
 chains and rays, so `x^2 < 2` is `-sqrt(2) < x < sqrt(2)`, `x^2 <= 2` is the
 closed chain, and `x^2 - 2 >= 0` is `x <= -sqrt(2) or x >= sqrt(2)`. Strictness
@@ -1277,8 +1296,13 @@ proven wrong, later lines are compared with that last proven line, not with the
 wrong line. A corrected line can recover and become green against the last
 proven line. Continued work that still follows the earlier mistake is
 *carried*: it is marked as dependent on the root error, not as a new root
-error. An unsure, unsupported, or unreadable line breaks that chain and turns
-nothing green.
+error. An unsupported or unreadable line breaks that chain and turns
+nothing green. One grey does not break it: a partial solution set (one
+true root, one true angle) is grey as incomplete, but later lines are
+still checked against the last proven line, exactly as after a wrong
+line. Writing the complete set next recovers green against that proven
+line; work that continues the partial set stays grey, and a later false
+value is red as carried work rooted at the partial line.
 
 ## Counterexamples
 
@@ -1305,8 +1329,10 @@ degrees for Big-O. "It looks different" is not evidence. If no exact evidence is
 available, the line is grey.
 
 For example, `2x+6=14` and `2x+3=14` differ at `x=4`: it satisfies the first
-and not the second. `x²=9` and `x=3` differ at `x=-3`: it satisfies the first
-and not the second because the solution `-3` was lost.
+and not the second. `x²=9` and `x=3 or x=-4` differ at `x=-4`: it satisfies
+the second line but not the first. Dropping `-3` alone is not this kind of
+evidence: `x²=9` then `x=3` writes nothing false and is grey as incomplete,
+not red.
 
 ## Live checking
 
@@ -1527,7 +1553,8 @@ division is the typed claim above).
 | --- | --- |
 | `2x+6=14`, then `2x=8`, then `x=4` | Green, green |
 | `2(x+3)=14`, then `2x+3=14` | Red, with `x=4` as the counterexample |
-| `x²=9`, then `x=3` | Red, with `x=-3` as the lost solution |
+| `x²=9`, then `x=3` | Grey: incomplete, `-3` is missing but nothing written is false |
+| `x²=9`, then `x=3 or x=-4` | Red, with `x=-4` as the false solution |
 | `2x+6=14`, then `sin(x)=0` | Grey: unsupported |
 | `lim_{x->1} (x^2-1)/(x-1) = 2` | Green, with `x = 1` named as a hole |
 | `lim_{x->1} (x^2-1)/(x-1) = 3` | Red: the limit is `2`, not `3` |
@@ -1563,7 +1590,7 @@ division is the typed claim above).
 | `x=2=2`, then `x=2` | Green: equality chain intersects |
 | `x<1 and x>0`, then `0<x<1` | Green: conjunction intersects |
 | `|2x-3| = 5`, then `x = 4 or x = -1` | Green: both absolute-value branches |
-| `|2x-3| = 5`, then `x = 4` | Red at `x = -1`: missing branch |
+| `|2x-3| = 5`, then `x = 4` | Grey: incomplete, the `-1` branch is missing but nothing written is false |
 | `|x| < -2`, then `x < 0` | Red: a negative strict bound has no solutions |
 | `|x| = x`, then `x >= 0` | Green: the identity branch is an exact half-line |
 | `|x| = x`, then `x > 0` | Red at `x = 0`: the boundary belongs to the solution |

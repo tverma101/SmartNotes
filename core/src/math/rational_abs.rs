@@ -51,17 +51,7 @@ pub(super) fn check(previous: &str, current: &str) -> Result<Step, StepError> {
         return Err(StepError::MixedForms);
     }
     match (line_set(previous)?, line_set(current)?) {
-        (LineSet::Equation(a), LineSet::Equation(b)) => {
-            if same_solution_lists(&a, &b)? {
-                return Ok(Step::Right);
-            }
-            match rational_witness(&a, &b) {
-                Some(counterexample) => Ok(Step::Wrong {
-                    counterexample: Counterexample::x(counterexample),
-                }),
-                None => Err(StepError::NoCounterexample),
-            }
-        }
+        (LineSet::Equation(a), LineSet::Equation(b)) => compare_equation_lists(&a, &b),
         (LineSet::Inequality(a), LineSet::Inequality(b)) => {
             if a == b {
                 return Ok(Step::Right);

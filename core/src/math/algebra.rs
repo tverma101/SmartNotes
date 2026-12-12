@@ -1939,6 +1939,21 @@ pub(super) fn rational_witness(a: &SolutionList, b: &SolutionList) -> Option<Rat
     }
     // A set that is everything (or empty) has no roots to offer; probe small
     // exact values instead.
+    candidates.extend(probe_values());
+    for candidate in candidates {
+        if let (Some(in_a), Some(in_b)) = (contains(a, candidate), contains(b, candidate)) {
+            if in_a != in_b {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Small exact probe values that separate a cofinite set (or the empty
+/// set) from another when no root candidate does.
+fn probe_values() -> Vec<Rational> {
+    let mut candidates = Vec::new();
     for n in 0..=8i128 {
         for d in [1i128, 2, 3] {
             if let Some(value) = Rational::new(n, d) {
@@ -1951,14 +1966,98 @@ pub(super) fn rational_witness(a: &SolutionList, b: &SolutionList) -> Option<Rat
             }
         }
     }
+    candidates
+}
+
+/// A rational value the claimed set `b` contains but the proven set `a`
+/// does not: a false solution as written. Preferred over a merely
+/// missing value, because that written value is what makes the step red.
+pub(super) fn rational_extra_witness(a: &SolutionList, b: &SolutionList) -> Option<Rational> {
+    let b_poly = if b.everything { &b.excluded } else { &b.roots };
+    let mut candidates = Vec::new();
+    if let Ok(roots) = rational_roots(b_poly) {
+        candidates.extend(roots);
+    }
+    candidates.extend(probe_values());
     for candidate in candidates {
         if let (Some(in_a), Some(in_b)) = (contains(a, candidate), contains(b, candidate)) {
-            if in_a != in_b {
+            if in_b && !in_a {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+/// Whether every real root of `inner` is a real root of `outer`, exactly:
+/// after removing the shared factor, no real root of `inner` remains.
+fn roots_subset(inner: &Polynomial, outer: &Polynomial) -> Result<bool, StepError> {
+    if inner.is_zero() || outer.is_zero() {
+        return Ok(false);
+    }
+    let shared = inner.gcd_poly(outer).map_err(StepError::Canon)?;
+    let only = inner.div_exact(&shared).map_err(StepError::Canon)?;
+    Ok(only.real_roots().map_err(StepError::Canon)? == 0)
+}
+
+/// Whether `claimed` is a nonempty proper subset of `proven`: every
+/// written solution is a true one, but the full set is not claimed. The
+/// caller has already established that the sets differ.
+fn is_incomplete_solution_set(
+    proven: &SolutionList,
+    claimed: &SolutionList,
+) -> Result<bool, StepError> {
+    let nonempty = |poly: &Polynomial| -> Result<bool, StepError> {
+        Ok(!poly.is_zero() && poly.real_roots().map_err(StepError::Canon)? > 0)
+    };
+    match (proven.everything, claimed.everything) {
+        (false, false) => {
+            Ok(nonempty(&claimed.roots)?
+                && roots_subset(&claimed.roots, &proven.roots)?)
+        }
+        (true, true) => {
+            // Both cofinite: the claimed set is smaller exactly when it
+            // excludes every point the proven set excludes, and more.
+            roots_subset(&proven.excluded, &claimed.excluded)
+        }
+        (true, false) => {
+            // A finite claimed set inside a cofinite proven set: it must
+            // avoid every excluded point, and it is never the whole set.
+            if !nonempty(&claimed.roots)? || proven.excluded.is_zero() {
+                Ok(false)
+            } else {
+                let shared = claimed
+                    .roots
+                    .gcd_poly(&proven.excluded)
+                    .map_err(StepError::Canon)?;
+                Ok(shared.real_roots().map_err(StepError::Canon)? == 0)
+            }
+        }
+        (false, true) => Ok(false),
+    }
+}
+
+/// Compares a claimed equation solution set `b` with the proven set `a`
+/// it follows from. Equal sets are proven right. A nonempty proper
+/// subset with no false solution is grey as incomplete, never red. Any
+/// false solution is red with that exact counterexample, preferred over
+/// a merely missing one.
+pub(super) fn compare_equation_lists(
+    a: &SolutionList,
+    b: &SolutionList,
+) -> Result<Step, StepError> {
+    if same_solution_lists(a, b)? {
+        return Ok(Step::Right);
+    }
+    if is_incomplete_solution_set(a, b)? {
+        return Ok(Step::Unsupported(StepError::IncompleteSolutions));
+    }
+    match rational_extra_witness(a, b).or_else(|| rational_witness(a, b)) {
+        Some(counterexample) => Ok(Step::Wrong {
+            counterexample: Counterexample::x(counterexample),
+        }),
+        None => Err(StepError::NoCounterexample),
+    }
 }
 
 /// Compares two expressions as functions over the reals: the same value

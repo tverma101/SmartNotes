@@ -433,25 +433,25 @@ fn wrong_steps_come_with_exact_counterexamples() {
     assert_eq!(
         check_step("2(x+3)=14", "2x+3=14"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(4))
+            counterexample: Counterexample::x(Rational::new(11, 2).unwrap())
         }
     );
     assert_eq!(
         check_step("2x+6=14", "2x=14"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(4))
+            counterexample: Counterexample::x(Rational::from_int(7))
         }
     );
     assert_eq!(
         check_step("x=4", "x=5"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(4))
+            counterexample: Counterexample::x(Rational::from_int(5))
         }
     );
     assert_eq!(
         check_step("3x=2", "x=0.6"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::new(2, 3).unwrap())
+            counterexample: Counterexample::x(Rational::new(3, 5).unwrap())
         }
     );
 }
@@ -470,29 +470,44 @@ fn quadratic_solution_sets_are_compared_exactly() {
 }
 
 #[test]
-fn lost_or_added_quadratic_roots_are_wrong_with_exact_evidence() {
+fn partial_quadratic_roots_are_grey_and_added_roots_are_wrong() {
+    // One true root alone writes nothing false: grey as incomplete.
     assert_eq!(
         check_step("x^2=9", "x=3"),
-        Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(-3))
-        }
+        Step::Unsupported(StepError::IncompleteSolutions)
     );
     assert_eq!(
         check_step("x^2=9", "x=-3"),
-        Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(3))
-        }
+        Step::Unsupported(StepError::IncompleteSolutions)
     );
     assert_eq!(
         check_step("x^2-5x+6=0", "x=2"),
+        Step::Unsupported(StepError::IncompleteSolutions)
+    );
+    // The positive Pythagoras root alone is grey the same way.
+    assert_eq!(
+        check_step("x^2+3^2=5^2", "x=4"),
+        Step::Unsupported(StepError::IncompleteSolutions)
+    );
+    // A set containing a false solution stays red at that exact value,
+    // even when it also omits a true one.
+    assert_eq!(
+        check_step("x^2=9", "x=3 or x=4"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(3))
+            counterexample: Counterexample::x(Rational::from_int(4))
         }
     );
     assert_eq!(
         check_step("x=3", "x^2=9"),
         Step::Wrong {
             counterexample: Counterexample::x(Rational::from_int(-3))
+        }
+    );
+    // An empty claimed set against a nonempty proven set stays red.
+    assert_eq!(
+        check_step("x^2-5x+6=0", "x^2+1=0"),
+        Step::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
         }
     );
 }
@@ -747,23 +762,23 @@ fn quadratic_solution_sets_keep_every_irrational_root() {
     // A repeated root is one exact point.
     assert_eq!(check_step("x^2=0", "x=0"), Step::Right);
     assert_eq!(check_step("x^2-4x+4=0", "x=2"), Step::Right);
-    // A lost root, an added root and a rounded value are red with an exact
-    // algebraic witness.
+    // A lost root alone is grey as incomplete; an added root and a
+    // rounded value are red with the exact false value as witness.
     assert_eq!(
-        algebraic_witness(&check_step("x^2=2", "x=sqrt(2)")),
-        Some(("-√2".to_string(), true))
+        check_step("x^2=2", "x=sqrt(2)"),
+        Step::Unsupported(StepError::IncompleteSolutions)
     );
     assert_eq!(
         algebraic_witness(&check_step("x^2=2", "x=sqrt(2) or x=-sqrt(2) or x=0")),
         Some(("0".to_string(), false))
     );
     assert_eq!(
-        algebraic_witness(&check_step("x^2-2x-1=0", "x=1+sqrt(2)")),
-        Some(("1 - √2".to_string(), true))
+        check_step("x^2-2x-1=0", "x=1+sqrt(2)"),
+        Step::Unsupported(StepError::IncompleteSolutions)
     );
     assert_eq!(
         algebraic_witness(&check_step("x^2=2", "x=1.414")),
-        Some(("-√2".to_string(), true))
+        Some(("707/500".to_string(), false))
     );
     // An equation's interval solution set is still an equation step: a chain
     // of inequalities is a different written claim, so the pair stays grey.
@@ -1515,11 +1530,11 @@ fn rounded_numeric_claims_need_explicit_precision() {
 #[test]
 fn unsupported_steps_stay_unsupported_and_rounded_roots_are_red() {
     assert_eq!(check_step("x^3=8", "x=2"), Step::Right);
-    // A rounded decimal is not the exact root, so the witness is the missing
-    // exact root itself, never the decimal.
+    // A rounded decimal is not the exact root, so the witness is that
+    // exact false value itself, never a decimal approximation.
     assert_eq!(
         algebraic_witness(&check_step("x^2=2", "x=1.414")),
-        Some(("-√2".to_string(), true))
+        Some(("707/500".to_string(), false))
     );
     assert_eq!(
         check_step("x^2+1=0", "x=1"),
@@ -1666,7 +1681,7 @@ fn equality_chains_and_conjunctions_intersect_exactly() {
     assert_eq!(
         check_step("x=2=2", "x=3"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(2))
+            counterexample: Counterexample::x(Rational::from_int(3))
         }
     );
     assert_eq!(check_step("x<1 and x>0", "0<x<1"), Step::Right);
@@ -1758,7 +1773,7 @@ fn radical_equations_filter_extraneous_roots() {
     assert_eq!(
         check_step("sqrt(x+1)=x-1", "x=0"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(3))
+            counterexample: Counterexample::x(Rational::from_int(0))
         }
     );
     assert_eq!(check_step("sqrt(x)=x", "x=0 or x=1"), Step::Right);
@@ -1803,7 +1818,7 @@ fn affine_radical_equations_isolate_the_sqrt_term() {
     assert_eq!(
         check_step("sqrt(x)+1=2", "x=2"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(1))
+            counterexample: Counterexample::x(Rational::from_int(2))
         }
     );
     assert_eq!(check_step("2*sqrt(x+1)+1=7", "x=8"), Step::Right);
@@ -1815,7 +1830,7 @@ fn affine_radical_equations_isolate_the_sqrt_term() {
     assert_eq!(
         check_step("sqrt(x+1)+1=x", "x=0"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(3))
+            counterexample: Counterexample::x(Rational::from_int(0))
         }
     );
     assert_eq!(check_step("sqrt(2x+1)-2=x", "0=1"), Step::Right);
@@ -1869,7 +1884,7 @@ fn half_power_equations_use_principal_square_roots() {
     assert_eq!(
         check_step("x^(1/2)=2", "x=2"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(4))
+            counterexample: Counterexample::x(Rational::from_int(2))
         }
     );
     assert_eq!(check_step("x^(1/2)=x", "x=0 or x=1"), Step::Right);
@@ -1912,7 +1927,7 @@ fn exponential_equations_are_exact_and_bounded() {
     assert_eq!(
         check_step("2^x=8", "x=4"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(3))
+            counterexample: Counterexample::x(Rational::from_int(4))
         }
     );
     assert!(matches!(check_step("2^x=3", "x=2"), Step::Unsupported(_)));
@@ -1950,7 +1965,7 @@ fn affine_exponential_equations_isolate_the_power_term() {
     assert_eq!(
         check_step("2^x+1=9", "x=4"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(3))
+            counterexample: Counterexample::x(Rational::from_int(4))
         }
     );
     assert_eq!(check_step("2^x-1=7", "x=3"), Step::Right);
@@ -1960,7 +1975,7 @@ fn affine_exponential_equations_isolate_the_power_term() {
     assert_eq!(
         check_step("2^x+2^(x+1)=12", "x=3"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(2))
+            counterexample: Counterexample::x(Rational::from_int(3))
         }
     );
     assert!(matches!(check_step("2^x+x=9", "x=2"), Step::Unsupported(_)));
@@ -2000,7 +2015,7 @@ fn logarithmic_equations_respect_domains_and_exact_powers() {
     assert_eq!(
         check_step("log_2(x)=3", "x=9"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(8))
+            counterexample: Counterexample::x(Rational::from_int(9))
         }
     );
     assert!(matches!(
@@ -2031,7 +2046,7 @@ fn logarithm_sums_combine_over_one_base() {
     assert_eq!(
         check_step("log_2(x+3)+log_2(x-1)=5", "x=6"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(5))
+            counterexample: Counterexample::x(Rational::from_int(6))
         }
     );
     assert_eq!(check_step("log_2(x)+1=4", "x=8"), Step::Right);
@@ -2134,9 +2149,7 @@ fn repeated_roots_and_unions_compare_exactly() {
     assert_eq!(check_step("x=2 or x=3", "(x-2)(x-3)=0"), Step::Right);
     assert_eq!(
         check_step("x=2 or x=3", "x=2"),
-        Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(3))
-        }
+        Step::Unsupported(StepError::IncompleteSolutions)
     );
     assert_eq!(check_step("(x-2)^2 * (x-3)=0", "(x-2)(x-3)=0"), Step::Right);
 }
@@ -2172,7 +2185,7 @@ fn no_rational_witness_stays_grey_and_large_linears_are_exact() {
     assert_eq!(
         check_step("x=4294967296", "x=4294967297"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(4294967296))
+            counterexample: Counterexample::x(Rational::from_int(4294967297))
         }
     );
 }
@@ -3689,20 +3702,13 @@ fn bounded_trig_equations_compare_complete_finite_solution_sets() {
         ),
         Step::Right
     );
+    // One true angle alone writes nothing false: grey as incomplete.
     assert_eq!(
         check_step(
             "sin(x) = 1/2 for 0 <= x <= 2pi",
             "x = pi/6"
         ),
-        Step::Wrong {
-            counterexample: Counterexample::trig(TrigEvidence::Solutions {
-                missing: Some(TrigAngle {
-                    turns: Rational::new(5, 6).unwrap(),
-                    unit: AngleUnit::Radians,
-                }),
-                extra: None,
-            }),
-        }
+        Step::Unsupported(StepError::IncompleteSolutions)
     );
     assert_eq!(
         check_step(
@@ -3811,36 +3817,21 @@ fn bounded_trig_solutions_cover_periods_endpoints_and_quadrants() {
             }),
         }
     );
-    // A lost period is caught at the first angle the claim omitted.
+    // A lost period omits solutions but writes nothing false: grey as
+    // incomplete, in both the sine and tangent families.
     assert_eq!(
         check_step(
             "sin(x) = 1/2 for 0 <= x <= 4pi",
             "x = pi/6 or x = 5pi/6"
         ),
-        Step::Wrong {
-            counterexample: Counterexample::trig(TrigEvidence::Solutions {
-                missing: Some(TrigAngle {
-                    turns: Rational::new(13, 6).unwrap(),
-                    unit: AngleUnit::Radians,
-                }),
-                extra: None,
-            }),
-        }
+        Step::Unsupported(StepError::IncompleteSolutions)
     );
     assert_eq!(
         check_step(
             "tan(x) = 1 for 0 <= x <= 4pi",
             "x = pi/4 or x = 5pi/4"
         ),
-        Step::Wrong {
-            counterexample: Counterexample::trig(TrigEvidence::Solutions {
-                missing: Some(TrigAngle {
-                    turns: Rational::new(9, 4).unwrap(),
-                    unit: AngleUnit::Radians,
-                }),
-                extra: None,
-            }),
-        }
+        Step::Unsupported(StepError::IncompleteSolutions)
     );
     // A solution outside the written interval is extra even when it solves
     // the same equation on a wider interval.
@@ -5361,18 +5352,16 @@ fn absolute_value_relations_compare_both_exact_branches() {
         check_step("|2x-3| = 5", "x = 4 or x = -1"),
         Step::Right
     );
-    // Dropping a branch is caught with the missing root as exact evidence.
+    // Dropping a branch writes nothing false: grey as incomplete.
     assert_eq!(
         check_step("|2x-3| = 5", "x = 4"),
-        Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(-1))
-        }
+        Step::Unsupported(StepError::IncompleteSolutions)
     );
-    // An invented root is caught at the real root the claim dropped.
+    // An invented root is red at that exact false value.
     assert_eq!(
         check_step("|x| = 2", "x = 2 or x = 3"),
         Step::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(-2))
+            counterexample: Counterexample::x(Rational::from_int(3))
         }
     );
     assert_eq!(check_step("|x-1| < 2", "-1 < x < 3"), Step::Right);
