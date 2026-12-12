@@ -538,10 +538,38 @@ impl Set {
         Set::new(spans)
     }
 
+    /// One exact point `b` has that `a` does not: a false solution as
+    /// written in `b`. `None` inside means there is no such point;
+    /// `None` outside means the sets could not be compared exactly.
+    fn extra_point(a: &Set, b: &Set) -> Option<Option<Surd>> {
+        let candidates = Set::candidates(a, b)?;
+        for at in candidates {
+            if b.contains(at)? && !a.contains(at)? {
+                return Some(Some(at));
+            }
+        }
+        Some(None)
+    }
+
     /// One exact point where the two sets differ, the second field true when
     /// this set has it and the other does not. `None` outside means the two
     /// sets could not be compared exactly.
     fn difference(a: &Set, b: &Set) -> Option<Option<(Surd, bool)>> {
+        for at in Set::candidates(a, b)? {
+            let in_a = a.contains(at)?;
+            let in_b = b.contains(at)?;
+            if in_a != in_b {
+                return Some(Some((at, in_a)));
+            }
+        }
+        Some(None)
+    }
+
+    /// Every exact probe point the comparisons use: each written bound,
+    /// the points one step either side of it, midpoints of neighbouring
+    /// bounds, and zero when neither set has a bound. `None` when a probe
+    /// cannot be formed or ordered exactly.
+    fn candidates(a: &Set, b: &Set) -> Option<Vec<Surd>> {
         let mut marks: Vec<Surd> = Vec::new();
         for set in [a, b] {
             for span in &set.spans {
@@ -580,14 +608,7 @@ impl Set {
         if marks.is_empty() {
             candidates.push(Surd::ZERO);
         }
-        for at in candidates {
-            let in_a = a.contains(at)?;
-            let in_b = b.contains(at)?;
-            if in_a != in_b {
-                return Some(Some((at, in_a)));
-            }
-        }
-        Some(None)
+        Some(candidates)
     }
 }
 
@@ -1041,6 +1062,23 @@ pub(super) fn check(previous: &str, current: &str) -> Option<Step> {
     }
     match Set::difference(&left, &right)? {
         None => Some(Step::Right),
+        Some((_, true))
+            if matches!(left_kind, Kind::Equation) && !right.spans.is_empty() =>
+        {
+            // The written set misses a proven point. It is grey as
+            // incomplete only when nothing written is false: a nonempty
+            // equation set with no point outside the proven set. Any
+            // false point is red with that exact point as the witness.
+            match Set::extra_point(&left, &right)? {
+                None => Some(Step::Unsupported(StepError::IncompleteSolutions)),
+                Some(extra) => Some(Step::Wrong {
+                    counterexample: Counterexample::quadratic(AlgebraicEvidence::Point {
+                        at: extra,
+                        missing: false,
+                    }),
+                }),
+            }
+        }
         Some((at, missing)) => Some(Step::Wrong {
             counterexample: Counterexample::quadratic(AlgebraicEvidence::Point { at, missing }),
         }),

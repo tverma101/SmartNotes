@@ -659,8 +659,15 @@ fn check_inner_with_deps(
                     }
                     Step::Unsupported(error) => {
                         states.push(LineState::Unsupported(error));
-                        bounded = None;
-                        bounded_root = None;
+                        // A partial solution set is grey but does not end
+                        // the exercise: later solution lines are still
+                        // judged against this equation. It is not an
+                        // error, so a later false line is never blamed on
+                        // it.
+                        if error != StepError::IncompleteSolutions {
+                            bounded = None;
+                            bounded_root = None;
+                        }
                     }
                 }
                 continue;
@@ -869,9 +876,15 @@ fn check_inner_with_deps(
             }
             Step::Unsupported(e) => {
                 states.push(LineState::Unsupported(e));
-                last_proven = None;
-                root = None;
-                broken = true;
+                // A partial solution set is grey but does not break the
+                // chain: later lines are still judged against the last
+                // proven line. It is not an error, so a later false line
+                // is never blamed on it.
+                if e != StepError::IncompleteSolutions {
+                    last_proven = None;
+                    root = None;
+                    broken = true;
+                }
             }
         }
     }
@@ -886,9 +899,6 @@ mod tests {
 
     fn wrong(x: i128) -> LineState {
         LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(x)) }
-    }
-    fn carried(root: usize, x: i128) -> LineState {
-        LineState::Carried { root, counterexample: Counterexample::x(Rational::from_int(x)) }
     }
 
     #[test]
@@ -919,7 +929,7 @@ mod tests {
     fn a_correction_is_judged_against_the_last_proven_line() {
         assert_eq!(
             check(&["2x+6=14", "2x=14", "2x=8", "x=4"]).lines,
-            vec![LineState::Premise, wrong(4), LineState::Recovered, LineState::Proven]
+            vec![LineState::Premise, wrong(7), LineState::Recovered, LineState::Proven]
         );
     }
 
@@ -927,7 +937,15 @@ mod tests {
     fn continued_wrong_work_is_carried() {
         assert_eq!(
             check(&["2x+6=14", "2x=14", "2x=15", "x=4"]).lines,
-            vec![LineState::Premise, wrong(4), carried(1, 4), LineState::Recovered]
+            vec![
+                LineState::Premise,
+                wrong(7),
+                LineState::Carried {
+                    root: 1,
+                    counterexample: Counterexample::x(Rational::new(15, 2).unwrap()),
+                },
+                LineState::Recovered,
+            ]
         );
     }
 
@@ -961,9 +979,17 @@ mod tests {
         assert_eq!(deps[0], Some(Vec::<usize>::new()));
         // A bounded trig solution is judged against its equation line.
         let (states, deps) =
-            check_with_deps(&["sin(x) = 1/2 for 0 <= x <= 2pi", "x = pi/6"]);
+            check_with_deps(&["sin(x) = 1/2 for 0 <= x <= 2pi", "x = pi/2"]);
         assert!(matches!(states.lines[1], LineState::Wrong { .. }));
         assert_eq!(deps[1], Some(vec![0]));
+        // A partial trig solution set is grey and records no dependency.
+        let (states, deps) =
+            check_with_deps(&["sin(x) = 1/2 for 0 <= x <= 2pi", "x = pi/6"]);
+        assert_eq!(
+            states.lines[1],
+            LineState::Unsupported(StepError::IncompleteSolutions)
+        );
+        assert_eq!(deps[1], None);
         // A self-contained limit depends on no other line.
         let (_, deps) = check_with_deps(&["2x+6=14", "lim_{x->1} (x+1) = 3"]);
         assert_eq!(deps[1], Some(Vec::<usize>::new()));
@@ -1173,7 +1199,7 @@ mod tests {
     fn a_new_root_error_starts_after_recovery() {
         assert_eq!(
             check(&["2x+6=14", "2x=14", "2x=8", "x=9"]).lines,
-            vec![LineState::Premise, wrong(4), LineState::Recovered, wrong(4)]
+            vec![LineState::Premise, wrong(7), LineState::Recovered, wrong(9)]
         );
     }
 
@@ -1181,7 +1207,7 @@ mod tests {
     fn unsupported_lines_break_the_chain_without_green() {
         let states = check(&["2x+6=14", "2x=14", "2x+=8", "x=4"]).lines;
         assert_eq!(states[0], LineState::Premise);
-        assert_eq!(states[1], wrong(4));
+        assert_eq!(states[1], wrong(7));
         assert!(matches!(states[2], LineState::Unsupported(_)));
         assert_eq!(states[3], LineState::Unsupported(StepError::NoContext));
         assert_eq!(
@@ -1192,19 +1218,19 @@ mod tests {
                 LineState::Unsupported(StepError::NoContext),
             ]
         );
-        // A rounded decimal is not the root, so the mark names the exact
-        // missing root instead.
+        // A rounded decimal is not the root, so the mark names that exact
+        // false value instead of the missing root.
         let lines = check(&["x^2=2", "x=1.414"]).lines;
         assert_eq!(lines[0], LineState::Premise);
         let LineState::Wrong { counterexample } = &lines[1] else {
             panic!("a rounded root must be red: {lines:?}");
         };
-        let Some(crate::math::AlgebraicEvidence::Point { at, missing: true }) =
+        let Some(crate::math::AlgebraicEvidence::Point { at, missing: false }) =
             counterexample.algebraic()
         else {
-            panic!("the missing exact root must be named: {lines:?}");
+            panic!("the false exact value must be named: {lines:?}");
         };
-        assert_eq!(at.text(), "-√2");
+        assert_eq!(at.text(), "707/500");
     }
 
     #[test]
@@ -1358,11 +1384,55 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_quadratic_root_is_wrong_with_exact_evidence() {
+    fn a_partial_solution_set_is_grey_and_completion_recovers() {
+        // One true root writes nothing false: grey, not red. Completing
+        // the set on the next line follows from the proven premise.
         assert_eq!(
             check(&["x^2=9", "x=3", "(x-3)(x+3)=0"]).lines,
-            vec![LineState::Premise, wrong(-3), LineState::Recovered]
+            vec![
+                LineState::Premise,
+                LineState::Unsupported(StepError::IncompleteSolutions),
+                LineState::Proven,
+            ]
         );
+        // Continued partial work stays grey against the last proven line.
+        // A partial line is not an error, so a later false value is red on
+        // its own, never blamed on it; the complete set then recovers.
+        assert_eq!(
+            check(&["x^2-5x+6=0", "x=2", "x=3", "x=9", "x=2 or x=3"]).lines,
+            vec![
+                LineState::Premise,
+                LineState::Unsupported(StepError::IncompleteSolutions),
+                LineState::Unsupported(StepError::IncompleteSolutions),
+                wrong(9),
+                LineState::Recovered,
+            ]
+        );
+        // The same holds inside a bounded trigonometric exercise.
+        use crate::math::{AngleUnit, TrigEvidence};
+        let lines = check(&[
+            "sin(x) = 1/2 for 0 <= x <= 2pi",
+            "x = pi/6",
+            "x = pi/2",
+            "x = pi/6 or x = 5pi/6",
+        ])
+        .lines;
+        assert_eq!(lines[0], LineState::Premise);
+        assert_eq!(
+            lines[1],
+            LineState::Unsupported(StepError::IncompleteSolutions)
+        );
+        let LineState::Wrong { counterexample } = &lines[2] else {
+            panic!("a false angle after a partial set must be red on its own: {lines:?}");
+        };
+        let Some(TrigEvidence::Solutions { missing: None, extra: Some(at) }) =
+            counterexample.trig_evidence()
+        else {
+            panic!("the false angle must be named: {lines:?}");
+        };
+        assert_eq!(at.turns(), Rational::new(1, 2).unwrap());
+        assert_eq!(at.unit(), AngleUnit::Radians);
+        assert_eq!(lines[3], LineState::Recovered);
     }
 
     #[test]

@@ -164,7 +164,7 @@ fn cases() -> Vec<Case> {
             "x = 2 or x = 3",
             Green,
         ),
-        two("Quadratic equations", "x^2 - 5x + 6 = 0", "x = 2", Red),
+        two("Quadratic equations", "x^2 - 5x + 6 = 0", "x = 2", Grey),
         two(
             "Quadratic equations",
             "x^2 - 2 = 0",
@@ -446,7 +446,7 @@ fn cases() -> Vec<Case> {
             "Trigonometry",
             "sin(x) = 1/2 for 0 <= x <= 2pi",
             "x = pi/6",
-            Red,
+            Grey,
         ),
         two(
             "Trigonometry",
@@ -480,7 +480,7 @@ fn cases() -> Vec<Case> {
             "Right triangles and Pythagoras",
             "x^2 + 3^2 = 5^2",
             "x = 4",
-            Red,
+            Grey,
         ),
         two(
             "Right triangles and Pythagoras",

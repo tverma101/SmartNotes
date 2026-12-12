@@ -707,6 +707,23 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_solution_set_is_grey_in_a_typed_box() {
+        // One true root writes nothing false: grey as incomplete, never
+        // red and never green. Completing the set on the next line
+        // follows from the proven premise.
+        let states = checks("x^2-5x+6=0\nx=2\nx=2 or x=3");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(
+            states[1],
+            Some(LineState::Unsupported(crate::math::StepError::IncompleteSolutions))
+        );
+        assert_eq!(states[2], Some(LineState::Proven));
+        // A false solution in the set is red in the typed box too.
+        let states = checks("x^2-5x+6=0\nx=2 or x=9");
+        assert!(matches!(states[1], Some(LineState::Wrong { .. })));
+    }
+
+    #[test]
     fn typed_inequalities_join_the_checked_chain() {
         let states = checks("2x+3<7\n2x<4\nx<2\nx<3");
         assert_eq!(states[0], Some(LineState::Premise));

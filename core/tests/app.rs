@@ -580,7 +580,7 @@ fn typed_radical_and_exponential_lines_are_checked() {
     assert_eq!(states[0], Some(LineState::Premise));
     assert_eq!(states[1], Some(LineState::Proven));
     assert_eq!(states[2], Some(LineState::Proven));
-    assert_eq!(states[3], Some(LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(3)) }));
+    assert_eq!(states[3], Some(LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(4)) }));
 }
 
 #[test]
@@ -618,14 +618,14 @@ fn typed_isolation_fraction_and_relation_lines_are_checked() {
     let states = smartnotes::words::checks(&text);
     assert_eq!(states[0], Some(LineState::Premise));
     assert_eq!(states[1], Some(LineState::Proven));
-    assert_eq!(states[2], Some(LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(1)) }));
+    assert_eq!(states[2], Some(LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(2)) }));
     assert_eq!(
         smartnotes::words::checks("2^x+1=9\nx=3\nx=4")[1],
         Some(LineState::Proven)
     );
     assert_eq!(
         smartnotes::words::checks("2^x+1=9\nx=3\nx=4")[2],
-        Some(LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(3)) })
+        Some(LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(4)) })
     );
     assert_eq!(
         smartnotes::words::checks("log_2(x+3)+log_2(x-1)=5\nx=5")[1],
@@ -1139,20 +1139,15 @@ fn typed_bounded_trig_solution_sets_are_checked_exactly() {
         Some(LineState::Premise),
         "the tangent equation starts its own chain: {states:?}"
     );
-    let Some(LineState::Wrong { counterexample }) = &states[4] else {
-        panic!("a missing tangent period must be red: {states:?}");
-    };
-    let Some(TrigEvidence::Solutions {
-        missing: Some(at), ..
-    }) = counterexample.trig_evidence()
-    else {
-        panic!("the tangent evidence names the missing angle: {counterexample:?}");
-    };
-    assert_eq!(at.turns(), Rational::new(5, 4).unwrap());
+    assert_eq!(
+        states[4],
+        Some(LineState::Unsupported(smartnotes::math::StepError::IncompleteSolutions)),
+        "a missing tangent period is grey as incomplete: {states:?}"
+    );
     assert_eq!(
         states[5],
-        Some(LineState::Recovered),
-        "the corrected tangent family recovers: {states:?}"
+        Some(LineState::Proven),
+        "the corrected tangent family follows: {states:?}"
     );
     assert_eq!(states[6], None, "prose breaks the chain: {states:?}");
     assert_eq!(
@@ -1160,20 +1155,15 @@ fn typed_bounded_trig_solution_sets_are_checked_exactly() {
         Some(LineState::Premise),
         "the cosine equation starts its own chain: {states:?}"
     );
-    let Some(LineState::Wrong { counterexample }) = &states[8] else {
-        panic!("a missing cosine quadrant must be red: {states:?}");
-    };
-    let Some(TrigEvidence::Solutions {
-        missing: Some(at), ..
-    }) = counterexample.trig_evidence()
-    else {
-        panic!("the cosine evidence names the missing angle: {counterexample:?}");
-    };
-    assert_eq!(at.turns(), Rational::new(5, 3).unwrap());
+    assert_eq!(
+        states[8],
+        Some(LineState::Unsupported(smartnotes::math::StepError::IncompleteSolutions)),
+        "a missing cosine quadrant is grey as incomplete: {states:?}"
+    );
     assert_eq!(
         states[9],
-        Some(LineState::Recovered),
-        "the corrected cosine family recovers: {states:?}"
+        Some(LineState::Proven),
+        "the corrected cosine family follows: {states:?}"
     );
 }
 
@@ -1201,20 +1191,15 @@ fn a_grey_trig_line_before_a_bounded_equation_does_not_hide_its_solution_set() {
         Some(LineState::Premise),
         "the bounded equation is its own premise despite the grey line: {states:?}"
     );
-    let Some(LineState::Wrong { counterexample }) = &states[2] else {
-        panic!("a missing quadrant must be red: {states:?}");
-    };
-    let Some(TrigEvidence::Solutions {
-        missing: Some(at), ..
-    }) = counterexample.trig_evidence()
-    else {
-        panic!("the evidence names the missing angle: {counterexample:?}");
-    };
-    assert_eq!(at.turns(), Rational::new(5, 6).unwrap());
+    assert_eq!(
+        states[2],
+        Some(LineState::Unsupported(smartnotes::math::StepError::IncompleteSolutions)),
+        "a missing quadrant is grey as incomplete: {states:?}"
+    );
     assert_eq!(
         states[3],
-        Some(LineState::Recovered),
-        "the complete set recovers inside its own exercise: {states:?}"
+        Some(LineState::Proven),
+        "the complete set follows inside its own exercise: {states:?}"
     );
 }
 
@@ -1922,16 +1907,17 @@ fn typed_quadratic_roots_and_bounds_are_checked_exactly() {
         "the equation is context: {roots:?}"
     );
     assert_eq!(roots[1], Some(LineState::Proven));
-    // A rounded decimal is not the exact root, so the mark names the root.
+    // A rounded decimal is not the exact root, so the mark names that
+    // exact false value.
     let Some(LineState::Wrong { counterexample }) = &roots[2] else {
         panic!("a rounded root must be red: {roots:?}");
     };
-    let Some(smartnotes::math::AlgebraicEvidence::Point { at, missing: true }) =
+    let Some(smartnotes::math::AlgebraicEvidence::Point { at, missing: false }) =
         counterexample.algebraic()
     else {
-        panic!("the missing exact root must be named: {roots:?}");
+        panic!("the false exact value must be named: {roots:?}");
     };
-    assert_eq!(at.text(), "-√2");
+    assert_eq!(at.text(), "707/500");
     let bounds = smartnotes::words::checks(&boxes[1]);
     assert_eq!(
         bounds[0],
@@ -1950,11 +1936,12 @@ fn typed_quadratic_roots_and_bounds_are_checked_exactly() {
         panic!("the exact endpoint must be named: {bounds:?}");
     };
     assert_eq!(at.text(), "-√2");
-    // The hint names the exact root in a form the writer can type back.
+    // The hint names the exact false value in a form the writer can
+    // type back.
     d.app.tap(Hit::Word(0, 2));
     let hint = d.app.shown_hint().unwrap_or_default().to_string();
     assert!(
-        hint.contains("x = -sqrt(2) also solves the line above"),
+        hint.contains("x = 707/500 does not solve the line above"),
         "{hint}"
     );
     // Closing the card leaves the app idle.
@@ -4915,7 +4902,7 @@ fn spreading_on_a_wrong_step_opens_its_tip_and_sends_nothing() {
     assert!(d.app.place(Hit::LiveStep(0, 2)).is_some(), "the step is tappable");
     let (cam, ink) = (d.app.scene.camera, d.ink());
     spread_on_step(&mut d, 2);
-    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"), "the local tip opened");
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "the local tip opened");
     assert_eq!(d.app.scene.camera.zoom, cam.zoom, "a claimed spread does not zoom");
     assert_eq!((d.app.scene.camera.x, d.app.scene.camera.y), (cam.x, cam.y), "and does not pan");
     assert_eq!(d.ink(), ink, "and writes no ink");
@@ -4940,7 +4927,7 @@ fn spreading_twice_reaches_consent_and_pinching_backs_out_one_level_at_a_time() 
     let (host, preview) = d.app.explain_consent().expect("second spread reveals consent");
     assert!(host.contains("explainer.example.com"), "consent names the destination: {host}");
     assert!(preview.contains("x=5"), "consent shows the exact step: {preview}");
-    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"), "local words stay above consent");
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "local words stay above consent");
     assert_eq!(d.app.scene.camera.zoom, cam.zoom, "revealing consent does not zoom");
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
     no_request(&mut d, &sink);
@@ -4954,7 +4941,7 @@ fn spreading_twice_reaches_consent_and_pinching_backs_out_one_level_at_a_time() 
     // One pinch-in hides only the consent layer, back to the local tip.
     pinch_on_step(&mut d, 2);
     assert!(d.app.explain_consent().is_none(), "pinching in hid consent");
-    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"), "the local tip remains");
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "the local tip remains");
     no_request(&mut d, &sink);
     // A second pinch-in closes the tip itself.
     pinch_on_step(&mut d, 2);
@@ -6763,7 +6750,7 @@ fn a_strong_wrong_read_is_red_and_its_tip_shows_what_was_read() {
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
     spread_on_step(&mut d, 2);
     let tip = d.app.shown_live_tip().expect("the red tip opens");
-    assert!(tip.contains("x = 4"), "the exact witness is shown: {tip}");
+    assert!(tip.contains("x = 5"), "the exact witness is shown: {tip}");
     assert!(tip.contains("Read as x=5"), "the reading behind the red is shown: {tip}");
     d.wait(1.0);
     assert_eq!(d.app.wake(), None, "settled idle");
@@ -6950,7 +6937,7 @@ fn a_wrong_live_step_explains_its_exact_witness() {
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
     assert!(d.app.place(Hit::LiveStep(0, 2)).is_some(), "the live row is tappable");
     tap_live_line(&mut d, 0, 2);
-    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"), "the exact witness is shown");
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "the exact witness is shown");
     assert!(d.app.shown_live_tip().unwrap().contains("Check this number."), "the proven repair is offered");
     assert_eq!(d.app.live_tip_answer(), Some("x=4"));
     assert_eq!(d.ink(), ink, "feedback never changes ink");
@@ -7743,7 +7730,7 @@ fn a_declared_latex_exponent_is_checked_as_written_meaning() {
     assert_eq!(outcome.states[1], LineState::Proven);
     assert!(matches!(
         &outcome.states[2],
-        LineState::Wrong { counterexample } if counterexample.values() == [('x', Rational::from_int(2))]
+        LineState::Wrong { counterexample } if counterexample.values() == [('x', Rational::from_int(3))]
     ));
 
     // The same words under the exact format are not translated, so the
@@ -8892,7 +8879,7 @@ fn an_online_explanation_needs_consent_and_never_moves_the_verdict() {
     let note_name = d.app.note().unwrap().name.clone();
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
     assert_eq!(d.app.question_check(0), CheckState::Wrong);
-    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"));
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"));
 
     // Consent shows the destination and the exact payload; nothing is sent.
     d.app.tap(Hit::ExplainOnline);
@@ -8920,7 +8907,7 @@ fn an_online_explanation_needs_consent_and_never_moves_the_verdict() {
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
     assert_eq!(d.app.question_check(0), CheckState::Wrong);
     assert!(!d.app.note().unwrap().completed(0));
-    assert!(d.app.shown_live_tip().unwrap().contains("x = 4"));
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"));
 
     // What reached the mock: the key as bearer, only the checked step.
     let sent = seen.lock().unwrap();
@@ -8930,7 +8917,7 @@ fn an_online_explanation_needs_consent_and_never_moves_the_verdict() {
     let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(payload["model"], "demo-model");
     let user = payload["messages"][1]["content"].as_str().unwrap();
-    assert!(user.contains("2x=8") && user.contains("x=5") && user.contains("x = 4"), "{user}");
+    assert!(user.contains("2x=8") && user.contains("x=5") && user.contains("x = 5"), "{user}");
     assert!(!body.contains(&note_name), "note name must never be sent");
     assert!(body.len() < 8192, "request stays bounded");
     drop(sent);
@@ -9029,7 +9016,7 @@ fn explainer_failures_are_short_and_leave_local_feedback_alone() {
         assert_eq!(d.app.shown_explanation(), None);
         let shown = d.app.shown_explanation_error().expect("short failure");
         assert!(shown.contains(message), "{shown}");
-        assert!(d.app.shown_live_tip().unwrap().contains("x = 4"), "local hint untouched");
+        assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "local hint untouched");
         assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
         assert_eq!(d.app.question_check(0), CheckState::Wrong);
         d.wait(2.0);
@@ -11006,12 +10993,12 @@ fn a_wrong_line_after_a_printed_premise_is_red_with_a_witness() {
     premise_draw(&mut d, q, 110.0);
     premise_read(&mut d, q, &["x = 3"]);
     let states = d.app.note().unwrap().line_states[&q].clone();
-    // The witness is the premise's own solution, x=2, where the wrong
-    // line's claim x=3 cannot follow from 2x=4.
+    // The witness is the false value as written, x=3, which does not
+    // solve the premise 2x=4.
     assert_eq!(
         states,
         [LineState::Wrong {
-            counterexample: Counterexample::x(Rational::from_int(2))
+            counterexample: Counterexample::x(Rational::from_int(3))
         }]
     );
     std::fs::remove_dir_all(dir).unwrap();
