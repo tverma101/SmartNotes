@@ -10436,7 +10436,6 @@ fn a_partial_scaffold_marks_wrong_chunks_sums_and_final_remainders() {
 #[test]
 fn a_scaffold_cell_read_two_ways_stays_grey() {
     use smartnotes::math::{DivKind, StepError};
-    use smartnotes::reader::Fixture;
     let cells = bracket_cells();
     let n = division_note(DivKind::Bracket, &cells);
     let mut reader = division_fixture(&n, &cells);

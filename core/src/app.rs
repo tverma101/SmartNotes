@@ -2429,7 +2429,7 @@ impl App {
             Hit::Replay => self.replay(),
             Hit::DivKind(kind) => {
                 self.div_kind = kind;
-                return self.shelf_changed();
+                self.shelf_changed();
             }
             Hit::FindQuestions => {
                 let old = self.notes[i].keep();

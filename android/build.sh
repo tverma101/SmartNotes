@@ -5,6 +5,13 @@
 # packages libonnxruntime.so, and enables the onnx-reader feature.
 # SMARTNOTES_APP_ID=<id> builds under a different application id (for
 # testing beside an installed production app); the ordinary id is unchanged.
+# SMARTNOTES_READER_FIXTURE=1 builds the test-only deterministic reader
+# fixture (no model, no ONNX runtime) for lane verification of the Android
+# transport. It never ships in the ordinary APK.
+# SMARTNOTES_NO_INTERNET=1 strips the INTERNET permission from the built
+# manifest copy only (the source manifest is unchanged), so a lane build
+# cannot use the network at all. Off by default; the ordinary build keeps
+# the permission its explainer needs.
 set -eu
 cd "$(dirname "$0")"
 SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
@@ -49,6 +56,13 @@ if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then
     mv "$OUT/apk/lib/arm64-v8a/libonnxruntime.so.tmp" "$OUT/apk/lib/arm64-v8a/libonnxruntime.so"
     FEATURES="--features onnx-reader"
 fi
+if [ "${SMARTNOTES_READER_FIXTURE:-}" = "1" ]; then
+    if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then
+        echo "SMARTNOTES_READER_FIXTURE and SMARTNOTES_ONNX_READER cannot both be 1" >&2
+        exit 1
+    fi
+    FEATURES="--features reader-fixture"
+fi
 
 # shellcheck disable=SC2086
 cargo build --release --locked --target aarch64-linux-android -p smartnotes-android $FEATURES
@@ -74,6 +88,18 @@ if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then
         cp AndroidManifest.xml "$MANIFEST"
     fi
     sed -e "s/android:extractNativeLibs=\"false\"/android:extractNativeLibs=\"true\"/" \
+        "$MANIFEST" > "$MANIFEST.tmp"
+    mv "$MANIFEST.tmp" "$MANIFEST"
+fi
+if [ "${SMARTNOTES_NO_INTERNET:-}" = "1" ]; then
+    # Offline lane builds only: drop the permission from the manifest copy
+    # aapt2 links, never from the source manifest. Without the permission
+    # Android gives the app no network access at all.
+    if [ "$MANIFEST" = AndroidManifest.xml ]; then
+        MANIFEST="$OUT/AndroidManifest.xml"
+        cp AndroidManifest.xml "$MANIFEST"
+    fi
+    sed -e "/android.permission.INTERNET/d" \
         "$MANIFEST" > "$MANIFEST.tmp"
     mv "$MANIFEST.tmp" "$MANIFEST"
 fi

@@ -754,6 +754,7 @@ mod tests {
             script: None,
             completed: false,
             formatted: false,
+            division: None,
         });
         for (row, text) in ["2x+6=14", "2x=8", "x=4", "x=5"].iter().enumerate() {
             let y = 100.0 + row as f32 * 70.0;
