@@ -991,11 +991,9 @@ pub struct App {
     /// move that changes the view rebuilds them from the tessellation
     /// cache instead of trusting a bounding box of past views.
     pub(crate) ink_view: Option<(Id, Rect)>,
-    /// Scratch per-question ink extents for one `draw_note` pass.
-    pub(crate) q_extent: Vec<Option<Rect>>,
     /// Each question's ink, grouped into rows once per note revision. An
     /// edit bumps the revision, so a stale row can never be drawn.
-    pub(crate) rows: Vec<Option<crate::model::Rows>>,
+    pub(crate) rows: Vec<crate::model::Rows>,
     /// The note and revision `rows` was built for.
     pub(crate) rows_key: Option<(Id, u32)>,
     /// Each note's name, lowered, kept per revision. `Sort::Name` orders
@@ -1312,7 +1310,6 @@ impl App {
             ink_cache: HashMap::new(),
             ink_cache_bytes: 0,
             ink_view: None,
-            q_extent: Vec::new(),
             rows: Vec::new(),
             rows_key: None,
             names: Default::default(),
@@ -5709,10 +5706,8 @@ impl App {
 
     /// Question `q`'s cached rows, when they are the ones for this note now.
     pub(crate) fn rows_now(&self, id: usize, q: usize) -> Option<&crate::model::Rows> {
-        if self.rows_key != Some((self.notes[id].id, self.notes[id].rev)) {
-            return None;
-        }
-        self.rows.get(q)?.as_ref()
+        let fresh = self.rows_key == Some((self.notes[id].id, self.notes[id].rev));
+        if fresh { self.rows.get(q) } else { None }
     }
 
     /// What is known about one written line, including whether checking is

@@ -395,6 +395,8 @@ pub struct Line {
 pub struct Rows {
     /// Item index of each writing stroke of the question, in item order.
     pub ids: Vec<usize>,
+    /// The box round `ids`, if the question has any ink.
+    pub bounds: Option<crate::draw::Rect>,
     /// The rows those strokes make, top to bottom.
     pub groups: Vec<crate::lines::Group>,
     /// Whether `groups` has been built for `ids`.
@@ -412,6 +414,7 @@ impl Rows {
     /// read, so a caller can fill `ids` in its own walk over the page.
     pub fn group(&mut self, items: &[Item]) {
         let refs: Vec<&Item> = self.ids.iter().map(|&k| &items[k]).collect();
+        self.bounds = refs.iter().map(|s| s.bounds).reduce(|a, b| a.union(&b));
         self.groups = crate::lines::group(&refs);
         self.grouped = true;
     }
@@ -548,14 +551,13 @@ impl Note {
         self.alive().find(|&q| self.questions[q].frame.has(x, y))
     }
     pub fn in_question(&self, q: usize) -> impl Iterator<Item = &Item> {
-        self.writing(q).map(|k| &self.items[k])
+        self.writing().filter(move |&(g, _)| g == q).map(|(_, k)| &self.items[k])
     }
 
-    /// Item indices of question `q`'s live handwriting, in item order.
-    /// The rows, the extent walk and the reader all read this one list.
-    fn writing(&self, q: usize) -> impl Iterator<Item = usize> + '_ {
-        let q = Some(q);
-        self.items.iter().enumerate().filter(move |(_, s)| s.question == q && s.alive && s.is_writing()).map(|(k, _)| k)
+    /// Every live writing stroke of every question, with the question it
+    /// answers, in item order. This is the one copy of the rule.
+    fn writing(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.items.iter().enumerate().filter(|(_, s)| s.alive && s.is_writing()).filter_map(|(k, s)| Some((s.question?, k)))
     }
 
     /// Rows of handwriting, top to bottom. A fraction stays one row.
@@ -567,9 +569,21 @@ impl Note {
     /// `lines`, so a caller that draws the same page again can keep it and
     /// stamp the verdicts on a copy instead.
     pub fn rows(&self, q: usize) -> Rows {
-        let mut rows = Rows { ids: self.writing(q).collect(), ..Default::default() };
+        let mut rows = Rows { ids: self.writing().filter(|&(g, _)| g == q).map(|(_, k)| k).collect(), ..Default::default() };
         rows.group(&self.items);
         rows
+    }
+
+    /// Every question's rows, filled in one pass over the ink.
+    pub fn all_rows(&self) -> Vec<Rows> {
+        let mut all: Vec<Rows> = self.questions.iter().map(|_| Rows::default()).collect();
+        for (q, k) in self.writing().filter(|&(q, _)| q < self.questions.len()) {
+            all[q].ids.push(k);
+        }
+        for rows in &mut all {
+            rows.group(&self.items);
+        }
+        all
     }
 
     /// The rows of question `q`, stamped with what is known about them.
@@ -1536,6 +1550,30 @@ mod tests {
         assert_eq!(n.rows(1).ids, [1]);
         assert_eq!(n.in_question(0).map(|s| s.bounds.x).collect::<Vec<_>>(), [10.0, 30.0], "the reader sees the same strokes");
         assert_eq!(n.in_question(1).count(), 1);
+    }
+
+    #[test]
+    fn a_notes_rows_all_come_from_one_pass() {
+        let mut n = Note::blank(1, "sheet", crate::theme::INK);
+        n.questions = (0..3).map(|k| Question { frame: crate::draw::rect(0.0, k as f32 * 400.0, 500.0, 300.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None }).collect();
+        let ink = |x: f32, y: f32| Item::ink(vec![Point { x, y, r: 2.0 }, Point { x: x + 1.0, y: y + 2.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
+        // Strokes of three questions, interleaved, with one dead stroke and
+        // one that answers no question.
+        for (k, q) in [(0, 2), (1, 0), (2, 1), (3, 0), (4, 2), (5, 2)] {
+            let mut it = ink(10.0 * k as f32, 100.0 + 20.0 * k as f32);
+            it.question = Some(q);
+            it.alive = k != 3;
+            n.items.push(it);
+        }
+        n.items.push(ink(99.0, 99.0)); // answers no question
+        let all = n.all_rows();
+        assert_eq!(all.len(), 3, "one entry per question");
+        for (q, rows) in all.iter().enumerate() {
+            let one = n.rows(q);
+            let want = one.ids.iter().map(|&k| n.items[k].bounds).reduce(|a, b| a.union(&b));
+            assert_eq!(rows.ids, one.ids, "the one pass names the same strokes as the single question");
+            assert_eq!(rows.bounds, want, "the one pass keeps the box round that question's ink");
+        }
     }
 
     #[test]
