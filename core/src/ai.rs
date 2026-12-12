@@ -57,6 +57,7 @@ impl App {
             line("Room to work", "Blank working space under each question", End::Switch(Set::Room)),
         ]);
         self.group(c, "Typing", vec![line("Work out sums", "Type 12 × 4 = in a text box", End::Switch(Set::Sums))]);
+        self.group(c, "Progress", vec![line("Keep a progress history", "Checked lines are counted on this tablet only", End::Switch(Set::Progress))]);
         self.draw_questions(c);
         if self.can.reader_download {
             self.draw_reader_download(c);

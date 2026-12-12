@@ -34,7 +34,7 @@ final class Files {
     private static final int MOST_PAGES = 1000;
 
     /** What a backup holds: the library, the notes, their pictures and their recordings. */
-    private static final Pattern KEPT = Pattern.compile("library\\.json|note-\\d+\\.bin|asset-\\d+\\.png|clip-\\d+\\.m4a");
+    private static final Pattern KEPT = Pattern.compile("library\\.json|note-\\d+\\.bin|asset-\\d+\\.png|clip-\\d+\\.m4a|progress\\.json");
 
     static void picture(Context c, Uri from, long id) {
         picture(c, ImageDecoder.createSource(c.getContentResolver(), from), id);

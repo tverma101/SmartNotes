@@ -11667,3 +11667,172 @@ fn a_renamed_note_moves_in_the_name_order() {
     d.app.notes[2].rev += 1;
     assert_eq!(d.app.shown(), [2, 0, 1], "the kept name follows the note");
 }
+
+// ---- progress history ----
+
+#[test]
+fn handwritten_checked_lines_are_recorded_once() {
+    use smartnotes::concepts::Concept;
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let reads = vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")];
+    let mut reader = Fixture::for_lines(&n, 0, &reads);
+    assert!(d.app.read_due(&mut reader));
+    // The premise is not evidence; the proved step and the wrong step are.
+    assert_eq!(d.app.progress.events.len(), 2);
+    let (right, wrong) = (&d.app.progress.events[0], &d.app.progress.events[1]);
+    assert!(right.right && right.first_try && !right.help);
+    assert!(!wrong.right && !wrong.first_try);
+    assert_eq!(right.topic, Concept::LinearEquations);
+    assert_eq!(wrong.topic, Concept::LinearEquations);
+    // Reopening the note reads the same ink again and adds nothing.
+    let idx = d.app.notes.len() - 1;
+    d.app.go_home();
+    d.app.open(idx);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &reads);
+    let _ = d.app.read_due(&mut reader);
+    assert_eq!(d.app.progress.events.len(), 2, "a re-read of the same lines is not new evidence");
+    // Undo and redo bring the same ink back; reading it again adds nothing.
+    d.app.undo();
+    d.app.redo();
+    d.wait(0.5);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &reads);
+    let _ = d.app.read_due(&mut reader);
+    assert_eq!(d.app.progress.events.len(), 2, "undo and redo are not new work");
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "a settled app draws nothing");
+}
+
+#[test]
+fn typed_lines_record_when_the_box_closes_not_at_keystrokes() {
+    use smartnotes::concepts::Concept;
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    for c in "2x+6=14\n2x=8\nx=5".chars() {
+        d.app.key(c);
+        assert!(d.app.progress.events.is_empty(), "an open text box records nothing");
+    }
+    d.app.tap(Hit::Tool(Tool::Pen));
+    assert_eq!(d.app.progress.events.len(), 2);
+    assert!(d.app.progress.events[0].right);
+    assert!(!d.app.progress.events[1].right);
+    assert_eq!(d.app.progress.events[0].topic, Concept::LinearEquations);
+    // Fixing the wrong line in the same box: right, but not first try.
+    d.app.tap(Hit::Word(0, 2));
+    d.app.tap(Hit::Word(0, 2));
+    assert!(d.app.is_typing());
+    d.app.key('\u{8}');
+    d.write("4");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    assert_eq!(d.app.progress.events.len(), 3);
+    let fixed = &d.app.progress.events[2];
+    assert!(fixed.right && !fixed.first_try, "right after a wrong try at the same step");
+    assert!(fixed.help, "the hint opened on that line before fixing it counts");
+}
+
+#[test]
+fn unsure_premise_and_demo_lines_leave_no_history() {
+    let mut d = Desk::demo();
+    d.wait(2.0);
+    assert!(d.app.progress.events.is_empty(), "the scripted demo is not the writer's work");
+    drop(d);
+    let mut t = Desk::new();
+    t.app.tool = Tool::Words;
+    t.tap(300.0, 240.0);
+    t.write("helo world\n2x+6=14");
+    t.app.tap(Hit::Tool(Tool::Pen));
+    assert!(t.app.progress.events.is_empty(), "prose and a premise are not evidence");
+}
+
+#[test]
+fn turning_progress_off_records_nothing_and_keeps_what_is_there() {
+    use smartnotes::settings::Set;
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2x+6=14\n2x=9");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    assert_eq!(d.app.progress.events.len(), 1);
+    assert!(!d.app.progress.events[0].right);
+    d.app.tap(Hit::Set(Set::Progress));
+    assert!(!d.app.shelf.prefs.progress);
+    d.app.tap(Hit::Word(0, 1));
+    d.app.tap(Hit::Word(0, 1));
+    assert!(d.app.is_typing());
+    d.app.key('\u{8}');
+    d.write("8");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    assert_eq!(d.app.progress.events.len(), 1, "off means nothing is recorded");
+    d.app.tap(Hit::Set(Set::Progress));
+    assert!(d.app.shelf.prefs.progress);
+    assert_eq!(d.app.progress.events.len(), 1, "the history stays until it is cleared");
+}
+
+#[test]
+fn a_progress_file_that_wont_open_is_set_aside() {
+    let dir = folder("progress-corrupt");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("progress.json"), b"not json").unwrap();
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(app.progress.events.is_empty());
+    assert!(dir.join("progress.unreadable").exists(), "the unreadable file is kept, not overwritten");
+    assert!(!dir.join("progress.json").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restoring_a_backup_merges_progress_without_duplicates() {
+    use smartnotes::concepts::Concept;
+    use smartnotes::progress::Event;
+    let ev = |key: u64| Event { time: 1000 + key, topic: Concept::Limits, right: true, first_try: true, help: false, key, step: key };
+    let dir = folder("progress-restore");
+    let backup = folder("progress-backup");
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    let mut h = smartnotes::progress::History { events: vec![ev(1)] };
+    smartnotes::progress::save(&dir, &mut h).unwrap();
+    let bk = App::load(1200.0, 750.0, 2.0, &backup);
+    let mut h2 = smartnotes::progress::History { events: vec![ev(1), ev(2)] };
+    smartnotes::progress::save(&backup, &mut h2).unwrap();
+    let mut shelf = app.shelf.clone();
+    let notes = app.notes.clone();
+    smartnotes::store::restore(&dir, &backup, &mut shelf, &notes).unwrap();
+    let merged = smartnotes::progress::load(&dir);
+    assert_eq!(merged.events.len(), 2, "the backup's new event joins, the shared one stays single");
+    smartnotes::store::restore(&dir, &backup, &mut shelf, &notes).unwrap();
+    assert_eq!(smartnotes::progress::load(&dir).events.len(), 2, "restoring again adds nothing");
+    drop(app);
+    drop(bk);
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(backup).unwrap();
+}
+
+#[test]
+fn the_progress_screen_opens_topic_rows_clear_and_settles() {
+    use smartnotes::concepts::Concept;
+    let mut d = Desk::with(|a| a.go_home());
+    d.app.progress.events = vec![
+        smartnotes::progress::Event { time: 1000, topic: Concept::Limits, right: true, first_try: true, help: false, key: 11, step: 11 },
+        smartnotes::progress::Event { time: 2000, topic: Concept::Limits, right: false, first_try: false, help: false, key: 12, step: 12 },
+    ];
+    d.app.tap(Hit::Progress);
+    assert_eq!(d.app.screen, Screen::Progress);
+    d.wait(1.0);
+    d.app.frame(d.t);
+    // A topic row is tappable and lands in open_practice, which for now
+    // changes nothing visible.
+    d.app.tap(Hit::PracticeTopic(Concept::Limits));
+    assert_eq!(d.app.screen, Screen::Progress);
+    // Clearing asks first, then clears only the history.
+    d.app.tap(Hit::Sure(Sure::ClearProgress));
+    d.app.frame(d.t);
+    assert_eq!(d.app.progress.events.len(), 2, "nothing is cleared before the confirm");
+    d.app.tap(Hit::ClearProgress);
+    assert!(d.app.progress.events.is_empty());
+    d.wait(3.0);
+    assert_eq!(d.app.wake(), None, "a settled Progress screen draws nothing");
+}

@@ -510,6 +510,24 @@ fn formatted_note() -> smartnotes::model::Note {
     n
 }
 
+fn seed_progress(a: &mut App) {
+    use smartnotes::concepts::Concept;
+    use smartnotes::progress::Event;
+    let now = smartnotes::store::now();
+    let mut key = 0u64;
+    let mut events = Vec::new();
+    let mut add = |topic: Concept, days_ago: u64, right: bool, first: bool, help: bool| {
+        key += 1;
+        events.push(Event { time: now - days_ago * 86400, topic, right, first_try: first, help, key, step: key });
+    };
+    for _ in 0..4 { add(Concept::Derivatives, 2, false, false, false); }
+    add(Concept::Derivatives, 40, true, true, false);
+    for _ in 0..3 { add(Concept::Limits, 1, true, true, true); }
+    for _ in 0..5 { add(Concept::LinearEquations, 3, true, false, false); }
+    add(Concept::Units, 0, true, true, false);
+    a.progress.events = events;
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let out = args.next().unwrap_or_else(|| "target/snapshots".into());
@@ -1138,6 +1156,18 @@ fn main() {
         ("ai", 2.0, |a| {
             a.can = ALL;
             a.tap(Hit::Settings(Topic::Ai));
+        }),
+        ("progress", 2.0, |a| {
+            seed_progress(a);
+            a.tap(smartnotes::app::Hit::Progress);
+        }),
+        ("progress-empty", 2.0, |a| a.tap(smartnotes::app::Hit::Progress)),
+        ("progress-dark", 2.0, |a| {
+            a.can = ALL;
+            a.tap(Hit::Settings(Topic::Look));
+            a.tap(Hit::Set(Set::Theme(Theme::Dark)));
+            seed_progress(a);
+            a.tap(smartnotes::app::Hit::Progress);
         }),
         ("look", 2.0, |a| {
             a.can = ALL;
