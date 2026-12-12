@@ -5135,6 +5135,9 @@ impl App {
                     crate::math::AlgebraicEvidence::Values { left, right } => {
                         format!("{} is not {}", left.written(), right.written())
                     }
+                    crate::math::AlgebraicEvidence::ConstantValues { left, right } => {
+                        format!("{left} is not {right}")
+                    }
                     crate::math::AlgebraicEvidence::Point {
                         at,
                         missing: true,
@@ -5326,6 +5329,7 @@ impl App {
                     crate::math::StepError::UnsupportedApplication => "Grey: this application needs a polynomial or rational function with exact rational critical points and interval endpoints.",
                     crate::math::StepError::NoRationalBoundary => "Grey: a boundary is not rational, so no exact interval can be written.",
                     crate::math::StepError::UnsupportedRadical => "Grey: this radical claim is outside the checker's exact roots.",
+                    crate::math::StepError::UnsupportedConstant => "Grey: this constant claim is outside the checker's exact pi, logarithm and fractional-power slice.",
                     crate::math::StepError::DivisionForm => "Grey: write a division claim as `quotient of P by D is Q remainder R`, with any missing divisor zero written as `for x != r`.",
                     crate::math::StepError::IntegralForm => "Grey: write an antiderivative as `int f dx = F`, a definite integral as `int_0^1 f dx = value`, or an area as `area under f from a to b = value`.",
                     crate::math::StepError::UnsupportedIntegral => "Grey: this integral needs an exact primitive and rational bounds the checker can write.",

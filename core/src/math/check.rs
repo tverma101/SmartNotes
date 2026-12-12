@@ -424,6 +424,13 @@ fn check_relations(previous: &str, current: &str) -> Result<Step, StepError> {
     if let Some(step) = quadratic::check(previous, current) {
         return Ok(step);
     }
+    // An exact constant claim (a folded fractional power, constant
+    // logarithms, a polynomial in `pi`) is judged on its own exact values.
+    // Comparing its solution set with itself would call a wrong twin such
+    // as `log_10(100) = 3` right, so it never falls through to that lane.
+    if let Some(step) = constants::check(previous, current) {
+        return Ok(step);
+    }
     // A constant log or radical equation can reduce to all real solutions.
     // Comparing it to a variable equation would report a spurious lost root.
     if (previous.contains('x') && constant_special_equality(current))

@@ -281,9 +281,10 @@ impl Parser {
 
     /// An integer exponent stays polynomial; a written one with a variable
     /// becomes `Exp`. A parenthesized constant exponent with denominator two
-    /// desugars through the principal square root; every other constant
-    /// non-integer exponent keeps being refused, as it was before radicals
-    /// and logarithms were added.
+    /// desugars through the principal square root. A constant base with a
+    /// constant fractional exponent whose exact value is rational, as in
+    /// `8^(1/3)`, folds to that rational; an irrational constant power keeps
+    /// being refused, as it was before radicals and logarithms were added.
     pub(super) fn written_power(&mut self, base: Expr) -> Result<Expr, ParseError> {
         self.space();
         let start = self.at;
@@ -304,7 +305,13 @@ impl Parser {
                     Some(value) if value.denom() == 1 || value.denom() == 2 => {
                         half_power(base, value)
                     }
-                    Some(_) => Err(ParseError::NonIntegerPower),
+                    Some(value) => match base
+                        .constant()
+                        .and_then(|known| rational_power(known, value))
+                    {
+                        Some(exact) => Ok(Expr::Number(exact)),
+                        None => Err(ParseError::NonIntegerPower),
+                    },
                     None => Ok(Expr::Exp(Box::new(base), Box::new(exponent))),
                 }
             }

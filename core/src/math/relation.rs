@@ -149,3 +149,62 @@ pub fn is_radical_claim(input: &str) -> bool {
     }
     radical
 }
+
+/// Whether a side is built only from constants this checker reads exactly:
+/// numbers, `pi` and `e`, arithmetic, integer powers, roots, written powers
+/// and logarithms. A variable, a trigonometric form or a written angle
+/// keeps the line with its own lane.
+fn constant_shape(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(_) | Expr::Pi | Expr::E => true,
+        Expr::X => false,
+        Expr::Neg(a) | Expr::Sqrt(a) | Expr::Pow(a, _) => constant_shape(a),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+            constant_shape(a) && constant_shape(b)
+        }
+        Expr::Exp(a, b) => constant_shape(a) && constant_shape(b),
+        Expr::Log { base, arg } => constant_shape(base) && constant_shape(arg),
+        Expr::Sin(_)
+        | Expr::Cos(_)
+        | Expr::Tan(_)
+        | Expr::Sec(_)
+        | Expr::Csc(_)
+        | Expr::Cot(_)
+        | Expr::Asin(_)
+        | Expr::Acos(_)
+        | Expr::Atan(_)
+        | Expr::Angle(_, _) => false,
+    }
+}
+
+/// An exact constant claim: one relation between two constant sides, at
+/// least one of them special (a radical, a logarithm, `pi`, `e`, a written
+/// exponent). It names no variable, so it is a self-contained exercise
+/// judged on its own exact values, like a radical claim. A parenthesized
+/// fractional power that folds to a rational at parse time (`8^(1/3)`)
+/// counts through its written form, since the folded side alone would
+/// look like a plain number.
+pub fn is_constant_claim(input: &str) -> bool {
+    // Past the budget the line is grey anyway; do not parse it here.
+    if input.trim().len() > MAX_LINE_BYTES {
+        return false;
+    }
+    let ops = relation_ops(input);
+    if ops.len() != 1 {
+        return false;
+    }
+    let Ok(parts) = operands(input, &ops) else {
+        return false;
+    };
+    let mut special = false;
+    for part in &parts {
+        let Ok(expr) = parse(part) else {
+            return false;
+        };
+        if expr.names_x() || !constant_shape(&expr) {
+            return false;
+        }
+        special |= expr.has_special() || part.contains("^(");
+    }
+    special
+}
