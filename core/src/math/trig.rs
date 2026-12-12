@@ -1077,8 +1077,15 @@ pub fn trig_claim(input: &str) -> Result<TrigCheck, StepError> {
         }
     }
     if let Some((at, left, right)) = domain_witness {
-        return Ok(TrigCheck::Wrong {
-            evidence: TrigEvidence::Domain { at, left, right },
+        let evidence = TrigEvidence::Domain { at, left, right };
+        // Proven equal on the common domain, with an exact point where
+        // exactly one side is undefined: a domain-only rewrite, yellow and
+        // never red. A difference the loop never witnessed as differing
+        // values stays red on this same domain witness, exactly as before.
+        return Ok(if same {
+            TrigCheck::DomainOnly(Box::new(evidence))
+        } else {
+            TrigCheck::Wrong { evidence }
         });
     }
     if same {

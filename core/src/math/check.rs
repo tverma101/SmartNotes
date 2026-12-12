@@ -426,7 +426,11 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match trig_claim(current) {
-            Ok(TrigCheck::Right(_)) => Step::Right,
+            // A step has no yellow of its own: a domain-only identity is
+            // proven equal wherever both sides are defined, which is the
+            // step answer. The derivation checker judges trig lines on
+            // their own and keeps the yellow verdict and its witness.
+            Ok(TrigCheck::Right(_) | TrigCheck::DomainOnly(_)) => Step::Right,
             Ok(TrigCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::trig(evidence),
             },

@@ -69,6 +69,7 @@ impl App {
         let seen = qs.iter().position(|&(q, ..)| Some(q) == self.focus).or_else(|| (0..qs.len()).min_by(|&a, &b| near(qs[a].0).total_cmp(&near(qs[b].0))));
         let (reading, panel, menu, focus) = (self.reading, self.panel, self.menu, self.focus);
         let (mark_right, mark_wrong) = (self.mark(State::Right), self.mark(State::Wrong));
+        let mark_domain = self.mark(State::DomainOnly);
 
         // From the right: more, read, pages, questions, insert.
         let l = &mut self.scene.ui;
@@ -117,6 +118,7 @@ impl App {
             .map(|k| match check_state(note, qs[k].0, cached(qs[k].0), reader) {
                 CheckState::Proven => Some(mark_right),
                 CheckState::Wrong => Some(mark_wrong),
+                CheckState::DomainOnly => Some(mark_domain),
                 _ if answered[qs[k].0] => Some(IDLE),
                 _ => None,
             })
@@ -179,6 +181,7 @@ impl App {
         let c = match check {
             CheckState::Proven => self.mark(State::Right),
             CheckState::Wrong => self.mark(State::Wrong),
+            CheckState::DomainOnly => self.mark(State::DomainOnly),
             _ => IDLE,
         };
         let width = (if real { 766.0f32 } else { 480.0 }).min(self.w - 24.0);

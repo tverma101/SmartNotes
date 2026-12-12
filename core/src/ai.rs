@@ -15,6 +15,7 @@ impl App {
         match s {
             State::Unread => IDLE,
             State::Reading => COBALT,
+            State::DomainOnly => YELLOW,
             State::Right if self.shelf.prefs.safe => rgb(0x1769c9),
             State::Wrong if self.shelf.prefs.safe => rgb(0xd86a00),
             State::Right => OK,
@@ -47,6 +48,7 @@ impl App {
             "Marks",
             vec![
                 line("On a wrong line", "Tap the mark to see it", End::Pick(vec![a(false, "Give a hint"), a(true, "Show the answer")])),
+                line("Diamond mark", "True wherever both sides are defined", End::Word("yellow".into())),
                 line("Mark size", "", End::Pick(vec![b(0, "Thin"), b(1, "Medium"), b(2, "Thick")])),
                 line("Blue and orange marks", "Easier to tell apart than green and red", End::Switch(Set::Safe)),
                 line("Pop when solved", "A finished question stands out", End::Switch(Set::Party)),
@@ -255,7 +257,7 @@ impl App {
         // Solved ones need nothing more.
         let rank = |s: State| match s {
             State::Wrong => 0,
-            State::Reading => 1,
+            State::Reading | State::DomainOnly => 1,
             State::Unread => 2,
             State::Right => 3,
         };
@@ -269,6 +271,7 @@ impl App {
                 let sub = match s {
                     State::Wrong => "Has a mistake",
                     State::Reading => "Started",
+                    State::DomainOnly => "True where both sides are defined",
                     _ => "Not checked",
                 };
                 Line { dot: Some(self.mark(s)), ..line(&format!("{}, question {}", n.name, n.number(q)), sub, End::Go(Hit::GoQuestion(i, q))) }

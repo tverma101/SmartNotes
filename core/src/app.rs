@@ -201,10 +201,11 @@ pub enum ReaderDownload {
 }
 
 /// A proven hint on one typed paragraph: a repair computed from the last
-/// proven line, or the exact evidence of a self-contained wrong claim.
-/// Exactly one of `previous` and `evidence` is set, and either one pins
-/// the card to the derivation it was computed from, so an edit or undo
-/// that changes either closes the card instead of leaving it stale.
+/// proven line, the exact evidence of a self-contained wrong claim, or the
+/// exact domain witness of a yellow domain-only identity. Exactly one of
+/// `previous`, `evidence` and `domain` is set, and the set one pins the
+/// card to the derivation it was computed from, so an edit or undo that
+/// changes it closes the card instead of leaving it stale.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WordHint {
     pub item: usize,
@@ -214,6 +215,7 @@ pub(crate) struct WordHint {
     pub answer: Option<String>,
     pub previous: Option<String>,
     pub evidence: Option<Counterexample>,
+    pub domain: Option<Box<TrigEvidence>>,
 }
 
 /// The contents of a typed card before its place on the page is known.
@@ -224,6 +226,7 @@ struct WordCard {
     source: String,
     previous: Option<String>,
     evidence: Option<Counterexample>,
+    domain: Option<Box<TrigEvidence>>,
 }
 
 /// A file import the shell is fetching. It is bound to its destination and
@@ -329,6 +332,8 @@ pub enum LiveMark {
     Check,
     Cross,
     Link,
+    /// True wherever both sides are defined; the written domains differ.
+    Diamond,
     /// Waiting for a reader that is available.
     Pending,
     /// No reader is available on this device.
@@ -346,6 +351,9 @@ pub enum CheckState {
     Context,
     Proven,
     Wrong,
+    /// A line is true wherever both sides are defined, but the written
+    /// domains differ. Outranks proven, never wrong or grey.
+    DomainOnly,
     Uncertain,
 }
 
@@ -358,6 +366,7 @@ impl CheckState {
             CheckState::Context => "Only the starting line",
             CheckState::Proven => "Work proven",
             CheckState::Wrong => "A line is wrong",
+            CheckState::DomainOnly => "True where both sides are defined",
             CheckState::Uncertain => "Some lines stay grey",
         }
     }
@@ -1076,6 +1085,7 @@ fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<Chec
         return Some(match line.state {
             State::Right => CheckState::Proven,
             State::Wrong => CheckState::Wrong,
+            State::DomainOnly => CheckState::DomainOnly,
             State::Reading => CheckState::Pending,
             State::Unread => CheckState::Pending,
         });
@@ -1100,6 +1110,7 @@ fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<Chec
             | LineState::Stats
             | LineState::LongDivision => CheckState::Proven,
             LineState::Wrong { .. } | LineState::Carried { .. } => CheckState::Wrong,
+            LineState::TrigDomainOnly { .. } => CheckState::DomainOnly,
             LineState::Unsupported(_) => CheckState::Uncertain,
             LineState::Premise => CheckState::Context,
         });
@@ -1144,6 +1155,7 @@ pub(crate) fn check_state(note: &Note, q: usize, rows: Option<&crate::model::Row
         return match state {
             State::Right => CheckState::Proven,
             State::Wrong => CheckState::Wrong,
+            State::DomainOnly => CheckState::DomainOnly,
             State::Reading => CheckState::Pending,
             State::Unread => CheckState::Pending,
         };
@@ -1154,16 +1166,21 @@ pub(crate) fn check_state(note: &Note, q: usize, rows: Option<&crate::model::Row
     let mut proven = 0;
     let mut context = 0;
     let mut unsupported = false;
+    let mut domain_only = false;
     for state in states.iter().take(rows.groups.len()) {
         match state {
             LineState::Wrong { .. } | LineState::Carried { .. } => return CheckState::Wrong,
             LineState::Unsupported(_) => unsupported = true,
+            LineState::TrigDomainOnly { .. } => domain_only = true,
             LineState::Premise => context += 1,
             _ => proven += 1,
         }
     }
+    // Box precedence: red over grey over yellow over green.
     if unsupported {
         CheckState::Uncertain
+    } else if domain_only {
+        CheckState::DomainOnly
     } else if proven > 0 {
         CheckState::Proven
     } else if context > 0 {
@@ -4647,6 +4664,35 @@ impl App {
                 _ => "the solution sets differ".to_string(),
             },
         };
+        // A yellow tip names the exact point and the undefined side only;
+        // the defined side's value adds nothing to a true claim.
+        let trig_domain_tip = |evidence: &TrigEvidence| match evidence {
+            TrigEvidence::Domain { at, left, right } => {
+                let side = if left.is_none() && right.is_some() {
+                    "the left side is undefined"
+                } else if right.is_none() && left.is_some() {
+                    "the right side is undefined"
+                } else {
+                    "the written domains differ"
+                };
+                format!("True wherever both sides are defined; {side} at x = {}.", at.display())
+            }
+            TrigEvidence::DomainPair(pair) => {
+                let side = if pair.left.is_none() && pair.right.is_some() {
+                    "the left side is undefined"
+                } else if pair.right.is_none() && pair.left.is_some() {
+                    "the right side is undefined"
+                } else {
+                    "the written domains differ"
+                };
+                format!(
+                    "True wherever both sides are defined; {side} at x = {}, y = {}.",
+                    pair.at_x.display(),
+                    pair.at_y.display()
+                )
+            }
+            _ => "True wherever both sides are defined.".to_string(),
+        };
         let witness = |c: &crate::math::Counterexample| {
             if let Some(evidence) = c.unit_evidence() {
                 return match evidence {
@@ -5282,6 +5328,7 @@ impl App {
                     None,
                 ),
             },
+            LineState::TrigDomainOnly { evidence } => (trig_domain_tip(evidence), None),
             LineState::Unit => ("The unit conversion is exact.".into(), None),
             LineState::Discrete => ("The discrete claim is exact.".into(), None),
             LineState::LongDivision => ("This part of the long division is exact.".into(), None),
@@ -5623,6 +5670,12 @@ impl App {
                 Some(Some(LineState::Wrong { counterexample })) if counterexample == evidence
             );
         }
+        if let Some(domain) = &h.domain {
+            return matches!(
+                words::checks(text).get(h.para),
+                Some(Some(LineState::TrigDomainOnly { evidence })) if evidence == domain
+            );
+        }
         words::context(text, h.para)
             .is_some_and(|(previous, _)| h.previous.as_deref() == Some(previous))
     }
@@ -5630,8 +5683,9 @@ impl App {
     /// The card a typed paragraph would show now: a proven algebra repair
     /// when the paragraph follows a proven line, and otherwise the exact
     /// evidence of a claim the checker proved wrong on its own, such as a
-    /// lone limit, derivative or definite integral with no line before it.
-    /// Correct and unproved paragraphs show nothing.
+    /// lone limit, derivative or definite integral with no line before it,
+    /// or the domain tip of a yellow domain-only identity. Correct and
+    /// unproved paragraphs show nothing.
     fn word_hint_content(&self, text: &str, para: usize) -> Option<WordCard> {
         let source = words::paragraph(text, para)?.to_string();
         let state = words::checks(text).get(para).cloned().flatten();
@@ -5659,6 +5713,7 @@ impl App {
                         source,
                         previous: None,
                         evidence: None,
+                        domain: None,
                     });
                 }
                 return Some(WordCard {
@@ -5667,10 +5722,27 @@ impl App {
                     source,
                     previous: Some(previous.to_string()),
                     evidence: None,
+                    domain: None,
                 });
             }
         }
         let state = state?;
+        if let LineState::TrigDomainOnly { evidence } = &state {
+            let domain = Some(evidence.clone());
+            let (previous, current) = match words::context(text, para) {
+                Some((previous, current)) => (Some(previous), Some(current)),
+                None => (None, Some(source.as_str())),
+            };
+            let (message, answer) = self.state_message(&state, previous, current);
+            return Some(WordCard {
+                message,
+                answer,
+                source,
+                previous: None,
+                evidence: None,
+                domain,
+            });
+        }
         let LineState::Wrong { counterexample } = &state else { return None };
         let evidence = counterexample.clone();
         let (previous, current) = match words::context(text, para) {
@@ -5678,7 +5750,14 @@ impl App {
             None => (None, Some(source.as_str())),
         };
         let (message, answer) = self.state_message(&state, previous, current);
-        Some(WordCard { message, answer, source, previous: None, evidence: Some(evidence) })
+        Some(WordCard {
+            message,
+            answer,
+            source,
+            previous: None,
+            evidence: Some(evidence),
+            domain: None,
+        })
     }
 
     /// Opens a checker-backed hint on a typed paragraph.
@@ -5700,6 +5779,7 @@ impl App {
             answer: card.answer,
             previous: card.previous,
             evidence: card.evidence,
+            domain: card.domain,
         });
         self.hint_open = Ease::at(0.0);
         self.hint_open.go(1.0, self.now, 0.32);
@@ -6000,6 +6080,7 @@ impl App {
                 | LineState::Probability
                 | LineState::Stats
                 | LineState::LongDivision => Some(LiveMark::Check),
+                LineState::TrigDomainOnly { .. } => Some(LiveMark::Diamond),
                 LineState::Wrong { .. } => Some(LiveMark::Cross),
                 LineState::Carried { .. } => Some(LiveMark::Link),
                 LineState::Unsupported(_) | LineState::Premise => None,
@@ -6198,7 +6279,7 @@ impl App {
     fn step_tip_eligible(&self, i: usize, q: usize, l: usize) -> bool {
         let n = &self.notes[i];
         n.questions.get(q).is_some_and(|question| question.alive && question.script.is_none())
-            && n.lines(q).get(l).is_some_and(|line| matches!(line.state, State::Right | State::Wrong))
+            && n.lines(q).get(l).is_some_and(|line| matches!(line.state, State::Right | State::Wrong | State::DomainOnly))
     }
 
     /// Whether a spread on the open local tip may reveal the online

@@ -32,7 +32,7 @@ gets its own module and a routing arm, not another block in an existing lane.
 
 ## One authority
 
-Only the exact checker may turn a math line green or red. A reader only
+Only the exact checker may turn a math line green, yellow or red. A reader only
 transcribes handwriting; a parser only parses typed text; a hint only explains
 a verdict the checker already made. None of them may promote a guess into a
 verdict. The screen renders the checker's state and never invents one.
@@ -51,6 +51,7 @@ depend on it.
 | Reading | A transcript is being produced. There is no verdict yet. | Grey |
 | Proven right | The checker proved the line follows from its context. | Green |
 | Proven wrong | The checker proved the line does not follow and can give an exact counterexample. | Red |
+| True where both sides are defined | The checker proved the two sides equal wherever both written sides are defined, and found an exact point where exactly one side is undefined. | Yellow |
 | Unsure | The reading, parse, or proof is incomplete, low confidence, or contested between plausible readings. | Grey |
 | Unsupported | The line is outside the math this checker handles. | Grey |
 
@@ -71,6 +72,19 @@ equation solution sets in the equation, quadratic-root and
 bounded-trigonometric lanes (including an absolute-value equation read
 through the same solution sets); inequality steps are unchanged.
 
+A domain-only rewrite is yellow, not red. When the checker proves two
+sides equal on the common domain of their written forms and finds an exact
+point where exactly one side is undefined, nothing written is false where
+it is defined, so the line is yellow with a tip naming the point and the
+undefined side: `tan(x)cos(x) = sin(x)` is yellow, because the left side is
+undefined at `x = pi/2`. Yellow is a checker answer, never a guess: it
+needs both the equality proof on the common domain and the exact point. A
+false identity, whose sides differ at a point where both are defined,
+stays red with its exact witness, and anything unproven stays grey. This
+applies to the one-angle and two-angle trigonometric identity lanes. A
+yellow line is a self-contained claim, like the other identity claims: it
+neither supplies nor breaks derivation context.
+
 ## Trust before colour
 
 A line may be green only when both the reading and the proof are trustworthy:
@@ -83,8 +97,8 @@ A confident main reading is still not enough on its own. A reader may
 return a small bounded set of plausible alternative transcripts for a
 line (core keeps at most four). The line is green or red only when the
 main reading and every alternative get the same verdict: every reading
-proven right (by any right-proof lane), every reading proven wrong, or
-every reading the premise context. If the readings disagree — one proven
+proven right (by any right-proof lane), every reading proven wrong, every
+reading yellow, or every reading the premise context. If the readings disagree — one proven
 and another wrong or unsupported, or one that cannot even be translated
 into checker notation — the line stays grey as `AmbiguousReading`,
 however confident the main reading was. An alternative that only
@@ -126,7 +140,9 @@ reports no token probability at all — a test fixture that does not
 declare one, the desktop external reader — can never show red. Green
 has no extra bar: a weak-but-sure read that the checker proves right is
 still green, and no colour is created or flipped here — only red can
-become grey. These restrictions live in the reader layer, where the
+become grey. Yellow has no bar beyond green's either, but every plausible
+reading must be yellow too, exactly as every reading must be green for a
+line to show green. These restrictions live in the reader layer, where the
 evidence reads arrive: `check()` still reports the pure derivation
 states, so typed work and the checkbench are unchanged; the checker only
 additionally reports which lines each verdict used.
@@ -838,8 +854,12 @@ sampled and no float is evidence. Thus `sin(x)^2 + cos(x)^2 = 1`,
 `1 - cos(x)^2 = sin(x)^2`, `sin(2x) = 2sin(x)cos(x)`,
 `cos(x + pi) = -cos(x)`, `tan(x) = sin(x)/cos(x)` and `1 + tan(x)^2 = sec(x)^2`
 are proven. A rewrite that changes only the written domain, such as
-`sin(x)/sin(x) = 1`, is red with the exact angle where one side is undefined;
-the checker never calls it identical. A false identity is red only when both
+`sin(x)/sin(x) = 1` or `tan(x)cos(x) = sin(x)`, is yellow with the exact
+angle where one side is undefined, naming the side that is undefined
+there; the checker never calls it identical, and never red, because the
+sides agree wherever both are defined. A domain-only rewrite with no
+exact angle where exactly one side is undefined stays grey, never yellow
+on the equality proof alone. A false identity is red only when both
 sides carry trigonometric structure, or one side is constant and the other has
 at least two trigonometric terms; it then names an exact special angle where
 both sides are defined and differ (`sin(x)=cos(x)` is red at `x = 0`). A
@@ -862,12 +882,12 @@ float is evidence. Thus `sin(x + y) = sin(x)cos(y) + cos(x)sin(y)`,
 on its written domain are proven. The written denominators are tracked
 exactly as in one angle: an identity is green only when the denominators
 are proportional, and a rewrite that only changes the written domain, such
-as `(sin(x + y)cos(y))/cos(y) = sin(x + y)`, is red with the exact pair of
+as `(sin(x + y)cos(y))/cos(y) = sin(x + y)`, is yellow with the exact pair of
 special angles where one side is undefined and the other is defined. The
 tangent form written with tangent atoms,
 `tan(x + y) = (tan(x) + tan(y))/(1 - tan(x)tan(y))`, narrows that domain:
 its right side is undefined at `x = pi/6`, `y = pi/2`, where `tan(x + y)`
-is defined, so it is red at that pair, mirroring `tan(x)cos(x) = sin(x)`
+is defined, so it is yellow at that pair, mirroring `tan(x)cos(x) = sin(x)`
 in one angle. A false identity is red only with an exact pair of special
 angles where both sides are defined and differ, as the sign swap
 `sin(x - y) = sin(x)cos(y) + cos(x)sin(y)` is red at `x = 0`, `y = pi/6`.
@@ -911,7 +931,7 @@ and any form that mixes trigonometric terms with algebra, a limit or a
 derivative stay grey. A trig claim is
 self-contained: it is checked even as the first line, it does not supply
 context to an algebra derivation, and it neither breaks nor carries an earlier
-algebra error.
+algebra error. A yellow identity is self-contained in the same way.
 
 Exact numeric derivations cover arithmetic without a variable: integers,
 fractions, terminating decimals, percentages and ratios. A line such as

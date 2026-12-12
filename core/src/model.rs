@@ -375,6 +375,9 @@ pub enum State {
     Reading,
     Right,
     Wrong,
+    /// True wherever both sides are defined, but the written domains
+    /// differ (a domain-only trigonometric identity).
+    DomainOnly,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -640,6 +643,7 @@ impl Note {
                         | LineState::LongDivision
                         | LineState::Stats => State::Right,
                         LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
+                        LineState::TrigDomainOnly { .. } => State::DomainOnly,
                         LineState::Premise | LineState::Unsupported(_) => State::Unread,
                     };
                 }
