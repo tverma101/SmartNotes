@@ -7,7 +7,8 @@ use crate::math::{
     is_discrete_set_claim, is_division_claim, is_equation, is_given_claim, is_identity,
     is_integral_claim, is_method_claim, is_multivar_claim, is_sequence_claim,
     is_two_var_identity, is_vector_claim, is_matrix_claim,
-    is_constant_claim, is_complex_claim, is_probability_claim, is_radical_claim, is_relation,
+    is_constant_claim, is_complex_claim, is_polar_relation_line, is_probability_claim,
+    is_radical_claim, is_relation,
     is_series_claim,
     is_stats_claim,
     is_trig_claim, is_unit_claim,
@@ -222,7 +223,8 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
             || givens.is_definition(at)
             || (is_given_claim(paras[at].trim())
                 && !is_series_claim(paras[at].trim())
-                && !is_discrete_claim(paras[at].trim()))
+                && !is_discrete_claim(paras[at].trim())
+                && !is_polar_relation_line(paras[at].trim()))
             || sequences.is_list(at)
             || (is_sequence_claim(paras[at].trim())
                 && !is_series_claim(paras[at].trim())
@@ -367,7 +369,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         // such as `n(n+1)`, which are not function calls, and a discrete
         // claim keeps its lane first, so a counting call such as `C(5,2)`
         // is never read as a given-function call.
-        if is_given_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) {
+        if is_given_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) && !is_polar_relation_line(line) {
             out[at] = Some(if over_budget(line) {
                 LineState::Unsupported(StepError::Overflow)
             } else {

@@ -306,7 +306,7 @@ impl ConicPoly {
         self.terms.is_empty()
     }
 
-    fn coeff(&self, xpow: u32, ypow: u32) -> Rational {
+    pub(super) fn coeff(&self, xpow: u32, ypow: u32) -> Rational {
         self.terms.get(&(xpow, ypow)).copied().unwrap_or(Rational::ZERO)
     }
 
@@ -718,6 +718,64 @@ fn parabola_other(poly: &ConicPoly, at: Rational, vertical: bool) -> Option<Rati
     }
 }
 
+/// The difference polynomial of any written two-variable equation the
+/// bounded reader accepts, circles included. Lines the reader refuses
+/// return `None`.
+pub(super) fn equation_poly(text: &str) -> Option<ConicPoly> {
+    let (left, right) = split_exact_equality(text)?;
+    if contains_forbidden_form(text) {
+        return None;
+    }
+    let left = parse_conic_expr(left).ok()?;
+    let right = parse_conic_expr(right).ok()?;
+    poly_of(&left).ok()?.sub(&poly_of(&right).ok()?).ok()
+}
+
+/// Builds a polynomial from `(x exponent, y exponent, coefficient)`
+/// terms; `None` past the work bounds or on overflow.
+pub(super) fn poly_from_terms(terms: &[(u32, u32, Rational)]) -> Option<ConicPoly> {
+    let mut poly = ConicPoly::zero();
+    for (xpow, ypow, value) in terms {
+        poly.add_term((*xpow, *ypow), *value).ok()?;
+    }
+    Some(poly)
+}
+
+impl ConicPoly {
+    /// Whether each letter appears in this polynomial.
+    pub(super) fn variables(&self) -> (bool, bool) {
+        (
+            self.terms.keys().any(|(xpow, _)| *xpow > 0),
+            self.terms.keys().any(|(_, ypow)| *ypow > 0),
+        )
+    }
+
+    /// The highest total degree of any term.
+    pub(super) fn max_degree(&self) -> u32 {
+        self.terms
+            .keys()
+            .map(|(xpow, ypow)| xpow + ypow)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The exact value at an algebraic point.
+    pub(super) fn evaluate_algebraic(
+        &self,
+        x: Algebraic,
+        y: Algebraic,
+    ) -> Option<Algebraic> {
+        let mut total = Algebraic::ZERO;
+        for (exps, value) in &self.terms {
+            let mut term = Algebraic::from_rat(*value);
+            term = term.mul(x.pow(i32::try_from(exps.0).ok()?)?)?;
+            term = term.mul(y.pow(i32::try_from(exps.1).ok()?)?)?;
+            total = total.add(term)?;
+        }
+        Some(total)
+    }
+}
+
 /// The difference polynomial of one written conic equation, when the line
 /// is an ellipse, hyperbola or parabola claim and not a circle (circles
 /// stay with `coord`). An `xy` term or a higher term is claimed and
@@ -947,7 +1005,7 @@ impl<'a> SurdReader<'a> {
 }
 
 /// Splits at top-level commas.
-fn split_top_commas(text: &str) -> Vec<String> {
+pub(super) fn split_top_commas(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut current = String::new();

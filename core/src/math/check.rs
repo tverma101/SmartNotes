@@ -21,6 +21,7 @@ pub fn is_relation(input: &str) -> bool {
         || is_coord_claim(input)
         || is_complex_claim(input)
         || conics::is_claim(input)
+        || polar::is_relation_line(input)
     {
         return true;
     }
@@ -72,6 +73,7 @@ pub fn is_equation(input: &str) -> bool {
         || is_coord_claim(input)
         || is_complex_claim(input)
         || conics::is_claim(input)
+        || polar::is_relation_line(input)
         || crate::system::shaped(input)
     {
         return false;
@@ -169,6 +171,17 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match multivar_claim(current) {
+            Ok(MethodCheck::Right) => Step::Right,
+            Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A polar or parametric pair is judged here before the coordinate
+    // lane, whose lines it would otherwise be refused by.
+    if polar::claims_pair(previous, current) {
+        return match polar::step_pair(previous, current) {
             Ok(MethodCheck::Right) => Step::Right,
             Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::integral(evidence),

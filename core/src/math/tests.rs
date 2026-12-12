@@ -9520,3 +9520,349 @@ fn conic_randomised_cross_check() {
     }
 }
 
+
+#[test]
+fn polar_point_conversions_are_exact() {
+    let polar = "(r, theta) = (2, pi/3)";
+    let rect = "(x, y) = (1, sqrt(3))";
+    assert_eq!(check_step(polar, rect), Step::Right);
+    // The reverse accepts every equivalent polar name of the point.
+    assert_eq!(check_step(rect, polar), Step::Right);
+    assert_eq!(check_step(rect, "(r, theta) = (-2, 4pi/3)"), Step::Right);
+    assert_eq!(check_step(rect, "(r, theta) = (2, 7pi/3)"), Step::Right);
+    assert_eq!(check_step(rect, "(r, theta) = (2, -5pi/3)"), Step::Right);
+    assert_eq!(check_step(rect, "(r, θ) = (2, 60°)"), Step::Right);
+    assert_eq!(check_step(rect, "(r, theta) = (2, 60 deg)"), Step::Right);
+    // A wrong rectangular name is red with the exact actual point.
+    match check_step(polar, "(x, y) = (1, 3)") {
+        Step::Wrong { counterexample } => {
+            let evidence = counterexample.precalc_evidence().expect("polar evidence");
+            assert!(
+                matches!(evidence, PrecalcEvidence::PolarValue { actual, .. } if actual.contains('3')),
+                "{evidence:?}"
+            );
+        }
+        other => panic!("expected Wrong, got {other:?}"),
+    }
+    // A polar name of a different point is red too.
+    assert!(matches!(
+        check_step(rect, "(r, theta) = (3, pi/3)"),
+        Step::Wrong { .. }
+    ));
+    // The origin has every theta at r = 0.
+    assert_eq!(
+        check_step("(x, y) = (0, 0)", "(r, theta) = (0, pi/7)"),
+        Step::Right
+    );
+    // A non-special angle stays grey: sin and cos are not algebraic here.
+    assert!(matches!(
+        check_step("(r, theta) = (2, 1)", rect),
+        Step::Unsupported(_)
+    ));
+    // Through the typed box.
+    let states = crate::words::checks(&format!("{polar}\n{rect}"));
+    assert_eq!(states[1], Some(crate::check::LineState::Proven));
+}
+
+#[test]
+fn polar_equation_conversions_are_exact() {
+    assert_eq!(
+        check_step("r = 2cos(theta)", "x^2 + y^2 = 2x"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("x^2 + y^2 = 2x", "r = 2cos(theta)"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("r = 2sin(theta)", "x^2 + y^2 = 2y"),
+        Step::Right
+    );
+    assert_eq!(check_step("r = 3", "x^2 + y^2 = 9"), Step::Right);
+    assert_eq!(
+        check_step("r = cos(theta) + 2sin(theta)", "x^2 + y^2 = x + 2y"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("r = 2cos(theta)", "r = 4cos(theta) - 2cos(theta)"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step("r = 2cos(theta)", "x^2 + y^2 = 3x"),
+        Step::Wrong { .. }
+    ));
+    assert!(matches!(
+        check_step("r = 2cos(theta)", "x^2 + y^2 = 2y"),
+        Step::Wrong { .. }
+    ));
+    // Lines.
+    assert_eq!(
+        check_step("r cos(theta) = 2", "x = 2"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+    assert_eq!(check_step("theta = pi/4", "y = x"), Step::Right);
+    assert!(matches!(
+        check_step("theta = pi/3", "y = sqrt(3)x"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("theta = pi/4", "y = -x"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(
+        check_step("r = 5", "x^2 + y^2 = 25"),
+        Step::Right
+    );
+    // A limaçon-style constant inside r = a cos b sin is outside: grey.
+    assert!(matches!(
+        check_step("r = 1 + 2cos(theta)", "x^2 + y^2 = 2x"),
+        Step::Unsupported(_)
+    ));
+    // Malformed and huge inputs stay grey.
+    for bad in [
+        "r = cos(theta",
+        "r = 999999999999999999999999999999999999999999999999999cos(theta)",
+        "r = 2cos(2theta)",
+    ] {
+        assert!(
+            matches!(check_step(bad, "x^2 + y^2 = 2x"), Step::Unsupported(_)),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn parametric_elimination_is_exact() {
+    let linear = "x = t + 1 and y = t^2";
+    assert_eq!(check_step(linear, "y = (x-1)^2"), Step::Right);
+    assert!(matches!(
+        check_step(linear, "y = (x-1)^2 + 1"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(
+        check_step("y = t^2 and x = t + 1", "y = (x-1)^2"),
+        Step::Right
+    );
+    // A claimed restriction narrows a full graph: grey, not green.
+    assert!(matches!(
+        check_step(linear, "y = (x-1)^2, x >= 0"),
+        Step::Unsupported(_)
+    ));
+    // The widening elimination needs its restriction.
+    let even = "x = t^2 and y = t^4";
+    assert!(matches!(
+        check_step(even, "y = x^2"),
+        Step::Unsupported(_)
+    ));
+    assert_eq!(check_step(even, "y = x^2, x >= 0"), Step::Right);
+    assert_eq!(check_step(even, "y = x^2 and x >= 0"), Step::Right);
+    assert!(matches!(
+        check_step(even, "y = x^2, x >= 1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step(even, "y = x^2 + 1, x >= 0"),
+        Step::Wrong { .. }
+    ));
+    // The unit circle from sine and cosine.
+    let circle = "x = cos(t) and y = sin(t)";
+    assert_eq!(check_step(circle, "x^2 + y^2 = 1"), Step::Right);
+    assert_eq!(
+        check_step("x = 2cos(t) and y = 2sin(t)", "x^2 + y^2 = 4"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step(circle, "x^2 + y^2 = 2"),
+        Step::Wrong { .. }
+    ));
+    // A linear pair is a line.
+    assert_eq!(
+        check_step("x = 2t and y = t + 3", "y = x/2 + 3"),
+        Step::Right
+    );
+    // Not a parametric pair: plain system steps stay with their lane.
+    assert!(matches!(
+        check_step("x + y = 5 and x - y = 1", "x = 3 and y = 2"),
+        Step::Right
+    ));
+    // Deep nesting in the parameter stays grey.
+    let deep = format!("x = {}t{} and y = t^2", "(".repeat(60), ")".repeat(60));
+    assert!(matches!(
+        check_step(&deep, "y = x^2"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn polar_randomised_cross_check() {
+    // Seeded generator with known truth over 2000 cases: equivalent
+    // names and conversions must be right; perturbed ones never right.
+    let mut state: u64 = 0x9e37_85b9_7f4a_7c15;
+    let mut next = move |range: u64| -> u64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % range
+    };
+    let rat_text = |v: Rational| -> String {
+        if v.denom() == 1 {
+            format!("{}", v.numer())
+        } else {
+            format!("{}/{}", v.numer(), v.denom())
+        }
+    };
+    let turns_text = |turns: Rational| -> String {
+        let coef = turns.times(Rational::from_int(2)).unwrap_or(Rational::ZERO);
+        if coef == Rational::ONE {
+            "pi".to_string()
+        } else if coef == Rational::from_int(-1) {
+            "-pi".to_string()
+        } else {
+            format!("{}pi", rat_text(coef))
+        }
+    };
+    for case in 0..2000u32 {
+        match next(4) {
+            0 => {
+                // Point conversion at a special angle.
+                let k = next(12) as i128;
+                let turns = Rational::new(k, 12).unwrap();
+                let r_int = next(7) as i128 - 3;
+                let (sin, cos) = special_sin_cos(turns.times(Rational::from_int(2)).unwrap()).expect("special");
+                let r_alg = Algebraic::from_rat(Rational::from_int(r_int));
+                let x = r_alg.mul(cos).unwrap();
+                let y = r_alg.mul(sin).unwrap();
+                let polar = format!("(r, theta) = ({r_int}, {})", turns_text(turns));
+                let rect = format!("(x, y) = ({}, {})", x.display(), y.display());
+                assert_eq!(
+                    check_step(&polar, &rect),
+                    Step::Right,
+                    "case {case}: {polar} vs {rect}"
+                );
+                // An equivalent polar name (negative r, opposite angle).
+                let alt_turns = turns.plus(Rational::new(1, 2).unwrap()).unwrap();
+                let alt = format!("(r, theta) = ({}, {})", -r_int, turns_text(alt_turns));
+                assert_eq!(
+                    check_step(&rect, &alt),
+                    Step::Right,
+                    "case {case}: {rect} vs {alt}"
+                );
+            }
+            1 => {
+                // Diagonal polar circle to rectangular.
+                let a = next(7) as i128 - 3;
+                let b = next(7) as i128 - 3;
+                if a == 0 && b == 0 {
+                    continue;
+                }
+                let polar = format!("r = {}cos(theta) + {}sin(theta)", rat_text(Rational::from_int(a)), rat_text(Rational::from_int(b)));
+                let rect = format!("x^2 + y^2 = {}x + {}y", a, b);
+                assert_eq!(
+                    check_step(&polar, &rect),
+                    Step::Right,
+                    "case {case}: {polar} vs {rect}"
+                );
+                let wrong_rect = format!("x^2 + y^2 = {}x + {}y", a, b + 1);
+                let verdict = check_step(&polar, &wrong_rect);
+                assert!(
+                    !matches!(verdict, Step::Right),
+                    "case {case}: {polar} vs {wrong_rect} must not be right"
+                );
+                if let Step::Wrong { counterexample } = &verdict {
+                    assert!(counterexample.precalc_evidence().is_some(), "case {case}");
+                }
+            }
+            2 => {
+                // Parametric linear elimination.
+                let a = [1i128, 2, -1, 3][next(4) as usize];
+                let bb = next(7) as i128 - 3;
+                let (p2, p1, p0) = (
+                    next(5) as i128 - 2,
+                    next(5) as i128 - 2,
+                    next(5) as i128 - 2,
+                );
+                let prev = format!("x = {}t + {} and y = {}t^2 + {}t + {}", a, bb, p2, p1, p0);
+                // Q(x) = p2 ((x-b)/a)^2 + p1 (x-b)/a + p0, expanded.
+                let ar = Rational::from_int(a);
+                let br = Rational::from_int(bb);
+                let inv = Rational::ONE.over(ar).unwrap();
+                let q2 = Rational::from_int(p2).times(inv.times(inv).unwrap()).unwrap();
+                let q1 = Rational::from_int(p2)
+                    .times(inv.times(inv).unwrap())
+                    .and_then(|v| v.times(Rational::from_int(-2 * bb)))
+                    .and_then(|v| {
+                        v.plus(Rational::from_int(p1).times(inv).unwrap())
+                    })
+                    .unwrap();
+                let q0 = Rational::from_int(p2)
+                    .times(inv.times(inv).unwrap())
+                    .and_then(|v| v.times(br.times(br).unwrap_or(Rational::ZERO)))
+                    .and_then(|v| {
+                        v.plus(Rational::from_int(p1).times(inv).unwrap().times(br.negated().unwrap()).unwrap())
+                    })
+                    .and_then(|v| v.plus(Rational::from_int(p0)))
+                    .unwrap();
+                let _ = (q2, q1);
+                let claim = format!(
+                    "y = {}(((x - ({}))/({})))^2 + {}((x - ({}))/({})) + {}",
+                    rat_text(Rational::from_int(p2)),
+                    bb,
+                    a,
+                    rat_text(Rational::from_int(p1)),
+                    bb,
+                    a,
+                    p0
+                );
+                let _ = q0;
+                let verdict = check_step(&prev, &claim);
+                // The unexpanded claim is accepted by the poly reader.
+                assert_eq!(verdict, Step::Right, "case {case}: {prev} vs {claim}");
+                let wrong_claim = format!("y = {}(((x - ({}))/({})))^2 + {}((x - ({}))/({})) + {}", p2, bb, a, p1, bb, a, p0 + 1);
+                let wrong_verdict = check_step(&prev, &wrong_claim);
+                assert!(
+                    matches!(wrong_verdict, Step::Wrong { .. }),
+                    "case {case}: {prev} vs {wrong_claim} got {wrong_verdict:?}"
+                );
+            }
+            _ => {
+                // Origin circle and through-origin lines at quarters.
+                match next(3) {
+                    0 => {
+                        let k = next(6) as i128 + 1;
+                        let polar = format!("r = {k}");
+                        let rect = format!("x^2 + y^2 = {}", k * k);
+                        assert_eq!(
+                            check_step(&polar, &rect),
+                            Step::Right,
+                            "case {case}: {polar} vs {rect}"
+                        );
+                    }
+                    1 => {
+                        let (theta, rect) = [
+                            ("theta = pi/4", "y = x"),
+                            ("theta = 3pi/4", "y = -x"),
+                            ("theta = pi/2", "x = 0"),
+                            ("theta = 0", "y = 0"),
+                        ][next(4) as usize];
+                        assert_eq!(
+                            check_step(theta, rect),
+                            Step::Right,
+                            "case {case}: {theta} vs {rect}"
+                        );
+                    }
+                    _ => {
+                        let k = next(5) as i128 + 1;
+                        let polar = format!("r = {}cos(theta)", k);
+                        let rect = format!("x^2 + y^2 = {}x", k);
+                        assert_eq!(
+                            check_step(&polar, &rect),
+                            Step::Right,
+                            "case {case}: {polar} vs {rect}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+

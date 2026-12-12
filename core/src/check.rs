@@ -476,7 +476,7 @@ fn check_inner_with_deps(
         }
         // A coordinate-geometry value claim states its whole result, so it
         // is judged on its own and neither supplies nor breaks context.
-        if is_coord_value_claim(line) {
+        if is_coord_value_claim(line) && !crate::math::is_polar_relation_line(line) {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match coord_claim(line) {
