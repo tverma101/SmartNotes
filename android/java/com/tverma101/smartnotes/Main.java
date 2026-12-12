@@ -73,6 +73,10 @@ public final class Main extends Activity {
             Os.setenv("SMARTNOTES_EXPLAIN_URL", ExplainerKeys.setting(this, "base_url"), true);
             Os.setenv("SMARTNOTES_EXPLAIN_MODEL", ExplainerKeys.setting(this, "model"), true);
             Os.setenv("SMARTNOTES_EXPLAIN_KEY_SAVED", ExplainerKeys.hasKey(this) ? "1" : "0", true);
+            // Whether this build carries a reader download address at all
+            // (baked in by build.sh, never committed). Rust offers the
+            // Settings download only when one is set.
+            Os.setenv("SMARTNOTES_READER_URL_SET", ReaderUrl.BASE_URL.isEmpty() ? "0" : "1", true);
         } catch (ErrnoException e) {
             throw new IllegalStateException(e);
         }
@@ -299,6 +303,18 @@ public final class Main extends Activity {
                 break;
             case Pad.EXPLAIN:
                 new Thread(() -> ExplainerHttp.post(this, id), "explainer").start();
+                break;
+            case Pad.READER_DOWNLOAD:
+                ReaderDownload.start(this);
+                break;
+            case Pad.READER_CANCEL:
+                ReaderDownload.cancel();
+                break;
+            case Pad.READER_ENABLED:
+                Pad.setReaderEnabled(id != 0);
+                break;
+            case Pad.READER_DELETE:
+                ReaderDownload.deleteReader(this);
                 break;
             // Explainer saves no longer come this way: Rust hands them to
             // ExplainerKeys over JNI in memory (see Pad.setContext).

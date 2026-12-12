@@ -33,6 +33,12 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     static native void loadReader();
     /** Stages, verifies and installs the offered reader bundle; paths ride in environment variables set by Main. Returns 0 installed, 1 no import, 2 refused, 3 failed, -1 no reader in this build. */
     static native int provisionReader();
+    /** Download progress for the opt-in reader, whole percent. */
+    static native void readerProgress(int percent);
+    /** How the reader download ended: 0 installed, 1 failed, 2 cancelled. */
+    static native void readerDownloadDone(int code, String message);
+    /** Turns the reader worker on or off, releasing its session when off. */
+    static native void setReaderEnabled(boolean on);
     static native boolean back();
     /** Going out of view. Waits until everything is on disk. */
     static native void save();
@@ -58,6 +64,7 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     static final int SHARE = 9, PRINT = 10, SHOT = 11, CAMERA = 12, BACKUP = 13, RESTORE = 14;
     static final int OWNER = 15, AWAKE = 16, DARK = 17;
     static final int EXPLAIN = 18, EXPLAIN_SAVE = 19;
+    static final int READER_DOWNLOAD = 20, READER_CANCEL = 21, READER_ENABLED = 22, READER_DELETE = 23;
 
     private static final int BACKSPACE = 8, ESCAPE = 27;
 

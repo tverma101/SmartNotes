@@ -178,6 +178,26 @@ pub enum Sure {
     DropFolder(usize),
     ResetSettings,
     DropPin,
+    DeleteReader,
+}
+
+/// Where the opt-in handwriting reader download has got to. The bundle
+/// files live with the shell; core owns this state and every transition,
+/// so a partial or refused download can never look installed. `Ready`
+/// and `Disabled` both mean a verified bundle is on the device: ready
+/// checks lines, disabled keeps the files but greys them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReaderDownload {
+    /// No bundle is installed on this device.
+    Off,
+    /// Bytes are arriving; the number is a whole percent.
+    Downloading(u8),
+    /// A verified bundle is installed and reading is on.
+    Ready,
+    /// A verified bundle is installed but reading is turned off.
+    Disabled,
+    /// The last download or install failed and nothing was changed.
+    Failed(String),
 }
 
 /// A proven hint on one typed paragraph: a repair computed from the last
@@ -467,6 +487,16 @@ pub enum Hit {
     ExplainerSaveSettings,
     /// Remove the key from the shell's secure store.
     ExplainerRemoveKey,
+    /// Download the experimental handwriting reader (Settings, AI page).
+    ReaderDownload,
+    /// Stop the reader download in flight.
+    ReaderDownloadCancel,
+    /// Turn handwriting reading on, keeping the downloaded files.
+    ReaderEnable,
+    /// Turn handwriting reading off, keeping the downloaded files.
+    ReaderDisable,
+    /// Confirm deleting the downloaded reader.
+    ReaderDelete,
     Ignore,
     ReadMode,
     Panel,
@@ -599,6 +629,17 @@ pub enum Ask {
     /// Save explainer settings and the key in the shell's secure store, then
     /// the shell calls `explainer_saved`. Saving never calls the model.
     ExplainerSave(ExplainerSave),
+    /// Download the handwriting reader bundle from the address baked into
+    /// the build, then report progress and how it ended. This is the only
+    /// network use reading ever makes; inference itself stays on device.
+    ReaderDownload,
+    /// Stop the reader download in flight. Nothing partial is installed.
+    ReaderDownloadCancel,
+    /// Reading was turned on or off. The shell releases or lazily loads
+    /// the reader session to match; the bundle files are kept either way.
+    ReaderEnabled(bool),
+    /// Delete the downloaded reader files. Notes are never touched.
+    ReaderDelete,
 }
 
 /// What this shell can do, so there are no dead buttons.
@@ -622,6 +663,10 @@ pub struct Can {
     pub backup: bool,
     /// Can check that it's really them, with the tablet's own lock.
     pub owner: bool,
+    /// This build can offer the opt-in reader download from Settings.
+    /// Builds with a locally configured reader (desktop, tests) leave
+    /// this off and keep their current setup.
+    pub reader_download: bool,
 }
 
 /// Why the shell could not stage a PDF. The shell reports the live error;
@@ -918,6 +963,13 @@ pub struct App {
     pub(crate) reader_seen: bool,
     /// Shell-reported reader state for the AI page, such as a missing bundle.
     pub(crate) reader_note: Option<String>,
+    /// The opt-in reader download state. Shells without the download
+    /// offer leave this from the local reader instead (see
+    /// `reader_available`).
+    pub reader_download: ReaderDownload,
+    /// A verified bundle was already installed when the current download
+    /// started, so cancelling or failing it falls back to that bundle.
+    reader_was_installed: bool,
     pub(crate) hint_open: Ease,
     /// When each question was solved, for its closing animation.
     pub(crate) solved: HashMap<usize, f64>,
@@ -1242,6 +1294,8 @@ impl App {
             premise_pick: None,
             reader_seen: false,
             reader_note: None,
+            reader_download: ReaderDownload::Off,
+            reader_was_installed: false,
             hint_open: Ease::at(0.0),
             solved: HashMap::new(),
             live: None,
@@ -1691,6 +1745,11 @@ impl App {
 
     /// Records what the shell's reader is doing, for the AI page. Setting
     /// the same note again changes nothing and schedules no wake.
+    /// The shell-reported reader note shown on the AI page, if any.
+    pub fn reader_note(&self) -> Option<&str> {
+        self.reader_note.as_deref()
+    }
+
     pub fn set_reader_note(&mut self, note: Option<String>) {
         if self.reader_note != note {
             self.reader_note = note;
@@ -1699,9 +1758,223 @@ impl App {
     }
 
     /// The shell has a handwriting worker. Report it before opening notes
-    /// so saved ink gets checked without waiting for another stroke.
+    /// so saved ink gets checked without waiting for another stroke. A
+    /// shell with a locally configured reader (desktop, the test fixture)
+    /// is ready from here; the download offer decides for itself from
+    /// `set_reader_installed` instead.
     pub fn reader_available(&mut self) {
         self.reader_seen = true;
+        if self.reader_download == ReaderDownload::Off {
+            self.reader_download = ReaderDownload::Ready;
+        }
+    }
+
+    /// Whether handwritten lines may be handed to a reader now. On a
+    /// download-capable shell that is a ready bundle, or the previous
+    /// bundle while its replacement downloads; everywhere else it is
+    /// whether a reader has been reported at all.
+    pub fn reader_active(&self) -> bool {
+        if self.can.reader_download {
+            self.reader_download == ReaderDownload::Ready
+                || (matches!(self.reader_download, ReaderDownload::Downloading(_)) && self.reader_was_installed)
+        } else {
+            self.reader_seen
+        }
+    }
+
+    /// Drops every reader verdict and queued read, so lines go grey at
+    /// once. Notes themselves are never touched.
+    fn reader_cleared(&mut self) {
+        for n in &mut self.notes {
+            n.line_states.clear();
+            n.line_texts.clear();
+            n.line_sigs.clear();
+        }
+        self.read_cache = crate::reader::Cache::new();
+        self.invalidate_reader(false);
+        self.live_tip = None;
+        self.dirty = true;
+    }
+
+    /// Queues the open (or came-from) note for a fresh read, for the
+    /// moment a reader becomes ready or is turned back on.
+    fn reader_reopen(&mut self) {
+        let at = match self.screen {
+            Screen::Note(i) => Some(i),
+            _ => self.came,
+        };
+        if let Some(i) = at {
+            if i < self.notes.len() {
+                let n = &self.notes[i];
+                self.read.reopen(n, self.now);
+            }
+        }
+    }
+
+    /// The shell reports whether a verified bundle is installed, as on
+    /// launch or a manual provisioning. A download already in flight
+    /// keeps its say until it ends.
+    pub fn set_reader_installed(&mut self, installed: bool) {
+        if matches!(self.reader_download, ReaderDownload::Downloading(_)) {
+            return;
+        }
+        if installed {
+            if self.shelf.prefs.reader_on {
+                self.reader_download = ReaderDownload::Ready;
+                self.reader_seen = true;
+                self.reader_reopen();
+            } else {
+                self.reader_download = ReaderDownload::Disabled;
+                self.reader_seen = false;
+            }
+        } else {
+            self.reader_download = ReaderDownload::Off;
+            self.reader_seen = false;
+        }
+        self.dirty = true;
+    }
+
+    /// Asks the shell to download the reader bundle. A second ask while
+    /// one is already running changes nothing.
+    pub fn start_reader_download(&mut self) {
+        if matches!(self.reader_download, ReaderDownload::Downloading(_)) {
+            return;
+        }
+        self.reader_was_installed = matches!(
+            self.reader_download,
+            ReaderDownload::Ready | ReaderDownload::Disabled
+        );
+        self.reader_download = ReaderDownload::Downloading(0);
+        self.asks.push(Ask::ReaderDownload);
+        self.dirty = true;
+    }
+
+    /// The shell's download progress, in whole percent past 100 clamped.
+    pub fn reader_download_progress(&mut self, percent: u8) {
+        let percent = percent.min(100);
+        if let ReaderDownload::Downloading(at) = self.reader_download {
+            if percent != at {
+                self.reader_download = ReaderDownload::Downloading(percent);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// How a reader download ended, as the shell reports it: 0 installed
+    /// and verified, 1 failed, 2 cancelled. A failure or cancellation
+    /// keeps whatever bundle was installed before, and a cancelled
+    /// download the writer already gave up on is simply ignored.
+    pub fn reader_download_ended(&mut self, code: u8, message: &str) {
+        match code {
+            0 => {
+                self.reader_download = ReaderDownload::Ready;
+                self.reader_was_installed = true;
+                self.reader_seen = true;
+                if !self.shelf.prefs.reader_on {
+                    self.shelf.prefs.reader_on = true;
+                    self.shelf_changed();
+                }
+                self.reader_reopen();
+            }
+            2 => {
+                if matches!(self.reader_download, ReaderDownload::Downloading(_)) {
+                    self.reader_download = if self.reader_was_installed {
+                        if self.shelf.prefs.reader_on {
+                            ReaderDownload::Ready
+                        } else {
+                            ReaderDownload::Disabled
+                        }
+                    } else {
+                        ReaderDownload::Off
+                    };
+                    self.reader_seen = self.reader_download == ReaderDownload::Ready;
+                }
+            }
+            _ => {
+                let message = if message.trim().is_empty() {
+                    "The reader download failed. Nothing was changed."
+                } else {
+                    message
+                };
+                if matches!(self.reader_download, ReaderDownload::Downloading(_)) {
+                    if self.reader_was_installed {
+                        self.reader_download = if self.shelf.prefs.reader_on {
+                            ReaderDownload::Ready
+                        } else {
+                            ReaderDownload::Disabled
+                        };
+                        self.reader_seen = self.reader_download == ReaderDownload::Ready;
+                    } else {
+                        self.reader_download = ReaderDownload::Failed(message.to_string());
+                        self.reader_seen = false;
+                    }
+                }
+                self.reader_note = Some(message.to_string());
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Gives up on the download in flight, back to whatever was installed
+    /// before it. The shell confirms the stop; a late arrival that still
+    /// finished installs honestly as ready.
+    pub fn cancel_reader_download(&mut self) {
+        if !matches!(self.reader_download, ReaderDownload::Downloading(_)) {
+            return;
+        }
+        self.reader_download = if self.reader_was_installed {
+            if self.shelf.prefs.reader_on {
+                ReaderDownload::Ready
+            } else {
+                ReaderDownload::Disabled
+            }
+        } else {
+            ReaderDownload::Off
+        };
+        self.reader_seen = self.reader_download == ReaderDownload::Ready;
+        self.asks.push(Ask::ReaderDownloadCancel);
+        self.dirty = true;
+    }
+
+    /// Turns reading off but keeps the downloaded files. Lines go grey
+    /// and the shell is told to release the reader session.
+    pub fn disable_reader(&mut self) {
+        if self.reader_download != ReaderDownload::Ready {
+            return;
+        }
+        self.reader_download = ReaderDownload::Disabled;
+        self.reader_seen = false;
+        self.shelf.prefs.reader_on = false;
+        self.shelf_changed();
+        self.reader_cleared();
+        self.asks.push(Ask::ReaderEnabled(false));
+    }
+
+    /// Turns reading back on with the files already downloaded.
+    pub fn enable_reader(&mut self) {
+        if self.reader_download != ReaderDownload::Disabled {
+            return;
+        }
+        self.reader_download = ReaderDownload::Ready;
+        self.reader_seen = true;
+        self.shelf.prefs.reader_on = true;
+        self.shelf_changed();
+        self.asks.push(Ask::ReaderEnabled(true));
+        self.reader_reopen();
+        self.dirty = true;
+    }
+
+    /// Deletes the downloaded reader files and turns reading off. Notes
+    /// are never touched, and typed checking is unaffected.
+    pub fn delete_reader(&mut self) {
+        self.reader_download = ReaderDownload::Off;
+        self.reader_was_installed = false;
+        self.reader_seen = false;
+        self.reader_note = None;
+        self.shelf.prefs.reader_on = true;
+        self.shelf_changed();
+        self.reader_cleared();
+        self.asks.push(Ask::ReaderDelete);
     }
 
     /// Takes one settled question for a caller that answers with exact-format
@@ -1713,7 +1986,14 @@ impl App {
     }
 
     fn take_reader_batch_in(&mut self, format: crate::reader::TextFormat) -> Option<crate::reader::Batch> {
-        self.reader_seen = true;
+        // On a download-capable shell no batch leaves until an installed
+        // bundle says so; due jobs stay queued for the ready moment.
+        if self.can.reader_download && !self.reader_active() {
+            return None;
+        }
+        if !self.can.reader_download {
+            self.reader_seen = true;
+        }
         let current = match self.screen {
             Screen::Note(i) => Some(self.notes[i].id),
             _ => None,
@@ -1850,6 +2130,12 @@ impl App {
     /// what wakes the app.
     pub fn apply_checked_batch(&mut self, id: u64, outcome: crate::reader::Outcome) -> bool {
         if self.reader_flight.as_ref().is_none_or(|flight| flight.id != id) {
+            return false;
+        }
+        // A reply landing after the reader was turned off or deleted
+        // marks nothing; its flight still ends here.
+        if self.can.reader_download && !self.reader_active() {
+            self.reader_flight = None;
             return false;
         }
         let ReaderFlight { job, .. } = self.reader_flight.take().expect("the batch in flight");

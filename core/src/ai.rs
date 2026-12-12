@@ -58,7 +58,9 @@ impl App {
         ]);
         self.group(c, "Typing", vec![line("Work out sums", "Type 12 × 4 = in a text box", End::Switch(Set::Sums))]);
         self.draw_questions(c);
-        if let Some(note) = self.reader_note.clone() {
+        if self.can.reader_download {
+            self.draw_reader_download(c);
+        } else if let Some(note) = self.reader_note.clone() {
             self.group(c, "Line reader", vec![line("Status", "", End::Word(note))]);
         }
         // Online explaining is opt-in and bring-your-own-key: core holds the
@@ -102,6 +104,49 @@ impl App {
             vec![line("Search handwriting", "Find a word you wrote by hand", End::Soon)],
         );
         self.note_under(c, "A line the checker can't decide stays grey.");
+    }
+
+    /// The opt-in handwriting reader: off until downloaded, then ready,
+    /// downloading, failed or deleted, all from this one page. Nothing
+    /// but the download touches the network, and reading itself stays
+    /// on the device.
+    fn draw_reader_download(&mut self, c: &mut Column) {
+        const NAME: &str = "Handwriting reading (experimental)";
+        const WARN: &str = "Experimental: it can misread lines. Typed checking still works.";
+        let mut rows = Vec::new();
+        match &self.reader_download {
+            ReaderDownload::Off => {
+                rows.push(line(NAME, WARN, End::Word("Off".into())));
+                rows.push(line(
+                    "Download reader",
+                    "Once, then reading stays on this device. Ink never leaves the device.",
+                    End::Go(Hit::ReaderDownload),
+                ));
+            }
+            ReaderDownload::Downloading(percent) => {
+                rows.push(line(NAME, WARN, End::Word(format!("Downloading {percent}%"))));
+                rows.push(line("Cancel download", "Nothing partial is installed.", End::Go(Hit::ReaderDownloadCancel)));
+            }
+            ReaderDownload::Ready => {
+                rows.push(line(NAME, WARN, End::Word("Ready".into())));
+                rows.push(line("Download again", "Replace the installed reader.", End::Go(Hit::ReaderDownload)));
+                rows.push(line("Turn off reading", "Lines stay grey. The download is kept.", End::Go(Hit::ReaderDisable)));
+                rows.push(line("Delete reader", "Frees the space. You can download it again.", End::Go(Hit::Sure(Sure::DeleteReader))));
+            }
+            ReaderDownload::Disabled => {
+                rows.push(line(NAME, WARN, End::Word("Off".into())));
+                rows.push(line("Turn on reading", "Uses the reader already downloaded.", End::Go(Hit::ReaderEnable)));
+                rows.push(line("Delete reader", "Frees the space. You can download it again.", End::Go(Hit::Sure(Sure::DeleteReader))));
+            }
+            ReaderDownload::Failed(message) => {
+                rows.push(line(NAME, WARN, End::Word("Failed".into())));
+                rows.push(line("Download again", message, End::Go(Hit::ReaderDownload)));
+            }
+        }
+        self.group(c, "Handwriting reading", rows);
+        if let Some(note) = self.reader_note.clone() {
+            self.note_under(c, &note);
+        }
     }
 
     /// What checking looks like, with the marks as they're set.

@@ -68,6 +68,9 @@ pub struct Prefs {
     pub pin: Option<Pin>,
     /// Show the answer on a wrong line, not just a hint.
     pub answers: bool,
+    /// Handwriting reading stays on in a later launch when a reader bundle
+    /// is installed. Turning it off keeps the downloaded files.
+    pub reader_on: bool,
     /// How thick the marks are.
     pub bar: u8,
     /// Blue and orange in place of green and red.
@@ -104,6 +107,7 @@ impl Default for Prefs {
             keep: 30,
             pin: None,
             answers: false,
+            reader_on: true,
             bar: 1,
             safe: false,
             party: true,
@@ -314,6 +318,11 @@ impl App {
             }
             Hit::ExplainerSaveSettings => self.save_explainer_settings(),
             Hit::ExplainerRemoveKey => self.remove_explainer_key(),
+            Hit::ReaderDownload => self.start_reader_download(),
+            Hit::ReaderDownloadCancel => self.cancel_reader_download(),
+            Hit::ReaderEnable => self.enable_reader(),
+            Hit::ReaderDisable => self.disable_reader(),
+            Hit::ReaderDelete => self.delete_reader(),
             Hit::PlayDemo => self.play_demo(),
             Hit::GoQuestion(n, q) => {
                 self.visit(n);

@@ -85,6 +85,13 @@ enum Msg {
     InkChecked(u64, app::reader::Outcome),
     /// The shell reader state changed, for the AI page.
     ReaderNote(String),
+    /// A verified reader bundle is installed (or is not), as reported on
+    /// launch and after provisioning.
+    ReaderInstalled(bool),
+    /// The reader download reached this whole percent.
+    ReaderProgress(u8),
+    /// The reader download ended: 0 installed, 1 failed, 2 cancelled.
+    ReaderDownloadDone(u8, String),
     /// The explainer worker finished one call; its result file is ready.
     Explained(u64),
 }
@@ -109,6 +116,10 @@ const AWAKE: i64 = 16;
 const DARK: i64 = 17;
 const EXPLAIN: i64 = 18;
 const EXPLAIN_SAVE: i64 = 19;
+const READER_DOWNLOAD: i64 = 20;
+const READER_CANCEL: i64 = 21;
+const READER_ENABLED: i64 = 22;
+const READER_DELETE: i64 = 23;
 
 /// What Java should do next: a number above, and an id in the bits over it.
 static ASKS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
@@ -189,6 +200,10 @@ fn pass_on(asks: Vec<Ask>) {
                 explain_save_thread(save);
                 continue;
             }
+            Ask::ReaderDownload => (READER_DOWNLOAD, 0),
+            Ask::ReaderDownloadCancel => (READER_CANCEL, 0),
+            Ask::ReaderEnabled(on) => (READER_ENABLED, on as u64),
+            Ask::ReaderDelete => (READER_DELETE, 0),
         };
         out.push(what | (id as i64) << 8);
     }
@@ -357,6 +372,10 @@ fn log(s: &str) {
     }
 }
 
+/// The reader worker, kept reachable so Java threads can turn it on or
+/// off (disable, delete) without crossing the render thread.
+static READER: OnceLock<reader::Reader> = OnceLock::new();
+
 const FRAME: f64 = 1.0 / 120.0;
 
 fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
@@ -372,6 +391,9 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
             let _ = note_reply.send(Msg::ReaderNote(note));
         },
     );
+    if let Some(r) = &reader {
+        let _ = READER.set(r.clone());
+    }
     let mut app: Option<App> = None;
     // Drop order matters: the screen must go before the window it draws to.
     let mut out: Option<(Screen, Window)> = None;
@@ -410,10 +432,19 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                             // files; sweep exactly those names at startup.
                             app::store::sweep_explainer_handoffs(&dir());
                             let mut a = App::load(dw, dh, density, &dir());
+                            // The fixture worker is always ready. The real
+                            // reader decides from the installed-bundle
+                            // report instead (ReaderInstalled), so a build
+                            // with no bundle starts grey, not pending.
+                            #[cfg(feature = "reader-fixture")]
                             if reader.is_some() {
                                 a.reader_available();
                             }
                             let yes = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+                            #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
+                            let can_download = yes("SMARTNOTES_READER_URL_SET");
+                            #[cfg(not(all(feature = "onnx-reader", not(feature = "reader-fixture"))))]
+                            let can_download = false;
                             a.can = Can {
                                 pictures: true,
                                 pdfs: true,
@@ -427,6 +458,7 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                                 awake: true,
                                 backup: true,
                                 owner: yes("SMARTNOTES_SECURE"),
+                                reader_download: can_download,
                             };
                             a.apply_explainer_settings(ExplainerSettings {
                                 base_url: std::env::var("SMARTNOTES_EXPLAIN_URL")
@@ -550,6 +582,28 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                         a.set_reader_note(Some(note));
                     }
                 }
+                Msg::ReaderInstalled(installed) => {
+                    if let Some(a) = &mut app {
+                        a.set_reader_installed(installed);
+                        if let Some(r) = &reader {
+                            r.set_enabled(a.reader_active());
+                        }
+                    }
+                }
+                Msg::ReaderProgress(percent) => {
+                    if let Some(a) = &mut app {
+                        a.reader_download_progress(percent);
+                    }
+                }
+                Msg::ReaderDownloadDone(code, message) => {
+                    if let Some(a) = &mut app {
+                        a.reader_download_ended(code, &message);
+                        if let Some(r) = &reader {
+                            r.set_enabled(a.reader_active());
+                        }
+                        send_reads(a, reader.as_ref());
+                    }
+                }
                 Msg::Explained(id) => {
                     if let Some(a) = &mut app {
                         let reply = take_explain_result(id);
@@ -588,6 +642,9 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
 /// The one-batch rule and refused-batch fallback live in core.
 fn send_reads(a: &mut App, reader: Option<&reader::Reader>) {
     let Some(reader) = reader else { return };
+    if !a.reader_active() {
+        return;
+    }
     a.pump_reader(reader);
 }
 
@@ -779,6 +836,7 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(
         } else {
             "Line reader bundle not found; lines stay grey".to_string()
         };
+        send(Msg::ReaderInstalled(found));
         send(Msg::ReaderNote(note));
     }
     #[cfg(not(all(feature = "onnx-reader", not(feature = "reader-fixture"))))]
@@ -818,6 +876,47 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_provisionReader(
     #[cfg(not(all(feature = "onnx-reader", not(feature = "reader-fixture"))))]
     {
         -1
+    }
+}
+
+/// Download progress from the Java reader thread.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_readerProgress(
+    _: *mut c_void,
+    _: *mut c_void,
+    percent: c_int,
+) {
+    send(Msg::ReaderProgress(percent.clamp(0, 100) as u8));
+}
+
+/// How the Java reader download ended; core owns the resulting state.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_readerDownloadDone(
+    mut env: jni::JNIEnv,
+    _: *mut c_void,
+    code: c_int,
+    message: jni::objects::JString,
+) {
+    let message = env
+        .get_string(&message)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if env.exception_check().unwrap_or(false) {
+        clear_pending_exception(&env);
+    }
+    send(Msg::ReaderDownloadDone(code.clamp(0, 2) as u8, message));
+}
+
+/// Turns the reader worker on or off from a Java thread (Settings
+/// disable and delete). Off releases the loaded session on the worker.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_setReaderEnabled(
+    _: *mut c_void,
+    _: *mut c_void,
+    on: u8,
+) {
+    if let Some(reader) = READER.get() {
+        reader.set_enabled(on != 0);
     }
 }
 

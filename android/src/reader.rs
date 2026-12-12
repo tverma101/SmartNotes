@@ -22,11 +22,15 @@ use std::thread;
 
 /// A worker handle. `send` is non-blocking and accepts one batch at a time.
 /// `cancel` marks the in-flight batch stale whenever newer ink is handed
-/// over; the worker polls it between decode steps.
+/// over; the worker polls it between decode steps. `enabled` is the
+/// writer's handwriting-reading switch: off releases the session and
+/// answers every batch unsure until it is back on.
+#[derive(Clone)]
 pub(crate) struct Reader {
     jobs: SyncSender<Batch>,
     format: TextFormat,
     cancel: Arc<AtomicBool>,
+    enabled: Arc<AtomicBool>,
 }
 
 impl BatchSink for Reader {
@@ -53,26 +57,44 @@ impl BatchSink for Reader {
 }
 
 impl Reader {
+    /// Turns reading on or off. Off marks any in-flight batch stale and
+    /// wakes the worker with an empty control batch so it drops its
+    /// session straight away instead of holding the model in memory.
+    /// The `allow` is for host test binaries, where only the worker
+    /// side of the switch is compiled (lib.rs calls this on Android).
+    #[allow(dead_code)]
+    pub(crate) fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::Relaxed);
+        if !on {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+        let _ = self.jobs.try_send(Batch { id: u64::MAX, lines: Vec::new(), premise: None, scaffold: None });
+    }
+
     #[cfg(feature = "reader-fixture")]
     pub(crate) fn new(reply: impl Fn(u64, Outcome) + Send + 'static, _note: impl Fn(String) + Send + 'static) -> Option<Self> {
         let (jobs, requests) = sync_channel(1);
+        let enabled = Arc::new(AtomicBool::new(true));
+        let worker_enabled = enabled.clone();
         thread::Builder::new()
             .name("smartnotes-reader".into())
-            .spawn(move || run(templates(), requests, reply))
+            .spawn(move || run(templates(), requests, reply, worker_enabled))
             .ok()?;
-        Some(Reader { jobs, format: TextFormat::Exact, cancel: Arc::new(AtomicBool::new(false)) })
+        Some(Reader { jobs, format: TextFormat::Exact, cancel: Arc::new(AtomicBool::new(false)), enabled })
     }
 
     #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
     pub(crate) fn new(reply: impl Fn(u64, Outcome) + Send + 'static, note: impl Fn(String) + Send + 'static) -> Option<Self> {
         let (jobs, requests) = sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
+        let enabled = Arc::new(AtomicBool::new(true));
         let worker_cancel = cancel.clone();
+        let worker_enabled = enabled.clone();
         thread::Builder::new()
             .name("smartnotes-reader".into())
-            .spawn(move || run_onnx(requests, reply, note, worker_cancel))
+            .spawn(move || run_onnx(requests, reply, note, worker_cancel, worker_enabled))
             .ok()?;
-        Some(Reader { jobs, format: TextFormat::Latex, cancel })
+        Some(Reader { jobs, format: TextFormat::Latex, cancel, enabled })
     }
 
     #[cfg(not(any(feature = "reader-fixture", feature = "onnx-reader")))]
@@ -114,14 +136,27 @@ extern "C" {
 /// reader for the life of the process. Attempts happen only when a batch
 /// arrives, so retrying never keeps the app awake.
 #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
-fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Outcome) + Send + 'static, note: impl Fn(String) + Send + 'static, cancel: Arc<AtomicBool>) {
+fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Outcome) + Send + 'static, note: impl Fn(String) + Send + 'static, cancel: Arc<AtomicBool>, enabled: Arc<AtomicBool>) {
     let mut reader: Option<app::reader_onnx::OnnxReader<smartnotes_onnx_reader::Session>> = None;
     let mut retry = app::reader::LoadRetry::new();
     let mut cache = app::check::CheckCache::new();
     let mut last_key: Option<(std::ffi::OsString, Option<std::ffi::OsString>)> = None;
     while let Ok(batch) = jobs.recv() {
+        // The empty control batch only carries the enabled switch: off
+        // drops the session here, on makes the next load immediate.
+        if batch.id == u64::MAX {
+            if enabled.load(Ordering::Relaxed) {
+                retry.reset();
+            } else {
+                reader = None;
+            }
+            continue;
+        }
         cancel.store(false, Ordering::Relaxed);
-        if reader.is_none() {
+        if !enabled.load(Ordering::Relaxed) {
+            reader = None;
+        }
+        if reader.is_none() && enabled.load(Ordering::Relaxed) {
             if let Some(dir) = std::env::var_os("SMARTNOTES_READER_DIR") {
                 let lib = std::env::var_os("SMARTNOTES_READER_LIB");
                 let key = (dir.clone(), lib.clone());
@@ -262,15 +297,20 @@ fn run(
     templates: Vec<Template>,
     jobs: std::sync::mpsc::Receiver<Batch>,
     reply: impl Fn(u64, Outcome) + Send + 'static,
+    enabled: Arc<AtomicBool>,
 ) {
     let mut cache = app::check::CheckCache::new();
     while let Ok(batch) = jobs.recv() {
+        if batch.id == u64::MAX {
+            continue;
+        }
+        let on = enabled.load(Ordering::Relaxed);
         let reads: Vec<Read> = batch
             .lines
             .iter()
             .map(|line| match line {
-                Some(input) => template_read(&templates, input),
-                None => Read::unsure(),
+                Some(input) if on => template_read(&templates, input),
+                _ => Read::unsure(),
             })
             .collect();
         // Checking runs here, on the worker; the render thread only

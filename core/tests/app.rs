@@ -11290,3 +11290,227 @@ fn a_box_scrolled_off_the_page_keeps_its_state_after_an_edit() {
     d.wait(1.0);
     assert_eq!(d.app.question_check(1), CheckState::Unavailable, "the far box keeps its state");
 }
+
+// ---- the opt-in reader download (READ-4) ----
+
+/// A checked desk whose shell offers the reader download and reports a
+/// verified bundle installed: reading ready, lines green.
+fn reader_ready_desk() -> Desk {
+    let mut d = checked_step_desk(vec![
+        strong_read("2x+6=14"),
+        strong_read("2x=8"),
+        strong_read("x=4"),
+    ]);
+    d.app.can.reader_download = true;
+    d.app.set_reader_installed(true);
+    assert_eq!(d.app.reader_download, ReaderDownload::Ready);
+    d
+}
+
+#[test]
+fn reader_download_starts_off_asks_once_and_reports_progress() {
+    use smartnotes::settings::Topic;
+    let mut d = Desk::new();
+    d.app.can.reader_download = true;
+    assert_eq!(d.app.reader_download, ReaderDownload::Off);
+    assert!(!d.app.reader_active());
+
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.5);
+    // The download row is on the AI page, and the experimental warning
+    // travels with the state row above it.
+    let _ = d.find(Hit::ReaderDownload);
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ReaderDownload);
+    assert_eq!(d.app.reader_download, ReaderDownload::Downloading(0));
+    assert_eq!(d.app.asks, [Ask::ReaderDownload]);
+
+    // A second tap while one is running asks nothing more.
+    d.app.tap(Hit::ReaderDownload);
+    assert_eq!(d.app.asks, [Ask::ReaderDownload]);
+
+    d.app.reader_download_progress(42);
+    assert_eq!(d.app.reader_download, ReaderDownload::Downloading(42));
+    d.app.reader_download_progress(140);
+    assert_eq!(d.app.reader_download, ReaderDownload::Downloading(100));
+
+    // While the shell is quiet the app sleeps: downloading schedules no wake.
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_failed_first_download_stays_grey_and_retry_can_succeed() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    d.app.can.reader_download = true;
+    assert_eq!(d.app.question_check(0), CheckState::Unavailable);
+    assert_eq!(d.app.live_mark(0, 0), Some(LiveMark::Unavailable));
+
+    d.app.start_reader_download();
+    d.app.reader_download_progress(37);
+    d.app.reader_download_ended(1, "The downloaded reader did not match its pinned checks. Nothing was changed.");
+    assert!(matches!(d.app.reader_download, ReaderDownload::Failed(_)), "{:?}", d.app.reader_download);
+    assert!(!d.app.reader_active());
+    assert_eq!(d.app.question_check(0), CheckState::Unavailable, "a refused download checks nothing");
+    assert_eq!(d.app.live_mark(0, 0), Some(LiveMark::Unavailable));
+
+    // Retry, and this time the verified bundle lands.
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.start_reader_download();
+    assert_eq!(d.app.asks, [Ask::ReaderDownload]);
+    d.app.reader_download_ended(0, "");
+    assert_eq!(d.app.reader_download, ReaderDownload::Ready);
+    assert!(d.app.reader_active());
+    assert_eq!(d.app.question_check(0), CheckState::Pending);
+
+    let n = d.app.note().unwrap().clone();
+    let reads = vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")];
+    let mut reader = Fixture::for_lines(&n, 0, &reads);
+    d.wait(1.0);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.5);
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+}
+
+#[test]
+fn a_failed_or_cancelled_update_keeps_the_working_reader() {
+    let mut d = reader_ready_desk();
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+    let ink = d.ink();
+
+    // Interrupted mid-download: the installed bundle and its marks stay.
+    d.app.start_reader_download();
+    d.app.reader_download_progress(55);
+    d.app.reader_download_ended(1, "The downloaded reader did not match its pinned checks. Nothing was changed.");
+    assert_eq!(d.app.reader_download, ReaderDownload::Ready);
+    assert!(d.app.reader_active());
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check), "the old reader still checks");
+    assert_eq!(d.app.question_check(0), CheckState::Proven);
+
+    // Cancelled by the writer: back to ready at once, and the shell's
+    // late cancellation changes nothing.
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.start_reader_download();
+    d.app.cancel_reader_download();
+    assert_eq!(d.app.reader_download, ReaderDownload::Ready);
+    assert!(d.app.asks.contains(&Ask::ReaderDownloadCancel));
+    d.app.reader_download_ended(2, "");
+    assert_eq!(d.app.reader_download, ReaderDownload::Ready);
+
+    // A cancellation reported without a tap does the same.
+    d.app.start_reader_download();
+    d.app.reader_download_ended(2, "");
+    assert_eq!(d.app.reader_download, ReaderDownload::Ready);
+    assert_eq!(d.ink(), ink, "notes are untouched throughout");
+}
+
+#[test]
+fn turning_reading_off_greys_lines_and_on_rechecks_them() {
+    let mut d = reader_ready_desk();
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+    let ink = d.ink();
+
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.disable_reader();
+    assert_eq!(d.app.reader_download, ReaderDownload::Disabled);
+    assert!(!d.app.reader_active());
+    assert!(!d.app.shelf.prefs.reader_on);
+    assert_eq!(d.app.asks, [Ask::ReaderEnabled(false)]);
+    assert_eq!(d.app.question_check(0), CheckState::Unavailable);
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Unavailable), "grey, with no mark");
+    assert_eq!(d.ink(), ink, "the ink itself is kept");
+
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.enable_reader();
+    assert_eq!(d.app.reader_download, ReaderDownload::Ready);
+    assert!(d.app.reader_active());
+    assert!(d.app.shelf.prefs.reader_on);
+    assert_eq!(d.app.asks, [Ask::ReaderEnabled(true)]);
+    assert_eq!(d.app.question_check(0), CheckState::Pending, "waiting for the fresh read");
+
+    // The settled ink is read again through the shell seam.
+    d.app.set_read_pause(0.1);
+    d.wait(1.5);
+    let batch = d.app.take_reader_batch().expect("the question is read again");
+    assert!(d.app.finish_reader_batch(batch.id, vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")]));
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+}
+
+#[test]
+fn deleting_the_reader_greys_lines_and_keeps_every_note() {
+    use smartnotes::settings::Topic;
+    let mut d = reader_ready_desk();
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+    let ink: usize = d.app.notes.iter().map(|n| n.live_items().count()).sum();
+
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.5);
+    d.app.set_reader_note(Some("v2.1 line reader ready".into()));
+    let _ = std::mem::take(&mut d.app.asks);
+    // Delete asks first, like every destructive setting.
+    d.app.tap(Hit::Sure(Sure::DeleteReader));
+    d.wait(0.3);
+    assert_eq!(d.app.reader_download, ReaderDownload::Ready, "nothing deleted yet");
+    d.press(Hit::ReaderDelete);
+    assert_eq!(d.app.reader_download, ReaderDownload::Off);
+    assert!(!d.app.reader_active());
+    assert!(d.app.shelf.prefs.reader_on, "a fresh download would turn reading on");
+    assert_eq!(d.app.asks, [Ask::ReaderDelete]);
+    assert_eq!(d.app.reader_note(), None, "no stale bundle note");
+    let kept: usize = d.app.notes.iter().map(|n| n.live_items().count()).sum();
+    assert_eq!(kept, ink, "deleting the reader never touches notes");
+
+    // Back on the note its lines are grey, and the download is offered
+    // again from Off.
+    d.press(Hit::Home);
+    d.wait(0.5);
+    assert_eq!(d.app.question_check(0), CheckState::Unavailable);
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Unavailable));
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    let _ = d.find(Hit::ReaderDownload);
+}
+
+#[test]
+fn the_installed_report_on_launch_honours_the_switch() {
+    // No bundle on a clean install: off, grey.
+    let mut d = Desk::new();
+    d.app.can.reader_download = true;
+    d.app.set_reader_installed(false);
+    assert_eq!(d.app.reader_download, ReaderDownload::Off);
+    assert!(!d.app.reader_active());
+
+    // A bundle left by an earlier download, reading left on: ready.
+    d.app.set_reader_installed(true);
+    assert_eq!(d.app.reader_download, ReaderDownload::Ready);
+    assert!(d.app.reader_active());
+
+    // The same bundle with reading turned off last time: kept, but off.
+    let mut d = Desk::new();
+    d.app.can.reader_download = true;
+    d.app.shelf.prefs.reader_on = false;
+    d.app.set_reader_installed(true);
+    assert_eq!(d.app.reader_download, ReaderDownload::Disabled);
+    assert!(!d.app.reader_active());
+
+    // A report arriving mid-download never overrides the download.
+    d.app.enable_reader();
+    d.app.start_reader_download();
+    d.app.set_reader_installed(false);
+    assert_eq!(d.app.reader_download, ReaderDownload::Downloading(0));
+}
+
+#[test]
+fn typed_checking_needs_no_reader_download() {
+    let mut d = Desk::new();
+    d.app.can.reader_download = true;
+    assert_eq!(d.app.reader_download, ReaderDownload::Off);
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2x+6=14\n2x=8\nx=5");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    assert!(matches!(d.app.paragraph_state(0, 2), Some(LineState::Wrong { .. })), "typed lines still check with no reader installed");
+}

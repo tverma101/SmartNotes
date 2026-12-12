@@ -231,6 +231,7 @@ impl App {
             Sure::DropFolder(i) => (format!("Remove {}?", self.shelf.folders[i].name), "Its notes will be in All notes.", "Remove", Hit::DropFolder(i)),
             Sure::ResetSettings => ("Reset settings?".into(), "Your notes, pens and PIN stay.", "Reset", Hit::ResetSettings),
             Sure::DropPin => ("Remove your PIN?".into(), "Every locked note will be unlocked.", "Remove", Hit::DropPin),
+            Sure::DeleteReader => ("Delete the reader?".into(), "Handwriting reading turns off and lines stay grey. You can download it again.", "Delete", Hit::ReaderDelete),
         };
         let all = rect(0.0, 0.0, self.w, self.h);
         self.scene.ui.fill(all, alpha(INK, 0.45));
