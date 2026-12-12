@@ -299,9 +299,8 @@ impl App {
         let mut s = store::when(n.edited);
         // How far along a worksheet is. The writer's own marks, never a
         // checker verdict or a guess from ink.
-        let qs: Vec<usize> = n.alive().collect();
         if n.worksheet() && !n.locked {
-            s = format!("{} of {} marked done  ·  {s}", n.completed_count(), qs.len());
+            s = format!("{} of {} marked done  ·  {s}", n.completed_count(), n.alive().count());
         } else if n.pages.len() > 1 {
             s += &format!("  ·  {} pages", n.pages.len());
         }
@@ -406,11 +405,12 @@ impl App {
         let ox = area.x + area.w / 2.0 - (cols as f32 - rows as f32) * PITCH * u / 2.0;
         let oy = area.y + ((area.h - span * v + top) / 2.0).max(top + 40.0) - self.scroll_y;
         let at = |i: f32, j: f32, z: f32| [ox + (i - j) * u, oy + (i + j) * v - z];
-        let much = |i: usize| -> f32 { self.notes[i].live_items().map(|s| s.points().len() as f32 + 60.0).sum::<f32>() };
-        let most = shown.iter().map(|&i| much(i)).fold(1.0, f32::max);
+        // One pass over the ink per note, not two.
+        let much: Vec<f32> = shown.iter().map(|&i| self.notes[i].live_items().map(|s| s.points().len() as f32 + 60.0).sum::<f32>()).collect();
+        let most = much.iter().copied().fold(1.0, f32::max);
         // They rise one after another.
         let rise = |n: usize| (self.rise.now(self.now) * 1.6 - 0.6 * n as f32 / count as f32).clamp(0.0, 1.0);
-        let high: Vec<f32> = shown.iter().enumerate().map(|(n, &i)| top * rise(n) * (0.14 + 0.86 * much(i) / most)).collect();
+        let high: Vec<f32> = (0..count).map(|n| top * rise(n) * (0.14 + 0.86 * much[n] / most)).collect();
 
         let l = &mut self.scene.mid;
         let mut order: Vec<usize> = (0..cols * rows).collect();

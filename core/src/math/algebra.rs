@@ -577,9 +577,9 @@ pub(super) struct SolutionList {
     pub(super) roots: Polynomial,
 }
 
-/// Splits on a top-level `or`, as in `x = 2 or x = -2`. The word must stand
-/// alone, so `sqrt` and `error` are not separators.
-pub(super) fn split_disjunction(input: &str) -> Result<Vec<&str>, StepError> {
+/// Splits on a top-level whole word, such as `or` or `and`. The word must
+/// stand alone, so `sqrt` and `error` are not separators.
+pub(crate) fn split_word<'a>(input: &'a str, word: &[u8]) -> Vec<&'a str> {
     let bytes = input.as_bytes();
     let mut pieces = Vec::new();
     let mut start = 0;
@@ -589,46 +589,12 @@ pub(super) fn split_disjunction(input: &str) -> Result<Vec<&str>, StepError> {
         match bytes[i] {
             b'(' => depth += 1,
             b')' => depth -= 1,
-            b'o' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'r' => {
-                let left = i == 0 || !(bytes[i - 1] as char).is_ascii_alphanumeric();
-                let right = i + 2 >= bytes.len() || !(bytes[i + 2] as char).is_ascii_alphanumeric();
-                if left && right {
-                    pieces.push(&input[start..i]);
-                    i += 2;
-                    start = i;
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    pieces.push(&input[start..]);
-    if pieces.len() > MAX_DISJUNCTS {
-        return Err(StepError::ListTooLong);
-    }
-    Ok(pieces)
-}
-
-/// Splits one relation piece at top-level occurrences of the word `and`, for
-/// the intersection reading of a conjunction of supported inequalities. The
-/// same bounded word search as for `or`.
-pub(super) fn split_conjunction(input: &str) -> Result<Vec<&str>, StepError> {
-    let bytes = input.as_bytes();
-    let mut pieces = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            b'a' if depth == 0 && bytes[i..].starts_with(b"and") => {
+            _ if depth == 0 && bytes[i..].starts_with(word) => {
                 let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-                let after = i + 3;
+                let after = i + word.len();
                 let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
                 if before_ok && after_ok {
-                    pieces.push(input[start..i].trim());
+                    pieces.push(&input[start..i]);
                     start = after;
                     i = after;
                     continue;
@@ -638,7 +604,23 @@ pub(super) fn split_conjunction(input: &str) -> Result<Vec<&str>, StepError> {
         }
         i += 1;
     }
-    pieces.push(input[start..].trim());
+    pieces.push(&input[start..]);
+    pieces
+}
+
+/// Splits on a top-level `or`, as in `x = 2 or x = -2`.
+pub(super) fn split_disjunction(input: &str) -> Result<Vec<&str>, StepError> {
+    let pieces = split_word(input, b"or");
+    if pieces.len() > MAX_DISJUNCTS {
+        return Err(StepError::ListTooLong);
+    }
+    Ok(pieces)
+}
+
+/// Splits one relation piece at top-level occurrences of the word `and`, for
+/// the intersection reading of a conjunction of supported inequalities.
+pub(super) fn split_conjunction(input: &str) -> Result<Vec<&str>, StepError> {
+    let pieces: Vec<&str> = split_word(input, b"and").into_iter().map(str::trim).collect();
     if pieces.len() > MAX_DISJUNCTS {
         return Err(StepError::ListTooLong);
     }

@@ -163,7 +163,9 @@ fn has_inequality_relation(text: &str) -> bool {
         || text.contains("!=")
 }
 
-fn has_and(text: &str) -> bool {
+/// The byte index of the first top-level whole `and`, if there is one. A
+/// word inside parentheses is not a separator.
+fn find_and(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut depth = 0i32;
     let mut i = 0;
@@ -171,45 +173,33 @@ fn has_and(text: &str) -> bool {
         match bytes[i] {
             b'(' => depth += 1,
             b')' => depth -= 1,
-            b'a' if depth == 0 && i + 3 <= bytes.len() && &bytes[i..i + 3] == b"and" => {
+            b'a' if depth == 0 && bytes[i..].starts_with(b"and") => {
                 let left = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-                let right = i + 3 == bytes.len() || !bytes[i + 3].is_ascii_alphanumeric();
+                let after = i + 3;
+                let right = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
                 if left && right {
-                    return true;
+                    return Some(i);
                 }
             }
             _ => {}
         }
         i += 1;
     }
-    false
+    None
+}
+
+fn has_and(text: &str) -> bool {
+    find_and(text).is_some()
 }
 
 fn split_and(text: &str) -> Result<Vec<&str>, StepError> {
-    let bytes = text.as_bytes();
     let mut pieces = Vec::new();
-    let mut start = 0;
-    let mut depth = 0i32;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            b'a' if depth == 0 && i + 3 <= bytes.len() && &bytes[i..i + 3] == b"and" => {
-                let left = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-                let right = i + 3 == bytes.len() || !bytes[i + 3].is_ascii_alphanumeric();
-                if left && right {
-                    pieces.push(text[start..i].trim());
-                    i += 3;
-                    start = i;
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
+    let mut rest = text;
+    while let Some(at) = find_and(rest) {
+        pieces.push(rest[..at].trim());
+        rest = &rest[at + 3..];
     }
-    pieces.push(text[start..].trim());
+    pieces.push(rest.trim());
     if pieces.len() > MAX_EQUATIONS {
         return Err(StepError::NotLinearOrQuadratic);
     }
@@ -630,6 +620,16 @@ mod tests {
                 .map(|(name, value)| (*name, Rational::from_int(*value)))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn and_is_only_a_separator_at_the_top_level() {
+        assert!(has_and("x+y=3 and x-y=1"));
+        assert!(!has_and("x+y=3"));
+        assert!(!has_and("(x and y)=3"));
+        assert!(!has_and("candy=3"));
+        assert_eq!(split_and(" x+y=3 and x-y=1 ").unwrap(), vec!["x+y=3", "x-y=1"]);
+        assert!(split_and("x+y=3 and ").is_err());
     }
 
     #[test]

@@ -2754,7 +2754,10 @@ impl App {
 
     /// The notes on screen, in order.
     pub fn shown(&self) -> Vec<usize> {
-        let tags = self.tags();
+        // The tag list is only needed to filter a tag section, and an empty
+        // search matches every note, so neither is built on a plain frame.
+        let tags = matches!(self.section, Section::Tag(_)).then(|| self.tags());
+        let searching = !self.search.trim().is_empty();
         let mut v: Vec<usize> = (0..self.notes.len())
             .filter(|&i| {
                 let n = &self.notes[i];
@@ -2762,10 +2765,10 @@ impl App {
                     Section::All => n.trashed.is_none(),
                     Section::Starred => n.trashed.is_none() && n.starred,
                     Section::Folder(f) => n.trashed.is_none() && n.folder.is_some_and(|o| self.inside(o, f)),
-                    Section::Tag(t) => n.trashed.is_none() && tags.get(t).is_some_and(|t| n.tags.contains(t)),
+                    Section::Tag(t) => n.trashed.is_none() && tags.as_ref().is_some_and(|tags| tags.get(t).is_some_and(|t| n.tags.contains(t))),
                     Section::Trash => n.trashed.is_some(),
                 };
-                here && n.mentions(&self.search)
+                here && (!searching || n.mentions(&self.search))
             })
             .collect();
         match self.shelf.sort {
@@ -2782,10 +2785,11 @@ impl App {
         v
     }
 
-    /// Every tag in use, in order.
+    /// Every tag in use, in order. Each tag is copied once, not once per
+    /// note that wears it.
     pub fn tags(&self) -> Vec<String> {
-        let all = self.notes.iter().filter(|n| n.trashed.is_none()).flat_map(|n| n.tags.iter().cloned());
-        all.collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+        let all = self.notes.iter().filter(|n| n.trashed.is_none()).flat_map(|n| n.tags.iter().map(String::as_str));
+        all.collect::<std::collections::BTreeSet<_>>().into_iter().map(str::to_string).collect()
     }
 
     /// Whether folder `f` is `outer`, or somewhere inside it.
@@ -3478,45 +3482,36 @@ impl App {
     // ---- undo ----
 
     pub fn undo(&mut self) {
+        self.step(false);
+    }
+
+    pub fn redo(&mut self) {
+        self.step(true);
+    }
+
+    /// Undoes the last step, or redoes the next one.
+    fn step(&mut self, forward: bool) {
         self.selection = None;
         self.aid.forget();
         // A completion mark is metadata, not ink: undoing it must not throw
         // away the checker's marks on every other line. The typeset choice
         // is the same kind of mark, and needs the ink redrawn either way.
-        let undo = self.note().and_then(|n| n.done.last());
+        let undo = self.note().and_then(|n| if forward { n.undone.last() } else { n.done.last() });
         let mark = matches!(undo, Some(Undo::Completed(_) | Undo::Formatted(_)));
         let frame = match undo { Some(Undo::Frame(q)) => Some(*q), _ => None };
-        if self.note_mut().is_some_and(|n| n.undo()) {
-            if mark {
-                self.ink_stale = true;
-                if let Screen::Note(i) = self.screen {
-                    self.touch(i);
-                }
-            } else if let Some(q) = frame {
-                self.question_ink_changed(q);
-            } else {
-                self.ink_changed();
-            }
+        let moved = self.note_mut().is_some_and(|n| if forward { n.redo() } else { n.undo() });
+        if !moved {
+            return;
         }
-    }
-
-    pub fn redo(&mut self) {
-        self.selection = None;
-        self.aid.forget();
-        let undo = self.note().and_then(|n| n.undone.last());
-        let mark = matches!(undo, Some(Undo::Completed(_) | Undo::Formatted(_)));
-        let frame = match undo { Some(Undo::Frame(q)) => Some(*q), _ => None };
-        if self.note_mut().is_some_and(|n| n.redo()) {
-            if mark {
-                self.ink_stale = true;
-                if let Screen::Note(i) = self.screen {
-                    self.touch(i);
-                }
-            } else if let Some(q) = frame {
-                self.question_ink_changed(q);
-            } else {
-                self.ink_changed();
+        if mark {
+            self.ink_stale = true;
+            if let Screen::Note(i) = self.screen {
+                self.touch(i);
             }
+        } else if let Some(q) = frame {
+            self.question_ink_changed(q);
+        } else {
+            self.ink_changed();
         }
     }
 

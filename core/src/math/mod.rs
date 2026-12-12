@@ -81,6 +81,7 @@ pub use self::check::{
     check_step, is_bounded_trig_equation, is_bounded_trig_solution, is_equation, is_identity,
     is_relation, is_trig_claim, MAX_LINE_BYTES,
 };
+pub use self::relation::is_radical_claim;
 pub use self::derivative::{derivative_claim, is_derivative};
 pub use self::discrete::{
     discrete_claim, is_discrete_claim, is_discrete_definition, is_discrete_set_claim,

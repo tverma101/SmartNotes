@@ -584,6 +584,29 @@ fn typed_radical_and_exponential_lines_are_checked() {
 }
 
 #[test]
+fn typed_constant_radical_claims_are_checked_on_their_own() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("sqrt(2)=1.414\nsqrt(2)<3/2");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    assert!(matches!(states[0], Some(LineState::Wrong { .. })));
+    assert_eq!(states[1], Some(LineState::Proven));
+    // A lone claim is checked too, not left as an unmarked premise.
+    assert!(matches!(
+        smartnotes::words::checks("sqrt(2)=1.414")[0],
+        Some(LineState::Wrong { .. })
+    ));
+    assert_eq!(
+        smartnotes::words::checks("sqrt(2)<3/2")[0],
+        Some(LineState::Proven)
+    );
+}
+
+#[test]
 fn typed_isolation_fraction_and_relation_lines_are_checked() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
@@ -11181,4 +11204,26 @@ fn removing_a_premise_undones_cleanly() {
         "undo brings the binding back"
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_backup_with_pictures_comes_back_only_once() {
+    let (from, to) = (folder("pic-backup-from"), folder("pic-backup-to"));
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &from), |a| a.new_note());
+    stage_page(&from, 500, "1. Solve x + 2 = 3");
+    d.app.pages_ready(500, 1, "Sheet");
+    d.app.save();
+    drop(d);
+    let mut app = App::load(1200.0, 750.0, 2.0, &to);
+    let had = app.notes.len();
+    for again in [false, true] {
+        std::fs::create_dir_all(to.join("restore")).unwrap();
+        for e in std::fs::read_dir(&from).unwrap().flatten() {
+            std::fs::copy(e.path(), to.join("restore").join(e.file_name())).unwrap();
+        }
+        app.restored();
+        assert_eq!(app.notes.len(), had + 1, "restored again: {again}");
+    }
+    std::fs::remove_dir_all(from).unwrap();
+    std::fs::remove_dir_all(to).unwrap();
 }
