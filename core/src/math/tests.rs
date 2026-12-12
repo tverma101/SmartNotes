@@ -1538,6 +1538,155 @@ fn unsupported_vector_claims_stay_grey() {
 }
 
 #[test]
+fn matrix_claims_are_proven_exactly() {
+    for line in [
+        "[[1, 2], [3, 4]] = [[1, 2], [3, 4]]",
+        "[[1,2],[3,4]] + [[1,1],[1,1]] = [[2,3],[4,5]]",
+        "[[1, 2], [3, 4]] - [[1, 1], [1, 1]] = [[0, 1], [2, 3]]",
+        "[[1, 2], [3, 4]] \u{2212} [[1, 1], [1, 1]] = [[0, 1], [2, 3]]",
+        "2*[[1, 2], [3, 4]] = [[2, 4], [6, 8]]",
+        "[[1, 2], [3, 4]]*2 = [[2, 4], [6, 8]]",
+        "-2*[[1, -2], [3, 4]] = [[-2, 4], [-6, -8]]",
+        "-[[1, 2], [3, 4]] = [[-1, -2], [-3, -4]]",
+        "1/2*[[1, 2], [3, 4]] = [[1/2, 1], [3/2, 2]]",
+        "[[1/2, 1/3], [1, 1]] + [[1/2, 1/3], [1, 1]] = [[1, 2/3], [2, 2]]",
+        "[[1, 2], [3, 4]] * [[1, 0], [0, 1]] = [[1, 2], [3, 4]]",
+        "[[1, 2], [3, 4]] * [[5, 6], [7, 8]] = [[19, 22], [43, 50]]",
+        "[[1, 2, 3], [4, 5, 6]] * [[7, 8], [9, 10], [11, 12]] = [[58, 64], [139, 154]]",
+        "[[1, 2], [3, 4]] \u{d7} [[1, 0], [0, 1]] = [[1, 2], [3, 4]]",
+        "[[1, 2]] + [[3, 4]] = [[4, 6]]",
+        "[[1, 2]] * [[3], [4]] = [[11]]",
+        "[[1, 0, 0], [0, 1, 0], [0, 0, 1]] * [[5, 6, 7], [8, 9, 10], [11, 12, 13]] = [[5, 6, 7], [8, 9, 10], [11, 12, 13]]",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+}
+
+#[test]
+fn a_wrong_matrix_claim_is_red_with_exact_evidence() {
+    let wrong = |line: &str| match check_step(line, line) {
+        Step::Wrong { counterexample } => counterexample.integral_evidence().cloned(),
+        _ => None,
+    };
+    assert_eq!(
+        wrong("[[1, 2], [3, 4]] + [[1, 1], [1, 1]] = [[3, 3], [4, 5]]"),
+        Some(IntegralEvidence::Matrix(MatrixEvidence::Entry {
+            row: 1,
+            col: 1,
+            actual: Rational::from_int(2),
+            claimed: Rational::from_int(3),
+            expected: "[[2, 3], [4, 5]]".to_string(),
+        }))
+    );
+    // The first differing entry in row order is the witness.
+    assert_eq!(
+        wrong("[[1, 2], [3, 4]] = [[1, 9], [9, 4]]"),
+        Some(IntegralEvidence::Matrix(MatrixEvidence::Entry {
+            row: 1,
+            col: 2,
+            actual: Rational::from_int(2),
+            claimed: Rational::from_int(9),
+            expected: "[[1, 2], [3, 4]]".to_string(),
+        }))
+    );
+    assert_eq!(
+        wrong("[[1, 2], [3, 4]] - [[1, 1], [1, 1]] = [[0, 1], [2, 4]]"),
+        Some(IntegralEvidence::Matrix(MatrixEvidence::Entry {
+            row: 2,
+            col: 2,
+            actual: Rational::from_int(3),
+            claimed: Rational::from_int(4),
+            expected: "[[0, 1], [2, 3]]".to_string(),
+        }))
+    );
+    assert_eq!(
+        wrong("2*[[1, 2], [3, 4]] = [[2, 4], [6, 9]]"),
+        Some(IntegralEvidence::Matrix(MatrixEvidence::Entry {
+            row: 2,
+            col: 2,
+            actual: Rational::from_int(8),
+            claimed: Rational::from_int(9),
+            expected: "[[2, 4], [6, 8]]".to_string(),
+        }))
+    );
+    // A product in the wrong order is red at its first wrong entry.
+    assert_eq!(
+        wrong("[[1, 2], [3, 4]] * [[5, 6], [7, 8]] = [[23, 34], [31, 46]]"),
+        Some(IntegralEvidence::Matrix(MatrixEvidence::Entry {
+            row: 1,
+            col: 1,
+            actual: Rational::from_int(19),
+            claimed: Rational::from_int(23),
+            expected: "[[19, 22], [43, 50]]".to_string(),
+        }))
+    );
+    // A written side of a different shape, or of another kind, carries
+    // both exact sides.
+    assert_eq!(
+        wrong("[[1, 2], [3, 4]] = [[1, 2], [3, 4], [5, 6]]"),
+        Some(IntegralEvidence::Matrix(MatrixEvidence::Shape {
+            actual: "[[1, 2], [3, 4]]".to_string(),
+            claimed: "[[1, 2], [3, 4], [5, 6]]".to_string(),
+        }))
+    );
+    assert_eq!(
+        wrong("[[1, 2], [3, 4]] + [[1, 1], [1, 1]] = [2, 3]"),
+        Some(IntegralEvidence::Matrix(MatrixEvidence::Shape {
+            actual: "[[2, 3], [4, 5]]".to_string(),
+            claimed: "[2, 3]".to_string(),
+        }))
+    );
+    assert_eq!(
+        wrong("[[1, 2], [3, 4]] * [[1, 0], [0, 1]] = 1"),
+        Some(IntegralEvidence::Matrix(MatrixEvidence::Shape {
+            actual: "[[1, 2], [3, 4]]".to_string(),
+            claimed: "1".to_string(),
+        }))
+    );
+}
+
+#[test]
+fn unsupported_matrix_claims_stay_grey() {
+    for line in [
+        // An operation whose sizes do not fit has no result to compare.
+        "[[1, 2], [3, 4]] + [[1, 1]] = [[2, 3], [4, 5]]",
+        "[[1, 2]] - [[1], [1]] = [[0, 1]]",
+        "[[1, 2], [3, 4]] * [[1, 2], [3, 4], [5, 6]] = [[1, 2], [3, 4]]",
+        // A ragged matrix, a variable or decimal entry, and sizes past
+        // the cap are not exact rationals in this slice.
+        "[[1, 2], [3]] = [[1, 2], [3]]",
+        "[[x, 2], [3, 4]] = [[1, 2], [3, 4]]",
+        "[[1.5, 2], [3, 4]] = [[1, 2], [3, 4]]",
+        "[[1], [1], [1], [1], [1], [1]] = [[1], [1], [1], [1], [1], [1]]",
+        "[[1, 2, 3, 4, 5, 6]] = [[1, 2, 3, 4, 5, 6]]",
+        "[[1, 2], [3, 4] = [[1, 2], [3, 4]]",
+        "[[1, 2], [3, 4]] = [[1, 2], [3]]",
+        // Determinants, inverses, transposes, division, chains and a
+        // matrix added to a scalar stay grey by name.
+        "det([[1, 2], [3, 4]]) = -2",
+        "|[[1, 2], [3, 4]]| = -2",
+        "[[1, 2], [3, 4]]^-1 = [[-2, 1], [3/2, -1/2]]",
+        "[[1, 2], [3, 4]]^T = [[1, 3], [2, 4]]",
+        "[[1, 2], [3, 4]] / 2 = [[1/2, 1], [3/2, 2]]",
+        "[[1, 0], [0, 1]] + [[1, 0], [0, 1]] + [[1, 0], [0, 1]] = [[3, 0], [0, 3]]",
+        "[[1, 2], [3, 4]] + 2 = [[3, 4], [5, 6]]",
+        "[[1, 2], [3, 4]] . [[1, 0], [0, 1]] = [[1, 2], [3, 4]]",
+        // An overflowed product is refused, never measured.
+        "[[99999999999999999999, 0], [0, 0]] * [[99999999999999999999, 0], [0, 0]] = [[1, 2], [3, 4]]",
+    ] {
+        assert!(
+            matches!(check_step(line, line), Step::Unsupported(_)),
+            "{line} must stay grey"
+        );
+    }
+    // A matrix claim is never compared with another lane's line.
+    assert_eq!(
+        check_step("[[1, 2], [3, 4]] = [[1, 2], [3, 4]]", "x^2 = 4"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+}
+
+#[test]
 fn coordinate_distance_claims_are_proved_exactly() {
     for line in [
         "sqrt((x2-x1)^2 + (y2-y1)^2) = sqrt((x1-x2)^2 + (y1-y2)^2)",

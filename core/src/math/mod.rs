@@ -7,7 +7,7 @@
 //! `parser` the one grammar every lane shares, `algebra`, `inequality`,
 //! `rational_abs`, `quadratic`, `division`, `methods`, `trig`, `trig_solutions`, `trig_two`, `limit`, `derivative`, `exp_log`,
 //! `applications`, `integrals`, `improper`, `series`, `taylor`, `discrete`,
-//! `units`, `probability`, `stats`, `long_division`, `coord` and `complex` are the lane rules, `relation`
+//! `units`, `probability`, `stats`, `long_division`, `matrices`, `coord` and `complex` are the lane rules, `relation`
 //! equation/inequality parsing, `constants` exact constant claims
 //! (polynomials in `pi`, folded constant logarithms, written fractional
 //! powers), `evidence` the reported reasons, and `check` the lane
@@ -35,6 +35,7 @@ mod inequality;
 mod integrals;
 mod limit;
 mod long_division;
+mod matrices;
 mod methods;
 mod mixed_trig;
 mod multivar;
@@ -94,7 +95,9 @@ pub use self::discrete::{
     DiscreteScope,
 };
 pub use self::division::{claim as division_claim, is_claim as is_division_claim, DivisionCheck};
+pub use self::matrices::{claim as matrix_claim, is_claim as is_matrix_claim};
 pub use self::methods::{claim as method_claim, is_claim as is_method_claim, MethodCheck};
+pub use self::evidence::MatrixEvidence;
 pub use self::vectors::{claim as vector_claim, is_claim as is_vector_claim};
 pub use self::evidence::VectorEvidence;
 pub use self::coord::{

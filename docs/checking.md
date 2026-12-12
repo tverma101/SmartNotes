@@ -1106,6 +1106,43 @@ both stay grey, while a squared magnitude is exact. A variable component, a
 dot or crossed product across mismatched dimensions, more than five
 components, a malformed list and any overflow stay grey.
 
+A bracket-matrix claim is self-contained exactly as a bracket-vector claim
+is, so one line states the whole result and is judged on its own. A matrix
+is written as nested brackets, `[[1, 2], [3, 4]]`, with exact rational
+entries (whole numbers or `a/b`, with a sign) like a vector's components.
+Each row is one bracketed list, every row has the same number of entries,
+and the slice reads at most five rows and five entries in a row. These
+forms are read, each with exactly one equality and at most one operation:
+a bare equality `[[1, 2], [3, 4]] = [[1, 2], [3, 4]]`; addition
+`[[1, 2], [3, 4]] + [[1, 1], [1, 1]] = [[2, 3], [4, 5]]`; subtraction
+`[[1, 2], [3, 4]] - [[1, 1], [1, 1]] = [[0, 1], [2, 3]]` (the vector lane
+above refuses subtraction, but a matrix subtraction is defined entry by
+entry, so it is read); scalar multiplication written on either side,
+`2*[[1, 2], [3, 4]] = [[2, 4], [6, 8]]` or `[[1, 2], [3, 4]]*2`, including
+a negated matrix `-[[1, 2], [3, 4]]`; and the matrix product
+`[[1, 2], [3, 4]] * [[1, 0], [0, 1]] = [[1, 2], [3, 4]]`, also written with
+`×`. Spacing around operators and commas is free. Nested brackets always
+mean a matrix here and never a vector of vectors; a one-row matrix such as
+`[[1, 2]]` is a matrix, not the vector `[1, 2]`, and the two kinds never
+compare as the same claim. A correct claim is green. When the computed
+result and the written matrix have the same shape, a wrong entry is red
+with the first differing entry in row order, both exact values there, and
+the exact expected matrix. When the written side has a different shape, or
+is a vector or a single value where a matrix is required, the claim is red
+with the exact result and the written side. An operation whose sizes do
+not fit stays grey rather than red or green: adding or subtracting matrices
+of different shapes, and multiplying matrices whose inner dimensions
+differ, have no result to compare with, so they are refused. Determinants
+(written `det([[1, 2], [3, 4]])` or with bars `|[[1, 2], [3, 4]]|`),
+inverses `[[1, 2], [3, 4]]^-1`, transposes, matrix division, chains such as
+`A + B + C`, a matrix added to a scalar, and the dot operator between
+matrices all stay grey by name, as do systems written as augmented
+matrices. A ragged matrix whose rows differ in length, a variable or
+decimal entry, more than five rows or entries, a malformed bracket list
+and any overflow stay grey too. A matrix line is never compared with a
+non-matrix line, so mixing the two kinds is grey rather than judged by
+two lanes.
+
 A coordinate-geometry claim is self-contained exactly as a bracket-vector
 claim is, so one line states its whole result; a circle equation is the
 exception, because one circle line is a premise and the step is judged

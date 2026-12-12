@@ -318,6 +318,8 @@ pub enum IntegralEvidence {
     Vector(VectorEvidence),
     /// A coordinate-geometry claim is false with exact evidence.
     Coord(CoordEvidence),
+    /// A bracket-matrix claim is false with exact evidence.
+    Matrix(MatrixEvidence),
     /// The two sides of a two-variable identity differ at this exact point.
     TwoVariableDifference {
         at_x: Rational,
@@ -733,6 +735,25 @@ pub enum CoordEvidence {
         premise: String,
         claimed: String,
     },
+}
+
+/// Why a bracket-matrix claim is false. Every case is exact: the first
+/// differing entry with both rationals and the whole expected matrix, or
+/// the exact result against the written side when shapes or kinds differ.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MatrixEvidence {
+    /// The matrices differ at this 1-based entry; `expected` renders the
+    /// exact computed matrix.
+    Entry {
+        row: usize,
+        col: usize,
+        actual: Rational,
+        claimed: Rational,
+        expected: String,
+    },
+    /// The computed matrix and the written side differ in shape or kind;
+    /// both sides are rendered exactly.
+    Shape { actual: String, claimed: String },
 }
 
 /// Exact evidence for one wrong cell of a structured long-division
@@ -1372,6 +1393,8 @@ pub enum StepError {
     UnsupportedMultivar,
     /// A bracket-vector claim is malformed or outside the exact slice.
     UnsupportedVector,
+    /// A bracket-matrix claim is malformed or outside the exact slice.
+    UnsupportedMatrix,
     /// A coordinate-geometry claim is malformed or outside the exact slice.
     UnsupportedCoord,
     /// An identity rewrite was compared with an equation or inequality.

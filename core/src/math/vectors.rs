@@ -30,7 +30,7 @@ pub(super) struct Vector {
 }
 
 impl Vector {
-    fn render(&self) -> String {
+    pub(super) fn render(&self) -> String {
         let parts: Vec<String> = self.parts.iter().map(|value| rational_text(*value)).collect();
         format!("[{}]", parts.join(", "))
     }
@@ -86,7 +86,7 @@ impl Vector {
 }
 
 /// One exact rational component: a whole number or `a/b`, with a sign.
-fn component(text: &str) -> Result<Rational, StepError> {
+pub(super) fn component(text: &str) -> Result<Rational, StepError> {
     let folded: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let (negative, rest) = match folded.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -119,7 +119,7 @@ fn component(text: &str) -> Result<Rational, StepError> {
 }
 
 /// One written vector, or a refusal.
-fn vector(text: &str) -> Result<Vector, StepError> {
+pub(super) fn vector(text: &str) -> Result<Vector, StepError> {
     let inner = text
         .trim()
         .strip_prefix('[')
