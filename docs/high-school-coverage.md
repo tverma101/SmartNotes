@@ -344,10 +344,11 @@ complex roots of equations and a bare variable `i` stay grey by name.
 
 ## Vectors and matrices
 
-**Summary:** partly covered. Bracket vectors (add, dot, scalar multiple)
-are covered. Matrices written as nested brackets stay grey, correct or
-wrong. **Next step:**
-[#206](https://github.com/tverma101/SmartNotes/issues/206).
+**Summary:** covered for bracket vectors (add, dot, scalar multiple) and
+for matrices written as nested brackets (add, subtract, scalar multiple,
+product, including non-square products), with exact rational entries. A
+size mismatch stays grey, as do determinants, inverses and augmented
+systems. **Next step:** none.
 
 | Step | Verdict today |
 | --- | --- |
@@ -355,8 +356,15 @@ wrong. **Next step:**
 | [1, 2] + [3, 4] = [4, 6] → [1, 2] + [3, 4] = [5, 6] | red |
 | [1, 2] . [3, 4] = 11 | green |
 | 2*[1, 2] = [2, 4] | green |
-| [[1,2],[3,4]] + [[1,1],[1,1]] = [[2,3],[4,5]] | grey |
-| [[1,2],[3,4]] + [[1,1],[1,1]] = [[2,3],[4,5]] → [[1,2],[3,4]] + [[1,1],[1,1]] = [[3,3],[4,5]] | grey |
+| [[1,2],[3,4]] + [[1,1],[1,1]] = [[2,3],[4,5]] | green |
+| [[1,2],[3,4]] + [[1,1],[1,1]] = [[2,3],[4,5]] → [[1,2],[3,4]] + [[1,1],[1,1]] = [[3,3],[4,5]] | red |
+| [[1,2],[3,4]] - [[1,1],[1,1]] = [[0,1],[2,3]] | green |
+| [[1,2],[3,4]] - [[1,1],[1,1]] = [[0,1],[2,3]] → [[1,2],[3,4]] - [[1,1],[1,1]] = [[0,1],[2,4]] | red |
+| 2*[[1,2],[3,4]] = [[2,4],[6,8]] | green |
+| 2*[[1,2],[3,4]] = [[2,4],[6,8]] → 2*[[1,2],[3,4]] = [[2,4],[6,9]] | red |
+| [[1,2],[3,4]] * [[5,6],[7,8]] = [[19,22],[43,50]] | green |
+| [[1,2],[3,4]] * [[5,6],[7,8]] = [[19,22],[43,50]] → [[1,2],[3,4]] * [[5,6],[7,8]] = [[19,22],[43,51]] | red |
+| [[1,2],[3,4]] + [[1,1]] = [[2,3],[4,5]] | grey |
 
 ## Probability and statistics
 

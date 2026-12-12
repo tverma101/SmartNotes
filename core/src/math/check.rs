@@ -122,6 +122,24 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
     }
+    // A bracket-matrix claim states its whole result, so it is judged on
+    // its own and is never compared with another lane's line. It is routed
+    // before the vector lane, whose detector also matches a nested
+    // bracket, so no matrix line is ever read as a vector.
+    let prev_matrix = is_matrix_claim(previous);
+    let cur_matrix = is_matrix_claim(current);
+    if prev_matrix || cur_matrix {
+        if !cur_matrix {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match matrix_claim(current) {
+            Ok(MethodCheck::Right) => Step::Right,
+            Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
     // A bracket-vector claim states its whole result, so it is judged on its
     // own and is never compared with another lane's line.
     let prev_vector = is_vector_claim(previous);

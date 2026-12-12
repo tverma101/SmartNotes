@@ -1391,6 +1391,53 @@ fn typed_vector_claims_are_checked_exactly() {
 }
 
 #[test]
+fn typed_matrix_claims_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "[[1, 2], [3, 4]] + [[1, 1], [1, 1]] = [[2, 3], [4, 5]]\n\
+         [[1, 2], [3, 4]] - [[1, 1], [1, 1]] = [[0, 1], [2, 3]]\n\
+         2*[[1, 2], [3, 4]] = [[2, 4], [6, 8]]\n\
+         [[1, 2], [3, 4]] * [[5, 6], [7, 8]] = [[19, 22], [43, 50]]\n\
+         [[1, 2], [3, 4]] + [[1, 1], [1, 1]] = [[3, 3], [4, 5]]\n\
+         [[1, 2], [3, 4]] + [[1, 1]] = [[2, 3], [4, 5]]",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let states = smartnotes::words::checks(&d.words().join("\n"));
+    assert_eq!(
+        states[0],
+        Some(LineState::Proven),
+        "the sum is green: {states:?}"
+    );
+    assert_eq!(
+        states[1],
+        Some(LineState::Proven),
+        "the difference is green: {states:?}"
+    );
+    assert_eq!(
+        states[2],
+        Some(LineState::Proven),
+        "the scalar multiple is green: {states:?}"
+    );
+    assert_eq!(
+        states[3],
+        Some(LineState::Proven),
+        "the product is green: {states:?}"
+    );
+    assert!(
+        matches!(states[4], Some(LineState::Wrong { .. })),
+        "the wrong entry is red: {states:?}"
+    );
+    assert!(
+        matches!(states[5], Some(LineState::Unsupported(_))),
+        "a size mismatch is grey: {states:?}"
+    );
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn typed_two_variable_identities_and_givens_are_checked_exactly() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;

@@ -646,7 +646,8 @@ fn cases() -> Vec<Case> {
         one("Complex numbers", "|1+i| = 2", Grey),
         one("Complex numbers", "arg(1+i) = pi/4", Grey),
         twice("Complex numbers", "i + 1 = 3", Grey),
-        // Vectors and matrices: bracket vectors are covered, matrices not.
+        // Vectors and matrices: bracket vectors and nested-bracket
+        // matrices (add, subtract, scalar multiple, product) are covered.
         twice("Vectors and matrices", "[1, 2] + [3, 4] = [4, 6]", Green),
         two(
             "Vectors and matrices",
@@ -659,12 +660,50 @@ fn cases() -> Vec<Case> {
         twice(
             "Vectors and matrices",
             "[[1,2],[3,4]] + [[1,1],[1,1]] = [[2,3],[4,5]]",
-            Grey,
+            Green,
         ),
         two(
             "Vectors and matrices",
             "[[1,2],[3,4]] + [[1,1],[1,1]] = [[2,3],[4,5]]",
             "[[1,2],[3,4]] + [[1,1],[1,1]] = [[3,3],[4,5]]",
+            Red,
+        ),
+        twice(
+            "Vectors and matrices",
+            "[[1,2],[3,4]] - [[1,1],[1,1]] = [[0,1],[2,3]]",
+            Green,
+        ),
+        two(
+            "Vectors and matrices",
+            "[[1,2],[3,4]] - [[1,1],[1,1]] = [[0,1],[2,3]]",
+            "[[1,2],[3,4]] - [[1,1],[1,1]] = [[0,1],[2,4]]",
+            Red,
+        ),
+        twice(
+            "Vectors and matrices",
+            "2*[[1,2],[3,4]] = [[2,4],[6,8]]",
+            Green,
+        ),
+        two(
+            "Vectors and matrices",
+            "2*[[1,2],[3,4]] = [[2,4],[6,8]]",
+            "2*[[1,2],[3,4]] = [[2,4],[6,9]]",
+            Red,
+        ),
+        twice(
+            "Vectors and matrices",
+            "[[1,2],[3,4]] * [[5,6],[7,8]] = [[19,22],[43,50]]",
+            Green,
+        ),
+        two(
+            "Vectors and matrices",
+            "[[1,2],[3,4]] * [[5,6],[7,8]] = [[19,22],[43,50]]",
+            "[[1,2],[3,4]] * [[5,6],[7,8]] = [[19,22],[43,51]]",
+            Red,
+        ),
+        twice(
+            "Vectors and matrices",
+            "[[1,2],[3,4]] + [[1,1]] = [[2,3],[4,5]]",
             Grey,
         ),
         // Probability and statistics.

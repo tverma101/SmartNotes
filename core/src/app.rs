@@ -4847,6 +4847,22 @@ impl App {
                             number(*claimed)
                         ),
                     },
+                    crate::math::IntegralEvidence::Matrix(evidence) => match evidence {
+                        crate::math::MatrixEvidence::Entry {
+                            row,
+                            col,
+                            actual,
+                            claimed,
+                            expected,
+                        } => format!(
+                            "entry ({row}, {col}) is {}, not {}; the exact result is {expected}",
+                            number(*actual),
+                            number(*claimed)
+                        ),
+                        crate::math::MatrixEvidence::Shape { actual, claimed } => {
+                            format!("the result is {actual}, not {claimed}")
+                        }
+                    },
                     crate::math::IntegralEvidence::TwoVariableDifference {
                         at_x,
                         at_y,
