@@ -661,3 +661,422 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
     }
     Err(StepError::MixedForms)
 }
+
+// ---------------------------------------------------------------------------
+// Two-variable identities and boxed two-argument definitions (#146).
+//
+// These read rational functions in `x` and `y`, so an identity rewrite can
+// cross-multiply and a boxed `given f(x, y) = ...` can be evaluated at an
+// exact point. Nothing here touches the one-variable lanes: every entry point
+// is only reachable from a line the existing readers already refuse.
+// ---------------------------------------------------------------------------
+
+/// A rational function in `x` and `y`, as one exact numerator and one exact
+/// nonzero denominator.
+pub(super) struct Rational2 {
+    num: MultiPoly,
+    den: MultiPoly,
+}
+
+impl Rational2 {
+    fn constant(value: Rational) -> Self {
+        Rational2 {
+            num: MultiPoly::constant(value),
+            den: MultiPoly::constant(Rational::ONE),
+        }
+    }
+
+    fn variable(name: char) -> Self {
+        Rational2 {
+            num: MultiPoly::variable(name),
+            den: MultiPoly::constant(Rational::ONE),
+        }
+    }
+
+    fn add(&self, other: &Self) -> Result<Self, StepError> {
+        let left = self
+            .num
+            .mul(&other.den)
+            .map_err(|_| StepError::Overflow)?;
+        let right = other
+            .num
+            .mul(&self.den)
+            .map_err(|_| StepError::Overflow)?;
+        Ok(Rational2 {
+            num: left.add(&right).map_err(|_| StepError::Overflow)?,
+            den: self.den.mul(&other.den).map_err(|_| StepError::Overflow)?,
+        })
+    }
+
+    fn sub(&self, other: &Self) -> Result<Self, StepError> {
+        let negated = Rational2 {
+            num: other.num.neg().map_err(|_| StepError::Overflow)?,
+            den: other.den.clone(),
+        };
+        self.add(&negated)
+    }
+
+    fn mul(&self, other: &Self) -> Result<Self, StepError> {
+        Ok(Rational2 {
+            num: self.num.mul(&other.num).map_err(|_| StepError::Overflow)?,
+            den: self.den.mul(&other.den).map_err(|_| StepError::Overflow)?,
+        })
+    }
+
+    fn div(&self, other: &Self) -> Result<Self, StepError> {
+        if other.num.is_zero() {
+            return Err(StepError::Undefined);
+        }
+        Ok(Rational2 {
+            num: self.num.mul(&other.den).map_err(|_| StepError::Overflow)?,
+            den: self.den.mul(&other.num).map_err(|_| StepError::Overflow)?,
+        })
+    }
+
+    fn pow(&self, by: u32) -> Result<Self, StepError> {
+        Ok(Rational2 {
+            num: self.num.pow(by)?,
+            den: self.den.pow(by)?,
+        })
+    }
+
+    fn neg(&self) -> Result<Self, StepError> {
+        Ok(Rational2 {
+            num: self.num.neg().map_err(|_| StepError::Overflow)?,
+            den: self.den.clone(),
+        })
+    }
+
+    /// The exact value at a point, or None where a written denominator
+    /// vanishes.
+    fn at(&self, x: Rational, y: Rational) -> Result<Option<Rational>, StepError> {
+        let den = self.den.evaluate(x, y)?;
+        if den.is_zero() {
+            return Ok(None);
+        }
+        let num = self.num.evaluate(x, y)?;
+        Ok(num.over(den))
+    }
+
+    /// Whether the two written denominators are the same up to a nonzero
+    /// constant, so neither side adds an excluded point the other lacks.
+    fn same_domain(&self, other: &Self) -> bool {
+        let (a, b) = (&self.den.terms, &other.den.terms);
+        if a.len() != b.len() || a.is_empty() || b.is_empty() {
+            return false;
+        }
+        let Some((ax, ay, first)) = a.first().map(|(ex, ey, v)| (*ex, *ey, *v)) else {
+            return false;
+        };
+        let Some((bx, by, second)) = b.first().map(|(ex, ey, v)| (*ex, *ey, *v)) else {
+            return false;
+        };
+        if (ax, ay) != (bx, by) {
+            return false;
+        }
+        a.iter()
+            .zip(b.iter())
+            .all(|((x1, y1, v1), (x2, y2, v2))| {
+                if (x1, y1) != (x2, y2) {
+                    return false;
+                }
+                match v1.times(second) {
+                    Some(left) => v2.times(first) == Some(left),
+                    None => false,
+                }
+            })
+    }
+}
+
+struct Reader2 {
+    s: Vec<char>,
+    at: usize,
+}
+
+impl Reader2 {
+    fn new(text: &str) -> Self {
+        Reader2 {
+            s: text.chars().collect(),
+            at: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.s.get(self.at).copied()
+    }
+
+    fn space(&mut self) {
+        while self.peek().is_some_and(|c| c.is_whitespace()) {
+            self.at += 1;
+        }
+    }
+
+    fn eat(&mut self, ch: char) -> bool {
+        self.space();
+        if self.peek() == Some(ch) {
+            self.at += 1;
+            return true;
+        }
+        false
+    }
+
+    fn expression(&mut self) -> Result<Rational2, ReadError> {
+        let mut out = self.term()?;
+        loop {
+            if self.eat('+') {
+                out = out.add(&self.term()?).map_err(|_| ReadError::Overflow)?;
+            } else if self.eat('-') {
+                out = out.sub(&self.term()?).map_err(|_| ReadError::Overflow)?;
+            } else {
+                return Ok(out);
+            }
+        }
+    }
+
+    fn term(&mut self) -> Result<Rational2, ReadError> {
+        let mut out = self.unary()?;
+        loop {
+            self.space();
+            match self.peek() {
+                Some('*') => {
+                    self.at += 1;
+                    out = out.mul(&self.unary()?).map_err(|_| ReadError::Overflow)?;
+                }
+                Some('/') => {
+                    self.at += 1;
+                    out = out.div(&self.unary()?).map_err(|_| ReadError::Overflow)?;
+                }
+                Some(c) if c == 'x' || c == 'y' || c == '(' => {
+                    out = out.mul(&self.unary()?).map_err(|_| ReadError::Overflow)?;
+                }
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    fn unary(&mut self) -> Result<Rational2, ReadError> {
+        if self.eat('-') {
+            return self.unary()?.neg().map_err(|_| ReadError::Overflow);
+        }
+        if self.eat('+') {
+            return self.unary();
+        }
+        self.power()
+    }
+
+    fn power(&mut self) -> Result<Rational2, ReadError> {
+        let base = self.primary()?;
+        if !self.eat('^') {
+            return Ok(base);
+        }
+        let mut digits = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() {
+                digits.push(c);
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+        if digits.is_empty() {
+            return Err(ReadError::Unsupported);
+        }
+        let by: u32 = digits.parse().map_err(|_| ReadError::Unsupported)?;
+        base.pow(by).map_err(|_| ReadError::Unsupported)
+    }
+
+    fn primary(&mut self) -> Result<Rational2, ReadError> {
+        self.space();
+        if self.eat('(') {
+            let out = self.expression()?;
+            if !self.eat(')') {
+                return Err(ReadError::Unsupported);
+            }
+            return Ok(out);
+        }
+        let Some(c) = self.peek() else {
+            return Err(ReadError::Unsupported);
+        };
+        if c == 'x' || c == 'y' {
+            self.at += 1;
+            return Ok(Rational2::variable(c));
+        }
+        if c.is_ascii_digit() {
+            let mut digits = String::new();
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() {
+                    digits.push(c);
+                    self.at += 1;
+                } else {
+                    break;
+                }
+            }
+            let value: i128 = digits.parse().map_err(|_| ReadError::Overflow)?;
+            return Ok(Rational2::constant(Rational::from_int(value)));
+        }
+        Err(ReadError::Unsupported)
+    }
+}
+
+/// Reads one rational function in `x` and `y`, or refuses it.
+fn read_function(text: &str) -> Result<Rational2, StepError> {
+    let mut reader = Reader2::new(text);
+    let out = reader.expression().map_err(|error| match error {
+        ReadError::Overflow => StepError::Overflow,
+        ReadError::Unsupported => StepError::UnsupportedMultivar,
+    })?;
+    reader.space();
+    if reader.peek().is_some() {
+        return Err(StepError::UnsupportedMultivar);
+    }
+    Ok(out)
+}
+
+/// Whether a paragraph is one expression in `x` and `y`, with no relation,
+/// that can be compared as an identity rewrite. It must name `y`, so the
+/// one-variable identity lane keeps every line it has today.
+pub fn is_identity(input: &str) -> bool {
+    let text = input.trim();
+    if text.is_empty()
+        || !text.contains('y')
+        || text.chars()
+            .any(|c| matches!(c, '=' | '≈' | '<' | '>' | '≤' | '≥' | '≠'))
+    {
+        return false;
+    }
+    read_function(text).is_ok()
+}
+
+/// The first exact point of a fixed grid where the two sides differ, or where
+/// only one of them is defined. The grid is deterministic, so the same two
+/// lines always give the same witness.
+const WITNESS_GRID: [i128; 7] = [-3, -2, -1, 0, 1, 2, 3];
+
+fn grid_points() -> Vec<(Rational, Rational)> {
+    let mut points = Vec::new();
+    for x in WITNESS_GRID {
+        for y in WITNESS_GRID {
+            points.push((Rational::from_int(x), Rational::from_int(y)));
+        }
+    }
+    points
+}
+
+/// Checks two expressions in `x` and `y` as an identity rewrite. The two
+/// sides are cross-multiplied exactly; a difference is red at an exact point
+/// where both are defined, and a change of written domain is red at an exact
+/// point where only one side is.
+pub fn check_identity(previous: &str, current: &str) -> Result<Step, StepError> {
+    let left = read_function(previous)?;
+    let right = read_function(current)?;
+    let cross = left
+        .num
+        .mul(&right.den)
+        .and_then(|a| right.num.mul(&left.den).and_then(|b| a.sub(&b)))
+        .map_err(|_| StepError::Overflow)?;
+    if cross.is_zero() {
+        if left.same_domain(&right) {
+            return Ok(Step::Right);
+        }
+        for (x, y) in grid_points() {
+            let (a, b) = (left.at(x, y)?, right.at(x, y)?);
+            if a.is_some() != b.is_some() {
+                return Ok(Step::Wrong {
+                    counterexample: Counterexample::integral(
+                        IntegralEvidence::TwoVariableDomain { at_x: x, at_y: y },
+                    ),
+                });
+            }
+        }
+        // The written domains differ, but no exact point of the grid shows
+        // it, so no mark may be shown.
+        return Err(StepError::NoCounterexample);
+    }
+    for (x, y) in grid_points() {
+        let (Some(a), Some(b)) = (left.at(x, y)?, right.at(x, y)?) else {
+            continue;
+        };
+        if a != b {
+            return Ok(Step::Wrong {
+                counterexample: Counterexample::integral(
+                    IntegralEvidence::TwoVariableDifference {
+                        at_x: x,
+                        at_y: y,
+                        actual: a,
+                        claimed: b,
+                    },
+                ),
+            });
+        }
+    }
+    Err(StepError::NoCounterexample)
+}
+
+/// One boxed two-argument definition, `given f(x, y) = body`, when the line
+/// has that shape. A malformed shape is refused, never ignored.
+pub(super) fn definition(line: &str) -> Option<Result<(char, String), StepError>> {
+    let text = line.trim_start().strip_prefix("given")?.trim();
+    let (left, right) = text.split_once('=')?;
+    let left: String = left.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut chars = left.chars();
+    let name = chars.next()?;
+    if !name.is_ascii_alphabetic() || name == 'x' || name == 'y' {
+        return None;
+    }
+    if chars.next() != Some('(') {
+        return None;
+    }
+    let arguments: String = chars.collect();
+    if arguments != "x,y)" {
+        return None;
+    }
+    let body = right.trim();
+    if body.is_empty() {
+        return Some(Err(StepError::GivenForm));
+    }
+    if body.contains(',') {
+        return Some(Err(StepError::GivenForm));
+    }
+    Some(Ok((name, body.to_string())))
+}
+
+/// Whether a two-variable body can be judged exactly: one rational function in
+/// `x` and `y`, with no call and no function this lane cannot read.
+pub(super) fn body_is_supported(body: &str) -> bool {
+    read_function(body).is_ok()
+}
+
+/// One evaluation claim, `f(a, b) = value`, when the line has that shape.
+pub(super) fn call(line: &str) -> Option<(char, Rational, Rational, String)> {
+    let (left, right) = line.split_once('=')?;
+    let left = left.trim();
+    let open = left.find('(')?;
+    let name = left[..open].trim();
+    let mut chars = name.chars();
+    let letter = chars.next()?;
+    if !letter.is_ascii_alphabetic() || letter == 'x' || chars.next().is_some() {
+        return None;
+    }
+    let inner = left[open..].strip_prefix('(')?.strip_suffix(')')?;
+    let (a, b) = inner.split_once(',')?;
+    let x = number(a).ok()?;
+    let y = number(b).ok()?;
+    Some((letter, x, y, right.trim().to_string()))
+}
+
+/// The exact value of a two-variable body at one point, or None where it is
+/// undefined.
+pub(super) fn evaluate(body: &str, x: Rational, y: Rational) -> Result<Option<Rational>, StepError> {
+    read_function(body)?.at(x, y)
+}
+
+/// One exact rational written as a whole number, or a refusal.
+pub(super) fn value(text: &str) -> Result<Rational, StepError> {
+    let parsed = read_function(text)?;
+    if let Some(value) = parsed.num.is_constant() {
+        if parsed.den.is_constant() == Some(Rational::ONE) {
+            return Ok(value);
+        }
+    }
+    Err(StepError::UnsupportedMultivar)
+}

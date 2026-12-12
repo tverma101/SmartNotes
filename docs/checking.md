@@ -922,6 +922,26 @@ polynomial, a negative or large power, a division by a variable, an
 incomplete point or rectangle, and any line that mixes a form with another
 lane.
 
+Two expressions in `x` and `y` written on consecutive lines are compared as
+an identity, exactly as one-variable rewrites are: `(x+y)^2` then
+`x^2 + 2xy + y^2` is green. The two sides are cross-multiplied as rational
+functions, so a wrong expansion is red at an exact point where both sides
+are defined and differ, and a rewrite that drops a written excluded line
+(such as cancelling `x + y`) is red at an exact point where only one side is
+defined. A witness comes from a fixed exact grid, never from a sample or a
+float, so the same two lines always give the same point; when no point of the
+grid shows the difference, the lines stay grey instead of turning red on
+appearance. A line with a relation operator is never read this way, so the
+linear-system lane keeps every equation it has today.
+
+A boxed definition may take two arguments: `given f(x, y) = x^2 + y` is
+context for its own box, and `f(2, 3) = 7` is judged at the exact point.
+A wrong value is red with both exact values. The body must be one rational
+function in `x` and `y` with a written branch and no call to another name,
+so a missing, conflicting, circular or unsupported definition stays grey,
+as does a point where the body is undefined and a claim this slice cannot
+read exactly.
+
 Polynomial division claims are self-contained, so one line states the whole
 result: `quotient of P by D is Q remainder R`, with any exact point where the
 divisor is zero written after it as `for x != r` (several points join with

@@ -280,6 +280,16 @@ pub enum IntegralEvidence {
     /// rendered exactly, and the expected side carries the point it is
     /// evaluated at when the claim is a value.
     TwoVariable { expected: String, claimed: String },
+    /// The two sides of a two-variable identity differ at this exact point.
+    TwoVariableDifference {
+        at_x: Rational,
+        at_y: Rational,
+        actual: Rational,
+        claimed: Rational,
+    },
+    /// The two sides of a two-variable identity are not defined at the same
+    /// points, and this exact point is defined on only one side.
+    TwoVariableDomain { at_x: Rational, at_y: Rational },
     /// An integration-method step's transformed bounds are not the ones the
     /// substitution maps the original bounds to.
     MethodBounds {

@@ -86,7 +86,10 @@ pub use self::discrete::{
 };
 pub use self::division::{claim as division_claim, is_claim as is_division_claim, DivisionCheck};
 pub use self::methods::{claim as method_claim, is_claim as is_method_claim, MethodCheck};
-pub use self::multivar::{claim as multivar_claim, is_claim as is_multivar_claim};
+pub use self::multivar::{
+    check_identity as two_var_identity, claim as multivar_claim, is_claim as is_multivar_claim,
+    is_identity as is_two_var_identity,
+};
 pub use self::evidence::{
     AlgebraicEvidence, ApplicationCheck, ApplicationEvidence, Continuity, Counterexample,
     DerivativeCheck,
