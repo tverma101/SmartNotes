@@ -335,7 +335,19 @@ fn hash_file(path: &Path) -> u64 {
     h.finish()
 }
 
-fn content(dir: &Path, n: &Note) -> Option<Vec<u8>> {
+/// A key two equal contents must share: the name and the size of each
+/// list. It rejects a non-match without reading the note's bytes, and the
+/// full content still decides inside a bucket, so a collision cannot call
+/// two different notes the same.
+fn content_key(n: &Note) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (n.name.len(), n.pages.len(), n.items.len(), n.clips.len()).hash(&mut h);
+    n.name.hash(&mut h);
+    h.finish()
+}
+
+fn content(dir: &Path, n: &Note) -> Option<(u64, Vec<u8>)> {
     use crate::model::Body;
     let mut c = n.tidy();
     let pics = picture_order(&c);
@@ -363,7 +375,9 @@ fn content(dir: &Path, n: &Note) -> Option<Vec<u8>> {
         }
     }
     let clips = c.clips.iter().map(|k| k.seconds).collect();
-    postcard::to_stdvec(&Content { name: &c.name, pages: c.pages, items: c.items, clips, pictures }).ok()
+    let key = content_key(&c);
+    let bytes = postcard::to_stdvec(&Content { name: &c.name, pages: c.pages, items: c.items, clips, pictures }).ok()?;
+    Some((key, bytes))
 }
 
 /// Brings notes from a backup unpacked in `from` into `dir`, beside the ones
@@ -375,12 +389,24 @@ pub fn restore(dir: &Path, from: &Path, shelf: &mut Shelf, have: &[Note]) -> io:
     // picture and recording numbers, so a second restore of the same
     // backup must still see it as the note it already has. Each note here
     // is canonicalised once, not once per backup note.
-    let have: Vec<Option<Vec<u8>>> = have.iter().map(|n| content(dir, n)).collect();
+    let have: Vec<Option<(u64, Vec<u8>)>> = have.iter().map(|n| content(dir, n)).collect();
+    // A bucket per key, so a backup note is only compared with the notes
+    // that could be it. Without this every backup note is compared with
+    // every existing one, which is quadratic in the library size.
+    let mut by_key: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (i, c) in have.iter().enumerate() {
+        if let Some((key, _)) = c {
+            by_key.entry(*key).or_default().push(i);
+        }
+    }
     let mut folders: Vec<(Id, Id)> = Vec::new();
     let mut made = Vec::new();
     for mut n in notes {
         let same = content(from, &n);
-        if same.is_some() && have.contains(&same) {
+        let known = same.as_ref().is_some_and(|(key, bytes)| {
+            by_key.get(key).is_some_and(|ids| ids.iter().any(|&i| have[i].as_ref().is_some_and(|(_, b)| b == bytes)))
+        });
+        if known {
             continue;
         }
         let fresh = |shelf: &mut Shelf| {
@@ -1289,5 +1315,27 @@ mod tests {
         assert!(!path.exists(), "the unreadable file is set aside, not left in place");
         assert_eq!(fs::read(&aside).unwrap(), b"garbage");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two notes with the same name and the same number of pages, items
+    /// and clips share the restore key, so a bucket that already holds one
+    /// must still tell the other apart by its bytes.
+    #[test]
+    fn a_shared_key_does_not_hide_a_different_note() {
+        let (from, to) = (temp_folder("same-key-from"), temp_folder("same-key-to"));
+        let ink = |x: f32| Item::ink(vec![Point { x, y: 1.0, r: 2.0 }, Point { x: x + 1.0, y: 2.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
+        let mut a = Note::blank(1, "sheet", crate::theme::INK);
+        a.items.push(ink(10.0));
+        let mut b = Note::blank(2, "sheet", crate::theme::INK);
+        b.items.push(ink(20.0));
+        save_note(&from, &a).unwrap();
+        save_note(&from, &b).unwrap();
+        let mut shelf = Shelf::default();
+        // The library already has `a`, so `b` lands in the same bucket.
+        let made = restore(&to, &from, &mut shelf, &[a]).unwrap();
+        assert_eq!(made.len(), 1, "only the note the library lacks comes back");
+        assert_eq!(made[0].items[0].points()[0].x, 20.0, "it is the other note");
+        let _ = fs::remove_dir_all(from);
+        let _ = fs::remove_dir_all(to);
     }
 }
