@@ -281,10 +281,10 @@ impl App {
                 };
                 let ids = moved.iter().map(|m| m.0).collect();
                 if let Some(n) = self.note_mut() {
-                    moved.into_iter().for_each(|(i, item)| n.items[i] = item);
                     // The rows are grouped by revision, so a moved stroke
                     // must move its row too, or the marks lag the drag.
-                    n.rev += 1;
+                    let items = n.items_mut();
+                    moved.into_iter().for_each(|(i, item)| items[i] = item);
                     n.unsaved = true;
                 }
                 self.ink_stale = true;
@@ -332,7 +332,7 @@ impl App {
             } else {
                 Vec::new()
             };
-            n.items[k].alive = false;
+            n.items_mut()[k].alive = false;
             hit = true;
             match made.iter().position(|&m| m == k) {
                 Some(at) => {
@@ -342,7 +342,7 @@ impl App {
             }
             for piece in pieces {
                 made.push(n.items.len());
-                n.items.push(piece);
+                n.items_mut().push(piece);
             }
         }
         hit
@@ -369,12 +369,13 @@ impl App {
         let Some((_, live)) = self.live.take() else { return };
         self.chrome_at = Some(self.now);
         if let Some(n) = self.note_mut() {
+            let items = n.items_mut();
             match live {
                 Live::Erase { gone, made, .. } => {
-                    gone.iter().for_each(|&i| n.items[i].alive = true);
-                    made.iter().for_each(|&i| n.items[i].alive = false);
+                    gone.iter().for_each(|&i| items[i].alive = true);
+                    made.iter().for_each(|&i| items[i].alive = false);
                 }
-                Live::Grab { before, .. } => before.into_iter().for_each(|(i, b)| n.items[i] = b),
+                Live::Grab { before, .. } => before.into_iter().for_each(|(i, b)| items[i] = b),
                 _ => {}
             }
         }
@@ -580,7 +581,8 @@ impl App {
     pub(crate) fn delete_selected(&mut self) {
         let Some(s) = self.selection.take() else { return };
         if let Some(n) = self.note_mut() {
-            s.ids.iter().for_each(|&i| n.items[i].alive = false);
+            let items = n.items_mut();
+            s.ids.iter().for_each(|&i| items[i].alive = false);
             n.record(Undo::Flip(s.ids));
         }
         self.ink_changed();
@@ -591,7 +593,8 @@ impl App {
         let ids = s.ids.clone();
         if let Some(n) = self.note_mut() {
             let before = ids.iter().map(|&i| (i, n.items[i].clone())).collect();
-            ids.iter().for_each(|&i| n.items[i].recolor(c));
+            let items = n.items_mut();
+            ids.iter().for_each(|&i| items[i].recolor(c));
             n.record(Undo::Swap(before));
         }
         self.ink_changed();
@@ -614,8 +617,9 @@ impl App {
         }
         let n = &mut self.notes[i];
         let before = moves.iter().map(|(k, _)| (*k, n.items[*k].clone())).collect();
+        let items = n.items_mut();
         for (k, points) in moves {
-            n.items[k].retrace(points);
+            items[k].retrace(points);
         }
         n.record(Undo::Swap(before));
         self.select(ids);
@@ -688,7 +692,7 @@ impl App {
 
     pub(crate) fn set_words(&mut self, k: usize, new: String) {
         let Screen::Note(i) = self.screen else { return };
-        let item = &mut self.notes[i].items[k];
+        let item = &mut self.notes[i].items_mut()[k];
         if let Body::Words { text, size, look, ticks, .. } = &mut item.body {
             *text = new;
             let lines = text.split('\n').count() as u32;
@@ -707,7 +711,7 @@ impl App {
         if old == new || Formula::read(&new).is_none() {
             return;
         }
-        for (i, item) in n.items.iter_mut().enumerate().filter(|(_, i)| i.alive && page_at(i.bounds.y) == page) {
+        for (i, item) in n.items_mut().iter_mut().enumerate().filter(|(_, i)| i.alive && page_at(i.bounds.y) == page) {
             let before = item.clone();
             let b = item.bounds;
             match &mut item.body {
@@ -730,7 +734,7 @@ impl App {
         });
         let Some((k, line)) = found else { return false };
         let was = n.items[k].clone();
-        if let Body::Words { ticks, .. } = &mut n.items[k].body {
+        if let Body::Words { ticks, .. } = &mut n.items_mut()[k].body {
             *ticks ^= 1 << line;
         }
         n.record(Undo::Swap(vec![(k, was)]));
@@ -743,7 +747,7 @@ impl App {
         let kit = self.shelf.kit;
         let Some(Typing { field: Field::Words(k, _), text, .. }) = &self.typing else { return };
         let (k, text) = (*k, text.clone());
-        if let Some(Body::Words { size, color, look, .. }) = self.note_mut().map(|n| &mut n.items[k].body) {
+        if let Some(Body::Words { size, color, look, .. }) = self.note_mut().map(|n| &mut n.items_mut()[k].body) {
             (*size, *color, *look) = (WORD_SIZES[kit.words as usize], kit.color, kit.look);
         }
         self.set_words(k, text);
@@ -752,10 +756,10 @@ impl App {
     pub(crate) fn finish_words(&mut self, k: usize, was: Option<Box<Item>>, empty: bool) {
         let Some(n) = self.note_mut() else { return };
         match was {
-            None if empty => n.items[k].alive = false,
+            None if empty => n.items_mut()[k].alive = false,
             None => n.record(Undo::Flip(vec![k])),
             Some(_) if empty => {
-                n.items[k].alive = false;
+                n.items_mut()[k].alive = false;
                 n.record(Undo::Flip(vec![k]));
             }
             Some(w) if *w != n.items[k] => {

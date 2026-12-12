@@ -53,11 +53,11 @@ impl App {
         let qs: Vec<(usize, bool)> = note.alive().map(|q| (q, note.questions[q].completed)).collect();
         // Written in, per question, in one pass over the items.
         let mut answered = vec![false; note.questions.len()];
-        for item in note.items.iter().filter(|i| i.alive && i.is_writing()) {
+        for (q, _) in note.writing() {
             // A loaded note can point at a question that is not there. It
             // answers nothing, but its ink still shows.
-            if let Some(q) = item.question.filter(|&q| q < answered.len()) {
-                answered[q] = true;
+            if let Some(a) = answered.get_mut(q) {
+                *a = true;
             }
         }
         // The question you're on, or the one in the middle of the screen.
@@ -99,28 +99,19 @@ impl App {
         let shown = qs.len().min(first + room);
         // Checked: its mark. Written in but not checked: grey. Nothing yet: no
         // bar. A done mark is a separate check glyph, never a checker colour.
-        // Only the questions actually shown need their state.
-        // The rows are already grouped for this frame, so a tab's state
-        // costs a lookup, not a grouping.
-        let fresh = self.rows_key == Some((note.id, note.rev));
-        // Rows are grouped when a box is first drawn. A tab can be shown
-        // for a box off the screen, and only a mark needs the rows.
-        if fresh {
-            for &(q, _) in &qs[first..shown] {
-                if checkable(note, q) {
-                    crate::model::group_rows(&mut self.rows, &note.items, q);
-                }
-            }
-        }
-        let rows = &self.rows;
-        let cached = |q: usize| if fresh { rows.get(q) } else { None };
+        // Only the questions actually shown need their state, and only a
+        // mark needs its rows: a box with no verdict reads from its ids.
         let marks: Vec<Option<Rgba>> = (first..shown)
-            .map(|k| match check_state(note, qs[k].0, cached(qs[k].0), reader) {
-                CheckState::Proven => Some(mark_right),
-                CheckState::Wrong => Some(mark_wrong),
-                CheckState::DomainOnly => Some(mark_domain),
-                _ if answered[qs[k].0] => Some(IDLE),
-                _ => None,
+            .map(|k| {
+                let q = qs[k].0;
+                let rows = note.row(q);
+                match check_state(note, q, rows.as_deref(), reader) {
+                    CheckState::Proven => Some(mark_right),
+                    CheckState::Wrong => Some(mark_wrong),
+                    CheckState::DomainOnly => Some(mark_domain),
+                    _ if answered[q] => Some(IDLE),
+                    _ => None,
+                }
             })
             .collect();
         let t = &mut self.scene.text;
@@ -169,12 +160,8 @@ impl App {
         let Some(question) = note.questions.get(q) else { return };
         let all: Vec<usize> = note.alive().collect();
         let Some(k) = all.iter().position(|&o| o == q) else { return };
-        let fresh = self.rows_key == Some((note.id, note.rev));
-        if fresh && checkable(note, q) {
-            crate::model::group_rows(&mut self.rows, &note.items, q);
-        }
-        let rows = &self.rows;
-        let check = check_state(note, q, if fresh { rows.get(q) } else { None }, self.reader_seen);
+        let rows = note.row(q);
+        let check = check_state(note, q, rows.as_deref(), self.reader_seen);
         let done = note.completed(q);
         let shown_typeset = note.formatted(q);
         let real = question.script.is_none();

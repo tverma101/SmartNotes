@@ -6580,7 +6580,7 @@ fn a_reader_transcript_is_proven_but_never_marks_itself() {
         ];
         let mut item = Item::ink(points, Nib::Ball, INK);
         item.question = Some(0);
-        n.items.push(item);
+        n.items_mut().push(item);
     }
     let mut reader = Script(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")].into_iter());
     assert!(matches!(read_question(&n, 0, &mut reader)[2], LineState::Wrong { .. }));
@@ -6607,7 +6607,7 @@ fn a_reader_cache_reuses_siblings_and_undo_states() {
         ];
         let mut item = Item::ink(points, Nib::Ball, INK);
         item.question = Some(q);
-        n.items.push(item);
+        n.items_mut().push(item);
     }
     let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8")]);
     assert!(reader.set_line(&n, 1, 0, strong_read("3x=9")));
@@ -6616,21 +6616,23 @@ fn a_reader_cache_reuses_siblings_and_undo_states() {
     assert_eq!(cache.read_question(&n, 1, &mut reader), [LineState::Premise]);
     let reads = cache.stats().reads;
 
-    let Body::Ink { points, .. } = &mut n.items[1].body else { panic!("ink") };
+    let items = n.items_mut();
+    let Body::Ink { points, .. } = &mut items[1].body else { panic!("ink") };
     for p in points {
         p.x += 20.0;
     }
-    n.items[1].bounds.x += 20.0;
+    items[1].bounds.x += 20.0;
     assert!(reader.set_line(&n, 0, 1, strong_read("x=5")));
     assert!(matches!(cache.read_question(&n, 0, &mut reader)[1], LineState::Wrong { .. }));
     assert_eq!(cache.read_question(&n, 1, &mut reader), [LineState::Premise]);
     assert_eq!(cache.stats().reads, reads + 1);
 
-    let Body::Ink { points, .. } = &mut n.items[1].body else { panic!("ink") };
+    let items = n.items_mut();
+    let Body::Ink { points, .. } = &mut items[1].body else { panic!("ink") };
     for p in points {
         p.x -= 20.0;
     }
-    n.items[1].bounds.x -= 20.0;
+    items[1].bounds.x -= 20.0;
     assert_eq!(cache.read_question(&n, 0, &mut reader), [LineState::Premise, LineState::Proven]);
     assert_eq!(cache.stats().reads, reads + 1, "undo reread unchanged ink");
 }
@@ -6648,14 +6650,14 @@ fn live_note() -> smartnotes::model::Note {
         ];
         let mut item = Item::ink(points, Nib::Ball, INK);
         item.question = Some(0);
-        n.items.push(item);
+        n.items_mut().push(item);
     }
     let mut typed = Item::new(
         Body::Words { text: "x=4".into(), size: 20.0, color: INK, look: Default::default(), ticks: 0 },
         smartnotes::draw::rect(320.0, 60.0, 220.0, 40.0),
     );
     typed.question = Some(0);
-    n.items.push(typed);
+    n.items_mut().push(typed);
     n
 }
 
@@ -6741,14 +6743,14 @@ fn a_high_fraction_is_one_line_and_the_line_below_stays_separate() {
     let mut n = Note::blank(902, "fraction", INK);
     n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
     // A fraction whose numerator sits high over its bar, on a base row.
-    n.items.push(ink(40.0, 114.0, 20.0, 30.0));
-    n.items.push(ink(70.0, 68.0, 36.0, 26.0));
-    n.items.push(ink(66.0, 108.0, 44.0, 4.0));
-    n.items.push(ink(70.0, 120.0, 36.0, 26.0));
-    n.items.push(ink(118.0, 114.0, 20.0, 30.0));
+    n.items_mut().push(ink(40.0, 114.0, 20.0, 30.0));
+    n.items_mut().push(ink(70.0, 68.0, 36.0, 26.0));
+    n.items_mut().push(ink(66.0, 108.0, 44.0, 4.0));
+    n.items_mut().push(ink(70.0, 120.0, 36.0, 26.0));
+    n.items_mut().push(ink(118.0, 114.0, 20.0, 30.0));
     // The next written line, at normal spacing under the fraction.
-    n.items.push(ink(60.0, 180.0, 40.0, 26.0));
-    n.items.push(ink(110.0, 182.0, 34.0, 24.0));
+    n.items_mut().push(ink(60.0, 180.0, 40.0, 26.0));
+    n.items_mut().push(ink(110.0, 182.0, 34.0, 24.0));
     let lines = n.lines(0);
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[0].top, 68.0, "the numerator belongs to the first line");
@@ -7452,7 +7454,7 @@ fn a_late_live_read_cannot_mark_revised_ink() {
     assert!(!d.app.apply_read(&elsewhere, states.clone()), "a reply for another note is dropped");
 
     let index = d.app.notes.len() - 1;
-    let item = d.app.notes[index].items.iter_mut().filter(|i| i.is_writing()).nth(2).expect("third line");
+    let item = d.app.notes[index].items_mut().iter_mut().filter(|i| i.is_writing()).nth(2).expect("third line");
     let Body::Ink { points, .. } = &mut item.body else { panic!("ink") };
     for p in points {
         p.x += 5.0;
@@ -7663,7 +7665,7 @@ fn hand_desk() -> Desk {
                 for points in strokes.into_iter().filter(|p| !p.is_empty()) {
                     let mut item = Item::ink(points, Nib::Ball, INK);
                     item.question = Some(0);
-                    n.items.push(item);
+                    n.items_mut().push(item);
                 }
             }
         }
@@ -7783,7 +7785,7 @@ fn three_line_note() -> smartnotes::model::Note {
         ];
         let mut item = Item::ink(points, Nib::Ball, INK);
         item.question = Some(0);
-        n.items.push(item);
+        n.items_mut().push(item);
     }
     n
 }
@@ -7986,7 +7988,7 @@ fn two_question_live_note() -> smartnotes::model::Note {
         ];
         let mut item = Item::ink(points, Nib::Ball, INK);
         item.question = Some(q);
-        n.items.push(item);
+        n.items_mut().push(item);
     }
     n
 }
@@ -9536,8 +9538,8 @@ fn ink_revealed_by_scrolling_shows_without_an_edit() {
     use smartnotes::theme::INK;
     let stroke = |y: f32| Item::ink(vec![Point { x: 100.0, y, r: 2.0 }, Point { x: 300.0, y: y + 20.0, r: 2.0 }], Nib::Ball, INK);
     let mut n = Note::blank(971, "scroll ink", INK);
-    n.items.push(stroke(120.0));
-    n.items.push(stroke(1400.0));
+    n.items_mut().push(stroke(120.0));
+    n.items_mut().push(stroke(1400.0));
     let mut d = desk_with_note(n);
     assert!(ink_near(&d.app, 110.0, 160.0), "near stroke is built at fit");
     assert!(!ink_near(&d.app, 1390.0, 1450.0), "far stroke starts culled");
@@ -9553,8 +9555,8 @@ fn ink_revealed_by_zooming_out_shows_without_an_edit() {
     use smartnotes::theme::INK;
     let stroke = |y: f32| Item::ink(vec![Point { x: 100.0, y, r: 2.0 }, Point { x: 300.0, y: y + 20.0, r: 2.0 }], Nib::Ball, INK);
     let mut n = Note::blank(972, "zoom ink", INK);
-    n.items.push(stroke(120.0));
-    n.items.push(stroke(1150.0));
+    n.items_mut().push(stroke(120.0));
+    n.items_mut().push(stroke(1150.0));
     let mut d = desk_with_note(n);
     assert!(ink_near(&d.app, 110.0, 160.0), "near stroke is built at fit");
     assert!(!ink_near(&d.app, 1140.0, 1200.0), "far stroke starts culled");
@@ -9587,7 +9589,7 @@ fn ink_revealed_by_travel_shows_without_an_edit() {
         INK,
     );
     item.question = Some(0);
-    n.items.push(item);
+    n.items_mut().push(item);
     let mut d = desk_with_note(n);
     assert!(!ink_near(&d.app, 1390.0, 1450.0), "far stroke starts culled at fit");
     d.app.look_at(Some(0));
@@ -9619,10 +9621,10 @@ fn a_dangling_question_index_neither_panics_nor_loses_ink() {
         INK,
     );
     lost.question = Some(99);
-    n.items.push(lost);
+    n.items_mut().push(lost);
     let mut kept = Item::ink(vec![Point { x: 100.0, y: 180.0, r: 2.0 }, Point { x: 300.0, y: 195.0, r: 2.0 }], Nib::Ball, INK);
     kept.question = Some(0);
-    n.items.push(kept);
+    n.items_mut().push(kept);
     // Opening frames the header, whose answered scan used to panic here.
     let mut d = desk_with_note(n);
     d.wait(0.5);
@@ -9656,7 +9658,7 @@ fn loading_unassigns_a_dangling_question_but_keeps_the_ink() {
         INK,
     );
     item.question = Some(99);
-    n.items.push(item);
+    n.items_mut().push(item);
     smartnotes::store::save_note(&dir, &n).unwrap();
     let (_, notes) = smartnotes::store::load(&dir).unwrap().unwrap();
     assert_eq!(notes.len(), 1);
@@ -9676,7 +9678,7 @@ fn a_words_box_shows_lines_that_overflow_its_bounds() {
         smartnotes::draw::rect(100.0, -700.0, 400.0, 32.0),
     );
     let mut n = Note::blank(976, "overflow words", INK);
-    n.items.push(item);
+    n.items_mut().push(item);
     let d = desk_with_note(n);
     let shown = d.app.scene.mid.shapes.iter().filter(|s| s.a[0] >= 90.0 && s.a[0] <= 510.0 && s.a[1] >= 0.0 && s.a[1] <= 650.0).count();
     assert!(shown > 10, "in-view overflowed lines are drawn ({shown} shapes)");
@@ -9705,7 +9707,7 @@ fn a_live_marker_shows_for_a_line_tail_outside_its_frame() {
         INK,
     );
     item.question = Some(0);
-    n.items.push(item);
+    n.items_mut().push(item);
     let mut d = desk_with_note(n);
     // Look at the right side of the page: the frame (right edge 540) is
     // off-screen, but the stroke runs to 850 and its marker sits at 868.
@@ -9729,10 +9731,10 @@ fn a_box_tail_uses_its_own_ink_and_not_the_next_box() {
     }
     let mut far = Item::ink(vec![Point { x: 40.0, y: 100.0, r: 2.0 }, Point { x: 850.0, y: 110.0, r: 2.0 }], Nib::Ball, INK);
     far.question = Some(0);
-    n.items.push(far);
+    n.items_mut().push(far);
     let mut near = Item::ink(vec![Point { x: 40.0, y: 1150.0, r: 2.0 }, Point { x: 120.0, y: 1160.0, r: 2.0 }], Nib::Ball, INK);
     near.question = Some(1);
-    n.items.push(near);
+    n.items_mut().push(near);
     let mut d = desk_with_note(n);
     // The right side of the page: box 0's frame is off-screen, its ink is
     // not, and box 1's ink is nowhere near.
@@ -9775,9 +9777,9 @@ fn ink_between_two_jumps_reappears() {
     let mut n = Note::blank(980, "jump ink", INK);
     n.pages.push(Page::default());
     n.pages.push(Page::default());
-    n.items.push(stroke(120.0));
-    n.items.push(stroke(1600.0));
-    n.items.push(stroke(3200.0));
+    n.items_mut().push(stroke(120.0));
+    n.items_mut().push(stroke(1600.0));
+    n.items_mut().push(stroke(3200.0));
     let mut d = desk_with_note(n);
     assert!(ink_near(&d.app, 110.0, 160.0), "top stroke is built at fit");
     assert!(!ink_near(&d.app, 1590.0, 1640.0), "middle stroke starts culled");
@@ -9801,7 +9803,7 @@ fn visible_ink_matches_the_view_after_random_camera_moves() {
     let bands: Vec<f32> = (0..45).map(|i| 80.0 + i as f32 * 95.0).collect();
     for (i, &y) in bands.iter().enumerate() {
         let nib = if i % 5 == 4 { Nib::Marker } else { Nib::Ball };
-        n.items.push(Item::ink(
+        n.items_mut().push(Item::ink(
             vec![
                 Point { x: 100.0, y, r: 2.0 },
                 Point { x: 220.0, y: y + 10.0, r: 2.0 },
@@ -9878,8 +9880,8 @@ fn revealed_ink_draws_under_later_strokes_it_crosses() {
     let red = rgb(0xff0000);
     let blue = rgb(0x0000ff);
     let mut n = Note::blank(982, "ink order", INK);
-    n.items.push(Item::ink(vec![Point { x: 100.0, y: 1400.0, r: 3.0 }, Point { x: 300.0, y: 1420.0, r: 3.0 }], Nib::Ball, red));
-    n.items.push(Item::ink(vec![Point { x: 240.0, y: 100.0, r: 3.0 }, Point { x: 260.0, y: 1410.0, r: 3.0 }], Nib::Ball, blue));
+    n.items_mut().push(Item::ink(vec![Point { x: 100.0, y: 1400.0, r: 3.0 }, Point { x: 300.0, y: 1420.0, r: 3.0 }], Nib::Ball, red));
+    n.items_mut().push(Item::ink(vec![Point { x: 240.0, y: 100.0, r: 3.0 }, Point { x: 260.0, y: 1410.0, r: 3.0 }], Nib::Ball, blue));
     let mut d = desk_with_note(n);
     let first = |app: &App, c: smartnotes::theme::Rgba| app.scene.ink.shapes.iter().position(|s| s.fill == c);
     assert!(first(&d.app, blue).is_some(), "the long stroke is built at fit");
@@ -9896,7 +9898,7 @@ fn out_of_range_question_lookups_do_not_panic() {
     use smartnotes::model::{Item, Note, Point};
     use smartnotes::theme::INK;
     let mut n = Note::blank(983, "bounds", INK);
-    n.items.push(Item::ink(vec![Point { x: 100.0, y: 120.0, r: 2.0 }, Point { x: 300.0, y: 140.0, r: 2.0 }], Nib::Ball, INK));
+    n.items_mut().push(Item::ink(vec![Point { x: 100.0, y: 120.0, r: 2.0 }, Point { x: 300.0, y: 140.0, r: 2.0 }], Nib::Ball, INK));
     let mut d = desk_with_note(n);
     d.app.look_at(Some(99));
     d.wait(1.0);
@@ -9999,8 +10001,8 @@ fn playback_fades_later_ink_then_restores_it_at_the_end() {
     first.heard = Some((clip, 0.0));
     let mut second = Item::ink(vec![Point { x: 100.0, y: 200.0, r: 2.0 }, Point { x: 300.0, y: 220.0, r: 2.0 }], Nib::Ball, INK);
     second.heard = Some((clip, 3.0));
-    n.items.push(first);
-    n.items.push(second);
+    n.items_mut().push(first);
+    n.items_mut().push(second);
     let mut d = desk_with_note(n);
     let full = settled_ink(&d.app);
     assert!(!full.is_empty() && full.iter().all(|s| s.2 == INK), "both strokes start at full strength");
@@ -10440,7 +10442,7 @@ fn division_note(
             for points in strokes.into_iter().filter(|p| !p.is_empty()) {
                 let mut item = Item::ink(points, Nib::Ball, INK);
                 item.question = Some(0);
-                n.items.push(item);
+                n.items_mut().push(item);
             }
         }
     }
@@ -11419,7 +11421,7 @@ fn a_box_scrolled_off_the_page_keeps_its_state_after_an_edit() {
             smartnotes::theme::INK,
         );
         it.question = Some(1);
-        a.notes[i].items.push(it);
+        a.notes[i].items_mut().push(it);
     });
     d.wait(1.0);
     // The far box has ink but no reader, so it is not "nothing yet".

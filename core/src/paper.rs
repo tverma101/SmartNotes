@@ -222,11 +222,6 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
 }
 
 impl App {
-    /// The rows of question `q`, stamped with what is known about them.
-    fn lines_of(&self, id: usize, q: usize) -> Vec<crate::model::Line> {
-        self.notes[id].stamped(q, &self.rows[q])
-    }
-
     pub(crate) fn draw_note(&mut self) {
         let Screen::Note(id) = self.screen else { return };
         let cam = self.camera;
@@ -279,12 +274,9 @@ impl App {
         // marker and tap targets even when the frame itself is off-screen.
         let qcount = self.notes[id].questions.len();
         // A question's rows name its strokes, and its extent is the box
-        // round those rows. Both come from one pass over the ink, so they
-        // cannot disagree about which strokes a question holds.
-        let key = (self.notes[id].id, self.notes[id].rev);
-        if self.rows_key != Some(key) {
-            (self.rows, self.rows_key) = (self.notes[id].all_rows(), Some(key));
-        }
+        // round those rows. Both come from the note's one pass over the
+        // ink, so they cannot disagree about what a question holds.
+        let boxes: Vec<Option<Rect>> = self.notes[id].boxes();
         let mut number = 0;
         for q in 0..qcount {
             if !self.notes[id].questions[q].alive {
@@ -299,7 +291,7 @@ impl App {
             }
             // The marker sits past the line's right end and its tap target
             // reaches further, so grow the tail before testing it.
-            let tail = self.rows.get(q).and_then(|r| r.bounds).map(|e| rect(e.x, e.y + dy, e.w, e.h).grow(48.0));
+            let tail = boxes.get(q).copied().flatten().map(|e| rect(e.x, e.y + dy, e.w, e.h).grow(48.0));
             if !f.overlaps(&wide) && !tail.is_some_and(|e| e.overlaps(&wide)) {
                 continue;
             }
@@ -567,12 +559,10 @@ impl App {
         let mut done = Vec::new();
         let questions: Vec<usize> = self.notes[id].alive().filter(|&q| self.notes[id].formatted(q)).collect();
         for q in questions {
-            // The rows come from the same cache `draw_question` uses, so a
-            // formatted question is grouped once per revision, not twice
-            // per frame.
-            crate::model::group_rows(&mut self.rows, &self.notes[id].items, q);
+            // The rows come from the note's cache, so a formatted question
+            // is grouped once per revision, not twice per frame.
+            let rows = self.notes[id].rows(q);
             let (rects, members) = {
-                let rows = &self.rows[q];
                 (
                     rows.groups.iter().map(|g| rect(g.left, g.top, g.right - g.left, g.bottom - g.top)).collect::<Vec<Rect>>(),
                     rows.groups.iter().map(|g| g.strokes.iter().map(|&k| rows.ids[k]).collect::<Vec<usize>>()).collect::<Vec<Vec<usize>>>(),
@@ -659,12 +649,9 @@ impl App {
     }
 
     fn draw_question(&mut self, id: usize, q: usize, gap: &Gap, chrome: f32, paper: Rgba, number: usize) {
-        // The rows are grouped the first time the box is drawn, from the
-        // ids the one walk already filled.
-        crate::model::group_rows(&mut self.rows, &self.notes[id].items, q);
         // Typeset lines may run wider than their ink; their marks sit past
         // the typeset edge instead. The rows are grouped once and reused.
-        let lines = self.lines_of(id, q);
+        let lines = self.notes[id].lines(q);
         let wide: Vec<f32> = if self.notes[id].formatted(q) {
             lines
                 .iter()
@@ -1335,16 +1322,21 @@ mod tests {
             n.questions.push(Question { frame: crate::draw::rect(60.0, y, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
             let mut item = Item::ink(vec![Point { x: 100.0, y: y + 60.0, r: 2.0 }, Point { x: 300.0, y: y + 70.0, r: 2.0 }], Nib::Ball, INK);
             item.question = Some(k);
-            n.items.push(item);
+            n.items_mut().push(item);
         }
         let mut app = App::new(1200.0, 750.0, 2.0);
         app.notes.push(n);
         let i = app.notes.len() - 1;
         app.open(i);
-        app.frame(1.0);
-        assert!(app.rows[0].grouped(), "the box on screen is grouped");
-        assert_eq!(app.rows.iter().filter(|r| r.grouped()).count(), 1, "no other box is grouped, tab or not");
-        assert_eq!(app.rows[0].groups.len(), app.notes[i].rows(0).groups.len(), "and it groups the same rows");
+        // Draw the page without the reader's sweep, so only the frame can
+        // group a box: the sweep reads every question, drawn or not.
+        app.now = 1.0;
+        app.draw_note();
+        assert!(app.notes[i].rows_grouped(0), "the box on screen is grouped");
+        let grouped = (0..40).filter(|&q| app.notes[i].rows_grouped(q)).count();
+        assert_eq!(grouped, 1, "no other box is grouped, tab or not");
+        let rows = app.notes[i].rows(0);
+        assert_eq!((rows.ids.as_slice(), rows.groups.len()), (&[0][..], 1), "and its stroke is one row");
     }
 
     #[test]
@@ -1359,7 +1351,7 @@ mod tests {
             let points: Vec<Point> = (0..20)
                 .map(|j| Point { x: x + j as f32 * 25.0, y: y + if j % 2 == 0 { 0.0 } else { 30.0 }, r: 2.0 })
                 .collect();
-            n.items.push(Item::ink(points, Nib::Ball, INK));
+            n.items_mut().push(Item::ink(points, Nib::Ball, INK));
         }
         let mut app = App::new(1200.0, 750.0, 2.0);
         app.notes.push(n);
@@ -1381,7 +1373,7 @@ mod tests {
             let y = 80.0 + (k % 8) as f32 * 18.0;
             let x = 60.0 + (k / 8) as f32 * 16.0;
             let points: Vec<Point> = (0..24).map(|j| Point { x: x + j as f32 * 9.0, y: y + if j % 2 == 0 { 0.0 } else { 12.0 }, r: 2.0 }).collect();
-            n.items.push(Item::ink(points, Nib::Ball, INK));
+            n.items_mut().push(Item::ink(points, Nib::Ball, INK));
         }
         let mut app = App::new(1200.0, 750.0, 2.0);
         app.notes.push(n);
@@ -1394,7 +1386,7 @@ mod tests {
             assert!(app.ink_cache_bytes <= MAX_INK_BYTES, "cache holds {} bytes", app.ink_cache_bytes);
         };
         let edit_first = |app: &mut App, t: &mut f64| {
-            if let Body::Ink { points, .. } = &mut app.notes[i].items[0].body {
+            if let Body::Ink { points, .. } = &mut app.notes[i].items_mut()[0].body {
                 points.push(Point { x: 400.0, y: 120.0, r: 2.0 });
             }
             app.ink_changed();
@@ -1413,7 +1405,7 @@ mod tests {
             let y = 60.0 + (k % 60) as f32 * 10.0;
             let x = 40.0 + (k / 60) as f32 * 12.0;
             let points: Vec<Point> = (0..20).map(|j| Point { x: x + j as f32 * 25.0, y: y + if j % 2 == 0 { 0.0 } else { 30.0 }, r: 2.0 }).collect();
-            app.notes[i].items.push(Item::ink(points, Nib::Ball, INK));
+            app.notes[i].items_mut().push(Item::ink(points, Nib::Ball, INK));
         }
         app.ink_changed();
         t += 1.0;

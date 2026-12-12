@@ -866,7 +866,7 @@ mod tests {
                 for points in strokes.into_iter().filter(|p| !p.is_empty()) {
                     let mut item = Item::ink(points, Nib::Ball, smartnotes::theme::INK);
                     item.question = Some(0);
-                    n.items.push(item);
+                    n.items_mut().push(item);
                 }
             }
         }

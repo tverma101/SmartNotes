@@ -556,7 +556,7 @@ mod tests {
 
     fn note_with(text: &str) -> Note {
         let mut n = Note::blank(1, "export test", INK);
-        n.items.push(Item::new(
+        n.items_mut().push(Item::new(
             Body::Words { text: text.into(), size: 30.0, color: INK, look: Default::default(), ticks: 0 },
             rect(60.0, 100.0, 400.0, 120.0),
         ));
@@ -599,7 +599,7 @@ mod tests {
     fn pen_ink_stays_vector_in_the_export() {
         let dir = folder("ink-vector");
         let mut n = note_with("");
-        n.items.push(Item::ink(
+        n.items_mut().push(Item::ink(
             vec![Point { x: 80.0, y: 240.0, r: 2.0 }, Point { x: 140.0, y: 260.0, r: 2.0 }, Point { x: 200.0, y: 250.0, r: 2.0 }],
             Nib::Ball,
             INK,

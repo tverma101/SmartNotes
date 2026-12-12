@@ -261,14 +261,14 @@ fn wrong_line(a: &mut App) {
         ];
         let mut item = Item::ink(points, Nib::Ball, INK);
         item.question = Some(0);
-        n.items.push(item);
+        n.items_mut().push(item);
     }
     let mut typed = Item::new(
         Body::Words { text: "x=4".into(), size: 20.0, color: INK, look: Default::default(), ticks: 0 },
         smartnotes::draw::rect(320.0, 60.0, 220.0, 40.0),
     );
     typed.question = Some(0);
-    n.items.push(typed);
+    n.items_mut().push(typed);
     a.notes.push(n);
     a.open(a.notes.len() - 1);
     a.set_read_pause(0.1);
@@ -470,7 +470,7 @@ fn division_note() -> smartnotes::model::Note {
             for points in strokes.into_iter().filter(|pt| !pt.is_empty()) {
                 let mut item = Item::ink(points, Nib::Ball, INK);
                 item.question = Some(0);
-                n.items.push(item);
+                n.items_mut().push(item);
             }
         }
     }
@@ -491,7 +491,7 @@ fn formatted_note() -> smartnotes::model::Note {
             for points in strokes {
                 let mut item = Item::ink(points, Nib::Ball, INK);
                 item.question = Some(0);
-                n.items.push(item);
+                n.items_mut().push(item);
             }
         }
     }

@@ -3,7 +3,9 @@ use crate::check::LineState;
 use crate::draw::{rect, Rect};
 use crate::theme::Rgba;
 use serde::{Deserialize, Serialize};
+use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub const PAGE_W: f32 = 1128.0;
 pub const PAGE_H: f32 = 1500.0;
@@ -392,8 +394,8 @@ pub struct Line {
 }
 
 /// One question's ink, grouped into rows. Grouping is the expensive half
-/// of `Note::lines`, so a caller that draws the same page again keeps this
-/// and stamps the verdicts on a copy.
+/// of `Note::lines`, so a caller that draws the same page again reuses it
+/// and stamps the verdicts on it.
 #[derive(Clone, Debug, Default)]
 pub struct Rows {
     /// Item index of each writing stroke of the question, in item order.
@@ -428,13 +430,30 @@ impl Rows {
     }
 }
 
-/// Groups question `q`'s rows from its ids, once. The ids and the box
-/// come from the one walk, so this reads only that question's strokes.
-pub fn group_rows(rows: &mut [Rows], items: &[Item], q: usize) {
-    if let Some(r) = rows.get_mut(q) {
-        if !r.grouped() {
-            r.group(items);
-        }
+/// A note's ink. Read it through `Deref`; every change goes through
+/// `Note::items_mut`, which bumps the revision, so no cache can keep a
+/// grouping of ink that has since moved.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Items(Vec<Item>);
+
+impl Items {
+    /// The strokes, in item order.
+    pub fn into_vec(self) -> Vec<Item> {
+        self.0
+    }
+
+    /// A note's ink, for loading and tests. An edit goes through
+    /// `Note::items_mut`, which bumps the revision.
+    pub(crate) fn from_vec(items: Vec<Item>) -> Self {
+        Items(items)
+    }
+}
+
+impl std::ops::Deref for Items {
+    type Target = Vec<Item>;
+    fn deref(&self) -> &Vec<Item> {
+        &self.0
     }
 }
 
@@ -473,7 +492,7 @@ pub struct Clip {
 #[derive(Clone, Debug)]
 pub struct Content {
     pages: Vec<Page>,
-    items: Vec<Item>,
+    items: Items,
     questions: Vec<Question>,
 }
 
@@ -511,7 +530,7 @@ pub struct Note {
     pub tint: u8,
     pub demo: bool,
     pub pages: Vec<Page>,
-    pub items: Vec<Item>,
+    pub items: Items,
     pub questions: Vec<Question>,
     pub clips: Vec<Clip>,
     #[serde(skip)]
@@ -534,6 +553,18 @@ pub struct Note {
     /// matches, so editing one question never drops an unchanged sibling.
     #[serde(skip)]
     pub line_sigs: HashMap<usize, crate::read::Sig>,
+    /// Every question's ids and box for the revision they were built for.
+    /// Never saved. An edit bumps `rev`, so a stale row can never be seen.
+    #[serde(skip)]
+    pub rows: RefCell<RowCache>,
+}
+
+/// Every question's ids and box for one revision, with the rows a caller
+/// has asked to group so far. `Note::fill_rows` is the only writer.
+#[derive(Clone, Debug, Default)]
+pub struct RowCache {
+    rev: Option<u32>,
+    rows: Vec<Arc<Rows>>,
 }
 
 pub fn page_at(y: f32) -> usize {
@@ -574,7 +605,7 @@ impl Note {
 
     /// Every live writing stroke of every question, with the question it
     /// answers, in item order. This is the one copy of the rule.
-    fn writing(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+    pub(crate) fn writing(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.items.iter().enumerate().filter(|(_, s)| s.alive && s.is_writing()).filter_map(|(k, s)| Some((s.question?, k)))
     }
 
@@ -583,26 +614,58 @@ impl Note {
         self.stamped(q, &self.rows(q))
     }
 
-    /// Groups question `q`'s ink into rows. This is the expensive half of
-    /// `lines`, so a caller that draws the same page again can keep it and
-    /// stamp the verdicts on a copy instead.
-    pub fn rows(&self, q: usize) -> Rows {
-        let mut rows = Rows { ids: self.writing().filter(|&(g, _)| g == q).map(|(_, k)| k).collect(), ..Default::default() };
-        rows.group(&self.items);
-        rows
+    /// Question `q`'s ids and box, without grouping them. A caller that
+    /// only needs to know whether the box has ink reads this.
+    pub fn row(&self, q: usize) -> Option<Arc<Rows>> {
+        self.fill_rows().rows.get(q).cloned()
     }
 
-    /// Every question's rows, filled in one pass over the ink. Rows are
-    /// grouped when a box is first drawn, not for boxes off the screen.
-    pub fn all_rows(&self) -> Vec<Rows> {
-        let mut all: Vec<Rows> = self.questions.iter().map(|_| Rows::default()).collect();
-        for (q, k) in self.writing().filter(|&(q, _)| q < self.questions.len()) {
-            all[q].ids.push(k);
+    /// Question `q`'s rows, grouped once per revision. Every question's
+    /// ids and box come from one walk; only the questions a caller asks
+    /// for are grouped. This is the one owner of that work.
+    pub fn rows(&self, q: usize) -> Arc<Rows> {
+        let mut cache = self.fill_rows();
+        let Some(rows) = cache.rows.get_mut(q) else { return Arc::default() };
+        if !rows.grouped() {
+            Arc::make_mut(rows).group(self.items.as_slice());
         }
-        for rows in &mut all {
-            rows.measure(&self.items);
+        Arc::clone(rows)
+    }
+
+    /// The box round each question's ink, from the one walk.
+    pub fn boxes(&self) -> Vec<Option<Rect>> {
+        self.fill_rows().rows.iter().map(|r| r.bounds).collect()
+    }
+
+    /// Fills the cache for this revision, keeping the rows already grouped.
+    fn fill_rows(&self) -> RefMut<'_, RowCache> {
+        let mut cache = self.rows.borrow_mut();
+        if cache.rev != Some(self.rev) || cache.rows.len() != self.questions.len() {
+            let mut rows: Vec<Arc<Rows>> = (0..self.questions.len()).map(|_| Arc::new(Rows::default())).collect();
+            for (q, k) in self.writing() {
+                if let Some(rows) = rows.get_mut(q) {
+                    Arc::make_mut(rows).ids.push(k);
+                }
+            }
+            for rows in &mut rows {
+                Arc::make_mut(rows).measure(self.items.as_slice());
+            }
+            *cache = RowCache { rev: Some(self.rev), rows };
         }
-        all
+        cache
+    }
+
+    /// Whether question `q`'s rows are already grouped for this revision.
+    #[cfg(test)]
+    pub(crate) fn rows_grouped(&self, q: usize) -> bool {
+        self.rows.borrow().rows.get(q).is_some_and(|r| r.grouped())
+    }
+
+    /// The note's ink, ready to change. Bumps `rev`, so every cache keyed
+    /// on it (the rows and the drawn ink) sees the edit.
+    pub fn items_mut(&mut self) -> &mut Vec<Item> {
+        self.rev += 1;
+        &mut self.items.0
     }
 
     /// The rows of question `q`, stamped with what is known about them.
@@ -724,13 +787,14 @@ impl Note {
             }
         }
         let (q, bottom) = (s.question, s.bounds.bottom());
-        self.items.push(s);
+        self.items.0.push(s);
         if let Some(q) = q {
             if !self.pages.get(page_at(self.questions[q].frame.y)).is_some_and(|p| p.back.is_some()) {
                 self.make_room(q, bottom + ROOM);
             }
         }
         self.cover();
+        self.rev += 1;
         self.items.len() - 1
     }
 
@@ -757,7 +821,7 @@ impl Note {
         s.question = question.filter(|_| resized.is_some());
         let item = self.items.len();
         let bottom = s.bounds.bottom();
-        self.items.push(s);
+        self.items.0.push(s);
         self.cover();
         while bottom > page_rect(self.pages.len()).y {
             self.pages.push(Page::default());
@@ -768,6 +832,7 @@ impl Note {
         } else {
             self.record(Undo::Flip(vec![item]));
         }
+        self.rev += 1;
         (item, question.is_some() && resized.is_none())
     }
 
@@ -979,7 +1044,7 @@ impl Note {
                 }
             }
         }
-        for (k, s) in self.items.iter_mut().enumerate() {
+        for (k, s) in self.items.0.iter_mut().enumerate() {
             if !s.alive {
                 continue;
             }
@@ -993,6 +1058,7 @@ impl Note {
                 s.shift(0.0, dy);
             }
         }
+        self.rev += 1;
         Some((0..inserted).map(|j| page + 1 + j).collect())
     }
 
@@ -1030,7 +1096,7 @@ impl Note {
             let dy = f.bottom() + GAP - g.y;
             if dy > 0.0 && g.x < f.right() && f.x < g.right() {
                 self.questions[o].frame.y += dy;
-                self.items.iter_mut().filter(|s| s.question == Some(o)).for_each(|s| s.shift(0.0, dy));
+                self.items.0.iter_mut().filter(|s| s.question == Some(o)).for_each(|s| s.shift(0.0, dy));
                 let end = self.questions[o].frame.bottom();
                 self.questions[o].frame.h -= 1.0;
                 self.make_room(o, end);
@@ -1340,7 +1406,7 @@ impl Note {
     pub fn adopt(&mut self) {
         let frames: Vec<(usize, Rect)> = self.alive().map(|q| (q, self.questions[q].frame)).collect();
         let pages = &self.pages;
-        for s in self.items.iter_mut() {
+        for s in self.items.0.iter_mut() {
             let [x, y] = s.middle();
             let first_on_printed = s.points().first().is_some_and(|p| {
                 pages.get(page_at(p.y)).is_some_and(|pg| pg.back.is_some())
@@ -1370,16 +1436,24 @@ impl Note {
                 by_middle()
             };
         }
+        self.rev += 1;
     }
 
     fn toggle(&mut self, u: &mut Undo) {
         match u {
-            Undo::Flip(ids) => ids.iter().for_each(|&i| self.items[i].alive ^= true),
-            Undo::Swap(old) => old.iter_mut().for_each(|(i, o)| std::mem::swap(&mut self.items[*i], o)),
+            Undo::Flip(ids) => {
+                ids.iter().for_each(|&i| self.items.0[i].alive ^= true);
+                self.rev += 1;
+            }
+            Undo::Swap(old) => {
+                old.iter_mut().for_each(|(i, o)| std::mem::swap(&mut self.items.0[*i], o));
+                self.rev += 1;
+            }
             Undo::WorksheetInk { item, question, frame } => {
-                self.items[*item].alive ^= true;
+                self.items.0[*item].alive ^= true;
                 std::mem::swap(&mut self.questions[*question].frame, frame);
-                self.items[*item].question = self.items[*item].alive.then_some(*question);
+                self.items.0[*item].question = self.items.0[*item].alive.then_some(*question);
+                self.rev += 1;
             }
             Undo::Frame(q) => {
                 self.questions[*q].alive ^= true;
@@ -1401,6 +1475,7 @@ impl Note {
                 std::mem::swap(&mut self.pages, &mut c.pages);
                 std::mem::swap(&mut self.items, &mut c.items);
                 std::mem::swap(&mut self.questions, &mut c.questions);
+                self.rev += 1;
             }
         }
     }
@@ -1424,7 +1499,7 @@ impl Note {
     pub fn arrange(&mut self, order: &[Option<usize>]) {
         let old = Content { pages: self.pages.clone(), items: self.items.clone(), questions: self.questions.clone() };
         self.pages.clear();
-        self.items.clear();
+        self.items.0.clear();
         self.questions.clear();
         for (to, from) in order.iter().enumerate() {
             let Some(from) = *from else {
@@ -1457,16 +1532,18 @@ impl Note {
                 let mut i = i.clone();
                 i.shift(0.0, dy);
                 i.question = i.question.and_then(|q| moved[q]);
-                self.items.push(i);
+                self.items.0.push(i);
             }
         }
+        self.rev += 1;
         self.record(Undo::All(Box::new(old)));
     }
 
     /// Drops everything undo was holding, for saving.
     pub fn tidy(&self) -> Note {
         let mut n = self.clone();
-        n.items.retain(|i| i.alive);
+        n.items.0.retain(|i| i.alive);
+        n.rev += 1;
         n.line_states.clear();
         n.line_texts.clear();
         n.line_sigs.clear();
@@ -1564,7 +1641,7 @@ mod tests {
             let mut it = ink(x, nib);
             it.question = Some(q);
             it.alive = alive;
-            n.items.push(it);
+            n.items_mut().push(it);
         }
         assert_eq!(n.rows(0).ids, [0, 2], "the rows name the question's live handwriting");
         assert_eq!(n.rows(1).ids, [1]);
@@ -1583,18 +1660,18 @@ mod tests {
             let mut it = ink(10.0 * k as f32, 100.0 + 20.0 * k as f32);
             it.question = Some(q);
             it.alive = k != 3;
-            n.items.push(it);
+            n.items_mut().push(it);
         }
-        n.items.push(ink(900.0, 900.0)); // answers no question, and sits outside every box
-        let all = n.all_rows();
-        assert_eq!(all.len(), 3, "one entry per question");
-        assert_eq!(all[0].ids, [1], "only the strokes that answer question 0");
-        assert_eq!(all[2].ids, [0, 4, 5], "only the strokes that answer question 2");
-        for (q, rows) in all.iter().enumerate() {
+        n.items_mut().push(ink(900.0, 900.0)); // answers no question, and sits outside every box
+        let boxes = n.boxes();
+        assert_eq!(boxes.len(), 3, "one entry per question");
+        assert_eq!(n.row(0).unwrap().ids, [1], "only the strokes that answer question 0");
+        assert_eq!(n.row(2).unwrap().ids, [0, 4, 5], "only the strokes that answer question 2");
+        for (q, &b) in boxes.iter().enumerate() {
             let one = n.rows(q);
             let want = one.ids.iter().map(|&k| n.items[k].bounds).reduce(|a, b| a.union(&b));
-            assert_eq!(rows.ids, one.ids, "the one pass names the same strokes as the single question");
-            assert_eq!(rows.bounds, want, "the one pass keeps the box round that question's ink");
+            assert_eq!(n.row(q).unwrap().ids, one.ids, "the one pass names the same strokes as the single question");
+            assert_eq!(b, want, "the one pass keeps the box round that question's ink");
         }
     }
 
