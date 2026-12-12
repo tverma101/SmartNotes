@@ -775,7 +775,7 @@ impl App {
     /// Looks again at every graph that has an equation, if anything changed.
     pub(crate) fn check_graphs(&mut self, id: usize) {
         let n = &self.notes[id];
-        if self.aid.checked == Some((n.id, n.rev)) {
+        if self.aid.checked == Some((n.id, n.rev())) {
             return;
         }
         let mut out = Vec::new();
@@ -798,7 +798,7 @@ impl App {
             };
             out.push((k, sketch::check(&all, &s, &f, drop, *worth, square)));
         }
-        self.aid.checked = Some((n.id, n.rev));
+        self.aid.checked = Some((n.id, n.rev()));
         self.aid.checks = out;
     }
 

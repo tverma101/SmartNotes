@@ -2444,6 +2444,9 @@ fn pages_can_be_added_moved_copied_and_removed() {
     assert_eq!((d.ink(), d.app.note().unwrap().pages.len()), (2, 3));
     d.app.tap(Hit::PageGone(0));
     assert_eq!(page(&d), 0);
+    d.app.undo();
+    d.app.redo();
+    assert_eq!(d.ink(), 2, "redo restores the ink of the page it removed");
     for _ in 0..4 {
         d.app.undo();
     }
@@ -11689,6 +11692,6 @@ fn a_renamed_note_moves_in_the_name_order() {
     assert_eq!(d.app.shown(), [0, 1, 2], "alpha, mike, zulu");
     // An edit bumps the revision, which is what a rename does.
     d.app.notes[2].name = "aaa".into();
-    d.app.notes[2].rev += 1;
+    d.app.notes[2].items_mut();
     assert_eq!(d.app.shown(), [2, 0, 1], "the kept name follows the note");
 }

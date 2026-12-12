@@ -1176,7 +1176,7 @@ impl App {
     fn mini_ink(&mut self, i: usize, page: usize, w: f32) -> &[Mark] {
         let n = &self.notes[i];
         let key = (n.id, page);
-        let stamp = (n.rev, w as u32);
+        let stamp = (n.rev(), w as u32);
         if self.minis.get(&key).is_none_or(|m| (m.0, m.1) != stamp) {
             let k = w / PAGE_W;
             let top = page_rect(page).y;
