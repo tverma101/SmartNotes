@@ -883,6 +883,25 @@ mod tests {
     }
 
     #[test]
+    fn typed_symbolic_function_arithmetic_and_inverses_are_exact() {
+        let states = checks(
+            "given f(x) = x^2\ngiven g(x) = 2x\ngiven m(x) = 2x + 1, x >= 0\nf(x) + g(x) = x^2 + 2x\nf(x) + g(x) = x^2 + 3x\nm^-1(x) = (x - 1)/2\nm^-1(x) = (x + 1)/2\nf(x) = x^2",
+        );
+        assert_eq!(states[0], None);
+        assert_eq!(states[1], None);
+        assert_eq!(states[2], None);
+        assert_eq!(states[3], Some(LineState::Given));
+        assert!(matches!(states[4], Some(LineState::Wrong { .. })));
+        assert_eq!(states[5], Some(LineState::Given));
+        assert!(matches!(states[6], Some(LineState::Wrong { .. })));
+        // A bare single call is still an equation, not an identity claim.
+        assert_eq!(
+            states[7],
+            Some(LineState::Unsupported(crate::math::StepError::UnsupportedGiven))
+        );
+    }
+
+    #[test]
     fn a_given_does_not_cross_text_boxes_or_define_a_proposed_answer() {
         let first = checks("given f(x) = x^2\nf(2) = 4");
         assert_eq!(first[0], None);

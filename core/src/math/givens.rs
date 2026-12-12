@@ -219,6 +219,9 @@ impl GivenScope {
                 });
             }
         }
+        if let Some(claim) = parse_symbolic_inverse_claim(line) {
+            return self.check_symbolic_inverse(claim?);
+        }
         if let Some(claim) = parse_inverse_claim(line) {
             return self.check_inverse(claim?);
         }
@@ -248,6 +251,7 @@ impl GivenScope {
             });
         }
         let nested = has_nested_call(left) || has_nested_call(right);
+        let arithmetic = is_function_arithmetic(left) || is_function_arithmetic(right);
         let mut stack = Vec::new();
         let left = expand(left, &self.definitions, &self.conflicts, &mut stack, 0)?;
         let right = expand(right, &self.definitions, &self.conflicts, &mut stack, 0)?;
@@ -274,7 +278,7 @@ impl GivenScope {
                     }
                 })
             }
-            (true, true) if nested => check_function_expressions(&left, &right),
+            (true, true) if nested || arithmetic => check_function_expressions(&left, &right),
             // A single call with x on both sides is an equation such as
             // `f(x) = x`, not a composition identity. Solving it is outside
             // this slice, and calling it unequal would be a false red.
@@ -331,6 +335,72 @@ impl GivenScope {
         } else {
             Err(StepError::UnsupportedGiven)
         }
+    }
+
+    /// Checks `f^-1(x) = expression` for one given function. The claim is
+    /// green only when the body is a polynomial (the same slice as the
+    /// numeric inverse check), the written branch proves it one-to-one, and
+    /// both compositions with the claimed expression are the identity as
+    /// exact rational functions on their written domains. A proven
+    /// one-to-one body with a provably wrong expression is red with the
+    /// exact composition witness; every unproven case stays grey.
+    fn check_symbolic_inverse(&self, claim: SymbolicInverseClaim) -> Result<Step, StepError> {
+        if self.conflicts.contains(&claim.name) {
+            return Err(StepError::ConflictingGiven);
+        }
+        // A body that calls a restricted name inherits a limit this lane does
+        // not carry through the call, so the claim stays grey.
+        if self.reaches_limit.contains(&claim.name) {
+            return Err(StepError::UnsupportedGiven);
+        }
+        let Some(body_text) = self.definitions.get(&claim.name) else {
+            return Err(StepError::UnknownGiven);
+        };
+        let branch = self.restrictions.get(&claim.name).copied().flatten();
+        let mut stack = Vec::new();
+        let body_expanded = expand(body_text, &self.definitions, &self.conflicts, &mut stack, 0)?;
+        let body_expr = parse(&body_expanded).map_err(StepError::Parse)?;
+        if body_expr.has_special() {
+            return Err(StepError::UnsupportedGiven);
+        }
+        let body = Polynomial::from_expr(&body_expr).map_err(|_| StepError::UnsupportedGiven)?;
+        if !inverse_is_unique(&body, branch)? {
+            return Err(StepError::UnsupportedGiven);
+        }
+        if contains_inverse_call(&claim.claimed) {
+            return Err(StepError::UnsupportedGiven);
+        }
+        let mut stack = Vec::new();
+        let claimed_expanded = expand(
+            &claim.claimed,
+            &self.definitions,
+            &self.conflicts,
+            &mut stack,
+            0,
+        )?;
+        let claimed_expr = parse(&claimed_expanded).map_err(StepError::Parse)?;
+        if claimed_expr.has_special() || !claimed_expr.names_x() {
+            return Err(StepError::UnsupportedGiven);
+        }
+        let variable = parse("x").map_err(StepError::Parse)?;
+        for (outer, inner) in [
+            (&body_expanded, &claimed_expanded),
+            (&claimed_expanded, &body_expanded),
+        ] {
+            let composed = substitute_variable(outer, inner)?;
+            let composed_expr = parse(&composed).map_err(StepError::Parse)?;
+            if composed_expr.has_special() {
+                return Err(StepError::UnsupportedGiven);
+            }
+            match check_function_expressions(&composed_expr, &variable) {
+                Ok(Step::Right) => {}
+                Ok(Step::Wrong { counterexample }) => {
+                    return Ok(Step::Wrong { counterexample });
+                }
+                _ => return Err(StepError::UnsupportedGiven),
+            }
+        }
+        Ok(Step::Right)
     }
 }
 
@@ -455,6 +525,76 @@ fn parse_inverse_claim(line: &str) -> Option<Result<InverseClaim, StepError>> {
         argument,
         claimed,
     }))
+}
+
+/// One written symbolic inverse claim, `f^-1(x) = expression` or the same
+/// claim reversed. The claimed side is kept as written and expanded later.
+struct SymbolicInverseClaim {
+    name: char,
+    claimed: String,
+}
+
+/// Reads a whole-side inverse call whose argument names `x`, on either side
+/// of the equality. An argument that is not exactly `x` is refused here
+/// rather than falling through to be guessed at; an argument without `x`
+/// belongs to the numeric inverse claim above.
+fn parse_symbolic_inverse_claim(line: &str) -> Option<Result<SymbolicInverseClaim, StepError>> {
+    let (left, right) = split_exact_equality(line)?;
+    for (side, other) in [(left, right), (right, left)] {
+        let Some((name, argument)) = inverse_call(side) else {
+            continue;
+        };
+        if !argument.contains('x') {
+            return None;
+        }
+        if argument.trim() != "x" {
+            return Some(Err(StepError::UnsupportedGiven));
+        }
+        return Some(Ok(SymbolicInverseClaim {
+            name,
+            claimed: other.trim().to_string(),
+        }));
+    }
+    None
+}
+
+/// A whole side that is one inverse call, `f^-1(argument)`, with its name
+/// and argument text.
+fn inverse_call(side: &str) -> Option<(char, String)> {
+    let chars: Vec<char> = side.trim().chars().collect();
+    let name = *chars.first()?;
+    if !name.is_ascii_alphabetic() || name == 'x' {
+        return None;
+    }
+    let open = inverse_argument_open(&chars, 1)?;
+    let close = matching_close(&chars, open)?;
+    if chars[close + 1..].iter().any(|c| !c.is_whitespace()) {
+        return None;
+    }
+    Some((name, chars[open + 1..close].iter().collect()))
+}
+
+/// Whether the text uses an inverse call anywhere, as in `f^-1(9) + x`.
+/// Inverse calls are judged only as the standalone claims above, never as
+/// atoms inside arithmetic.
+fn contains_inverse_call(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at].is_ascii_alphabetic() {
+            let start = at;
+            while at < chars.len() && chars[at].is_ascii_alphabetic() {
+                at += 1;
+            }
+            if at - start == 1 && chars[start] != 'x' && inverse_argument_open(&chars, at).is_some()
+            {
+                return true;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    false
 }
 
 /// The index of the argument bracket of an inverse call starting after the
@@ -591,6 +731,54 @@ pub fn is_claim(line: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether a side is arithmetic in given calls, as in `f(x) + g(x)`,
+/// `f(x)/g(x)` or `2*f(x)`. Such a side makes an identity claim beside a
+/// nested call. A bare single call is an equation to solve and stays grey,
+/// and an inverse call inside arithmetic is never judged here.
+fn is_function_arithmetic(side: &str) -> bool {
+    if contains_inverse_call(side) || !is_claim(side) {
+        return false;
+    }
+    !is_single_call(&strip_outer_parens(side))
+}
+
+/// The side with whole-side brackets removed, repeatedly.
+fn strip_outer_parens(side: &str) -> String {
+    let mut text = side.trim().to_string();
+    loop {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.first() != Some(&'(')
+            || matching_close(&chars, 0) != Some(chars.len().saturating_sub(1))
+        {
+            return text;
+        }
+        text = chars[1..chars.len() - 1]
+            .iter()
+            .collect::<String>()
+            .trim()
+            .to_string();
+    }
+}
+
+/// Whether the side is exactly one call, as in `f(x)` or `f (x)`.
+fn is_single_call(side: &str) -> bool {
+    let chars: Vec<char> = side.trim().chars().collect();
+    let Some(&name) = chars.first() else {
+        return false;
+    };
+    if !name.is_ascii_alphabetic() || name == 'x' {
+        return false;
+    }
+    let mut at = 1;
+    while at < chars.len() && chars[at].is_whitespace() {
+        at += 1;
+    }
+    if chars.get(at) != Some(&'(') {
+        return false;
+    }
+    matching_close(&chars, at) == Some(chars.len() - 1)
 }
 
 /// Whether a call contains another function call in its argument, as in
@@ -834,6 +1022,22 @@ fn count_x(text: &str) -> usize {
         }
     }
     count
+}
+
+/// Substitutes one expression for every standalone `x` in another, as in
+/// a composition `f(claimed(x))`, refusing on the estimated substituted
+/// length before building it, exactly as expansion does.
+fn substitute_variable(text: &str, replacement: &str) -> Result<String, StepError> {
+    let copies = count_x(text);
+    if text.len() + copies * (replacement.len() + 2) > MAX_EXPANDED {
+        return Err(StepError::GivenForm);
+    }
+    let out = replace_x(text, replacement);
+    if out.len() > MAX_EXPANDED {
+        Err(StepError::GivenForm)
+    } else {
+        Ok(out)
+    }
 }
 
 fn replace_x(text: &str, argument: &str) -> String {
