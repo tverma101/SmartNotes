@@ -181,7 +181,7 @@ impl App {
         let [x, y] = self.camera.to_world(p.x, p.y);
         if let Some(s) = self.selection.as_ref().filter(|_| self.on_selection(p.x, p.y)) {
             let n = self.note()?;
-            let before = s.ids.iter().map(|&i| (i, n.items[i].clone())).collect();
+            let before = s.ids.iter().map(|&i| (i, n.items()[i].clone())).collect();
             let grip = match () {
                 _ if self.on_corner(p.x, p.y) => Grip::Scale,
                 _ if self.on_turner(p.x, p.y) => Grip::Turn,
@@ -205,7 +205,7 @@ impl App {
     fn on_turner(&self, x: f32, y: f32) -> bool {
         let (Some(s), Some(n)) = (&self.selection, self.note()) else { return false };
         let b = self.camera.to_screen(s.bounds.grow(10.0));
-        (x - b.x).hypot(y - b.bottom()) < 26.0 && s.ids.iter().all(|&i| matches!(n.items[i].body, Body::Ink { .. }))
+        (x - b.x).hypot(y - b.bottom()) < 26.0 && s.ids.iter().all(|&i| matches!(n.items()[i].body, Body::Ink { .. }))
     }
 
     pub(crate) fn on_selection(&self, x: f32, y: f32) -> bool {
@@ -313,8 +313,8 @@ impl App {
         let reach = RUB_SIZES[kit.rub_size as usize] / zoom.max(0.5) * if kit.rub { 1.0 } else { 0.6 };
         let n = &mut self.notes[i];
         let mut hit = false;
-        for k in 0..n.items.len() {
-            let s = &n.items[k];
+        for k in 0..n.items().len() {
+            let s = &n.items()[k];
             let Body::Ink { points, nib, color } = &s.body else { continue };
             if kit.rub_marker && *nib != Nib::Marker {
                 continue;
@@ -341,7 +341,7 @@ impl App {
                 None => gone.push(k),
             }
             for piece in pieces {
-                made.push(n.items.len());
+                made.push(n.items().len());
                 n.items_mut().push(piece);
             }
         }
@@ -436,7 +436,7 @@ impl App {
                 }
             }
             Live::Grab { before, .. } => {
-                if before.iter().any(|(i, b)| n.items[*i] != *b) {
+                if before.iter().any(|(i, b)| n.items()[*i] != *b) {
                     n.record(Undo::Swap(before));
                     n.adopt();
                     self.ink_changed();
@@ -531,10 +531,10 @@ impl App {
         let (first, last) = (path[0], path[path.len() - 1]);
         let mut b = rect(first[0], first[1], 0.0, 0.0);
         path.iter().for_each(|p| b = b.union(&rect(p[0], p[1], 0.0, 0.0)));
-        let alive = (0..n.items.len()).filter(|&i| n.items[i].alive);
+        let alive = (0..n.items().len()).filter(|&i| n.items()[i].alive);
         let ids: Vec<usize> = if b.w.max(b.h) * self.camera.zoom < 10.0 {
             // A tap takes the top thing under it.
-            alive.rev().find(|&i| n.items[i].touches(first[0], first[1], 10.0)).into_iter().collect()
+            alive.rev().find(|&i| n.items()[i].touches(first[0], first[1], 10.0)).into_iter().collect()
         } else {
             let corners = [first, [last[0], first[1]], last, [first[0], last[1]]];
             let ring: &[[f32; 2]] = if self.shelf.kit.lasso_box { &corners } else { path };
@@ -546,7 +546,7 @@ impl App {
             };
             alive
                 .filter(|&i| {
-                    let s = &n.items[i];
+                    let s = &n.items()[i];
                     let [x, y] = s.middle();
                     match s.points() {
                         [] => inside(x, y),
@@ -556,7 +556,7 @@ impl App {
                 .collect()
         };
         // What links a graph to its equation only goes along with the graph.
-        let only = ids.iter().all(|&i| matches!(n.items[i].body, Body::Link { .. }));
+        let only = ids.iter().all(|&i| matches!(n.items()[i].body, Body::Link { .. }));
         let ids = if only { Vec::new() } else { ids };
         self.chrome_at = Some(self.now);
         self.select(ids);
@@ -567,7 +567,7 @@ impl App {
         let Some(n) = self.note() else { return };
         let mut b: Option<Rect> = None;
         for &i in &ids {
-            let r = n.items[i].bounds;
+            let r = n.items()[i].bounds;
             b = Some(b.map_or(r, |b| b.union(&r)));
         }
         self.selection = b.map(|bounds| Selection { ids, bounds });
@@ -575,7 +575,7 @@ impl App {
 
     pub(crate) fn copy_selected(&mut self) {
         let (Some(s), Some(n)) = (&self.selection, self.note()) else { return };
-        self.clipboard = s.ids.iter().map(|&i| Item { reading: None, question: None, heard: None, ..n.items[i].clone() }).collect();
+        self.clipboard = s.ids.iter().map(|&i| Item { reading: None, question: None, heard: None, ..n.items()[i].clone() }).collect();
     }
 
     pub(crate) fn delete_selected(&mut self) {
@@ -592,7 +592,7 @@ impl App {
         let Some(s) = &self.selection else { return };
         let ids = s.ids.clone();
         if let Some(n) = self.note_mut() {
-            let before = ids.iter().map(|&i| (i, n.items[i].clone())).collect();
+            let before = ids.iter().map(|&i| (i, n.items()[i].clone())).collect();
             let items = n.items_mut();
             ids.iter().for_each(|&i| items[i].recolor(c));
             n.record(Undo::Swap(before));
@@ -609,14 +609,14 @@ impl App {
         let ids = s.ids.clone();
         let items: Vec<(usize, &Item)> = ids
             .iter()
-            .filter_map(|&k| Some((k, self.notes.get(i)?.items.get(k).filter(|it| it.alive && it.is_writing())?)))
+            .filter_map(|&k| Some((k, self.notes.get(i)?.items().get(k).filter(|it| it.alive && it.is_writing())?)))
             .collect();
         let moves = crate::clean::tidy(&items);
         if moves.is_empty() {
             return false;
         }
         let n = &mut self.notes[i];
-        let before = moves.iter().map(|(k, _)| (*k, n.items[*k].clone())).collect();
+        let before = moves.iter().map(|(k, _)| (*k, n.items()[*k].clone())).collect();
         let items = n.items_mut();
         for (k, points) in moves {
             items[k].retrace(points);
@@ -664,9 +664,9 @@ impl App {
         let kit = self.shelf.kit;
         let size = WORD_SIZES[kit.words as usize];
         let Some(n) = self.note_mut() else { return };
-        let old = (0..n.items.len()).rev().find(|&i| n.items[i].alive && matches!(n.items[i].body, Body::Words { .. }) && n.items[i].bounds.grow(8.0).has(x, y));
+        let old = (0..n.items().len()).rev().find(|&i| n.items()[i].alive && matches!(n.items()[i].body, Body::Words { .. }) && n.items()[i].bounds.grow(8.0).has(x, y));
         let (k, was) = match old {
-            Some(k) => (k, Some(Box::new(n.items[k].clone()))),
+            Some(k) => (k, Some(Box::new(n.items()[k].clone()))),
             None => {
                 let x = x.clamp(16.0, PAGE_W - 160.0);
                 let bounds = rect(x, y - size * 0.7, (PAGE_W - 32.0 - x).min(560.0), size * LEAD);
@@ -674,8 +674,8 @@ impl App {
                 (n.place(Item::new(body, bounds)), None)
             }
         };
-        let Body::Words { text, .. } = &n.items[k].body else { return };
-        let (text, top) = (text.clone(), n.items[k].bounds.y);
+        let Body::Words { text, .. } = &n.items()[k].body else { return };
+        let (text, top) = (text.clone(), n.items()[k].bounds.y);
         let caret = caret.unwrap_or_else(|| text.chars().count());
         self.type_into_at(Field::Words(k, was), text, caret);
         // Keep it clear of the on-screen keyboard.
@@ -706,7 +706,7 @@ impl App {
     /// What was made from an equation changes when it does.
     fn follow(n: &mut Note, swap: &mut Vec<(usize, Item)>) {
         let (k, was) = &swap[0];
-        let (Body::Words { text: old, .. }, Body::Words { text: new, .. }) = (&was.body, &n.items[*k].body) else { return };
+        let (Body::Words { text: old, .. }, Body::Words { text: new, .. }) = (&was.body, &n.items()[*k].body) else { return };
         let (old, new, page) = (old.trim().to_string(), new.trim().to_string(), page_at(was.bounds.y));
         if old == new || Formula::read(&new).is_none() {
             return;
@@ -728,12 +728,12 @@ impl App {
         let Screen::Note(i) = self.screen else { return false };
         let n = &mut self.notes[i];
         let t = &self.scene.text;
-        let found = (0..n.items.len()).rev().filter(|&k| n.items[k].alive).find_map(|k| match &n.items[k].body {
-            Body::Words { text, size, look, .. } => words::check_at(t, text, *size, look, &n.items[k].bounds, x, y).map(|line| (k, line)),
+        let found = (0..n.items().len()).rev().filter(|&k| n.items()[k].alive).find_map(|k| match &n.items()[k].body {
+            Body::Words { text, size, look, .. } => words::check_at(t, text, *size, look, &n.items()[k].bounds, x, y).map(|line| (k, line)),
             _ => None,
         });
         let Some((k, line)) = found else { return false };
-        let was = n.items[k].clone();
+        let was = n.items()[k].clone();
         if let Body::Words { ticks, .. } = &mut n.items_mut()[k].body {
             *ticks ^= 1 << line;
         }
@@ -762,7 +762,7 @@ impl App {
                 n.items_mut()[k].alive = false;
                 n.record(Undo::Flip(vec![k]));
             }
-            Some(w) if *w != n.items[k] => {
+            Some(w) if *w != n.items()[k] => {
                 let mut swap = vec![(k, *w)];
                 Self::follow(n, &mut swap);
                 n.record(Undo::Swap(swap));

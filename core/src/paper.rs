@@ -311,7 +311,7 @@ impl App {
             // item order from the tessellation cache, whatever path the
             // camera took here; morphing strokes tessellate live, so
             // they rebuild even when the view stood still.
-            let morphing = (0..self.notes[id].items.len()).any(|i| self.aid.morphing(i, self.now).is_some());
+            let morphing = (0..self.notes[id].items().len()).any(|i| self.aid.morphing(i, self.now).is_some());
             if morphing || built != wide {
                 self.draw_ink(id, &gap, paper);
             }
@@ -346,7 +346,7 @@ impl App {
         let mut hint_anchor = None;
         let [vx, vy] = self.camera.to_world(0.0, 0.0);
         let view = rect(vx, vy, self.w / self.camera.zoom, self.h / self.camera.zoom).grow(160.0);
-        for (k, i) in self.notes[id].items.iter().enumerate().filter(|(_, i)| i.alive) {
+        for (k, i) in self.notes[id].items().iter().enumerate().filter(|(_, i)| i.alive) {
             let [mx, my] = i.middle();
             let mut b = i.bounds;
             b.y += gap.shift(i.question, mx, my);
@@ -476,7 +476,7 @@ impl App {
         let done = self.typeset_lines(id, heard, paper);
         let skip: std::collections::HashSet<usize> = done.iter().flat_map(|d| d.pieces.iter().copied()).collect();
         let note_id = self.notes[id].id;
-        for (i, s) in self.notes[id].items.iter().enumerate().filter(|(_, s)| s.alive) {
+        for (i, s) in self.notes[id].items().iter().enumerate().filter(|(_, s)| s.alive) {
             let Body::Ink { points, nib, color } = &s.body else { continue };
             let [x, y] = s.middle();
             let dy = gap.shift(s.question, x, y);
@@ -575,14 +575,14 @@ impl App {
                 let Some(lay) = lay else { continue };
                 let pieces = &members[l];
                 let settled = pieces.iter().all(|&i| {
-                    let s = &n.items[i];
+                    let s = &n.items()[i];
                     !self.aid.morphing(i, self.now).is_some()
                         && !heard.is_some_and(|(cid, at)| s.heard.is_some_and(|h| h.0 == cid && h.1 as f64 > at))
                 });
                 if !settled || pieces.is_empty() {
                     continue;
                 }
-                let color = match &n.items[pieces[0]].body {
+                let color = match &n.items()[pieces[0]].body {
                     Body::Ink { color, .. } => seen(*color, paper),
                     _ => continue,
                 };

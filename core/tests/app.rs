@@ -292,7 +292,7 @@ fn the_tools_keep_clear_of_the_keyboard() {
     assert!(below > 600.0 && above < 200.0);
     // And the words keep clear of them.
     let n = d.app.note().unwrap();
-    let top = d.app.scene.camera.to_screen(n.items.last().unwrap().bounds).y;
+    let top = d.app.scene.camera.to_screen(n.items().last().unwrap().bounds).y;
     assert!(top > above + 36.0);
     d.write("hi");
     d.tap(x, above);
@@ -415,7 +415,7 @@ fn harder_presses_make_wider_fountain_lines() {
         for (i, phase) in [Phase::Down].into_iter().chain([Phase::Move; 20]).chain([Phase::Up]).enumerate() {
             d.app.pointer(&Pointer { id: 1, kind: Kind::Pen, phase, x: 300.0 + i as f32 * 6.0, y: 300.0, pressure: press, time: 1.1 + i as f64 * 0.01 });
         }
-        d.app.note().unwrap().items[0].points()[15].r
+        d.app.note().unwrap().items()[0].points()[15].r
     };
     assert!(wide(0.9) > wide(0.1) * 1.8);
 }
@@ -430,7 +430,7 @@ fn lassoed_ink_moves_grows_recolors_and_comes_back() {
     d.wait(2.0);
     d.app.tool = Tool::Lasso;
     d.path(Kind::Pen, &[[360.0, 250.0], [560.0, 250.0], [560.0, 350.0], [360.0, 350.0], [360.0, 260.0]]);
-    let at = |d: &Desk, i: usize| d.app.note().unwrap().items[i].bounds;
+    let at = |d: &Desk, i: usize| d.app.note().unwrap().items()[i].bounds;
     let (before, other) = (at(&d, 0), at(&d, 1));
     d.wait(2.0);
     d.drag(Kind::Pen, [450.0, 300.0], [450.0, 500.0]);
@@ -439,7 +439,7 @@ fn lassoed_ink_moves_grows_recolors_and_comes_back() {
     assert_eq!(at(&d, 1), other);
     d.app.tap(Hit::Menu(Menu::Recolor));
     d.app.tap(Hit::Color(6));
-    assert!(matches!(d.app.note().unwrap().items[0].body, Body::Ink { color, .. } if color == smartnotes::theme::PALETTE[6]));
+    assert!(matches!(d.app.note().unwrap().items()[0].body, Body::Ink { color, .. } if color == smartnotes::theme::PALETTE[6]));
     d.app.undo();
     d.app.undo();
     assert_eq!(at(&d, 0), before);
@@ -456,24 +456,24 @@ fn tidying_a_line_moves_points_and_undo_restores_them_exactly() {
     d.app.tool = Tool::Lasso;
     d.path(Kind::Pen, &[[310.0, 260.0], [600.0, 260.0], [600.0, 380.0], [310.0, 380.0], [310.0, 270.0]]);
     d.wait(0.6);
-    let before: Vec<_> = d.app.note().unwrap().items.iter().map(|i| (i.bounds, i.points().to_vec())).collect();
+    let before: Vec<_> = d.app.note().unwrap().items().iter().map(|i| (i.bounds, i.points().to_vec())).collect();
     // The action is on screen, and it moves existing points only.
     d.press(Hit::Tidy);
     let n = d.app.note().unwrap();
-    assert_eq!(n.items.len(), before.len());
-    let bottoms: Vec<f32> = n.items.iter().map(|i| i.bounds.bottom()).collect();
+    assert_eq!(n.items().len(), before.len());
+    let bottoms: Vec<f32> = n.items().iter().map(|i| i.bounds.bottom()).collect();
     assert!(bottoms.iter().all(|b| (b - bottoms[0]).abs() < 0.01), "{bottoms:?}");
     for (i, (_, points)) in before.iter().enumerate() {
-        let now = n.items[i].points();
+        let now = n.items()[i].points();
         assert_eq!(now.len(), points.len());
         assert!(now.iter().zip(points).all(|(new, old)| new.x == old.x && new.r == old.r));
     }
     // One undo puts every point back exactly, and one redo tidies again.
     d.app.undo();
-    let undone: Vec<_> = d.app.note().unwrap().items.iter().map(|i| (i.bounds, i.points().to_vec())).collect();
+    let undone: Vec<_> = d.app.note().unwrap().items().iter().map(|i| (i.bounds, i.points().to_vec())).collect();
     assert_eq!(undone, before);
     d.app.redo();
-    let redone: Vec<f32> = d.app.note().unwrap().items.iter().map(|i| i.bounds.bottom()).collect();
+    let redone: Vec<f32> = d.app.note().unwrap().items().iter().map(|i| i.bounds.bottom()).collect();
     assert!(redone.iter().all(|b| (b - redone[0]).abs() < 0.01));
 }
 
@@ -484,12 +484,12 @@ fn tidying_leaves_an_unclear_selection_alone() {
     d.drag(Kind::Pen, [470.0, 302.0], [492.0, 338.0]);
     d.app.tool = Tool::Lasso;
     d.path(Kind::Pen, &[[370.0, 260.0], [540.0, 260.0], [540.0, 380.0], [370.0, 380.0], [370.0, 270.0]]);
-    let before: Vec<_> = d.app.note().unwrap().items.iter().map(|i| i.points().to_vec()).collect();
+    let before: Vec<_> = d.app.note().unwrap().items().iter().map(|i| i.points().to_vec()).collect();
     let steps = d.app.note().unwrap().done.len();
     // Two strokes are not a line: no movement, and no undo step to explain.
     assert!(!d.app.tidy_selection());
     assert_eq!(d.app.note().unwrap().done.len(), steps);
-    let after: Vec<_> = d.app.note().unwrap().items.iter().map(|i| i.points().to_vec()).collect();
+    let after: Vec<_> = d.app.note().unwrap().items().iter().map(|i| i.points().to_vec()).collect();
     assert_eq!(after, before);
 }
 
@@ -2414,9 +2414,9 @@ fn a_finger_can_type_and_move_things() {
     assert_eq!(d.words(), ["hi"]);
     d.app.tool = Tool::Lasso;
     touch(&mut d, 410.0, 250.0);
-    let before = d.app.note().unwrap().items[0].bounds;
+    let before = d.app.note().unwrap().items()[0].bounds;
     d.drag(Kind::Finger, [410.0, 250.0], [410.0, 350.0]);
-    let moved = d.app.note().unwrap().items[0].bounds.y - before.y;
+    let moved = d.app.note().unwrap().items()[0].bounds.y - before.y;
     assert!((moved - 100.0 / d.app.scene.camera.zoom).abs() < 1.0, "{moved}");
 }
 
@@ -2770,11 +2770,11 @@ fn everything_is_there_after_a_restart() {
     // Nothing is told to save: it happens on its own.
     d.wait(2.0);
     let n = d.app.note().unwrap();
-    let (id, items) = (n.id, n.items.clone());
+    let (id, items) = (n.id, n.items().to_vec());
     drop(d);
     let app = start();
     let n = app.notes.iter().find(|n| n.id == id).unwrap();
-    assert_eq!(n.items, items);
+    assert_eq!(n.items(), items);
     assert_eq!(app.shelf.kit.nib, Nib::Pencil);
     assert_eq!(app.notes.len(), 8);
     std::fs::remove_dir_all(dir).unwrap();
@@ -2864,7 +2864,7 @@ fn dragging_out_a_question_frames_the_ink_inside() {
     d.wait(2.0);
     d.app.tool = Tool::Question;
     d.drag(Kind::Pen, [300.0, 200.0], [800.0, 400.0]);
-    assert_eq!(d.app.note().unwrap().items[0].question, Some(0));
+    assert_eq!(d.app.note().unwrap().items()[0].question, Some(0));
     // A second frame may not cover the first.
     d.drag(Kind::Pen, [350.0, 250.0], [900.0, 450.0]);
     assert_eq!(d.app.note().unwrap().questions.len(), 1);
@@ -2964,7 +2964,7 @@ fn boxing_around_a_checked_question_keeps_its_marks_on_its_ink() {
     let stroke_item = {
         let n = d.app.note().unwrap();
         assert_eq!(n.lines(0)[1].state, State::Right);
-        n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke")
+        n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke")
     };
 
     // Boxing the printed questions reorders the boxes; the checked
@@ -2972,7 +2972,7 @@ fn boxing_around_a_checked_question_keeps_its_marks_on_its_ink() {
     d.app.tap(Hit::FindQuestions);
     d.wait(2.0);
     let n = d.app.note().unwrap();
-    let moved = n.items[stroke_item].question.expect("the stroke stays boxed");
+    let moved = n.items()[stroke_item].question.expect("the stroke stays boxed");
     assert_eq!(n.lines(moved)[1].state, State::Right, "marks follow the ink");
     assert!(n.line_states.contains_key(&moved), "verdicts survive the reorder");
     assert!(d.app.take_reader_batch().is_none(), "unchanged ink is not reread");
@@ -3000,7 +3000,7 @@ fn a_batch_out_over_a_boxing_reorder_still_lands_on_its_ink() {
     let batch = d.app.take_reader_batch().expect("the boxed question is read");
     let stroke_item = {
         let n = d.app.note().unwrap();
-        n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke")
+        n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke")
     };
 
     // Boxing the printed questions renumbers the manual box while its
@@ -3009,7 +3009,7 @@ fn a_batch_out_over_a_boxing_reorder_still_lands_on_its_ink() {
     d.app.tap(Hit::FindQuestions);
     assert!(d.app.finish_reader_batch(batch.id, vec![strong_read("2x=8"), strong_read("x=4")]), "the reply lands on its ink");
     let n = d.app.note().unwrap();
-    let moved = n.items[stroke_item].question.expect("the stroke stays boxed");
+    let moved = n.items()[stroke_item].question.expect("the stroke stays boxed");
     assert_eq!(n.lines(moved)[1].state, State::Right);
     d.wait(3.0);
     assert_eq!(d.app.wake(), None);
@@ -3052,7 +3052,7 @@ fn tapping_a_wrong_line_opens_its_hint_and_ignore_clears_it() {
     // Writing under the open hint lands where it will be once the hint closes.
     d.drag(Kind::Pen, [720.0, 480.0], [760.0, 480.0]);
     let y = d.page(720.0, 480.0)[1];
-    let s = d.app.note().unwrap().items.last().unwrap();
+    let s = d.app.note().unwrap().items().last().unwrap();
     assert!((s.bounds.y - (y - HINT)).abs() < 1.0, "{:?}", s.bounds);
     d.app.undo();
     d.app.tap(Hit::Ignore);
@@ -3069,12 +3069,12 @@ fn a_typed_wrong_line_opens_a_proven_hint_and_a_correction_closes_it() {
     d.wait(1.0);
     let (k, x, y) = {
         let n = d.app.note().unwrap();
-        let k = (0..n.items.len()).find(|&i| n.items[i].alive && matches!(n.items[i].body, Body::Words { .. })).unwrap();
-        let Body::Words { text, size, look, ticks, .. } = &n.items[k].body else { unreachable!() };
-        let runs = smartnotes::words::runs(&d.app.scene.text, text, *size, look, *ticks, n.items[k].bounds.w, false);
+        let k = (0..n.items().len()).find(|&i| n.items()[i].alive && matches!(n.items()[i].body, Body::Words { .. })).unwrap();
+        let Body::Words { text, size, look, ticks, .. } = &n.items()[k].body else { unreachable!() };
+        let runs = smartnotes::words::runs(&d.app.scene.text, text, *size, look, *ticks, n.items()[k].bounds.w, false);
         let r = runs.iter().find(|r| r.para == 2).unwrap();
         let line = runs.iter().position(|r| r.para == 2).unwrap();
-        let b = n.items[k].bounds;
+        let b = n.items()[k].bounds;
         (k, b.x + r.x + r.w + size * 0.55, b.y + line as f32 * size * smartnotes::words::LEAD + size * 0.55)
     };
     let c = d.app.scene.camera;
@@ -3105,7 +3105,7 @@ fn a_typed_domain_only_identity_is_yellow_with_its_tip() {
     d.wait(1.0);
     let k = {
         let n = d.app.note().unwrap();
-        (0..n.items.len()).find(|&i| n.items[i].alive && matches!(n.items[i].body, Body::Words { .. })).unwrap()
+        (0..n.items().len()).find(|&i| n.items()[i].alive && matches!(n.items()[i].body, Body::Words { .. })).unwrap()
     };
     // Visible state: the line is yellow, and a settled app draws nothing.
     assert!(matches!(d.app.paragraph_state(k, 0), Some(LineState::TrigDomainOnly { .. })));
@@ -3135,7 +3135,7 @@ fn a_typed_hint_can_be_ignored_back_to_grey() {
     assert_eq!(d.app.shown_hint(), None);
     // The work is still there, unchanged.
     let n = d.app.note().unwrap();
-    let Body::Words { text, .. } = &n.items[0].body else { panic!("the typed box is gone") };
+    let Body::Words { text, .. } = &n.items()[0].body else { panic!("the typed box is gone") };
     assert_eq!(text, "2x+6=14\n2x=8\nx=5");
 }
 
@@ -3256,7 +3256,7 @@ fn typed_evidence_follows_a_lassoed_box() {
     d.press(Hit::Word(0, 0));
     let [old_x, old_y] = d.find(Hit::Ignore);
 
-    let bounds = d.app.scene.camera.to_screen(d.app.note().unwrap().items[0].bounds);
+    let bounds = d.app.scene.camera.to_screen(d.app.note().unwrap().items()[0].bounds);
     let (x, y) = (bounds.x + bounds.w / 2.0, bounds.y + bounds.h / 2.0);
     d.app.tool = Tool::Lasso;
     d.path(Kind::Pen, &[[x - 50.0, y - 40.0], [x + 50.0, y - 40.0],
@@ -3370,12 +3370,12 @@ fn tapping_a_marked_paragraph_opens_its_hint_and_editing_still_works() {
     d.wait(1.0);
     let (size, line, b) = {
         let n = d.app.note().unwrap();
-        let Body::Words { text, size, look, ticks, .. } = &n.items[0].body else { unreachable!() };
-        let line = smartnotes::words::runs(&d.app.scene.text, text, *size, look, *ticks, n.items[0].bounds.w, false)
+        let Body::Words { text, size, look, ticks, .. } = &n.items()[0].body else { unreachable!() };
+        let line = smartnotes::words::runs(&d.app.scene.text, text, *size, look, *ticks, n.items()[0].bounds.w, false)
             .iter()
             .position(|r| r.para == 2)
             .unwrap();
-        (*size, line, n.items[0].bounds)
+        (*size, line, n.items()[0].bounds)
     };
     d.app.tool = Tool::Words;
     d.wait(0.2);
@@ -3404,10 +3404,10 @@ fn tapping_a_wrong_middle_line_edits_that_line_not_the_end() {
     d.wait(1.0);
     let (size, line, b, run) = {
         let n = d.app.note().unwrap();
-        let Body::Words { text, size, look, ticks, .. } = &n.items[0].body else { unreachable!() };
-        let runs = smartnotes::words::runs(&d.app.scene.text, text, *size, look, *ticks, n.items[0].bounds.w, false);
+        let Body::Words { text, size, look, ticks, .. } = &n.items()[0].body else { unreachable!() };
+        let runs = smartnotes::words::runs(&d.app.scene.text, text, *size, look, *ticks, n.items()[0].bounds.w, false);
         let line = runs.iter().position(|r| r.para == 2).unwrap();
-        (*size, line, n.items[0].bounds, (runs[line].x, runs[line].w))
+        (*size, line, n.items()[0].bounds, (runs[line].x, runs[line].w))
     };
     d.app.tool = Tool::Words;
     d.wait(0.2);
@@ -3426,7 +3426,7 @@ fn tapping_a_wrong_middle_line_edits_that_line_not_the_end() {
     d.app.key('\u{8}');
     d.app.key('4');
     d.wait(0.5);
-    let Body::Words { text, .. } = &d.app.note().unwrap().items[0].body else { unreachable!() };
+    let Body::Words { text, .. } = &d.app.note().unwrap().items()[0].body else { unreachable!() };
     assert_eq!(text, "2x+6=14\n2x=8\nx=4\nx^2=2");
     assert_eq!(d.app.paragraph_state(0, 2), Some(LineState::Proven));
 }
@@ -3880,8 +3880,8 @@ fn a_worksheet_stroke_grows_its_card_or_stays_unassigned() {
     d.path(Kind::Pen, &[a, b, c]);
     let (grown_item, grown) = {
         let n = d.app.note().unwrap();
-        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
-        let s = &n.items[item];
+        let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
+        let s = &n.items()[item];
         assert_eq!(s.question, Some(0), "the stroke keeps the question it starts in");
         let [mx, my] = s.middle();
         assert!(!tight.has(mx, my), "its old midpoint is outside the tight card");
@@ -3909,12 +3909,12 @@ fn a_worksheet_stroke_grows_its_card_or_stays_unassigned() {
     };
     // Undo and redo of the growth restore the exact frames.
     d.app.undo();
-    assert!(!d.app.note().unwrap().items[grown_item].alive);
+    assert!(!d.app.note().unwrap().items()[grown_item].alive);
     assert_eq!(d.app.note().unwrap().questions[0].frame, tight);
     d.app.redo();
-    assert!(d.app.note().unwrap().items[grown_item].alive);
+    assert!(d.app.note().unwrap().items()[grown_item].alive);
     assert_eq!(d.app.note().unwrap().questions[0].frame, grown);
-    assert_eq!(d.app.note().unwrap().items[grown_item].question, Some(0));
+    assert_eq!(d.app.note().unwrap().items()[grown_item].question, Some(0));
     // Starts in the same card but crosses into the close neighbour: no room, so
     // the ink stays on the page unassigned and nothing else moves.
     let before: Vec<_> = d.app.note().unwrap().questions.iter().map(|q| q.frame).collect();
@@ -3923,10 +3923,10 @@ fn a_worksheet_stroke_grows_its_card_or_stays_unassigned() {
     d.drag(Kind::Pen, a, b);
     let stuck = {
         let n = d.app.note().unwrap();
-        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
+        let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
         assert_ne!(item, grown_item);
-        assert_eq!(n.items[item].question, None, "the stroke is left unassigned");
-        assert!(n.items[item].alive, "the stroke is still visible");
+        assert_eq!(n.items()[item].question, None, "the stroke is left unassigned");
+        assert!(n.items()[item].alive, "the stroke is still visible");
         assert_eq!(n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), before, "no frame grows or moves");
         assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), backs, "the print is untouched");
         item
@@ -3934,8 +3934,8 @@ fn a_worksheet_stroke_grows_its_card_or_stays_unassigned() {
     // Re-adopting must not hand the unassigned stroke to a neighbour.
     d.app.notes[i].adopt();
     let n = d.app.note().unwrap();
-    assert_eq!(n.items[stuck].question, None);
-    assert_eq!(n.items[grown_item].question, Some(0));
+    assert_eq!(n.items()[stuck].question, None);
+    assert_eq!(n.items()[grown_item].question, Some(0));
     // Paste and shapes go through place, which must agree: a long stroke
     // whose middle lands in the lower card stays unassigned there too,
     // and placing it grows nothing.
@@ -3946,14 +3946,14 @@ fn a_worksheet_stroke_grows_its_card_or_stays_unassigned() {
         Nib::Ball,
         smartnotes::theme::INK,
     ));
-    assert_eq!(d.app.notes[i].items[pasted].question, None, "place leaves the long stroke unassigned");
+    assert_eq!(d.app.notes[i].items()[pasted].question, None, "place leaves the long stroke unassigned");
     assert_eq!(
         d.app.notes[i].questions.iter().map(|q| q.frame).collect::<Vec<_>>(),
         frames_before,
         "place grows no frame"
     );
     d.app.notes[i].adopt();
-    assert_eq!(d.app.notes[i].items[pasted].question, None, "adopt agrees with place");
+    assert_eq!(d.app.notes[i].items()[pasted].question, None, "adopt agrees with place");
     assert_eq!(
         d.app.notes[i].questions.iter().map(|q| q.frame).collect::<Vec<_>>(),
         frames_before,
@@ -3989,8 +3989,8 @@ fn ink_past_the_bottom_of_a_worksheet_gets_a_blank_page() {
     d.drag(Kind::Pen, a, b);
     let (bounds, frames) = {
         let n = d.app.note().unwrap();
-        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
-        let s = &n.items[item];
+        let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
+        let s = &n.items()[item];
         assert!(s.alive, "the ink stays on the page");
         assert_eq!(s.question, None, "ink that cannot fit its card is unassigned");
         assert!(s.middle()[1] < page_rect(1).y, "its middle never leaves page one");
@@ -4006,9 +4006,9 @@ fn ink_past_the_bottom_of_a_worksheet_gets_a_blank_page() {
     let n = app.notes.iter().find(|n| n.name == "Overflow worksheet").expect("the saved worksheet");
     assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![Some(BUILT_IN), None]);
     assert_eq!(n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), frames);
-    let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the saved stroke");
-    assert_eq!(n.items[item].bounds, bounds);
-    assert_eq!(n.items[item].question, None);
+    let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the saved stroke");
+    assert_eq!(n.items()[item].bounds, bounds);
+    assert_eq!(n.items()[item].question, None);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -4049,8 +4049,8 @@ fn the_dense_worksheet_cards_import_grow_and_reopen() {
     d.drag(Kind::Pen, a, b);
     let (item, grown) = {
         let n = d.app.note().unwrap();
-        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
-        assert_eq!(n.items[item].question, Some(first), "the stroke belongs to the card it starts in");
+        let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
+        assert_eq!(n.items()[item].question, Some(first), "the stroke belongs to the card it starts in");
         let f = n.questions[first].frame;
         assert!(f.bottom() > f0.bottom(), "the card grows");
         assert_eq!(
@@ -4068,10 +4068,10 @@ fn the_dense_worksheet_cards_import_grow_and_reopen() {
     assert_eq!(d.app.note().unwrap().questions[first].frame, f0);
     d.app.redo();
     assert_eq!(d.app.note().unwrap().questions[first].frame, grown);
-    assert_eq!(d.app.note().unwrap().items[item].question, Some(first));
+    assert_eq!(d.app.note().unwrap().items()[item].question, Some(first));
     let (id, bounds, frames, backs) = {
         let n = d.app.note().unwrap();
-        (n.id, n.items[item].bounds, n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), n.pages.iter().map(|p| p.back).collect::<Vec<_>>())
+        (n.id, n.items()[item].bounds, n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), n.pages.iter().map(|p| p.back).collect::<Vec<_>>())
     };
     d.app.save();
     let app = App::load(1200.0, 750.0, 2.0, &dir);
@@ -4082,9 +4082,9 @@ fn the_dense_worksheet_cards_import_grow_and_reopen() {
     assert_eq!(backs.len(), 2, "the laid-out page count is exact: {backs:?}");
     assert!(backs.iter().all(|b| b.is_some() && *b != Some(1000)), "the sheet was laid out into bands: {backs:?}");
     assert_eq!(n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), frames);
-    let saved = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the saved stroke");
-    assert_eq!(n.items[saved].question, Some(first), "the assignment survives reopening");
-    assert_eq!(n.items[saved].bounds, bounds);
+    let saved = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the saved stroke");
+    assert_eq!(n.items()[saved].question, Some(first), "the assignment survives reopening");
+    assert_eq!(n.items()[saved].bounds, bounds);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -4264,11 +4264,11 @@ fn add_room_opens_space_below_one_question_and_one_undo_takes_it_back() {
     d.drag(Kind::Pen, a, b);
     let (frames, ink_bounds, pages) = {
         let n = d.app.note().unwrap();
-        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
-        assert_eq!(n.items[item].question, Some(q2));
-        (n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), n.items[item].bounds, n.pages.iter().map(|p| p.back).collect::<Vec<_>>())
+        let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
+        assert_eq!(n.items()[item].question, Some(q2));
+        (n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), n.items()[item].bounds, n.pages.iter().map(|p| p.back).collect::<Vec<_>>())
     };
-    let ink_item = d.app.note().unwrap().items.iter().rposition(|s| s.alive && s.is_writing()).unwrap();
+    let ink_item = d.app.note().unwrap().items().iter().rposition(|s| s.alive && s.is_writing()).unwrap();
     d.app.tap(Hit::Question(q1));
     d.wait(3.0);
     d.press(Hit::QuestionRoom(q1));
@@ -4283,7 +4283,7 @@ fn add_room_opens_space_below_one_question_and_one_undo_takes_it_back() {
             assert_eq!(n.questions[q].frame.h, frames[q].h);
         }
         assert!(n.questions[3].frame.h <= frames[3].h, "the last box, which ran to the foot of the page, is clamped at the edge instead of leaving its print");
-        assert!((n.items[ink_item].bounds.y - ink_bounds.y - smartnotes::room::ROOM_STEP).abs() < 1.0, "the ink below moves with its print");
+        assert!((n.items()[ink_item].bounds.y - ink_bounds.y - smartnotes::room::ROOM_STEP).abs() < 1.0, "the ink below moves with its print");
         // Nothing below the cut needs a new page: every print row stays
         // on this page (the last box is clamped, its print well above
         // the split line), so no blank page is appended.
@@ -4302,7 +4302,7 @@ fn add_room_opens_space_below_one_question_and_one_undo_takes_it_back() {
     {
         let n = d.app.note().unwrap();
         assert_eq!(n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), frames, "one undo restores the boxes exactly");
-        assert_eq!(n.items[ink_item].bounds, ink_bounds);
+        assert_eq!(n.items()[ink_item].bounds, ink_bounds);
         assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), pages);
     }
     d.app.redo();
@@ -4370,7 +4370,7 @@ fn a_stroke_on_the_grip_that_does_not_drag_down_says_so() {
         d.drag(Kind::Pen, a, b);
         let n = d.app.note().unwrap();
         assert_eq!(n.questions[q1].frame, f1, "the box keeps its size");
-        assert_eq!(n.items.iter().filter(|s| s.alive && s.is_writing()).count(), 0);
+        assert_eq!(n.items().iter().filter(|s| s.alive && s.is_writing()).count(), 0);
         assert_eq!(d.app.shown_toast(), Some("Drag the grip down to make room."));
         d.wait(3.0);
     }
@@ -4414,7 +4414,7 @@ fn dragging_the_grow_handle_opens_room() {
         let grown = n.questions[q1].frame;
         assert!((grown.h - f1.h - 150.0).abs() < 3.0, "the box grows by the drag: {} -> {}", f1.h, grown.h);
         assert!((n.questions[q2].frame.y - f2y - 150.0).abs() < 3.0, "what is below moves down with it");
-        assert_eq!(n.items.iter().filter(|s| s.alive && s.is_writing()).count(), 0, "no ink was drawn");
+        assert_eq!(n.items().iter().filter(|s| s.alive && s.is_writing()).count(), 0, "no ink was drawn");
     }
     d.app.undo();
     assert_eq!(d.app.note().unwrap().questions[q1].frame, f1, "one undo restores it exactly");
@@ -4428,8 +4428,8 @@ fn dragging_the_grow_handle_opens_room() {
     d.drag(Kind::Pen, a, b);
     {
         let n = d.app.note().unwrap();
-        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the upward stroke is ink");
-        assert_eq!(n.items[item].question, Some(q1), "ink drawn up from the edge belongs to the box");
+        let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the upward stroke is ink");
+        assert_eq!(n.items()[item].question, Some(q1), "ink drawn up from the edge belongs to the box");
         assert_eq!(n.questions[q2].frame.y, f2y, "no room opened below");
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -4469,7 +4469,7 @@ fn spreading_fingers_astride_a_worksheet_edge_opens_room_under_it() {
     d.app.frame(d.t);
     let frames = |d: &Desk| d.app.note().unwrap().questions.iter().map(|q| (q.frame.x, q.frame.y, q.frame.w, q.frame.h)).collect::<Vec<_>>();
     let before = frames(&d);
-    let ink_before = d.app.note().unwrap().items[0].bounds;
+    let ink_before = d.app.note().unwrap().items()[0].bounds;
     assert!(ink_before.w > 0.0 && ink_before.h > 0.0, "the pen wrote");
     let kept = format!("{:?}", d.app.note().unwrap().keep());
     let pages_before: Vec<Option<u64>> = d.app.note().unwrap().pages.iter().map(|p| p.back).collect();
@@ -4501,7 +4501,7 @@ fn spreading_fingers_astride_a_worksheet_edge_opens_room_under_it() {
     assert!((g1.y - f1.y).abs() < 0.01 && (g1.x - f1.x).abs() < 0.01 && (g1.w - f1.w).abs() < 0.01, "above the cut stays put");
     assert!((g1.h - f1.h - extra).abs() < 2.0, "the first box opened by the spread: {} vs {}", g1.h - f1.h, extra);
     assert!((g2.y - f2.y - extra).abs() < 2.0 && (g2.x - f2.x).abs() < 0.01 && (g2.h - f2.h).abs() < 0.01, "below the cut moves by the spread");
-    let ink = d.app.note().unwrap().items[0].bounds;
+    let ink = d.app.note().unwrap().items()[0].bounds;
     assert!((ink.y - ink_before.y - extra).abs() < 2.0 && (ink.x - ink_before.x).abs() < 0.01, "ink below the cut rides down");
     let pages_after: Vec<Option<u64>> = d.app.note().unwrap().pages.iter().map(|p| p.back).collect();
     assert_ne!(pages_after[0], Some(1000), "the printed page was split at the cut");
@@ -4743,9 +4743,9 @@ fn the_pen_writes_before_and_through_a_pinch() {
     d.send(9, Kind::Pen, Phase::Move, p1[0], p1[1]);
     d.send(9, Kind::Pen, Phase::Up, p1[0], p1[1]);
     d.app.frame(d.t);
-    assert_eq!(d.app.note().unwrap().items.len(), 1);
-    assert_eq!(d.app.note().unwrap().items[0].question, Some(alive[0]), "the ink belongs to the first question");
-    let ink = d.app.note().unwrap().items[0].bounds;
+    assert_eq!(d.app.note().unwrap().items().len(), 1);
+    assert_eq!(d.app.note().unwrap().items()[0].question, Some(alive[0]), "the ink belongs to the first question");
+    let ink = d.app.note().unwrap().items()[0].bounds;
     // Fingers are palms while the pen is fresh: let that moment pass.
     d.wait(0.8);
     // Opening room under that question carries the box, not the ink above the cut.
@@ -4754,8 +4754,8 @@ fn the_pen_writes_before_and_through_a_pinch() {
     pinch(&mut d, a, [a[0], a[1] - 30.0], b, [b[0], b[1] + 130.0], 10, 0.0);
     let after = frame_tuples(&d);
     assert!(after[0].3 > f1.3 + 100.0, "the spread opened room under the inked question");
-    assert_eq!(d.app.note().unwrap().items[0].bounds, ink, "ink above the cut did not move");
-    assert_eq!(d.app.note().unwrap().items[0].question, Some(alive[0]));
+    assert_eq!(d.app.note().unwrap().items()[0].bounds, ink, "ink above the cut did not move");
+    assert_eq!(d.app.note().unwrap().items()[0].question, Some(alive[0]));
     // A pen stroke begun while fingers are spreading takes over: the ink
     // lands, nothing opens, and no zoom happens.
     let z0 = d.app.scene.camera.zoom;
@@ -4772,7 +4772,7 @@ fn the_pen_writes_before_and_through_a_pinch() {
     d.send(1, Kind::Finger, Phase::Up, a[0], a[1] - 30.0);
     d.send(2, Kind::Finger, Phase::Up, b[0], b[1] + 30.0);
     d.app.frame(d.t);
-    assert_eq!(d.app.note().unwrap().items.len(), 2, "the pen wrote through the pinch");
+    assert_eq!(d.app.note().unwrap().items().len(), 2, "the pen wrote through the pinch");
     assert_eq!(frame_tuples(&d), after, "the interrupted spread opened nothing");
     assert_eq!(d.app.scene.camera.zoom, z0, "and did not zoom");
     d.wait(3.0);
@@ -4879,7 +4879,7 @@ fn pinching_an_open_graph_still_moves_the_graph() {
     pinch(&mut d, a, [mid[0] - 95.0, mid[1]], b2, [mid[0] + 95.0, mid[1]], 5, 0.0);
     assert!(d.plots()[0].0.half < was.half, "the graph zoomed in under the fingers");
     assert_eq!(d.app.scene.camera.zoom, z0, "the page did not zoom");
-    assert_eq!(d.app.note().unwrap().items.len(), 2, "words and graph, nothing opened");
+    assert_eq!(d.app.note().unwrap().items().len(), 2, "words and graph, nothing opened");
 }
 
 #[test]
@@ -4888,7 +4888,7 @@ fn a_spread_on_a_blank_page_still_zooms() {
     let z0 = d.app.scene.camera.zoom;
     pinch(&mut d, [400.0, 300.0], [400.0, 240.0], [400.0, 380.0], [400.0, 440.0], 6, 0.0);
     assert!(d.app.scene.camera.zoom > z0 * 1.3, "a blank-page spread zooms");
-    assert_eq!(d.app.note().unwrap().items.len(), 0, "and wrote nothing");
+    assert_eq!(d.app.note().unwrap().items().len(), 0, "and wrote nothing");
     d.wait(1.0);
     assert!(d.app.wake().is_none(), "settled idle");
 }
@@ -5295,8 +5295,8 @@ fn writing_below_a_box_grows_it_into_the_blank() {
     d.drag(Kind::Pen, a, b);
     {
         let n = d.app.note().unwrap();
-        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
-        assert_eq!(n.items[item].question, Some(q1), "ink below the box belongs to it");
+        let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
+        assert_eq!(n.items()[item].question, Some(q1), "ink below the box belongs to it");
         let grown = n.questions[q1].frame;
         assert!(grown.bottom() >= start_y + 40.0, "the box now covers the ink");
         assert!(grown.bottom() <= f2.y - 8.0, "and stays clear of the next question");
@@ -5309,8 +5309,8 @@ fn writing_below_a_box_grows_it_into_the_blank() {
     d.drag(Kind::Pen, a, b);
     {
         let n = d.app.note().unwrap();
-        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
-        assert_eq!(n.items[item].question, None, "ink that reaches the next print fits no box");
+        let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
+        assert_eq!(n.items()[item].question, None, "ink that reaches the next print fits no box");
         assert_eq!(n.questions[q1].frame, f1, "the box does not grow over print");
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -5359,8 +5359,8 @@ fn pen_strokes_on_a_box_edge_are_always_ink() {
     let frame = |d: &Desk| d.app.note().unwrap().questions[q1].frame;
     let last_ink = |d: &Desk| {
         let n = d.app.note().unwrap();
-        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke is ink");
-        (item, n.items[item].question, n.items[item].bounds, n.items[item].points().len())
+        let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke is ink");
+        (item, n.items()[item].question, n.items()[item].bounds, n.items()[item].points().len())
     };
     // (a) A horizontal stroke just inside the box's bottom edge: ink in
     // the question, with its points, and nothing below moves.
@@ -5409,8 +5409,8 @@ fn pen_strokes_on_a_box_edge_are_always_ink() {
         let on: Vec<[f32; 2]> = pts.iter().map(|&(x, y)| screen(d, x, y)).collect();
         d.path(Kind::Pen, &on);
         let n = d.app.note().unwrap();
-        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the glyph is ink");
-        (n.items[item].question, n.items[item].bounds, n.items[item].points().len())
+        let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the glyph is ink");
+        (n.items()[item].question, n.items()[item].bounds, n.items()[item].points().len())
     };
     // A tall "1" starting just inside the edge, 80 units down.
     let (mut d, dir) = fresh("worksheet-glyph-one");
@@ -5515,11 +5515,11 @@ fn add_room_refuses_when_a_lower_questions_print_would_be_torn() {
     d.drag(Kind::Pen, a, b);
     let (frames, ink_bounds, backs) = {
         let n = d.app.note().unwrap();
-        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
-        assert_eq!(n.items[item].question, Some(q2));
+        let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
+        assert_eq!(n.items()[item].question, Some(q2));
         (
             n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(),
-            n.items[item].bounds,
+            n.items()[item].bounds,
             n.pages.iter().map(|p| p.back).collect::<Vec<_>>(),
         )
     };
@@ -5530,8 +5530,8 @@ fn add_room_refuses_when_a_lower_questions_print_would_be_torn() {
     assert_eq!(n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), frames, "a refused press changes no box");
     assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), backs, "and no page picture");
     assert_eq!(n.pages.len(), 1);
-    let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
-    assert_eq!(n.items[item].bounds, ink_bounds, "and no ink moves");
+    let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
+    assert_eq!(n.items()[item].bounds, ink_bounds, "and no ink moves");
     let f2 = n.questions[q2].frame;
     assert!(
         f2.x <= ink_bounds.x && ink_bounds.right() <= f2.right() && f2.y <= ink_bounds.y && ink_bounds.bottom() <= f2.bottom(),
@@ -5564,11 +5564,11 @@ fn add_room_flows_a_whole_question_below_the_split_onto_the_next_page() {
     d.drag(Kind::Pen, a, b);
     let (frames, ink_bounds) = {
         let n = d.app.note().unwrap();
-        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
-        assert_eq!(n.items[item].question, Some(q2));
-        (n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), n.items[item].bounds)
+        let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
+        assert_eq!(n.items()[item].question, Some(q2));
+        (n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), n.items()[item].bounds)
     };
-    let (f1, ink_item) = (frames[q1], d.app.note().unwrap().items.iter().rposition(|s| s.alive && s.is_writing()).unwrap());
+    let (f1, ink_item) = (frames[q1], d.app.note().unwrap().items().iter().rposition(|s| s.alive && s.is_writing()).unwrap());
     let backs_before: Vec<_> = d.app.note().unwrap().pages.iter().map(|p| p.back).collect();
     // Drag the first box's grip down 600: the split line lands at 900,
     // wholly above the second question (box top near 990), so it flows.
@@ -5593,8 +5593,8 @@ fn add_room_flows_a_whole_question_below_the_split_onto_the_next_page() {
         assert!((rel_top - (f2.y - 900.0)).abs() < 3.0, "the box lands by the split offset: rel {rel_top} from {}", f2.y);
         assert_eq!(flowed.h, f2.h, "and keeps its height");
         assert_eq!(flowed.x, f2.x);
-        let ink = n.items[ink_item].bounds;
-        assert_eq!(n.items[ink_item].question, Some(q2), "the ink stays with its question");
+        let ink = n.items()[ink_item].bounds;
+        assert_eq!(n.items()[ink_item].question, Some(q2), "the ink stays with its question");
         assert!((ink.y - flowed.y - (ink_bounds.y - f2.y)).abs() < 3.0, "the ink keeps its offset inside the box: {ink:?}");
         assert!(
             flowed.x <= ink.x && ink.right() <= flowed.right() && flowed.y <= ink.y && ink.bottom() <= flowed.bottom(),
@@ -5621,7 +5621,7 @@ fn add_room_flows_a_whole_question_below_the_split_onto_the_next_page() {
         let n = d.app.note().unwrap();
         assert_eq!(n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), frames, "one undo restores every box exactly");
         assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), backs_before, "and the pages as they were");
-        assert_eq!(n.items[ink_item].bounds, ink_bounds, "and the ink");
+        assert_eq!(n.items()[ink_item].bounds, ink_bounds, "and the ink");
     }
     d.app.redo();
     assert_eq!(d.app.note().unwrap().pages.iter().map(|p| p.back).collect::<Vec<_>>(), after_backs, "redo flows it again");
@@ -5932,13 +5932,13 @@ fn add_room_survives_save_and_reopen() {
     d.press(Hit::QuestionRoom(q1));
     let (id, backs, frames, ink) = {
         let n = d.app.note().unwrap();
-        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
-        assert_eq!(n.items[item].question, Some(q2));
+        let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
+        assert_eq!(n.items()[item].question, Some(q2));
         (
             n.id,
             n.pages.iter().map(|p| p.back).collect::<Vec<_>>(),
             n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(),
-            (n.items[item].bounds, n.items[item].question),
+            (n.items()[item].bounds, n.items()[item].question),
         )
     };
     d.app.save();
@@ -5947,8 +5947,8 @@ fn add_room_survives_save_and_reopen() {
     let n = app.notes.iter().find(|n| n.id == id).expect("the saved worksheet");
     assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), backs, "the page pictures reopen exactly");
     assert_eq!(n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), frames, "and so do the boxes");
-    let saved = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the saved stroke");
-    assert_eq!((n.items[saved].bounds, n.items[saved].question), ink, "ink and its question survive too");
+    let saved = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the saved stroke");
+    assert_eq!((n.items()[saved].bounds, n.items()[saved].question), ink, "ink and its question survive too");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -6403,7 +6403,7 @@ fn an_equation_becomes_a_graph_clear_of_your_work() {
     // Ordinary words aren't offered one.
     d.type_at(300.0, 600.0, "hello");
     d.wait(0.5);
-    let k = d.app.note().unwrap().items.len() - 1;
+    let k = d.app.note().unwrap().items().len() - 1;
     assert!(d.app.place(Hit::GraphIt(k)).is_none());
 }
 
@@ -6463,7 +6463,7 @@ fn changing_the_equation_changes_the_graph() {
     assert!(!d.app.is_typing());
     assert_eq!(d.words(), ["y = x + 1"]);
     assert_eq!(d.plots()[0].0.text, "y = x + 1");
-    let at = d.app.note().unwrap().items.iter().find(|i| matches!(i.body, Body::Words { .. })).unwrap().bounds;
+    let at = d.app.note().unwrap().items().iter().find(|i| matches!(i.body, Body::Words { .. })).unwrap().bounds;
     let p = d.app.scene.camera.to_screen(at);
     d.app.tap(Hit::Tool(Tool::Words));
     // The first tap puts the graph down, and opens the words.
@@ -6499,7 +6499,7 @@ fn an_equation_dropped_on_a_sketch_checks_it() {
         assert_eq!(d.app.checks(), [(State::Wrong, "This part is off".into())], "{kind:?}");
         d.wait(6.0);
         assert_eq!(d.app.wake(), None);
-        let k = d.app.note().unwrap().items.len() - 1;
+        let k = d.app.note().unwrap().items().len() - 1;
         d.press(Hit::Unlink(k));
         assert_eq!((d.links(), d.app.checks().len()), (0, 0));
         d.app.undo();
@@ -6515,10 +6515,10 @@ fn a_good_sketch_matches_and_a_bare_one_is_never_wrong() {
     d.wait(1.5);
     d.type_at(800.0, 250.0, "y = x^2 - 2");
     d.wait(0.3);
-    let k = d.app.note().unwrap().items.iter().position(|i| matches!(i.body, Body::Words { .. })).unwrap();
+    let k = d.app.note().unwrap().items().iter().position(|i| matches!(i.body, Body::Words { .. })).unwrap();
     d.press(Hit::CheckIt(k));
     assert_eq!(d.app.checks(), [(State::Right, "Matches".into())]);
-    let link = d.app.note().unwrap().items.len() - 1;
+    let link = d.app.note().unwrap().items().len() - 1;
     // Another scale is another question.
     d.press(Hit::Worth(link));
     assert_eq!(d.app.checks()[0].0, State::Unread);
@@ -6544,17 +6544,17 @@ fn graphs_are_kept_and_go_in_the_pdf() {
     d.wait(1.5);
     d.type_at(800.0, 250.0, "y = sin(x)");
     d.wait(0.3);
-    let k = d.app.note().unwrap().items.iter().position(|i| matches!(i.body, Body::Words { .. })).unwrap();
+    let k = d.app.note().unwrap().items().iter().position(|i| matches!(i.body, Body::Words { .. })).unwrap();
     d.press(Hit::CheckIt(k));
     d.app.tap(Hit::GraphIt(k));
     d.wait(2.0);
     d.app.tap(Hit::Export);
     let Some(Ask::Export(path, _)) = d.app.asks.iter().find(|a| matches!(a, Ask::Export(..))).cloned() else { panic!("nothing to save") };
     assert!(std::fs::read(path).unwrap().starts_with(b"%PDF-"));
-    let (id, items) = (d.app.note().unwrap().id, d.app.note().unwrap().items.clone());
+    let (id, items) = (d.app.note().unwrap().id, d.app.note().unwrap().items().to_vec());
     assert!(items.iter().any(|i| matches!(i.body, Body::Graph(_))) && items.iter().any(|i| matches!(i.body, Body::Link { .. })));
     drop(d);
-    assert_eq!(start().notes.iter().find(|n| n.id == id).unwrap().items, items);
+    assert_eq!(start().notes.iter().find(|n| n.id == id).unwrap().items(), items);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -8198,8 +8198,8 @@ fn a_batch_out_over_a_worksheet_move_is_dropped_and_the_new_ink_is_read() {
     assert_eq!(batch.lines.len(), 3);
     let (frame_y, ink_item, ink_y) = {
         let n = d.app.note().unwrap();
-        let item = n.items.iter().position(|s| s.question == Some(1)).expect("second question ink");
-        (n.questions[1].frame.y, item, n.items[item].bounds.y)
+        let item = n.items().iter().position(|s| s.question == Some(1)).expect("second question ink");
+        (n.questions[1].frame.y, item, n.items()[item].bounds.y)
     };
 
     // Opening room under the first question moves the second box and its
@@ -8214,10 +8214,10 @@ fn a_batch_out_over_a_worksheet_move_is_dropped_and_the_new_ink_is_read() {
             "the second box moved with the room"
         );
         assert!(
-            (n.items[ink_item].bounds.y - ink_y - smartnotes::room::ROOM_STEP).abs() < 1.0,
+            (n.items()[ink_item].bounds.y - ink_y - smartnotes::room::ROOM_STEP).abs() < 1.0,
             "its ink moved with its box"
         );
-        assert_eq!(n.items[ink_item].question, Some(1), "the ink stays with its question");
+        assert_eq!(n.items()[ink_item].question, Some(1), "the ink stays with its question");
     }
     assert!(!d.app.finish_reader_batch(
         batch.id,
@@ -8262,13 +8262,13 @@ fn a_stroke_growing_its_worksheet_card_is_read_as_that_questions_ink() {
     d.wait(0.3);
     let grown_item = {
         let n = d.app.note().unwrap();
-        let item = n.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
-        assert_eq!(n.items[item].question, Some(0), "the stroke keeps the question it starts in");
+        let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
+        assert_eq!(n.items()[item].question, Some(0), "the stroke keeps the question it starts in");
         let f = n.questions[0].frame;
         assert!(f.bottom() > bottom, "the card grows for its stroke");
         assert!(
-            f.x <= n.items[item].bounds.x && f.y <= n.items[item].bounds.y
-                && n.items[item].bounds.bottom() <= f.bottom(),
+            f.x <= n.items()[item].bounds.x && f.y <= n.items()[item].bounds.y
+                && n.items()[item].bounds.bottom() <= f.bottom(),
             "the grown card contains the whole stroke"
         );
         // On a blank page the box below is pushed down, ink and all, and
@@ -8276,13 +8276,13 @@ fn a_stroke_growing_its_worksheet_card_is_read_as_that_questions_ink() {
         let pushed = n.questions[1].frame;
         assert!(pushed.y > frame1.y, "the neighbour is pushed down");
         assert!(!f.overlaps(&pushed), "the grown card covers no neighbour");
-        assert!(n.items.iter().filter(|s| s.question == Some(1)).all(|s| {
+        assert!(n.items().iter().filter(|s| s.question == Some(1)).all(|s| {
             pushed.x <= s.bounds.x && pushed.y <= s.bounds.y && s.bounds.bottom() <= pushed.bottom()
         }), "the pushed ink stays inside its box");
         assert_eq!((n.lines(0).len(), n.lines(1).len()), (3, 2));
         item
     };
-    assert_eq!(d.app.note().unwrap().items[grown_item].question, Some(0));
+    assert_eq!(d.app.note().unwrap().items()[grown_item].question, Some(0));
 
     let batch = d.app.take_reader_batch().expect("the grown card's question");
     assert_eq!(batch.lines.len(), 3);
@@ -8579,7 +8579,7 @@ fn format_typesets_read_lines_and_keeps_the_ink() {
     let n = d.app.note().unwrap();
     assert_eq!(n.line_texts[&0][0], "1/2+x^2=3");
     assert_eq!(n.line_texts[&0].len(), 3, "the shaky read ends the confident run");
-    let bodies: Vec<String> = n.items.iter().map(|i| format!("{:?}", i.body)).collect();
+    let bodies: Vec<String> = n.items().iter().map(|i| format!("{:?}", i.body)).collect();
     let states = n.line_states[&0].clone();
     let (paths_before, glyphs_before) = ink_kinds(&d);
     assert_eq!(glyphs_before, 0, "handwriting has no typeset glyphs");
@@ -8589,7 +8589,7 @@ fn format_typesets_read_lines_and_keeps_the_ink() {
     let n = d.app.note().unwrap();
     assert!(n.formatted(0));
     assert_eq!(n.line_states[&0], states, "formatting never changes a verdict");
-    assert_eq!(n.items.iter().map(|i| format!("{:?}", i.body)).collect::<Vec<_>>(), bodies, "the ink is kept");
+    assert_eq!(n.items().iter().map(|i| format!("{:?}", i.body)).collect::<Vec<_>>(), bodies, "the ink is kept");
     let (paths_after, glyphs_after) = ink_kinds(&d);
     assert!(glyphs_after > 0, "read lines show as typeset glyphs");
     assert!(paths_after < paths_before, "typeset lines leave their ink capsules behind");
@@ -8628,7 +8628,7 @@ fn the_format_choice_saves_with_the_note() {
     let (_, notes) = smartnotes::store::load(&dir).unwrap().expect("the saved note loads");
     let reopened = notes.iter().find(|x| x.id == 901).expect("the note is there");
     assert!(reopened.questions[0].formatted, "the choice is kept on disk");
-    assert_eq!(reopened.items.len(), n.items.len(), "the ink travels with it");
+    assert_eq!(reopened.items().len(), n.items().len(), "the ink travels with it");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -9662,7 +9662,7 @@ fn loading_unassigns_a_dangling_question_but_keeps_the_ink() {
     smartnotes::store::save_note(&dir, &n).unwrap();
     let (_, notes) = smartnotes::store::load(&dir).unwrap().unwrap();
     assert_eq!(notes.len(), 1);
-    let item = &notes[0].items[0];
+    let item = &notes[0].items()[0];
     assert_eq!(item.question, None, "a question that is not there becomes unassigned");
     assert_eq!(item.points().len(), 2, "the ink itself is kept");
     let _ = std::fs::remove_dir_all(&dir);
@@ -9840,7 +9840,7 @@ fn visible_ink_matches_the_view_after_random_camera_moves() {
         let view = smartnotes::draw::rect(-cam.x / cam.zoom, -cam.y / cam.zoom, d.app.w / cam.zoom, d.app.h / cam.zoom).grow(160.0);
         let note = d.app.note().unwrap();
         let expected = |marker: bool| -> Vec<usize> {
-            note.items
+            note.items()
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| s.alive && matches!(&s.body, Body::Ink { nib, .. } if (*nib == Nib::Marker) == marker) && s.bounds.overlaps(&view))
@@ -10339,7 +10339,7 @@ fn a_question_grabbed_away_and_back_while_queued_is_still_checked() {
     d.path(Kind::Pen, &loop_pts);
     d.wait(0.6);
     let before = d.app.note().unwrap().clone();
-    let q = before.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
+    let q = before.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
     let grab = screen(&d, 360.0, 490.0);
     let away = screen(&d, 360.0, 560.0);
     d.send(1, Kind::Pen, Phase::Down, grab[0], grab[1]);
@@ -10348,7 +10348,7 @@ fn a_question_grabbed_away_and_back_while_queued_is_still_checked() {
         d.send(1, Kind::Pen, Phase::Move, grab[0], grab[1] + (away[1] - grab[1]) * k);
     }
     d.app.frame(d.t);
-    assert_ne!(d.app.note().unwrap().items[q].bounds, before.items[q].bounds, "the grab moves the line");
+    assert_ne!(d.app.note().unwrap().items()[q].bounds, before.items()[q].bounds, "the grab moves the line");
     assert!(d.app.finish_reader_batch(first.id, vec![strong_read("x=4")]));
     assert!(d.app.take_reader_batch().is_none(), "moved ink is not read mid-grab");
     for i in 1..=10 {
@@ -10357,13 +10357,13 @@ fn a_question_grabbed_away_and_back_while_queued_is_still_checked() {
     }
     d.send(1, Kind::Pen, Phase::Up, grab[0], grab[1]);
     d.app.frame(d.t);
-    assert_eq!(d.app.note().unwrap().items[q].bounds, before.items[q].bounds, "the line is back where it was");
+    assert_eq!(d.app.note().unwrap().items()[q].bounds, before.items()[q].bounds, "the line is back where it was");
 
     d.wait(2.0);
     let again = d.app.take_reader_batch().expect("the question is read once it rests");
     assert!(d.app.finish_reader_batch(again.id, vec![strong_read("x=4"); again.lines.len()]));
     let n = d.app.note().unwrap();
-    let question = n.items[q].question.expect("the line stays boxed");
+    let question = n.items()[q].question.expect("the line stays boxed");
     assert!(n.line_states.contains_key(&question), "the grabbed question is checked");
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
@@ -10390,7 +10390,7 @@ fn a_reply_that_lands_mid_grab_is_dropped_and_the_question_is_read_again() {
     d.path(Kind::Pen, &loop_pts);
     d.wait(0.6);
     let before = d.app.note().unwrap().clone();
-    let q = before.items.iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
+    let q = before.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the drawn stroke");
     let (grab, away) = (screen(&d, 360.0, 490.0), screen(&d, 360.0, 560.0));
     d.send(1, Kind::Pen, Phase::Down, grab[0], grab[1]);
     d.send(1, Kind::Pen, Phase::Move, away[0], away[1]);
@@ -10399,7 +10399,7 @@ fn a_reply_that_lands_mid_grab_is_dropped_and_the_question_is_read_again() {
     d.send(1, Kind::Pen, Phase::Move, grab[0], grab[1]);
     d.send(1, Kind::Pen, Phase::Up, grab[0], grab[1]);
     d.app.frame(d.t);
-    assert_eq!(d.app.note().unwrap().items[q].bounds, before.items[q].bounds);
+    assert_eq!(d.app.note().unwrap().items()[q].bounds, before.items()[q].bounds);
     assert!(d.app.note().unwrap().line_states.is_empty(), "nothing is marked from the dropped reply");
 
     d.wait(2.0);

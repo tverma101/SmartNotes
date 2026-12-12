@@ -268,11 +268,11 @@ impl App {
 
     fn draw_selection(&mut self) {
         let (Some(s), Some(n)) = (&self.selection, self.note()) else { return };
-        let turns = s.ids.iter().all(|&i| matches!(n.items[i].body, Body::Ink { .. }));
-        let plain = s.ids.iter().all(|&i| matches!(n.items[i].body, Body::Picture(_) | Body::Link { .. }));
+        let turns = s.ids.iter().all(|&i| matches!(n.items()[i].body, Body::Ink { .. }));
+        let plain = s.ids.iter().all(|&i| matches!(n.items()[i].body, Body::Picture(_) | Body::Link { .. }));
         let equation = s.ids.first().copied().filter(|&k| s.ids.len() == 1 && self.equation(k).is_some());
         // Only handwriting has a baseline to align; a highlighter does not.
-        let writing = s.ids.iter().any(|&i| n.items[i].is_writing());
+        let writing = s.ids.iter().any(|&i| n.items()[i].is_writing());
         let b = self.camera.to_screen(s.bounds.grow(10.0));
         let (top, floor) = (self.head(), self.floor());
         let l = &mut self.scene.ui;

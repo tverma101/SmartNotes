@@ -2791,7 +2791,7 @@ impl App {
             Hit::ClearPage => {
                 let page = page_at(self.camera.to_world(0.0, self.h / 2.0)[1]);
                 let n = &mut self.notes[i];
-                let ids: Vec<usize> = (0..n.items.len()).filter(|&k| n.items[k].alive && page_at(n.items[k].middle()[1]) == page).collect();
+                let ids: Vec<usize> = (0..n.items().len()).filter(|&k| n.items()[k].alive && page_at(n.items()[k].middle()[1]) == page).collect();
                 let items = n.items_mut();
                 ids.iter().for_each(|&k| items[k].alive = false);
                 if !ids.is_empty() {
@@ -2873,8 +2873,8 @@ impl App {
                     self.word_hint = None;
                     self.hint_open.go(0.0, self.now, 0.25);
                     self.tool = Tool::Words;
-                    let b = self.notes[i].items[k].bounds;
-                    let Body::Words { text, .. } = &self.notes[i].items[k].body else { return };
+                    let b = self.notes[i].items()[k].bounds;
+                    let Body::Words { text, .. } = &self.notes[i].items()[k].body else { return };
                     let start: usize = text.split('\n').take(para).map(|p| p.chars().count() + 1).sum();
                     let end = text.split('\n').nth(para).map_or(0, |p| p.chars().count());
                     let caret = (start + end).min(text.chars().count());
@@ -3011,7 +3011,7 @@ impl App {
                 let y = if menu == Some(Menu::Paste) { self.paste_at[1] } else { self.camera.to_world(0.0, self.h / 2.0)[1] };
                 let page = page_at(y);
                 let n = &self.notes[i];
-                let ids = (0..n.items.len()).filter(|&k| n.items[k].alive && page_at(n.items[k].middle()[1]) == page).collect();
+                let ids = (0..n.items().len()).filter(|&k| n.items()[k].alive && page_at(n.items()[k].middle()[1]) == page).collect();
                 self.tool = Tool::Lasso;
                 self.select(ids);
             }
@@ -3201,7 +3201,7 @@ impl App {
 
     /// The colour a colour menu starts from.
     pub(crate) fn color_now(&self) -> Rgba {
-        let first = self.selection.as_ref().and_then(|s| s.ids.first()).and_then(|&i| self.note().map(|n| &n.items[i].body));
+        let first = self.selection.as_ref().and_then(|s| s.ids.first()).and_then(|&i| self.note().map(|n| &n.items()[i].body));
         match first {
             Some(Body::Ink { color, .. } | Body::Words { color, .. } | Body::Graph(Graph { color, .. })) => *color,
             _ => self.shelf.kit.color,
@@ -5639,7 +5639,7 @@ impl App {
     fn refresh_word_hint(&mut self) {
         let Screen::Note(i) = self.screen else { return };
         let stale = self.word_hint.as_ref().is_some_and(|h| {
-            self.notes[i].items.get(h.item).is_none_or(|item| {
+            self.notes[i].items().get(h.item).is_none_or(|item| {
                 !item.alive
                     || !matches!(&item.body, Body::Words { text, .. }
                         if words::paragraph(text, h.para) == Some(h.source.as_str())
@@ -5758,7 +5758,7 @@ impl App {
     fn open_word_hint(&mut self, k: usize, para: usize) {
         let Screen::Note(i) = self.screen else { return };
         let card = {
-            let item = &self.notes[i].items[k];
+            let item = &self.notes[i].items()[k];
             let Body::Words { text, .. } = &item.body else { return };
             let Some(card) = self.word_hint_content(text, para) else { return };
             card
@@ -6082,7 +6082,7 @@ impl App {
             return None;
         }
         let Screen::Note(i) = self.screen else { return None };
-        let Body::Words { text, .. } = &self.notes.get(i)?.items.get(k)?.body else { return None };
+        let Body::Words { text, .. } = &self.notes.get(i)?.items().get(k)?.body else { return None };
         words::checks(text).get(para).cloned().flatten()
     }
 
@@ -6090,7 +6090,7 @@ impl App {
     fn ignore_spot(&self, k: usize, para: usize) -> Option<(Id, u64)> {
         let Screen::Note(i) = self.screen else { return None };
         let n = self.notes.get(i)?;
-        let Body::Words { text, .. } = &n.items.get(k)?.body else { return None };
+        let Body::Words { text, .. } = &n.items().get(k)?.body else { return None };
         Some((n.id, words::ignore_key(text, para)?))
     }
 
@@ -6730,7 +6730,7 @@ impl App {
                 Some(Step::EraseWrong(q)) => {
                     if let Some(n) = self.note_mut() {
                         let wrong = |s: &Item| s.alive && s.question == Some(q) && s.reading.is_some_and(|r| r.wrong);
-                        let ids: Vec<usize> = (0..n.items.len()).filter(|&i| wrong(&n.items[i])).collect();
+                        let ids: Vec<usize> = (0..n.items().len()).filter(|&i| wrong(&n.items()[i])).collect();
                         let items = n.items_mut();
                         ids.iter().for_each(|&i| items[i].alive = false);
                         n.record(Undo::Flip(ids));

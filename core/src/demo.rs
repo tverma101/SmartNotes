@@ -39,7 +39,9 @@ struct Draft(Note);
 
 impl Draft {
     fn new(id: Id, name: &str, color: Rgba, folder: Option<Id>) -> Self {
-        Draft(Note { folder, edited: now() - id * 31_000, made: now() - id * 90_000, ..Note::blank(id, name, color) })
+        let mut n = Note::blank(id, name, color);
+        (n.folder, n.edited, n.made) = (folder, now() - id * 31_000, now() - id * 90_000);
+        Draft(n)
     }
     fn paper(mut self, t: Template, tint: u8) -> Self {
         (self.0.template, self.0.tint) = (t, tint);
@@ -109,7 +111,8 @@ pub fn equations() -> Note {
 /// Puts the demo back to where it started, keeping what you've named it.
 pub fn reset(n: &mut Note) {
     let fresh = equations();
-    (n.items, n.questions, n.pages) = (fresh.items, fresh.questions, fresh.pages);
+    *n.items_mut() = fresh.items().to_vec();
+    (n.questions, n.pages) = (fresh.questions, fresh.pages);
     n.done.clear();
     n.undone.clear();
 }

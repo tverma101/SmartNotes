@@ -216,7 +216,7 @@ impl Serialize for Save<'_> {
         s.serialize_field("tint", &n.tint)?;
         s.serialize_field("demo", &n.demo)?;
         s.serialize_field("pages", &n.pages)?;
-        s.serialize_field("items", &Alive(&n.items))?;
+        s.serialize_field("items", &Alive(n.items()))?;
         s.serialize_field("questions", &n.questions)?;
         s.serialize_field("clips", &n.clips)?;
         s.end()
@@ -230,7 +230,7 @@ pub fn save_note(dir: &Path, n: &Note) -> io::Result<()> {
 
 fn pictures(n: &Note) -> Vec<Id> {
     use crate::model::Body;
-    let on = n.items.iter().filter_map(|i| if let Body::Picture(id) = i.body { Some(id) } else { None });
+    let on = n.items().iter().filter_map(|i| if let Body::Picture(id) = i.body { Some(id) } else { None });
     // Built-in pages have no file and keep their number.
     n.pages.iter().filter_map(|p| p.back).chain(on).filter(|&id| id < crate::demo::BUILT_IN).collect()
 }
@@ -257,7 +257,7 @@ pub fn collect_orphans(dir: &Path, notes: &[Note]) {
     let kept: HashSet<Id> = notes
         .iter()
         .flat_map(|n| {
-            n.pages.iter().filter_map(|p| p.back).chain(n.items.iter().filter_map(|i| if let Body::Picture(id) = i.body { Some(id) } else { None }))
+            n.pages.iter().filter_map(|p| p.back).chain(n.items().iter().filter_map(|i| if let Body::Picture(id) = i.body { Some(id) } else { None }))
         })
         .collect();
     for e in entries {
@@ -342,7 +342,7 @@ fn hash_file(path: &Path) -> u64 {
 fn content_key(n: &Note) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (n.name.len(), n.pages.len(), n.items.len(), n.clips.len()).hash(&mut h);
+    (n.name.len(), n.pages.len(), n.items().len(), n.clips.len()).hash(&mut h);
     n.name.hash(&mut h);
     h.finish()
 }
@@ -376,7 +376,8 @@ fn content(dir: &Path, n: &Note) -> Option<(u64, Vec<u8>)> {
     }
     let clips = c.clips.iter().map(|k| k.seconds).collect();
     let key = content_key(&c);
-    let bytes = postcard::to_stdvec(&Content { name: &c.name, pages: c.pages, items: c.items.into_vec(), clips, pictures }).ok()?;
+    let items = std::mem::take(c.items_mut());
+    let bytes = postcard::to_stdvec(&Content { name: &c.name, pages: c.pages, items, clips, pictures }).ok()?;
     Some((key, bytes))
 }
 
@@ -509,38 +510,34 @@ mod v5 {
 
     impl From<Note> for model::Note {
         fn from(n: Note) -> Self {
-            model::Note {
-                id: n.id,
-                name: n.name,
-                color: n.color,
-                folder: n.folder,
-                starred: n.starred,
-                edited: n.edited,
-                made: n.made,
-                tags: n.tags,
-                locked: n.locked,
-                trashed: n.trashed,
-                template: n.template,
-                tint: n.tint,
-                demo: n.demo,
-                pages: n.pages,
-                items: model::Items::from_vec(n.items),
-                questions: n
-                    .questions
-                    .into_iter()
-                    .map(|q| model::Question {
-                        frame: q.frame,
-                        alive: q.alive,
-                        script: q.script,
-                        completed: q.completed,
-                        formatted: q.formatted,
-                        premise: q.premise,
-                        division: None,
-                    })
-                    .collect(),
-                clips: n.clips,
-                ..Default::default()
-            }
+            let mut note = model::Note::blank(n.id, &n.name, n.color);
+            note.folder = n.folder;
+            note.starred = n.starred;
+            note.edited = n.edited;
+            note.made = n.made;
+            note.tags = n.tags;
+            note.locked = n.locked;
+            note.trashed = n.trashed;
+            note.template = n.template;
+            note.tint = n.tint;
+            note.demo = n.demo;
+            note.pages = n.pages;
+            *note.items_mut() = n.items;
+            note.questions = n
+                .questions
+                .into_iter()
+                .map(|q| model::Question {
+                    frame: q.frame,
+                    alive: q.alive,
+                    script: q.script,
+                    completed: q.completed,
+                    formatted: q.formatted,
+                    premise: q.premise,
+                    division: None,
+                })
+                .collect();
+            note.clips = n.clips;
+            note
         }
     }
 }
@@ -582,34 +579,30 @@ mod v4 {
 
     impl From<Note> for model::Note {
         fn from(n: Note) -> Self {
-            model::Note {
-                id: n.id,
-                name: n.name,
-                color: n.color,
-                folder: n.folder,
-                starred: n.starred,
-                edited: n.edited,
-                made: n.made,
-                tags: n.tags,
-                locked: n.locked,
-                trashed: n.trashed,
-                template: n.template,
-                tint: n.tint,
-                demo: n.demo,
-                pages: n
-                    .pages
-                    .into_iter()
-                    .map(|p| model::Page { back: p.back, starred: p.starred, text: None })
-                    .collect(),
-                items: model::Items::from_vec(n.items),
-                questions: n
-                    .questions
-                    .into_iter()
-                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: q.completed, formatted: q.formatted, premise: None, division: None })
-                    .collect(),
-                clips: n.clips,
-                ..Default::default()
-            }
+            let mut note = model::Note::blank(n.id, &n.name, n.color);
+            note.folder = n.folder;
+            note.starred = n.starred;
+            note.edited = n.edited;
+            note.made = n.made;
+            note.tags = n.tags;
+            note.locked = n.locked;
+            note.trashed = n.trashed;
+            note.template = n.template;
+            note.tint = n.tint;
+            note.demo = n.demo;
+            note.pages = n
+                .pages
+                .into_iter()
+                .map(|p| model::Page { back: p.back, starred: p.starred, text: None })
+                .collect();
+            *note.items_mut() = n.items;
+            note.questions = n
+                .questions
+                .into_iter()
+                .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: q.completed, formatted: q.formatted, premise: None, division: None })
+                .collect();
+            note.clips = n.clips;
+            note
         }
     }
 }
@@ -651,34 +644,30 @@ mod v3 {
 
     impl From<Note> for model::Note {
         fn from(n: Note) -> Self {
-            model::Note {
-                id: n.id,
-                name: n.name,
-                color: n.color,
-                folder: n.folder,
-                starred: n.starred,
-                edited: n.edited,
-                made: n.made,
-                tags: n.tags,
-                locked: n.locked,
-                trashed: n.trashed,
-                template: n.template,
-                tint: n.tint,
-                demo: n.demo,
-                pages: n
-                    .pages
-                    .into_iter()
-                    .map(|p| model::Page { back: p.back, starred: p.starred, text: None })
-                    .collect(),
-                items: model::Items::from_vec(n.items),
-                questions: n
-                    .questions
-                    .into_iter()
-                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: q.completed, formatted: false, premise: None, division: None })
-                    .collect(),
-                clips: n.clips,
-                ..Default::default()
-            }
+            let mut note = model::Note::blank(n.id, &n.name, n.color);
+            note.folder = n.folder;
+            note.starred = n.starred;
+            note.edited = n.edited;
+            note.made = n.made;
+            note.tags = n.tags;
+            note.locked = n.locked;
+            note.trashed = n.trashed;
+            note.template = n.template;
+            note.tint = n.tint;
+            note.demo = n.demo;
+            note.pages = n
+                .pages
+                .into_iter()
+                .map(|p| model::Page { back: p.back, starred: p.starred, text: None })
+                .collect();
+            *note.items_mut() = n.items;
+            note.questions = n
+                .questions
+                .into_iter()
+                .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: q.completed, formatted: false, premise: None, division: None })
+                .collect();
+            note.clips = n.clips;
+            note
         }
     }
 }
@@ -719,34 +708,30 @@ mod v2 {
 
     impl From<Note> for model::Note {
         fn from(n: Note) -> Self {
-            model::Note {
-                id: n.id,
-                name: n.name,
-                color: n.color,
-                folder: n.folder,
-                starred: n.starred,
-                edited: n.edited,
-                made: n.made,
-                tags: n.tags,
-                locked: n.locked,
-                trashed: n.trashed,
-                template: n.template,
-                tint: n.tint,
-                demo: n.demo,
-                pages: n
-                    .pages
-                    .into_iter()
-                    .map(|p| model::Page { back: p.back, starred: p.starred, text: None })
-                    .collect(),
-                items: model::Items::from_vec(n.items),
-                questions: n
-                    .questions
-                    .into_iter()
-                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: false, formatted: false, premise: None, division: None })
-                    .collect(),
-                clips: n.clips,
-                ..Default::default()
-            }
+            let mut note = model::Note::blank(n.id, &n.name, n.color);
+            note.folder = n.folder;
+            note.starred = n.starred;
+            note.edited = n.edited;
+            note.made = n.made;
+            note.tags = n.tags;
+            note.locked = n.locked;
+            note.trashed = n.trashed;
+            note.template = n.template;
+            note.tint = n.tint;
+            note.demo = n.demo;
+            note.pages = n
+                .pages
+                .into_iter()
+                .map(|p| model::Page { back: p.back, starred: p.starred, text: None })
+                .collect();
+            *note.items_mut() = n.items;
+            note.questions = n
+                .questions
+                .into_iter()
+                .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: false, formatted: false, premise: None, division: None })
+                .collect();
+            note.clips = n.clips;
+            note
         }
     }
 }
@@ -814,32 +799,28 @@ mod old {
                 heard: None,
             };
             let script = |s: Script| model::Script { lines: s.lines, hint: s.hint, answer: String::new(), ignored: s.ignored };
-            model::Note {
-                id: n.id,
-                name: n.name,
-                color: n.color,
-                folder: n.folder,
-                starred: n.starred,
-                edited: n.edited,
-                made: n.edited,
-                trashed: n.trashed,
-                template: n.template,
-                tint: n.tint,
-                demo: n.demo,
-                pages: n
-                    .pages
-                    .into_iter()
-                    .map(|p| model::Page { back: p.back, starred: false, text: None })
-                    .collect(),
-                items: model::Items::from_vec(n.items.into_iter().map(item).collect()),
-                questions: n
-                    .questions
-                    .into_iter()
-                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script.map(script), completed: false, formatted: false, premise: None, division: None })
-                    .collect(),
-                clips: n.clips,
-                ..Default::default()
-            }
+            let mut note = model::Note::blank(n.id, &n.name, n.color);
+            note.folder = n.folder;
+            note.starred = n.starred;
+            note.edited = n.edited;
+            note.made = n.edited;
+            note.trashed = n.trashed;
+            note.template = n.template;
+            note.tint = n.tint;
+            note.demo = n.demo;
+            note.pages = n
+                .pages
+                .into_iter()
+                .map(|p| model::Page { back: p.back, starred: false, text: None })
+                .collect();
+            *note.items_mut() = n.items.into_iter().map(item).collect();
+            note.questions = n
+                .questions
+                .into_iter()
+                .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script.map(script), completed: false, formatted: false, premise: None, division: None })
+                .collect();
+            note.clips = n.clips;
+            note
         }
     }
 
@@ -1083,11 +1064,10 @@ mod tests {
     #[test]
     fn notes_that_show_different_built_in_pages_are_not_the_same_note() {
         let dir = temp_folder("content-built-in");
-        let note = |back: Id| Note {
-            id: 1,
-            name: "sheet".into(),
-            pages: vec![crate::model::Page { back: Some(back), ..Default::default() }],
-            ..Default::default()
+        let note = |back: Id| {
+            let mut n = Note::blank(1, "sheet", crate::theme::INK);
+            n.pages = vec![crate::model::Page { back: Some(back), ..Default::default() }];
+            n
         };
         let first = crate::demo::BUILT_IN;
         assert_ne!(content(&dir, &note(first)), content(&dir, &note(first + 1)));
@@ -1099,11 +1079,10 @@ mod tests {
         let dir = temp_folder("content-pictures");
         fs::write(asset(&dir, 500), b"one").unwrap();
         fs::write(asset(&dir, 501), b"two").unwrap();
-        let note = |back: Id| Note {
-            id: 1,
-            name: "sheet".into(),
-            pages: vec![crate::model::Page { back: Some(back), ..Default::default() }],
-            ..Default::default()
+        let note = |back: Id| {
+            let mut n = Note::blank(1, "sheet", crate::theme::INK);
+            n.pages = vec![crate::model::Page { back: Some(back), ..Default::default() }];
+            n
         };
         // The same picture under another number is the same note.
         assert_eq!(content(&dir, &note(500)), content(&dir, &note(500)));
@@ -1334,7 +1313,7 @@ mod tests {
         // The library already has `a`, so `b` lands in the same bucket.
         let made = restore(&to, &from, &mut shelf, &[a]).unwrap();
         assert_eq!(made.len(), 1, "only the note the library lacks comes back");
-        assert_eq!(made[0].items[0].points()[0].x, 20.0, "it is the other note");
+        assert_eq!(made[0].items()[0].points()[0].x, 20.0, "it is the other note");
         let _ = fs::remove_dir_all(from);
         let _ = fs::remove_dir_all(to);
     }

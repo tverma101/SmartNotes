@@ -759,7 +759,7 @@ mod tests {
                 }
             }
         }
-        let last = n.items.len() - 1;
+        let last = n.items().len() - 1;
         n.record(smartnotes::model::Undo::Flip(vec![last]));
         app.undo();
         app.frame(0.0);

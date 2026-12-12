@@ -286,7 +286,7 @@ impl Graph {
 /// Pen strokes on a page.
 fn strokes(n: &Note, page: usize) -> Vec<Stroke<'_>> {
     let here = |i: &Item| i.alive && matches!(i.body, Body::Ink { nib, .. } if nib != Nib::Marker) && page_at(i.middle()[1]) == page;
-    n.items.iter().enumerate().filter(|(_, i)| here(i)).map(|(k, i)| (k, i.points())).collect()
+    n.items().iter().enumerate().filter(|(_, i)| here(i)).map(|(k, i)| (k, i.points())).collect()
 }
 
 fn dashes(l: &mut Layer, p: &[P], w: f32, dash: f32, c: Rgba) {
@@ -315,7 +315,7 @@ fn outline(r: Rect) -> [P; 5] {
 impl App {
     /// What text box `k` says, if it's an equation.
     pub(crate) fn equation(&self, k: usize) -> Option<(String, Formula)> {
-        let i = self.note()?.items.get(k).filter(|i| i.alive)?;
+        let i = self.note()?.items().get(k).filter(|i| i.alive)?;
         let Body::Words { text, .. } = &i.body else { return None };
         Some((text.trim().into(), Formula::read(text)?))
     }
@@ -332,7 +332,7 @@ impl App {
 
     fn equation_at(&self, x: f32, y: f32) -> Option<usize> {
         let n = self.note()?;
-        (0..n.items.len()).rev().find(|&k| n.items[k].alive && matches!(n.items[k].body, Body::Words { .. }) && self.written(&n.items[k]).grow(10.0).has(x, y)).filter(|&k| self.equation(k).is_some())
+        (0..n.items().len()).rev().find(|&k| n.items()[k].alive && matches!(n.items()[k].body, Body::Words { .. }) && self.written(&n.items()[k]).grow(10.0).has(x, y)).filter(|&k| self.equation(k).is_some())
     }
 
     // ---- tidying ----
@@ -365,7 +365,7 @@ impl App {
         if let Some((id, k, x, y, _)) = self.aid.lift.filter(|l| now >= l.4 + LIFT) {
             self.aid.lift = None;
             let Some(n) = self.note() else { return };
-            let onto = sketch::find(&strokes(n, page_at(n.items[k].bounds.y)));
+            let onto = sketch::find(&strokes(n, page_at(n.items()[k].bounds.y)));
             self.cancel();
             self.forget_touches();
             self.aid.carry = Some(Carry { id, k, at: [x, y], onto });
@@ -377,8 +377,8 @@ impl App {
         let now = self.now;
         let fresh = std::mem::take(&mut self.aid.fresh);
         let Some(n) = self.note_mut() else { return };
-        let fresh: Vec<usize> = fresh.into_iter().filter(|&k| n.items.get(k).is_some_and(|i| i.alive)).collect();
-        let mut pages: Vec<usize> = fresh.iter().map(|&k| page_at(n.items[k].middle()[1])).collect();
+        let fresh: Vec<usize> = fresh.into_iter().filter(|&k| n.items().get(k).is_some_and(|i| i.alive)).collect();
+        let mut pages: Vec<usize> = fresh.iter().map(|&k| page_at(n.items()[k].middle()[1])).collect();
         pages.sort_unstable();
         pages.dedup();
         let (mut swap, mut morph) = (Vec::new(), Vec::new());
@@ -434,8 +434,8 @@ impl App {
     fn graph_of(&self, k: usize) -> Option<usize> {
         let n = self.note()?;
         let (text, _) = self.equation(k)?;
-        let page = page_at(n.items[k].bounds.y);
-        (0..n.items.len()).find(|&i| n.items[i].alive && matches!(&n.items[i].body, Body::Graph(g) if g.text == text) && page_at(n.items[i].bounds.y) == page)
+        let page = page_at(n.items()[k].bounds.y);
+        (0..n.items().len()).find(|&i| n.items()[i].alive && matches!(&n.items()[i].body, Body::Graph(g) if g.text == text) && page_at(n.items()[i].bounds.y) == page)
     }
 
     pub(crate) fn graph_it(&mut self, k: usize) {
@@ -445,7 +445,7 @@ impl App {
         }
         let Some((text, _)) = self.equation(k) else { return };
         let Some(n) = self.note() else { return };
-        let by = self.written(&n.items[k]);
+        let by = self.written(&n.items()[k]);
         let r = self.free_spot(n, by, SIZE[0], SIZE[1]);
         let c = self.shelf.kit.color;
         // Axes are black, so the curve isn't.
@@ -486,7 +486,7 @@ impl App {
     /// The graph that's open, if it's still there.
     fn plot(&self) -> Option<usize> {
         let k = self.aid.open?;
-        let i = self.note()?.items.get(k)?;
+        let i = self.note()?.items().get(k)?;
         (i.alive && matches!(i.body, Body::Graph(_))).then_some(k)
     }
 
@@ -498,7 +498,7 @@ impl App {
 
     pub(crate) fn open_plot_at(&mut self, x: f32, y: f32) -> bool {
         let Some(n) = self.note() else { return false };
-        let Some(k) = (0..n.items.len()).rev().find(|&k| n.items[k].alive && matches!(n.items[k].body, Body::Graph(_)) && n.items[k].bounds.has(x, y)) else { return false };
+        let Some(k) = (0..n.items().len()).rev().find(|&k| n.items()[k].alive && matches!(n.items()[k].body, Body::Graph(_)) && n.items()[k].bounds.has(x, y)) else { return false };
         self.open_plot(k);
         true
     }
@@ -517,13 +517,13 @@ impl App {
     /// As `turn_plot`, as a step that can be undone.
     fn step_plot(&mut self, change: impl FnOnce(&mut Graph, Rect)) {
         let (Some(k), Some(n)) = (self.plot(), self.note()) else { return };
-        let was = n.items[k].clone();
+        let was = n.items()[k].clone();
         self.turn_plot(k, change);
         self.keep_plot(k, was);
     }
 
     fn keep_plot(&mut self, k: usize, was: Item) {
-        if let Some(n) = self.note_mut().filter(|n| n.items[k] != was) {
+        if let Some(n) = self.note_mut().filter(|n| n.items()[k] != was) {
             n.record(Undo::Swap(vec![(k, was)]));
             self.ink_changed();
         }
@@ -540,7 +540,7 @@ impl App {
     }
 
     fn notes_item(&self, k: usize) -> Option<&Item> {
-        self.note()?.items.get(k)
+        self.note()?.items().get(k)
     }
 
     /// Puts things back as they were before the fingers came down.
@@ -584,7 +584,7 @@ impl App {
         if !busy && idle && !self.on_selection(p.x, p.y) {
             if let Some(k) = self.equation_at(at[0], at[1]) {
                 let n = self.note().expect("a note");
-                if !sketch::find(&strokes(n, page_at(n.items[k].bounds.y))).is_empty() {
+                if !sketch::find(&strokes(n, page_at(n.items()[k].bounds.y))).is_empty() {
                     self.aid.lift = Some((p.id, k, p.x, p.y, self.now));
                 }
             }
@@ -726,17 +726,17 @@ impl App {
             Hit::GraphIt(k) => self.graph_it(k),
             Hit::CheckIt(k) => {
                 let n = &self.notes[i];
-                let b = self.written(&n.items[k]);
+                let b = self.written(&n.items()[k]);
                 let far = |s: &Sketch| (s.area.x + s.area.w / 2.0 - b.x).hypot(s.area.y + s.area.h / 2.0 - b.y);
                 let all = strokes(n, page_at(b.y));
                 let Some(s) = sketch::find(&all).into_iter().min_by(|a, b| far(a).total_cmp(&far(b))) else { return };
                 // The last curve drawn.
-                let on = s.curves.last().and_then(|c| n.items[*c].points().get(n.items[*c].points().len() / 2)).map_or(s.origin, |p| [p.x, p.y]);
+                let on = s.curves.last().and_then(|c| n.items()[*c].points().get(n.items()[*c].points().len() / 2)).map_or(s.origin, |p| [p.x, p.y]);
                 self.link(k, s.area, on);
             }
             Hit::Worth(k) => {
                 let n = &mut self.notes[i];
-                let was = n.items[k].clone();
+                let was = n.items()[k].clone();
                 if let Body::Link { worth, .. } = &mut n.items_mut()[k].body {
                     let at = WORTHS.iter().position(|w| w == worth).unwrap_or(0);
                     *worth = WORTHS[(at + 1) % WORTHS.len()];
@@ -762,7 +762,7 @@ impl App {
         let Some((text, f)) = self.equation(k) else { return };
         let Some(n) = self.note_mut() else { return };
         let old = |i: &Item| i.alive && matches!(i.body, Body::Link { .. }) && i.bounds.overlaps(&area);
-        let mut ids: Vec<usize> = (0..n.items.len()).filter(|&i| old(&n.items[i])).collect();
+        let mut ids: Vec<usize> = (0..n.items().len()).filter(|&i| old(&n.items()[i])).collect();
         let items = n.items_mut();
         ids.iter().for_each(|&i| items[i].alive = false);
         let at = [((on[0] - area.x) / area.w).clamp(0.0, 1.0), ((on[1] - area.y) / area.h).clamp(0.0, 1.0)];
@@ -779,7 +779,7 @@ impl App {
             return;
         }
         let mut out = Vec::new();
-        for (k, i) in n.items.iter().enumerate().filter(|(_, i)| i.alive) {
+        for (k, i) in n.items().iter().enumerate().filter(|(_, i)| i.alive) {
             let Body::Link { text, at, worth } = &i.body else { continue };
             let Some(f) = Formula::read(text) else { continue };
             let page = page_at(i.bounds.y + i.bounds.h / 2.0);
@@ -847,7 +847,7 @@ impl App {
             return;
         }
         let Some(n) = self.note() else { return };
-        let i = &n.items[k];
+        let i = &n.items()[k];
         let mut all = vec![(GRAPH, "Graph it", Hit::GraphIt(k))];
         if !sketch::find(&strokes(n, page_at(i.bounds.y))).is_empty() {
             all.push((CHECK, "Check my graph", Hit::CheckIt(k)));
@@ -871,7 +871,7 @@ impl App {
         let (z, open) = (self.camera.zoom, self.plot());
         let n = &self.notes[id];
         let view = rect(0.0, self.head(), self.w, self.h);
-        let closed: Vec<(usize, Rect)> = n.items.iter().enumerate().filter(|(k, i)| i.alive && matches!(i.body, Body::Graph(_)) && Some(*k) != open).map(|(k, i)| (k, self.camera.to_screen(i.bounds))).collect();
+        let closed: Vec<(usize, Rect)> = n.items().iter().enumerate().filter(|(k, i)| i.alive && matches!(i.body, Body::Graph(_)) && Some(*k) != open).map(|(k, i)| (k, self.camera.to_screen(i.bounds))).collect();
         for (k, b) in closed {
             // A way in for pens, which only draw on the page.
             let taken = self.selection.as_ref().is_some_and(|s| s.ids.contains(&k));
@@ -882,7 +882,7 @@ impl App {
             }
         }
         let Some(k) = open else { return };
-        let i = &self.notes[id].items[k];
+        let i = &self.notes[id].items()[k];
         let (b, Body::Graph(g)) = (i.bounds, &i.body) else { return };
         let l = &mut self.scene.over;
         l.round(b.grow(2.0 / z), 7.0, 2.5 / z, alpha(COBALT, 0.0), COBALT);
@@ -941,7 +941,7 @@ impl App {
                     dashes(l, p, 3.0 / z.max(0.6), 9.0 / z, COBALT);
                 }
             }
-            let Some(Body::Link { worth, .. }) = self.notes[id].items.get(k).map(|i| &i.body) else { continue };
+            let Some(Body::Link { worth, .. }) = self.notes[id].items().get(k).map(|i| &i.body) else { continue };
             let worth = format!("{} per tick", worth_name(*worth));
             let b = self.camera.to_screen(c.area);
             let (top, floor) = (self.head() + 8.0, self.floor() - 8.0);
@@ -986,7 +986,7 @@ impl App {
         let Some(c) = &self.aid.carry else { return };
         let (k, at, z) = (c.k, c.at, self.camera.zoom);
         let here = self.camera.to_world(at[0], at[1]);
-        let Some(i) = self.notes[id].items.get(k) else { return };
+        let Some(i) = self.notes[id].items().get(k) else { return };
         let from = self.written(i).grow(8.0);
         let Body::Words { text, .. } = &i.body else { return };
         let text = text.trim().to_string();
