@@ -6579,6 +6579,32 @@ fn checked_four_line_desk(reads: &[smartnotes::reader::Read]) -> Desk {
     d
 }
 
+/// Turning the pen over (or holding its button, which erases by default)
+/// and rubbing a checked line erases it, even when the rub starts on the
+/// ink where a tap would open the line's feedback.
+#[test]
+fn the_pens_eraser_rubs_out_a_checked_line_starting_on_its_ink() {
+    for kind in [Kind::Eraser, Kind::Button] {
+        let mut d = checked_four_line_desk(&[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4"), strong_read("x=4")]);
+        let n = d.app.note().unwrap().clone();
+        assert!(n.line_states[&0].get(1).is_some(), "line 2 has a verdict");
+        let line = n.lines(0)[1];
+        let (top, bottom) = (line.top + 4.0, line.bottom - 4.0);
+        let steps = 10;
+        let rub: Vec<[f32; 2]> = (0..=steps)
+            .map(|i| {
+                let x = line.left + 4.0 + (line.right - line.left - 8.0) * i as f32 / steps as f32;
+                screen(&d, x, if i % 2 == 0 { top } else { bottom })
+            })
+            .collect();
+        let before = d.ink();
+        d.path(kind, &rub);
+        assert!(d.ink() < before, "{kind:?} rubbed out nothing on a checked line");
+        let n = d.app.note().unwrap().clone();
+        assert!(n.line_states.is_empty(), "marks wait for the recheck: {:?}", n.line_states);
+    }
+}
+
 #[test]
 fn a_high_fraction_is_one_line_and_the_line_below_stays_separate() {
     use smartnotes::model::{Item, Note, Point, Question};

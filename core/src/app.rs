@@ -6,7 +6,7 @@ use crate::draw::{rect, Camera, Rect, Scene, Shape as Mark};
 use crate::lock::Pad;
 use crate::graph::Aid;
 use crate::model::{page_at, Body, Clip, Graph, Id, Item, Look, Nib, Note, State, Template, Undo, PAGE_W, STRIDE};
-use crate::settings::{Set, Theme, Topic};
+use crate::settings::{Button, Set, Theme, Topic};
 use crate::shapes::Shape;
 use crate::lock::Goal;
 use crate::settings::{Saved, MOST_PENS};
@@ -2034,7 +2034,15 @@ impl App {
                 // that stays put still opens the line's feedback.
                 let ink = matches!(self.tool, Tool::Pen | Tool::Marker | Tool::Eraser)
                     || (self.tool == Tool::Shape && self.shelf.kit.shape == Shape::Any);
-                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(q, l), _, _)) if id == p.id && !self.line_judged(q, l));
+                // Rubbing is never a wandered tap, so an eraser (the pen's
+                // other end, its button, or the tool) erases a checked
+                // line even when the rub starts on its ink.
+                let erasing = match (p.kind, self.shelf.prefs.button) {
+                    (Kind::Eraser, _) | (Kind::Button, Button::Erase) => true,
+                    (Kind::Button, Button::Select | Button::Highlight) => false,
+                    _ => self.tool == Tool::Eraser,
+                };
+                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(q, l), _, _)) if id == p.id && (erasing || !self.line_judged(q, l)));
                 let on_print =
                     matches!(self.pressed, Some((id, Hit::PrintLine(..), _, _)) if id == p.id);
                 let write = ink
