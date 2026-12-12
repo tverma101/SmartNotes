@@ -77,6 +77,18 @@ if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then
         "$MANIFEST" > "$MANIFEST.tmp"
     mv "$MANIFEST.tmp" "$MANIFEST"
 fi
+if [ "${SMARTNOTES_DEBUGGABLE:-}" = "1" ]; then
+    # Lane/test builds only: android:debuggable so `run-as` can inspect the
+    # app-private explainer store on a device. An ordinary build never sets
+    # this, so production manifests stay non-debuggable.
+    if [ "$MANIFEST" = AndroidManifest.xml ]; then
+        MANIFEST="$OUT/AndroidManifest.xml"
+        cp AndroidManifest.xml "$MANIFEST"
+    fi
+    sed -e "s/<application /<application android:debuggable=\"true\" /" \
+        "$MANIFEST" > "$MANIFEST.tmp"
+    mv "$MANIFEST.tmp" "$MANIFEST"
+fi
 "$TOOLS/aapt2" link -I "$JAR" --manifest "$MANIFEST" --min-sdk-version 30 --target-sdk-version 35 -o "$OUT/raw.apk" "$OUT/res.zip"
 # Package the runtime only on an exact opt-in. Testing "is set" here
 # would ship a stale libonnxruntime.so from an earlier opt-in build in
