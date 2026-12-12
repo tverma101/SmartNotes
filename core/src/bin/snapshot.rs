@@ -723,6 +723,28 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("radicals", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "x^2 = 2\n\
+             x = sqrt(2) or x = -sqrt(2)\n\
+             x = 1.414"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
+        ("radicalbounds", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "x^2 <= 2\n\
+             -sqrt(2) <= x <= sqrt(2)\n\
+             -sqrt(2) < x < sqrt(2)"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("identities", 2.0, |a| {
             a.new_note();
             a.frame(0.5);

@@ -1627,6 +1627,97 @@ fn typed_givens_check_a_restricted_inverse_branch() {
 }
 
 #[test]
+fn typed_quadratic_roots_and_bounds_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "x^2 = 2\n\
+         x = sqrt(2) or x = -sqrt(2)\n\
+         x = 1.414",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 640.0);
+    d.write(
+        "x^2 <= 2\n\
+         -sqrt(2) <= x <= sqrt(2)\n\
+         -sqrt(2) < x < sqrt(2)",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let boxes = d.words();
+    assert_eq!(boxes.len(), 2, "each box keeps its own chain: {boxes:?}");
+    let roots = smartnotes::words::checks(&boxes[0]);
+    assert_eq!(
+        roots[0],
+        Some(LineState::Premise),
+        "the equation is context: {roots:?}"
+    );
+    assert_eq!(roots[1], Some(LineState::Proven));
+    // A rounded decimal is not the exact root, so the mark names the root.
+    let Some(LineState::Wrong { counterexample }) = &roots[2] else {
+        panic!("a rounded root must be red: {roots:?}");
+    };
+    let Some(smartnotes::math::AlgebraicEvidence::Point { at, missing: true }) =
+        counterexample.algebraic()
+    else {
+        panic!("the missing exact root must be named: {roots:?}");
+    };
+    assert_eq!(at.text(), "-√2");
+    let bounds = smartnotes::words::checks(&boxes[1]);
+    assert_eq!(
+        bounds[0],
+        Some(LineState::Premise),
+        "the inequality is context: {bounds:?}"
+    );
+    assert_eq!(bounds[1], Some(LineState::Proven));
+    // The strict chain drops both endpoints, so the closed one is red with
+    // the exact endpoint it leaves out.
+    let Some(LineState::Wrong { counterexample }) = &bounds[2] else {
+        panic!("a strict chain must be red: {bounds:?}");
+    };
+    let Some(smartnotes::math::AlgebraicEvidence::Point { at, missing: true }) =
+        counterexample.algebraic()
+    else {
+        panic!("the exact endpoint must be named: {bounds:?}");
+    };
+    assert_eq!(at.text(), "-√2");
+    // The hint names the exact root in a form the writer can type back.
+    d.app.tap(Hit::Word(0, 2));
+    let hint = d.app.shown_hint().unwrap_or_default().to_string();
+    assert!(
+        hint.contains("x = -sqrt(2) also solves the line above"),
+        "{hint}"
+    );
+    // Closing the card leaves the app idle.
+    d.app.tap(Hit::Ignore);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_typed_constant_radical_claim_names_both_exact_values() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("sqrt(2) = sqrt(2)\nsqrt(2) = 1.414");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    let state = d.app.paragraph_state(0, 1);
+    assert!(
+        matches!(state, Some(LineState::Wrong { .. })),
+        "the rounded claim must be red: {state:?}"
+    );
+    d.app.tap(Hit::Word(0, 1));
+    let hint = d.app.shown_hint().unwrap_or_default().to_string();
+    assert!(hint.contains("sqrt(2) is not 707/500"), "{hint}");
+    d.app.tap(Hit::Ignore);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn typed_binomial_models_check_exact_probabilities_in_their_own_box() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;

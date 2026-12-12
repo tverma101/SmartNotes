@@ -1,5 +1,17 @@
 use super::*;
 
+/// The exact point a wrong step names, with whether the proven line has it
+/// while the written one does not.
+fn algebraic_witness(step: &Step) -> Option<(String, bool)> {
+    match step {
+        Step::Wrong { counterexample } => match counterexample.algebraic()? {
+            AlgebraicEvidence::Point { at, missing } => Some((at.text(), *missing)),
+            AlgebraicEvidence::Values { .. } => None,
+        },
+        _ => None,
+    }
+}
+
 fn n(n: i128, d: i128) -> Expr {
     Expr::Number(Rational::new(n, d).unwrap())
 }
@@ -486,6 +498,189 @@ fn lost_or_added_quadratic_roots_are_wrong_with_exact_evidence() {
 }
 
 #[test]
+fn exact_quadratic_roots_compare_and_order_written_forms() {
+    for line in [
+        "sqrt(2) = sqrt(8)/2",
+        "sqrt(2) = 2^(1/2)",
+        "2*sqrt(2) = sqrt(8)",
+        "sqrt(1/2) = sqrt(2)/2",
+        "sqrt(2) = sqrt(2)",
+        "sqrt(2) < 3/2",
+        "sqrt(2) < 1.42",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    for (line, left, right) in [
+        ("sqrt(2) = 1.414", "√2", "707/500"),
+        ("sqrt(2) > 3/2", "√2", "3/2"),
+        ("sqrt(2) = -sqrt(2)", "√2", "-√2"),
+        ("(1+sqrt(5))/2 = 1+sqrt(5)/2", "1/2 + √5/2", "1 + √5/2"),
+    ] {
+        let Step::Wrong { counterexample } = check_step(line, line) else {
+            panic!("{line} must be red");
+        };
+        let values = match counterexample.algebraic() {
+            Some(AlgebraicEvidence::Values { left, right }) => Some((left.text(), right.text())),
+            _ => None,
+        };
+        assert_eq!(values, Some((left.to_string(), right.to_string())), "{line}");
+    }
+    // Two different radicands cannot be ordered by this slice.
+    assert!(matches!(
+        check_step("sqrt(2)+sqrt(3) = sqrt(5)", "sqrt(2)+sqrt(3) = sqrt(5)"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn quadratic_solution_sets_keep_every_irrational_root() {
+    assert_eq!(check_step("x^2=2", "x=sqrt(2) or x=-sqrt(2)"), Step::Right);
+    assert_eq!(check_step("x^2=2", "x=-sqrt(2) or x=sqrt(2)"), Step::Right);
+    assert_eq!(check_step("x^2=2", "sqrt(2)=x or -sqrt(2)=x"), Step::Right);
+    assert_eq!(
+        check_step("2x^2-4x-2=0", "x=1+sqrt(2) or x=1-sqrt(2)"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("x^2-4x+1=0", "x=2+sqrt(3) or x=2-sqrt(3)"),
+        Step::Right
+    );
+    // A repeated root is one exact point.
+    assert_eq!(check_step("x^2=0", "x=0"), Step::Right);
+    assert_eq!(check_step("x^2-4x+4=0", "x=2"), Step::Right);
+    // A lost root, an added root and a rounded value are red with an exact
+    // algebraic witness.
+    assert_eq!(
+        algebraic_witness(&check_step("x^2=2", "x=sqrt(2)")),
+        Some(("-√2".to_string(), true))
+    );
+    assert_eq!(
+        algebraic_witness(&check_step("x^2=2", "x=sqrt(2) or x=-sqrt(2) or x=0")),
+        Some(("0".to_string(), false))
+    );
+    assert_eq!(
+        algebraic_witness(&check_step("x^2-2x-1=0", "x=1+sqrt(2)")),
+        Some(("1 - √2".to_string(), true))
+    );
+    assert_eq!(
+        algebraic_witness(&check_step("x^2=2", "x=1.414")),
+        Some(("-√2".to_string(), true))
+    );
+    // An equation's interval solution set is still an equation step: a chain
+    // of inequalities is a different written claim, so the pair stays grey.
+    assert!(matches!(
+        check_step(
+            "(x^2-2)/(x^2-2) = 1",
+            "x<-sqrt(2) or -sqrt(2)<x<sqrt(2) or x>sqrt(2)"
+        ),
+        Step::Unsupported(_)
+    ));
+    // Broader degrees and unsupported radicals stay grey.
+    assert!(matches!(
+        check_step("x^3=2", "x=sqrt(2)"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("x^2+1=0", "x=sqrt(-1)"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn quadratic_sign_intervals_keep_their_endpoints() {
+    assert_eq!(check_step("x^2<2", "-sqrt(2)<x<sqrt(2)"), Step::Right);
+    assert_eq!(check_step("x^2<=2", "-sqrt(2)<=x<=sqrt(2)"), Step::Right);
+    assert_eq!(
+        check_step("x^2-2>0", "x<-sqrt(2) or x>sqrt(2)"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("x^2-2>=0", "x<=-sqrt(2) or x>=sqrt(2)"),
+        Step::Right
+    );
+    // Strictness is preserved in both directions.
+    assert_eq!(
+        algebraic_witness(&check_step("x^2<2", "-sqrt(2)<=x<=sqrt(2)")),
+        Some(("-√2".to_string(), false))
+    );
+    assert_eq!(
+        algebraic_witness(&check_step("x^2<=2", "-sqrt(2)<x<sqrt(2)")),
+        Some(("-√2".to_string(), true))
+    );
+    assert_eq!(
+        algebraic_witness(&check_step("x^2-2>0", "x<=-sqrt(2) or x>=sqrt(2)")),
+        Some(("-√2".to_string(), false))
+    );
+    // A changed endpoint is red with the exact point it adds or drops.
+    assert_eq!(
+        algebraic_witness(&check_step("x^2<2", "x<1")),
+        Some(("-√2".to_string(), false))
+    );
+    // A repeated root keeps its single point, and the strict ray form is the
+    // exact set where the expression is positive.
+    assert_eq!(check_step("x^2-4x+4>0", "x<2 or x>2"), Step::Right);
+    // An equation and an inequality are never one step, even with one point.
+    assert_eq!(
+        check_step("x^2-4x+4<=0", "x=2"),
+        Step::Unsupported(StepError::MixedRelations)
+    );
+}
+
+#[test]
+fn quadratic_lane_refuses_mixed_kinds_and_unformable_points() {
+    // An equation and an inequality are never one step, whatever the bounds.
+    for (previous, current) in [
+        ("x^2<=2", "x=sqrt(2)"),
+        ("x^2=2", "-sqrt(2)<=x<=sqrt(2)"),
+        ("x^2-2<0", "x=sqrt(2) or x=-sqrt(2)"),
+        ("x^2=2 and x>0", "x=sqrt(2)"),
+        ("x^2=2", "x>sqrt(2)"),
+    ] {
+        assert!(
+            matches!(check_step(previous, current), Step::Unsupported(_)),
+            "{previous} -> {current} must stay grey"
+        );
+    }
+    // A gap whose midpoint cannot be formed exactly refuses the comparison
+    // instead of skipping it, so a huge bound never turns a different set green.
+    let huge = "100000000000000000000000000000000000000*sqrt(2)";
+    assert!(matches!(
+        check_step(
+            &format!("x = {huge} or x = {huge} + 1"),
+            &format!("x = {huge}")
+        ),
+        Step::Unsupported(_)
+    ));
+    // A written radical that reduces to a rational is still judged exactly.
+    for line in [
+        "sqrt(2)/sqrt(2) = 1",
+        "sqrt(2)^2 = 2",
+        "sqrt(2)-sqrt(2) = 0",
+        "1/sqrt(2) = sqrt(2)/2",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    // The same reduced form is red when it names the wrong value.
+    assert!(matches!(
+        check_step("sqrt(2)/sqrt(2) = 2", "sqrt(2)/sqrt(2) = 2"),
+        Step::Wrong { .. }
+    ));
+    // A written radical this slice cannot read must not fall through to a
+    // lane that compares empty solution sets and calls the step right.
+    for line in [
+        "sqrt(1000003) = 1",
+        "sqrt(2) = 1.414 or sqrt(2) = 1.42",
+        "sqrt(2) = 1.414 = 1.414",
+        "sqrt(2) + sqrt(3) = sqrt(5)",
+    ] {
+        assert!(
+            matches!(check_step(line, line), Step::Unsupported(_)),
+            "{line} must stay grey"
+        );
+    }
+}
+
+#[test]
 fn exact_numeric_rewrites_compare_values() {
     assert_eq!(check_step("1/2 + 1/4 = 3/4", "3/4 = 0.75"), Step::Right);
     assert_eq!(
@@ -578,13 +773,13 @@ fn rounded_numeric_claims_need_explicit_precision() {
 }
 
 #[test]
-fn unsupported_steps_stay_unsupported() {
+fn unsupported_steps_stay_unsupported_and_rounded_roots_are_red() {
     assert_eq!(check_step("x^3=8", "x=2"), Step::Right);
+    // A rounded decimal is not the exact root, so the witness is the missing
+    // exact root itself, never the decimal.
     assert_eq!(
-        check_step("x^2=2", "x=1.414"),
-        Step::Wrong {
-            counterexample: Counterexample::x(Rational::new(707, 500).unwrap())
-        }
+        algebraic_witness(&check_step("x^2=2", "x=1.414")),
+        Some(("-√2".to_string(), true))
     );
     assert_eq!(
         check_step("x^2+1=0", "x=1"),
@@ -791,13 +986,24 @@ fn polynomial_inequalities_compare_exact_intervals() {
 }
 
 #[test]
-fn inexact_or_mixed_inequalities_stay_grey() {
+fn mixed_steps_and_unread_chains_stay_grey() {
     assert_eq!(
         check_step("x<1", "x=1"),
         Step::Unsupported(StepError::MixedRelations)
     );
+    // A changed irrational endpoint is proven wrong with the exact point it
+    // wrongly includes or leaves out.
     assert_eq!(
-        check_step("x^2<2", "x<2"),
+        algebraic_witness(&check_step("x^2<2", "x<2")),
+        Some(("-√2".to_string(), false))
+    );
+    assert_eq!(
+        algebraic_witness(&check_step("x^2<2", "x<1")),
+        Some(("-√2".to_string(), false))
+    );
+    // A written chain this slice does not read stays grey instead of guessed.
+    assert_eq!(
+        check_step("x^2<2", "sqrt(2)>x>-sqrt(2)"),
         Step::Unsupported(StepError::NoRationalBoundary)
     );
     assert!(matches!(
@@ -825,15 +1031,18 @@ fn radical_equations_filter_extraneous_roots() {
 }
 
 #[test]
-fn radical_domains_and_irrational_solutions_stay_grey() {
+fn radical_domains_and_unsupported_roots_stay_grey() {
     assert!(matches!(
         check_step("sqrt(x)=x-1", "x=3"),
         Step::Unsupported(_)
     ));
+    // A constant radical set equal to x has one exact solution, so it is
+    // judged; a rounded decimal is not that solution.
     assert!(matches!(
         check_step("sqrt(2)=x", "x=2"),
-        Step::Unsupported(_)
+        Step::Wrong { .. }
     ));
+    assert_eq!(check_step("sqrt(2)=x", "x=sqrt(2)"), Step::Right);
     assert!(matches!(
         check_step("sqrt(x^2)=x", "x=1"),
         Step::Unsupported(_)
