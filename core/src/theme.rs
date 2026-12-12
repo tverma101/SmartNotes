@@ -93,3 +93,85 @@ pub fn dark(c: Rgba) -> bool {
 pub fn seen(c: Rgba, paper: Rgba) -> Rgba {
     if dark(paper) && dark(c) { rgb(0xf3f6f4) } else { c }
 }
+
+/// How far apart two colours are in brightness, from 1 (the same) to 21
+/// (black on white), as WCAG 2 measures it.
+pub fn contrast(a: Rgba, b: Rgba) -> f32 {
+    let light = |c: Rgba| {
+        let [r, g, b] = [c[0], c[1], c[2]].map(|v| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let (a, b) = (light(a), light(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The least contrast for a colour that has to be read, not just noticed.
+pub const READABLE: f32 = 4.5;
+
+/// `c`, moved no further towards black or white than it takes to stand out
+/// from everything it is drawn `on`. It keeps its hue, so red stays red.
+pub fn stand_out(c: Rgba, on: &[Rgba], least: f32) -> Rgba {
+    let worst = |c: Rgba| on.iter().map(|p| contrast(c, *p)).fold(f32::MAX, f32::min);
+    let ends = [[0, 0, 0, c[3]], [255, 255, 255, c[3]]];
+    (0..=20)
+        .flat_map(|k| ends.map(|end| mix(c, end, k as f32 / 20.0)))
+        .find(|c| worst(*c) >= least)
+        .unwrap_or(if worst(ends[0]) >= worst(ends[1]) { ends[0] } else { ends[1] })
+}
+
+/// Highlighter as it ends up on this paper.
+pub fn highlighted(marker: Rgba, paper: Rgba) -> Rgba {
+    let mut out = paper;
+    for k in 0..3 {
+        out[k] = if dark(paper) { paper[k].max((marker[k] as f32 * 0.42) as u8) } else { paper[k].min(marker[k]) };
+    }
+    out
+}
+
+/// The colour for ink that a wrong step's help points at: readable on
+/// everything under it, and unlike the pen that wrote it. Never the red or
+/// green that mean wrong and right.
+pub fn pointed(pen: Rgba, on: &[Rgba]) -> Rgba {
+    let apart = |c: Rgba| (0..3).map(|k| (c[k] as i32 - pen[k] as i32).pow(2)).sum::<i32>();
+    // Pen strokes are thick, so where both can't be had, such as white ink
+    // under highlighter on dark paper, being told apart matters more.
+    [READABLE, 3.0]
+        .into_iter()
+        .flat_map(|least| [PLUM, COBALT, AMBER, rgb(0x8a5a00)].map(|c| stand_out(c, on, least)))
+        .find(|c| apart(*c) >= 90 * 90)
+        .unwrap_or_else(|| stand_out(PLUM, on, READABLE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_and_pointed_ink_read_on_every_paper_under_any_highlighter() {
+        assert!((contrast(rgb(0), rgb(0xffffff)) - 21.0).abs() < 0.01);
+        for paper in TINTS {
+            for mark in [BAD, rgb(0xd86a00), OK, rgb(0x1769c9), PLUM] {
+                let c = stand_out(mark, &[paper], READABLE);
+                assert!(contrast(c, paper) >= READABLE, "{mark:?} on {paper:?}");
+                let (was, now) = (hsv(mark)[0], hsv(c)[0]);
+                let turn = (was - now).abs();
+                assert!(turn.min(1.0 - turn) < 0.02, "{mark:?} keeps its hue: {c:?}");
+            }
+            for pen in PALETTE.into_iter().chain([INK]) {
+                let pen = seen(pen, paper);
+                for on in std::iter::once(vec![paper]).chain(MARKERS.map(|m| vec![paper, highlighted(m, paper)])) {
+                    let c = pointed(pen, &on);
+                    let least = if on.len() == 1 { READABLE } else { 3.0 };
+                    assert!(on.iter().all(|p| contrast(c, *p) >= least), "{c:?} on {on:?}");
+                    let apart = (0..3).map(|k| (c[k] as i32 - pen[k] as i32).pow(2)).sum::<i32>();
+                    assert!(apart >= 90 * 90, "{c:?} can be told from the pen {pen:?} on {paper:?}");
+                }
+            }
+        }
+        // A colour that already reads is left exactly as it is.
+        assert_eq!(stand_out(BAD, &[PAPER], READABLE), BAD);
+    }
+}

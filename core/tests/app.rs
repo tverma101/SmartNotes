@@ -11783,9 +11783,9 @@ fn writing_on_and_on_never_runs_out_of_question() {
         assert_eq!(laid(&d), steps[k], "undo {k}");
     }
     assert_eq!(d.ink(), 0);
-    for k in 1..=45 {
+    for (k, step) in steps.iter().enumerate().skip(1) {
         d.app.redo();
-        assert_eq!(laid(&d), steps[k], "redo {k}");
+        assert_eq!(laid(&d), *step, "redo {k}");
     }
     d.wait(5.0);
     assert_eq!(d.app.wake(), None, "and it settles");
@@ -11939,4 +11939,97 @@ fn a_growing_box_on_a_plain_page_carries_everything_below_it() {
     assert!(n.undo());
     assert_eq!(n.questions[q].frame, frame, "undo takes back the room with the stroke");
     assert_eq!(n.items[..was.len()], was[..], "and puts what it pushed back exactly");
+}
+
+/// Every colour drawn in the ink layer.
+fn ink_colours(d: &Desk) -> std::collections::BTreeSet<[u8; 4]> {
+    d.app.scene.ink.shapes.iter().map(|m| m.fill).collect()
+}
+
+#[test]
+fn a_wrong_steps_ink_stands_out_while_its_help_is_open() {
+    use smartnotes::theme::{contrast, seen, INK, READABLE, TINTS};
+    for (tint, paper) in TINTS.into_iter().enumerate() {
+        let mut d = wrong_step_desk();
+        d.app.tap(Hit::Tint(tint as u8));
+        d.wait(1.0);
+        let ink = d.app.note().unwrap().items.clone();
+        let pen = seen(INK, paper);
+        assert_eq!(ink_colours(&d).into_iter().collect::<Vec<_>>(), vec![pen], "closed, the ink is all the writer's own");
+        spread_on_step(&mut d, 2);
+        d.wait(1.0);
+        let colours = ink_colours(&d);
+        let new: Vec<_> = colours.iter().filter(|c| **c != pen).collect();
+        assert_eq!((colours.len(), new.len()), (2, 1), "the wrong step alone changes colour on paper {tint}: {colours:?}");
+        assert!(contrast(*new[0], paper) >= READABLE, "{:?} reads on paper {tint}", new[0]);
+        assert_eq!(d.app.note().unwrap().items, ink, "only the drawing changes, never the ink");
+        // Highlighter over half the line changes the colour of all of it.
+        let mut half = wrong_step_desk();
+        half.app.tap(Hit::Tint(tint as u8));
+        half.app.tap(Hit::Tool(Tool::Marker));
+        let line = half.app.note().unwrap().lines(0)[2];
+        let y = (line.top + line.bottom) / 2.0;
+        let (a, b) = (screen(&half, (line.left + line.right) / 2.0, y), screen(&half, line.right + 20.0, y));
+        half.drag(Kind::Pen, a, b);
+        half.app.tap(Hit::LiveStep(0, 2));
+        half.wait(1.0);
+        assert!(half.app.shown_live_tip().is_some());
+        assert_eq!(ink_colours(&half).len(), 2, "one colour for the whole wrong line on paper {tint}");
+        pinch_on_step(&mut d, 2);
+        d.wait(1.0);
+        assert_eq!(ink_colours(&d).into_iter().collect::<Vec<_>>(), vec![pen], "folded away, it is as written");
+        assert_eq!(d.app.wake(), None, "and it settles");
+    }
+}
+
+/// The colours of the words drawn over the page inside `r`.
+fn words_over(d: &Desk, r: smartnotes::draw::Rect) -> Vec<[u8; 4]> {
+    let mut found: Vec<[u8; 4]> =
+        d.app.scene.over.shapes.iter().filter(|s| s.kind == 2 && r.has(s.a[0], s.a[1])).map(|s| s.fill).collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn help_reads_on_every_paper_and_over_the_work_below_it() {
+    use smartnotes::theme::{contrast, READABLE, TINTS};
+    for (tint, paper) in TINTS.into_iter().enumerate() {
+        // The wrong step has more work right below it.
+        let mut d = checked_step_desk(vec![strong_read("2x+6=14"), strong_read("2x=20"), strong_read("x=10")]);
+        d.app.tap(Hit::Tint(tint as u8));
+        d.app.tap(Hit::LiveStep(0, 1));
+        d.wait(1.0);
+        assert!(d.app.shown_live_tip().is_some());
+        let lines = d.app.note().unwrap().lines(0);
+        let below = smartnotes::draw::rect(lines[1].left - 4.0, lines[1].bottom + 10.0, 640.0, 160.0);
+        let words = words_over(&d, below);
+        assert!(words.len() >= 2, "the help and its button are drawn: {words:?}");
+        for c in words {
+            assert!(contrast(c, paper) >= READABLE, "{c:?} reads on paper {tint}");
+        }
+        let spot = [lines[2].left + 10.0, (lines[2].top + lines[2].bottom) / 2.0];
+        let covered = d.app.scene.over.shapes.iter().any(|s| s.kind != 2 && s.fill == paper && s.a[2] > 170.0 && s.a[1] <= spot[1] - 4.0 && s.a[1] + s.a[3] >= spot[1]);
+        assert!(covered, "the next line does not show through the help on paper {tint}");
+    }
+}
+
+#[test]
+fn ink_on_a_worksheet_stays_dark_in_a_note_on_night_paper() {
+    use smartnotes::theme::{contrast, NIGHT, PAPER, READABLE};
+    let mut d = Desk::with(|a| a.open(6));
+    d.app.tap(Hit::Tint(4));
+    d.wait(1.0);
+    let (a, b) = (screen(&d, 300.0, 440.0), screen(&d, 420.0, 450.0));
+    d.drag(Kind::Pen, a, b);
+    d.wait(1.0);
+    let n = d.app.note().unwrap();
+    assert!(n.pages[0].back.is_some());
+    assert_eq!(n.paper_at(440.0), PAPER);
+    assert!(ink_colours(&d).iter().all(|c| contrast(*c, PAPER) >= READABLE), "{:?} on the white print", ink_colours(&d));
+    d.app.tap(Hit::AddPage);
+    d.wait(1.0);
+    let n = d.app.note().unwrap();
+    let blank = n.pages.iter().rposition(|p| p.back.is_none()).expect("a blank page");
+    assert_eq!(n.paper_at(smartnotes::model::page_rect(blank).y + 40.0), NIGHT, "a blank page keeps the note's paper");
 }

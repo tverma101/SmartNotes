@@ -994,6 +994,8 @@ pub struct App {
     /// move that changes the view rebuilds them from the tessellation
     /// cache instead of trusting a bounding box of past views.
     pub(crate) ink_view: Option<(Id, Rect)>,
+    /// The strokes the built ink shows in the pointing colour.
+    pub(crate) ink_pointed: std::collections::HashSet<usize>,
     /// Each question's ink, grouped into rows once per note revision. An
     /// edit bumps the revision, so a stale row can never be drawn.
     pub(crate) rows: Vec<crate::model::Rows>,
@@ -1314,6 +1316,7 @@ impl App {
             ink_cache: HashMap::new(),
             ink_cache_bytes: 0,
             ink_view: None,
+            ink_pointed: Default::default(),
             rows: Vec::new(),
             rows_key: None,
             names: Default::default(),

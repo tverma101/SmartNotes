@@ -928,8 +928,8 @@ impl App {
             Some((_, Hit::Peek(k), ..)) => Some(k),
             _ => None,
         };
-        let bad = self.mark(State::Wrong);
         for (k, c) in self.aid.checks.clone() {
+            let bad = self.mark_on(State::Wrong, self.notes[id].paper_at(c.area.y));
             let l = &mut self.scene.over;
             for p in &c.wrong {
                 l.path(p, (4.5 / z).max(4.0), bad);

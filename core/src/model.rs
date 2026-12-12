@@ -1,7 +1,7 @@
 //! A note and everything on its pages. Nothing here draws.
 use crate::check::LineState;
 use crate::draw::{rect, Rect};
-use crate::theme::Rgba;
+use crate::theme::{Rgba, PAPER, TINTS};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -536,6 +536,14 @@ fn contains_ink(f: Rect, start: [f32; 2], b: Rect) -> bool {
 impl Note {
     pub fn blank(id: Id, name: &str, color: Rgba) -> Self {
         Note { id, name: name.into(), color, pages: vec![Page::default()], ..Default::default() }
+    }
+    /// The colour of the page under `y`. A worksheet's page is white
+    /// whatever paper the rest of the note is on.
+    pub fn paper_at(&self, y: f32) -> Rgba {
+        match self.pages.get(page_at(y)) {
+            Some(p) if p.back.is_some() => PAPER,
+            _ => TINTS[self.tint as usize % TINTS.len()],
+        }
     }
     pub fn bottom(&self) -> f32 {
         self.pages.len() as f32 * STRIDE - PAGE_GAP

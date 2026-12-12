@@ -510,6 +510,32 @@ fn formatted_note() -> smartnotes::model::Note {
     n
 }
 
+/// A wrong step with its help open, part of it highlighted, on paper `tint`.
+fn wrong_ink(a: &mut App, tint: u8) {
+    use smartnotes::model::{Item, Nib, Note, Point, Question};
+    let mut note = Note::blank(9001, "Wrong step", smartnotes::theme::BLOCKS[0]);
+    note.tint = tint;
+    note.questions.push(Question { frame: smartnotes::draw::rect(60.0, 100.0, 760.0, 420.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    let lines = ["2x+6=14", "2x=20", "x=10"];
+    for (k, text) in lines.iter().enumerate() {
+        for (_, strokes) in hand::write(text, 130.0, 190.0 + 110.0 * k as f32, 46.0, 7 + k as u32) {
+            for points in strokes {
+                note.add(Item::ink(points, Nib::Ball, smartnotes::theme::INK));
+            }
+        }
+    }
+    let swipe = |x: f32| Point { x, y: 280.0, r: 20.0 };
+    note.add(Item::ink(vec![swipe(225.0), swipe(330.0)], Nib::Marker, smartnotes::theme::MARKERS[0]));
+    let reads: Vec<_> = lines.iter().map(|t| smartnotes::reader::Read::sure(*t).with_min_prob(0.99)).collect();
+    let mut reader = smartnotes::reader::Fixture::for_lines(&note, 0, &reads);
+    a.notes.push(note);
+    a.reader_available();
+    a.open(a.notes.len() - 1);
+    a.frame(1.0);
+    a.read_due(&mut reader);
+    a.tap(Hit::LiveStep(0, 1));
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let out = args.next().unwrap_or_else(|| "target/snapshots".into());
@@ -546,6 +572,12 @@ fn main() {
             "Biology".chars().for_each(|c| a.key(c));
         }),
         ("equations", 2.0, |a| a.open(0)),
+        ("wrong-ink", 2.0, |a| wrong_ink(a, 0)),
+        ("wrong-ink-night", 2.0, |a| wrong_ink(a, 4)),
+        ("worksheet-night", 2.0, |a| {
+            a.open(6);
+            a.tap(Hit::Tint(4));
+        }),
         ("long-division", 2.0, |a| {
             let note = division_note();
             let mut reader = smartnotes::reader::Fixture::new();

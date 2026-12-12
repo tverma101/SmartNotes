@@ -144,7 +144,7 @@ pub(crate) fn ruling(t: Template) -> Vec<([f32; 2], [f32; 2], bool)> {
 /// Sets a text box on the page from its laid-out runs. Returns where the
 /// last line ends.
 #[allow(clippy::too_many_arguments)]
-fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, look: &Look, c: Rgba, paper: Rgba, muted: &[usize]) -> (f32, f32) {
+fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, look: &Look, c: Rgba, paper: Rgba, muted: &[usize], (right, wrong): (Rgba, Rgba)) -> (f32, f32) {
     let face = words::face(look);
     let mut end = (b.x, b.y);
     let mut ticked = false;
@@ -185,7 +185,7 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
             l.fill(rect(x, y + size * 0.66, r.w, thin), c);
         }
         if let Some(s) = &r.sum {
-            l.text(t, Face::SemiBold, size, x + r.w + size * 0.3, y + size, mix(OK, paper, 0.1), s);
+            l.text(t, Face::SemiBold, size, x + r.w + size * 0.3, y + size, right, s);
         }
         if let Some(state) = r.state.as_ref().filter(|_| !muted.contains(&r.para)) {
             let (cx, cy) = (x + r.w + size * 0.55, y + size * 0.55);
@@ -207,8 +207,8 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
                 | LineState::Given
                 | LineState::Probability
                 | LineState::Stats
-                | LineState::LongDivision => icon(l, CHECK, cx, cy, size * 0.04, mix(OK, paper, 0.1)),
-                LineState::Wrong { .. } | LineState::Carried { .. } => icon(l, CLOSE, cx, cy, size * 0.035, mix(BAD, paper, 0.1)),
+                | LineState::LongDivision => icon(l, CHECK, cx, cy, size * 0.04, right),
+                LineState::Wrong { .. } | LineState::Carried { .. } => icon(l, CLOSE, cx, cy, size * 0.035, wrong),
                 LineState::Unsupported(_) => {
                     let w = size * 0.36;
                     l.fill(rect(cx - w / 2.0, cy - size * 0.03, w, (size * 0.06).max(1.2)), mix(IDLE, paper, 0.1));
@@ -302,15 +302,17 @@ impl App {
             if !f.overlaps(&wide) && !tail.is_some_and(|e| e.overlaps(&wide)) {
                 continue;
             }
-            self.draw_question(id, q, &gap, chrome, paper, number);
+            let under = self.notes[id].paper_at(self.notes[id].questions[q].frame.y);
+            self.draw_question(id, q, &gap, chrome, under, number);
         }
-        let word_hint_anchor = self.draw_placed(id, &gap, paper);
+        let word_hint_anchor = self.draw_placed(id, &gap);
         let full_ink = self.ink_stale
             || self.hint.is_some()
+            || self.ink_pointed != self.pointed_strokes(id)
             || self.focus_fade.moving(self.now)
             || self.ink_view.is_none_or(|(n, _)| n != self.notes[id].id);
         if full_ink {
-            self.draw_ink(id, &gap, paper);
+            self.draw_ink(id, &gap);
         } else if let Some((_, built)) = self.ink_view {
             // The built layers hold exactly the strokes of the one view
             // they were built for, so only an unchanged view can reuse
@@ -320,10 +322,10 @@ impl App {
             // they rebuild even when the view stood still.
             let morphing = (0..self.notes[id].items.len()).any(|i| self.aid.morphing(i, self.now).is_some());
             if morphing || built != wide {
-                self.draw_ink(id, &gap, paper);
+                self.draw_ink(id, &gap);
             }
         }
-        self.draw_live(paper);
+        self.draw_live(id);
         if self.hint.is_some() {
             self.draw_hint(id, &gap);
         }
@@ -341,7 +343,7 @@ impl App {
     }
 
     /// Pictures and text boxes.
-    fn draw_placed(&mut self, id: usize, gap: &Gap, paper: Rgba) -> Option<Rect> {
+    fn draw_placed(&mut self, id: usize, gap: &Gap) -> Option<Rect> {
         let editing = match &self.typing {
             Some(t) => match t.field {
                 Field::Words(k, _) => Some(k),
@@ -363,6 +365,7 @@ impl App {
             if !matches!(i.body, Body::Ink { .. } | Body::Link { .. } | Body::Words { .. }) && !b.overlaps(&view) {
                 continue;
             }
+            let paper = self.notes[id].paper_at(i.bounds.y);
             match &i.body {
                 Body::Picture(p) => self.scene.pictures.push((*p, b, [0.0, 0.0, 1.0, 1.0])),
                 Body::Words { text, size, color, look, ticks } => {
@@ -380,6 +383,7 @@ impl App {
                         let bottom = b.y + runs.len() as f32 * size * LEAD;
                         hint_anchor = Some(rect(b.x, bottom, b.w, 0.0));
                     }
+                    let verdicts = (self.mark_on(State::Right, paper), self.mark_on(State::Wrong, paper));
                     let l = &mut self.scene.mid;
                     if editing == Some(k) {
                         l.frame(b.grow(10.0), 1.5, alpha(COBALT, 0.05), COBALT);
@@ -392,7 +396,7 @@ impl App {
                         None => 0,
                     };
                     let spot = (editing == Some(k)).then(|| words::caret_spot(&self.scene.text, text, *size, look, &b, caret));
-                    set(l, &mut self.scene.text, b, &runs, *size, look, c, paper, &muted);
+                    set(l, &mut self.scene.text, b, &runs, *size, look, c, paper, &muted, verdicts);
                     if let Some((x, y)) = spot {
                         l.fill(rect(x + 1.0, y, 2.0, *size * 1.05), COBALT);
                     }
@@ -447,18 +451,21 @@ impl App {
         }
         let text = if self.shelf.prefs.answers { h.answer.as_deref().unwrap_or(&h.message) } else { h.message.as_str() };
         let y = anchor.y + 6.0;
+        let [paper, plum, _, soft, line] = self.help_inks(anchor.y);
         let w = anchor.w.clamp(180.0, 520.0);
         let x = anchor.x.clamp(20.0, PAGE_W - w - 20.0);
         let t = &mut self.scene.text;
         let rows = t.wrap(Face::Regular, 21.0, text, w);
         let l = &mut self.scene.over;
-        l.fill(rect(x, y + 4.0, w, 1.0), alpha(LINE, k));
-        for (i, row) in rows.iter().enumerate() {
-            l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(PLUM, k), row.trim_end());
-        }
         let baseline = y + 40.0 + rows.len() as f32 * 27.0;
-        let e = l.text(t, Face::Regular, 18.0, x, baseline, alpha(SOFT, k), "Ignore");
-        l.fill(rect(x, baseline + 4.0, e - x, 1.0), alpha(SOFT, k));
+        // Whatever is written below must not show through the words.
+        l.fill(rect(x - 8.0, y + 4.0, w + 16.0, baseline + 14.0 - y), alpha(paper, k));
+        l.fill(rect(x, y + 4.0, w, 1.0), alpha(line, k));
+        for (i, row) in rows.iter().enumerate() {
+            l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(plum, k), row.trim_end());
+        }
+        let e = l.text(t, Face::Regular, 18.0, x, baseline, alpha(soft, k), "Ignore");
+        l.fill(rect(x, baseline + 4.0, e - x, 1.0), alpha(soft, k));
         let r = rect(x - 8.0, baseline - 20.0, e - x + 16.0, 40.0);
         let r = self.camera.to_screen(r);
         self.hit(r, Hit::Ignore);
@@ -468,7 +475,7 @@ impl App {
     /// are cleared and every stroke in view is stamped in item order,
     /// reusing the tessellation cache. The layers therefore hold exactly
     /// the visible strokes, whatever the camera did to get here.
-    fn draw_ink(&mut self, id: usize, gap: &Gap, paper: Rgba) {
+    fn draw_ink(&mut self, id: usize, gap: &Gap) {
         let s = &mut self.scene;
         let scale = s.camera.zoom * s.density;
         let (mut ink, mut marker) = (std::mem::take(&mut s.ink), std::mem::take(&mut s.marker));
@@ -480,13 +487,18 @@ impl App {
         let heard = self.playing.and_then(|(k, since)| Some((self.notes[id].clips.get(k)?.id, self.now - since)));
         // Lines shown typeset: their ink stays in the note but is not drawn.
         // A line mid-replay or mid-tidy keeps its ribbons until it settles.
-        let done = self.typeset_lines(id, heard, paper);
+        let pointed_at = self.pointed_strokes(id);
+        // One colour for all of it, so a line half under highlighter doesn't
+        // come out in two.
+        let pointed_box = pointed_at.iter().map(|&i| self.notes[id].items[i].bounds).reduce(|a, b| a.union(&b)).unwrap_or_default();
+        let done = self.typeset_lines(id, heard);
         let skip: std::collections::HashSet<usize> = done.iter().flat_map(|d| d.pieces.iter().copied()).collect();
         let note_id = self.notes[id].id;
         for (i, s) in self.notes[id].items.iter().enumerate().filter(|(_, s)| s.alive) {
             let Body::Ink { points, nib, color } = &s.body else { continue };
             let [x, y] = s.middle();
             let dy = gap.shift(s.question, x, y);
+            let paper = self.notes[id].paper_at(y);
             // While a recording plays, what hasn't been written yet is faint.
             let later = heard.is_some_and(|(cid, at)| s.heard.is_some_and(|h| h.0 == cid && h.1 as f64 > at));
             let fade = self.fade(s.question).max(if later { 0.85 } else { 0.0 });
@@ -508,8 +520,7 @@ impl App {
             } else if skip.contains(&i) {
                 continue;
             } else {
-                let hinted = gap.q == s.question && s.reading.is_some_and(|r| r.wrong) && self.hint.is_some();
-                let c = if hinted { PLUM } else { seen(*color, paper) };
+                let c = if pointed_at.contains(&i) { self.pointed_ink(id, *color, pointed_box) } else { seen(*color, paper) };
                 (&mut ink, mix(c, paper, fade))
             };
             // Finished strokes tessellate once; a hit reuses those shapes
@@ -548,21 +559,68 @@ impl App {
             }
         }
         for d in &done {
-            let c = mix(d.color, paper, self.fade(Some(d.q)));
+            let c = mix(d.color, self.notes[id].paper_at(d.baseline), self.fade(Some(d.q)));
             let dy = gap.shift(Some(d.q), d.x, d.baseline);
             crate::mathtext::draw(&mut ink, &mut self.scene.text, &d.lay, d.em, d.x, d.baseline + dy, c);
         }
         self.ink_view = Some((note_id, view));
+        self.ink_pointed = pointed_at;
         self.scene.ink = ink;
         self.scene.marker = marker;
         self.scene.ink_rev += 1;
         self.ink_stale = false;
     }
 
+    /// The strokes the open help is about, drawn in a colour of their own
+    /// until it closes: the very characters that slipped when their strokes
+    /// are certain, or else the whole line the checker proved wrong.
+    fn pointed_strokes(&self, id: usize) -> std::collections::HashSet<usize> {
+        let n = &self.notes[id];
+        if let Some((q, _)) = self.hint {
+            return (0..n.items.len()).filter(|&k| n.items[k].question == Some(q) && n.items[k].reading.is_some_and(|r| r.wrong)).collect();
+        }
+        let Some(tip) = self.live_tip.as_ref().filter(|_| self.hint_open.to > 0.0) else { return Default::default() };
+        // Only the step that went wrong, not the ones it carried along.
+        if !matches!(n.line_states.get(&tip.q).and_then(|s| s.get(tip.line)), Some(LineState::Wrong { .. })) {
+            return Default::default();
+        }
+        let Some((rows, group)) = self.rows.get(tip.q).and_then(|r| Some((r, r.groups.get(tip.line)?))) else { return Default::default() };
+        let ids: Vec<usize> = group.strokes.iter().map(|&k| rows.ids[k]).collect();
+        ids.into_iter().collect()
+    }
+
+    /// What help written at `y` on the open note is drawn with: the page's
+    /// own colour, to lay it on, then help, plain, quiet and rule.
+    fn help_inks(&self, y: f32) -> [Rgba; 5] {
+        let paper = self.note().map_or(PAPER, |n| n.paper_at(y));
+        let text = seen(TEXT, paper);
+        [paper, stand_out(PLUM, &[paper], READABLE), text, stand_out(SOFT, &[paper], READABLE), mix(paper, text, 0.15)]
+    }
+
+    /// The pointing colour for ink at `b`, against the paper and any
+    /// highlighter over it.
+    fn pointed_ink(&self, id: usize, pen: Rgba, b: Rect) -> Rgba {
+        let mut on = self.highlights(id, b);
+        let paper = self.notes[id].paper_at(b.y + b.h / 2.0);
+        on.push(paper);
+        pointed(seen(pen, paper), &on)
+    }
+
+    /// The colours highlighter leaves on the page across `b`.
+    fn highlights(&self, id: usize, b: Rect) -> Vec<Rgba> {
+        let paper = self.notes[id].paper_at(b.y + b.h / 2.0);
+        let over = self.notes[id].live_items().filter(|s| s.bounds.overlaps(&b));
+        over.filter_map(|s| match s.body {
+            Body::Ink { nib: Nib::Marker, color, .. } => Some(highlighted(color, paper)),
+            _ => None,
+        })
+        .collect()
+    }
+
     /// The fully written lines of formatted questions, placed on their ink
     /// and sized to its height. Pieces still missing from a replay, or
     /// mid-tidy, keep their ribbons instead.
-    fn typeset_lines(&mut self, id: usize, heard: Option<(crate::model::Id, f64)>, paper: Rgba) -> Vec<DoneLine> {
+    fn typeset_lines(&mut self, id: usize, heard: Option<(crate::model::Id, f64)>) -> Vec<DoneLine> {
         let mut done = Vec::new();
         let questions: Vec<usize> = self.notes[id].alive().filter(|&q| self.notes[id].formatted(q)).collect();
         for q in questions {
@@ -591,10 +649,11 @@ impl App {
                     continue;
                 }
                 let color = match &n.items[pieces[0]].body {
-                    Body::Ink { color, .. } => seen(*color, paper),
+                    Body::Ink { color, .. } => seen(*color, n.paper_at(line.y + line.h / 2.0)),
                     _ => continue,
                 };
-                let color = if self.hint == Some((q, l)) { PLUM } else { color };
+                let tip = self.live_tip.as_ref().is_some_and(|t| (t.q, t.line) == (q, l)) && n.lines(q).get(l).is_some_and(|l| l.state == State::Wrong);
+                let color = if self.hint == Some((q, l)) || tip { self.pointed_ink(id, color, *line) } else { color };
                 let (em, x, baseline) = typeset_place(*line, lay);
                 done.push(DoneLine { lay: std::rc::Rc::clone(lay), q, em, x, baseline, color, pieces: pieces.clone() });
             }
@@ -602,7 +661,7 @@ impl App {
         done
     }
 
-    fn draw_live(&mut self, paper: Rgba) {
+    fn draw_live(&mut self, id: usize) {
         let z = self.camera.zoom;
         let kit = self.shelf.kit;
         // Room being opened under a box, worked out before the scene is borrowed.
@@ -617,6 +676,11 @@ impl App {
                 let f = qq.frame;
                 (rect(f.x, f.y, f.w, f.h + extra), rect(f.x, f.bottom(), f.w, extra))
             })),
+        };
+        let paper = match self.live.as_ref().map(|l| &l.1) {
+            Some(Live::Draw { start, .. }) => self.notes[id].paper_at(start[1]),
+            Some(Live::Shape { from, .. } | Live::Frame { from, .. }) => self.notes[id].paper_at(from[1]),
+            _ => PAPER,
         };
         let s = &mut self.scene;
         match self.live.as_ref().map(|l| &l.1) {
@@ -730,8 +794,11 @@ impl App {
         } else {
             Vec::new()
         };
-        let black = seen(INK, paper);
-        let edge = if printed { mix(black, PAPER, 0.62) } else { black };
+        // A box carried from a white worksheet onto dark paper, or back,
+        // is drawn to show on both.
+        let end = self.notes[id].paper_at(self.notes[id].questions[q].frame.bottom());
+        let black = if dark(end) == dark(paper) { seen(INK, paper) } else { stand_out(IDLE, &[paper, end], 3.0) };
+        let edge = if printed && dark(end) == dark(paper) { mix(black, PAPER, 0.62) } else { black };
         let tone = |c: Rgba| mix(c, paper, fade);
         let moved = |i: usize| match self.hint {
             Some((hq, hl)) if hinted && hq == q && i > hl => gap.by,
@@ -744,8 +811,8 @@ impl App {
         };
         let (close, pop) = (ease(0.1, 0.6), if self.shelf.prefs.party { ease(0.6, 0.4) } else { 0.0 });
         let bar = bar_width(self.shelf.prefs.bar);
-        let good = self.mark(State::Right);
-        let marks = (good, self.mark(State::Wrong), self.mark(State::Reading), self.mark(State::Unread));
+        let good = self.mark_on(State::Right, paper);
+        let marks = (good, self.mark_on(State::Wrong, paper), self.mark_on(State::Reading, paper), self.mark(State::Unread));
 
         let l = &mut self.scene.mid;
         let (x, y, r, b) = (f.x, f.y, f.right(), f.bottom());
@@ -882,8 +949,13 @@ impl App {
                     None => Some(if self.reader_seen { LiveMark::Pending } else { LiveMark::Unavailable }),
                 };
                 let Some(mark) = mark else { continue };
-                let c = tone(self.mark(line.state));
                 let right = wide.get(i).copied().unwrap_or(line.right);
+                let mut c = self.mark_on(line.state, self.notes[id].paper_at(line.bottom));
+                let lit = self.highlights(id, rect(right + 11.0, (line.top + line.bottom) / 2.0 - 7.0, 14.0, 14.0));
+                if line.state != State::Unread && !lit.is_empty() {
+                    c = stand_out(c, &lit, 3.0);
+                }
+                let c = tone(c);
                 self.live_marker(mark, right + 18.0, (line.top + line.bottom) / 2.0, c);
             }
         }
@@ -973,8 +1045,9 @@ impl App {
             self.dirty = true;
             return;
         };
+        let [_, plum, plain, soft, _] = self.help_inks(abs.y);
         let l = &mut self.scene.over;
-        l.round(abs.grow(3.0), 5.0, 2.5, alpha(PAPER, 0.0), alpha(PLUM, 1.0));
+        l.round(abs.grow(3.0), 5.0, 2.5, alpha(PAPER, 0.0), plum);
         let (label, hit) = if is_premise {
             ("Remove premise", Hit::DropPremise(q))
         } else {
@@ -983,9 +1056,9 @@ impl App {
         let baseline = abs.bottom() + 30.0;
         let end = {
             let t = &mut self.scene.text;
-            l.text(t, Face::SemiBold, 19.0, abs.x, baseline, TEXT, label)
+            l.text(t, Face::SemiBold, 19.0, abs.x, baseline, plain, label)
         };
-        l.fill(rect(abs.x, baseline + 5.0, end - abs.x, 1.5), SOFT);
+        l.fill(rect(abs.x, baseline + 5.0, end - abs.x, 1.5), soft);
         let r = cam.to_screen(rect(abs.x - 8.0, baseline - 20.0, end - abs.x + 16.0, 32.0));
         self.hit(r, hit);
     }
@@ -1004,24 +1077,28 @@ impl App {
         let x = h.x;
         let y = h.bottom + 6.0;
         let w = h.w.clamp(180.0, 620.0);
+        let [paper, plum, plain, soft, rule] = self.help_inks(h.bottom);
         // Only a step the checker proved wrong itself may be explained
         // online; carried and grey lines point at their root instead.
-        let (can_explain, paper) = match self.screen {
-            Screen::Note(i) => (
-                matches!(
-                    self.notes[i].line_states.get(&h.q).and_then(|s| s.get(h.line)),
-                    Some(LineState::Wrong { .. })
-                ),
-                TINTS[self.notes[i].tint as usize % TINTS.len()],
-            ),
-            _ => (false, PAPER),
-        };
+        let can_explain = self
+            .note()
+            .is_some_and(|n| matches!(n.line_states.get(&h.q).and_then(|s| s.get(h.line)), Some(LineState::Wrong { .. })));
         let t = &mut self.scene.text;
         let lines = t.wrap(Face::Regular, 21.0, &text, w);
         let l = &mut self.scene.over;
-        l.fill(rect(x, y + 4.0, w, 1.0), alpha(LINE, k));
+        // Work written below must not show through the words. The consent
+        // card and the answer lay down their own paper further on.
+        let rest = match &h.explain {
+            _ if !can_explain => 0.0,
+            None => 34.0,
+            Some(ExplainUi::Waiting { .. } | ExplainUi::Failed(_)) => 48.0,
+            Some(_) => 10.0,
+        };
+        let foot = y + 40.0 + lines.len() as f32 * 27.0 + rest;
+        l.fill(rect(x - 8.0, y + 4.0, w + 16.0, foot - y - 4.0), alpha(paper, k));
+        l.fill(rect(x, y + 4.0, w, 1.0), alpha(rule, k));
         for (i, line) in lines.iter().enumerate() {
-            l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(PLUM, k), line.trim_end());
+            l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(plum, k), line.trim_end());
         }
         let mut yy = y + 40.0 + lines.len() as f32 * 27.0;
         if can_explain {
@@ -1030,8 +1107,8 @@ impl App {
                 let t = &mut app.scene.text;
                 let l = &mut app.scene.over;
                 let face = if bold { Face::SemiBold } else { Face::Regular };
-                let end = l.text(t, face, 18.0, bx, baseline, alpha(TEXT, k), label);
-                l.fill(rect(bx, baseline + 4.0, end - bx, 1.0), alpha(SOFT, k));
+                let end = l.text(t, face, 18.0, bx, baseline, alpha(plain, k), label);
+                l.fill(rect(bx, baseline + 4.0, end - bx, 1.0), alpha(soft, k));
                 let r = app.camera.to_screen(rect(bx - 6.0, baseline - 17.0, end - bx + 12.0, 26.0));
                 app.hit(r, hit);
                 end
@@ -1067,18 +1144,18 @@ impl App {
                     yy += 14.0;
                     for line in &dest {
                         yy += 21.0;
-                        l.text(t, Face::SemiBold, 18.0, x, yy, alpha(TEXT, k), line.trim_end());
+                        l.text(t, Face::SemiBold, 18.0, x, yy, alpha(plain, k), line.trim_end());
                     }
                     for line in &model_rows {
                         yy += 21.0;
-                        l.text(t, Face::Regular, 16.0, x, yy, alpha(TEXT, k), line.trim_end());
+                        l.text(t, Face::Regular, 16.0, x, yy, alpha(plain, k), line.trim_end());
                     }
                     for line in &rows {
                         yy += 21.0;
-                        l.text(t, Face::Regular, 16.0, x, yy, alpha(TEXT, k), line.trim_end());
+                        l.text(t, Face::Regular, 16.0, x, yy, alpha(plain, k), line.trim_end());
                     }
                     yy += 16.0;
-                    l.text(t, Face::Regular, 15.0, x, yy, alpha(SOFT, k), "Only the step above is sent.");
+                    l.text(t, Face::Regular, 15.0, x, yy, alpha(soft, k), "Only the step above is sent.");
                     yy += 30.0;
                     let end = button(self, x, yy, "Send", true, Hit::ExplainSend);
                     button(self, end + 40.0, yy, "Cancel", false, Hit::ExplainCancel);
@@ -1087,7 +1164,7 @@ impl App {
                     yy += 18.0;
                     let l = &mut self.scene.over;
                     let t = &mut self.scene.text;
-                    l.text(t, Face::Regular, 18.0, x, yy + 22.0, alpha(SOFT, k), &format!("Asking {host}…"));
+                    l.text(t, Face::Regular, 18.0, x, yy + 22.0, alpha(soft, k), &format!("Asking {host}…"));
                 }
                 Some(ExplainUi::Done(text)) => {
                     let t = &mut self.scene.text;
@@ -1098,18 +1175,18 @@ impl App {
                     yy += 16.0;
                     // The model's words, labelled as its own and kept apart
                     // from the checker's witness above.
-                    l.text(t, Face::SemiBold, 17.0, x, yy + 22.0, alpha(TEXT, k), "From the explainer - may be wrong:");
+                    l.text(t, Face::SemiBold, 17.0, x, yy + 22.0, alpha(plain, k), "From the explainer - may be wrong:");
                     yy += 28.0;
                     for line in &rows {
                         yy += 24.0;
-                        l.text(t, Face::Regular, 18.0, x, yy, alpha(TEXT, k), line.trim_end());
+                        l.text(t, Face::Regular, 18.0, x, yy, alpha(plain, k), line.trim_end());
                     }
                 }
                 Some(ExplainUi::Failed(error)) => {
                     yy += 18.0;
                     let l = &mut self.scene.over;
                     let t = &mut self.scene.text;
-                    l.text(t, Face::Regular, 17.0, x, yy + 22.0, alpha(SOFT, k), &error.message());
+                    l.text(t, Face::Regular, 17.0, x, yy + 22.0, alpha(soft, k), &error.message());
                 }
             }
         }
@@ -1153,15 +1230,16 @@ impl App {
             return;
         }
         let (x, y) = (f.x + 84.0, gap.cut);
+        let [_, plum, _, soft, rule] = self.help_inks(y);
         let t = &mut self.scene.text;
         let l = &mut self.scene.over;
         let w = f.right() - x - 24.0;
-        l.fill(rect(x, y + 4.0, w, 1.0), alpha(LINE, k));
-        l.fill(rect(x, y + gap.by - 8.0, w, 1.0), alpha(LINE, k));
-        let end = l.text(t, Face::Regular, 22.0, x, y + 53.0, alpha(PLUM, k), hint);
+        l.fill(rect(x, y + 4.0, w, 1.0), alpha(rule, k));
+        l.fill(rect(x, y + gap.by - 8.0, w, 1.0), alpha(rule, k));
+        let end = l.text(t, Face::Regular, 22.0, x, y + 53.0, alpha(plum, k), hint);
         let ix = end + 28.0;
-        let e = l.text(t, Face::Regular, 18.0, ix, y + 53.0, alpha(SOFT, k), "Ignore");
-        l.fill(rect(ix, y + 57.0, e - ix, 1.0), alpha(SOFT, k));
+        let e = l.text(t, Face::Regular, 18.0, ix, y + 53.0, alpha(soft, k), "Ignore");
+        l.fill(rect(ix, y + 57.0, e - ix, 1.0), alpha(soft, k));
         let r = rect(ix - 16.0, y + 24.0, e - ix + 32.0, 48.0);
         let r = self.camera.to_screen(r);
         self.hit(r, Hit::Ignore);
@@ -1177,7 +1255,7 @@ impl App {
         if self.minis.get(&key).is_none_or(|m| (m.0, m.1) != stamp) {
             let k = w / PAGE_W;
             let top = page_rect(page).y;
-            let paper = TINTS[n.tint as usize % TINTS.len()];
+            let paper = n.paper_at(top);
             let mut l = Layer::default();
             l.clear(1.0, false);
             let pt = |x: f32, y: f32| [x * k, (y - top) * k];

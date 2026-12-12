@@ -22,6 +22,15 @@ impl App {
         }
     }
 
+    /// The colour for a result drawn on a page: the same hue, made to stand
+    /// out from that paper. Unsure stays a quiet grey.
+    pub(crate) fn mark_on(&self, s: State, paper: Rgba) -> Rgba {
+        match s {
+            State::Unread => self.mark(s),
+            _ => stand_out(self.mark(s), &[paper], READABLE),
+        }
+    }
+
     /// Opens the sample note and plays it.
     pub(crate) fn play_demo(&mut self) {
         let old = self.notes.iter().position(|n| n.demo && n.questions.len() == 3 && n.trashed.is_none() && !n.locked);
