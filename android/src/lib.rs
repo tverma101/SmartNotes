@@ -320,6 +320,8 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
     let mut due: Option<f64> = None;
     let mut night = false;
     let mut waiting = false;
+    #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
+    let mut frames_drawn: u64 = 0;
     loop {
         let mut next = match due.filter(|_| out.is_some()) {
             None => match rx.recv() {
@@ -462,7 +464,11 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                 }
                 Msg::InkChecked(id, outcome) => {
                     if let Some(a) = &mut app {
-                        a.apply_checked_batch(id, outcome);
+                        #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
+                        log(&format!("apply batch {id} texts={:?} states={:?}", outcome.texts, outcome.states));
+                        let applied = a.apply_checked_batch(id, outcome);
+                        #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
+                        log(&format!("apply batch {id} applied={applied}"));
                         send_reads(a, reader.as_ref());
                     }
                 }
@@ -490,6 +496,11 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
         let t = now();
         if a.wake().is_some_and(|w| w <= t) {
             screen.draw(a.frame(t));
+            #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
+            {
+                frames_drawn += 1;
+                log(&format!("frame {frames_drawn} t={t:.3} wake={:?}", a.wake()));
+            }
             pass_on(std::mem::take(&mut a.asks));
             send_reads(a, reader.as_ref());
             send_explains(a);
