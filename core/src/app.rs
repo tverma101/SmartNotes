@@ -4274,6 +4274,9 @@ impl App {
                         "the two sides are not defined at the same points (x = {})",
                         number(*at)
                     ),
+                    crate::math::IntegralEvidence::TwoVariable { expected, claimed } => {
+                        format!("the exact result is {expected}, not {claimed}")
+                    }
                     crate::math::IntegralEvidence::MethodBounds {
                         expected_lo,
                         expected_hi,
@@ -4861,6 +4864,9 @@ impl App {
                             | crate::math::IntegralEvidence::MethodDomain(_)
                             | crate::math::IntegralEvidence::MethodBounds { .. },
                         ) => "Not this method step",
+                        Some(crate::math::IntegralEvidence::TwoVariable { .. }) => {
+                            "Not this two-variable claim"
+                        }
                         _ => "Not the integral",
                     };
                     format!("{prefix}: {}.", witness(counterexample))

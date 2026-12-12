@@ -872,6 +872,110 @@ fn unsupported_method_steps_stay_grey() {
 }
 
 #[test]
+fn two_variable_claims_are_proven_exactly() {
+    for line in [
+        "partial dx of x^2*y = 2x*y",
+        "partial dy of x^2*y = x^2",
+        "partial dx of x*y + 3x = y + 3",
+        "partial dy of 5 = 0",
+        "partial dx of (x+y)^2 = 2x + 2y",
+        "gradient of x^2*y at (2, 3) = (12, 4)",
+        "gradient of x + y at (-1, 7) = (1, 1)",
+        "directional derivative of x^2*y at (2, 3) along (1, 0) = 12",
+        "directional derivative of x^2*y at (2, 3) along (3/5, 4/5) = 52/5",
+        "double integral of x*y over x from 0 to 2 and y from 0 to 3 = 9",
+        "double integral of 1 over x from 0 to 2 and y from 0 to 3 = 6",
+        "double integral of x^2*y over x from -1 to 1 and y from 0 to 2 = 4/3",
+        // Reversed bounds give the exact negative value.
+        "double integral of x*y over x from 2 to 0 and y from 0 to 3 = -9",
+        "double integral of y over x from 0 to 2 and y from 0 to 3 = 9",
+        // A zeroth power is one.
+        "partial dx of x^0*y = 0",
+        // The two bound pairs may be written in either order.
+        "double integral of x*y over y from 0 to 3 and x from 0 to 2 = 9",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+}
+
+#[test]
+fn a_wrong_two_variable_claim_is_red_with_exact_evidence() {
+    let wrong = |line: &str| match check_step(line, line) {
+        Step::Wrong { counterexample } => counterexample.integral_evidence().cloned(),
+        _ => None,
+    };
+    assert_eq!(
+        wrong("partial dx of x^2*y = 2x"),
+        Some(IntegralEvidence::TwoVariable {
+            expected: "2x*y".to_string(),
+            claimed: "2x".to_string()
+        })
+    );
+    assert_eq!(
+        wrong("gradient of x^2*y at (2, 3) = (12, 3)"),
+        Some(IntegralEvidence::TwoVariable {
+            expected: "(12, 4) at (2, 3)".to_string(),
+            claimed: "(12, 3)".to_string()
+        })
+    );
+    // The exact directional derivative is 4, not the written 8.
+    assert_eq!(
+        wrong("directional derivative of x^2 at (2, 3) along (1, 0) = 8"),
+        Some(IntegralEvidence::TwoVariable {
+            expected: "4 at (2, 3)".to_string(),
+            claimed: "8".to_string()
+        })
+    );
+    assert_eq!(
+        wrong("double integral of x*y over x from 0 to 2 and y from 0 to 3 = 6"),
+        Some(IntegralEvidence::TwoVariable {
+            expected: "9".to_string(),
+            claimed: "6".to_string()
+        })
+    );
+}
+
+#[test]
+fn unsupported_two_variable_claims_stay_grey() {
+    for line in [
+        // Not a polynomial in x and y.
+        "partial dx of sin(x) = cos(x)",
+        "partial dx of 1/y = -1/y^2",
+        "partial dx of x^-1 = -x^-2",
+        // A direction that is not a unit vector is never read as normalised.
+        "directional derivative of x^2 at (2, 3) along (3, 4) = 12",
+        "directional derivative of x^2 at (2, 3) along (2, 0) = 8",
+        // An incomplete point, rectangle or value.
+        "gradient of x^2*y at (2) = (4)",
+        "gradient of x^2*y = (12, 4)",
+        "double integral of x*y over x from 0 to 2 = 3",
+        "double integral of x*y over x from 0 to 2 and y from 0 to 3",
+        "partial dx of x^2*y = 2x*y z",
+        "partial dx of x^2*y = 2x*y = 1",
+        // A digit directly after a variable is ambiguous, so it is refused.
+        "partial dx of x2 = 2",
+        // Past the degree cap of 8.
+        "partial dx of y^9 = 9y^8",
+        // A coefficient sum that overflows is refused, never zero.
+        "partial dx of (10000000000000000000*10000000000000000000x \
+         + 10000000000000000000*10000000000000000000x)*x = 0",
+        "double integral of (10000000000000000000*10000000000000000000x \
+         + 10000000000000000000*10000000000000000000x) \
+         over x from 0 to 1 and y from 0 to 1 = 0",
+    ] {
+        assert!(
+            matches!(check_step(line, line), Step::Unsupported(_)),
+            "{line} must stay grey"
+        );
+    }
+    // A two-variable claim is never compared with another lane's line.
+    assert_eq!(
+        check_step("partial dx of x^2*y = 2x*y", "x^2 = 4"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+}
+
+#[test]
 fn exact_numeric_rewrites_compare_values() {
     assert_eq!(check_step("1/2 + 1/4 = 3/4", "3/4 = 0.75"), Step::Right);
     assert_eq!(

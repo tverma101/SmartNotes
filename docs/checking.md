@@ -896,6 +896,32 @@ substitution that writes bounds on one side only, a transformed integrand
 written in `x`, and a decomposition whose left side has no denominator. A
 method step is never compared with another lane's line.
 
+A bounded two-variable slice reads exact polynomials in `x` and `y`, with
+rational coefficients and a power of at most 8 in each variable. Four forms
+are judged on their own line:
+
+- `partial dx of f = g` and `partial dy of f = g` compare the exact partial
+derivative with the written one. A wrong one is red and shows both
+polynomials exactly.
+- `gradient of f at (a, b) = (p, q)` compares the two partial derivatives at
+the written exact point, so a wrong component is red and shows both values
+and the point.
+- `directional derivative of f at (a, b) along (u, v) = value` compares the
+exact dot product with the written direction, and only when that direction is
+a unit vector. A direction that is not a unit vector stays grey, because the
+line does not say whether it is normalised, and the checker never picks that
+convention for the writer.
+- `double integral of f over x from a to b and y from c to d = value`
+integrates exactly over the written rectangle. A region is never inferred and
+the bounds are never replaced. Both bound pairs must be written; the value of
+a rectangle integral does not depend on the order the two pairs are written
+in, so either order is accepted.
+
+Everything outside that slice stays grey: a function that is not a
+polynomial, a negative or large power, a division by a variable, an
+incomplete point or rectangle, and any line that mixes a form with another
+lane.
+
 Polynomial division claims are self-contained, so one line states the whole
 result: `quotient of P by D is Q remainder R`, with any exact point where the
 divisor is zero written after it as `for x != r` (several points join with

@@ -1342,6 +1342,47 @@ fn typed_integration_method_steps_are_checked_exactly() {
 }
 
 #[test]
+fn typed_two_variable_claims_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "partial dx of x^2*y = 2x*y\n\
+         gradient of x^2*y at (2, 3) = (12, 4)\n\
+         gradient of x^2*y at (2, 3) = (12, 3)\n\
+         directional derivative of x^2*y at (2, 3) along (3, 4) = 12",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let states = smartnotes::words::checks(&d.words().join("\n"));
+    assert_eq!(
+        states[0],
+        Some(LineState::Proven),
+        "the partial derivative is green: {states:?}"
+    );
+    assert_eq!(
+        states[1],
+        Some(LineState::Proven),
+        "the gradient is green: {states:?}"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[2] else {
+        panic!("the wrong gradient is red: {states:?}");
+    };
+    assert!(
+        matches!(
+            counterexample.integral_evidence(),
+            Some(smartnotes::math::IntegralEvidence::TwoVariable { .. })
+        ),
+        "the witness is exact: {states:?}"
+    );
+    assert!(
+        matches!(states[3], Some(LineState::Unsupported(_))),
+        "a non-unit direction is grey: {states:?}"
+    );
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn typed_division_claims_are_checked_exactly() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;

@@ -756,6 +756,19 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("twovar", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "partial dx of x^2*y = 2x*y\n\
+             gradient of x^2*y at (2, 3) = (12, 4)\n\
+             gradient of x^2*y at (2, 3) = (12, 3)\n\
+             directional derivative of x^2*y at (2, 3) along (1, 0) = 12\n\
+             double integral of x*y over x from 0 to 2 and y from 0 to 3 = 9"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("division", 2.0, |a| {
             a.new_note();
             a.frame(0.5);
