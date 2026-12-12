@@ -11251,3 +11251,42 @@ fn a_backup_with_pictures_comes_back_only_once() {
     std::fs::remove_dir_all(from).unwrap();
     std::fs::remove_dir_all(to).unwrap();
 }
+
+#[test]
+fn a_box_scrolled_off_the_page_keeps_its_state_after_an_edit() {
+    let mut d = Desk::with(|a| {
+        a.new_note();
+        let i = a.notes.len() - 1;
+        // One box at the top, one far down the page and out of view.
+        for y in [40.0, 1400.0] {
+            a.notes[i].questions.push(smartnotes::model::Question {
+                frame: smartnotes::draw::rect(20.0, y, 900.0, 200.0),
+                alive: true,
+                script: None,
+                completed: false,
+                formatted: false,
+                premise: None,
+                division: None,
+            });
+        }
+        // The far box already holds a stroke.
+        let mut it = smartnotes::model::Item::ink(
+            vec![
+                smartnotes::model::Point { x: 100.0, y: 1450.0, r: 2.0 },
+                smartnotes::model::Point { x: 300.0, y: 1450.0, r: 2.0 },
+            ],
+            Nib::Ball,
+            smartnotes::theme::INK,
+        );
+        it.question = Some(1);
+        a.notes[i].items.push(it);
+    });
+    d.wait(1.0);
+    // The far box has ink but no reader, so it is not "nothing yet".
+    assert_eq!(d.app.question_check(1), CheckState::Unavailable);
+    // An edit bumps the revision and clears the grouping cache. The far box
+    // is not drawn, so its rows are never grouped again on this frame.
+    d.drag(Kind::Pen, [400.0, 120.0], [500.0, 120.0]);
+    d.wait(1.0);
+    assert_eq!(d.app.question_check(1), CheckState::Unavailable, "the far box keeps its state");
+}

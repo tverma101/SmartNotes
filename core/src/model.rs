@@ -388,6 +388,35 @@ pub struct Line {
     pub fingerprint: u64,
 }
 
+/// One question's ink, grouped into rows. Grouping is the expensive half
+/// of `Note::lines`, so a caller that draws the same page again keeps this
+/// and stamps the verdicts on a copy.
+#[derive(Clone, Debug, Default)]
+pub struct Rows {
+    /// Item index of each writing stroke of the question, in item order.
+    pub ids: Vec<usize>,
+    /// The rows those strokes make, top to bottom.
+    pub groups: Vec<crate::lines::Group>,
+    /// Whether `groups` has been built for `ids`.
+    grouped: bool,
+}
+
+impl Rows {
+    /// Whether `groups` has been built for `ids`. A caller that finds it
+    /// false must group before reading the rows.
+    pub fn grouped(&self) -> bool {
+        self.grouped
+    }
+
+    /// Groups `ids` against `items`. Only the strokes named by `ids` are
+    /// read, so a caller can fill `ids` in its own walk over the page.
+    pub fn group(&mut self, items: &[Item]) {
+        let refs: Vec<&Item> = self.ids.iter().map(|&k| &items[k]).collect();
+        self.groups = crate::lines::group(&refs);
+        self.grouped = true;
+    }
+}
+
 /// A page, with the PDF page or picture behind it if it has one.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Page {
@@ -524,11 +553,30 @@ impl Note {
 
     /// Rows of handwriting, top to bottom. A fraction stays one row.
     pub fn lines(&self, q: usize) -> Vec<Line> {
+        self.stamped(q, &self.rows(q))
+    }
+
+    /// Groups question `q`'s ink into rows. This is the expensive half of
+    /// `lines`, so a caller that draws the same page again can keep it and
+    /// stamp the verdicts on a copy instead.
+    pub fn rows(&self, q: usize) -> Rows {
+        let mut rows = Rows::default();
+        for (k, s) in self.items.iter().enumerate() {
+            if s.alive && s.question == Some(q) && s.is_writing() {
+                rows.ids.push(k);
+            }
+        }
+        rows.group(&self.items);
+        rows
+    }
+
+    /// The rows of question `q`, stamped with what is known about them.
+    /// `rows` must be the one `rows(q)` gives for this note.
+    pub fn stamped(&self, q: usize, rows: &Rows) -> Vec<Line> {
         if q >= self.questions.len() {
             return Vec::new();
         }
-        let strokes: Vec<&Item> = self.in_question(q).collect();
-        let groups = crate::lines::group(&strokes);
+        let groups = &rows.groups;
         // A division scaffold's placement is part of what a reading
         // means: mixing it into every fingerprint makes installing,
         // replacing or removing one change the question's stamp, so
@@ -566,10 +614,10 @@ impl Note {
             }
             return lines;
         };
-        for (i, (l, g)) in lines.iter_mut().zip(&groups).enumerate() {
+        for (i, (l, g)) in lines.iter_mut().zip(groups).enumerate() {
             let (mut count, mut wrong, mut known) = (0, false, true);
             for &k in &g.strokes {
-                let s = strokes[k];
+                let s = &self.items[rows.ids[k]];
                 count += 1;
                 known &= s.reading.is_some_and(|r| r.line as usize == i);
                 wrong |= s.reading.is_some_and(|r| r.wrong);

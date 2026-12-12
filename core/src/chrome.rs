@@ -99,8 +99,13 @@ impl App {
         // Checked: its mark. Written in but not checked: grey. Nothing yet: no
         // bar. A done mark is a separate check glyph, never a checker colour.
         // Only the questions actually shown need their state.
+        // The rows are already grouped for this frame, so a tab's state
+        // costs a lookup, not a grouping.
+        let rows = &self.rows;
+        let fresh = self.rows_key == Some((note.id, note.rev));
+        let cached = |q: usize| if fresh { rows.get(q).and_then(|r| r.as_ref()) } else { None };
         let marks: Vec<Option<Rgba>> = (first..shown)
-            .map(|k| match check_state(note, qs[k].0, reader) {
+            .map(|k| match check_state(note, qs[k].0, cached(qs[k].0), reader) {
                 CheckState::Proven => Some(mark_right),
                 CheckState::Wrong => Some(mark_wrong),
                 _ if answered[qs[k].0] => Some(IDLE),
@@ -153,7 +158,9 @@ impl App {
         let Some(question) = note.questions.get(q) else { return };
         let all: Vec<usize> = note.alive().collect();
         let Some(k) = all.iter().position(|&o| o == q) else { return };
-        let check = check_state(note, q, self.reader_seen);
+        let rows = &self.rows;
+        let fresh = self.rows_key == Some((note.id, note.rev));
+        let check = check_state(note, q, if fresh { rows.get(q).and_then(|r| r.as_ref()) } else { None }, self.reader_seen);
         let done = note.completed(q);
         let shown_typeset = note.formatted(q);
         let real = question.script.is_none();

@@ -941,6 +941,11 @@ pub struct App {
     pub(crate) ink_view: Option<(Id, Rect)>,
     /// Scratch per-question ink extents for one `draw_note` pass.
     pub(crate) q_extent: Vec<Option<Rect>>,
+    /// Each question's ink, grouped into rows once per note revision. An
+    /// edit bumps the revision, so a stale row can never be drawn.
+    pub(crate) rows: Vec<Option<crate::model::Rows>>,
+    /// The note and revision `rows` was built for.
+    pub(crate) rows_key: Option<(Id, u32)>,
     pub(crate) pressed: Option<(i32, Hit, f32, f32)>,
     /// Path of a press inside an unjudged line, kept until it is clear
     /// whether the press is a tap or the start of a stroke.
@@ -1048,13 +1053,25 @@ fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<Chec
     Some(if reader_seen { CheckState::Pending } else { CheckState::Unavailable })
 }
 
-pub(crate) fn check_state(note: &Note, q: usize, reader_seen: bool) -> CheckState {
-    let lines = note.lines(q);
-    if lines.is_empty() {
+/// What is known about one box. `rows` may be the caller's cached grouping
+/// of the question; when it is None the question is grouped here.
+pub(crate) fn check_state(note: &Note, q: usize, rows: Option<&crate::model::Rows>, reader_seen: bool) -> CheckState {
+    // A question that was never drawn has its ids but no groups, so it is
+    // grouped here: a box scrolled off the page must keep its mark.
+    let own;
+    let rows = match rows {
+        Some(rows) if rows.grouped() => rows,
+        _ => {
+            own = note.rows(q);
+            &own
+        }
+    };
+    if rows.groups.is_empty() {
         return CheckState::NotStarted;
     }
     if note.questions.get(q).is_some_and(|q| q.script.is_some()) {
         let scripted = note.questions[q].script.as_ref().expect("script checked above");
+        let lines = note.stamped(q, rows);
         let state = if lines.iter().any(|l| l.state == State::Wrong) {
             State::Wrong
         } else if lines.len() == scripted.lines.len() && lines.iter().all(|l| l.state == State::Right) {
@@ -1077,7 +1094,7 @@ pub(crate) fn check_state(note: &Note, q: usize, reader_seen: bool) -> CheckStat
     let mut proven = 0;
     let mut context = 0;
     let mut unsupported = false;
-    for state in states.iter().take(lines.len()) {
+    for state in states.iter().take(rows.groups.len()) {
         match state {
             LineState::Wrong { .. } | LineState::Carried { .. } => return CheckState::Wrong,
             LineState::Unsupported(_) => unsupported = true,
@@ -1238,6 +1255,8 @@ impl App {
             ink_cache_bytes: 0,
             ink_view: None,
             q_extent: Vec::new(),
+            rows: Vec::new(),
+            rows_key: None,
             pressed: None,
             pressed_path: Vec::new(),
             held: None,
@@ -5296,7 +5315,16 @@ impl App {
     /// What is known about one box. Never whether the writer marked it done.
     pub fn question_check(&self, q: usize) -> CheckState {
         let Screen::Note(i) = self.screen else { return CheckState::NotStarted };
-        check_state(&self.notes[i], q, self.reader_seen)
+        let rows = self.rows_now(i, q);
+        check_state(&self.notes[i], q, rows, self.reader_seen)
+    }
+
+    /// Question `q`'s cached rows, when they are the ones for this note now.
+    pub(crate) fn rows_now(&self, id: usize, q: usize) -> Option<&crate::model::Rows> {
+        if self.rows_key != Some((self.notes[id].id, self.notes[id].rev)) {
+            return None;
+        }
+        self.rows.get(q)?.as_ref()
     }
 
     /// What is known about one written line, including whether checking is
