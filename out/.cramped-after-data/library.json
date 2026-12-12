@@ -1,0 +1,112 @@
+{
+  "folders": [
+    {
+      "id": 10,
+      "name": "Math",
+      "color": [
+        47,
+        111,
+        255,
+        255
+      ],
+      "parent": null
+    },
+    {
+      "id": 11,
+      "name": "Physics",
+      "color": [
+        255,
+        200,
+        31,
+        255
+      ],
+      "parent": null
+    },
+    {
+      "id": 12,
+      "name": "Personal",
+      "color": [
+        255,
+        95,
+        162,
+        255
+      ],
+      "parent": null
+    }
+  ],
+  "next": 23,
+  "view": "Grid",
+  "sort": "Edited",
+  "flipped": false,
+  "kit": {
+    "nib": "Ball",
+    "color": [
+      10,
+      14,
+      12,
+      255
+    ],
+    "extra": [
+      164,
+      91,
+      255,
+      255
+    ],
+    "sizes": [
+      1,
+      1,
+      2,
+      2
+    ],
+    "marker": [
+      255,
+      240,
+      138,
+      255
+    ],
+    "marker_size": 1,
+    "straight": false,
+    "rub": false,
+    "rub_size": 1,
+    "rub_marker": false,
+    "lasso_box": false,
+    "shape": "Any",
+    "words": 1,
+    "look": {
+      "bold": false,
+      "under": false,
+      "strike": false,
+      "fill": false,
+      "side": "Left",
+      "list": "None"
+    },
+    "finger": false
+  },
+  "prefs": {
+    "theme": "Light",
+    "template": "Dots",
+    "tint": 0,
+    "dated": false,
+    "button": "Erase",
+    "tidy": true,
+    "graphs": true,
+    "hide": true,
+    "steady": 0,
+    "still": false,
+    "awake": false,
+    "stars_first": false,
+    "cards": 1,
+    "keep": 30,
+    "pin": null,
+    "answers": false,
+    "bar": 1,
+    "safe": false,
+    "party": true,
+    "sums": true,
+    "find": true,
+    "room": true,
+    "pens": [],
+    "inks": []
+  },
+  "ignored": {}
+}

@@ -12,6 +12,10 @@ pub struct Opened {
     pub count: u64,
     pub total: u64,
     pub name: String,
+    /// Proven text layers aligned with the rendered pages by index.
+    /// Empty when the file has none (a scan, or an unprovable layer):
+    /// the pages still import as pictures.
+    pub layers: Vec<smartnotes::pdftext::ExtractedPage>,
 }
 
 /// Renders every page of `pdf` into the notes folder as page assets starting
@@ -25,7 +29,12 @@ pub fn open_pdf(pdf: &Path, dir: &Path, first: u64) -> Result<Opened, PdfProblem
     if total > MAX_IMPORT_PAGES {
         // Core reports the limit and refuses the request; do not render pages
         // that are certain to be discarded.
-        return Ok(Opened { count: 0, total, name });
+        return Ok(Opened {
+            count: 0,
+            total,
+            name,
+            layers: Vec::new(),
+        });
     }
     let prefix = dir.join(format!(".smartnotes-{first}"));
     remove_prefix(&prefix);
@@ -66,7 +75,21 @@ pub fn open_pdf(pdf: &Path, dir: &Path, first: u64) -> Result<Opened, PdfProblem
         }
     }
     remove_prefix(&prefix);
-    Ok(Opened { count, total, name })
+    // The born-digital text layer, extracted from the file itself. This
+    // runs on the files thread; a file too large to hold simply offers
+    // no premises, like a scan.
+    let layers = match fs::metadata(pdf) {
+        Ok(m) if m.len() <= 64 * 1024 * 1024 => fs::read(pdf)
+            .map(|b| smartnotes::pdftext::extract(&b))
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    Ok(Opened {
+        count,
+        total,
+        name,
+        layers,
+    })
 }
 
 /// Copies a generated worksheet PDF to the destination the writer chose.
@@ -253,8 +276,21 @@ mod tests {
             ask => panic!("expected a PDF request, got {ask:?}"),
         };
         let opened = open_pdf(&pdf, &dir, first).unwrap();
-        app.pdf_ready(first, opened.count, opened.total, &opened.name);
-        assert_eq!(note_with(&app, destination).pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![Some(first), Some(first + 1)]);
+        app.pdf_ready_with_text(
+            first,
+            opened.count,
+            opened.total,
+            &opened.name,
+            &opened.layers,
+        );
+        assert_eq!(
+            note_with(&app, destination)
+                .pages
+                .iter()
+                .map(|p| p.back)
+                .collect::<Vec<_>>(),
+            vec![Some(first), Some(first + 1)]
+        );
         app.undo();
         assert_eq!(note_with(&app, destination).pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![None], "undo takes back both pages");
         app.redo();

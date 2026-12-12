@@ -43,6 +43,7 @@ fn fixture_worker_checks_only_exact_synthetic_ink() {
     let batch = Batch {
         id: 7,
         lines: lines.iter().cloned().map(Some).collect(),
+        premise: None,
         scaffold: None,
     };
     assert!(worker.send(batch));
@@ -59,6 +60,7 @@ fn fixture_worker_checks_only_exact_synthetic_ink() {
     let batch = Batch {
         id: 8,
         lines: vec![Some(lines[2].clone()), None],
+        premise: None,
         scaffold: None,
     };
     assert!(worker.send(batch));
@@ -82,6 +84,7 @@ fn fixture_worker_checks_only_exact_synthetic_ink() {
     let batch = Batch {
         id: 9,
         lines: vec![Some(altered[0].clone()), Some(lines[1].clone())],
+        premise: None,
         scaffold: None,
     };
     assert!(worker.send(batch));
@@ -112,6 +115,7 @@ fn pen_replay_through_app_reaches_the_fixture_worker() {
         script: None,
         completed: false,
         formatted: false,
+        premise: None,
         division: None,
     });
     app.frame(0.0);

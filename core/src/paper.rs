@@ -328,6 +328,7 @@ impl App {
             self.draw_word_hint(anchor);
         }
         self.draw_live_tip();
+        self.draw_premise_pick();
         self.draw_aid(id, chrome);
         self.draw_chrome(id, chrome);
     }
@@ -680,7 +681,47 @@ impl App {
         let number = number.to_string();
         let fade = self.fade(Some(q));
         // On a printed page the print matters most: a light box, its number out of the way.
-        let printed = n.pages.get(page_at(n.questions[q].frame.y)).is_some_and(|p| p.back.is_some());
+        let printed = n
+            .pages
+            .get(page_at(n.questions[q].frame.y))
+            .is_some_and(|p| p.back.is_some());
+        // Printed rows inside this box that may be offered as a premise:
+        // (span index, page-absolute region), owned so the hit pass below
+        // needs no borrow of the note.
+        let print_rows: Vec<(usize, Rect)> = if printed && !scripted {
+            let frame0 = n.questions[q].frame;
+            let pr = page_rect(page_at(frame0.y));
+            n.pages
+                .get(page_at(frame0.y))
+                .and_then(|pg| pg.text.as_ref())
+                .map(|layer| {
+                    layer
+                        .spans
+                        .iter()
+                        .enumerate()
+                        .map(|(si, span)| {
+                            (
+                                si,
+                                rect(
+                                    pr.x + span.region.x,
+                                    pr.y + span.region.y,
+                                    span.region.w,
+                                    span.region.h,
+                                ),
+                            )
+                        })
+                        .filter(|(_, abs)| {
+                            abs.x >= frame0.x
+                                && abs.y >= frame0.y
+                                && abs.right() <= frame0.right()
+                                && abs.bottom() <= frame0.bottom()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let black = seen(INK, paper);
         let edge = if printed { mix(black, PAPER, 0.62) } else { black };
         let tone = |c: Rgba| mix(c, paper, fade);
@@ -859,7 +900,87 @@ impl App {
                     self.hit(c.to_screen(r), Hit::LiveStep(q, i));
                 }
             }
+            // A printed row inside this box can be tapped to offer it as
+            // the question's premise. Registered last so it wins where
+            // it overlaps a line above the ink; a pen that moves still
+            // writes. Rows outside the frame are never offered.
+            for (si, abs) in &print_rows {
+                self.hit(c.to_screen(abs.grow(6.0)), Hit::PrintLine(q, *si));
+            }
         }
+    }
+
+    /// The accepted printed premise stays outlined so its binding is
+    /// visible, and a tapped printed row gets its choice: use it as the
+    /// premise, or remove the premise already bound to that row. Neither
+    /// outline is a verdict colour: print is not student work.
+    fn draw_premise_pick(&mut self) {
+        let Screen::Note(i) = self.screen else { return };
+        if self.reading {
+            return;
+        }
+        let cam = self.camera;
+        // Outlines for every bound premise in the open note.
+        let bound: Vec<(usize, Rect)> = self.notes[i]
+            .alive()
+            .filter_map(|q| self.notes[i].valid_premise(q).map(|p| (q, p.region)))
+            .collect();
+        let l = &mut self.scene.over;
+        for (_, region) in &bound {
+            l.round(
+                region.grow(3.0),
+                5.0,
+                2.0,
+                alpha(PAPER, 0.0),
+                alpha(SOFT, 0.9),
+            );
+        }
+        let Some((q, span)) = self.premise_pick else {
+            return;
+        };
+        let picked = (|| {
+            let n = &self.notes[i];
+            let question = n.questions.get(q)?;
+            if !question.alive || question.script.is_some() {
+                return None;
+            }
+            let page = page_at(question.frame.y);
+            let layer = n.pages.get(page)?.text.as_ref()?;
+            let row = layer.spans.get(span)?;
+            let pr = page_rect(page);
+            let abs = rect(
+                pr.x + row.region.x,
+                pr.y + row.region.y,
+                row.region.w,
+                row.region.h,
+            );
+            let f = question.frame;
+            if abs.x < f.x || abs.y < f.y || abs.right() > f.right() || abs.bottom() > f.bottom() {
+                return None;
+            }
+            let is_premise = n.valid_premise(q).is_some_and(|p| p.region == abs);
+            Some((abs, is_premise))
+        })();
+        let Some((abs, is_premise)) = picked else {
+            self.premise_pick = None;
+            self.dirty = true;
+            return;
+        };
+        let l = &mut self.scene.over;
+        l.round(abs.grow(3.0), 5.0, 2.5, alpha(PAPER, 0.0), alpha(PLUM, 1.0));
+        let (label, hit) = if is_premise {
+            ("Remove premise", Hit::DropPremise(q))
+        } else {
+            ("Use as premise", Hit::UsePremise(q))
+        };
+        let baseline = abs.bottom() + 30.0;
+        let end = {
+            let t = &mut self.scene.text;
+            l.text(t, Face::SemiBold, 19.0, abs.x, baseline, TEXT, label)
+        };
+        l.fill(rect(abs.x, baseline + 5.0, end - abs.x, 1.5), SOFT);
+        let r = cam.to_screen(rect(abs.x - 8.0, baseline - 20.0, end - abs.x + 16.0, 32.0));
+        self.hit(r, hit);
     }
 
     /// A small read-only explanation under a live handwritten line.

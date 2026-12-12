@@ -443,6 +443,13 @@ pub enum Hit {
     Line(usize, usize),
     /// A live handwritten line: `.0` is the question, `.1` its row.
     LiveStep(usize, usize),
+    /// A printed row on the question's page: `.0` the question, `.1` the
+    /// row's index in the page's proven text layer.
+    PrintLine(usize, usize),
+    /// Accept the picked printed row as the question's premise.
+    UsePremise(usize),
+    /// Remove the question's accepted printed premise.
+    DropPremise(usize),
     /// The red mark on a typed paragraph: `.0` is the text box, `.1` its paragraph.
     Word(usize, usize),
     /// Ask to explain this proven-wrong step online (consent comes first).
@@ -894,6 +901,9 @@ pub struct App {
     pub(crate) word_hint: Option<WordHint>,
     /// The read-only explanation shown for a live handwritten line.
     pub(crate) live_tip: Option<LiveTip>,
+    /// A printed row the writer tapped, awaiting "use as premise": the
+    /// question and the row's index in its page's text layer.
+    pub(crate) premise_pick: Option<(usize, usize)>,
     /// Whether this session has a reader at all; without one, live lines stay grey.
     pub(crate) reader_seen: bool,
     /// Shell-reported reader state for the AI page, such as a missing bundle.
@@ -987,6 +997,7 @@ struct ReaderFlight {
     job: Option<crate::read::Job>,
     missing: Vec<bool>,
     format: crate::reader::TextFormat,
+    premise: Option<String>,
 }
 
 fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<CheckState> {
@@ -1201,6 +1212,7 @@ impl App {
             hint: None,
             word_hint: None,
             live_tip: None,
+            premise_pick: None,
             reader_seen: false,
             reader_note: None,
             hint_open: Ease::at(0.0),
@@ -1725,8 +1737,15 @@ impl App {
             let missing: Vec<bool> = lines.iter().map(|l| l.is_none()).collect();
             self.reader_serial = self.reader_serial.wrapping_add(1);
             let id = self.reader_serial;
-            self.reader_flight = Some(ReaderFlight { id, job: Some(job), missing, format });
-            return Some(crate::reader::Batch { id, lines, scaffold });
+            let premise = note.premise_text(job.question).map(str::to_owned);
+            self.reader_flight = Some(ReaderFlight {
+                id,
+                job: Some(job.clone()),
+                missing,
+                format,
+                premise: premise.clone(),
+            });
+            return Some(crate::reader::Batch { id, lines, premise, scaffold });
         }
     }
 
@@ -1752,8 +1771,14 @@ impl App {
     /// instead and deliver the outcome with `apply_checked_batch`, so this
     /// thread never waits on the checker.
     pub fn finish_reader_batch(&mut self, id: u64, mut reads: Vec<crate::reader::Read>) -> bool {
-        let Some(flight) = self.reader_flight.as_ref().filter(|flight| flight.id == id) else { return false };
-        let (missing, format) = (flight.missing.clone(), flight.format);
+        let Some(flight) = self.reader_flight.as_ref().filter(|flight| flight.id == id) else {
+            return false;
+        };
+        let (missing, format, premise) = (
+            flight.missing.clone(),
+            flight.format,
+            flight.premise.clone(),
+        );
         if reads.len() != missing.len() {
             reads = vec![crate::reader::Read::unsure(); missing.len()];
         } else {
@@ -1763,17 +1788,22 @@ impl App {
                 }
             }
         }
-        let outcome = match self.reader_flight.as_ref().and_then(|flight| flight.job.as_ref()) {
-            Some(job) => {
-                let scaffold = self.note().and_then(|note| {
-                    crate::reader::scaffold_batch(note, job.question).map(|(_, scaffold)| scaffold)
-                });
-                match scaffold {
-                    Some(scaffold) => crate::reader::scaffold_outcome(&reads, format, &scaffold),
-                    None => crate::reader::outcome_from_reads(&reads, format),
-                }
-            }
-            None => crate::reader::outcome_from_reads(&reads, format),
+        // A scaffold question is judged cell by cell (CHK-10); every other
+        // question goes through the derivation, with its accepted premise.
+        let scaffold = self
+            .reader_flight
+            .as_ref()
+            .and_then(|flight| flight.job.as_ref())
+            .and_then(|job| self.note().and_then(|note| crate::reader::scaffold_batch(note, job.question)))
+            .map(|(_, scaffold)| scaffold);
+        let outcome = match scaffold {
+            Some(scaffold) => crate::reader::scaffold_outcome(&reads, format, &scaffold),
+            None => crate::reader::outcome_with_premise_cached(
+                &reads,
+                format,
+                &mut crate::check::CheckCache::new(),
+                premise.as_deref(),
+            ),
         };
         self.apply_checked_batch(id, outcome)
     }
@@ -2005,10 +2035,13 @@ impl App {
                 // that stays put still opens the line's feedback.
                 let ink = matches!(self.tool, Tool::Pen | Tool::Marker | Tool::Eraser)
                     || (self.tool == Tool::Shape && self.shelf.kit.shape == Shape::Any);
+                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(q, l), _, _)) if id == p.id && !self.line_judged(q, l));
+                let on_print =
+                    matches!(self.pressed, Some((id, Hit::PrintLine(..), _, _)) if id == p.id);
                 let write = ink
                     && !self.reading
                     && (p.kind != Kind::Finger || self.shelf.kit.finger)
-                    && matches!(self.pressed, Some((id, Hit::LiveStep(q, l), _, _)) if id == p.id && !self.line_judged(q, l));
+                    && (on_line || on_print);
                 if write {
                     self.pressed_path.push([p.x, p.y]);
                 }
@@ -2465,6 +2498,12 @@ impl App {
                 }
             }
             Hit::Format(q) => self.toggle_format(i, q),
+            Hit::PrintLine(q, span) => {
+                self.premise_pick = Some((q, span));
+                self.dirty = true;
+            }
+            Hit::UsePremise(q) => self.use_premise(i, q),
+            Hit::DropPremise(q) => self.drop_premise(i, q),
             Hit::CleanCopy(q) => self.clean_copy(i, q),
             Hit::Line(q, l) => {
                 if self.hint == Some((q, l)) && self.hint_open.to == 1.0 {
@@ -3068,7 +3107,7 @@ impl App {
                 return self.say("That photo won't open");
             }
             self.scene.remember(id, &fitted);
-            if !self.commit_pages(scan.note, id, 1, "") {
+            if !self.commit_pages(scan.note, id, 1, "", &[]) {
                 store::discard_picture(&dir, id);
                 self.say("That note is gone");
             }
@@ -3106,7 +3145,25 @@ impl App {
     /// `total` pages in the source. A partial or over-limit import changes
     /// nothing and removes what was staged.
     pub fn pdf_ready(&mut self, first: Id, count: u64, total: u64, name: &str) {
-        let Some(at) = self.imports.iter().position(|i| i.first == first) else { return };
+        self.pdf_ready_with_text(first, count, total, name, &[]);
+    }
+
+    /// As [`pdf_ready`](Self::pdf_ready), with the source PDF's extracted
+    /// text layers aligned to its pages by index (`first` page first).
+    /// A born-digital page's rows are stored on the page as its proven
+    /// text layer; pages without one get none, exactly as a scan would.
+    /// The picture remains the page: print is never redrawn from text.
+    pub fn pdf_ready_with_text(
+        &mut self,
+        first: Id,
+        count: u64,
+        total: u64,
+        name: &str,
+        layers: &[crate::pdftext::ExtractedPage],
+    ) {
+        let Some(at) = self.imports.iter().position(|i| i.first == first) else {
+            return;
+        };
         let import = self.imports.remove(at);
         let total = total.max(count);
         if total > MAX_IMPORT_PAGES {
@@ -3129,7 +3186,7 @@ impl App {
             self.discard(first, count);
             return self.say("Nothing imported: a page couldn't be read.");
         }
-        if !self.commit_pages(import.note, first, count, name) {
+        if !self.commit_pages(import.note, first, count, name, layers) {
             self.discard(first, count);
             self.say("That PDF's note is gone.");
         }
@@ -3165,7 +3222,7 @@ impl App {
             Screen::Note(i) => Some(self.notes[i].id),
             _ => None,
         };
-        if !self.commit_pages(note, first, count, name) {
+        if !self.commit_pages(note, first, count, name, &[]) {
             self.say("That note is gone");
         }
     }
@@ -3178,7 +3235,14 @@ impl App {
     }
 
     /// Appends staged pages to `note`, or to a new note, as one undo step.
-    fn commit_pages(&mut self, note: Option<Id>, first: Id, count: u64, name: &str) -> bool {
+    fn commit_pages(
+        &mut self,
+        note: Option<Id>,
+        first: Id,
+        count: u64,
+        name: &str,
+        layers: &[crate::pdftext::ExtractedPage],
+    ) -> bool {
         let i = match note {
             Some(id) => match self.notes.iter().position(|n| n.id == id && n.trashed.is_none()) {
                 Some(i) => i,
@@ -3200,6 +3264,14 @@ impl App {
         let from = n.pages.len() - count as usize;
         for k in 0..count {
             n.pages[from + k as usize].back = Some(first + k);
+        }
+        // The proven text layer of each imported page, stored with the
+        // page it was extracted from. A layer whose page size could not
+        // be read stores nothing (its spans list is empty anyway).
+        for (k, layer) in layers.iter().enumerate().take(count as usize) {
+            if layer.width > 0.0 && layer.height > 0.0 {
+                n.pages[from + k].text = Some(crate::pdftext::to_page_text(layer));
+            }
         }
         if blank && fresh && !name.is_empty() {
             n.name = name.into();
@@ -5281,6 +5353,48 @@ impl App {
         (0..lines).any(|l| self.typeset_line(i, q, l).is_some())
     }
 
+    /// Accepts the picked printed row as the question's premise. The
+    /// row's text is exact text-layer text; this explicit act verifies
+    /// its role as the prompt, with the model's refusals for labelled
+    /// answers, worked examples and rows outside the frame.
+    fn use_premise(&mut self, i: usize, q: usize) {
+        let Some((_, span)) = self.premise_pick.filter(|(picked, _)| *picked == q) else {
+            return;
+        };
+        match self.notes[i].set_premise(q, span) {
+            Ok(()) => {
+                self.premise_pick = None;
+                self.ink_changed();
+                self.say("Printed premise set. Writing under it will be checked against it.");
+            }
+            Err(e) => self.say(match e {
+                crate::model::PremiseError::LabelledAnswer => {
+                    "That row is labelled as an answer, so it can't be the premise."
+                }
+                crate::model::PremiseError::WorkedExample => {
+                    "That row is in a worked example, so it can't be the premise."
+                }
+                crate::model::PremiseError::OutsideFrame => {
+                    "That row is outside the question's box."
+                }
+                crate::model::PremiseError::TooLong => {
+                    "That printed row is too long to be a premise."
+                }
+                _ => "That row can't be used as the premise.",
+            }),
+        }
+    }
+
+    fn drop_premise(&mut self, i: usize, q: usize) {
+        if self.premise_pick.is_some_and(|(picked, _)| picked == q) {
+            self.premise_pick = None;
+        }
+        if self.notes[i].remove_premise(q) {
+            self.ink_changed();
+            self.say("Printed premise removed");
+        }
+    }
+
     fn toggle_format(&mut self, i: usize, q: usize) {
         let on = !self.notes[i].formatted(q);
         if on && !self.any_typeset(i, q) {
@@ -6107,8 +6221,9 @@ mod tests {
         let dir = folder("cache-bound");
         let mut app = App::load(1200.0, 750.0, 2.0, &dir);
         let mut note = Note::blank(91, "cache test", crate::theme::INK);
-        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, division: None });
-        note.line_texts.insert(0, (0..MAX_TYPESET + 40).map(|n| format!("x+{n}")).collect());
+        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        note.line_texts
+            .insert(0, (0..MAX_TYPESET + 40).map(|n| format!("x+{n}")).collect());
         app.notes.push(note);
         let i = app.notes.len() - 1;
         let mut held = None;

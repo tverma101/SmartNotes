@@ -782,8 +782,15 @@ mod tests {
         }
         let _cleanup = Cleanup { executable: executable.clone(), dir };
 
-        let input = Input { format: FORMAT, width: 2, height: 2, pixels: vec![255; 4], strokes: Vec::new(), fingerprint: 1 };
-        let batch = Batch { id: 7, lines: vec![Some(input), None], scaffold: None };
+        let input = Input {
+            format: FORMAT,
+            width: 2,
+            height: 2,
+            pixels: vec![255; 4],
+            strokes: Vec::new(),
+            fingerprint: 1,
+        };
+        let batch = Batch { id: 7, lines: vec![Some(input), None], premise: None, scaffold: None };
         let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         let reads = worker.read_batch(&batch, &AtomicBool::new(false)).unwrap();
         assert_eq!(reads.len(), 2);
@@ -823,8 +830,15 @@ mod tests {
         }
         let _cleanup = Cleanup { executable: executable.clone(), dir };
 
-        let input = Input { format: FORMAT, width: 2, height: 2, pixels: vec![255; 4], strokes: Vec::new(), fingerprint: 1 };
-        let batch = Batch { id: 7, lines: vec![Some(input)], scaffold: None };
+        let input = Input {
+            format: FORMAT,
+            width: 2,
+            height: 2,
+            pixels: vec![255; 4],
+            strokes: Vec::new(),
+            fingerprint: 1,
+        };
+        let batch = Batch { id: 7, lines: vec![Some(input)], premise: None, scaffold: None };
         let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         assert_eq!(worker.read_batch(&batch, &AtomicBool::new(false)), Err(()));
     }
@@ -844,7 +858,7 @@ mod tests {
         app.new_note();
         let Screen::Note(i) = app.screen else { panic!("a note is open") };
         let n = &mut app.notes[i];
-        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false, division: None });
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
         let expected = ["2x+6=14", "x=4", "x=5", "4"];
         for (row, text) in expected.iter().enumerate() {
             let y = 100.0 + row as f32 * 100.0;

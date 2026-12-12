@@ -202,7 +202,31 @@ impl App {
         let n = &mut self.notes[i];
         n.pages[page].back = Some(canvases[0]);
         for (j, id) in canvases.iter().enumerate().skip(1) {
-            n.pages.insert(page + j, Page { back: Some(*id), starred: false });
+            n.pages.insert(
+                page + j,
+                Page { back: Some(*id), starred: false, text: None },
+            );
+        }
+        // The proven text layer follows the bands its picture was pasted
+        // into: a row wholly inside a band moves with it, a row torn by
+        // a band edge or pasted nowhere is dropped. Premises can then
+        // only bind to rows still pointing at their own print.
+        if let Some(layer) = n.pages[page].text.take() {
+            let mut per_page: Vec<Vec<crate::model::SpanText>> = vec![Vec::new(); dst_pages];
+            for span in layer.spans {
+                for band in &bands {
+                    if span.region.y >= band.src_top && span.region.bottom() <= band.src_bottom {
+                        per_page[band.dst_page].push(crate::model::SpanText { region: crate::draw::rect( span.region.x, span.region.y - band.src_top + band.dst_top, span.region.w, span.region.h, ), text: span.text.clone() });
+                        break;
+                    }
+                }
+            }
+            for (d, spans) in per_page.iter().enumerate() {
+                if !spans.is_empty() {
+                    let fp = crate::model::remapped_layer_fingerprint(layer.fingerprint, spans);
+                    n.pages[page + d].text = Some(crate::model::PageText { spans: spans.clone(), fingerprint: fp });
+                }
+            }
         }
         let mut boxes = 0;
         for band in &bands {

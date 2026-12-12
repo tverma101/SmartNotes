@@ -25,7 +25,16 @@ pub struct Job {
 
 /// The exact line set a reader would see for a question.
 pub fn stamp(note: &Note, q: usize) -> u64 {
-    stamp_of(&note.lines(q))
+    // The premise is part of the identity: changing it (or losing its
+    // binding) changes the stamp, so reads taken under the old premise
+    // are dropped and the question is read again.
+    let h = stamp_of(&note.lines(q));
+    let fp = note.premise_fingerprint(q);
+    if fp == 0 {
+        h
+    } else {
+        (h ^ fp).wrapping_mul(0x0000_0100_0000_01b3)
+    }
 }
 
 fn stamp_of(lines: &[Line]) -> u64 {
@@ -43,7 +52,9 @@ fn stamp_of(lines: &[Line]) -> u64 {
 pub(crate) type Sig = (u64, Vec<(f32, f32, f32, f32)>);
 
 pub(crate) fn signature(note: &Note, q: usize) -> Sig {
-    sig_of(&note.lines(q))
+    let lines = note.lines(q);
+    let (_, bounds) = sig_of(&lines);
+    (stamp(note, q), bounds)
 }
 
 fn sig_of(lines: &[Line]) -> Sig {
@@ -162,16 +173,7 @@ impl Scheduler {
             let seen = self.seen.entry(key).or_default();
             for line in &lines {
                 if seen.insert(line.fingerprint) {
-                    self.jobs.push(Job {
-                        note: n.id,
-                        question: q,
-                        top: line.top,
-                        bottom: line.bottom,
-                        left: line.left,
-                        right: line.right,
-                        fingerprint: line.fingerprint,
-                        stamp: sig.0,
-                    });
+                    self.jobs.push(Job { note: n.id, question: q, top: line.top, bottom: line.bottom, left: line.left, right: line.right, fingerprint: line.fingerprint, stamp: stamp(n, q) });
                 }
             }
             self.emitted.insert(key, sig);
@@ -275,7 +277,7 @@ mod tests {
 
     fn blank() -> Note {
         let mut n = Note::blank(7, "test", INK);
-        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, division: None });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
         n.items.push(stroke(40.0, 50.0));
         n
     }
@@ -366,7 +368,7 @@ mod tests {
     #[test]
     fn an_edit_emits_only_the_changed_question() {
         let mut n = blank();
-        n.questions.push(Question { frame: rect(20.0, 300.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, division: None });
+        n.questions.push(Question { frame: rect(20.0, 300.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
         let mut second = stroke(40.0, 350.0);
         second.question = Some(1);
         n.items.push(second);
@@ -389,7 +391,7 @@ mod tests {
     fn opening_another_note_drops_old_jobs() {
         let mut a = blank();
         let mut b = Note::blank(8, "other", INK);
-        b.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, division: None });
+        b.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
         let mut s = Scheduler::new();
         s.set_pause(0.1);
         s.frame(Some(&a), 0.0);

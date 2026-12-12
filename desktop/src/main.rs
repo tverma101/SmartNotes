@@ -144,7 +144,7 @@ impl ApplicationHandler<Event> for Shell {
                 self.app.set_reader_note(Some(note));
             }
             Event::PdfOpened { id, result } => match result {
-                Ok(opened) => self.app.pdf_ready(id, opened.count, opened.total, &opened.name),
+                Ok(opened) => self.app.pdf_ready_with_text(id, opened.count, opened.total, &opened.name, &opened.layers),
                 Err(problem) => self.app.pdf_failed(id, problem),
             },
             Event::PdfSaved { result } => match result {

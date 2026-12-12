@@ -252,14 +252,7 @@ fn wrong_line(a: &mut App) {
     // The same live note the app tests use: two ink lines and a typed line,
     // then fresh pen lines so the reader has work the pause can release.
     let mut n = Note::blank(901, "live", INK);
-    n.questions.push(Question {
-        frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0),
-        alive: true,
-        script: None,
-        completed: false,
-        formatted: false,
-        division: None,
-    });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
     for y in [80.0, 180.0] {
         let points = vec![
             Point { x: 40.0, y, r: 2.0 },
@@ -466,6 +459,7 @@ fn division_note() -> smartnotes::model::Note {
         script: None,
         completed: false,
         formatted: false,
+        premise: None,
         division: Some(scaffold),
     });
     let cells = division_cells();
@@ -491,7 +485,7 @@ fn formatted_note() -> smartnotes::model::Note {
     use smartnotes::model::{Item, Nib, Question};
     use smartnotes::theme::INK;
     let mut n = smartnotes::model::Note::blank(990, "formatted", INK);
-    n.questions.push(Question { frame: rect(40.0, 60.0, 900.0, 560.0), alive: true, script: None, completed: false, formatted: true, division: None });
+    n.questions.push(Question { frame: rect(40.0, 60.0, 900.0, 560.0), alive: true, script: None, completed: false, formatted: true, premise: None, division: None });
     for (text, y) in [("12+3=15", 130.0), ("x=4", 220.0), ("y=2", 310.0), ("z=9", 400.0)] {
         for (_, strokes) in hand::write(text, 90.0, y, 34.0, 7) {
             for points in strokes {
