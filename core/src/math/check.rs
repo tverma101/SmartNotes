@@ -115,6 +115,22 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
     }
+    // A bracket-vector claim states its whole result, so it is judged on its
+    // own and is never compared with another lane's line.
+    let prev_vector = is_vector_claim(previous);
+    let cur_vector = is_vector_claim(current);
+    if prev_vector || cur_vector {
+        if !cur_vector {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match vector_claim(current) {
+            Ok(MethodCheck::Right) => Step::Right,
+            Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
     // A two-variable claim states its whole result, so it is judged on its
     // own and is never compared with another lane's line.
     let prev_two = is_multivar_claim(previous);

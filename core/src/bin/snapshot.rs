@@ -756,6 +756,19 @@ fn main() {
                 .chars()
                 .for_each(|c| a.key(c));
         }),
+        ("vectors", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "[1, 2] + [3, 4] = [4, 6]\n\
+             [1, 2] . [3, 4] = 11\n\
+             [1, 2, 3] x [4, 5, 6] = [-3, 6, -3]\n\
+             [1, 2, 3] x [4, 5, 6] = [3, 6, -3]\n\
+             |[1, 2]| = 2"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("twovargiven", 2.0, |a| {
             a.new_note();
             a.frame(0.5);

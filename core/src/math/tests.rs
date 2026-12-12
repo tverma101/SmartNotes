@@ -1063,6 +1063,113 @@ fn unsupported_two_variable_identities_stay_grey() {
 }
 
 #[test]
+fn vector_claims_are_proven_exactly() {
+    for line in [
+        "[1, 2] = [1, 2]",
+        "[1, 2] + [3, 4] = [4, 6]",
+        "3*[1, 2] = [3, 6]",
+        "-3*[1, -2] = [-3, 6]",
+        "[1, 2] . [3, 4] = 11",
+        "[1, 2, 3] . [4, 5, 6] = 32",
+        "[1, 2, 3] x [4, 5, 6] = [-3, 6, -3]",
+        "[1, 0, 0] x [0, 1, 0] = [0, 0, 1]",
+        "|[3, 4]| = 5",
+        "|[1, 1]|^2 = 2",
+        "|[1/2, 1/2]|^2 = 1/2",
+        "|[0, 0]| = 0",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+}
+
+#[test]
+fn a_wrong_vector_claim_is_red_with_exact_evidence() {
+    let wrong = |line: &str| match check_step(line, line) {
+        Step::Wrong { counterexample } => counterexample.integral_evidence().cloned(),
+        _ => None,
+    };
+    assert_eq!(
+        wrong("[1, 2] = [1, 3]"),
+        Some(IntegralEvidence::Vector(VectorEvidence::Component {
+            index: 2,
+            actual: Rational::from_int(2),
+            claimed: Rational::from_int(3)
+        }))
+    );
+    assert_eq!(
+        wrong("[1, 2] + [3, 4] = [4, 5]"),
+        Some(IntegralEvidence::Vector(VectorEvidence::Component {
+            index: 2,
+            actual: Rational::from_int(6),
+            claimed: Rational::from_int(5)
+        }))
+    );
+    // A dot product computed as a componentwise product.
+    assert_eq!(
+        wrong("[1, 2] . [3, 4] = [3, 8]"),
+        Some(IntegralEvidence::Vector(VectorEvidence::Vector {
+            actual: "11".to_string(),
+            claimed: "[3, 8]".to_string()
+        }))
+    );
+    // A crossed-product sign swap is named by its component.
+    assert_eq!(
+        wrong("[1, 2, 3] x [4, 5, 6] = [3, 6, -3]"),
+        Some(IntegralEvidence::Vector(VectorEvidence::Component {
+            index: 1,
+            actual: Rational::from_int(-3),
+            claimed: Rational::from_int(3)
+        }))
+    );
+    // Two dimensions are stated.
+    assert_eq!(
+        wrong("[1, 2] = [1, 2, 3]"),
+        Some(IntegralEvidence::Vector(VectorEvidence::Dimension {
+            actual: 2,
+            claimed: 3
+        }))
+    );
+    assert_eq!(
+        wrong("|[3, 4]| = 6"),
+        Some(IntegralEvidence::Vector(VectorEvidence::Value {
+            actual: Rational::from_int(5),
+            claimed: Rational::from_int(6)
+        }))
+    );
+}
+
+#[test]
+fn unsupported_vector_claims_stay_grey() {
+    for line in [
+        // A variable component is not an exact rational.
+        "[x, 2] = [1, 2]",
+        // A dot or crossed product across mismatched dimensions.
+        "[1, 2] . [1, 2, 3] = 5",
+        "[1, 2] x [3, 4] = [4, -2]",
+        "[1, 2] + [3, 4, 5] = [4, 6]",
+        // A magnitude whose exact square is not a rational square, and a
+        // rounded decimal in its place.
+        "|[1, 2]| = 2",
+        "|[1, 1]| = 1.4",
+        // Past the component cap, a vector compared with a value, and a
+        // malformed list.
+        "[1, 2, 3, 4, 5, 6] = [1, 2, 3, 4, 5, 6]",
+        "[1, 2] = 1",
+        "[1, 2 + [3] = [4, 2]",
+    ] {
+        assert!(
+            matches!(check_step(line, line), Step::Unsupported(_)),
+            "{line} must stay grey"
+        );
+    }
+    // A vector claim is never compared with another lane's line.
+    assert_eq!(
+        check_step("[1, 2] = [1, 2]", "x^2 = 4"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+}
+
+#[test]
 fn given_two_variable_definitions_are_evaluated_exactly() {
     let scope = GivenScope::new(&["given f(x, y) = x^2 + y", "given g(x, y) = x*y"]);
     assert_eq!(scope.check("f(2, 3) = 7"), Ok(Step::Right));
