@@ -4277,6 +4277,28 @@ impl App {
                     crate::math::IntegralEvidence::TwoVariable { expected, claimed } => {
                         format!("the exact result is {expected}, not {claimed}")
                     }
+                    crate::math::IntegralEvidence::Vector(evidence) => match evidence {
+                        crate::math::VectorEvidence::Component {
+                            index,
+                            actual,
+                            claimed,
+                        } => format!(
+                            "component {index} is {}, not {}",
+                            number(*actual),
+                            number(*claimed)
+                        ),
+                        crate::math::VectorEvidence::Dimension { actual, claimed } => {
+                            format!("the vectors have {actual} components, not {claimed}")
+                        }
+                        crate::math::VectorEvidence::Vector { actual, claimed } => {
+                            format!("the result is {actual}, not {claimed}")
+                        }
+                        crate::math::VectorEvidence::Value { actual, claimed } => format!(
+                            "the value is {}, not {}",
+                            number(*actual),
+                            number(*claimed)
+                        ),
+                    },
                     crate::math::IntegralEvidence::TwoVariableDifference {
                         at_x,
                         at_y,
@@ -4881,6 +4903,7 @@ impl App {
                             | crate::math::IntegralEvidence::MethodDomain(_)
                             | crate::math::IntegralEvidence::MethodBounds { .. },
                         ) => "Not this method step",
+                        Some(crate::math::IntegralEvidence::Vector(_)) => "Not this vector claim",
                         Some(
                             crate::math::IntegralEvidence::TwoVariable { .. }
                             | crate::math::IntegralEvidence::TwoVariableDifference { .. }
