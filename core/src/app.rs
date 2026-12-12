@@ -4276,6 +4276,11 @@ impl App {
                     crate::math::SeriesEvidence::FiniteSum { actual, claimed } => {
                         format!("the finite sum is {}, not {}", number(*actual), number(*claimed))
                     }
+                    crate::math::SeriesEvidence::ClosedForm { at, actual, claimed } => format!(
+                        "at {at} the sum is {}, not {}",
+                        number(*actual),
+                        number(*claimed)
+                    ),
                     crate::math::SeriesEvidence::Sequence { actual, claimed } => match claimed {
                         crate::math::SequenceClaim::Value(value) => match actual {
                             LimitValue::Finite(actual) => format!(
@@ -4640,6 +4645,10 @@ impl App {
                 SeriesResult::FiniteSum { value } => {
                     (format!("The finite sum is exact: {}.", number(*value)), None)
                 }
+                SeriesResult::ClosedForm { index, bound } => (
+                    format!("The closed form is exact for every {bound}, in {index}."),
+                    None,
+                ),
                 SeriesResult::Sequence { limit } => (
                     match limit {
                         LimitValue::Finite(value) => {
@@ -4788,6 +4797,9 @@ impl App {
                 } else if series_claim {
                     let prefix = match counterexample.series_evidence() {
                         Some(crate::math::SeriesEvidence::FiniteSum { .. }) => "Not the finite sum",
+                        Some(crate::math::SeriesEvidence::ClosedForm { .. }) => {
+                            "Not the closed form"
+                        }
                         Some(crate::math::SeriesEvidence::Sequence { .. }) => {
                             "Not the sequence limit"
                         }
