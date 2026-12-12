@@ -1577,6 +1577,56 @@ fn typed_givens_stay_inside_their_own_text_box() {
 }
 
 #[test]
+fn typed_givens_check_a_restricted_inverse_branch() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "given f(x) = x^2, x >= 0\n\
+         f(3) = 9\n\
+         f^-1(9) = 3\n\
+         f^-1(9) = -3\n\
+         f(3) = 8",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let states = smartnotes::words::checks(&d.words().join("\n"));
+    assert_eq!(states[0], None, "the definition is context: {states:?}");
+    assert_eq!(states[1], Some(LineState::Given));
+    assert_eq!(
+        states[2],
+        Some(LineState::Given),
+        "the restricted inverse is green: {states:?}"
+    );
+    // The other branch is outside the written domain, so the claim is red
+    // with that exact point, not green by evaluation.
+    let Some(LineState::Wrong { counterexample }) = &states[3] else {
+        panic!("an inverse outside the branch must be red: {states:?}");
+    };
+    assert_eq!(counterexample.domain_point(), Some(Rational::from_int(-3)));
+    let Some(LineState::Wrong { counterexample }) = &states[4] else {
+        panic!("a wrong value must be red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.number_pair(),
+        Some((Rational::from_int(9), Rational::from_int(8)))
+    );
+    // Without the written branch the quadratic inverse has two answers and
+    // stays grey.
+    assert_eq!(
+        smartnotes::words::checks("given g(x) = x^2\ng^-1(4) = 2"),
+        [
+            None,
+            Some(LineState::Unsupported(
+                smartnotes::math::StepError::UnsupportedGiven
+            ))
+        ]
+    );
+    // The settled app goes idle.
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn typed_binomial_models_check_exact_probabilities_in_their_own_box() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;

@@ -217,11 +217,34 @@ a wrong value is red with both exact values. A composition claim such as
 `f(g(x)) = x^2 + 2x + 2` is compared as an exact rational function over its
 written domain. Only nested calls make an identity claim: `f(x) = x` is an
 equation to solve, not proof that two functions are identical, so it stays
-grey, as does any claim with `x` on only one side. Equations, restricted
-inverses, and piecewise definitions are not solved or inferred in this slice;
-those forms, missing definitions, conflicting definitions, circular
+grey, as does any claim with `x` on only one side.
+
+A definition may state one branch: `given f(x) = x^2, x >= 0`, with `x > a`,
+`x <= a` or `x < a` spelled the same way (the wide `≥` and `≤` too) and `a`
+an exact rational. A value
+claim at a point outside that branch is red with the exact excluded point,
+because the function has no value there. An inverse claim `f^-1(9) = 3`, also
+written `f^(-1)(9) = 3`, is green only when all three facts are proven: the
+claimed value is on the written branch, the body maps it to the written
+argument, and the branch makes the body one-to-one. Only a linear body, or a
+quadratic body on the side of its vertex, is provably one-to-one. A quadratic
+with no written branch keeps both branches and stays grey, and so do cubic and
+other bodies, a constant body, a variable or nested inverse argument, and any
+branch the slice cannot prove. A wrong inverse value is red with the exact
+body value and the written argument. A composition claim such as
+`f(g(x)) = (x + 1)^2` is still compared as an exact rational function over the
+composed domain; the written branch of `f` restricts point claims and inverse
+claims, not that function identity. A definition that calls a restricted name, such as
+`given g(x) = f(x)`, inherits a limit this slice does not carry through the
+call, so point and inverse claims about `g` stay grey. A one-letter inverse
+shape with no matching definition, such as `e^-1(2) = 1`, is claimed by this
+lane too and stays grey rather than being guessed at.
+
+Equations, piecewise definitions with more than one branch, and solving for the
+inverse function itself stay grey, as do missing definitions, conflicting
+definitions (including two different branches for one name), circular
 definitions, malformed `given` lines, and definitions outside the exact
-polynomial or rational forms all stay grey. A proposed answer is never treated
+polynomial or rational forms. A proposed answer is never treated
 as a definition; only a line beginning with `given` declares one. Claims are
 checked on the fully expanded text, so an expansion past the parser's node
 or depth caps stays grey even when each written line is short.
@@ -1215,6 +1238,9 @@ exponent may be parenthesized (`m^(2)`), as transcripts spell it.
 | `given f(x) = x^2 + 1`, then `f(2) = 5` | Green: exact function value |
 | `given f(x) = x^2`, then `f(x) = x` | Grey: an equation, not an identity claim |
 | `f(2) = 5` in a box with no definition | Grey: no given in this box |
+| `given f(x) = x^2, x >= 0`, then `f^-1(9) = 3` | Green: the branch makes the inverse unique |
+| `given f(x) = x^2, x >= 0`, then `f^-1(9) = -3` | Red: `-3` is outside the written branch |
+| `given f(x) = x^2`, then `f^-1(4) = 2` | Grey: two branches, so no unique inverse |
 | `data = [2, 3, 3, 7, 10]`, then `mean = 5` | Green: exact mean of the box list |
 | `mean of [1, 2, 3] = 3` | Red: the exact mean is `2`, not `3` |
 | `Q1 of [1, 2, 3, 4, 5, 6, 7, 8] = 11/4` | Grey: another quartile convention could explain it |

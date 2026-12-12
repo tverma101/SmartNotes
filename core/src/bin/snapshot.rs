@@ -710,6 +710,19 @@ fn main() {
             pen(a, &[[240.0, 240.0]], true);
             "1/2 + 1/4 = 3/4\n3/4 = 0.75\n3/4 = 0.7\n0.75 = 75%".chars().for_each(|c| a.key(c));
         }),
+        ("inverses", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "given f(x) = x^2, x >= 0\n\
+             f(3) = 9\n\
+             f^-1(9) = 3\n\
+             f^-1(9) = -3\n\
+             f(3) = 8"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("identities", 2.0, |a| {
             a.new_note();
             a.frame(0.5);
