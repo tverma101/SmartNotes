@@ -3099,6 +3099,29 @@ fn a_typed_wrong_line_opens_a_proven_hint_and_a_correction_closes_it() {
 }
 
 #[test]
+fn a_typed_domain_only_identity_is_yellow_with_its_tip() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("tan(x)cos(x) = sin(x)");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    let k = {
+        let n = d.app.note().unwrap();
+        (0..n.items.len()).find(|&i| n.items[i].alive && matches!(n.items[i].body, Body::Words { .. })).unwrap()
+    };
+    // Visible state: the line is yellow, and a settled app draws nothing.
+    assert!(matches!(d.app.paragraph_state(k, 0), Some(LineState::TrigDomainOnly { .. })));
+    assert_eq!(d.app.wake(), None);
+    // The tip names the exact point and the undefined side.
+    d.app.tap(Hit::Word(k, 0));
+    assert_eq!(
+        d.app.shown_hint(),
+        Some("True wherever both sides are defined; the left side is undefined at x = π/2.")
+    );
+}
+
+#[test]
 fn a_typed_hint_can_be_ignored_back_to_grey() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
@@ -12475,6 +12498,30 @@ fn help_on_loose_writing_points_at_that_line_alone() {
     d.wait(1.0);
     assert_eq!(ink_colours(&d).into_iter().collect::<Vec<_>>(), vec![INK]);
     assert!(d.app.place(Hit::ExplainOnline).is_none());
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_loose_domain_only_identity_is_yellow_and_never_green() {
+    use smartnotes::app::LiveMark;
+    use smartnotes::theme::{BAD, OK, YELLOW};
+
+    let n = auto_note(941, &[("tan(x)cos(x)=sin(x)", 100.0, 200.0, 7)]);
+    let mut d = auto_desk(n);
+    assert!(auto_read(&mut d, vec![strong_read("tan(x)cos(x)=sin(x)")]));
+    d.wait(0.5);
+    let key = d.app.auto_specs()[0].key;
+    assert!(matches!(auto_states(&d, key)[0], LineState::TrigDomainOnly { .. }));
+    assert_eq!(d.app.live_mark_auto(key, 0), Some(LiveMark::Diamond));
+    let near = |a: smartnotes::theme::Rgba| d.app.scene.over.shapes.iter().any(|s| s.fill == a);
+    assert!(!near(OK) && !near(BAD), "a partly defined line is neither right nor wrong");
+    let yellow = smartnotes::theme::stand_out(YELLOW, &[d.app.note().unwrap().paper_at(200.0)], smartnotes::theme::READABLE);
+    assert!(near(yellow), "the mark is yellow");
+    d.app.tap(Hit::LiveStepAuto(key, 0));
+    d.wait(1.0);
+    assert!(d.app.shown_live_tip().unwrap().contains("undefined"));
+    // It proves nothing on the full domain, so it is not progress.
+    assert!(d.app.progress.events.is_empty());
     assert_eq!(d.app.wake(), None);
 }
 

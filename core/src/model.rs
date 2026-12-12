@@ -375,6 +375,9 @@ pub enum State {
     Reading,
     Right,
     Wrong,
+    /// True wherever both sides are defined, but the written domains
+    /// differ (a domain-only trigonometric identity).
+    DomainOnly,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -410,13 +413,28 @@ impl Rows {
         self.grouped
     }
 
+    /// The box round `ids`, from the strokes they name.
+    pub fn measure(&mut self, items: &[Item]) {
+        self.bounds = self.ids.iter().map(|&k| items[k].bounds).reduce(|a, b| a.union(&b));
+    }
+
     /// Groups `ids` against `items`. Only the strokes named by `ids` are
     /// read, so a caller can fill `ids` in its own walk over the page.
     pub fn group(&mut self, items: &[Item]) {
+        self.measure(items);
         let refs: Vec<&Item> = self.ids.iter().map(|&k| &items[k]).collect();
-        self.bounds = refs.iter().map(|s| s.bounds).reduce(|a, b| a.union(&b));
         self.groups = crate::lines::group(&refs);
         self.grouped = true;
+    }
+}
+
+/// Groups question `q`'s rows from its ids, once. The ids and the box
+/// come from the one walk, so this reads only that question's strokes.
+pub fn group_rows(rows: &mut [Rows], items: &[Item], q: usize) {
+    if let Some(r) = rows.get_mut(q) {
+        if !r.grouped() {
+            r.group(items);
+        }
     }
 }
 
@@ -601,14 +619,15 @@ impl Note {
         rows
     }
 
-    /// Every question's rows, filled in one pass over the ink.
+    /// Every question's rows, filled in one pass over the ink. Rows are
+    /// grouped when a box is first drawn, not for boxes off the screen.
     pub fn all_rows(&self) -> Vec<Rows> {
         let mut all: Vec<Rows> = self.questions.iter().map(|_| Rows::default()).collect();
         for (q, k) in self.writing().filter(|&(q, _)| q < self.questions.len()) {
             all[q].ids.push(k);
         }
         for rows in &mut all {
-            rows.group(&self.items);
+            rows.measure(&self.items);
         }
         all
     }
@@ -651,6 +670,7 @@ impl Note {
                         | LineState::LongDivision
                         | LineState::Stats => State::Right,
                         LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
+                        LineState::TrigDomainOnly { .. } => State::DomainOnly,
                         LineState::Premise | LineState::Unsupported(_) => State::Unread,
                     };
                 }
@@ -1755,9 +1775,11 @@ mod tests {
             it.alive = k != 3;
             n.items.push(it);
         }
-        n.items.push(ink(99.0, 99.0)); // answers no question
+        n.items.push(ink(900.0, 900.0)); // answers no question, and sits outside every box
         let all = n.all_rows();
         assert_eq!(all.len(), 3, "one entry per question");
+        assert_eq!(all[0].ids, [1], "only the strokes that answer question 0");
+        assert_eq!(all[2].ids, [0, 4, 5], "only the strokes that answer question 2");
         for (q, rows) in all.iter().enumerate() {
             let one = n.rows(q);
             let want = one.ids.iter().map(|&k| n.items[k].bounds).reduce(|a, b| a.union(&b));

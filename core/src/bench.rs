@@ -1180,6 +1180,7 @@ mod tests {
             Limit { .. } => "limit",
             Derivative { .. } => "derivative",
             Trig { .. } => "trig",
+            TrigDomainOnly { .. } => "trig-domain-only",
             Unit => "unit",
             Application => "application",
             Integral { .. } => "integral",

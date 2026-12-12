@@ -1399,4 +1399,22 @@ mod tests {
         assert_eq!(answer("-2^2=").as_deref(), Some("−4"));
         assert_eq!(answer("2^3^2=").as_deref(), Some("512"));
     }
+
+    #[test]
+    fn typed_domain_only_trig_identities_are_yellow() {
+        // A domain-only rewrite is yellow in a typed box too, in both the
+        // one-angle and two-angle lanes; its false twin stays red.
+        assert!(matches!(
+            checks("tan(x)cos(x) = sin(x)")[0],
+            Some(LineState::TrigDomainOnly { .. })
+        ));
+        assert!(matches!(
+            checks("tan(x+y) = (tan(x)+tan(y))/(1-tan(x)tan(y))")[0],
+            Some(LineState::TrigDomainOnly { .. })
+        ));
+        assert!(matches!(
+            checks("tan(x)cos(x) = cos(x)")[0],
+            Some(LineState::Wrong { .. })
+        ));
+    }
 }

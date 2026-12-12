@@ -24,6 +24,7 @@ fn state_label(state: &LineState) -> &'static str {
         LineState::Limit { .. } => "limit",
         LineState::Derivative { .. } => "derivative",
         LineState::Trig { .. } => "trig",
+        LineState::TrigDomainOnly { .. } => "trig-domain-only",
         LineState::Unit => "unit",
         LineState::Application => "application",
         LineState::Integral { .. } => "integral",

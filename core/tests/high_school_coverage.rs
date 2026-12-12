@@ -22,6 +22,7 @@ use smartnotes::words::checks;
 enum Verdict {
     Green,
     Red,
+    Yellow,
     Grey,
 }
 
@@ -30,6 +31,7 @@ impl Verdict {
         match self {
             Verdict::Green => "green",
             Verdict::Red => "red",
+            Verdict::Yellow => "yellow",
             Verdict::Grey => "grey",
         }
     }
@@ -112,11 +114,12 @@ fn verdict_of(text: &str, line: usize) -> Verdict {
             | LineState::LongDivision,
         )) => Verdict::Green,
         Some(Some(LineState::Wrong { .. } | LineState::Carried { .. })) => Verdict::Red,
+        Some(Some(LineState::TrigDomainOnly { .. })) => Verdict::Yellow,
         _ => Verdict::Grey,
     }
 }
 
-use Verdict::{Green, Grey, Red};
+use Verdict::{Green, Grey, Red, Yellow};
 
 fn cases() -> Vec<Case> {
     vec![
@@ -563,10 +566,15 @@ fn cases() -> Vec<Case> {
         // Trigonometry: values, bounded equations, and sum and difference
         // identities written as one line (#148). Writing only the expansion
         // under a bare `sin(x+y)` is not an identity claim, so it stays grey.
+        // Domain-only rewrites are yellow (#224): true wherever both sides
+        // are defined, with an exact point where one side is undefined;
+        // the false twin stays red.
         one("Trigonometry", "sin(pi/6) = 1/2", Green),
         one("Trigonometry", "sin(pi/6) = 1/3", Red),
         one("Trigonometry", "sin(30°) = 1/2", Green),
         one("Trigonometry", "sin(30°) = 1/3", Red),
+        one("Trigonometry", "tan(x)cos(x) = sin(x)", Yellow),
+        one("Trigonometry", "tan(x)cos(x) = cos(x)", Red),
         twice("Trigonometry", "sin(x)^2 + cos(x)^2 = 1", Green),
         one(
             "Trigonometry",
@@ -582,6 +590,11 @@ fn cases() -> Vec<Case> {
             "Trigonometry",
             "cos(x + y) = cos(x)cos(y) - sin(x)sin(y)",
             Green,
+        ),
+        one(
+            "Trigonometry",
+            "tan(x + y) = (tan(x) + tan(y))/(1 - tan(x)tan(y))",
+            Yellow,
         ),
         two(
             "Trigonometry",

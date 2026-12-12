@@ -24,7 +24,7 @@ use std::collections::{HashMap, VecDeque};
 pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
-pub(crate) const CHECKER_VERSION: u64 = 30;
+pub(crate) const CHECKER_VERSION: u64 = 31;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
@@ -663,15 +663,15 @@ pub fn read_question(note: &Note, q: usize, reader: &mut dyn LineReader) -> Vec<
 /// after translation (`None` for one the declared format cannot translate,
 /// a reading with no verdict). A line keeps the main verdict only when
 /// every checked alternative reading gives it the same verdict; a line
-/// whose readings disagree is grey (`AmbiguousReading`) instead of green or red.
+/// whose readings disagree is grey (`AmbiguousReading`) instead of green, yellow or red.
 /// Premise is its own verdict here: a premise that another reading would
 /// leave unsupported is grey, and a later line judged differently under
 /// an earlier line's alternative is grey too. `min_probs` is aligned with
 /// `texts` as well: after the agreement check, [`apply_red_restrictions`]
 /// greys every red whose own read, or the read of any line its verdict
 /// depended on in the main derivation, does not clear [`RED_MIN_PROB`],
-/// and every wrong line the next line recovers from. Green is never
-/// restricted this way.
+/// and every wrong line the next line recovers from. Green and yellow are
+/// never restricted this way.
 fn states_for_texts(
     texts: &[String],
     alternatives: &[Vec<Option<String>>],
@@ -943,13 +943,15 @@ fn apply_red_restrictions(
 
 /// How a line may be shown, grouped for the agreement check. Every
 /// right-proof variant is one verdict (green), `Wrong` and `Carried` are
-/// red, a premise is context, and every unsupported line is grey. Two
-/// readings agree only when they land in the same group, so a right
-/// reading never agrees with an unsupported one.
+/// red, a domain-only trig identity is yellow on its own, a premise is
+/// context, and every unsupported line is grey. Two readings agree only
+/// when they land in the same group, so a right reading never agrees with
+/// an unsupported one, and a yellow reading never agrees with a green one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
     Right,
     Wrong,
+    DomainOnly,
     Premise,
     Grey,
 }
@@ -974,6 +976,7 @@ fn verdict_of(state: &LineState) -> Verdict {
         | LineState::Stats
         | LineState::LongDivision => Verdict::Right,
         LineState::Wrong { .. } | LineState::Carried { .. } => Verdict::Wrong,
+        LineState::TrigDomainOnly { .. } => Verdict::DomainOnly,
         LineState::Premise => Verdict::Premise,
         LineState::Unsupported(_) => Verdict::Grey,
     }

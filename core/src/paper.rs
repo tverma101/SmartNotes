@@ -3,7 +3,7 @@ use crate::app::{state_live_mark, App, CachedInk, ExplainUi, Field, Hit, LiveMar
 use crate::draw::{rect, Camera, Face, Layer, Pattern, Rect, Shape as Mark, Text};
 use crate::graph::Drawn;
 use crate::check::LineState;
-use crate::icons::{icon, CHECK, CLOSE, LOCK};
+use crate::icons::{icon, CHECK, CLOSE, DIAMOND, LOCK};
 use crate::model::{page_at, page_rect, Body, Item, Look, Nib, Point, State, Template, PAGE_GAP, PAGE_H, PAGE_W};
 use crate::shapes;
 use crate::theme::*;
@@ -144,7 +144,7 @@ pub(crate) fn ruling(t: Template) -> Vec<([f32; 2], [f32; 2], bool)> {
 /// Sets a text box on the page from its laid-out runs. Returns where the
 /// last line ends.
 #[allow(clippy::too_many_arguments)]
-fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, look: &Look, c: Rgba, paper: Rgba, muted: &[usize], (right, wrong): (Rgba, Rgba)) -> (f32, f32) {
+fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, look: &Look, c: Rgba, paper: Rgba, muted: &[usize], (right, wrong, domain): (Rgba, Rgba, Rgba)) -> (f32, f32) {
     let face = words::face(look);
     let mut end = (b.x, b.y);
     let mut ticked = false;
@@ -209,6 +209,7 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
                 | LineState::Stats
                 | LineState::LongDivision => icon(l, CHECK, cx, cy, size * 0.04, right),
                 LineState::Wrong { .. } | LineState::Carried { .. } => icon(l, CLOSE, cx, cy, size * 0.035, wrong),
+                LineState::TrigDomainOnly { .. } => icon(l, DIAMOND, cx, cy, size * 0.035, domain),
                 LineState::Unsupported(_) => {
                     let w = size * 0.36;
                     l.fill(rect(cx - w / 2.0, cy - size * 0.03, w, (size * 0.06).max(1.2)), mix(IDLE, paper, 0.1));
@@ -384,7 +385,7 @@ impl App {
                         let bottom = b.y + runs.len() as f32 * size * LEAD;
                         hint_anchor = Some(rect(b.x, bottom, b.w, 0.0));
                     }
-                    let verdicts = (self.mark_on(State::Right, paper), self.mark_on(State::Wrong, paper));
+                    let verdicts = (self.mark_on(State::Right, paper), self.mark_on(State::Wrong, paper), self.mark_on(State::DomainOnly, paper));
                     let l = &mut self.scene.mid;
                     if editing == Some(k) {
                         l.frame(b.grow(10.0), 1.5, alpha(COBALT, 0.05), COBALT);
@@ -403,13 +404,13 @@ impl App {
                     }
                     let mut rows: Vec<Option<Rect>> = vec![None; text.split('\n').count()];
                     for (n, r) in runs.iter().enumerate() {
-                        let flagged = matches!(r.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. }));
+                        let flagged = matches!(r.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. }));
                         if flagged && !muted.contains(&r.para) {
                             let y = b.y + n as f32 * size * LEAD;
                             let row = rect(b.x + r.x - size * 0.2, y, r.w.max(size * 0.8) + size * 0.4, size * LEAD);
                             rows[r.para] = Some(rows[r.para].map_or(row, |old| old.union(&row)));
                         }
-                        let marked = matches!(r.state, Some(LineState::Wrong { .. } | LineState::Carried { .. }));
+                        let marked = matches!(r.state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. }));
                         if marked && !muted.contains(&r.para) {
                             let cx = b.x + r.x + r.w + size * 0.55;
                             let cy = b.y + n as f32 * size * LEAD + size * 0.55;
@@ -644,6 +645,7 @@ impl App {
             // The rows come from the same cache `draw_question` uses, so a
             // formatted question is grouped once per revision, not twice
             // per frame.
+            crate::model::group_rows(&mut self.rows, &self.notes[id].items, q);
             let (rects, members) = {
                 let rows = &self.rows[q];
                 (
@@ -738,6 +740,9 @@ impl App {
     }
 
     fn draw_question(&mut self, id: usize, q: usize, gap: &Gap, chrome: f32, paper: Rgba, number: usize) {
+        // The rows are grouped the first time the box is drawn, from the
+        // ids the one walk already filled.
+        crate::model::group_rows(&mut self.rows, &self.notes[id].items, q);
         // Typeset lines may run wider than their ink; their marks sit past
         // the typeset edge instead. The rows are grouped once and reused.
         let lines = self.lines_of(id, q);
@@ -829,7 +834,7 @@ impl App {
         let (close, pop) = (ease(0.1, 0.6), if self.shelf.prefs.party { ease(0.6, 0.4) } else { 0.0 });
         let bar = bar_width(self.shelf.prefs.bar);
         let good = self.mark_on(State::Right, paper);
-        let marks = (good, self.mark_on(State::Wrong, paper), self.mark_on(State::Reading, paper), self.mark(State::Unread));
+        let marks = (good, self.mark_on(State::Wrong, paper), self.mark_on(State::Reading, paper), self.mark(State::Unread), self.mark_on(State::DomainOnly, paper));
 
         let l = &mut self.scene.mid;
         let (x, y, r, b) = (f.x, f.y, f.right(), f.bottom());
@@ -861,6 +866,7 @@ impl App {
                 State::Wrong => marks.1,
                 State::Reading => marks.2,
                 State::Unread => marks.3,
+                State::DomainOnly => marks.4,
             });
             if line.state == State::Wrong {
                 let (n, w) = (x - NOTCH, bar.min(NOTCH - 2.0));
@@ -959,6 +965,7 @@ impl App {
                         | LineState::Stats
                         | LineState::Discrete
                         | LineState::LongDivision => Some(LiveMark::Check),
+                        LineState::TrigDomainOnly { .. } => Some(LiveMark::Diamond),
                         LineState::Wrong { .. } => Some(LiveMark::Cross),
                         LineState::Carried { .. } => Some(LiveMark::Link),
                         LineState::Unsupported(_) | LineState::Premise => None,
@@ -1041,7 +1048,11 @@ impl App {
                 match state_live_mark(state) {
                     Some(mark) => {
                         // Work that only follows from a wrong line is not right.
-                        let s = if matches!(state, LineState::Wrong { .. } | LineState::Carried { .. }) { State::Wrong } else { State::Right };
+                        let s = match state {
+                            LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
+                            LineState::TrigDomainOnly { .. } => State::DomainOnly,
+                            _ => State::Right,
+                        };
                         let c = self.line_mark(id, s, line.right, line.top, line.bottom);
                         self.live_marker(mark, line.right + 18.0, (line.top + line.bottom) / 2.0, c);
                         if !self.reading {
@@ -1283,7 +1294,7 @@ impl App {
         }
     }
 
-    /// A shape for right, wrong, carried, pending or unavailable, independent of colour.
+    /// A shape for right, wrong, carried, domain-only, pending or unavailable, independent of colour.
     fn live_marker(&mut self, mark: LiveMark, x: f32, y: f32, c: Rgba) {
         let l = &mut self.scene.over;
         match mark {
@@ -1291,6 +1302,9 @@ impl App {
             LiveMark::Cross => {
                 l.line(x - 6.0, y - 6.0, x + 6.0, y + 6.0, 2.2, c);
                 l.line(x - 6.0, y + 6.0, x + 6.0, y - 6.0, 2.2, c);
+            }
+            LiveMark::Diamond => {
+                l.path(&[[x, y - 7.0], [x + 7.0, y], [x, y + 7.0], [x - 7.0, y], [x, y - 7.0]], 2.2, c)
             }
             LiveMark::Link => {
                 l.path(&[[x - 9.0, y - 5.0], [x - 3.0, y - 5.0], [x - 3.0, y + 5.0], [x - 9.0, y + 5.0]], 2.0, c);
@@ -1476,8 +1490,29 @@ impl App {
 mod tests {
     use super::{MAX_INK_BYTES, MAX_INK_ENTRIES};
     use crate::app::App;
-    use crate::model::{Body, Item, Nib, Note, Point};
+    use crate::model::{Body, Item, Nib, Note, Point, Question};
     use crate::theme::INK;
+
+    #[test]
+    fn a_question_is_grouped_when_it_is_first_drawn() {
+        let mut n = Note::blank(986, "lazy rows", INK);
+        // Forty boxes, one per screen-height, so only the first is drawn.
+        for k in 0..40 {
+            let y = 60.0 + k as f32 * 3000.0;
+            n.questions.push(Question { frame: crate::draw::rect(60.0, y, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+            let mut item = Item::ink(vec![Point { x: 100.0, y: y + 60.0, r: 2.0 }, Point { x: 300.0, y: y + 70.0, r: 2.0 }], Nib::Ball, INK);
+            item.question = Some(k);
+            n.items.push(item);
+        }
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.notes.push(n);
+        let i = app.notes.len() - 1;
+        app.open(i);
+        app.frame(1.0);
+        assert!(app.rows[0].grouped(), "the box on screen is grouped");
+        assert_eq!(app.rows.iter().filter(|r| r.grouped()).count(), 1, "no other box is grouped, tab or not");
+        assert_eq!(app.rows[0].groups.len(), app.notes[i].rows(0).groups.len(), "and it groups the same rows");
+    }
 
     #[test]
     fn ink_cache_stays_within_its_byte_budget() {

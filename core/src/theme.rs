@@ -25,6 +25,10 @@ pub const AMBER: Rgba = rgb(0xffc81f);
 pub const PINK: Rgba = rgb(0xff5fa2);
 pub const OK: Rgba = rgb(0x0b8f63);
 pub const BAD: Rgba = rgb(0xc2261c);
+/// The domain-only verdict: true wherever both sides are defined, with a
+/// diamond mark that carries it without colour. A mid amber that reads on
+/// white paper and on the dark theme alike.
+pub const YELLOW: Rgba = rgb(0xa87600);
 pub const PLUM: Rgba = rgb(0x8b3fa8);
 pub const IDLE: Rgba = rgb(0xb0b0b0);
 pub const NIGHT: Rgba = rgb(0x15191b);
