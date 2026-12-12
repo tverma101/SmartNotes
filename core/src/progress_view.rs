@@ -1,6 +1,5 @@
 //! The Progress screen: topics weakest first, from the private history.
 use crate::app::*;
-use crate::concepts::Concept;
 use crate::draw::{rect, Face, EDGE};
 use crate::icons::*;
 use crate::theme::*;
@@ -20,14 +19,9 @@ impl App {
         }
     }
 
-    /// Starts practice for one topic. The practice screen is built
-    /// separately; until it joins, tapping a topic lands here.
-    pub(crate) fn open_practice(&mut self, _topic: Concept) {}
-
     pub(crate) fn tap_progress(&mut self, h: Hit) {
         match h {
             Hit::Progress => self.open_progress(),
-            Hit::PracticeTopic(topic) => self.open_practice(topic),
             Hit::ClearProgress => self.clear_progress(),
             _ => {}
         }

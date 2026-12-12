@@ -33,8 +33,8 @@ final class Files {
     /** Ids Rust sets aside for one PDF. */
     private static final int MOST_PAGES = 1000;
 
-    /** What a backup holds: the library, the notes, their pictures and their recordings. */
-    private static final Pattern KEPT = Pattern.compile("library\\.json|note-\\d+\\.bin|asset-\\d+\\.png|clip-\\d+\\.m4a|progress\\.json");
+    /** What a backup holds: the library, the notes, their pictures, their recordings and what was practised. */
+    private static final Pattern KEPT = Pattern.compile("library\\.json|note-\\d+\\.bin|asset-\\d+\\.png|clip-\\d+\\.m4a|(progress|practice)\\.json");
 
     static void picture(Context c, Uri from, long id) {
         picture(c, ImageDecoder.createSource(c.getContentResolver(), from), id);

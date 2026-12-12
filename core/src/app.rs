@@ -557,6 +557,17 @@ pub enum Hit {
     Delete,
     Paste,
     SelectAll,
+    // Practice
+    PracticeOpen,
+    PracticeDue,
+    PracticeBack,
+    PracticeAnswer,
+    PracticeCheck,
+    PracticeAgain,
+    PracticeShow,
+    PracticeNext,
+    QuizRight,
+    QuizMe(usize),
     // Anywhere
     Menu(Menu),
     Sure(Sure),
@@ -592,6 +603,7 @@ pub enum Screen {
     Library,
     Settings,
     Progress,
+    Practice,
     Note(usize),
 }
 
@@ -753,6 +765,8 @@ pub(crate) enum Field {
     NewFolder(Option<Id>),
     Tags(usize),
     Search,
+    /// A practice answer, kept in the session, never in a note.
+    PracticeAnswer,
     /// A text box, and how it was before (None if it is new).
     Words(usize, Option<Box<Item>>),
     /// AI settings: the explainer provider address being edited.
@@ -1037,6 +1051,13 @@ pub struct App {
     player: Option<Player>,
     store: Option<PathBuf>,
     pub(crate) save_at: Option<f64>,
+    /// The practice sitting in progress, on the practice screen.
+    pub practice: Option<crate::practice_view::PracticeSession>,
+    /// Practice misses and quiz-card schedules (`practice.json`).
+    pub(crate) pstore: crate::practice::Store,
+    pub(crate) practice_sets: u64,
+    pub(crate) practice_y: f32,
+    pub(crate) practice_tall: f32,
     shelf_unsaved: bool,
     pub(crate) dirty: bool,
     pub(crate) ink_stale: bool,
@@ -1387,6 +1408,11 @@ impl App {
             last_pen: -10.0,
             player: None,
             store: None,
+            practice: None,
+            pstore: crate::practice::Store::default(),
+            practice_sets: 0,
+            practice_y: 0.0,
+            practice_tall: 0.0,
             save_at: None,
             shelf_unsaved: false,
             dirty: true,
@@ -1440,6 +1466,7 @@ impl App {
             }
         }
         app.progress = crate::progress::load(dir);
+        app.pstore = crate::practice::Store::load(dir);
         app.store = Some(dir.into());
         app.scene.assets = Some(dir.into());
         app.sweep();
@@ -1590,6 +1617,13 @@ impl App {
         if self.progress_dirty {
             self.progress_dirty = crate::progress::save(&dir, &mut self.progress).is_err();
             failed |= self.progress_dirty;
+        }
+        self.practice_cleanup();
+        if self.pstore.is_dirty() {
+            match self.pstore.save(&dir) {
+                Ok(()) => self.pstore.mark_saved(),
+                Err(_) => failed = true,
+            }
         }
         if failed {
             self.say("Couldn't save. Is the tablet full?");
@@ -2538,6 +2572,7 @@ impl App {
             Screen::Library => self.draw_library(),
             Screen::Settings => self.draw_settings(),
             Screen::Progress => self.draw_progress(),
+            Screen::Practice => self.draw_practice(),
             Screen::Note(_) => self.draw_note(),
         }
         self.draw_menu();
@@ -2867,12 +2902,13 @@ impl App {
                 | Hit::RubMarker | Hit::Set(_) | Hit::Style(_) | Hit::Ink(_) | Hit::UsePen(_) | Hit::SavePen | Hit::FolderColor(..)
         );
         let menu = if setting { self.menu } else { self.menu.take() };
-        if !matches!(h, Hit::Chrome | Hit::Save | Hit::Dismiss | Hit::Words(_) | Hit::Bold | Hit::Color(_) | Hit::Style(_) | Hit::Ink(_)) {
+        if !matches!(h, Hit::Chrome | Hit::Save | Hit::Dismiss | Hit::Words(_) | Hit::Bold | Hit::Color(_) | Hit::Style(_) | Hit::Ink(_) | Hit::PracticeCheck | Hit::PracticeAgain | Hit::PracticeAnswer | Hit::PracticeNext | Hit::QuizRight) {
             self.stop_typing(true);
         }
         self.tap_library(h);
         self.tap_settings(h);
         self.tap_progress(h);
+        self.tap_practice(h);
         self.tap_note(h, menu);
     }
 
@@ -3644,6 +3680,7 @@ impl App {
                 t.text.pop();
             }
             '\u{1b}' => return self.stop_typing(false),
+            '\n' | '\r' if matches!(t.field, Field::PracticeAnswer) => return self.practice_check(),
             '\n' | '\r' if self.aid.equation || !matches!(t.field, Field::Words(..)) => return self.stop_typing(true),
             '\r' => Self::put(t, '\n'),
             c if c == '\n' || !c.is_control() => Self::put(t, c),
@@ -3714,6 +3751,11 @@ impl App {
                 let id = self.new_id();
                 let color = BLOCKS[self.shelf.folders.len() % BLOCKS.len()];
                 self.shelf.folders.push(Folder { id, name: text, color, parent });
+            }
+            Field::PracticeAnswer if keep => {
+                if let Some(s) = self.practice.as_mut() {
+                    s.draft = text;
+                }
             }
             Field::ExplainerEndpoint if keep => self.explain_endpoint = Some(text),
             Field::ExplainerModel if keep => self.explain_model = Some(text),
@@ -4067,6 +4109,7 @@ impl App {
                 let held = std::mem::replace(&mut self.progress, crate::progress::load(&dir));
                 self.progress_dirty = self.progress.absorb(held) > 0;
                 self.notes.extend(v);
+                self.practice_merge_backup(&from);
                 self.shelf_changed();
                 self.save();
                 self.say(&match n {
@@ -4179,6 +4222,8 @@ impl App {
     pub fn back(&mut self) -> bool {
         self.dirty = true;
         if self.pad.take().is_some() || self.sure.take().is_some() {
+        } else if self.screen == Screen::Practice {
+            self.practice_back();
         } else if self.typing.is_some() {
             self.stop_typing(false);
         } else if self.menu.take().is_some() || self.selection.take().is_some() || self.picked.take().is_some() {
@@ -6441,6 +6486,8 @@ impl App {
             self.topic_y = (self.topic_y - dy).clamp(0.0, (self.topic_tall - self.h).max(0.0));
         } else if self.screen == Screen::Progress {
             self.progress_y = (self.progress_y - dy).clamp(0.0, (self.progress_tall - self.h).max(0.0));
+        } else if self.screen == Screen::Practice {
+            self.practice_y = (self.practice_y - dy).clamp(0.0, (self.practice_tall - self.h).max(0.0));
         } else if self.screen == Screen::Library && self.touches.down.first().is_some_and(|t| t.2 < self.side_w) {
             self.side_y = (self.side_y - dy).clamp(0.0, self.side_tall.max(0.0));
         } else if self.screen == Screen::Library {
