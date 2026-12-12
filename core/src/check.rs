@@ -79,6 +79,9 @@ pub enum LineState {
     /// against its inline list or the one `data` list in this box or
     /// question. A `data` declaration itself is context, shown as premise.
     Stats,
+    /// One grouped line of a complete long-division scaffold record
+    /// holds exactly the value that cell requires.
+    LongDivision,
     /// The line could not be read or proven. It breaks the chain.
     Unsupported(StepError),
 }

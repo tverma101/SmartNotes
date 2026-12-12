@@ -26,6 +26,7 @@ pub mod reader;
 #[cfg(feature = "onnx-reader")]
 pub mod reader_onnx;
 pub mod room;
+pub mod scaffold;
 pub mod math;
 mod mathtext;
 mod menus;

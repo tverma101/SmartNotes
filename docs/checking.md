@@ -1318,7 +1318,10 @@ plausible alternative transcripts in the same notation; core caps the set
 (at most four per line), translates each alternative, and shows a verdict
 only when the readings agree, as above. Alternatives never carry a verdict
 of their own, and a reader that returns none simply offers its main reading
-only.
+only. A user-placed long-division scaffold (CHK-10, below) is the one
+exception to one transcript per line: each of its cells is sent as a
+small line input of its own and judged as a whole number, so a cell's
+role comes from where the user put it, never from the ink's appearance.
 
 A transcript is either already in checker notation (`Exact`) or in the
 bounded recognized notation `Latex`, which `core` translates once for every
@@ -1369,6 +1372,36 @@ other than `x` (`\lim_{y\to2}`) stay grey, as the typed spellings do.
 That line and every line after it in the chain stay grey, never
 guessed. The typed-input grammar is unchanged except that a unit
 exponent may be parenthesized (`m^(2)`), as transcripts spell it.
+
+## Long division (CHK-10)
+
+Whole-number long division is checked only inside a scaffold the user
+places: with the Question tool, drag a rectangle inside a boxed question
+about the size of the working, and drag the same rectangle again to
+remove it. The scaffold's cells are fixed by the app: the divisor at
+lower left, the dividend at upper left, a quotient row across the top,
+and eight work rows below (standard bracket), or work rows of chunk
+over running remainder with a final quotient and remainder row
+(partial quotients). Write one whole number in each cell. The app reads
+each cell on its own through the same reader seam, so a cell's role
+comes from where the user put it, never from guessing what the ink
+looks like, and each cell's number is compared as a whole, not digit by
+digit.
+
+In the bracket layout, place value, each multiply and subtract step,
+each bring-down and the final quotient and remainder must match
+exactly. In partial quotients, each chunk must be a positive multiple
+of the divisor no larger than the amount left, the running remainders
+must stay nonnegative and keep falling, the chunks must sum to the
+claimed quotient, and the final remainder must be below the divisor.
+A divisor of zero is red, as is a final remainder at or above the
+divisor, and a wrong number is red at its own row with the reason
+named. A record that is not complete, or whose reading stays ambiguous
+between the reader's alternatives, is grey, never red; missing cells
+are never filled in by guessing. Numbers are capped at 15 digits and
+the working at eight rows; beyond that the scaffold does not judge.
+Decimal and polynomial long division are outside this lane (polynomial
+division is the typed claim above).
 
 ## Examples
 

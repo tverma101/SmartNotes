@@ -278,11 +278,20 @@ impl App {
             }
             Tool::Question => {
                 let printed = self.notes[id].pages.iter().any(|p| p.back.is_some());
+                // The layout a division scaffold drag inside a box will
+                // place; choosing it here is the only setup the scaffold
+                // needs, because its cells take their roles from where
+                // the user drags them.
+                let kinds = rect(s.x + 8.0, cy - 21.0, 290.0, 42.0);
+                self.choices(kinds, &[
+                    ("Bracket", Hit::DivKind(crate::math::DivKind::Bracket), self.div_kind == crate::math::DivKind::Bracket),
+                    ("Partial", Hit::DivKind(crate::math::DivKind::Partial), self.div_kind == crate::math::DivKind::Partial),
+                ]);
                 let l = &mut self.scene.ui;
                 if !printed {
-                    l.text_mid(&mut self.scene.text, Face::Regular, 16.0, s.x + s.w / 2.0, cy + 6.0, SOFT, "Drag a box around a question");
+                    l.text(&mut self.scene.text, Face::Regular, 15.0, s.x + 310.0, cy + 5.0, SOFT, "Drag a box, or inside one for division");
                 } else {
-                    l.text(&mut self.scene.text, Face::Regular, 16.0, s.x + 8.0, cy + 6.0, SOFT, "Drag a box around one");
+                    l.text(&mut self.scene.text, Face::Regular, 15.0, s.x + 310.0, cy + 5.0, SOFT, "Drag a box, or a scaffold in one");
                     let r = rect(s.right() - 154.0, cy - 21.0, 150.0, 42.0);
                     let l = &mut self.scene.ui;
                     l.round(r, 13.0, EDGE, CARD, TEXT);

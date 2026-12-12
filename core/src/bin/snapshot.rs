@@ -258,6 +258,7 @@ fn wrong_line(a: &mut App) {
         script: None,
         completed: false,
         formatted: false,
+        division: None,
     });
     for y in [80.0, 180.0] {
         let points = vec![
@@ -433,6 +434,55 @@ fn plotted(a: &mut App, s: &str) {
 
 const ALL: Can = Can { pictures: true, pdfs: true, audio: true, export: true, share: true, shot: true, print: true, camera: true, dark: true, awake: true, backup: true, owner: true };
 
+
+fn division_cells() -> [(smartnotes::scaffold::DivCell, &'static str); 9] {
+    use smartnotes::scaffold::DivCell::*;
+    [
+        (Divisor, "7"),
+        (Dividend, "735"),
+        (Quotient, "105"),
+        (Product(0), "7"),
+        (Remainder(0), "3"),
+        (Product(1), "0"),
+        (Remainder(1), "35"),
+        (Product(2), "35"),
+        (Remainder(2), "0"),
+    ]
+}
+
+/// A bracket long-division scaffold (CHK-10) with 735 / 7 worked in
+/// its cells, for the "division" picture.
+fn division_note() -> smartnotes::model::Note {
+    use smartnotes::math::DivKind;
+    use smartnotes::model::{Item, Nib, Note, Question};
+    use smartnotes::scaffold::DivScaffold;
+    use smartnotes::theme::INK;
+    let frame = smartnotes::draw::rect(20.0, 20.0, 700.0, 896.0);
+    let scaffold = DivScaffold { kind: DivKind::Bracket, rel: smartnotes::draw::rect(40.0, 40.0, 560.0, 792.0) };
+    let mut n = Note::blank(983, "division", INK);
+    n.questions.push(Question {
+        frame,
+        alive: true,
+        script: None,
+        completed: false,
+        formatted: false,
+        division: Some(scaffold),
+    });
+    let cells = division_cells();
+    for (cell, text) in cells {
+        let all = scaffold.cells(frame);
+        let (_, r) = all.iter().find(|(c, _)| *c == cell).expect("named cell");
+        for (_, strokes) in smartnotes::hand::write(text, r.x + 10.0, r.bottom() - 8.0, 24.0, 7) {
+            for points in strokes.into_iter().filter(|pt| !pt.is_empty()) {
+                let mut item = Item::ink(points, Nib::Ball, INK);
+                item.question = Some(0);
+                n.items.push(item);
+            }
+        }
+    }
+    n
+}
+
 /// A note whose lines were confidently read, shown typeset over its ink.
 fn formatted_note() -> smartnotes::model::Note {
     use smartnotes::check::LineState;
@@ -441,7 +491,7 @@ fn formatted_note() -> smartnotes::model::Note {
     use smartnotes::model::{Item, Nib, Question};
     use smartnotes::theme::INK;
     let mut n = smartnotes::model::Note::blank(990, "formatted", INK);
-    n.questions.push(Question { frame: rect(40.0, 60.0, 900.0, 560.0), alive: true, script: None, completed: false, formatted: true });
+    n.questions.push(Question { frame: rect(40.0, 60.0, 900.0, 560.0), alive: true, script: None, completed: false, formatted: true, division: None });
     for (text, y) in [("12+3=15", 130.0), ("x=4", 220.0), ("y=2", 310.0), ("z=9", 400.0)] {
         for (_, strokes) in hand::write(text, 90.0, y, 34.0, 7) {
             for points in strokes {
@@ -502,6 +552,31 @@ fn main() {
             "Biology".chars().for_each(|c| a.key(c));
         }),
         ("equations", 2.0, |a| a.open(0)),
+        ("long-division", 2.0, |a| {
+            let note = division_note();
+            let mut reader = smartnotes::reader::Fixture::new();
+            let (inputs, _) = smartnotes::reader::scaffold_batch(&note, 0).expect("scaffold inputs");
+            let scaffold = note.questions[0].division.expect("scaffold");
+            for (cell, text) in division_cells() {
+                let idx = scaffold
+                    .cells(note.questions[0].frame)
+                    .iter()
+                    .position(|(c, _)| *c == cell)
+                    .expect("named cell");
+                if let Some(input) = &inputs[idx] {
+                    reader.set(
+                        input.fingerprint,
+                        smartnotes::reader::Read::sure(text).with_min_prob(0.99),
+                    );
+                }
+            }
+            a.notes.push(note);
+            let idx = a.notes.len() - 1;
+            a.reader_available();
+            a.open(idx);
+            a.frame(1.0);
+            a.read_due(&mut reader);
+        }),
         ("derivatives", 2.0, |a| a.open(1)),
         ("circle", 2.0, |a| a.open(2)),
         ("night", 2.0, |a| a.open(3)),

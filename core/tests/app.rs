@@ -6453,7 +6453,7 @@ fn a_reader_transcript_is_proven_but_never_marks_itself() {
     }
 
     let mut n = Note::blank(9, "reader", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, division: None });
     for i in 0..3 {
         let y = 40.0 + i as f32 * 90.0;
         let points = vec![
@@ -6479,7 +6479,7 @@ fn a_reader_cache_reuses_siblings_and_undo_states() {
 
     let mut n = Note::blank(9, "cache", INK);
     for x in [20.0, 520.0] {
-        n.questions.push(Question { frame: smartnotes::draw::rect(x, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false });
+        n.questions.push(Question { frame: smartnotes::draw::rect(x, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, division: None });
     }
     for (q, y) in [(0usize, 50.0), (0, 120.0), (1, 50.0)] {
         let x = if q == 0 { 40.0 } else { 540.0 };
@@ -6522,7 +6522,7 @@ fn live_note() -> smartnotes::model::Note {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(901, "live", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, division: None });
     for y in [80.0, 180.0] {
         let points = vec![
             Point { x: 40.0, y, r: 2.0 },
@@ -6596,7 +6596,7 @@ fn a_high_fraction_is_one_line_and_the_line_below_stays_separate() {
         item
     }
     let mut n = Note::blank(902, "fraction", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, division: None });
     // A fraction whose numerator sits high over its bar, on a base row.
     n.items.push(ink(40.0, 114.0, 20.0, 30.0));
     n.items.push(ink(70.0, 68.0, 36.0, 26.0));
@@ -7478,7 +7478,7 @@ fn hand_desk() -> Desk {
         a.set_read_pause(0.1);
         a.reader_available();
         let mut n = Note::blank(902, "checked", INK);
-        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 900.0, 700.0), alive: true, script: None, completed: false, formatted: false });
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 900.0, 700.0), alive: true, script: None, completed: false, formatted: false, division: None });
         for (row, text) in ["2x+6=14", "2x=8", "x=4"].iter().enumerate() {
             let y = 120.0 + row as f32 * 100.0;
             for (_, strokes) in smartnotes::hand::write(text, 40.0, y, 48.0, 7 + row as u32) {
@@ -7601,7 +7601,7 @@ fn three_line_note() -> smartnotes::model::Note {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(11, "formats", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, division: None });
     for i in 0..3 {
         let y = 40.0 + i as f32 * 90.0;
         let points = vec![
@@ -7810,6 +7810,7 @@ fn two_question_live_note() -> smartnotes::model::Note {
             script: None,
             completed: false,
             formatted: false,
+        division: None,
         });
     }
     for (q, y) in [(0, 60.0), (0, 130.0), (1, 340.0), (1, 410.0)] {
@@ -9403,7 +9404,7 @@ fn ink_revealed_by_travel_shows_without_an_edit() {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(973, "travel ink", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 1300.0, 600.0, 190.0), alive: true, script: None, completed: false, formatted: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 1300.0, 600.0, 190.0), alive: true, script: None, completed: false, formatted: false, division: None });
     let mut item = Item::ink(vec![Point { x: 100.0, y: 1400.0, r: 2.0 }, Point { x: 300.0, y: 1420.0, r: 2.0 }], Nib::Ball, INK);
     item.question = Some(0);
     n.items.push(item);
@@ -9420,7 +9421,7 @@ fn a_dangling_question_index_neither_panics_nor_loses_ink() {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(974, "dangling", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, division: None });
     let mut lost = Item::ink(vec![Point { x: 100.0, y: 80.0, r: 2.0 }, Point { x: 300.0, y: 95.0, r: 2.0 }], Nib::Ball, INK);
     lost.question = Some(99);
     n.items.push(lost);
@@ -9442,7 +9443,7 @@ fn loading_unassigns_a_dangling_question_but_keeps_the_ink() {
     let dir = folder("dangling-question");
     std::fs::create_dir_all(&dir).unwrap();
     let mut n = Note::blank(975, "dangling load", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, division: None });
     let mut item = Item::ink(vec![Point { x: 100.0, y: 80.0, r: 2.0 }, Point { x: 300.0, y: 95.0, r: 2.0 }], Nib::Ball, INK);
     item.question = Some(99);
     n.items.push(item);
@@ -9476,7 +9477,7 @@ fn a_live_marker_shows_for_a_line_tail_outside_its_frame() {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(977, "tail marker", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 520.0, 400.0), alive: true, script: None, completed: false, formatted: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 520.0, 400.0), alive: true, script: None, completed: false, formatted: false, division: None });
     let mut item = Item::ink(vec![Point { x: 40.0, y: 100.0, r: 2.0 }, Point { x: 850.0, y: 110.0, r: 2.0 }], Nib::Ball, INK);
     item.question = Some(0);
     n.items.push(item);
@@ -10132,3 +10133,523 @@ fn a_reply_that_lands_mid_grab_is_dropped_and_the_question_is_read_again() {
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
 }
+
+// ---- long division scaffolds (CHK-10) ----
+//
+// Roles come from the scaffold rectangle the user placed, never from
+// the ink's appearance: every test below writes its digits with the
+// synthetic hand inside named cells and reads each cell separately.
+
+fn division_note(
+    kind: smartnotes::math::DivKind,
+    cells: &[(smartnotes::scaffold::DivCell, &str)],
+) -> smartnotes::model::Note {
+    use smartnotes::model::{Item, Nib, Note, Question};
+    use smartnotes::scaffold::DivScaffold;
+    use smartnotes::theme::INK;
+    let bands = DivScaffold { kind, rel: smartnotes::draw::rect(0.0, 0.0, 1.0, 1.0) }.bands();
+    let frame = smartnotes::draw::rect(20.0, 20.0, 700.0, 104.0 + 44.0 * bands as f32);
+    let scaffold = DivScaffold { kind, rel: smartnotes::draw::rect(40.0, 40.0, 560.0, 44.0 * bands as f32) };
+    let mut n = Note::blank(983, "division", INK);
+    n.questions.push(Question {
+        frame,
+        alive: true,
+        script: None,
+        completed: false,
+        formatted: false,
+        division: Some(scaffold),
+    });
+    for &(cell, text) in cells {
+        let all_cells = scaffold.cells(frame);
+        let (_, r) = all_cells.iter().find(|(c, _)| *c == cell).expect("named cell");
+        for (_, strokes) in smartnotes::hand::write(text, r.x + 10.0, r.bottom() - 8.0, 24.0, 7) {
+            for points in strokes.into_iter().filter(|p| !p.is_empty()) {
+                let mut item = Item::ink(points, Nib::Ball, INK);
+                item.question = Some(0);
+                n.items.push(item);
+            }
+        }
+    }
+    n
+}
+
+fn division_fixture(
+    note: &smartnotes::model::Note,
+    cells: &[(smartnotes::scaffold::DivCell, &str)],
+) -> smartnotes::reader::Fixture {
+    use smartnotes::reader::Fixture;
+    let (inputs, _) = smartnotes::reader::scaffold_batch(note, 0).expect("scaffold inputs");
+    let scaffold = note.questions[0].division.expect("scaffold");
+    let mut reader = Fixture::new();
+    for &(cell, text) in cells {
+        let idx = scaffold
+            .cells(note.questions[0].frame)
+            .iter()
+            .position(|(c, _)| *c == cell)
+            .expect("named cell");
+        if let Some(input) = &inputs[idx] {
+            reader.set(input.fingerprint, strong_read(text));
+        }
+    }
+    reader
+}
+
+fn division_desk(
+    kind: smartnotes::math::DivKind,
+    cells: &[(smartnotes::scaffold::DivCell, &str)],
+) -> Desk {
+    let n = division_note(kind, cells);
+    let mut reader = division_fixture(&n, cells);
+    let mut d = Desk::with(|a| {
+        a.notes.push(n.clone());
+        a.open(a.notes.len() - 1);
+    });
+    let idx = d.app.notes.len() - 1;
+    d.app.reader_available();
+    d.app.open(idx);
+    d.wait(1.0);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.8);
+    d
+}
+
+/// The grouped line holding the ink of one scaffold cell, found by
+/// geometry (grouped lines sort by glyph top, so divisor and dividend
+/// order depends on the hand's wobble).
+fn cell_line(note: &smartnotes::model::Note, cell: smartnotes::scaffold::DivCell) -> usize {
+    let q = &note.questions[0];
+    let scaffold = q.division.expect("scaffold");
+    let cells = scaffold.cells(q.frame);
+    let (_, r) = cells.iter().find(|(c, _)| *c == cell).expect("named cell");
+    note.lines(0)
+        .iter()
+        .position(|l| l.left < r.x + r.w && l.right > r.x && l.top < r.y + r.h && l.bottom > r.y)
+        .expect("the cell's ink grouped into a line")
+}
+
+fn bracket_cells() -> Vec<(smartnotes::scaffold::DivCell, &'static str)> {
+    use smartnotes::scaffold::DivCell::*;
+    vec![
+        (Divisor, "7"),
+        (Dividend, "735"),
+        (Quotient, "105"),
+        (Product(0), "7"),
+        (Remainder(0), "3"),
+        (Product(1), "0"),
+        (Remainder(1), "35"),
+        (Product(2), "35"),
+        (Remainder(2), "0"),
+    ]
+}
+
+#[test]
+fn a_bracket_scaffold_proves_correct_long_division() {
+    use smartnotes::math::DivKind;
+    let d = division_desk(DivKind::Bracket, &bracket_cells());
+    let n = d.app.note().unwrap();
+    assert_eq!(n.lines(0).len(), 9, "header, quotient and three work steps: {:?}", n.lines(0));
+    assert!(
+        n.line_states[&0].iter().all(|s| *s == LineState::LongDivision),
+        "{:?}",
+        n.line_states[&0]
+    );
+    assert!(n.lines(0).iter().all(|l| l.state == State::Right));
+    assert_eq!(d.app.wake(), None, "settled idle");
+}
+
+#[test]
+fn a_bracket_scaffold_marks_a_wrong_product_red_at_its_row() {
+    use smartnotes::math::{DivKind, LongDivisionEvidence};
+    let mut cells = bracket_cells();
+    cells[7] = (smartnotes::scaffold::DivCell::Product(2), "34");
+    let mut d = division_desk(DivKind::Bracket, &cells);
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.lines(0).len(), 9);
+    assert_eq!(
+        n.line_states[&0][7],
+        LineState::Wrong {
+            counterexample: smartnotes::math::Counterexample::long_division(
+                LongDivisionEvidence::Product { step: 2, expected: 35, claimed: 34 }
+            )
+        },
+        "the exact witness stays with the product row"
+    );
+    assert!(n.line_states[&0].iter().enumerate().all(|(i, s)| i == 7 || *s == LineState::LongDivision));
+    assert_eq!(n.lines(0)[7].state, State::Wrong);
+    tap_live_line(&mut d, 0, 7);
+    let tip = d.app.shown_live_tip().expect("the red tip opens");
+    assert!(tip.contains("the product is 35, not 34"), "{tip}");
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None, "settled idle");
+}
+
+#[test]
+fn a_bracket_scaffold_with_skipped_work_stays_grey() {
+    use smartnotes::math::DivKind;
+    // Step 1 (product and remainder rows) was never written.
+    let cells: Vec<_> = bracket_cells()
+        .into_iter()
+        .filter(|(c, _)| !matches!(c, smartnotes::scaffold::DivCell::Product(1) | smartnotes::scaffold::DivCell::Remainder(1)))
+        .collect();
+    let d = division_desk(DivKind::Bracket, &cells);
+    let n = d.app.note().unwrap();
+    assert_eq!(n.lines(0).len(), 7, "{:?}", n.lines(0));
+    assert!(
+        n.line_states[&0].iter().all(|s| matches!(s, LineState::Unsupported(_))),
+        "skipped work is incomplete, so grey and never red: {:?}",
+        n.line_states[&0]
+    );
+    assert!(n.lines(0).iter().all(|l| l.state == State::Unread));
+}
+
+#[test]
+fn a_bracket_scaffold_division_by_zero_is_red() {
+    use smartnotes::math::{DivKind, LongDivisionEvidence};
+    use smartnotes::scaffold::DivCell::*;
+    let cells = vec![(Divisor, "0"), (Dividend, "735"), (Quotient, "0")];
+    let d = division_desk(DivKind::Bracket, &cells);
+    let n = d.app.note().unwrap();
+    assert_eq!(n.lines(0).len(), 3, "{:?}", n.lines(0));
+    assert_eq!(
+        n.line_states[&0][cell_line(n, Divisor)],
+        LineState::Wrong {
+            counterexample: smartnotes::math::Counterexample::long_division(
+                LongDivisionEvidence::DivisorZero { dividend: 735 }
+            )
+        }
+    );
+    assert!(matches!(n.line_states[&0][cell_line(n, Dividend)], LineState::Unsupported(_)));
+}
+
+#[test]
+fn a_partial_scaffold_proves_partial_quotients() {
+    use smartnotes::math::DivKind;
+    use smartnotes::scaffold::DivCell::*;
+    let cells = vec![
+        (Divisor, "7"),
+        (Dividend, "735"),
+        (Quotient, "105"),
+        (Chunk(0), "700"),
+        (After(0), "35"),
+        (Chunk(1), "35"),
+        (After(1), "0"),
+        (FinalRemainder, "0"),
+    ];
+    let d = division_desk(DivKind::Partial, &cells);
+    let n = d.app.note().unwrap();
+    assert_eq!(n.lines(0).len(), 8, "{:?}", n.lines(0));
+    assert!(
+        n.line_states[&0].iter().all(|s| *s == LineState::LongDivision),
+        "{:?}",
+        n.line_states[&0]
+    );
+}
+
+#[test]
+fn a_partial_scaffold_marks_wrong_chunks_sums_and_final_remainders() {
+    use smartnotes::math::{DivKind, LongDivisionEvidence};
+    use smartnotes::scaffold::DivCell::*;
+
+    // A chunk that is not a multiple of the divisor: red at its row.
+    let cells = vec![
+        (Divisor, "7"),
+        (Dividend, "735"),
+        (Quotient, "105"),
+        (Chunk(0), "705"),
+        (After(0), "30"),
+        (Chunk(1), "35"),
+        (After(1), "0"),
+        (FinalRemainder, "0"),
+    ];
+    let d = division_desk(DivKind::Partial, &cells);
+    let note = d.app.note().unwrap().clone();
+    let states = note.line_states[&0].clone();
+    assert_eq!(states.len(), 8, "{states:?}");
+    assert_eq!(
+        states[cell_line(&note, Chunk(0))],
+        LineState::Wrong {
+            counterexample: smartnotes::math::Counterexample::long_division(
+                LongDivisionEvidence::ChunkNotMultiple { step: 0, chunk: 705, divisor: 7, remainder: 5 }
+            )
+        }
+    );
+    assert!(
+        matches!(states[cell_line(&note, FinalRemainder)], LineState::Wrong { .. }),
+        "the final remainder disagrees too: {states:?}"
+    );
+
+    // Chunks correct but the claimed quotient is their sum plus one.
+    let mut cells = vec![
+        (Divisor, "7"),
+        (Dividend, "735"),
+        (Quotient, "106"),
+        (Chunk(0), "700"),
+        (After(0), "35"),
+        (Chunk(1), "35"),
+        (After(1), "0"),
+        (FinalRemainder, "0"),
+    ];
+    let d = division_desk(DivKind::Partial, &cells);
+    let note = d.app.note().unwrap().clone();
+    let states = note.line_states[&0].clone();
+    assert_eq!(
+        states[cell_line(&note, Quotient)],
+        LineState::Wrong {
+            counterexample: smartnotes::math::Counterexample::long_division(
+                LongDivisionEvidence::ChunkSum { expected: 105, claimed: 106 }
+            )
+        }
+    );
+    assert!(
+        states.iter().enumerate().all(|(i, s)| i == cell_line(&note, Quotient) || *s == LineState::LongDivision),
+        "{states:?}"
+    );
+
+    // Stopped after one chunk, claiming 35 is the final remainder.
+    cells = vec![
+        (Divisor, "7"),
+        (Dividend, "735"),
+        (Quotient, "100"),
+        (Chunk(0), "700"),
+        (After(0), "35"),
+        (FinalRemainder, "35"),
+    ];
+    let d = division_desk(DivKind::Partial, &cells);
+    let n = d.app.note().unwrap();
+    assert_eq!(n.lines(0).len(), 6, "{:?}", n.lines(0));
+    assert_eq!(
+        n.line_states[&0][cell_line(n, FinalRemainder)],
+        LineState::Wrong {
+            counterexample: smartnotes::math::Counterexample::long_division(
+                LongDivisionEvidence::RemainderTooLarge { claimed: 35, divisor: 7 }
+            )
+        }
+    );
+    assert!(
+        n.line_states[&0]
+            .iter()
+            .enumerate()
+            .all(|(i, s)| i == cell_line(n, FinalRemainder) || matches!(s, LineState::Unsupported(_)))
+    );
+}
+
+#[test]
+fn a_scaffold_cell_read_two_ways_stays_grey() {
+    use smartnotes::math::{DivKind, StepError};
+    use smartnotes::reader::Fixture;
+    let cells = bracket_cells();
+    let n = division_note(DivKind::Bracket, &cells);
+    let mut reader = division_fixture(&n, &cells);
+    // The quotient cell certainly reads 105, but 106 is also plausible,
+    // and exactly one of them is the quotient this division needs.
+    let (inputs, _) = smartnotes::reader::scaffold_batch(&n, 0).unwrap();
+    let scaffold = n.questions[0].division.unwrap();
+    let qi = scaffold
+        .cells(n.questions[0].frame)
+        .iter()
+        .position(|(c, _)| *c == smartnotes::scaffold::DivCell::Quotient)
+        .unwrap();
+    let mut quotient = strong_read("105");
+    quotient.alternatives = vec!["106".to_string()];
+    reader.set(inputs[qi].as_ref().unwrap().fingerprint, quotient);
+    let mut d = Desk::with(|a| {
+        a.notes.push(n.clone());
+        a.open(a.notes.len() - 1);
+    });
+    let idx = d.app.notes.len() - 1;
+    d.app.reader_available();
+    d.app.open(idx);
+    d.wait(1.0);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.8);
+    let n = d.app.note().unwrap();
+    assert_eq!(
+        n.line_states[&0][cell_line(n, smartnotes::scaffold::DivCell::Quotient)],
+        LineState::Unsupported(StepError::AmbiguousReading),
+        "{:?}",
+        n.line_states[&0]
+    );
+    assert_eq!(
+        n.line_states[&0][cell_line(n, smartnotes::scaffold::DivCell::Product(2))],
+        LineState::LongDivision,
+        "unaffected cells keep their verdict"
+    );
+}
+
+#[test]
+fn a_scaffold_batch_answers_through_the_shell_seam() {
+    use smartnotes::math::DivKind;
+    use smartnotes::reader::Read;
+    let cells = bracket_cells();
+    let n = division_note(DivKind::Bracket, &cells);
+    let mut d = Desk::with(|a| {
+        a.notes.push(n.clone());
+        a.open(a.notes.len() - 1);
+    });
+    let idx = d.app.notes.len() - 1;
+    d.app.reader_available();
+    d.app.open(idx);
+    d.app.set_read_pause(0.1);
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("one settled scaffold question");
+    assert!(batch.scaffold.is_some(), "the batch carries its assembly descriptor");
+    assert_eq!(batch.lines.len(), 19, "one input per scaffold cell");
+    let mut reads: Vec<Read> = batch.lines.iter().map(|_| Read::unsure()).collect();
+    for (cell, text) in cells.iter() {
+        let scaffold = d.app.note().unwrap().questions[0].division.unwrap();
+        let frame = d.app.note().unwrap().questions[0].frame;
+        let idx = scaffold.cells(frame).iter().position(|(c, _)| c == cell).unwrap();
+        reads[idx] = strong_read(*text);
+    }
+    assert!(d.app.finish_reader_batch(batch.id, reads));
+    d.wait(0.8);
+    let n = d.app.note().unwrap();
+    assert!(
+        n.line_states[&0].iter().all(|s| *s == LineState::LongDivision),
+        "{:?}",
+        n.line_states[&0]
+    );
+}
+
+#[test]
+fn editing_scaffold_ink_clears_marks_and_undo_redo_rejudge() {
+    use smartnotes::math::DivKind;
+    let cells = bracket_cells();
+    let mut d = division_desk(DivKind::Bracket, &cells);
+    assert!(d.app.note().unwrap().line_states[&0].iter().all(|s| *s == LineState::LongDivision));
+    let mut reader = division_fixture(&d.app.note().unwrap().clone(), &cells);
+
+    // Rub out the last product row's digits: the record is incomplete
+    // until they are restored, so every row goes grey, never red.
+    let (_, rect) = d
+        .app
+        .note()
+        .unwrap()
+        .questions[0]
+        .division
+        .unwrap()
+        .cells(d.app.note().unwrap().questions[0].frame)
+        .iter()
+        .find(|(c, _)| *c == smartnotes::scaffold::DivCell::Product(2))
+        .cloned()
+        .unwrap();
+    d.press(Hit::Tool(Tool::Eraser));
+    let a = screen(&d, rect.x + 18.0, rect.y + 6.0);
+    let b = screen(&d, rect.x + 18.0, rect.y + 38.0);
+    d.drag(Kind::Eraser, a, b);
+    d.wait(1.0);
+    assert!(d.app.note().unwrap().line_states.is_empty(), "marks wait for the recheck");
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.5);
+    let states = d.app.note().unwrap().line_states[&0].clone();
+    assert!(
+        states.iter().all(|s| matches!(s, LineState::Unsupported(_))),
+        "incomplete after the edit: {states:?}"
+    );
+
+    d.app.undo();
+    assert!(d.app.note().unwrap().line_states.is_empty());
+    d.wait(1.0);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.5);
+    assert!(
+        d.app.note().unwrap().line_states[&0].iter().all(|s| *s == LineState::LongDivision),
+        "undo restores the ink and the green"
+    );
+
+    d.app.redo();
+    assert!(d.app.note().unwrap().line_states.is_empty());
+    d.wait(1.0);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.5);
+    assert!(
+        d.app.note().unwrap().line_states[&0].iter().all(|s| matches!(s, LineState::Unsupported(_))),
+        "redo reapplies the erasure"
+    );
+}
+
+#[test]
+fn a_scaffold_survives_saving_and_reopening() {
+    use smartnotes::math::DivKind;
+    use smartnotes::model::Note;
+    let cells = bracket_cells();
+    let d = division_desk(DivKind::Bracket, &cells);
+    let note = d.app.note().unwrap().clone();
+    let json = serde_json::to_string(&note).unwrap();
+    assert!(!json.contains("line_states"), "live verdicts are not saved");
+    let back: Note = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.questions[0].division, note.questions[0].division, "the scaffold is saved with the note");
+    let mut reader = division_fixture(&back, &cells);
+    let mut d = Desk::with(|a| {
+        a.notes.push(back.clone());
+        a.open(a.notes.len() - 1);
+    });
+    let idx = d.app.notes.len() - 1;
+    d.app.reader_available();
+    d.app.open(idx);
+    d.wait(1.0);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.8);
+    assert!(
+        d.app.note().unwrap().line_states[&0].iter().all(|s| *s == LineState::LongDivision),
+        "reopened ink is judged again"
+    );
+}
+
+#[test]
+fn the_question_tool_places_a_scaffold_inside_a_box() {
+    use smartnotes::math::DivKind;
+    let mut d = Desk::new();
+    d.press(Hit::Tool(Tool::Question));
+    let a = screen(&d, 60.0, 60.0);
+    let b = screen(&d, 660.0, 900.0);
+    d.path(Kind::Pen, &[a, b]);
+    d.wait(0.8);
+    let n = d.app.note().unwrap();
+    assert_eq!(n.alive().count(), 1, "the outer drag boxed a question");
+    assert!(n.questions[0].division.is_none());
+
+    // A small drag inside is refused as too small, not boxed over.
+    let a = screen(&d, 160.0, 160.0);
+    let b = screen(&d, 260.0, 260.0);
+    d.path(Kind::Pen, &[a, b]);
+    d.wait(0.5);
+    assert!(d.app.note().unwrap().questions[0].division.is_none(), "too small for cells");
+
+    // A tall drag inside places the bracket scaffold, undoably.
+    let a = screen(&d, 160.0, 160.0);
+    let b = screen(&d, 620.0, 720.0);
+    d.path(Kind::Pen, &[a, b]);
+    d.wait(0.8);
+    let placed = d.app.note().unwrap().questions[0].division;
+    assert_eq!(placed.map(|s| s.kind), Some(DivKind::Bracket), "scaffold placed: {placed:?}");
+    d.app.undo();
+    assert!(d.app.note().unwrap().questions[0].division.is_none(), "placing is one undo step");
+    d.app.redo();
+    assert_eq!(
+        d.app.note().unwrap().questions[0].division.map(|s| s.kind),
+        Some(DivKind::Bracket),
+        "redo replaces it"
+    );
+
+    // The dock choice switches the layout the next drag places.
+    let mut d = Desk::new();
+    d.press(Hit::Tool(Tool::Question));
+    d.press(Hit::DivKind(DivKind::Partial));
+    let a = screen(&d, 60.0, 60.0);
+    let b = screen(&d, 660.0, 940.0);
+    d.path(Kind::Pen, &[a, b]);
+    d.wait(0.8);
+    let a = screen(&d, 160.0, 160.0);
+    let b = screen(&d, 620.0, 760.0);
+    d.path(Kind::Pen, &[a, b]);
+    d.wait(0.8);
+    assert_eq!(
+        d.app.note().unwrap().questions[0].division.map(|s| s.kind),
+        Some(DivKind::Partial),
+        "the partial layout was placed"
+    );
+}
+
+
+

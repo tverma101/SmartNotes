@@ -394,7 +394,10 @@ impl App {
             }
             return;
         }
+        let div_kind = self.div_kind;
         let Some(n) = self.note_mut() else { return };
+        let mut drag_note: Option<String> = None;
+        let mut drag_question: Option<usize> = None;
         match live {
             Live::Draw { mut points, start, nib, color, dy, .. } => {
                 if tool == Tool::Shape && nib != Nib::Marker {
@@ -444,12 +447,63 @@ impl App {
                 }
             }
             Live::Frame { from, to } => {
-                if let Some(q) = n.frame(Self::framed(from, to)) {
-                    self.question_ink_changed(q);
+                // A drag wholly inside an existing question places the
+                // long-division scaffold there instead of boxing a new
+                // question: the rectangle the user chose is the verified
+                // source of every cell role (CHK-10). Dragging the same
+                // rectangle again removes it; either way it is one undo
+                // step, and the changed stamp schedules a re-read.
+                let drag = crate::draw::rect(from[0].min(to[0]), from[1].min(to[1]), (from[0] - to[0]).abs(), (from[1] - to[1]).abs());
+                let host = n.alive().find(|&q| {
+                    let f = n.questions[q].frame;
+                    f.x <= drag.x && f.y <= drag.y && drag.right() <= f.right() && drag.bottom() <= f.bottom()
+                });
+                match host {
+                    Some(q) => {
+                        let frame = n.questions[q].frame;
+                        let rel = crate::draw::rect(drag.x - frame.x, drag.y - frame.y, drag.w, drag.h);
+                        let (min_w, min_h) = crate::scaffold::DivScaffold::min_size(div_kind);
+                        if n.questions[q].script.is_some() {
+                            drag_note = Some("A division scaffold cannot go on a worksheet question.".into());
+                        } else if drag.w < min_w || drag.h < min_h {
+                            drag_note = Some("That space is too small for a division scaffold. Drag a taller box.".into());
+                        } else {
+                            let old = n.keep();
+                            let same = n.questions[q].division.is_some_and(|d| {
+                                (d.rel.x - rel.x).abs() < 2.0
+                                    && (d.rel.y - rel.y).abs() < 2.0
+                                    && (d.rel.w - rel.w).abs() < 2.0
+                                    && (d.rel.h - rel.h).abs() < 2.0
+                            });
+                            n.questions[q].division = if same {
+                                None
+                            } else {
+                                Some(crate::scaffold::DivScaffold { kind: div_kind, rel })
+                            };
+                            n.changed_since(old);
+                            drag_question = Some(q);
+                            drag_note = Some(if same {
+                                "Division scaffold removed.".into()
+                            } else {
+                                "Division scaffold placed. Write the divisor, dividend and quotient in their cells.".into()
+                            });
+                        }
+                    }
+                    None => {
+                        if let Some(q) = n.frame(Self::framed(from, to)) {
+                            drag_question = Some(q);
+                        }
+                    }
                 }
             }
             // Handled above, where the note is not borrowed yet.
             Live::Grow { .. } => {}
+        }
+        if let Some(q) = drag_question {
+            self.question_ink_changed(q);
+        }
+        if let Some(message) = drag_note {
+            self.say(&message);
         }
     }
 

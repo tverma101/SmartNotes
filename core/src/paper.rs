@@ -206,7 +206,8 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
                 | LineState::Discrete
                 | LineState::Given
                 | LineState::Probability
-                | LineState::Stats => icon(l, CHECK, cx, cy, size * 0.04, mix(OK, paper, 0.1)),
+                | LineState::Stats
+                | LineState::LongDivision => icon(l, CHECK, cx, cy, size * 0.04, mix(OK, paper, 0.1)),
                 LineState::Wrong { .. } | LineState::Carried { .. } => icon(l, CLOSE, cx, cy, size * 0.035, mix(BAD, paper, 0.1)),
                 LineState::Unsupported(_) => {
                     let w = size * 0.36;
@@ -763,6 +764,19 @@ impl App {
             leg(f.w, &mut |d| l.fill(rect(r - d, y, d, w), g));
         }
 
+        // A division scaffold's guides (CHK-10): neutral rules, never
+        // the green or red that mean right and wrong. They sit in the
+        // same bands the cells are read from, and follow an open hint
+        // gap the way the ink below the cut does.
+        if let Some(scaffold) = n.questions[q].division {
+            let c = tone(mix(edge, paper, 0.45));
+            for (a, b) in scaffold.guides(n.questions[q].frame) {
+                let ay = a[1] + gap.shift(Some(q), a[0], a[1]);
+                let by = b[1] + gap.shift(Some(q), b[0], b[1]);
+                l.line(a[0], ay, b[0], by, 2.0, c);
+            }
+        }
+
         let tab = if printed {
             let (w, h) = (46.0_f32.min(f.w), 34.0_f32.min(f.h));
             rect(r - w, y, w, h)
@@ -810,7 +824,8 @@ impl App {
                         | LineState::Given
                         | LineState::Probability
                         | LineState::Stats
-                        | LineState::Discrete => Some(LiveMark::Check),
+                        | LineState::Discrete
+                        | LineState::LongDivision => Some(LiveMark::Check),
                         LineState::Wrong { .. } => Some(LiveMark::Cross),
                         LineState::Carried { .. } => Some(LiveMark::Link),
                         LineState::Unsupported(_) => Some(LiveMark::Question),

@@ -16,7 +16,7 @@ use std::sync::Arc;
 #[cfg(feature = "reader-fixture")]
 use app::reader::{Fixture, LineReader};
 #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
-use app::reader::outcome_from_reads_cached;
+use app::reader::outcome_from_batch_cached;
 #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
 use std::sync::mpsc::sync_channel;
 #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
@@ -151,7 +151,7 @@ fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Outcome)
             .collect();
         // Checking runs here, on the worker; the render thread only
         // applies the outcome.
-        let outcome = outcome_from_reads_cached(&reads, TextFormat::Latex, &mut cache);
+        let outcome = outcome_from_batch_cached(&batch, &reads, TextFormat::Latex, &mut cache);
         reply(batch.id, outcome);
     }
 }
@@ -174,7 +174,7 @@ fn run(
             .collect();
         // Checking runs here, on the worker; the render thread only
         // applies the outcome.
-        let outcome = outcome_from_reads_cached(&reads, TextFormat::Exact, &mut cache);
+        let outcome = outcome_from_batch_cached(&batch, &reads, TextFormat::Exact, &mut cache);
         reply(batch.id, outcome);
     }
 }
@@ -196,6 +196,7 @@ pub(crate) fn fixture_note() -> app::model::Note {
         script: None,
         completed: false,
         formatted: false,
+        division: None,
     });
     let expected = ["2x+6=14", "2x=8", "x=4"];
     for (row, text) in expected.iter().enumerate() {

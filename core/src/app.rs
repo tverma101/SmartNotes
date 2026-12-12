@@ -392,6 +392,8 @@ pub enum Hit {
     ResetSettings,
     PlayDemo,
     FindQuestions,
+    /// Place a long-division scaffold of this layout (CHK-10).
+    DivKind(crate::math::DivKind),
     /// Photograph a worksheet page.
     Scan,
     BlankNote,
@@ -817,6 +819,9 @@ pub struct App {
     pub section: Section,
     pub search: String,
     pub tool: Tool,
+    /// The long-division layout the Question tool's scaffold drag will
+    /// place (CHK-10); a session choice, never stored in a note.
+    pub(crate) div_kind: crate::math::DivKind,
     pub focus: Option<usize>,
     pub reading: bool,
     pub panel: bool,
@@ -1012,7 +1017,8 @@ fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<Chec
             | LineState::Discrete
             | LineState::Given
             | LineState::Probability
-            | LineState::Stats => CheckState::Proven,
+            | LineState::Stats
+            | LineState::LongDivision => CheckState::Proven,
             LineState::Wrong { .. } | LineState::Carried { .. } => CheckState::Wrong,
             LineState::Unsupported(_) => CheckState::Uncertain,
             LineState::Premise => CheckState::Context,
@@ -1141,6 +1147,7 @@ impl App {
             section: Section::All,
             search: String::new(),
             tool: Tool::Pen,
+            div_kind: crate::math::DivKind::Bracket,
             focus: None,
             reading: false,
             panel: false,
@@ -1708,12 +1715,18 @@ impl App {
                 self.requeue_reader_job(&job);
                 continue;
             }
-            let Some(lines) = crate::reader::inputs(note, job.question, 64) else { continue };
+            let (lines, scaffold) = match crate::reader::scaffold_batch(note, job.question) {
+                Some((cell_inputs, scaffold)) => (cell_inputs, Some(scaffold)),
+                None => {
+                    let Some(lines) = crate::reader::inputs(note, job.question, 64) else { continue };
+                    (lines, None)
+                }
+            };
             let missing: Vec<bool> = lines.iter().map(|l| l.is_none()).collect();
             self.reader_serial = self.reader_serial.wrapping_add(1);
             let id = self.reader_serial;
             self.reader_flight = Some(ReaderFlight { id, job: Some(job), missing, format });
-            return Some(crate::reader::Batch { id, lines });
+            return Some(crate::reader::Batch { id, lines, scaffold });
         }
     }
 
@@ -1750,7 +1763,18 @@ impl App {
                 }
             }
         }
-        let outcome = crate::reader::outcome_from_reads(&reads, format);
+        let outcome = match self.reader_flight.as_ref().and_then(|flight| flight.job.as_ref()) {
+            Some(job) => {
+                let scaffold = self.note().and_then(|note| {
+                    crate::reader::scaffold_batch(note, job.question).map(|(_, scaffold)| scaffold)
+                });
+                match scaffold {
+                    Some(scaffold) => crate::reader::scaffold_outcome(&reads, format, &scaffold),
+                    None => crate::reader::outcome_from_reads(&reads, format),
+                }
+            }
+            None => crate::reader::outcome_from_reads(&reads, format),
+        };
         self.apply_checked_batch(id, outcome)
     }
 
@@ -2403,6 +2427,10 @@ impl App {
             Hit::Undo => self.undo(),
             Hit::Redo => self.redo(),
             Hit::Replay => self.replay(),
+            Hit::DivKind(kind) => {
+                self.div_kind = kind;
+                return self.shelf_changed();
+            }
             Hit::FindQuestions => {
                 let old = self.notes[i].keep();
                 let (found, unlaid) = self.box_questions(i, 0);
@@ -4207,6 +4235,42 @@ impl App {
                     _ => format!("the limit is {}, not {}", limit(actual), limit(claimed)),
                 };
             }
+            if let Some(evidence) = c.long_division_evidence() {
+                use crate::math::LongDivisionEvidence::*;
+                return match evidence {
+                    DivisorZero { dividend } => format!("division by zero: {dividend} divided by 0 is undefined"),
+                    Quotient { expected, claimed } => format!("the quotient is {expected}, not {claimed}"),
+                    Product { step, expected, claimed } => {
+                        format!("step {}: the product is {expected}, not {claimed}", step + 1)
+                    }
+                    Remainder { step, expected, claimed } => {
+                        format!("step {}: the remainder row is {expected}, not {claimed}", step + 1)
+                    }
+                    ExtraStep { step, claimed } => {
+                        format!("step {}: the division was already finished, so {claimed} is extra work", step + 1)
+                    }
+                    ChunkNotMultiple { step, chunk, divisor, remainder } => format!(
+                        "step {}: {chunk} is not a multiple of {divisor} ({divisor} leaves remainder {remainder})",
+                        step + 1
+                    ),
+                    ChunkZero { step } => format!("step {}: this chunk subtracts nothing", step + 1),
+                    ChunkTooLarge { step, chunk, remaining } => {
+                        format!("step {}: {chunk} is more than the {remaining} that remains", step + 1)
+                    }
+                    RunningRemainder { step, expected, claimed } => {
+                        format!("step {}: what remains is {expected}, not {claimed}", step + 1)
+                    }
+                    ChunkSum { expected, claimed } => {
+                        format!("the chunks add up to quotient {expected}, not {claimed}")
+                    }
+                    FinalRemainder { expected, claimed } => {
+                        format!("the final remainder is {expected}, not {claimed}")
+                    }
+                    RemainderTooLarge { claimed, divisor } => {
+                        format!("the final remainder {claimed} is not below the divisor {divisor}")
+                    }
+                };
+            }
             if let Some(evidence) = c.division_evidence() {
                 return match evidence {
                     crate::math::DivisionEvidence::Point(at) => {
@@ -4693,6 +4757,7 @@ impl App {
             },
             LineState::Unit => ("The unit conversion is exact.".into(), None),
             LineState::Discrete => ("The discrete claim is exact.".into(), None),
+            LineState::LongDivision => ("This part of the long division is exact.".into(), None),
             LineState::Application => ("The calculus application is exact.".into(), None),
             LineState::Integral { family, domain } => (
                 format!(
@@ -4846,6 +4911,7 @@ impl App {
                     crate::math::StepError::UnsupportedDiscrete => "Grey: this discrete form is outside the exact bounded checks, so no verdict is invented for it.",
                     crate::math::StepError::DiscreteRange => "Grey: this discrete claim is past the exact bounded check (at most 10 logic variables, 64 set elements, a counting argument up to 10000, or a 128-character polynomial side or modulus).",
                     crate::math::StepError::ConflictingDiscreteSet => "Grey: two definitions of this set in one box disagree.",
+                    crate::math::StepError::LongDivisionForm => "Grey: this long division is incomplete. Fill every row of the scaffold before it can be judged.",
                     crate::math::StepError::ProbabilityForm => "Grey: write a model as `X ~ Binomial(n, p)` or `X ~ Bernoulli(p)`, and a claim as `E[X] = ...`, `Var(X) = ...` or `P(X = k) = ...`.",
                     crate::math::StepError::UnsupportedProbability => "Grey: this probability claim is outside the exact Bernoulli and bounded binomial forms.",
                     crate::math::StepError::ProbabilityRange => "Grey: the probability must be between 0 and 1, and the trial count a bounded nonnegative integer.",
@@ -4867,6 +4933,7 @@ impl App {
                 let application_claim = counterexample.application_evidence().is_some();
                 let integral_claim = counterexample.integral_evidence().is_some();
                 let division_claim = counterexample.division_evidence().is_some();
+                let long_division_claim = counterexample.long_division_evidence().is_some();
                 let series_claim = counterexample.series_evidence().is_some();
                 let discrete_claim = counterexample.discrete_evidence().is_some();
                 let probability_claim = counterexample.probability_evidence().is_some();
@@ -4936,6 +5003,8 @@ impl App {
                         _ => "Not the convergence verdict",
                     };
                     format!("{prefix}: {}.", witness(counterexample))
+                } else if long_division_claim {
+                    format!("Not this part of the division: {}.", witness(counterexample))
                 } else if division_claim {
                     format!("Not the division: {}.", witness(counterexample))
                 } else if probability_claim {
@@ -4968,7 +5037,7 @@ impl App {
                     format!("Not the same solutions: {}.", witness(counterexample))
                 };
                 let identity = counterexample.is_identity() || trig_claim || unit_claim;
-                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || division_claim || series_claim || discrete_claim || probability_claim || stats_claim { None } else { previous.zip(current_text).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || division_claim || long_division_claim || series_claim || discrete_claim || probability_claim || stats_claim { None } else { previous.zip(current_text).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current_text.and_then(|c| repair.apply(c));
@@ -5338,7 +5407,8 @@ impl App {
                 | LineState::Discrete
                 | LineState::Given
                 | LineState::Probability
-                | LineState::Stats => Some(LiveMark::Check),
+                | LineState::Stats
+                | LineState::LongDivision => Some(LiveMark::Check),
                 LineState::Wrong { .. } => Some(LiveMark::Cross),
                 LineState::Carried { .. } => Some(LiveMark::Link),
                 LineState::Unsupported(_) => Some(LiveMark::Question),
@@ -6037,7 +6107,7 @@ mod tests {
         let dir = folder("cache-bound");
         let mut app = App::load(1200.0, 750.0, 2.0, &dir);
         let mut note = Note::blank(91, "cache test", crate::theme::INK);
-        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false });
+        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, division: None });
         note.line_texts.insert(0, (0..MAX_TYPESET + 40).map(|n| format!("x+{n}")).collect());
         app.notes.push(note);
         let i = app.notes.len() - 1;

@@ -397,7 +397,7 @@ mod v3 {
                 demo: n.demo,
                 pages: n.pages,
                 items: n.items,
-                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: q.completed, formatted: false }).collect(),
+                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: q.completed, formatted: false, division: None }).collect(),
                 clips: n.clips,
                 ..Default::default()
             }
@@ -458,7 +458,7 @@ mod v2 {
                 demo: n.demo,
                 pages: n.pages,
                 items: n.items,
-                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: false, formatted: false }).collect(),
+                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: false, formatted: false, division: None }).collect(),
                 clips: n.clips,
                 ..Default::default()
             }
@@ -553,7 +553,7 @@ mod old {
                 demo: n.demo,
                 pages: n.pages.into_iter().map(|p| model::Page { back: p.back, starred: false }).collect(),
                 items: n.items.into_iter().map(item).collect(),
-                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script.map(script), completed: false, formatted: false }).collect(),
+                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script.map(script), completed: false, formatted: false, division: None }).collect(),
                 clips: n.clips,
                 ..Default::default()
             }
@@ -837,7 +837,7 @@ mod tests {
     fn the_format_choice_round_trips() {
         let dir = temp_folder("v4-note");
         let mut n = Note::blank(78, "new note", crate::theme::INK);
-        n.questions.push(Question { frame: Rect { x: 10.0, y: 20.0, w: 300.0, h: 120.0 }, alive: true, script: None, completed: false, formatted: true });
+        n.questions.push(Question { frame: Rect { x: 10.0, y: 20.0, w: 300.0, h: 120.0 }, alive: true, script: None, completed: false, formatted: true, division: None });
         save_note(&dir, &n).unwrap();
         let path = note_file(&dir, 78);
         assert_eq!(fs::read(&path).unwrap()[0], VERSION);
