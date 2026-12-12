@@ -433,6 +433,26 @@ pub enum StatKind {
     Iqr,
     LowerFence,
     UpperFence,
+    /// The population variance, divided by `n`.
+    PopulationVariance,
+    /// The sample variance, divided by `n - 1`.
+    SampleVariance,
+    /// A written `variance` with no stated divisor convention. It is claimed
+    /// by this lane so it can never fall through, and it stays grey.
+    Variance,
+    /// The population standard deviation, the exact square root of the
+    /// population variance.
+    PopulationStdDev,
+    /// The sample standard deviation, the exact square root of the sample
+    /// variance.
+    SampleStdDev,
+    /// A written `standard deviation` with no stated divisor convention. It
+    /// is claimed by this lane so it can never fall through, and it stays
+    /// grey.
+    StdDev,
+    /// The mean weighted by one explicit same-length list of rational
+    /// weights.
+    WeightedMean,
 }
 
 impl StatKind {
@@ -461,7 +481,26 @@ impl StatKind {
             StatKind::Iqr => "IQR",
             StatKind::LowerFence => "lower fence",
             StatKind::UpperFence => "upper fence",
+            StatKind::PopulationVariance => "population variance",
+            StatKind::SampleVariance => "sample variance",
+            StatKind::Variance => "variance",
+            StatKind::PopulationStdDev => "population standard deviation",
+            StatKind::SampleStdDev => "sample standard deviation",
+            StatKind::StdDev => "standard deviation",
+            StatKind::WeightedMean => "weighted mean",
         }
+    }
+
+    /// Whether the written name states its divisor convention. Variance and
+    /// standard deviation without one stay grey rather than guessing `n` or
+    /// `n - 1`.
+    pub fn has_stated_divisor(self) -> bool {
+        !matches!(self, StatKind::Variance | StatKind::StdDev)
+    }
+
+    /// Whether this statistic needs a declared weights list.
+    pub fn needs_weights(self) -> bool {
+        matches!(self, StatKind::WeightedMean)
     }
 }
 

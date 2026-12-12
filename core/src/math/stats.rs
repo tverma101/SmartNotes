@@ -5,10 +5,21 @@ use super::*;
 const MAX_DATA: usize = 512;
 
 /// Every statistic name, longest first so `lower fence` wins over a shorter
-/// prefix when a head is matched. Matching is case-insensitive.
-const HEADS: [(&str, StatKind); 9] = [
+/// prefix and `weighted mean` wins over `mean` when a head is matched.
+/// Matching is case-insensitive.
+const HEADS: [(&str, StatKind); 16] = [
+    (
+        "population standard deviation",
+        StatKind::PopulationStdDev,
+    ),
+    ("sample standard deviation", StatKind::SampleStdDev),
+    ("population variance", StatKind::PopulationVariance),
+    ("sample variance", StatKind::SampleVariance),
+    ("standard deviation", StatKind::StdDev),
+    ("weighted mean", StatKind::WeightedMean),
     ("lower fence", StatKind::LowerFence),
     ("upper fence", StatKind::UpperFence),
+    ("variance", StatKind::Variance),
     ("median", StatKind::Median),
     ("range", StatKind::Range),
     ("mean", StatKind::Mean),
@@ -17,6 +28,28 @@ const HEADS: [(&str, StatKind); 9] = [
     ("q1", StatKind::Q1),
     ("q3", StatKind::Q3),
 ];
+
+/// The one declaration keyword a line writes, if any. `weights` is checked
+/// before `data` so a list of weights is never read as the data.
+fn declaration_keyword(line: &str) -> Option<&'static str> {
+    let text = line.trim_start();
+    for keyword in ["weights", "data"] {
+        let Some(head) = text.get(..keyword.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(keyword) {
+            continue;
+        }
+        let rest = &text[keyword.len()..];
+        if rest.is_empty()
+            || rest.starts_with('=')
+            || rest.chars().next().is_some_and(|c| c.is_whitespace())
+        {
+            return Some(keyword);
+        }
+    }
+    None
+}
 
 fn three_halves() -> Rational {
     Rational::new(3, 2).expect("3/2 is a valid rational")
@@ -33,6 +66,10 @@ pub struct StatsScope {
     /// Every valid `data` declaration line, in order. They all name the
     /// same list or the scope is conflicting and data is None.
     data_lines: Vec<usize>,
+    /// The one `weights` list of this scope, when it is readable and not
+    /// conflicting. Only a `weighted mean` claim may use it.
+    weights: Option<Vec<Rational>>,
+    weights_lines: Vec<usize>,
     declaration_lines: Vec<bool>,
     declaration_errors: Vec<Option<StepError>>,
 }
@@ -44,33 +81,50 @@ impl StatsScope {
             declaration_errors: vec![None; lines.len()],
             ..Default::default()
         };
-        let mut valid: Vec<(usize, Vec<Rational>)> = Vec::new();
-        let mut malformed = false;
+        let mut data: Vec<(usize, Vec<Rational>)> = Vec::new();
+        let mut weights: Vec<(usize, Vec<Rational>)> = Vec::new();
+        let (mut data_malformed, mut weights_malformed) = (false, false);
         for (at, line) in lines.iter().enumerate() {
-            if !is_stats_declaration(line) {
+            let Some(keyword) = declaration_keyword(line) else {
                 continue;
-            }
+            };
             scope.declaration_lines[at] = true;
-            match parse_declaration(line) {
-                Ok(list) => valid.push((at, list)),
+            let is_weights = keyword == "weights";
+            match parse_declaration(line, keyword) {
+                Ok(list) if is_weights => weights.push((at, list)),
+                Ok(list) => data.push((at, list)),
                 Err(error) => {
                     scope.declaration_errors[at] = Some(error);
-                    malformed = true;
+                    if is_weights {
+                        weights_malformed = true;
+                    } else {
+                        data_malformed = true;
+                    }
                 }
             }
         }
-        let conflict = valid
-            .windows(2)
-            .any(|pair| pair[0].1 != pair[1].1);
-        scope.data_lines = valid.iter().map(|(at, _)| *at).collect();
-        if conflict {
-            for (at, _) in &valid {
+        let data_conflict = data.windows(2).any(|pair| pair[0].1 != pair[1].1);
+        let weights_conflict = weights.windows(2).any(|pair| pair[0].1 != pair[1].1);
+        scope.data_lines = data.iter().map(|(at, _)| *at).collect();
+        scope.weights_lines = weights.iter().map(|(at, _)| *at).collect();
+        if data_conflict {
+            for (at, _) in &data {
                 scope.declaration_errors[*at] = Some(StepError::StatsContext);
             }
         }
-        if !conflict && !malformed {
-            if let Some((_, list)) = valid.into_iter().next() {
+        if weights_conflict {
+            for (at, _) in &weights {
+                scope.declaration_errors[*at] = Some(StepError::StatsContext);
+            }
+        }
+        if !data_conflict && !data_malformed {
+            if let Some((_, list)) = data.into_iter().next() {
                 scope.data = Some(list);
+            }
+        }
+        if !weights_conflict && !weights_malformed {
+            if let Some((_, list)) = weights.into_iter().next() {
+                scope.weights = Some(list);
             }
         }
         scope
@@ -92,7 +146,14 @@ impl StatsScope {
     /// its own inline list or cannot be parsed at all.
     pub fn claim_data_lines(&self, line: &str) -> Vec<usize> {
         match parse_claim(line) {
-            Ok(claim) if claim.data().is_none() => self.data_lines.clone(),
+            Ok(claim) if claim.data().is_none() => {
+                let mut lines = self.data_lines.clone();
+                if claim.statistic.needs_weights() {
+                    lines.extend(self.weights_lines.iter().copied());
+                    lines.sort_unstable();
+                }
+                lines
+            }
             _ => Vec::new(),
         }
     }
@@ -102,29 +163,23 @@ impl StatsScope {
     /// one readable list.
     pub fn check(&self, line: &str) -> Result<StatsCheck, StepError> {
         let claim = parse_claim(line)?;
-        match claim.data() {
-            Some(data) => judge(claim.statistic, data, &claim.links),
-            None => {
-                let data = self.data.as_deref().ok_or(StepError::StatsContext)?;
-                judge(claim.statistic, data, &claim.links)
-            }
-        }
+        let data = match claim.data() {
+            Some(data) => data,
+            None => self.data.as_deref().ok_or(StepError::StatsContext)?,
+        };
+        judge(
+            claim.statistic,
+            data,
+            self.weights.as_deref(),
+            &claim.links,
+        )
     }
 }
 
 /// Whether a line is a `data` declaration. A malformed declaration is
 /// still claimed by this lane so it cannot fall through and be guessed at.
 pub fn is_stats_declaration(line: &str) -> bool {
-    let text = line.trim_start();
-    let mut chars = text.chars();
-    for expected in "data".chars() {
-        match chars.next() {
-            Some(c) if c.eq_ignore_ascii_case(&expected) => {}
-            _ => return false,
-        }
-    }
-    matches!(chars.next(), None | Some('='))
-        || text[4..].chars().next().is_some_and(|c| c.is_whitespace())
+    declaration_keyword(line).is_some()
 }
 
 /// Whether a line names a descriptive statistic with a value chain. That
@@ -155,7 +210,7 @@ pub fn is_stats_claim(line: &str) -> bool {
 pub fn stats_claim(line: &str) -> Result<StatsCheck, StepError> {
     let claim = parse_claim(line)?;
     match claim.data() {
-        Some(data) => judge(claim.statistic, data, &claim.links),
+        Some(data) => judge(claim.statistic, data, None, &claim.links),
         None => Err(StepError::StatsContext),
     }
 }
@@ -270,10 +325,10 @@ fn split_links(text: &str) -> Result<Vec<String>, StepError> {
     Ok(pieces)
 }
 
-fn parse_declaration(line: &str) -> Result<Vec<Rational>, StepError> {
+fn parse_declaration(line: &str, keyword: &str) -> Result<Vec<Rational>, StepError> {
     let text = line.trim();
     let rest = text
-        .get(4..)
+        .get(keyword.len()..)
         .ok_or(StepError::StatsForm)?
         .trim_start()
         .strip_prefix('=')
@@ -353,6 +408,11 @@ struct Summary {
     iqr: Option<Rational>,
     lower_fence: Option<Rational>,
     upper_fence: Option<Rational>,
+    /// The population variance, divided by the exact count.
+    population_variance: Rational,
+    /// The sample variance, divided by the exact `n - 1`. None with fewer
+    /// than two values, where the divisor would be zero.
+    sample_variance: Option<Rational>,
 }
 
 impl Summary {
@@ -367,6 +427,15 @@ impl Summary {
             StatKind::Iqr => self.iqr,
             StatKind::LowerFence => self.lower_fence,
             StatKind::UpperFence => self.upper_fence,
+            // The spread statistics need the list or the weights as well,
+            // so they are computed by `expected_value` instead.
+            StatKind::PopulationVariance
+            | StatKind::SampleVariance
+            | StatKind::Variance
+            | StatKind::PopulationStdDev
+            | StatKind::SampleStdDev
+            | StatKind::StdDev
+            | StatKind::WeightedMean => None,
         }
     }
 }
@@ -391,6 +460,13 @@ fn summarize(data: &[Rational]) -> Result<Summary, StepError> {
     }
     let mean = sum.over(Rational::from_int(count)).ok_or(StepError::Overflow)?;
     let median = median_of(&sorted)?.ok_or(StepError::UnsupportedStats)?;
+    let population_variance =
+        exact_variance(&sorted, mean, count).ok_or(StepError::Overflow)?;
+    let sample_variance = if count >= 2 {
+        Some(exact_variance(&sorted, mean, count - 1).ok_or(StepError::Overflow)?)
+    } else {
+        None
+    };
     // The mode is the one value occurring most often, and only when it
     // occurs more than once; ties and all-distinct data have none.
     let mut mode = None;
@@ -447,7 +523,72 @@ fn summarize(data: &[Rational]) -> Result<Summary, StepError> {
         iqr,
         lower_fence: lower,
         upper_fence: upper,
+        population_variance,
+        sample_variance,
     })
+}
+
+/// The exact sum of squared deviations from the mean, divided by the exact
+/// divisor. None on overflow. The non-positive guard is defensive only:
+/// `summarize` passes `n` or `n - 1` with `n >= 2`, so no caller can divide
+/// by zero, and a zero divisor would divide nothing rather than invent a
+/// value.
+fn exact_variance(data: &[Rational], mean: Rational, divisor: i128) -> Option<Rational> {
+    if divisor <= 0 {
+        return None;
+    }
+    let mut total = Rational::ZERO;
+    for value in data {
+        let difference = value.minus(mean)?;
+        total = total.plus(difference.times(difference)?)?;
+    }
+    total.over(Rational::from_int(divisor))
+}
+
+/// The exact mean of the data weighted by one same-length list of rational
+/// weights. A missing list, a different length, an unreadable list or a zero
+/// total weight is not judged; only the named cases are proven.
+fn weighted_mean(data: &[Rational], weights: Option<&[Rational]>) -> Result<Rational, StepError> {
+    let weights = weights.ok_or(StepError::StatsContext)?;
+    if weights.len() != data.len() {
+        return Err(StepError::StatsContext);
+    }
+    let (mut numerator, mut denominator) = (Rational::ZERO, Rational::ZERO);
+    for (value, weight) in data.iter().zip(weights) {
+        let term = value.times(*weight).ok_or(StepError::Overflow)?;
+        numerator = numerator.plus(term).ok_or(StepError::Overflow)?;
+        denominator = denominator.plus(*weight).ok_or(StepError::Overflow)?;
+    }
+    if denominator.is_zero() {
+        return Err(StepError::UnsupportedStats);
+    }
+    numerator.over(denominator).ok_or(StepError::Overflow)
+}
+
+/// The exact value a claim names, or a grey refusal when this slice does
+/// not prove it: an unstated divisor convention, a one-value sample
+/// variance, an irrational standard deviation, or a missing weights list.
+fn expected_value(
+    statistic: StatKind,
+    data: &[Rational],
+    weights: Option<&[Rational]>,
+    summary: &Summary,
+) -> Result<Rational, StepError> {
+    match statistic {
+        StatKind::PopulationVariance => Ok(summary.population_variance),
+        StatKind::SampleVariance => summary.sample_variance.ok_or(StepError::UnsupportedStats),
+        StatKind::PopulationStdDev => summary
+            .population_variance
+            .exact_sqrt()
+            .ok_or(StepError::UnsupportedStats),
+        StatKind::SampleStdDev => summary
+            .sample_variance
+            .ok_or(StepError::UnsupportedStats)?
+            .exact_sqrt()
+            .ok_or(StepError::UnsupportedStats),
+        StatKind::WeightedMean => weighted_mean(data, weights),
+        other => summary.value(other).ok_or(StepError::UnsupportedStats),
+    }
 }
 
 fn median_of(values: &[Rational]) -> Result<Option<Rational>, StepError> {
@@ -472,12 +613,16 @@ fn median_of(values: &[Rational]) -> Result<Option<Rational>, StepError> {
 fn judge(
     statistic: StatKind,
     data: &[Rational],
+    weights: Option<&[Rational]>,
     links: &[String],
 ) -> Result<StatsCheck, StepError> {
+    // A bare `variance` or `standard deviation` does not state whether the
+    // divisor is `n` or `n - 1`, so it stays grey instead of guessing.
+    if !statistic.has_stated_divisor() {
+        return Err(StepError::StatsForm);
+    }
     let summary = summarize(data)?;
-    let Some(expected) = summary.value(statistic) else {
-        return Err(StepError::UnsupportedStats);
-    };
+    let expected = expected_value(statistic, data, weights, &summary)?;
     if matches!(statistic, StatKind::LowerFence | StatKind::UpperFence) {
         // The multiple matters only when the spread is nonzero: with
         // `IQR = 0` every multiple names the same fence, so the value

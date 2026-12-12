@@ -7864,6 +7864,82 @@ fn typed_stats_edits_and_conventions_recompute_exactly() {
     assert_eq!(mixed[3], Some(LineState::Proven));
 }
 
+#[test]
+fn typed_stats_variance_and_weighted_means_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "data = [1, 2, 3, 4]\n\
+         population variance = 5/4\n\
+         sample variance = 5/4\n\
+         variance = 5/4\n\
+         population standard deviation = 0.82",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 700.0);
+    d.write(
+        "data = [2, 4]\n\
+         weights = [3, 1]\n\
+         weighted mean = 7/2",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let boxes = d.words();
+    assert_eq!(boxes.len(), 2);
+    let first = smartnotes::words::checks(&boxes[0]);
+    assert_eq!(first[0], None, "the data list is context: {first:?}");
+    assert_eq!(first[1], Some(LineState::Stats));
+    // The `n` versus `n - 1` swap is red with both exact values.
+    let Some(LineState::Wrong { counterexample }) = &first[2] else {
+        panic!("a sample-variance swap must be red: {first:?}");
+    };
+    assert_eq!(
+        counterexample.stats_evidence(),
+        Some(&smartnotes::math::StatsEvidence::Value {
+            statistic: smartnotes::math::StatKind::SampleVariance,
+            actual: Rational::new(5, 3).unwrap(),
+            claimed: Rational::new(5, 4).unwrap(),
+        })
+    );
+    // A bare `variance` states no divisor, and this spread is not a
+    // rational square, so both lines stay grey.
+    assert_eq!(
+        first[3],
+        Some(LineState::Unsupported(smartnotes::math::StepError::StatsForm))
+    );
+    assert_eq!(
+        first[4],
+        Some(LineState::Unsupported(
+            smartnotes::math::StepError::UnsupportedStats
+        ))
+    );
+    // Weights applied to the wrong positions are red with the exact value
+    // those weights give.
+    let second = smartnotes::words::checks(&boxes[1]);
+    assert_eq!(second[0], None, "the data list is context: {second:?}");
+    assert_eq!(second[1], None, "the weights list is context: {second:?}");
+    let Some(LineState::Wrong { counterexample }) = &second[2] else {
+        panic!("a misapplied weight must be red: {second:?}");
+    };
+    assert_eq!(
+        counterexample.stats_evidence(),
+        Some(&smartnotes::math::StatsEvidence::Value {
+            statistic: smartnotes::math::StatKind::WeightedMean,
+            actual: Rational::new(5, 2).unwrap(),
+            claimed: Rational::new(7, 2).unwrap(),
+        })
+    );
+    // The correct weighted mean of the same lists is green, and the settled
+    // app goes idle.
+    assert_eq!(
+        smartnotes::words::checks("data = [2, 4]\nweights = [1, 3]\nweighted mean = 7/2"),
+        [None, None, Some(LineState::Stats)]
+    );
+    assert_eq!(d.app.wake(), None);
+}
+
 fn read_four_lines(d: &mut Desk) {
     use smartnotes::reader::{Fixture, Read};
     draw_line(d, 280.0);
