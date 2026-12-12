@@ -238,12 +238,19 @@ fn font_of(face: Face) -> &'static fontdue::Font {
     }
 }
 
+/// A fitted string, keyed by face, size, room and a hash of the text.
+type FitKey = (Face, u32, u32, u64);
+
 #[derive(Clone)]
 pub struct Text {
     /// Advances and kerns measured once, then reused. Widths are asked for
     /// the same strings at the same sizes on every frame.
     advances: RefCell<HashMap<(Face, char, u32), f32>>,
     kerns: RefCell<HashMap<(Face, char, char, u32), f32>>,
+    /// Fitted text, keyed by the text, the size and the room, so a name is
+    /// measured once, not once per frame. The text is kept beside the fit,
+    /// so a hash collision cannot return another name's fit.
+    fits: RefCell<HashMap<FitKey, (String, String)>>,
     glyphs: HashMap<(Face, char, u16), Glyph>,
     pub pixels: Vec<u8>,
     pub changed: bool,
@@ -263,6 +270,7 @@ impl Default for Text {
         Text {
             advances: RefCell::new(HashMap::new()),
             kerns: RefCell::new(HashMap::new()),
+            fits: RefCell::new(HashMap::new()),
             glyphs: HashMap::new(),
             pixels: vec![0; (ATLAS * ATLAS) as usize],
             changed: true,
@@ -325,12 +333,30 @@ impl Text {
     }
     /// Shortens text to fit, with a trailing "…".
     pub fn fit(&self, face: Face, size: f32, s: &str, room: f32) -> String {
-        if self.width(face, size, s) <= room {
-            return s.into();
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (face, size.to_bits(), room.to_bits(), s).hash(&mut h);
+        let key = (face, size.to_bits(), room.to_bits(), h.finish());
+        if let Some((text, fitted)) = self.fits.borrow().get(&key) {
+            if text == s {
+                return fitted.clone();
+            }
         }
+        let fitted = self.cut(face, size, s, room);
+        let mut cache = self.fits.borrow_mut();
+        if cache.len() >= 8192 {
+            cache.clear();
+        }
+        cache.insert(key, (s.to_string(), fitted.clone()));
+        fitted
+    }
+
+    fn cut(&self, face: Face, size: f32, s: &str, room: f32) -> String {
         // The width of every prefix, summed in the same order `width` sums
         // them, so the cut lands where measuring each prefix would. The last
-        // prefix that leaves room for the ellipsis wins, in one pass.
+        // prefix that leaves room for the ellipsis wins, in one pass. The
+        // total at the end is the whole width, so a text that fits is found
+        // without measuring it a second time.
         let (mut prev, mut total, mut cut) = (None::<char>, 0.0f32, 0usize);
         for (end, c) in s.char_indices() {
             let k = prev.map_or(0.0, |p| self.kern(face, p, c, size));
@@ -339,6 +365,9 @@ impl Text {
             if total + size <= room {
                 cut = end + c.len_utf8();
             }
+        }
+        if total <= room {
+            return s.into();
         }
         s[..cut].trim_end().to_string() + "…"
     }
@@ -495,5 +524,24 @@ impl Scene {
         while self.decoded.len() > DECODED_KEEP {
             self.decoded.remove(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fitting_a_name_twice_gives_the_same_text() {
+        let t = Text::default();
+        let long = "A very long note name that cannot fit";
+        let once = t.fit(Face::SemiBold, 15.0, long, 60.0);
+        assert!(once.ends_with('…'), "the name is cut: {once}");
+        assert_eq!(t.fit(Face::SemiBold, 15.0, long, 60.0), once, "the cached fit is the same");
+        // A wider room keeps more of the same name.
+        let wider = t.fit(Face::SemiBold, 15.0, long, 200.0);
+        assert!(wider.len() > once.len(), "a wider room keeps more: {wider}");
+        // A short name is returned as it is.
+        assert_eq!(t.fit(Face::SemiBold, 15.0, "short", 200.0), "short");
     }
 }
