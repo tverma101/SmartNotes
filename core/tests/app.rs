@@ -2650,6 +2650,30 @@ fn notes_go_in_folders_and_search_finds_typed_words() {
 }
 
 #[test]
+fn a_tag_section_shows_every_note_that_wears_that_tag() {
+    let mut d = Desk::with(|_| {});
+    d.app.notes[2].tags = vec!["beta".into(), "alpha".into()];
+    d.app.notes[3].tags = vec!["alpha".into(), "alpha".into()];
+    d.app.notes[4].tags = vec!["alpha".into()];
+    // The drawer numbers its tag rows from the same sorted list the section
+    // is indexed by, so 0 is `alpha` and 1 is `beta`.
+    assert_eq!(d.app.tags(), ["alpha", "beta"]);
+    let shown = |d: &mut Desk, i: usize| {
+        d.app.section = Section::Tag(i);
+        let mut v = d.app.shown();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(shown(&mut d, 0), [2, 3, 4]);
+    assert_eq!(shown(&mut d, 1), [2]);
+    // A note in the trash leaves the tag it wore, and the row stays.
+    d.app.section = Section::Tag(0);
+    d.app.tap(Hit::Trash(3));
+    assert_eq!(shown(&mut d, 0), [2, 4]);
+    assert_eq!(d.app.tags(), ["alpha", "beta"]);
+}
+
+#[test]
 fn the_trash_gives_notes_back() {
     let mut d = Desk::with(|_| {});
     d.app.tap(Hit::Trash(2));

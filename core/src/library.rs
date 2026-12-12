@@ -95,26 +95,24 @@ impl App {
         const H: f32 = 52.0;
         let h = self.h;
         self.side_w = w;
-        let live = |f: &dyn Fn(&crate::model::Note) -> bool| self.notes.iter().filter(|n| f(n)).count();
-        let here = |n: &crate::model::Note| n.trashed.is_none();
+        let (all, starred, trashed, per_folder, per_tag) = side_counts(&self.notes);
         let mut rows = vec![
-            (NOTE, TEXT, "All notes".to_string(), live(&here), Hit::Section(Section::All), 0),
-            (STAR, TEXT, "Favorites".to_string(), live(&|n| here(n) && n.starred), Hit::Section(Section::Starred), 0),
-            (TRASH, TEXT, "Trash".to_string(), live(&|n| !here(n)), Hit::Section(Section::Trash), 0),
+            (NOTE, TEXT, "All notes".to_string(), all, Hit::Section(Section::All), 0),
+            (STAR, TEXT, "Favorites".to_string(), starred, Hit::Section(Section::Starred), 0),
+            (TRASH, TEXT, "Trash".to_string(), trashed, Hit::Section(Section::Trash), 0),
         ];
         let mut breaks = vec![rows.len()];
         for (deep, i) in self.tree() {
             let f = &self.shelf.folders[i];
-            let count = live(&|n| here(n) && n.folder == Some(f.id));
+            let count = per_folder.get(&f.id).copied().unwrap_or(0);
             rows.push((FOLDER, mix(f.color, INK, 0.12), f.name.clone(), count, Hit::Section(Section::Folder(f.id)), deep.min(4)));
         }
         rows.push((PLUS, SOFT, "New folder".into(), 0, Hit::NewFolder, 0));
-        let tags = self.tags();
-        if !tags.is_empty() {
+        if !per_tag.is_empty() {
             breaks.push(rows.len());
         }
-        for (i, t) in tags.iter().enumerate() {
-            rows.push((TAG, TEXT, t.clone(), live(&|n| here(n) && n.tags.contains(t)), Hit::Section(Section::Tag(i)), 0));
+        for (i, (t, count)) in per_tag.iter().enumerate() {
+            rows.push((TAG, TEXT, t.to_string(), *count, Hit::Section(Section::Tag(i)), 0));
         }
         let over = self.drawer_over() && w > SHUT;
         let names = w > OPEN * 0.8;
@@ -413,8 +411,14 @@ impl App {
         let high: Vec<f32> = (0..count).map(|n| top * rise(n) * (0.14 + 0.86 * much[n] / most)).collect();
 
         let l = &mut self.scene.mid;
-        let mut order: Vec<usize> = (0..cols * rows).collect();
-        order.sort_by_key(|n| n % cols + n / cols);
+        // Back to front, one diagonal at a time: the order a stable sort by
+        // `n % cols + n / cols` gives, without sorting.
+        let mut order: Vec<usize> = Vec::with_capacity(cols * rows);
+        for d in 0..cols + rows - 1 {
+            for j in d.saturating_sub(cols - 1)..=d.min(rows - 1) {
+                order.push(j * cols + (d - j));
+            }
+        }
         let pad = (PITCH - 1.0) / 2.0;
         let spot = |n: usize| ((n % cols) as f32 * PITCH + pad, (n / cols) as f32 * PITCH + pad);
         for &n in &order {
@@ -453,5 +457,69 @@ impl App {
             l.text_mid(t, Face::SemiBold, 15.0, p[0], p[1] + 5.0, on_pick(picked), &name);
             self.hit(b.grow(6.0), Hit::Card(n));
         }
+    }
+}
+
+/// How many notes each drawer row counts: all, favorites, trash, then per
+/// folder and per tag. One pass over the notes, because a scan per row would
+/// cost notes times rows and the drawer has a row for each folder and tag.
+fn side_counts(
+    notes: &[crate::model::Note],
+) -> (usize, usize, usize, std::collections::HashMap<crate::model::Id, usize>, std::collections::BTreeMap<&str, usize>) {
+    let (mut all, mut starred, mut trashed) = (0, 0, 0);
+    let mut per_folder: std::collections::HashMap<crate::model::Id, usize> = std::collections::HashMap::new();
+    let mut per_tag: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for n in notes {
+        if n.trashed.is_some() {
+            trashed += 1;
+            continue;
+        }
+        all += 1;
+        starred += n.starred as usize;
+        if let Some(f) = n.folder {
+            *per_folder.entry(f).or_default() += 1;
+        }
+        for (k, t) in n.tags.iter().enumerate() {
+            // A note that wears a tag twice still counts once for it.
+            if !n.tags[..k].contains(t) {
+                *per_tag.entry(t.as_str()).or_default() += 1;
+            }
+        }
+    }
+    (all, starred, trashed, per_folder, per_tag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_drawer_counts_each_row_once_per_note() {
+        let note = |id: u64, folder: Option<u64>, tags: &[&str], starred: bool, trashed: Option<u64>| crate::model::Note {
+            id,
+            folder,
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            starred,
+            trashed,
+            ..Default::default()
+        };
+        let notes = vec![
+            note(1, Some(10), &["a", "b"], false, None),
+            note(2, Some(10), &["a"], true, None),
+            note(3, Some(11), &["a", "a"], false, None),
+            // Trashed, but it names a live folder and a live tag: it must
+            // not count in any live row.
+            note(4, Some(10), &["a"], false, Some(5)),
+        ];
+        let (all, starred, trashed, folders, tags) = side_counts(&notes);
+        assert_eq!((all, starred, trashed), (3, 1, 1));
+        assert_eq!(folders.get(&10), Some(&2));
+        assert_eq!(folders.get(&11), Some(&1));
+        // A folder nothing lives in shows no count, not its folder number.
+        assert_eq!(folders.get(&12), None);
+        // Three live notes wear `a`, and the third wears it twice: once each.
+        assert_eq!(tags.get("a"), Some(&3));
+        assert_eq!(tags.get("b"), Some(&1));
+        assert_eq!(tags.keys().copied().collect::<Vec<_>>(), ["a", "b"]);
     }
 }
