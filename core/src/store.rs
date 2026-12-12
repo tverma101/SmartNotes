@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 const SHELF: &str = "library.json";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -104,6 +104,8 @@ fn read_note(path: &Path) -> Option<Note> {
     let bytes = fs::read(path).ok()?;
     let mut note = match bytes.split_first()? {
         (&VERSION, rest) => postcard::from_bytes(rest).ok(),
+        // Version 4 notes had no printed premises or page text layers.
+        (4, rest) => postcard::from_bytes::<v4::Note>(rest).ok().map(Note::from),
         // Version 3 notes had no typeset choice on their questions.
         (3, rest) => postcard::from_bytes::<v3::Note>(rest).ok().map(Note::from),
         // Version 2 notes had no completion mark on their questions.
@@ -309,6 +311,16 @@ pub fn restore(dir: &Path, from: &Path, shelf: &mut Shelf, have: &[Note]) -> io:
         }
         let new = |old: Id| swaps.iter().find(|s| s.0 == old).map_or(old, |s| s.1);
         n.pages.iter_mut().for_each(|p| p.back = p.back.map(new));
+        // A premise binds to its page picture's number, so it follows the
+        // same renumbering (its fingerprint is recomputed to match).
+        for q in &mut n.questions {
+            if let Some(p) = q.premise.as_mut() {
+                p.back = new(p.back);
+                let (page, back, layer, region, text) =
+                    (p.page, p.back, p.layer, p.region, p.text.clone());
+                p.fingerprint = crate::model::premise_hash(page, back, layer, region, &text);
+            }
+        }
         for i in &mut n.items {
             if let Body::Picture(id) = &mut i.body {
                 *id = new(*id);
@@ -342,6 +354,75 @@ pub fn room(dir: &Path) -> u64 {
     fs::read_dir(dir).map_or(0, |d| d.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
 }
 
+/// How a note was kept in version 4, before questions could carry a
+/// printed premise and pages a proven text layer.
+mod v4 {
+    use crate::draw::Rect;
+    use crate::model::{self, Clip, Id, Script, Template};
+    use crate::theme::Rgba;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Question { pub frame: Rect, pub alive: bool, pub script: Option<Script>, pub completed: bool, pub formatted: bool }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Page { pub back: Option<Id>, pub starred: bool }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Note {
+        pub id: Id,
+        pub name: String,
+        pub color: Rgba,
+        pub folder: Option<Id>,
+        pub starred: bool,
+        pub edited: u64,
+        pub made: u64,
+        pub tags: Vec<String>,
+        pub locked: bool,
+        pub trashed: Option<u64>,
+        pub template: Template,
+        pub tint: u8,
+        pub demo: bool,
+        pub pages: Vec<Page>,
+        pub items: Vec<model::Item>,
+        pub questions: Vec<Question>,
+        pub clips: Vec<Clip>,
+    }
+
+    impl From<Note> for model::Note {
+        fn from(n: Note) -> Self {
+            model::Note {
+                id: n.id,
+                name: n.name,
+                color: n.color,
+                folder: n.folder,
+                starred: n.starred,
+                edited: n.edited,
+                made: n.made,
+                tags: n.tags,
+                locked: n.locked,
+                trashed: n.trashed,
+                template: n.template,
+                tint: n.tint,
+                demo: n.demo,
+                pages: n
+                    .pages
+                    .into_iter()
+                    .map(|p| model::Page { back: p.back, starred: p.starred, text: None })
+                    .collect(),
+                items: n.items,
+                questions: n
+                    .questions
+                    .into_iter()
+                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: q.completed, formatted: q.formatted, premise: None })
+                    .collect(),
+                clips: n.clips,
+                ..Default::default()
+            }
+        }
+    }
+}
+
 /// How a note was kept in version 3, before each question saved whether it
 /// is shown typeset or as ink.
 mod v3 {
@@ -351,12 +432,10 @@ mod v3 {
     use serde::Deserialize;
 
     #[derive(Deserialize)]
-    struct Question {
-        frame: Rect,
-        alive: bool,
-        script: Option<Script>,
-        completed: bool,
-    }
+    struct Question { frame: Rect, alive: bool, script: Option<Script>, completed: bool }
+
+    #[derive(Deserialize)]
+    struct Page { back: Option<Id>, starred: bool }
 
     #[derive(Deserialize)]
     pub struct Note {
@@ -373,7 +452,7 @@ mod v3 {
         template: Template,
         tint: u8,
         demo: bool,
-        pages: Vec<model::Page>,
+        pages: Vec<Page>,
         items: Vec<model::Item>,
         questions: Vec<Question>,
         clips: Vec<Clip>,
@@ -395,9 +474,17 @@ mod v3 {
                 template: n.template,
                 tint: n.tint,
                 demo: n.demo,
-                pages: n.pages,
+                pages: n
+                    .pages
+                    .into_iter()
+                    .map(|p| model::Page { back: p.back, starred: p.starred, text: None })
+                    .collect(),
                 items: n.items,
-                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: q.completed, formatted: false }).collect(),
+                questions: n
+                    .questions
+                    .into_iter()
+                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: q.completed, formatted: false, premise: None })
+                    .collect(),
                 clips: n.clips,
                 ..Default::default()
             }
@@ -413,11 +500,10 @@ mod v2 {
     use serde::Deserialize;
 
     #[derive(Deserialize)]
-    struct Question {
-        frame: Rect,
-        alive: bool,
-        script: Option<Script>,
-    }
+    struct Question { frame: Rect, alive: bool, script: Option<Script> }
+
+    #[derive(Deserialize)]
+    struct Page { back: Option<Id>, starred: bool }
 
     #[derive(Deserialize)]
     pub struct Note {
@@ -434,7 +520,7 @@ mod v2 {
         template: Template,
         tint: u8,
         demo: bool,
-        pages: Vec<model::Page>,
+        pages: Vec<Page>,
         items: Vec<model::Item>,
         questions: Vec<Question>,
         clips: Vec<Clip>,
@@ -456,9 +542,17 @@ mod v2 {
                 template: n.template,
                 tint: n.tint,
                 demo: n.demo,
-                pages: n.pages,
+                pages: n
+                    .pages
+                    .into_iter()
+                    .map(|p| model::Page { back: p.back, starred: p.starred, text: None })
+                    .collect(),
                 items: n.items,
-                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: false, formatted: false }).collect(),
+                questions: n
+                    .questions
+                    .into_iter()
+                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script, completed: false, formatted: false, premise: None })
+                    .collect(),
                 clips: n.clips,
                 ..Default::default()
             }
@@ -491,21 +585,11 @@ mod old {
         reading: Option<Reading>,
     }
     #[derive(Deserialize)]
-    struct Script {
-        lines: Vec<usize>,
-        hint: String,
-        ignored: bool,
-    }
+    struct Script { lines: Vec<usize>, hint: String, ignored: bool }
     #[derive(Deserialize)]
-    struct Question {
-        frame: Rect,
-        alive: bool,
-        script: Option<Script>,
-    }
+    struct Question { frame: Rect, alive: bool, script: Option<Script> }
     #[derive(Deserialize)]
-    struct Page {
-        back: Option<Id>,
-    }
+    struct Page { back: Option<Id> }
     #[derive(Deserialize)]
     pub struct Note {
         id: Id,
@@ -551,9 +635,17 @@ mod old {
                 template: n.template,
                 tint: n.tint,
                 demo: n.demo,
-                pages: n.pages.into_iter().map(|p| model::Page { back: p.back, starred: false }).collect(),
+                pages: n
+                    .pages
+                    .into_iter()
+                    .map(|p| model::Page { back: p.back, starred: false, text: None })
+                    .collect(),
                 items: n.items.into_iter().map(item).collect(),
-                questions: n.questions.into_iter().map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script.map(script), completed: false, formatted: false }).collect(),
+                questions: n
+                    .questions
+                    .into_iter()
+                    .map(|q| model::Question { frame: q.frame, alive: q.alive, script: q.script.map(script), completed: false, formatted: false, premise: None })
+                    .collect(),
                 clips: n.clips,
                 ..Default::default()
             }
@@ -759,16 +851,15 @@ pub fn length(seconds: u32) -> String {
 mod tests {
     use super::*;
     use crate::draw::Rect;
-    use crate::model::{Clip, Item, Nib, Page, Point, Question, Script, Template};
+    use crate::model::{Clip, Item, Nib, Point, Question, Script, Template};
 
     // The version 3 note shape, as files written before formatting existed.
     #[derive(Serialize)]
-    struct OldQuestion {
-        frame: Rect,
-        alive: bool,
-        script: Option<Script>,
-        completed: bool,
-    }
+    struct OldQuestion { frame: Rect, alive: bool, script: Option<Script>, completed: bool }
+
+    // Version 3 pages had no text layer field.
+    #[derive(Serialize)]
+    struct OldPage { back: Option<Id>, starred: bool }
 
     #[derive(Serialize)]
     struct OldNote {
@@ -785,7 +876,7 @@ mod tests {
         template: Template,
         tint: u8,
         demo: bool,
-        pages: Vec<Page>,
+        pages: Vec<OldPage>,
         items: Vec<Item>,
         questions: Vec<OldQuestion>,
         clips: Vec<Clip>,
@@ -814,7 +905,7 @@ mod tests {
             template: Template::Blank,
             tint: 0,
             demo: false,
-            pages: vec![Page { back: None, starred: true }],
+            pages: vec![OldPage { back: None, starred: true }],
             items: vec![],
             questions: vec![OldQuestion { frame: Rect { x: 10.0, y: 20.0, w: 300.0, h: 120.0 }, alive: true, script: None, completed: true }],
             clips: vec![],
@@ -837,12 +928,82 @@ mod tests {
     fn the_format_choice_round_trips() {
         let dir = temp_folder("v4-note");
         let mut n = Note::blank(78, "new note", crate::theme::INK);
-        n.questions.push(Question { frame: Rect { x: 10.0, y: 20.0, w: 300.0, h: 120.0 }, alive: true, script: None, completed: false, formatted: true });
+        n.questions.push(Question { frame: Rect { x: 10.0, y: 20.0, w: 300.0, h: 120.0 },
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: true,
+            premise: None,
+        });
         save_note(&dir, &n).unwrap();
         let path = note_file(&dir, 78);
         assert_eq!(fs::read(&path).unwrap()[0], VERSION);
         let back = read_note(&path).expect("the saved note reopens");
         assert!(back.questions[0].formatted, "the choice is kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_version_4_note_opens_without_premises() {
+        let dir = temp_folder("v4-file");
+        let old = v4::Note {
+            id: 55,
+            name: "older".into(),
+            color: crate::theme::INK,
+            folder: None,
+            starred: false,
+            edited: 2,
+            made: 1,
+            tags: vec![],
+            locked: false,
+            trashed: None,
+            template: crate::model::Template::Blank,
+            tint: 0,
+            demo: false,
+            pages: vec![v4::Page { back: Some(9), starred: true }],
+            items: vec![],
+            questions: vec![v4::Question { frame: Rect { x: 10.0, y: 20.0, w: 300.0, h: 120.0 },
+                alive: true,
+                script: None,
+                completed: true,
+                formatted: true,
+            }],
+            clips: vec![],
+        };
+        let mut bytes = vec![4u8];
+        bytes.extend(postcard::to_stdvec(&old).unwrap());
+        fs::write(note_file(&dir, 55), bytes).unwrap();
+        let back = read_note(&note_file(&dir, 55)).expect("the v4 note reopens");
+        assert!(back.questions[0].completed && back.questions[0].formatted);
+        assert!(back.questions[0].premise.is_none());
+        assert!(back.pages[0].text.is_none() && back.pages[0].starred);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_premise_and_page_text_round_trip() {
+        let dir = temp_folder("v5-premise");
+        let mut n = Note::blank(79, "worksheet", crate::theme::INK);
+        n.pages[0].back = Some(42);
+        n.pages[0].text = Some(crate::model::PageText { spans: vec![crate::model::SpanText { text: "2x = 4".into(), region: Rect { x: 10.0, y: 20.0, w: 200.0, h: 30.0 },
+            }],
+            fingerprint: 777,
+        });
+        n.questions.push(Question { frame: Rect { x: 0.0, y: 0.0, w: 400.0, h: 200.0 },
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+        });
+        n.set_premise(0, 0).expect("the row is accepted");
+        save_note(&dir, &n).unwrap();
+        let back = read_note(&note_file(&dir, 79)).expect("the saved note reopens");
+        let premise = back
+            .valid_premise(0)
+            .expect("the premise survives the round trip");
+        assert_eq!(premise.text, "2x = 4");
+        assert_eq!(premise.layer, 777);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -572,7 +572,7 @@ mod tests {
         crate::store::save_picture(&dir, 1, &crate::store::on_page(&sheet(255, 0, 0))).unwrap();
         crate::store::save_picture(&dir, 2, &crate::store::on_page(&sheet(0, 0, 255))).unwrap();
         let mut n = Note::blank(3, "two pages", INK);
-        n.pages = vec![Page { back: Some(1), starred: false }, Page { back: Some(2), starred: false }];
+        n.pages = vec![Page { back: Some(1), starred: false, text: None }, Page { back: Some(2), starred: false, text: None }];
         let bytes = pdf(&n, &Text::default(), false, &dir).unwrap();
         let content = text(&bytes);
         assert_eq!(content.matches(" Do").count(), 2, "both background pages are drawn: {content}");
@@ -611,7 +611,7 @@ mod tests {
     fn question_frames_are_not_drawn_in_the_default_pdf() {
         let dir = folder("frames");
         let mut n = note_with("answer");
-        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None });
         let bytes = pdf(&n, &Text::default(), false, &dir).unwrap();
         let content = text(&bytes);
         assert!(!content.contains(" re S"), "a question frame reached the PDF: {content}");
@@ -623,8 +623,16 @@ mod tests {
         use crate::check::LineState;
         use crate::math::{Counterexample, Rational};
         let mut n = Note::blank(4, "clean copy", INK);
-        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false });
-        n.line_texts.insert(0, vec!["1/2".into(), "sqrt(x+1)=2".into(), "x+1".into(), "x=2".into()]);
+        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None });
+        n.line_texts.insert(
+            0,
+            vec![
+                "1/2".into(),
+                "sqrt(x+1)=2".into(),
+                "x+1".into(),
+                "x=2".into(),
+            ],
+        );
         n.line_states.insert(
             0,
             vec![

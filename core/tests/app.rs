@@ -6446,14 +6446,11 @@ fn a_reader_transcript_is_proven_but_never_marks_itself() {
     use smartnotes::theme::INK;
 
     struct Script(std::vec::IntoIter<Read>);
-    impl LineReader for Script {
-        fn read(&mut self, _: &Input) -> Read {
-            self.0.next().expect("one read per line")
-        }
+    impl LineReader for Script { fn read(&mut self, _: &Input) -> Read { self.0.next().expect("one read per line") }
     }
 
     let mut n = Note::blank(9, "reader", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None });
     for i in 0..3 {
         let y = 40.0 + i as f32 * 90.0;
         let points = vec![
@@ -6479,7 +6476,7 @@ fn a_reader_cache_reuses_siblings_and_undo_states() {
 
     let mut n = Note::blank(9, "cache", INK);
     for x in [20.0, 520.0] {
-        n.questions.push(Question { frame: smartnotes::draw::rect(x, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false });
+        n.questions.push(Question { frame: smartnotes::draw::rect(x, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None });
     }
     for (q, y) in [(0usize, 50.0), (0, 120.0), (1, 50.0)] {
         let x = if q == 0 { 40.0 } else { 540.0 };
@@ -6522,7 +6519,7 @@ fn live_note() -> smartnotes::model::Note {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(901, "live", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, premise: None });
     for y in [80.0, 180.0] {
         let points = vec![
             Point { x: 40.0, y, r: 2.0 },
@@ -6596,7 +6593,7 @@ fn a_high_fraction_is_one_line_and_the_line_below_stays_separate() {
         item
     }
     let mut n = Note::blank(902, "fraction", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, premise: None });
     // A fraction whose numerator sits high over its bar, on a base row.
     n.items.push(ink(40.0, 114.0, 20.0, 30.0));
     n.items.push(ink(70.0, 68.0, 36.0, 26.0));
@@ -7478,7 +7475,7 @@ fn hand_desk() -> Desk {
         a.set_read_pause(0.1);
         a.reader_available();
         let mut n = Note::blank(902, "checked", INK);
-        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 900.0, 700.0), alive: true, script: None, completed: false, formatted: false });
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 900.0, 700.0), alive: true, script: None, completed: false, formatted: false, premise: None });
         for (row, text) in ["2x+6=14", "2x=8", "x=4"].iter().enumerate() {
             let y = 120.0 + row as f32 * 100.0;
             for (_, strokes) in smartnotes::hand::write(text, 40.0, y, 48.0, 7 + row as u32) {
@@ -7582,14 +7579,8 @@ fn an_edit_while_checking_drops_the_stale_checked_batch_and_rechecks() {
 fn format_reader(format: smartnotes::reader::TextFormat, texts: &[&str]) -> impl smartnotes::reader::LineReader {
     use smartnotes::line_input::Input;
     use smartnotes::reader::{LineReader, Read};
-    struct Script {
-        format: smartnotes::reader::TextFormat,
-        texts: std::vec::IntoIter<String>,
-    }
-    impl LineReader for Script {
-        fn format(&self) -> smartnotes::reader::TextFormat {
-            self.format
-        }
+    struct Script { format: smartnotes::reader::TextFormat, texts: std::vec::IntoIter<String> }
+    impl LineReader for Script { fn format(&self) -> smartnotes::reader::TextFormat { self.format }
         fn read(&mut self, _: &Input) -> Read {
             strong_read(self.texts.next().expect("one read per line"))
         }
@@ -7601,7 +7592,7 @@ fn three_line_note() -> smartnotes::model::Note {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(11, "formats", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None });
     for i in 0..3 {
         let y = 40.0 + i as f32 * 90.0;
         let points = vec![
@@ -7804,13 +7795,7 @@ fn two_question_live_note() -> smartnotes::model::Note {
     use smartnotes::theme::INK;
     let mut n = Note::blank(902, "live two", INK);
     for top in [20.0, 300.0] {
-        n.questions.push(Question {
-            frame: smartnotes::draw::rect(20.0, top, 700.0, 250.0),
-            alive: true,
-            script: None,
-            completed: false,
-            formatted: false,
-        });
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, top, 700.0, 250.0), alive: true, script: None, completed: false, formatted: false, premise: None });
     }
     for (q, y) in [(0, 60.0), (0, 130.0), (1, 340.0), (1, 410.0)] {
         let points = vec![
@@ -9403,8 +9388,23 @@ fn ink_revealed_by_travel_shows_without_an_edit() {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(973, "travel ink", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 1300.0, 600.0, 190.0), alive: true, script: None, completed: false, formatted: false });
-    let mut item = Item::ink(vec![Point { x: 100.0, y: 1400.0, r: 2.0 }, Point { x: 300.0, y: 1420.0, r: 2.0 }], Nib::Ball, INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 1300.0, 600.0, 190.0), alive: true, script: None, completed: false, formatted: false, premise: None });
+    let mut item = Item::ink(
+        vec![
+            Point {
+                x: 100.0,
+                y: 1400.0,
+                r: 2.0,
+            },
+            Point {
+                x: 300.0,
+                y: 1420.0,
+                r: 2.0,
+            },
+        ],
+        Nib::Ball,
+        INK,
+    );
     item.question = Some(0);
     n.items.push(item);
     let mut d = desk_with_note(n);
@@ -9420,8 +9420,23 @@ fn a_dangling_question_index_neither_panics_nor_loses_ink() {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(974, "dangling", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false });
-    let mut lost = Item::ink(vec![Point { x: 100.0, y: 80.0, r: 2.0 }, Point { x: 300.0, y: 95.0, r: 2.0 }], Nib::Ball, INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None });
+    let mut lost = Item::ink(
+        vec![
+            Point {
+                x: 100.0,
+                y: 80.0,
+                r: 2.0,
+            },
+            Point {
+                x: 300.0,
+                y: 95.0,
+                r: 2.0,
+            },
+        ],
+        Nib::Ball,
+        INK,
+    );
     lost.question = Some(99);
     n.items.push(lost);
     let mut kept = Item::ink(vec![Point { x: 100.0, y: 180.0, r: 2.0 }, Point { x: 300.0, y: 195.0, r: 2.0 }], Nib::Ball, INK);
@@ -9442,8 +9457,23 @@ fn loading_unassigns_a_dangling_question_but_keeps_the_ink() {
     let dir = folder("dangling-question");
     std::fs::create_dir_all(&dir).unwrap();
     let mut n = Note::blank(975, "dangling load", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false });
-    let mut item = Item::ink(vec![Point { x: 100.0, y: 80.0, r: 2.0 }, Point { x: 300.0, y: 95.0, r: 2.0 }], Nib::Ball, INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None });
+    let mut item = Item::ink(
+        vec![
+            Point {
+                x: 100.0,
+                y: 80.0,
+                r: 2.0,
+            },
+            Point {
+                x: 300.0,
+                y: 95.0,
+                r: 2.0,
+            },
+        ],
+        Nib::Ball,
+        INK,
+    );
     item.question = Some(99);
     n.items.push(item);
     smartnotes::store::save_note(&dir, &n).unwrap();
@@ -9476,8 +9506,23 @@ fn a_live_marker_shows_for_a_line_tail_outside_its_frame() {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(977, "tail marker", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 520.0, 400.0), alive: true, script: None, completed: false, formatted: false });
-    let mut item = Item::ink(vec![Point { x: 40.0, y: 100.0, r: 2.0 }, Point { x: 850.0, y: 110.0, r: 2.0 }], Nib::Ball, INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 520.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None });
+    let mut item = Item::ink(
+        vec![
+            Point {
+                x: 40.0,
+                y: 100.0,
+                r: 2.0,
+            },
+            Point {
+                x: 850.0,
+                y: 110.0,
+                r: 2.0,
+            },
+        ],
+        Nib::Ball,
+        INK,
+    );
     item.question = Some(0);
     n.items.push(item);
     let mut d = desk_with_note(n);
@@ -10131,4 +10176,447 @@ fn a_reply_that_lands_mid_grab_is_dropped_and_the_question_is_read_again() {
     assert!(d.app.finish_reader_batch(again.id, vec![strong_read("x=4"); again.lines.len()]));
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
+}
+
+// ---- printed premises (WRK-1) ----
+
+/// A generated born-digital PDF: one page showing `content` in a WinAnsi
+/// font with known widths. Rows are 25.8 page units apart from y=760.
+fn premise_pdf(content: &str) -> Vec<u8> {
+    let widths = vec!["600"; 95].join(" ");
+    let objects = ["<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        format!("<< /Type /Font /Subtype /TrueType /BaseFont /Synthetic /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [{widths}] >>"),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len())];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
+    }
+    let start = pdf.len();
+    pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+    for offset in &offsets {
+        pdf.extend(format!("{offset:010} 00000 n \n").bytes());
+    }
+    pdf.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .bytes(),
+    );
+    pdf
+}
+
+fn premise_rows_pdf(rows: &[&str]) -> Vec<u8> {
+    let mut content = String::from("BT /F1 12 Tf 14 TL 72 580 Td ");
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            content.push_str("T* ");
+        }
+        let escaped = row
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        content.push_str(&format!("({escaped}) Tj "));
+    }
+    content.push_str("ET");
+    premise_pdf(&content)
+}
+
+fn import_premise_sheet(d: &mut Desk, dir: &Path, pdf: &[u8]) {
+    d.app.import_pdf();
+    let id = pdf_ask(&d.app);
+    // Two prints far apart, so the first question's band holds the
+    // synthetic PDF rows (drawn at the top of the page) with room.
+    let sheet = smartnotes::print::page(
+        &[
+            smartnotes::print::print(65., 400., 24., "1. Solve the equation"),
+            smartnotes::print::print(65., 1200., 24., "2. Next question"),
+        ],
+        &[],
+    );
+    smartnotes::store::save_picture(dir, id, &sheet).unwrap();
+    let layers = smartnotes::pdftext::extract(pdf);
+    d.app.pdf_ready_with_text(id, 1, 1, "Sheet", &layers);
+    d.wait(1.0);
+}
+
+fn premise_desk(pdf: &[u8]) -> (Desk, PathBuf) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = folder(&format!(
+        "premise-sheet-{}",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    import_premise_sheet(&mut d, &dir, pdf);
+    (d, dir)
+}
+
+/// (question, page, span) of the printed row with this exact text whose
+/// region sits inside that question's frame.
+fn premise_span(d: &Desk, text: &str) -> (usize, usize, usize) {
+    let n = d.app.note().unwrap();
+    for (q, question) in n.questions.iter().enumerate() {
+        if !question.alive {
+            continue;
+        }
+        let page = page_at(question.frame.y);
+        let pr = smartnotes::model::page_rect(page);
+        let Some(layer) = n.pages.get(page).and_then(|p| p.text.as_ref()) else {
+            continue;
+        };
+        for (si, span) in layer.spans.iter().enumerate() {
+            let abs = smartnotes::draw::rect(
+                pr.x + span.region.x,
+                pr.y + span.region.y,
+                span.region.w,
+                span.region.h,
+            );
+            let f = question.frame;
+            if span.text == text
+                && abs.x >= f.x
+                && abs.y >= f.y
+                && abs.right() <= f.right()
+                && abs.bottom() <= f.bottom()
+            {
+                return (q, page, si);
+            }
+        }
+    }
+    panic!(
+        "no printed row {text:?} inside any question frame; frames: {:?} spans: {:?}",
+        n.questions
+            .iter()
+            .map(|q| (q.frame, q.alive))
+            .collect::<Vec<_>>(),
+        n.pages
+            .iter()
+            .map(|p| p.text.as_ref().map(|t| t
+                .spans
+                .iter()
+                .map(|s| (s.text.clone(), s.region))
+                .collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn premise_draw(d: &mut Desk, q: usize, dy: f32) {
+    d.app.set_read_pause(0.1);
+    let f = d.app.note().unwrap().questions[q].frame;
+    let c = d.app.scene.camera;
+    let (x, y) = (c.x + c.zoom * (f.x + 30.0), c.y + c.zoom * (f.y + dy));
+    d.path(
+        Kind::Pen,
+        &[[x, y], [x + 100.0, y - 4.0], [x + 200.0, y + 4.0]],
+    );
+    d.wait(0.3);
+}
+
+fn premise_accept(d: &mut Desk, text: &str) -> usize {
+    let (q, _, span) = premise_span(d, text);
+    d.press(Hit::PrintLine(q, span));
+    d.press(Hit::UsePremise(q));
+    q
+}
+
+fn premise_read(d: &mut Desk, q: usize, texts: &[&str]) {
+    use smartnotes::reader::{Fixture, Read};
+    let n = d.app.note().unwrap().clone();
+    let reads: Vec<Read> = texts.iter().map(|t| strong_read(*t)).collect();
+    let mut reader = Fixture::for_lines(&n, q, &reads);
+    assert!(d.app.read_due(&mut reader), "the ink is read");
+    d.wait(0.5);
+}
+
+#[test]
+fn a_proven_printed_premise_makes_the_next_line_green() {
+    let (mut d, dir) = premise_desk(&premise_rows_pdf(&["2x = 4"]));
+    let q = premise_accept(&mut d, "2x = 4");
+    assert_eq!(
+        d.app.note().unwrap().valid_premise(q).unwrap().text,
+        "2x = 4"
+    );
+    premise_draw(&mut d, q, 110.0);
+    premise_read(&mut d, q, &["x = 2"]);
+    let n = d.app.note().unwrap();
+    assert_eq!(
+        n.line_texts[&q],
+        ["x = 2"],
+        "the premise is print, not a student line"
+    );
+    assert_eq!(n.line_states[&q], [LineState::Proven]);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "settled, premises included");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_wrong_line_after_a_printed_premise_is_red_with_a_witness() {
+    let (mut d, dir) = premise_desk(&premise_rows_pdf(&["2x = 4"]));
+    let q = premise_accept(&mut d, "2x = 4");
+    premise_draw(&mut d, q, 110.0);
+    premise_read(&mut d, q, &["x = 3"]);
+    let states = d.app.note().unwrap().line_states[&q].clone();
+    // The witness is the premise's own solution, x=2, where the wrong
+    // line's claim x=3 cannot follow from 2x=4.
+    assert_eq!(
+        states,
+        [LineState::Wrong {
+            counterexample: Counterexample::x(Rational::from_int(2))
+        }]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn without_the_tap_the_same_ink_is_only_context() {
+    let (mut d, dir) = premise_desk(&premise_rows_pdf(&["2x = 4"]));
+    let (q, _, _) = premise_span(&d, "2x = 4");
+    premise_draw(&mut d, q, 110.0);
+    premise_read(&mut d, q, &["x = 2"]);
+    assert_eq!(
+        d.app.note().unwrap().line_states[&q],
+        [LineState::Premise],
+        "no explicit act, no premise: the line only sets context"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_premise_travels_with_the_reader_batch() {
+    let (mut d, dir) = premise_desk(&premise_rows_pdf(&["2x = 4"]));
+    let q = premise_accept(&mut d, "2x = 4");
+    d.app.reader_available();
+    premise_draw(&mut d, q, 110.0);
+    d.wait(1.0);
+    let batch = d
+        .app
+        .take_reader_batch()
+        .expect("the settled line is batched");
+    assert_eq!(batch.premise.as_deref(), Some("2x = 4"));
+    assert!(d
+        .app
+        .finish_reader_batch(batch.id, vec![strong_read("x = 2")]));
+    assert_eq!(d.app.note().unwrap().line_states[&q], [LineState::Proven]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_answer_key_row_is_refused_even_when_tapped() {
+    let (mut d, dir) = premise_desk(&premise_rows_pdf(&[
+        "2x = 4",
+        "Answer: x = 2",
+        "Solution: x = 2",
+        "Key: x = 2",
+    ]));
+    for (text, want) in [
+        (
+            "Answer: x = 2",
+            smartnotes::model::PremiseError::LabelledAnswer,
+        ),
+        (
+            "Solution: x = 2",
+            smartnotes::model::PremiseError::LabelledAnswer,
+        ),
+        (
+            "Key: x = 2",
+            smartnotes::model::PremiseError::LabelledAnswer,
+        ),
+    ] {
+        let (q, page, span) = premise_span(&d, text);
+        let i = d
+            .app
+            .notes
+            .iter()
+            .position(|n| n.id == d.app.note().unwrap().id)
+            .unwrap();
+        assert_eq!(d.app.notes[i].set_premise(q, span), Err(want), "{text}");
+        let _ = page;
+    }
+    // Through the UI as well: tapping it and choosing "use as premise"
+    // leaves no premise bound.
+    let (q, _, span) = premise_span(&d, "Answer: x = 2");
+    d.press(Hit::PrintLine(q, span));
+    d.press(Hit::UsePremise(q));
+    assert!(d.app.note().unwrap().questions[q].premise.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_worked_example_block_is_refused() {
+    let (mut d, dir) = premise_desk(&premise_rows_pdf(&["Example: 2x = 4", "2x = 4"]));
+    let i = d
+        .app
+        .notes
+        .iter()
+        .position(|n| n.id == d.app.note().unwrap().id)
+        .unwrap();
+    for text in ["Example: 2x = 4", "2x = 4"] {
+        let (q, _, span) = premise_span(&d, text);
+        assert_eq!(
+            d.app.notes[i].set_premise(q, span),
+            Err(smartnotes::model::PremiseError::WorkedExample),
+            "{text}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn prose_print_can_be_accepted_but_never_proves_anything() {
+    let (mut d, dir) = premise_desk(&premise_rows_pdf(&["Solve for x:"]));
+    let q = premise_accept(&mut d, "Solve for x:");
+    premise_draw(&mut d, q, 110.0);
+    premise_read(&mut d, q, &["x = 2"]);
+    let state = &d.app.note().unwrap().line_states[&q][0];
+    assert!(
+        !matches!(state, LineState::Proven | LineState::Wrong { .. }),
+        "unsupported print greys, never judges: {state:?}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_scanned_page_and_an_invisible_layer_offer_no_premise() {
+    // Image-only page: no text shows at all.
+    let (d, dir) = premise_desk(&premise_pdf("q 612 0 0 792 0 0 cm /Im1 Do Q"));
+    assert!(d
+        .app
+        .note()
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| p.text.as_ref().is_none_or(|t| t.spans.is_empty())));
+    assert!(d.app.place(Hit::PrintLine(0, 0)).is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+    // An invisible (render-mode 3) OCR-style layer beside visible print:
+    // the row it carries is never offered.
+    let (d, dir) = premise_desk(&premise_pdf(
+        "BT /F1 12 Tf 14 TL 72 580 Td (2x = 4) Tj T* 3 Tr (9x = 1) Tj ET",
+    ));
+    let texts: Vec<String> = d
+        .app
+        .note()
+        .unwrap()
+        .pages
+        .iter()
+        .flat_map(|p| {
+            p.text
+                .as_ref()
+                .map(|t| t.spans.iter().map(|s| s.text.clone()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(texts, ["2x = 4"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_ambiguous_printed_row_offers_no_premise() {
+    // Two shows overprinting one spot: the exact row cannot be proven.
+    let (d, dir) = premise_desk(&premise_pdf(
+        "BT /F1 12 Tf 1 0 0 1 72 580 Tm (2x = 4) Tj 1 0 0 1 72 580 Tm (x = 2) Tj ET",
+    ));
+    assert!(d
+        .app
+        .note()
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| p.text.as_ref().is_none_or(|t| t.spans.is_empty())));
+    assert!(d.app.place(Hit::PrintLine(0, 0)).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn changing_the_source_or_the_role_drops_the_premise() {
+    let (mut d, dir) = premise_desk(&premise_rows_pdf(&["2x = 4"]));
+    let q = premise_accept(&mut d, "2x = 4");
+    premise_draw(&mut d, q, 110.0);
+    premise_read(&mut d, q, &["x = 2"]);
+    assert_eq!(d.app.note().unwrap().line_states[&q], [LineState::Proven]);
+    let i = d
+        .app
+        .notes
+        .iter()
+        .position(|n| n.id == d.app.note().unwrap().id)
+        .unwrap();
+    let stamp_before = smartnotes::read::stamp(d.app.note().unwrap(), q);
+    // The page picture is replaced (a re-import): the binding dies, the
+    // read stamp changes, and fresh ink is judged without the premise.
+    let (page, _) = {
+        let n = d.app.note().unwrap();
+        (
+            page_at(n.questions[q].frame.y),
+            n.pages[page_at(n.questions[q].frame.y)].back,
+        )
+    };
+    d.app.notes[i].pages[page].back = Some(777_777);
+    assert!(
+        d.app.note().unwrap().valid_premise(q).is_none(),
+        "a replaced page voids the premise"
+    );
+    assert_ne!(smartnotes::read::stamp(&d.app.notes[i], q), stamp_before);
+    premise_draw(&mut d, q, 190.0);
+    premise_read(&mut d, q, &["x = 2", "x = 2"]);
+    assert_eq!(
+        d.app.note().unwrap().line_states[&q][0],
+        LineState::Premise,
+        "grey again: the first line is context only"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn moving_the_frame_or_the_layer_off_the_row_drops_the_premise() {
+    let (mut d, dir) = premise_desk(&premise_rows_pdf(&["2x = 4"]));
+    let q = premise_accept(&mut d, "2x = 4");
+    let i = d
+        .app
+        .notes
+        .iter()
+        .position(|n| n.id == d.app.note().unwrap().id)
+        .unwrap();
+    let page = page_at(d.app.notes[i].questions[q].frame.y);
+    // The layer fingerprint changes (the PDF was re-imported under the
+    // same picture number): void.
+    d.app.notes[i].pages[page]
+        .text
+        .as_mut()
+        .unwrap()
+        .fingerprint += 1;
+    assert!(d.app.notes[i].valid_premise(q).is_none());
+    d.app.notes[i].pages[page]
+        .text
+        .as_mut()
+        .unwrap()
+        .fingerprint -= 1;
+    assert!(d.app.notes[i].valid_premise(q).is_some());
+    // The frame moves off the row: void.
+    d.app.notes[i].questions[q].frame.y += 600.0;
+    assert!(d.app.notes[i].valid_premise(q).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn removing_a_premise_undones_cleanly() {
+    let (mut d, dir) = premise_desk(&premise_rows_pdf(&["2x = 4"]));
+    let q = premise_accept(&mut d, "2x = 4");
+    let (pq, _, span) = premise_span(&d, "2x = 4");
+    assert_eq!(pq, q);
+    d.press(Hit::PrintLine(q, span));
+    d.press(Hit::DropPremise(q));
+    assert!(d.app.note().unwrap().questions[q].premise.is_none());
+    d.app.undo();
+    assert_eq!(
+        d.app.note().unwrap().valid_premise(q).unwrap().text,
+        "2x = 4",
+        "undo brings the binding back"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

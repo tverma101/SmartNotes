@@ -84,7 +84,7 @@ mod imp {
     use crate::Event;
     use serde_json::{json, Value};
     use smartnotes::line_input::Input;
-    use smartnotes::reader::{outcome_from_reads_cached, transcript, Batch, Read};
+    use smartnotes::reader::{outcome_with_premise_cached, transcript, Batch, Read};
     use std::fs::{self, OpenOptions};
     use std::io::{self, BufRead, Read as _, Write};
     use std::os::unix::fs::DirBuilderExt;
@@ -258,7 +258,7 @@ mod imp {
                     }).collect();
                     // Checking runs here, on the worker; the UI thread
                     // only applies the outcome.
-                    let outcome = outcome_from_reads_cached(&reads, TextFormat::Latex, &mut cache);
+                    let outcome = outcome_with_premise_cached(&reads, TextFormat::Latex, &mut cache, batch.premise.as_deref());
                     let _ = proxy.send_event(Event::InkChecked(batch.id, outcome));
                 }
             }).map_err(|e| e.to_string())?;
@@ -380,8 +380,12 @@ mod imp {
             }
             // Checking runs here, on the worker; the UI thread only
             // applies the outcome.
-            let outcome = outcome_from_reads_cached(&reads, format, &mut cache);
-            if proxy.send_event(Event::InkChecked(batch.id, outcome)).is_err() {
+            let outcome =
+                outcome_with_premise_cached(&reads, format, &mut cache, batch.premise.as_deref());
+            if proxy
+                .send_event(Event::InkChecked(batch.id, outcome))
+                .is_err()
+            {
                 return;
             }
         }
@@ -782,8 +786,15 @@ mod tests {
         }
         let _cleanup = Cleanup { executable: executable.clone(), dir };
 
-        let input = Input { format: FORMAT, width: 2, height: 2, pixels: vec![255; 4], strokes: Vec::new(), fingerprint: 1 };
-        let batch = Batch { id: 7, lines: vec![Some(input), None] };
+        let input = Input {
+            format: FORMAT,
+            width: 2,
+            height: 2,
+            pixels: vec![255; 4],
+            strokes: Vec::new(),
+            fingerprint: 1,
+        };
+        let batch = Batch { id: 7, lines: vec![Some(input), None], premise: None };
         let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         let reads = worker.read_batch(&batch, &AtomicBool::new(false)).unwrap();
         assert_eq!(reads.len(), 2);
@@ -823,8 +834,15 @@ mod tests {
         }
         let _cleanup = Cleanup { executable: executable.clone(), dir };
 
-        let input = Input { format: FORMAT, width: 2, height: 2, pixels: vec![255; 4], strokes: Vec::new(), fingerprint: 1 };
-        let batch = Batch { id: 7, lines: vec![Some(input)] };
+        let input = Input {
+            format: FORMAT,
+            width: 2,
+            height: 2,
+            pixels: vec![255; 4],
+            strokes: Vec::new(),
+            fingerprint: 1,
+        };
+        let batch = Batch { id: 7, lines: vec![Some(input)], premise: None };
         let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         assert_eq!(worker.read_batch(&batch, &AtomicBool::new(false)), Err(()));
     }
@@ -844,7 +862,7 @@ mod tests {
         app.new_note();
         let Screen::Note(i) = app.screen else { panic!("a note is open") };
         let n = &mut app.notes[i];
-        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false });
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false, premise: None });
         let expected = ["2x+6=14", "x=4", "x=5", "4"];
         for (row, text) in expected.iter().enumerate() {
             let y = 100.0 + row as f32 * 100.0;

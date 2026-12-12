@@ -33,10 +33,7 @@ pub enum Nib {
 /// A demo stroke's line, kept with the stroke so a scripted scene replays.
 /// Live reader results belong to the note instead.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Reading {
-    pub line: u8,
-    pub wrong: bool,
-}
+pub struct Reading { pub line: u8, pub wrong: bool }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
@@ -215,6 +212,155 @@ pub struct Question {
     /// stays; this is only how the lines are drawn.
     #[serde(default)]
     pub formatted: bool,
+    /// A printed row the writer explicitly accepted as this question's
+    /// premise, bound to its source page, region and text layer. Valid
+    /// only while every part of that binding still holds (see
+    /// `valid_premise`); a stale premise is never used.
+    #[serde(default)]
+    pub premise: Option<Premise>,
+}
+
+/// One verified printed row on a page: exact text-layer text and its
+/// region within the page, in page units from the page's top-left.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpanText {
+    pub text: String,
+    pub region: Rect,
+}
+
+/// A page's verified printed rows and a fingerprint of the whole text
+/// layer as extracted. Only rows the extractor could prove are stored;
+/// everything else on the page simply offers no premise.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PageText {
+    pub spans: Vec<SpanText>,
+    pub fingerprint: u64,
+}
+
+/// A printed premise the writer accepted: the exact row, where it was
+/// read from, and fingerprints of the page picture and text layer it
+/// was read from. Any change to page, picture, layer, region or frame
+/// containment invalidates it (see `valid_premise`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Premise {
+    pub page: usize,
+    pub back: Id,
+    pub layer: u64,
+    /// Absolute note coordinates of the printed row.
+    pub region: Rect,
+    pub text: String,
+    pub fingerprint: u64,
+}
+
+/// Why a printed row was refused as a premise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PremiseError {
+    /// Not a live, unscripted question.
+    NotQuestion,
+    /// The page has no proven text layer.
+    NoLayer,
+    /// No such row on the page.
+    NoSpan,
+    /// The row lies (partly) outside the question's frame.
+    OutsideFrame,
+    /// The row is labelled as an answer, solution or key.
+    LabelledAnswer,
+    /// The row sits in or below a worked-example block.
+    WorkedExample,
+    /// The row is longer than a line the checker can take.
+    TooLong,
+}
+
+pub(crate) fn premise_hash(page: usize, back: Id, layer: u64, region: Rect, text: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut put = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    put(page as u64);
+    put(back);
+    put(layer);
+    put((region.x * 64.0).round() as i64 as u64);
+    put((region.y * 64.0).round() as i64 as u64);
+    put((region.w * 64.0).round() as i64 as u64);
+    put((region.h * 64.0).round() as i64 as u64);
+    for b in text.bytes() {
+        put(b as u64);
+    }
+    h
+}
+
+/// How a printed row presents itself, in its first words. Only the
+/// refusal labels matter: an answer, solution, key or example row is
+/// never a prompt, whatever the writer tapped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RowLabel {
+    Answer,
+    Example,
+    Other,
+}
+
+fn row_label(text: &str) -> RowLabel {
+    let mut words = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase());
+    // Skip a leading question number such as "1" or "2a".
+    let first = match words.next() {
+        Some(w)
+            if w.chars().all(|c| c.is_ascii_digit())
+                || (w.len() == 2
+                    && w.as_bytes()[0].is_ascii_digit()
+                    && w.as_bytes()[1].is_ascii_alphabetic()) =>
+        {
+            match words.next() {
+                Some(w) => w,
+                None => return RowLabel::Other,
+            }
+        }
+        Some(w) => w,
+        None => return RowLabel::Other,
+    };
+    match first.as_str() {
+        "answer" | "answers" | "solution" | "solutions" | "key" => RowLabel::Answer,
+        "example" | "examples" => RowLabel::Example,
+        "worked" => match words.next() {
+            Some(w) if w == "example" || w == "examples" => RowLabel::Example,
+            _ => RowLabel::Other,
+        },
+        _ => RowLabel::Other,
+    }
+}
+
+/// A text layer's fingerprint after its rows were remapped (room layout
+/// bands, an opened gap): derived from the previous layer's fingerprint
+/// and the rows that remain, so any remapping changes the binding.
+pub(crate) fn remapped_layer_fingerprint(old: u64, spans: &[SpanText]) -> u64 {
+    let mut h = old ^ 0x9e37_79b9_7f4a_7c15;
+    let mut put = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    put(spans.len() as u64);
+    for s in spans {
+        put((s.region.x * 64.0).round() as i64 as u64);
+        put((s.region.y * 64.0).round() as i64 as u64);
+        put((s.region.w * 64.0).round() as i64 as u64);
+        put((s.region.h * 64.0).round() as i64 as u64);
+        for b in s.text.bytes() {
+            put(b as u64);
+        }
+        put(0xff);
+    }
+    h
+}
+
+fn contains_rect(outer: Rect, inner: Rect) -> bool {
+    let eps = 0.05;
+    inner.x >= outer.x - eps
+        && inner.y >= outer.y - eps
+        && inner.right() <= outer.right() + eps
+        && inner.bottom() <= outer.bottom() + eps
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -242,6 +388,10 @@ pub struct Line {
 pub struct Page {
     pub back: Option<Id>,
     pub starred: bool,
+    /// The page picture's proven text layer, when it was imported from a
+    /// born-digital PDF. None for pictures, scans and demo pages.
+    #[serde(default)]
+    pub text: Option<PageText>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -681,6 +831,36 @@ impl Note {
         }
         let inserted = (slots.max(0) as usize).max(if force_page { 1 } else { 0 });
         let later = STRIDE * inserted as f32;
+        // The text layer follows the picture split the caller performs
+        // at the same cut: rows above the cut stay, rows below it move
+        // down by `extra` with their print, rows the split sends to the
+        // next canvas go to that page's top, and a row torn by either
+        // line is dropped rather than left pointing at other print. (A
+        // premise bound before the split still dies with the picture's
+        // new number; this keeps any later acceptance honest.)
+        let mut overflow_layer: Option<PageText> = None;
+        if let Some(layer) = self.pages[page].text.take() {
+            let cut_y = cut - pr.y;
+            let boundary = PAGE_H - extra;
+            let mut here: Vec<SpanText> = Vec::new();
+            let mut next: Vec<SpanText> = Vec::new();
+            for span in layer.spans {
+                let (top, bottom) = (span.region.y, span.region.bottom());
+                if bottom <= cut_y {
+                    here.push(span);
+                } else if top >= cut_y && bottom <= boundary {
+                    here.push(SpanText { region: rect(span.region.x, top + extra, span.region.w, span.region.h), ..span });
+                } else if top >= boundary {
+                    next.push(SpanText { region: rect(span.region.x, top - boundary, span.region.w, span.region.h), ..span });
+                }
+            }
+            let fp = remapped_layer_fingerprint(layer.fingerprint, &here);
+            self.pages[page].text = Some(PageText { spans: here, fingerprint: fp });
+            if !next.is_empty() {
+                let fp = remapped_layer_fingerprint(layer.fingerprint, &next);
+                overflow_layer = Some(PageText { spans: next, fingerprint: fp });
+            }
+        }
         for (i, q) in self.questions.iter_mut().enumerate() {
             if q.alive && page_at(q.frame.y) > page {
                 frame_dy[i] = later;
@@ -688,6 +868,9 @@ impl Note {
         }
         for _ in 0..inserted {
             self.pages.insert(page + 1, Page::default());
+        }
+        if let (Some(layer), Some(next_page)) = (overflow_layer, self.pages.get_mut(page + 1)) {
+            next_page.text = Some(layer);
         }
         if let Some(q) = grow {
             self.questions[q].frame.h += extra;
@@ -765,7 +948,7 @@ impl Note {
         if self.alive().any(|q| self.questions[q].frame.overlaps(&r)) {
             return None;
         }
-        self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false });
+        self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None });
         let q = self.questions.len() - 1;
         self.adopt();
         self.cover();
@@ -783,7 +966,7 @@ impl Note {
             if self.alive().any(|q| self.questions[q].frame.overlaps(&r)) {
                 continue;
             }
-            self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false });
+            self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None });
             made += 1;
         }
         if made > 0 {
@@ -869,6 +1052,183 @@ impl Note {
         }
         question.formatted = on;
         self.record(Undo::Formatted(q));
+        true
+    }
+
+    /// The question's accepted printed premise, but only while its whole
+    /// binding still holds: same page, same page picture, same text
+    /// layer fingerprint, the exact row still present at the exact
+    /// region, and that region still inside the question's frame. Any
+    /// change - the page replaced, the PDF re-imported, the frame moved
+    /// off the row - makes it invalid, and an invalid premise is never
+    /// used, so the following ink simply stays grey.
+    pub fn valid_premise(&self, q: usize) -> Option<&Premise> {
+        let question = self.questions.get(q)?;
+        if !question.alive || question.script.is_some() {
+            return None;
+        }
+        let premise = question.premise.as_ref()?;
+        if page_at(question.frame.y) != premise.page {
+            return None;
+        }
+        let page = self.pages.get(premise.page)?;
+        if page.back != Some(premise.back) {
+            return None;
+        }
+        let layer = page.text.as_ref()?;
+        if layer.fingerprint != premise.layer {
+            return None;
+        }
+        let pr = page_rect(premise.page);
+        let local = rect(
+            premise.region.x - pr.x,
+            premise.region.y - pr.y,
+            premise.region.w,
+            premise.region.h,
+        );
+        if !layer
+            .spans
+            .iter()
+            .any(|s| s.region == local && s.text == premise.text)
+        {
+            return None;
+        }
+        if premise.fingerprint
+            != premise_hash(
+                premise.page,
+                premise.back,
+                premise.layer,
+                premise.region,
+                &premise.text,
+            )
+        {
+            return None;
+        }
+        if !contains_rect(question.frame, premise.region) {
+            return None;
+        }
+        Some(premise)
+    }
+
+    /// The exact text of the question's valid premise, if any.
+    pub fn premise_text(&self, q: usize) -> Option<&str> {
+        self.valid_premise(q).map(|p| p.text.as_str())
+    }
+
+    /// Fingerprint of the valid premise for read stamps and signatures;
+    /// 0 when there is none. Changes whenever the premise text or its
+    /// binding changes, so verdicts made under an old premise are dropped.
+    pub fn premise_fingerprint(&self, q: usize) -> u64 {
+        self.valid_premise(q).map(|p| p.fingerprint).unwrap_or(0)
+    }
+
+    /// Accepts one printed row of the question's page as its premise.
+    /// The row's text is exact text-layer text; its role as the prompt is
+    /// verified by this explicit act, and refused when the row is
+    /// labelled as an answer, solution or key, when it sits in or below
+    /// a worked-example block inside the frame, or when it lies outside
+    /// the frame. Without this act nothing printed is ever a premise.
+    pub fn set_premise(&mut self, q: usize, span: usize) -> Result<(), PremiseError> {
+        let Some(question) = self.questions.get(q) else {
+            return Err(PremiseError::NotQuestion);
+        };
+        if !question.alive || question.script.is_some() {
+            return Err(PremiseError::NotQuestion);
+        }
+        let frame = question.frame;
+        let page_no = page_at(frame.y);
+        let (Some(page), Some(layer)) = (
+            self.pages.get(page_no),
+            self.pages.get(page_no).and_then(|p| p.text.as_ref()),
+        ) else {
+            return Err(PremiseError::NoLayer);
+        };
+        let Some(row) = layer.spans.get(span) else {
+            return Err(PremiseError::NoSpan);
+        };
+        let pr = page_rect(page_no);
+        let region = rect(
+            pr.x + row.region.x,
+            pr.y + row.region.y,
+            row.region.w,
+            row.region.h,
+        );
+        if !contains_rect(frame, region) {
+            return Err(PremiseError::OutsideFrame);
+        }
+        match row_label(&row.text) {
+            RowLabel::Answer => return Err(PremiseError::LabelledAnswer),
+            RowLabel::Example => return Err(PremiseError::WorkedExample),
+            RowLabel::Other => {}
+        }
+        // A worked-example (or answer) block above the row inside the
+        // same frame refuses everything below it: rows there are the
+        // example's working, not this question's prompt.
+        let mut nearest: Option<(f32, RowLabel)> = None;
+        for other in &layer.spans {
+            if other.region.y >= row.region.y {
+                continue;
+            }
+            let abs = rect(
+                pr.x + other.region.x,
+                pr.y + other.region.y,
+                other.region.w,
+                other.region.h,
+            );
+            if !contains_rect(frame, abs) {
+                continue;
+            }
+            let label = row_label(&other.text);
+            if label != RowLabel::Other && nearest.is_none_or(|(y, _)| other.region.y > y) {
+                nearest = Some((other.region.y, label));
+            }
+        }
+        match nearest {
+            Some((_, RowLabel::Example)) => return Err(PremiseError::WorkedExample),
+            Some((_, RowLabel::Answer)) => return Err(PremiseError::LabelledAnswer),
+            _ => {}
+        }
+        if row.text.trim().is_empty() {
+            return Err(PremiseError::NoSpan);
+        }
+        if row.text.len() > crate::math::MAX_LINE_BYTES {
+            return Err(PremiseError::TooLong);
+        }
+        let (Some(back), fingerprint_layer) = (page.back, layer.fingerprint) else {
+            return Err(PremiseError::NoLayer);
+        };
+        let text = row.text.clone();
+        let fingerprint = premise_hash(page_no, back, fingerprint_layer, region, &text);
+        let before = Content {
+            pages: self.pages.clone(),
+            items: self.items.clone(),
+            questions: self.questions.clone(),
+        };
+        if let Some(question) = self.questions.get_mut(q) {
+            question.premise = Some(Premise { page: page_no, back, layer: fingerprint_layer, region, text, fingerprint });
+        }
+        self.record(Undo::All(Box::new(before)));
+        Ok(())
+    }
+
+    /// Drops the question's premise, valid or stale. Undoable.
+    pub fn remove_premise(&mut self, q: usize) -> bool {
+        if self
+            .questions
+            .get(q)
+            .is_none_or(|question| question.premise.is_none())
+        {
+            return false;
+        }
+        let before = Content {
+            pages: self.pages.clone(),
+            items: self.items.clone(),
+            questions: self.questions.clone(),
+        };
+        if let Some(question) = self.questions.get_mut(q) {
+            question.premise = None;
+        }
+        self.record(Undo::All(Box::new(before)));
         true
     }
 
@@ -982,6 +1342,19 @@ impl Note {
             for (k, q) in old.questions.iter().enumerate().filter(|(_, q)| q.alive && page_at(q.frame.y) == from) {
                 let mut q = q.clone();
                 q.frame.y += dy;
+                // A premise follows its page and print: it stays bound
+                // only to the page it was read from, shifted with the
+                // frame. A premise bound elsewhere is dropped.
+                if let Some(p) = q.premise.as_mut() {
+                    if p.page == from {
+                        p.page = to;
+                        p.region.y += dy;
+                        p.fingerprint =
+                            premise_hash(p.page, p.back, p.layer, p.region, &p.text.clone());
+                    } else {
+                        q.premise = None;
+                    }
+                }
                 moved[k] = Some(self.questions.len());
                 self.questions.push(q);
             }
