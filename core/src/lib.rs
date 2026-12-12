@@ -24,6 +24,8 @@ mod library;
 pub mod line_input;
 pub mod live;
 pub mod lines;
+pub mod progress;
+mod progress_view;
 mod lock;
 pub mod math;
 mod mathtext;

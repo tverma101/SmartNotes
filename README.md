@@ -27,6 +27,7 @@ A fast handwritten notes app for Android tablets.
 | Share | Save, share or print a note as a PDF (a worksheet goes out clean, without its boxes), or save a page as a picture |
 | Lock | Keep notes behind a PIN. Forgot it? Your tablet's own lock resets it |
 | Back up | All your notes in one file, and back again without doubling up |
+| Progress | Checked lines are counted by topic on this tablet only, weakest first. Tapping a topic does not start anything yet |
 | Settings | Light, dark or match the tablet, what the pen's button does, steadier lines, paper for new notes, and more |
 
 Notes save on the device. Handwriting recognition and checking run offline. With an

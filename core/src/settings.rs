@@ -81,6 +81,10 @@ pub struct Prefs {
     pub sums: bool,
     /// A new worksheet gets its questions boxed.
     pub find: bool,
+    /// Keep a private history of checked lines, on this tablet only.
+    /// On unless turned off; an old shelf without the field means on.
+    #[serde(default = "progress_default")]
+    pub progress: bool,
     /// Each boxed question gets working room under its print.
     pub room: bool,
     /// Loose handwriting is grouped and checked without a box.
@@ -90,6 +94,10 @@ pub struct Prefs {
     pub pens: Vec<Saved>,
     /// Colours mixed lately.
     pub inks: Vec<Rgba>,
+}
+
+fn progress_default() -> bool {
+    true
 }
 
 impl Default for Prefs {
@@ -117,6 +125,7 @@ impl Default for Prefs {
             party: true,
             sums: true,
             find: true,
+            progress: true,
             room: true,
             auto_check: true,
             live_sums: false,
@@ -155,6 +164,7 @@ pub enum Set {
     Finger,
     /// Sort the other way round.
     Flipped,
+    Progress,
     Sort(store::Sort),
 }
 
@@ -244,6 +254,7 @@ impl App {
             Set::Find => p.find,
             Set::Room => p.room,
             Set::AutoCheck => p.auto_check,
+            Set::Progress => p.progress,
             Set::Finger => self.shelf.kit.finger,
             Set::Flipped => self.shelf.flipped,
             _ => false,
@@ -277,6 +288,7 @@ impl App {
             Set::Find => p.find ^= true,
             Set::Room => p.room ^= true,
             Set::AutoCheck => p.auto_check ^= true,
+            Set::Progress => p.progress ^= true,
             Set::Finger => self.shelf.kit.finger ^= true,
             Set::Flipped => self.shelf.flipped ^= true,
             Set::Sort(s) => self.shelf.sort = s,

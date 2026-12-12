@@ -460,6 +460,12 @@ pub fn restore(dir: &Path, from: &Path, shelf: &mut Shelf, have: &[Note]) -> io:
         n.unsaved = true;
         made.push(n);
     }
+    // The progress history travels with a backup, merged rather than
+    // copied over: restoring must not lose lines counted since the
+    // backup was made, nor count the same line twice.
+    if from.join(crate::progress::FILE).exists() {
+        let _ = crate::progress::merge(dir, from);
+    }
     Ok(made)
 }
 

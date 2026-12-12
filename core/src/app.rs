@@ -179,6 +179,7 @@ pub enum Sure {
     ResetSettings,
     DropPin,
     DeleteReader,
+    ClearProgress,
 }
 
 /// Where the opt-in handwriting reader download has got to. The bundle
@@ -559,6 +560,9 @@ pub enum Hit {
     // Anywhere
     Menu(Menu),
     Sure(Sure),
+    Progress,
+    PracticeTopic(crate::concepts::Concept),
+    ClearProgress,
     Save,
     Dismiss,
     /// Covers the page, does nothing.
@@ -587,6 +591,7 @@ impl Area {
 pub enum Screen {
     Library,
     Settings,
+    Progress,
     Note(usize),
 }
 
@@ -900,9 +905,15 @@ pub struct App {
     /// Which page of the settings, and how far down it.
     pub topic: Topic,
     pub(crate) topic_y: f32,
+    pub progress: crate::progress::History,
+    pub(crate) progress_dirty: bool,
+    pub(crate) progress_attempts: std::collections::HashSet<u64>,
+    pub(crate) progress_help: std::collections::HashSet<u64>,
+    pub(crate) progress_y: f32,
+    pub(crate) progress_tall: f32,
     pub(crate) topic_tall: f32,
     /// The note settings were opened from.
-    came: Option<usize>,
+    pub(crate) came: Option<usize>,
     /// The last switch flipped, on its way over.
     pub(crate) flip: Option<(Set, Ease)>,
     pub(crate) side_y: f32,
@@ -1025,7 +1036,7 @@ pub struct App {
     pub(crate) last_pen: f64,
     player: Option<Player>,
     store: Option<PathBuf>,
-    save_at: Option<f64>,
+    pub(crate) save_at: Option<f64>,
     shelf_unsaved: bool,
     pub(crate) dirty: bool,
     pub(crate) ink_stale: bool,
@@ -1292,6 +1303,12 @@ impl App {
             can: Can::default(),
             topic: Topic::Ai,
             topic_y: 0.0,
+            progress: crate::progress::History::default(),
+            progress_dirty: false,
+            progress_attempts: Default::default(),
+            progress_help: Default::default(),
+            progress_y: 0.0,
+            progress_tall: 0.0,
             topic_tall: 0.0,
             came: None,
             flip: None,
@@ -1422,6 +1439,7 @@ impl App {
                 return app;
             }
         }
+        app.progress = crate::progress::load(dir);
         app.store = Some(dir.into());
         app.scene.assets = Some(dir.into());
         app.sweep();
@@ -1500,12 +1518,12 @@ impl App {
         self.save();
     }
 
-    fn fade_in(&mut self) {
+    pub(crate) fn fade_in(&mut self) {
         self.enter = Ease::at(0.0);
         self.enter.go(1.0, self.now, 0.22);
     }
 
-    fn leave(&mut self) {
+    pub(crate) fn leave(&mut self) {
         if let Screen::Note(i) = self.screen {
             self.notes[i].line_states.clear();
             self.notes[i].line_texts.clear();
@@ -1568,6 +1586,10 @@ impl App {
         if self.shelf_unsaved {
             self.shelf_unsaved = store::save_shelf(&dir, &self.shelf).is_err();
             failed |= self.shelf_unsaved;
+        }
+        if self.progress_dirty {
+            self.progress_dirty = crate::progress::save(&dir, &mut self.progress).is_err();
+            failed |= self.progress_dirty;
         }
         if failed {
             self.say("Couldn't save. Is the tablet full?");
@@ -1847,6 +1869,7 @@ impl App {
             let outcome = self.read_cache.read_question_with_text(note, q, reader);
             let crate::reader::Outcome { states, texts, answers } = outcome;
             if self.apply_read_full(&job, states, texts.clone(), answers.clone()) {
+                self.record_handwritten(i, q, &texts);
                 self.notes[i].line_texts.insert(q, texts);
                 self.notes[i].line_answers.insert(q, answers);
                 read = true;
@@ -1884,6 +1907,7 @@ impl App {
                 return false;
             }
             let stamp = spec.stamp;
+            self.record_loose(i, &states, &texts);
             let note = &mut self.notes[i];
             note.auto_states.insert(key, states);
             note.auto_stamps.insert(key, stamp);
@@ -2419,6 +2443,7 @@ impl App {
             // question's were stored by the apply itself.
             if job.auto.is_none() {
                 if let Screen::Note(i) = self.screen {
+                    self.record_handwritten(i, job.question, &texts);
                     self.notes[i].line_texts.insert(job.question, texts);
                     self.notes[i].line_answers.insert(job.question, answers);
                 }
@@ -2512,6 +2537,7 @@ impl App {
         match self.screen {
             Screen::Library => self.draw_library(),
             Screen::Settings => self.draw_settings(),
+            Screen::Progress => self.draw_progress(),
             Screen::Note(_) => self.draw_note(),
         }
         self.draw_menu();
@@ -2846,6 +2872,7 @@ impl App {
         }
         self.tap_library(h);
         self.tap_settings(h);
+        self.tap_progress(h);
         self.tap_note(h, menu);
     }
 
@@ -3695,6 +3722,15 @@ impl App {
             Field::Words(k, was) => {
                 let equation = std::mem::take(&mut self.aid.equation);
                 self.finish_words(k, was, text.is_empty() || equation && text == "y =");
+                if keep {
+                    if let Screen::Note(i) = self.screen {
+                        if let Some(text) = crate::progress::words_text(&self.notes[i], k).map(str::to_string) {
+                            if self.notes[i].items.get(k).is_some_and(|it| it.alive) {
+                                self.record_typed(i, k, &text);
+                            }
+                        }
+                    }
+                }
                 if equation && keep {
                     self.graph_it(k);
                 }
@@ -4022,9 +4058,14 @@ impl App {
     pub fn restored(&mut self) {
         let Some(dir) = self.store.clone() else { return };
         let from = dir.join("restore");
+        // The history is merged on disk, so what is only in memory goes first.
+        self.save();
         match store::restore(&dir, &from, &mut self.shelf, &self.notes) {
             Ok(v) => {
                 let n = v.len();
+                // Anything the save above could not write is still in memory.
+                let held = std::mem::replace(&mut self.progress, crate::progress::load(&dir));
+                self.progress_dirty = self.progress.absorb(held) > 0;
                 self.notes.extend(v);
                 self.shelf_changed();
                 self.save();
@@ -4229,6 +4270,7 @@ impl App {
         let w = (frame.right() - x - 24.0).max(180.0);
         self.hint = None;
         self.word_hint = None;
+        self.note_help_handwritten(i, q, l);
         self.live_tip = Some(LiveTip { q, auto: None, line: l, bottom: line.bottom, x, w, message, answer, explain: None });
         self.hint_open = Ease::at(0.0);
         self.hint_open.go(1.0, self.now, 0.32);
@@ -4252,6 +4294,7 @@ impl App {
         let w = (PAGE_W - x - 24.0).clamp(180.0, 620.0);
         self.hint = None;
         self.word_hint = None;
+        self.note_help_loose(i, key, l);
         self.live_tip = Some(LiveTip { q: 0, auto: Some(key), line: l, bottom: line.bottom, x, w, message, answer, explain: None });
         self.hint_open = Ease::at(0.0);
         self.hint_open.go(1.0, self.now, 0.32);
@@ -6039,6 +6082,7 @@ impl App {
             let Some(card) = self.word_hint_content(text, para) else { return };
             card
         };
+        self.note_help_typed(i, k, para);
         self.hint = None;
         self.live_tip = None;
         self.word_hint = Some(WordHint {
@@ -6395,6 +6439,8 @@ impl App {
         self.dirty = true;
         if self.screen == Screen::Settings {
             self.topic_y = (self.topic_y - dy).clamp(0.0, (self.topic_tall - self.h).max(0.0));
+        } else if self.screen == Screen::Progress {
+            self.progress_y = (self.progress_y - dy).clamp(0.0, (self.progress_tall - self.h).max(0.0));
         } else if self.screen == Screen::Library && self.touches.down.first().is_some_and(|t| t.2 < self.side_w) {
             self.side_y = (self.side_y - dy).clamp(0.0, self.side_tall.max(0.0));
         } else if self.screen == Screen::Library {
