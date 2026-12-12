@@ -16,7 +16,7 @@ use crate::math::{
     MethodCheck,
     is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
     is_sequence_claim, limit_claim, series_claim, DiscreteScope, SequenceScope, SequenceVerdict,
-    StatsScope, TriangleScope,
+    SignChartScope, StatsScope, TriangleScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
@@ -265,6 +265,9 @@ fn check_inner_with_deps(
     // Triangle numbers scope every triangle claim in this box or
     // question, exactly as in a typed box.
     let triangle_scope = TriangleScope::new(lines);
+    // Sign charts and rational-function claims read this box's stated
+    // inequality and given function, exactly as in a typed box.
+    let sign_scope = SignChartScope::new(lines);
     // Finite-set definitions scope every set claim in this box or question,
     // exactly as in a typed box, so both paths judge a claim the same way.
     let discrete_scope = DiscreteScope::new(lines);
@@ -640,6 +643,24 @@ fn check_inner_with_deps(
                     deps[i] = Some(stats_scope.claim_data_lines(line));
                     states.push(LineState::Wrong {
                         counterexample: Counterexample::stats(evidence),
+                    });
+                }
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
+        // A sign chart, its solution line, or a rational-function
+        // claim is judged against this box's stated inequality or
+        // given function. It neither supplies nor breaks context.
+        if sign_scope.claims_at(i, line) {
+            bounded = None;
+            bounded_root = None;
+            match sign_scope.check(line) {
+                Ok(MethodCheck::Right) => states.push(LineState::Proven),
+                Ok(MethodCheck::Wrong { evidence }) => {
+                    deps[i] = Some(Vec::new());
+                    states.push(LineState::Wrong {
+                        counterexample: Counterexample::integral(evidence),
                     });
                 }
                 Err(error) => states.push(LineState::Unsupported(error)),

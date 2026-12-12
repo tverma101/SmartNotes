@@ -10029,3 +10029,211 @@ fn triangle_randomised_cross_check() {
     }
 }
 
+
+fn sign_scope(lines: &[&str]) -> SignChartScope {
+    SignChartScope::new(lines)
+}
+
+#[test]
+fn sign_charts_are_exact() {
+    let chart = "signs: (-inf, -2) +, (-2, 3) -, (3, inf) +";
+    let box_lines = ["x^2 - x - 6 > 0", chart];
+    assert!(matches!(sign_scope(&box_lines).check(chart), Ok(MethodCheck::Right)));
+    // A flipped sign is red at an exact sample inside the interval.
+    let flipped = "signs: (-inf, -2) +, (-2, 3) +, (3, inf) +";
+    let flipped_lines = ["x^2 - x - 6 > 0", flipped];
+    match sign_scope(&flipped_lines).check(flipped) {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(
+                matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::SignSample { at, .. }) if at == Rational::new(1, 2).unwrap() || at == Rational::from_int(0) || at == Rational::ONE),
+                "{evidence:?}"
+            );
+        }
+        _ => panic!("expected a wrong sign verdict"),
+    }
+    // A missing interval is grey, never red.
+    let missing = "signs: (-inf, -2) +, (3, inf) +";
+    let missing_lines = ["x^2 - x - 6 > 0", missing];
+    assert!(sign_scope(&missing_lines).check(missing).is_err());
+    // An endpoint bracketed under a strict inequality is red.
+    let closed = "signs: (-inf, -2] +, (-2, 3) -, (3, inf) +";
+    let closed_lines = ["x^2 - x - 6 > 0", closed];
+    match sign_scope(&closed_lines).check(closed) {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::SignEndpoint { at, .. }) if at == Rational::from_int(-2)), "{evidence:?}");
+        }
+        _ => panic!("expected a wrong endpoint verdict"),
+    }
+    // Under >= the root must be included, and then the chart is right.
+    let ge_chart = "signs: (-inf, -2] +, (-2, 3) -, [3, inf) +";
+    let ge_lines = ["x^2 - x - 6 >= 0", ge_chart];
+    assert!(matches!(sign_scope(&ge_lines).check(ge_chart), Ok(MethodCheck::Right)));
+    let ge_open = "signs: (-inf, -2) +, (-2, 3) -, (3, inf) +";
+    let ge_open_lines = ["x^2 - x - 6 >= 0", ge_open];
+    assert!(matches!(
+        sign_scope(&ge_open_lines).check(ge_open),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // A pole can never be included.
+    let pole_chart = "signs: (-inf, 1) +, (1, 2] -, (2, inf) +";
+    let pole_lines = ["(x - 1)/(x - 2) > 0", pole_chart];
+    match sign_scope(&pole_lines).check(pole_chart) {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::SignEndpoint { at, .. }) if at == Rational::from_int(2)), "{evidence:?}");
+        }
+        _ => panic!("expected a pole inclusion verdict"),
+    }
+    // The solution line after a chart matches the exact solution set.
+    let with_solution = ["x^2 - x - 6 > 0", chart, "x < -2 or x > 3"];
+    assert!(matches!(
+        sign_scope(&with_solution).check("x < -2 or x > 3"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(
+        sign_scope(&with_solution).check("x < -2 or x > 2"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // Infinity glyphs read the same way.
+    let glyph = "signs: (-\u{221e}, -2) +, (-2, 3) -, (3, \u{221e}) +";
+    let glyph_lines = ["x^2 - x - 6 > 0", glyph];
+    assert!(matches!(sign_scope(&glyph_lines).check(glyph), Ok(MethodCheck::Right)));
+}
+
+#[test]
+fn rational_function_claims_are_exact() {
+    // (x^2 - 1)/(x - 1): hole at (1, 2), no pole, domain excludes 1.
+    let hole_box = ["given f(x) = (x^2 - 1)/(x - 1)"];
+    assert!(matches!(sign_scope(&hole_box).check("domain: x != 1"), Ok(MethodCheck::Right)));
+    assert!(matches!(sign_scope(&hole_box).check("domain: x != 2"), Ok(MethodCheck::Wrong { .. })));
+    assert!(matches!(sign_scope(&hole_box).check("hole: (1, 2)"), Ok(MethodCheck::Right)));
+    assert!(matches!(sign_scope(&hole_box).check("hole: (1, 3)"), Ok(MethodCheck::Wrong { .. })));
+    assert!(matches!(
+        sign_scope(&hole_box).check("vertical asymptote: x = 1"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // Reduced to x + 1, so there is no horizontal asymptote.
+    assert!(matches!(
+        sign_scope(&hole_box).check("horizontal asymptote: y = 1"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    let equal_deg = ["given f(x) = (x^2 + 1)/(x^2 - 1)"];
+    assert!(matches!(
+        sign_scope(&equal_deg).check("horizontal asymptote: y = 1"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(
+        sign_scope(&hole_box).check("horizontal asymptote: y = 2"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // 1/(x - 2): pole at 2, horizontal asymptote y = 0.
+    let pole_box = ["given f(x) = 1/(x - 2)"];
+    assert!(matches!(
+        sign_scope(&pole_box).check("vertical asymptote: x = 2"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(
+        sign_scope(&pole_box).check("vertical asymptotes: x = 2"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(
+        sign_scope(&pole_box).check("horizontal asymptote: y = 0"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(sign_scope(&pole_box).check("hole: (2, 0)"), Ok(MethodCheck::Wrong { .. })));
+    assert!(matches!(sign_scope(&pole_box).check("domain: x != 2"), Ok(MethodCheck::Right)));
+    // (2x + 3)/(x - 1): horizontal asymptote y = 2.
+    let ratio_box = ["given f(x) = (2x + 3)/(x - 1)"];
+    assert!(matches!(
+        sign_scope(&ratio_box).check("horizontal asymptote: y = 2"),
+        Ok(MethodCheck::Right)
+    ));
+    // Two distinct given functions make claims grey.
+    let two = ["given f(x) = 1/(x - 2)", "given g(x) = 1/(x - 3)"];
+    assert!(sign_scope(&two).check("domain: x != 2").is_err());
+}
+
+#[test]
+fn sign_chart_malformed_huge_and_deep_stay_grey() {
+    // Irrational boundaries cannot be charted exactly here.
+    let huge = ["x^2 - 999999999999999999999 > 0", "signs: (-inf, 0) +, (0, inf) -"];
+    assert!(sign_scope(&huge).check("signs: (-inf, 0) +, (0, inf) -").is_err());
+    // Deep nesting refuses to parse, so no inequality is stated.
+    let deep = format!("{} > 0", "(".repeat(300) + "x" + &")".repeat(300));
+    let deep_lines = [deep.as_str(), "signs: (-inf, 0) -, (0, inf) +"];
+    assert!(sign_scope(&deep_lines).check("signs: (-inf, 0) -, (0, inf) +").is_err());
+    // Malformed charts and claims are grey or not this lane's at all.
+    let plain = ["x^2 - x - 6 > 0"];
+    assert!(sign_scope(&plain).check("signs: nonsense").is_err());
+    assert!(!sign_scope(&plain).claims_line("domain: x != "));
+    assert!(!sign_scope(&plain).claims_line("x > 3"));
+    // A chart with no stated inequality stays grey.
+    assert!(sign_scope(&["signs: (-inf, 0) +, (0, inf) -"]).check("signs: (-inf, 0) +, (0, inf) -").is_err());
+    // A second, different inequality makes the chart ambiguous.
+    let ambiguous = ["x^2 - x - 6 > 0", "x - 1 > 0", "signs: (-inf, 1) -, (1, inf) +"];
+    assert!(sign_scope(&ambiguous).check("signs: (-inf, 1) -, (1, inf) +").is_err());
+}
+
+#[test]
+fn sign_chart_randomised_cross_check() {
+    // Seeded generator: (x - r1)(x - r2) with relation > 0, >= 0, < 0
+    // or <= 0. The true chart signs are known by construction:
+    // outside the roots the product is positive, inside negative.
+    let mut state: u64 = 0xabcd_4321_8765_2109;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as i64
+    };
+    for case in 0..2000u32 {
+        let r1_raw = next().rem_euclid(19) - 9;
+        let r2_raw = next().rem_euclid(19) - 9;
+        let (r1, r2) = if r1_raw < r2_raw { (r1_raw, r2_raw) } else { (r2_raw, r1_raw) };
+        if r1 == r2 {
+            continue;
+        }
+        let rel = ["<", "<=", ">", ">="][(case % 4) as usize];
+        let open = if rel == "<" || rel == ">" { ")" } else { "]" };
+        let close = if rel == "<" || rel == ">" { "(" } else { "[" };
+        let factor = |r: i64| {
+            if r < 0 {
+                format!("(x + {})", -r)
+            } else {
+                format!("(x - {r})")
+            }
+        };
+        let expression = format!("{}{}", factor(r1), factor(r2));
+        let inequality = format!("{expression} {rel} 0");
+        // The chart describes the expression: positive outside the
+        // roots, negative between them, whatever the relation is.
+        let (s1, s2, s3) = ("+", "-", "+");
+        let left_close = if rel == "<" || rel == ">" { ")" } else { "]" };
+        let right_open = if rel == "<" || rel == ">" { "(" } else { "[" };
+        let chart = format!(
+            "signs: (-inf, {r1}{left_close} {s1}, {right_open}{r1}, {r2}{left_close} {s2}, {right_open}{r2}, inf) {s3}"
+        );
+        let lines = [inequality.as_str(), chart.as_str()];
+        assert!(
+            matches!(sign_scope(&lines).check(&chart), Ok(MethodCheck::Right)),
+            "case {case}: {inequality} then {chart}"
+        );
+        // Flipping the middle sign is always red.
+        let flipped = format!(
+            "signs: (-inf, {r1}{left_close} {s1}, {right_open}{r1}, {r2}{left_close} {}, {right_open}{r2}, inf) {s3}",
+            if s2 == "+" { "-" } else { "+" }
+        );
+        assert!(
+            matches!(sign_scope(&lines).check(&flipped), Ok(MethodCheck::Wrong { .. })),
+            "case {case}: {inequality} then {flipped}"
+        );
+        // Dropping the middle interval is always grey.
+        let missing = format!(
+            "signs: (-inf, {r1}{left_close} {s1}, {right_open}{r2}, inf) {s3}"
+        );
+        assert!(
+            sign_scope(&lines).check(&missing).is_err(),
+            "case {case}: {inequality} then {missing}"
+        );
+    }
+}
+

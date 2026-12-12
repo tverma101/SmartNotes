@@ -14,7 +14,7 @@ use crate::math::{
     is_trig_claim, is_unit_claim,
     Counterexample, DiscreteCheck, DiscreteScope, GivenScope, ProbabilityCheck,
     MethodCheck, ProbabilityScope, Rational, SequenceScope, SequenceVerdict, SeriesResult,
-    StatsScope, Step, TriangleScope,
+    SignChartScope, StatsScope, Step, TriangleScope,
     StepError, MAX_LINE_BYTES,
 };
 use std::cell::RefCell;
@@ -219,6 +219,7 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     let sequences = SequenceScope::new(&paras);
     let stats = StatsScope::new(&paras);
     let triangles = TriangleScope::new(&paras);
+    let signs = SignChartScope::new(&paras);
     let transparent = |at: usize| -> bool {
         (discrete.is_definition(at) && discrete.definition_error(at).is_none())
             || (!discrete.is_definition(at) && is_discrete_claim(paras[at].trim()))
@@ -234,6 +235,7 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
             || stats.is_declaration(at)
             || triangles.is_given_line(at)
             || triangles.claims_line(paras[at].trim())
+            || signs.claims_line(paras[at].trim())
     };
     let start = (0..para)
         .rev()
@@ -275,6 +277,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     let sequences = SequenceScope::new(&paras);
     let stats = StatsScope::new(&paras);
     let triangles = TriangleScope::new(&paras);
+    let signs = SignChartScope::new(&paras);
     let mut out = vec![None; paras.len()];
     // A finite-set definition is context for its own box, not a graded
     // claim; a malformed or conflicting declaration is grey in place. A
@@ -402,6 +405,20 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
+        // A sign chart, its solution line, or a rational-function
+        // claim is judged against this box's stated inequality or
+        // given function before any other lane sees the line.
+        if !over_budget(line) && signs.claims_at(at, line) {
+            out[at] = Some(match signs.check(line) {
+                Ok(MethodCheck::Right) => LineState::Proven,
+                Ok(MethodCheck::Wrong { evidence }) => LineState::Wrong {
+                    counterexample: Counterexample::integral(evidence),
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            at += 1;
+            continue;
+        }
         if is_given_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) && !is_polar_relation_line(line) {
             out[at] = Some(if over_budget(line) {
                 LineState::Unsupported(StepError::Overflow)
@@ -468,6 +485,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                         || givens.is_definition(i)
                         || triangles.is_given_line(i)
                         || triangles.claims_line(paras[i].trim())
+                        || signs.claims_line(paras[i].trim())
                         || discrete.is_definition(i)
                         || probs.is_model(i)
                         || sequences.is_list(i)
