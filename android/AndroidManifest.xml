@@ -1,3 +1,5 @@
+<!-- versionCode/versionName below are placeholders: build.sh stamps the
+     real values from android/version.txt into the manifest copy it links. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.tverma101.smartnotes" android:versionCode="2" android:versionName="0.2.0">
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -12,10 +14,17 @@
     </queries>
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x400003" android:required="true" />
     <!-- No automatic backup: notes travel only in the backup the writer asks for, and the encrypted explainer key never travels at all. -->
+    <!-- Predictive back (required behaviour for targetSdk 36 on Android 16):
+         Main registers an OnBackInvokedCallback instead of relying on
+         onBackPressed, which the system no longer calls there. -->
     <application android:label="SmartNotes" android:icon="@mipmap/icon" android:extractNativeLibs="false"
         android:allowBackup="false" android:networkSecurityConfig="@xml/network_security"
+        android:enableOnBackInvokedCallback="true"
         android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
-        <activity android:name=".Main" android:exported="true" android:launchMode="singleTask" android:windowSoftInputMode="adjustNothing"
+        <!-- No screenOrientation / resizeableActivity=false / aspect-ratio
+             limits on purpose: the page adapts to any window, and on screens
+             >=600dp Android 16 ignores such restrictions anyway. -->
+        <activity android:name=".Main" android:exported="true" android:launchMode="singleTask" android:windowSoftInputMode="adjustNothing" android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

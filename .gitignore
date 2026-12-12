@@ -1,5 +1,6 @@
 /target
 /android/build
 *.apk
+*.aab
 *.keystore
 .DS_Store
