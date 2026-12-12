@@ -2352,7 +2352,7 @@ fn dragging_out_a_question_frames_the_ink_inside() {
 
 #[test]
 fn framing_existing_ink_checks_it_after_the_pause_and_after_redo() {
-    use smartnotes::reader::Read;
+
 
     let mut d = Desk::new();
     d.app.reader_available();
@@ -2374,7 +2374,7 @@ fn framing_existing_ink_checks_it_after_the_pause_and_after_redo() {
         let batch = d.app.take_reader_batch().expect("the new question is read");
         assert_eq!(batch.lines.len(), 2);
         assert!(batch.lines.iter().all(Option::is_some));
-        assert!(d.app.finish_reader_batch(batch.id, vec![Read::sure("2x=8"), Read::sure("x=4")]));
+        assert!(d.app.finish_reader_batch(batch.id, vec![strong_read("2x=8"), strong_read("x=4")]));
         assert_eq!(d.app.note().unwrap().lines(0)[1].state, State::Right);
         d.wait(2.0);
         assert_eq!(d.app.wake(), None);
@@ -2383,7 +2383,7 @@ fn framing_existing_ink_checks_it_after_the_pause_and_after_redo() {
 
 #[test]
 fn finding_questions_checks_the_ink_they_adopt() {
-    use smartnotes::reader::Read;
+
 
     let mut d = Desk::new();
     d.app.reader_available();
@@ -2410,7 +2410,7 @@ fn finding_questions_checks_the_ink_they_adopt() {
     while let Some(batch) = d.app.take_reader_batch() {
         batches += 1;
         assert!(!batch.lines.is_empty() && batch.lines.iter().all(Option::is_some), "adopted lines reach the reader");
-        let reads = vec![Read::sure("x=4"); batch.lines.len()];
+        let reads = vec![strong_read("x=4"); batch.lines.len()];
         assert!(d.app.finish_reader_batch(batch.id, reads));
     }
     assert!(batches >= 1, "adopted ink is checked, not primed as seen");
@@ -2424,7 +2424,7 @@ fn finding_questions_checks_the_ink_they_adopt() {
 
 #[test]
 fn boxing_around_a_checked_question_keeps_its_marks_on_its_ink() {
-    use smartnotes::reader::Read;
+
 
     let mut d = Desk::new();
     d.app.reader_available();
@@ -2440,7 +2440,7 @@ fn boxing_around_a_checked_question_keeps_its_marks_on_its_ink() {
     d.path(Kind::Pen, &[s3, s4]);
     d.wait(2.0);
     let batch = d.app.take_reader_batch().expect("the boxed question is read");
-    assert!(d.app.finish_reader_batch(batch.id, vec![Read::sure("2x=8"), Read::sure("x=4")]));
+    assert!(d.app.finish_reader_batch(batch.id, vec![strong_read("2x=8"), strong_read("x=4")]));
     let stroke_item = {
         let n = d.app.note().unwrap();
         assert_eq!(n.lines(0)[1].state, State::Right);
@@ -2462,7 +2462,7 @@ fn boxing_around_a_checked_question_keeps_its_marks_on_its_ink() {
 
 #[test]
 fn a_batch_out_over_a_boxing_reorder_still_lands_on_its_ink() {
-    use smartnotes::reader::Read;
+
 
     let mut d = Desk::new();
     d.app.reader_available();
@@ -2487,7 +2487,7 @@ fn a_batch_out_over_a_boxing_reorder_still_lands_on_its_ink() {
     // batch is still out. The reply belongs to the ink, not the number
     // the box had when the batch left.
     d.app.tap(Hit::FindQuestions);
-    assert!(d.app.finish_reader_batch(batch.id, vec![Read::sure("2x=8"), Read::sure("x=4")]), "the reply lands on its ink");
+    assert!(d.app.finish_reader_batch(batch.id, vec![strong_read("2x=8"), strong_read("x=4")]), "the reply lands on its ink");
     let n = d.app.note().unwrap();
     let moved = n.items[stroke_item].question.expect("the stroke stays boxed");
     assert_eq!(n.lines(moved)[1].state, State::Right);
@@ -4390,9 +4390,15 @@ fn checked_step_desk(reads: Vec<smartnotes::reader::Read>) -> Desk {
     d
 }
 
+/// A sure read declaring token strength enough for red. A plain
+/// `Read::sure` declares no probability, and unknown strength can
+/// never show red, so a desk that must show a wrong step declares it.
+fn strong_read(text: impl Into<String>) -> smartnotes::reader::Read {
+    smartnotes::reader::Read::sure(text).with_min_prob(0.99)
+}
+
 fn wrong_step_desk() -> Desk {
-    use smartnotes::reader::Read;
-    checked_step_desk(vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")])
+    checked_step_desk(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")])
 }
 
 /// Screen point on a live line's bottom edge, mid-line.
@@ -4564,7 +4570,7 @@ fn sideways_and_off_step_spreads_still_zoom() {
 #[test]
 fn spreading_on_grey_ink_still_zooms() {
     use smartnotes::reader::Read;
-    let mut d = checked_step_desk(vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::unsure()]);
+    let mut d = checked_step_desk(vec![strong_read("2x+6=14"), strong_read("2x=8"), Read::unsure()]);
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Uncertain));
     let z = d.app.scene.camera.zoom;
@@ -5607,12 +5613,12 @@ fn completion_works_through_a_real_camera_scan() {
 
 #[test]
 fn a_proven_question_is_not_completed_by_its_proof() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
 
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     let n = d.app.note().unwrap().clone();
-    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]);
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")]);
     assert!(d.app.read_due(&mut reader));
     let n = d.app.note().unwrap();
     assert!(matches!(n.line_states[&0][2], LineState::Proven));
@@ -6020,16 +6026,16 @@ fn a_reader_transcript_is_proven_but_never_marks_itself() {
         item.question = Some(0);
         n.items.push(item);
     }
-    let mut reader = Script(vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")].into_iter());
+    let mut reader = Script(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")].into_iter());
     assert!(matches!(read_question(&n, 0, &mut reader)[2], LineState::Wrong { .. }));
-    let mut reader = Script(vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")].into_iter());
+    let mut reader = Script(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")].into_iter());
     assert_eq!(read_question(&n, 0, &mut reader), [LineState::Premise, LineState::Proven, LineState::Proven]);
 }
 
 #[test]
 fn a_reader_cache_reuses_siblings_and_undo_states() {
     use smartnotes::model::{Body, Item, Note, Point, Question};
-    use smartnotes::reader::{Cache, Fixture, Read};
+    use smartnotes::reader::{Cache, Fixture};
     use smartnotes::theme::INK;
 
     let mut n = Note::blank(9, "cache", INK);
@@ -6047,8 +6053,8 @@ fn a_reader_cache_reuses_siblings_and_undo_states() {
         item.question = Some(q);
         n.items.push(item);
     }
-    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8")]);
-    assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8")]);
+    assert!(reader.set_line(&n, 1, 0, strong_read("3x=9")));
     let mut cache = Cache::new();
     assert_eq!(cache.read_question(&n, 0, &mut reader), [LineState::Premise, LineState::Proven]);
     assert_eq!(cache.read_question(&n, 1, &mut reader), [LineState::Premise]);
@@ -6059,7 +6065,7 @@ fn a_reader_cache_reuses_siblings_and_undo_states() {
         p.x += 20.0;
     }
     n.items[1].bounds.x += 20.0;
-    assert!(reader.set_line(&n, 0, 1, Read::sure("x=5")));
+    assert!(reader.set_line(&n, 0, 1, strong_read("x=5")));
     assert!(matches!(cache.read_question(&n, 0, &mut reader)[1], LineState::Wrong { .. }));
     assert_eq!(cache.read_question(&n, 1, &mut reader), [LineState::Premise]);
     assert_eq!(cache.stats().reads, reads + 1);
@@ -6122,6 +6128,21 @@ fn tap_live_line(d: &mut Desk, q: usize, l: usize) {
     );
 }
 
+/// A live note with four grouped lines checked by a synthetic reader,
+/// for derivations that run past a wrong line into a fourth.
+fn checked_four_line_desk(reads: &[smartnotes::reader::Read]) -> Desk {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    draw_line(&mut d, 380.0);
+    assert_eq!(d.app.note().unwrap().lines(0).len(), 4);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, reads);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.8);
+    d
+}
+
 #[test]
 fn a_high_fraction_is_one_line_and_the_line_below_stays_separate() {
     use smartnotes::model::{Item, Note, Point, Question};
@@ -6155,24 +6176,26 @@ fn a_high_fraction_is_one_line_and_the_line_below_stays_separate() {
 
 #[test]
 fn a_pen_pause_checks_a_wrong_live_step() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     draw_line(&mut d, 380.0);
     assert_eq!(d.app.note().unwrap().lines(0).len(), 4);
     assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread), "no reader, no marks");
     let n = d.app.note().unwrap().clone();
-    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5"), Read::sure("x=4")]);
+    // The last line carries the error (a recovered line would grey the
+    // wrong line above it as an isolated wrong).
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5"), strong_read("x=6")]);
     assert!(d.app.read_due(&mut reader));
     let n = d.app.note().unwrap().clone();
     let lines = n.lines(0);
     assert_eq!(lines[0].state, State::Unread);
     assert_eq!(lines[1].state, State::Right);
     assert_eq!(lines[2].state, State::Wrong);
-    assert_eq!(lines[3].state, State::Right, "a recovered line is not carried by the wrong one");
-    assert_eq!(d.app.live_mark(0, 3), Some(LiveMark::Check));
+    assert_eq!(lines[3].state, State::Wrong, "carried work keeps the wrong mark");
+    assert_eq!(d.app.live_mark(0, 3), Some(LiveMark::Link));
     assert!(matches!(n.line_states[&0][2], LineState::Wrong { .. }), "the exact witness stays with the line");
-    assert!(matches!(n.line_states[&0][3], LineState::Recovered));
+    assert!(matches!(n.line_states[&0][3], LineState::Carried { .. }));
     assert_eq!(n.state(0), State::Wrong);
     assert!(!n.solved(0), "a live transcript does not solve the question");
     assert!(!serde_json::to_string(&n).unwrap().contains("line_states"), "live verdicts are not saved");
@@ -6189,14 +6212,154 @@ fn a_pen_pause_checks_a_wrong_live_step() {
 }
 
 #[test]
-fn redoing_a_checked_stroke_checks_it_again() {
+fn a_weak_wrong_read_is_grey_and_its_tip_says_why() {
     use smartnotes::reader::Read;
+    // Sure enough to read and prove wrong, but below the bar red
+    // demands: the line stays grey, with the reason in its tip.
+    let mut d = checked_step_desk(vec![
+        strong_read("2x+6=14"),
+        strong_read("2x=8"),
+        Read::sure("x=5").with_min_prob(0.92),
+    ]);
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.line_states[&0][2], LineState::Unsupported(smartnotes::math::StepError::WeakReading));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Uncertain));
+    assert_eq!(n.lines(0)[2].state, State::Unread);
+    tap_live_line(&mut d, 0, 2);
+    let tip = d.app.shown_live_tip().expect("the grey tip opens");
+    assert!(tip.contains("not certain enough to mark it"), "{tip}");
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None, "settled idle");
+}
+
+#[test]
+fn a_strong_wrong_read_is_red_and_its_tip_shows_what_was_read() {
+    let mut d = wrong_step_desk();
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    spread_on_step(&mut d, 2);
+    let tip = d.app.shown_live_tip().expect("the red tip opens");
+    assert!(tip.contains("x = 4"), "the exact witness is shown: {tip}");
+    assert!(tip.contains("Read as x=5"), "the reading behind the red is shown: {tip}");
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None, "settled idle");
+}
+
+#[test]
+fn a_weak_previous_line_greys_a_strong_wrong_read() {
+    use smartnotes::reader::Read;
+    // The wrong line is read strongly, but it was judged against the
+    // proven line above it, whose read is weak.
+    let d = checked_step_desk(vec![
+        strong_read("2x+6=14"),
+        Read::sure("2x=8").with_min_prob(0.92),
+        strong_read("x=5"),
+    ]);
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.line_states[&0][1], LineState::Proven, "the weak line itself is still green");
+    assert_eq!(n.line_states[&0][2], LineState::Unsupported(smartnotes::math::StepError::WeakReading));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Uncertain));
+}
+
+#[test]
+fn green_lines_are_unaffected_by_read_strength() {
+    use smartnotes::reader::Read;
+    let d = checked_step_desk(vec![
+        Read::sure("2x+6=14").with_min_prob(0.91),
+        Read::sure("2x=8").with_min_prob(0.91),
+        Read::sure("x=4").with_min_prob(0.91),
+    ]);
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.line_states[&0][1], LineState::Proven);
+    assert_eq!(n.line_states[&0][2], LineState::Proven);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
+    assert_eq!(n.lines(0)[2].state, State::Right);
+}
+
+#[test]
+fn an_isolated_wrong_line_is_grey_and_the_recovery_stays_green() {
+    // The fourth line recovers from the last proven line before the
+    // wrong one, so the wrong may be a misread or already corrected.
+    let mut d = checked_four_line_desk(&[
+        strong_read("2x+6=14"),
+        strong_read("2x=8"),
+        strong_read("x=5"),
+        strong_read("x=4"),
+    ]);
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.line_states[&0][2], LineState::Unsupported(smartnotes::math::StepError::IsolatedWrong));
+    assert_eq!(n.line_states[&0][3], LineState::Recovered);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Uncertain));
+    assert_eq!(n.lines(0)[2].state, State::Unread);
+    assert_eq!(n.lines(0)[3].state, State::Right);
+    tap_live_line(&mut d, 0, 2);
+    let tip = d.app.shown_live_tip().expect("the grey tip opens");
+    assert!(tip.contains("already corrected"), "{tip}");
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None, "settled idle");
+}
+
+#[test]
+fn deleting_the_recovery_restores_red_only_after_rechecking() {
+    // Line 2 is an isolated wrong: line 3 recovers from the line before
+    // it, so line 2 stays grey while line 3 stands.
+    let mut d = checked_four_line_desk(&[
+        strong_read("2x+6=14"),
+        strong_read("2x=8"),
+        strong_read("x=5"),
+        strong_read("x=4"),
+    ]);
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.line_states[&0][2], LineState::Unsupported(smartnotes::math::StepError::IsolatedWrong));
+    assert_eq!(n.line_states[&0][3], LineState::Recovered);
+    // Delete the recovery line's ink. The edit clears every mark at once:
+    // the red is not restored from the stale verdict, only by rechecking
+    // the edited question.
+    let line = n.lines(0)[3];
+    let mid_x = (line.left + line.right) / 2.0;
+    let a = screen(&d, mid_x, line.top - 10.0);
+    let b = screen(&d, mid_x, line.bottom + 10.0);
+    d.drag(Kind::Eraser, a, b);
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.lines(0).len(), 3, "the recovery line is gone: {:?}", n.lines(0));
+    assert!(n.line_states.is_empty(), "marks wait for the recheck: {:?}", n.line_states);
+    assert!(n.lines(0).iter().all(|l| l.state == State::Unread), "no stale mark shows");
+    d.wait(0.5);
+    let batch = d.app.take_reader_batch().expect("the edited question is read again");
+    assert_eq!(batch.lines.len(), 3);
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")],
+    ));
+    let n = d.app.note().unwrap().clone();
+    assert!(matches!(n.line_states[&0][2], LineState::Wrong { .. }), "{:?}", n.line_states[&0]);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    assert_eq!(n.lines(0)[2].state, State::Wrong);
+}
+
+#[test]
+fn a_wrong_line_followed_by_carried_work_stays_red() {
+    let d = checked_four_line_desk(&[
+        strong_read("2x+6=14"),
+        strong_read("2x=8"),
+        strong_read("x=5"),
+        strong_read("x=6"),
+    ]);
+    let n = d.app.note().unwrap().clone();
+    assert!(matches!(n.line_states[&0][2], LineState::Wrong { .. }), "{:?}", n.line_states[&0]);
+    assert!(matches!(n.line_states[&0][3], LineState::Carried { .. }), "{:?}", n.line_states[&0]);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    assert_eq!(n.lines(0)[2].state, State::Wrong);
+}
+
+#[test]
+fn redoing_a_checked_stroke_checks_it_again() {
+
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     let batch = d.app.take_reader_batch().expect("the settled line is read");
     assert!(d.app.finish_reader_batch(
         batch.id,
-        vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")],
+        vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")],
     ));
     assert!(matches!(d.app.note().unwrap().line_states[&0][2], LineState::Wrong { .. }));
 
@@ -6212,7 +6375,7 @@ fn redoing_a_checked_stroke_checks_it_again() {
     assert_eq!(batch.lines.len(), 3);
     assert!(d.app.finish_reader_batch(
         batch.id,
-        vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")],
+        vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")],
     ));
     assert!(matches!(d.app.note().unwrap().line_states[&0][2], LineState::Wrong { .. }));
     d.wait(2.0);
@@ -6221,11 +6384,11 @@ fn redoing_a_checked_stroke_checks_it_again() {
 
 #[test]
 fn leaving_a_live_note_clears_its_marks() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     let n = d.app.note().unwrap().clone();
-    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")]);
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.note().unwrap().state(0), State::Wrong);
     let index = d.app.notes.len() - 1;
@@ -6241,7 +6404,7 @@ fn a_live_uncertain_step_breaks_the_chain_in_grey() {
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     let n = d.app.note().unwrap().clone();
-    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::unsure(), Read::sure("x=5")]);
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), Read::unsure(), strong_read("x=5")]);
     assert!(d.app.read_due(&mut reader));
     let n = d.app.note().unwrap().clone();
     assert!(n.line_states[&0].iter().all(|s| matches!(s, LineState::Premise | LineState::Unsupported(_))));
@@ -6250,11 +6413,11 @@ fn a_live_uncertain_step_breaks_the_chain_in_grey() {
 
 #[test]
 fn a_wrong_live_step_explains_its_exact_witness() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     let n = d.app.note().unwrap().clone();
-    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")]);
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
     assert!(d.app.read_due(&mut reader));
     let ink = d.ink();
     assert_eq!(d.app.live_mark(0, 0), None);
@@ -6282,9 +6445,9 @@ fn an_agreeing_alternative_keeps_a_correct_step_green() {
         &n,
         0,
         &[
-            Read::sure("2x+6=14"),
+            strong_read("2x+6=14"),
             Read::sure_with_alternatives("2x=8", vec!["6+2x=14".into()]),
-            Read::sure("x=4"),
+            strong_read("x=4"),
         ],
     );
     assert!(d.app.read_due(&mut reader));
@@ -6309,8 +6472,8 @@ fn a_misread_correct_step_with_the_true_alternative_stays_grey() {
         &n,
         0,
         &[
-            Read::sure("2x+6=14"),
-            Read::sure("2x=8"),
+            strong_read("2x+6=14"),
+            strong_read("2x=8"),
             Read::sure_with_alternatives("x=5", vec!["x=4".into()]),
         ],
     );
@@ -6339,9 +6502,9 @@ fn a_wrong_step_with_only_wrong_alternatives_stays_red() {
         &n,
         0,
         &[
-            Read::sure("2x+6=14"),
-            Read::sure("2x=8"),
-            Read::sure_with_alternatives("x=5", vec!["x=6".into()]),
+            strong_read("2x+6=14"),
+            strong_read("2x=8"),
+            Read::sure_with_alternatives("x=5", vec!["x=6".into()]).with_min_prob(0.99),
         ],
     );
     assert!(d.app.read_due(&mut reader));
@@ -6369,8 +6532,8 @@ fn an_alternative_premise_greys_the_steps_judged_against_it() {
         0,
         &[
             Read::sure_with_alternatives("2x+6=14", vec!["2x+6=15".into()]),
-            Read::sure("2x=8"),
-            Read::sure("x=4"),
+            strong_read("2x=8"),
+            strong_read("x=4"),
         ],
     );
     assert!(d.app.read_due(&mut reader));
@@ -6401,7 +6564,7 @@ fn a_second_stroke_begins_inside_a_fresh_line() {
 
 #[test]
 fn a_wrong_live_system_explains_its_exact_point() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     draw_line(&mut d, 380.0);
@@ -6410,10 +6573,10 @@ fn a_wrong_live_system_explains_its_exact_point() {
         &n,
         0,
         &[
-            Read::sure("x+y=3 and x-y=1"),
-            Read::sure("x=2 and y=1"),
-            Read::sure("x=2 and y=2"),
-            Read::sure("x+y=3"),
+            strong_read("x+y=3 and x-y=1"),
+            strong_read("x=2 and y=1"),
+            strong_read("x=2 and y=2"),
+            strong_read("x+y=3"),
         ],
     );
     assert!(d.app.read_due(&mut reader));
@@ -6427,14 +6590,14 @@ fn a_wrong_live_system_explains_its_exact_point() {
 
 #[test]
 fn a_wrong_live_identity_explains_the_differing_point() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     let n = d.app.note().unwrap().clone();
     let mut reader = Fixture::for_lines(
         &n,
         0,
-        &[Read::sure("(x+1)(x-1)"), Read::sure("x^2-1"), Read::sure("(x+1)^2")],
+        &[strong_read("(x+1)(x-1)"), strong_read("x^2-1"), strong_read("(x+1)^2")],
     );
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
@@ -6448,11 +6611,11 @@ fn a_wrong_live_identity_explains_the_differing_point() {
 
 #[test]
 fn a_constant_only_logic_witness_reads_without_an_assignment() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     let n = d.app.note().unwrap().clone();
-    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("⊤ ↔ ⊥")]);
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("⊤ ↔ ⊥")]);
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 0), Some(LiveMark::Cross));
     tap_live_line(&mut d, 0, 0);
@@ -6464,7 +6627,7 @@ fn a_constant_only_logic_witness_reads_without_an_assignment() {
 
 #[test]
 fn live_limit_claims_explain_their_exact_value_and_continuity() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     let n = d.app.note().unwrap().clone();
@@ -6472,9 +6635,9 @@ fn live_limit_claims_explain_their_exact_value_and_continuity() {
         &n,
         0,
         &[
-            Read::sure("lim_{x->1} (x^2-1)/(x-1) = 2"),
-            Read::sure("lim_{x->1} (x^2-1)/(x-1) = 3"),
-            Read::sure("lim_{x->0} sin(2x)/x = 2"),
+            strong_read("lim_{x->1} (x^2-1)/(x-1) = 2"),
+            strong_read("lim_{x->1} (x^2-1)/(x-1) = 3"),
+            strong_read("lim_{x->0} sin(2x)/x = 2"),
         ],
     );
     assert!(d.app.read_due(&mut reader));
@@ -6498,7 +6661,7 @@ fn live_limit_claims_explain_their_exact_value_and_continuity() {
 
 #[test]
 fn live_derivative_claims_explain_their_exact_domain_and_evidence() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     draw_line(&mut d, 380.0);
@@ -6507,10 +6670,10 @@ fn live_derivative_claims_explain_their_exact_domain_and_evidence() {
         &n,
         0,
         &[
-            Read::sure("d/dx (x^2) = 2x"),
-            Read::sure("d/dx (x^2) = 3x"),
-            Read::sure("d/dx (1/x) = -1/x^2"),
-            Read::sure("d/dx (sin(x)) = cos(x)"),
+            strong_read("d/dx (x^2) = 2x"),
+            strong_read("d/dx (x^2) = 3x"),
+            strong_read("d/dx (1/x) = -1/x^2"),
+            strong_read("d/dx (sin(x)) = cos(x)"),
         ],
     );
     assert!(d.app.read_due(&mut reader));
@@ -6539,7 +6702,7 @@ fn live_derivative_claims_explain_their_exact_domain_and_evidence() {
 
 #[test]
 fn live_trig_derivative_claims_show_exact_angle_evidence() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     draw_line(&mut d, 380.0);
@@ -6549,9 +6712,9 @@ fn live_trig_derivative_claims_show_exact_angle_evidence() {
         &n,
         0,
         &[
-            Read::sure("d/dx (sin(x)) = cos(x)"),
-            Read::sure("d/dx (sin(x)) = -cos(x)"),
-            Read::sure("d/dx (sin(x)) = cos(x) + 0/sin(x)"),
+            strong_read("d/dx (sin(x)) = cos(x)"),
+            strong_read("d/dx (sin(x)) = -cos(x)"),
+            strong_read("d/dx (sin(x)) = cos(x) + 0/sin(x)"),
         ],
     );
     assert!(d.app.read_due(&mut reader));
@@ -6572,12 +6735,12 @@ fn live_trig_derivative_claims_show_exact_angle_evidence() {
 
 #[test]
 fn a_carried_live_step_points_back_to_its_root() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     draw_line(&mut d, 380.0);
     let n = d.app.note().unwrap().clone();
-    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5"), Read::sure("2x=10")]);
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5"), strong_read("2x=10")]);
     assert!(d.app.read_due(&mut reader));
     let n = d.app.note().unwrap().clone();
     assert!(matches!(n.line_states[&0][3], LineState::Carried { root: 2, .. }));
@@ -6590,11 +6753,11 @@ fn a_carried_live_step_points_back_to_its_root() {
 
 #[test]
 fn a_live_unsupported_line_explains_why_it_is_grey() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     let n = d.app.note().unwrap().clone();
-    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("sin(x)=0")]);
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("sin(x)=0")]);
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Question));
     tap_live_line(&mut d, 0, 2);
@@ -6613,7 +6776,7 @@ fn a_live_unsure_line_explains_why_it_is_grey() {
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     let n = d.app.note().unwrap().clone();
-    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::unsure(), Read::sure("x=5")]);
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), Read::unsure(), strong_read("x=5")]);
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Question));
     assert_eq!(d.app.line_check(0, 1), Some(CheckState::Uncertain));
@@ -6636,11 +6799,11 @@ fn a_live_line_without_a_reader_stays_grey_and_says_so() {
 
 #[test]
 fn read_mode_closes_live_feedback_without_erasing_the_verdict() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     let n = d.app.note().unwrap().clone();
-    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")]);
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
     assert!(d.app.read_due(&mut reader));
     tap_live_line(&mut d, 0, 2);
     assert!(d.app.shown_live_tip().is_some());
@@ -6658,14 +6821,14 @@ fn read_mode_closes_live_feedback_without_erasing_the_verdict() {
 
 #[test]
 fn a_late_live_read_cannot_mark_revised_ink() {
-    use smartnotes::reader::{read_question, Fixture, Read};
+    use smartnotes::reader::{read_question, Fixture};
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     let jobs = d.app.take_reads();
     assert_eq!(jobs.len(), 1);
     let job = jobs[0].clone();
     let n = d.app.note().unwrap().clone();
-    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")]);
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
     let states = read_question(&n, 0, &mut reader);
     let mut elsewhere = job.clone();
     elsewhere.note += 1;
@@ -6685,7 +6848,7 @@ fn a_late_live_read_cannot_mark_revised_ink() {
 
 #[test]
 fn a_saved_question_is_checked_after_opening_with_a_reader() {
-    use smartnotes::reader::Read;
+
     let dir = folder("reader-reopen");
     std::fs::create_dir_all(&dir).unwrap();
     let mut note = live_note();
@@ -6701,7 +6864,7 @@ fn a_saved_question_is_checked_after_opening_with_a_reader() {
     app.frame(1.0);
     let first = app.take_reader_batch().expect("saved ink is queued without an edit");
     assert_eq!(first.lines.len(), 2);
-    let reads = vec![Read::sure("x=5"), Read::sure("x=6")];
+    let reads = vec![strong_read("x=5"), strong_read("x=6")];
     assert!(app.finish_reader_batch(first.id, reads.clone()));
     assert_eq!(app.live_mark(0, 1), Some(LiveMark::Cross));
     assert!(app.note().unwrap().questions[0].formatted);
@@ -6734,7 +6897,7 @@ fn live_reader_batch_waits_for_pause_and_drops_stale_replies() {
     assert_eq!(batch.lines.len(), 3);
     assert!(batch.lines.iter().all(|l| l.is_some()));
     assert!(d.app.take_reader_batch().is_none(), "one batch at a time");
-    let good = vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")];
+    let good = vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")];
     assert!(!d.app.finish_reader_batch(batch.id + 1, good.clone()), "a reply with the wrong id does not discharge the batch");
     assert!(d.app.take_reader_batch().is_none(), "the batch is still in flight");
 
@@ -6751,7 +6914,7 @@ fn live_reader_batch_waits_for_pause_and_drops_stale_replies() {
     draw_line(&mut d, 380.0);
     let batch = d.app.take_reader_batch().expect("the edited question is read again");
     assert_eq!(batch.lines.len(), 3);
-    assert!(d.app.finish_reader_batch(batch.id, vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::unsure()]));
+    assert!(d.app.finish_reader_batch(batch.id, vec![strong_read("2x+6=14"), strong_read("2x=8"), Read::unsure()]));
     let n = d.app.note().unwrap().clone();
     assert_eq!(n.lines(0)[1].state, State::Right);
     assert_eq!(n.lines(0)[2].state, State::Unread, "unsure ink stays grey");
@@ -6786,7 +6949,7 @@ fn a_shell_transport_gets_one_batch_and_a_refusal_is_retired() {
     let mut reader = Fixture::for_lines(
         &n,
         0,
-        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+        &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
     );
     let reads: Vec<_> = batch
         .lines
@@ -6989,7 +7152,7 @@ fn format_reader(format: smartnotes::reader::TextFormat, texts: &[&str]) -> impl
             self.format
         }
         fn read(&mut self, _: &Input) -> Read {
-            Read::sure(self.texts.next().expect("one read per line"))
+            strong_read(self.texts.next().expect("one read per line"))
         }
     }
     Script { format, texts: texts.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter() }
@@ -7130,7 +7293,7 @@ fn a_single_token_unbraced_exponent_still_reaches_the_checker() {
 
 #[test]
 fn a_transport_declares_one_format_for_its_whole_batch() {
-    use smartnotes::reader::{Batch, BatchSink, Read, TextFormat};
+    use smartnotes::reader::{Batch, BatchSink, TextFormat};
     use std::cell::RefCell;
 
     struct Sink {
@@ -7155,9 +7318,9 @@ fn a_transport_declares_one_format_for_its_whole_batch() {
     // A shell returns raw text; core translates every row with the format
     // its transport declared. A row cannot carry a competing declaration.
     let reads = vec![
-        Read::sure("\\frac{1}{2}+\\frac{1}{4}=\\frac{3}{4}"),
-        Read::sure("\\frac{3}{4}=0.75"),
-        Read::sure("0.75=75%"),
+        strong_read("\\frac{1}{2}+\\frac{1}{4}=\\frac{3}{4}"),
+        strong_read("\\frac{3}{4}=0.75"),
+        strong_read("0.75=75%"),
     ];
     assert!(d.app.finish_reader_batch(batch.id, reads));
     let n = d.app.note().unwrap();
@@ -7169,7 +7332,7 @@ fn a_transport_declares_one_format_for_its_whole_batch() {
 
 #[test]
 fn a_transport_without_a_declaration_stays_exact() {
-    use smartnotes::reader::{Batch, BatchSink, Read};
+    use smartnotes::reader::{Batch, BatchSink};
     use std::cell::RefCell;
 
     struct Sink(RefCell<Option<Batch>>);
@@ -7185,7 +7348,7 @@ fn a_transport_without_a_declaration_stays_exact() {
     let sink = Sink(RefCell::new(None));
     d.app.pump_reader(&sink);
     let batch = sink.0.borrow_mut().take().expect("one batch");
-    let reads = vec![Read::sure("\\frac{1}{2}=0.5")];
+    let reads = vec![strong_read("\\frac{1}{2}=0.5")];
     assert!(d.app.finish_reader_batch(batch.id, reads));
     let n = d.app.note().unwrap();
     assert_eq!(
@@ -7232,7 +7395,7 @@ fn two_question_live_desk() -> Desk {
 
 #[test]
 fn worksheet_questions_keep_their_own_scopes_through_batches() {
-    use smartnotes::reader::Read;
+
     let mut d = two_question_live_desk();
     draw_line(&mut d, 200.0);
     draw_line(&mut d, 480.0);
@@ -7248,9 +7411,9 @@ fn worksheet_questions_keep_their_own_scopes_through_batches() {
     assert!(d.app.finish_reader_batch(
         first.id,
         vec![
-            Read::sure("data = [2, 3, 3, 7, 10]"),
-            Read::sure("mean = 5"),
-            Read::sure("mode = 3"),
+            strong_read("data = [2, 3, 3, 7, 10]"),
+            strong_read("mean = 5"),
+            strong_read("mode = 3"),
         ],
     ));
     let n = d.app.note().unwrap();
@@ -7267,7 +7430,7 @@ fn worksheet_questions_keep_their_own_scopes_through_batches() {
     let second = d.app.take_reader_batch().expect("the second settled question");
     assert!(d.app.finish_reader_batch(
         second.id,
-        vec![Read::sure("mean = 5"), Read::sure("mean = 5"), Read::sure("mean = 5")],
+        vec![strong_read("mean = 5"), strong_read("mean = 5"), strong_read("mean = 5")],
     ));
     let n = d.app.note().unwrap();
     assert_eq!(
@@ -7286,7 +7449,7 @@ fn worksheet_questions_keep_their_own_scopes_through_batches() {
 
 #[test]
 fn editing_one_question_keeps_an_unchanged_siblings_marks() {
-    use smartnotes::reader::Read;
+
     let mut d = two_question_live_desk();
     draw_line(&mut d, 200.0);
     draw_line(&mut d, 480.0);
@@ -7294,7 +7457,7 @@ fn editing_one_question_keeps_an_unchanged_siblings_marks() {
         let batch = d.app.take_reader_batch().expect("each settled question is read");
         assert!(d.app.finish_reader_batch(
             batch.id,
-            vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+            vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
         ));
     }
     let sibling = d.app.note().unwrap().line_states[&1].clone();
@@ -7311,11 +7474,11 @@ fn editing_one_question_keeps_an_unchanged_siblings_marks() {
     assert_eq!(batch.lines.len(), 4);
     assert!(d.app.finish_reader_batch(
         batch.id,
-        vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5"), Read::sure("x=4")],
+        vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5"), strong_read("x=6")],
     ));
     let n = d.app.note().unwrap();
     assert!(matches!(n.line_states[&0][2], LineState::Wrong { .. }));
-    assert_eq!(n.line_states[&0][3], LineState::Recovered);
+    assert!(matches!(n.line_states[&0][3], LineState::Carried { .. }));
     assert_eq!(n.line_states.get(&1), Some(&sibling), "the sibling was never disturbed");
     assert!(d.app.take_reader_batch().is_none(), "the settled sibling is not reread");
     d.wait(2.0);
@@ -7324,7 +7487,7 @@ fn editing_one_question_keeps_an_unchanged_siblings_marks() {
 
 #[test]
 fn a_partly_unreadable_batch_row_stays_grey_and_breaks_the_chain() {
-    use smartnotes::reader::{Read, Span};
+    use smartnotes::reader::Span;
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
     assert_eq!(d.app.question_check(0), CheckState::Unavailable);
@@ -7336,11 +7499,11 @@ fn a_partly_unreadable_batch_row_stays_grey_and_breaks_the_chain() {
     assert_eq!(d.app.line_check(0, 1), Some(CheckState::Pending));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Pending));
 
-    let mut partly = Read::sure("2x=8");
+    let mut partly = strong_read("2x=8");
     partly.unreadable = Some(Span { from: 0, to: 3 });
     assert!(d.app.finish_reader_batch(
         batch.id,
-        vec![Read::sure("2x+6=14"), partly, Read::sure("x=4")],
+        vec![strong_read("2x+6=14"), partly, strong_read("x=4")],
     ));
     let n = d.app.note().unwrap();
     assert_eq!(n.line_states[&0][0], LineState::Premise);
@@ -7365,16 +7528,16 @@ fn a_partly_unreadable_batch_row_stays_grey_and_breaks_the_chain() {
 
 #[test]
 fn wrong_length_and_malformed_batch_rows_stay_grey() {
-    use smartnotes::reader::Read;
+
     // A reply that is not one row per line retires to an all-grey batch
     // rather than shifting rows onto the wrong lines.
     for reads in [
-        vec![Read::sure("2x+6=14"), Read::sure("2x=8")],
+        vec![strong_read("2x+6=14"), strong_read("2x=8")],
         vec![
-            Read::sure("2x+6=14"),
-            Read::sure("2x=8"),
-            Read::sure("x=5"),
-            Read::sure("x=4"),
+            strong_read("2x+6=14"),
+            strong_read("2x=8"),
+            strong_read("x=5"),
+            strong_read("x=4"),
         ],
     ] {
         let mut d = live_desk();
@@ -7403,7 +7566,7 @@ fn wrong_length_and_malformed_batch_rows_stay_grey() {
     let batch = d.app.take_reader_batch().expect("one settled question");
     assert!(d.app.finish_reader_batch(
         batch.id,
-        vec![Read::sure("2x+6=14"), Read::sure("2x=8\nx=4"), Read::sure("x=4")],
+        vec![strong_read("2x+6=14"), strong_read("2x=8\nx=4"), strong_read("x=4")],
     ));
     let n = d.app.note().unwrap();
     assert_eq!(n.line_states[&0][0], LineState::Premise);
@@ -7421,7 +7584,7 @@ fn wrong_length_and_malformed_batch_rows_stay_grey() {
 
 #[test]
 fn a_batch_out_over_a_worksheet_move_is_dropped_and_the_new_ink_is_read() {
-    use smartnotes::reader::Read;
+
     let mut d = two_question_live_desk();
     draw_line(&mut d, 480.0);
     let batch = d.app.take_reader_batch().expect("the settled second question");
@@ -7451,7 +7614,7 @@ fn a_batch_out_over_a_worksheet_move_is_dropped_and_the_new_ink_is_read() {
     }
     assert!(!d.app.finish_reader_batch(
         batch.id,
-        vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+        vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
     ), "a reply for the ink before the move is dropped");
     let n = d.app.note().unwrap();
     assert!(n.line_states.is_empty());
@@ -7463,7 +7626,7 @@ fn a_batch_out_over_a_worksheet_move_is_dropped_and_the_new_ink_is_read() {
     assert_eq!(again.lines.len(), 3);
     assert!(d.app.finish_reader_batch(
         again.id,
-        vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+        vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
     ));
     let n = d.app.note().unwrap();
     assert_eq!(n.line_states[&1][0], LineState::Premise);
@@ -7478,7 +7641,7 @@ fn a_batch_out_over_a_worksheet_move_is_dropped_and_the_new_ink_is_read() {
 
 #[test]
 fn a_stroke_growing_its_worksheet_card_is_read_as_that_questions_ink() {
-    use smartnotes::reader::Read;
+
     let mut d = two_question_live_desk();
     d.app.set_read_pause(0.1);
     let (frame1, bottom) = {
@@ -7518,7 +7681,7 @@ fn a_stroke_growing_its_worksheet_card_is_read_as_that_questions_ink() {
     assert_eq!(batch.lines.len(), 3);
     assert!(d.app.finish_reader_batch(
         batch.id,
-        vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+        vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
     ));
     let n = d.app.note().unwrap();
     assert_eq!(n.line_states[&0][2], LineState::Proven, "the growing stroke is the third line");
@@ -7532,14 +7695,14 @@ fn a_stroke_growing_its_worksheet_card_is_read_as_that_questions_ink() {
 
 #[test]
 fn read_due_checks_each_settled_question_on_its_own() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let mut d = two_question_live_desk();
     draw_line(&mut d, 200.0);
     draw_line(&mut d, 480.0);
     let n = d.app.note().unwrap().clone();
-    let mut reader = Fixture::for_lines(&n, 0, &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")]);
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")]);
     for (line, text) in [(0, "2x+6=14"), (1, "2x=8"), (2, "x=5")] {
-        assert!(reader.set_line(&n, 1, line, Read::sure(text)));
+        assert!(reader.set_line(&n, 1, line, strong_read(text)));
     }
     assert!(d.app.read_due(&mut reader), "both settled questions were due");
     let n = d.app.note().unwrap();
@@ -7556,7 +7719,7 @@ fn read_due_checks_each_settled_question_on_its_own() {
 
 #[test]
 fn a_refused_batch_retires_grey_and_the_next_question_still_pumps() {
-    use smartnotes::reader::{Batch, BatchSink, Read};
+    use smartnotes::reader::{Batch, BatchSink};
     use std::cell::{Cell, RefCell};
 
     struct Sink {
@@ -7587,7 +7750,7 @@ fn a_refused_batch_retires_grey_and_the_next_question_still_pumps() {
     let batch = sink.batch.borrow_mut().take().expect("the accepted batch");
     assert!(d.app.finish_reader_batch(
         batch.id,
-        vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+        vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
     ));
     let n = d.app.note().unwrap();
     assert_eq!(n.line_states[&1][2], LineState::Proven);
@@ -7709,9 +7872,9 @@ fn read_four_lines(d: &mut Desk) {
     // Confident transcripts lead; the shaky read ends the run, and the
     // checker keeps a line's transcript only up to that point.
     let mut reader = Fixture::for_lines(&n, 0, &[
-        Read::sure("1/2+x^2=3"),
-        Read::sure("sqrt(x)=y"),
-        Read::sure("x=2"),
+        strong_read("1/2+x^2=3"),
+        strong_read("sqrt(x)=y"),
+        strong_read("x=2"),
         Read::unsure(),
     ]);
     assert!(d.app.read_due(&mut reader));
@@ -8048,11 +8211,11 @@ impl ExplainerSink for HttpSink {
 /// A live wrong step (2x+6=14, 2x=8, x=5) with the tip open and explainer
 /// settings pointed at the mock.
 fn explainer_desk(port: u16, key_saved: bool) -> Desk {
-    use smartnotes::reader::Read;
+
     explainer_desk_reads(
         port,
         key_saved,
-        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")],
+        &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")],
     )
 }
 
@@ -8447,7 +8610,7 @@ fn an_unparseable_old_address_still_removes_the_saved_key_on_change() {
 #[test]
 fn an_environment_key_sends_and_a_save_never_removes_it() {
     use smartnotes::app::Ask;
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     use smartnotes::settings::Topic;
     let (port, _seen) = mock_explainer(vec![ok_answer("Because 2x=8 gives x=4.")]);
     let mut d = live_desk();
@@ -8456,7 +8619,7 @@ fn an_environment_key_sends_and_a_save_never_removes_it() {
     let mut reader = Fixture::for_lines(
         &n,
         0,
-        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")],
+        &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")],
     );
     assert!(d.app.read_due(&mut reader));
     d.app.apply_explainer_settings(ExplainerSettings {
@@ -9128,11 +9291,11 @@ fn a_correct_or_grey_step_cannot_ask_for_an_online_explanation() {
     // drawn, and even a direct tap of the hit sends and shows nothing.
     let cases: Vec<(Vec<Read>, CheckState)> = vec![
         (
-            vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+            vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
             CheckState::Proven,
         ),
         (
-            vec![Read::sure("2x+6=14"), Read::unsure(), Read::sure("x=5")],
+            vec![strong_read("2x+6=14"), Read::unsure(), strong_read("x=5")],
             CheckState::Uncertain,
         ),
     ];
@@ -9162,7 +9325,7 @@ fn a_correct_or_grey_step_cannot_ask_for_an_online_explanation() {
 
 #[test]
 fn a_replaced_transcript_takes_its_explanation_with_it() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let (port, seen) = mock_explainer(vec![ok_answer("words for the wrong step")]);
     let mut d = explainer_desk(port, true);
     let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
@@ -9191,7 +9354,7 @@ fn a_replaced_transcript_takes_its_explanation_with_it() {
     let mut reader = Fixture::for_lines(
         &n,
         0,
-        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
+        &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
     );
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
@@ -9298,7 +9461,7 @@ fn a_late_reply_does_not_wipe_a_newer_consent_card() {
 
 #[test]
 fn a_wrong_step_on_an_imported_worksheet_can_ask_online() {
-    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::reader::Fixture;
     let dirpath = folder("explainer-worksheet");
     std::fs::create_dir_all(&dirpath).unwrap();
     let sheet = smartnotes::print::page(
@@ -9329,7 +9492,7 @@ fn a_wrong_step_on_an_imported_worksheet_can_ask_online() {
     let mut reader = Fixture::for_lines(
         &n,
         q,
-        &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=5")],
+        &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")],
     );
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.line_check(q, 2), Some(CheckState::Wrong));
@@ -9358,7 +9521,7 @@ fn a_wrong_step_on_an_imported_worksheet_can_ask_online() {
 
 #[test]
 fn a_question_grabbed_away_and_back_while_queued_is_still_checked() {
-    use smartnotes::reader::Read;
+
 
     let mut d = Desk::new();
     d.app.reader_available();
@@ -9395,7 +9558,7 @@ fn a_question_grabbed_away_and_back_while_queued_is_still_checked() {
     }
     d.app.frame(d.t);
     assert_ne!(d.app.note().unwrap().items[q].bounds, before.items[q].bounds, "the grab moves the line");
-    assert!(d.app.finish_reader_batch(first.id, vec![Read::sure("x=4")]));
+    assert!(d.app.finish_reader_batch(first.id, vec![strong_read("x=4")]));
     assert!(d.app.take_reader_batch().is_none(), "moved ink is not read mid-grab");
     for i in 1..=10 {
         let k = i as f32 / 10.0;
@@ -9407,7 +9570,7 @@ fn a_question_grabbed_away_and_back_while_queued_is_still_checked() {
 
     d.wait(2.0);
     let again = d.app.take_reader_batch().expect("the question is read once it rests");
-    assert!(d.app.finish_reader_batch(again.id, vec![Read::sure("x=4"); again.lines.len()]));
+    assert!(d.app.finish_reader_batch(again.id, vec![strong_read("x=4"); again.lines.len()]));
     let n = d.app.note().unwrap();
     let question = n.items[q].question.expect("the line stays boxed");
     assert!(n.line_states.contains_key(&question), "the grabbed question is checked");
@@ -9417,7 +9580,7 @@ fn a_question_grabbed_away_and_back_while_queued_is_still_checked() {
 
 #[test]
 fn a_reply_that_lands_mid_grab_is_dropped_and_the_question_is_read_again() {
-    use smartnotes::reader::Read;
+
 
     let mut d = Desk::new();
     d.app.reader_available();
@@ -9441,7 +9604,7 @@ fn a_reply_that_lands_mid_grab_is_dropped_and_the_question_is_read_again() {
     d.send(1, Kind::Pen, Phase::Down, grab[0], grab[1]);
     d.send(1, Kind::Pen, Phase::Move, away[0], away[1]);
     d.app.frame(d.t);
-    assert!(!d.app.finish_reader_batch(out.id, vec![Read::sure("x=4")]), "a reply for moved ink is dropped");
+    assert!(!d.app.finish_reader_batch(out.id, vec![strong_read("x=4")]), "a reply for moved ink is dropped");
     d.send(1, Kind::Pen, Phase::Move, grab[0], grab[1]);
     d.send(1, Kind::Pen, Phase::Up, grab[0], grab[1]);
     d.app.frame(d.t);
@@ -9450,7 +9613,7 @@ fn a_reply_that_lands_mid_grab_is_dropped_and_the_question_is_read_again() {
 
     d.wait(2.0);
     let again = d.app.take_reader_batch().expect("the question is read again once it rests");
-    assert!(d.app.finish_reader_batch(again.id, vec![Read::sure("x=4"); again.lines.len()]));
+    assert!(d.app.finish_reader_batch(again.id, vec![strong_read("x=4"); again.lines.len()]));
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
 }
