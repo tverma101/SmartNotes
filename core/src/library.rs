@@ -507,13 +507,17 @@ mod tests {
             note(1, Some(10), &["a", "b"], false, None),
             note(2, Some(10), &["a"], true, None),
             note(3, Some(11), &["a", "a"], false, None),
-            note(4, None, &[], false, Some(5)),
+            // Trashed, but it names a live folder and a live tag: it must
+            // not count in any live row.
+            note(4, Some(10), &["a"], false, Some(5)),
         ];
         let (all, starred, trashed, folders, tags) = side_counts(&notes);
         assert_eq!((all, starred, trashed), (3, 1, 1));
         assert_eq!(folders.get(&10), Some(&2));
         assert_eq!(folders.get(&11), Some(&1));
-        // Three notes wear `a`, and the third wears it twice: once each.
+        // A folder nothing lives in shows no count, not its folder number.
+        assert_eq!(folders.get(&12), None);
+        // Three live notes wear `a`, and the third wears it twice: once each.
         assert_eq!(tags.get("a"), Some(&3));
         assert_eq!(tags.get("b"), Some(&1));
         assert_eq!(tags.keys().copied().collect::<Vec<_>>(), ["a", "b"]);
