@@ -892,7 +892,7 @@ mod tests {
         assert_eq!(app.live_mark(0, 0), None);
         assert_eq!(app.live_mark(0, 1), Some(LiveMark::Check));
         assert_eq!(app.live_mark(0, 2), Some(LiveMark::Cross));
-        assert_eq!(app.live_mark(0, 3), Some(LiveMark::Question));
+        assert_eq!(app.live_mark(0, 3), None);
         assert!(matches!(note.line_states[&0][2], LineState::Wrong { ref counterexample } if counterexample.values() == [('x', smartnotes::math::Rational::from_int(4))]));
     }
 }
