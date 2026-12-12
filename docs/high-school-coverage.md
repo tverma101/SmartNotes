@@ -277,9 +277,8 @@ rewrites such as the tangent-atom sum formula.
 ## Coordinate geometry
 
 **Summary:** covered for two-dimensional distance, midpoint, slope and
-circle claims, with concrete or named coordinates. Three-dimensional
-points, conics that are not circles, and polar coordinates stay grey.
-**Next step:** none.
+circle claims, with concrete or named coordinates. Non-circle conics and
+polar coordinates have their own sections below. **Next step:** none.
 
 | Step | Verdict today |
 | --- | --- |
@@ -408,6 +407,73 @@ is `n` or `n - 1`; write `population variance` or `sample variance`.
 | data = [1, 2, 3], then population variance = 2/3 | green |
 | data = [1, 2, 3], then population variance = 1 | red |
 | data = [1, 2, 3], then variance = 2/3 | grey |
+
+## Conic sections
+
+**Summary:** ellipse, hyperbola and parabola equation-to-equation steps
+are judged exactly (standard, general, scaled and completed-square
+forms), with centre, vertex, foci, axis lengths, eccentricity,
+directrix and asymptote claims read from the conic above. An `xy` term
+stays grey. **Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| x^2/9 + y^2/4 = 1 → 4x^2 + 9y^2 = 36 | green |
+| x^2/9 + y^2/4 = 1 → 4x^2 + 9y^2 = 13 | red |
+| y = x^2 - 4x + 7 → y = (x-2)^2 + 3 | green |
+| x^2/9 + y^2/4 = 1 → centre: (0, 0) | green |
+| x^2/9 + y^2/4 = 1 → centre: (1, 0) | red |
+| x^2/9 + y^2/4 = 1 → x^2/9 + xy = 1 | grey |
+
+## Polar coordinates and parametric elimination
+
+**Summary:** polar/rectangular point conversion at special angles,
+polar/rectangular equation conversion for lines and circles, and
+bounded parametric elimination are judged exactly. An elimination that
+widens or narrows the curve stays grey unless the stated restriction
+matches the image. **Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| (r, theta) = (2, pi/3) → (x, y) = (1, sqrt(3)) | green |
+| (x, y) = (1, sqrt(3)) → (r, theta) = (-2, 4pi/3) | green |
+| (r, theta) = (2, pi/3) → (x, y) = (1, 3) | red |
+| r = 2cos(theta) → x^2 + y^2 = 2x | green |
+| r = 2cos(theta) → x^2 + y^2 = 2y | red |
+| x = t + 1 and y = t^2 → y = (x-1)^2 | green |
+| x = cos(t) and y = sin(t) → x^2 + y^2 = 1 | green |
+| x = t^2 and y = t^4 → y = x^2 | grey |
+
+## Triangles by the sine and cosine laws
+
+**Summary:** side, angle, ratio and area claims are judged from numbers
+stated with `given` in the same box, at special angles only. The
+ambiguous SSA case is green only when both triangles agree; one valid
+answer out of two stays grey. **Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| given a = 5, b = 8, C = 60 deg, then c^2 = 49 | green |
+| given a = 5, b = 8, C = 60 deg, then c = 7 | green |
+| given a = 5, b = 8, C = 60 deg, then c = 8 | red |
+| given a = 5, b = 8, C = 60 deg, then area = 10sqrt(3) | green |
+| given a = 5, b = 5sqrt(3), A = 30 deg, then C = 90 deg | grey |
+
+## Sign charts and rational functions
+
+**Summary:** a `signs:` chart is judged against the box's stated
+inequality (breakpoints, interval signs sampled exactly, endpoint
+inclusion; a pole is never included, a missing interval stays grey),
+and `domain:`, asymptote and `hole:` claims are judged against the
+box's given rational function. **Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| x^2 - x - 6 > 0, then signs: (-inf, -2) +, (-2, 3) -, (3, inf) + | green |
+| x^2 - x - 6 > 0, then signs: (-inf, -2) +, (-2, 3) +, (3, inf) + | red |
+| x^2 - x - 6 > 0, then signs: (-inf, -2) +, (3, inf) + | grey |
+| given f(x) = (x^2 - 1)/(x - 1), then hole: (1, 2) | green |
+| given f(x) = (x^2 - 1)/(x - 1), then vertical asymptote: x = 1 | red |
 
 ## Introductory calculus
 

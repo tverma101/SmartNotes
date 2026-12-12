@@ -447,7 +447,11 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         // sequence, exactly like a givens claim: it neither supplies nor
         // breaks the algebra chain around it. A stated term or parameter
         // line no other line decides stays unmarked context.
-        if is_sequence_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) {
+        if is_sequence_claim(line)
+            && !is_series_claim(line)
+            && !is_discrete_claim(line)
+            && !is_polar_relation_line(line)
+        {
             out[at] = if over_budget(line) {
                 Some(LineState::Unsupported(StepError::Overflow))
             } else {
@@ -492,10 +496,12 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                         || is_probability_claim(paras[i].trim())
                         || (is_given_claim(paras[i].trim())
                             && !is_series_claim(paras[i].trim())
-                            && !is_discrete_claim(paras[i].trim()))
+                            && !is_discrete_claim(paras[i].trim())
+                            && !is_polar_relation_line(paras[i].trim()))
                         || (is_sequence_claim(paras[i].trim())
                             && !is_series_claim(paras[i].trim())
-                            && !is_discrete_claim(paras[i].trim())))            })
+                            && !is_discrete_claim(paras[i].trim())
+                            && !is_polar_relation_line(paras[i].trim())))            })
             .unwrap_or(paras.len());
         let group: Vec<usize> = (at..end).filter(|&i| !transparent(i)).collect();
         // One equation is a premise, not a step; leave it and lone graph

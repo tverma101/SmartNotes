@@ -1359,6 +1359,18 @@ pub(super) fn claims_pair(previous: &str, current: &str) -> bool {
     if label_of(previous) == Some("polar") || label_of(current) == Some("polar") {
         return true;
     }
+    // The same rectangular point named twice is this lane's premise
+    // shape, so a derivation can start from it exactly as from a polar
+    // name; differing rectangular names keep their existing lanes.
+    if label_of(previous) == Some("rect")
+        && label_of(current) == Some("rect")
+        && match (parse_labelled_point(previous), parse_labelled_point(current)) {
+            (Some(a), Some(b)) => rect_of(&a) == rect_of(&b) && rect_of(&a).is_some(),
+            _ => false,
+        }
+    {
+        return true;
+    }
     if label_of(previous) == Some("rect") && label_of(current) == Some("polar") {
         return true;
     }
@@ -1391,7 +1403,11 @@ pub(super) fn step_pair(
     let cur_label = label_of(current);
     if prev_label.is_some() || cur_label.is_some() {
         if prev_label == Some("rect") && cur_label == Some("rect") {
-            return Err(StepError::MixedForms);
+            // claims_pair admits only identical rectangular names.
+            return match (parse_labelled_point(previous), parse_labelled_point(current)) {
+                (Some(a), Some(b)) => check_point_pair(&a, &b),
+                _ => Err(StepError::MixedForms),
+            };
         }
         let prev_point = parse_labelled_point(previous);
         let cur_point = parse_labelled_point(current);
@@ -1404,6 +1420,10 @@ pub(super) fn step_pair(
         };
     }
     if is_parametric_pair(previous) {
+        // The same parametric text names the same curve.
+        if previous.trim() == current.trim() {
+            return Ok(MethodCheck::Right);
+        }
         return check_parametric(previous, current);
     }
     let prev_curve = parse_polar_curve(previous);

@@ -598,7 +598,7 @@ fn check_inner_with_deps(
         // An nth-term claim is judged against this box's stated sequence,
         // fresh and uncached because its verdict depends on that scope. A
         // stated term or parameter line no other line decides is context.
-        if is_sequence_claim(line) {
+        if is_sequence_claim(line) && !crate::math::is_polar_relation_line(line) {
             bounded = None;
             bounded_root = None;
             match sequence_scope.check_at(i, line) {
@@ -806,7 +806,7 @@ fn check_inner_with_deps(
         }
         // A trig value or identity is also a self-contained exercise. It is
         // judged on its own and neither supplies nor breaks algebra context.
-        if is_trig_claim(line) {
+        if is_trig_claim(line) && !crate::math::is_polar_relation_line(line) {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match trig_claim(line) {

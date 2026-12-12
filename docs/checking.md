@@ -23,7 +23,8 @@ function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `trig_two.rs`, `limit.rs`, `derivative.rs`,
 `mixed_trig.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
-`taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs`, `stats.rs`, `coord.rs`
+`taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs`, `stats.rs`, `coord.rs`,
+`conics.rs`, `polar.rs`, `triangles.rs`, `sign_chart.rs`
 and `complex.rs` are the lane rules; `relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
@@ -1214,10 +1215,11 @@ step such as `(x-1)^2 + (y-2)^2 = 9` followed by `x^2 + y^2 - 2x - 4y - 4 =
 0` is judged as the same conic: both sides become polynomials in `x` and
 `y`, and the steps match exactly when one is a nonzero rational multiple
 of the other. A wrong centre or radius is red at one exact point on
-exactly one of the two circles. Three-dimensional points, a conic that is
-not a circle such as `x^2 - y^2 = 1`, polar coordinates, a circle equation
+exactly one of the two circles. Three-dimensional points, a circle equation
 written with named centre coordinates, a circle with no real points, and
 a square root nested inside a larger expression all stay grey by name.
+Non-circle conics and polar coordinates are judged by their own lanes
+below; circles stay with this lane.
 
 Two expressions in `x` and `y` written on consecutive lines are compared as
 an identity, exactly as one-variable rewrites are: `(x+y)^2` then
@@ -1245,6 +1247,80 @@ constant, even when the two domains are in fact equal, and a false identity
 whose difference is nonzero at no point of the fixed grid. The grid is small
 on purpose: one exact witness is proof, and a missing witness is never
 appearance.
+
+Conic sections are judged in `conics.rs`. An ellipse, hyperbola or
+parabola step such as `x^2/9 + y^2/4 = 1` followed by `4x^2 + 9y^2 = 36`,
+or `y = x^2 - 4x + 7` followed by `y = (x-2)^2 + 3`, is green when the two
+equations are nonzero rational multiples of one another as written
+polynomials, in standard, general, scaled or completed-square form. A
+wrong step is red at one exact point on exactly one of the two curves.
+After a conic, property claims are read in exact radicals with `:` or
+`=` as the separator: `centre:`/`center:`, `vertex:`/`vertices:`, `focus:`/`foci:`,
+`major axis length:`, `minor axis length:`, `transverse axis length:`,
+`conjugate axis length:`, `eccentricity:`, `directrix:`/`directrices:` and
+`asymptote:`/`asymptotes:`. A singular word claims a member of the set
+(one focus of an ellipse); a plural word claims the whole set. A wrong
+property is red with the exact actual value. Circles keep the coordinate
+lane above, an `xy` term stays grey, and a degenerate or
+non-proportional pair with no exact witness in the shapes read stays
+grey rather than turning red on appearance. Property values are exact
+one-radical surds; anything wider stays grey.
+
+Polar and parametric steps are judged in `polar.rs`. Labelled points
+convert at special angles only (`(r, theta) = (2, pi/3)` then
+`(x, y) = (1, sqrt(3))`), with the angle a multiple of pi, in degrees
+with `deg` or the degree sign, or bare zero; the reverse accepts every
+equivalent polar name of the same point, negative radius and whole
+turns included, because the check is the two exact equations
+`x = r cos(theta)` and `y = r sin(theta)`. Polar equations `r = k`,
+`r = a cos(theta) + b sin(theta)`, `theta = c`, `r cos(theta) = k` and
+`r sin(theta) = k` convert to the matching rectangular line or circle
+(`r = 2cos(theta)` then `x^2 + y^2 = 2x`). Parametric elimination reads
+`x = ... and y = ...` in one parameter `t`: a linear side substituted
+into a quadratic other side, an even quadratic with an even quartic,
+and the sine/cosine ellipse (`x = cos(t) and y = sin(t)` then
+`x^2 + y^2 = 1`). An elimination that widens or narrows the curve is
+grey unless the claimed restriction matches the image exactly. A wrong
+step is red only at an exact algebraic point on exactly one curve. A
+lone polar equation with no rectangular partner in the box is context,
+not a verdict.
+
+Triangle claims are judged in `triangles.rs` from numbers stated in the
+same box. A `given a = 5, b = 8, C = 60 deg` line scopes side (`a`,
+`b`, `c`), squared-side (`c^2`), angle (`A`, `B`, `C`), area and
+`sin`/`cos`/`tan` of an angle claims in its box, exactly as finite-set
+definitions and statistics data scope theirs, and the scope is rebuilt
+per derivation and never cached. The stated numbers are solved by the
+sine and cosine laws and `1/2 * a * b * sin(C)`, exact at special
+angles only and in the radicals the checker reads; a decimal written
+with `=` is judged exactly as elsewhere, so it is not equal to an
+irrational exact value. The ambiguous SSA case enumerates both
+triangles: green only when every valid triangle agrees, grey for one
+valid answer out of two, and red with both exact values when neither
+matches. A correct claim the numbers do not decide, contradictory or
+malformed givens, and conflicting restatements stay grey.
+
+Sign charts and rational-function claims are judged in
+`sign_chart.rs`. A `signs:` line partitions the number line into
+intervals with claimed signs (`(-inf, -2) +, (-2, 3) -, (3, inf) +`,
+infinity also read as the infinity glyph); it is judged against the
+one inequality stated in the same box. Its breakpoints must be exactly
+the expression's roots and poles, every boundary rational or the chart
+stays grey; each interval's sign is sampled at one exact rational
+point, and a false sign is red at that sample. An endpoint bracket is
+right only when the point is defined and satisfies the inequality: a
+pole is never included, and a root is included exactly when the
+relation is non-strict there. A chart missing an interval or a
+breakpoint is grey, never red. The solution line after a chart is
+compared with the exact solution set of the stated inequality. For the
+one rational function given in the box (`given f(x) = ...`), `domain:`,
+`vertical asymptote:`/`vertical asymptotes:`, `horizontal asymptote:`
+and `hole:`/`holes:` claims are judged with written exclusions kept,
+so a cancelled factor is a hole and still leaves the domain, poles are
+what remains in the denominator after cancelling, and the horizontal
+asymptote comes from the degrees. A singular claim names one member;
+a plural claim names the whole set. Two different stated inequalities
+or two different given functions make these claims grey.
 
 Polynomial division claims are self-contained, so one line states the whole
 result: `quotient of P by D is Q remainder R`, with any exact point where the

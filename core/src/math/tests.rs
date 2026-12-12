@@ -10193,8 +10193,6 @@ fn sign_chart_randomised_cross_check() {
             continue;
         }
         let rel = ["<", "<=", ">", ">="][(case % 4) as usize];
-        let open = if rel == "<" || rel == ">" { ")" } else { "]" };
-        let close = if rel == "<" || rel == ">" { "(" } else { "[" };
         let factor = |r: i64| {
             if r < 0 {
                 format!("(x + {})", -r)
