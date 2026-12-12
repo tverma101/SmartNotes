@@ -282,6 +282,10 @@ impl App {
                 let ids = moved.iter().map(|m| m.0).collect();
                 if let Some(n) = self.note_mut() {
                     moved.into_iter().for_each(|(i, item)| n.items[i] = item);
+                    // The rows are grouped by revision, so a moved stroke
+                    // must move its row too, or the marks lag the drag.
+                    n.rev += 1;
+                    n.unsaved = true;
                 }
                 self.ink_stale = true;
                 self.select(ids);

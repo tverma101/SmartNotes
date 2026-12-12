@@ -221,6 +221,35 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
 }
 
 impl App {
+    /// Makes sure question `q`'s ink is grouped into rows for the current
+    /// note revision. Grouping is the expensive half of `lines`, and a page
+    /// that did not change gives the same rows every frame.
+    fn fill_rows(&mut self, id: usize, q: usize) {
+        let key = (self.notes[id].id, self.notes[id].rev);
+        if self.rows_key != Some(key) {
+            self.rows.clear();
+            self.rows.resize(self.notes[id].questions.len(), None);
+            self.rows_key = Some(key);
+        }
+        if self.rows.len() <= q {
+            self.rows.resize(q + 1, None);
+        }
+        if self.rows[q].is_none() {
+            self.rows[q] = Some(self.notes[id].rows(q));
+        }
+        let rows = self.rows[q].as_mut().expect("just filled");
+        if !rows.grouped() {
+            rows.group(&self.notes[id].items);
+        }
+    }
+
+    /// The rows of question `q`, stamped with what is known about them.
+    fn lines_of(&mut self, id: usize, q: usize) -> Vec<crate::model::Line> {
+        self.fill_rows(id, q);
+        let rows = self.rows[q].as_ref().expect("just filled");
+        self.notes[id].stamped(q, rows)
+    }
+
     pub(crate) fn draw_note(&mut self) {
         let Screen::Note(id) = self.screen else { return };
         let cam = self.camera;
@@ -272,12 +301,30 @@ impl App {
         // the question is drawn at all, so a visible tail keeps its live
         // marker and tap targets even when the frame itself is off-screen.
         let qcount = self.notes[id].questions.len();
+        // One walk over the page serves both: each question's ink extent,
+        // and, when the rows are cold, which strokes each question holds.
+        // Grouping them is lazy, so a question that is never drawn costs
+        // nothing.
+        let cold = self.rows_key != Some((self.notes[id].id, self.notes[id].rev));
+        if cold {
+            self.rows.clear();
+            self.rows.resize(qcount, None);
+            for r in &mut self.rows {
+                *r = Some(crate::model::Rows::default());
+            }
+            self.rows_key = Some((self.notes[id].id, self.notes[id].rev));
+        }
         self.q_extent.clear();
         self.q_extent.resize(qcount, None);
-        for item in self.notes[id].live_items() {
-            if item.is_writing() {
-                if let Some(q) = item.question.filter(|&q| q < qcount) {
-                    self.q_extent[q] = Some(self.q_extent[q].map_or(item.bounds, |e| e.union(&item.bounds)));
+        for (k, item) in self.notes[id].items.iter().enumerate() {
+            if !item.alive || !item.is_writing() {
+                continue;
+            }
+            let Some(q) = item.question.filter(|&q| q < qcount) else { continue };
+            self.q_extent[q] = Some(self.q_extent[q].map_or(item.bounds, |e| e.union(&item.bounds)));
+            if cold {
+                if let Some(Some(r)) = self.rows.get_mut(q) {
+                    r.ids.push(k);
                 }
             }
         }
@@ -563,21 +610,23 @@ impl App {
         let mut done = Vec::new();
         let questions: Vec<usize> = self.notes[id].alive().filter(|&q| self.notes[id].formatted(q)).collect();
         for q in questions {
-            // Group once: the rows are the same rows `Note::lines` would
-            // build, and grouping them twice per frame was pure waste.
-            let (groups, ids) = {
-                let n = &self.notes[id];
-                let strokes: Vec<(usize, &Item)> = n.items.iter().enumerate().filter(|(_, s)| s.alive && s.question == Some(q) && s.is_writing()).collect();
-                let refs: Vec<&Item> = strokes.iter().map(|(_, s)| *s).collect();
-                (crate::lines::group(&refs), strokes.iter().map(|(k, _)| *k).collect::<Vec<usize>>())
+            // The rows come from the same cache `draw_question` uses, so a
+            // formatted question is grouped once per revision, not twice
+            // per frame.
+            self.fill_rows(id, q);
+            let (rects, members) = {
+                let rows = self.rows[q].as_ref().expect("just filled");
+                (
+                    rows.groups.iter().map(|g| rect(g.left, g.top, g.right - g.left, g.bottom - g.top)).collect::<Vec<Rect>>(),
+                    rows.groups.iter().map(|g| g.strokes.iter().map(|&k| rows.ids[k]).collect::<Vec<usize>>()).collect::<Vec<Vec<usize>>>(),
+                )
             };
-            let rects: Vec<Rect> = groups.iter().map(|g| rect(g.left, g.top, g.right - g.left, g.bottom - g.top)).collect();
             // Layouts next, while no borrow of the note is held.
             let lays: Vec<Option<std::rc::Rc<crate::mathtext::Layout>>> = (0..rects.len()).map(|l| self.typeset_line(id, q, l)).collect();
             let n = &self.notes[id];
-            for (l, ((g, line), lay)) in groups.iter().zip(&rects).zip(&lays).enumerate() {
+            for (l, (line, lay)) in rects.iter().zip(&lays).enumerate() {
                 let Some(lay) = lay else { continue };
-                let pieces: Vec<usize> = g.strokes.iter().map(|&k| ids[k]).collect();
+                let pieces = &members[l];
                 let settled = pieces.iter().all(|&i| {
                     let s = &n.items[i];
                     !self.aid.morphing(i, self.now).is_some()
@@ -592,7 +641,7 @@ impl App {
                 };
                 let color = if self.hint == Some((q, l)) { PLUM } else { color };
                 let (em, x, baseline) = typeset_place(*line, lay);
-                done.push(DoneLine { lay: std::rc::Rc::clone(lay), q, em, x, baseline, color, pieces });
+                done.push(DoneLine { lay: std::rc::Rc::clone(lay), q, em, x, baseline, color, pieces: pieces.clone() });
             }
         }
         done
@@ -655,7 +704,7 @@ impl App {
     fn draw_question(&mut self, id: usize, q: usize, gap: &Gap, chrome: f32, paper: Rgba, number: usize) {
         // Typeset lines may run wider than their ink; their marks sit past
         // the typeset edge instead. The rows are grouped once and reused.
-        let lines = self.notes[id].lines(q);
+        let lines = self.lines_of(id, q);
         let wide: Vec<f32> = if self.notes[id].formatted(q) {
             lines
                 .iter()
