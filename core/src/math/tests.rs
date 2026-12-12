@@ -820,10 +820,11 @@ fn i_keeps_every_other_meaning() {
     // own lanes' verdicts.
     assert!(!is_complex_claim("x + i = 2"));
     assert!(!is_complex_claim("sum_{i=1}^n i = n(n+1)/2"));
-    // The series lane keeps its own verdict for an `i` index, unchanged.
+    // An `i` index is read as written by the series lane: the bound
+    // letter is the dummy variable, never the imaginary unit.
     assert_eq!(
         check_step("sum_{i=1}^3 i = 6", "sum_{i=1}^3 i = 6"),
-        Step::Unsupported(StepError::SeriesVariable)
+        Step::Right
     );
     assert!(!is_complex_claim("sin(pi/6) = 1/2"));
     assert!(!is_complex_claim("2 + 2 = 4"));
@@ -5142,7 +5143,7 @@ fn givens_refuse_conflicts_cycles_malformed_and_inexact_definitions() {
     assert_eq!(cycle.definition_error(0), Some(StepError::CircularGiven));
     assert_eq!(cycle.definition_error(1), Some(StepError::CircularGiven));
 
-    for bad in ["given f(2) = 3", "given f(y) = y", "given f(x) ="] {
+    for bad in ["given f(2) = 3", "given f(e) = e", "given f(x) ="] {
         let scope = GivenScope::new(&[bad]);
         assert!(scope.is_definition(0), "{bad}");
         assert_eq!(scope.definition_error(0), Some(StepError::GivenForm), "{bad}");
@@ -6677,15 +6678,47 @@ fn finite_sums_are_exact_over_the_written_range() {
         series_claim("sum_{n=3}^1 n = 0"),
         Err(StepError::SeriesRange)
     );
-    // The index is n, integer bounds only, and the range is bounded.
+    // Any single-letter index other than `x` and `e` binds the term, exactly
+    // as the symbolic lane already reads its header. Uppercase counts too.
     assert_eq!(
         series_claim("sum_{k=1}^3 k = 6"),
+        Ok(SeriesCheck::Right(SeriesResult::FiniteSum {
+            value: Rational::from_int(6)
+        }))
+    );
+    assert_eq!(
+        series_claim("sum_{K=1}^3 K = 6"),
+        Ok(SeriesCheck::Right(SeriesResult::FiniteSum {
+            value: Rational::from_int(6)
+        }))
+    );
+    assert_eq!(
+        series_claim("sum_{k=1}^3 k = 5"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::FiniteSum {
+                actual: Rational::from_int(6),
+                claimed: Rational::from_int(5)
+            }
+        })
+    );
+    // `e` is Euler's number and `x` is the parser variable; neither is ever
+    // the summation index. A literal `x` in the term refuses likewise.
+    assert_eq!(
+        series_claim("sum_{e=1}^3 e = 6"),
         Err(StepError::SeriesVariable)
     );
-    // The index is checked before the upper bound is read.
+    assert_eq!(
+        series_claim("sum_{x=1}^3 x = 6"),
+        Err(StepError::SeriesVariable)
+    );
+    assert_eq!(
+        series_claim("sum_{k=1}^3 k+x = 7"),
+        Err(StepError::SeriesVariable)
+    );
+    // A missing upper bound is a form refusal once the index itself reads.
     assert_eq!(
         series_claim("sum_{k=1} n"),
-        Err(StepError::SeriesVariable)
+        Err(StepError::SeriesForm)
     );
     assert_eq!(
         series_claim("sum_{n=1}^100001 n = 1"),
@@ -6715,6 +6748,230 @@ fn finite_sums_are_exact_over_the_written_range() {
 }
 
 #[test]
+fn infinite_sums_bind_any_admissible_index_letter() {
+    // A geometric infinite sum over `k` is the same exact sum over `n`.
+    assert_eq!(
+        series_claim("sum_{k=0}^inf (1/2)^k = 2"),
+        Ok(SeriesCheck::Right(SeriesResult::Series {
+            verdict: SeriesVerdict::ConvergesAbsolutely,
+            sum: Some(Rational::from_int(2)),
+        }))
+    );
+    assert_eq!(
+        series_claim("sum_{k=0}^inf (1/2)^k = 1"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::Value {
+                actual: Rational::from_int(2),
+                claimed: Rational::from_int(1),
+            }
+        })
+    );
+    // An alternating claim over `k` keeps its exact verdict.
+    assert_eq!(
+        series_claim("sum_{k=1}^inf (-1)^(k+1)/k converges"),
+        Ok(SeriesCheck::Right(SeriesResult::Series {
+            verdict: SeriesVerdict::ConvergesConditionally,
+            sum: None,
+        }))
+    );
+    // `e` in a term is Euler's number, never the bound index, so a term
+    // that needs its value stays grey rather than summing `e` as `k`.
+    assert_eq!(
+        series_claim("sum_{k=1}^2 e^k = 7"),
+        Err(StepError::UnsupportedSeries)
+    );
+}
+
+#[test]
+fn nth_term_claims_are_exact_against_the_stated_sequence() {
+    let right_a = Ok(SequenceVerdict::Right { name: 'a' });
+    // A listed arithmetic start: exact identity green, off-by-one red at the
+    // first index where the values differ.
+    let scope = SequenceScope::new(&["2, 5, 8, 11", "a_n = 3n - 1"]);
+    assert_eq!(scope.check_at(1, "a_n = 3n - 1"), right_a);
+    let scope = SequenceScope::new(&["2, 5, 8, 11", "a_n = 3n"]);
+    assert_eq!(
+        scope.check_at(1, "a_n = 3n"),
+        Ok(SequenceVerdict::Wrong {
+            evidence: SeriesEvidence::NthTerm {
+                at: 1,
+                actual: Rational::from_int(2),
+                claimed: Rational::from_int(3),
+            },
+            used: vec![0],
+        })
+    );
+    // Matching the listed points alone is never green: a polynomial through
+    // the same four points is red where it leaves the arithmetic term.
+    let scope = SequenceScope::new(&[
+        "2, 5, 8, 11",
+        "a_n = 3n - 1 + (n-1)(n-2)(n-3)(n-4)",
+    ]);
+    assert!(matches!(
+        scope.check_at(1, "a_n = 3n - 1 + (n-1)(n-2)(n-3)(n-4)"),
+        Ok(SequenceVerdict::Wrong {
+            evidence: SeriesEvidence::NthTerm { at: 5, .. },
+            ..
+        })
+    ));
+    // A listed geometric start, with the ratio judged exactly.
+    let scope = SequenceScope::new(&["3, 6, 12, 24", "a_n = 3*2^(n-1)"]);
+    assert_eq!(scope.check_at(1, "a_n = 3*2^(n-1)"), right_a);
+    let scope = SequenceScope::new(&["3, 6, 12, 24", "a_n = 3*2^n"]);
+    assert_eq!(
+        scope.check_at(1, "a_n = 3*2^n"),
+        Ok(SequenceVerdict::Wrong {
+            evidence: SeriesEvidence::NthTerm {
+                at: 1,
+                actual: Rational::from_int(3),
+                claimed: Rational::from_int(6),
+            },
+            used: vec![0],
+        })
+    );
+    // A stated first term and common difference, in either order. The
+    // stating lines themselves are context.
+    for lines in [
+        &["a_1 = 2", "d = 3", "a_n = 3n - 1"][..],
+        &["d = 3", "a_1 = 2", "a_n = 3n - 1"][..],
+    ] {
+        let scope = SequenceScope::new(lines);
+        assert_eq!(scope.check_at(2, "a_n = 3n - 1"), right_a);
+        assert_eq!(scope.check_at(0, lines[0]), Ok(SequenceVerdict::Context));
+        assert_eq!(scope.check_at(1, lines[1]), Ok(SequenceVerdict::Context));
+    }
+    // A stated first term and common ratio.
+    let scope = SequenceScope::new(&["a_1 = 3", "r = 2", "a_n = 3*2^(n-1)"]);
+    assert_eq!(scope.check_at(2, "a_n = 3*2^(n-1)"), right_a);
+    let scope = SequenceScope::new(&["a_1 = 3", "r = 2", "a_n = 3*2^n"]);
+    assert!(matches!(
+        scope.check_at(2, "a_n = 3*2^n"),
+        Ok(SequenceVerdict::Wrong { .. })
+    ));
+    // A `given` definition with a sequence parameter states the general
+    // term directly.
+    let scope = SequenceScope::new(&["given a(n) = 3n - 1", "a_n = 3n - 1"]);
+    assert_eq!(scope.check_at(1, "a_n = 3n - 1"), right_a);
+    let scope = SequenceScope::new(&["given a(n) = 3n - 1", "a_n = 3n"]);
+    assert_eq!(
+        scope.check_at(1, "a_n = 3n"),
+        Ok(SequenceVerdict::Wrong {
+            evidence: SeriesEvidence::NthTerm {
+                at: 0,
+                actual: Rational::from_int(-1),
+                claimed: Rational::ZERO,
+            },
+            used: vec![0],
+        })
+    );
+    // Point claims are exact substitution at the written index.
+    let scope = SequenceScope::new(&["2, 5, 8, 11", "a_2 = 5"]);
+    assert_eq!(scope.check_at(1, "a_2 = 5"), right_a);
+    let scope = SequenceScope::new(&["2, 5, 8, 11", "a_2 = 6"]);
+    assert_eq!(
+        scope.check_at(1, "a_2 = 6"),
+        Ok(SequenceVerdict::Wrong {
+            evidence: SeriesEvidence::NthTerm {
+                at: 2,
+                actual: Rational::from_int(5),
+                claimed: Rational::from_int(6),
+            },
+            used: vec![0],
+        })
+    );
+    // A parameter line against a list is judged when the list decides it.
+    let scope = SequenceScope::new(&["2, 5, 8, 11", "d = 3"]);
+    assert_eq!(
+        scope.check_at(1, "d = 3"),
+        Ok(SequenceVerdict::Right { name: 'd' })
+    );
+    let scope = SequenceScope::new(&["2, 5, 8, 11", "d = 4"]);
+    assert_eq!(
+        scope.check_at(1, "d = 4"),
+        Ok(SequenceVerdict::Wrong {
+            evidence: SeriesEvidence::NthTermParameter {
+                ratio: false,
+                actual: Rational::from_int(3),
+                claimed: Rational::from_int(4),
+            },
+            used: vec![0],
+        })
+    );
+    // A constant list states the constant term in both families.
+    let scope = SequenceScope::new(&["4, 4, 4", "a_n = 4"]);
+    assert_eq!(scope.check_at(1, "a_n = 4"), right_a);
+    // A list fitting neither family, and a two-term list fitting both with
+    // different continuations, state no general term: never a guess. A
+    // point inside a two-term list is still exact substitution.
+    let scope = SequenceScope::new(&["1, 2, 4, 7", "a_n = n^2 - n + 1"]);
+    assert_eq!(
+        scope.check_at(1, "a_n = n^2 - n + 1"),
+        Err(StepError::UnsupportedSeries)
+    );
+    let scope = SequenceScope::new(&["2, 5", "a_n = 3n - 1"]);
+    assert_eq!(
+        scope.check_at(1, "a_n = 3n - 1"),
+        Err(StepError::UnsupportedSeries)
+    );
+    let scope = SequenceScope::new(&["2, 5", "a_2 = 5"]);
+    assert_eq!(scope.check_at(1, "a_2 = 5"), right_a);
+    // Conflicting context sources stay grey, never a silent choice.
+    let scope = SequenceScope::new(&["2, 5, 8, 11", "a_1 = 9", "d = 3", "a_n = 3n - 1"]);
+    assert_eq!(
+        scope.check_at(3, "a_n = 3n - 1"),
+        Err(StepError::ConflictingSequence)
+    );
+    // Index letters `x` and `e`, a literal `x`, and recursive forms refuse.
+    let scope = SequenceScope::new(&["2, 5, 8, 11", "a_x = 3x - 1"]);
+    assert_eq!(
+        scope.check_at(1, "a_x = 3x - 1"),
+        Err(StepError::SeriesVariable)
+    );
+    let scope = SequenceScope::new(&["2, 5, 8, 11", "a_n = 3x - 1"]);
+    assert_eq!(
+        scope.check_at(1, "a_n = 3x - 1"),
+        Err(StepError::SeriesVariable)
+    );
+    let scope = SequenceScope::new(&["2, 5, 8, 11", "a_n = a_{n-1} + 3"]);
+    assert_eq!(
+        scope.check_at(1, "a_n = a_{n-1} + 3"),
+        Err(StepError::SeriesVariable)
+    );
+    // The pair checker judges the two-line forms and refuses a mixed step.
+    assert_eq!(check_step("2, 5, 8, 11", "a_n = 3n - 1"), Step::Right);
+    assert_eq!(
+        check_step("a_n = 3n - 1", "x = 3"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+}
+
+#[test]
+fn givens_accept_a_parameter_other_than_x() {
+    let scope = GivenScope::new(&["given f(n) = n^2"]);
+    assert_eq!(scope.definition_error(0), None);
+    assert_eq!(scope.check("f(3) = 9"), Ok(Step::Right));
+    assert_eq!(
+        scope.check("f(3) = 8"),
+        Ok(Step::Wrong {
+            counterexample: Counterexample::numbers(Rational::from_int(9), Rational::from_int(8))
+        })
+    );
+    // A literal `x` word in a non-`x` body refuses the definition.
+    let scope = GivenScope::new(&["given f(t) = t + x"]);
+    assert_eq!(scope.definition_error(0), Some(StepError::GivenForm));
+    // A branch is written in the parameter letter.
+    let scope = GivenScope::new(&["given f(t) = t^2, t >= 0"]);
+    assert_eq!(scope.definition_error(0), None);
+    assert_eq!(scope.check("f(3) = 9"), Ok(Step::Right));
+    // A non-`x` body may call an `x` body, and inverses read the body in
+    // its own parameter.
+    let scope = GivenScope::new(&["given g(t) = t^2", "given f(x) = g(x) + 1"]);
+    assert_eq!(scope.check("f(3) = 10"), Ok(Step::Right));
+    let scope = GivenScope::new(&["given f(t) = 2t + 1"]);
+    assert_eq!(scope.check("f^-1(7) = 3"), Ok(Step::Right));
+}
+
+#[test]
 fn symbolic_closed_forms_are_proven_by_exact_polynomial_identity() {
     for line in [
         "sum_{k=1}^n 1 = n",
@@ -6736,7 +6993,7 @@ fn symbolic_closed_forms_are_proven_by_exact_polynomial_identity() {
             "{line}"
         );
     }
-    // The numeric lane is unchanged, including its index rule.
+    // The numeric lane sums the written range whatever the index letter.
     assert_eq!(
         series_claim("sum_{n=1}^5 n = 15"),
         Ok(SeriesCheck::Right(SeriesResult::FiniteSum {
@@ -6745,7 +7002,9 @@ fn symbolic_closed_forms_are_proven_by_exact_polynomial_identity() {
     );
     assert_eq!(
         series_claim("sum_{k=1}^5 k = 15"),
-        Err(StepError::SeriesVariable)
+        Ok(SeriesCheck::Right(SeriesResult::FiniteSum {
+            value: Rational::from_int(15)
+        }))
     );
 }
 

@@ -4928,6 +4928,27 @@ impl App {
                     crate::math::SeriesEvidence::FiniteSum { actual, claimed } => {
                         format!("the finite sum is {}, not {}", number(*actual), number(*claimed))
                     }
+                    crate::math::SeriesEvidence::NthTerm {
+                        at,
+                        actual,
+                        claimed,
+                    } => format!(
+                        "at {at} the term is {}, not {}",
+                        number(*actual),
+                        number(*claimed)
+                    ),
+                    crate::math::SeriesEvidence::NthTermParameter {
+                        ratio,
+                        actual,
+                        claimed,
+                    } => {
+                        let what = if *ratio {
+                            "common ratio"
+                        } else {
+                            "common difference"
+                        };
+                        format!("the {what} is {}, not {}", number(*actual), number(*claimed))
+                    }
                     crate::math::SeriesEvidence::ClosedForm { at, actual, claimed } => format!(
                         "at {at} the sum is {}, not {}",
                         number(*actual),
@@ -5319,6 +5340,10 @@ impl App {
                     format!("The closed form is exact for every {bound}, in {index}."),
                     None,
                 ),
+                SeriesResult::NthTerm { name } => (
+                    format!("The nth term of {name} is exact."),
+                    None,
+                ),
                 SeriesResult::Sequence { limit } => (
                     match limit {
                         LimitValue::Finite(value) => {
@@ -5490,6 +5515,10 @@ impl App {
                 } else if series_claim {
                     let prefix = match counterexample.series_evidence() {
                         Some(crate::math::SeriesEvidence::FiniteSum { .. }) => "Not the finite sum",
+                        Some(crate::math::SeriesEvidence::NthTerm { .. }) => "Not the nth term",
+                        Some(crate::math::SeriesEvidence::NthTermParameter { .. }) => {
+                            "Not the sequence parameter"
+                        }
                         Some(crate::math::SeriesEvidence::ClosedForm { .. }) => {
                             "Not the closed form"
                         }

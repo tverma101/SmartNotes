@@ -44,6 +44,7 @@ mod probability;
 mod quadratic;
 mod rational_abs;
 mod relation;
+mod sequence;
 mod series;
 mod stats;
 mod taylor;
@@ -76,12 +77,14 @@ pub(in crate::math) use self::mixed_trig::{
 pub(in crate::math) use self::limit::negate_limit;
 pub(in crate::math) use self::parser::*;
 pub(in crate::math) use self::relation::*;
+pub(in crate::math) use self::series::{evaluate_term, geometric_form};
 pub(in crate::math) use self::trig::*;
 
 pub use self::algebra::{equivalent, CanonError, Polynomial};
 pub use self::applications::{application_claim, is_application_claim};
 pub use self::improper::{improper_claim, is_improper_claim};
 pub use self::integrals::{integral_claim, is_integral_claim};
+pub use self::sequence::{is_sequence_claim, SequenceScope, SequenceVerdict};
 pub use self::series::{is_series_claim, series_claim};
 pub use self::taylor::{is_taylor_claim, taylor_claim};
 pub use self::check::{
@@ -127,6 +130,7 @@ pub use self::stats::{is_stats_claim, is_stats_declaration, stats_claim, StatsSc
 pub use self::long_division::{check_bracket, check_partial, parse_cell, CellVerdict, DivKind};
 pub use self::exact::{Algebraic, AngleUnit, Expr, Rational, TrigAngle};
 pub use self::givens::{is_claim as is_given_claim, is_definition_line, GivenScope};
+pub(in crate::math) use self::givens::one_var_definition;
 pub use self::probability::{
     is_claim as is_probability_claim, is_model_line as is_probability_model_line, ProbabilityScope,
 };

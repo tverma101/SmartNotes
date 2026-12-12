@@ -1993,11 +1993,12 @@ mod tests {
             check_step("3sqrt(2)", "3sqrt(2)"),
             Step::Unsupported(_)
         ));
-        // A sum over an index other than `n` stays grey.
+        // A sum over an index other than `n` is translated and judged
+        // exactly as the typed spelling is.
         assert_eq!(canon("\\sum_{k=1}^{5}k=15"), "sum_{k=1}^{5}k=15");
         assert!(matches!(
             check_step("sum_{k=1}^{5}k=15", "sum_{k=1}^{5}k=15"),
-            Step::Unsupported(_)
+            Step::Right
         ));
         // A limit approaching through another variable stays grey.
         assert_eq!(canon("\\lim_{y\\to2}(3x+1)=7"), "lim_{y->2}(3x+1)=7");
