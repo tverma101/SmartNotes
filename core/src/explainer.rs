@@ -275,6 +275,20 @@ pub fn lane_of(counterexample: &Counterexample) -> &'static str {
         "trigonometric"
     } else if counterexample.unit_evidence().is_some() {
         "units"
+    } else if counterexample.precalc_evidence().is_some() {
+        match counterexample.precalc_evidence() {
+            Some(
+                crate::math::PrecalcEvidence::ConicPoint { .. }
+                | crate::math::PrecalcEvidence::ConicValue { .. },
+            ) => "conic",
+            Some(
+                crate::math::PrecalcEvidence::PolarPoint { .. }
+                | crate::math::PrecalcEvidence::PolarValue { .. }
+                | crate::math::PrecalcEvidence::ParametricPoint { .. },
+            ) => "polar",
+            Some(crate::math::PrecalcEvidence::TriangleValue { .. }) => "triangle",
+            _ => "sign chart",
+        }
     } else if counterexample.is_identity() {
         "identity"
     } else {

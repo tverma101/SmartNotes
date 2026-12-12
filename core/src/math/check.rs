@@ -20,6 +20,7 @@ pub fn is_relation(input: &str) -> bool {
         || is_discrete_claim(input)
         || is_coord_claim(input)
         || is_complex_claim(input)
+        || conics::is_claim(input)
     {
         return true;
     }
@@ -70,6 +71,7 @@ pub fn is_equation(input: &str) -> bool {
         || is_stats_claim(input)
         || is_coord_claim(input)
         || is_complex_claim(input)
+        || conics::is_claim(input)
         || crate::system::shaped(input)
     {
         return false;
@@ -167,6 +169,17 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match multivar_claim(current) {
+            Ok(MethodCheck::Right) => Step::Right,
+            Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A conic line is judged here before the coordinate lane, which
+    // claims every non-circle conic only to refuse it.
+    if conics::is_claim(previous) || conics::is_claim(current) {
+        return match conics::step_pair(previous, current) {
             Ok(MethodCheck::Right) => Step::Right,
             Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::integral(evidence),

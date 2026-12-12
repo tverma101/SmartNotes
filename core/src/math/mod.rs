@@ -21,6 +21,7 @@ mod algebra;
 mod applications;
 mod check;
 mod complex;
+mod conics;
 mod constants;
 mod coord;
 mod derivative;
@@ -119,7 +120,8 @@ pub use self::evidence::{
     DerivativeDomain, DerivativeEvidence, DiscreteCheck, DiscreteElement, DiscreteEvidence,
     DivisionEvidence,
     ExtremumKind, ImproperCheck, ImproperClaim, ImproperEvidence, ImproperVerdict, IntegralCheck,
-    IntegralEvidence, LimitClaim, LimitValue, LongDivisionEvidence, ProbabilityCheck,
+    IntegralEvidence, LimitClaim, LimitValue, LongDivisionEvidence, PrecalcEvidence,
+    ProbabilityCheck,
     ProbabilityEvidence, RadiusValue,
     SequenceClaim, SeriesCheck, SeriesClaim, SeriesEvidence, SeriesResult, SeriesVerdict, StatKind,
     StatsCheck, StatsEvidence, Step, StepError, TrigCheck, TrigEvidence, TrigPairDomain,

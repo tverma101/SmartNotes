@@ -17,7 +17,7 @@ use crate::explainer::{
 };
 use crate::math::{
     ApplicationEvidence, Continuity, Counterexample, DerivativeDomain, DerivativeEvidence, ExtremumKind,
-    LimitValue, SeriesResult, SeriesVerdict, TrigEvidence, TrigProof,
+    LimitValue, PrecalcEvidence, SeriesResult, SeriesVerdict, TrigEvidence, TrigProof,
 };
 use crate::store::{self, Folder, Shelf, Sort, View};
 use crate::theme::*;
@@ -4642,6 +4642,40 @@ impl App {
             },
         };
         let witness = |c: &crate::math::Counterexample| {
+            if let Some(evidence) = c.precalc_evidence() {
+                use crate::math::PrecalcEvidence::*;
+                return match evidence {
+                    ConicPoint { at, premise, claimed } => format!(
+                        "the point {at} is on one conic but not the other ({premise} against {claimed})"
+                    ),
+                    ConicValue { kind, actual, claimed } => {
+                        format!("the {kind} is {actual}, not {claimed}")
+                    }
+                    PolarPoint { at, premise, claimed } => format!(
+                        "the point {at} is on one curve but not the other ({premise} against {claimed})"
+                    ),
+                    PolarValue { actual, claimed } => {
+                        format!("the exact value is {actual}, not {claimed}")
+                    }
+                    ParametricPoint { at, premise, claimed } => format!(
+                        "the point {at} comes from the parametric curve ({premise}), but the claimed equation gives {claimed}"
+                    ),
+                    TriangleValue { name, actual, claimed } => {
+                        format!("{name} is {actual}, not {claimed}")
+                    }
+                    SignSample { at, actual, claimed } => format!(
+                        "at x = {}, the expression is {actual}, not {claimed}",
+                        number(*at)
+                    ),
+                    SignEndpoint { at, actual, claimed } => format!(
+                        "x = {} is {actual}, not {claimed}",
+                        number(*at)
+                    ),
+                    RationalClaim { kind, actual, claimed } => {
+                        format!("the {kind} is {actual}, not {claimed}")
+                    }
+                };
+            }
             if let Some(evidence) = c.unit_evidence() {
                 return match evidence {
                     crate::math::UnitEvidence::Values { actual, claimed } => {
@@ -4905,6 +4939,9 @@ impl App {
                             crate::math::ImproperClaim::Diverges => "diverges".to_string(),
                         };
                         format!("the improper integral {actual}, not {claimed}")
+                    }
+                    crate::math::IntegralEvidence::Precalc(_) => {
+                        "the exact precalculus value differs".to_string()
                     }
                 };
             }
@@ -5447,6 +5484,10 @@ impl App {
                     crate::math::StepError::StatsForm => "Grey: write a descriptive statistic as `mean = value` or `mean of [1, 2, 3] = value` with exact values.",
                     crate::math::StepError::StatsContext => "Grey: this box needs one readable `data = [...]` list for that statistic.",
                     crate::math::StepError::UnsupportedStats => "Grey: the data do not determine that statistic exactly.",
+                    crate::math::StepError::UnsupportedConic => "Grey: this conic claim is outside the exact forms (an ellipse, hyperbola or parabola with no xy term).",
+                    crate::math::StepError::UnsupportedPolar => "Grey: this polar or parametric claim is outside the exact forms at special angles.",
+                    crate::math::StepError::UnsupportedTriangle => "Grey: these triangle givens do not determine that value exactly at special angles.",
+                    crate::math::StepError::UnsupportedSignChart => "Grey: this sign chart or domain claim is outside the exact rational forms.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)
@@ -5465,6 +5506,7 @@ impl App {
                 let discrete_claim = counterexample.discrete_evidence().is_some();
                 let probability_claim = counterexample.probability_evidence().is_some();
                 let stats_claim = counterexample.stats_evidence().is_some();
+                let precalc_claim = counterexample.precalc_evidence().is_some();
                 let trig_identity = counterexample
                     .trig_evidence()
                     .is_some_and(TrigEvidence::is_identity);
@@ -5559,6 +5601,21 @@ impl App {
                     format!("Not the same solution set: {}.", witness(counterexample))
                 } else if trig_claim {
                     format!("Not the trigonometric value: {}.", witness(counterexample))
+                } else if precalc_claim {
+                    let prefix = match counterexample.precalc_evidence() {
+                        Some(PrecalcEvidence::ConicPoint { .. } | PrecalcEvidence::ConicValue { .. }) => {
+                            "Not this conic claim"
+                        }
+                        Some(
+                            PrecalcEvidence::PolarPoint { .. }
+                            | PrecalcEvidence::PolarValue { .. }
+                            | PrecalcEvidence::ParametricPoint { .. },
+                        ) => "Not this polar claim",
+                        Some(PrecalcEvidence::TriangleValue { .. }) => "Not this triangle claim",
+                        Some(PrecalcEvidence::RationalClaim { .. }) => "Not this domain claim",
+                        _ => "Not this sign chart",
+                    };
+                    format!("{prefix}: {}.", witness(counterexample))
                 } else if discrete_claim {
                     format!("Not so: {}.", witness(counterexample))
                 } else if stats_claim {
@@ -5571,7 +5628,7 @@ impl App {
                     format!("Not the same solutions: {}.", witness(counterexample))
                 };
                 let identity = counterexample.is_identity() || trig_claim || unit_claim;
-                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || division_claim || long_division_claim || series_claim || discrete_claim || probability_claim || stats_claim { None } else { previous.zip(current_text).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || division_claim || long_division_claim || series_claim || discrete_claim || probability_claim || stats_claim || precalc_claim { None } else { previous.zip(current_text).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current_text.and_then(|c| repair.apply(c));

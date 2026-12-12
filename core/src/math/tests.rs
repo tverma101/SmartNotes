@@ -1864,14 +1864,16 @@ fn unsupported_coordinate_forms_stay_grey() {
         "distance((1, 2, 3), (4, 6, 3)) = 5",
         // A polar point names pi, which this lane never reads as a coord.
         "distance((0, 0), (5, pi/6)) = 5",
-        // A conic that is not a circle.
-        "x^2 - y^2 = 1",
-        "4x^2 + 9y^2 = 36",
     ] {
         assert!(
             matches!(check_step(line, line), Step::Unsupported(_)),
             "{line} must stay grey"
         );
+    }
+    // A conic that is not a circle is judged by the conics lane now: the
+    // same equation against itself is right, not grey.
+    for line in ["x^2 - y^2 = 1", "4x^2 + 9y^2 = 36"] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
     }
     // A circle step to a non-circle conic stays grey, and a coordinate
     // claim is never compared with another lane's line.
@@ -9203,3 +9205,318 @@ fn discrete_lines_never_steal_algebra_lines() {
     );
     assert_eq!(check_step("2x+6=14", "2x=8"), Step::Right);
 }
+
+#[test]
+fn conic_equations_compare_in_every_form() {
+    // Standard form to scaled general form.
+    assert_eq!(
+        check_step("x^2/9 + y^2/4 = 1", "4x^2 + 9y^2 = 36"),
+        Step::Right
+    );
+    // A planted wrong constant is red with an exact point on one conic.
+    match check_step("x^2/9 + y^2/4 = 1", "4x^2 + 9y^2 = 13") {
+        Step::Wrong { counterexample } => {
+            let evidence = counterexample.precalc_evidence().expect("conic evidence");
+            assert!(
+                matches!(evidence, PrecalcEvidence::ConicPoint { at, .. } if at == "(3, 0)"),
+                "{evidence:?}"
+            );
+        }
+        other => panic!("expected Wrong, got {other:?}"),
+    }
+    // A completed square meets the expanded parabola.
+    assert_eq!(
+        check_step("y = x^2 - 4x + 7", "y = (x-2)^2 + 3"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step("y = x^2 - 4x + 7", "y = (x-2)^2 + 4"),
+        Step::Wrong { .. }
+    ));
+    // Hyperbola in two forms, and a wrong sign.
+    assert_eq!(
+        check_step("x^2/9 - y^2/16 = 1", "16x^2 - 9y^2 = 144"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step("x^2/9 - y^2/16 = 1", "16x^2 + 9y^2 = 144"),
+        Step::Wrong { .. }
+    ));
+    // Shifted ellipse, standard to general.
+    assert_eq!(
+        check_step("(x-1)^2/9 + (y+2)^2/4 = 1", "4x^2 - 8x + 9y^2 + 36y + 40 = 36"),
+        Step::Right
+    );
+    // An xy term is grey, never judged.
+    assert!(matches!(
+        check_step("xy = 4", "x^2 + xy = 4"),
+        Step::Unsupported(_)
+    ));
+    // Circles stay with the coordinate lane.
+    assert_eq!(
+        check_step("(x-1)^2 + (y-2)^2 = 9", "x^2 - 2x + y^2 - 4y = 4"),
+        Step::Right
+    );
+    // One-variable lines are never claimed as conics.
+    assert_eq!(check_step("x^2 = 4", "x = 2 or x = -2"), Step::Right);
+}
+
+#[test]
+fn conic_property_claims_are_exact() {
+    let ellipse = "x^2/9 + y^2/4 = 1";
+    assert_eq!(check_step(ellipse, "centre: (0, 0)"), Step::Right);
+    assert_eq!(check_step(ellipse, "center = (0, 0)"), Step::Right);
+    assert!(matches!(
+        check_step(ellipse, "centre: (1, 0)"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(check_step(ellipse, "major axis length: 6"), Step::Right);
+    assert_eq!(check_step(ellipse, "minor axis length: 4"), Step::Right);
+    assert!(matches!(
+        check_step(ellipse, "major axis length: 3"),
+        Step::Wrong { .. }
+    ));
+    // Foci at (±sqrt(5), 0); one named focus is a true singular claim.
+    assert_eq!(
+        check_step(ellipse, "foci: (sqrt(5), 0), (-sqrt(5), 0)"),
+        Step::Right
+    );
+    assert_eq!(check_step(ellipse, "focus: (sqrt(5), 0)"), Step::Right);
+    assert!(matches!(
+        check_step(ellipse, "foci: (sqrt(5), 0)"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(check_step(ellipse, "vertices: (3, 0), (-3, 0)"), Step::Right);
+    // e^2 = 1 - 4/9 = 5/9, so e = sqrt(5)/3.
+    assert_eq!(
+        check_step(ellipse, "eccentricity: sqrt(5)/3"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step(ellipse, "eccentricity: 5/9"),
+        Step::Wrong { .. }
+    ));
+    // Hyperbola asymptotes and foci.
+    let hyperbola = "x^2/9 - y^2/16 = 1";
+    assert_eq!(
+        check_step(hyperbola, "asymptotes: y = 4/3x, y = -4/3x"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step(hyperbola, "asymptote: y = -4/3x"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step(hyperbola, "asymptote: y = 3/4x"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(
+        check_step(hyperbola, "foci: (5, 0), (-5, 0)"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step(hyperbola, "transverse axis length: 6"),
+        Step::Right
+    );
+    // An ellipse has no asymptote: claiming one is false.
+    assert!(matches!(
+        check_step(ellipse, "asymptote: y = x"),
+        Step::Wrong { .. }
+    ));
+    // Parabola vertex, focus, directrix and eccentricity.
+    let parabola = "y = x^2 - 4x + 7";
+    assert_eq!(check_step(parabola, "vertex: (2, 3)"), Step::Right);
+    assert_eq!(check_step(parabola, "focus: (2, 13/4)"), Step::Right);
+    assert_eq!(check_step(parabola, "directrix: y = 11/4"), Step::Right);
+    assert_eq!(check_step(parabola, "eccentricity: 1"), Step::Right);
+    assert!(matches!(
+        check_step(parabola, "vertex: (2, 4)"),
+        Step::Wrong { .. }
+    ));
+    assert!(matches!(
+        check_step(parabola, "directrix: y = 3"),
+        Step::Wrong { .. }
+    ));
+    // Horizontal parabola.
+    assert_eq!(check_step("x = y^2 + 2y + 2", "vertex: (1, -1)"), Step::Right);
+    assert_eq!(
+        check_step("x = (y+1)^2 + 1", "x = y^2 + 2y + 2"),
+        Step::Right
+    );
+    // A property claim with no conic above it is grey.
+    assert!(matches!(
+        check_step("2x = 8", "centre: (0, 0)"),
+        Step::Unsupported(_)
+    ));
+    // A malformed property value is grey, not a guess.
+    assert!(matches!(
+        check_step(ellipse, "centre: (0,"),
+        Step::Unsupported(_)
+    ));
+    // Through the typed box the pair reads as a derivation.
+    let states = crate::words::checks("x^2/9 + y^2/4 = 1\ncentre: (0, 0)\ncentre: (1, 0)");
+    assert_eq!(states[1], Some(crate::check::LineState::Proven));
+    assert!(matches!(states[2], Some(crate::check::LineState::Wrong { .. })));
+}
+
+#[test]
+fn conic_malformed_huge_and_deep_inputs_stay_grey() {
+    let ellipse = "x^2/9 + y^2/4 = 1";
+    for bad in [
+        "x^2/9 + y^2/4 =",
+        "x^2/9 + y^2/4 = 1 = 2",
+        "x^2/999999999999999999999999999999999999999999999999999999999 + y^2/4 = 1",
+        "x^2/9 + y^2/4 ≈ 1",
+        "x^2/(y-2) + y^2/4 = 1",
+    ] {
+        assert!(
+            matches!(check_step(ellipse, bad), Step::Unsupported(_)),
+            "{bad:?} must stay grey, got {:?}",
+            check_step(ellipse, bad)
+        );
+    }
+    let deep = format!("{}x^2 + y^2 = 1", "(".repeat(60)) + &")".repeat(60);
+    assert!(matches!(
+        check_step(ellipse, &deep),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn conic_randomised_cross_check() {
+    // Seeded generator with known truth: equivalent rewrites must be
+    // right, perturbed equations must never be right, and a wrong
+    // property value must never be right. 2000 cases.
+    let mut state: u64 = 0x5eed_1234_5678_9abc;
+    let mut next = move |range: u64| -> u64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % range
+    };
+    let render = |a: i128, b: i128, d: i128, e: i128, f: i128| -> String {
+        let term = |coef: i128, var: &str, first: &mut bool, out: &mut String| {
+            if coef == 0 {
+                return;
+            }
+            let body = if var.is_empty() {
+                coef.unsigned_abs().to_string()
+            } else if coef.unsigned_abs() == 1 {
+                var.to_string()
+            } else {
+                format!("{}{var}", coef.unsigned_abs())
+            };
+            if *first {
+                if coef < 0 {
+                    out.push('-');
+                }
+                *first = false;
+            } else {
+                out.push_str(if coef < 0 { " - " } else { " + " });
+            }
+            out.push_str(&body);
+        };
+        let mut out = String::new();
+        let mut first = true;
+        term(a, "x^2", &mut first, &mut out);
+        term(b, "y^2", &mut first, &mut out);
+        term(d, "x", &mut first, &mut out);
+        term(e, "y", &mut first, &mut out);
+        term(f, "", &mut first, &mut out);
+        if out.is_empty() {
+            out.push('0');
+        }
+        format!("{out} = 0")
+    };
+    let axis_vals = [1i128, 2, 4, 5, 9, 16, 25];
+    for case in 0..2000u32 {
+        let h = next(7) as i128 - 3;
+        let k = next(7) as i128 - 3;
+        let a_sq = axis_vals[next(7) as usize];
+        let mut b_sq = axis_vals[next(7) as usize];
+        if a_sq == b_sq {
+            b_sq = axis_vals.iter().copied().find(|v| *v != a_sq).unwrap();
+        }
+        let hyperbola = next(2) == 1;
+        let (a, b, f0) = if hyperbola {
+            (b_sq, -a_sq, -(a_sq * b_sq))
+        } else {
+            (b_sq, a_sq, a_sq * b_sq)
+        };
+        // A(x-h)^2 + B(y-k)^2 = F expands with D = -2Ah, E = -2Bk and
+        // constant S - F where S = Ah^2 + Bk^2.
+        let (d0, e0, f00) = (
+            -2 * a * h,
+            -2 * b * k,
+            a * h * h + b * k * k - f0,
+        );
+        let premise = render(a, b, d0, e0, f00);
+        match next(4) {
+            0 => {
+                // Scaled rewrite: must be right.
+                let m = (next(5) as i128 + 1) * if next(2) == 0 { 1 } else { -1 };
+                let variant = render(a * m, b * m, d0 * m, e0 * m, f00 * m);
+                assert_eq!(
+                    check_step(&premise, &variant),
+                    Step::Right,
+                    "case {case}: {premise} vs {variant}"
+                );
+            }
+            1 => {
+                // Perturbed constant: never right; red is allowed only
+                // with an exact witness, which the lane guarantees.
+                let delta = next(5) as i128 + 1;
+                let variant = render(a, b, d0, e0, f00 + delta);
+                let verdict = check_step(&premise, &variant);
+                assert!(
+                    !matches!(verdict, Step::Right),
+                    "case {case}: {premise} vs {variant} must not be right"
+                );
+                if let Step::Wrong { counterexample } = &verdict {
+                    assert!(
+                        counterexample.precalc_evidence().is_some(),
+                        "case {case}: wrong without conic evidence"
+                    );
+                }
+            }
+            2 => {
+                // Centre claim: right exactly at (h, k).
+                let wrong_centre = next(2) == 0;
+                let (cx, cy) = if wrong_centre {
+                    (h + 1 + next(3) as i128, k)
+                } else {
+                    (h, k)
+                };
+                let claim = format!("centre: ({cx}, {cy})");
+                let verdict = check_step(&premise, &claim);
+                if wrong_centre {
+                    assert!(
+                        matches!(verdict, Step::Wrong { .. }),
+                        "case {case}: {premise} vs {claim}"
+                    );
+                } else {
+                    assert_eq!(verdict, Step::Right, "case {case}: {premise} vs {claim}");
+                }
+            }
+            _ => {
+                // Parabola in vertex form against its expansion.
+                let p_num = next(5) as i128 + 1;
+                let (ph, pk) = (h, k);
+                let premise = format!("y = (x - {ph})^2 * {p_num} + {pk}");
+                let premise = premise.replace("- -", "+ ");
+                let expanded = format!(
+                    "y = {}x^2 + {}x + {}",
+                    p_num,
+                    -2 * p_num * ph,
+                    p_num * ph * ph + pk
+                );
+                assert_eq!(
+                    check_step(&premise, &expanded),
+                    Step::Right,
+                    "case {case}: {premise} vs {expanded}"
+                );
+            }
+        }
+    }
+}
+
