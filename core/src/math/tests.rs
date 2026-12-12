@@ -1396,6 +1396,204 @@ fn unsupported_vector_claims_stay_grey() {
 }
 
 #[test]
+fn coordinate_distance_claims_are_proved_exactly() {
+    for line in [
+        "sqrt((x2-x1)^2 + (y2-y1)^2) = sqrt((x1-x2)^2 + (y1-y2)^2)",
+        "sqrt((x_1-x_2)^2 + (y_1-y_2)^2) = sqrt((x2-x1)^2 + (y2-y1)^2)",
+        "distance((1, 2), (4, 6)) = 5",
+        "dist((1, 2), (4, 6)) = 5",
+        "distance between (1, 2) and (4, 6) = 5",
+        "distance((0, 0), (2, 2)) = 2sqrt(2)",
+        "distance((x1, y1), (x2, y2)) = sqrt((x2-x1)^2 + (y2-y1)^2)",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    // The bare distance formula carries over as a derivation step.
+    let formula = "sqrt((x2-x1)^2 + (y2-y1)^2)";
+    assert_eq!(check_step(formula, formula), Step::Right);
+    assert_eq!(
+        check_step(formula, "sqrt((x1-x2)^2 + (y1-y2)^2)"),
+        Step::Right
+    );
+}
+
+#[test]
+fn a_wrong_coordinate_distance_is_red_with_exact_evidence() {
+    let Step::Wrong { counterexample } =
+        check_step("distance((1, 2), (4, 6))", "distance((1, 2), (4, 6)) = 6")
+    else {
+        panic!("a wrong distance must be red");
+    };
+    assert_eq!(
+        counterexample.integral_evidence(),
+        Some(&IntegralEvidence::Coord(CoordEvidence::Value {
+            actual: "5".to_string(),
+            claimed: "6".to_string(),
+        }))
+    );
+    // A missing square in the named formula is red at one exact assignment
+    // to x1, x2, y1 and y2, with both exact values there.
+    let Step::Wrong { counterexample } = check_step(
+        "sqrt((x2-x1)^2 + (y2-y1)^2) = sqrt((x2-x1)^2 + (y2-y1))",
+        "sqrt((x2-x1)^2 + (y2-y1)^2) = sqrt((x2-x1)^2 + (y2-y1))",
+    ) else {
+        panic!("a wrong distance formula must be red");
+    };
+    assert!(matches!(
+        counterexample.integral_evidence(),
+        Some(IntegralEvidence::Coord(CoordEvidence::Formula { .. }))
+    ));
+    // The same wrong formula as a bare step is red too.
+    assert!(matches!(
+        check_step("sqrt((x2-x1)^2 + (y2-y1)^2)", "sqrt((x2-x1)^2 + (y2-y1))"),
+        Step::Wrong { .. }
+    ));
+}
+
+#[test]
+fn coordinate_midpoint_claims_are_proved_and_refuted_exactly() {
+    for line in [
+        "((1+5)/2, (2+6)/2) = (3, 4)",
+        "midpoint((1, 2), (5, 6)) = (3, 4)",
+        "midpoint of (1, 2) and (5, 6) = (3, 4)",
+        "((x1+x2)/2, (y1+y2)/2) = ((x2+x1)/2, (y2+y1)/2)",
+        "midpoint((x1, y1), (x2, y2)) = ((x1+x2)/2, (y1+y2)/2)",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    let wrong = "((1+5)/2, (2+6)/2) = (3, 5)";
+    let Step::Wrong { counterexample } = check_step(wrong, wrong) else {
+        panic!("a wrong midpoint must be red");
+    };
+    assert_eq!(
+        counterexample.integral_evidence(),
+        Some(&IntegralEvidence::Coord(CoordEvidence::Point {
+            actual: "(3, 4)".to_string(),
+            claimed: "(3, 5)".to_string(),
+        }))
+    );
+    let wrong_named = "((x1+x2)/2, (y1+y2)/2) = ((x1+x2)/3, (y1+y2)/2)";
+    assert!(matches!(
+        check_step(wrong_named, wrong_named),
+        Step::Wrong { .. }
+    ));
+}
+
+#[test]
+fn coordinate_slope_claims_are_proved_and_refuted_exactly() {
+    for line in [
+        "(y2-y1)/(x2-x1) = (y1-y2)/(x1-x2)",
+        "slope((1, 2), (4, 6)) = 4/3",
+        "slope of (1, 2) and (4, 6) = 4/3",
+        "slope((x1, y1), (x2, y2)) = (y2-y1)/(x2-x1)",
+        "slope((1, 2), (1, 6)) = undefined",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    let wrong = "slope((1, 2), (4, 6)) = 3/4";
+    let Step::Wrong { counterexample } = check_step(wrong, wrong) else {
+        panic!("a wrong slope must be red");
+    };
+    assert_eq!(
+        counterexample.integral_evidence(),
+        Some(&IntegralEvidence::Coord(CoordEvidence::Value {
+            actual: "4/3".to_string(),
+            claimed: "3/4".to_string(),
+        }))
+    );
+    // An inverted bare slope formula is red against the slope formula.
+    assert!(matches!(
+        check_step("(y2-y1)/(x2-x1)", "(x2-x1)/(y2-y1)"),
+        Step::Wrong { .. }
+    ));
+    // A vertical pair has no finite slope, and a non-vertical pair is not
+    // `undefined`: both are red with the exact slope on one side.
+    let vertical = "slope((1, 2), (1, 6)) = 2";
+    let Step::Wrong { counterexample } = check_step(vertical, vertical) else {
+        panic!("a finite slope on a vertical pair must be red");
+    };
+    assert_eq!(
+        counterexample.integral_evidence(),
+        Some(&IntegralEvidence::Coord(CoordEvidence::UndefinedSlope {
+            actual: "undefined".to_string(),
+            claimed: "2".to_string(),
+        }))
+    );
+    let not_vertical = "slope((1, 2), (4, 6)) = undefined";
+    let Step::Wrong { counterexample } = check_step(not_vertical, not_vertical) else {
+        panic!("`undefined` on a non-vertical pair must be red");
+    };
+    assert_eq!(
+        counterexample.integral_evidence(),
+        Some(&IntegralEvidence::Coord(CoordEvidence::UndefinedSlope {
+            actual: "4/3".to_string(),
+            claimed: "undefined".to_string(),
+        }))
+    );
+}
+
+#[test]
+fn circle_equations_are_compared_as_conics_exactly() {
+    let standard = "(x-1)^2 + (y-2)^2 = 9";
+    // The expanded form, and a multiple of the whole equation, are the
+    // same conic.
+    assert_eq!(
+        check_step(standard, "x^2 + y^2 - 2x - 4y - 4 = 0"),
+        Step::Right
+    );
+    assert_eq!(check_step(standard, "2*((x-1)^2 + (y-2)^2) = 18"), Step::Right);
+    assert_eq!(check_step(standard, standard), Step::Right);
+    // A wrong radius and a wrong centre are each red at an exact point on
+    // one circle but not the other.
+    for claimed in ["(x-1)^2 + (y-2)^2 = 16", "(x-2)^2 + (y-2)^2 = 9"] {
+        let Step::Wrong { counterexample } = check_step(standard, claimed) else {
+            panic!("{claimed} must be red against {standard}");
+        };
+        let Some(IntegralEvidence::Coord(CoordEvidence::Circle {
+            at,
+            premise,
+            claimed: value,
+        })) = counterexample.integral_evidence()
+        else {
+            panic!("{claimed} must carry a circle witness");
+        };
+        assert!(!at.is_empty(), "{claimed}");
+        assert!(
+            (premise == "0") != (value == "0"),
+            "{claimed}: one side must hold at {at}"
+        );
+    }
+}
+
+#[test]
+fn unsupported_coordinate_forms_stay_grey() {
+    for line in [
+        // Three-dimensional points are outside the pair slice.
+        "distance((1, 2, 3), (4, 6, 3)) = 5",
+        // A polar point names pi, which this lane never reads as a coord.
+        "distance((0, 0), (5, pi/6)) = 5",
+        // A conic that is not a circle.
+        "x^2 - y^2 = 1",
+        "4x^2 + 9y^2 = 36",
+    ] {
+        assert!(
+            matches!(check_step(line, line), Step::Unsupported(_)),
+            "{line} must stay grey"
+        );
+    }
+    // A circle step to a non-circle conic stays grey, and a coordinate
+    // claim is never compared with another lane's line.
+    assert!(matches!(
+        check_step("(x-1)^2 + (y-2)^2 = 9", "x^2 - y^2 = 1"),
+        Step::Unsupported(_)
+    ));
+    assert_eq!(
+        check_step("distance((1, 2), (4, 6)) = 5", "x^2 = 4"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+}
+
+#[test]
 fn given_two_variable_definitions_are_evaluated_exactly() {
     let scope = GivenScope::new(&["given f(x, y) = x^2 + y", "given g(x, y) = x*y"]);
     assert_eq!(scope.check("f(2, 3) = 7"), Ok(Step::Right));

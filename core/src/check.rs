@@ -11,7 +11,7 @@ use crate::math::{
     is_derivative, is_discrete_claim, is_discrete_set_claim, is_division_claim, division_claim,
     is_constant_claim, is_improper_claim, is_integral_claim, is_method_claim, is_multivar_claim,
     is_radical_claim,
-    is_vector_claim,
+    is_vector_claim, coord_claim, is_coord_value_claim,
     method_claim, multivar_claim, vector_claim, DivisionCheck, MethodCheck,
     is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
     limit_claim, series_claim, DiscreteScope, StatsScope,
@@ -437,6 +437,24 @@ fn check_inner_with_deps(
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match multivar_claim(line) {
+                Ok(MethodCheck::Right) => LineState::Proven,
+                Ok(MethodCheck::Wrong { evidence }) => LineState::Wrong {
+                    counterexample: Counterexample::integral(evidence),
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
+            states.push(state);
+            continue;
+        }
+        // A coordinate-geometry value claim states its whole result, so it
+        // is judged on its own and neither supplies nor breaks context.
+        if is_coord_value_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            let state = cached_line(&mut cache, line, |line| match coord_claim(line) {
                 Ok(MethodCheck::Right) => LineState::Proven,
                 Ok(MethodCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::integral(evidence),

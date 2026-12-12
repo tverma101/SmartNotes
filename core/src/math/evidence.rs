@@ -316,6 +316,8 @@ pub enum IntegralEvidence {
     TwoVariable { expected: String, claimed: String },
     /// A bracket-vector claim is false with exact evidence.
     Vector(VectorEvidence),
+    /// A coordinate-geometry claim is false with exact evidence.
+    Coord(CoordEvidence),
     /// The two sides of a two-variable identity differ at this exact point.
     TwoVariableDifference {
         at_x: Rational,
@@ -699,6 +701,38 @@ pub enum VectorEvidence {
     Vector { actual: String, claimed: String },
     /// One exact value differs, as in a dot product or a squared magnitude.
     Value { actual: Rational, claimed: Rational },
+}
+
+/// Why a coordinate-geometry claim is false. Every value is exact: a
+/// written value or point, one assignment to the named coordinates, or
+/// one point on exactly one of two circles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoordEvidence {
+    /// One exact scalar value differs, as in a distance or a slope.
+    Value { actual: String, claimed: String },
+    /// One exact point differs, as in a midpoint.
+    Point { actual: String, claimed: String },
+    /// The slope is on one side of `undefined` and the claim says the
+    /// other: `actual` is the exact slope (or the word `undefined`) and
+    /// `claimed` is what the line said.
+    UndefinedSlope { actual: String, claimed: String },
+    /// Two formula sides differ at this exact assignment to the named
+    /// coordinates, with both exact values there.
+    Formula {
+        at: Vec<(String, Rational)>,
+        actual: String,
+        claimed: String,
+    },
+    /// Two formula sides are not defined at the same named-coordinate
+    /// assignment, and this exact assignment defines only one side.
+    Domain { at: Vec<(String, Rational)> },
+    /// Two circle equations differ at this exact point: the point string,
+    /// and each equation's left-minus-right value there, one of them zero.
+    Circle {
+        at: String,
+        premise: String,
+        claimed: String,
+    },
 }
 
 /// Exact evidence for one wrong cell of a structured long-division
@@ -1335,6 +1369,8 @@ pub enum StepError {
     UnsupportedMultivar,
     /// A bracket-vector claim is malformed or outside the exact slice.
     UnsupportedVector,
+    /// A coordinate-geometry claim is malformed or outside the exact slice.
+    UnsupportedCoord,
     /// An identity rewrite was compared with an equation or inequality.
     MixedForms,
     /// Limit notation is incomplete or contains an unsupported relation.

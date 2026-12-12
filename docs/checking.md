@@ -23,7 +23,8 @@ function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `trig_two.rs`, `limit.rs`, `derivative.rs`,
 `mixed_trig.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
-`taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs` and `stats.rs` are the lane rules; `relation.rs` parses a written
+`taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs`, `stats.rs` and
+`coord.rs` are the lane rules; `relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -1019,6 +1020,38 @@ squared norm is a rational square: an irrational norm and a rounded decimal
 both stay grey, while a squared magnitude is exact. A variable component, a
 dot or crossed product across mismatched dimensions, more than five
 components, a malformed list and any overflow stay grey.
+
+A coordinate-geometry claim is self-contained exactly as a bracket-vector
+claim is, so one line states its whole result; a circle equation is the
+exception, because one circle line is a premise and the step is judged
+against the circle above it. The lane carries its own reader for `x` and
+`y` together with the named coordinates `x1`, `x2`, `y1` and `y2`, written
+plainly, underscored or with subscript digits, and never changes the shared
+parser. A distance claim is a whole square root over a sum of two squared
+differences, a `distance(P, Q)` or `distance between P and Q` side, or
+either of those against its claimed value: green when the exact values
+agree (an irrational distance is matched as the exact surd, so
+`distance((0, 0), (2, 2)) = 2sqrt(2)` is green), and red with the exact
+value when they do not. A slope claim is a quotient of two differences
+`(y2-y1)/(x2-x1)`, a `slope(P, Q)` side, or `undefined` for two points
+sharing an `x`: red with the exact slope, or with the word `undefined`
+when a finite slope is claimed for a vertical pair. A midpoint claim is a
+point pair whose components are `(a + b) / 2`, a `midpoint(P, Q)` side, or
+two concrete points: red with the exact point. With named coordinates,
+identities are cross-multiplied exact rational functions and a whole
+square root is compared by its radicand, so the formula written with the
+points in either order is the same formula; a wrong formula is red only
+at an exact assignment to `x1`, `x2`, `y1` and `y2` where both sides are
+defined and differ, or where exactly one side is defined. A bare distance
+or slope formula on consecutive lines is compared the same way. A circle
+step such as `(x-1)^2 + (y-2)^2 = 9` followed by `x^2 + y^2 - 2x - 4y - 4 =
+0` is judged as the same conic: both sides become polynomials in `x` and
+`y`, and the steps match exactly when one is a nonzero rational multiple
+of the other. A wrong centre or radius is red at one exact point on
+exactly one of the two circles. Three-dimensional points, a conic that is
+not a circle such as `x^2 - y^2 = 1`, polar coordinates, a circle equation
+written with named centre coordinates, a circle with no real points, and
+a square root nested inside a larger expression all stay grey by name.
 
 Two expressions in `x` and `y` written on consecutive lines are compared as
 an identity, exactly as one-variable rewrites are: `(x+y)^2` then

@@ -14,7 +14,11 @@ pub fn is_relation(input: &str) -> bool {
     {
         return true;
     }
-    if is_trig_claim(input) || is_unit_claim(input) || is_discrete_claim(input) {
+    if is_trig_claim(input)
+        || is_unit_claim(input)
+        || is_discrete_claim(input)
+        || is_coord_claim(input)
+    {
         return true;
     }
     if crate::system::shaped(input) {
@@ -61,6 +65,7 @@ pub fn is_equation(input: &str) -> bool {
         || is_unit_claim(input)
         || is_discrete_claim(input)
         || is_stats_claim(input)
+        || is_coord_claim(input)
         || crate::system::shaped(input)
     {
         return false;
@@ -140,6 +145,20 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match multivar_claim(current) {
+            Ok(MethodCheck::Right) => Step::Right,
+            Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A coordinate-geometry line is judged in its own lane: a value claim
+    // on its own, a circle equation against the circle above it, and a
+    // bare formula against the formula above it.
+    let prev_coord = is_coord_claim(previous) || is_coord_formula(previous);
+    let cur_coord = is_coord_claim(current) || is_coord_formula(current);
+    if prev_coord || cur_coord {
+        return match coord_step_pair(previous, current) {
             Ok(MethodCheck::Right) => Step::Right,
             Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::integral(evidence),

@@ -245,22 +245,35 @@ rewrites such as the tangent-atom sum formula.
 
 ## Coordinate geometry
 
-**Summary:** partly covered. Numeric distance and slope substitutions and
-line equations through a point are covered. The generic formulas, a
-midpoint written as a point pair, and circle equations stay grey.
-**Next step:**
-[#204](https://github.com/tverma101/SmartNotes/issues/204).
+**Summary:** covered for two-dimensional distance, midpoint, slope and
+circle claims, with concrete or named coordinates. Three-dimensional
+points, conics that are not circles, and polar coordinates stay grey.
+**Next step:** none.
 
 | Step | Verdict today |
 | --- | --- |
 | sqrt((4-1)^2 + (6-2)^2) = 5 | green |
-| sqrt((x2-x1)^2 + (y2-y1)^2) | grey |
-| ((1+5)/2, (2+6)/2) = (3, 4) | grey |
+| sqrt((4-1)^2 + (6-2)^2) = 6 | red |
+| sqrt((x2-x1)^2 + (y2-y1)^2) | green |
+| sqrt((x2-x1)^2 + (y2-y1)^2) → sqrt((x2-x1)^2 + (y2-y1)) | red |
+| distance((1, 2), (4, 6)) = 5 | green |
+| distance((1, 2), (4, 6)) = 6 | red |
+| ((1+5)/2, (2+6)/2) = (3, 4) | green |
+| ((1+5)/2, (2+6)/2) = (3, 5) | red |
 | (6-2)/(4-1) = 4/3 | green |
-| (y2-y1)/(x2-x1) | grey |
+| slope((1, 2), (4, 6)) = 4/3 | green |
+| slope((1, 2), (4, 6)) = 3/4 | red |
+| (y2-y1)/(x2-x1) | green |
+| (y2-y1)/(x2-x1) → (x2-x1)/(y2-y1) | red |
 | y - 2 = 3(x - 1) → y = 3x - 1 | green |
 | y - 2 = 3(x - 1) → y = 3x + 1 | red |
-| (x-1)^2 + (y-2)^2 = 9 | grey |
+| (x-1)^2 + (y-2)^2 = 9 | green |
+| (x-1)^2 + (y-2)^2 = 9 → x^2 + y^2 - 2x - 4y - 4 = 0 | green |
+| (x-1)^2 + (y-2)^2 = 9 → (x-1)^2 + (y-2)^2 = 16 | red |
+| (x-1)^2 + (y-2)^2 = 9 → (x-2)^2 + (y-2)^2 = 9 | red |
+| distance((1, 2, 3), (4, 6, 3)) = 5 | grey |
+| (x-1)^2 + (y-2)^2 = 9 → x^2 - y^2 = 1 | grey |
+| r = 2 + sin(theta) | grey |
 
 ## Right triangles and Pythagoras
 

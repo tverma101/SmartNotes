@@ -46,6 +46,15 @@ impl Surd {
         self.b.is_zero()
     }
 
+    /// The rational value, when this surd is one.
+    pub(super) fn rational(self) -> Option<Rational> {
+        if self.b.is_zero() {
+            Some(self.a)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn is_zero(self) -> bool {
         self.a.is_zero() && self.b.is_zero()
     }
@@ -92,7 +101,7 @@ impl Surd {
         })
     }
 
-    fn neg(self) -> Option<Surd> {
+    pub(super) fn neg(self) -> Option<Surd> {
         Some(Surd {
             a: self.a.negated()?,
             b: self.b.negated()?,
@@ -100,7 +109,7 @@ impl Surd {
         })
     }
 
-    fn add(self, other: Surd) -> Option<Surd> {
+    pub(super) fn add(self, other: Surd) -> Option<Surd> {
         if self.d == other.d {
             return Some(Surd {
                 a: self.a.plus(other.a)?,
@@ -121,11 +130,11 @@ impl Surd {
         None
     }
 
-    fn sub(self, other: Surd) -> Option<Surd> {
+    pub(super) fn sub(self, other: Surd) -> Option<Surd> {
         self.add(other.neg()?)
     }
 
-    fn mul(self, other: Surd) -> Option<Surd> {
+    pub(super) fn mul(self, other: Surd) -> Option<Surd> {
         if self.is_rational() {
             return Some(Surd {
                 a: self.a.times(other.a)?,
@@ -150,7 +159,7 @@ impl Surd {
         })
     }
 
-    fn div(self, other: Surd) -> Option<Surd> {
+    pub(super) fn div(self, other: Surd) -> Option<Surd> {
         if other.is_zero() {
             return None;
         }
@@ -179,7 +188,7 @@ impl Surd {
         })
     }
 
-    fn pow(self, by: i32) -> Option<Surd> {
+    pub(super) fn pow(self, by: i32) -> Option<Surd> {
         if by < 0 {
             return Surd::ONE.div(self)?.pow(by.checked_neg()?);
         }

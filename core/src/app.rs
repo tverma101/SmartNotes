@@ -4778,6 +4778,53 @@ impl App {
                     crate::math::IntegralEvidence::TwoVariable { expected, claimed } => {
                         format!("the exact result is {expected}, not {claimed}")
                     }
+                    crate::math::IntegralEvidence::Coord(evidence) => match evidence {
+                        crate::math::CoordEvidence::Value { actual, claimed } => {
+                            format!("the value is {actual}, not {claimed}")
+                        }
+                        crate::math::CoordEvidence::Point { actual, claimed } => {
+                            format!("the point is {actual}, not {claimed}")
+                        }
+                        crate::math::CoordEvidence::UndefinedSlope {
+                            actual,
+                            claimed,
+                        } => format!("the slope is {actual}, not {claimed}"),
+                        crate::math::CoordEvidence::Formula {
+                            at,
+                            actual,
+                            claimed,
+                        } => {
+                            let where_at = at
+                                .iter()
+                                .map(|(name, value)| format!("{name} = {}", number(*value)))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            if where_at.is_empty() {
+                                format!("the two sides are {actual} and {claimed}")
+                            } else {
+                                format!(
+                                    "at {where_at}, the two sides are {actual} and {claimed}"
+                                )
+                            }
+                        }
+                        crate::math::CoordEvidence::Domain { at } => {
+                            let where_at = at
+                                .iter()
+                                .map(|(name, value)| format!("{name} = {}", number(*value)))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!(
+                                "the two sides are not defined at the same points ({where_at})"
+                            )
+                        }
+                        crate::math::CoordEvidence::Circle {
+                            at,
+                            premise,
+                            claimed,
+                        } => format!(
+                            "the point {at} is on one circle but not the other ({premise} against {claimed})"
+                        ),
+                    },
                     crate::math::IntegralEvidence::Vector(evidence) => match evidence {
                         crate::math::VectorEvidence::Component {
                             index,
@@ -5413,6 +5460,9 @@ impl App {
                             | crate::math::IntegralEvidence::MethodBounds { .. },
                         ) => "Not this method step",
                         Some(crate::math::IntegralEvidence::Vector(_)) => "Not this vector claim",
+                        Some(crate::math::IntegralEvidence::Coord(_)) => {
+                            "Not this coordinate claim"
+                        }
                         Some(
                             crate::math::IntegralEvidence::TwoVariable { .. }
                             | crate::math::IntegralEvidence::TwoVariableDifference { .. }

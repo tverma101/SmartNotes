@@ -258,6 +258,11 @@ pub fn validate_key(raw: &str) -> Result<String, String> {
 pub fn lane_of(counterexample: &Counterexample) -> &'static str {
     if counterexample.limit_pair().is_some() {
         "limit"
+    } else if matches!(
+        counterexample.integral_evidence(),
+        Some(crate::math::IntegralEvidence::Coord(_))
+    ) {
+        "coordinate geometry"
     } else if counterexample.integral_evidence().is_some() {
         "integral"
     } else if counterexample.series_evidence().is_some() {

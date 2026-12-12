@@ -2,7 +2,8 @@
 use crate::check::{check_with_cache, CheckCache, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::{
-    is_application_claim, is_bounded_trig_equation, is_derivative, is_discrete_claim,
+    is_application_claim, is_bounded_trig_equation, is_coord_formula, is_coord_value_claim,
+    is_derivative, is_discrete_claim,
     is_discrete_set_claim, is_division_claim, is_equation, is_given_claim, is_identity,
     is_integral_claim, is_method_claim, is_multivar_claim, is_two_var_identity, is_vector_claim,
     is_constant_claim, is_probability_claim, is_radical_claim, is_relation, is_series_claim,
@@ -143,6 +144,7 @@ fn relation(para: &str) -> bool {
     // its plain form, so it counts as a graded line on its own.
     !line.is_empty()
         && (is_relation(line)
+            || is_coord_formula(line)
             || is_identity(line)
             || is_two_var_identity(line)
             || is_division_claim(line))
@@ -405,6 +407,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             || is_method_claim(paras[group[0]])
             || is_multivar_claim(paras[group[0]])
             || is_vector_claim(paras[group[0]])
+            || is_coord_value_claim(paras[group[0]])
             || is_division_claim(paras[group[0]])
             || is_series_claim(paras[group[0]])
             || is_stats_claim(paras[group[0]])
@@ -743,6 +746,19 @@ mod tests {
         let states = checks("2:3 = 4:6\n4:6 = 6:9");
         assert_eq!(states[0], Some(LineState::Premise));
         assert_eq!(states[1], Some(LineState::Proven));
+    }
+
+    #[test]
+    fn lone_coordinate_claims_are_checked_on_their_own() {
+        let states = checks("distance((1, 2), (4, 6)) = 5");
+        assert_eq!(states[0], Some(LineState::Proven));
+        let states = checks("distance((1, 2), (4, 6)) = 6");
+        assert!(matches!(states[0], Some(LineState::Wrong { .. })));
+        let states = checks("((1+5)/2, (2+6)/2) = (3, 4)");
+        assert_eq!(states[0], Some(LineState::Proven));
+        // A circle equation on its own is a premise, never a lone claim.
+        let states = checks("(x-1)^2 + (y-2)^2 = 9");
+        assert_eq!(states[0], None);
     }
 
     #[test]
