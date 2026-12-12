@@ -84,6 +84,19 @@ working bundle installed, an absent or refused import keeps every line
 grey and says so on the AI page. Sessions are created once and reused, inference runs off
 the UI thread, and an idle app still draws nothing.
 
+Android opt-in download: a build with `SMARTNOTES_READER_URL=<base>` baked
+in (and the `onnx-reader` feature) offers **Download reader** in Settings →
+SmartNotes AI. Tapping it downloads the bundle files from `<base>` on a
+background thread (https only; redirects refused) into staging, and core
+then verifies every file against the same pinned digests and manifest
+before swapping it in, so a partial or corrupt download changes nothing
+and a working reader stays installed. The downloaded reader can be turned
+off or deleted from the same page, and downloaded again later. A plain
+`http://127.0.0.1` base is accepted only when the build also sets
+`SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP=1`, which release bundles refuse;
+that combination exists for lane builds against a local server. Ink never
+leaves the device either way; the download only fetches the bundle.
+
 Opt in with these environment variables:
 
 - `SMARTNOTES_READER_COMMAND`: an absolute path to an executable file. It

@@ -80,8 +80,10 @@ cargo run --release --bin desktop
 Desktop PDF open and save need a native file dialog; opening also needs
 Poppler's `pdfinfo` and `pdftoppm` on `PATH`. See [the backend notes](docs/backend.md).
 
-Handwritten lines stay grey until a compatible reader is configured. Follow the
-experimental setup for a local bundle and runtime.
+Handwritten lines stay grey until a compatible reader is configured. On
+Android you can download the reader once from Settings → SmartNotes AI
+(then reading stays on the device), or follow the experimental setup for a
+local bundle and runtime.
 [Offline reader setup](docs/backend.md#reader-wiring-experimental)
 
 ## How it's made
