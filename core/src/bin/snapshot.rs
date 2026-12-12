@@ -882,6 +882,17 @@ fn main() {
             pen(a, &[[240.0, 240.0]], true);
             "(x+1)(x-1)\nx^2-1\n(x+1)^2".chars().for_each(|c| a.key(c));
         }),
+        ("trigdomain", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "tan(x)cos(x) = sin(x)\n\
+             tan(x+y) = (tan(x)+tan(y))/(1-tan(x)tan(y))\n\
+             tan(x)cos(x) = cos(x)"
+                .chars()
+                .for_each(|c| a.key(c));
+        }),
         ("limits", 2.0, |a| {
             a.new_note();
             a.frame(0.5);

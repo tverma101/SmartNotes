@@ -605,11 +605,12 @@ impl App {
             let what = match s {
                 State::Right => "solved",
                 State::Wrong => "has a mistake",
+                State::DomainOnly => "true where both sides are defined",
                 State::Reading => "started",
                 State::Unread if n.answered(q) => "answered",
                 State::Unread => "not started",
             };
-            v.push(Row { color: Some(self.mark(s)), ..row(if s == State::Right { CHECK } else { SEARCH }, &format!("Question {k}: {what}"), Hit::Question(q)) });
+            v.push(Row { color: Some(self.mark(s)), ..row(if s == State::Right { CHECK } else if s == State::DomainOnly { DIAMOND } else { SEARCH }, &format!("Question {k}: {what}"), Hit::Question(q)) });
         }
         v.push(Row { on: self.shelf.prefs.sums, ..row(PLUS, "Work out typed sums", Hit::Set(Set::Sums)) });
         if n.demo && n.questions.len() == 3 {

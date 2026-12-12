@@ -369,11 +369,14 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
 
 /// A line's verdict mark on the clean copy, matching the screen exactly:
 /// green means proven right only, red means wrong or carried by a wrong
-/// line, grey dashes an unsure line, and a premise takes no mark at all.
+/// line, a yellow diamond means true wherever both sides are defined but
+/// the written domains differ, grey dashes an unsure line, and a premise
+/// takes no mark at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CleanMark {
     Right,
     Wrong,
+    DomainOnly,
     Grey,
 }
 
@@ -382,6 +385,7 @@ fn clean_mark(state: &crate::check::LineState) -> Option<CleanMark> {
     Some(match state {
         Proven | Recovered | Given | Unit | Application | Probability | Stats | Discrete | LongDivision | Integral { .. } | Definite | Improper { .. } | Area | Series { .. } | Limit { .. } | Derivative { .. } | Trig { .. } => CleanMark::Right,
         Wrong { .. } | Carried { .. } => CleanMark::Wrong,
+        TrigDomainOnly { .. } => CleanMark::DomainOnly,
         Unsupported(_) => CleanMark::Grey,
         Premise => return None,
     })
@@ -485,6 +489,14 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
                 CleanMark::Wrong => {
                     let _ = write!(out, "{} RG 2.2 w", rgb_of(BAD));
                     let _ = writeln!(out, " {:.2} {:.2} m {:.2} {:.2} l S {:.2} {:.2} m {:.2} {:.2} l S", mx, my - 5.0, mx + 11.0, my + 6.0, mx, my + 6.0, mx + 11.0, my - 5.0);
+                }
+                CleanMark::DomainOnly => {
+                    let _ = write!(out, "{} RG 2.2 w", rgb_of(YELLOW));
+                    let _ = writeln!(
+                        out,
+                        " {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l {:.2} {:.2} l h S",
+                        mx + 5.5, my - 5.0, mx + 11.0, my + 1.0, mx + 5.5, my + 7.0, mx, my + 1.0
+                    );
                 }
                 CleanMark::Grey => {
                     let _ = writeln!(out, "{} RG 2.2 w {:.2} {:.2} m {:.2} {:.2} l S", rgb_of(seen(IDLE, PAPER)), mx, my + 1.0, mx + 11.0, my + 1.0);
@@ -703,6 +715,10 @@ mod tests {
             (LineState::Stats, Some(CleanMark::Right)),
             (LineState::Discrete, Some(CleanMark::Right)),
             (LineState::Unsupported(StepError::NoEquals), Some(CleanMark::Grey)),
+            (
+                crate::check::check(&["tan(x)cos(x) = sin(x)"]).lines[0].clone(),
+                Some(CleanMark::DomainOnly),
+            ),
         ];
         for (state, want) in &cases {
             assert_eq!(clean_mark(state).as_ref(), want.as_ref(), "{state:?}");

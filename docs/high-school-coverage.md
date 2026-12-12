@@ -13,9 +13,11 @@ table drift apart, so update both together.
 How to read a row:
 
 - `green` means the checker proved the step right, `red` means it proved it
-  wrong, and `grey` means it could not prove either (premise, unsupported,
-  unmarked, or a partial solution set: true solutions only, with the rest
-  missing). Grey is the default everywhere in this app.
+  wrong, `yellow` means it proved the two sides equal wherever both are
+  defined but their written domains differ, and `grey` means it could not
+  prove either (premise, unsupported, unmarked, or a partial solution set:
+  true solutions only, with the rest missing). Grey is the default
+  everywhere in this app.
 - A row with `→` is a two-line derivation: the left side is the premise
   line in the box and the right side is the judged line.
 - A row with no arrow is a single claim. Self-contained claims (limits,
@@ -254,9 +256,11 @@ difference identities written as one line
 ([#148](https://github.com/tverma101/SmartNotes/issues/148)) are covered.
 Writing only an expansion under a bare `sin(x+y)` is not an identity claim
 and stays grey. One true angle alone is grey (incomplete), not red; see
-[Notable findings](#notable-findings). **Next step:**
-[#224](https://github.com/tverma101/SmartNotes/issues/224) for domain-only
-rewrites such as the tangent-atom sum formula.
+[Notable findings](#notable-findings). Domain-only rewrites such as
+`tan(x)cos(x) = sin(x)` and the tangent-atom sum formula are yellow
+([#224](https://github.com/tverma101/SmartNotes/issues/224)): true wherever
+both sides are defined, with the exact point where one side is undefined
+named in the tip; a false twin stays red.
 
 | Step | Verdict today |
 | --- | --- |
@@ -264,10 +268,13 @@ rewrites such as the tangent-atom sum formula.
 | sin(pi/6) = 1/3 | red |
 | sin(30°) = 1/2 | green |
 | sin(30°) = 1/3 | red |
+| tan(x)cos(x) = sin(x) | yellow |
+| tan(x)cos(x) = cos(x) | red |
 | sin(x)^2 + cos(x)^2 = 1 | green |
 | sin(x + y) = sin(x)cos(y) + cos(x)sin(y) | green |
 | sin(x - y) = sin(x)cos(y) + cos(x)sin(y) | red |
 | cos(x + y) = cos(x)cos(y) - sin(x)sin(y) | green |
+| tan(x + y) = (tan(x) + tan(y))/(1 - tan(x)tan(y)) | yellow |
 | sin(x+y) → sin(x)cos(y) + cos(x)sin(y) | grey |
 | sin(x+y) → sin(x)cos(y) - cos(x)sin(y) | grey |
 | sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 or x = 5pi/6 | green |

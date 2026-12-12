@@ -47,6 +47,12 @@ pub enum LineState {
     Derivative { domain: DerivativeDomain },
     /// A self-contained trig value or identity was proven exactly.
     Trig { proof: TrigProof },
+    /// A self-contained trig identity proven equal wherever both written
+    /// sides are defined, whose written domains differ at the exact angle
+    /// (or pair) in the evidence: yellow, never a guess and never red.
+    /// Like the other identity claims it neither supplies nor breaks
+    /// derivation context.
+    TrigDomainOnly { evidence: Box<crate::math::TrigEvidence> },
     /// A self-contained unit conversion or dimensional arithmetic claim was
     /// proven in exact base units.
     Unit,
@@ -758,6 +764,9 @@ fn check_inner_with_deps(
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match trig_claim(line) {
                 Ok(TrigCheck::Right(proof)) => LineState::Trig { proof },
+                Ok(TrigCheck::DomainOnly(evidence)) => {
+                    LineState::TrigDomainOnly { evidence }
+                }
                 Ok(TrigCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::trig(evidence),
                 },
@@ -1422,6 +1431,16 @@ mod tests {
                 LineState::Proven,
             ]
         );
+        // A yellow domain-only identity is self-contained exactly like a
+        // green one: it neither supplies nor breaks the algebra chain.
+        let yellow = check(&["2x+6=14", "tan(x)cos(x) = sin(x)", "2x=8"]).lines;
+        assert!(matches!(yellow[1], LineState::TrigDomainOnly { .. }));
+        assert_eq!(yellow[0], LineState::Premise);
+        assert_eq!(yellow[2], LineState::Proven);
+        // On its own it supplies no context to the line after it.
+        let first = check(&["tan(x)cos(x) = sin(x)", "2x=8"]).lines;
+        assert!(matches!(first[0], LineState::TrigDomainOnly { .. }));
+        assert_eq!(first[1], LineState::Unsupported(StepError::NoContext));
         // A trig equation is grey, but as a self-contained claim it neither
         // breaks nor supplies the algebra chain around it.
         assert_eq!(

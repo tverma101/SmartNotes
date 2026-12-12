@@ -3,7 +3,7 @@ use crate::app::{App, CachedInk, ExplainUi, Field, Hit, LiveMark, Screen, Tool, 
 use crate::draw::{rect, Camera, Face, Layer, Pattern, Rect, Shape as Mark, Text};
 use crate::graph::Drawn;
 use crate::check::LineState;
-use crate::icons::{icon, CHECK, CLOSE, LOCK};
+use crate::icons::{icon, CHECK, CLOSE, DIAMOND, LOCK};
 use crate::model::{page_at, page_rect, Body, Item, Look, Nib, Point, State, Template, PAGE_GAP, PAGE_H, PAGE_W};
 use crate::shapes;
 use crate::theme::*;
@@ -209,6 +209,7 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
                 | LineState::Stats
                 | LineState::LongDivision => icon(l, CHECK, cx, cy, size * 0.04, mix(OK, paper, 0.1)),
                 LineState::Wrong { .. } | LineState::Carried { .. } => icon(l, CLOSE, cx, cy, size * 0.035, mix(BAD, paper, 0.1)),
+                LineState::TrigDomainOnly { .. } => icon(l, DIAMOND, cx, cy, size * 0.035, mix(YELLOW, paper, 0.1)),
                 LineState::Unsupported(_) => {
                     let w = size * 0.36;
                     l.fill(rect(cx - w / 2.0, cy - size * 0.03, w, (size * 0.06).max(1.2)), mix(IDLE, paper, 0.1));
@@ -398,13 +399,13 @@ impl App {
                     }
                     let mut rows: Vec<Option<Rect>> = vec![None; text.split('\n').count()];
                     for (n, r) in runs.iter().enumerate() {
-                        let flagged = matches!(r.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. }));
+                        let flagged = matches!(r.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. }));
                         if flagged && !muted.contains(&r.para) {
                             let y = b.y + n as f32 * size * LEAD;
                             let row = rect(b.x + r.x - size * 0.2, y, r.w.max(size * 0.8) + size * 0.4, size * LEAD);
                             rows[r.para] = Some(rows[r.para].map_or(row, |old| old.union(&row)));
                         }
-                        let marked = matches!(r.state, Some(LineState::Wrong { .. } | LineState::Carried { .. }));
+                        let marked = matches!(r.state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. }));
                         if marked && !muted.contains(&r.para) {
                             let cx = b.x + r.x + r.w + size * 0.55;
                             let cy = b.y + n as f32 * size * LEAD + size * 0.55;
@@ -749,7 +750,13 @@ impl App {
         let (close, pop) = (ease(0.1, 0.6), if self.shelf.prefs.party { ease(0.6, 0.4) } else { 0.0 });
         let bar = bar_width(self.shelf.prefs.bar);
         let good = self.mark(State::Right);
-        let marks = (good, self.mark(State::Wrong), self.mark(State::Reading), self.mark(State::Unread));
+        let marks = (
+            good,
+            self.mark(State::Wrong),
+            self.mark(State::Reading),
+            self.mark(State::Unread),
+            self.mark(State::DomainOnly),
+        );
 
         let l = &mut self.scene.mid;
         let (x, y, r, b) = (f.x, f.y, f.right(), f.bottom());
@@ -781,6 +788,7 @@ impl App {
                 State::Wrong => marks.1,
                 State::Reading => marks.2,
                 State::Unread => marks.3,
+                State::DomainOnly => marks.4,
             });
             if line.state == State::Wrong {
                 let (n, w) = (x - NOTCH, bar.min(NOTCH - 2.0));
@@ -879,6 +887,7 @@ impl App {
                         | LineState::Stats
                         | LineState::Discrete
                         | LineState::LongDivision => Some(LiveMark::Check),
+                        LineState::TrigDomainOnly { .. } => Some(LiveMark::Diamond),
                         LineState::Wrong { .. } => Some(LiveMark::Cross),
                         LineState::Carried { .. } => Some(LiveMark::Link),
                         LineState::Unsupported(_) | LineState::Premise => None,
@@ -1119,7 +1128,7 @@ impl App {
         }
     }
 
-    /// A shape for right, wrong, carried, pending or unavailable, independent of colour.
+    /// A shape for right, wrong, carried, domain-only, pending or unavailable, independent of colour.
     fn live_marker(&mut self, mark: LiveMark, x: f32, y: f32, c: Rgba) {
         let l = &mut self.scene.over;
         match mark {
@@ -1127,6 +1136,9 @@ impl App {
             LiveMark::Cross => {
                 l.line(x - 6.0, y - 6.0, x + 6.0, y + 6.0, 2.2, c);
                 l.line(x - 6.0, y + 6.0, x + 6.0, y - 6.0, 2.2, c);
+            }
+            LiveMark::Diamond => {
+                l.path(&[[x, y - 7.0], [x + 7.0, y], [x, y + 7.0], [x - 7.0, y], [x, y - 7.0]], 2.2, c)
             }
             LiveMark::Link => {
                 l.path(&[[x - 9.0, y - 5.0], [x - 3.0, y - 5.0], [x - 3.0, y + 5.0], [x - 9.0, y + 5.0]], 2.0, c);

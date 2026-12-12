@@ -13,7 +13,7 @@
 //! The domain rule mirrors the same-angle lane in `trig`: the written
 //! denominators stay in the rational forms, an identity is green only when
 //! the cross-multiplied difference is zero and the denominators are
-//! proportional, and a rewrite that only changes the written domain is red
+//! proportional, and a rewrite that only changes the written domain is yellow
 //! with an exact special-angle pair where exactly one side is defined. A
 //! false identity is red only with an exact special-angle pair where both
 //! sides are defined and differ; with no such pair it stays grey.
@@ -1207,13 +1207,20 @@ pub(super) fn two_angle_claim(input: &str) -> Result<TrigCheck, StepError> {
         }
     }
     if let Some((at_x, at_y, left_value, right_value)) = domain_witness {
-        return Ok(TrigCheck::Wrong {
-            evidence: TrigEvidence::DomainPair(Box::new(TrigPairDomain {
-                at_x,
-                at_y,
-                left: left_value,
-                right: right_value,
-            })),
+        let evidence = TrigEvidence::DomainPair(Box::new(TrigPairDomain {
+            at_x,
+            at_y,
+            left: left_value,
+            right: right_value,
+        }));
+        // Proven equal on the common domain, with an exact pair where
+        // exactly one side is undefined: a domain-only rewrite, yellow and
+        // never red. A difference the loop never witnessed as differing
+        // values stays red on this same domain witness, exactly as before.
+        return Ok(if same {
+            TrigCheck::DomainOnly(Box::new(evidence))
+        } else {
+            TrigCheck::Wrong { evidence }
         });
     }
     if same {

@@ -215,6 +215,12 @@ pub struct TrigPairDomain {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrigCheck {
     Right(TrigProof),
+    /// The sides are proven equal wherever both written sides are defined,
+    /// but their written domains differ: at the exact special angle (or
+    /// pair) in the evidence, exactly one side is undefined. The evidence
+    /// is a `Domain` or `DomainPair`, the same exact witness a false
+    /// identity carries, with the defined side's value kept.
+    DomainOnly(Box<TrigEvidence>),
     Wrong { evidence: TrigEvidence },
 }
 

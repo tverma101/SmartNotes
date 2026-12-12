@@ -3096,6 +3096,29 @@ fn a_typed_wrong_line_opens_a_proven_hint_and_a_correction_closes_it() {
 }
 
 #[test]
+fn a_typed_domain_only_identity_is_yellow_with_its_tip() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("tan(x)cos(x) = sin(x)");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    let k = {
+        let n = d.app.note().unwrap();
+        (0..n.items.len()).find(|&i| n.items[i].alive && matches!(n.items[i].body, Body::Words { .. })).unwrap()
+    };
+    // Visible state: the line is yellow, and a settled app draws nothing.
+    assert!(matches!(d.app.paragraph_state(k, 0), Some(LineState::TrigDomainOnly { .. })));
+    assert_eq!(d.app.wake(), None);
+    // The tip names the exact point and the undefined side.
+    d.app.tap(Hit::Word(k, 0));
+    assert_eq!(
+        d.app.shown_hint(),
+        Some("True wherever both sides are defined; the left side is undefined at x = π/2.")
+    );
+}
+
+#[test]
 fn a_typed_hint_can_be_ignored_back_to_grey() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;

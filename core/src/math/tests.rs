@@ -4525,25 +4525,35 @@ fn false_trig_claims_carry_exact_evidence() {
         other => panic!("expected a sign witness: {other:?}"),
     }
     match trig_claim("tan(x)cos(x) = sin(x)") {
-        Ok(TrigCheck::Wrong {
-            evidence: TrigEvidence::Domain { at, left, right },
-        }) => {
-            assert_eq!(at.turns(), Rational::new(1, 2).unwrap());
-            assert_eq!(left, None);
-            assert_eq!(right, Some(Algebraic::ONE));
-        }
-        other => panic!("expected a domain witness: {other:?}"),
+        Ok(TrigCheck::DomainOnly(evidence)) => match *evidence {
+            TrigEvidence::Domain { at, left, right } => {
+                assert_eq!(at.turns(), Rational::new(1, 2).unwrap());
+                assert_eq!(left, None);
+                assert_eq!(right, Some(Algebraic::ONE));
+            }
+            other => panic!("expected a domain witness: {other:?}"),
+        },
+        other => panic!("expected a yellow domain-only verdict: {other:?}"),
     }
     match trig_claim("sin(x)/sin(x) = 1") {
-        Ok(TrigCheck::Wrong {
-            evidence: TrigEvidence::Domain { at, left, right },
-        }) => {
-            assert_eq!(at.turns(), Rational::ZERO);
-            assert_eq!(left, None);
-            assert_eq!(right, Some(Algebraic::ONE));
-        }
-        other => panic!("expected a cancellation witness: {other:?}"),
+        Ok(TrigCheck::DomainOnly(evidence)) => match *evidence {
+            TrigEvidence::Domain { at, left, right } => {
+                assert_eq!(at.turns(), Rational::ZERO);
+                assert_eq!(left, None);
+                assert_eq!(right, Some(Algebraic::ONE));
+            }
+            other => panic!("expected a cancellation witness: {other:?}"),
+        },
+        other => panic!("expected a yellow domain-only verdict: {other:?}"),
     }
+    // A false twin stays red: the sides differ at x = 0, where both are
+    // defined, so the domain-only verdict never covers it.
+    assert!(matches!(
+        trig_claim("tan(x)cos(x) = cos(x)"),
+        Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::Identity { .. }
+        })
+    ));
     assert!(matches!(
         trig_claim("sin(x) = cos(x)"),
         Ok(TrigCheck::Wrong {
@@ -4679,47 +4689,58 @@ fn false_two_angle_trig_claims_carry_exact_pair_evidence() {
 }
 
 #[test]
-fn two_angle_domain_only_rewrites_are_red_with_exact_pair() {
+fn two_angle_domain_only_rewrites_are_yellow_with_exact_pair() {
     // Cancelling cos(y) excludes y = pi/2, where the right side is defined.
     match trig_claim("(sin(x+y)*cos(y))/cos(y) = sin(x+y)") {
-        Ok(TrigCheck::Wrong {
-            evidence: TrigEvidence::DomainPair(pair),
-        }) => {
-            assert_eq!(pair.at_x.turns(), Rational::ZERO);
-            assert_eq!(pair.at_y.turns(), Rational::new(1, 2).unwrap());
-            assert_eq!(pair.left, None);
-            assert_eq!(pair.right, Some(Algebraic::ONE));
-        }
-        other => panic!("expected a cancellation pair: {other:?}"),
+        Ok(TrigCheck::DomainOnly(evidence)) => match *evidence {
+            TrigEvidence::DomainPair(pair) => {
+                assert_eq!(pair.at_x.turns(), Rational::ZERO);
+                assert_eq!(pair.at_y.turns(), Rational::new(1, 2).unwrap());
+                assert_eq!(pair.left, None);
+                assert_eq!(pair.right, Some(Algebraic::ONE));
+            }
+            other => panic!("expected a cancellation pair: {other:?}"),
+        },
+        other => panic!("expected a yellow domain-only verdict: {other:?}"),
     }
     match trig_claim("sin(x+y)/sin(x+y) = 1") {
-        Ok(TrigCheck::Wrong {
-            evidence: TrigEvidence::DomainPair(pair),
-        }) => {
-            assert_eq!(pair.at_x.turns(), Rational::ZERO);
-            assert_eq!(pair.at_y.turns(), Rational::ZERO);
-            assert_eq!(pair.left, None);
-            assert_eq!(pair.right, Some(Algebraic::ONE));
-        }
-        other => panic!("expected a domain pair: {other:?}"),
+        Ok(TrigCheck::DomainOnly(evidence)) => match *evidence {
+            TrigEvidence::DomainPair(pair) => {
+                assert_eq!(pair.at_x.turns(), Rational::ZERO);
+                assert_eq!(pair.at_y.turns(), Rational::ZERO);
+                assert_eq!(pair.left, None);
+                assert_eq!(pair.right, Some(Algebraic::ONE));
+            }
+            other => panic!("expected a domain pair: {other:?}"),
+        },
+        other => panic!("expected a yellow domain-only verdict: {other:?}"),
     }
     // The tangent-atom form narrows the written domain: its right side is
     // undefined at x = pi/6, y = pi/2 (tan(y) has no value there) where
     // tan(x + y) is defined, mirroring tan(x)cos(x) = sin(x) in one angle.
     match trig_claim("tan(x+y) = (tan(x)+tan(y))/(1-tan(x)tan(y))") {
-        Ok(TrigCheck::Wrong {
-            evidence: TrigEvidence::DomainPair(pair),
-        }) => {
-            assert_eq!(pair.at_x.turns(), Rational::new(1, 6).unwrap());
-            assert_eq!(pair.at_y.turns(), Rational::new(1, 2).unwrap());
-            assert_eq!(
-                pair.left,
-                Some(Algebraic::sqrt_rational(Rational::from_int(3)).unwrap().neg().unwrap())
-            );
-            assert_eq!(pair.right, None);
-        }
-        other => panic!("expected a tangent domain pair: {other:?}"),
+        Ok(TrigCheck::DomainOnly(evidence)) => match *evidence {
+            TrigEvidence::DomainPair(pair) => {
+                assert_eq!(pair.at_x.turns(), Rational::new(1, 6).unwrap());
+                assert_eq!(pair.at_y.turns(), Rational::new(1, 2).unwrap());
+                assert_eq!(
+                    pair.left,
+                    Some(Algebraic::sqrt_rational(Rational::from_int(3)).unwrap().neg().unwrap())
+                );
+                assert_eq!(pair.right, None);
+            }
+            other => panic!("expected a tangent domain pair: {other:?}"),
+        },
+        other => panic!("expected a yellow domain-only verdict: {other:?}"),
     }
+    // A false twin stays red: the difference formula claimed for a sum
+    // differs at x = y = pi/6, where both sides are defined.
+    assert!(matches!(
+        trig_claim("tan(x+y) = (tan(x)-tan(y))/(1+tan(x)tan(y))"),
+        Ok(TrigCheck::Wrong {
+            evidence: TrigEvidence::IdentityPair(_)
+        })
+    ));
 }
 
 #[test]
