@@ -8,7 +8,16 @@ use crate::draw::Rect;
 use crate::model::Item;
 
 /// Bumped when grouping or the fingerprint changes meaning.
-const VERSION: u64 = 2;
+const VERSION: u64 = 3;
+
+/// Second-pass tolerances, in units of a pair of parts' typical stroke
+/// height. The closest pair joins first, so a dot claimed by the line
+/// below cannot then bridge the two lines together.
+const ROW_GAP: f32 = 3.5;
+const STACK_GY: f32 = 0.65;
+const STACK_OX: f32 = 0.75;
+const DIAG: f32 = 2.5;
+const SCALE_FLOOR: f32 = 8.0;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -37,6 +46,12 @@ impl Group {
 
 /// Groups strokes that belong together. The result is top to bottom, then left
 /// to right, so adding a lower line cannot reorder the lines above it.
+///
+/// Two passes: strokes join directly by [`together`], then whole parts join
+/// by a typical-stroke-height scale taken from the two parts alone, so an
+/// added lower line cannot change how the lines above it were grouped.
+/// A fraction part, a limit's subscript or a script set wide of its base
+/// can fail the first pass yet sit well within the second.
 pub fn group(strokes: &[&Item]) -> Vec<Group> {
     let n = strokes.len();
     if n == 0 {
@@ -66,7 +81,7 @@ pub fn group(strokes: &[&Item]) -> Vec<Group> {
     }
     let mut by_root: Vec<(usize, usize)> = (0..n).map(|i| (find(&mut parent, i), i)).collect();
     by_root.sort();
-    let mut out: Vec<Group> = Vec::new();
+    let mut parts: Vec<Part> = Vec::new();
     let mut at = 0;
     while at < n {
         let mut end = at + 1;
@@ -74,16 +89,127 @@ pub fn group(strokes: &[&Item]) -> Vec<Group> {
             end += 1;
         }
         let members: Vec<usize> = by_root[at..end].iter().map(|&(_, i)| i).collect();
-        let mut b = strokes[members[0]].bounds;
-        for &i in &members[1..] {
-            b = b.union(&strokes[i].bounds);
-        }
-        let fingerprint = fingerprint(strokes, &members);
-        out.push(Group { top: b.y, bottom: b.bottom(), left: b.x, right: b.right(), strokes: members, fingerprint });
+        parts.push(Part::new(strokes, members));
         at = end;
+    }
+    settle(strokes, &mut parts);
+    let mut out: Vec<Group> = Vec::new();
+    for part in parts {
+        let fingerprint = fingerprint(strokes, &part.members);
+        out.push(Group { top: part.top, bottom: part.bottom, left: part.left, right: part.right, strokes: part.members, fingerprint });
     }
     out.sort_by(|a, b| a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)));
     out
+}
+
+/// One part from the first pass, ready to settle with its neighbours.
+struct Part {
+    members: Vec<usize>,
+    top: f32,
+    bottom: f32,
+    left: f32,
+    right: f32,
+    tallest: f32,
+    median: f32,
+}
+
+impl Part {
+    fn new(strokes: &[&Item], mut members: Vec<usize>) -> Part {
+        members.sort_unstable();
+        let mut b = strokes[members[0]].bounds;
+        let mut tallest = 0.0f32;
+        for &i in &members {
+            b = b.union(&strokes[i].bounds);
+            tallest = tallest.max(strokes[i].bounds.h);
+        }
+        let median = median_height(strokes, &members);
+        Part { members, top: b.y, bottom: b.bottom(), left: b.x, right: b.right(), tallest, median }
+    }
+
+    fn join(&mut self, strokes: &[&Item], other: Part) {
+        let mut members = std::mem::take(&mut self.members);
+        members.extend(other.members);
+        *self = Part::new(strokes, members);
+    }
+
+    /// The typical stroke height of both parts together.
+    fn scale_with(&self, other: &Part) -> f32 {
+        let n = (self.members.len() + other.members.len()) as f32;
+        ((self.median * self.members.len() as f32 + other.median * other.members.len() as f32) / n).max(SCALE_FLOOR)
+    }
+}
+
+fn median_height(strokes: &[&Item], members: &[usize]) -> f32 {
+    let mut hs: Vec<f32> = members.iter().map(|&i| strokes[i].bounds.h).collect();
+    hs.sort_by(|a, b| a.total_cmp(b));
+    let n = hs.len();
+    if n % 2 == 1 { hs[n / 2] } else { 0.5 * (hs[n / 2 - 1] + hs[n / 2]) }
+}
+
+/// Joins parts that sit close at their shared scale, closest pair first.
+/// Parts are visited top to bottom; past the vertical tolerance times the
+/// tallest remaining stroke no pair can qualify, as in the first pass.
+fn settle(strokes: &[&Item], parts: &mut Vec<Part>) {
+    loop {
+        parts.sort_by(|a, b| a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)));
+        let mut tallest_from = vec![0.0f32; parts.len() + 1];
+        for pos in (0..parts.len()).rev() {
+            tallest_from[pos] = tallest_from[pos + 1].max(parts[pos].tallest);
+        }
+        let mut best: Option<(f32, usize, usize)> = None;
+        'scan: for i in 0..parts.len() {
+            for j in i + 1..parts.len() {
+                let bound = parts[i].tallest.max(tallest_from[j]).max(SCALE_FLOOR);
+                if parts[j].top - parts[i].bottom > STACK_GY * bound {
+                    break;
+                }
+                let s = parts[i].scale_with(&parts[j]);
+                let mut cost: Option<f32> = None;
+                for &a in &parts[i].members {
+                    for &b in &parts[j].members {
+                        if let Some(c) = beside(strokes[a].bounds, strokes[b].bounds, s) {
+                            if cost.is_none_or(|p| c < p) {
+                                cost = Some(c);
+                            }
+                        }
+                    }
+                }
+                if let Some(c) = cost {
+                    if best.is_none_or(|(p, _, _)| c < p) {
+                        best = Some((c, i, j));
+                        if c == 0.0 {
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+        }
+        let Some((_, i, j)) = best else { break };
+        let other = parts.remove(j);
+        parts[i].join(strokes, other);
+    }
+}
+
+/// Whether two strokes of different parts sit close at scale `s`, and how
+/// close, in units of `s`. The vertical tolerances stay under one typical
+/// stroke height, so normally spaced lines, whose ink gap is taller than
+/// that, cannot join this way.
+fn beside(a: Rect, b: Rect, s: f32) -> Option<f32> {
+    let ox = a.right().min(b.right()) - a.x.max(b.x);
+    let oy = a.bottom().min(b.bottom()) - a.y.max(b.y);
+    let gx = (a.x.max(b.x) - a.right().min(b.right())).max(0.0);
+    let gy = (a.y.max(b.y) - a.bottom().min(b.bottom())).max(0.0);
+    if oy >= 0.0 && gx <= ROW_GAP * s {
+        return Some(gx / s);
+    }
+    if gy <= STACK_GY * s && ox >= -STACK_OX * s {
+        return Some(gy / s);
+    }
+    let d = gx.hypot(gy);
+    if gy <= STACK_GY * s && d <= DIAG * s {
+        return Some(d / s);
+    }
+    None
 }
 
 /// Whether two strokes are part of the same line. A line is a run of strokes
@@ -243,6 +369,111 @@ mod tests {
         items.push(stroke(20.0, 100.0, 80.0, 24.0));
         let after = grouped(&items);
         assert_eq!(after.len(), 2);
+        assert_eq!(after[0].strokes, before[0].strokes);
+        assert_eq!(after[0].fingerprint, before[0].fingerprint);
+    }
+
+    #[test]
+    fn a_numerator_high_above_its_bar_stays_with_the_line() {
+        // The numerator clears the bar by more than the first pass allows a
+        // flat bar to reach, so only the second pass can claim it.
+        let items = [
+            stroke(0.0, 54.0, 20.0, 30.0),   // base left
+            stroke(30.0, 8.0, 36.0, 26.0),   // numerator, gap 14 over the bar
+            stroke(26.0, 48.0, 44.0, 4.0),   // bar
+            stroke(30.0, 60.0, 36.0, 26.0),  // denominator
+            stroke(78.0, 54.0, 20.0, 30.0),  // base right
+        ];
+        let groups = grouped(&items);
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert_eq!(groups[0].strokes.len(), 5);
+    }
+
+    #[test]
+    fn a_high_superscript_stays_with_its_base() {
+        let items = [
+            stroke(20.0, 40.0, 24.0, 28.0), // base
+            stroke(60.0, 42.0, 24.0, 26.0), // next symbol
+            stroke(48.0, 10.0, 16.0, 18.0), // superscript, gap 12 over the base
+        ];
+        let groups = grouped(&items);
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert_eq!(groups[0].strokes.len(), 3);
+    }
+
+    #[test]
+    fn a_superscript_at_the_end_stays_with_the_line() {
+        // Set wide and high of the last symbol: no first-pass rule reaches
+        // it, and it overlaps neither neighbour in x nor in y.
+        let items = [
+            stroke(20.0, 40.0, 24.0, 28.0),  // base
+            stroke(60.0, 42.0, 24.0, 26.0),  // next symbol
+            stroke(104.0, 10.0, 16.0, 18.0), // superscript at the end
+        ];
+        let groups = grouped(&items);
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert_eq!(groups[0].strokes.len(), 3);
+    }
+
+    #[test]
+    fn a_subscript_under_a_limit_stays_with_the_line() {
+        let items = [
+            stroke(20.0, 30.0, 14.0, 26.0), // l
+            stroke(38.0, 30.0, 14.0, 26.0), // i, m strokes share the row
+            stroke(70.0, 34.0, 40.0, 22.0), // what follows
+            stroke(30.0, 64.0, 30.0, 14.0), // subscript under the limit word
+        ];
+        let groups = grouped(&items);
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert_eq!(groups[0].strokes.len(), 4);
+    }
+
+    #[test]
+    fn wide_gaps_around_an_equals_sign_stay_one_line() {
+        let items = [
+            stroke(10.0, 30.0, 16.0, 28.0),  // left part
+            stroke(30.0, 32.0, 16.0, 26.0),
+            stroke(92.0, 40.0, 26.0, 3.0),   // equals bars, wide of both sides
+            stroke(92.0, 50.0, 26.0, 3.0),
+            stroke(130.0, 30.0, 16.0, 28.0), // right part
+            stroke(150.0, 32.0, 16.0, 26.0),
+        ];
+        let groups = grouped(&items);
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert_eq!(groups[0].strokes.len(), 6);
+    }
+
+    #[test]
+    fn two_lines_at_normal_spacing_stay_two_lines() {
+        // The ink gap under the first line, 34, is taller than either line's
+        // typical stroke, so the second pass must not join them.
+        let items = [
+            stroke(20.0, 30.0, 30.0, 28.0),
+            stroke(56.0, 32.0, 26.0, 26.0),
+            stroke(20.0, 92.0, 30.0, 28.0),
+            stroke(56.0, 94.0, 26.0, 26.0),
+        ];
+        let groups = grouped(&items);
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert_eq!(groups[0].strokes, [0, 1]);
+        assert_eq!(groups[1].strokes, [2, 3]);
+    }
+
+    #[test]
+    fn adding_a_lower_line_keeps_a_fraction_line_whole_and_unchanged() {
+        let mut items = vec![
+            stroke(0.0, 54.0, 20.0, 30.0),
+            stroke(30.0, 8.0, 36.0, 26.0),
+            stroke(26.0, 48.0, 44.0, 4.0),
+            stroke(30.0, 60.0, 36.0, 26.0),
+            stroke(78.0, 54.0, 20.0, 30.0),
+        ];
+        let before = grouped(&items);
+        assert_eq!(before.len(), 1, "{before:?}");
+        items.push(stroke(20.0, 120.0, 40.0, 26.0));
+        items.push(stroke(70.0, 122.0, 34.0, 24.0));
+        let after = grouped(&items);
+        assert_eq!(after.len(), 2, "{after:?}");
         assert_eq!(after[0].strokes, before[0].strokes);
         assert_eq!(after[0].fingerprint, before[0].fingerprint);
     }

@@ -6123,6 +6123,37 @@ fn tap_live_line(d: &mut Desk, q: usize, l: usize) {
 }
 
 #[test]
+fn a_high_fraction_is_one_line_and_the_line_below_stays_separate() {
+    use smartnotes::model::{Item, Note, Point, Question};
+    use smartnotes::theme::INK;
+    fn ink(x: f32, y: f32, w: f32, h: f32) -> Item {
+        let mut item = Item::ink(
+            vec![Point { x, y, r: 2.0 }, Point { x: x + w, y: y + h, r: 2.0 }],
+            smartnotes::model::Nib::Ball,
+            INK,
+        );
+        item.question = Some(0);
+        item
+    }
+    let mut n = Note::blank(902, "fraction", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false });
+    // A fraction whose numerator sits high over its bar, on a base row.
+    n.items.push(ink(40.0, 114.0, 20.0, 30.0));
+    n.items.push(ink(70.0, 68.0, 36.0, 26.0));
+    n.items.push(ink(66.0, 108.0, 44.0, 4.0));
+    n.items.push(ink(70.0, 120.0, 36.0, 26.0));
+    n.items.push(ink(118.0, 114.0, 20.0, 30.0));
+    // The next written line, at normal spacing under the fraction.
+    n.items.push(ink(60.0, 180.0, 40.0, 26.0));
+    n.items.push(ink(110.0, 182.0, 34.0, 24.0));
+    let lines = n.lines(0);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0].top, 68.0, "the numerator belongs to the first line");
+    assert_eq!(lines[0].bottom, 146.0, "the denominator belongs to the first line");
+    assert_eq!(lines[1].top, 180.0);
+}
+
+#[test]
 fn a_pen_pause_checks_a_wrong_live_step() {
     use smartnotes::reader::{Fixture, Read};
     let mut d = live_desk();
