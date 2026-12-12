@@ -107,7 +107,9 @@ adb install -r universal.apk
    Play re-signs with the app signing key it holds; if you lose the upload
    key, Play support can reset it after identity checks — losing the app
    signing key itself is not recoverable, which is why Play holds it.
-3. Fill the store listing and the Data safety section (draft below).
+3. Fill the store listing ([store-listing.md](store-listing.md)) and the Data safety
+   section (draft below). The privacy policy URL is
+   <https://github.com/tverma101/SmartNotes/blob/main/docs/privacy.md>.
 4. Roll out (closed/internal track first).
 
 Keep the upload keystore and its passwords outside this public repo, in a
