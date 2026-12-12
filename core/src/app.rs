@@ -886,6 +886,7 @@ pub(crate) struct Mini {
     pub(crate) rev: u32,
     pub(crate) width: u32,
     pub(crate) tint: u8,
+    pub(crate) states: u32,
     pub(crate) ink: Vec<Mark>,
 }
 
@@ -1198,8 +1199,7 @@ pub(crate) fn check_state(note: &Note, q: usize, rows: Option<&crate::model::Row
 /// for the scheduler to read its live ink again.
 fn prune_verdicts(n: &mut Note) -> Vec<usize> {
     if n.line_sigs.is_empty() {
-        n.line_states.clear();
-        n.line_texts.clear();
+        n.forget_verdicts();
         return Vec::new();
     }
     let had: Vec<usize> = n.line_sigs.keys().copied().collect();
@@ -1214,6 +1214,7 @@ fn prune_verdicts(n: &mut Note) -> Vec<usize> {
     n.line_states.retain(|q, _| keep.contains(q));
     n.line_texts.retain(|q, _| keep.contains(q));
     n.line_sigs.retain(|q, _| keep.contains(q));
+    n.states_changed();
     had.into_iter().filter(|q| !keep.contains(q)).collect()
 }
 
@@ -1482,9 +1483,7 @@ impl App {
 
     fn leave(&mut self) {
         if let Screen::Note(i) = self.screen {
-            self.notes[i].line_states.clear();
-            self.notes[i].line_texts.clear();
-            self.notes[i].line_sigs.clear();
+            self.notes[i].forget_verdicts();
         }
         self.stop_typing(true);
         self.stop_recording();
@@ -1707,6 +1706,7 @@ impl App {
         self.notes[i].line_states.insert(job.question, states);
         self.notes[i].line_sigs.insert(job.question, sig);
         self.notes[i].line_texts.remove(&job.question);
+        self.notes[i].states_changed();
         self.live_tip = None;
         self.ink_stale = true;
         self.dirty = true;
@@ -1810,9 +1810,7 @@ impl App {
     /// once. Notes themselves are never touched.
     fn reader_cleared(&mut self) {
         for n in &mut self.notes {
-            n.line_states.clear();
-            n.line_texts.clear();
-            n.line_sigs.clear();
+            n.forget_verdicts();
         }
         self.read_cache = crate::reader::Cache::new();
         self.invalidate_reader(false);

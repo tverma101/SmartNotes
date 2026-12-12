@@ -1172,13 +1172,13 @@ impl App {
 
     // ---- small copies of pages ----
 
-    /// A page's ink, shrunk to `w` wide. Kept until the ink or the tint
-    /// changes.
+    /// A page's ink, shrunk to `w` wide. Kept until the ink, the tint or
+    /// the reader's verdicts change.
     fn mini_ink(&mut self, i: usize, page: usize, w: f32) -> &[Mark] {
         let n = &self.notes[i];
         let key = (n.id, page);
-        let stamp = (n.rev(), w as u32, n.tint);
-        if self.minis.get(&key).is_none_or(|m| (m.rev, m.width, m.tint) != stamp) {
+        let stamp = (n.rev(), w as u32, n.tint, n.states_rev());
+        if self.minis.get(&key).is_none_or(|m| (m.rev, m.width, m.tint, m.states) != stamp) {
             let k = w / PAGE_W;
             let top = page_rect(page).y;
             let paper = TINTS[n.tint as usize % TINTS.len()];
@@ -1247,7 +1247,7 @@ impl App {
                     Body::Picture(_) | Body::Link { .. } => {}
                 }
             }
-            self.minis.insert(key, crate::app::Mini { rev: stamp.0, width: stamp.1, tint: stamp.2, ink: l.shapes });
+            self.minis.insert(key, crate::app::Mini { rev: stamp.0, width: stamp.1, tint: stamp.2, states: stamp.3, ink: l.shapes });
         }
         &self.minis[&key].ink
     }
@@ -1312,7 +1312,7 @@ mod tests {
     use super::{MAX_INK_BYTES, MAX_INK_ENTRIES};
     use crate::app::App;
     use crate::model::{Body, Item, Nib, Note, Point, Question};
-    use crate::theme::INK;
+    use crate::theme::{INK, OK};
 
     #[test]
     fn a_question_is_grouped_when_it_is_first_drawn() {
@@ -1338,6 +1338,26 @@ mod tests {
         assert_eq!(grouped, 1, "no other box is grouped, tab or not");
         let rows = app.notes[i].rows(0);
         assert_eq!((rows.ids.as_slice(), rows.groups.len()), (&[0][..], 1), "and its stroke is one row");
+    }
+
+    #[test]
+    fn a_solved_verdict_rebuilds_the_page_copy() {
+        let mut n = Note::blank(984, "solved copy", INK);
+        n.questions.push(Question { frame: crate::draw::rect(60.0, 60.0, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        let mut item = Item::ink(vec![Point { x: 100.0, y: 100.0, r: 2.0 }, Point { x: 300.0, y: 110.0, r: 2.0 }], Nib::Ball, INK);
+        item.question = Some(0);
+        n.items_mut().push(item);
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.notes.push(n);
+        let i = app.notes.len() - 1;
+        app.open(i);
+        let before = app.mini_ink(i, 0, 200.0).to_vec();
+        assert!(!before.iter().any(|m| m.fill == OK || m.edge == OK), "nothing is solved yet");
+        let note = &app.notes[i];
+        let job = crate::read::Job { note: note.id, question: 0, top: 0.0, bottom: 0.0, left: 0.0, right: 0.0, fingerprint: 0, stamp: crate::read::stamp(note, 0) };
+        assert!(app.apply_read(&job, vec![crate::check::LineState::Proven]));
+        let after = app.mini_ink(i, 0, 200.0).to_vec();
+        assert!(after.iter().any(|m| m.fill == OK || m.edge == OK), "the cached page copy repaints the solved corner");
     }
 
     #[test]
