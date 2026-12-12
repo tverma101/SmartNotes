@@ -101,8 +101,17 @@ impl App {
         // Only the questions actually shown need their state.
         // The rows are already grouped for this frame, so a tab's state
         // costs a lookup, not a grouping.
-        let rows = &self.rows;
         let fresh = self.rows_key == Some((note.id, note.rev));
+        // Rows are grouped when a box is first drawn. A tab can be shown
+        // for a box off the screen, and only a mark needs the rows.
+        if fresh {
+            for &(q, _) in &qs[first..shown] {
+                if checkable(note, q) {
+                    crate::model::group_rows(&mut self.rows, &note.items, q);
+                }
+            }
+        }
+        let rows = &self.rows;
         let cached = |q: usize| if fresh { rows.get(q) } else { None };
         let marks: Vec<Option<Rgba>> = (first..shown)
             .map(|k| match check_state(note, qs[k].0, cached(qs[k].0), reader) {
@@ -158,8 +167,11 @@ impl App {
         let Some(question) = note.questions.get(q) else { return };
         let all: Vec<usize> = note.alive().collect();
         let Some(k) = all.iter().position(|&o| o == q) else { return };
-        let rows = &self.rows;
         let fresh = self.rows_key == Some((note.id, note.rev));
+        if fresh && checkable(note, q) {
+            crate::model::group_rows(&mut self.rows, &note.items, q);
+        }
+        let rows = &self.rows;
         let check = check_state(note, q, if fresh { rows.get(q) } else { None }, self.reader_seen);
         let done = note.completed(q);
         let shown_typeset = note.formatted(q);
