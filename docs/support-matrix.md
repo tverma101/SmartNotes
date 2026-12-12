@@ -114,9 +114,10 @@ land with this PR, each verified on device or in the rendered output:
 
 - About said "Nothing is sent anywhere", which stopped being exact once
   the opt-in reader download (row 50) and the opt-in explainer (row 62)
-  existed. It now reads "Your notes stay on this tablet. Ink never leaves
-  this tablet." — the same claim the AI settings page already made
-  (row 50's download only fetches the bundle; ink never leaves either way).
+  existed. It now reads "Your notes and ink stay on this tablet. Nothing is
+  sent unless you ask." — matching the privacy policy: the explainer sends
+  only the steps' text after a consent card, and row 50's download only
+  fetches the bundle; ink never leaves either way.
 - The README reader setup paragraph now mentions the in-app
   Settings → SmartNotes AI download alongside the local-bundle setup.
 - `docs/backend.md` gained a short opt-in-download paragraph (baked-in
