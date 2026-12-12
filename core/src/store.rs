@@ -954,9 +954,20 @@ pub fn discard_picture(dir: &Path, id: Id) {
 
 /// Keeps a picture as asset `id`.
 pub fn save_picture(dir: &Path, id: Id, b: &Bitmap) -> io::Result<()> {
+    save_packed(dir, id, b, png::Compression::Balanced)
+}
+
+/// `save_picture` for a page rearranged while the writer waits: quicker to
+/// pack and a little bigger, with exactly the same pixels.
+pub(crate) fn save_picture_now(dir: &Path, id: Id, b: &Bitmap) -> io::Result<()> {
+    save_packed(dir, id, b, png::Compression::Fast)
+}
+
+fn save_packed(dir: &Path, id: Id, b: &Bitmap, pack: png::Compression) -> io::Result<()> {
     let mut bytes = Vec::new();
     let mut e = png::Encoder::new(&mut bytes, b.w, b.h);
     e.set_color(png::ColorType::Rgba);
+    e.set_compression(pack);
     e.write_header().and_then(|mut w| w.write_image_data(&b.rgba)).map_err(io::Error::other)?;
     write(&asset(dir, id), &bytes)
 }

@@ -361,20 +361,43 @@ fn cell(v: f32, n: usize) -> usize {
 /// Whether each row of grid cells, across the whole width, holds anything
 /// that is not near-paper white. This strict test is the one cuts use.
 pub fn occupancy(page: &Bitmap) -> Vec<bool> {
-    let (grid, gw, gh) = strict(page);
-    (0..gh).map(|r| grid[r * gw..(r + 1) * gw].iter().any(|d| *d)).collect()
+    Cells::of(page).rows()
+}
+
+/// A page's strict grid, worked out once for a caller with several
+/// questions about the same picture.
+pub(crate) struct Cells {
+    grid: Vec<bool>,
+    w: usize,
+    h: usize,
+}
+
+impl Cells {
+    pub(crate) fn of(page: &Bitmap) -> Self {
+        let (grid, w, h) = strict(page);
+        Cells { grid, w, h }
+    }
+
+    /// As `occupancy`.
+    pub(crate) fn rows(&self) -> Vec<bool> {
+        (0..self.h).map(|r| self.grid[r * self.w..(r + 1) * self.w].iter().any(|d| *d)).collect()
+    }
+
+    /// As `print_bottom_in`.
+    pub(crate) fn bottom_in(&self, x0: f32, x1: f32, y0: f32, y1: f32) -> Option<f32> {
+        let (c0, c1) = (cell(x0, self.w), cell(x1, self.w));
+        let (r0, r1) = (cell(y0, self.h), cell(y1, self.h));
+        (r0..r1)
+            .rev()
+            .find(|&r| c0 < c1 && self.grid[r * self.w + c0..r * self.w + c1].iter().any(|d| *d))
+            .map(|r| (r + 1) as f32 * CELL)
+    }
 }
 
 /// The bottom of what is not near-paper white inside x0..x1, y0..y1 (page
 /// units, page-relative), or None when that span holds only blank paper.
 pub fn print_bottom_in(page: &Bitmap, x0: f32, x1: f32, y0: f32, y1: f32) -> Option<f32> {
-    let (grid, gw, gh) = strict(page);
-    let (c0, c1) = (cell(x0, gw), cell(x1, gw));
-    let (r0, r1) = (cell(y0, gh), cell(y1, gh));
-    (r0..r1)
-        .rev()
-        .find(|&r| grid[r * gw + c0..r * gw + c1].iter().any(|d| *d))
-        .map(|r| (r + 1) as f32 * CELL)
+    Cells::of(page).bottom_in(x0, x1, y0, y1)
 }
 
 /// Whether the paper just around `y` (page units) is blank across the
@@ -383,7 +406,8 @@ pub fn blank_at(page: &Bitmap, y: f32) -> bool {
     blank_rows(&occupancy(page), y - 6.0, y + 6.0)
 }
 
-fn blank_rows(occ: &[bool], top: f32, bottom: f32) -> bool {
+/// `blank_at` against an `occupancy` already worked out.
+pub(crate) fn blank_rows(occ: &[bool], top: f32, bottom: f32) -> bool {
     let (a, b) = (cell(top, occ.len()), cell(bottom, occ.len()).max(cell(top, occ.len()) + 1));
     occ[a..b.min(occ.len())].iter().all(|d| !d)
 }

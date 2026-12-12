@@ -959,6 +959,9 @@ pub struct App {
     /// A printed row the writer tapped, awaiting "use as premise": the
     /// question and the row's index in its page's text layer.
     pub(crate) premise_pick: Option<(usize, usize)>,
+    /// The note, question, box and page picture that last had no way to
+    /// open more room, so the same page isn't searched on every stroke.
+    pub(crate) no_room: Option<(Id, usize, Rect, Option<Id>)>,
     /// Whether this session has a reader at all; without one, live lines stay grey.
     pub(crate) reader_seen: bool,
     /// Shell-reported reader state for the AI page, such as a missing bundle.
@@ -1294,6 +1297,7 @@ impl App {
             word_hint: None,
             live_tip: None,
             premise_pick: None,
+            no_room: None,
             reader_seen: false,
             reader_note: None,
             reader_download: ReaderDownload::Off,

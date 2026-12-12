@@ -409,7 +409,8 @@ impl App {
                 }
                 let mut s = Item { heard, ..Item::ink(points, nib, color) };
                 s.shift(0.0, -dy);
-                let (id, cramped) = n.add_drawn_ink(s, start);
+                let Screen::Note(i) = self.screen else { return };
+                let (id, cramped) = self.add_pen_ink(i, s, start);
                 self.ink_changed();
                 if cramped {
                     self.say("No room in this question. Undo or move your ink.");
