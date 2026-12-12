@@ -662,7 +662,7 @@ impl App {
             c,
             "",
             vec![
-                line("SmartNotes", "Your notes stay on this tablet. Nothing is sent anywhere.", End::Word(env!("CARGO_PKG_VERSION").into())),
+                line("SmartNotes", "Your notes and ink stay on this tablet. Nothing is sent unless you ask.", End::Word(env!("CARGO_PKG_VERSION").into())),
                 line("Reset settings", "Your notes, pens and PIN stay", End::Go(Hit::Sure(Sure::ResetSettings))),
             ],
         );
