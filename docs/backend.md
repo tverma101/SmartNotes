@@ -146,7 +146,11 @@ alternative transcripts in the same declared format; core keeps at most
 four and shows a verdict only when the main reading and every alternative
 agree in the checker (see the checking contract). A malformed
 `alternatives` field — not an array of short, single-line strings — fails
-the whole row closed. A reader returns text and confidence, never a verdict: only a
+the whole row closed. A row may also carry `"min_prob"`, a number between
+0 and 1 giving the read's minimum token probability: core demands a
+declared strength at or above its red threshold before a wrong line may
+show red, so a row without it can prove green but never red. A malformed
+`min_prob` fails the whole row closed. A reader returns text and confidence, never a verdict: only a
 confident transcript reaches the exact checker in `core`. SmartNotes makes
 no network requests for this feature, but it does not sandbox the child.
 Use only a trusted program that runs entirely offline.
