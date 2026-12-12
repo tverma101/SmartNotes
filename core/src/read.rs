@@ -5,6 +5,7 @@
 //! version produces one job. No reader, network or persistent result lives
 //! here.
 
+use crate::auto::AutoSpec;
 use crate::model::{Id, Line, Note};
 use std::collections::{HashMap, HashSet};
 
@@ -12,7 +13,11 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Debug, PartialEq)]
 pub struct Job {
     pub note: Id,
+    /// The boxed question, or 0 for an automatic one ([`Job::auto`]).
     pub question: usize,
+    /// The automatic question's key when the line belongs to loose
+    /// handwriting grouped without a box; None for a boxed question.
+    pub auto: Option<u64>,
     pub top: f32,
     pub bottom: f32,
     pub left: f32,
@@ -70,6 +75,13 @@ pub struct Scheduler {
     /// the live signature differ, which is how an undo excursion that
     /// returns to the same ink still schedules a fresh read.
     emitted: HashMap<(Id, usize), Sig>,
+    /// The loose-handwriting questions derived for each note, by key.
+    /// They are recomputed when the ink settles and replaced whole, never
+    /// saved; a key that disappears (a box drawn over its ink, an
+    /// erasure) stops emitting here.
+    auto_specs: HashMap<Id, Vec<AutoSpec>>,
+    auto_seen: HashMap<(Id, u64), HashSet<u64>>,
+    auto_emitted: HashMap<(Id, u64), Sig>,
     jobs: Vec<Job>,
 }
 
@@ -81,12 +93,35 @@ impl Default for Scheduler {
 
 impl Scheduler {
     pub fn new() -> Self {
-        Scheduler { pause: 0.8, due: None, open: None, seen: HashMap::new(), emitted: HashMap::new(), jobs: Vec::new() }
+        Scheduler {
+            pause: 0.8,
+            due: None,
+            open: None,
+            seen: HashMap::new(),
+            emitted: HashMap::new(),
+            auto_specs: HashMap::new(),
+            auto_seen: HashMap::new(),
+            auto_emitted: HashMap::new(),
+            jobs: Vec::new(),
+        }
     }
 
     /// How long the pen must rest before a line is read.
     pub fn set_pause(&mut self, seconds: f64) {
         self.pause = seconds.max(0.0);
+    }
+
+    /// Replaces a note's derived automatic questions. Keys that are gone
+    /// (their ink was boxed, erased or moved) forget their seen lines too.
+    pub(crate) fn set_auto_specs(&mut self, note: Id, specs: Vec<AutoSpec>) {
+        self.auto_seen.retain(|(id, key), _| *id != note || specs.iter().any(|s| s.key == *key));
+        self.auto_emitted.retain(|(id, key), _| *id != note || specs.iter().any(|s| s.key == *key));
+        self.auto_specs.insert(note, specs);
+    }
+
+    /// The derived automatic questions currently held for a note.
+    pub(crate) fn auto_specs(&self, note: Id) -> &[AutoSpec] {
+        self.auto_specs.get(&note).map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// When a frame is next needed, or None when no read is waiting.
@@ -105,12 +140,21 @@ impl Scheduler {
         self.jobs.clear();
         self.seen.retain(|(id, _), _| *id != note.id);
         self.emitted.retain(|(id, _), _| *id != note.id);
+        self.auto_seen.retain(|(id, _), _| *id != note.id);
+        self.auto_emitted.retain(|(id, _), _| *id != note.id);
         let mut has_ink = false;
         for item in note.live_items().filter(|item| item.is_writing()) {
             if let Some(q) = item.question.filter(|&q| note.questions.get(q).is_some_and(|question| question.alive && question.script.is_none())) {
                 self.seen.entry((note.id, q)).or_default();
                 has_ink = true;
             }
+        }
+        // Loose handwriting is read on open just like boxed ink: seed
+        // each derived question's seen set empty, so priming leaves the
+        // lines for the pause to emit instead of marking them seen.
+        for spec in crate::auto::find(note) {
+            self.auto_seen.entry((note.id, spec.key)).or_default();
+            has_ink = true;
         }
         self.due = has_ink.then_some((note.id, now + self.pause));
     }
@@ -173,10 +217,26 @@ impl Scheduler {
             let seen = self.seen.entry(key).or_default();
             for line in &lines {
                 if seen.insert(line.fingerprint) {
-                    self.jobs.push(Job { note: n.id, question: q, top: line.top, bottom: line.bottom, left: line.left, right: line.right, fingerprint: line.fingerprint, stamp: stamp(n, q) });
+                    self.jobs.push(Job { note: n.id, question: q, auto: None, top: line.top, bottom: line.bottom, left: line.left, right: line.right, fingerprint: line.fingerprint, stamp: stamp(n, q) });
                 }
             }
             self.emitted.insert(key, sig);
+        }
+        let specs: Vec<AutoSpec> = self.auto_specs.get(&n.id).cloned().unwrap_or_default();
+        for spec in &specs {
+            let key = (n.id, spec.key);
+            let sig: Sig = (spec.stamp, spec.lines.iter().map(|l| (l.top, l.bottom, l.left, l.right)).collect());
+            let seen = self.auto_seen.entry(key).or_default();
+            if self.auto_emitted.get(&key) != Some(&sig) {
+                let current: HashSet<u64> = spec.lines.iter().map(|l| l.fingerprint).collect();
+                seen.retain(|fp| current.contains(fp));
+            }
+            for line in &spec.lines {
+                if seen.insert(line.fingerprint) {
+                    self.jobs.push(Job { note: n.id, question: 0, auto: Some(spec.key), top: line.top, bottom: line.bottom, left: line.left, right: line.right, fingerprint: line.fingerprint, stamp: spec.stamp });
+                }
+            }
+            self.auto_emitted.insert(key, sig);
         }
     }
 
@@ -188,9 +248,22 @@ impl Scheduler {
     }
 
     pub(crate) fn retry_question(&mut self, job: &Job) {
+        if let Some(key) = job.auto {
+            if let Some(seen) = self.auto_seen.get_mut(&(job.note, key)) {
+                seen.clear();
+            }
+            return;
+        }
         if let Some(seen) = self.seen.get_mut(&(job.note, job.question)) {
             seen.clear();
         }
+    }
+
+    /// An automatic question's verdicts were dropped because its ink
+    /// changed: forget its seen lines entirely so the pause re-reads it.
+    pub(crate) fn invalidate_auto(&mut self, note: Id, key: u64) {
+        self.auto_seen.entry((note, key)).or_default().clear();
+        self.auto_emitted.remove(&(note, key));
     }
 
     /// A newly framed question may already contain ink that was outside it.
@@ -243,6 +316,14 @@ impl Scheduler {
                 self.emitted.insert(key, sig_of(&lines));
             }
         }
+        let specs: Vec<AutoSpec> = self.auto_specs.get(&n.id).cloned().unwrap_or_default();
+        for spec in &specs {
+            let key = (n.id, spec.key);
+            if let std::collections::hash_map::Entry::Vacant(e) = self.auto_seen.entry(key) {
+                e.insert(spec.lines.iter().map(|l| l.fingerprint).collect());
+                self.auto_emitted.insert(key, (spec.stamp, spec.lines.iter().map(|l| (l.top, l.bottom, l.left, l.right)).collect()));
+            }
+        }
     }
 
     fn cancel_stale(&mut self, n: &Note) {
@@ -256,10 +337,10 @@ impl Scheduler {
         let stale: Vec<(usize, u64)> = self
             .jobs
             .iter()
-            .filter(|j| j.note == n.id && !current.contains(&(j.question, j.fingerprint)))
+            .filter(|j| j.note == n.id && j.auto.is_none() && !current.contains(&(j.question, j.fingerprint)))
             .map(|j| (j.question, j.fingerprint))
             .collect();
-        self.jobs.retain(|j| j.note != n.id || current.contains(&(j.question, j.fingerprint)));
+        self.jobs.retain(|j| j.note != n.id || j.auto.is_some() || current.contains(&(j.question, j.fingerprint)));
         for (q, fingerprint) in stale {
             if let Some(seen) = self.seen.get_mut(&(n.id, q)) {
                 seen.remove(&fingerprint);

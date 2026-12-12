@@ -55,8 +55,12 @@ impl App {
         self.group(c, "Worksheets", vec![
             line("Box the questions", "When a PDF or photo comes in", End::Switch(Set::Find)),
             line("Room to work", "Blank working space under each question", End::Switch(Set::Room)),
+            line("Check math as you write", "Loose handwriting, no box needed", End::Switch(Set::AutoCheck)),
         ]);
-        self.group(c, "Typing", vec![line("Work out sums", "Type 12 × 4 = in a text box", End::Switch(Set::Sums))]);
+        self.group(c, "Typing", vec![
+            line("Work out sums", "Type 12 × 4 = in a text box", End::Switch(Set::Sums)),
+            line("Answer sums as I write", "Handwritten 12 × 4 = shows its answer", End::Switch(Set::LiveSums)),
+        ]);
         self.draw_questions(c);
         if self.can.reader_download {
             self.draw_reader_download(c);

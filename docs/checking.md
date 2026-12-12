@@ -1535,8 +1535,9 @@ not red.
 
 ## Live checking
 
-In an open note the app reads only grouped pen ink in a question, after the pen
-pauses. Its states use the same table and colours above; they live with the open
+In an open note the app reads grouped pen ink in a question, after the pen
+pauses — and, while **Check math as you write** is on, loose pen ink grouped
+without a box (see below). Its states use the same table and colours above; they live with the open
 note, are never saved, and an edit clears the edited question's. A sibling
 whose ink did not move keeps its marks; one that an edit shifted, for example
 by making room, is checked again. Leaving the note clears them all. Opening a note with a reader available schedules a fresh check of
@@ -1570,6 +1571,63 @@ bounded repair a typed hint would offer; a carried line names its root, and a
 grey line says whether the reader is missing, the ink unreadable or the math
 unsupported. The card never edits ink, changes a verdict or closes the box, and
 it closes when the line is checked again or the note is left.
+
+### Loose handwriting, without a box
+
+While **Check math as you write** is on (the default, in the SmartNotes AI
+settings) and a line reader is available, pen ink that belongs to no drawn box
+is grouped into automatic questions by `auto.rs` and read and checked through
+exactly the same path as boxed ink: same reader, same checker, same confidence
+gates, same ambiguity agreement and the same bar for red. There is no second
+path to a verdict. Automatic questions are derived from the ink and cached by
+ink fingerprint in memory; they are never saved, so the note format does not
+change and no undo step is made. Grouping runs only when ink settles, only
+changed groups are re-read, and stale replies for changed ink are dropped, as
+for boxes.
+
+Grouping is sequential and local. Lines are considered in reading order; a line
+joins the closest still-open question above it when their columns overlap and
+the vertical gap is not a clear blank line, and otherwise starts a new
+question. When unsure whether two pieces belong together they are kept apart:
+a missing link stays grey, where a false link could turn a line red. Because
+the pass never revises a question already closed above, writing below or
+beside cannot regroup or renumber what is above it, and a correction written
+directly under a wrong line stays in that line's question. A page is bounded
+(48 automatic questions, 16 lines in a question, 256 loose lines); ink past
+the bound is not read loosely. A question number written at the start of a
+line — one or two digits, then “.” or “)”, then a blank — is set aside before
+checking: on a question's first line it is stripped, and on a later line it
+starts a fresh derivation only when what follows it contains an “=”. Where the
+transcript cannot separate the number reliably from the mathematics (a spaced
+decimal such as “1. 5x” is the standing example), the number is fed to the
+checker as written and the line ordinarily stays grey rather than risk a
+false verdict.
+
+An automatic question is invisible until the checker has decided a line. There
+is no box, bar, number chip, card or grey stretch, and no room is reserved. Only
+a decided line — proven right or proven wrong — gets the usual small mark
+beside its ink, and the usual tap and spread feedback works on those lines.
+Words, doodles, diagrams, graph sketches and unreadable ink show nothing at
+all. Automatic verdicts never change the worksheet or completed counts, the
+question tray, exports, or the “tap a number to work on one” flow.
+
+Loose checking never runs on an imported PDF or photo page, on ink inside or
+overlapping a drawn box, on graph sketches, in the scripted demo, or in a
+locked or trashed note. Drawing a box over loose ink hands that ink to the box
+(box wins), in the same single undo step as drawing any box. With the setting
+off, or with no reader available, nothing is derived and nothing is read.
+
+With **Answer sums as I write** on (off by default, beside the typed “Work out
+sums” switch), a confident handwritten line that ends in a bare “=” after a
+complete numeric expression — “12 × 4 =” — shows the answer in soft grey
+typeset text just after the “=”, in boxes and loose alike. The value comes from
+`words::answer`, the same evaluation behind typed sums, and is shown only when
+every alternative reading of the line gives the same answer. It is never shown
+for a variable, a partial expression, a division by zero or a guess. The answer
+is a drawn hint, not ink and not a verdict: it is not saved, exported or
+selectable, it carries no green or red, it disappears the moment the line
+changes or anything is written after the “=”, and it is not drawn when there is
+no room beside the line without covering existing ink.
 
 ## Worksheet progress
 

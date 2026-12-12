@@ -1,5 +1,5 @@
 //! Draws a note's pages: paper, pictures, words, question frames and ink.
-use crate::app::{App, CachedInk, ExplainUi, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
+use crate::app::{state_live_mark, App, CachedInk, ExplainUi, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
 use crate::draw::{rect, Camera, Face, Layer, Pattern, Rect, Shape as Mark, Text};
 use crate::graph::Drawn;
 use crate::check::LineState;
@@ -304,6 +304,7 @@ impl App {
             }
             self.draw_question(id, q, &gap, chrome, paper, number);
         }
+        self.draw_auto_marks(id);
         let word_hint_anchor = self.draw_placed(id, &gap, paper);
         let full_ink = self.ink_stale
             || self.hint.is_some()
@@ -881,9 +882,16 @@ impl App {
                     },
                     None => Some(if self.reader_seen { LiveMark::Pending } else { LiveMark::Unavailable }),
                 };
-                let Some(mark) = mark else { continue };
-                let c = tone(self.mark(line.state));
                 let right = wide.get(i).copied().unwrap_or(line.right);
+                let Some(mark) = mark else {
+                    if self.shelf.prefs.live_sums {
+                        if let Some(answer) = self.notes[id].line_answers.get(&q).and_then(|a| a.get(i)).cloned().flatten() {
+                            self.live_answer_at(id, right, line.top, line.bottom, &answer);
+                        }
+                    }
+                    continue;
+                };
+                let c = tone(self.mark(line.state));
                 self.live_marker(mark, right + 18.0, (line.top + line.bottom) / 2.0, c);
             }
         }
@@ -915,6 +923,70 @@ impl App {
                 self.hit(c.to_screen(abs.grow(6.0)), Hit::PrintLine(q, *si));
             }
         }
+    }
+
+    /// The marks of loose handwriting grouped without a box. Nothing is
+    /// drawn for an automatic question until the checker decided a line:
+    /// no box, bar, chip or grey stretch, and no room is reserved. A
+    /// decided line takes the same mark beside its ink as a boxed one,
+    /// and the same tap feedback. A live answer may show on an undecided
+    /// line ending in a bare '='.
+    fn draw_auto_marks(&mut self, id: usize) {
+        let Some((nid, _, specs)) = self.auto_now.clone() else { return };
+        if nid != self.notes[id].id {
+            return;
+        }
+        let cam: Camera = self.camera;
+        for spec in &specs {
+            if self.notes[id].auto_stamps.get(&spec.key) != Some(&spec.stamp) {
+                continue;
+            }
+            let Some(states) = self.notes[id].auto_states.get(&spec.key).cloned() else { continue };
+            if states.len() != spec.lines.len() {
+                continue;
+            }
+            for (i, line) in spec.lines.iter().enumerate() {
+                let state = &states[i];
+                match state_live_mark(state) {
+                    Some(mark) => {
+                        let s = if matches!(state, LineState::Wrong { .. }) { State::Wrong } else { State::Right };
+                        self.live_marker(mark, line.right + 18.0, (line.top + line.bottom) / 2.0, self.mark(s));
+                        if !self.reading {
+                            let r = rect(line.left - 16.0, line.top - 4.0, (line.right - line.left) + 48.0, (line.bottom - line.top) + 8.0);
+                            self.hit(cam.to_screen(r), Hit::LiveStepAuto(spec.key, i));
+                        }
+                    }
+                    None => {
+                        if self.shelf.prefs.live_sums {
+                            if let Some(answer) = self.notes[id].auto_answers.get(&spec.key).and_then(|a| a.get(i)).cloned().flatten() {
+                                self.live_answer_at(id, line.right, line.top, line.bottom, &answer);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A live answer after a bare '=': soft grey typeset text just past
+    /// the ink, never green or red, never saved. Shown only with room
+    /// beside the line: if any ink stands where the words would go, the
+    /// answer is not drawn.
+    fn live_answer_at(&mut self, id: usize, right: f32, top: f32, bottom: f32, answer: &str) {
+        if self.reading {
+            return;
+        }
+        let size = ((bottom - top) * 0.75).clamp(9.0, 30.0);
+        let x = right + 12.0;
+        let w = self.scene.text.width(Face::Regular, size, answer);
+        let zone = rect(x - 4.0, top, w + 8.0, (bottom - top).max(1.0));
+        let page = page_at(top + (bottom - top) / 2.0);
+        let blocked = self.notes[id].live_items().any(|it| page_at(it.bounds.y + it.bounds.h / 2.0) == page && it.bounds.overlaps(&zone));
+        if blocked {
+            return;
+        }
+        let c = if self.scene.night { dim(SOFT) } else { SOFT };
+        self.scene.live.text(&mut self.scene.text, Face::Regular, size, x, bottom - size * 0.18, c, answer);
     }
 
     /// The accepted printed premise stays outlined so its binding is

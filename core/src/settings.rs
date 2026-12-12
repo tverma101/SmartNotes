@@ -83,6 +83,10 @@ pub struct Prefs {
     pub find: bool,
     /// Each boxed question gets working room under its print.
     pub room: bool,
+    /// Loose handwriting is grouped and checked without a box.
+    pub auto_check: bool,
+    /// A handwritten sum ending in a bare '=' shows its answer.
+    pub live_sums: bool,
     pub pens: Vec<Saved>,
     /// Colours mixed lately.
     pub inks: Vec<Rgba>,
@@ -114,6 +118,8 @@ impl Default for Prefs {
             sums: true,
             find: true,
             room: true,
+            auto_check: true,
+            live_sums: false,
             pens: Vec::new(),
             inks: Vec::new(),
         }
@@ -142,8 +148,10 @@ pub enum Set {
     Safe,
     Party,
     Sums,
+    LiveSums,
     Find,
     Room,
+    AutoCheck,
     Finger,
     /// Sort the other way round.
     Flipped,
@@ -232,8 +240,10 @@ impl App {
             Set::Safe => p.safe,
             Set::Party => p.party,
             Set::Sums => p.sums,
+            Set::LiveSums => p.live_sums,
             Set::Find => p.find,
             Set::Room => p.room,
+            Set::AutoCheck => p.auto_check,
             Set::Finger => self.shelf.kit.finger,
             Set::Flipped => self.shelf.flipped,
             _ => false,
@@ -263,8 +273,10 @@ impl App {
             Set::Safe => p.safe ^= true,
             Set::Party => p.party ^= true,
             Set::Sums => p.sums ^= true,
+            Set::LiveSums => p.live_sums ^= true,
             Set::Find => p.find ^= true,
             Set::Room => p.room ^= true,
+            Set::AutoCheck => p.auto_check ^= true,
             Set::Finger => self.shelf.kit.finger ^= true,
             Set::Flipped => self.shelf.flipped ^= true,
             Set::Sort(s) => self.shelf.sort = s,
@@ -273,6 +285,11 @@ impl App {
             let mut e = Ease::at(was as u8 as f32);
             e.go(!was as u8 as f32, self.now, 0.16);
             self.flip = Some((s, e));
+        }
+        if matches!(s, Set::AutoCheck) {
+            // The loose groups are derived afresh under the new setting.
+            self.auto_now = None;
+            self.dirty = true;
         }
         self.shelf_changed();
     }
