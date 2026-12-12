@@ -304,7 +304,7 @@ struct Font {
 impl Font {
     /// Decodes one show's bytes. None when any code or width is unproven.
     fn decode(&self, bytes: &[u8]) -> Option<(String, f32)> {
-        if bytes.is_empty() || bytes.len() % self.code_len != 0 {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(self.code_len) {
             return None;
         }
         let mut text = String::new();
@@ -349,7 +349,7 @@ fn to_unicode(bytes: &[u8]) -> (usize, HashMap<u32, String>) {
     let val = |b: &[u8]| b.iter().fold(0u32, |a, &x| a * 256 + x as u32);
     let uni = |b: &[u8]| -> Option<String> {
         // Destination strings are UTF-16BE.
-        if b.len() % 2 != 0 {
+        if !b.len().is_multiple_of(2) {
             return None;
         }
         let units: Vec<u16> = b
@@ -1667,6 +1667,21 @@ fn assemble(shows: &[Show]) -> Vec<ExtractedSpan> {
     spans
 }
 
+fn find_ei(content: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i + 1 < content.len() {
+        if content[i] == b'E' && content[i + 1] == b'I' {
+            let before = i == 0 || content[i - 1].is_ascii_whitespace();
+            let after = content.get(i + 2).is_none_or(|c| c.is_ascii_whitespace());
+            if before && after {
+                return Some(i + 2);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1787,7 +1802,7 @@ mod tests {
         let mut objects = vec![
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
-            format!("<< /Type /Font /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 6 0 R >>"),
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 6 0 R >>".to_string(),
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 7 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_string(),
             "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Synthetic /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 600 >>".to_string(),
             format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
@@ -1823,19 +1838,4 @@ mod tests {
         assert!(extract(b"not a pdf").is_empty());
         assert!(extract(&[]).is_empty());
     }
-}
-
-fn find_ei(content: &[u8], from: usize) -> Option<usize> {
-    let mut i = from;
-    while i + 1 < content.len() {
-        if content[i] == b'E' && content[i + 1] == b'I' {
-            let before = i == 0 || content[i - 1].is_ascii_whitespace();
-            let after = content.get(i + 2).map_or(true, |c| c.is_ascii_whitespace());
-            if before && after {
-                return Some(i + 2);
-            }
-        }
-        i += 1;
-    }
-    None
 }

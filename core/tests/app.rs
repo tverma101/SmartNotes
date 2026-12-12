@@ -10184,13 +10184,11 @@ fn a_reply_that_lands_mid_grab_is_dropped_and_the_question_is_read_again() {
 /// font with known widths. Rows are 25.8 page units apart from y=760.
 fn premise_pdf(content: &str) -> Vec<u8> {
     let widths = vec!["600"; 95].join(" ");
-    let objects = vec![
-        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+    let objects = ["<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
         format!("<< /Type /Font /Subtype /TrueType /BaseFont /Synthetic /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [{widths}] >>"),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_string(),
-        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
-    ];
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len())];
     let mut pdf = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();
     for (i, body) in objects.iter().enumerate() {

@@ -21,7 +21,7 @@ serde = { version = "1", features = ["derive"] }
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
 # Pure-Rust PDF parsing for the born-digital text layer (MIT). Core owns the
 # extraction rules; shells only hand over the file bytes.
-lopdf = "0.48"
+lopdf = { version = "0.48", default-features = false }
 
 # Each target compiles only the backend it can run. The shell crates depend
 # on wgpu without features, so these are the only backend features enabled.

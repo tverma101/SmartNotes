@@ -66,6 +66,8 @@ enum Msg {
         id: u64,
         count: u64,
         total: i64,
+        /// The proven text layers, extracted on the import thread.
+        layers: Vec<app::pdftext::ExtractedPage>,
     },
     /// The picker was dismissed. Nothing was staged under this id.
     Cancelled {
@@ -491,19 +493,11 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     id,
                     count,
                     total,
+                    layers,
                 } => {
                     let Some(a) = &mut app else { break };
                     if what as i64 == PDF {
                         let name = take_pdf_name(id);
-                        // The source bytes Java copied over, read once and
-                        // removed: core extracts the proven text layer
-                        // from them. Missing or unreadable means the
-                        // pages import as pictures only, like a scan.
-                        let text_path = dir().join(format!("pdftext-{id}.bin"));
-                        let layers = std::fs::read(&text_path)
-                            .map(|b| app::pdftext::extract(&b))
-                            .unwrap_or_default();
-                        let _ = std::fs::remove_file(&text_path);
                         a.pdf_ready_with_text(id, count, total.max(0) as u64, &name, &layers);
                     }
                 }
@@ -895,11 +889,27 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_donePages(
     count: c_int,
     total: c_int,
 ) {
+    // The source bytes Java copied over, read once and removed: core
+    // extracts the proven text layer from them here, on the import thread
+    // that called in, so a large PDF never stalls the render thread.
+    // Missing or unreadable means the pages import as pictures only, like
+    // a scan.
+    let layers = if what as i64 == PDF {
+        let text_path = dir().join(format!("pdftext-{id}.bin"));
+        let layers = std::fs::read(&text_path)
+            .map(|b| app::pdftext::extract(&b))
+            .unwrap_or_default();
+        let _ = std::fs::remove_file(&text_path);
+        layers
+    } else {
+        Vec::new()
+    };
     send(Msg::DonePages {
         what,
         id: id as u64,
         count: count as u64,
         total: total as i64,
+        layers,
     });
 }
 
