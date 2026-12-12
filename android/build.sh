@@ -102,6 +102,15 @@ RELEASE_KS_PASS=""
 RELEASE_KEY_PASS=""
 RELEASE_ALIAS=""
 if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
+    # A Play bundle downloads the reader over https only.
+    if [ "${SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP:-}" = "1" ]; then
+        echo "refusing SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP=1 in a release bundle" >&2
+        exit 1
+    fi
+    case "${SMARTNOTES_READER_URL:-}" in
+        ""|https://*) ;;
+        *) echo "SMARTNOTES_READER_URL must be https:// in a release bundle" >&2; exit 1 ;;
+    esac
     RELEASE_KS="${SMARTNOTES_RELEASE_KEYSTORE:-}"
     RELEASE_ALIAS="${SMARTNOTES_RELEASE_KEY_ALIAS:-}"
     if [ -z "$RELEASE_KS" ] || [ -z "$RELEASE_ALIAS" ]; then

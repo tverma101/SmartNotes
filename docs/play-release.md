@@ -42,6 +42,12 @@ SMARTNOTES_RELEASE_KEYSTORE_PASSWORD_FILE=/path/outside/the/repo/ks-password.txt
 `SMARTNOTES_APP_ID`, `SMARTNOTES_READER_FIXTURE`, `SMARTNOTES_NO_INTERNET`
 and `SMARTNOTES_DEBUGGABLE` keep their existing meanings in both paths.
 
+Set `SMARTNOTES_READER_URL=https://...` to the address where the reader
+bundle is hosted. Without it, the Play build offers no reader download, and
+handwritten lines stay grey while typed lines are still checked. A bundle
+build refuses a URL that is not https and refuses
+`SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP=1`, which is for lane builds only.
+
 Environment for a bundle build:
 
 | Variable | Meaning |
@@ -173,7 +179,7 @@ Every permission in `android/AndroidManifest.xml`, and what uses it:
 | Declaration | Used by | Why |
 |---|---|---|
 | `RECORD_AUDIO` | `Sound.java` — `MediaRecorder` with `AudioSource.MIC`, MPEG-4/AAC | Voice clips the writer records onto a note. Runtime permission is asked at record time, only when they press record; declining just records nothing. Clips are files (`clip-<id>.m4a`) in the app's private files dir, played back in-app, and **never transmitted anywhere**. |
-| `INTERNET` | `ExplainerHttp.java` — one bounded HTTPS `POST` | The optional online explainer (below). Nothing else in the app uses the network: no analytics, no ads, no crash reporting, no accounts. |
+| `INTERNET` | `ExplainerHttp.java`: one bounded HTTPS `POST`. `ReaderDownload.java`: HTTPS `GET`s of the reader bundle | The optional online explainer and the opt-in reader download (below). Nothing else in the app uses the network: no analytics, no ads, no crash reporting, no accounts. |
 | `microphone` feature, `required=false` | — | Tablets without a microphone can still install and use everything except recording. |
 | `camera.any` feature, `required=false`, plus an `IMAGE_CAPTURE` `<queries>` entry | `Main.camera()` delegates to the device's camera app | Scanning a worksheet photo goes through the user's own camera app via intent; SmartNotes asks for no `CAMERA` permission and never touches the camera itself. |
 | `vulkan.version` 1.3, `required=true` | the wgpu renderer in `core` | The page renderer needs Vulkan 1.3; Play filters out devices without it rather than the app failing at startup. |
@@ -186,7 +192,9 @@ explainer key never travels at all.
 
 ## The network, precisely
 
-The only network call in this build is the optional explainer:
+There are two network uses, and both happen only when the writer asks.
+
+**The optional explainer.**
 `ExplainerHttp` sends **one** bounded POST per explanation the writer
 asks for, to the provider base URL and model **they entered themselves**,
 with the API key they stored (kept in the Android Keystore, never in a
@@ -196,11 +204,15 @@ writer can cancel, which sends nothing. Redirects are not followed, the
 reply is size- and time-capped, and `network_security.xml` requires HTTPS
 everywhere except a loopback proxy on the same device.
 
-The handwriting reader model is **not** downloaded by this build: it is
-imported from a local bundle the writer places on the device (in-app
-download is separate work, issue #54 — when it lands, that URL becomes a
-second network use and this document and the Data safety answers must be
-updated before release).
+**The opt-in reader download (#54).** The store binary ships without the
+handwriting reader. When the writer chooses to download it in Settings,
+`ReaderDownload` fetches the bundle files over HTTPS from the address baked
+in at build time (`SMARTNOTES_READER_URL`). Before installing, it checks
+every file against the pins in core, and it installs atomically, so a
+corrupted or interrupted download changes nothing. Nothing about the writer
+or their notes is sent: these are plain downloads. As with any request, the
+host sees the device's IP address. Deleting the reader in Settings removes
+the files.
 
 ## Data safety — draft answers for Play Console
 
@@ -208,7 +220,8 @@ Drafted 12 December 2026 from a code audit of this tree. The short
 version: **notes, recordings and keys stay on the device.** Nothing is
 collected by the developer — there is no server, no account system, no
 analytics or advertising SDK. The single exception is user-directed: an
-explained step is sent to the provider the user configured (above).
+explained step is sent to the provider the user configured (above). The
+opt-in reader download sends no user data.
 
 | Play question | Draft answer |
 |---|---|
@@ -220,14 +233,13 @@ explained step is sent to the provider the user configured (above).
 | App activity, web browsing | **Not collected.** No analytics, no browsing history access. |
 | App info and performance (crash logs, diagnostics) | **Not collected.** No crash-reporting or telemetry SDK. |
 | Device or other IDs | **Not collected.** No advertising ID, no analytics ID. |
-| Data encrypted in transit | **Yes** for the explainer call (HTTPS required by `network_security.xml`; loopback-only exception on the same device). |
+| Data encrypted in transit | **Yes**: the explainer call and the reader download both use HTTPS (`network_security.xml` requires it; the only exception is loopback on the same device). |
 | Can users request deletion? | Yes, on-device: notes, clips and the explainer key are deletable/unsettable in the app. For data a provider received via an explanation, deletion follows that provider's policy — the consent card names the destination before sending. There is no account and nothing held by the developer to delete. |
 | Independent security review | No. |
 | Committed to Play Families policy | n/a (not a families app) |
 
-Reviewers (and the owner, before submitting) should re-check two things
-when they change: any new network call, and the reader download (#54) —
-both change row 1.
+Reviewers, and the owner before submitting, should re-check row 1 whenever
+a network call is added or changed.
 
 ## Verification record (12 December 2026)
 
