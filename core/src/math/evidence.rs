@@ -345,6 +345,9 @@ pub enum RadiusValue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SeriesResult {
     FiniteSum { value: Rational },
+    /// A symbolic finite-sum closed form, proven to hold for every upper
+    /// bound at or past the written start.
+    ClosedForm { index: char, bound: char },
     Sequence { limit: LimitValue },
     Series {
         verdict: SeriesVerdict,
@@ -363,6 +366,13 @@ pub enum SeriesResult {
 pub enum SeriesEvidence {
     /// A finite sum has a different exact value.
     FiniteSum { actual: Rational, claimed: Rational },
+    /// A symbolic closed form differs from the exact sum at one integer
+    /// upper bound.
+    ClosedForm {
+        at: i128,
+        actual: Rational,
+        claimed: Rational,
+    },
     /// A sequence has a different exact limit, or converges when divergence
     /// was claimed (and the reverse).
     Sequence {

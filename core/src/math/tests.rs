@@ -4768,6 +4768,144 @@ fn finite_sums_are_exact_over_the_written_range() {
 }
 
 #[test]
+fn symbolic_closed_forms_are_proven_by_exact_polynomial_identity() {
+    for line in [
+        "sum_{k=1}^n 1 = n",
+        "sum_{k=1}^n k = n(n+1)/2",
+        "sum_{k=1}^n k^2 = n(n+1)(2n+1)/6",
+        "sum_{k=1}^n k^3 = (n(n+1)/2)^2",
+        "sum_{k=1}^n (2k-1) = n^2",
+        "sum_{k=1}^n 3 = 3n",
+        // A shifted start needs the empty-sum offset.
+        "sum_{k=2}^n k = n(n+1)/2 - 1",
+        "sum_{k=0}^n k = n(n+1)/2",
+    ] {
+        assert_eq!(
+            series_claim(line),
+            Ok(SeriesCheck::Right(SeriesResult::ClosedForm {
+                index: 'k',
+                bound: 'n'
+            })),
+            "{line}"
+        );
+    }
+    // The numeric lane is unchanged, including its index rule.
+    assert_eq!(
+        series_claim("sum_{n=1}^5 n = 15"),
+        Ok(SeriesCheck::Right(SeriesResult::FiniteSum {
+            value: Rational::from_int(15)
+        }))
+    );
+    assert_eq!(
+        series_claim("sum_{k=1}^5 k = 15"),
+        Err(StepError::SeriesVariable)
+    );
+}
+
+#[test]
+fn wrong_closed_forms_are_red_at_one_exact_integer() {
+    // A wrong coefficient, red at the first bound.
+    assert_eq!(
+        series_claim("sum_{k=1}^n k = n(n-1)/2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::ClosedForm {
+                at: 1,
+                actual: Rational::ONE,
+                claimed: Rational::ZERO,
+            }
+        })
+    );
+    // A form that matches at the first integer but breaks the recurrence.
+    assert_eq!(
+        series_claim("sum_{k=1}^n k = n"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::ClosedForm {
+                at: 2,
+                actual: Rational::from_int(3),
+                claimed: Rational::from_int(2),
+            }
+        })
+    );
+    // A missing empty-sum offset after an index shift.
+    assert_eq!(
+        series_claim("sum_{k=2}^n k = n(n+1)/2"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::ClosedForm {
+                at: 2,
+                actual: Rational::from_int(2),
+                claimed: Rational::from_int(3),
+            }
+        })
+    );
+    // A constant offset that matches no bound.
+    assert_eq!(
+        series_claim("sum_{k=1}^n k^2 = n(n+1)(2n+1)/6 + 1"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::ClosedForm {
+                at: 1,
+                actual: Rational::ONE,
+                claimed: Rational::from_int(2),
+            }
+        })
+    );
+    // A nonzero empty sum can still cancel at the written start, so the
+    // witness is the first bound where the two exact values really differ.
+    assert_eq!(
+        series_claim("sum_{k=1}^n k = n(n+1)/2 + 1 - n"),
+        Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::ClosedForm {
+                at: 2,
+                actual: Rational::from_int(3),
+                claimed: Rational::from_int(2),
+            }
+        })
+    );
+}
+
+#[test]
+fn closed_form_evidence_always_names_two_different_values() {
+    for line in [
+        "sum_{k=1}^n k = n(n-1)/2",
+        "sum_{k=1}^n k = n",
+        "sum_{k=2}^n k = n(n+1)/2",
+        "sum_{k=1}^n k^2 = n(n+1)(2n+1)/6 + 1",
+        "sum_{k=1}^n k = n(n+1)/2 + 1 - n",
+        "sum_{k=1}^n 1 = 1",
+        "sum_{k=1}^n k = 15",
+    ] {
+        let Ok(SeriesCheck::Wrong {
+            evidence: SeriesEvidence::ClosedForm { actual, claimed, .. },
+        }) = series_claim(line)
+        else {
+            panic!("a planted closed-form error must be red: {line}");
+        };
+        assert_ne!(actual, claimed, "{line}");
+    }
+}
+
+#[test]
+fn unproven_symbolic_sums_stay_grey() {
+    for (line, error) in [
+        // A variable lower bound is not this slice.
+        ("sum_{k=a}^n k = n(n+1)/2", StepError::SeriesVariable),
+        // A non-polynomial term and a non-polynomial claimed form.
+        ("sum_{k=1}^n k! = n", StepError::UnsupportedSeries),
+        ("sum_{k=1}^n k = 2^n", StepError::UnsupportedSeries),
+        // A second free letter on the claimed side.
+        (
+            "sum_{k=1}^n k = n(n+1)/2 + q",
+            StepError::SeriesVariable,
+        ),
+        // The bound letter is also the index.
+        ("sum_{n=1}^n n = n(n+1)/2", StepError::SeriesVariable),
+        // Over the degree cap on either side.
+        ("sum_{k=1}^n k^9 = n^10", StepError::SeriesRange),
+    ] {
+        assert_eq!(series_claim(line), Err(error), "{line}");
+    }
+}
+
+#[test]
 fn geometric_series_have_exact_sums_or_exact_divergence() {
     for (line, sum) in [
         ("sum_{n=1}^inf 1/2^n = 1", Rational::ONE),

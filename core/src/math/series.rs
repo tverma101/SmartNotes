@@ -1036,8 +1036,221 @@ fn check_sequence_claim(input: &str) -> Result<SeriesCheck, StepError> {
     Err(StepError::SeriesForm)
 }
 
+/// The degree cap for a symbolic closed form. It keeps the recurrence
+/// identity and its witness search small and predictable.
+const MAX_CLOSED_FORM_DEGREE: usize = 8;
+
+/// One parsed symbolic claim, `sum_{i=a}^{b} f(i) = F(b)`.
+struct SymbolicSum<'a> {
+    index: char,
+    bound: char,
+    lo: i32,
+    term: &'a str,
+    form: &'a str,
+}
+
+/// A single written letter that can stand for the index or the upper bound.
+/// `x` is the parser's only variable and `e` is Euler's number, so neither
+/// may be a free letter here.
+fn free_letter(text: &str) -> Option<char> {
+    let mut chars = text.trim().chars();
+    let letter = chars.next()?;
+    if chars.next().is_some() || !letter.is_ascii_alphabetic() {
+        return None;
+    }
+    let lower = letter.to_ascii_lowercase();
+    (!matches!(lower, 'x' | 'e')).then_some(lower)
+}
+
+/// Reads a symbolic header, or None when the written header belongs to the
+/// numeric and series paths instead.
+fn parse_symbolic_header(rest: &str) -> Option<SymbolicSum<'_>> {
+    let mut rest = rest.trim_start();
+    if let Some(after) = rest.strip_prefix('_') {
+        rest = after.trim_start();
+    }
+    let (lower, after_lower) = if let Some(after) = rest.strip_prefix('{') {
+        let end = after.find('}')?;
+        (&after[..end], &after[end + 1..])
+    } else if let Some(after) = rest.strip_prefix('(') {
+        let end = after.find(')')?;
+        (&after[..end], &after[end + 1..])
+    } else {
+        let end = rest.find('^')?;
+        (&rest[..end], &rest[end..])
+    };
+    let (variable, bound) = lower.split_once('=')?;
+    let index = free_letter(variable)?;
+    let lo = integer(bound.trim()).ok()?;
+    if lo.unsigned_abs() > MAX_INDEX as u32 {
+        // The numeric lane owns the bound check; fall through to its refusal.
+        return None;
+    }
+    let after_lower = after_lower.trim_start();
+    let upper = after_lower.strip_prefix('^')?.trim_start();
+    let (upper_text, body) = if let Some(after) = upper.strip_prefix('{') {
+        let end = after.find('}')?;
+        (&after[..end], &after[end + 1..])
+    } else if let Some(after) = upper.strip_prefix('(') {
+        let end = after.find(')')?;
+        (&after[..end], &after[end + 1..])
+    } else {
+        let end = upper.find(char::is_whitespace)?;
+        (&upper[..end], &upper[end..])
+    };
+    let bound = free_letter(upper_text)?;
+    if bound == index {
+        // `sum_{n=a}^{n}` mixes the index and the bound; the older lanes own
+        // that shape and stay grey rather than guessing.
+        return None;
+    }
+    let (term, form) = split_exact_equality(body.trim())?;
+    let (term, form) = (term.trim(), form.trim());
+    if term.is_empty() || form.is_empty() {
+        return None;
+    }
+    Some(SymbolicSum {
+        index,
+        bound,
+        lo,
+        term,
+        form,
+    })
+}
+
+/// Rewrites the one free letter of a term or closed form to the parser's
+/// variable. Another letter, including a second variable, refuses the line.
+fn rewrite_letter(text: &str, letter: char) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii_alphabetic() {
+            if c.to_ascii_lowercase() != letter {
+                return None;
+            }
+            out.push('x');
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// One exact rational polynomial in the rewritten free letter.
+fn closed_form_poly(text: &str, letter: char) -> Result<Polynomial, StepError> {
+    let rewritten = rewrite_letter(text, letter).ok_or(StepError::SeriesVariable)?;
+    if rewritten.is_empty() {
+        return Err(StepError::SeriesForm);
+    }
+    let expr = parse(&rewritten).map_err(|_| StepError::UnsupportedSeries)?;
+    Polynomial::from_expr(&expr).map_err(|_| StepError::UnsupportedSeries)
+}
+
+/// The polynomial `P(x - 1)`, expanded exactly in powers of `x`.
+fn shift_by_minus_one(poly: &Polynomial) -> Option<Polynomial> {
+    let step = Polynomial::variable()
+        .sub(&Polynomial::constant(Rational::ONE))
+        .ok()?;
+    let mut power = Polynomial::constant(Rational::ONE);
+    let mut result = Polynomial::constant(Rational::ZERO);
+    let degree = poly.degree().unwrap_or(0);
+    for power_at in 0..=degree {
+        let term = Polynomial::constant(poly.coeff(power_at))
+            .mul(&power)
+            .ok()?;
+        result = result.add(&term).ok()?;
+        if power_at < degree {
+            power = power.mul(&step).ok()?;
+        }
+    }
+    Some(result)
+}
+
+/// One exact polynomial value at an integer, by Horner's rule.
+fn closed_form_value(poly: &Polynomial, at: i128) -> Option<Rational> {
+    let point = Rational::from_int(at);
+    let degree = poly.degree().unwrap_or(0);
+    let mut value = Rational::ZERO;
+    for power in (0..=degree).rev() {
+        value = value.times(point)?.plus(poly.coeff(power))?;
+    }
+    Some(value)
+}
+
+/// The exact sum of the term from `lo` to `hi`, term by term. The range is
+/// bounded by the witness search, never by a sample count.
+fn exact_partial_sum(term: &Polynomial, lo: i128, hi: i128) -> Result<Rational, StepError> {
+    let mut total = Rational::ZERO;
+    let mut at = lo;
+    while at <= hi {
+        let value = closed_form_value(term, at).ok_or(StepError::Overflow)?;
+        total = total.plus(value).ok_or(StepError::Overflow)?;
+        at += 1;
+    }
+    Ok(total)
+}
+
+/// Judges one symbolic closed-form claim, or returns None when the header is
+/// not that shape.
+fn check_symbolic_sum(rest: &str) -> Option<Result<SeriesCheck, StepError>> {
+    let sum = parse_symbolic_header(rest)?;
+    Some(closed_form_claim(&sum))
+}
+
+/// Proves `sum_{i=a}^{b} f(i) = F(b)` by exact polynomial identity: the
+/// empty sum `F(a - 1)` vanishes and `F(k) - F(k - 1)` is exactly `f(k)`.
+/// A failure is red with one exact integer bound, never a sample.
+fn closed_form_claim(sum: &SymbolicSum) -> Result<SeriesCheck, StepError> {
+    let term = closed_form_poly(sum.term, sum.index)?;
+    let form = closed_form_poly(sum.form, sum.bound)?;
+    if term.degree().unwrap_or(0) > MAX_CLOSED_FORM_DEGREE
+        || form.degree().unwrap_or(0) > MAX_CLOSED_FORM_DEGREE
+    {
+        return Err(StepError::SeriesRange);
+    }
+    let shifted = shift_by_minus_one(&form).ok_or(StepError::Overflow)?;
+    let recurrence = form
+        .sub(&shifted)
+        .and_then(|step| step.sub(&term))
+        .map_err(|_| StepError::Overflow)?;
+    let base = closed_form_value(&form, i128::from(sum.lo) - 1).ok_or(StepError::Overflow)?;
+    if recurrence.is_zero() && base.is_zero() {
+        return Ok(SeriesCheck::Right(SeriesResult::ClosedForm {
+            index: sum.index,
+            bound: sum.bound,
+        }));
+    }
+    // The exact gap at a bound `n` is `F(a - 1) + sum_{k=a..n} delta(k)`, a
+    // polynomial in `n` of degree at most `deg delta + 1`. It cannot be the
+    // zero polynomial here, because the proven case returned above, so of
+    // `deg delta + 2` consecutive bounds at least one has a nonzero gap.
+    // The first such bound is the witness, and the gap at it is exactly the
+    // two values reported.
+    let degree = recurrence.degree().unwrap_or(0);
+    let mut witness = None;
+    for step in 0..=degree + 1 {
+        let at = i128::from(sum.lo) + i128::try_from(step).map_err(|_| StepError::Overflow)?;
+        let actual = exact_partial_sum(&term, i128::from(sum.lo), at)?;
+        let claimed = closed_form_value(&form, at).ok_or(StepError::Overflow)?;
+        if actual != claimed {
+            witness = Some((at, actual, claimed));
+            break;
+        }
+    }
+    let (at, actual, claimed) = witness.ok_or(StepError::UnsupportedSeries)?;
+    Ok(SeriesCheck::Wrong {
+        evidence: SeriesEvidence::ClosedForm {
+            at,
+            actual,
+            claimed,
+        },
+    })
+}
+
 fn check_sum_claim(input: &str) -> Result<SeriesCheck, StepError> {
     let rest = series_rest(input).ok_or(StepError::SeriesForm)?;
+    if let Some(result) = check_symbolic_sum(rest) {
+        return result;
+    }
     let header = parse_header(rest)?;
     let (term, claim) = split_claim(header.body)?;
     match header.hi {

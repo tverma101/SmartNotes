@@ -567,7 +567,27 @@ Exact sequence and series checking covers finite sums, infinite series and
 sequence limits. A finite sum is `sum_{n=a}^b f = value` with integer bounds
 and at most 10,000 terms; every index is evaluated exactly, so a wrong value is
 red with the exact sum, while a reversed bound, an undefined term or a
-non-rational claimed value stays grey. A series sum is
+non-rational claimed value stays grey. A symbolic closed form is
+`sum_{i=a}^b f(i) = F(b)`: a fixed integer start `a`, an index `i`, a
+variable upper bound `b`, a term that is a polynomial in `i` with rational
+coefficients and a claimed form that is a polynomial in `b` with rational
+coefficients, both of degree at most 8. The claim is proven by exact
+polynomial identity — the empty sum `F(a - 1)` is exactly zero and
+`F(k) - F(k - 1)` is exactly `f(k)` — never by sampling, so
+`sum_{k=1}^n k^2 = n(n+1)(2n+1)/6` and
+`sum_{k=2}^n k = n(n+1)/2 - 1` are green. A wrong coefficient or a missing
+empty-sum offset is red with one exact integer upper bound and both exact
+values: `sum_{k=1}^n k = n(n-1)/2` is red at `n = 1`, and
+`sum_{k=2}^n k = n(n+1)/2` is red at `n = 2`. A variable lower bound, a
+factorial or otherwise non-polynomial term, a non-polynomial claimed form
+such as `2^n`, a different free letter on the two sides, a sum whose bound
+letter is also its index, and a degree over 8 stay grey. The index and the
+bound are single letters other than `x`, the parser's variable, and `e`,
+Euler's number; a letter a unit name owns, such as `m`, is read by the unit
+lane before this one and so stays grey. A claimed form that does not mention
+the bound is still a constant polynomial in it, so `sum_{k=1}^n k = 15` is
+red at `n = 1` as an identity claim, never read as solving for `n`. The
+numeric `sum_{n=a}^b` lane is unchanged. A series sum is
 `sum_{n=a}^inf f = value`; it is proven only for the geometric family
 `c*r^n` with rational `c`, `r` and `|r| < 1`, whose exact sum is
 `c*r^a/(1-r)`. A convergence claim is
@@ -922,8 +942,8 @@ so `3n^2+2n+1 ∈ O(n^2)` is green and `n^3 ∈ O(n^2)` is red with degrees
 stays grey. Exponential, logarithmic and radical terms such as `2^n ∈
 O(n^5)` or `sqrt(n) ∈ O(n)` stay grey, as does a bound in a different
 variable. Finite numeric sums such as `sum_{n=1}^5 n = 15` remain with the
-series lane above; symbolic closed forms over a variable bound stay grey
-in this bounded slice rather than being guessed.
+series lane above, and so do the symbolic closed forms over a variable
+bound that the series lane proves exactly.
 Exact descriptive statistics covers mean, median, unique mode, range,
 median-of-halves quartiles Q1 and Q3, the interquartile range, the
 1.5×IQR fences, population and sample variance, population and sample

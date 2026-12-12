@@ -1321,6 +1321,60 @@ fn typed_integrals_are_checked_exactly() {
 }
 
 #[test]
+fn typed_symbolic_sums_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "sum_{k=1}^n k = n(n+1)/2\n\
+         sum_{k=1}^n k = n(n-1)/2\n\
+         sum_{k=1}^n k^2 = n(n+1)(2n+1)/6\n\
+         sum_{k=a}^n k = n(n+1)/2",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let states = smartnotes::words::checks(&d.words().join("\n"));
+    assert_eq!(
+        states[0],
+        Some(LineState::Series {
+            result: smartnotes::math::SeriesResult::ClosedForm {
+                index: 'k',
+                bound: 'n',
+            },
+        }),
+        "the triangular closed form is exact: {states:?}"
+    );
+    let Some(LineState::Wrong { counterexample }) = &states[1] else {
+        panic!("a wrong closed form must be red: {states:?}");
+    };
+    assert_eq!(
+        counterexample.series_evidence(),
+        Some(&smartnotes::math::SeriesEvidence::ClosedForm {
+            at: 1,
+            actual: Rational::ONE,
+            claimed: Rational::new(0, 1).unwrap(),
+        })
+    );
+    assert!(
+        matches!(
+            states[2],
+            Some(LineState::Series {
+                result: smartnotes::math::SeriesResult::ClosedForm { .. }
+            })
+        ),
+        "the square closed form is exact: {states:?}"
+    );
+    assert_eq!(
+        states[3],
+        Some(LineState::Unsupported(
+            smartnotes::math::StepError::SeriesVariable
+        )),
+        "a variable lower bound stays grey: {states:?}"
+    );
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn typed_series_are_checked_exactly() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
