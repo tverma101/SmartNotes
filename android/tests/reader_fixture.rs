@@ -1,8 +1,8 @@
 #![cfg(not(target_os = "android"))]
 //! The Android shell's deterministic reader fixture.
 //!
-//! This is not a model test and not a verdict test: the worker may only return
-//! transcripts, and the exact checker in core remains the authority. It proves
+//! This is not a model test: the worker checks in core and returns the
+//! outcome, and the exact checker in core remains the authority. It proves
 //! the worker matches exact generated ink, not row position, and that altered
 //! ink is never given a transcript.
 
@@ -12,7 +12,8 @@ mod reader;
 use app::line_input::{build, Input};
 use app::lines::group;
 use app::model::Note;
-use app::reader::{Batch, BatchSink, Read};
+use app::check::LineState;
+use app::reader::{Batch, BatchSink};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
@@ -32,8 +33,8 @@ fn fixture_worker_checks_only_exact_synthetic_ink() {
 
     let (tx, rx) = channel();
     let worker = reader::Reader::new(
-        move |id, reads| {
-            let _ = tx.send((id, reads));
+        move |id, outcome| {
+            let _ = tx.send((id, outcome));
         },
         |_| {},
     )
@@ -44,31 +45,31 @@ fn fixture_worker_checks_only_exact_synthetic_ink() {
         lines: lines.iter().cloned().map(Some).collect(),
     };
     assert!(worker.send(batch));
-    let (id, reads) = rx
+    let (id, outcome) = rx
         .recv_timeout(Duration::from_secs(5))
         .expect("worker reply");
     assert_eq!(id, 7);
-    assert_eq!(
-        reads.iter().map(|r| r.text.as_deref()).collect::<Vec<_>>(),
-        [Some("2x+6=14"), Some("2x=8"), Some("x=4")]
-    );
+    assert_eq!(outcome.texts, ["2x+6=14", "2x=8", "x=4"]);
+    assert_eq!(outcome.states.len(), 3);
 
     // Row order alone is not identity: the last line placed first must get the
-    // last line's transcript, and a missing row stays unsure.
+    // last line's transcript, and a missing row stays unsure (grey, with no
+    // transcript past it).
     let batch = Batch {
         id: 8,
         lines: vec![Some(lines[2].clone()), None],
     };
     assert!(worker.send(batch));
-    let (id, reads) = rx
+    let (id, outcome) = rx
         .recv_timeout(Duration::from_secs(5))
         .expect("worker reply");
     assert_eq!(id, 8);
-    assert_eq!(reads[0].text.as_deref(), Some("x=4"));
-    assert_eq!(reads[1], Read::unsure());
+    assert_eq!(outcome.texts, ["x=4"]);
+    assert_eq!(outcome.states.len(), 2);
+    assert!(matches!(outcome.states[1], LineState::Unsupported(_)));
 
-    // Moving one stroke changes the fingerprint. Only that line loses its
-    // transcript; an untouched sibling still matches its own ink.
+    // Moving one stroke changes the fingerprint: that line gets no
+    // transcript, so the checked prefix is empty and every row stays grey.
     let mut altered = note.clone();
     altered.items[0].shift(1.0, 0.0);
     let altered = inputs(&altered);
@@ -78,9 +79,9 @@ fn fixture_worker_checks_only_exact_synthetic_ink() {
         lines: vec![Some(altered[0].clone()), Some(lines[1].clone())],
     };
     assert!(worker.send(batch));
-    let (_, reads) = rx
+    let (_, outcome) = rx
         .recv_timeout(Duration::from_secs(5))
         .expect("worker reply");
-    assert_eq!(reads[0], Read::unsure());
-    assert_eq!(reads[1].text.as_deref(), Some("2x=8"));
+    assert!(outcome.texts.is_empty());
+    assert!(outcome.states.iter().all(|s| matches!(s, LineState::Unsupported(_))));
 }

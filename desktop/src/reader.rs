@@ -73,7 +73,7 @@ mod imp {
     use crate::Event;
     use serde_json::{json, Value};
     use smartnotes::line_input::Input;
-    use smartnotes::reader::{transcript, Batch, Read};
+    use smartnotes::reader::{outcome_from_reads_cached, transcript, Batch, Read};
     use std::fs::{self, OpenOptions};
     use std::io::{self, BufRead, Read as _, Write};
     use std::os::unix::fs::DirBuilderExt;
@@ -183,6 +183,7 @@ mod imp {
             let thread = thread::Builder::new().name("smartnotes-onnx".into()).spawn(move || {
                 let mut reader: Option<smartnotes::reader_onnx::OnnxReader<smartnotes_onnx_reader::Session>> = None;
                 let mut retry = smartnotes::reader::LoadRetry::new();
+                let mut cache = smartnotes::check::CheckCache::new();
                 let mut last_key: Option<(PathBuf, Option<PathBuf>, Option<PathBuf>)> = None;
                 while let Ok(batch) = jobs.recv() {
                     if worker_stop.load(Ordering::Relaxed) {
@@ -244,7 +245,10 @@ mod imp {
                             _ => Read::unsure(),
                         }
                     }).collect();
-                    let _ = proxy.send_event(Event::InkRead(batch.id, reads));
+                    // Checking runs here, on the worker; the UI thread
+                    // only applies the outcome.
+                    let outcome = outcome_from_reads_cached(&reads, TextFormat::Latex, &mut cache);
+                    let _ = proxy.send_event(Event::InkChecked(batch.id, outcome));
                 }
             }).map_err(|e| e.to_string())?;
             Ok((OnnxLocal { requests: Some(requests), stop, cancel, thread: Some(thread) }, note))
@@ -334,6 +338,7 @@ mod imp {
     fn supervise(command: PathBuf, script: Option<PathBuf>, format: TextFormat, jobs: Receiver<Batch>, proxy: EventLoopProxy<Event>, stop: Arc<AtomicBool>) {
         let mut worker = None;
         let mut transport_failed = false;
+        let mut cache = smartnotes::check::CheckCache::new();
         while let Ok(batch) = jobs.recv() {
             if stop.load(Ordering::Relaxed) {
                 break;
@@ -362,7 +367,10 @@ mod imp {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            if proxy.send_event(Event::InkRead(batch.id, reads)).is_err() {
+            // Checking runs here, on the worker; the UI thread only
+            // applies the outcome.
+            let outcome = outcome_from_reads_cached(&reads, format, &mut cache);
+            if proxy.send_event(Event::InkChecked(batch.id, outcome)).is_err() {
                 return;
             }
         }

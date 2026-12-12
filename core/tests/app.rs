@@ -6867,6 +6867,114 @@ fn reader_batches_carry_the_native_full_resolution_format() {
     assert_eq!(d.app.wake(), None, "a settled reader batch keeps the idle app still");
 }
 
+/// A note whose ink is the generated hand's, settled with a reader, so its
+/// question is ready to take as one batch.
+fn hand_desk() -> Desk {
+    use smartnotes::model::{Item, Nib, Note, Question};
+    use smartnotes::theme::INK;
+    Desk::with(|a| {
+        a.set_read_pause(0.1);
+        a.reader_available();
+        let mut n = Note::blank(902, "checked", INK);
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 900.0, 700.0), alive: true, script: None, completed: false, formatted: false });
+        for (row, text) in ["2x+6=14", "2x=8", "x=4"].iter().enumerate() {
+            let y = 120.0 + row as f32 * 100.0;
+            for (_, strokes) in smartnotes::hand::write(text, 40.0, y, 48.0, 7 + row as u32) {
+                for points in strokes.into_iter().filter(|p| !p.is_empty()) {
+                    let mut item = Item::ink(points, Nib::Ball, INK);
+                    item.question = Some(0);
+                    n.items.push(item);
+                }
+            }
+        }
+        a.notes.push(n);
+        let last = a.notes.len() - 1;
+        a.open(last);
+    })
+}
+
+#[test]
+fn a_checked_batch_applied_off_thread_matches_sync_checking() {
+    use smartnotes::reader::{outcome_from_reads_cached, Read, TextFormat};
+    // Alternatives that agree with each main line, so the agreement check
+    // runs and still leaves the main verdicts standing.
+    let reads = vec![
+        Read::sure_with_alternatives("2x+6=14", vec!["x+3=7".to_string()]),
+        Read::sure_with_alternatives("2x=8", vec!["x=4".to_string()]),
+        Read::sure_with_alternatives("x=4", vec!["2x=8".to_string()]),
+    ];
+
+    let mut sync = hand_desk();
+    let batch = sync.app.take_reader_batch().expect("one settled question");
+    assert_eq!(batch.lines.len(), 3);
+    assert!(sync.app.finish_reader_batch(batch.id, reads.clone()));
+    let sync_note = sync.app.note().unwrap().clone();
+    assert_eq!(sync_note.line_states[&0], [LineState::Premise, LineState::Proven, LineState::Proven]);
+
+    let mut d = hand_desk();
+    let batch = d.app.take_reader_batch().expect("one settled question");
+    assert!(d.app.take_reader_batch().is_none(), "one batch in flight while it is checked");
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None, "waiting on the worker schedules no wake");
+    // The worker's thread: core checks the reads (with a cache warmed on
+    // unrelated work) and hands back only the outcome.
+    let outcome = std::thread::spawn(move || {
+        let mut cache = smartnotes::check::CheckCache::new();
+        let _ = outcome_from_reads_cached(&[Read::sure("1/2=0.5")], TextFormat::Exact, &mut cache);
+        outcome_from_reads_cached(&reads, TextFormat::Exact, &mut cache)
+    })
+    .join()
+    .expect("checked on the worker");
+    assert!(d.app.apply_checked_batch(batch.id, outcome));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states, sync_note.line_states, "off-thread states equal sync states");
+    assert_eq!(n.line_texts, sync_note.line_texts);
+    let states: Vec<_> = n.lines(0).iter().map(|l| l.state).collect();
+    let sync_states: Vec<_> = sync_note.lines(0).iter().map(|l| l.state).collect();
+    assert_eq!(states, sync_states);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "a settled checked batch keeps the idle app still");
+}
+
+#[test]
+fn an_edit_while_checking_drops_the_stale_checked_batch_and_rechecks() {
+    use smartnotes::reader::{outcome_from_reads_cached, Read, TextFormat};
+    let mut d = hand_desk();
+    let batch = d.app.take_reader_batch().expect("one settled question");
+    assert_eq!(batch.lines.len(), 3);
+    let reads = vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")];
+    let checking = std::thread::spawn(move || {
+        let mut cache = smartnotes::check::CheckCache::new();
+        outcome_from_reads_cached(&reads, TextFormat::Exact, &mut cache)
+    });
+    // A new line joins the question while the check is in flight.
+    draw_line(&mut d, 380.0);
+    let outcome = checking.join().expect("checked on the worker");
+    assert!(!d.app.apply_checked_batch(batch.id, outcome), "a reply for edited ink is dropped");
+    assert!(d.app.note().unwrap().line_states.is_empty(), "old ink is never coloured with the stale answer");
+    assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
+
+    // The question is read again, and the fresh checked reply lands.
+    let batch = d.app.take_reader_batch().expect("the edited question is read again");
+    assert_eq!(batch.lines.len(), 4);
+    assert!(d.app.take_reader_batch().is_none(), "one batch in flight");
+    let reads = vec![Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4"), Read::unsure()];
+    let outcome = std::thread::spawn(move || {
+        let mut cache = smartnotes::check::CheckCache::new();
+        outcome_from_reads_cached(&reads, TextFormat::Exact, &mut cache)
+    })
+    .join()
+    .expect("checked on the worker");
+    assert!(d.app.apply_checked_batch(batch.id, outcome), "the reply lands on its ink");
+    let n = d.app.note().unwrap();
+    assert_eq!(n.lines(0)[1].state, State::Right);
+    assert_eq!(n.lines(0)[2].state, State::Right);
+    assert_eq!(n.lines(0)[3].state, State::Unread, "unsure ink stays grey");
+    assert!(matches!(n.line_states[&0][3], LineState::Unsupported(_)));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "settled checking keeps the idle app still");
+}
+
 /// A reader that states one notation once and returns the scripted lines in
 /// order. The format is a declaration; core alone translates it.
 fn format_reader(format: smartnotes::reader::TextFormat, texts: &[&str]) -> impl smartnotes::reader::LineReader {

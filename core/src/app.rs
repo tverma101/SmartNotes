@@ -1733,13 +1733,14 @@ impl App {
 
     /// Delivers one batch's reads. Only a reply for the batch now in flight,
     /// on exactly the ink it was taken for, can mark lines, and core's
-    /// checker decides every verdict from the transcripts.
+    /// checker decides every verdict from the transcripts. The checking
+    /// itself runs here, on the caller's thread; a shell that has a reader
+    /// worker should run [`crate::reader::outcome_from_reads_cached`] there
+    /// instead and deliver the outcome with `apply_checked_batch`, so this
+    /// thread never waits on the checker.
     pub fn finish_reader_batch(&mut self, id: u64, mut reads: Vec<crate::reader::Read>) -> bool {
-        if self.reader_flight.as_ref().is_none_or(|flight| flight.id != id) {
-            return false;
-        }
-        let ReaderFlight { job, missing, format, .. } = self.reader_flight.take().expect("the batch in flight");
-        let Some(job) = job else { return false };
+        let Some(flight) = self.reader_flight.as_ref().filter(|flight| flight.id == id) else { return false };
+        let (missing, format) = (flight.missing.clone(), flight.format);
         if reads.len() != missing.len() {
             reads = vec![crate::reader::Read::unsure(); missing.len()];
         } else {
@@ -1749,7 +1750,28 @@ impl App {
                 }
             }
         }
-        let crate::reader::Outcome { states, texts } = crate::reader::outcome_from_reads(&reads, format);
+        let outcome = crate::reader::outcome_from_reads(&reads, format);
+        self.apply_checked_batch(id, outcome)
+    }
+
+    /// Applies states a reader worker already checked for the batch now in
+    /// flight. This is the cheap half of `finish_reader_batch` — the stamp
+    /// check and the insert — so it is safe on the UI thread: the expensive
+    /// checking happened off-thread in
+    /// [`crate::reader::outcome_from_reads_cached`]. A checked reply for
+    /// ink that changed while it was being checked is dropped exactly as a
+    /// late read is, and the question is queued to be read again once its
+    /// ink rests. The batch stays in flight until its checked reply lands
+    /// (or is dropped), so only one batch is ever outstanding, and queued
+    /// or in-flight checking schedules no wake: the shell's reply event is
+    /// what wakes the app.
+    pub fn apply_checked_batch(&mut self, id: u64, outcome: crate::reader::Outcome) -> bool {
+        if self.reader_flight.as_ref().is_none_or(|flight| flight.id != id) {
+            return false;
+        }
+        let ReaderFlight { job, .. } = self.reader_flight.take().expect("the batch in flight");
+        let Some(job) = job else { return false };
+        let crate::reader::Outcome { states, texts } = outcome;
         if self.apply_read(&job, states) {
             if let Screen::Note(i) = self.screen {
                 self.notes[i].line_texts.insert(job.question, texts);

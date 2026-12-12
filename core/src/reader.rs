@@ -620,7 +620,15 @@ fn translated_alternatives(raw: &[String], format: TextFormat, main: &str) -> Ve
 /// transcripts reach the checker; the first unsure row ends the prefix and
 /// every row after it stays grey. Alternatives on the confident prefix
 /// take part in the agreement check exactly as on the cached path.
-pub(crate) fn outcome_from_reads(reads: &[Read], format: TextFormat) -> Outcome {
+///
+/// This is a pure function of the reads, the declared format and `cache`:
+/// it touches no app state, so a shell's reader worker can run it between
+/// reading a batch and handing the outcome back for the app to apply. The
+/// cache only ever holds step and claim results keyed by their exact
+/// texts, so a warm cache gives the same states as a fresh one; it stays
+/// bounded by its own caps. A worker keeps one cache for its lifetime and
+/// passes it to every batch.
+pub fn outcome_from_reads_cached(reads: &[Read], format: TextFormat, cache: &mut CheckCache) -> Outcome {
     let mut texts = Vec::new();
     let mut alternatives: Vec<Vec<Option<String>>> = Vec::new();
     for read in reads {
@@ -629,8 +637,14 @@ pub(crate) fn outcome_from_reads(reads: &[Read], format: TextFormat) -> Outcome 
         alternatives.push(translated_alternatives(&raw, format, &text));
         texts.push(text);
     }
-    let states = states_for_texts(&texts, &alternatives, reads.len(), &mut CheckCache::new());
+    let states = states_for_texts(&texts, &alternatives, reads.len(), cache);
     Outcome { states, texts }
+}
+
+/// [`outcome_from_reads_cached`] with a fresh cache, for callers that
+/// check on the spot. Same states either way; only the reuse differs.
+pub(crate) fn outcome_from_reads(reads: &[Read], format: TextFormat) -> Outcome {
+    outcome_from_reads_cached(reads, format, &mut CheckCache::new())
 }
 
 /// The reader inputs for one question, one per grouped line. A question
