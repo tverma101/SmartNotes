@@ -20,7 +20,9 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 enum Event {
-    InkRead(u64, Vec<smartnotes::reader::Read>),
+    /// A reader batch the worker has already checked in core; the UI
+    /// thread only applies it (stamp check and insert).
+    InkChecked(u64, smartnotes::reader::Outcome),
     // Constructed only by the opt-in ONNX worker; the handler below
     // stays compiled in ordinary builds so the event loop is unchanged.
     #[allow(dead_code)]
@@ -135,8 +137,8 @@ impl ApplicationHandler<Event> for Shell {
 
     fn user_event(&mut self, el: &ActiveEventLoop, event: Event) {
         match event {
-            Event::InkRead(id, reads) => {
-                self.app.finish_reader_batch(id, reads);
+            Event::InkChecked(id, outcome) => {
+                self.app.apply_checked_batch(id, outcome);
             }
             Event::ReaderNote(note) => {
                 self.app.set_reader_note(Some(note));

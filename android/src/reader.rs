@@ -3,16 +3,20 @@
 //! A normal build has no reader: `Reader::new` returns `None`, no thread is
 //! started, and every handwritten line stays grey. The `reader-fixture`
 //! feature is a test-only deterministic worker over generated ink; it never
-//! ships in the ordinary APK. A worker returns transcripts only, never a
-//! verdict, and the exact checker in core remains the authority.
+//! ships in the ordinary APK. A worker returns core's checked outcome for
+//! its transcripts; it decides no verdict of its own.
 
-use app::reader::{Batch, BatchSink, Read, TextFormat};
+use app::reader::{Batch, BatchSink, Outcome, TextFormat};
+#[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
+use app::reader::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 
 #[cfg(feature = "reader-fixture")]
 use app::reader::{Fixture, LineReader};
+#[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
+use app::reader::outcome_from_reads_cached;
 #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
 use std::sync::mpsc::sync_channel;
 #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
@@ -40,7 +44,7 @@ impl BatchSink for Reader {
 
 impl Reader {
     #[cfg(feature = "reader-fixture")]
-    pub(crate) fn new(reply: impl Fn(u64, Vec<Read>) + Send + 'static, _note: impl Fn(String) + Send + 'static) -> Option<Self> {
+    pub(crate) fn new(reply: impl Fn(u64, Outcome) + Send + 'static, _note: impl Fn(String) + Send + 'static) -> Option<Self> {
         let (jobs, requests) = sync_channel(1);
         thread::Builder::new()
             .name("smartnotes-reader".into())
@@ -50,7 +54,7 @@ impl Reader {
     }
 
     #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
-    pub(crate) fn new(reply: impl Fn(u64, Vec<Read>) + Send + 'static, note: impl Fn(String) + Send + 'static) -> Option<Self> {
+    pub(crate) fn new(reply: impl Fn(u64, Outcome) + Send + 'static, note: impl Fn(String) + Send + 'static) -> Option<Self> {
         let (jobs, requests) = sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
@@ -62,7 +66,7 @@ impl Reader {
     }
 
     #[cfg(not(any(feature = "reader-fixture", feature = "onnx-reader")))]
-    pub(crate) fn new(_: impl Fn(u64, Vec<Read>) + Send + 'static, _: impl Fn(String) + Send + 'static) -> Option<Self> {
+    pub(crate) fn new(_: impl Fn(u64, Outcome) + Send + 'static, _: impl Fn(String) + Send + 'static) -> Option<Self> {
         None
     }
 }
@@ -93,9 +97,10 @@ extern "C" {
 /// reader for the life of the process. Attempts happen only when a batch
 /// arrives, so retrying never keeps the app awake.
 #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
-fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Vec<Read>) + Send + 'static, note: impl Fn(String) + Send + 'static, cancel: Arc<AtomicBool>) {
+fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Outcome) + Send + 'static, note: impl Fn(String) + Send + 'static, cancel: Arc<AtomicBool>) {
     let mut reader: Option<app::reader_onnx::OnnxReader<smartnotes_onnx_reader::Session>> = None;
     let mut retry = app::reader::LoadRetry::new();
+    let mut cache = app::check::CheckCache::new();
     let mut last_key: Option<(std::ffi::OsString, Option<std::ffi::OsString>)> = None;
     while let Ok(batch) = jobs.recv() {
         cancel.store(false, Ordering::Relaxed);
@@ -126,7 +131,7 @@ fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Vec<Read
                 }
             }
         }
-        let reads = batch
+        let reads: Vec<Read> = batch
             .lines
             .iter()
             .map(|line| {
@@ -144,7 +149,10 @@ fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Vec<Read
                 }
             })
             .collect();
-        reply(batch.id, reads);
+        // Checking runs here, on the worker; the render thread only
+        // applies the outcome.
+        let outcome = outcome_from_reads_cached(&reads, TextFormat::Latex, &mut cache);
+        reply(batch.id, outcome);
     }
 }
 
@@ -152,10 +160,11 @@ fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Vec<Read
 fn run(
     mut reader: Fixture,
     jobs: std::sync::mpsc::Receiver<Batch>,
-    reply: impl Fn(u64, Vec<Read>) + Send + 'static,
+    reply: impl Fn(u64, Outcome) + Send + 'static,
 ) {
+    let mut cache = app::check::CheckCache::new();
     while let Ok(batch) = jobs.recv() {
-        let reads = batch
+        let reads: Vec<Read> = batch
             .lines
             .iter()
             .map(|line| match line {
@@ -163,7 +172,10 @@ fn run(
                 None => Read::unsure(),
             })
             .collect();
-        reply(batch.id, reads);
+        // Checking runs here, on the worker; the render thread only
+        // applies the outcome.
+        let outcome = outcome_from_reads_cached(&reads, TextFormat::Exact, &mut cache);
+        reply(batch.id, outcome);
     }
 }
 

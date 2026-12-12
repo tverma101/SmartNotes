@@ -56,8 +56,9 @@ enum Msg {
     Show,
     /// Another app sent a PDF.
     Worksheet,
-    /// The reader worker finished one batch.
-    InkRead(u64, Vec<app::reader::Read>),
+    /// The reader worker finished one batch and checked it in core; the
+    /// render thread only applies the outcome.
+    InkChecked(u64, app::reader::Outcome),
     /// The shell reader state changed, for the AI page.
     ReaderNote(String),
     /// The explainer worker finished one call; its result file is ready.
@@ -306,8 +307,8 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
     let instance = wgpu::Instance::default();
     let note_reply = reply.clone();
     let reader = reader::Reader::new(
-        move |id, reads| {
-            let _ = reply.send(Msg::InkRead(id, reads));
+        move |id, outcome| {
+            let _ = reply.send(Msg::InkChecked(id, outcome));
         },
         move |note| {
             let _ = note_reply.send(Msg::ReaderNote(note));
@@ -459,9 +460,9 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                         a.hover(now());
                     }
                 }
-                Msg::InkRead(id, reads) => {
+                Msg::InkChecked(id, outcome) => {
                     if let Some(a) = &mut app {
-                        a.finish_reader_batch(id, reads);
+                        a.apply_checked_batch(id, outcome);
                         send_reads(a, reader.as_ref());
                     }
                 }
