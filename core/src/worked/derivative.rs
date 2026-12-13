@@ -374,7 +374,17 @@ fn first_steps(page: &[&str], lhs: &str, expr: &Expr, letter: char, is_dx: bool,
     // A root or a power under a line is still the power rule, and its
     // working by quotient or product says less than the rule does.
     let hidden = hidden_power(expr);
-    let rule_why = if hidden { "Power rule." } else { classify(expr) };
+    let rule_why: String = if hidden {
+        "Power rule.".to_string()
+    } else {
+        product_parts_why(expr).unwrap_or_else(|| classify(expr).to_string())
+    };
+    // The rule with its parts substituted, where that line is worth
+    // showing before the tidy answer: a quotient's formula, a chain's
+    // outer function times the inner derivative. A product's line is
+    // usually the answer itself, so there the parts go in the words
+    // of the one finished step instead.
+    let substituted = if hidden { None } else { substituted_rule(expr, Some(&derived)) };
     let roots = if lhs.contains("/2)") || page.iter().any(|line| line.contains("/2)")) { Roots::Powers } else { Roots::Signs };
     // The second engine writes some answers in the form this one only
     // reaches unsimplified; both get their chance, in order.
@@ -388,8 +398,14 @@ fn first_steps(page: &[&str], lhs: &str, expr: &Expr, letter: char, is_dx: bool,
     'build: for derived in &candidates {
     for (final_text, stars) in styled_finals(derived, roots) {
         let rule_text = if hidden { None } else { ruled_text(derived, stars) };
+        // A substituted rule line earns its own step only when it says
+        // something the answer does not: otherwise it is a repeat.
+        let sub = substituted
+            .as_ref()
+            .filter(|(text, _, _)| !same_maths(text, &final_text) && !same_quotient(text, &final_text));
         let mut full: Vec<Step> = Vec::new();
-        let mut last_why = rule_why;
+        let mut last_why: String = rule_why.clone();
+        let mut pre_steps = 0usize;
         if is_dx {
             if let Some(rewritten) = sqrt_rewrite(expr) {
                 let rewritten_line = format!("d/dx ({rewritten})");
@@ -400,24 +416,47 @@ fn first_steps(page: &[&str], lhs: &str, expr: &Expr, letter: char, is_dx: bool,
             }
             if let Some(split) = sum_split(expr) {
                 full.push(named_step(lhs, &split, "Split the sum.", letter));
-                last_why = "Differentiate each part.";
+                last_why = "Differentiate each part.".to_string();
             } else if let Some(step) = constant_step(lhs, expr, letter) {
                 full.push(step);
             }
+            pre_steps = full.len();
         }
+        let after_rule_why = |own: &str| -> String {
+            if pre_steps > 0 && is_dx { last_why.clone() } else { own.to_string() }
+        };
+        if let Some((text, why_first, why_second)) = sub {
+            // Kept starred and bracketed: dropping the stars would
+            // strip the brackets after them and turn `* (-2x)` into
+            // ` -2x`, and unparen would bare `e^(-x^2)` to `e^-x^2`.
+            let text = text.replace("log_e(", "ln(");
+            let first = named_step(lhs, &text, &after_rule_why(why_first), letter);
+            let mut two = full.clone();
+            two.push(first);
+            two.push(named_step(lhs, &final_text, why_second, letter));
+            variants.push(two);
+            let mut one = full.clone();
+            one.push(named_step(lhs, &final_text, &after_rule_why(why_first), letter));
+            variants.push(one);
+            if variants.len() >= 12 {
+                break 'build;
+            }
+            continue;
+        }
+        let second_why = "Collect the numbers.".to_string();
         if !same_pieces(rule_text.as_deref().unwrap_or_default(), &final_text) {
             if let Some(rule) = &rule_text {
-                full.push(named_step(lhs, rule, last_why, letter));
-                last_why = "Simplify.";
+                full.push(named_step(lhs, rule, &last_why, letter));
+                last_why = second_why.clone();
             }
         }
-        full.push(named_step(lhs, &final_text, last_why, letter));
+        full.push(named_step(lhs, &final_text, &last_why, letter));
         variants.push(full);
-        let finished = named_step(lhs, &final_text, rule_why, letter);
+        let finished = named_step(lhs, &final_text, &rule_why, letter);
         match rule_text.filter(|rule| !same_pieces(rule, &final_text)) {
             Some(rule) => {
-                let ruled = named_step(lhs, &rule, rule_why, letter);
-                variants.push(vec![ruled.clone(), named_step(lhs, &final_text, "Simplify.", letter)]);
+                let ruled = named_step(lhs, &rule, &rule_why, letter);
+                variants.push(vec![ruled.clone(), named_step(lhs, &final_text, &second_why, letter)]);
                 variants.push(vec![finished]);
                 variants.push(vec![ruled]);
             }
@@ -572,6 +611,287 @@ fn named_words(why: &str, letter: char) -> String {
 fn ruled_text(derived: &Expr, stars: bool) -> Option<String> {
     let text = render_expr(&combine_numbers(derived));
     Some(dress(&text, stars))
+}
+
+/// The parts of a product, named in its words: with two or more
+/// factors that move, `Product rule with parts x^2 and sin(x).`
+fn product_parts_why(expr: &Expr) -> Option<String> {
+    let Expr::Mul(..) = expr else { return None };
+    let mut factors = Vec::new();
+    flatten_mul(expr, &mut factors);
+    let moving: Vec<String> = factors
+        .iter()
+        .filter(|f| has_x(f))
+        .map(|f| super::limit::render_expr(f).unwrap_or_else(|| render_expr(f)))
+        .collect();
+    if moving.len() < 2 {
+        return None;
+    }
+    let mut parts = String::new();
+    for (index, part) in moving.iter().enumerate() {
+        if index > 0 {
+            parts.push_str(if index + 1 == moving.len() { " and " } else { ", " });
+        }
+        parts.push_str(part);
+    }
+    Some(format!("Product rule with parts {parts}."))
+}
+
+/// Whether an inner part is more than the variable itself, so a chain
+/// step says something.
+fn inner_moves(inner: &Expr) -> bool {
+    match inner {
+        Expr::X | Expr::Number(_) | Expr::Pi | Expr::E => false,
+        Expr::Neg(a) if matches!(a.as_ref(), Expr::X) => false,
+        _ => has_x(inner),
+    }
+}
+
+/// Whether two maths texts say the same thing, ignoring stars, spaces
+/// and brackets: `2x*e^(x)` and `2x e^x` are one step, not two.
+fn same_maths(a: &str, b: &str) -> bool {
+    let key = |text: &str| -> String {
+        text.chars().filter(|c| !matches!(c, '*' | ' ' | '(' | ')')).collect()
+    };
+    key(a) == key(b)
+}
+
+/// The terms of a sum text at the top level, signs attached.
+fn sum_terms_text(text: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let bytes: Vec<char> = text.chars().collect();
+    for (index, c) in bytes.iter().enumerate() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '+' | '-' if depth == 0 && index > 0 => {
+                terms.push(bytes[start..index].iter().collect::<String>().trim().trim_start_matches('+').to_string());
+                start = index;
+            }
+            _ => {}
+        }
+    }
+    terms.push(bytes[start..].iter().collect::<String>().trim().trim_start_matches('+').to_string());
+    terms
+}
+
+/// Whether two texts are the same quotient with each side's terms only
+/// rearranged: `(cos(x)*x - sin(x))/x^2` against `(x cos(x) - sin(x))/x^2`
+/// is one step, not two.
+/// The two sides of a quotient text at the top level.
+fn split_top_slash(text: &str) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    for (index, c) in text.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '/' if depth == 0 => return Some((&text[..index], &text[index + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn same_quotient(a: &str, b: &str) -> bool {
+    let (Some((a_top, a_bottom)), Some((b_top, b_bottom))) =
+        (split_top_slash(a), split_top_slash(b))
+    else {
+        return false;
+    };
+    let key = |term: &str| -> String {
+        let mut chars: Vec<char> = term.chars().filter(|c| !matches!(c, '*' | ' ' | '(' | ')')).collect();
+        chars.sort_unstable();
+        chars.into_iter().collect()
+    };
+    let mut a_terms: Vec<String> = sum_terms_text(a_top).iter().map(|t| key(t)).collect();
+    let mut b_terms: Vec<String> = sum_terms_text(b_top).iter().map(|t| key(t)).collect();
+    a_terms.sort();
+    b_terms.sort();
+    a_terms == b_terms && key(a_bottom) == key(b_bottom)
+}
+
+/// The inner derivative as written inside a chain line: its own rule
+/// first where there is one (rules go outside in), else its plain
+/// derivative.
+fn inner_deriv_text(inner: &Expr, depth: usize) -> Option<String> {
+    if depth > 12 {
+        return None;
+    }
+    if let Some((text, _, _)) = substituted_rule_at(inner, depth + 1, None) {
+        return Some(text);
+    }
+    diff_of(inner).map(|d| {
+        let text = render_expr(&d);
+        // `-(2x)` reads as it stands once the brackets are off.
+        match text.strip_prefix("-(").and_then(|rest| rest.strip_suffix(')')) {
+            Some(rest) if !rest.contains(" + ") && !rest.contains(" - ") => format!("-{rest}"),
+            _ => text,
+        }
+    })
+}
+
+/// The words for a chain line: the inside named, and its derivative.
+fn chain_why(inner: &Expr, inner_text: &str) -> String {
+    format!("Let u = {}, du/dx = {}.", render_expr(inner), inner_text)
+}
+
+/// The words after a quotient's substituted line: expanding the
+/// numerator, and cancelling when the answer is shorter for it.
+fn quotient_second_why(expr: &Expr, numerator: &Expr, derived: Option<&Expr>) -> String {
+    let mut rule_terms: Vec<(bool, Expr)> = Vec::new();
+    flatten_sum(numerator, false, &mut rule_terms);
+    let owned;
+    let source = match derived {
+        Some(d) => Some(d),
+        None => {
+            owned = diff_of(expr);
+            owned.as_ref()
+        }
+    };
+    let final_terms = source
+        .map(simp)
+        .map(|d| match d {
+            Expr::Div(top, _) => *top,
+            other => other,
+        })
+        .map(|top| {
+            let mut terms: Vec<(bool, Expr)> = Vec::new();
+            flatten_sum(&top, false, &mut terms);
+            terms.len()
+        })
+        .unwrap_or(rule_terms.len());
+    if final_terms < rule_terms.len() {
+        "Expand and cancel.".to_string()
+    } else {
+        "Multiply out.".to_string()
+    }
+}
+
+/// The rule with its parts substituted, as one line, with the words
+/// for reaching it and for tidying it into the answer. None where the
+/// plain ruled line says as much.
+fn substituted_rule(expr: &Expr, derived: Option<&Expr>) -> Option<(String, String, String)> {
+    substituted_rule_at(expr, 0, derived)
+}
+
+fn substituted_rule_at(expr: &Expr, depth: usize, derived: Option<&Expr>) -> Option<(String, String, String)> {
+    if depth > 12 {
+        return None;
+    }
+    match expr {
+        Expr::Mul(..) => {
+            let mut factors = Vec::new();
+            flatten_mul(expr, &mut factors);
+            let moving: Vec<usize> = factors
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| has_x(f))
+                .map(|(i, _)| i)
+                .collect();
+            if moving.len() < 2 {
+                return None;
+            }
+            let mut text = String::new();
+            for (slot, at) in moving.iter().enumerate() {
+                let mut parts: Vec<Expr> = Vec::new();
+                for (index, factor) in factors.iter().enumerate() {
+                    parts.push(if index == *at { diff_of(factor)? } else { (*factor).clone() });
+                }
+                let term = super::limit::render_expr(&rebuild_mul(&parts))
+                    .unwrap_or_else(|| render_expr(&rebuild_mul(&parts)));
+                if slot == 0 {
+                    text.push_str(&term);
+                } else if let Some(rest) = term.strip_prefix('-') {
+                    text.push_str(&format!(" - {rest}"));
+                } else {
+                    text.push_str(&format!(" + {term}"));
+                }
+            }
+            Some((
+                text,
+                product_parts_why(expr)?,
+                "Multiply out and collect.".to_string(),
+            ))
+        }
+        Expr::Div(top, bottom) if has_x(bottom) => {
+            let numerator = mk_sub(
+                mk_mul(diff_of(top)?, (**bottom).clone()),
+                mk_mul((**top).clone(), diff_of(bottom)?),
+            );
+            let whole = Expr::Div(Box::new(numerator.clone()), Box::new(Expr::Pow(bottom.clone(), 2)));
+            let why_second = quotient_second_why(expr, &numerator, derived);
+            Some((render_expr(&whole), "Quotient rule.".to_string(), why_second))
+        }
+        Expr::Sin(inner) if inner_moves(inner) => {
+            let dg = inner_deriv_text(inner, depth)?;
+            let text = format!("{} * ({})", render_expr(&Expr::Cos(inner.clone())), dg);
+            Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
+        }
+        Expr::Cos(inner) if inner_moves(inner) => {
+            let dg = inner_deriv_text(inner, depth)?;
+            let text = format!("-{} * ({})", render_expr(&Expr::Sin(inner.clone())), dg);
+            Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
+        }
+        Expr::Tan(inner) if inner_moves(inner) => {
+            let dg = inner_deriv_text(inner, depth)?;
+            let outer = Expr::Pow(Box::new(Expr::Sec(inner.clone())), 2);
+            let text = format!("{} * ({})", render_expr(&outer), dg);
+            Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
+        }
+        Expr::Sec(inner) if inner_moves(inner) => {
+            let dg = inner_deriv_text(inner, depth)?;
+            let outer = Expr::Mul(Box::new(Expr::Sec(inner.clone())), Box::new(Expr::Tan(inner.clone())));
+            let text = format!("{} * ({})", render_expr(&outer), dg);
+            Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
+        }
+        Expr::Csc(inner) if inner_moves(inner) => {
+            let dg = inner_deriv_text(inner, depth)?;
+            let outer = Expr::Mul(Box::new(Expr::Csc(inner.clone())), Box::new(Expr::Cot(inner.clone())));
+            let text = format!("-{} * ({})", render_expr(&outer), dg);
+            Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
+        }
+        Expr::Cot(inner) if inner_moves(inner) => {
+            let dg = inner_deriv_text(inner, depth)?;
+            let outer = Expr::Pow(Box::new(Expr::Csc(inner.clone())), 2);
+            let text = format!("-{} * ({})", render_expr(&outer), dg);
+            Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
+        }
+        Expr::Exp(base, inner) if matches!(base.as_ref(), Expr::E) && inner_moves(inner) => {
+            let dg = inner_deriv_text(inner, depth)?;
+            // The limit renderer's brackets: `e^(-x^2)`, not `e^-x^2`,
+            // which the checker will not read back.
+            let outer = super::limit::render_expr(expr).unwrap_or_else(|| render_expr(expr));
+            let text = format!("{} * ({})", outer, dg);
+            Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
+        }
+        Expr::Exp(base, inner) if !has_x(base) && inner_moves(inner) => {
+            let dg = inner_deriv_text(inner, depth)?;
+            let log_base = Expr::Log { base: Box::new(Expr::E), arg: base.clone() };
+            let outer = super::limit::render_expr(expr).unwrap_or_else(|| render_expr(expr));
+            let text = format!("{} * {} * ({})", outer, render_expr(&log_base), dg);
+            Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
+        }
+        Expr::Pow(inner, k) if *k != 1 && inner_moves(inner) => {
+            let dg = inner_deriv_text(inner, depth)?;
+            let head = mk_mul(num(Rational::from_int(i128::from(*k))), Expr::Pow(inner.clone(), *k - 1));
+            let text = format!("{} * ({})", render_expr(&head), dg);
+            Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
+        }
+        Expr::Log { base, arg: inner } if matches!(base.as_ref(), Expr::E) && inner_moves(inner) => {
+            let dg = inner_deriv_text(inner, depth)?;
+            let inner_text = render_expr(inner);
+            let inner_text = if inner_text.contains(" + ") || inner_text.contains(" - ") {
+                format!("({inner_text})")
+            } else {
+                inner_text
+            };
+            let text = format!("({dg})/{inner_text}");
+            Some((text, chain_why(inner, &dg), "Cancel the common factor.".to_string()))
+        }
+        _ => None,
+    }
 }
 
 /// One negation pulled out front, and a factor cancelled against
