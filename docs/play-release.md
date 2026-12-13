@@ -181,7 +181,7 @@ Every permission in `android/AndroidManifest.xml`, and what uses it:
 | Declaration | Used by | Why |
 |---|---|---|
 | `RECORD_AUDIO` | `Sound.java` — `MediaRecorder` with `AudioSource.MIC`, MPEG-4/AAC | Voice clips the writer records onto a note. Runtime permission is asked at record time, only when they press record; declining just records nothing. Clips are files (`clip-<id>.m4a`) in the app's private files dir, played back in-app, and **never transmitted anywhere**. |
-| `INTERNET` | `ExplainerHttp.java`: one bounded HTTPS `POST`. `ReaderDownload.java`: HTTPS `GET`s of the reader bundle | The optional online explainer and the opt-in reader download (below). Nothing else in the app uses the network: no analytics, no ads, no crash reporting, no accounts. |
+| `INTERNET` | `ExplainerHttp.java`: one bounded HTTPS `POST`. `ReaderDownload.java`: HTTPS `GET`s of the reader bundle | The opt-in reader download, and online explanations on tablets set up by an earlier version (below). Nothing else in the app uses the network: no analytics, no ads, no crash reporting, no accounts. |
 | `microphone` feature, `required=false` | — | Tablets without a microphone can still install and use everything except recording. |
 | `camera.any` feature, `required=false`, plus an `IMAGE_CAPTURE` `<queries>` entry | `Main.camera()` delegates to the device's camera app | Scanning a worksheet photo goes through the user's own camera app via intent; SmartNotes asks for no `CAMERA` permission and never touches the camera itself. |
 | `vulkan.version` 1.3, `required=true` | the wgpu renderer in `core` | The page renderer needs Vulkan 1.3; Play filters out devices without it rather than the app failing at startup. |
@@ -196,9 +196,10 @@ explainer key never travels at all.
 
 There are two network uses, and both happen only when the writer asks.
 
-**The optional explainer.**
+**Online explanations, where already set up.** The app no longer asks for a
+provider, so a new install never shows or uses this.
 `ExplainerHttp` sends **one** bounded POST per explanation the writer
-asks for, to the provider base URL and model **they entered themselves**,
+asks for, to the provider base URL and model **they entered themselves** then,
 with the API key they stored (kept in the Android Keystore, never in a
 plain file). Before anything is sent, a consent card shows the exact
 destination and payload (the step being explained and its context); the

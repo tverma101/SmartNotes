@@ -1516,7 +1516,7 @@ fn main() {
             });
             a.tap(Hit::Settings(Topic::Ai));
             a.frame(0.5);
-            a.scroll(0.0, -1610.0);
+            a.scroll(0.0, -4000.0);
         }),
         ("wrong-hint", 2.0, wrong_line),
         ("wrong-hint-dark", 2.0, |a| {

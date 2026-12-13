@@ -205,7 +205,6 @@ pub(crate) enum End {
     Pick(Vec<(&'static str, Hit, bool)>),
     Go(Hit),
     Word(String),
-    Soon,
 }
 
 pub(crate) struct Line {
@@ -330,28 +329,6 @@ impl App {
                 self.shelf_changed();
                 self.say("Settings reset");
             }
-            Hit::ExplainerEndpoint => {
-                let current = self
-                    .explain_endpoint
-                    .clone()
-                    .unwrap_or_else(|| self.explainer.base_url.clone());
-                self.explainer_error.clear();
-                self.type_into(Field::ExplainerEndpoint, current);
-            }
-            Hit::ExplainerModel => {
-                let current = self
-                    .explain_model
-                    .clone()
-                    .unwrap_or_else(|| self.explainer.model.clone());
-                self.explainer_error.clear();
-                self.type_into(Field::ExplainerModel, current);
-            }
-            Hit::ExplainerKey => {
-                // A saved key is never shown again, so this starts empty.
-                self.explainer_error.clear();
-                self.type_into(Field::ExplainerKey, String::new());
-            }
-            Hit::ExplainerSaveSettings => self.save_explainer_settings(),
             Hit::ExplainerRemoveKey => self.remove_explainer_key(),
             Hit::ReaderDownload => self.start_reader_download(),
             Hit::ReaderDownloadCancel => self.cancel_reader_download(),
@@ -456,7 +433,6 @@ impl App {
                     End::Pick(v) => v.iter().map(|p| t.width(Face::SemiBold, 15.0, p.0) + 28.0).fold(64.0, f32::max) * v.len() as f32,
                     End::Go(_) => 16.0,
                     End::Word(s) => t.width(Face::Regular, 16.0, s),
-                    End::Soon => t.width(Face::Regular, 14.0, "Not ready yet") + 24.0,
                 };
                 // Choices that would squeeze the words go underneath.
                 let under = matches!(l.end, End::Pick(_)) && end > c.w * 0.52;
@@ -485,10 +461,9 @@ impl App {
                 l.round(rect(x, mid - 7.0, 14.0, 14.0), 4.0, 0.0, dot, dot);
                 x += 28.0;
             }
-            let soft = matches!(line.end, End::Soon);
             let first = mid - words / 2.0 + 17.0;
             let name = t.fit(Face::SemiBold, 17.0, &line.name, r.right() - PAD - x - if under { 0.0 } else { end + 12.0 });
-            l.text(t, Face::SemiBold, 17.0, x, first, if soft { SOFT } else { TEXT }, &name);
+            l.text(t, Face::SemiBold, 17.0, x, first, TEXT, &name);
             for (k, s) in sub.iter().enumerate() {
                 l.text(t, Face::Regular, 15.0, x, first + 22.0 + k as f32 * 21.0, SOFT, s.trim_end());
             }
@@ -517,12 +492,6 @@ impl App {
                 }
                 End::Word(s) => {
                     self.scene.ui.text(&mut self.scene.text, Face::Regular, 16.0, right - end, mid + 6.0, SOFT, &s);
-                }
-                End::Soon => {
-                    let b = rect(right - end, mid - 14.0, end, 28.0);
-                    let l = &mut self.scene.ui;
-                    l.round(b, 14.0, 1.0, CARD, IDLE);
-                    l.text_mid(&mut self.scene.text, Face::Regular, 14.0, b.x + end / 2.0, mid + 5.0, SOFT, "Not ready yet");
                 }
             }
             y += h;

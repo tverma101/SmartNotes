@@ -9078,52 +9078,56 @@ fn an_online_explanation_needs_consent_and_never_moves_the_verdict() {
 }
 
 #[test]
-fn an_online_explanation_without_a_saved_key_sends_nothing() {
+fn an_online_explanation_is_not_offered_until_it_can_work() {
     let (port, seen) = mock_explainer(vec![ok_answer("unused")]);
-    let mut d = explainer_desk(port, false);
-    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
-    d.app.tap(Hit::ExplainOnline);
-    assert!(d.app.explain_consent().is_some());
-    d.app.tap(Hit::ExplainSend);
-    d.app.pump_explainer(&sink);
-    assert!(seen.lock().unwrap().is_empty(), "no call without a key");
-    assert!(sink.bodies.lock().unwrap().is_empty());
-    assert_eq!(d.app.shown_explanation(), None);
-    assert!(
-        d.app.shown_explanation_error().unwrap().contains("No API key"),
-        "{:?}",
-        d.app.shown_explanation_error()
-    );
-    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
-    d.wait(2.0);
-    assert_eq!(d.app.wake(), None);
+    let here = format!("http://127.0.0.1:{port}");
+    for (url, model, key) in [(here.as_str(), "demo-model", false), (here.as_str(), "", true), ("", "demo-model", true), ("garbage-address", "demo-model", true), ("", "", false)] {
+        let mut d = explainer_desk(port, true);
+        d.app.apply_explainer_settings(ExplainerSettings { base_url: url.into(), model: model.into(), key_saved: key, key_from_environment: false });
+        d.wait(0.5);
+        let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
+        assert_eq!(d.app.place(Hit::ExplainOnline), None, "no button for {url:?} {model:?} {key}");
+        // The pinch stops at the checker's own evidence too.
+        for _ in 0..3 {
+            spread_on_step(&mut d, 2);
+        }
+        assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "the evidence still opens");
+        d.app.tap(Hit::ExplainOnline);
+        d.app.tap(Hit::ExplainSend);
+        d.app.pump_explainer(&sink);
+        assert_eq!((d.app.explain_consent(), d.app.shown_explanation_error()), (None, None));
+        assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+        d.wait(2.0);
+        assert_eq!(d.app.wake(), None);
+    }
+    assert!(seen.lock().unwrap().is_empty(), "nothing is ever sent");
 }
 
 #[test]
-fn nothing_is_sent_while_an_explainer_save_is_pending() {
+fn a_key_that_could_not_be_removed_still_works() {
     let (port, seen) = mock_explainer(vec![ok_answer("Check the division.")]);
     let mut d = explainer_desk(port, true);
     let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
     d.app.tap(Hit::ExplainOnline);
     assert!(d.app.explain_consent().is_some());
 
-    // A save the shell has not answered yet: the shell's key may still
-    // belong to the old address, so Send refuses.
-    let _ = std::mem::take(&mut d.app.asks);
-    d.app.tap(Hit::ExplainerSaveSettings);
+    // Until the shell answers, nothing can be asked or sent.
+    d.app.tap(Hit::ExplainerRemoveKey);
+    d.app.tap(Hit::ExplainSend);
+    d.app.tap(Hit::ExplainOnline);
     d.app.tap(Hit::ExplainSend);
     d.app.pump_explainer(&sink);
-    assert!(!d.app.explain_waiting());
-    assert!(seen.lock().unwrap().is_empty(), "no call while the save is pending");
+    assert!(!d.app.explain_waiting() && d.app.explain_consent().is_none());
+    assert!(seen.lock().unwrap().is_empty());
     assert!(sink.bodies.lock().unwrap().is_empty());
-    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
 
-    // Once the shell confirms, the same request goes through.
-    d.app.explainer_saved(true);
+    // The shell kept the key, so it is still there to use and to remove.
+    d.app.explainer_saved(false);
+    assert!(d.app.explainer_settings().key_saved);
     assert!(ask_online(&mut d, &sink));
     assert_eq!(d.app.shown_explanation(), Some("Check the division."));
     assert_eq!(seen.lock().unwrap().len(), 1);
-    // The saved notice fades, then nothing is left to draw.
+    // The notice fades, then nothing is left to draw.
     d.wait(8.0);
     assert_eq!(d.app.wake(), None);
 }
@@ -9133,7 +9137,7 @@ fn explainer_failures_are_short_and_leave_local_feedback_alone() {
     let cases: Vec<(MockAnswer, &str, Duration)> = vec![
         (
             MockAnswer { status: 401, retry_after: None, body: b"{}".to_vec(), delay_ms: 0 },
-            "refused the API key",
+            "key was refused",
             Duration::from_secs(5),
         ),
         (
@@ -9143,12 +9147,12 @@ fn explainer_failures_are_short_and_leave_local_feedback_alone() {
         ),
         (
             MockAnswer { status: 200, retry_after: None, body: vec![b'x'; 300_000], delay_ms: 0 },
-            "too large",
+            "too long",
             Duration::from_secs(5),
         ),
         (
             MockAnswer { status: 200, retry_after: None, body: ok_answer("late").body, delay_ms: 1500 },
-            "timed out",
+            "took too long",
             Duration::from_millis(250),
         ),
     ];
@@ -9190,7 +9194,7 @@ fn a_rate_limited_explainer_is_retried_once_then_told_plainly() {
     let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
     assert!(ask_online(&mut d, &sink));
     assert_eq!(seen.lock().unwrap().len(), 2);
-    assert!(d.app.shown_explanation_error().unwrap().contains("rate limiting"));
+    assert!(d.app.shown_explanation_error().unwrap().contains("Too many"));
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
 }
 
@@ -9229,144 +9233,46 @@ fn a_late_explainer_reply_is_dropped_after_settings_or_ink_change() {
 }
 
 #[test]
-fn explainer_settings_save_through_the_shell_and_stay_out_of_notes() {
+fn settings_never_ask_for_a_provider_and_only_offer_to_remove_a_saved_key() {
     use smartnotes::app::Ask;
     use smartnotes::settings::Topic;
     let dirpath = folder("explainer-settings");
-    let app = App::load(1200.0, 750.0, 2.0, &dirpath);
+    let app = App::load(1200.0, 2600.0, 2.0, &dirpath);
     let mut d = Desk::of(app, |_| {});
     d.app.tap(Hit::Settings(Topic::Ai));
-    d.wait(0.3);
+    d.wait(0.5);
+    assert_eq!(d.app.place(Hit::ExplainerRemoveKey), None, "nothing about online explanations");
 
-    let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
-    let typed = |d: &mut Desk, hit: Hit, text: &str| {
-        d.app.tap(hit);
-        d.write(text);
-        d.app.key('\n');
-    };
-    typed(&mut d, Hit::ExplainerEndpoint, "https://api.example.com");
-    typed(&mut d, Hit::ExplainerModel, "demo-model");
-    typed(&mut d, Hit::ExplainerKey, "test-key-123");
+    let saved = ExplainerSettings { base_url: "https://api.example.com".into(), model: "demo-model".into(), key_saved: true, key_from_environment: false };
+    d.app.apply_explainer_settings(saved.clone());
+    d.wait(0.5);
     let _ = std::mem::take(&mut d.app.asks);
-    d.app.tap(Hit::ExplainerSaveSettings);
-
+    d.press(Hit::ExplainerRemoveKey);
     let asks = std::mem::take(&mut d.app.asks);
-    let save = asks.iter().find_map(|a| match a {
-        Ask::ExplainerSave(s) => Some(s.clone()),
-        _ => None,
-    });
-    let save = save.expect("settings go to the shell");
-    assert_eq!(save.base_url, "https://api.example.com");
-    assert_eq!(save.model, "demo-model");
-    assert_eq!(save.key.as_deref(), Some("test-key-123"));
-    assert!(!save.remove_key);
-    assert!(!format!("{save:?}").contains("test-key-123"), "debug hides the key");
-    // Saving never calls the model.
-    d.app.pump_explainer(&sink);
-    assert!(sink.bodies.lock().unwrap().is_empty());
-
+    let [Ask::ExplainerSave(save)] = &asks[..] else { panic!("{asks:?}") };
+    assert!(save.remove_key && save.key.is_none());
+    assert_eq!((save.base_url.as_str(), save.model.as_str()), ("https://api.example.com", "demo-model"));
+    assert!(d.app.explainer_settings().key_saved, "saved until the shell says otherwise");
     d.app.explainer_saved(true);
-    assert!(d.app.explainer_settings().key_saved);
-    // Neither the key nor the provider address lands in the notes shelf.
+    assert!(!d.app.explainer_settings().key_saved);
+    d.wait(8.0);
+    assert_eq!(d.app.place(Hit::ExplainerRemoveKey), None, "the row goes with the key");
+
+    // A key the shell finds for itself is not ours to remove.
+    d.app.apply_explainer_settings(ExplainerSettings { key_saved: false, key_from_environment: true, ..saved });
+    d.wait(0.5);
+    assert_eq!(d.app.place(Hit::ExplainerRemoveKey), None);
+
+    // The provider never lands in the notes.
     d.app.save();
     let shelf = std::fs::read_to_string(dirpath.join("library.json")).unwrap();
-    assert!(!shelf.contains("test-key-123"), "key stays out of notes");
     assert!(!shelf.contains("api.example.com"), "provider stays out of notes");
-
-    // A new origin removes the old key instead of sending it onwards.
-    d.app.tap(Hit::ExplainerEndpoint);
-    for _ in 0..30 {
-        d.app.key('\u{8}');
-    }
-    d.write("https://other.example.com");
-    d.app.key('\n');
-    let _ = std::mem::take(&mut d.app.asks);
-    d.app.tap(Hit::ExplainerSaveSettings);
-    let asks = std::mem::take(&mut d.app.asks);
-    let save = asks.iter().find_map(|a| match a {
-        Ask::ExplainerSave(s) => Some(s.clone()),
-        _ => None,
-    });
-    let save = save.expect("origin change still saves settings");
-    assert!(save.remove_key, "origin change drops the old key");
-    assert_eq!(save.key, None);
-    d.app.explainer_saved(true);
-    assert!(!d.app.explainer_settings().key_saved);
-    assert_eq!(d.app.explainer_settings().base_url, "https://other.example.com");
-
-    // Plain HTTP away from loopback is refused on the page, nothing saved.
-    d.app.tap(Hit::ExplainerEndpoint);
-    for _ in 0..30 {
-        d.app.key('\u{8}');
-    }
-    d.write("http://api.example.com");
-    d.app.key('\n');
-    let _ = std::mem::take(&mut d.app.asks);
-    d.app.tap(Hit::ExplainerSaveSettings);
-    assert!(!d.app.explainer_settings_error().is_empty());
-    assert!(d.app.explainer_settings_error().contains("https"));
-    let asks = std::mem::take(&mut d.app.asks);
-    assert!(
-        !asks.iter().any(|a| matches!(a, Ask::ExplainerSave(_))),
-        "an invalid address saves nothing"
-    );
-    assert_eq!(d.app.explainer_settings().base_url, "https://other.example.com");
-
-    // The explicit remove turns the saved key off.
-    d.app.apply_explainer_settings(ExplainerSettings {
-        base_url: "https://other.example.com".into(),
-        model: "demo-model".into(),
-        key_saved: true,
-        key_from_environment: false,
-    });
-    d.app.tap(Hit::ExplainerRemoveKey);
-    d.app.explainer_saved(true);
-    assert!(!d.app.explainer_settings().key_saved);
-
     let _ = std::fs::remove_dir_all(&dirpath);
 }
 
 #[test]
-fn an_unparseable_old_address_still_removes_the_saved_key_on_change() {
-    use smartnotes::app::Ask;
-    use smartnotes::settings::Topic;
-    let dirpath = folder("explainer-unparseable-origin");
-    let app = App::load(1200.0, 750.0, 2.0, &dirpath);
-    let mut d = Desk::of(app, |_| {});
-    // Whatever was saved before no longer parses; the key must still come
-    // out when the address changes, never kept for an unknown destination.
-    d.app.apply_explainer_settings(ExplainerSettings {
-        base_url: "garbage-address".into(),
-        model: "demo-model".into(),
-        key_saved: true,
-        key_from_environment: false,
-    });
-    d.app.tap(Hit::Settings(Topic::Ai));
-    d.wait(0.3);
-    d.app.tap(Hit::ExplainerEndpoint);
-    for _ in 0..40 {
-        d.app.key('\u{8}');
-    }
-    d.write("https://api.example.com");
-    d.app.key('\n');
-    let _ = std::mem::take(&mut d.app.asks);
-    d.app.tap(Hit::ExplainerSaveSettings);
-    let asks = std::mem::take(&mut d.app.asks);
-    let save = asks.iter().find_map(|a| match a {
-        Ask::ExplainerSave(s) => Some(s.clone()),
-        _ => None,
-    });
-    let save = save.expect("settings go to the shell");
-    assert!(save.remove_key, "unparseable old origin still drops the saved key");
-    assert_eq!(save.key, None);
-    let _ = std::fs::remove_dir_all(&dirpath);
-}
-
-#[test]
-fn an_environment_key_sends_and_a_save_never_removes_it() {
-    use smartnotes::app::Ask;
+fn an_environment_key_sends() {
     use smartnotes::reader::Fixture;
-    use smartnotes::settings::Topic;
     let (port, _seen) = mock_explainer(vec![ok_answer("Because 2x=8 gives x=4.")]);
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
@@ -9387,29 +9293,6 @@ fn an_environment_key_sends_and_a_save_never_removes_it() {
     let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
     assert!(ask_online(&mut d, &sink), "an environment key may send");
     assert_eq!(d.app.shown_explanation(), Some("Because 2x=8 gives x=4."));
-
-    // Changing the address asks the shell to remove nothing: there is no
-    // saved key, and the environment key is never persisted or removed.
-    d.app.tap(Hit::Settings(Topic::Ai));
-    d.wait(0.3);
-    d.app.tap(Hit::ExplainerEndpoint);
-    for _ in 0..40 {
-        d.app.key('\u{8}');
-    }
-    d.write("https://other.example.com");
-    d.app.key('\n');
-    let _ = std::mem::take(&mut d.app.asks);
-    d.app.tap(Hit::ExplainerSaveSettings);
-    let asks = std::mem::take(&mut d.app.asks);
-    let save = asks.iter().find_map(|a| match a {
-        Ask::ExplainerSave(s) => Some(s.clone()),
-        _ => None,
-    });
-    let save = save.expect("settings go to the shell");
-    assert!(!save.remove_key, "an environment key is never removed by a save");
-    assert_eq!(save.key, None);
-    assert!(d.app.explainer_settings().key_from_environment);
-    assert!(d.app.explainer_settings().has_key());
 }
 
 /// A sink that accepts the request and never brings a reply back, like a
@@ -9442,10 +9325,9 @@ fn a_cached_explanation_is_gone_when_the_key_is_removed() {
     assert!(!d.app.explainer_settings().key_saved);
     assert_eq!(d.app.shown_explanation(), None, "cached words go with the key");
 
-    // Explaining again shows the consent card, never the cached words.
+    // Asking again does nothing: the offer goes with the key.
     d.app.tap(Hit::ExplainOnline);
-    assert_eq!(d.app.shown_explanation(), None);
-    assert!(d.app.explain_consent().is_some(), "consent, not cached words, after removal");
+    assert_eq!((d.app.shown_explanation(), d.app.explain_consent()), (None, None));
 
     // Giving the same destination a key again does not resurrect them.
     d.app.apply_explainer_settings(ExplainerSettings {
@@ -9506,7 +9388,7 @@ fn a_flight_the_shell_never_answers_expires_grey_and_idle() {
     assert!(!d.app.explain_waiting());
     assert_eq!(d.app.shown_explanation(), None);
     assert!(
-        d.app.shown_explanation_error().unwrap().contains("timed out"),
+        d.app.shown_explanation_error().unwrap().contains("took too long"),
         "{:?}",
         d.app.shown_explanation_error()
     );
@@ -9524,42 +9406,6 @@ fn a_flight_the_shell_never_answers_expires_grey_and_idle() {
 
     d.wait(2.0);
     assert_eq!(d.app.wake(), None, "idle once the expired flight settles");
-}
-
-#[test]
-fn a_failed_explainer_save_keeps_the_old_settings() {
-    use smartnotes::settings::Topic;
-    let dirpath = folder("explainer-failed-save");
-    let app = App::load(1200.0, 750.0, 2.0, &dirpath);
-    let mut d = Desk::of(app, |_| {});
-    d.app.apply_explainer_settings(ExplainerSettings {
-        base_url: "https://api.example.com".into(),
-        model: "demo-model".into(),
-        key_saved: true,
-        key_from_environment: false,
-    });
-    d.app.tap(Hit::Settings(Topic::Ai));
-    d.wait(0.3);
-    d.app.tap(Hit::ExplainerEndpoint);
-    for _ in 0..40 {
-        d.app.key('\u{8}');
-    }
-    d.write("https://other.example.com");
-    d.app.key('\n');
-    d.app.tap(Hit::ExplainerKey);
-    d.write("new-test-key-456");
-    d.app.key('\n');
-    let _ = std::mem::take(&mut d.app.asks);
-    d.app.tap(Hit::ExplainerSaveSettings);
-    assert_eq!(d.app.explainer_settings().base_url, "https://other.example.com", "the save is optimistic until the shell answers");
-
-    // The shell could not persist it: the old settings stand.
-    d.app.explainer_saved(false);
-    assert_eq!(d.app.explainer_settings().base_url, "https://api.example.com");
-    assert_eq!(d.app.explainer_settings().model, "demo-model");
-    assert!(d.app.explainer_settings().key_saved, "the old saved key still stands");
-
-    let _ = std::fs::remove_dir_all(&dirpath);
 }
 
 #[test]
@@ -10301,15 +10147,12 @@ fn a_late_reply_does_not_wipe_a_newer_consent_card() {
     d.app.tap(Hit::ExplainSend);
     assert!(d.app.explain_waiting(), "the first ask is in flight");
 
-    // Re-saving the same destination bumps the generation without
-    // revoking anything, so the flight survives. The user closes the
-    // tip, reopens it and asks again: a fresh consent card is up.
+    // The writer closes the tip, reopens it and asks again while the
+    // first ask is still out: a fresh consent card is up.
     tap_live_line(&mut d, 0, 2);
     tap_live_line(&mut d, 0, 2);
     d.app.tap(Hit::ExplainOnline);
     assert!(d.app.explain_consent().is_some(), "a fresh consent card");
-    d.app.tap(Hit::ExplainerSaveSettings);
-    d.app.explainer_saved(true);
 
     let stale = ExplainerReply {
         status: 200,
@@ -12539,6 +12382,7 @@ fn help_on_loose_writing_points_at_that_line_alone() {
     let n = auto_note(940, &[("2x+6=14", 100.0, 200.0, 7), ("2x=20", 100.0, 310.0, 11), ("x=10", 100.0, 420.0, 13)]);
     let mut d = auto_desk(n);
     assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=20"), strong_read("x=10")]));
+    d.app.apply_explainer_settings(ExplainerSettings { base_url: "https://explainer.example.com".into(), model: "demo-model".into(), key_saved: true, key_from_environment: false });
     d.wait(0.5);
     let key = d.app.auto_specs()[0].key;
     let marks: Vec<_> = (0..3).map(|l| d.app.live_mark_auto(key, l)).collect();

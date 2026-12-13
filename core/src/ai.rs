@@ -58,8 +58,8 @@ impl App {
             c,
             "Marks",
             vec![
+                line("Check math as you write", "Loose handwriting, no box needed", End::Switch(Set::AutoCheck)),
                 line("On a wrong line", "Tap the mark to see it", End::Pick(vec![a(false, "Give a hint"), a(true, "Show the answer")])),
-                line("Diamond mark", "True wherever both sides are defined", End::Word("yellow".into())),
                 line("Mark size", "", End::Pick(vec![b(0, "Thin"), b(1, "Medium"), b(2, "Thick")])),
                 line("Blue and orange marks", "Easier to tell apart than green and red", End::Switch(Set::Safe)),
                 line("Pop when solved", "A finished question stands out", End::Switch(Set::Party)),
@@ -68,9 +68,8 @@ impl App {
         self.group(c, "Worksheets", vec![
             line("Box the questions", "When a PDF or photo comes in", End::Switch(Set::Find)),
             line("Room to work", "Blank working space under each question", End::Switch(Set::Room)),
-            line("Check math as you write", "Loose handwriting, no box needed", End::Switch(Set::AutoCheck)),
         ]);
-        self.group(c, "Typing", vec![
+        self.group(c, "Sums", vec![
             line("Work out sums", "Type 12 × 4 = in a text box", End::Switch(Set::Sums)),
             line("Answer sums as I write", "Handwritten 12 × 4 = shows its answer", End::Switch(Set::LiveSums)),
         ]);
@@ -79,49 +78,18 @@ impl App {
         if self.can.reader_download {
             self.draw_reader_download(c);
         } else if let Some(note) = self.reader_note.clone() {
-            self.group(c, "Line reader", vec![line("Status", "", End::Word(note))]);
+            self.group(c, "Handwriting reading", vec![line("Handwriting reader", &note, End::Word("Off".into()))]);
         }
-        // Online explaining is opt-in and bring-your-own-key: core holds the
-        // address and model here, the shell holds the key in its secure
-        // store. Nothing is sent until the writer taps Explain on a step the
-        // checker has already proved wrong, and checks the consent card.
-        let mut rows = vec![
-            line("Provider address", &self.explain_endpoint_word(), End::Go(Hit::ExplainerEndpoint)),
-            line("Model", &self.explain_model_word(), End::Go(Hit::ExplainerModel)),
-            line("API key", &self.explain_key_word(), End::Go(Hit::ExplainerKey)),
-            line("Save explainer settings", "The key is kept in this device's secure store", End::Go(Hit::ExplainerSaveSettings)),
-        ];
-        if self.explainer.key_saved || !self.explain_key.is_empty() {
-            // Removing the saved key turns online explaining off unless a
-            // key from the environment still applies; say which is true.
-            let sub = if self.explainer.key_from_environment {
-                "Saved key removed; the environment key still applies"
-            } else {
-                "Online explanations turn off until a new key is saved"
-            };
-            rows.push(line("Remove saved key", sub, End::Go(Hit::ExplainerRemoveKey)));
-        }
-        self.group(c, "Online explanations", rows);
-        if !self.explainer_error.is_empty() {
-            let error = self.explainer_error.clone();
-            self.note_under(c, &error);
-        }
-        self.note_under(
-            c,
-            "On a proven-wrong step, tap Send on the consent card to request an explanation. Reading and checking stay offline, and the reply never changes a mark.",
-        );
-        if self.explainer.key_from_environment {
-            self.note_under(
+        // No address, model or key to fill in here: that is the shell's
+        // business. A key already kept on this device can still be taken off.
+        if self.explainer.key_saved {
+            self.group(
                 c,
-                "A key from the environment is used for the address above as-is. Saving or removing here never saves or removes that key.",
+                "Online explanations",
+                vec![line("Remove saved key", "Takes it off this tablet. Reading and checking never need it.", End::Go(Hit::ExplainerRemoveKey))],
             );
         }
-        self.group(
-            c,
-            "Coming later",
-            vec![line("Search handwriting", "Find a word you wrote by hand", End::Soon)],
-        );
-        self.note_under(c, "A line the checker can't decide stays grey.");
+        self.note_under(c, "A line the checker can't decide stays grey. A yellow diamond is true wherever both sides are defined.");
     }
 
     /// The opt-in handwriting reader: off until downloaded, then ready,
@@ -177,7 +145,7 @@ impl App {
         l.card(r, 20.0);
         let t = &mut self.scene.text;
         l.text(t, Face::SemiBold, 24.0, r.x + 24.0, r.y + 46.0, TEXT, "Checks your math as you write");
-        l.text(t, Face::Regular, 16.0, r.x + 24.0, r.y + 72.0, SOFT, "Box your work and use a compatible offline reader.");
+        l.text(t, Face::Regular, 16.0, r.x + 24.0, r.y + 72.0, SOFT, "Reading and checking happen on this tablet.");
 
         // A strip of page with a question or two on it.
         let page = rect(r.x + EDGE, r.y + 94.0, r.w - 2.0 * EDGE, 186.0);

@@ -171,13 +171,13 @@ fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Outcome)
                             retry.succeeded();
                             r.set_cancel(cancel.clone());
                             log_line(&format!("bundle loaded in {} ms", started.elapsed().as_millis()));
-                            note(format!("v2.1 line reader ready ({})", &r.bundle.digest[..16]));
+                            note(String::new());
                             reader = Some(r);
                         }
                         Err(e) => {
                             retry.failed(std::time::Instant::now());
                             log_line(&format!("bundle load failed in {} ms: {e}", started.elapsed().as_millis()));
-                            note(format!("Line reader unavailable: {e}"));
+                            note("The handwriting reader couldn't start. Handwritten lines stay grey.".to_string());
                         }
                     }
                 }

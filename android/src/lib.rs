@@ -812,11 +812,13 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_hover(_: *mut c_void, _
     send(Msg::Hover);
 }
 
+const CANT_READ: &str = "This version can't read handwriting. Typed lines are still checked.";
+
 /// Reports whether a provisioned bundle is present. Paths arrive in the
 /// SMARTNOTES_READER_DIR and SMARTNOTES_READER_LIB environment variables,
 /// set by Java on its provisioning thread. Nothing is opened here: the
 /// reader worker loads the bundle lazily on its first read, so startup
-/// stays fast. The worker replaces this note once loading finishes.
+/// stays fast. The worker says so if loading then fails.
 #[no_mangle]
 pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(
     _: *mut c_void,
@@ -831,19 +833,15 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(
                     .is_file()
             })
             .unwrap_or(false);
-        let note = if found {
-            "v2.1 line reader bundle found; loads on first read".to_string()
-        } else {
-            "Line reader bundle not found; lines stay grey".to_string()
-        };
         send(Msg::ReaderInstalled(found));
-        send(Msg::ReaderNote(note));
+        // Where the reader can be downloaded, the page says so itself.
+        if !found && std::env::var("SMARTNOTES_READER_URL_SET").as_deref() != Ok("1") {
+            send(Msg::ReaderNote(CANT_READ.to_string()));
+        }
     }
     #[cfg(not(all(feature = "onnx-reader", not(feature = "reader-fixture"))))]
     {
-        send(Msg::ReaderNote(
-            "Line reader unavailable in this build".to_string(),
-        ));
+        send(Msg::ReaderNote(CANT_READ.to_string()));
     }
 }
 

@@ -230,15 +230,17 @@ Set `SMARTNOTES_READER_SCRIPT` as well when your command takes a script
 argument. Without the variables above, the smoke test stays ignored and
 the desktop app simply never marks handwritten lines.
 
-## Online explanations (opt-in, bring your own key)
+## Online explanations (off unless set up outside the app)
 
-The AI settings page can point SmartNotes at an OpenAI-compatible
-`/v1/chat/completions` provider: an address, a model name, and an API key
-the writer supplies. Recognition, checking and every verdict stay offline;
+SmartNotes can use an OpenAI-compatible `/v1/chat/completions` provider to
+put a wrong step into words. Nothing in the app asks for an address, a model
+or a key: that is a developer's setup, not a writer's. Until all three are in
+place there is no **Explain online** button and no pinch level past the
+checker's own evidence. Recognition, checking and every verdict stay offline;
 nothing is ever sent until the writer taps **Explain online** on a step the
 exact checker has already proved wrong and confirms a consent card naming
-the full destination address (scheme, host, port and path) and the model,
-and showing exactly the text that will be sent: the
+the full destination address (scheme, host, port and path) and showing
+exactly the text that will be sent: the
 checked previous step, the wrong step, the exact witness and the lane.
 Ink, images, note names, ids and other notes are never included. The
 model's reply is shown labelled as the model's own words, apart from the
@@ -264,28 +266,22 @@ oversize reply) shown as a short message with local feedback untouched.
 
 Where things live:
 
-- Desktop: the key comes from `SMARTNOTES_EXPLAIN_KEY` or the macOS login
-  keychain (generic password, service "SmartNotes explainer"); elsewhere
-  only the environment variable stores a key, and saving one from the page
-  then reports that it could not be kept securely. The address and model
-  sit in a settings file beside the notes folder, never inside it, so a
-  backup of the notes carries neither.
+- Desktop: the address and model are `base_url` and `model` in a JSON file
+  beside the notes folder (`~/.smartnotes-explainer.json` for
+  `~/.smartnotes`), never inside it, so a backup of the notes carries
+  neither. The key comes from `SMARTNOTES_EXPLAIN_KEY` or the macOS login
+  keychain (generic password, service "SmartNotes explainer").
 - Android: the call is made with `HttpsURLConnection` on a worker thread.
   The key is encrypted with an AES-GCM key held in the Android Keystore;
   the ciphertext sits in app-private preferences, automatic backups are
   off, and cleartext is permitted only to loopback hosts. Missing or
-  unreadable settings simply turn online explanations off.
+  unreadable settings simply turn online explanations off. Only tablets set
+  up by an earlier version have these settings; nothing writes new ones.
 
-Changing the provider origin removes the saved key, so a key is never
-silently sent to a new destination; replacing or removing it is done from
-the same AI page, and removing it also forgets every cached explanation,
-drops any reply still in flight, and stops a queued request before it
-is sent. One exception is stated plainly: a
-key supplied through the environment (`SMARTNOTES_EXPLAIN_KEY` on
-desktop) is never saved or removed by the AI page, follows whatever
-provider address is configured, and is shown there as "from environment".
-Saving settings never sends note content or calls the
-model, and a save is only reported as saved once its settings write has
-persisted. The Android Keystore path still needs its device pass: save, load,
-replace, remove, unreadable settings and provider failures on a real
-device (see the issue this shipped with).
+While a key is saved on the device, the AI settings page has one row for it:
+**Remove saved key**. Removing it forgets every cached explanation, drops any
+reply still in flight, and stops a queued request before it is sent. If the
+shell can't remove it, the key still counts as saved and the row stays. A key
+from the environment is never removed by the app. The Android Keystore path
+still needs its device pass: load, remove, unreadable settings and provider
+failures on a real device.

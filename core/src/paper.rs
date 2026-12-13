@@ -1287,8 +1287,9 @@ impl App {
         let w = h.w.clamp(180.0, 620.0);
         let inks @ [paper, plum, _, _, rule] = self.help_inks(h.bottom);
         // Only a step the checker proved wrong itself may be explained
-        // online; carried and grey lines point at their root instead.
-        let can_explain = self.tip_is_wrong(&h);
+        // online, and only where that is set up; carried and grey lines
+        // point at their root instead.
+        let can_explain = self.tip_is_wrong(&h) && (h.explain.is_some() || self.can_explain());
         let t = &mut self.scene.text;
         let lines = t.wrap(Face::Regular, 21.0, &text, w);
         // Work written below must not show through the words. The consent
@@ -1332,7 +1333,7 @@ impl App {
         let [paper, _, plain, soft, _] = inks;
         let mut yy = foot;
         match explain {
-            ExplainUi::Consent { host, model, preview, .. } => {
+            ExplainUi::Consent { host, preview, .. } => {
                 let t = &mut self.scene.text;
                 let rows: Vec<String> =
                     preview.split('\n').flat_map(|part| t.wrap(Face::Regular, 16.0, part, w)).collect();
@@ -1340,15 +1341,11 @@ impl App {
                 // wrapped like the payload, so the card names exactly
                 // where Send will post.
                 let dest = t.wrap(Face::SemiBold, 18.0, &format!("Send this to {host}?"), w);
-                // The model line wraps too, so a long model name stays
-                // on the card instead of running off it.
-                let model_rows = t.wrap(Face::Regular, 16.0, &format!("Model: {model}"), w);
                 // The preview can run past the lines below; clear the
                 // ink under it so what will be sent stays readable.
                 let bottom = yy
                     + 14.0
                     + 21.0 * dest.len() as f32
-                    + 21.0 * model_rows.len() as f32
                     + 21.0 * rows.len() as f32
                     + 24.0
                     + 30.0
@@ -1360,10 +1357,6 @@ impl App {
                     yy += 21.0;
                     l.text(t, Face::SemiBold, 18.0, x, yy, alpha(plain, k), line.trim_end());
                 }
-                for line in &model_rows {
-                    yy += 21.0;
-                    l.text(t, Face::Regular, 16.0, x, yy, alpha(plain, k), line.trim_end());
-                }
                 for line in &rows {
                     yy += 21.0;
                     l.text(t, Face::Regular, 16.0, x, yy, alpha(plain, k), line.trim_end());
@@ -1374,11 +1367,11 @@ impl App {
                 let end = self.help_button(x, yy, "Send", k, inks, send);
                 self.help_button(end + 40.0, yy, "Cancel", k, inks, cancel);
             }
-            ExplainUi::Waiting { host, .. } => {
+            ExplainUi::Waiting { .. } => {
                 yy += 18.0;
                 let l = &mut self.scene.over;
                 let t = &mut self.scene.text;
-                l.text(t, Face::Regular, 18.0, x, yy + 22.0, alpha(soft, k), &format!("Asking {host}…"));
+                l.text(t, Face::Regular, 18.0, x, yy + 22.0, alpha(soft, k), "Asking…");
             }
             ExplainUi::Done(text) => {
                 let t = &mut self.scene.text;
@@ -1389,7 +1382,7 @@ impl App {
                 yy += 16.0;
                 // The model's words, labelled as its own and kept apart
                 // from the checker's witness above.
-                l.text(t, Face::SemiBold, 17.0, x, yy + 22.0, alpha(plain, k), "From the explainer - may be wrong:");
+                l.text(t, Face::SemiBold, 17.0, x, yy + 22.0, alpha(plain, k), "From an AI, so it may be wrong:");
                 yy += 28.0;
                 for line in &rows {
                     yy += 24.0;
