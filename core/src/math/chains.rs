@@ -351,9 +351,15 @@ pub(crate) fn names_var(text: &str, var: char) -> bool {
     let chars: Vec<char> = text.chars().collect();
     chars.iter().enumerate().any(|(index, c)| {
         *c == var
-            && !chars[..index].last().is_some_and(|prev| prev.is_alphabetic())
-            && !chars.get(index + 1).is_some_and(|next| next.is_alphabetic())
+            && !chars[..index].last().is_some_and(|&prev| joins_word(prev))
+            && !chars.get(index + 1).is_some_and(|&next| joins_word(next))
     })
+}
+
+/// Whether a character beside a letter makes a longer word of it. The sign
+/// `π` does not: `2πr` is two times pi times `r`.
+fn joins_word(c: char) -> bool {
+    c.is_alphabetic() && c != 'π'
 }
 
 /// Replaces every standalone `var` in `text` with `replacement`, in one
@@ -363,8 +369,8 @@ pub(crate) fn substitute_var(text: &str, var: char, replacement: &str) -> String
     let mut out = String::with_capacity(text.len());
     for (index, c) in chars.iter().enumerate() {
         let standalone = *c == var
-            && !chars[..index].last().is_some_and(|prev| prev.is_alphabetic())
-            && !chars.get(index + 1).is_some_and(|next| next.is_alphabetic());
+            && !chars[..index].last().is_some_and(|&prev| joins_word(prev))
+            && !chars.get(index + 1).is_some_and(|&next| joins_word(next));
         if standalone {
             out.push_str(replacement);
         } else {

@@ -1233,6 +1233,12 @@ impl FunctionScope {
         if super::implicit::same_number(&value, claimed) {
             return Ok(FunctionVerdict::Right { used });
         }
+        let exact = |text: &str| ExactConst::from_expr(&parse(text).ok()?);
+        if let (Some(actual), Some(claimed)) = (exact(&value), exact(claimed)) {
+            if actual.proved_ne(&claimed) {
+                return Ok(FunctionVerdict::Wrong { counterexample: Counterexample::quadratic(AlgebraicEvidence::ConstantValues { left: actual.text(), right: claimed.text() }), used });
+            }
+        }
         let value = ChainValue::Expr(value);
         match continuation_claim(&value, &value, claimed, &ChainContext::new(&[])).0 {
             ChainVerdict::Right | ChainVerdict::DomainOnly(_) => Ok(FunctionVerdict::Right { used }),

@@ -1228,6 +1228,15 @@ impl ExactAtom {
         }
     }
 
+    /// The base and exponent of a root of either kind.
+    fn as_root(&self) -> Option<(Rational, Rational)> {
+        match *self {
+            ExactAtom::PowOf(base, exp) => Some((base, exp)),
+            ExactAtom::Root(d) => Some((Rational::from_int(d), Rational::new(1, 2)?)),
+            _ => None,
+        }
+    }
+
     fn rank(&self) -> u8 {
         match self {
             ExactAtom::Pi(_) => 0,
@@ -1288,14 +1297,19 @@ impl ExactConst {
         if coeff.is_zero() {
             return Some(());
         }
+        // Every root has one form, so `16^(1/3)` and `2*2^(1/3)` are the
+        // same atom with the same coefficient.
+        let (atom, coeff) = match atom {
+            ExactAtom::PowOf(base, exp) => {
+                let (atom, outside) = canonical_root(base, exp)?;
+                (atom, coeff.times(outside)?)
+            }
+            _ => (atom, coeff),
+        };
         // Atoms that collapse to a rational fold into the rational part.
         let folded = match atom {
             ExactAtom::Pi(0) => Some(coeff),
             ExactAtom::Euler(r) if r.is_zero() => Some(coeff),
-            ExactAtom::PowOf(base, exp) => match rational_power(base, exp) {
-                Some(value) => Some(value.times(coeff)?),
-                None => None,
-            },
             _ => None,
         };
         if let Some(value) = folded {
@@ -1433,9 +1447,6 @@ impl ExactConst {
                     (ExactAtom::Euler(r1), ExactAtom::Euler(r2)) => {
                         out.add_term(ExactAtom::Euler(r1.plus(r2)?), coeff)?;
                     }
-                    (ExactAtom::PowOf(b1, r1), ExactAtom::PowOf(b2, r2)) if b1 == b2 => {
-                        out.add_term(ExactAtom::PowOf(b1, r1.plus(r2)?), coeff)?;
-                    }
                     (ExactAtom::Root(d1), ExactAtom::Root(d2)) => {
                         let product = d1.checked_mul(d2)?;
                         if product > 1_000_000_000_000 {
@@ -1449,7 +1460,11 @@ impl ExactConst {
                             out.add_term(ExactAtom::Root(rest), scaled)?;
                         }
                     }
-                    _ => return None,
+                    _ => {
+                        let (b1, r1) = a1.as_root()?;
+                        let (b2, r2) = a2.as_root()?;
+                        out.add_term(root_product((b1, r1), (b2, r2))?, coeff)?;
+                    }
                 }
             }
         }
@@ -1541,12 +1556,26 @@ impl ExactConst {
     }
 
     /// Whether this constant is proved different from `other`: their
-    /// difference is nonzero and its interval excludes zero.
+    /// difference is nonzero and either its interval excludes zero or its
+    /// atoms cannot cancel.
     pub(super) fn proved_ne(&self, other: &Self) -> bool {
         match self.sub(other) {
-            Some(diff) => !diff.is_zero() && matches!(diff.sign(), Some(1) | Some(-1)),
+            Some(diff) => {
+                !diff.is_zero() && (diff.atoms_cannot_cancel() || matches!(diff.sign(), Some(1 | -1)))
+            }
             None => false,
         }
+    }
+
+    /// Whether a nonzero canonical form is certainly a nonzero number.
+    /// Distinct canonical roots are independent over the rationals, and so
+    /// are powers of `e` over the roots (Lindemann), logarithms of distinct
+    /// primes beside a rational, and powers of `pi`. How `pi`, `e` and `ln`
+    /// relate to each other is not known, so a mixture is not claimed.
+    fn atoms_cannot_cancel(&self) -> bool {
+        let atoms = || self.terms[..usize::from(self.len)].iter().map(|(atom, _)| atom);
+        atoms().all(|a| matches!(a, ExactAtom::Euler(_) | ExactAtom::PowOf(..) | ExactAtom::Root(_)))
+            || atoms().all(|a| matches!(a, ExactAtom::Pi(_)))
     }
 
     pub fn text(&self) -> String {
@@ -1658,6 +1687,63 @@ impl ExactConst {
     }
 }
 
+/// `base^exp` as a whole root with the rational part outside: every prime is
+/// left inside to a power below the index, the index is the smallest that
+/// works, and what is inside is not itself a power. Two equal numbers come
+/// out the same, so different forms are different numbers. `None` when the
+/// base does not factor within reach.
+fn canonical_root(base: Rational, exp: Rational) -> Option<(ExactAtom, Rational)> {
+    if base.numer() <= 0 {
+        return None;
+    }
+    if let Some(value) = rational_power(base, exp) {
+        return Some((ExactAtom::Pi(0), value));
+    }
+    let mut outside = Rational::ONE;
+    let mut inside: Vec<(i128, Rational)> = Vec::new();
+    let above = factor_int(base.numer().try_into().ok()?)?.into_iter().map(|(p, k)| (p, i128::from(k)));
+    let below = factor_int(base.denom().try_into().ok()?)?.into_iter().map(|(p, k)| (p, -i128::from(k)));
+    for (prime, times) in above.chain(below) {
+        let prime = i128::try_from(prime).ok()?;
+        let power = exp.times(Rational::from_int(times))?;
+        let whole = power.numer().div_euclid(power.denom());
+        outside = outside.times(Rational::from_int(prime).pow(whole.try_into().ok()?)?)?;
+        let left = power.minus(Rational::from_int(whole))?;
+        if !left.is_zero() {
+            inside.push((prime, left));
+        }
+    }
+    let mut index = 1i128;
+    for (_, left) in &inside {
+        index = lcm(index, left.denom())?;
+    }
+    let mut common = 0i128;
+    for (_, left) in &inside {
+        common = gcd(common, left.times(Rational::from_int(index))?.numer())?;
+    }
+    if index == 1 || common == 0 {
+        return Some((ExactAtom::Pi(0), outside));
+    }
+    let mut body = 1i128;
+    for (prime, left) in &inside {
+        let power = left.times(Rational::new(index, common)?)?;
+        body = body.checked_mul(prime.checked_pow(power.numer().try_into().ok()?)?)?;
+    }
+    if index == 2 {
+        return Some((ExactAtom::Root(body), outside));
+    }
+    Some((ExactAtom::PowOf(Rational::from_int(body), Rational::new(common, index)?), outside))
+}
+
+/// The product of two roots as one power, ready for `canonical_root`.
+fn root_product(a: (Rational, Rational), b: (Rational, Rational)) -> Option<ExactAtom> {
+    let index = lcm(a.1.denom(), b.1.denom())?;
+    let lift = |(base, exp): (Rational, Rational)| {
+        base.pow(exp.times(Rational::from_int(index))?.numer().try_into().ok()?)
+    };
+    Some(ExactAtom::PowOf(lift(a)?.times(lift(b)?)?, Rational::new(1, index)?))
+}
+
 fn exact_rat_text(value: Rational) -> String {
     if value.denom() == 1 {
         format!("{}", value.numer())
@@ -1766,6 +1852,9 @@ pub(super) fn squarefree_reduce(n: i128) -> Option<(i128, i128)> {
         if let Some(root) = integer_root(m.try_into().ok()?, 2) {
             let root = i128::try_from(root).ok()?;
             sq = sq.checked_mul(root)?;
+        } else if m > 1_000_000_000 {
+            // It could still hide the square of a prime past the search.
+            return None;
         } else {
             rest = rest.checked_mul(m)?;
         }
@@ -1801,18 +1890,20 @@ pub(super) fn exact_ln_rational(value: Rational) -> Option<ExactConst> {
         return Some(ExactConst::zero());
     }
     let mut out = ExactConst::zero();
-    for (prime, exp) in factor_int(value.numer().try_into().ok()?) {
+    for (prime, exp) in factor_int(value.numer().try_into().ok()?)? {
         let atom = ExactAtom::Ln(i128::try_from(prime).ok()?);
         out.add_term(atom, Rational::from_int(i128::from(exp)))?;
     }
-    for (prime, exp) in factor_int(value.denom().try_into().ok()?) {
+    for (prime, exp) in factor_int(value.denom().try_into().ok()?)? {
         let atom = ExactAtom::Ln(i128::try_from(prime).ok()?);
         out.add_term(atom, Rational::from_int(-i128::from(exp)))?;
     }
     Some(out)
 }
 
-fn factor_int(mut n: u128) -> Vec<(u128, u32)> {
+/// The prime factors of `n`, or `None` when what is left after the small ones
+/// is too large to be sure it is prime.
+fn factor_int(mut n: u128) -> Option<Vec<(u128, u32)>> {
     let mut out = Vec::new();
     let mut p: u128 = 2;
     while p <= 1000 && p.saturating_mul(p) <= n {
@@ -1826,10 +1917,13 @@ fn factor_int(mut n: u128) -> Vec<(u128, u32)> {
         }
         p = if p == 2 { 3 } else { p + 2 };
     }
+    if n >= 1_002_001 {
+        return None;
+    }
     if n > 1 {
         out.push((n, 1));
     }
-    out
+    Some(out)
 }
 
 /// `ln` of a monomial exact constant, when it stays inside the atom set:

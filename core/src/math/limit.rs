@@ -42,6 +42,24 @@ pub(crate) enum LimitSide {
     Right,
 }
 
+/// Checks one written limit against the exact value. Two values in different
+/// forms are only called different when that is proved.
+pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
+    let claim = read_limit_claim(input)?;
+    if claim.holds() {
+        return Ok(claim);
+    }
+    let constant = |value| match value {
+        LimitValue::Finite(value) => Some(ExactConst::rational(value)),
+        LimitValue::Constant(value) => Some(value),
+        _ => None,
+    };
+    match (constant(claim.actual), constant(claim.claimed)) {
+        (Some(actual), Some(claimed)) if !actual.proved_ne(&claimed) => Err(StepError::UnsupportedLimit),
+        _ => Ok(claim),
+    }
+}
+
 /// Checks one written limit claim exactly. The supported forms are deliberate:
 /// a leading `lim_{x->a}` (or `lim x->a`) with an exact rational or signed
 /// infinite approach point, an optional one-sided suffix, and one expression
@@ -53,7 +71,7 @@ pub(crate) enum LimitSide {
 /// by at most three exact L'Hôpital steps, each with its preconditions
 /// proved. The one admitted special limit is `lim_{x->0} sin(x)/x = 1` in
 /// radians; every other unsupported form is refused rather than approximated.
-pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
+fn read_limit_claim(input: &str) -> Result<LimitClaim, StepError> {
     let rest = limit_rest(input).ok_or(StepError::LimitForm)?;
     let mut rest = rest.trim_start();
     if let Some(after) = rest.strip_prefix('_') {

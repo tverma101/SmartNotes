@@ -158,9 +158,9 @@ fn any_letter_and_pi_derivatives() {
             "true claim must be green: {line}"
         );
     }
-    // Pi dropped, and a body in another letter than the claim's:
-    // both stay grey, never green.
-    for line in ["d/dr (pi r^2) = 2r", "d/ds (r^2) = 2r", "d/dt (t^2+3s) = 2t+3"] {
+    assert!(is_wrong(&states(&["d/dr (pi r^2) = 2r"])[0]), "dropped pi must be red");
+    // A body in another letter than the claim's stays grey, never green.
+    for line in ["d/ds (r^2) = 2r", "d/dt (t^2+3s) = 2t+3"] {
         let verdict = states(&[line]);
         assert!(!is_green(&verdict[0]), "must not be green: {line}");
         assert!(is_grey(&verdict[0]), "must stay grey: {line}");

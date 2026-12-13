@@ -137,3 +137,17 @@ fn standard_special_limits_are_decided() {
         assert!(is_wrong(line), "special-limit twin must be red: {line}");
     }
 }
+
+#[test]
+fn one_root_written_two_ways_is_one_number() {
+    for line in [
+        "lim_{x->16} x^(1/3) = 2*2^(1/3)",
+        "lim_{x->2} x^(-1/3) = 2^(2/3)/2",
+        "lim_{x->6} x^(1/3) = 2^(1/3)*3^(1/3)",
+        "lim_{x->2} x^(1/3) sqrt(x) = 2^(5/6)",
+        "lim_{x->4} x^(1/4) = sqrt(2)",
+    ] {
+        assert!(is_green(line), "{line}: {:?}", state(line));
+    }
+    assert!(is_wrong("lim_{x->2} x^(4/3) = 2^(5/3)"));
+}
