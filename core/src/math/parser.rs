@@ -117,7 +117,7 @@ pub fn parse(input: &str) -> Result<Expr, ParseError> {
 /// Parses with `var` as the variable letter, still producing `Expr::X`.
 /// The fundamental-theorem lane reads an integrand over its dummy letter
 /// through this so no second variable node is needed.
-pub(super) fn parse_var(input: &str, var: char) -> Result<Expr, ParseError> {
+pub(crate) fn parse_var(input: &str, var: char) -> Result<Expr, ParseError> {
     let mut p = Parser {
         s: input.chars().collect(),
         at: 0,

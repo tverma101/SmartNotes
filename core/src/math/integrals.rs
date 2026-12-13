@@ -415,7 +415,7 @@ fn affine_rational(expr: &Expr) -> Option<(Rational, Rational)> {
 /// bounded termwise rules of a first calculus course. Every caller proves
 /// the candidate by differentiating it with the derivative lane before it
 /// can support any verdict, so a wrong construction is only ever grey.
-pub(super) fn antiderivative_candidate(expr: &Expr) -> Option<Expr> {
+pub(crate) fn antiderivative_candidate(expr: &Expr) -> Option<Expr> {
     match expr {
         Expr::Add(a, b) => Some(Expr::Add(
             Box::new(antiderivative_candidate(a)?),
@@ -909,7 +909,7 @@ pub(super) fn ftc_text_parts(body: &str) -> Option<(&str, &str, &str, char)> {
 /// the shared `ExactConst` reading first, then trigonometric values at
 /// whole and half turns of pi and inverse values at the endpoints, which
 /// that reading does not cover.
-pub(super) fn const_value(expr: &Expr) -> Option<ExactConst> {
+pub(crate) fn const_value(expr: &Expr) -> Option<ExactConst> {
     if let Some(value) = ExactConst::from_expr(expr) {
         return Some(value);
     }
