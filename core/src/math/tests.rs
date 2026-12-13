@@ -3104,11 +3104,11 @@ fn radical_and_lhopital_limits_at_the_depth_cap_run_on_a_1_mib_stack() {
 
 #[test]
 fn unsupported_limit_shapes_stay_grey() {
-    assert_eq!(limit_claim("lim_{x->pi} x = 0"), Err(StepError::LimitPoint));
-    assert_eq!(
-        limit_claim("lim_{t->1} t = 1"),
-        Err(StepError::LimitVariable)
-    );
+    // An exact irrational approach point is judged by the body's
+    // value there, and any approach letter reads like `x`.
+    let pi_claim = limit_claim("lim_{x->pi} x = 0").expect("pi point is exact");
+    assert!(!pi_claim.holds());
+    assert!(limit_claim("lim_{t->1} t = 1").expect("t reads as x").holds());
     assert_eq!(limit_claim("lim_{x->1} (x+1) ="), Err(StepError::LimitForm));
     assert_eq!(
         limit_claim("lim_{x->1} (x+1) = 2 = 3"),

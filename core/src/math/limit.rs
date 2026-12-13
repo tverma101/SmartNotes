@@ -66,7 +66,22 @@ pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
         let end = rest.find(char::is_whitespace).ok_or(StepError::LimitForm)?;
         (&rest[..end], &rest[end..])
     };
-    let (variable, point, side) = parse_limit_target(target)?;
+    let target_result = parse_limit_target(target);
+    let claim = tail.trim();
+    if claim.is_empty() {
+        return Err(StepError::LimitForm);
+    }
+    let (body, written) = split_exact_equality(claim).ok_or(StepError::LimitForm)?;
+    // An approach point that is exact but not rational (`pi/2`, `e`)
+    // takes the constant-point lane; a point that is not exact at
+    // all keeps the historical refusal.
+    let (variable, point, side) = match target_result {
+        Ok(parts) => parts,
+        Err(StepError::LimitPoint) => {
+            return constant_point_limit_claim(target, body, written);
+        }
+        Err(error) => return Err(error),
+    };
     if matches!(
         point,
         LimitPoint::PositiveInfinity | LimitPoint::NegativeInfinity
@@ -74,29 +89,26 @@ pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
     {
         return Err(StepError::LimitForm);
     }
-    let claim = tail.trim();
-    if claim.is_empty() {
-        return Err(StepError::LimitForm);
-    }
-    let (body, written) = split_exact_equality(claim).ok_or(StepError::LimitForm)?;
     // A difference quotient is the one form whose answer may name a free
-    // letter, under any approach letter; everything else keeps the
-    // historical `x`-only approach variable.
+    // letter, under any approach letter. Every other form now reads
+    // the approach letter through `parse_var`, so `n` or `t` limits
+    // take the same lanes as `x` limits.
     if let Some(result) = difference_quotient_limit(body, written, variable, point) {
         return result;
     }
-    if variable != 'x' {
-        return Err(StepError::LimitVariable);
-    }
     let claimed = parse_limit_value(written)?;
-    let (actual, continuity) = if let Some(value) = special_limit(body, point) {
+    let (actual, continuity) = if let Some(value) = special_limit(body, point)
+        .or_else(|| special_sin_over_var(body, variable, point))
+    {
         (value, Continuity::NotContinuousAt(Rational::ZERO))
     } else {
         let expression = parse_var(body, variable).map_err(|_| StepError::UnsupportedLimit)?;
         if !expression.has_special() {
             match RationalFunction::from_expr(&expression) {
                 Ok(function) => evaluate_limit(&function, point, side)?,
-                Err(CanonError::NotPolynomial) => match widened_limit(&expression, point, side) {
+                Err(CanonError::NotPolynomial) => match widened_limit(&expression, point, side)
+                    .or_else(|| exp_limit(&expression, point, side, 0))
+                {
                     Some(pair) => pair,
                     None => return Err(StepError::UnsupportedLimit),
                 },
@@ -107,14 +119,18 @@ pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
                 Some(pair) => pair,
                 None => match lhopital_limit(&expression, at, side) {
                     Some(pair) => pair,
-                    None => match widened_finite_limit(&expression, at, side) {
+                    None => match widened_finite_limit(&expression, at, side)
+                        .or_else(|| exp_limit(&expression, point, side, 0))
+                    {
                         Some(pair) => pair,
                         None => return Err(StepError::UnsupportedLimit),
                     },
                 },
             }
         } else {
-            match widened_limit(&expression, point, side) {
+            match widened_limit(&expression, point, side)
+                .or_else(|| exp_limit(&expression, point, side, 0))
+            {
                 Some(pair) => pair,
                 None => return Err(StepError::UnsupportedLimit),
             }
@@ -127,7 +143,11 @@ pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
     })
 }
 
-pub(super) fn parse_limit_target(target: &str) -> Result<(char, LimitPoint, LimitSide), StepError> {
+/// The variable letter, the point text, and the side of a written
+/// approach target, before the point text is read as a value. A
+/// bare trailing sign is read as a side only when what remains is
+/// an exact constant, so `pi/2+` is one-sided but `inf+` is not.
+fn limit_target_parts(target: &str) -> Option<(char, String, LimitSide)> {
     let target = target.trim();
     let (at, arrow) = if let Some(at) = target.find("\\rightarrow") {
         (at, "\\rightarrow".len())
@@ -138,13 +158,13 @@ pub(super) fn parse_limit_target(target: &str) -> Result<(char, LimitPoint, Limi
     } else if let Some(at) = target.find('→') {
         (at, '→'.len_utf8())
     } else {
-        return Err(StepError::LimitForm);
+        return None;
     };
     let variable = target[..at].trim();
     let mut name = variable.chars();
-    let variable = name.next().ok_or(StepError::LimitForm)?;
+    let variable = name.next()?;
     if name.next().is_some() {
-        return Err(StepError::LimitForm);
+        return None;
     }
     let mut point_text = target[at + arrow..].trim();
     let mut side = LimitSide::Both;
@@ -161,19 +181,76 @@ pub(super) fn parse_limit_target(target: &str) -> Result<(char, LimitPoint, Limi
         }
     }
     if side == LimitSide::Both {
+        let exact_base = |base: &str| {
+            parse(base.trim())
+                .ok()
+                .and_then(|expr| const_value(&expr).map(|_| ()))
+                .is_some()
+        };
         if let Some(base) = point_text.strip_suffix('+') {
-            if matches!(parse_limit_point(base), Ok(LimitPoint::Finite(_))) {
+            if exact_base(base) {
                 point_text = base.trim();
                 side = LimitSide::Right;
             }
         } else if let Some(base) = point_text.strip_suffix('-') {
-            if matches!(parse_limit_point(base), Ok(LimitPoint::Finite(_))) {
+            if exact_base(base) {
                 point_text = base.trim();
                 side = LimitSide::Left;
             }
         }
     }
-    Ok((variable, parse_limit_point(point_text)?, side))
+    Some((variable, point_text.to_string(), side))
+}
+
+pub(super) fn parse_limit_target(target: &str) -> Result<(char, LimitPoint, LimitSide), StepError> {
+    let (variable, point_text, side) =
+        limit_target_parts(target).ok_or(StepError::LimitForm)?;
+    Ok((variable, parse_limit_point(&point_text)?, side))
+}
+
+/// A limit at an exact but irrational approach point (`pi/2`, `e`):
+/// the value is the body's exact value there, but only when the
+/// body evaluates exactly there. Evaluation success means every
+/// denominator is nonzero, every logarithm argument positive and
+/// every root argument nonnegative at the point, so each operation
+/// is continuous there and the limit is the value. Anything that
+/// does not evaluate stays grey.
+fn constant_point_limit_claim(
+    target: &str,
+    body: &str,
+    written: &str,
+) -> Result<LimitClaim, StepError> {
+    let (variable, point_text, _side) =
+        limit_target_parts(target).ok_or(StepError::LimitPoint)?;
+    let point_expr = parse(point_text.trim()).map_err(|_| StepError::LimitPoint)?;
+    const_value(&point_expr).ok_or(StepError::LimitPoint)?;
+    let claimed = parse_limit_value(written)?;
+    let expression = parse_var(body, variable).map_err(|_| StepError::UnsupportedLimit)?;
+    let value = const_value(&subst_x(&expression, &point_expr))
+        .ok_or(StepError::UnsupportedLimit)?;
+    Ok(LimitClaim {
+        actual: constant_limit_value(value),
+        claimed,
+        continuity: Continuity::AtInfinity,
+    })
+}
+
+/// The `sin(t)/t` special limit under any approach letter, read on
+/// the parsed body so no letter rewriting is needed.
+fn special_sin_over_var(body: &str, variable: char, point: LimitPoint) -> Option<LimitValue> {
+    if point != LimitPoint::Finite(Rational::ZERO) {
+        return None;
+    }
+    let expression = parse_var(body, variable).ok()?;
+    match &expression {
+        Expr::Div(numerator, denominator)
+            if matches!(denominator.as_ref(), Expr::X)
+                && matches!(numerator.as_ref(), Expr::Sin(inner) if matches!(inner.as_ref(), Expr::X)) =>
+        {
+            Some(LimitValue::Finite(Rational::ONE))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn parse_limit_point(text: &str) -> Result<LimitPoint, StepError> {
@@ -926,6 +1003,27 @@ fn difference_quotient_limit(
     if parked == body.trim() {
         return None;
     }
+    // A bare `^pi` exponent does not parse; parenthesize it. This is
+    // a text-only rewrite of the parked copy and changes no meaning.
+    let parked: String = {
+        let chars: Vec<char> = parked.chars().collect();
+        let mut out = String::with_capacity(parked.len() + 4);
+        let mut index = 0;
+        while index < chars.len() {
+            if chars[index] == '^'
+                && chars.get(index + 1) == Some(&'p')
+                && chars.get(index + 2) == Some(&'i')
+                && !matches!(chars.get(index + 3), Some(c) if c.is_alphabetic() || *c == '(')
+            {
+                out.push_str("^(pi)");
+                index += 3;
+            } else {
+                out.push(chars[index]);
+                index += 1;
+            }
+        }
+        out
+    };
     let parked_expr = parse_var(&parked, variable).ok()?;
     // The body must be `(F(pi + h) - F(pi)) / h`, up to order and a
     // numeric denominator factor, with `F` read off the untouched term.
@@ -1021,8 +1119,11 @@ fn difference_quotient_limit(
 }
 
 /// The derivative expression of a difference-quotient function: rational
-/// functions through the rational derivative, and a square root of a
-/// rational function through `g' / (2 sqrt(g))`.
+/// functions through the rational derivative, a square root of a
+/// rational function through `g' / (2 sqrt(g))`, and anything else the
+/// symbolic differentiator reads exactly (sine, cosine, exponentials).
+/// The quotient limit at the free letter is that derivative wherever
+/// the function is differentiable there.
 fn difference_function_derivative(function: &Expr) -> Option<Expr> {
     if let Ok(rational) = RationalFunction::from_expr(function) {
         let derivative = rational.derivative().ok()?;
@@ -1031,22 +1132,23 @@ fn difference_function_derivative(function: &Expr) -> Option<Expr> {
             Box::new(poly_term_expr(&derivative.denominator)),
         ));
     }
-    let radicand = match function {
-        Expr::Sqrt(inner) => inner.as_ref(),
-        _ => return None,
-    };
-    let radicand_rational = RationalFunction::from_expr(radicand).ok()?;
-    let prime = radicand_rational.derivative().ok()?;
-    Some(Expr::Div(
-        Box::new(Expr::Div(
-            Box::new(poly_term_expr(&prime.numerator)),
-            Box::new(poly_term_expr(&prime.denominator)),
-        )),
-        Box::new(Expr::Mul(
-            Box::new(Expr::Number(Rational::from_int(2))),
-            Box::new(Expr::Sqrt(Box::new(radicand.clone()))),
-        )),
-    ))
+    if let Expr::Sqrt(inner) = function {
+        if let Ok(radicand_rational) = RationalFunction::from_expr(inner) {
+            if let Ok(prime) = radicand_rational.derivative() {
+                return Some(Expr::Div(
+                    Box::new(Expr::Div(
+                        Box::new(poly_term_expr(&prime.numerator)),
+                        Box::new(poly_term_expr(&prime.denominator)),
+                    )),
+                    Box::new(Expr::Mul(
+                        Box::new(Expr::Number(Rational::from_int(2))),
+                        Box::new(Expr::Sqrt(Box::new(inner.as_ref().clone()))),
+                    )),
+                ));
+            }
+        }
+    }
+    diff_expr(function)
 }
 
 /// Whether two free-letter expressions are provably the same: equal as
@@ -3605,6 +3707,339 @@ fn eval_side_safe(expr: &Expr, at: Rational, from_right: bool) -> bool {
     true
 }
 
+/// The limit of a subexpression, by the same lanes a written body
+/// takes, for the exponential lane below. Depth is capped so nested
+/// exponentials cannot recurse without bound.
+fn body_limit(
+    expr: &Expr,
+    point: LimitPoint,
+    side: LimitSide,
+    depth: u32,
+) -> Option<LimitValue> {
+    if depth > 3 {
+        return None;
+    }
+    if !expr.has_special() {
+        match RationalFunction::from_expr(expr) {
+            Ok(function) => {
+                return evaluate_limit(&function, point, side)
+                    .ok()
+                    .map(|(value, _)| value);
+            }
+            Err(CanonError::NotPolynomial) => {}
+            Err(_) => return None,
+        }
+    }
+    match point {
+        LimitPoint::Finite(at) => radical_limit(expr, at, side)
+            .map(|pair| pair.0)
+            .or_else(|| lhopital_limit(expr, at, side).map(|pair| pair.0))
+            .or_else(|| widened_finite_limit(expr, at, side).map(|pair| pair.0))
+            .or_else(|| exp_limit(expr, point, side, depth).map(|pair| pair.0)),
+        _ => widened_limit(expr, point, side)
+            .map(|pair| pair.0)
+            .or_else(|| exp_limit(expr, point, side, depth).map(|pair| pair.0)),
+    }
+}
+
+fn euler_power_value(exponent: Rational) -> Option<LimitValue> {
+    let expr = Expr::Exp(
+        Box::new(Expr::E),
+        Box::new(Expr::Number(exponent)),
+    );
+    ExactConst::from_expr(&expr).map(constant_limit_value)
+}
+
+fn rational_power_value(base: Rational, exponent: Rational) -> Option<LimitValue> {
+    let expr = Expr::Exp(
+        Box::new(Expr::Number(base)),
+        Box::new(Expr::Number(exponent)),
+    );
+    ExactConst::from_expr(&expr).map(constant_limit_value)
+}
+
+/// Whether the base is known positive near the approach: a positive
+/// limit, or a zero limit with the base itself defined on the
+/// approach side (as `x` is to the right of 0).
+fn base_positive_near(base: &Expr, point: LimitPoint, side: LimitSide) -> bool {
+    let LimitPoint::Finite(at) = point else {
+        return false;
+    };
+    match side {
+        LimitSide::Both => {
+            eval_side_safe(base, at, true) && eval_side_safe(base, at, false)
+        }
+        LimitSide::Left => eval_side_safe(base, at, false),
+        LimitSide::Right => eval_side_safe(base, at, true),
+    }
+}
+
+/// Limits of exponential bodies `b^e`: a constant positive base by
+/// the exponent's limit and the growth order; a base tending to 1
+/// by `(b - 1) * e`, since `ln(b) / (b - 1)` tends to 1; otherwise
+/// by the limit of `e * ln(b)`, which needs the base positive near
+/// the approach so the logarithm is defined there. A quotient of
+/// two exponentials with the same exponent combines into one base.
+/// Continuity of the outer exponential carries each case.
+fn exp_limit_value(
+    expr: &Expr,
+    point: LimitPoint,
+    side: LimitSide,
+    depth: u32,
+) -> Option<LimitValue> {
+    if depth > 3 {
+        return None;
+    }
+    if let Expr::Div(top, bottom) = expr {
+        if let (Expr::Exp(base1, exp1), Expr::Exp(base2, exp2)) =
+            (top.as_ref(), bottom.as_ref())
+        {
+            if exp1 == exp2 {
+                let combined = const_value(base1)
+                    .and_then(|value| value.as_rational())
+                    .filter(|value| value.numer() > 0)
+                    .zip(
+                        const_value(base2)
+                            .and_then(|value| value.as_rational())
+                            .filter(|value| value.numer() > 0),
+                    )
+                    .and_then(|(left, right)| left.over(right))?;
+                let rebuilt = Expr::Exp(Box::new(Expr::Number(combined)), exp1.clone());
+                return exp_limit_value(&rebuilt, point, side, depth + 1);
+            }
+        }
+        return None;
+    }
+    let (base, expo) = match expr {
+        Expr::Exp(base, expo) => (base.as_ref(), expo.as_ref()),
+        _ => return None,
+    };
+    if let Some(constant_base) = const_value(base).and_then(|value| value.as_rational()) {
+        if constant_base.numer() <= 0 {
+            return None;
+        }
+        let expo_limit = body_limit(expo, point, side, depth + 1)?;
+        if constant_base == Rational::ONE {
+            return Some(LimitValue::Finite(Rational::ONE));
+        }
+        let above_one = matches!(
+            compare(constant_base, Rational::ONE),
+            Ok(std::cmp::Ordering::Greater)
+        );
+        return match expo_limit {
+            LimitValue::Finite(exponent) => rational_power_value(constant_base, exponent),
+            LimitValue::Constant(value) => value
+                .as_rational()
+                .and_then(|exponent| rational_power_value(constant_base, exponent)),
+            LimitValue::PositiveInfinity => Some(if above_one {
+                LimitValue::PositiveInfinity
+            } else {
+                LimitValue::Finite(Rational::ZERO)
+            }),
+            LimitValue::NegativeInfinity => Some(if above_one {
+                LimitValue::Finite(Rational::ZERO)
+            } else {
+                LimitValue::PositiveInfinity
+            }),
+            _ => None,
+        };
+    }
+    let base_limit = body_limit(base, point, side, depth + 1)?;
+    if base_limit == LimitValue::Finite(Rational::ONE) {
+        let product = Expr::Mul(
+            Box::new(Expr::Sub(
+                Box::new(base.clone()),
+                Box::new(Expr::Number(Rational::ONE)),
+            )),
+            Box::new(expo.clone()),
+        );
+        return match body_limit(&product, point, side, depth + 1)? {
+            LimitValue::Finite(coefficient) => euler_power_value(coefficient),
+            LimitValue::PositiveInfinity => Some(LimitValue::PositiveInfinity),
+            LimitValue::NegativeInfinity => Some(LimitValue::Finite(Rational::ZERO)),
+            _ => None,
+        };
+    }
+    let base_positive = match &base_limit {
+        LimitValue::Finite(value) if value.numer() > 0 => true,
+        LimitValue::Constant(value) if value.sign() == Some(1) => true,
+        LimitValue::PositiveInfinity => true,
+        LimitValue::Finite(value) if value.is_zero() => base_positive_near(base, point, side),
+        _ => false,
+    };
+    if !base_positive {
+        return None;
+    }
+    let product = Expr::Mul(
+        Box::new(expo.clone()),
+        Box::new(Expr::Log {
+            base: Box::new(Expr::E),
+            arg: Box::new(base.clone()),
+        }),
+    );
+    let log_limit = body_limit(&product, point, side, depth + 1).or_else(|| {
+        // `e * ln(b)` as a quotient `e / (1 / ln(b))` for the
+        // L'Hôpital lane, in either factor order.
+        match &product {
+            Expr::Mul(left, right) => {
+                let quotient = Expr::Div(
+                    right.clone(),
+                    Box::new(Expr::Div(
+                        Box::new(Expr::Number(Rational::ONE)),
+                        left.clone(),
+                    )),
+                );
+                body_limit(&quotient, point, side, depth + 1).or_else(|| {
+                    let quotient = Expr::Div(
+                        left.clone(),
+                        Box::new(Expr::Div(
+                            Box::new(Expr::Number(Rational::ONE)),
+                            right.clone(),
+                        )),
+                    );
+                    body_limit(&quotient, point, side, depth + 1)
+                })
+            }
+            _ => None,
+        }
+    });
+    match log_limit? {
+        LimitValue::Finite(coefficient) => euler_power_value(coefficient),
+        LimitValue::PositiveInfinity => Some(LimitValue::PositiveInfinity),
+        LimitValue::NegativeInfinity => Some(LimitValue::Finite(Rational::ZERO)),
+        _ => None,
+    }
+}
+
+fn exp_limit(
+    expr: &Expr,
+    point: LimitPoint,
+    side: LimitSide,
+    depth: u32,
+) -> Option<(LimitValue, Continuity)> {
+    let value = exp_limit_value(expr, point, side, depth)?;
+    let continuity = match point {
+        LimitPoint::Finite(at) => Continuity::NotContinuousAt(at),
+        _ => Continuity::AtInfinity,
+    };
+    Some((value, continuity))
+}
+
+/// The limit at an infinite end of `sqrt(P) - R` (or its negation)
+/// for a quadratic `P` and a rational `R`, by growth order, with
+/// the finite conjugate case `P - R^2` over `sqrt(P) + R` when the
+/// leading growths cancel exactly. Every sign comparison is between
+/// rationals (`lc` against `r^2`), never a float.
+fn radical_inf_limit(expr: &Expr, positive: bool) -> Option<LimitValue> {
+    let (root_poly, rat_expr, negate) = match expr {
+        Expr::Sub(left, right) => match (left.as_ref(), right.as_ref()) {
+            (Expr::Sqrt(poly), rat) => (poly.as_ref(), rat, false),
+            (rat, Expr::Sqrt(poly)) => (poly.as_ref(), rat, true),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let poly = Polynomial::from_expr(root_poly).ok()?;
+    if poly.degree() != Some(2) {
+        return None;
+    }
+    let lead = poly.coeff(2);
+    if lead.numer() <= 0 {
+        return None;
+    }
+    let rat = RationalFunction::from_expr(rat_expr).ok()?;
+    let flip = |value: LimitValue| -> Option<LimitValue> {
+        match (value, negate) {
+            (LimitValue::PositiveInfinity, true) => Some(LimitValue::NegativeInfinity),
+            (LimitValue::NegativeInfinity, true) => Some(LimitValue::PositiveInfinity),
+            (LimitValue::Finite(value), true) => value.negated().map(LimitValue::Finite),
+            (other, _) => Some(other),
+        }
+    };
+    if rat.numerator.is_zero() {
+        return flip(LimitValue::PositiveInfinity);
+    }
+    let growth = i64::try_from(rat.numerator.degree().unwrap_or(0)).ok()?
+        - i64::try_from(rat.denominator.degree().unwrap_or(0)).ok()?;
+    if growth > 1 {
+        // `R` outgrows the root: the sign is `-R` at the end.
+        let lead_sign = rat
+            .numerator
+            .leading()
+            .over(rat.denominator.leading())?
+            .numer();
+        let at_end_positive = if positive {
+            lead_sign > 0
+        } else {
+            (lead_sign > 0) == (growth % 2 == 0)
+        };
+        return flip(if at_end_positive {
+            LimitValue::NegativeInfinity
+        } else {
+            LimitValue::PositiveInfinity
+        });
+    }
+    if growth < 1 {
+        return flip(LimitValue::PositiveInfinity);
+    }
+    let slope = rat
+        .numerator
+        .leading()
+        .over(rat.denominator.leading())?;
+    let squared = slope.times(slope)?;
+    let order = compare(lead, squared).ok()?;
+    use std::cmp::Ordering;
+    let conjugate_value = |divisor_coeff: Rational| -> Option<LimitValue> {
+        // `(P - R^2) / (sqrt(P) + R)`: the denominator grows like
+        // `divisor_coeff * x` at this end.
+        let poly_rat = RationalFunction::from_expr(root_poly).ok()?;
+        let difference = poly_rat.add(&rat.mul(&rat).ok()?, true).ok()?;
+        if difference.numerator.is_zero() {
+            return Some(LimitValue::Finite(Rational::ZERO));
+        }
+        let top = i64::try_from(difference.numerator.degree().unwrap_or(0)).ok()?
+            - i64::try_from(difference.denominator.degree().unwrap_or(0)).ok()?;
+        if top < 1 {
+            return Some(LimitValue::Finite(Rational::ZERO));
+        }
+        if top > 1 {
+            return None;
+        }
+        let lead_coeff = difference
+            .numerator
+            .leading()
+            .over(difference.denominator.leading())?
+            .over(divisor_coeff)?;
+        Some(LimitValue::Finite(lead_coeff))
+    };
+    let value = if positive {
+        match order {
+            Ordering::Greater => LimitValue::PositiveInfinity,
+            Ordering::Less => LimitValue::NegativeInfinity,
+            Ordering::Equal => {
+                if slope.numer() < 0 {
+                    LimitValue::PositiveInfinity
+                } else {
+                    conjugate_value(slope.times(Rational::from_int(2))?)?
+                }
+            }
+        }
+    } else {
+        match order {
+            Ordering::Greater => LimitValue::PositiveInfinity,
+            Ordering::Less => LimitValue::NegativeInfinity,
+            Ordering::Equal => {
+                if slope.numer() > 0 {
+                    LimitValue::PositiveInfinity
+                } else {
+                    conjugate_value(slope.times(Rational::from_int(2))?)?
+                }
+            }
+        }
+    };
+    flip(value)
+}
+
 /// The widened finite-point lanes: exact evaluation at the point when
 /// the body is continuous there, then factor combination. Absolute
 /// values are read on their own side inside the combination.
@@ -3659,11 +4094,11 @@ fn widened_limit(
 ) -> Option<(LimitValue, Continuity)> {
     match point {
         LimitPoint::Finite(at) => widened_finite_limit(expr, at, side),
-        LimitPoint::PositiveInfinity => {
-            infinity_limit_value(expr, true).map(|value| (value, Continuity::AtInfinity))
-        }
-        LimitPoint::NegativeInfinity => {
-            infinity_limit_value(expr, false).map(|value| (value, Continuity::AtInfinity))
-        }
+        LimitPoint::PositiveInfinity => infinity_limit_value(expr, true)
+            .or_else(|| radical_inf_limit(expr, true))
+            .map(|value| (value, Continuity::AtInfinity)),
+        LimitPoint::NegativeInfinity => infinity_limit_value(expr, false)
+            .or_else(|| radical_inf_limit(expr, false))
+            .map(|value| (value, Continuity::AtInfinity)),
     }
 }
