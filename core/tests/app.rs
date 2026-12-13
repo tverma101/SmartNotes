@@ -3637,6 +3637,16 @@ fn full_screen_leaves_the_page_and_one_pill() {
     d.wait(0.5);
     d.app.back();
     assert!(!d.app.full && matches!(d.app.screen, Screen::Note(_)));
+    // Where the system still takes taps, the pill stays above.
+    let h = d.app.h;
+    d.app.set_shut(56.0);
+    d.press(Hit::Full);
+    d.wait(0.5);
+    assert!(d.app.place(Hit::Tools).unwrap()[1] + 26.0 <= h - 56.0);
+    d.press(Hit::Tools);
+    d.wait(0.5);
+    assert!(d.app.place(Hit::Tool(Tool::Eraser)).unwrap()[1] + 20.0 <= h - 56.0);
+    d.app.tap(Hit::Full);
     // Leaving the note never leaves the library without its bars.
     d.app.tap(Hit::Full);
     d.app.tap(Hit::Home);

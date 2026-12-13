@@ -989,6 +989,8 @@ pub struct App {
     pub full: bool,
     /// The whole tray is up in full screen, until the next stroke.
     pub(crate) tools_out: bool,
+    /// The strip at the bottom of a full window the system still takes taps in.
+    pub(crate) shut: f32,
     pub panel: bool,
     pub can: Can,
     /// Which page of the settings, and how far down it.
@@ -1464,6 +1466,7 @@ impl App {
             reading: false,
             full: false,
             tools_out: false,
+            shut: 0.0,
             panel: false,
             can: Can::default(),
             topic: Topic::Ai,
@@ -1653,6 +1656,12 @@ impl App {
         let zoom = self.fit() * closer;
         self.camera = Camera { x: (self.w - PAGE_W * zoom) / 2.0, y: self.head() + MARGIN - y * zoom, zoom };
         self.clamp();
+    }
+
+    /// How much of the bottom of the window takes no taps in full screen.
+    pub fn set_shut(&mut self, strip: f32) {
+        self.shut = strip.max(0.0);
+        self.dirty = true;
     }
 
     /// Gives the page the whole window, or brings the bars back.

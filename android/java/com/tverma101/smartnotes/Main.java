@@ -89,8 +89,11 @@ public final class Main extends Activity {
         // The clock stays in view; the page runs under the gesture bar.
         frame.setOnApplyWindowInsetsListener((v, in) -> {
             Insets top = in.getInsets(WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout());
-            // Some tablets still report a hidden task bar's room here.
-            Insets low = full ? Insets.NONE : in.getInsets(WindowInsets.Type.tappableElement());
+            // A hidden bar can still take the taps where it was. The page
+            // goes under it; the app keeps its own buttons above.
+            Insets low = in.getInsets(WindowInsets.Type.tappableElement());
+            Pad.shut(low.bottom / getResources().getDisplayMetrics().density);
+            if (full) low = Insets.NONE;
             v.setPadding(Math.max(top.left, low.left), top.top, Math.max(top.right, low.right), Math.max(top.bottom, low.bottom));
             return in;
         });

@@ -78,10 +78,17 @@ impl App {
     pub(crate) fn foot(&self) -> f32 {
         match () {
             _ if self.reading => 0.0,
-            _ if self.alone() => LOW + PILL,
-            _ if self.stacked() => LOW + TALL + GAP + STRIP,
-            _ => LOW + TALL,
+            _ if self.alone() => self.low() + PILL,
+            _ if self.stacked() => self.low() + TALL + GAP + STRIP,
+            _ => self.low() + TALL,
         }
+    }
+
+    /// How far up from the bottom the controls start. Some systems hide
+    /// their bar in full screen but still take the taps where it was; the
+    /// page may run under that, a button may not.
+    fn low(&self) -> f32 {
+        LOW + if self.full { self.shut } else { 0.0 }
     }
 
     /// Full screen, with the tray put away.
@@ -106,7 +113,7 @@ impl App {
         cells.push((Some(SHRINK), Hit::Full, true));
         let (side, below) = self.question_panel_takes();
         let w = cells.len() as f32 * CELL + 8.0;
-        let b = rect(self.w - side - LOW - w, self.h - below - (LOW + PILL) * chrome, w, PILL);
+        let b = rect(self.w - side - LOW - w, self.h - below - (self.low() + PILL) * chrome, w, PILL);
         self.scene.ui.raised(b, PILL / 2.0, CARD);
         let on = chrome > 0.5;
         if on {
@@ -154,7 +161,8 @@ impl App {
     fn tray(&self) -> Rect {
         let t = self.now;
         let w = if self.stacked() { 2.0 * PAD + self.backs() + RULE + 7.0 * self.cell() } else { ONE_ROW };
-        let rest = self.h - LOW - TALL + (TALL + LOW - PEEK) * self.dock.tuck.now(t);
+        let low = self.low();
+        let rest = self.h - low - TALL + (TALL + low - PEEK) * self.dock.tuck.now(t);
         let away = self.h + self.foot();
         let y = away + (rest - away) * self.chrome.now(t);
         let top = self.head() + GAP + if self.stacked() { STRIP + GAP } else { 0.0 };

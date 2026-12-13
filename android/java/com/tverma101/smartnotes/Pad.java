@@ -46,6 +46,8 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     /** A PDF came from another app; Rust will ask for it as a PDF. */
     static native void worksheet();
     static native void night(boolean on);
+    /** The strip at the bottom, in dp, where the system takes the taps. */
+    static native void shut(float strip);
     static native void key(int c);
     static native void done(int what, long id, int count);
     /** A worksheet import's rendered pages and its source's total page count. */

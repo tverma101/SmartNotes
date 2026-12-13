@@ -76,6 +76,8 @@ enum Msg {
     },
     /// The tablet went into dark mode, or out of it.
     Night(bool),
+    /// The bottom strip, in dp, the system takes taps in.
+    Shut(f32),
     /// Back in view.
     Show,
     /// Another app sent a PDF.
@@ -401,6 +403,7 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
     let mut out: Option<(Screen, Window)> = None;
     let mut due: Option<f64> = None;
     let mut night = false;
+    let mut shut = 0.0;
     let mut waiting = false;
     #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
     let mut frames_drawn: u64 = 0;
@@ -474,6 +477,7 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                                 key_from_environment: false,
                             });
                             a.set_night(night);
+                            a.set_shut(shut);
                             if std::mem::take(&mut waiting) {
                                 a.worksheet_in();
                             }
@@ -553,6 +557,12 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     night = on;
                     if let Some(a) = &mut app {
                         a.set_night(on);
+                    }
+                }
+                Msg::Shut(strip) => {
+                    shut = strip;
+                    if let Some(a) = &mut app {
+                        a.set_shut(strip);
                     }
                 }
                 Msg::Worksheet => match &mut app {
@@ -937,6 +947,15 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_night(
     on: u8,
 ) {
     send(Msg::Night(on != 0));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_shut(
+    _: *mut c_void,
+    _: *mut c_void,
+    strip: f32,
+) {
+    send(Msg::Shut(strip));
 }
 
 #[no_mangle]
