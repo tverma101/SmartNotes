@@ -2664,7 +2664,12 @@ mod tests {
             "lim_{x->0} sin(x)/x = 1",
             "d/dx (sin(x)) = cos(x)",
         ] {
-            lay(s);
+            // Merely not refusing is not enough: the layout must be
+            // real, and every glyph must know its source character,
+            // or ink matching could never be sure of it.
+            let l = lay(s);
+            assert!(!l.glyphs.is_empty() && l.width > 0.0 && l.ascent > 0.0, "{s}");
+            assert!(l.glyphs.iter().all(|g| g.src.is_some()), "{s}: unsourced glyph");
         }
     }
 

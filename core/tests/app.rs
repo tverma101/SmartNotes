@@ -1996,7 +1996,7 @@ fn typed_quadratic_roots_and_bounds_are_checked_exactly() {
     // The hint names the exact false value in a form the writer can
     // type back.
     d.app.tap(Hit::Word(0, 2));
-    let hint = d.app.shown_hint().unwrap_or_default().to_string();
+    let hint = d.app.shown_hint().expect("the hint is showing").to_string();
     assert!(
         hint.contains("x = 707/500 does not solve the line above"),
         "{hint}"
@@ -2021,7 +2021,7 @@ fn a_typed_constant_radical_claim_names_both_exact_values() {
         "the rounded claim must be red: {state:?}"
     );
     d.app.tap(Hit::Word(0, 1));
-    let hint = d.app.shown_hint().unwrap_or_default().to_string();
+    let hint = d.app.shown_hint().expect("the hint is showing").to_string();
     assert!(hint.contains("sqrt(2) is not 707/500"), "{hint}");
     d.app.tap(Hit::Ignore);
     d.wait(2.0);
@@ -2829,6 +2829,63 @@ fn a_broken_file_never_loses_the_others() {
     assert_eq!(app.notes.len(), 6);
     // The bad file is set aside, not thrown away.
     assert!(dir.join("note-3.unreadable").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_truncated_or_empty_note_file_is_set_aside_not_overwritten() {
+    // A save cut short, or a file emptied on disk: the bytes are set
+    // aside exactly as they were, and the other notes still open.
+    let dir = folder("truncated-note");
+    App::load(1200.0, 750.0, 2.0, &dir);
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "bin"))
+        .collect();
+    files.sort();
+    assert!(files.len() >= 3, "the samples saved their note files: {}", files.len());
+    let id_of = |p: &Path| p.file_stem().unwrap().to_string_lossy().strip_prefix("note-").unwrap().parse::<u64>().unwrap();
+    let (cut_path, empty_path) = (files[0].clone(), files[1].clone());
+    let kept_id = id_of(&files[2]);
+    let whole = std::fs::read(&cut_path).unwrap();
+    let truncated = whole[..whole.len() / 2].to_vec();
+    std::fs::write(&cut_path, &truncated).unwrap();
+    std::fs::write(&empty_path, b"").unwrap();
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert_eq!(std::fs::read(cut_path.with_extension("unreadable")).unwrap(), truncated, "the truncated bytes survive whole");
+    assert!(!cut_path.exists(), "and are out of the way, not read again next time");
+    assert_eq!(std::fs::read(empty_path.with_extension("unreadable")).unwrap(), b"", "the empty file is kept too");
+    assert!(!empty_path.exists());
+    assert!(app.notes.iter().any(|n| n.id == kept_id), "the other notes still open");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_failed_save_keeps_the_old_file_and_says_so() {
+    // The save writes a fresh file then renames it over the old one.
+    // Block the fresh file and the save must fail without touching
+    // the old one, stay unsaved, say so, and land on the retry.
+    let dir = folder("failed-save");
+    let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    let i = 0;
+    let id = app.notes[i].id;
+    let path = dir.join(format!("note-{id}.bin"));
+    let before = std::fs::read(&path).unwrap();
+    app.notes[i].name = "Changed offline".into();
+    app.notes[i].unsaved = true;
+    let blocked = path.with_extension("new");
+    std::fs::create_dir_all(&blocked).unwrap();
+    app.save();
+    assert_eq!(app.shown_toast(), Some("Couldn't save. Is the tablet full?"));
+    assert!(app.notes[i].unsaved, "still unsaved, so the next save retries it");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "the file on disk is untouched");
+    std::fs::remove_dir_all(&blocked).unwrap();
+    app.save();
+    assert!(!app.notes[i].unsaved, "the retry saves");
+    let again = App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(again.notes.iter().any(|n| n.id == id && n.name == "Changed offline"), "the retried save landed");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -4424,16 +4481,19 @@ fn a_grip_never_touches_another_box() {
     let dir = folder("grip-clear");
     let app = App::load(1200.0, 750.0, 2.0, &dir);
     let mut grips = 0;
+    let mut checked = 0;
     for n in &app.notes {
         for q in n.alive() {
             if let Some(grip) = smartnotes::room::grow_handle(n, q) {
                 grips += 1;
                 for o in n.alive().filter(|&o| o != q) {
+                    checked += 1;
                     assert!(!n.questions[o].frame.overlaps(&grip), "grip of {q} over box {o}");
                 }
             }
         }
     }
+    assert!(grips > 0 && checked > 0, "the sample notes show grips over other boxes: {grips} grips, {checked} pairs");
     std::fs::remove_dir_all(&dir).unwrap();
     // A generously spaced sheet still shows its grips.
     let dir = folder("grip-clear-sheet");
@@ -9122,15 +9182,20 @@ fn a_typeset_page_idles_without_waking() {
 /// must not panic: the toggle is simply skipped.
 #[test]
 fn undo_of_a_missing_question_is_a_noop() {
-    use smartnotes::model::Undo;
+    use smartnotes::model::{Question, Undo};
     use smartnotes::theme::INK;
     let mut n = smartnotes::model::Note::blank(7, "undo test", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(0.0, 0.0, 100.0, 100.0), alive: true, script: None, completed: false, formatted: true, premise: None, division: None });
     n.done.push(Undo::Formatted(3));
     n.done.push(Undo::Completed(3));
     assert!(n.undo(), "the formatted undo is consumed");
     assert!(n.undo(), "the completed undo is consumed");
+    assert!(n.questions[0].formatted && !n.questions[0].completed, "undoing the missing entries touched no question");
+    assert!(!n.undo(), "the done stack is drained");
     assert!(n.redo(), "redo of a missing question is consumed too");
     assert!(n.redo());
+    assert!(!n.redo(), "the undone stack is drained");
+    assert!(n.questions[0].formatted && !n.questions[0].completed, "the missing entries touched no question");
 }
 
 // ---- online explanations of a proven-wrong step ----
@@ -13585,7 +13650,7 @@ fn a_fraction_answer_typesets_as_a_stacked_fraction() {
     let mut d = checked_step_desk(vec![strong_read("2x=1"), strong_read("2x=1"), strong_read("x=1/3"), strong_read("x=1/2")]);
     pull_step(&mut d, 2);
     d.wait(0.6);
-    let shown = d.app.live_tip_correction().unwrap_or_default().replace(' ', "");
+    let shown = d.app.live_tip_correction().expect("the correction is showing").replace(' ', "");
     assert_eq!(shown, "x=1/2");
 }
 

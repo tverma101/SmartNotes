@@ -69,7 +69,7 @@ fn each_step_says_what_was_done() {
     let steps = rest(&["3(t - 2) + 4 = 13"]);
     let words: Vec<&str> = steps.iter().map(|s| s.why.as_str()).collect();
     assert_eq!(words, ["Multiply out the brackets.", "Collect like terms.", "Add 2 to both sides.", "Divide both sides by 3."]);
-    let of = |a, b| why(a, b).unwrap_or_default();
+    let of = |a, b| why(a, b).unwrap_or_else(|| panic!("{a} -> {b} has no one name"));
     assert_eq!(of("2x + 6 = 14", "2x = 8"), "Subtract 6 from both sides.");
     assert_eq!(of("2t = 8", "t = 4"), "Divide both sides by 2.");
     assert_eq!(of("5t = 2t + 9", "3t = 9"), "Subtract 2t from both sides.");

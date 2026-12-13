@@ -717,7 +717,9 @@ impl App {
             let lines = text.split('\n').count() as u32;
             // Lines that went take their ticks with them.
             *ticks &= u64::MAX.checked_shr(64u32.saturating_sub(lines)).unwrap_or(0);
-            item.bounds.h = words::runs(&self.scene.text, text, *size, look, *ticks, item.bounds.w, false).len() as f32 * *size * LEAD;
+            // Only the line count sizes the box here. A full layout
+            // would also check every line, per keystroke, for nothing.
+            item.bounds.h = words::wrapped_lines(&self.scene.text, text, *size, look, item.bounds.w) as f32 * *size * LEAD;
         }
         self.touch(i);
     }
