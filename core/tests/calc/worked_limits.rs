@@ -402,12 +402,12 @@ const INT_CASES: &[Case] = &[
     ]),
     (&["int_0^1 (x-x^2) dx"], &[
         ("= [x^2/2 - x^3/3]_0^1", "Find the antiderivative."),
-        ("= 1/2 - 1/3 - (0 - 0)", "Put in the limits."),
+        ("= 1/6 - 0", "Put in the limits."),
         ("= 1/6", "Subtract."),
     ]),
     (&["int_0^1 (3x^2+2x+1) dx"], &[
         ("= [x^3 + x^2 + x]_0^1", "Find the antiderivative."),
-        ("= 1 + 1 + 1 - (0 + 0 + 0)", "Put in the limits."),
+        ("= 3 - 0", "Put in the limits."),
         ("= 3", "Subtract."),
     ]),
     (&["int_0^2 x^2 dx", "= [x^3/3]_0^2"], &[
@@ -460,7 +460,7 @@ const INT_CASES: &[Case] = &[
     (&["int_1^2 (x^2-1)/x^2 dx"], &[
         ("= int_1^2 (1 - 1/x^2) dx", "Divide each term by x^2."),
         ("= [x + 1/x]_1^2", "Find the antiderivative."),
-        ("= 2 + 1/2 - (1 + 1)", "Put in the limits."),
+        ("= 5/2 - 2", "Put in the limits."),
         ("= 1/2", "Subtract."),
     ]),
     (&["int_0^(pi/2) cos(x) dx"], &[

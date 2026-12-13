@@ -13,8 +13,10 @@ use super::{plainly_right, Step};
 use crate::check::check;
 use crate::insight::{norm, rat_text};
 use crate::math::{
-    antiderivative_candidate, const_value, flatten_mul, integral_claim, parse, parse_var,
-    rebuild_mul, subst_x, substitute_var, Expr, Polynomial, Rational, RationalFunction,
+    antiderivative_candidate, const_value, definite_antiderivative, definite_expr, flatten_mul,
+    improper_claim, integral_claim, parse, parse_var, rebuild_mul, subst_x, substitute_var, Expr,
+    ImproperCheck, ImproperEvidence, ImproperVerdict, IntegralEvidence, Polynomial, Rational,
+    RationalFunction,
 };
 
 /// One substitution definition written on the page: `u = g(x)`, with its
@@ -391,7 +393,7 @@ fn reconstruct(page: &[&str]) -> Option<Walk> {
         }
         // A line that opens with an integral question.
         let segs = split_top_eq(line);
-        if let Some(question) = parse_int(segs[0]) {
+        if let Some(question) = parse_int(segs[0]).or_else(|| parse_words_question(segs[0])) {
             let advanced = walk.as_ref().is_some_and(|(_, _, _, current, _)| {
                 !matches!(current, Current::Integral(_))
             });
@@ -431,6 +433,114 @@ fn reconstruct(page: &[&str]) -> Option<Walk> {
         current,
         defs: all_defs,
         question_is_last: question_line_index == Some(page.len() - 1),
+    })
+}
+
+/// What a words question asks, as the checker words it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordsKind {
+    Average,
+    AreaUnder,
+    AreaBetween,
+}
+
+/// A words question taken apart: the integrand as an integral body,
+/// and for a between-areas the two curves as written.
+struct WordsQ {
+    kind: WordsKind,
+    body: String,
+    first: String,
+    second: String,
+    lo: String,
+    hi: String,
+}
+
+/// `average value of f on [a, b]`, `area under f from a to b`, or
+/// `area between f and g from a to b`, with readable bounds.
+fn parse_words(line: &str) -> Option<WordsQ> {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix("average value of ") {
+        let (body, lo, hi) = if let Some((body, ends)) = rest.split_once(" on [") {
+            let (lo, hi) = ends.strip_suffix(']')?.split_once(',')?;
+            (body, lo, hi)
+        } else {
+            let (body, ends) = rest.split_once(" from ")?;
+            let (lo, hi) = ends.split_once(" to ")?;
+            (body, lo, hi)
+        };
+        let (body, lo, hi) = (body.trim(), lo.trim(), hi.trim());
+        if body.is_empty() || !bound_ok(lo) || !bound_ok(hi) {
+            return None;
+        }
+        return Some(WordsQ {
+            kind: WordsKind::Average,
+            body: body.to_string(),
+            first: String::new(),
+            second: String::new(),
+            lo: lo.to_string(),
+            hi: hi.to_string(),
+        });
+    }
+    if let Some(rest) = line.strip_prefix("area under ") {
+        let (body, ends) = rest.split_once(" from ")?;
+        let (lo, hi) = ends.split_once(" to ")?;
+        let body = body.trim();
+        if body.is_empty() || !bound_ok(lo.trim()) || !bound_ok(hi.trim()) {
+            return None;
+        }
+        return Some(WordsQ {
+            kind: WordsKind::AreaUnder,
+            body: body.to_string(),
+            first: String::new(),
+            second: String::new(),
+            lo: lo.trim().to_string(),
+            hi: hi.trim().to_string(),
+        });
+    }
+    let rest = line.strip_prefix("area between ")?;
+    let (body, ends) = rest.split_once(" from ")?;
+    let (lo, hi) = ends.split_once(" to ")?;
+    let (first, second) = body.split_once(" and ")?;
+    let (first, second) = (first.trim(), second.trim());
+    if first.is_empty() || second.is_empty() || !bound_ok(lo.trim()) || !bound_ok(hi.trim()) {
+        return None;
+    }
+    Some(WordsQ {
+        kind: WordsKind::AreaBetween,
+        body: format!("({first}) - ({second})"),
+        first: first.to_string(),
+        second: second.to_string(),
+        lo: lo.trim().to_string(),
+        hi: hi.trim().to_string(),
+    })
+}
+
+/// The letter a words body and its bounds are written in: `x` first.
+fn words_dummy(body: &str, lo: &str, hi: &str) -> Option<char> {
+    [
+        'x', 't', 'u', 'v', 'w', 'y', 'z', 's', 'a', 'b', 'c', 'd', 'f', 'g', 'h', 'k', 'l', 'm',
+        'n', 'p', 'q', 'r',
+    ]
+    .into_iter()
+    .find(|cand| {
+        parse_var(body, *cand).is_ok()
+            && bound_expr(lo, *cand).is_some()
+            && bound_expr(hi, *cand).is_some()
+    })
+}
+
+/// A words question as the integral question it stands for, with the
+/// average's `1/(hi-lo)` carried as the factor in front.
+fn parse_words_question(line: &str) -> Option<ParsedInt> {
+    let words = parse_words(line)?;
+    let dummy = words_dummy(&words.body, &words.lo, &words.hi)?;
+    let prefix = (words.kind == WordsKind::Average)
+        .then(|| format!("1/(({})-({}))", words.hi, words.lo));
+    Some(ParsedInt {
+        prefix,
+        bounds: Some((words.lo, words.hi)),
+        integrand_text: words.body,
+        dummy,
     })
 }
 
@@ -1035,6 +1145,33 @@ fn rat_sqrt(value: Rational) -> Option<Rational> {
     Rational::new(isqrt(value.numer())?, isqrt(value.denom())?)
 }
 
+/// The two roots of a quadratic with distinct rational roots.
+fn quadratic_roots(poly: &Polynomial) -> Option<(Rational, Rational)> {
+    if poly.degree() != Some(2) {
+        return None;
+    }
+    let a = poly.coeff(2);
+    let b = poly.coeff(1);
+    let c = poly.coeff(0);
+    let disc = b.times(b)?.minus(a.times(Rational::from_int(4))?.times(c)?)?;
+    let root = rat_sqrt(disc)?;
+    if root.is_zero() {
+        return None;
+    }
+    let two_a = a.times(Rational::from_int(2))?;
+    let neg_b = b.negated()?;
+    Some((neg_b.plus(root)?.over(two_a)?, neg_b.minus(root)?.over(two_a)?))
+}
+
+/// A polynomial at a rational point, by Horner.
+fn poly_eval_at(poly: &Polynomial, at: Rational) -> Option<Rational> {
+    let mut acc = Rational::ZERO;
+    for power in (0..=poly.degree().unwrap_or(0)).rev() {
+        acc = acc.times(at)?.plus(poly.coeff(power))?;
+    }
+    Some(acc)
+}
+
 /// Antiderivatives for four taught shapes the general patterns miss,
 /// each named by its substitution: `ln(x)/x`, `sin(x)cos(x)`,
 /// `1/(x^2 + a^2)`, and a linear numerator over a quadratic root.
@@ -1069,6 +1206,40 @@ fn synthetic_candidate(expr: &Expr) -> Option<Cand> {
                     f,
                     kind: CandKind::Chain { g_text: "sin(x)".to_string(), coeff: Rational::ONE, factor: g.clone(), g },
                 });
+            }
+        }
+    }
+    // `1/(x ln(x))`: substitute `u = ln(x)`.
+    if rest.len() == 1 {
+        if let Expr::Exp(base, power) = &rest[0] {
+            if **power == num(Rational::from_int(-1)) {
+                let mut base_factors: Vec<&Expr> = Vec::new();
+                flatten_mul(base, &mut base_factors);
+                let is_ln = |f: &&Expr| {
+                    matches!(*f, Expr::Log { base, arg } if **base == Expr::E && **arg == Expr::X)
+                };
+                if base_factors.len() == 2
+                    && base_factors.iter().any(|f| **f == Expr::X)
+                    && base_factors.iter().any(is_ln)
+                {
+                    let g = ln_x();
+                    let f = with_number(
+                        coeff,
+                        Expr::Log {
+                            base: Box::new(Expr::E),
+                            arg: Box::new(Expr::Abs(Box::new(g.clone()))),
+                        },
+                    );
+                    return Some(Cand {
+                        f,
+                        kind: CandKind::Chain {
+                            g_text: "ln(x)".to_string(),
+                            coeff: Rational::ONE,
+                            factor: rest[0].clone(),
+                            g,
+                        },
+                    });
+                }
             }
         }
     }
@@ -1304,7 +1475,7 @@ fn final_why(integrand: &Expr, cand: &Cand, dummy: char) -> String {
                 } else {
                     "Integrate term by term.".to_string()
                 }
-            } else if has_log(&cand.f, 0) && !has_named_fn(&cand.f, 0) {
+            } else if has_log(&cand.f, 0) && !has_named_fn(&cand.f, 0) && !has_log(integrand, 0) {
                 "The antiderivative of 1/x is ln(|x|).".to_string()
             } else if has_named_fn(&cand.f, 0) {
                 "Standard antiderivative.".to_string()
@@ -1334,28 +1505,195 @@ fn bound_expr(text: &str, dummy: char) -> Option<Expr> {
     parse_var(text, dummy).ok()
 }
 
+/// `-0` alone reads `0`, never the start of `-0.5` or `-05`, and
+/// never the `-` of a spaced subtraction: `3 - 0` keeps its minus.
+fn strip_lone_neg_zero(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '-'
+            && index + 1 < chars.len()
+            && chars[index + 1] == '0'
+            && (index == 0 || matches!(chars[index - 1], '(' | '+' | '*' | '/' | '^' | ' '))
+            && chars.get(index + 2).is_none_or(|c| !c.is_ascii_digit() && *c != '.')
+        {
+            out.push('0');
+            index += 2;
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+/// Whether a term carries its sign on its head: `-cos(x)^3/3`,
+/// `-(x + 1)/2`, `-2x`. Sums assembled term by term can put a
+/// negative term under a subtraction; folding the sign into the
+/// join keeps the written line clean.
+fn term_is_negative(expr: &Expr) -> bool {
+    match expr {
+        Expr::Neg(_) => true,
+        Expr::Number(value) => value.numer() < 0,
+        Expr::Mul(a, _) => a.constant().is_some_and(|c| c.numer() < 0) || term_is_negative(a),
+        Expr::Div(a, _) => term_is_negative(a),
+        _ => false,
+    }
+}
+
+/// The term with its head sign removed.
+fn unsigned_term(expr: Expr) -> Expr {
+    match expr {
+        Expr::Neg(inner) => *inner,
+        Expr::Number(value) => match value.negated() {
+            Some(n) if value.numer() < 0 => num(n),
+            _ => num(value),
+        },
+        Expr::Mul(a, b) => {
+            if term_is_negative(&a) {
+                Expr::Mul(Box::new(unsigned_term(*a)), b)
+            } else if term_is_negative(&b) {
+                Expr::Mul(a, Box::new(unsigned_term(*b)))
+            } else {
+                Expr::Mul(a, b)
+            }
+        }
+        Expr::Div(a, b) => {
+            if term_is_negative(&a) {
+                Expr::Div(Box::new(unsigned_term(*a)), b)
+            } else {
+                Expr::Div(a, b)
+            }
+        }
+        other => other,
+    }
+}
+
+/// A sum with every signed term joined on its own sign:
+/// `-cos(x) - -cos(x)^3/3` reads `-cos(x) + cos(x)^3/3`.
+fn normalize_sum(expr: &Expr) -> Expr {
+    let mut terms: Vec<(bool, Expr)> = Vec::new();
+    sum_terms(expr, false, &mut terms, 0);
+    if terms.len() < 2 {
+        return expr.clone();
+    }
+    let mut acc: Option<Expr> = None;
+    for (negated, term) in terms {
+        let was_negative = term_is_negative(&term);
+        let bare = if was_negative { unsigned_term(term) } else { term };
+        let subtract = negated ^ was_negative;
+        acc = Some(match acc {
+            None => {
+                if subtract {
+                    mk_neg(bare)
+                } else {
+                    bare
+                }
+            }
+            Some(a) => {
+                if subtract {
+                    mk_sub(a, bare)
+                } else {
+                    mk_add(a, bare)
+                }
+            }
+        });
+    }
+    acc.unwrap_or_else(|| expr.clone())
+}
+
+/// The antiderivative of an opened odd-wave sum, term by term
+/// through the definite lane: each `wave * twin^(2k)` piece is a
+/// substitution the definite search knows, even when the whole
+/// sum defeats the termwise candidate mirror.
+fn odd_wave_f(search: &Expr) -> Option<Expr> {
+    let mut terms: Vec<(bool, Expr)> = Vec::new();
+    sum_terms(search, false, &mut terms, 0);
+    let mut acc: Option<Expr> = None;
+    for (negated, term) in &terms {
+        let f = definite_antiderivative(term).or_else(|| antiderivative_candidate(term))?;
+        let piece = if *negated { mk_neg(f) } else { f };
+        acc = Some(match acc {
+            None => piece,
+            Some(a) => mk_add(a, piece),
+        });
+    }
+    acc
+}
+
+/// An odd power of sine or cosine opened through the twin identity:
+/// the separated sum and the factored rewrite, with the wave and
+/// its twin for the why line.
+fn odd_wave_plan(integrand: &Expr) -> Option<(Expr, Expr, Expr, Expr)> {
+    let (coeff, rest) = split_coeff(integrand);
+    if rest.len() != 1 {
+        return None;
+    }
+    let Expr::Pow(base, n) = &rest[0] else {
+        return None;
+    };
+    if !(3..=7).contains(n) || n % 2 == 0 {
+        return None;
+    }
+    let (wave, twin) = match base.as_ref() {
+        Expr::Sin(a) if **a == Expr::X => {
+            (Expr::Sin(Box::new(Expr::X)), Expr::Cos(Box::new(Expr::X)))
+        }
+        Expr::Cos(a) if **a == Expr::X => {
+            (Expr::Cos(Box::new(Expr::X)), Expr::Sin(Box::new(Expr::X)))
+        }
+        _ => return None,
+    };
+    let half = (n - 1) / 2;
+    let body = mk_mul(
+        wave.clone(),
+        mk_pow(
+            mk_sub(num(Rational::ONE), mk_pow(twin.clone(), 2)),
+            half,
+        ),
+    );
+    let rewritten = with_number(coeff, body);
+    let mut search: Option<Expr> = None;
+    let mut binom = Rational::ONE;
+    for k in 0..=half {
+        let scaled = coeff.times(binom).unwrap_or(coeff);
+        let signed = if k % 2 == 0 {
+            scaled
+        } else {
+            scaled.negated().unwrap_or(scaled)
+        };
+        let term = if k == 0 {
+            wave.clone()
+        } else {
+            mk_mul(wave.clone(), mk_pow(twin.clone(), 2 * k))
+        };
+        let piece = with_number(signed, term);
+        search = Some(match search {
+            None => piece,
+            Some(acc) => mk_add(acc, piece),
+        });
+        binom = Rational::new((half - k) as i128, (k + 1) as i128)
+            .and_then(|ratio| binom.times(ratio))
+            .unwrap_or(binom);
+    }
+    Some((search?, rewritten, wave, twin))
+}
+
 /// One side of the limits difference: the antiderivative put in the
-/// bound, term by term where every term folds to a number there, so
-/// the substitution itself is written out: `8 - 4 + 2`, not just `6`.
+/// bound. A side that folds to numbers there is summed (`6`, not
+/// `8 - 4 + 2`), and terms that fold to zero are not written at all.
 fn side_text(f: &Expr, bound: &Expr) -> Option<String> {
     let mut terms: Vec<(bool, Expr)> = Vec::new();
     sum_terms(f, false, &mut terms, 0);
     if terms.len() > 1 {
-        let mut out = String::new();
+        let mut sum = Rational::ZERO;
         let mut all_numbers = true;
-        for (index, (negated, term)) in terms.iter().enumerate() {
+        for (negated, term) in &terms {
             match subst_x(term, bound).constant() {
                 Some(r) => {
-                    let negative = *negated != (r.numer() < 0);
-                    let text = rat_text(r.abs_value()?);
-                    if index == 0 {
-                        if negative {
-                            out.push('-');
-                        }
-                    } else {
-                        out.push_str(if negative { " - " } else { " + " });
-                    }
-                    out.push_str(&text);
+                    let piece = if *negated { r.negated()? } else { r };
+                    sum = sum.plus(piece)?;
                 }
                 None => {
                     all_numbers = false;
@@ -1363,15 +1701,47 @@ fn side_text(f: &Expr, bound: &Expr) -> Option<String> {
                 }
             }
         }
-        if all_numbers && !out.is_empty() {
-            return Some(out);
+        if all_numbers {
+            return Some(rat_text(sum));
         }
     }
     let value = subst_x(f, bound);
     if let Some(r) = value.constant() {
         return Some(rat_text(r));
     }
-    render_expr(&value)
+    let mut parts: Vec<(bool, Expr)> = Vec::new();
+    sum_terms(&value, false, &mut parts, 0);
+    let kept: Vec<&(bool, Expr)> = parts
+        .iter()
+        .filter(|(_, term)| term.constant() != Some(Rational::ZERO))
+        .collect();
+    if kept.len() != parts.len() {
+        if kept.is_empty() {
+            return Some("0".to_string());
+        }
+        let mut rebuilt: Option<Expr> = None;
+        for (negated, term) in kept {
+            let piece = if *negated { mk_neg(term.clone()) } else { term.clone() };
+            rebuilt = Some(match rebuilt {
+                None => piece,
+                Some(acc) => mk_add(acc, piece),
+            });
+        }
+        if let Some(expr) = rebuilt {
+            return render_expr(&expr).map(|text| strip_lone_neg_zero(&text));
+        }
+    }
+    render_expr(&value).map(|text| strip_lone_neg_zero(&text))
+}
+
+/// `top - bottom` as one written difference, parenthesised where a
+/// reader would parenthesise it.
+fn join_minus(top: &str, bottom: &str) -> String {
+    if bottom.starts_with('-') || bottom.contains(" - ") || bottom.contains(" + ") {
+        format!("{top} - ({bottom})")
+    } else {
+        format!("{top} - {bottom}")
+    }
 }
 
 /// `F(hi) - F(lo)` as one written difference, parenthesised where a
@@ -1379,11 +1749,7 @@ fn side_text(f: &Expr, bound: &Expr) -> Option<String> {
 fn diff_text(f: &Expr, lo: &Expr, hi: &Expr) -> Option<String> {
     let hi_text = side_text(f, hi)?;
     let lo_text = side_text(f, lo)?;
-    if lo_text.starts_with('-') || lo_text.contains(" - ") || lo_text.contains(" + ") {
-        Some(format!("{hi_text} - ({lo_text})"))
-    } else {
-        Some(format!("{hi_text} - {lo_text}"))
-    }
+    Some(join_minus(&hi_text, &lo_text))
 }
 
 /// The exact value of the definite integral from `f`, with any constant
@@ -1515,6 +1881,38 @@ fn definite_variants(
     out
 }
 
+/// Quarter and half discs, named as geometry: `sqrt(r^2-x^2)` over
+/// the range its disc fills.
+fn disc_why(integrand: &Expr, lo: &Expr, hi: &Expr) -> Option<String> {
+    let (coeff, rest) = split_coeff(integrand);
+    if coeff != Rational::ONE || rest.len() != 1 {
+        return None;
+    }
+    let radicand = match &rest[0] {
+        Expr::Sqrt(inner) => (**inner).clone(),
+        Expr::Exp(inner, power) if power.constant() == Rational::new(1, 2) => (**inner).clone(),
+        _ => return None,
+    };
+    let poly = poly_of_expr(&radicand)?;
+    if poly.degree() != Some(2) || poly.coeff(2) != Rational::from_int(-1) || !poly.coeff(1).is_zero() {
+        return None;
+    }
+    let radius = rat_sqrt(poly.coeff(0))?;
+    if radius.numer() <= 0 {
+        return None;
+    }
+    let (lo_c, hi_c) = (lo.constant()?, hi.constant()?);
+    let neg_r = radius.negated()?;
+    let name = format!("radius {}", rat_text(radius));
+    if lo_c == neg_r && hi_c == radius {
+        Some(format!("Half a disc of {name}."))
+    } else if (lo_c == Rational::ZERO && hi_c == radius) || (lo_c == neg_r && hi_c == Rational::ZERO) {
+        Some(format!("A quarter of a disc of {name}."))
+    } else {
+        None
+    }
+}
+
 /// A limit as it is written by the bracket: braces only where it has
 /// more than one mark, as in `_{-1}^{pi/4}`.
 fn bound_text(text: &str) -> String {
@@ -1578,7 +1976,7 @@ fn opened(expr: &Expr) -> Option<(Expr, String)> {
 
 /// The finished indefinite step for one candidate: `F + C`.
 fn finished_step(integrand: &Expr, cand: &Cand, dummy: char) -> Option<Step> {
-    let f_text = render_expr(&cand.f)?;
+    let f_text = render_expr(&normalize_sum(&cand.f))?;
     Some(cont(
         in_dummy(&format!("{f_text} + C"), dummy),
         final_why(integrand, cand, dummy),
@@ -1635,7 +2033,11 @@ fn indefinite_variants(src: &ParsedInt, integrand: &Expr) -> Vec<Vec<Step>> {
             let text = in_dummy(&text, dummy);
             if let (Some(cand), true) = (antiderivative_candidate(&sum), parse_var(&text, dummy).is_ok()) {
                 if let Some(finished) = finished_step(&sum, &Cand { f: cand, kind: CandKind::Termwise }, dummy) {
-                    out.push(vec![cont(format!("int ({text}) d{dummy}"), why), finished]);
+                    out.push(vec![cont(format!("int ({text}) d{dummy}"), why.clone()), finished.clone()]);
+                    // The opened line itself may be one the checker
+                    // cannot prove (a term that was never defined);
+                    // the finished line alone still can.
+                    out.push(vec![Step { why: why.clone(), ..finished }]);
                 }
             }
         }
@@ -1797,6 +2199,244 @@ fn indefinite_variants(src: &ParsedInt, integrand: &Expr) -> Vec<Vec<Step>> {
             }
         }
     }
+    // An odd power of sine or cosine: one factor stays, the rest go
+    // through sin^2 + cos^2 = 1.
+    {
+        let (coeff, rest) = split_coeff(integrand);
+        if rest.len() == 1 {
+            if let Expr::Pow(base, n) = &rest[0] {
+                if (3..=7).contains(n) && n % 2 == 1 {
+                    let pair: Option<(Expr, Expr)> = match base.as_ref() {
+                        Expr::Sin(a) if **a == Expr::X => {
+                            Some((Expr::Sin(Box::new(Expr::X)), Expr::Cos(Box::new(Expr::X))))
+                        }
+                        Expr::Cos(a) if **a == Expr::X => {
+                            Some((Expr::Cos(Box::new(Expr::X)), Expr::Sin(Box::new(Expr::X))))
+                        }
+                        _ => None,
+                    };
+                    if let Some((wave, twin)) = pair {
+                        let half = (n - 1) / 2;
+                        let one = num(Rational::ONE);
+                        let body = mk_mul(
+                            wave.clone(),
+                            mk_pow(mk_sub(one, mk_pow(twin.clone(), 2)), half),
+                        );
+                        let rewritten = with_number(coeff, body);
+                        // The candidate search wants the terms separated;
+                        // the line shown keeps the factored identity.
+                        let mut search: Option<Expr> = None;
+                        let mut binom = Rational::ONE;
+                        for k in 0..=half {
+                            let scaled = coeff.times(binom).unwrap_or(coeff);
+                            let signed = if k % 2 == 0 {
+                                scaled
+                            } else {
+                                scaled.negated().unwrap_or(scaled)
+                            };
+                            let term = if k == 0 {
+                                wave.clone()
+                            } else {
+                                mk_mul(wave.clone(), mk_pow(twin.clone(), 2 * k))
+                            };
+                            let piece = with_number(signed, term);
+                            search = Some(match search {
+                                None => piece,
+                                Some(acc) => mk_add(acc, piece),
+                            });
+                            binom = Rational::new((half - k) as i128, (k + 1) as i128)
+                                .and_then(|ratio| binom.times(ratio))
+                                .unwrap_or(binom);
+                        }
+                        if let (Some(search), Some(text), Some(wave_text), Some(twin_text)) = (
+                            search,
+                            render_expr(&rewritten),
+                            render_expr(&wave),
+                            render_expr(&twin),
+                        ) {
+                            let cand = best_candidate(&search).or_else(|| {
+                                odd_wave_f(&search).map(|f| Cand {
+                                    f,
+                                    kind: CandKind::Termwise,
+                                })
+                            });
+                            if let Some(cand) = cand {
+                                if let Some(mut finished) = finished_step(&search, &cand, dummy) {
+                                    finished.why = substitution_why(&twin, &twin_text, dummy);
+                                    out.push(vec![
+                                        cont(
+                                            format!("int {} d{}", in_dummy(&text, dummy), dummy),
+                                            format!(
+                                                "Use {}^2 = 1-{}^2.",
+                                                in_dummy(&wave_text, dummy),
+                                                in_dummy(&twin_text, dummy)
+                                            ),
+                                        ),
+                                        finished.clone(),
+                                    ]);
+                                    out.push(vec![finished]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // `1/(1 + e^x)`: one minus the sloping quotient.
+    if let Expr::Div(top, bottom) = integrand {
+        let slopes = match bottom.as_ref() {
+            Expr::Add(a, b) => {
+                let shaped = |one: &Expr, other: &Expr| {
+                    one.constant() == Some(Rational::ONE)
+                        && matches!(other, Expr::Exp(base, g) if matches!(base.as_ref(), Expr::E) && **g == Expr::X)
+                };
+                shaped(a, b) || shaped(b, a)
+            }
+            _ => false,
+        };
+        if top.constant() == Some(Rational::ONE) && slopes {
+            let exp = Expr::Exp(Box::new(Expr::E), Box::new(Expr::X));
+            let rewritten = mk_sub(num(Rational::ONE), mk_div(exp, (**bottom).clone()));
+            let log = Expr::Log {
+                base: Box::new(Expr::E),
+                arg: Box::new((**bottom).clone()),
+            };
+            let cand = Cand {
+                f: mk_sub(Expr::X, log),
+                kind: CandKind::Termwise,
+            };
+            if let (Some(text), Some(finished)) =
+                (render_expr(&rewritten), finished_step(integrand, &cand, dummy))
+            {
+                out.push(vec![
+                    cont(
+                        format!("int {} d{}", in_dummy(&text, dummy), dummy),
+                        "One minus the sloping quotient.".to_string(),
+                    ),
+                    finished.clone(),
+                ]);
+                out.push(vec![finished]);
+            }
+        }
+    }
+    // A linear denominator the top does not divide by termwise:
+    // divide first, then the remainder over the denominator.
+    {
+        if let Expr::Div(top, bottom) = integrand {
+            if let (Some(num_poly), Some(den_poly)) = (poly_of_expr(top), poly_of_expr(bottom)) {
+                if den_poly.degree() == Some(1) && opened(integrand).is_none() {
+                    if let Ok((quotient, remainder)) = num_poly.div_rem(&den_poly) {
+                        if !quotient.is_zero() && matches!(remainder.degree(), None | Some(0)) {
+                            let rem = remainder.coeff(0);
+                            let body = if rem.is_zero() {
+                                poly_to_expr(&quotient)
+                            } else if rem.numer() < 0 {
+                                mk_sub(
+                                    poly_to_expr(&quotient),
+                                    mk_div(num(rem.abs_value().unwrap_or(rem)), (**bottom).clone()),
+                                )
+                            } else {
+                                mk_add(poly_to_expr(&quotient), mk_div(num(rem), (**bottom).clone()))
+                            };
+                            if render_expr(&body) != render_expr(integrand) {
+                                let cand = best_candidate(&body).or_else(|| {
+                                    antiderivative_candidate(&body)
+                                        .map(|f| Cand { f, kind: CandKind::Termwise })
+                                });
+                                if let Some(cand) = cand {
+                                    if let Some(finished) = finished_step(&body, &cand, dummy) {
+                                        let why = "Divide the top by the bottom.";
+                                        if let Some(text) = render_expr(&body) {
+                                            out.push(vec![
+                                                cont(format!("int {} d{}", in_dummy(&text, dummy), dummy), why),
+                                                finished.clone(),
+                                            ]);
+                                        }
+                                        out.push(vec![Step { why: why.to_string(), ..finished }]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Partial fractions over two distinct rational roots.
+    {
+        if let Expr::Div(top, bottom) = integrand {
+            if let (Some(num_poly), Some(den_poly)) = (poly_of_expr(top), poly_of_expr(bottom)) {
+                if matches!(num_poly.degree(), None | Some(0) | Some(1)) && !num_poly.is_zero() {
+                    if let Some((r, s)) = quadratic_roots(&den_poly) {
+                        let a = den_poly.coeff(2);
+                        let make = |at: Rational, other: Rational| -> Option<Rational> {
+                            poly_eval_at(&num_poly, at)?.over(a.times(at.minus(other)?)?)
+                        };
+                        if let (Some(alpha), Some(beta)) = (make(r, s), make(s, r)) {
+                            let term = |coef: Rational, root: Rational| -> Expr {
+                                mk_div(num(coef), mk_sub(Expr::X, num(root)))
+                            };
+                            let body = match (alpha.is_zero(), beta.is_zero()) {
+                                (true, true) => num(Rational::ZERO),
+                                (true, false) => term(beta, s),
+                                (false, true) => term(alpha, r),
+                                (false, false) => mk_add(term(alpha, r), term(beta, s)),
+                            };
+                            if render_expr(&body) != render_expr(integrand) {
+                                let piece = |coef: Rational, root: Rational| -> Option<Expr> {
+                                    (!coef.is_zero()).then_some(with_number(
+                                        coef,
+                                        Expr::Log {
+                                            base: Box::new(Expr::E),
+                                            arg: Box::new(Expr::Abs(Box::new(mk_sub(
+                                                Expr::X,
+                                                num(root),
+                                            )))),
+                                        },
+                                    ))
+                                };
+                                let manual = match (piece(alpha, r), piece(beta, s)) {
+                                    (Some(x), Some(y)) => Some(Cand {
+                                        f: mk_add(x, y),
+                                        kind: CandKind::Termwise,
+                                    }),
+                                    (Some(x), None) | (None, Some(x)) => {
+                                        Some(Cand { f: x, kind: CandKind::Termwise })
+                                    }
+                                    (None, None) => None,
+                                };
+                                let cand = best_candidate(&body)
+                                    .or_else(|| {
+                                        antiderivative_candidate(&body)
+                                            .map(|f| Cand { f, kind: CandKind::Termwise })
+                                    })
+                                    .or(manual);
+                                if let Some(cand) = cand {
+                                    if let Some(mut finished) = finished_step(&body, &cand, dummy) {
+                                        finished.why = "Integrate term by term.".to_string();
+                                        if let Some(text) = render_expr(&body) {
+                                            out.push(vec![
+                                                cont(
+                                                    format!("int {} d{}", in_dummy(&text, dummy), dummy),
+                                                    format!(
+                                                        "Partial fractions with A = {} and B = {}.",
+                                                        rat_text(alpha),
+                                                        rat_text(beta)
+                                                    ),
+                                                ),
+                                                finished,
+                                            ]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     // The one-line answers.
     if let Some(cand) = parts_candidate(integrand) {
         if let Some(finished) = finished_step(integrand, &cand, dummy) {
@@ -1812,6 +2452,23 @@ fn indefinite_variants(src: &ParsedInt, integrand: &Expr) -> Vec<Vec<Step>> {
         let cand = Cand { f, kind: CandKind::Termwise };
         if let Some(finished) = finished_step(integrand, &cand, dummy) {
             out.push(vec![finished]);
+        }
+    }
+    // The definite lane's search, for shapes no pattern above reaches.
+    if let Some(f) = definite_antiderivative(integrand) {
+        let parts = looks_like_parts(integrand);
+        let mut forms = vec![f.clone()];
+        if let Some(stripped) = strip_log_abs(&f) {
+            forms.push(stripped);
+        }
+        for form in forms {
+            let kind = if parts { CandKind::Parts } else { CandKind::Termwise };
+            let cand = Cand { f: form, kind };
+            if let Some(finished) = finished_step(integrand, &cand, dummy) {
+                if !out.iter().filter_map(|variant| variant.last()).any(|step| step.line == finished.line) {
+                    out.push(vec![finished]);
+                }
+            }
         }
     }
     out
@@ -1908,6 +2565,14 @@ fn other_letter_variants(
             }
         }
         if let Some(step_back) = finished_step(&integrand_u, &back_cand, walk.question.dummy) {
+            // A full claim still settles it after a substituted
+            // line the checker cannot read as a continuation.
+            if let Some(content) = step_back.line.strip_prefix("= ") {
+                out.push(vec![Step {
+                    line: format!("{} = {}", walk.question_line.trim(), content),
+                    why: "Substitute back.".to_string(),
+                }]);
+            }
             out.push(vec![Step { why: "Substitute back.".to_string(), ..step_back }]);
         }
     } else {
@@ -1994,6 +2659,14 @@ fn expr_variants(
     if let Some(cand) = best_candidate(integrand) {
         if let Some(finished) = finished_step(integrand, &cand, q.dummy) {
             if finished.line != out[0][0].line {
+                // A full claim still settles it after a choice line
+                // the checker cannot read as a continuation.
+                if let Some(content) = finished.line.strip_prefix("= ") {
+                    out.push(vec![Step {
+                        line: format!("{} = {}", walk.question_line.trim(), content),
+                        why: finished.why.clone(),
+                    }]);
+                }
                 out.push(vec![finished]);
             }
         }
@@ -2085,6 +2758,43 @@ fn proves(page: &[&str], steps: &[Step]) -> bool {
         && states[page.len()..].iter().all(plainly_right)
 }
 
+/// Exact-constant text with its roots written as the page writes
+/// them: the radical glyph and a half power both read `sqrt(n)`.
+fn sqrt_text_fix(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '√' {
+            let mut digits = String::new();
+            while matches!(chars.peek(), Some(d) if d.is_ascii_digit()) {
+                digits.push(chars.next().unwrap_or_default());
+            }
+            out.push_str(&format!("sqrt({digits})"));
+        } else {
+            out.push(c);
+        }
+    }
+    let bytes: Vec<char> = out.chars().collect();
+    let mut fixed = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 6 <= bytes.len() && bytes[i..i + 6] == ['^', '(', '1', '/', '2', ')'] {
+            let mut start = fixed.len();
+            while start > 0 && fixed.as_bytes()[start - 1].is_ascii_digit() {
+                start -= 1;
+            }
+            let base = fixed[start..].to_string();
+            fixed.truncate(start);
+            fixed.push_str(&format!("sqrt({base})"));
+            i += 6;
+        } else {
+            fixed.push(bytes[i]);
+            i += 1;
+        }
+    }
+    fixed
+}
+
 /// The definite plans for a fresh question, substitution first when the
 /// page already carries its definitions.
 fn definite_from_question(
@@ -2096,9 +2806,10 @@ fn definite_from_question(
     let Some((lo_t, hi_t)) = &src.bounds else {
         return out;
     };
+    let improper = improper_variants(walk, src, integrand);
     let (Some(lo_e), Some(hi_e)) = (bound_expr(lo_t, src.dummy), bound_expr(hi_t, src.dummy))
     else {
-        return out;
+        return improper;
     };
     let chain = chain_candidate(integrand);
     if let Some(cand) = &chain {
@@ -2147,20 +2858,67 @@ fn definite_from_question(
     }
     let mut fs: Vec<Expr> = Vec::new();
     if let Some(cand) = &chain {
-        fs.push(cand.f.clone());
+        fs.push(normalize_sum(&cand.f));
     }
-    if let Some(f) = antiderivative_candidate(integrand).map(plain) {
+    if let Some(f) = antiderivative_candidate(integrand).map(|f| normalize_sum(&plain(f))) {
         if !fs.iter().any(|seen| render_expr(seen) == render_expr(&f)) {
             fs.push(f);
         }
     }
     if let Some(cand) = parts_candidate(integrand) {
-        if !fs.iter().any(|seen| render_expr(seen) == render_expr(&cand.f)) {
-            fs.push(cand.f);
+        if !fs.iter().any(|seen| render_expr(seen) == render_expr(&normalize_sum(&cand.f))) {
+            fs.push(normalize_sum(&cand.f));
+        }
+    }
+    if let Some(f) = definite_antiderivative(integrand).map(|f| normalize_sum(&f)) {
+        if !fs.iter().any(|seen| render_expr(seen) == render_expr(&f)) {
+            fs.push(f);
         }
     }
     for f in &fs {
         out.extend(definite_variants(f, src, &lo_e, &hi_e));
+    }
+    // An odd wave power opened through sin^2 + cos^2 = 1: the
+    // rewrite line first, then the bracket of the opened sum.
+    if let Some((search, rewritten, wave, twin)) = odd_wave_plan(integrand) {
+        if let (Some(f), Some(text), Some(wave_text), Some(twin_text)) = (
+            odd_wave_f(&search),
+            render_expr(&rewritten),
+            render_expr(&wave),
+            render_expr(&twin),
+        ) {
+            let text = in_dummy(&text, src.dummy);
+            let prefix = scaled_prefix(src).unwrap_or_default();
+            let first = cont(
+                format!(
+                    "{prefix}int_{}^{} ({text}) d{}",
+                    bound_text(lo_t),
+                    bound_text(hi_t),
+                    src.dummy
+                ),
+                format!(
+                    "Use {}^2 = 1-{}^2.",
+                    in_dummy(&wave_text, src.dummy),
+                    in_dummy(&twin_text, src.dummy)
+                ),
+            );
+            let opened: Vec<Vec<Step>> = definite_variants(&normalize_sum(&f), src, &lo_e, &hi_e)
+                .into_iter()
+                .map(|steps| std::iter::once(first.clone()).chain(steps).collect())
+                .collect();
+            out.splice(0..0, opened);
+        }
+    }
+    // A disc the bounds fill: the area is geometry, no bracket needed.
+    if scaled_prefix(src).is_none() {
+        if let Some(why) = disc_why(integrand, &lo_e, &hi_e) {
+            if let Some(value) = definite_expr(integrand, &lo_e, &hi_e)
+                .and_then(|e| const_value(&e))
+                .map(|c| const_text(&c))
+            {
+                out.push(vec![cont(value, why)]);
+            }
+        }
     }
     // Multiplied out or divided through first, when that is the way in.
     if let (None, Some((sum, why))) = (&chain, opened(integrand)) {
@@ -2177,7 +2935,313 @@ fn definite_from_question(
             }
         }
     }
+    // No antiderivative line the checker can prove (an inverse
+    // sine sits in it, say): the exact value alone still settles
+    // it, with the named angles written as the multiples of pi
+    // they are. The checker still judges the line before it shows.
+    if let Some(value_expr) = definite_expr(integrand, &lo_e, &hi_e) {
+        if let Some(mut text) = render_expr(&value_expr) {
+            for (from, to) in [
+                ("asin(1/2)", "(pi/6)"),
+                ("asin(1)", "(pi/2)"),
+                ("asin(0)", "0"),
+                ("acos(1/2)", "(pi/3)"),
+                ("acos(0)", "(pi/2)"),
+                ("acos(1)", "0"),
+            ] {
+                text = text.replace(from, to);
+            }
+            let settled = parse(&text).ok().and_then(|e| const_value(&e));
+            if let Some(value) = settled {
+                let clean = sqrt_text_fix(&const_text(&value));
+                out.push(vec![cont(clean, "The exact value.".to_string())]);
+                out.push(vec![cont(text, "The exact value.".to_string())]);
+            }
+        }
+    }
+    out.extend(improper);
     out
+}
+
+/// Whether a written bound is an infinity of the asked sign.
+fn bound_is_infinite(text: &str, positive: bool) -> bool {
+    let text = text.trim().to_ascii_lowercase().replace('∞', "inf");
+    matches!(
+        (text.as_str(), positive),
+        ("inf" | "+inf" | "infinity" | "+infinity", true) | ("-inf" | "-infinity", false)
+    )
+}
+
+/// The same antiderivative with `ln|g|` written `ln(g)`, when an
+/// absolute value sits inside a logarithm: the barred form is often
+/// one the checker cannot differentiate through, and the bare form
+/// is only ever offered as its own variant for the checker to judge.
+fn strip_log_abs(expr: &Expr) -> Option<Expr> {
+    fn go(expr: &Expr) -> Expr {
+        match expr {
+            Expr::Log { base, arg } => {
+                let bare = match arg.as_ref() {
+                    Expr::Abs(inner) => (**inner).clone(),
+                    other => other.clone(),
+                };
+                Expr::Log { base: base.clone(), arg: Box::new(go(&bare)) }
+            }
+            Expr::Abs(inner) => Expr::Abs(Box::new(go(inner))),
+            Expr::Neg(a) => Expr::Neg(Box::new(go(a))),
+            Expr::Add(a, b) => Expr::Add(Box::new(go(a)), Box::new(go(b))),
+            Expr::Sub(a, b) => Expr::Sub(Box::new(go(a)), Box::new(go(b))),
+            Expr::Mul(a, b) => Expr::Mul(Box::new(go(a)), Box::new(go(b))),
+            Expr::Div(a, b) => Expr::Div(Box::new(go(a)), Box::new(go(b))),
+            Expr::Exp(a, b) => Expr::Exp(Box::new(go(a)), Box::new(go(b))),
+            Expr::Pow(a, k) => Expr::Pow(Box::new(go(a)), *k),
+            Expr::Sqrt(a) => Expr::Sqrt(Box::new(go(a))),
+            Expr::Angle(a, kind) => Expr::Angle(Box::new(go(a)), *kind),
+            Expr::Sin(a) => Expr::Sin(Box::new(go(a))),
+            Expr::Cos(a) => Expr::Cos(Box::new(go(a))),
+            Expr::Tan(a) => Expr::Tan(Box::new(go(a))),
+            Expr::Sec(a) => Expr::Sec(Box::new(go(a))),
+            Expr::Csc(a) => Expr::Csc(Box::new(go(a))),
+            Expr::Cot(a) => Expr::Cot(Box::new(go(a))),
+            Expr::Asin(a) => Expr::Asin(Box::new(go(a))),
+            Expr::Acos(a) => Expr::Acos(Box::new(go(a))),
+            Expr::Atan(a) => Expr::Atan(Box::new(go(a))),
+            Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => expr.clone(),
+        }
+    }
+    fn changed(expr: &Expr) -> bool {
+        match expr {
+            Expr::Log { arg, .. } => matches!(arg.as_ref(), Expr::Abs(_)) || changed(arg),
+            Expr::Abs(a) | Expr::Neg(a) | Expr::Sqrt(a) | Expr::Angle(a, _) => changed(a),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b)
+            | Expr::Exp(a, b) => changed(a) || changed(b),
+            Expr::Pow(a, _) => changed(a),
+            Expr::Sin(a) | Expr::Cos(a) | Expr::Tan(a) | Expr::Sec(a) | Expr::Csc(a)
+            | Expr::Cot(a) | Expr::Asin(a) | Expr::Acos(a) | Expr::Atan(a) => changed(a),
+            Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
+        }
+    }
+    changed(expr).then(|| go(expr))
+}
+
+/// Whether `expr` blows up where `at` is put in: a zero denominator,
+/// or a negative power of zero.
+fn singular_at(expr: &Expr, at: &Expr) -> bool {
+    fn zero_const(expr: &Expr) -> bool {
+        expr.constant() == Some(Rational::ZERO)
+            || const_value(expr).is_some_and(|c| c.text() == "0")
+    }
+    fn scan(expr: &Expr) -> bool {
+        match expr {
+            Expr::Div(a, b) => zero_const(b) || scan(a) || scan(b),
+            Expr::Exp(a, b) => {
+                (matches!(b.constant(), Some(c) if c.numer() < 0) && zero_const(a))
+                    || scan(a)
+                    || scan(b)
+            }
+            Expr::Pow(a, k) => (*k < 0 && zero_const(a)) || scan(a),
+            Expr::Neg(a) | Expr::Sqrt(a) | Expr::Abs(a) | Expr::Angle(a, _) => scan(a),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => scan(a) || scan(b),
+            Expr::Log { base, arg } => scan(base) || scan(arg),
+            Expr::Sin(a) | Expr::Cos(a) | Expr::Tan(a) | Expr::Sec(a) | Expr::Csc(a)
+            | Expr::Cot(a) | Expr::Asin(a) | Expr::Acos(a) | Expr::Atan(a) => scan(a),
+            Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
+        }
+    }
+    scan(&subst_x(expr, at))
+}
+
+/// The sign of a constant expression, read numerically. Only the
+/// area-between gate asks, and only to pick which curve rides on
+/// top; every line that follows is still judged by the checker.
+fn const_sign(expr: &Expr) -> Option<i32> {
+    fn value(expr: &Expr) -> Option<f64> {
+        match expr {
+            Expr::Number(r) => Some(r.numer() as f64 / r.denom() as f64),
+            Expr::Pi => Some(std::f64::consts::PI),
+            Expr::E => Some(std::f64::consts::E),
+            Expr::Neg(inner) => value(inner).map(|v| -v),
+            Expr::Add(a, b) => Some(value(a)? + value(b)?),
+            Expr::Sub(a, b) => Some(value(a)? - value(b)?),
+            Expr::Mul(a, b) => Some(value(a)? * value(b)?),
+            Expr::Div(a, b) => Some(value(a)? / value(b)?),
+            Expr::Pow(base, k) => Some(value(base)?.powi(*k)),
+            Expr::Exp(base, arg) => Some(value(base)?.powf(value(arg)?)),
+            Expr::Log { base, arg } => {
+                let (base, arg) = (value(base)?, value(arg)?);
+                Some(arg.ln() / base.ln())
+            }
+            Expr::Sqrt(arg) => Some(value(arg)?.sqrt()),
+            Expr::Sin(arg) => Some(value(arg)?.sin()),
+            Expr::Cos(arg) => Some(value(arg)?.cos()),
+            Expr::Tan(arg) => Some(value(arg)?.tan()),
+            Expr::Asin(arg) => Some(value(arg)?.asin()),
+            Expr::Acos(arg) => Some(value(arg)?.acos()),
+            Expr::Atan(arg) => Some(value(arg)?.atan()),
+            Expr::Abs(arg) => Some(value(arg)?.abs()),
+            _ => None,
+        }
+    }
+    let v = value(expr)?;
+    if v > 1e-9 {
+        Some(1)
+    } else if v < -1e-9 {
+        Some(-1)
+    } else {
+        None
+    }
+}
+
+/// A limits side folded to its number when it is one: `-e^0`
+/// reads `-1`, which the limit line can settle where the power
+/// form is refused.
+fn folded_side(text: &str) -> String {
+    parse(text)
+        .ok()
+        .and_then(|e| const_value(&e))
+        .map(|c| c.text().to_string())
+        .unwrap_or_else(|| text.to_string())
+}
+
+/// The limit skeleton for an improper question, when the checker
+/// itself settles convergence: the limit line first, then the
+/// settled claim.
+fn improper_variants(walk: &Walk, src: &ParsedInt, integrand: &Expr) -> Vec<Vec<Step>> {
+    let Some((lo_t, hi_t)) = &src.bounds else {
+        return Vec::new();
+    };
+    // The verdict the checker settled, whichever way the asked
+    // claim came out: a false "converges" still reports its actual.
+    let verdict: Option<ImproperVerdict> =
+        match improper_claim(&format!("{} converges", walk.question_line.trim())) {
+            Ok(ImproperCheck::Right(verdict)) => Some(verdict),
+            Ok(ImproperCheck::Wrong {
+                evidence: ImproperEvidence::Verdict { actual, .. },
+            }) => Some(actual),
+            _ => None,
+        };
+    let Some(f) = best_candidate(integrand)
+        .map(|cand| cand.f)
+        .or_else(|| antiderivative_candidate(integrand))
+        .or_else(|| definite_antiderivative(integrand))
+    else {
+        return Vec::new();
+    };
+    let dummy = src.dummy;
+    let letter = if dummy == 'b' { 't' } else { 'b' };
+    let Some(f_text) = render_expr(&f) else {
+        return Vec::new();
+    };
+    let f_at_letter = substitute_var(&f_text, 'x', &letter.to_string());
+    let lo_inf = bound_is_infinite(lo_t, false);
+    let hi_inf = bound_is_infinite(hi_t, true);
+    if lo_inf && hi_inf {
+        return Vec::new();
+    }
+    let (diff, target): (String, String) = if hi_inf {
+        let Some(lo_e) = bound_expr(lo_t, dummy) else {
+            return Vec::new();
+        };
+        let Some(lo_text) = side_text(&f, &lo_e).map(|text| folded_side(&text)) else {
+            return Vec::new();
+        };
+        (join_minus(&f_at_letter, &lo_text), "inf".to_string())
+    } else if lo_inf {
+        let Some(hi_e) = bound_expr(hi_t, dummy) else {
+            return Vec::new();
+        };
+        let Some(hi_text) = side_text(&f, &hi_e).map(|text| folded_side(&text)) else {
+            return Vec::new();
+        };
+        (join_minus(&hi_text, &f_at_letter), "-inf".to_string())
+    } else {
+        let (Some(lo_e), Some(hi_e)) = (bound_expr(lo_t, dummy), bound_expr(hi_t, dummy)) else {
+            return Vec::new();
+        };
+        let at_lo = singular_at(integrand, &lo_e);
+        let at_hi = singular_at(integrand, &hi_e);
+        if at_lo == at_hi {
+            return Vec::new();
+        }
+        fn trim(text: &str) -> &str {
+            text.trim().trim_matches(|c| c == '(' || c == ')').trim()
+        }
+        if at_lo {
+            let Some(hi_text) = side_text(&f, &hi_e).map(|text| folded_side(&text)) else {
+                return Vec::new();
+            };
+            (join_minus(&hi_text, &f_at_letter), format!("{}+", trim(lo_t)))
+        } else {
+            let Some(lo_text) = side_text(&f, &lo_e).map(|text| folded_side(&text)) else {
+                return Vec::new();
+            };
+            (join_minus(&f_at_letter, &lo_text), format!("{}-", trim(hi_t)))
+        }
+    };
+    let diff = in_dummy(&diff, dummy);
+    let question = walk.question_line.trim();
+    let limit_why = "As a limit: integrate, then take the limit.";
+    // No settled verdict (a root over a finite end, say): the
+    // value the two sides fold to, for the limit line to carry.
+    let finite_value = if verdict.is_none() && !lo_inf && !hi_inf {
+        match (bound_expr(lo_t, dummy), bound_expr(hi_t, dummy)) {
+            (Some(lo_e), Some(hi_e)) => definite_value(&f, &lo_e, &hi_e, &src.prefix, dummy),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    match verdict {
+        Some(ImproperVerdict::Converges { value }) => {
+            let value_text = rat_text(value);
+            vec![vec![
+                Step {
+                    line: format!("lim_{{{letter}->{target}}} ({diff}) = {value_text}"),
+                    why: limit_why.to_string(),
+                },
+                Step {
+                    line: format!("{question} = {value_text}"),
+                    why: "So it converges.".to_string(),
+                },
+            ]]
+        }
+        Some(ImproperVerdict::Diverges) => ["inf", "-inf"]
+            .iter()
+            .map(|end| {
+                vec![
+                    Step {
+                        line: format!("lim_{{{letter}->{target}}} ({diff}) = {end}"),
+                        why: limit_why.to_string(),
+                    },
+                    Step {
+                        line: format!("{question} diverges"),
+                        why: "So it diverges.".to_string(),
+                    },
+                ]
+            })
+            .collect(),
+        // No settled verdict: a finite end the integrand blows up
+        // at but the antiderivative survives, so the limit line
+        // carries the value and the settled claim follows it.
+        None => match finite_value {
+            Some(value_text) => {
+                let lim = Step {
+                    line: format!("lim_{{{letter}->{target}}} ({diff}) = {value_text}"),
+                    why: limit_why.to_string(),
+                };
+                vec![
+                    vec![
+                        lim.clone(),
+                        Step {
+                            line: format!("{question} = {value_text}"),
+                            why: "So it converges.".to_string(),
+                        },
+                    ],
+                    vec![lim],
+                ]
+            }
+            None => Vec::new(),
+        },
+    }
 }
 
 /// The indefinite plans for a fresh question, substitution first when
@@ -2220,6 +3284,158 @@ fn indefinite_from_question(
     out
 }
 
+/// Plans for a words question: the settled claim first, then the
+/// working as for an integral. A between-areas claim is shown only
+/// where the checker itself proves the signed value is the area.
+fn application_variants(walk: &Walk, words: &WordsQ, integrand: &Expr) -> Vec<Vec<Step>> {
+    let q = &walk.question;
+    let Some((lo_t, hi_t)) = &q.bounds else {
+        return Vec::new();
+    };
+    let (Some(lo_e), Some(hi_e)) = (bound_expr(lo_t, q.dummy), bound_expr(hi_t, q.dummy)) else {
+        return Vec::new();
+    };
+    let mut body_text = q.integrand_text.clone();
+    let mut owned_integrand: Option<Expr> = None;
+    if words.kind == WordsKind::AreaBetween {
+        let Some(value_expr) = definite_expr(integrand, &lo_e, &hi_e) else {
+            return Vec::new();
+        };
+        let Some(signed) = const_value(&value_expr) else {
+            return Vec::new();
+        };
+        let claim = format!(
+            "area between {} and {} from {} to {} = {}",
+            words.first,
+            words.second,
+            lo_t,
+            hi_t,
+            const_text(&signed)
+        );
+        // The signed claim stands, or the checker's own area value
+        // stands against it: then the second curve sits on top and
+        // the difference is integrated that way round instead. An
+        // irrational area the claim lane cannot name is settled by
+        // the sign of the computed value; the steps still face the
+        // checker whole before any of them is shown.
+        let swap = match integral_claim(&claim) {
+            Ok(crate::math::IntegralCheck::Definite | crate::math::IntegralCheck::Area) => {
+                false
+            }
+            Ok(crate::math::IntegralCheck::Wrong {
+                evidence: IntegralEvidence::Area { .. } | IntegralEvidence::ValueConst { .. },
+            }) => true,
+            _ => match const_sign(&value_expr) {
+                Some(sign) => sign < 0,
+                None => return Vec::new(),
+            },
+        };
+        if swap {
+            let swapped = format!("({}) - ({})", words.second, words.first);
+            if let Ok(expr) = parse(&swapped) {
+                body_text = swapped;
+                owned_integrand = Some(expr);
+            }
+        }
+    }
+    let integrand = match &owned_integrand {
+        Some(expr) => expr,
+        None => integrand,
+    };
+    let average = words.kind == WordsKind::Average;
+    let factor_rational: Option<Rational> = if average {
+        q.prefix
+            .as_ref()
+            .and_then(|text| parse(text).ok())
+            .and_then(|e| e.constant())
+    } else {
+        None
+    };
+    let unscaled = ParsedInt {
+        prefix: None,
+        bounds: q.bounds.clone(),
+        integrand_text: body_text.clone(),
+        dummy: q.dummy,
+    };
+    let lhs = format!(
+        "int_{}^{} {} d{}",
+        bound_text(lo_t),
+        bound_text(hi_t),
+        body_text,
+        q.dummy
+    );
+    let (src, lhs, first_why): (ParsedInt, String, String) = match words.kind {
+        WordsKind::Average => {
+            let why = "The average value is the integral divided by the length.".to_string();
+            match factor_rational {
+                Some(factor) if factor != Rational::ONE => (
+                    q.clone(),
+                    format!("{} {lhs}", q.prefix.clone().unwrap_or_default()),
+                    why,
+                ),
+                _ => (unscaled.clone(), lhs.clone(), why),
+            }
+        }
+        WordsKind::AreaUnder => (
+            unscaled.clone(),
+            lhs.clone(),
+            "The area under the curve is this integral.".to_string(),
+        ),
+        WordsKind::AreaBetween => (
+            unscaled.clone(),
+            lhs.clone(),
+            "The area between the curves is the integral of the difference.".to_string(),
+        ),
+    };
+    let mut fs: Vec<Expr> = Vec::new();
+    if let Some(cand) = chain_candidate(integrand) {
+        fs.push(normalize_sum(&cand.f));
+    }
+    if let Some(f) = antiderivative_candidate(integrand).map(|f| normalize_sum(&plain(f))) {
+        if !fs.iter().any(|seen| render_expr(seen) == render_expr(&f)) {
+            fs.push(f);
+        }
+    }
+    if let Some(cand) = parts_candidate(integrand) {
+        if !fs.iter().any(|seen| render_expr(seen) == render_expr(&normalize_sum(&cand.f))) {
+            fs.push(normalize_sum(&cand.f));
+        }
+    }
+    if let Some(f) = definite_antiderivative(integrand).map(|f| normalize_sum(&f)) {
+        if !fs.iter().any(|seen| render_expr(seen) == render_expr(&f)) {
+            fs.push(f);
+        }
+    }
+    let mut out: Vec<Vec<Step>> = Vec::new();
+    for f in &fs {
+        for mut variant in definite_variants(f, &src, &lo_e, &hi_e) {
+            if variant.is_empty() {
+                continue;
+            }
+            let Some(content) = variant[0].line.strip_prefix("= ").map(str::to_string) else {
+                continue;
+            };
+            let mut steps = vec![Step {
+                line: format!("{lhs} = {content}"),
+                why: first_why.clone(),
+            }];
+            steps.append(&mut variant);
+            steps.remove(1);
+            if average && factor_rational.is_none() {
+                let Some(value) = definite_value(f, &lo_e, &hi_e, &q.prefix, q.dummy) else {
+                    continue;
+                };
+                steps.push(Step {
+                    line: format!("{} = {}", walk.question_line.trim(), value),
+                    why: format!("Divide by {} - {}.", hi_t, lo_t),
+                });
+            }
+            out.push(steps);
+        }
+    }
+    out
+}
+
 /// The steps from the last line of `page` to the answer.
 pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
     if page.is_empty() {
@@ -2237,7 +3453,13 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
             let src = cur.clone();
             let src_expr = parse_var(&src.integrand_text, src.dummy).ok()?;
             if src.bounds.is_some() {
-                variants.extend(definite_from_question(&walk, &src, &src_expr));
+                let words = parse_words(walk.question_line.trim()).filter(|_| {
+                    norm(&src.integrand_text) == norm(&q.integrand_text) && src.bounds == q.bounds
+                });
+                match words {
+                    Some(words) => variants.extend(application_variants(&walk, &words, &src_expr)),
+                    None => variants.extend(definite_from_question(&walk, &src, &src_expr)),
+                }
             } else {
                 variants.extend(indefinite_from_question(&walk, &src, &src_expr));
             }
