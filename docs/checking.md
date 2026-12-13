@@ -395,13 +395,24 @@ written as `lim_{x->a} expression = value`, with `->` or `→`, and an optional
 one-sided suffix such as `lim_{x->2+}`. The approach point must be an exact
 rational, `inf` or `-inf`; the claimed value must be an exact rational, an
 exact constant built from `e`, `pi`, `ln` and roots, signed infinity, `DNE` or
-`does not exist`. Direct substitution, removable holes,
+`does not exist`. The spellings `\infty`, `∞` and `\lim` are read, as is the
+braceless `lim x->2 expression = value` when it is unambiguous. A claimed
+value may also be an untidy constant such as `cos(1/3)` or `2*2^(1/3)`: it is
+compared with the body's value by an exact canonical form, and a rigorous
+interval separation of the two constants proves them different. Direct substitution, removable holes,
 poles, opposite one-sided behavior and limits at infinity are decided by exact
 rational polynomial arithmetic. The checker cancels every written factor of
 `x - a` from the numerator and denominator, so a pole's sign and order are
 exact; it never substitutes first or samples points. An exact irrational
-approach point such as `pi/2` or `e` is judged by the body's exact value
-there, but only when the body evaluates exactly at that point. Points that
+approach point such as `pi/2` or `e` is judged by the body's value there:
+the value must be exact, or every domain condition (a denominator clear of
+zero, a logarithm or square root argument strictly positive, a tangent
+argument clear of its poles) must hold strictly at the point, proved by
+exact arithmetic or by rigorous rational interval bounds with safe error
+margins. A body built of continuous operations on those conditions has the
+substituted value as its limit, so for example
+`lim_{x->2/3} cos(x-1) = cos(1/3)` and `lim_{x->pi} x^2 e^(x-2) = pi^2 e^(pi-2)`
+are green and their false twins are red. Points that
 are not exact constants, and malformed notation, stay grey. The approach
 letter may be any letter; it is read as the variable.
 
@@ -436,7 +447,12 @@ which requires the base positive near the approach. So
 by combining the equal exponents into the one base `2/3`. At an infinite
 end, `sqrt(P) - R` for a quadratic `P` and a rational `R` is decided by
 growth order, with the exact conjugate quotient when the growths cancel,
-so `lim_{x->inf} (sqrt(x^2+x)-x) = 1/2` is green. Absolute values are read on each side of the
+so `lim_{x->inf} (sqrt(x^2+x)-x) = 1/2` is green. At an infinite end a sum of
+classified terms is decided by its dominant growth: finite and bounded terms
+never outweigh a strictly faster one, so `lim_{x->inf} x^2-|x-2| = inf` and
+`lim_{x->inf} -x+(2x+1)^(3/2)+1 = inf` are green, while a sum whose growths
+cancel, or a lone bounded oscillation of a growing argument such as
+`sin(x)`, has no limit and a finite claim is red. Absolute values are read on each side of the
 point, so `lim_{x->0} |x|/x = DNE` with one-sided values `1` and `-1`. A
 difference quotient `lim_{h->0} (f(x+h)-f(x))/h` for a rational, square-root,
 sine, cosine or exponential `f` is the derivative, built by the exact
@@ -463,7 +479,11 @@ on the neighborhood where the form's finitely many rational denominators
 and domain factors stay nonzero. The derivative quotient is then taken by
 the same exact lanes. For example
 `lim_{x->0} (e^x-1-x)/x^2 = 1/2` and `lim_{x->0} sin(2x)/x = 2` are green.
-A quotient that is not `0/0`, a denominator derivative that vanishes
+A quotient that is not `0/0` is still decided when its factors classify
+exactly at the point: a nonzero numerator over a vanishing denominator is
+a pole whose one-sided infinities follow from the proved signs, so
+`lim_{x->0} -cos(x-2)/x = DNE` and `lim_{x->0} (e^x+1)/x = DNE` are green. A
+denominator derivative that vanishes
 identically or cannot be proven nonzero near the point, a limit needing
 more than three steps, and an irrational derivative-quotient limit all
 stay grey, and no divergent value is ever manufactured from an unproven

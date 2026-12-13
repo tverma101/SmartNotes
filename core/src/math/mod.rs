@@ -72,8 +72,8 @@ mod tests;
 // reachable from the rest of the crate.
 pub(in crate::math) use self::algebra::*;
 pub(in crate::math) use self::derivative::{
-    derivative_claim_exprs, diff_expr, entire_everywhere, expr_restrictions, exact_value,
-    poly_term_expr, restrictions_all_covered, Restrict,
+    calc_exprs_equal, derivative_claim_exprs, diff_expr, entire_everywhere, expr_node_count,
+    expr_restrictions, exact_value, poly_term_expr, restrictions_all_covered, Restrict,
 };
 pub(crate) use self::derivative::{flatten_mul, rebuild_mul, subst_x};
 pub(in crate::math) use self::integrals::ftc_text_parts;

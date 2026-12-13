@@ -96,51 +96,88 @@ pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
     if let Some(result) = difference_quotient_limit(body, written, variable, point) {
         return result;
     }
-    let claimed = parse_limit_value(written)?;
-    let (actual, continuity) = if let Some(value) = special_limit(body, point)
-        .or_else(|| special_sin_over_var(body, variable, point))
-    {
-        (value, Continuity::NotContinuousAt(Rational::ZERO))
-    } else {
+    let claimed_result = parse_limit_value(written);
+    let actual_result: Result<(LimitValue, Continuity), StepError> = (|| {
+        if let Some(value) =
+            special_limit(body, point).or_else(|| special_sin_over_var(body, variable, point))
+        {
+            return Ok((value, Continuity::NotContinuousAt(Rational::ZERO)));
+        }
         let expression = parse_var(body, variable).map_err(|_| StepError::UnsupportedLimit)?;
         if !expression.has_special() {
-            match RationalFunction::from_expr(&expression) {
-                Ok(function) => evaluate_limit(&function, point, side)?,
+            return match RationalFunction::from_expr(&expression) {
+                Ok(function) => evaluate_limit(&function, point, side),
                 Err(CanonError::NotPolynomial) => match widened_limit(&expression, point, side)
                     .or_else(|| exp_limit(&expression, point, side, 0))
                 {
-                    Some(pair) => pair,
-                    None => return Err(StepError::UnsupportedLimit),
+                    Some(pair) => Ok(pair),
+                    None => Err(StepError::UnsupportedLimit),
                 },
-                Err(other) => return Err(StepError::Canon(other)),
+                Err(other) => Err(StepError::Canon(other)),
+            };
+        }
+        if let LimitPoint::Finite(at) = point {
+            if let Some(pair) = radical_limit(&expression, at, side) {
+                return Ok(pair);
             }
-        } else if let LimitPoint::Finite(at) = point {
-            match radical_limit(&expression, at, side) {
-                Some(pair) => pair,
-                None => match lhopital_limit(&expression, at, side) {
-                    Some(pair) => pair,
-                    None => match widened_finite_limit(&expression, at, side)
-                        .or_else(|| exp_limit(&expression, point, side, 0))
-                    {
-                        Some(pair) => pair,
-                        None => return Err(StepError::UnsupportedLimit),
-                    },
-                },
+            if let Some(pair) = lhopital_limit(&expression, at, side) {
+                return Ok(pair);
             }
-        } else {
-            match widened_limit(&expression, point, side)
+            if let Some(pair) = symbolic_lhopital_limit(&expression, at, side, 0) {
+                return Ok(pair);
+            }
+            return match widened_finite_limit(&expression, at, side)
                 .or_else(|| exp_limit(&expression, point, side, 0))
             {
-                Some(pair) => pair,
-                None => return Err(StepError::UnsupportedLimit),
+                Some(pair) => Ok(pair),
+                None => Err(StepError::UnsupportedLimit),
+            };
+        }
+        match widened_limit(&expression, point, side)
+            .or_else(|| exp_limit(&expression, point, side, 0))
+        {
+            Some(pair) => Ok(pair),
+            None => Err(StepError::UnsupportedLimit),
+        }
+    })();
+    if let (Ok(claimed), Ok((actual, continuity))) = (&claimed_result, &actual_result) {
+        return Ok(LimitClaim {
+            actual: *actual,
+            claimed: *claimed,
+            continuity: *continuity,
+        });
+    }
+    // Plain continuity at a rational point decides the claims the
+    // lanes above could not even read, and the poles they missed.
+    if let LimitPoint::Finite(at) = point {
+        if let Ok(expression) = parse_var(body, variable) {
+            if let Some(claim) = continuity_limit_claim(
+                &expression,
+                &Expr::Number(at),
+                side,
+                written,
+                variable,
+                claimed_result.ok(),
+                Some(at),
+            ) {
+                return Ok(claim);
             }
         }
-    };
-    Ok(LimitClaim {
-        actual,
-        claimed,
-        continuity,
-    })
+    }
+    if let Err(error) = claimed_result {
+        if let Ok((actual, continuity)) = &actual_result {
+            if let Some(claim) =
+                interval_red_claim(*actual, *continuity, written, variable)
+            {
+                return Ok(claim);
+            }
+        }
+        return Err(error);
+    }
+    match actual_result {
+        Ok(_) => Err(StepError::UnsupportedLimit),
+        Err(error) => Err(error),
+    }
 }
 
 /// The variable letter, the point text, and the side of a written
@@ -215,19 +252,47 @@ fn constant_point_limit_claim(
     body: &str,
     written: &str,
 ) -> Result<LimitClaim, StepError> {
-    let (variable, point_text, _side) =
+    let (variable, point_text, side) =
         limit_target_parts(target).ok_or(StepError::LimitPoint)?;
     let point_expr = parse(point_text.trim()).map_err(|_| StepError::LimitPoint)?;
     const_value(&point_expr).ok_or(StepError::LimitPoint)?;
-    let claimed = parse_limit_value(written)?;
+    let claimed_result = parse_limit_value(written);
     let expression = parse_var(body, variable).map_err(|_| StepError::UnsupportedLimit)?;
-    let value = const_value(&subst_x(&expression, &point_expr))
-        .ok_or(StepError::UnsupportedLimit)?;
-    Ok(LimitClaim {
-        actual: constant_limit_value(value),
-        claimed,
-        continuity: Continuity::AtInfinity,
-    })
+    if let (Ok(claimed), Some(value)) = (
+        &claimed_result,
+        const_value(&subst_x(&expression, &point_expr)),
+    ) {
+        return Ok(LimitClaim {
+            actual: constant_limit_value(value),
+            claimed: *claimed,
+            continuity: Continuity::AtInfinity,
+        });
+    }
+    // Plain continuity read through intervals reaches the values an
+    // exact constant cannot name, at one-sided points included.
+    if let Some(claim) = continuity_limit_claim(
+        &expression,
+        &point_expr,
+        side,
+        written,
+        variable,
+        claimed_result.ok(),
+        None,
+    ) {
+        return Ok(claim);
+    }
+    if let Err(error) = claimed_result {
+        if let Some(value) = const_value(&subst_x(&expression, &point_expr)) {
+            let actual = constant_limit_value(value);
+            if let Some(claim) =
+                interval_red_claim(actual, Continuity::AtInfinity, written, variable)
+            {
+                return Ok(claim);
+            }
+        }
+        return Err(error);
+    }
+    Err(StepError::UnsupportedLimit)
 }
 
 /// The `sin(t)/t` special limit under any approach letter, read on
@@ -249,7 +314,11 @@ fn special_sin_over_var(body: &str, variable: char, point: LimitPoint) -> Option
 }
 
 pub(super) fn parse_limit_point(text: &str) -> Result<LimitPoint, StepError> {
-    let word = text.trim().to_ascii_lowercase().replace('∞', "inf");
+    let word = text
+        .trim()
+        .to_ascii_lowercase()
+        .replace("\\infty", "inf")
+        .replace('∞', "inf");
     match word.as_str() {
         "inf" | "+inf" | "infinity" | "+infinity" | "oo" | "+oo" => {
             Ok(LimitPoint::PositiveInfinity)
@@ -264,7 +333,11 @@ pub(super) fn parse_limit_point(text: &str) -> Result<LimitPoint, StepError> {
 }
 
 pub(super) fn parse_limit_value(text: &str) -> Result<LimitValue, StepError> {
-    let word = text.trim().to_ascii_lowercase().replace('∞', "inf");
+    let word = text
+        .trim()
+        .to_ascii_lowercase()
+        .replace("\\infty", "inf")
+        .replace('∞', "inf");
     match word.as_str() {
         "dne" | "does not exist" | "doesn't exist" | "doesnt exist" => Ok(LimitValue::DoesNotExist),
         "inf" | "+inf" | "infinity" | "+infinity" | "oo" | "+oo" => {
@@ -3740,7 +3813,9 @@ fn body_limit(
         LimitPoint::Finite(at) => radical_limit(expr, at, side)
             .map(|pair| pair.0)
             .or_else(|| lhopital_limit(expr, at, side).map(|pair| pair.0))
+            .or_else(|| symbolic_lhopital_limit(expr, at, side, depth).map(|pair| pair.0))
             .or_else(|| widened_finite_limit(expr, at, side).map(|pair| pair.0))
+            .or_else(|| continuity_value(expr, at))
             .or_else(|| exp_limit(expr, point, side, depth).map(|pair| pair.0)),
         _ => widened_limit(expr, point, side)
             .map(|pair| pair.0)
@@ -4073,8 +4148,8 @@ fn widened_finite_limit(
     };
     match side {
         LimitSide::Both => {
-            let left = finite_side(expr, at, false)?;
-            let right = finite_side(expr, at, true)?;
+            let left = finite_side_or_pole(expr, at, false)?;
+            let right = finite_side_or_pole(expr, at, true)?;
             let (left_value, right_value) = (to_value(left), to_value(right));
             Some((
                 if left_value == right_value {
@@ -4085,8 +4160,8 @@ fn widened_finite_limit(
                 continuity,
             ))
         }
-        LimitSide::Left => finite_side(expr, at, false).map(|v| (to_value(v), continuity)),
-        LimitSide::Right => finite_side(expr, at, true).map(|v| (to_value(v), continuity)),
+        LimitSide::Left => finite_side_or_pole(expr, at, false).map(|v| (to_value(v), continuity)),
+        LimitSide::Right => finite_side_or_pole(expr, at, true).map(|v| (to_value(v), continuity)),
     }
 }
 
@@ -4101,10 +4176,2476 @@ fn widened_limit(
     match point {
         LimitPoint::Finite(at) => widened_finite_limit(expr, at, side),
         LimitPoint::PositiveInfinity => infinity_limit_value(expr, true)
+            .or_else(|| sum_inf_limit(expr, true))
             .or_else(|| radical_inf_limit(expr, true))
             .map(|value| (value, Continuity::AtInfinity)),
         LimitPoint::NegativeInfinity => infinity_limit_value(expr, false)
+            .or_else(|| sum_inf_limit(expr, false))
             .or_else(|| radical_inf_limit(expr, false))
             .map(|value| (value, Continuity::AtInfinity)),
     }
+}
+
+// ---------------------------------------------------------------------
+// Rigorous intervals for constant expressions. Every endpoint is an
+// exact rational and every operation widens rather than guesses, so a
+// separation between two intervals is a proof that the values differ
+// and an interval that stays clear of a domain boundary proves the
+// expression is continuous at the point substituted in.
+
+type Iv = (Rational, Rational);
+
+fn iv_point(value: Rational) -> Iv {
+    (value, value)
+}
+
+/// Total order on rationals that never overflows: subtraction can only
+/// overflow across opposite signs of enormous magnitude, where the
+/// signs alone decide the order.
+fn rat_cmp(a: Rational, b: Rational) -> Ordering {
+    let (sa, sb) = (a.numer().signum(), b.numer().signum());
+    if sa != sb {
+        return sa.cmp(&sb);
+    }
+    if sa == 0 {
+        return Ordering::Equal;
+    }
+    let mag = cmp_mag(
+        a.numer().unsigned_abs(),
+        a.denom() as u128,
+        b.numer().unsigned_abs(),
+        b.denom() as u128,
+    );
+    if sa < 0 {
+        mag.reverse()
+    } else {
+        mag
+    }
+}
+
+/// Compares `an/ad` with `bn/bd` (all positive) by integer parts and
+/// reciprocals, which flip the order. This is the Euclidean
+/// algorithm, so no product is ever formed and nothing overflows.
+fn cmp_mag(an: u128, ad: u128, bn: u128, bd: u128) -> Ordering {
+    let (mut an, mut ad, mut bn, mut bd) = (an, ad, bn, bd);
+    let mut flip = false;
+    loop {
+        let (qa, qb) = (an / ad, bn / bd);
+        if qa != qb {
+            let o = qa.cmp(&qb);
+            return if flip { o.reverse() } else { o };
+        }
+        let (ra, rb) = (an % ad, bn % bd);
+        match (ra == 0, rb == 0) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => return if flip { Ordering::Greater } else { Ordering::Less },
+            (false, true) => return if flip { Ordering::Less } else { Ordering::Greater },
+            (false, false) => {}
+        }
+        let (nan, nad, nbn, nbd) = (ad, ra, bd, rb);
+        an = nan;
+        ad = nad;
+        bn = nbn;
+        bd = nbd;
+        flip = !flip;
+    }
+}
+
+fn rat_min(a: Rational, b: Rational) -> Rational {
+    if rat_cmp(a, b) == Ordering::Greater {
+        b
+    } else {
+        a
+    }
+}
+
+fn rat_max(a: Rational, b: Rational) -> Rational {
+    if rat_cmp(a, b) == Ordering::Less {
+        b
+    } else {
+        a
+    }
+}
+
+fn iv_excludes(iv: Iv, value: Rational) -> bool {
+    iv.0.minus(value).is_some_and(|d| d.numer() > 0)
+        || value.minus(iv.1).is_some_and(|d| d.numer() > 0)
+}
+
+fn iv_contains_zero(iv: Iv) -> bool {
+    !iv_excludes(iv, Rational::ZERO)
+}
+
+fn iv_disjoint(a: Iv, b: Iv) -> bool {
+    rat_cmp(a.1, b.0) == Ordering::Less || rat_cmp(b.1, a.0) == Ordering::Less
+}
+
+/// Widens an interval outward to a `2^-bits` grid, so later sums and
+/// products share one bounded denominator instead of overflowing.
+fn snap_iv_out(iv: Iv, bits: u32) -> Option<Iv> {
+    let unit = 1i128.checked_shl(bits)?;
+    let lo_s = iv.0.times(Rational::from_int(unit))?;
+    let hi_s = iv.1.times(Rational::from_int(unit))?;
+    let lo = Rational::new(floor_rat(lo_s), unit)?;
+    let hi = Rational::new(-floor_rat(hi_s.negated()?), unit)?;
+    Some((lo, hi))
+}
+
+fn snapped_pair(a: Iv, b: Iv) -> (Iv, Iv) {
+    match (snap_iv_out(a, 40), snap_iv_out(b, 40)) {
+        (Some(x), Some(y)) => (x, y),
+        _ => (a, b),
+    }
+}
+
+fn iv_add(a: Iv, b: Iv) -> Option<Iv> {
+    let (a, b) = snapped_pair(a, b);
+    Some((a.0.plus(b.0)?, a.1.plus(b.1)?))
+}
+
+fn iv_sub(a: Iv, b: Iv) -> Option<Iv> {
+    let (a, b) = snapped_pair(a, b);
+    Some((a.0.minus(b.1)?, a.1.minus(b.0)?))
+}
+
+fn iv_neg(iv: Iv) -> Option<Iv> {
+    Some((iv.1.negated()?, iv.0.negated()?))
+}
+
+fn iv_mul(a: Iv, b: Iv) -> Option<Iv> {
+    let (a, b) = snapped_pair(a, b);
+    let corners = [
+        a.0.times(b.0)?,
+        a.0.times(b.1)?,
+        a.1.times(b.0)?,
+        a.1.times(b.1)?,
+    ];
+    let mut lo = corners[0];
+    let mut hi = corners[0];
+    for c in corners {
+        if rat_cmp(c, lo) == Ordering::Less {
+            lo = c;
+        }
+        if rat_cmp(c, hi) == Ordering::Greater {
+            hi = c;
+        }
+    }
+    Some((lo, hi))
+}
+
+fn iv_div(a: Iv, b: Iv) -> Option<Iv> {
+    if iv_contains_zero(b) {
+        return None;
+    }
+    let recip = (Rational::ONE.over(b.1)?, Rational::ONE.over(b.0)?);
+    iv_mul(a, recip)
+}
+
+fn iv_abs(iv: Iv) -> Option<Iv> {
+    if iv.0.numer() >= 0 {
+        return Some(iv);
+    }
+    if iv.1.numer() <= 0 {
+        return iv_neg(iv);
+    }
+    let hi = rat_max(iv.0.negated()?, iv.1);
+    Some((Rational::ZERO, hi))
+}
+
+fn floor_rat(value: Rational) -> i128 {
+    value.numer().div_euclid(value.denom())
+}
+
+/// A power of a whole constant interval at a rational exponent. A
+/// negative base is read over the reals: only an odd root reaches it,
+/// with the sign carried by the numerator. Anything else is refused.
+fn iv_pow(base: Iv, expo: Iv) -> Option<Iv> {
+    if expo.0 == expo.1 {
+        let r = expo.0;
+        if r.is_zero() {
+            // 0^0 is undefined; any other base to the 0 power is 1.
+            if base.0 == Rational::ZERO && base.1 == Rational::ZERO {
+                return None;
+            }
+            if iv_contains_zero(base) {
+                return None;
+            }
+            return Some(iv_point(Rational::ONE));
+        }
+        if base.0.numer() > 0 {
+            return interval_pow_bounds(base, r);
+        }
+        if base.0 == base.1 {
+            return point_pow_iv(base.0, r);
+        }
+        // A non-point interval reaching negative bases: odd roots only.
+        if r.denom() % 2 == 0 {
+            return None;
+        }
+        let p = r.numer();
+        if p > 0 {
+            return odd_root_pow_iv(base, r);
+        }
+        let pos = odd_root_pow_iv(base, Rational::new(p.abs(), r.denom())?)?;
+        return iv_div(iv_point(Rational::ONE), pos);
+    }
+    // Both sides vary: only a positive base is monotone enough to bound
+    // by the four corners.
+    if base.0.numer() <= 0 {
+        return None;
+    }
+    let mut lo: Option<Rational> = None;
+    let mut hi: Option<Rational> = None;
+    for b in [base.0, base.1] {
+        for e in [expo.0, expo.1] {
+            let corner = interval_pow_bounds((b, b), e)?;
+            lo = Some(match lo {
+                None => corner.0,
+                Some(v) => rat_min(v, corner.0),
+            });
+            hi = Some(match hi {
+                None => corner.1,
+                Some(v) => rat_max(v, corner.1),
+            });
+        }
+    }
+    Some((lo?, hi?))
+}
+
+/// The power of one exact rational base, as a sound interval.
+fn point_pow_iv(base: Rational, r: Rational) -> Option<Iv> {
+    if r.is_zero() {
+        return if base.is_zero() {
+            None
+        } else {
+            Some(iv_point(Rational::ONE))
+        };
+    }
+    if base.numer() >= 0 {
+        return interval_pow_bounds((base, base), r);
+    }
+    if r.denom() % 2 == 0 {
+        return None;
+    }
+    let mag = interval_pow_bounds((base.negated()?, base.negated()?), r)?;
+    if r.numer() % 2 != 0 {
+        Some((mag.1.negated()?, mag.0.negated()?))
+    } else {
+        Some(mag)
+    }
+}
+
+/// `b^(p/q)` with q odd and p positive over an interval that may cross
+/// zero: monotone when p is odd, smallest at the crossing when p is even.
+fn odd_root_pow_iv(base: Iv, r: Rational) -> Option<Iv> {
+    let lo = point_pow_iv(base.0, r)?;
+    let hi = point_pow_iv(base.1, r)?;
+    let mut out_lo = rat_min(lo.0, hi.0);
+    let mut out_hi = rat_max(lo.1, hi.1);
+    if r.numer() % 2 == 0 && iv_contains_zero(base) {
+        out_lo = rat_min(out_lo, Rational::ZERO);
+        out_hi = rat_max(out_hi, Rational::ZERO);
+    }
+    Some((out_lo, out_hi))
+}
+
+
+
+/// `sum` widened by a nonnegative remainder bound, snapped outward to
+/// the grid of the sum denominator so no wide product is formed.
+/// The multiple of `2^-bits` nearest to `v`, for series summed in
+/// fixed point: the snap error is at most half a grid step.
+fn nearest_grid(v: Rational, bits: u32) -> Option<Rational> {
+    let unit = 1i128.checked_shl(bits)?;
+    let scaled = v.times(Rational::from_int(unit))?;
+    let shifted = scaled.plus(Rational::new(1, 2)?)?;
+    Rational::new(floor_rat(shifted), unit)
+}
+
+fn widen_iv(sum: Rational, rem: Rational) -> Option<Iv> {
+    let rem = rem.abs_value()?;
+    let scaled = rem.numer().checked_mul(sum.denom())?;
+    let k = if scaled % rem.denom() == 0 {
+        scaled / rem.denom()
+    } else {
+        scaled / rem.denom() + 1
+    };
+    let lo_n = sum.numer().checked_sub(k)?;
+    let hi_n = sum.numer().checked_add(k)?;
+    Some((
+        Rational::new(lo_n, sum.denom())?,
+        Rational::new(hi_n, sum.denom())?,
+    ))
+}
+
+/// Sine (odd) or cosine of one rational point by its Taylor sum in
+/// fixed point: the angle is snapped to a `2^-20` grid (sine and
+/// cosine change by at most the angle change), the terms are carried
+/// as integers scaled by `2^76`, and the result is widened by
+/// `2^-19`, which covers the snap, the truncation of each term and
+/// the dropped tail.
+fn trig_point_series(r: Rational, odd: bool) -> Option<Iv> {
+    if r.is_zero() {
+        return Some(iv_point(if odd {
+            Rational::ZERO
+        } else {
+            Rational::ONE
+        }));
+    }
+    if rat_cmp(r.abs_value()?, Rational::from_int(4)) == Ordering::Greater {
+        return None;
+    }
+    let x = nearest_grid(r, 20)?;
+    let (p, q) = (x.numer(), x.denom());
+    let p2 = p.checked_mul(p)?;
+    let q2 = q.checked_mul(q)?;
+    let scale: i128 = 1 << 76;
+    let mut term: i128 = if odd {
+        scale.checked_mul(p)? / q
+    } else {
+        scale
+    };
+    let mut total = term;
+    let mut done = term == 0;
+    for k in 1..=80u32 {
+        let k = i128::from(k);
+        let (d1, d2) = if odd {
+            (2 * k, 2 * k + 1)
+        } else {
+            (2 * k - 1, 2 * k)
+        };
+        let div = q2.checked_mul(d1)?.checked_mul(d2)?;
+        term = term.checked_mul(p2)? / div;
+        term = term.checked_neg()?;
+        if term == 0 {
+            done = true;
+            break;
+        }
+        total = total.checked_add(term)?;
+    }
+    if !done {
+        return None;
+    }
+    widen_iv(Rational::new(total, scale)?, Rational::new(1, 1 << 19)?)
+}
+
+fn sin_point_iv(r: Rational) -> Option<Iv> {
+    trig_point_series(r, true)
+}
+
+fn cos_point_iv(r: Rational) -> Option<Iv> {
+    trig_point_series(r, false)
+}
+
+/// True when no pole of the tangent family (offset one half) or the
+/// cotangent family (offset zero) can lie in the interval, read against
+/// the proven bounds for pi.
+fn avoids_poles(iv: Iv, half_offset: bool) -> bool {
+    let (pi_lo, pi_hi) = pi_bounds();
+    let width = match iv.1.minus(iv.0) {
+        Some(w) => w,
+        None => return false,
+    };
+    // Poles repeat every pi, so an interval wider than pi holds one.
+    if rat_cmp(width, pi_lo) == Ordering::Greater {
+        return false;
+    }
+    let pi_mid = match pi_lo.plus(pi_hi).and_then(|s| s.over(Rational::from_int(2))) {
+        Some(v) => v,
+        None => return false,
+    };
+    let k_lo = match iv.0.over(pi_mid) {
+        Some(q) => floor_rat(q) - 2,
+        None => return false,
+    };
+    let k_hi = match iv.1.over(pi_mid) {
+        Some(q) => floor_rat(q) + 2,
+        None => return false,
+    };
+    if k_hi.saturating_sub(k_lo) > 64 {
+        return false;
+    }
+    let mut k = k_lo;
+    while k <= k_hi {
+        let mult = if half_offset {
+            match Rational::new(2 * k + 1, 2) {
+                Some(v) => v,
+                None => return false,
+            }
+        } else {
+            Rational::from_int(k)
+        };
+        let pole = if mult.numer() >= 0 {
+            match (mult.times(pi_lo), mult.times(pi_hi)) {
+                (Some(a), Some(b)) => (a, b),
+                _ => return false,
+            }
+        } else {
+            match (mult.times(pi_hi), mult.times(pi_lo)) {
+                (Some(a), Some(b)) => (a, b),
+                _ => return false,
+            }
+        };
+        if rat_cmp(pole.0, iv.1) != Ordering::Greater
+            && rat_cmp(iv.0, pole.1) != Ordering::Greater
+        {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Shift an argument interval by a whole number of turns into the range
+/// near zero. The shift uses the pi bounds, so the result soundly
+/// covers every shifted true argument.
+fn trig_reduce(iv: Iv) -> Option<Iv> {
+    let (pi_lo, pi_hi) = pi_bounds();
+    let pi_mid = pi_lo.plus(pi_hi)?.over(Rational::from_int(2))?;
+    let mid = iv.0.plus(iv.1)?.over(Rational::from_int(2))?;
+    let turns = mid.over(pi_mid.times(Rational::from_int(2))?)?;
+    let shifted = turns.plus(Rational::new(1, 2)?)?;
+    let k = floor_rat(shifted);
+    if k.abs() > 64 {
+        return None;
+    }
+    let two_k = Rational::from_int(2 * k);
+    if k >= 0 {
+        Some((iv.0.minus(two_k.times(pi_hi)?)?, iv.1.minus(two_k.times(pi_lo)?)?))
+    } else {
+        Some((iv.0.minus(two_k.times(pi_lo)?)?, iv.1.minus(two_k.times(pi_hi)?)?))
+    }
+}
+
+/// Does the interval for `mult * pi` meet `iv`?
+fn pi_multiple_meets(mult: Rational, iv: Iv) -> bool {
+    let (pi_lo, pi_hi) = pi_bounds();
+    let pole = if mult.numer() >= 0 {
+        match (mult.times(pi_lo), mult.times(pi_hi)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return false,
+        }
+    } else {
+        match (mult.times(pi_hi), mult.times(pi_lo)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return false,
+        }
+    };
+    rat_cmp(pole.0, iv.1) != Ordering::Greater
+        && rat_cmp(iv.0, pole.1) != Ordering::Greater
+}
+
+fn sin_iv(iv: Iv) -> Option<Iv> {
+    if iv.0 == Rational::ZERO && iv.1 == Rational::ZERO {
+        return Some(iv_point(Rational::ZERO));
+    }
+    let wide = iv.1.minus(iv.0).map(|w| rat_cmp(w, Rational::from_int(7)));
+    if wide.is_some_and(|o| o != Ordering::Less) {
+        return Some((Rational::from_int(-1), Rational::ONE));
+    }
+    let red = trig_reduce(iv).unwrap_or(iv);
+    let (Some(lo_iv), Some(hi_iv)) = (sin_point_iv(red.0), sin_point_iv(red.1)) else {
+        return Some((Rational::from_int(-1), Rational::ONE));
+    };
+    let mut lo = rat_min(lo_iv.0, hi_iv.0);
+    let mut hi = rat_max(lo_iv.1, hi_iv.1);
+    for j in -2i128..=2 {
+        // sin peaks at pi/2 and bottoms at 3*pi/2, plus whole turns.
+        if pi_multiple_meets(Rational::new(1 + 4 * j, 2)?, red) {
+            hi = rat_max(hi, Rational::ONE);
+        }
+        if pi_multiple_meets(Rational::new(3 + 4 * j, 2)?, red) {
+            lo = rat_min(lo, Rational::from_int(-1));
+        }
+    }
+    Some((rat_max(lo, Rational::from_int(-1)), rat_min(hi, Rational::ONE)))
+}
+
+fn cos_iv(iv: Iv) -> Option<Iv> {
+    if iv.0 == Rational::ZERO && iv.1 == Rational::ZERO {
+        return Some(iv_point(Rational::ONE));
+    }
+    let wide = iv.1.minus(iv.0).map(|w| rat_cmp(w, Rational::from_int(7)));
+    if wide.is_some_and(|o| o != Ordering::Less) {
+        return Some((Rational::from_int(-1), Rational::ONE));
+    }
+    let red = trig_reduce(iv).unwrap_or(iv);
+    let (Some(lo_iv), Some(hi_iv)) = (cos_point_iv(red.0), cos_point_iv(red.1)) else {
+        return Some((Rational::from_int(-1), Rational::ONE));
+    };
+    let mut lo = rat_min(lo_iv.0, hi_iv.0);
+    let mut hi = rat_max(lo_iv.1, hi_iv.1);
+    for j in -2i128..=2 {
+        if pi_multiple_meets(Rational::from_int(2 * j), red) {
+            hi = rat_max(hi, Rational::ONE);
+        }
+        if pi_multiple_meets(Rational::from_int(1 + 2 * j), red) {
+            lo = rat_min(lo, Rational::from_int(-1));
+        }
+    }
+    Some((rat_max(lo, Rational::from_int(-1)), rat_min(hi, Rational::ONE)))
+}
+
+
+
+/// Arctangent of one rational point in [0, 1] by the alternating
+/// series over one common denominator. The terms decrease, so the
+/// tail is at most the first omitted term. At 1 the value is pi/4.
+fn atan_small_iv(a: Rational) -> Option<Iv> {
+    if a.is_zero() {
+        return Some(iv_point(Rational::ZERO));
+    }
+    if a == Rational::ONE {
+        let (pi_lo, pi_hi) = pi_bounds();
+        return Some((
+            pi_lo.over(Rational::from_int(4))?,
+            pi_hi.over(Rational::from_int(4))?,
+        ));
+    }
+    if rat_cmp(a.abs_value()?, Rational::ONE) == Ordering::Greater {
+        return None;
+    }
+    // The alternating series in fixed point, snapped to a `2^-20`
+    // grid; arctangent changes by at most the argument change, and
+    // the `2^-19` widening covers snap, truncation and tail. A point
+    // too close to one for the sum to settle in 400 steps stays grey.
+    let x = nearest_grid(a, 20)?;
+    let (p, q) = (x.numer(), x.denom());
+    let p2 = p.checked_mul(p)?;
+    let q2 = q.checked_mul(q)?;
+    let scale: i128 = 1 << 76;
+    let mut term: i128 = scale.checked_mul(p)? / q;
+    let mut total = term;
+    let mut done = term == 0;
+    for k in 1..=400i128 {
+        let step = term.checked_mul(p2)? / q2;
+        let step = step.checked_mul(2 * k - 1)? / (2 * k + 1);
+        term = step.checked_neg()?;
+        if term == 0 {
+            done = true;
+            break;
+        }
+        total = total.checked_add(term)?;
+    }
+    if !done {
+        return None;
+    }
+    widen_iv(Rational::new(total, scale)?, Rational::new(1, 1 << 19)?)
+}
+
+/// Natural logarithm of one positive rational point. The shared
+/// atanh bounds are used when they manage; otherwise the same series
+/// is summed over one common denominator, with the geometric tail
+/// bound for the terms the exact integers cannot reach.
+fn ln_point_iv(value: Rational) -> Option<Iv> {
+    if value.numer() <= 0 {
+        return None;
+    }
+    if value == Rational::ONE {
+        return Some(iv_point(Rational::ZERO));
+    }
+    if rat_cmp(value, Rational::ONE) == Ordering::Less {
+        let flipped = ln_point_iv(Rational::ONE.over(value)?)?;
+        return Some((flipped.1.negated()?, flipped.0.negated()?));
+    }
+    if let Some(bounds) = ln_bounds(value) {
+        return Some(bounds);
+    }
+    // Reduce by powers of two into `[1, 2]`, where the atanh series
+    // settles quickly, and add back whole `ln 2` pieces.
+    let mut scaled = value;
+    let mut pieces: i128 = 0;
+    while rat_cmp(scaled, Rational::from_int(2)) == Ordering::Greater {
+        scaled = scaled.over(Rational::from_int(2))?;
+        pieces = pieces.checked_add(1)?;
+        if pieces > 256 {
+            return None;
+        }
+    }
+    let base = ln_atanh_iv(scaled)?;
+    if pieces == 0 {
+        return Some(base);
+    }
+    let two = Rational::from_int(2);
+    let ln_two = match ln_bounds(two) {
+        Some(b) => b,
+        None => ln_atanh_iv(two)?,
+    };
+    let add_lo = ln_two.0.times(Rational::from_int(pieces))?;
+    let add_hi = ln_two.1.times(Rational::from_int(pieces))?;
+    Some((base.0.plus(add_lo)?, base.1.plus(add_hi)?))
+}
+
+/// Natural logarithm of a point in `[1, 2]` by the atanh series in
+/// fixed point: `y = (v-1)/(v+1)` is snapped to a `2^-20` grid and
+/// stays under `1/3`, where `d(ln)/dy` is under three, so a `2^-16`
+/// widening covers snap, truncation and tail.
+fn ln_atanh_iv(value: Rational) -> Option<Iv> {
+    let y = value.minus(Rational::ONE)?.over(value.plus(Rational::ONE)?)?;
+    if y.numer() < 0 {
+        return None;
+    }
+    let ys = nearest_grid(y, 20)?;
+    if rat_cmp(ys, Rational::new(1, 3)?) == Ordering::Greater {
+        return None;
+    }
+    let (p, q) = (ys.numer(), ys.denom());
+    let p2 = p.checked_mul(p)?;
+    let q2 = q.checked_mul(q)?;
+    let scale: i128 = 1 << 76;
+    let mut term: i128 = scale.checked_mul(p)? / q;
+    let mut total = term;
+    let mut done = term == 0;
+    for k in 1..=400i128 {
+        let step = term.checked_mul(p2)? / q2;
+        term = step.checked_mul(2 * k - 1)? / (2 * k + 1);
+        if term == 0 {
+            done = true;
+            break;
+        }
+        total = total.checked_add(term)?;
+    }
+    if !done {
+        return None;
+    }
+    let doubled = Rational::new(total, scale)?.times(Rational::from_int(2))?;
+    widen_iv(doubled, Rational::new(1, 1 << 16)?)
+}
+
+/// `e^x` at one point in `[8, -8]` by its Taylor sum in fixed
+/// point: the point is snapped to a `2^-40` grid, the terms are
+/// integers scaled by `2^60`, and a `2^-24` widening covers the snap
+/// (at most `2^-29` of value), truncation and tail.
+fn exp_point_iv(x: Rational) -> Option<Iv> {
+    if rat_cmp(x.abs_value()?, Rational::from_int(8)) == Ordering::Greater {
+        return None;
+    }
+    let xs = nearest_grid(x, 40)?;
+    let (p, q) = (xs.numer(), xs.denom());
+    let scale: i128 = 1 << 60;
+    let mut term: i128 = scale;
+    let mut total: i128 = scale;
+    let mut done = false;
+    for k in 1..=300i128 {
+        term = term.checked_mul(p)? / q.checked_mul(k)?;
+        if term == 0 {
+            done = true;
+            break;
+        }
+        total = total.checked_add(term)?;
+    }
+    if !done {
+        return None;
+    }
+    widen_iv(Rational::new(total, scale)?, Rational::new(1, 1 << 24)?)
+}
+
+fn exp_iv(iv: Iv) -> Option<Iv> {
+    let lo = exp_point_iv(iv.0)?;
+    let hi = exp_point_iv(iv.1)?;
+    Some((lo.0, hi.1))
+}
+
+fn atan_point_iv(r: Rational) -> Option<Iv> {
+    if r.is_zero() {
+        return Some(iv_point(Rational::ZERO));
+    }
+    let neg = r.numer() < 0;
+    let a = if neg { r.negated()? } else { r };
+    let mag = if rat_cmp(a, Rational::ONE) == Ordering::Greater {
+        let small = atan_small_iv(Rational::ONE.over(a)?)?;
+        let (pi_lo, pi_hi) = pi_bounds();
+        let half_lo = pi_lo.over(Rational::from_int(2))?;
+        let half_hi = pi_hi.over(Rational::from_int(2))?;
+        (half_lo.minus(small.1)?, half_hi.minus(small.0)?)
+    } else {
+        atan_small_iv(a)?
+    };
+    if neg {
+        Some((mag.1.negated()?, mag.0.negated()?))
+    } else {
+        Some(mag)
+    }
+}
+
+fn atan_iv(iv: Iv) -> Option<Iv> {
+    let lo = atan_point_iv(iv.0)?;
+    let hi = atan_point_iv(iv.1)?;
+    Some((rat_min(lo.0, hi.0), rat_max(lo.1, hi.1)))
+}
+
+/// Evaluate a constant expression to a sound interval when one can
+/// be formed, with a flag for whether every domain condition holds
+/// strictly at this point (a denominator clear of zero, a logarithm
+/// argument above zero, a radicand above zero, a tangent argument
+/// clear of its poles). The flag is what continuity at the
+/// substituted point rests on; without an interval the flag can
+/// still speak for structure, but becomes false wherever a condition
+/// needs the missing bound.
+fn const_eval(expr: &Expr, depth: u32) -> (Option<Iv>, bool) {
+    if depth > 48 {
+        return (None, false);
+    }
+    match expr {
+        Expr::Number(v) => (Some(iv_point(*v)), true),
+        Expr::Pi => (Some(pi_bounds()), true),
+        Expr::E => (euler_bounds(), true),
+        Expr::X => (None, false),
+        Expr::Neg(inner) => {
+            let (iv, ok) = const_eval(inner, depth + 1);
+            (iv.and_then(iv_neg), ok)
+        }
+        Expr::Add(a, b) => {
+            let (ia, oka) = const_eval(a, depth + 1);
+            let (ib, okb) = const_eval(b, depth + 1);
+            (
+                match (ia, ib) {
+                    (Some(x), Some(z)) => iv_add(x, z),
+                    _ => None,
+                },
+                oka && okb,
+            )
+        }
+        Expr::Sub(a, b) => {
+            let (ia, oka) = const_eval(a, depth + 1);
+            let (ib, okb) = const_eval(b, depth + 1);
+            (
+                match (ia, ib) {
+                    (Some(x), Some(z)) => iv_sub(x, z),
+                    _ => None,
+                },
+                oka && okb,
+            )
+        }
+        Expr::Mul(a, b) => {
+            let (ia, oka) = const_eval(a, depth + 1);
+            let (ib, okb) = const_eval(b, depth + 1);
+            (
+                match (ia, ib) {
+                    (Some(x), Some(z)) => iv_mul(x, z),
+                    _ => None,
+                },
+                oka && okb,
+            )
+        }
+        Expr::Div(a, b) => {
+            let (ia, oka) = const_eval(a, depth + 1);
+            let (ib, okb) = const_eval(b, depth + 1);
+            let clear = ib.is_some_and(|v| iv_excludes(v, Rational::ZERO));
+            (
+                match (ia, ib) {
+                    (Some(x), Some(z)) => iv_div(x, z),
+                    _ => None,
+                },
+                oka && okb && clear,
+            )
+        }
+        Expr::Abs(inner) => {
+            let (iv, ok) = const_eval(inner, depth + 1);
+            (iv.and_then(iv_abs), ok)
+        }
+        Expr::Pow(base, by) => {
+            let (ib, okb) = const_eval(base, depth + 1);
+            let iv = ib.and_then(|v| iv_pow(v, iv_point(Rational::from_int(i128::from(*by)))));
+            let domain = match ib {
+                Some(v) => {
+                    if *by <= 0 {
+                        iv_excludes(v, Rational::ZERO)
+                    } else {
+                        true
+                    }
+                }
+                None => *by > 0,
+            };
+            (iv, okb && domain)
+        }
+        Expr::Sqrt(inner) => {
+            let (iv, ok) = const_eval(inner, depth + 1);
+            let root = iv.and_then(|v| {
+                if v.0.numer() < 0 {
+                    None
+                } else if v.0 == v.1 {
+                    match v.0.exact_sqrt() {
+                        Some(r) => Some(iv_point(r)),
+                        None => match (kth_root_bounds(v.0, 2), kth_root_bounds(v.1, 2)) {
+                            (Some(a), Some(b)) => Some((a.0, b.1)),
+                            _ => None,
+                        },
+                    }
+                } else {
+                    match (kth_root_bounds(v.0, 2), kth_root_bounds(v.1, 2)) {
+                        (Some(a), Some(b)) => Some((a.0, b.1)),
+                        _ => None,
+                    }
+                }
+            });
+            let strict = iv.is_some_and(|v| v.0.numer() > 0);
+            (root, ok && strict)
+        }
+        Expr::Exp(base, by) => {
+            let (ib, okb) = const_eval(base, depth + 1);
+            let (ie, oke) = const_eval(by, depth + 1);
+            let iv = if matches!(base.as_ref(), Expr::E) {
+                ie.and_then(exp_iv)
+            } else {
+                match (ib, ie) {
+                    (Some(x), Some(z)) => iv_pow(x, z),
+                    _ => None,
+                }
+            };
+            let base_zero_bad = matches!(
+                (ib, ie),
+                (Some(b), Some(e))
+                    if b.0.is_zero() && b.1.is_zero()
+                        && e.0 == e.1
+                        && rat_cmp(e.0, Rational::ZERO) != Ordering::Greater
+            );
+            let domain = if matches!(base.as_ref(), Expr::E)
+                || ie.is_some_and(|e| e.0 == e.1 && e.0.denom() % 2 == 1)
+            {
+                !base_zero_bad
+            } else {
+                ib.is_some_and(|b| b.0.numer() > 0)
+            };
+            (iv, okb && oke && domain)
+        }
+        Expr::Log { base, arg } => {
+            let (iarg, okarg) = const_eval(arg, depth + 1);
+            let arg_ok = iarg.is_some_and(|v| v.0.numer() > 0);
+            if matches!(base.as_ref(), Expr::E) {
+                let iv = iarg.and_then(|v| {
+                    if v.0.numer() <= 0 {
+                        None
+                    } else {
+                        match (ln_point_iv(v.0), ln_point_iv(v.1)) {
+                            (Some(a), Some(b)) => Some((a.0, b.1)),
+                            _ => None,
+                        }
+                    }
+                });
+                return (iv, okarg && arg_ok);
+            }
+            let (ibase, okbase) = const_eval(base, depth + 1);
+            let base_ok = okbase
+                && ibase.is_some_and(|v| v.0.numer() > 0 && iv_excludes(v, Rational::ONE));
+            let iv = match (iarg, ibase) {
+                (Some(a), Some(b)) if a.0.numer() > 0 && b.0 == b.1 => {
+                    match (ln_point_iv(a.0), ln_point_iv(a.1), ln_point_iv(b.0)) {
+                        (Some(la), Some(lb), Some(lbase)) => {
+                            iv_div((la.0, lb.1), lbase)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            (iv, okarg && arg_ok && base_ok)
+        }
+        Expr::Sin(arg) => {
+            let (iv, ok) = const_eval(arg, depth + 1);
+            (iv.and_then(sin_iv), ok)
+        }
+        Expr::Cos(arg) => {
+            let (iv, ok) = const_eval(arg, depth + 1);
+            (iv.and_then(cos_iv), ok)
+        }
+        Expr::Tan(arg) => {
+            let (iv, ok) = const_eval(arg, depth + 1);
+            let clear = iv.is_some_and(|v| avoids_poles(v, true));
+            let value = iv.and_then(|v| {
+                if avoids_poles(v, true) {
+                    iv_div(sin_iv(v)?, cos_iv(v)?)
+                } else {
+                    None
+                }
+            });
+            (value, ok && clear)
+        }
+        Expr::Sec(arg) => {
+            let (iv, ok) = const_eval(arg, depth + 1);
+            let clear = iv.is_some_and(|v| avoids_poles(v, true));
+            let value = iv.and_then(|v| {
+                if avoids_poles(v, true) {
+                    iv_div(iv_point(Rational::ONE), cos_iv(v)?)
+                } else {
+                    None
+                }
+            });
+            (value, ok && clear)
+        }
+        Expr::Csc(arg) => {
+            let (iv, ok) = const_eval(arg, depth + 1);
+            let clear = iv.is_some_and(|v| avoids_poles(v, false));
+            let value = iv.and_then(|v| {
+                if avoids_poles(v, false) {
+                    iv_div(iv_point(Rational::ONE), sin_iv(v)?)
+                } else {
+                    None
+                }
+            });
+            (value, ok && clear)
+        }
+        Expr::Cot(arg) => {
+            let (iv, ok) = const_eval(arg, depth + 1);
+            let clear = iv.is_some_and(|v| avoids_poles(v, false));
+            let value = iv.and_then(|v| {
+                if avoids_poles(v, false) {
+                    iv_div(cos_iv(v)?, sin_iv(v)?)
+                } else {
+                    None
+                }
+            });
+            (value, ok && clear)
+        }
+        Expr::Asin(arg) | Expr::Acos(arg) => {
+            let (iv, ok) = const_eval(arg, depth + 1);
+            let inside = iv.is_some_and(|v| {
+                v.0.numer() > -v.0.denom() && v.1.numer() < v.1.denom()
+            });
+            (None, ok && inside)
+        }
+        Expr::Atan(arg) => {
+            let (iv, ok) = const_eval(arg, depth + 1);
+            (iv.and_then(atan_iv), ok)
+        }
+        Expr::Angle(inner, unit) => {
+            let (iv, ok) = const_eval(inner, depth + 1);
+            match unit {
+                AngleUnit::Radians => (iv, ok),
+                AngleUnit::Degrees => {
+                    let (pi_lo, pi_hi) = pi_bounds();
+                    let scale = match (
+                        pi_lo.over(Rational::from_int(180)),
+                        pi_hi.over(Rational::from_int(180)),
+                    ) {
+                        (Some(a), Some(b)) => Some((a, b)),
+                        _ => None,
+                    };
+                    let scaled = match (iv, scale) {
+                        (Some(v), Some(s)) => iv_mul(v, s),
+                        _ => None,
+                    };
+                    (scaled, ok)
+                }
+            }
+        }
+    }
+}
+
+fn const_interval(expr: &Expr) -> Option<Iv> {
+    const_eval(expr, 0).0
+}
+
+// ---------------------------------------------------------------------
+// A canonical written form for constant expressions: rational
+// arithmetic folded, every sum and product flattened with its pieces
+// in a fixed order, signs pulled out of even and odd functions the
+// same way on both sides. Two constants with the same text here are
+// equal; the text is also what a proved limit is reported with.
+
+fn render_const(expr: &Expr, depth: u32) -> String {
+    if depth > 24 {
+        return "?".to_string();
+    }
+    match expr {
+        Expr::Number(v) => rat_text(*v),
+        Expr::Pi => "pi".to_string(),
+        Expr::E => "e".to_string(),
+        Expr::X => "x".to_string(),
+        Expr::Neg(inner) => format!("-{}", render_factor(inner, depth + 1)),
+        Expr::Add(a, b) => format!(
+            "{}{}",
+            render_const(a, depth + 1),
+            render_signed(b, '+', depth + 1)
+        ),
+        Expr::Sub(a, b) => format!(
+            "{}{}",
+            render_const(a, depth + 1),
+            render_signed(b, '-', depth + 1)
+        ),
+        Expr::Mul(a, b) => format!(
+            "{}*{}",
+            render_factor(a, depth + 1),
+            render_factor(b, depth + 1)
+        ),
+        Expr::Div(a, b) => format!(
+            "{}/{}",
+            render_catalog_factor(a, depth + 1),
+            render_factor(b, depth + 1)
+        ),
+        Expr::Pow(base, by) => {
+            if *by >= 0 {
+                format!("{}^{}", render_factor(base, depth + 1), by)
+            } else {
+                format!("{}^({})", render_factor(base, depth + 1), by)
+            }
+        }
+        Expr::Exp(base, by) => format!(
+            "{}^({})",
+            render_factor(base, depth + 1),
+            render_const(by, depth + 1)
+        ),
+        Expr::Sqrt(inner) => format!("sqrt({})", render_const(inner, depth + 1)),
+        Expr::Abs(inner) => format!("abs({})", render_const(inner, depth + 1)),
+        Expr::Sin(a) => format!("sin({})", render_const(a, depth + 1)),
+        Expr::Cos(a) => format!("cos({})", render_const(a, depth + 1)),
+        Expr::Tan(a) => format!("tan({})", render_const(a, depth + 1)),
+        Expr::Sec(a) => format!("sec({})", render_const(a, depth + 1)),
+        Expr::Csc(a) => format!("csc({})", render_const(a, depth + 1)),
+        Expr::Cot(a) => format!("cot({})", render_const(a, depth + 1)),
+        Expr::Asin(a) => format!("asin({})", render_const(a, depth + 1)),
+        Expr::Acos(a) => format!("acos({})", render_const(a, depth + 1)),
+        Expr::Atan(a) => format!("atan({})", render_const(a, depth + 1)),
+        Expr::Log { base, arg } => {
+            if matches!(base.as_ref(), Expr::E) {
+                format!("ln({})", render_const(arg, depth + 1))
+            } else {
+                format!(
+                    "log{}({})",
+                    render_factor(base, depth + 1),
+                    render_const(arg, depth + 1)
+                )
+            }
+        }
+        Expr::Angle(inner, unit) => match unit {
+            AngleUnit::Degrees => format!("{}deg", render_const(inner, depth + 1)),
+            AngleUnit::Radians => render_const(inner, depth + 1),
+        },
+    }
+}
+
+fn render_signed(expr: &Expr, sign: char, depth: u32) -> String {
+    match expr {
+        Expr::Neg(inner) => format!("-{}", render_term(inner, depth + 1)),
+        Expr::Number(v) if v.numer() < 0 => {
+            let mag = v.negated().unwrap_or(*v);
+            if sign == '+' {
+                format!("-{}", rat_text(mag))
+            } else {
+                format!("+{}", rat_text(mag))
+            }
+        }
+        _ => format!("{}{}", sign, render_term(expr, depth + 1)),
+    }
+}
+
+fn render_term(expr: &Expr, depth: u32) -> String {
+    match expr {
+        Expr::Add(a, b) => format!(
+            "({}{})",
+            render_const(a, depth + 1),
+            render_signed(b, '+', depth + 1)
+        ),
+        Expr::Sub(a, b) => format!(
+            "({}{})",
+            render_const(a, depth + 1),
+            render_signed(b, '-', depth + 1)
+        ),
+        _ => render_const(expr, depth),
+    }
+}
+
+fn render_factor(expr: &Expr, depth: u32) -> String {
+    match expr {
+        Expr::Add(..) | Expr::Sub(..) => format!("({})", render_const(expr, depth + 1)),
+        Expr::Neg(inner) => format!("-{}", render_factor(inner, depth + 1)),
+        _ => render_const(expr, depth),
+    }
+}
+
+fn render_catalog_factor(expr: &Expr, depth: u32) -> String {
+    render_factor(expr, depth)
+}
+
+fn collect_sum_terms<'a>(expr: &'a Expr, sign: i32, out: &mut Vec<(i32, &'a Expr)>, depth: u32) {
+    if depth > 200 {
+        out.push((sign, expr));
+        return;
+    }
+    match expr {
+        Expr::Add(a, b) => {
+            collect_sum_terms(a, sign, out, depth + 1);
+            collect_sum_terms(b, sign, out, depth + 1);
+        }
+        Expr::Sub(a, b) => {
+            collect_sum_terms(a, sign, out, depth + 1);
+            collect_sum_terms(b, -sign, out, depth + 1);
+        }
+        Expr::Neg(inner) => collect_sum_terms(inner, -sign, out, depth + 1),
+        _ => out.push((sign, expr)),
+    }
+}
+
+fn collect_product_terms<'a>(
+    expr: &'a Expr,
+    sign: i32,
+    negated: &mut bool,
+    out: &mut Vec<(i32, &'a Expr)>,
+    depth: u32,
+) {
+    if depth > 200 {
+        out.push((sign, expr));
+        return;
+    }
+    match expr {
+        Expr::Mul(a, b) => {
+            collect_product_terms(a, sign, negated, out, depth + 1);
+            collect_product_terms(b, sign, negated, out, depth + 1);
+        }
+        Expr::Div(a, b) => {
+            collect_product_terms(a, sign, negated, out, depth + 1);
+            collect_product_terms(b, -sign, negated, out, depth + 1);
+        }
+        Expr::Neg(inner) => {
+            *negated = !*negated;
+            collect_product_terms(inner, sign, negated, out, depth + 1);
+        }
+        _ => out.push((sign, expr)),
+    }
+}
+
+/// Rebuild a flat sum from signed, already normalized terms: numbers
+/// fold into one, the rest stand in rendered order.
+fn rebuild_sum(terms: Vec<(i32, Expr)>) -> Expr {
+    let mut number_sum = Rational::ZERO;
+    let mut have_number = false;
+    let mut rest: Vec<(i32, Expr)> = Vec::new();
+    for (sign, term) in terms {
+        match term {
+            Expr::Number(v) => {
+                let add = if sign < 0 {
+                    v.negated()
+                } else {
+                    Some(v)
+                };
+                let folded = add.and_then(|x| number_sum.plus(x));
+                match folded {
+                    Some(s) => {
+                        number_sum = s;
+                        have_number = true;
+                    }
+                    None => rest.push((sign, Expr::Number(v))),
+                }
+            }
+            Expr::Neg(inner) => rest.push((-sign, *inner)),
+            other => rest.push((sign, other)),
+        }
+    }
+    if have_number && (!number_sum.is_zero() || rest.is_empty()) {
+        rest.push((1, Expr::Number(number_sum)));
+    }
+    if rest.is_empty() {
+        return Expr::Number(Rational::ZERO);
+    }
+    rest.sort_by_key(|a| render_const(&a.1, 0));
+    let mut iter = rest.into_iter();
+    let (first_sign, first) = iter.next().unwrap_or((1, Expr::Number(Rational::ZERO)));
+    let mut acc = if first_sign < 0 {
+        Expr::Neg(Box::new(first))
+    } else {
+        first
+    };
+    for (sign, term) in iter {
+        acc = if sign < 0 {
+            Expr::Sub(Box::new(acc), Box::new(term))
+        } else {
+            Expr::Add(Box::new(acc), Box::new(term))
+        };
+    }
+    acc
+}
+
+/// Split `q^r` for a positive rational base and exponent into the
+/// whole-power factor and the fractional remainder, so that
+/// `2^(4/3)` and `2*2^(1/3)` land on the same written form.
+fn exp_split_pieces(q: Rational, r: Rational) -> Vec<Expr> {
+    let whole = Expr::Exp(
+        Box::new(Expr::Number(q)),
+        Box::new(Expr::Number(r)),
+    );
+    let int_part = floor_rat(r);
+    let frac = match r.minus(Rational::from_int(int_part)) {
+        Some(v) => v,
+        None => return vec![whole],
+    };
+    let mut pieces: Vec<Expr> = Vec::new();
+    if int_part != 0 {
+        match rational_power(q, Rational::from_int(int_part)) {
+            Some(v) => pieces.push(Expr::Number(v)),
+            None => return vec![whole],
+        }
+    }
+    if frac.is_zero() {
+        if pieces.is_empty() {
+            pieces.push(whole);
+        }
+    } else if frac.numer() == 1 && frac.denom() == 2 {
+        pieces.push(Expr::Sqrt(Box::new(Expr::Number(q))));
+    } else {
+        pieces.push(Expr::Exp(
+            Box::new(Expr::Number(q)),
+            Box::new(Expr::Number(frac)),
+        ));
+    }
+    pieces
+}
+
+fn add_group(atom: Expr, delta: i64, groups: &mut Vec<(Expr, i64)>) -> bool {
+    if delta == 0 {
+        return true;
+    }
+    for g in groups.iter_mut() {
+        if g.0 == atom {
+            return match g.1.checked_add(delta) {
+                Some(v) if v.abs() <= 128 => {
+                    g.1 = v;
+                    true
+                }
+                _ => false,
+            };
+        }
+    }
+    groups.push((atom, delta));
+    true
+}
+
+/// Fold one normalized factor into a product being rebuilt. Returns
+/// false when a bound is exceeded and the caller must fall back to
+/// the merely child-normalized product.
+fn absorb_factor(
+    expr: Expr,
+    sign: i32,
+    coeff: &mut Rational,
+    groups: &mut Vec<(Expr, i64)>,
+    depth: u32,
+) -> bool {
+    if depth > 40 {
+        return false;
+    }
+    match expr {
+        Expr::Number(v) => {
+            let c = if sign < 0 {
+                match Rational::ONE.over(v) {
+                    Some(x) => x,
+                    None => return false,
+                }
+            } else {
+                v
+            };
+            match coeff.times(c) {
+                Some(x) => {
+                    *coeff = x;
+                    true
+                }
+                None => false,
+            }
+        }
+        Expr::Neg(inner) => match coeff.negated() {
+            Some(x) => {
+                *coeff = x;
+                absorb_factor(*inner, sign, coeff, groups, depth + 1)
+            }
+            None => false,
+        },
+        Expr::Mul(a, b) => {
+            absorb_factor(*a, sign, coeff, groups, depth + 1)
+                && absorb_factor(*b, sign, coeff, groups, depth + 1)
+        }
+        Expr::Div(a, b) => {
+            absorb_factor(*a, sign, coeff, groups, depth + 1)
+                && absorb_factor(*b, -sign, coeff, groups, depth + 1)
+        }
+        Expr::Pow(b, k) => match i64::from(k).checked_mul(i64::from(sign)) {
+            Some(d) => add_group(*b, d, groups),
+            None => false,
+        },
+        Expr::Exp(b, e) => {
+            if let (Expr::Number(q), Expr::Number(r)) = (&*b, &*e) {
+                if q.numer() > 0 {
+                    let (q, r) = (*q, *r);
+                    for piece in exp_split_pieces(q, r) {
+                        if !absorb_factor(piece, sign, coeff, groups, depth + 1) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+            }
+            add_group(Expr::Exp(b, e), i64::from(sign), groups)
+        }
+        other => add_group(other, i64::from(sign), groups),
+    }
+}
+
+fn rebuild_product(coeff: Rational, groups: Vec<(Expr, i64)>) -> Expr {
+    if coeff.is_zero() {
+        return Expr::Number(Rational::ZERO);
+    }
+    let mut kept: Vec<(Expr, i64)> = groups.into_iter().filter(|(_, e)| *e != 0).collect();
+    kept.sort_by_key(|a| render_const(&a.0, 0));
+    let mut num: Vec<Expr> = Vec::new();
+    let mut den: Vec<Expr> = Vec::new();
+    if coeff != Rational::ONE {
+        num.push(Expr::Number(coeff));
+    }
+    for (atom, exp) in kept {
+        let mag = exp.unsigned_abs();
+        let factor = if mag == 1 {
+            atom
+        } else {
+            match i32::try_from(mag) {
+                Ok(k) => Expr::Pow(Box::new(atom), k),
+                Err(_) => atom,
+            }
+        };
+        if exp > 0 {
+            num.push(factor);
+        } else {
+            den.push(factor);
+        }
+    }
+    let chain = |factors: Vec<Expr>| -> Expr {
+        let mut iter = factors.into_iter();
+        let first = iter.next().unwrap_or(Expr::Number(Rational::ONE));
+        iter.fold(first, |acc, f| Expr::Mul(Box::new(acc), Box::new(f)))
+    };
+    if den.is_empty() {
+        if num.is_empty() {
+            Expr::Number(Rational::ONE)
+        } else {
+            chain(num)
+        }
+    } else {
+        let numerator = if num.is_empty() {
+            Expr::Number(Rational::ONE)
+        } else {
+            chain(num)
+        };
+        Expr::Div(Box::new(numerator), Box::new(chain(den)))
+    }
+}
+
+fn normalize_sum_raw(expr: &Expr, depth: u32) -> Expr {
+    let mut raw: Vec<(i32, &Expr)> = Vec::new();
+    collect_sum_terms(expr, 1, &mut raw, 0);
+    let terms: Vec<(i32, Expr)> = raw
+        .into_iter()
+        .map(|(s, t)| (s, const_normalize(t, depth + 1)))
+        .collect();
+    rebuild_sum(terms)
+}
+
+/// Whether a product tree (through negations) has a plain zero
+/// factor. A zero in a denominator does not count: the walk never
+/// descends into a division.
+fn product_has_zero_factor(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(v) => v.is_zero(),
+        Expr::Neg(inner) => product_has_zero_factor(inner),
+        Expr::Mul(a, b) => product_has_zero_factor(a) || product_has_zero_factor(b),
+        _ => false,
+    }
+}
+
+fn normalize_product_raw(expr: &Expr, depth: u32) -> Expr {
+    let mut raw: Vec<(i32, &Expr)> = Vec::new();
+    let mut negated = false;
+    collect_product_terms(expr, 1, &mut negated, &mut raw, 0);
+    let mut coeff = Rational::ONE;
+    let mut groups: Vec<(Expr, i64)> = Vec::new();
+    for (sign, factor) in raw {
+        let nf = const_normalize(factor, depth + 1);
+        if !absorb_factor(nf, sign, &mut coeff, &mut groups, 0) {
+            return normalize_children_only(expr, depth + 1);
+        }
+    }
+    if negated {
+        match coeff.negated() {
+            Some(c) => coeff = c,
+            None => return normalize_children_only(expr, depth + 1),
+        }
+    }
+    rebuild_product(coeff, groups)
+}
+
+fn normalize_children_only(expr: &Expr, depth: u32) -> Expr {
+    match expr {
+        Expr::Neg(a) => Expr::Neg(Box::new(const_normalize(a, depth + 1))),
+        Expr::Mul(a, b) => Expr::Mul(
+            Box::new(const_normalize(a, depth + 1)),
+            Box::new(const_normalize(b, depth + 1)),
+        ),
+        Expr::Div(a, b) => Expr::Div(
+            Box::new(const_normalize(a, depth + 1)),
+            Box::new(const_normalize(b, depth + 1)),
+        ),
+        other => const_normalize(other, depth + 1),
+    }
+}
+
+fn normalize_neg(node: Expr, depth: u32) -> Expr {
+    if depth > 48 {
+        return Expr::Neg(Box::new(node));
+    }
+    match &node {
+        Expr::Number(v) => match v.negated() {
+            Some(x) => Expr::Number(x),
+            None => Expr::Neg(Box::new(node)),
+        },
+        Expr::Neg(inner) => (**inner).clone(),
+        Expr::Add(..) | Expr::Sub(..) => {
+            let mut raw: Vec<(i32, &Expr)> = Vec::new();
+            collect_sum_terms(&node, -1, &mut raw, 0);
+            rebuild_sum(raw.into_iter().map(|(s, t)| (s, t.clone())).collect())
+        }
+        Expr::Mul(..) | Expr::Div(..) => {
+            normalize_product_raw(&Expr::Neg(Box::new(node)), depth + 1)
+        }
+        _ => Expr::Neg(Box::new(node)),
+    }
+}
+
+fn fold_atom_value(node: &Expr) -> Option<Expr> {
+    const_value(node)
+        .and_then(|v| v.as_rational())
+        .map(Expr::Number)
+}
+
+fn trig_node(kind: u8, arg: Expr) -> Expr {
+    let boxed = Box::new(arg);
+    match kind {
+        0 => Expr::Sin(boxed),
+        1 => Expr::Cos(boxed),
+        2 => Expr::Tan(boxed),
+        3 => Expr::Sec(boxed),
+        4 => Expr::Csc(boxed),
+        _ => Expr::Cot(boxed),
+    }
+}
+
+/// Normalize one trig application on an already normalized argument:
+/// exact special angles fold, and a negated argument drops out of an
+/// even function or moves outside an odd one.
+fn normalize_trig(kind: u8, arg: Expr) -> Expr {
+    let even = matches!(kind, 1 | 3);
+    let node = trig_node(kind, arg.clone());
+    if let Some(folded) = fold_atom_value(&node) {
+        return folded;
+    }
+    match &arg {
+        Expr::Number(v) if v.numer() < 0 => {
+            let mag = match v.negated() {
+                Some(m) => m,
+                None => return node,
+            };
+            let inner = trig_node(kind, Expr::Number(mag));
+            if even {
+                inner
+            } else {
+                Expr::Neg(Box::new(inner))
+            }
+        }
+        Expr::Neg(inner) => {
+            let inner_node = trig_node(kind, (**inner).clone());
+            if even {
+                inner_node
+            } else {
+                Expr::Neg(Box::new(inner_node))
+            }
+        }
+        Expr::Number(v) if v.is_zero() => match kind {
+            0 | 2 => Expr::Number(Rational::ZERO),
+            1 | 3 => Expr::Number(Rational::ONE),
+            _ => node,
+        },
+        _ => node,
+    }
+}
+
+/// The canonical form of a constant expression. Only rewrites that
+/// preserve the real value are applied, and the entry folds any
+/// exactly rational value outright.
+fn const_normalize(expr: &Expr, depth: u32) -> Expr {
+    if depth > 40 {
+        return expr.clone();
+    }
+    if let Some(r) = expr.constant() {
+        return Expr::Number(r);
+    }
+    match expr {
+        Expr::Number(_) | Expr::Pi | Expr::E | Expr::X => expr.clone(),
+        Expr::Neg(inner) => normalize_neg(const_normalize(inner, depth + 1), depth + 1),
+        Expr::Add(..) | Expr::Sub(..) => normalize_sum_raw(expr, depth),
+        Expr::Mul(..) | Expr::Div(..) => {
+            let out = normalize_product_raw(expr, depth);
+            if product_has_zero_factor(&out) {
+                Expr::Number(Rational::ZERO)
+            } else {
+                out
+            }
+        }
+        Expr::Pow(base, by) => {
+            let b = const_normalize(base, depth + 1);
+            if *by == 0 {
+                return match &b {
+                    Expr::Number(v) if v.is_zero() => Expr::Pow(Box::new(b), 0),
+                    _ => Expr::Number(Rational::ONE),
+                };
+            }
+            if let Expr::Pow(inner, k) = &b {
+                if let Some(p) = k.checked_mul(*by) {
+                    let combined = Expr::Pow(inner.clone(), p);
+                    return const_normalize(&combined, depth + 1);
+                }
+            }
+            if *by == 2 {
+                if let Expr::Sqrt(inner) = &b {
+                    return (**inner).clone();
+                }
+            }
+            let node = Expr::Pow(Box::new(b), *by);
+            fold_atom_value(&node).unwrap_or(node)
+        }
+        Expr::Exp(base, by) => {
+            let b = const_normalize(base, depth + 1);
+            let e = const_normalize(by, depth + 1);
+            if matches!(&e, Expr::Number(v) if v.is_zero()) {
+                return match &b {
+                    Expr::Number(v) if v.is_zero() => Expr::Exp(Box::new(b), Box::new(e)),
+                    _ => Expr::Number(Rational::ONE),
+                };
+            }
+            if let (Expr::Number(q), Expr::Number(r)) = (&b, &e) {
+                if q.numer() > 0 {
+                    let pieces = exp_split_pieces(*q, *r);
+                    let split = pieces.len() != 1
+                        || !matches!(&pieces[0], Expr::Exp(b2, e2) if matches!(b2.as_ref(), Expr::Number(q2) if *q2 == *q) && matches!(e2.as_ref(), Expr::Number(r2) if *r2 == *r));
+                    if split {
+                        let mut iter = pieces.into_iter();
+                        let first = iter.next().unwrap_or(Expr::Number(Rational::ONE));
+                        let chain = iter.fold(first, |acc, f| {
+                            Expr::Mul(Box::new(acc), Box::new(f))
+                        });
+                        return const_normalize(&chain, depth + 1);
+                    }
+                    return Expr::Exp(Box::new(b), Box::new(e));
+                }
+            }
+            if matches!(&e, Expr::Number(v) if v.numer() == 1 && v.denom() == 2) {
+                let root = Expr::Sqrt(Box::new(b));
+                return const_normalize(&root, depth + 1);
+            }
+            if matches!(&e, Expr::Number(v) if v.numer() == 2 && v.denom() == 1) {
+                if let Expr::Sqrt(inner) = &b {
+                    return (**inner).clone();
+                }
+            }
+            // `e^(r*ln B)` is `B^r`; constants compared here have
+            // already passed the domain check that needs `B > 0`.
+            if matches!(&b, Expr::E) {
+                let scaled: Option<(Expr, Rational)> = match &e {
+                    Expr::Log { base, arg } if matches!(base.as_ref(), Expr::E) => {
+                        Some(((**arg).clone(), Rational::ONE))
+                    }
+                    Expr::Mul(x, y) => match (&**x, &**y) {
+                        (Expr::Number(r), Expr::Log { base, arg })
+                        | (Expr::Log { base, arg }, Expr::Number(r))
+                            if matches!(base.as_ref(), Expr::E) =>
+                        {
+                            Some(((**arg).clone(), *r))
+                        }
+                        _ => None,
+                    },
+                    Expr::Div(x, y) => match (&**x, &**y) {
+                        (Expr::Log { base, arg }, Expr::Number(t))
+                            if matches!(base.as_ref(), Expr::E) && !t.is_zero() =>
+                        {
+                            Rational::ONE.over(*t).map(|r| ((**arg).clone(), r))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((base_arg, r)) = scaled {
+                    let rewritten =
+                        Expr::Exp(Box::new(base_arg), Box::new(Expr::Number(r)));
+                    return const_normalize(&rewritten, depth + 1);
+                }
+            }
+            let node = Expr::Exp(Box::new(b), Box::new(e));
+            fold_atom_value(&node).unwrap_or(node)
+        }
+        Expr::Sqrt(inner) => {
+            let n = const_normalize(inner, depth + 1);
+            if let Expr::Pow(b, 2) = &n {
+                let abs = Expr::Abs(b.clone());
+                return const_normalize(&abs, depth + 1);
+            }
+            let node = Expr::Sqrt(Box::new(n));
+            fold_atom_value(&node).unwrap_or(node)
+        }
+        Expr::Abs(inner) => {
+            let n = const_normalize(inner, depth + 1);
+            if let Some(iv) = const_interval(&n) {
+                if iv.0.numer() > 0 {
+                    return n;
+                }
+                if iv.1.numer() < 0 {
+                    return normalize_neg(n, depth + 1);
+                }
+            }
+            let node = Expr::Abs(Box::new(n));
+            fold_atom_value(&node).unwrap_or(node)
+        }
+        Expr::Sin(a) => normalize_trig(0, const_normalize(a, depth + 1)),
+        Expr::Cos(a) => normalize_trig(1, const_normalize(a, depth + 1)),
+        Expr::Tan(a) => normalize_trig(2, const_normalize(a, depth + 1)),
+        Expr::Sec(a) => normalize_trig(3, const_normalize(a, depth + 1)),
+        Expr::Csc(a) => normalize_trig(4, const_normalize(a, depth + 1)),
+        Expr::Cot(a) => normalize_trig(5, const_normalize(a, depth + 1)),
+        Expr::Asin(a) => {
+            let n = const_normalize(a, depth + 1);
+            let node = Expr::Asin(Box::new(n.clone()));
+            if let Some(folded) = fold_atom_value(&node) {
+                return folded;
+            }
+            match &n {
+                Expr::Neg(inner) => {
+                    Expr::Neg(Box::new(Expr::Asin(inner.clone())))
+                }
+                _ => node,
+            }
+        }
+        Expr::Acos(a) => {
+            let n = const_normalize(a, depth + 1);
+            let node = Expr::Acos(Box::new(n));
+            fold_atom_value(&node).unwrap_or(node)
+        }
+        Expr::Atan(a) => {
+            let n = const_normalize(a, depth + 1);
+            let node = Expr::Atan(Box::new(n.clone()));
+            if let Some(folded) = fold_atom_value(&node) {
+                return folded;
+            }
+            match &n {
+                Expr::Neg(inner) => {
+                    Expr::Neg(Box::new(Expr::Atan(inner.clone())))
+                }
+                _ => node,
+            }
+        }
+        Expr::Log { base, arg } => {
+            let b = const_normalize(base, depth + 1);
+            let a = const_normalize(arg, depth + 1);
+            if matches!(b, Expr::E) {
+                if let Expr::Exp(eb, ee) = &a {
+                    if matches!(eb.as_ref(), Expr::E) {
+                        return (**ee).clone();
+                    }
+                }
+            }
+            let node = Expr::Log {
+                base: Box::new(b),
+                arg: Box::new(a),
+            };
+            fold_atom_value(&node).unwrap_or(node)
+        }
+        Expr::Angle(inner, unit) => {
+            Expr::Angle(Box::new(const_normalize(inner, depth + 1)), *unit)
+        }
+    }
+}
+
+/// The limit value for a normalized constant, when it can be written
+/// within the reported length: a rational, an exact constant, or the
+/// canonical text itself.
+fn limit_value_from_normalized(norm: &Expr) -> Option<LimitValue> {
+    match norm {
+        Expr::Number(v) => Some(LimitValue::Finite(*v)),
+        _ => match ExactConst::from_expr(norm) {
+            Some(value) => Some(constant_limit_value(value)),
+            None => {
+                let text = render_const(norm, 0);
+                if !text.is_empty() && text.chars().count() <= 48 {
+                    LimitSymbolic::new(&text).map(LimitValue::Symbolic)
+                } else {
+                    None
+                }
+            }
+        },
+    }
+}
+
+fn const_equal_proved(a_norm: &Expr, b_norm: &Expr, a_raw: &Expr, b_raw: &Expr) -> bool {
+    if a_norm == b_norm {
+        return true;
+    }
+    if let (Some(x), Some(y)) = (
+        ExactConst::from_expr(a_norm),
+        ExactConst::from_expr(b_norm),
+    ) {
+        if x == y {
+            return true;
+        }
+    }
+    calc_exprs_equal(a_norm, b_norm) || calc_exprs_equal(a_raw, b_raw)
+}
+
+fn const_unequal_proved(a_raw: &Expr, b_raw: &Expr, a_iv: Option<Iv>) -> bool {
+    if let (Some(x), Some(y)) = (ExactConst::from_expr(a_raw), ExactConst::from_expr(b_raw)) {
+        if x.proved_ne(&y) {
+            return true;
+        }
+    }
+    let ia = match a_iv {
+        Some(v) => v,
+        None => match const_interval(a_raw) {
+            Some(v) => v,
+            None => return false,
+        },
+    };
+    let ib = match const_interval(b_raw) {
+        Some(v) => v,
+        None => return false,
+    };
+    iv_disjoint(ia, ib)
+}
+
+/// Parses a claimed constant value. The shared parser refuses a
+/// literal base with a fractional exponent (`2^(1/3)`); such a power
+/// of a positive literal is rewritten through `e^(ln B * r)`, which
+/// the interval evaluator and the normalizer both read back exactly.
+fn parse_claimed(written: &str, variable: char) -> Option<Expr> {
+    if let Ok(expr) = parse_var(written, variable) {
+        return Some(expr);
+    }
+    let rewritten = rewrite_literal_frac_powers(written)?;
+    parse_var(&rewritten, variable).ok()
+}
+
+fn decimal_literal_value(text: &str) -> Option<Rational> {
+    let (whole, frac) = match text.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (text, ""),
+    };
+    if whole.len() + frac.len() > 18 {
+        return None;
+    }
+    if whole.is_empty() && frac.is_empty() {
+        return None;
+    }
+    if !whole.chars().all(|c| c.is_ascii_digit())
+        || !frac.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits = format!("{}{}", if whole.is_empty() { "0" } else { whole }, frac);
+    let numer: i128 = digits.parse().ok()?;
+    let scale: i128 = 10i128.checked_pow(frac.len() as u32)?;
+    Rational::new(numer, scale)
+}
+
+fn fraction_text_ok(text: &str) -> bool {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let body = compact.strip_prefix('-').unwrap_or(&compact);
+    let digits = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
+    if let Some((num, den)) = body.split_once('/') {
+        return digits(num) && digits(den) && !den.contains('/');
+    }
+    match body.split_once('.') {
+        Some((whole, frac)) => digits(whole) && digits(frac),
+        None => false,
+    }
+}
+
+fn rewrite_literal_frac_powers(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() > 4096 {
+        return None;
+    }
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < chars.len() {
+        if chars[i] != '^' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let (exp_text, exp_len): (String, usize) = if chars.get(i + 1) == Some(&'(') {
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            let mut content = String::new();
+            while j < chars.len() && depth > 0 {
+                match chars[j] {
+                    '(' => {
+                        depth += 1;
+                        content.push(chars[j]);
+                    }
+                    ')' => {
+                        depth -= 1;
+                        if depth > 0 {
+                            content.push(chars[j]);
+                        }
+                    }
+                    c => content.push(c),
+                }
+                j += 1;
+            }
+            if depth != 0 {
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            (content, j - (i + 1))
+        } else {
+            let mut j = i + 1;
+            let start = j;
+            let mut seen_dot = false;
+            while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == '.') {
+                if chars[j] == '.' {
+                    if seen_dot {
+                        break;
+                    }
+                    seen_dot = true;
+                }
+                j += 1;
+            }
+            if !seen_dot || j == start {
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            (chars[start..j].iter().collect(), j - (i + 1))
+        };
+        if !fraction_text_ok(&exp_text) {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let mut start = out.len();
+        while start > 0 && out[start - 1].is_ascii_digit() {
+            start -= 1;
+        }
+        if start == out.len() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if start >= 2 && out[start - 1] == '.' && out[start - 2].is_ascii_digit() {
+            start -= 1;
+            while start > 0 && out[start - 1].is_ascii_digit() {
+                start -= 1;
+            }
+        } else if start >= 1 && out[start - 1] == '.' {
+            start -= 1;
+        }
+        let base_text: String = out[start..].iter().collect();
+        match decimal_literal_value(&base_text) {
+            Some(v) if v.numer() > 0 => {}
+            _ => {
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+        }
+        out.truncate(start);
+        out.extend(format!("e^(ln({base_text})*({exp_text}))").chars());
+        changed = true;
+        i += 1 + exp_len;
+    }
+    if changed {
+        Some(out.into_iter().collect())
+    } else {
+        None
+    }
+}
+
+/// Plain continuity at one point: the body substituted there, with
+/// every domain condition holding strictly at the point by exact or
+/// interval proof, is the limit from either side. The substituted
+/// value is compared with the claimed constant: proved equal is
+/// green, proved different by interval separation is red, anything
+/// else stays grey.
+fn continuity_limit_claim(
+    body: &Expr,
+    point_expr: &Expr,
+    _side: LimitSide,
+    written: &str,
+    variable: char,
+    claimed_parsed: Option<LimitValue>,
+    at_rational: Option<Rational>,
+) -> Option<LimitClaim> {
+    let subst = subst_x(body, point_expr);
+    if subst.names_x() {
+        return None;
+    }
+    let (iv, ok) = const_eval(&subst, 0);
+    if !ok {
+        return None;
+    }
+    let actual_norm = const_normalize(&subst, 0);
+    let actual_value = limit_value_from_normalized(&actual_norm)?;
+    let continuity = match at_rational {
+        Some(at) => Continuity::ContinuousAt(at),
+        None => Continuity::AtInfinity,
+    };
+    if let Some(parsed) = claimed_parsed {
+        if matches!(
+            parsed,
+            LimitValue::PositiveInfinity | LimitValue::NegativeInfinity | LimitValue::DoesNotExist
+        ) {
+            return Some(LimitClaim {
+                actual: actual_value,
+                claimed: parsed,
+                continuity,
+            });
+        }
+    }
+    let claimed_expr = parse_claimed(written, variable)?;
+    if claimed_expr.names_x() {
+        return None;
+    }
+    let (_, claimed_ok) = const_eval(&claimed_expr, 0);
+    if !claimed_ok {
+        return None;
+    }
+    let claimed_norm = const_normalize(&claimed_expr, 0);
+    if const_equal_proved(&actual_norm, &claimed_norm, &subst, &claimed_expr) {
+        return Some(LimitClaim {
+            actual: actual_value,
+            claimed: actual_value,
+            continuity,
+        });
+    }
+    if const_unequal_proved(&subst, &claimed_expr, iv) {
+        let claimed_value = match claimed_parsed {
+            Some(v) => v,
+            None => limit_value_from_normalized(&claimed_norm)?,
+        };
+        return Some(LimitClaim {
+            actual: actual_value,
+            claimed: claimed_value,
+            continuity,
+        });
+    }
+    None
+}
+
+/// The plain-continuity value of a body at a rational point, for the
+/// shared body-limit evaluator.
+fn continuity_value(expr: &Expr, at: Rational) -> Option<LimitValue> {
+    let point = Expr::Number(at);
+    let subst = subst_x(expr, &point);
+    if subst.names_x() {
+        return None;
+    }
+    let (_, ok) = const_eval(&subst, 0);
+    if !ok {
+        return None;
+    }
+    let norm = const_normalize(&subst, 0);
+    limit_value_from_normalized(&norm)
+}
+
+/// When the value was decided by an older lane but the claimed side
+/// could not be read as an exact constant, a rigorous interval
+/// separation against the claimed constant expression is still a
+/// proof that the claim is wrong.
+fn interval_red_claim(
+    actual: LimitValue,
+    continuity: Continuity,
+    written: &str,
+    variable: char,
+) -> Option<LimitClaim> {
+    let actual_iv = match actual {
+        LimitValue::Finite(v) => iv_point(v),
+        LimitValue::Constant(c) => c.bounds()?,
+        _ => return None,
+    };
+    let claimed_expr = parse_claimed(written, variable)?;
+    if claimed_expr.names_x() {
+        return None;
+    }
+    let (_, ok) = const_eval(&claimed_expr, 0);
+    if !ok {
+        return None;
+    }
+    let claimed_iv = const_interval(&claimed_expr)?;
+    if !iv_disjoint(actual_iv, claimed_iv) {
+        return None;
+    }
+    let norm = const_normalize(&claimed_expr, 0);
+    let claimed_value = limit_value_from_normalized(&norm)?;
+    Some(LimitClaim {
+        actual,
+        claimed: claimed_value,
+        continuity,
+    })
+}
+
+// ---------------------------------------------------------------------
+// Sums at an infinite end, decided by growth. Each additive term is
+// classified on its own; the term of strictly largest growth decides
+// the limit, a bounded oscillation on top of a finite rest has no
+// limit, and any tie that could cancel hides lower-order terms the
+// classifications do not see, so it stays grey.
+
+enum Growth {
+    ExpInf(i32),
+    Pow(Rational, ExactConst),
+    Log(i64, Rational),
+    Const(ExactConst),
+    Zero,
+    OscBounded,
+    OscUnbounded,
+}
+
+fn growth_of(kind: InfKind, positive_end: bool) -> Option<Growth> {
+    Some(match kind {
+        InfKind::Const(v) => Growth::Const(v),
+        InfKind::Zero => Growth::Zero,
+        InfKind::Power { exp, coeff, sign } => {
+            if exp.is_zero() {
+                let _ = sign;
+                Growth::Const(coeff)
+            } else if exp.numer() > 0 {
+                Growth::Pow(exp, coeff)
+            } else {
+                Growth::Zero
+            }
+        }
+        InfKind::Log { m, d, sign } => {
+            if m > 0 {
+                let mag = d.pow(i32::try_from(m).ok()?)?;
+                let coeff = if sign < 0 { mag.negated()? } else { mag };
+                Growth::Log(m, coeff)
+            } else if m < 0 {
+                Growth::Zero
+            } else {
+                Growth::Const(ExactConst::rational(Rational::from_int(i128::from(sign))))
+            }
+        }
+        InfKind::Exp { group, poly, sign } => match poly_end_behavior(&poly, positive_end) {
+            PolyEnd::Const(c) => {
+                let mut value = inf_const_exp(&group, c)?;
+                if sign < 0 {
+                    value = value.neg()?;
+                }
+                Growth::Const(value)
+            }
+            PolyEnd::ToInf | PolyEnd::ToNegInf => {
+                let to_inf = poly_end_behavior(&poly, positive_end) == PolyEnd::ToInf;
+                let grows = match &group {
+                    InfExpGroup::E => to_inf,
+                    InfExpGroup::Base(b) => (b.numer() > b.denom()) == to_inf && *b != Rational::ONE,
+                };
+                if grows {
+                    Growth::ExpInf(sign)
+                } else {
+                    Growth::Zero
+                }
+            }
+        },
+        InfKind::Osc { bounded } => {
+            if bounded {
+                Growth::OscBounded
+            } else {
+                Growth::OscUnbounded
+            }
+        }
+    })
+}
+
+/// Whether a term classified as a bounded oscillation really is a
+/// sine or cosine of something growing without bound, possibly under
+/// negations, absolute values and positive powers. Only then does it
+/// attain separated values on and on, which is what the no-limit
+/// verdict rests on.
+fn osc_term_trusted(term: &Expr, positive_end: bool) -> bool {
+    let mut cur = term;
+    loop {
+        match cur {
+            Expr::Neg(inner) => cur = inner,
+            Expr::Abs(inner) => cur = inner,
+            Expr::Pow(base, by) if *by > 0 => cur = base,
+            Expr::Sin(arg) | Expr::Cos(arg) => {
+                return match inf_classify(arg, positive_end) {
+                    Some(InfKind::Power { exp, .. }) => exp.numer() > 0,
+                    Some(InfKind::Exp { .. }) => true,
+                    Some(InfKind::Log { m, .. }) => m != 0,
+                    Some(InfKind::Osc { .. }) => true,
+                    _ => false,
+                };
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn growth_negate(growth: Growth) -> Option<Growth> {
+    Some(match growth {
+        Growth::ExpInf(group_sign) => Growth::ExpInf(-group_sign),
+        Growth::Pow(exp, coeff) => Growth::Pow(exp, coeff.neg()?),
+        Growth::Log(m, coeff) => Growth::Log(m, coeff.negated()?),
+        Growth::Const(value) => Growth::Const(value.neg()?),
+        Growth::Zero | Growth::OscBounded | Growth::OscUnbounded => growth,
+    })
+}
+
+/// Growth of a product term such as `x*sqrt(x)`, by adding the power
+/// orders of its factors. Anything beyond powers, constants, zeroes
+/// and one bounded oscillation is declined.
+fn growth_of_product(term: &Expr, positive_end: bool) -> Option<Growth> {
+    let (negated, factors) = collect_product(term);
+    if factors.len() < 2 {
+        return None;
+    }
+    let mut total_exp = Rational::ZERO;
+    let mut coeff: Option<ExactConst> = None;
+    let mut any_pow = false;
+    let mut osc = false;
+    let mut has_zero = false;
+    for (sign, factor) in &factors {
+        let kind = inf_classify(factor, positive_end)?;
+        let kind = if *sign < 0 { inf_invert(kind)? } else { kind };
+        match growth_of(kind, positive_end)? {
+            Growth::Pow(exp, c) => {
+                any_pow = true;
+                total_exp = total_exp.plus(exp)?;
+                coeff = Some(match coeff {
+                    None => c,
+                    Some(prev) => prev.mul(&c)?,
+                });
+            }
+            Growth::Const(c) => {
+                coeff = Some(match coeff {
+                    None => c,
+                    Some(prev) => prev.mul(&c)?,
+                });
+            }
+            Growth::Zero => {
+                has_zero = true;
+            }
+            Growth::OscBounded => {
+                osc = true;
+            }
+            Growth::OscUnbounded | Growth::ExpInf(_) | Growth::Log(..) => return None,
+        }
+    }
+    if negated {
+        coeff = Some(match coeff {
+            None => ExactConst::rational(Rational::from_int(-1)),
+            Some(prev) => prev.neg()?,
+        });
+    }
+    let coeff = coeff.unwrap_or_else(|| ExactConst::rational(Rational::ONE));
+    if has_zero {
+        if any_pow || osc {
+            return None;
+        }
+        return Some(Growth::Zero);
+    }
+    if osc {
+        return Some(if total_exp.numer() < 0 {
+            Growth::Zero
+        } else if total_exp.is_zero() {
+            Growth::OscBounded
+        } else {
+            Growth::OscUnbounded
+        });
+    }
+    if total_exp.is_zero() {
+        return Some(Growth::Const(coeff));
+    }
+    if total_exp.numer() < 0 {
+        return Some(Growth::Zero);
+    }
+    Some(Growth::Pow(total_exp, coeff))
+}
+
+fn sum_inf_limit(expr: &Expr, positive_end: bool) -> Option<LimitValue> {
+    // A lone product that is one trusted oscillation times constants
+    // has no limit either.
+    let is_sum = matches!(expr, Expr::Add(..) | Expr::Sub(..) | Expr::Neg(..));
+    if !is_sum {
+        let (negated, factors) = collect_product(expr);
+        let mut osc_count = 0usize;
+        for (sign, factor) in factors {
+            let kind = inf_classify(factor, positive_end)?;
+            let kind = if sign < 0 { inf_invert(kind)? } else { kind };
+            match kind {
+                InfKind::Osc { bounded: true } => {
+                    if sign < 0 || !osc_term_trusted(factor, positive_end) {
+                        return None;
+                    }
+                    osc_count += 1;
+                }
+                InfKind::Const(v) if v.sign().is_some_and(|s| s != 0) => {}
+                InfKind::Osc { bounded: false } => return None,
+                _ => return None,
+            }
+        }
+        let _ = negated;
+        return if osc_count == 1 {
+            Some(LimitValue::DoesNotExist)
+        } else {
+            None
+        };
+    }
+    let mut raw: Vec<(i32, &Expr)> = Vec::new();
+    collect_sum_terms(expr, 1, &mut raw, 0);
+    if raw.is_empty() || raw.len() > 512 {
+        return None;
+    }
+    let mut growths: Vec<Growth> = Vec::new();
+    for (sign, term) in &raw {
+        let growth = inf_classify(term, positive_end)
+            .and_then(|kind| {
+                let kind = if *sign < 0 {
+                    inf_negate(kind)?
+                } else {
+                    kind
+                };
+                growth_of(kind, positive_end)
+            })
+            .or_else(|| {
+                let mut g = growth_of_product(term, positive_end)?;
+                if *sign < 0 {
+                    g = growth_negate(g)?;
+                }
+                Some(g)
+            })?;
+        growths.push(growth);
+    }
+    let mut osc_count = 0usize;
+    let mut exp_count = 0usize;
+    let mut exp_sign = 0i32;
+    let mut best_pow: Option<(Rational, ExactConst)> = None;
+    let mut best_log: Option<(i64, Rational)> = None;
+    let mut const_sum: Option<ExactConst> = None;
+    for (idx, g) in growths.iter().enumerate() {
+        match g {
+            Growth::OscUnbounded => return None,
+            Growth::OscBounded => {
+                if !osc_term_trusted(raw[idx].1, positive_end) {
+                    return None;
+                }
+                osc_count += 1;
+            }
+            Growth::ExpInf(s) => {
+                exp_count += 1;
+                exp_sign = *s;
+            }
+            Growth::Pow(exp, coeff) => {
+                best_pow = Some(match &best_pow {
+                    None => (*exp, *coeff),
+                    Some((be, bc)) => {
+                        if rat_cmp(*exp, *be) == Ordering::Greater {
+                            (*exp, *coeff)
+                        } else if rat_cmp(*exp, *be) == Ordering::Equal {
+                            (*be, bc.add(coeff)?)
+                        } else {
+                            (*be, *bc)
+                        }
+                    }
+                });
+            }
+            Growth::Log(m, coeff) => {
+                best_log = Some(match &best_log {
+                    None => (*m, *coeff),
+                    Some((bm, bc)) => {
+                        if *m > *bm {
+                            (*m, *coeff)
+                        } else if *m == *bm {
+                            (*m, bc.plus(*coeff)?)
+                        } else {
+                            (*bm, *bc)
+                        }
+                    }
+                });
+            }
+            Growth::Const(v) => {
+                const_sum = Some(match &const_sum {
+                    None => *v,
+                    Some(acc) => acc.add(v)?,
+                });
+            }
+            Growth::Zero => {}
+        }
+    }
+    if exp_count > 1 {
+        return None;
+    }
+    if exp_count == 1 {
+        return Some(if exp_sign > 0 {
+            LimitValue::PositiveInfinity
+        } else {
+            LimitValue::NegativeInfinity
+        });
+    }
+    if let Some((_, coeff)) = best_pow {
+        if coeff.is_zero() {
+            return None;
+        }
+        return match coeff.sign()? {
+            s if s > 0 => Some(LimitValue::PositiveInfinity),
+            s if s < 0 => Some(LimitValue::NegativeInfinity),
+            _ => None,
+        };
+    }
+    if let Some((_, coeff)) = best_log {
+        if coeff.is_zero() {
+            return None;
+        }
+        return Some(if coeff.numer() > 0 {
+            LimitValue::PositiveInfinity
+        } else {
+            LimitValue::NegativeInfinity
+        });
+    }
+    // The definite part has a finite limit. One trusted oscillation
+    // on top of it destroys the limit; two could cancel exactly.
+    if osc_count == 1 {
+        return Some(LimitValue::DoesNotExist);
+    }
+    if osc_count > 1 {
+        return None;
+    }
+    match const_sum {
+        Some(v) => Some(constant_limit_value(v)),
+        None => Some(LimitValue::Finite(Rational::ZERO)),
+    }
+}
+
+// ---------------------------------------------------------------------
+// A pole at a finite point whose other factors are continuous there
+// with values the intervals prove nonzero: the rational factors give
+// the exact order, the signs give the one-sided infinities, and a
+// positive total order gives zero. A factor that vanishes or is not
+// proved continuous at the point refuses the whole lane.
+
+fn pole_limit_side(expr: &Expr, at: Rational, from_right: bool) -> Option<LimitValue> {
+    let rewritten = rewrite_abs_for_side(expr, at, from_right)?;
+    let (negated, factors) = collect_product(&rewritten);
+    let mut total_order = Rational::ZERO;
+    let mut reduced_sign: i32 = if negated { -1 } else { 1 };
+    let point = Expr::Number(at);
+    for (sign, factor) in factors {
+        if let Ok(function) = RationalFunction::from_expr(factor) {
+            if function.numerator.is_zero() {
+                return None;
+            }
+            let (order, reduced, _) = rf_order_at(&function, at)?;
+            let factor_sign = side_sign_of(&order, reduced, from_right);
+            if sign > 0 {
+                total_order = total_order.plus(order)?;
+                reduced_sign *= factor_sign;
+            } else {
+                total_order = total_order.minus(order)?;
+                reduced_sign *= factor_sign;
+            }
+        } else {
+            let subst = subst_x(factor, &point);
+            if subst.names_x() {
+                return None;
+            }
+            let (iv, ok) = const_eval(&subst, 0);
+            let iv = iv?;
+            if !ok || iv_contains_zero(iv) {
+                return None;
+            }
+            reduced_sign *= if iv.0.numer() > 0 { 1 } else { -1 };
+        }
+    }
+    if total_order.numer() < 0 {
+        // `side_sign_of` has already folded the left-side flip of
+        // each odd-order factor into the sign.
+        let side_sign = reduced_sign;
+        Some(if side_sign > 0 {
+            LimitValue::PositiveInfinity
+        } else {
+            LimitValue::NegativeInfinity
+        })
+    } else if total_order.numer() > 0 {
+        Some(LimitValue::Finite(Rational::ZERO))
+    } else {
+        None
+    }
+}
+
+fn finite_side_or_pole(expr: &Expr, at: Rational, from_right: bool) -> Option<SideVal> {
+    match finite_side(expr, at, from_right) {
+        Some(v) => Some(v),
+        None => pole_limit_side(expr, at, from_right).map(SideVal::Val),
+    }
+}
+
+// ---------------------------------------------------------------------
+// One symbolic L'Hopital step for quotients the canonical families do
+// not read (square roots, fractional powers, absolute values): the
+// derivative is built by the derivative lane's own rules, both parts
+// are proved zero at the point, the derivative of the denominator is
+// proved nonzero and continuous there, and the derivative quotient
+// limit is decided by the shared evaluator. Every precondition is
+// checked at the point with the interval evaluator, so the formal
+// derivative is the real derivative on a punctured neighbourhood.
+
+fn symbolic_lhopital_limit(
+    expr: &Expr,
+    at: Rational,
+    side: LimitSide,
+    depth: u32,
+) -> Option<(LimitValue, Continuity)> {
+    if depth >= 2 {
+        return None;
+    }
+    let (negated, numerator, denominator) = match expr {
+        Expr::Div(a, b) => (false, a.as_ref(), b.as_ref()),
+        Expr::Neg(inner) => match inner.as_ref() {
+            Expr::Div(a, b) => (true, a.as_ref(), b.as_ref()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let point = Expr::Number(at);
+    let exact_zero_at = |e: &Expr| -> Option<()> {
+        let subst = subst_x(e, &point);
+        if subst.names_x() {
+            return None;
+        }
+        let (iv, ok) = const_eval(&subst, 0);
+        if ok && iv == Some(iv_point(Rational::ZERO)) {
+            Some(())
+        } else {
+            None
+        }
+    };
+    exact_zero_at(numerator)?;
+    exact_zero_at(denominator)?;
+    let d_num = diff_expr(numerator)?;
+    let d_den = diff_expr(denominator)?;
+    if expr_node_count(&d_num) > 2048 || expr_node_count(&d_den) > 2048 {
+        return None;
+    }
+    let d_den_subst = subst_x(&d_den, &point);
+    let (den_iv, den_ok) = const_eval(&d_den_subst, 0);
+    if !den_ok || den_iv.is_none_or(iv_contains_zero) {
+        return None;
+    }
+    let d_num_subst = subst_x(&d_num, &point);
+    let (_, num_ok) = const_eval(&d_num_subst, 0);
+    if !num_ok {
+        return None;
+    }
+    let quotient = Expr::Div(Box::new(d_num), Box::new(d_den));
+    let value = body_limit(&quotient, LimitPoint::Finite(at), side, depth + 1)?;
+    Some((
+        if negated {
+            negate_limit(value)?
+        } else {
+            value
+        },
+        Continuity::NotContinuousAt(at),
+    ))
 }

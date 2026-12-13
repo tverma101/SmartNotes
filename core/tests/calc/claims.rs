@@ -185,8 +185,7 @@ fn unproved_lookalikes_stay_grey() {
         "lim_{x->0} sqrt(x) = 0",
         "lim_{x->0-} sqrt(x) = 0",
         "lim_{x->1} sqrt(1-x) = 0",
-        // Bounded oscillation alone proves no value here.
-        "lim_{x->inf} sin(x) = 0",
+        // Bounded oscillation times a growing factor proves nothing.
         "lim_{x->inf} x*sin(x) = inf",
         // A sum inside the growth lane is not classified factor by factor.
         "lim_{x->inf} (e^x-1)/x = inf",
@@ -196,6 +195,9 @@ fn unproved_lookalikes_stay_grey() {
     ] {
         assert!(is_grey(line), "look-alike must stay grey: {line}");
     }
+    // Sine at infinity attains separated values on and on, so the
+    // limit does not exist: claiming 0 is decidedly wrong.
+    assert!(is_wrong("lim_{x->inf} sin(x) = 0"));
     // The contract's two-interval rule: `ln(x) + C` is not proved an
     // antiderivative of `1/x` on both intervals, so it stays grey
     // while `ln|x|` is green.
