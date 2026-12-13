@@ -95,6 +95,16 @@ pub(super) fn derivative_claim_exprs(
                 None => primary,
             }
         }
+        // The older canonical form can miss an identity the calc
+        // lane proves (for example `|x|^2 = x^2` inside a product).
+        // Only a proved right overrides a symbolic wrong; every
+        // other calc outcome keeps the older verdict.
+        Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Symbolic { .. },
+        }) => match calc_derivative_claim(expression, written) {
+            Some(right @ Ok(DerivativeCheck::Right { .. })) => right,
+            _ => primary,
+        },
         _ => primary,
     }
 }
@@ -2506,12 +2516,21 @@ fn calc_const_canon(coeff: RationalFunction) -> CalcCanon {
     }
 }
 
+/// The constant rational value of a one-term canon, when it is a
+/// plain number. The variable's own canon is not constant, so root
+/// and absolute folds below never trade on the variable itself.
 fn calc_rational_canon(canon: &CalcCanon) -> Option<&RationalFunction> {
     if canon.terms.len() != 1 {
         return None;
     }
     let term = &canon.terms[0];
-    if term.exp.is_none() && term.atoms.is_empty() {
+    let numerator_constant = term.coeff.numerator.degree().is_none_or(|degree| degree == 0);
+    let denominator_constant = term.coeff.denominator.degree() == Some(0);
+    if term.exp.is_none()
+        && term.atoms.is_empty()
+        && numerator_constant
+        && denominator_constant
+    {
         Some(&term.coeff)
     } else {
         None
@@ -2710,6 +2729,9 @@ fn calc_normalize(mut terms: Vec<CalcTerm>, reduce_trig: bool) -> Option<CalcCan
     // coefficient, and `cos^2` reduced through `sin^2 + cos^2 = 1`.
     let mut splits = 0usize;
     let mut index = 0usize;
+    let x_canon = RationalFunction::from_expr(&Expr::X)
+        .ok()
+        .map(calc_const_canon);
     while index < terms.len() {
         if terms.len() > CALC_MAX_TERMS {
             return None;
@@ -2737,6 +2759,47 @@ fn calc_normalize(mut terms: Vec<CalcTerm>, reduce_trig: bool) -> Option<CalcCan
                 continue;
             };
             let power = term.atoms.get(&key).copied().unwrap_or(0);
+            if key.starts_with("a(") {
+                // `|c|^p` for a constant `c` is the plain power of
+                // `|c|`; the atom leaves the term entirely.
+                if power.abs() > 16 {
+                    return None;
+                }
+                let value = rational
+                    .numerator
+                    .coeff(0)
+                    .over(rational.denominator.coeff(0));
+                let Some(value) = value else {
+                    continue;
+                };
+                let magnitude = if value.numer() < 0 {
+                    match value.negated() {
+                        Some(magnitude) => magnitude,
+                        None => return None,
+                    }
+                } else {
+                    value
+                };
+                let power_int = i32::try_from(power).ok()?;
+                let raised = RationalFunction::constant(magnitude).pow(power_int);
+                let raised = match raised {
+                    Ok(raised) => raised,
+                    Err(_) => return None,
+                };
+                term.coeff = term.coeff.mul(&raised).ok()?;
+                term.atoms.remove(&key);
+                term.args.remove(&key);
+                continue;
+            }
+            // A root of a negative constant is undefined over the
+            // reals, so no fold is claimed for it.
+            let root_value = rational
+                .numerator
+                .coeff(0)
+                .over(rational.denominator.coeff(0));
+            if root_value.is_some_and(|value| value.numer() < 0) {
+                continue;
+            }
             let quotient = power.div_euclid(2);
             let remainder = power.rem_euclid(2);
             if quotient != 0 {
@@ -2755,6 +2818,61 @@ fn calc_normalize(mut terms: Vec<CalcTerm>, reduce_trig: bool) -> Option<CalcCan
                 term.args.remove(&key);
             } else {
                 term.atoms.insert(key, remainder);
+            }
+        }
+        // `x^2 = |x|^2` for the plain variable: pairs of `x` in the
+        // numerator trade against negative `|x|` powers, and even
+        // `|x|` powers fold back. Both hold wherever the written
+        // form is defined, which the derivative lane has already
+        // restricted separately.
+        if let Some(x_canon) = &x_canon {
+            let abs_keys: Vec<String> = term
+                .atoms
+                .keys()
+                .filter(|key| key.starts_with("a("))
+                .cloned()
+                .collect();
+            for key in abs_keys {
+                let is_variable = term
+                    .args
+                    .get(&key)
+                    .is_some_and(|arg| render_calc(arg) == render_calc(x_canon));
+                if !is_variable {
+                    continue;
+                }
+                let mut power = term.atoms.get(&key).copied().unwrap_or(0);
+                while power < 0 {
+                    let numerator = &term.coeff.numerator;
+                    if !numerator.coeff(0).is_zero() || !numerator.coeff(1).is_zero() {
+                        break;
+                    }
+                    let mut coeffs: Vec<Rational> =
+                        numerator.coeffs.iter().skip(2).copied().collect();
+                    while coeffs.last().is_some_and(|value| value.is_zero()) {
+                        coeffs.pop();
+                    }
+                    term.coeff.numerator = Polynomial { coeffs };
+                    power += 2;
+                }
+                if power >= 0 && power % 2 == 0 {
+                    let shift = usize::try_from(power / 2).unwrap_or(usize::MAX);
+                    if shift > 64 {
+                        return None;
+                    }
+                    let mut coeffs = vec![Rational::ZERO; shift];
+                    coeffs.extend(term.coeff.numerator.coeffs.iter().copied());
+                    while coeffs.last().is_some_and(|value| value.is_zero()) {
+                        coeffs.pop();
+                    }
+                    term.coeff.numerator = Polynomial { coeffs };
+                    term.atoms.remove(&key);
+                    term.args.remove(&key);
+                } else if power == 0 {
+                    term.atoms.remove(&key);
+                    term.args.remove(&key);
+                } else {
+                    term.atoms.insert(key, power);
+                }
             }
         }
         // One `cos^2` reduction splits this term in two.

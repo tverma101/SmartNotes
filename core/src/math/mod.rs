@@ -72,7 +72,7 @@ pub(in crate::math) use self::algebra::*;
 pub(in crate::math) use self::derivative::{
     calc_exprs_equal, derivative_claim_exprs, diff_expr, entire_everywhere,
     expr_restrictions, exact_value, flatten_mul, poly_term_expr, rebuild_mul,
-    restrictions_all_covered, subst_x,
+    Restrict, restrictions_all_covered, subst_x,
 };
 pub(in crate::math) use self::integrals::{antiderivative_candidate, const_value, ftc_text_parts};
 pub(in crate::math) use self::exact::*;
