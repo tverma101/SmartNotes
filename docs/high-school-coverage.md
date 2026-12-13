@@ -5,7 +5,7 @@
 
 This page records what the exact checker answers today for ordinary
 high-school steps. Every verdict below comes from a test, not from reading
-the code by hand: `core/tests/high_school_coverage.rs` runs the real
+the code by hand: `core/tests/calc/high_school.rs` runs the real
 typed-box entry point (`words::checks`) over each step and asserts the
 verdict class recorded here. The sync test there fails if this page and the
 table drift apart, so update both together.

@@ -112,7 +112,7 @@ box, letter and pen stroke. Nothing redraws unless something changes.
 | `desktop/` | A desktop window, for working on the app |
 
 ```sh
-cargo test                        # behaviour
+cargo test                        # behaviour; not --release, which relinks every test
 cargo run --release -- out/       # pictures of each screen, no window
 cargo run --release --example load  # speed on a very full page
 ```
