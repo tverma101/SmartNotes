@@ -526,12 +526,12 @@ fn critical_points_pages() {
         ],
         None,
     );
-    // A missing critical point is a red claim, not a partial truth.
+    // Naming a point that is not critical is red.
     assert_page(
         &[
             "f(x) = x^3-3x",
             "f'(x) = 3x^2-3",
-            "f has critical points at x = 1",
+            "f has critical points at x = 1, x = 2",
         ],
         Some(2),
     );

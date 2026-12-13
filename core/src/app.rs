@@ -6013,11 +6013,6 @@ impl App {
                         number(*at),
                         application_line(*slope, *intercept)
                     ),
-                    ApplicationEvidence::MonotonicMissing { at, increases } => format!(
-                        "the function {} at x = {} too",
-                        if *increases { "increases" } else { "decreases" },
-                        number(*at)
-                    ),
                     ApplicationEvidence::MonotonicExtra { at, increases } => format!(
                         "the function does not {} at x = {}",
                         if *increases { "increase" } else { "decrease" },
@@ -6032,11 +6027,6 @@ impl App {
                         "the derivative does not change sign at x = {}",
                         number(*at)
                     ),
-                    ApplicationEvidence::ConcaveMissing { at, up } => format!(
-                        "the function is concave {} at x = {} too",
-                        if *up { "up" } else { "down" },
-                        number(*at)
-                    ),
                     ApplicationEvidence::ConcaveExtra { at, up } => format!(
                         "the function is not concave {} at x = {}",
                         if *up { "up" } else { "down" },
@@ -6044,14 +6034,6 @@ impl App {
                     ),
                     ApplicationEvidence::NoInflection { at } => format!(
                         "the second derivative does not change sign at x = {}",
-                        number(*at)
-                    ),
-                    ApplicationEvidence::InflectionMissing { at } => format!(
-                        "x = {} is an inflection point too",
-                        number(*at)
-                    ),
-                    ApplicationEvidence::CriticalMissing { at } => format!(
-                        "x = {} is a critical point too",
                         number(*at)
                     ),
                     ApplicationEvidence::CriticalExtra { at } => format!(
@@ -6351,6 +6333,7 @@ impl App {
             LineState::Stats => ("The descriptive statistic is exact.".into(), None),
             LineState::Unsupported(e) => {
                 let text = match e {
+                    crate::math::StepError::LeavesOut { at } => return (format!("Grey: true as far as it goes, but it leaves out x = {}.", number(*at)), None),
                     crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
                     crate::math::StepError::AmbiguousReading => "Grey: the ink could be read two ways, and they do not agree.",
                     crate::math::StepError::WeakReading => "Grey: this may be wrong, but the reading is not certain enough to mark it.",
@@ -6526,20 +6509,16 @@ impl App {
                 } else if application_claim {
                     let prefix = match counterexample.application_evidence() {
                         Some(ApplicationEvidence::Tangent { .. }) => "Not the tangent",
-                        Some(ApplicationEvidence::MonotonicMissing { .. })
-                        | Some(ApplicationEvidence::MonotonicExtra { .. }) => {
+                        Some(ApplicationEvidence::MonotonicExtra { .. }) => {
                             "Not the monotonic interval"
                         }
-                        Some(ApplicationEvidence::ConcaveMissing { .. })
-                        | Some(ApplicationEvidence::ConcaveExtra { .. }) => {
+                        Some(ApplicationEvidence::ConcaveExtra { .. }) => {
                             "Not the concavity"
                         }
-                        Some(ApplicationEvidence::NoInflection { .. })
-                        | Some(ApplicationEvidence::InflectionMissing { .. }) => {
+                        Some(ApplicationEvidence::NoInflection { .. }) => {
                             "Not the inflection point"
                         }
-                        Some(ApplicationEvidence::CriticalMissing { .. })
-                        | Some(ApplicationEvidence::CriticalExtra { .. }) => {
+                        Some(ApplicationEvidence::CriticalExtra { .. }) => {
                             "Not the critical points"
                         }
                         _ => "Not the extremum",

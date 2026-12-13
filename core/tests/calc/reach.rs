@@ -653,11 +653,12 @@ fn concavity_claims_refuse_near_misses() {
     for line in [
         "x^3 is concave up on (-inf, 0)",
         "x^3 is concave down on (0, inf)",
-        "x^3 is concave up on (1, inf)",
         "1/x is concave up on (-inf, inf)",
     ] {
         assert!(is_wrong(line), "provably false concavity must be red: {line}: {:?}", state(line));
     }
+    // True, but not the whole answer: neither right nor wrong.
+    assert!(is_grey("x^3 is concave up on (1, inf)"));
     // A linear function has no strict concavity either way; the lane
     // refuses rather than naming a sign. An undefined name is grey too.
     assert!(is_grey("x is concave up on (0, inf)"), "{:?}", state("x is concave up on (0, inf)"));
@@ -676,14 +677,14 @@ fn inflection_claims_refuse_near_misses() {
     }
     for line in [
         // Second derivative zero without a sign change, a wrong point,
-        // an extra point, a missing point: all proved, never green.
+        // an extra point: all proved, never green.
         "x^4 has an inflection point at x = 0",
         "x^3 has an inflection point at x = 1",
         "x^3-6x^2+12x has an inflection point at x = 2, x = 0",
-        "x^4/2-3x^2 has an inflection point at x = 1",
     ] {
         assert!(is_wrong(line), "false inflection must be red: {line}: {:?}", state(line));
     }
+    assert!(is_grey("x^4/2-3x^2 has an inflection point at x = 1"));
     // At a point where the function itself is undefined the lane stays
     // grey rather than blame a sign it cannot state.
     assert!(!is_green("1/x has an inflection point at x = 0"));
@@ -723,12 +724,12 @@ fn interval_notation_in_monotonic_claims() {
         assert!(is_green(line), "true interval claim must be green: {line}: {:?}", state(line));
     }
     for line in [
-        "x^3-3x is increasing on (-inf, -1)",
         "1/x decreases on (-inf, inf)",
         "x^2-4x+3 decreases on (-inf, 3]",
     ] {
         assert!(is_wrong(line), "false interval claim must be red: {line}: {:?}", state(line));
     }
+    assert!(is_grey("x^3-3x is increasing on (-inf, -1)"));
 }
 
 #[test]

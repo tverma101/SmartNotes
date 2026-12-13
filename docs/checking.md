@@ -741,15 +741,15 @@ and every written exclusion; a real root that is irrational refuses the claim,
 so no interval is guessed. A critical endpoint may be written open or closed.
 A claim that includes a point with the wrong sign, or spans a domain hole, is
 red with that exact point; a claim that omits part of the complete region is
-red with an exact missing point. A function whose derivative is identically
+true as far as it goes, so it stays grey and names a point it leaves out. A function whose derivative is identically
 zero is grey: strict and non-strict monotonicity cannot be distinguished.
 
 A concavity claim is written `<f> is concave up|down on <interval>` (or
 `when <inequality>`). The exact sign of the second derivative is built the
 same way as a monotonic region, from exact rational roots. A claimed point
 with the opposite sign, or where the function is not defined, is red with
-that exact point; a region left out of the claim is red with an exact
-missing point. A zero of the second derivative is a boundary convention,
+that exact point; a region left out of the claim keeps it grey, with a
+point it leaves out. A zero of the second derivative is a boundary convention,
 never a witness either way, so `x^4` is concave up on the whole line. A
 function whose second derivative is identically zero stays grey.
 
@@ -757,12 +757,12 @@ Inflection points are written `<f> has an inflection point at x = a` (or
 several points). The complete exact set is every rational root of the
 second derivative where the function is defined and the second derivative
 changes sign there, decided by root multiplicity. A named point with no
-sign change is red, a missing inflection point is red, and a point where
+sign change is red, a missing inflection point keeps the line grey, and a point where
 the function is not defined stays grey. Critical points are written
 `<f> has critical points at x = ...`. The complete exact set is every
 rational root of the derivative where the function is defined, plus every
 point where the function is defined but the derivative is not; a hole is
-never critical. An extra or a missing point is red with that exact point.
+never critical. An extra point is red; a missing one keeps the line grey.
 An irrational root on any boundary refuses the list rather than guessing.
 
 Local extrema are written `<f> has a minimum|maximum at x = a` (optionally

@@ -625,7 +625,7 @@ fn compare_regions(
     let candidates = candidate_points(computed, claimed)?;
     // Report an over-broad inclusion first: it is the more serious error, and
     // it names a hole or a point with the opposite sign. A merely partial
-    // claim is reported at an exact missing point when no inclusion exists.
+    // claim says nothing false, so it is grey and names what it leaves out.
     for at in &candidates {
         if claimed_contains(claimed, *at)? && !computed.contains(*at)? && !stationary(function, *at) {
             return Ok(ApplicationCheck::Wrong {
@@ -638,12 +638,7 @@ fn compare_regions(
     }
     for at in &candidates {
         if computed.contains(*at)? && !claimed_contains(claimed, *at)? && !stationary(function, *at) {
-            return Ok(ApplicationCheck::Wrong {
-                evidence: ApplicationEvidence::MonotonicMissing {
-                    at: *at,
-                    increases,
-                },
-            });
+            return Err(StepError::LeavesOut { at: *at });
         }
     }
     Ok(ApplicationCheck::Right)
@@ -868,9 +863,7 @@ fn check_concave(body: &str, up: bool, interval: &str) -> Result<ApplicationChec
             let order = sign(value);
             let claimed_way = (order == Ordering::Greater) == up;
             if claimed_way && order != Ordering::Equal {
-                return Ok(ApplicationCheck::Wrong {
-                    evidence: ApplicationEvidence::ConcaveMissing { at: *at, up },
-                });
+                return Err(StepError::LeavesOut { at: *at });
             }
         }
     }
@@ -924,9 +917,7 @@ fn check_inflection(body: &str, at: &str) -> Result<ApplicationCheck, StepError>
     }
     for at in &actual {
         if !claimed.contains(at) {
-            return Ok(ApplicationCheck::Wrong {
-                evidence: ApplicationEvidence::InflectionMissing { at: *at },
-            });
+            return Err(StepError::LeavesOut { at: *at });
         }
     }
     Ok(ApplicationCheck::Right)
@@ -979,9 +970,7 @@ fn check_critical(body: &str, at: &str) -> Result<ApplicationCheck, StepError> {
     }
     for at in &actual {
         if !claimed.contains(at) {
-            return Ok(ApplicationCheck::Wrong {
-                evidence: ApplicationEvidence::CriticalMissing { at: *at },
-            });
+            return Err(StepError::LeavesOut { at: *at });
         }
     }
     Ok(ApplicationCheck::Right)

@@ -4070,15 +4070,10 @@ fn monotonic_intervals_are_checked_as_complete_exact_regions() {
             "{line}"
         );
     }
-    // A partial interval is a real miss, named at an exact point.
+    // A partial interval says nothing false, and names what it leaves out.
     assert_eq!(
         application_claim("x^2 - 4x + 3 increases on x > 3"),
-        Ok(ApplicationCheck::Wrong {
-            evidence: ApplicationEvidence::MonotonicMissing {
-                at: Rational::new(5, 2).unwrap(),
-                increases: true,
-            }
-        })
+        Err(StepError::LeavesOut { at: Rational::new(5, 2).unwrap() })
     );
     // An over-broad interval includes an exact point with the wrong sign.
     assert_eq!(
