@@ -1620,10 +1620,7 @@ fn euler_pow_why(expr: &Expr, actual: &LimitValue) -> Option<String> {
         return None;
     }
     match actual {
-        LimitValue::Constant(c) if c.text() == "e" => {
-            Some("This is the standard limit for e.".to_string())
-        }
-        LimitValue::Constant(c) => Some(format!("This standard limit is {}.", c.text())),
+        LimitValue::Constant(c) => Some(format!("The limit that defines {}.", c.text())),
         _ => None,
     }
 }
@@ -1707,6 +1704,72 @@ fn tidy_symbolic(text: &str) -> String {
     out
 }
 
+/// The true move for a difference quotient `(f(x+h) - f(x))/h`, named
+/// for the function in it. Expanding a power is honest; multiplying
+/// out says nothing for sine.
+fn difference_quotient_why(info: &LimInfo) -> String {
+    let compact: String = info.body.chars().filter(|c| !c.is_whitespace()).collect();
+    let v = info.var;
+    let has = |needle: &str| compact.contains(needle);
+    if has(&format!("sin(x+{v})-sin(x)")) {
+        format!("Use sin(x+{v}) = sin(x)cos({v}) + cos(x)sin({v}).")
+    } else if has(&format!("cos(x+{v})-cos(x)")) {
+        format!("Use cos(x+{v}) = cos(x)cos({v}) - sin(x)sin({v}).")
+    } else if has(&format!("sqrt(x+{v})-sqrt(x)")) {
+        format!("Multiply by the conjugate, cancel {v}, then put {v} = 0.")
+    } else if has(&format!("1/(x+{v})-1/x")) {
+        format!("Put over a common denominator, cancel {v}, then put {v} = 0.")
+    } else if has(&format!("(x+{v})^")) {
+        format!("Expand, cancel {v}, then put {v} = 0.")
+    } else if info.body.contains("sqrt") {
+        format!("Multiply by the conjugate, cancel {v}, then put {v} = 0.")
+    } else {
+        format!("Expand, cancel {v}, then put {v} = 0.")
+    }
+}
+
+/// The derivative answer for a quotient `(f(x+h) - f(x))/h`, worked
+/// out from the `f(x)` half of the body as written.
+fn difference_quotient_answer(info: &LimInfo) -> Option<String> {
+    let compact: String = info.body.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut body = compact.strip_suffix(&format!("/{}", info.var)).unwrap_or(&compact).to_string();
+    if body.starts_with('(') && body.ends_with(')') {
+        body = body[1..body.len() - 1].to_string();
+    }
+    let mut depth = 0i32;
+    let mut split_at = None;
+    for (index, c) in body.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '-' if depth == 0 && index > 0 => {
+                split_at = Some(index);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let f_text = &body[split_at? + 1..];
+    let f_expr = parse_var(f_text, 'x').ok()?;
+    let derived = diff_expr(&f_expr, 0)?;
+    render_expr(&derived)
+}
+
+/// Whether `expr` is `(1 + x)^(1/x)` at 0, the limit that defines e.
+fn is_defining_e(expr: &Expr, at: &Rational) -> bool {
+    if !at.is_zero() {
+        return false;
+    }
+    let Expr::Exp(base, exp) = expr else {
+        return false;
+    };
+    let one = num(Rational::ONE);
+    let base_ok = matches!(&**base, Expr::Add(a, b) if (**a == one && **b == Expr::X) || (**b == one && **a == Expr::X));
+    let exp_ok = matches!(&**exp, Expr::Div(a, b) if **a == one && **b == Expr::X)
+        || matches!(&**exp, Expr::Pow(b, -1) if **b == Expr::X);
+    base_ok && exp_ok
+}
+
 /// The steps from the last line of `page` to the answer.
 pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
     if page.is_empty() {
@@ -1717,14 +1780,27 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
         return None;
     }
     let claim = format!("{} = 0", lim_text(&cur, &cur.body));
-    let actual = limit_claim(&claim).ok()?.actual;
+    // Reading the decided value through a `= 0` claim fails for some
+    // difference quotients (cosine among them) even though the checker
+    // decides the true claim. For those, work out the derivative
+    // ourselves and let the checker confirm that claim instead; the
+    // finished line is still proved as a whole below.
+    let actual = match limit_claim(&claim) {
+        Ok(decided) => decided.actual,
+        Err(_) => {
+            let answer = difference_quotient_answer(&cur)?;
+            let retry = format!("{} = {answer}", lim_text(&cur, &cur.body));
+            limit_claim(&retry).ok()?.actual
+        }
+    };
     // A difference quotient: the checker decides it only as a whole
-    // claim, so the finished line is the one step.
+    // claim, so the finished line is the one step. The words say the
+    // move that is actually true for this body: no intermediate line
+    // of these is one the checker proves.
     if let LimitValue::Symbolic(symbolic) = &actual {
         let tidy = tidy_symbolic(symbolic.as_str());
         let answer = parse_var(&tidy, 'x').ok().and_then(|read| render_expr(&read)).unwrap_or(tidy);
-        let first_move = if cur.body.contains("sqrt") { "Multiply by the conjugate" } else { "Multiply out" };
-        let why = format!("{first_move}, cancel {}, then put {} = 0.", cur.var, cur.var);
+        let why = difference_quotient_why(&cur);
         let line = format!("{} = {}", lim_text(&first, &first.body), answer);
         return Some(vec![Step { line, why }]);
     }
@@ -1753,6 +1829,25 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
                 }
                 if let Some(why) = squeeze_why(&expr, &cur) {
                     steps.push(cont_step(&final_text, &why));
+                    finished = true;
+                    break;
+                }
+                // `(1 + x)^(1/x)` at 0: the limit that defines e. No
+                // algebra step proves it; the words name it.
+                if is_defining_e(&expr, &at) && matches!(actual, LimitValue::Constant(_)) {
+                    steps.push(cont_step(&final_text, "The limit that defines e."));
+                    finished = true;
+                    break;
+                }
+                // `x^x` from the right: take logs, and `x ln(x)` goes
+                // to 0. The logged line itself is not one the checker
+                // proves, so it stays in the words.
+                if at.is_zero()
+                    && cur.side == LimitSide::Right
+                    && matches!(&expr, Expr::Exp(a, b) if **a == Expr::X && **b == Expr::X)
+                    && matches!(actual, LimitValue::Finite(_))
+                {
+                    steps.push(cont_step(&final_text, "Take logs: x ln(x) goes to 0."));
                     finished = true;
                     break;
                 }
@@ -1977,6 +2072,26 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
                     steps.push(step);
                     finished = true;
                     break;
+                }
+                // A root minus a polynomial at an end, like
+                // `sqrt(x^2+x) - x`: the conjugate line is not one the
+                // checker proves, so the words carry it and the one
+                // finished step is shown.
+                if let Expr::Sub(top, _) = &expr {
+                    if let Expr::Sqrt(radicand) = &**top {
+                        if let Some(poly) = poly_of_expr(radicand) {
+                            if let Some(degree) = poly.degree().filter(|d| *d >= 2 && *d % 2 == 0) {
+                                if matches!(actual, LimitValue::Finite(_)) {
+                                    let power = render_expr(&mk_pow(Expr::X, (degree / 2) as i32))
+                                        .unwrap_or_else(|| "x".to_string());
+                                    let why = format!("Multiply by the conjugate, then divide by {power}.");
+                                    steps.push(cont_step(&final_text, &why));
+                                    finished = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Some((body, why)) = divided_root(&expr, matches!(cur.point, LimitPoint::NegativeInfinity)) {
                     steps.push(cont_lim_step(&cur, &body, &why));

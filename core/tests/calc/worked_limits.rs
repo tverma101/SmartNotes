@@ -74,9 +74,14 @@ const LIM_CASES: &[Case] = &[
         ("= lim_{x->inf} 1/x", "L'Hôpital's rule."),
         ("= 0", "The bottom grows faster."),
     ]),
-    (&["lim_{x->inf} (1+1/x)^x"], &[("= e", "This is the standard limit for e.")]),
-    (&["lim_{h->0} ((x+h)^2-x^2)/h"], &[("lim_{h->0} ((x+h)^2-x^2)/h = 2x", "Multiply out, cancel h, then put h = 0.")]),
-    (&["lim_{h->0} ((x+h)^3-x^3)/h"], &[("lim_{h->0} ((x+h)^3-x^3)/h = 3x^2", "Multiply out, cancel h, then put h = 0.")]),
+    (&["lim_{x->inf} (1+1/x)^x"], &[("= e", "The limit that defines e.")]),
+    (&["lim_{x->0} (1+x)^(1/x)"], &[("= e", "The limit that defines e.")]),
+    (&["lim_{h->0} (sin(x+h)-sin(x))/h"], &[("lim_{h->0} (sin(x+h)-sin(x))/h = cos(x)", "Use sin(x+h) = sin(x)cos(h) + cos(x)sin(h).")]),
+    (&["lim_{h->0} (cos(x+h)-cos(x))/h"], &[("lim_{h->0} (cos(x+h)-cos(x))/h = -sin(x)", "Use cos(x+h) = cos(x)cos(h) - sin(x)sin(h).")]),
+    (&["lim_{h->0} ((x+h)^2-x^2)/h"], &[("lim_{h->0} ((x+h)^2-x^2)/h = 2x", "Expand, cancel h, then put h = 0.")]),
+    (&["lim_{h->0} ((x+h)^3-x^3)/h"], &[("lim_{h->0} ((x+h)^3-x^3)/h = 3x^2", "Expand, cancel h, then put h = 0.")]),
+    (&["lim_{x->0+} x^x"], &[("= 1", "Take logs: x ln(x) goes to 0.")]),
+    (&["lim_{x->inf} (sqrt(x^2+x)-x)"], &[("= 1/2", "Multiply by the conjugate, then divide by x.")]),
     (&["lim_{x->0} x sin(1/x)"], &[("= 0", "sin(1/x) stays between -1 and 1, and x goes to 0.")]),
     (&["lim_{x->2} |x-2|"], &[("= 0", "Put in x = 2.")]),
     (&["lim_{x->0+} x/|x|"], &[
@@ -181,7 +186,7 @@ const LIM_CASES: &[Case] = &[
         ("lim_{x->inf} x/(1 + 1/x^2) = inf", "It grows without bound."),
     ]),
     (&["lim_{h->0} (sqrt(x+h)-sqrt(x))/h"], &[("lim_{h->0} (sqrt(x+h)-sqrt(x))/h = 1/(2 sqrt(x))", "Multiply by the conjugate, cancel h, then put h = 0.")]),
-    (&["lim_{h->0} (1/(x+h)-1/x)/h"], &[("lim_{h->0} (1/(x+h)-1/x)/h = -1/x^2", "Multiply out, cancel h, then put h = 0.")]),
+    (&["lim_{h->0} (1/(x+h)-1/x)/h"], &[("lim_{h->0} (1/(x+h)-1/x)/h = -1/x^2", "Put over a common denominator, cancel h, then put h = 0.")]),
     (&["lim_{x->5} (x^2-25)/(x-5)", "= lim_{x->5} (x+5)"], &[("= 10", "Put in x = 5.")]),
 ];
 
