@@ -516,6 +516,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_block_label_does_not_measure_its_text_again() {
+        let mut app = App::new(800.0, 400.0, 2.0);
+        app.notes.push(crate::model::Note::blank(1, "A note", crate::theme::INK));
+        app.bare();
+        app.draw_blocks(&[0], crate::draw::rect(72.0, 168.0, 728.0, 232.0));
+        assert_eq!(app.scene.mid.measured, 0, "the card's width is reused for the text");
+    }
+
+    #[test]
     fn the_drawer_counts_each_row_once_per_note() {
         let note = |id: u64, folder: Option<u64>, tags: &[&str], starred: bool, trashed: Option<u64>| {
             let mut n = crate::model::Note::blank(id, "", crate::theme::INK);
