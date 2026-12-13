@@ -501,6 +501,9 @@ pub enum Hit {
     ExplainSend,
     /// Consent refused: nothing is sent.
     ExplainCancel,
+    /// Fill the explainer address and model from a free-tier preset
+    /// (`explainer::FREE_PRESETS`); nothing is saved until Save.
+    ExplainerPreset(u8),
     /// Edit the explainer provider address.
     ExplainerEndpoint,
     /// Edit the explainer model name.
@@ -4283,6 +4286,25 @@ impl App {
     }
 
     /// What the AI page shows for the address field.
+    /// Fill the address and model fields from a free preset. Like typing
+    /// them, this is only a draft until Save, and a new origin still drops
+    /// a saved key there.
+    pub(crate) fn pick_explainer_preset(&mut self, k: u8) {
+        let Some(p) = explainer::FREE_PRESETS.get(k as usize) else { return };
+        self.explain_endpoint = Some(p.base_url.to_string());
+        self.explain_model = Some(p.model.to_string());
+        self.explainer_error.clear();
+        self.say(&format!("{} filled in. Add your free key from {}, then save.", p.name, p.name));
+        self.dirty = true;
+    }
+
+    /// The free preset the shown address and model match, if any.
+    pub(crate) fn explainer_preset_shown(&self) -> Option<usize> {
+        let base = self.explain_endpoint.as_deref().unwrap_or(&self.explainer.base_url).trim().trim_end_matches('/');
+        let model = self.explain_model.as_deref().unwrap_or(&self.explainer.model).trim();
+        explainer::FREE_PRESETS.iter().position(|p| p.base_url == base && p.model == model)
+    }
+
     pub(crate) fn explain_endpoint_word(&self) -> String {
         match &self.explain_endpoint {
             Some(text) => text.clone(),

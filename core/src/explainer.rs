@@ -32,6 +32,30 @@ The checker has proved the step wrong with the exact witness given; never disput
 Reply with one short sentence, in plain words, saying why the step does not follow. \
 Do not solve the whole question and do not invent numbers.";
 
+/// A provider with a free tier, offered on the AI page so the writer does
+/// not have to look up an address and model. Picking one only fills the
+/// address and model fields; the writer still brings their own free key
+/// from the provider and saves, and the consent card still names the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preset {
+    pub name: &'static str,
+    pub base_url: &'static str,
+    pub model: &'static str,
+}
+
+/// Free-tier presets, Kilo first. Router models (`.../free`) are used
+/// where the provider has one, because individual free models come and go.
+pub const FREE_PRESETS: [Preset; 4] = [
+    Preset { name: "Kilo", base_url: "https://api.kilo.ai/api/gateway", model: "kilo-auto/free" },
+    Preset { name: "OpenRouter", base_url: "https://openrouter.ai/api/v1", model: "openrouter/free" },
+    Preset {
+        name: "Gemini",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        model: "gemini-flash-latest",
+    },
+    Preset { name: "Groq", base_url: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-20b" },
+];
+
 /// Provider settings as core may know them: where to send, which model, and
 /// whether the shell holds a key. The key itself is never stored here.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -99,13 +123,19 @@ impl Endpoint {
     }
 
     /// The OpenAI-compatible completions URL for this base address.
+    ///
+    /// A bare host gets the usual `/v1`. Any other path is a base URL in
+    /// the OpenAI client sense and only gains `/chat/completions`, so
+    /// gateways whose base is not `/v1` (such as `/api/gateway` or
+    /// `/v1beta/openai`) are reached at the right place. A full
+    /// completions URL is used as given.
     pub fn completions_url(&self) -> String {
-        if self.prefix.ends_with("/v1/chat/completions") {
+        if self.prefix.ends_with("/chat/completions") {
             format!("{}{}", self.origin(), self.prefix)
-        } else if self.prefix.ends_with("/v1") {
-            format!("{}{}/chat/completions", self.origin(), self.prefix)
+        } else if self.prefix.is_empty() {
+            format!("{}/v1/chat/completions", self.origin())
         } else {
-            format!("{}{}/v1/chat/completions", self.origin(), self.prefix)
+            format!("{}{}/chat/completions", self.origin(), self.prefix)
         }
     }
 }
@@ -675,6 +705,22 @@ mod tests {
             "https://proxy.example.com/alt/v1/chat/completions"
         );
         assert_eq!(url("http://127.0.0.1:31415"), "http://127.0.0.1:31415/v1/chat/completions");
+        assert_eq!(url("https://api.kilo.ai/api/gateway"), "https://api.kilo.ai/api/gateway/chat/completions");
+        assert_eq!(
+            url("https://generativelanguage.googleapis.com/v1beta/openai/"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(url("https://api.groq.com/openai/v1"), "https://api.groq.com/openai/v1/chat/completions");
+    }
+
+    #[test]
+    fn every_free_preset_validates_and_reaches_https() {
+        for p in FREE_PRESETS {
+            let endpoint = parse_endpoint(p.base_url).unwrap_or_else(|e| panic!("{}: {e}", p.name));
+            assert!(endpoint.completions_url().starts_with("https://"), "{}", p.name);
+            assert!(endpoint.completions_url().ends_with("/chat/completions"), "{}", p.name);
+            assert_eq!(validate_model(p.model).as_deref(), Ok(p.model), "{}", p.name);
+        }
     }
 
     #[test]
