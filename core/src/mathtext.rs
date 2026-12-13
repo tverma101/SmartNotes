@@ -164,22 +164,14 @@ impl Style {
             _ => Style { level: 3, cramped: true },
         }
     }
-    /// Rule 15 styles: numerator and denominator share a size one
-    /// step down (text for a display fraction); the numerator is
-    /// cramped, the denominator is not.
+    /// Rule 15 styles: numerator and denominator share a size one step
+    /// down (text for a display fraction), and only the denominator is
+    /// always cramped.
     fn frac_num(self) -> Style {
-        match self.level {
-            0 => Style { level: 1, cramped: true },
-            1 => Style { level: 2, cramped: true },
-            _ => Style { level: 3, cramped: true },
-        }
+        Style { level: (self.level + 1).min(3), cramped: self.cramped }
     }
     fn frac_den(self) -> Style {
-        match self.level {
-            0 => Style { level: 1, cramped: false },
-            1 => Style { level: 2, cramped: false },
-            _ => Style { level: 3, cramped: false },
-        }
+        self.frac_num().cramp()
     }
     /// Index into the three-row TeX parameter tables (text, script,
     /// scriptscript sizes), as KaTeX counts font sizes.
@@ -216,6 +208,8 @@ const BIG_OP_2: [f32; 3] = [0.166; 3];
 const BIG_OP_3: [f32; 3] = [0.2; 3];
 const BIG_OP_4: [f32; 3] = [0.6, 0.611, 0.611];
 const BIG_OP_5: [f32; 3] = [0.1, 0.143, 0.143];
+/// Space on each side of a fraction, in em of the line, scripts included.
+const FRAC_SIDE: f32 = 0.12;
 /// Space left after a script group, in em of the line's size.
 const SCRIPT_SPACE: f32 = 0.05;
 
@@ -259,63 +253,47 @@ struct Rune {
     src: Option<usize>,
 }
 
-/// Italic corrections (em of the glyph's size) for the maths italic
-/// face, as published in KaTeX's font metrics. Only the letters and
-/// Greek a superscript can follow need entries.
-fn italic_corr(ch: char) -> f32 {
-    match ch {
-        'a' => 0.006,
-        'b' => 0.006,
-        'c' => 0.014,
-        'd' => 0.014,
-        'e' => 0.006,
-        'f' => 0.057,
-        'g' => 0.006,
-        'h' => 0.014,
-        'i' => 0.014,
-        'j' => 0.006,
-        'k' => 0.014,
-        'l' => 0.006,
-        'm' => 0.006,
-        'n' => 0.014,
-        'o' => 0.014,
-        'p' => 0.006,
-        'q' => 0.014,
-        'r' => 0.014,
-        's' => 0.006,
-        't' => 0.014,
-        'u' => 0.014,
-        'v' => 0.014,
-        'w' => 0.014,
-        'x' => 0.014,
-        'y' => 0.014,
-        'z' => 0.014,
-        'A' => 0.014,
-        'C' => 0.014,
-        'D' => 0.014,
-        'E' => 0.014,
-        'F' => 0.014,
-        'I' => 0.014,
-        'J' => 0.014,
-        'K' => 0.014,
-        'P' => 0.014,
-        'S' => 0.014,
-        'T' => 0.014,
-        'U' => 0.014,
-        'V' => 0.042,
-        'Y' => 0.014,
-        'α' => 0.014,
-        'β' => 0.014,
-        'δ' => 0.006,
-        'ε' => 0.006,
-        'γ' => 0.014,
-        'κ' => 0.014,
-        'μ' => 0.014,
-        'ν' => 0.014,
-        'ρ' => 0.014,
-        'τ' => 0.014,
-        'φ' => 0.014,
-        'ψ' => 0.014,
+/// How far a glyph leans past its advance, in em of its own size, as
+/// published in KaTeX's font metrics. What follows starts after it; a
+/// subscript tucks under it.
+fn italic_corr(face: Face, ch: char) -> f32 {
+    match (face, ch) {
+        (Face::Math, 'f') => 0.07778,
+        (Face::Math, 'g') => 0.01389,
+        (Face::MathSize1, '∫') => 0.19445,
+        (Face::MathSize2, '∫') => 0.44445,
+        (Face::MathItalic, _) => match ch {
+            'α' => 0.0037,
+            'R' => 0.00773,
+            'l' => 0.01968,
+            'w' => 0.02691,
+            'D' | 'O' | 'r' | 'Θ' | 'θ' | 'ϖ' => 0.02778,
+            'k' => 0.03148,
+            'g' | 'q' | 'v' | 'y' | 'η' | 'π' | 'σ' | 'υ' | 'ψ' | 'ω' => 0.03588,
+            'δ' => 0.03785,
+            'z' => 0.04398,
+            'ξ' => 0.04601,
+            'B' | 'Ω' => 0.05017,
+            'β' => 0.05278,
+            'γ' => 0.05556,
+            'j' => 0.05724,
+            'E' | 'S' | 'Σ' => 0.05764,
+            'ν' => 0.06366,
+            'C' | 'K' | 'Z' => 0.07153,
+            'ζ' => 0.07378,
+            'Ξ' => 0.07569,
+            'I' | 'X' => 0.07847,
+            'ς' => 0.07986,
+            'H' | 'Π' => 0.08125,
+            'J' => 0.09618,
+            'f' => 0.10764,
+            'M' | 'N' | 'U' => 0.10903,
+            'Ψ' => 0.11,
+            'τ' => 0.1132,
+            'F' | 'P' | 'T' | 'W' | 'Γ' | 'Υ' => 0.13889,
+            'V' | 'Y' => 0.22222,
+            _ => 0.0,
+        },
         _ => 0.0,
     }
 }
@@ -404,7 +382,6 @@ enum Atom {
     Open,
     Close,
     Punct,
-    Inner,
 }
 
 /// Whether a node is a lone big operator (`∫` or `∑`).
@@ -415,23 +392,33 @@ fn big_op(node: &Node) -> Option<char> {
     }
 }
 
-/// The atom an item presents to its neighbours.
-fn atom_of(it: &Item) -> Atom {
+/// The atoms an item presents to what is before it and after it: a
+/// bracketed group opens and closes, and a called function starts as an
+/// operator and ends as its closing bracket.
+fn atoms_of(it: &Item) -> (Atom, Atom) {
     use Cls::*;
-    match it.cls {
-        Big | Prefix | Op => Atom::Op,
+    let one = match it.cls {
+        Big | Prefix => Atom::Op,
+        Op if matches!(&it.node, Node::Seq(items) if matches!(items.last().map(|i| &i.node), Some(Node::Delim { .. }))) => return (Atom::Op, Atom::Close),
+        Op => Atom::Op,
         Bin => Atom::Bin,
         Rel => Atom::Rel,
         Punct => Atom::Punct,
         Tight => Atom::Close,
         Text | Unit => Atom::Ord,
         Ord => match &it.node {
-            Node::Delim { .. } => Atom::Open,
-            Node::Frac { .. } | Node::Sqrt { .. } => Atom::Inner,
+            Node::Delim { .. } => return (Atom::Open, Atom::Close),
             Node::Script { base, .. } if big_op(base).is_some() => Atom::Op,
             _ => Atom::Ord,
         },
-    }
+    };
+    (one, one)
+}
+
+/// Whether an item is variables written together, as `dx` or `xy`, which
+/// the checker reads as one word.
+fn product(it: &Item) -> bool {
+    it.cls == Cls::Text && matches!(&it.node, Node::Run(runes) if runes[0].pref == Pref::Italic)
 }
 
 /// Whether a node is a lone `+`/`−` sign, or a signed group starting
@@ -453,14 +440,14 @@ fn tex_gap(prev: Atom, cur: Atom, tight: bool, mu: f32) -> f32 {
     let (thin, med, thick) = (3.0 * mu, 4.0 * mu, 5.0 * mu);
     if tight {
         return match (prev, cur) {
-            (Ord, Op) | (Op, Ord) | (Op, Op) | (Close, Op) | (Inner, Op) => thin,
+            (Ord, Op) | (Op, Ord) | (Op, Op) | (Close, Op) => thin,
             _ => 0.0,
         };
     }
     match (prev, cur) {
-        (Ord, Op) | (Ord, Inner) | (Op, Ord) | (Op, Op) | (Op, Inner) | (Close, Op) | (Close, Inner) | (Punct, Ord) | (Punct, Op) | (Punct, Open) | (Punct, Close) | (Punct, Punct) | (Punct, Inner) | (Inner, Ord) | (Inner, Op) | (Inner, Open) | (Inner, Inner) => thin,
-        (Ord, Bin) | (Bin, Ord) | (Bin, Op) | (Bin, Open) | (Bin, Inner) | (Close, Bin) | (Inner, Bin) => med,
-        (Ord, Rel) | (Op, Rel) | (Rel, Ord) | (Rel, Op) | (Rel, Open) | (Rel, Inner) | (Close, Rel) | (Punct, Rel) | (Inner, Rel) => thick,
+        (Ord, Op) | (Op, Ord) | (Op, Op) | (Close, Op) | (Punct, Ord) | (Punct, Op) | (Punct, Rel) | (Punct, Open) | (Punct, Close) | (Punct, Punct) => thin,
+        (Ord, Bin) | (Bin, Ord) | (Bin, Op) | (Bin, Open) | (Close, Bin) => med,
+        (Ord, Rel) | (Op, Rel) | (Rel, Ord) | (Rel, Op) | (Rel, Open) | (Close, Rel) => thick,
         _ => 0.0,
     }
 }
@@ -474,11 +461,12 @@ fn seq_gaps(items: &[Item], style: Style) -> Vec<f32> {
     let mut gaps = vec![0.0; items.len()];
     let mut prev: Option<(Cls, Atom)> = None;
     for (i, it) in items.iter().enumerate() {
-        let mut atom = atom_of(it);
+        let (mut atom, mut after) = atoms_of(it);
+        let cls = if product(it) { Cls::Ord } else { it.cls };
         if it.cls == Cls::Bin {
             let unary = matches!(prev, None | Some((_, Atom::Bin | Atom::Rel | Atom::Open | Atom::Punct)));
             if unary {
-                atom = Atom::Ord;
+                (atom, after) = (Atom::Ord, Atom::Ord);
             }
         }
         if let Some((pcls, patom)) = prev {
@@ -489,25 +477,28 @@ fn seq_gaps(items: &[Item], style: Style) -> Vec<f32> {
             let unary_sign = it.cls == Cls::Tight && node_starts_with_sign(&it.node);
             gaps[i] = if unary_sign {
                 tex_gap(patom, Atom::Ord, style.is_tight(), mu)
-            } else if it.cls == Cls::Tight {
+            } else if cls == Cls::Tight {
                 0.0
-            } else if it.cls == Cls::Punct {
+            } else if cls == Cls::Punct {
                 if pcls == Cls::Punct { 3.0 * mu } else { 0.0 }
             } else if pcls == Cls::Punct {
                 3.0 * mu
-            } else if pcls == Cls::Text && it.cls == Cls::Text {
+            } else if pcls == Cls::Text && cls == Cls::Text {
                 5.0 * mu
-            } else if it.cls == Cls::Text || pcls == Cls::Text {
+            } else if cls == Cls::Text || pcls == Cls::Text {
                 4.0 * mu
-            } else if it.cls == Cls::Unit {
+            } else if cls == Cls::Unit {
                 3.0 * mu
             } else if pcls == Cls::Unit {
                 1.0 * mu
+            } else if cls != it.cls && patom != Atom::Rel && matches!(&it.node, Node::Run(runes) if runes[0].ch == 'd') {
+                // A differential stands off what it follows.
+                3.0 * mu
             } else {
                 tex_gap(patom, atom, style.is_tight(), mu)
             };
         }
-        prev = Some((it.cls, atom));
+        prev = Some((cls, after));
     }
     gaps
 }
@@ -545,11 +536,12 @@ fn measure(node: &Node, f: &mut Fonts, style: Style) -> Option<M> {
 }
 
 /// A written glyph resolved against the bundled fonts: the glyphs to
-/// draw (one, or two for a built `≠`), its advance and ink extents at
-/// one em.
+/// draw (one, or two for a built `≠`), its advance with its lean, the
+/// lean alone, and its ink extents, at one em.
 struct Resolved {
     glyphs: Vec<(Face, char)>,
     adv: f32,
+    lean: f32,
     asc: f32,
     desc: f32,
 }
@@ -562,13 +554,13 @@ fn resolve(f: &mut Fonts, pref: Pref, ch: char, style: Style) -> Option<Resolved
     if ch == '≠' && pref != Pref::Op {
         if let Some(eq) = f.glyph(Face::Math, '=') {
             if let Some(not) = f.glyph(Face::Math, '\u{E020}') {
-                return Some(Resolved { glyphs: vec![(Face::Math, '='), (Face::Math, '\u{E020}')], adv: eq.0, asc: eq.1.max(not.1), desc: eq.2.max(not.2) });
+                return Some(Resolved { glyphs: vec![(Face::Math, '='), (Face::Math, '\u{E020}')], adv: eq.0, lean: 0.0, asc: eq.1.max(not.1), desc: eq.2.max(not.2) });
             }
         }
     }
     if ch == '·' && pref != Pref::Op {
         if let Some(g) = f.glyph(Face::Math, '⋅') {
-            return Some(Resolved { glyphs: vec![(Face::Math, '⋅')], adv: g.0, asc: g.1, desc: g.2 });
+            return Some(Resolved { glyphs: vec![(Face::Math, '⋅')], adv: g.0, lean: 0.0, asc: g.1, desc: g.2 });
         }
     }
     let faces: &[Face] = match pref {
@@ -584,7 +576,8 @@ fn resolve(f: &mut Fonts, pref: Pref, ch: char, style: Style) -> Option<Resolved
     };
     for &face in faces {
         if let Some(g) = f.glyph(face, ch) {
-            return Some(Resolved { glyphs: vec![(face, ch)], adv: g.0, asc: g.1, desc: g.2 });
+            let lean = italic_corr(face, ch);
+            return Some(Resolved { glyphs: vec![(face, ch)], adv: g.0 + lean, lean, asc: g.1, desc: g.2 });
         }
     }
     None
@@ -711,18 +704,13 @@ fn script_layout(base: &Node, sup: &Option<Box<Node>>, sub: &Option<Box<Node>>, 
     }
     let is_char = is_char_box(base);
     let (sup_shift, sub_shift) = script_shifts(style, b.asc, b.desc, is_char, sup_m, sub_m);
-    // A superscript follows the base's italic correction; a subscript
-    // starts at the base's advance, unshifted.
-    let italic = if is_char && sup_m.is_some() {
-        match base {
-            Node::Run(runes) => italic_corr(runes[0].ch) * style.scale(),
-            _ => 0.0,
-        }
-    } else {
-        0.0
+    // A superscript clears the base's lean; a subscript tucks under it.
+    let lean = match base {
+        Node::Run(runes) if runes.len() == 1 => resolve(f, runes[0].pref, runes[0].ch, style)?.lean * style.scale(),
+        _ => 0.0,
     };
-    let sup_off = sup_m.map(|_| (b.w + italic, -sup_shift));
-    let sub_off = sub_m.map(|_| (b.w, sub_shift));
+    let sup_off = sup_m.map(|_| (b.w, -sup_shift));
+    let sub_off = sub_m.map(|_| (b.w - lean, sub_shift));
     let (mut asc, mut desc) = (b.asc, b.desc);
     if let Some(s) = sup_m {
         asc = asc.max(sup_shift + s.asc);
@@ -730,7 +718,7 @@ fn script_layout(base: &Node, sup: &Option<Box<Node>>, sub: &Option<Box<Node>>, 
     if let Some(s) = sub_m {
         desc = desc.max(sub_shift + s.desc);
     }
-    let extra = [sup_m.map_or(0.0, |m| m.w + italic), sub_m.map_or(0.0, |m| m.w)].into_iter().fold(0.0f32, f32::max);
+    let extra = [sup_m.map_or(0.0, |m| m.w), sub_m.map_or(0.0, |m| m.w - lean)].into_iter().fold(0.0f32, f32::max);
     let trail = if sup_m.is_some() || sub_m.is_some() { SCRIPT_SPACE * style.scale() } else { 0.0 };
     Some(ScriptLayout { m: M { w: b.w + extra + trail, asc, desc }, base_off: (0.0, 0.0), sup_off, sub_off })
 }
@@ -764,7 +752,8 @@ struct FracLayout {
 
 /// A fraction by TeX Rule 15: shifts from the sigma table, widened
 /// until the clearance around the bar is met. The bar is centred on
-/// the math axis and spans the widest of numerator and denominator.
+/// the math axis and spans the widest of numerator and denominator, with
+/// a little air at each end of the whole.
 fn frac_layout(num: &Node, den: &Node, f: &mut Fonts, style: Style) -> Option<FracLayout> {
     let n = measure(num, f, style.frac_num())?;
     let d = measure(den, f, style.frac_den())?;
@@ -782,7 +771,7 @@ fn frac_layout(num: &Node, den: &Node, f: &mut Fonts, style: Style) -> Option<Fr
     if gap_den < clearance {
         den_shift += clearance - gap_den;
     }
-    let w = n.w.max(d.w);
+    let w = n.w.max(d.w) + 2.0 * FRAC_SIDE;
     Some(FracLayout {
         m: M { w, asc: num_shift + n.asc, desc: (den_shift + d.desc).max(0.0) },
         n,
@@ -807,11 +796,15 @@ fn small_scales(style: Style) -> Vec<f32> {
     v
 }
 
+/// The style of a root's index.
+const INDEX_STYLE: Style = Style { level: 3, cramped: false };
+
 struct SqrtLayout {
     m: M,
     face: Face,
     /// Glyph scale (share of the line size) for the surd.
     surd_scale: f32,
+    surd_x: f32,
     /// Where the surd's own baseline sits below the node's baseline.
     surd_dy: f32,
     /// Where the vinculum joins the surd, from its left edge.
@@ -864,26 +857,29 @@ fn sqrt_layout(body: &Node, index: &Option<Box<Node>>, f: &mut Fonts, style: Sty
     // surd drawings do).
     let join_per_em = if face == Face::Math { 0.834 } else { 1.001 };
     let thick = RULE_THICK[0] * surd_scale;
-    let top_up = b.asc + clearance + thick;
+    // A surd taller than it needs to be centres what is under it.
+    let spare = (g.1 + g.2) * surd_scale - thick - b.asc - b.desc - clearance;
+    let top_up = b.asc + clearance + spare.max(0.0) / 2.0 + thick;
     let surd_dy = -top_up + g.1 * surd_scale;
     let asc = top_up.max(b.asc);
     let desc = b.desc.max((g.1 + g.2) * surd_scale - top_up);
-    let body_x = g.0 * surd_scale + theta;
-    let index_style = Style { level: 3, cramped: false };
-    let index_m = match index.as_ref() {
-        Some(i) => Some(measure(i, f, index_style)?),
-        None => None,
-    };
-    let (mut asc2, index_off) = (asc, None);
-    let index_off = if let Some(im) = index_m {
-        let to_shift = 0.6 * (asc - desc);
-        asc2 = asc2.max(to_shift + im.asc);
-        Some((surd_scale * 0.32, -to_shift))
-    } else {
-        index_off
-    };
+    let em = style.scale();
+    let mut surd_x = 0.0;
+    let mut up = asc;
+    let mut index_off = None;
+    if let Some(i) = index {
+        // The index sits in the crook of the surd, which moves over to
+        // suit its width.
+        let im = measure(i, f, INDEX_STYLE)?;
+        let shift = 0.6 * (asc - desc);
+        up = up.max(shift + im.asc);
+        index_off = Some((5.0 / 18.0 * em, -shift));
+        surd_x = im.w - 5.0 / 18.0 * em;
+    }
+    let body_x = surd_x + g.0 * surd_scale;
     Some(SqrtLayout {
-        m: M { w: body_x + b.w + theta, asc: asc2, desc },
+        m: M { w: body_x + b.w, asc: up, desc },
+        surd_x,
         face,
         surd_scale,
         surd_dy,
@@ -915,7 +911,9 @@ struct DelimChoice {
 fn delim_choice(f: &mut Fonts, ch: char, style: Style, body_asc: f32, body_desc: f32) -> Option<DelimChoice> {
     let axis = style.axis();
     let max_dist = (body_asc - axis).max(body_desc + axis);
-    let target = (2.0 * max_dist).max(0.01);
+    // TeX lets a delimiter fall a little short. A body with no more than a
+    // script on it keeps plain brackets, as `(x^2)` is set by hand.
+    let target = (2.0 * max_dist * 0.901).max(2.0 * max_dist - 0.5);
     let centred = |face: Face, gch: char, sc: f32, g: (f32, f32, f32)| DelimChoice {
         face,
         ch: gch,
@@ -925,6 +923,10 @@ fn delim_choice(f: &mut Fonts, ch: char, style: Style, body_asc: f32, body_desc:
         desc_rel: (g.1 + g.2) * sc / 2.0 - axis,
         bar_thick: 0.0,
     };
+    if target <= 1.25 * style.scale() {
+        let g = f.glyph(Face::Math, ch)?;
+        return Some(centred(Face::Math, ch, style.scale(), g));
+    }
     if ch != '|' {
         for sc in small_scales(style) {
             if let Some(g) = f.glyph(Face::Math, ch) {
@@ -994,16 +996,16 @@ fn place(node: &Node, f: &mut Fonts, style: Style, x: f32, y: f32, out: &mut Lay
             place(num, f, style.frac_num(), x + (l.m.w - l.n.w) / 2.0, y - l.num_shift, out)?;
             place(den, f, style.frac_den(), x + (l.m.w - l.d.w) / 2.0, y + l.den_shift, out)?;
             let by = y - style.axis();
-            out.rules.push(Rule { x1: x, y1: by, x2: x + l.m.w, y2: by, thick: l.rule_w, src: src.clone() });
+            out.rules.push(Rule { x1: x + FRAC_SIDE, y1: by, x2: x + l.m.w - FRAC_SIDE, y2: by, thick: l.rule_w, src: src.clone() });
         }
         Node::Sqrt { body, index, src, range } => {
             let l = sqrt_layout(body, index, f, style)?;
             if let (Some(i), Some((dx, dy))) = (index, l.index_off) {
-                place(i, f, Style { level: 3, cramped: false }, x + dx, y + dy, out)?;
+                place(i, f, INDEX_STYLE, x + dx, y + dy, out)?;
             }
-            out.glyphs.push(Glyph { ch: '√', x, y: y + l.surd_dy, scale: l.surd_scale, face: l.face, src: *src });
+            out.glyphs.push(Glyph { ch: '√', x: x + l.surd_x, y: y + l.surd_dy, scale: l.surd_scale, face: l.face, src: *src });
             place(body, f, style.cramp(), x + l.body_x, y, out)?;
-            out.rules.push(Rule { x1: x + l.join, y1: y + l.rule_y, x2: x + l.m.w, y2: y + l.rule_y, thick: l.thick, src: range.clone() });
+            out.rules.push(Rule { x1: x + l.surd_x + l.join, y1: y + l.rule_y, x2: x + l.m.w, y2: y + l.rule_y, thick: l.thick, src: range.clone() });
         }
         Node::Script { base, sup, sub } => {
             let l = script_layout(base, sup, sub, f, style)?;
@@ -1067,6 +1069,22 @@ fn one(ch: char, pref: Pref, src: usize) -> Node {
 /// character one further along, as the source has them.
 fn word_run(text: &str, pref: Pref, start: usize) -> Node {
     Node::Run(text.chars().enumerate().map(|(i, ch)| Rune { ch, pref, src: Some(start + i) }).collect())
+}
+
+/// Whether a short word is variables written together (`dx`, `xy`, `abc`)
+/// rather than English.
+fn letters(w: &str) -> bool {
+    const WORDS: [&str; 26] = ["am", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it", "me", "my", "no", "of", "on", "or", "so", "to", "up", "us", "we", "vs", "ok"];
+    w == "abc" || w == "xyz" || w.len() == 2 && !WORDS.contains(&w.to_ascii_lowercase().as_str())
+}
+
+/// What a pair of round brackets holds when they are all there is: the
+/// fraction bar already groups it.
+fn unwrapped(node: Node) -> Node {
+    match node {
+        Node::Delim { open: Some(DelimGlyph { ch: '(', .. }), body, close: Some(DelimGlyph { ch: ')', .. }) } => *body,
+        other => other,
+    }
 }
 
 /// Written glyphs with a source index per glyph (converted digits keep
@@ -1381,6 +1399,14 @@ impl Parser {
                     if matches!(&den, Node::Run(runes) if runes.len() == 1 && runes[0].ch.is_ascii_alphabetic() && runes[0].ch != 'x' && runes[0].ch != 'e') && self.peek() == Some('(') {
                         return None;
                     }
+                    // A letter under a unit is a unit: the `h` of `60 km/h`.
+                    let den = match den {
+                        Node::Run(mut runes) if matches!(num.last().map(|i| &i.cls), Some(Cls::Unit)) => {
+                            runes.iter_mut().for_each(|r| r.pref = Pref::Math);
+                            Node::Run(runes)
+                        }
+                        other => other,
+                    };
                     let den = match sign {
                         Some(s) => Node::Seq(vec![Item { node: s, cls: Cls::Tight }, Item { node: den, cls: Cls::Ord }]),
                         None => den,
@@ -1389,7 +1415,11 @@ impl Parser {
                         (Some(a), Some(b)) => Some(a..b),
                         _ => None,
                     };
-                    items.push(Item { node: Node::Frac { num: Box::new(Node::Seq(num)), den: Box::new(den), src: range }, cls: Cls::Ord });
+                    let num = match num.len() {
+                        1 => num.remove(0).node,
+                        _ => Node::Seq(num),
+                    };
+                    items.push(Item { node: Node::Frac { num: Box::new(unwrapped(num)), den: Box::new(unwrapped(den)), src: range }, cls: Cls::Ord });
                     operand = false;
                 }
                 ',' | ';' => {
@@ -2168,6 +2198,8 @@ impl Parser {
             "rad" | "radian" | "radians" => Some((word_run("rad", Pref::Math, start), Cls::Unit)),
             "cm" | "mm" | "km" | "dm" | "nm" | "ms" | "kg" | "mg" | "ml" | "min" | "hz" | "khz" | "mhz" | "pa" | "kpa" | "mpa" | "kj" | "kw" => Some((word_run(w, Pref::Math, start), Cls::Unit)),
             _ if w.chars().count() == 1 => Some((one(w.chars().next().unwrap(), Pref::Italic, start), Cls::Ord)),
+            // Letters side by side are a product; anything else is a word.
+            _ if letters(w) => Some((word_run(w, Pref::Italic, start), Cls::Text)),
             _ => Some((word_run(w, Pref::Math, start), Cls::Text)),
         }
     }
@@ -2346,7 +2378,7 @@ mod tests {
         assert!(l.ascent > 0.5 && l.descent > 0.2);
         let l = lay("(x^2-1)/(x-1)");
         assert_eq!(l.rules.len(), 1);
-        assert!(chars(&l).contains("(x−1)"), "{}", chars(&l));
+        assert_eq!(chars(&l), "x2−1x−1");
         // The numerator is every factor since the last operator.
         let l = lay("2x/3+1");
         assert_eq!(l.rules.len(), 1);
@@ -2408,6 +2440,10 @@ mod tests {
             "both 2s stay under the bar in the ungrouped spelling: {:?}",
             l.glyphs
         );
+        // The bar groups, so brackets round a whole side go; others stay.
+        assert_eq!(chars(&lay("(x+1)/(x-1)")), "x+1x−1");
+        assert_eq!(chars(&lay("1/(x+1)^2")), "1(x+1)2");
+        assert_eq!(chars(&lay("2(x+1)/3")), "2(x+1)3");
         // A fraction subscript sits under the base, bar and all.
         let l = lay("x_{(1)/(2)}");
         assert_eq!(l.rules.len(), 1, "the subscript fraction bar: {l:?}");
@@ -2964,6 +3000,11 @@ mod tests {
         assert_eq!(glyph(&lay("α"), 'α').face, Face::MathItalic);
         assert_eq!(glyph(&lay("x≤3"), '≤').face, Face::Math);
         assert_eq!(glyph(&lay("60 km"), 'k').face, Face::Math);
+        assert_eq!(glyph(&lay("60 km/h"), 'h').face, Face::Math);
+        // Letters side by side are variables; words stay upright.
+        assert_eq!(glyph(&lay("d/dx x"), 'd').face, Face::MathItalic);
+        assert_eq!(glyph(&lay("xy=1"), 'y').face, Face::MathItalic);
+        assert_eq!(glyph(&lay("x=1 or x=2"), 'o').face, Face::Math);
         assert_eq!(glyph(&lay("lim f(x)"), 'l').face, Face::Math);
         assert_eq!(glyph(&lay("x<∞"), '∞').face, Face::Math);
         // Big operators come from the size-2 face in display style.
@@ -2986,6 +3027,12 @@ mod tests {
         assert!(near(gap_after("-x", 0), 0.0), "a unary minus hugs its operand");
         assert!(near(gap_after("x*-1", 1), 4.0 * mu), "Bin then unary: medium");
         assert!(near(gap_after("x*-1", 2), 0.0), "the unary minus hugs");
+        // A bracket closes to what follows it, a called function too.
+        assert!(near(gap_after("(x)+1", 2), 4.0 * mu), "Close-Bin medium");
+        assert!(near(gap_after("f(x)=1", 3), 5.0 * mu), "Close-Rel thick");
+        assert!(near(gap_after("sin(x)+1", 5), 4.0 * mu), "a call then +: medium");
+        // A differential stands a thin space off the integrand.
+        assert!(near(gap_after("∫3dx", 1), 3.0 * mu), "3 then dx: thin");
         // In script styles the tight table leaves binary operators bare.
         let l = lay("x^(a+b)");
         let plus = l.glyphs.iter().position(|g| g.ch == '+').unwrap();
@@ -3006,6 +3053,7 @@ mod tests {
         assert!(near(glyph(&l, '1').y, -0.677), "num1 up: {}", glyph(&l, '1').y);
         assert!(near(glyph(&l, '2').y, 0.686), "denom1 down: {}", glyph(&l, '2').y);
         assert_eq!(r.src, Some(0..3), "the bar knows the whole fraction");
+        assert!((r.x1 - 0.12).abs() < 1e-3 && (l.width - r.x2 - 0.12).abs() < 1e-3, "air at both ends of the bar");
         // In a superscript the fraction is script style: smaller, and
         // its rule is the script rule thickness times the scale.
         let l = lay("x^(1/2)");
@@ -3026,9 +3074,12 @@ mod tests {
         let t = Text::default();
         let l = lay("f^2");
         let adv_f = adv_of(&t, glyph(&l, 'f'));
-        assert!(glyph(&l, '2').x > adv_f + 0.04, "italic correction before the superscript");
+        assert!((glyph(&l, '2').x - adv_f - 0.10764).abs() < 1e-3, "f's lean comes before its superscript");
         let l = lay("f_2");
-        assert!(near(glyph(&l, '2').x, adv_f), "no correction before a subscript");
+        assert!((glyph(&l, '2').x - adv_f).abs() < 1e-3, "and not before its subscript");
+        // An integral's upper limit clears the sign it leans into.
+        let l = lay("∫_0^1 x");
+        assert!((glyph(&l, '1').x - glyph(&l, '0').x - 0.44445).abs() < 1e-3);
         // Scriptscript is half size again.
         assert!(near(glyph(&lay("x^(y^2)"), '2').scale, 0.5));
     }
@@ -3068,6 +3119,7 @@ mod tests {
         let (small, tall) = (glyph(&small_l, '('), glyph(&tall_l, '('));
         assert!(tall.face != small.face || tall.scale > small.scale,
             "a fraction needs taller brackets: {:?}/{} then {:?}/{}", small.face, small.scale, tall.face, tall.scale);
+        assert_eq!(glyph(&lay("(x^2)"), '(').face, Face::Math, "a script alone keeps plain brackets");
         let outer = lay("((1/2))").glyphs.iter().filter(|g| g.ch == '(').map(|g| g.scale).collect::<Vec<_>>();
         assert!(outer[0] >= outer[1], "outer brackets at least inner: {outer:?}");
         let s1_l = lay("sqrt(x)");

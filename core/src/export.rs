@@ -395,94 +395,21 @@ fn clean_mark(state: &crate::check::LineState) -> Option<CleanMark> {
     })
 }
 
-/// Big-endian reads from a font file, for the few tables a PDF font
-/// descriptor needs.
-fn be_u16(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?]))
-}
-
-fn be_i16(b: &[u8], at: usize) -> Option<i16> {
-    be_u16(b, at).map(|v| v as i16)
-}
-
-/// Where a table starts in a font file.
-fn ttf_table(b: &[u8], tag: &[u8; 4]) -> Option<usize> {
-    let n = be_u16(b, 4)? as usize;
-    for i in 0..n {
-        let rec = 12 + i * 16;
-        if b.get(rec..rec + 4)? == tag {
-            return be_u16(b, rec + 8).map(|v| v as usize);
-        }
+/// A font's box, ascent and descent in thousandths of an em, for its PDF
+/// descriptor.
+fn font_box(b: &[u8]) -> Option<[i32; 6]> {
+    let word = |at: usize| Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?));
+    let table = |tag: &[u8]| {
+        let entry = (0..word(4)? as usize).map(|i| 12 + i * 16).find(|&at| b.get(at..at + 4) == Some(tag))?;
+        Some(u32::from_be_bytes(b.get(entry + 8..entry + 12)?.try_into().ok()?) as usize)
+    };
+    let (head, hhea) = (table(b"head")?, table(b"hhea")?);
+    let em = word(head + 18)? as i32;
+    let mut out = [head + 36, head + 38, head + 40, head + 42, hhea + 4, hhea + 6].map(|at| at as i32);
+    for v in &mut out {
+        *v = word(*v as usize)? as i16 as i32 * 1000 / em.max(1);
     }
-    None
-}
-
-/// The PostScript name (nameID 6) a font calls itself, for its PDF
-/// BaseFont.
-fn ttf_postscript_name(b: &[u8]) -> Option<String> {
-    let off = ttf_table(b, b"name")?;
-    let count = be_u16(b, off + 2)? as usize;
-    let strings = off + be_u16(b, off + 4)? as usize;
-    let mut best: Option<(u8, String)> = None;
-    for i in 0..count {
-        let rec = off + 6 + i * 12;
-        let (Some(platform), Some(name_id), Some(len), Some(soff)) = (
-            be_u16(b, rec),
-            be_u16(b, rec + 6),
-            be_u16(b, rec + 8),
-            be_u16(b, rec + 10),
-        ) else {
-            continue;
-        };
-        if name_id != 6 {
-            continue;
-        }
-        let Some(slice) = b.get(strings + soff as usize..strings + soff as usize + len as usize) else {
-            continue;
-        };
-        let text = if platform == 3 {
-            let units: Vec<u16> = slice.chunks(2).filter_map(|c| <[u8; 2]>::try_from(c).ok()).map(u16::from_be_bytes).collect();
-            match String::from_utf16(&units) {
-                Ok(t) => t,
-                Err(_) => continue,
-            }
-        } else if platform == 1 {
-            slice.iter().map(|&c| c as char).collect()
-        } else {
-            continue;
-        };
-        let priority = if platform == 3 { 0 } else { 1 };
-        if best.as_ref().is_none_or(|(p, _)| priority < *p) {
-            best = Some((priority, text));
-        }
-    }
-    best.map(|(_, t)| t)
-}
-
-/// Units per em, bounding box, ascent and descent, in font units.
-fn ttf_metrics(b: &[u8]) -> Option<(f32, i32, i32, i32, i32, i32, i32)> {
-    let head = ttf_table(b, b"head")?;
-    let hhea = ttf_table(b, b"hhea")?;
-    Some((
-        be_u16(b, head + 18)? as f32,
-        be_i16(b, head + 36)? as i32,
-        be_i16(b, head + 38)? as i32,
-        be_i16(b, head + 40)? as i32,
-        be_i16(b, head + 42)? as i32,
-        be_i16(b, hhea + 4)? as i32,
-        be_i16(b, hhea + 6)? as i32,
-    ))
-}
-
-/// The advance of one glyph, in font units.
-fn ttf_advance(b: &[u8], gid: u16) -> Option<u16> {
-    let hhea = ttf_table(b, b"hhea")?;
-    let hmtx = ttf_table(b, b"hmtx")?;
-    let n = be_u16(b, hhea + 34)? as usize;
-    if n == 0 {
-        return None;
-    }
-    be_u16(b, hmtx + (gid as usize).min(n - 1) * 4)
+    Some(out)
 }
 
 /// What a drawn glyph reads back as in extracted text: the dot
@@ -506,17 +433,16 @@ fn utf16_hex(cp: u32) -> String {
     }
 }
 
-/// Embeds one face as a Type0 font keyed by glyph index (the codes in
-/// the content stream are glyph ids), with a ToUnicode map so the text
-/// stays selectable. Returns the font object and where each character
-/// lives: resource `name` and glyph code.
-/// Where each character of an embedded face lives in the PDF:
-/// resource name and glyph code.
+/// Where each character of an embedded face lives in the PDF: the font's
+/// resource name and the glyph's code.
 type FaceGlyphs = HashMap<(Face, char), (String, u16)>;
 
+/// Embeds one face as a Type0 font keyed by glyph index (the codes in
+/// the content stream are glyph ids), with a ToUnicode map so the text
+/// stays selectable. Returns the font object and where its glyphs are.
 fn embed_face(p: &mut Pdf, text: &Text, face: Face, name: &str, glyphs: &BTreeSet<char>) -> (usize, FaceGlyphs) {
     let bytes = face_bytes(face);
-    let fallback = match face {
+    let ps = match face {
         Face::Regular => "Geist-Regular",
         Face::SemiBold => "Geist-SemiBold",
         Face::Math => "KaTeX_Main-Regular",
@@ -526,36 +452,21 @@ fn embed_face(p: &mut Pdf, text: &Text, face: Face, name: &str, glyphs: &BTreeSe
         Face::MathSize3 => "KaTeX_Size3-Regular",
         Face::MathSize4 => "KaTeX_Size4-Regular",
     };
-    let ps: String = ttf_postscript_name(bytes)
-        .unwrap_or_else(|| fallback.to_string())
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || "-_.+".contains(c) { c } else { '-' })
-        .collect();
-    let (upem, x0, y0, x1, y1, asc, desc) = ttf_metrics(bytes).unwrap_or((1000.0, 0, -200, 1000, 900, 800, -200));
-    let scaled = |v: i32| (v as f32 * 1000.0 / upem).round() as i32;
+    let [x0, y0, x1, y1, up, down] = font_box(bytes).unwrap_or([0, -250, 1000, 1000, 1000, -250]);
     let file = p.add(&format!("/Length1 {}", bytes.len()), Some(bytes));
     let desc_obj = p.add(
-        &format!(
-            "<</Type/FontDescriptor/FontName/{ps}/Flags 32/FontBBox[{},{},{},{}]/Ascent {}/Descent {}/CapHeight {}/StemV 80/FontFile2 {file} 0 R>>",
-            scaled(x0),
-            scaled(y0),
-            scaled(x1),
-            scaled(y1),
-            scaled(asc),
-            scaled(desc),
-            scaled(asc)
-        ),
+        &format!("<</Type/FontDescriptor/FontName/{ps}/Flags 4/ItalicAngle 0/FontBBox[{x0} {y0} {x1} {y1}]/Ascent {up}/Descent {down}/CapHeight {up}/StemV 80/FontFile2 {file} 0 R>>"),
         None,
     );
     let mut ids: Vec<(u16, char)> = glyphs.iter().map(|&ch| (text.glyph_index(face, ch), ch)).filter(|(g, _)| *g != 0).collect();
     ids.sort();
     let mut widths = String::new();
-    for &(gid, _) in &ids {
-        let w = ttf_advance(bytes, gid).map(|a| scaled(a as i32)).unwrap_or(1000);
+    for &(gid, ch) in &ids {
+        let w = text.glyph_em(face, ch).map_or(1000, |g| (g.0 * 1000.0).round() as i32);
         let _ = write!(widths, "{gid} [{w}] ");
     }
     let cid = p.add(
-        &format!("<</Type/Font/Subtype/CIDFontType2/BaseFont/{ps}/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor {desc_obj} 0 R/DW 1000/W[{widths}]>>"),
+        &format!("<</Type/Font/Subtype/CIDFontType2/BaseFont/{ps}/CIDToGIDMap/Identity/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor {desc_obj} 0 R/DW 1000/W[{widths}]>>"),
         None,
     );
     let mut cmap = String::from("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");

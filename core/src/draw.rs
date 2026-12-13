@@ -252,25 +252,8 @@ pub(crate) fn face_bytes(face: Face) -> &'static [u8] {
 /// font bytes every time was most of `App::new`. The maths faces are parsed
 /// when the first typeset line needs them.
 fn font_of(face: Face) -> &'static fontdue::Font {
-    macro_rules! bundled {
-        ($file:literal) => {{
-            static FONT: OnceLock<fontdue::Font> = OnceLock::new();
-            FONT.get_or_init(|| {
-                let bytes: &[u8] = include_bytes!(concat!("../../assets/fonts/", $file));
-                fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).expect("bundled font")
-            })
-        }};
-    }
-    match face {
-        Face::Regular => bundled!("Geist-Regular.ttf"),
-        Face::SemiBold => bundled!("Geist-SemiBold.ttf"),
-        Face::Math => bundled!("KaTeX_Main-Regular.ttf"),
-        Face::MathItalic => bundled!("KaTeX_Math-Italic.ttf"),
-        Face::MathSize1 => bundled!("KaTeX_Size1-Regular.ttf"),
-        Face::MathSize2 => bundled!("KaTeX_Size2-Regular.ttf"),
-        Face::MathSize3 => bundled!("KaTeX_Size3-Regular.ttf"),
-        Face::MathSize4 => bundled!("KaTeX_Size4-Regular.ttf"),
-    }
+    static FONTS: [OnceLock<fontdue::Font>; 8] = [const { OnceLock::new() }; 8];
+    FONTS[face as usize].get_or_init(|| fontdue::Font::from_bytes(face_bytes(face), fontdue::FontSettings::default()).expect("bundled font"))
 }
 
 /// A fitted string, keyed by face, size, room and a hash of the text.
@@ -318,15 +301,15 @@ impl Default for Text {
 }
 
 impl Text {
-    /// Advance width, ink above the baseline and ink below it for one glyph,
-    /// in em units (one unit is the font size). None when the font has no
-    /// such glyph, so callers can refuse instead of drawing a stand-in.
     /// The glyph index of a character in a face (0 when it has none),
     /// for naming the glyph in a PDF that embeds the face.
     pub(crate) fn glyph_index(&self, face: Face, ch: char) -> u16 {
         font_of(face).lookup_glyph_index(ch)
     }
 
+    /// Advance width, ink above the baseline and ink below it for one glyph,
+    /// in em units (one unit is the font size). None when the font has no
+    /// such glyph, so callers can refuse instead of drawing a stand-in.
     pub(crate) fn glyph_em(&self, face: Face, ch: char) -> Option<(f32, f32, f32)> {
         let f = font_of(face);
         if f.lookup_glyph_index(ch) == 0 {
