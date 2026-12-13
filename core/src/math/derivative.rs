@@ -1665,7 +1665,9 @@ fn ftc_derivative_claim(
         .strip_prefix('(')
         .and_then(|rest| rest.strip_suffix(')'))
         .unwrap_or(body);
-    let (lo_text, hi_text, integrand_text, dummy) = ftc_text_parts(body.trim())?;
+    // Braced integral bounds read the same as plain ones here too.
+    let plain = plain_bounds(body);
+    let (lo_text, hi_text, integrand_text, dummy) = ftc_text_parts(plain.trim())?;
     let lo = parse(lo_text).ok()?;
     let hi = parse(hi_text).ok()?;
     if expr_uses_x(&lo) && RationalFunction::from_expr(&lo).is_err() {

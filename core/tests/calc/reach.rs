@@ -464,3 +464,71 @@ fn a_power_stops_at_the_bracket_after_it() {
     }
     assert!(is_wrong("d/dx ((2x+1)^100) = 100(2x+1)^99"));
 }
+
+#[test]
+fn fundamental_theorem_with_braced_and_symbolic_bounds() {
+    for line in [
+        r"d/dx \int_{0}^{x} t^2 dt = x^2",
+        r"d/dx (\int_{0}^{x^2} e^(t^2) dt) = 2x e^(x^4)",
+        "int_0^x t^2 dt = x^3/3",
+        "int_0^x e^t dt = e^x-1",
+        "int_x^(2x) t dt = 3x^2/2",
+    ] {
+        assert!(is_green(line), "{line}: {:?}", state(line));
+    }
+    for line in [
+        r"d/dx \int_{0}^{x} t^2 dt = x^3",
+        "int_0^x t^2 dt = x^3",
+        "int_0^x t^2 dt = x^3/3 + 1",
+        "int_0^x e^t dt = e^x",
+    ] {
+        assert!(is_wrong(line), "{line}: {:?}", state(line));
+    }
+    // A pole at the lower bound is not judged by the symbolic lane.
+    assert!(!is_green("int_0^x 1/t dt = ln(x)"));
+}
+
+#[test]
+fn a_disc_integral_with_a_wrong_value_is_red() {
+    assert!(is_green("int_0^3 sqrt(9-x^2) dx = 9pi/4"));
+    assert!(is_green("int_(-3)^3 sqrt(9-x^2) dx = 9pi/2"));
+    assert!(is_wrong("int_0^3 sqrt(9-x^2) dx = 9pi/2"));
+    assert!(is_wrong("int_0^3 sqrt(9-x^2) dx = 9pi/4 + 1"));
+    assert!(is_wrong("int_(-3)^3 sqrt(9-x^2) dx = 9pi/4"));
+}
+
+#[test]
+fn convergent_integrals_with_an_infinite_end_are_exact() {
+    for line in [
+        "int_0^4 1/sqrt(x) dx = 4",
+        "int_0^1 ln(x) dx = -1",
+        "int_1^4 1/sqrt(x) dx = 2",
+    ] {
+        assert!(is_green(line), "{line}: {:?}", state(line));
+    }
+    for line in [
+        "int_0^4 1/sqrt(x) dx = 2",
+        "int_0^1 ln(x) dx = 1",
+        "int_0^1 ln(x) dx = -2",
+    ] {
+        assert!(is_wrong(line), "{line}: {:?}", state(line));
+    }
+    // A pole inside the interval, or a divergent end, is never green.
+    assert!(!is_green("int_0^1 1/x dx = 5"));
+    assert!(is_wrong("int_0^1 1/x dx = 5"));
+    assert!(!is_green("int_(-1)^1 1/sqrt(x) dx = 4"));
+}
+
+#[test]
+fn a_function_call_can_be_an_exponent_without_brackets() {
+    for line in [
+        "d/dx 2^sin(x) = 2^sin(x) ln(2) cos(x)",
+        "d/dx e^sin(x) = e^sin(x) cos(x)",
+        "d/dx 3^sqrt(x) = 3^sqrt(x) ln(3)/(2 sqrt(x))",
+    ] {
+        assert!(is_green(line), "{line}: {:?}", state(line));
+    }
+    assert!(is_wrong("d/dx 2^sin(x) = 2^sin(x) cos(x)"));
+    assert!(is_wrong("d/dx e^sin(x) = e^sin(x) sin(x)"));
+    assert!(is_wrong("d/dx 3^sqrt(x) = 3^sqrt(x)/(2 sqrt(x))"));
+}

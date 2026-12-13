@@ -322,8 +322,17 @@ impl Parser {
             Err(ParseError::NonIntegerPower) => {
                 self.at = start;
                 self.space();
+                // A function call may be the whole exponent with no
+                // brackets (`2^sin(x)`, `3^sqrt(x)`); another letter or
+                // digit would leave the rest of the line unread.
+                let callable = self.peek() == Some('(')
+                    || self.peek() == Some(self.var)
+                    || self.at_trig_name()
+                    || self.at_log_name()
+                    || self.word_at("sqrt")
+                    || self.word_at("abs");
                 let exponent = match self.peek() {
-                    _ if self.peek() == Some(self.var) || self.peek() == Some('(') => self.primary()?,
+                    _ if callable => self.primary()?,
                     _ => return Err(ParseError::NonIntegerPower),
                 };
                 self.bump()?;

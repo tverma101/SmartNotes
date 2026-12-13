@@ -22,7 +22,7 @@ pub fn is_integral_claim(input: &str) -> bool {
 
 /// An integral with LaTeX's spelling of the sign and its bounds put plainly:
 /// `\int_{0}^{1} x dx` as `int_(0)^(1) x dx`.
-fn plain_bounds(input: &str) -> Cow<'_, str> {
+pub(in crate::math) fn plain_bounds(input: &str) -> Cow<'_, str> {
     if !input.contains("\\int") && !input.contains('{') {
         return Cow::Borrowed(input);
     }
@@ -556,6 +556,19 @@ fn candidate_core(expr: &Expr) -> Option<Expr> {
         let coeff = Rational::new(2, 3)?.over(slope)?;
         let power = Expr::Mul(Box::new((**arg).clone()), Box::new(expr.clone()));
         return Some(expr_mul_const(coeff, power));
+    }
+    // `c/sqrt(affine)`: the root of the affine argument, scaled.
+    if let Expr::Div(numerator, denominator) = expr {
+        if let (Some(coeff), Expr::Sqrt(arg)) = (numerator.constant(), denominator.as_ref()) {
+            if let Some((slope, _)) = affine_rational(arg) {
+                if !slope.is_zero() {
+                    let scale = Rational::from_int(2).times(coeff).and_then(|value| value.over(slope));
+                    if let Some(scale) = scale {
+                        return Some(expr_mul_const(scale, Expr::Sqrt(arg.clone())));
+                    }
+                }
+            }
+        }
     }
     // `1/sqrt(1 - u^2)` and `1/(1 + u^2)` for an affine `u`.
     if let Expr::Div(numerator, denominator) = expr {
@@ -1560,6 +1573,165 @@ pub(super) fn interval_satisfies(expr: &Expr, lo: &ExactConst, hi: &ExactConst) 
     })
 }
 
+/// Whether a polynomial restriction has no root inside the open
+/// interval, so an endpoint root is harmless here.
+fn open_nonzero(g: &Expr, lo: &ExactConst, hi: &ExactConst) -> bool {
+    if nonzero_on_interval(g, lo, hi) {
+        return true;
+    }
+    match g {
+        Expr::Sqrt(inner) | Expr::Abs(inner) => open_nonzero(inner, lo, hi),
+        _ => {
+            let (Some(lo_r), Some(hi_r)) = (lo.as_rational(), hi.as_rational()) else {
+                return false;
+            };
+            let Ok(poly) = Polynomial::from_expr(g) else {
+                return false;
+            };
+            if poly.is_zero() {
+                return false;
+            }
+            let (low, high) = if compare(lo_r, hi_r).is_ok_and(|o| o == Ordering::Greater) {
+                (hi_r, lo_r)
+            } else {
+                (lo_r, hi_r)
+            };
+            super::applications::roots_between(&poly, low, high).is_ok_and(|n| n == 0)
+        }
+    }
+}
+
+/// Whether `g` is positive at every interior point: the closed check,
+/// or nonnegative with no interior root.
+fn open_positive(g: &Expr, lo: &ExactConst, hi: &ExactConst) -> bool {
+    if positive_on_interval(g, lo, hi) {
+        return true;
+    }
+    match g {
+        Expr::Abs(inner) => open_nonzero(inner, lo, hi),
+        Expr::Sqrt(inner) => open_positive(inner, lo, hi),
+        _ => {
+            let Ok(poly) = Polynomial::from_expr(g) else {
+                return false;
+            };
+            !poly.is_zero()
+                && nonnegative_on_interval(g, lo, hi)
+                && open_nonzero(g, lo, hi)
+        }
+    }
+}
+
+/// Whether every domain restriction holds on the open interval, so the
+/// expression is continuous at every interior point even if an end is
+/// singular.
+fn open_interval_satisfies(expr: &Expr, lo: &ExactConst, hi: &ExactConst) -> bool {
+    if entire_everywhere(expr) {
+        return true;
+    }
+    let Some(restrictions) = expr_restrictions(expr) else {
+        return false;
+    };
+    restrictions.iter().all(|restriction| match restriction {
+        Restrict::Ne(g) => open_nonzero(g, lo, hi),
+        Restrict::Pos(g) => open_positive(g, lo, hi),
+        Restrict::NonNeg(g) => nonnegative_on_interval(g, lo, hi),
+        Restrict::AbsLe(_) => false,
+    })
+}
+
+/// A vanishing polynomial times the logarithm of a vanishing argument
+/// tends to zero (`x ln x` at `0`): the logarithm grows slower than
+/// any positive power of the distance to the end.
+fn vanishing_times_log(factor: &Expr, log_side: &Expr, bound: &ExactConst) -> bool {
+    let Some(at) = bound.as_rational() else {
+        return false;
+    };
+    let Expr::Log { base, arg } = log_side else {
+        return false;
+    };
+    if !matches!(base.as_ref(), Expr::E) {
+        return false;
+    }
+    let (Ok(poly), Ok(arg_poly)) = (
+        Polynomial::from_expr(factor),
+        Polynomial::from_expr(arg),
+    ) else {
+        return false;
+    };
+    !poly.is_zero()
+        && poly.evaluate(at).is_some_and(|value| value.is_zero())
+        && arg_poly.evaluate(at).is_some_and(|value| value.is_zero())
+}
+
+/// The one-sided limit of a candidate at an end of its interval, for
+/// the endpoint-singular fundamental theorem: the value there when the
+/// candidate is defined there, else the limit rules for sums and
+/// products, with `x ln x`-shaped terms vanishing.
+fn candidate_end_limit(expr: &Expr, bound: &ExactConst) -> Option<ExactConst> {
+    match expr {
+        Expr::Number(value) => Some(ExactConst::rational(*value)),
+        Expr::E => Some(ExactConst::euler()),
+        Expr::Pi => Some(ExactConst::pi()),
+        Expr::X => Some(bound.clone()),
+        Expr::Neg(inner) => candidate_end_limit(inner, bound)?.neg(),
+        Expr::Add(a, b) => candidate_end_limit(a, bound)?.add(&candidate_end_limit(b, bound)?),
+        Expr::Sub(a, b) => candidate_end_limit(a, bound)?.sub(&candidate_end_limit(b, bound)?),
+        Expr::Mul(a, b) => {
+            match (
+                candidate_end_limit(a, bound),
+                candidate_end_limit(b, bound),
+            ) {
+                (Some(left), Some(right)) => left.mul(&right),
+                (left, right) => {
+                    let vanishing = (left.is_some_and(|value| value.is_zero())
+                        && right.is_none()
+                        && vanishing_times_log(a, b, bound))
+                        || (right.is_some_and(|value| value.is_zero())
+                            && left.is_none()
+                            && vanishing_times_log(b, a, bound));
+                    vanishing.then(ExactConst::zero)
+                }
+            }
+        }
+        Expr::Div(a, b) => candidate_end_limit(a, bound)?.div(&candidate_end_limit(b, bound)?),
+        Expr::Pow(base, by) if *by >= 0 => {
+            candidate_end_limit(base, bound)?.pow_int(*by)
+        }
+        Expr::Sqrt(inner) => {
+            let inside = candidate_end_limit(inner, bound)?.as_rational()?;
+            const_value(&Expr::Sqrt(Box::new(Expr::Number(inside))))
+        }
+        Expr::Abs(inner) => {
+            let value = candidate_end_limit(inner, bound)?;
+            match value.sign() {
+                Some(-1) => value.neg(),
+                Some(_) => Some(value),
+                None => None,
+            }
+        }
+        Expr::Log { base, arg } if matches!(base.as_ref(), Expr::E) => {
+            let inside = candidate_end_limit(arg, bound)?;
+            if inside.sign() == Some(1) {
+                exact_ln_of(inside)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The candidate's limit at one end: its value there when defined
+/// (continuity on the interior is checked by the caller), else the
+/// limit rules above.
+fn candidate_limit_at_end(
+    candidate: &Expr,
+    bound_expr: &Expr,
+    bound: &ExactConst,
+) -> Option<ExactConst> {
+    const_value(&subst_x(candidate, bound_expr)).or_else(|| candidate_end_limit(candidate, bound))
+}
+
 fn definite_value(body: &str, lo_text: &str, hi_text: &str) -> Option<ExactConst> {
     let lo = rational_value(lo_text).ok();
     let hi = rational_value(hi_text).ok();
@@ -1590,31 +1762,42 @@ fn definite_value(body: &str, lo_text: &str, hi_text: &str) -> Option<ExactConst
     let candidate = antiderivative_candidate(&integrand)?;
     // Continuity across the interval: a rational integrand is cleared by
     // its proved pole set, and an everywhere-defined integrand by its
-    // shape. Anything else stays grey.
-    if let Ok(function) = RationalFunction::from_expr(&integrand) {
-        let poles = pole_points(&function).ok()?;
-        if !interval_clear_of_poles(&poles, &lo_const, &hi_const) {
-            return None;
+    // shape. Anything else stays grey on the closed interval, and may
+    // still be judged when only an end is singular (see below).
+    let integrand_closed = match RationalFunction::from_expr(&integrand) {
+        Ok(function) => pole_points(&function).is_ok_and(|poles| {
+            interval_clear_of_poles(&poles, &lo_const, &hi_const)
+        }),
+        Err(_) => {
+            entire_everywhere(&integrand)
+                || sqrt_continuous_on(&integrand, &lo_const, &hi_const)
+                || interval_satisfies(&integrand, &lo_const, &hi_const)
         }
-    } else if !entire_everywhere(&integrand)
-        && !sqrt_continuous_on(&integrand, &lo_const, &hi_const)
-        && !interval_satisfies(&integrand, &lo_const, &hi_const)
-    {
-        return None;
-    }
+    };
     match derivative_claim_exprs(&candidate, &integrand) {
         Ok(DerivativeCheck::Right { .. }) => {}
         _ => return None,
     }
-    if !entire_everywhere(&candidate)
-        && !sqrt_continuous_on(&candidate, &lo_const, &hi_const)
-        && !interval_satisfies(&candidate, &lo_const, &hi_const)
-    {
-        return None;
+    let candidate_closed = entire_everywhere(&candidate)
+        || sqrt_continuous_on(&candidate, &lo_const, &hi_const)
+        || interval_satisfies(&candidate, &lo_const, &hi_const);
+    if integrand_closed && candidate_closed {
+        let at_hi = eval_candidate_at(&candidate, &hi_expr)?;
+        let at_lo = eval_candidate_at(&candidate, &lo_expr)?;
+        return at_hi.sub(&at_lo);
     }
-    let at_hi = eval_candidate_at(&candidate, &hi_expr)?;
-    let at_lo = eval_candidate_at(&candidate, &lo_expr)?;
-    at_hi.sub(&at_lo)
+    // Convergent with an infinite integrand at an end (`int_0^4 1/sqrt(x)
+    // dx`, `int_0^1 ln(x) dx`): both sides are continuous on the open
+    // interval, and the candidate's one-sided limits at the ends are
+    // exact, so the improper value is their difference.
+    if open_interval_satisfies(&integrand, &lo_const, &hi_const)
+        && open_interval_satisfies(&candidate, &lo_const, &hi_const)
+    {
+        let at_hi = candidate_limit_at_end(&candidate, &hi_expr, &hi_const)?;
+        let at_lo = candidate_limit_at_end(&candidate, &lo_expr, &lo_const)?;
+        return at_hi.sub(&at_lo);
+    }
+    None
 }
 
 /// Whether two rational functions are the same function, exclusions aside.
@@ -1988,6 +2171,41 @@ fn check_average(
     }
 }
 
+/// The definite lane's own exact value, compared through exact
+/// constants when its text form cannot be spanned: a disc integral
+/// `int_0^3 sqrt(9-x^2) dx` is `9pi/4`, and a claim of `9pi/2` is then
+/// proved unequal, not merely unspanned.
+fn definite_expr_claim(
+    body: &str,
+    lo_text: &str,
+    hi_text: &str,
+    claimed: &str,
+) -> Option<Result<IntegralCheck, StepError>> {
+    let integrand = parse(body.trim()).ok()?;
+    let lo = parse(lo_text.trim()).ok()?;
+    let hi = parse(hi_text.trim()).ok()?;
+    let value = super::definite::definite_expr(&integrand, &lo, &hi)?;
+    let claimed_expr = parse(claimed.trim()).ok()?;
+    if calc_exprs_equal(&value, &claimed_expr) {
+        return Some(Ok(IntegralCheck::Definite));
+    }
+    let actual = const_value(&value)?;
+    let claimed_value = const_value(&claimed_expr)
+        .or_else(|| const_text_value(claimed))?;
+    if actual == claimed_value {
+        Some(Ok(IntegralCheck::Definite))
+    } else if actual.proved_ne(&claimed_value) {
+        Some(Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::ValueConst {
+                actual: actual.text(),
+                claimed: claimed_value.text(),
+            },
+        }))
+    } else {
+        None
+    }
+}
+
 fn check_definite_candidate(
     body: &str,
     lo: &str,
@@ -2059,18 +2277,103 @@ fn check_antiderivative(body: &str, claimed: &str) -> Result<IntegralCheck, Step
     }
 }
 
+/// A definite integral with a letter in a bound (`int_0^x t^2 dt`):
+/// the fundamental theorem with the bounds left symbolic. Only an
+/// integrand and a candidate defined on the whole line are judged, so
+/// the interval between the bounds needs no case split; anything else
+/// stays with the lanes below.
+/// Whether two expressions take different exact values at some
+/// rational point where both are defined.
+fn differs_at_a_point(left: &Expr, right: &Expr) -> bool {
+    [0, 1, -1, 2, -2].iter().any(|at| {
+        let point = Expr::Number(Rational::from_int(i128::from(*at)));
+        match (
+            const_value(&subst_x(left, &point)),
+            const_value(&subst_x(right, &point)),
+        ) {
+            (Some(a), Some(b)) => a != b,
+            _ => false,
+        }
+    })
+}
+
+fn symbolic_bound_definite(
+    body: &str,
+    lo_text: &str,
+    hi_text: &str,
+    claimed: &str,
+) -> Option<Result<IntegralCheck, StepError>> {
+    let lo = parse(lo_text).ok()?;
+    let hi = parse(hi_text).ok()?;
+    if !lo.names_x() && !hi.names_x() {
+        return None;
+    }
+    let integrand = parse(body).ok()?;
+    if !entire_everywhere(&integrand) {
+        return None;
+    }
+    let candidate = antiderivative_candidate(&integrand)?;
+    if !entire_everywhere(&candidate) {
+        return None;
+    }
+    match derivative_claim_exprs(&candidate, &integrand) {
+        Ok(DerivativeCheck::Right { .. }) => {}
+        _ => return None,
+    }
+    let claimed_expr = parse(claimed).ok()?;
+    let value = Expr::Sub(
+        Box::new(subst_x(&candidate, &hi)),
+        Box::new(subst_x(&candidate, &lo)),
+    );
+    match check_function_expressions(&value, &claimed_expr) {
+        Ok(Step::Right) => Some(Ok(IntegralCheck::Definite)),
+        Ok(Step::Wrong { .. }) => Some(Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::MethodSymbolic {
+                expected: crate::insight::render_expr(&value),
+                claimed: claimed.trim().to_string(),
+            },
+        })),
+        _ => {
+            if calc_exprs_equal(&value, &claimed_expr) {
+                Some(Ok(IntegralCheck::Definite))
+            } else if entire_everywhere(&value)
+                && entire_everywhere(&claimed_expr)
+                && differs_at_a_point(&value, &claimed_expr)
+            {
+                // One exact point where both sides are defined and
+                // differ proves the claim false; equality above always
+                // needs the symbolic lanes.
+                Some(Ok(IntegralCheck::Wrong {
+                    evidence: IntegralEvidence::MethodSymbolic {
+                        expected: crate::insight::render_expr(&value),
+                        claimed: claimed.trim().to_string(),
+                    },
+                }))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn check_definite(
     body: &str,
     lo: &str,
     hi: &str,
     claimed: &str,
 ) -> Result<IntegralCheck, StepError> {
+    if let Some(judged) = symbolic_bound_definite(body, lo, hi, claimed) {
+        return judged;
+    }
     match definite_rational(body, lo, hi, claimed) {
         Ok(value) => Ok(value),
         Err(StepError::UnsupportedIntegral | StepError::IntegralForm) => {
             match super::definite::definite_claim("1", body, lo, hi, claimed) {
                 Some(judged) => Ok(judged),
-                None => check_definite_candidate(body, lo, hi, claimed),
+                None => match definite_expr_claim(body, lo, hi, claimed) {
+                    Some(judged) => judged,
+                    None => check_definite_candidate(body, lo, hi, claimed),
+                },
             }
         }
         // A pole in the interval settles the claim when it is a true one.
