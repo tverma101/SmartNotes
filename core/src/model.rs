@@ -1910,6 +1910,29 @@ mod tests {
     }
 
     #[test]
+    fn typed_boxes_added_by_the_note_door_and_a_rearrange_are_seen() {
+        let mut n = Note::blank(3, "doors", crate::theme::INK);
+        n.items_mut().push(words("ZEBRA"));
+        assert!(n.mentions("zebra"));
+        // A typed box arrives through the note's own door, not items_mut.
+        n.add(words("WALRUS"));
+        assert!(n.mentions("walrus"));
+        assert_eq!(n.search.borrow().builds, 2, "a typed box added through the note is seen");
+        // An ink-only edit through the narrow door keeps the text.
+        n.items_ink_mut().push(Item::ink(
+            vec![Point { x: 1.0, y: 1.0, r: 1.0 }, Point { x: 9.0, y: 9.0, r: 1.0 }],
+            Nib::Ball,
+            crate::theme::INK,
+        ));
+        assert!(n.mentions("walrus"));
+        assert_eq!(n.search.borrow().builds, 2, "an ink-only edit keeps the text");
+        // A page rearrange drops the page's typed box; the search must see it.
+        n.arrange(&[None]);
+        assert!(!n.mentions("walrus"));
+        assert_eq!(n.search.borrow().builds, 3, "a page rearrange sees the dropped text");
+    }
+
+    #[test]
     fn changing_verdicts_bumps_the_page_copy_generation() {
         let mut n = Note::blank(1, "verdicts", crate::theme::INK);
         n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
