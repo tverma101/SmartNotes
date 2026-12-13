@@ -515,6 +515,9 @@ pub enum Undo {
     Completed(usize),
     /// One question's typeset-or-ink choice.
     Formatted(usize),
+    /// Writer-typed reading corrections as they were, swapped back on
+    /// redo. One correction edit is one step.
+    Corrections(Vec<crate::reading::Correction>),
     All(Box<Content>),
 }
 
@@ -578,6 +581,20 @@ pub struct Note {
     /// The stamp each automatic verdict was made for, per question key.
     #[serde(skip)]
     pub auto_stamps: HashMap<u64, u64>,
+    /// Lines the writer typed over a reading that was wrong or missing,
+    /// keyed by the ink itself (see `reading`). Kept out of the note's
+    /// main saved payload; the store carries them as small records
+    /// after it, so older code still opens the note.
+    #[serde(skip)]
+    pub corrections: Vec<crate::reading::Correction>,
+    /// Reader alternatives behind the boxed results above, aligned with
+    /// `line_texts`. Never saved.
+    #[serde(skip)]
+    pub line_alternatives: HashMap<usize, Vec<Vec<String>>>,
+    /// Reader alternatives behind the automatic results above, aligned
+    /// with `auto_texts`. Never saved.
+    #[serde(skip)]
+    pub auto_alternatives: HashMap<u64, Vec<Vec<String>>>,
     /// Goes up when reader verdicts change, so page copies redraw.
     #[serde(skip)]
     states: u32,
@@ -774,6 +791,7 @@ impl Note {
         let had: Vec<usize> = self.line_sigs.keys().copied().collect();
         self.line_states.retain(|q, _| keep.contains(q));
         self.line_texts.retain(|q, _| keep.contains(q));
+        self.line_alternatives.retain(|q, _| keep.contains(q));
         self.line_answers.retain(|q, _| keep.contains(q));
         self.line_sigs.retain(|q, _| keep.contains(q));
         self.states_changed();
@@ -786,6 +804,7 @@ impl Note {
         self.line_texts.clear();
         self.line_sigs.clear();
         self.line_answers.clear();
+        self.line_alternatives.clear();
         self.states_changed();
     }
 
@@ -795,6 +814,7 @@ impl Note {
         self.auto_texts.clear();
         self.auto_answers.clear();
         self.auto_stamps.clear();
+        self.auto_alternatives.clear();
     }
 
     /// The note's ink, ready to change. Bumps `rev` in the same call, so
@@ -1738,6 +1758,9 @@ impl Note {
                     question.formatted ^= true;
                 }
             }
+            Undo::Corrections(old) => {
+                std::mem::swap(&mut self.corrections, old);
+            }
             Undo::All(c) => {
                 std::mem::swap(&mut self.pages, &mut c.pages);
                 std::mem::swap(&mut *self.items.edit(&mut self.rev), &mut c.items);
@@ -1817,6 +1840,7 @@ impl Note {
         n.items.edit(&mut n.rev).retain(|i| i.alive);
         n.forget_verdicts();
         n.forget_loose();
+        crate::reading::prune_orphans(&mut n);
         n
     }
 
@@ -1833,6 +1857,7 @@ impl Note {
         let mut used = vec![false; after.len()];
         let mut states: HashMap<usize, Vec<LineState>> = HashMap::new();
         let mut texts: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut alternatives: HashMap<usize, Vec<Vec<String>>> = HashMap::new();
         let mut answers: HashMap<usize, Vec<Option<String>>> = HashMap::new();
         let mut sigs: HashMap<usize, crate::read::Sig> = HashMap::new();
         for (old_q, sig) in std::mem::take(&mut self.line_sigs) {
@@ -1849,6 +1874,9 @@ impl Note {
             if let Some(t) = self.line_texts.remove(&old_q) {
                 texts.insert(new_q, t);
             }
+            if let Some(t) = self.line_alternatives.remove(&old_q) {
+                alternatives.insert(new_q, t);
+            }
             if let Some(a) = self.line_answers.remove(&old_q) {
                 answers.insert(new_q, a);
             }
@@ -1856,6 +1884,7 @@ impl Note {
         }
         self.line_states = states;
         self.line_texts = texts;
+        self.line_alternatives = alternatives;
         self.line_answers = answers;
         self.line_sigs = sigs;
         self.states_changed();

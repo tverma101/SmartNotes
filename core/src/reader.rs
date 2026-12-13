@@ -239,6 +239,9 @@ pub struct Outcome {
     pub states: Vec<LineState>,
     pub texts: Vec<String>,
     pub answers: Vec<Option<String>>,
+    /// The reader's other readings behind `texts`, translated and
+    /// aligned with them. Empty where the reader offered none.
+    pub alternatives: Vec<Vec<String>>,
 }
 
 /// One settled question handed to a reader outside core. A missing input is
@@ -588,7 +591,8 @@ impl Cache {
         };
         self.stats.reads += reads;
         self.stats.proofs += proofs;
-        Outcome { states, texts, answers }
+        let alternatives: Vec<Vec<String>> = texts.iter().map(|_| Vec::new()).collect();
+        Outcome { states, texts, answers, alternatives }
     }
 
     fn entry(&mut self, key: CacheKey) -> &mut Entry {
@@ -1002,6 +1006,26 @@ fn translated_alternatives(raw: &[String], format: TextFormat, main: &str) -> Ve
     kept
 }
 
+/// Alternatives worth offering the writer, aligned with `texts`:
+/// translated, never the main text itself, in reader order.
+fn chip_alternatives(reads: &[Read], format: TextFormat, texts: &[String]) -> Vec<Vec<String>> {
+    reads
+        .iter()
+        .take(texts.len())
+        .enumerate()
+        .map(|(i, read)| {
+            let mut kept: Vec<String> = Vec::new();
+            for alt in read.alternatives.iter().take(MAX_ALTERNATIVES_PER_LINE) {
+                let Some(done) = canonical(format, alt) else { continue };
+                if done != texts[i] && !kept.contains(&done) {
+                    kept.push(done);
+                }
+            }
+            kept
+        })
+        .collect()
+}
+
 /// The outcome for reads returned from outside core. Only confident
 /// transcripts reach the checker; the first unsure row ends the prefix and
 /// every row after it stays grey. Alternatives on the confident prefix
@@ -1077,10 +1101,12 @@ pub fn outcome_with_premise_cached(
     let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len() + 1, cache);
     let mut answers = crate::live::answers(&texts, &alternatives, &vec![false; texts.len()]);
     answers.drain(..1);
+    let chip_alts = chip_alternatives(reads, format, &ink_texts);
     Outcome {
         states: strip_premise(states),
         texts: ink_texts,
         answers,
+        alternatives: chip_alts,
     }
 }
 
@@ -1112,7 +1138,8 @@ fn outcome_inner_auto(reads: &[Read], format: TextFormat, cache: &mut CheckCache
         let segments = auto_segments(&texts, reads.len());
         strip_segment_heads(&mut texts, &segments);
     }
-    Outcome { states, texts, answers }
+    let chip_alts = chip_alternatives(reads, format, &texts);
+    Outcome { states, texts, answers, alternatives: chip_alts }
 }
 
 /// Drops the premise's own state (index 0) from a derivation made with
@@ -1330,7 +1357,8 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
         }
     }
     let answers = vec![None; states.len()];
-    Outcome { states, texts, answers }
+    let n_texts = texts.len();
+    Outcome { states, texts, answers, alternatives: vec![Vec::new(); n_texts] }
 }
 
 /// The checked outcome for one shell batch: a scaffold batch assembles

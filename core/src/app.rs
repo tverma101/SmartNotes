@@ -498,6 +498,16 @@ pub enum Hit {
     /// A live handwritten line on loose handwriting grouped without a
     /// box: `.0` is the automatic question's key, `.1` its row.
     LiveStepAuto(u64, usize),
+    /// Fix the reading under the open live card.
+    LiveFix,
+    /// Keep the typed line as that line's statement.
+    ReadingDone,
+    /// Let the typed line go without changing anything.
+    ReadingCancel,
+    /// A reader alternative offered above the typed line.
+    ReadingChip(usize),
+    /// Check the one loose line the selection is.
+    CheckLine,
     /// A printed row on the question's page: `.0` the question, `.1` the
     /// row's index in the page's proven text layer.
     PrintLine(usize, usize),
@@ -794,6 +804,9 @@ pub(crate) enum Field {
     Search,
     /// A text box, and how it was before (None if it is new).
     Words(usize, Option<Box<Item>>),
+    /// Typing what one handwritten line says. The words stay in the
+    /// typing session until Done keeps them as that line's statement.
+    ReadingCorrection,
 }
 
 pub(crate) struct Typing {
@@ -876,6 +889,8 @@ enum PinchKind {
     Step,
     Gap,
     Word,
+    /// A spread over an unread loose line: on release, type it.
+    Type,
 }
 
 /// One level move of a checked step's tip, taken when the gesture that
@@ -892,6 +907,8 @@ enum StepArm {
     CloseTip,
     OpenGap,
     CloseGap,
+    /// Spread over an unread loose line: type it on release.
+    TypeLine,
 }
 
 /// One checked step two fingers landed astride, with the level each
@@ -906,6 +923,8 @@ struct StepTarget {
     anchor: f32,
     open: Option<StepArm>,
     close: Option<StepArm>,
+    /// The line's ink key, for `PinchKind::Type`.
+    fix_key: u64,
 }
 
 /// Two fingers astride a worksheet question's bottom edge, deciding
@@ -933,6 +952,8 @@ struct PinchRoom {
     q: usize,
     /// The text box for `PinchKind::Word`; `q` carries it too.
     item: usize,
+    /// The line's ink key, for `PinchKind::Type`.
+    fix_key: u64,
     ids: [i32; 2],
     start_span_x: f32,
     start_span_y: f32,
@@ -1067,6 +1088,8 @@ pub struct App {
     pub(crate) word_hint: Option<WordHint>,
     /// The read-only explanation shown for a live handwritten line.
     pub(crate) live_tip: Option<LiveTip>,
+    /// The handwritten line being typed over, while one is.
+    pub(crate) reading_target: Option<crate::reading::ReadingTarget>,
     pub(crate) opened_gap: Option<OpenedGap>,
     /// Last pen or hover moment, for the lines-as-I-write tidy pause.
     pub(crate) last_activity: f64,
@@ -1168,10 +1191,10 @@ pub struct App {
     exports_pending: usize,
     export_tx: Option<std::sync::mpsc::Sender<ExportDone>>,
     export_rx: Option<std::sync::mpsc::Receiver<ExportDone>>,
-    read: crate::read::Scheduler,
+    pub(crate) read: crate::read::Scheduler,
     read_cache: crate::reader::Cache,
     reader_queue: VecDeque<crate::read::Job>,
-    reader_flight: Option<ReaderFlight>,
+    pub(crate) reader_flight: Option<ReaderFlight>,
     reader_serial: u64,
     /// The open note's derived automatic questions and the revision they
     /// were derived at. Derived, never saved; recomputed when ink settles.
@@ -1198,7 +1221,7 @@ enum ExportDone {
 
 /// One batch handed to a shell transport, with the one notation its reader
 /// declared when it was taken. Every reply row is translated with it.
-struct ReaderFlight {
+pub(crate) struct ReaderFlight {
     id: u64,
     job: Option<crate::read::Job>,
     missing: Vec<bool>,
@@ -1533,6 +1556,7 @@ impl App {
             hint: None,
             word_hint: None,
             live_tip: None,
+            reading_target: None,
             opened_gap: None,
             last_activity: 0.0,
             write_seen: None,
@@ -1750,7 +1774,8 @@ impl App {
         if let Screen::Note(i) = self.screen {
             self.notes[i].forget_verdicts();
         }
-        self.stop_typing(true);
+        let keep = self.typing_keeps();
+        self.stop_typing(keep);
         self.stop_recording();
         self.stop_playing();
         self.focus = None;
@@ -1848,7 +1873,13 @@ impl App {
     /// plain writable one (never the scripted demo, a locked or trashed
     /// note). It does nothing without a reader.
     fn auto_enabled(&self, note: &Note) -> bool {
-        self.shelf.prefs.auto_check && self.reader_active() && !note.demo && !note.locked && note.trashed.is_none()
+        // Loose checking belongs to the reader, but a writer's own
+        // statements are checked with no reader at all, so their
+        // verdicts stand while any statement is on the note.
+        !note.demo
+            && !note.locked
+            && note.trashed.is_none()
+            && ((self.shelf.prefs.auto_check && self.reader_active()) || !note.corrections.is_empty())
     }
 
     /// The open note's automatic questions as last derived, when the ink
@@ -2042,7 +2073,7 @@ impl App {
             self.fling = (v[0].hypot(v[1]) > 12.0).then_some((v, now));
         }
         self.dirty = false;
-        let typing = matches!(&self.typing, Some(t) if matches!(t.field, Field::Words(..)));
+        let typing = matches!(&self.typing, Some(t) if matches!(t.field, Field::Words(..) | Field::ReadingCorrection));
         self.dock.pick.go(place_of(self.tool) as f32, now, 0.34);
         self.dock.up.go(typing as u8 as f32, now, 0.24);
         if typing {
@@ -2099,8 +2130,9 @@ impl App {
                     continue;
                 }
                 let outcome = self.read_cache.read_auto_with_text(note, &spec, reader);
-                let crate::reader::Outcome { states, texts, answers } = outcome;
-                if self.apply_read_full(&job, states, texts, answers) {
+                let outcome = self.corrected_outcome(&job, outcome);
+                let crate::reader::Outcome { states, texts, answers, alternatives } = outcome;
+                if self.apply_read_full(&job, states, texts, answers, alternatives) {
                     read = true;
                 }
                 continue;
@@ -2115,8 +2147,9 @@ impl App {
                 continue;
             }
             let outcome = self.read_cache.read_question_with_text(note, q, reader);
-            let crate::reader::Outcome { states, texts, answers } = outcome;
-            if self.apply_read_full(&job, states, texts.clone(), answers.clone()) {
+            let outcome = self.corrected_outcome(&job, outcome);
+            let crate::reader::Outcome { states, texts, answers, alternatives } = outcome;
+            if self.apply_read_full(&job, states, texts.clone(), answers.clone(), alternatives) {
                 self.record_handwritten(i, q, &texts);
                 self.notes[i].line_texts.insert(q, texts);
                 self.notes[i].line_answers.insert(q, answers);
@@ -2130,7 +2163,7 @@ impl App {
     /// screen now. A late reply for another note or an older derivation is
     /// dropped rather than drawn.
     pub fn apply_read(&mut self, job: &crate::read::Job, states: Vec<LineState>) -> bool {
-        self.apply_read_full(job, states, Vec::new(), Vec::new())
+        self.apply_read_full(job, states, Vec::new(), Vec::new(), Vec::new())
     }
 
     /// [`App::apply_read`] with the outcome's texts and live answers, for
@@ -2143,6 +2176,7 @@ impl App {
         states: Vec<LineState>,
         texts: Vec<String>,
         answers: Vec<Option<String>>,
+        alternatives: Vec<Vec<String>>,
     ) -> bool {
         let Screen::Note(i) = self.screen else { return false };
         if let Some(key) = job.auto {
@@ -2159,6 +2193,11 @@ impl App {
             let note = &mut self.notes[i];
             note.auto_states.insert(key, states);
             note.auto_stamps.insert(key, stamp);
+            if alternatives.is_empty() {
+                note.auto_alternatives.remove(&key);
+            } else {
+                note.auto_alternatives.insert(key, alternatives);
+            }
             if texts.is_empty() {
                 note.auto_texts.remove(&key);
             } else {
@@ -2189,6 +2228,11 @@ impl App {
         // here, so a bare states-only apply leaves neither behind.
         self.notes[i].line_texts.remove(&job.question);
         self.notes[i].line_answers.remove(&job.question);
+        if alternatives.is_empty() {
+            self.notes[i].line_alternatives.remove(&job.question);
+        } else {
+            self.notes[i].line_alternatives.insert(job.question, alternatives);
+        }
         self.notes[i].set_line_states(job.question, states);
         self.live_tip = None;
         self.ink_stale = true;
@@ -2203,7 +2247,7 @@ impl App {
     /// exactly as it was stays queued or in flight, so editing one question
     /// never strands or rereads a settled sibling. On navigation the next
     /// open schedules a fresh check.
-    fn invalidate_reader(&mut self, retry: bool) {
+    pub(crate) fn invalidate_reader(&mut self, retry: bool) {
         if !retry {
             self.reader_queue.clear();
             if let Some(flight) = &mut self.reader_flight {
@@ -2642,6 +2686,11 @@ impl App {
             .filter(|job| job.auto.is_none())
             .and_then(|job| self.note().and_then(|note| crate::reader::scaffold_batch(note, job.question)))
             .map(|(_, scaffold)| scaffold);
+        if scaffold.is_none() {
+            if let Some(job) = &flight_job {
+                self.replace_reads(job, &mut reads);
+            }
+        }
         let outcome = match scaffold {
             Some(scaffold) => crate::reader::scaffold_outcome(&reads, format, &scaffold),
             None if flight_job.as_ref().is_some_and(|job| job.auto.is_some()) => {
@@ -2680,8 +2729,9 @@ impl App {
         }
         let ReaderFlight { job, .. } = self.reader_flight.take().expect("the batch in flight");
         let Some(job) = job else { return false };
-        let crate::reader::Outcome { states, texts, answers } = outcome;
-        if self.apply_read_full(&job, states, texts.clone(), answers.clone()) {
+        let outcome = self.corrected_outcome(&job, outcome);
+        let crate::reader::Outcome { states, texts, answers, alternatives } = outcome;
+        if self.apply_read_full(&job, states, texts.clone(), answers.clone(), alternatives) {
             // A boxed question's texts and answers are stored here, as
             // they were when apply only took states; an automatic
             // question's were stored by the apply itself.
@@ -3040,7 +3090,8 @@ impl App {
             return;
         }
         let wrote = matches!(&self.typing, Some(t) if matches!(t.field, Field::Words(..)));
-        self.stop_typing(true);
+        let keep = self.typing_keeps();
+        self.stop_typing(keep);
         if self.note().is_none() {
             return self.touch_down(p);
         }
@@ -3120,7 +3171,10 @@ impl App {
                 | Hit::RubMarker | Hit::Set(_) | Hit::Style(_) | Hit::Ink(_) | Hit::UsePen(_) | Hit::SavePen | Hit::FolderColor(..)
         );
         let menu = if setting { self.menu } else { self.menu.take() };
-        if !matches!(h, Hit::Chrome | Hit::Save | Hit::Dismiss | Hit::Words(_) | Hit::Bold | Hit::Color(_) | Hit::Style(_) | Hit::Ink(_)) {
+        if matches!(&self.typing, Some(t) if matches!(t.field, Field::ReadingCorrection)) && !matches!(h, Hit::ReadingDone | Hit::ReadingCancel | Hit::ReadingChip(_)) {
+            // Tapping away from a typed-over line lets it go.
+            self.stop_typing(false);
+        } else if !matches!(h, Hit::Chrome | Hit::Save | Hit::Dismiss | Hit::Words(_) | Hit::Bold | Hit::Color(_) | Hit::Style(_) | Hit::Ink(_) | Hit::ReadingDone | Hit::ReadingCancel | Hit::ReadingChip(_)) {
             self.stop_typing(true);
         }
         self.tap_library(h);
@@ -3430,6 +3484,28 @@ impl App {
                     self.open_live_tip(q, l);
                 }
             }
+            Hit::LiveFix => {
+                if let Some(tip) = self.live_tip.clone() {
+                    if let Some(target) = self.tip_target(&tip) {
+                        self.open_reading(target);
+                    }
+                }
+            }
+            Hit::ReadingDone => self.stop_typing(true),
+            Hit::ReadingCancel => self.stop_typing(false),
+            Hit::ReadingChip(n) => {
+                let chip = self.reading_target.clone().and_then(|target| self.alternatives_for(i, &target).into_iter().nth(n));
+                if let (Some(t), Some(chip)) = (self.typing.as_mut(), chip) {
+                    t.caret = chip.chars().count();
+                    t.text = chip;
+                    self.dirty = true;
+                }
+            }
+            Hit::CheckLine => {
+                if let Some(target) = self.check_line_target() {
+                    self.open_reading(target);
+                }
+            }
             Hit::LiveStepAuto(key, l) => {
                 if self.live_tip.as_ref().is_some_and(|t| t.auto == Some(key) && t.line == l) && self.hint_open.to == 1.0 {
                     self.hint_open.go(0.0, self.now, 0.25);
@@ -3439,7 +3515,8 @@ impl App {
             }
             Hit::Word(k, para) => {
                 if self.typing.is_some() {
-                    self.stop_typing(true);
+                    let keep = self.typing_keeps();
+                    self.stop_typing(keep);
                 }
                 let open = self.word_hint.as_ref().is_some_and(|h| h.item == k && h.para == para);
                 if open {
@@ -3899,10 +3976,17 @@ impl App {
         self.type_into_at(field, text, caret);
     }
 
+    /// Whether leaving the open field keeps what was typed. A reading being
+    /// corrected is only kept by its own Done.
+    fn typing_keeps(&self) -> bool {
+        !matches!(&self.typing, Some(t) if matches!(t.field, Field::ReadingCorrection))
+    }
+
     /// Starts typing with the caret at a character, so a tapped line is the
     /// line the next key changes.
     pub(crate) fn type_into_at(&mut self, field: Field, text: String, caret: usize) {
-        self.stop_typing(true);
+        let keep = self.typing_keeps();
+        self.stop_typing(keep);
         let caret = caret.min(text.chars().count());
         self.typing = Some(Typing { field, text, caret });
         self.asks.push(Ask::Keyboard(Keys::Text));
@@ -3927,7 +4011,7 @@ impl App {
         let Some(t) = &mut self.typing else { return };
         self.dirty = true;
         match c {
-            '\u{8}' if matches!(t.field, Field::Words(..)) => {
+            '\u{8}' if matches!(t.field, Field::Words(..) | Field::ReadingCorrection) => {
                 if t.caret > 0 {
                     let at = t.caret - 1;
                     if let Some((byte, _)) = t.text.char_indices().nth(at) {
@@ -3961,7 +4045,7 @@ impl App {
     /// Puts a character where a text box's caret is, or at the end of any
     /// other field.
     fn put(t: &mut Typing, c: char) {
-        if !matches!(t.field, Field::Words(..)) {
+        if !matches!(t.field, Field::Words(..) | Field::ReadingCorrection) {
             t.text.push(c);
             return;
         }
@@ -3973,7 +4057,10 @@ impl App {
 
     /// The on-screen keyboard was put away by hand.
     pub fn keyboard_gone(&mut self) {
-        if matches!(&self.typing, Some(t) if matches!(t.field, Field::Search | Field::Words(..))) {
+        if matches!(&self.typing, Some(t) if matches!(t.field, Field::ReadingCorrection)) {
+            // The keyboard went away without Done: let the line go.
+            self.stop_typing(false);
+        } else if matches!(&self.typing, Some(t) if matches!(t.field, Field::Search | Field::Words(..))) {
             self.stop_typing(true);
         }
     }
@@ -4012,6 +4099,13 @@ impl App {
                 self.shelf.folders.push(Folder { id, name: text, color, parent });
             }
             Field::Search if !keep => self.search.clear(),
+            Field::ReadingCorrection => {
+                if keep {
+                    self.finish_reading(true, &text);
+                } else {
+                    self.reading_target = None;
+                }
+            }
             Field::Words(k, was) => {
                 let equation = std::mem::take(&mut self.aid.equation);
                 self.finish_words(k, was, text.is_empty() || equation && text == "y =");
@@ -7248,12 +7342,12 @@ impl App {
         let mid_y = (self.camera.to_world(a[0], a[1])[1] + self.camera.to_world(b[0], b[1])[1]) / 2.0;
         let room = room_q.and_then(|q| {
             let anchor = self.note()?.questions[q].frame.bottom();
-            Some(StepTarget { kind: PinchKind::Room, item: 0, q, auto: None, line: 0, anchor, open: None, close: None })
+            Some(StepTarget { kind: PinchKind::Room, item: 0, q, auto: None, line: 0, anchor, open: None, close: None, fix_key: 0 })
         });
         let far = |t: &StepTarget| (t.anchor - mid_y).abs();
         // Equal distances go to the step, as the smaller target.
         let Some(target) = step.into_iter().chain(word).chain(room).min_by(|a, b| far(a).total_cmp(&far(b))) else { return };
-        let StepTarget { kind, item, q, auto, line, open: step_open, close: step_close, .. } = target;
+        let StepTarget { kind, item, q, auto, line, open: step_open, close: step_close, fix_key, .. } = target;
         let Some(n) = self.note() else { return };
         let max_extra = if kind == PinchKind::Word || auto.is_some() {
             0.0
@@ -7268,6 +7362,7 @@ impl App {
             step_close,
             q,
             item,
+            fix_key,
             ids: [down[0].0, down[1].0],
             start_span_x: (b[0] - a[0]).abs(),
             start_span_y: (b[1] - a[1]).abs(),
@@ -7371,6 +7466,9 @@ impl App {
                     self.close_gap();
                 }
             }
+            // A spread over an unread loose line never reaches here:
+            // the pinch settles it as a typed line instead.
+            StepArm::TypeLine => {}
             StepArm::CloseTip => {
                 if self.live_tip.as_ref().is_some_and(same) {
                     self.hint_open.go(0.0, self.now, 0.25);
@@ -7681,7 +7779,7 @@ impl App {
                         let d = (mid_y - anchor).abs() - 0.01;
                         let (open, close) = if is_open { (None, Some(StepArm::CloseGap)) } else { (Some(StepArm::OpenGap), None) };
                         if best.is_none_or(|(bd, _)| d < bd) {
-                            best = Some((d, StepTarget { kind: PinchKind::Gap, item: 0, q, auto: None, line: l, anchor, open, close }));
+                            best = Some((d, StepTarget { kind: PinchKind::Gap, item: 0, q, auto: None, line: l, anchor, open, close, fix_key: 0 }));
                         }
                     }
                 }
@@ -7707,7 +7805,7 @@ impl App {
                 let (open, close) = self.step_arms(i, q, l, None);
                 let d = (mid_y - line.bottom).abs();
                 if (open.is_some() || close.is_some()) && best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, StepTarget { kind: PinchKind::Step, item: 0, q, auto: None, line: l, anchor: line.bottom, open, close }));
+                    best = Some((d, StepTarget { kind: PinchKind::Step, item: 0, q, auto: None, line: l, anchor: line.bottom, open, close, fix_key: 0 }));
                 }
             }
         }
@@ -7743,8 +7841,19 @@ impl App {
                 let (open, close) = self.step_arms(i, 0, l, Some(spec.key));
                 let d = (mid_y - line.bottom).abs();
                 if (open.is_some() || close.is_some()) && best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, StepTarget { kind: PinchKind::Step, item: 0, q: 0, auto: Some(spec.key), line: l, anchor: line.bottom, open, close }));
+                    best = Some((d, StepTarget { kind: PinchKind::Step, item: 0, q: 0, auto: Some(spec.key), line: l, anchor: line.bottom, open, close, fix_key: 0 }));
                 }
+            }
+        }
+        // An unread loose line has no step to open, but the spread
+        // that would zoom from it instead offers its typed line. The
+        // same vertical test decides, so a horizontal pinch still
+        // zooms; equal distances stay with the step above.
+        if let Some(target) = self.unread_loose_target(wa, wb) {
+            let anchor = target.bounds.bottom();
+            let d = (mid_y - anchor).abs();
+            if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+                best = Some((d, StepTarget { kind: PinchKind::Type, item: 0, q: 0, auto: target.auto, line: target.line, anchor, open: Some(StepArm::TypeLine), close: None, fix_key: target.key }));
             }
         }
         best.map(|(_, st)| st)
@@ -7826,7 +7935,7 @@ impl App {
                 }
                 let d = (mid_y - bottom).abs();
                 if best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, StepTarget { kind: PinchKind::Word, item: k, q: k, auto: None, line: para, anchor: bottom, open, close }));
+                    best = Some((d, StepTarget { kind: PinchKind::Word, item: k, q: k, auto: None, line: para, anchor: bottom, open, close, fix_key: 0 }));
                 }
             }
         }
@@ -7912,7 +8021,7 @@ impl App {
                         let extra = ((span_y - pr.start_span_y) / zoom.max(0.05)).clamp(0.0, pr.max_extra);
                         let decide = match pr.kind {
                             PinchKind::Room => crate::room::pinch_decide(span_x - pr.start_span_x, span_y - pr.start_span_y),
-                            PinchKind::Step | PinchKind::Gap | PinchKind::Word => crate::room::pinch_decide_two_way(
+                            PinchKind::Step | PinchKind::Gap | PinchKind::Word | PinchKind::Type => crate::room::pinch_decide_two_way(
                                 span_x - pr.start_span_x,
                                 span_y - pr.start_span_y,
                                 pr.step_open.is_some(),
@@ -8009,6 +8118,11 @@ impl App {
                     let arm = if span_change > 0.0 { pr.step_open } else { pr.step_close };
                     if let Some(arm) = arm.filter(|_| crate::room::pinch_settles_step(span_change, pr.velocity)) {
                         self.apply_word_arm(pr.item, pr.line, arm);
+                    }
+                }
+                PinchKind::Type => {
+                    if pr.step_open == Some(StepArm::TypeLine) && crate::room::pinch_settles_step(span_change, pr.velocity) {
+                        self.open_reading_for(pr.auto, Some(pr.q), pr.fix_key);
                     }
                 }
             }

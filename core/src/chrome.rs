@@ -247,6 +247,19 @@ impl App {
             icon(&mut self.scene.ui, glyph, c.x + CELL / 2.0, c.y + CELL / 2.0, 0.9, TEXT);
             self.hit(c, hit);
         }
+        // One loose line at a time can be typed over, so it can be
+        // checked even when nothing was read from it.
+        if self.check_line_target().is_some() {
+            let label = "Check this line";
+            let pw = self.scene.text.width(Face::SemiBold, 17.0, label) + 56.0;
+            let py = if bar.y - 62.0 >= top + 8.0 { bar.y - 62.0 } else { (bar.bottom() + 14.0).min(floor - 58.0).max(top + 8.0) };
+            let pill = rect((b.x + b.w / 2.0 - pw / 2.0).clamp(12.0, (self.w - pw - 12.0).max(12.0)), py, pw, 44.0);
+            let l = &mut self.scene.ui;
+            l.raised(pill, 22.0, CARD);
+            icon(l, crate::icons::PEN, pill.x + 22.0, pill.y + 22.0, 0.8, COBALT);
+            l.text(&mut self.scene.text, Face::SemiBold, 17.0, pill.x + 38.0, pill.y + 29.0, TEXT, label);
+            self.hit(pill, Hit::CheckLine);
+        }
     }
 
     pub(crate) fn draw_dialog(&mut self) {
@@ -256,7 +269,7 @@ impl App {
             Field::FolderName(_) => "Rename folder",
             Field::NewFolder(_) => "New folder",
             Field::Tags(_) => "Tags",
-            Field::Search | Field::Words(..) => return,
+            Field::Search | Field::Words(..) | Field::ReadingCorrection => return,
         };
         let text = t.text.clone();
         self.scene.ui.fill(rect(0.0, 0.0, self.w, self.h), alpha(INK, 0.45));

@@ -14018,3 +14018,489 @@ fn the_wheel_scrolls_the_sidebar_or_the_notes() {
     d.wait(0.3);
     assert!(d.app.place(Hit::Card(0)).is_none_or(|p| p[1] < before[1]), "over the notes, they move");
 }
+
+// ---- saying what you wrote ----
+
+/// Opens a live line's card and presses its reading control.
+fn fix_reading_of(d: &mut Desk, l: usize) {
+    tap_live_line(d, 0, l);
+    d.press(Hit::LiveFix);
+    d.wait(0.3);
+}
+
+/// Clears the typed line and writes `text` in its place.
+fn retype_line(d: &mut Desk, text: &str) {
+    for _ in 0..80 {
+        d.app.key('\u{8}');
+    }
+    d.write(text);
+}
+
+/// The readings the checker last judged, in line order.
+fn said_lines(d: &Desk) -> Vec<String> {
+    d.app.note().unwrap().line_texts.get(&0).cloned().unwrap_or_default()
+}
+
+/// Item indices of one boxed line's strokes.
+fn boxed_rows(n: &smartnotes::model::Note, l: usize) -> Vec<usize> {
+    let line = n.lines(0)[l];
+    n.items()
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| it.question == Some(0) && matches!(it.body, Body::Ink { .. }) && (it.bounds.y + it.bounds.bottom()) / 2.0 >= line.top && (it.bounds.y + it.bounds.bottom()) / 2.0 <= line.bottom)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+#[test]
+fn a_wrong_reading_is_one_tap_from_being_fixed() {
+    let mut d = wrong_step_desk();
+    let ink = d.ink();
+    tap_live_line(&mut d, 0, 2);
+    assert!(d.app.place(Hit::LiveFix).is_some(), "a wrong line offers fixing its reading");
+    d.press(Hit::LiveFix);
+    d.wait(0.5);
+    assert!(d.app.place(Hit::ReadingDone).is_some(), "the typed line opens under the ink");
+    assert_eq!(d.app.wake(), None, "a settled typed line draws nothing");
+    retype_line(&mut d, "x=4");
+    d.press(Hit::ReadingDone);
+    d.wait(1.0);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven), "the writer's line is judged like a read one");
+    assert_eq!(said_lines(&d)[2], "x=4");
+    assert_eq!(d.ink(), ink, "a statement adds no ink and no words to the page");
+    let n = d.app.note().unwrap();
+    assert_eq!(n.corrections.len(), 1);
+    assert_eq!(n.corrections[0].text, "x=4");
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "settled idle after the fix");
+}
+
+#[test]
+fn a_statement_is_checked_with_no_reader_at_all() {
+    // No reader was ever offered: boxed ink is checked from the
+    // writer's own typed lines alone.
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    d.wait(1.0);
+    tap_live_line(&mut d, 0, 1);
+    assert!(d.app.place(Hit::LiveFix).is_some(), "unread ink offers typing the line");
+    d.press(Hit::LiveFix);
+    d.write("2x=8");
+    d.app.key('\n');
+    d.wait(0.5);
+    tap_live_line(&mut d, 0, 0);
+    d.press(Hit::LiveFix);
+    d.write("2x+6=14");
+    d.app.key('\n');
+    d.wait(1.0);
+    assert!(d.app.line_check(0, 0).is_some(), "the first typed line stands as the premise");
+    assert_eq!(d.app.line_check(0, 1), Some(CheckState::Proven), "the second typed line follows from the first");
+    assert_eq!(said_lines(&d)[1], "2x=8");
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn an_empty_typed_line_takes_the_statement_back() {
+    use smartnotes::reader::Fixture;
+    let mut d = wrong_step_desk();
+    fix_reading_of(&mut d, 2);
+    retype_line(&mut d, "x=4");
+    d.press(Hit::ReadingDone);
+    d.wait(1.0);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
+    // Fix it again and clear the line: the reader's own reading returns.
+    fix_reading_of(&mut d, 2);
+    retype_line(&mut d, "");
+    d.app.key('\n');
+    d.wait(0.5);
+    assert!(d.app.note().unwrap().corrections.is_empty(), "the statement is gone");
+    assert_ne!(d.app.line_check(0, 2), Some(CheckState::Proven));
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &same_wrong_reads());
+    assert!(d.app.read_due(&mut reader), "the line is read afresh");
+    assert_eq!(said_lines(&d)[2], "x=5");
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+}
+
+/// The misreading the wrong-step desk is built on.
+fn same_wrong_reads() -> Vec<smartnotes::reader::Read> {
+    vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]
+}
+
+#[test]
+fn cancelling_the_typed_line_changes_nothing() {
+    let mut d = wrong_step_desk();
+    for mode in 0..3 {
+        fix_reading_of(&mut d, 2);
+        retype_line(&mut d, "x=9");
+        match mode {
+            0 => d.app.key('\u{1b}'),
+            1 => {
+                d.app.back();
+            }
+            _ => d.tap(650.0, 680.0),
+        }
+        d.wait(0.5);
+        assert!(d.app.place(Hit::ReadingDone).is_none(), "the typed line has closed");
+        assert!(d.app.note().unwrap().corrections.is_empty(), "nothing was said (mode {mode})");
+        assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong), "the verdict stands (mode {mode})");
+        assert_eq!(said_lines(&d)[2], "x=5");
+    }
+}
+
+#[test]
+fn the_statement_follows_its_ink_and_rejudges_what_comes_after() {
+    use smartnotes::reader::Fixture;
+    let mut d = wrong_step_desk();
+    fix_reading_of(&mut d, 2);
+    retype_line(&mut d, "x=4");
+    d.press(Hit::ReadingDone);
+    d.wait(1.0);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
+    // Lasso the line and drag it down the box.
+    d.tap(650.0, 700.0);
+    d.wait(0.5);
+    d.app.tool = Tool::Lasso;
+    let line = d.app.note().unwrap().lines(0)[2];
+    let a = screen(&d, line.left - 15.0, line.top - 15.0);
+    let b = screen(&d, line.right + 15.0, line.bottom + 15.0);
+    d.path(Kind::Pen, &[[a[0], a[1]], [b[0], a[1]], [b[0], b[1]], [a[0], b[1]], [a[0], a[1] + 6.0]]);
+    d.wait(0.5);
+    let mid = screen(&d, (line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0);
+    d.drag(Kind::Pen, mid, [mid[0], mid[1] + 55.0]);
+    d.wait(0.5);
+    // A further line below, then the reader reads the page afresh.
+    d.app.tool = Tool::Pen;
+    draw_line(&mut d, 430.0);
+    d.wait(0.4);
+    let n = d.app.note().unwrap().clone();
+    assert_eq!(n.lines(0).len(), 4);
+    let mut reads = same_wrong_reads();
+    reads.push(strong_read("x=9"));
+    let mut reader = Fixture::for_lines(&n, 0, &reads);
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven), "the statement moved with the ink");
+    let said = said_lines(&d);
+    assert_eq!(said[2], "x=4");
+    assert_eq!(said[3], "x=9", "the line after the corrected one is judged again");
+    assert_eq!(d.app.line_check(0, 3), Some(CheckState::Wrong));
+}
+
+#[test]
+fn the_statement_never_lands_on_a_matching_twin_line() {
+    use smartnotes::model::{Item, Point};
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    d.app.set_read_pause(0.1);
+    draw_line(&mut d, 280.0);
+    // A second line with exactly the same strokes, 95 units lower.
+    let rows = boxed_rows(d.app.note().unwrap(), 2);
+    let points: Vec<Point> = d.app.note().unwrap().items()[rows[0]].points().iter().map(|p| Point { x: p.x, y: p.y + 95.0, r: p.r }).collect();
+    let mut twin = Item::ink(points, Nib::Ball, smartnotes::theme::INK);
+    twin.question = Some(0);
+    let at = d.app.notes.iter().position(|n| n.id == 901).unwrap();
+    d.app.notes[at].items_mut().push(twin);
+    // A stroke written and undone sends the note for reading again.
+    let c = screen(&d, 60.0, 470.0);
+    d.drag(Kind::Pen, c, [c[0] + 30.0, c[1]]);
+    d.app.undo();
+    d.wait(0.4);
+    let n = d.app.note().unwrap();
+    assert_eq!(n.lines(0).len(), 4, "the twin is its own line");
+    assert_eq!(
+        smartnotes::reading::key_of_items(n, &boxed_rows(n, 2)),
+        smartnotes::reading::key_of_items(n, &boxed_rows(n, 3)),
+        "the strokes share a key, so only the anchor tells them apart"
+    );
+    let clone = n.clone();
+    let mut reads = same_wrong_reads();
+    reads.push(strong_read("x=5"));
+    let mut reader = Fixture::for_lines(&clone, 0, &reads);
+    assert!(d.app.read_due(&mut reader));
+    fix_reading_of(&mut d, 2);
+    retype_line(&mut d, "x=4");
+    d.press(Hit::ReadingDone);
+    d.wait(1.0);
+    let said = said_lines(&d);
+    assert_eq!(said[2], "x=4");
+    assert_eq!(said[3], "x=5", "the twin keeps the reader's own reading");
+    assert_eq!(d.app.line_check(0, 3), Some(CheckState::Wrong));
+    assert_eq!(d.app.note().unwrap().corrections.len(), 1);
+}
+
+#[test]
+fn changing_the_lines_ink_drops_the_statement() {
+    use smartnotes::reader::Fixture;
+    let mut d = wrong_step_desk();
+    fix_reading_of(&mut d, 2);
+    retype_line(&mut d, "x=4");
+    d.press(Hit::ReadingDone);
+    d.wait(1.0);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
+    let n = d.app.note().unwrap();
+    let (old_key, anchor) = (n.corrections[0].key, n.corrections[0].anchor);
+    let line = n.lines(0)[2];
+    d.app.tool = Tool::Pen;
+    // One more stroke through the line, begun beside it: it is no
+    // longer the same ink.
+    let a = screen(&d, line.left - 10.0, line.bottom + 18.0);
+    let b = screen(&d, line.left + 70.0, (line.top + line.bottom) / 2.0);
+    d.path(Kind::Pen, &[a, b]);
+    d.wait(0.5);
+    let n = d.app.note().unwrap();
+    let new_key = smartnotes::reading::key_of_items(n, &boxed_rows(n, 2));
+    assert_ne!(new_key, old_key, "the strokes changed their key");
+    assert!(n.correction_for(new_key, anchor).is_none(), "the statement does not follow changed ink");
+    let clone = n.clone();
+    let mut reader = Fixture::for_lines(&clone, 0, &same_wrong_reads());
+    assert!(d.app.read_due(&mut reader), "the line is read afresh");
+    assert_eq!(said_lines(&d)[2], "x=5");
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+}
+
+#[test]
+fn undo_and_redo_take_the_statement_as_one_step() {
+    use smartnotes::reader::Fixture;
+    let mut d = wrong_step_desk();
+    fix_reading_of(&mut d, 2);
+    retype_line(&mut d, "x=4");
+    d.press(Hit::ReadingDone);
+    d.wait(1.0);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
+    d.app.undo();
+    d.wait(0.5);
+    assert!(d.app.note().unwrap().corrections.is_empty(), "one undo takes the statement back");
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &same_wrong_reads());
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(said_lines(&d)[2], "x=5", "undoing restores the reader's reading");
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    d.app.redo();
+    d.wait(0.5);
+    assert_eq!(d.app.note().unwrap().corrections.len(), 1, "one redo puts it back");
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &same_wrong_reads());
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(said_lines(&d)[2], "x=4");
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
+}
+
+#[test]
+fn a_stale_reader_reply_loses_to_the_statement() {
+    let mut d = wrong_step_desk();
+    // A fourth line sends the question for reading again.
+    draw_line(&mut d, 380.0);
+    d.wait(0.4);
+    let batch = d.app.take_reader_batch().expect("the new line is due a read");
+    // While that read is away, the writer says what the third line is.
+    fix_reading_of(&mut d, 2);
+    retype_line(&mut d, "x=4");
+    d.press(Hit::ReadingDone);
+    d.wait(0.5);
+    assert_eq!(d.app.note().unwrap().corrections[0].text, "x=4", "the statement stands while the read is away");
+    // The late reply still prefers its own reading. It was made under
+    // the old reading, so it does not land; the question is read
+    // again with the statement in it, and the statement wins.
+    let mk = || {
+        let mut reads = same_wrong_reads();
+        reads.push(smartnotes::reader::Read::unsure());
+        reads
+    };
+    assert!(!d.app.finish_reader_batch(batch.id, mk()), "a reply made under the old reading is dropped as stale");
+    d.wait(0.5);
+    let fresh = d.app.take_reader_batch().expect("the question is read again after the statement");
+    assert!(d.app.finish_reader_batch(fresh.id, mk()));
+    d.wait(0.5);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven), "the statement wins over the reader's reading");
+    assert_eq!(said_lines(&d)[2], "x=4");
+}
+
+#[test]
+fn the_readers_alternatives_are_chips_above_the_typed_line() {
+    let mut d = live_desk();
+    d.app.set_read_pause(0.1);
+    draw_line(&mut d, 280.0);
+    d.wait(0.4);
+    let batch = d.app.take_reader_batch().expect("the lines are due a read");
+    let third = smartnotes::reader::Read::sure_with_alternatives("x=5", vec!["x=4".into(), "x=44".into(), "x=54".into(), "x=5.4".into()]).with_min_prob(0.99);
+    let mut reads = same_wrong_reads();
+    reads[2] = third;
+    assert!(d.app.finish_reader_batch(batch.id, reads));
+    d.wait(0.5);
+    let stored = &d.app.note().unwrap().line_alternatives[&0][2];
+    assert_eq!(stored.len(), 4, "the reader's alternatives are kept with the reading");
+    assert_eq!(stored[0], "x=4");
+    fix_reading_of(&mut d, 2);
+    assert!(d.app.place(Hit::ReadingChip(0)).is_some());
+    assert!(d.app.place(Hit::ReadingChip(1)).is_some());
+    assert!(d.app.place(Hit::ReadingChip(2)).is_some());
+    assert!(d.app.place(Hit::ReadingChip(3)).is_none(), "at most three chips are offered");
+    d.press(Hit::ReadingChip(1));
+    d.press(Hit::ReadingDone);
+    d.wait(1.0);
+    assert_eq!(d.app.note().unwrap().corrections[0].text, "x=44", "the chip's reading became the statement");
+    assert_eq!(said_lines(&d)[2], "x=44");
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+}
+
+#[test]
+fn a_statement_survives_saving_and_reopening() {
+    use smartnotes::reader::Fixture;
+    let dir = folder("reading-fix-save");
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| {
+        a.set_read_pause(0.1);
+        a.notes.push(live_note());
+        a.open(a.notes.len() - 1);
+    });
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &same_wrong_reads());
+    assert!(d.app.read_due(&mut reader));
+    fix_reading_of(&mut d, 2);
+    retype_line(&mut d, "x=4");
+    d.press(Hit::ReadingDone);
+    d.wait(1.0);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
+    d.app.save();
+    drop(d);
+
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| {
+        a.set_read_pause(0.1);
+        let i = a.notes.iter().position(|n| n.id == 901).expect("the note came back");
+        a.open(i);
+    });
+    let n = d.app.note().unwrap();
+    assert_eq!(n.corrections.len(), 1, "the statement was saved with the note");
+    assert_eq!(n.corrections[0].text, "x=4");
+    // A fresh line sends the note for reading again; the statement applies.
+    draw_line(&mut d, 380.0);
+    d.wait(0.4);
+    let clone = d.app.note().unwrap().clone();
+    let mut reads = same_wrong_reads();
+    reads.push(smartnotes::reader::Read::unsure());
+    let mut reader = Fixture::for_lines(&clone, 0, &reads);
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven), "the reopened statement judges the line");
+    assert_eq!(said_lines(&d)[2], "x=4");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_statement_survives_the_ink_changing_pages() {
+    use smartnotes::reader::Fixture;
+    let mut d = wrong_step_desk();
+    fix_reading_of(&mut d, 2);
+    retype_line(&mut d, "x=4");
+    d.press(Hit::ReadingDone);
+    d.wait(1.0);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
+    // Move the whole question one page down, as room-making does.
+    let at = d.app.notes.iter().position(|n| n.id == 901).unwrap();
+    {
+        let n = &mut d.app.notes[at];
+        for item in n.items_mut().iter_mut() {
+            if item.question.is_some() {
+                if let Body::Ink { points, .. } = &mut item.body {
+                    for p in points.iter_mut() {
+                        p.y += STRIDE;
+                    }
+                }
+            }
+        }
+        n.questions[0].frame.y += STRIDE;
+    }
+    draw_line(&mut d, 380.0 + STRIDE);
+    d.wait(0.4);
+    let clone = d.app.note().unwrap().clone();
+    let mut reads = same_wrong_reads();
+    reads.push(smartnotes::reader::Read::unsure());
+    let mut reader = Fixture::for_lines(&clone, 0, &reads);
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven), "the statement followed the ink to its new page");
+    assert_eq!(said_lines(&d)[2], "x=4");
+}
+
+/// Page bounds of one loose (unboxed) line, from its strokes.
+fn loose_bounds(d: &Desk, l: usize) -> (f32, f32, f32, f32) {
+    let n = d.app.note().unwrap();
+    let spec = &smartnotes::auto::find(n)[0];
+    let group = &spec.groups()[l];
+    let ids: Vec<usize> = group.strokes.iter().map(|&s| spec.strokes()[s]).collect();
+    let first = n.items()[ids[0]].bounds;
+    let (mut left, mut top, mut right, mut bottom) = (first.x, first.y, first.right(), first.bottom());
+    for &k in &ids[1..] {
+        let o = n.items()[k].bounds;
+        left = left.min(o.x);
+        top = top.min(o.y);
+        right = right.max(o.right());
+        bottom = bottom.max(o.bottom());
+    }
+    (left, top, right, bottom)
+}
+
+#[test]
+fn loose_ink_is_corrected_from_the_selection_with_no_reader() {
+    // Loose handwriting, no box, and no reader anywhere: the
+    // selection's one-line action is the way in.
+    let n = auto_note(920, &[("2x+6=14", 100.0, 200.0, 7), ("2x=8", 100.0, 310.0, 11), ("x=5", 100.0, 420.0, 13)]);
+    let mut d = Desk::with(|a| {
+        a.notes.push(n.clone());
+        a.open(a.notes.len() - 1);
+    });
+    d.wait(0.5);
+    let key = smartnotes::auto::find(d.app.note().unwrap())[0].key;
+    for (l, text) in [(0, "2x+6=14"), (1, "2x=8"), (2, "x=5")] {
+        let (left, top, right, bottom) = loose_bounds(&d, l);
+        let a = screen(&d, left - 12.0, top - 12.0);
+        let b = screen(&d, right + 12.0, bottom + 12.0);
+        d.app.tool = Tool::Lasso;
+        d.path(Kind::Pen, &[[a[0], a[1]], [b[0], a[1]], [b[0], b[1]], [a[0], b[1]], [a[0], a[1] + 6.0]]);
+        d.wait(0.5);
+        assert!(d.app.place(Hit::CheckLine).is_some(), "a one-line selection offers checking the line");
+        d.press(Hit::CheckLine);
+        d.wait(0.3);
+        assert!(d.app.place(Hit::ReadingDone).is_some(), "the typed line opens under the ink");
+        d.write(text);
+        d.app.key('\n');
+        d.wait(0.6);
+    }
+    let states = auto_states(&d, key);
+    assert!(matches!(states[0], LineState::Premise), "{states:?}");
+    assert!(matches!(states[1], LineState::Proven), "{states:?}");
+    assert!(matches!(states[2], LineState::Wrong { .. }), "the typed third line is judged wrong: {states:?}");
+    assert_eq!(d.app.note().unwrap().auto_texts[&key][2], "x=5");
+    assert_eq!(d.app.note().unwrap().corrections.len(), 3, "each loose line carries its statement");
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None, "a settled loose page draws nothing");
+}
+
+#[test]
+fn a_spread_of_fingers_over_unread_loose_ink_opens_the_typed_line() {
+    let n = auto_note(921, &[("2x=8", 100.0, 200.0, 11), ("x=5", 100.0, 310.0, 13)]);
+    let mut d = Desk::with(|a| {
+        a.notes.push(n.clone());
+        a.open(a.notes.len() - 1);
+    });
+    d.wait(0.5);
+    let (_, _, _, bottom) = loose_bounds(&d, 1);
+    let (left, ..) = loose_bounds(&d, 1);
+    let c = screen(&d, left + 60.0, bottom);
+    let zoom = d.app.scene.camera.zoom;
+    // Fingers astride the line's bottom edge, spreading away from it:
+    // the spread that asks for help, here on ink nobody has read.
+    pinch(&mut d, [c[0], c[1] - 35.0], [c[0], c[1] - 95.0], [c[0], c[1] + 35.0], [c[0], c[1] + 95.0], 6, 0.0);
+    d.wait(0.5);
+    assert!(d.app.place(Hit::ReadingDone).is_some(), "the spread over unread ink opens the typed line");
+    assert_eq!(d.app.scene.camera.zoom, zoom, "a claimed spread does not zoom");
+    d.app.key('\u{1b}');
+    d.wait(0.3);
+    assert!(d.app.note().unwrap().corrections.is_empty(), "escaping said nothing");
+    assert!(d.app.place(Hit::ReadingDone).is_none());
+    // Fingers spreading sideways over the same line still zoom.
+    let zoom = d.app.scene.camera.zoom;
+    pinch(&mut d, [c[0] - 90.0, c[1]], [c[0] - 170.0, c[1]], [c[0] + 90.0, c[1]], [c[0] + 170.0, c[1]], 6, 0.0);
+    d.wait(0.3);
+    assert!(d.app.scene.camera.zoom > zoom, "a sideways spread zooms");
+    assert!(d.app.place(Hit::ReadingDone).is_none(), "zooming does not open the typed line");
+}
