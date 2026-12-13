@@ -20,6 +20,8 @@ pub fn is_relation(input: &str) -> bool {
         || is_discrete_claim(input)
         || is_coord_claim(input)
         || is_complex_claim(input)
+        || conics::is_claim(input)
+        || polar::is_relation_line(input)
     {
         return true;
     }
@@ -70,6 +72,8 @@ pub fn is_equation(input: &str) -> bool {
         || is_stats_claim(input)
         || is_coord_claim(input)
         || is_complex_claim(input)
+        || conics::is_claim(input)
+        || polar::is_relation_line(input)
         || crate::system::shaped(input)
     {
         return false;
@@ -124,6 +128,11 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
     }
+    // A triangle `given` line is box context, judged by its scope, and
+    // never an algebra step against the line after it.
+    if triangles::is_given_shape(previous) || triangles::is_given_shape(current) {
+        return Step::Unsupported(StepError::UnsupportedTriangle);
+    }
     // A bracket-matrix claim states its whole result, so it is judged on
     // its own and is never compared with another lane's line. It is routed
     // before the vector lane, whose detector also matches a nested
@@ -167,6 +176,29 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match multivar_claim(current) {
+            Ok(MethodCheck::Right) => Step::Right,
+            Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A polar or parametric pair is judged here before the coordinate
+    // lane, whose lines it would otherwise be refused by.
+    if polar::claims_pair(previous, current) {
+        return match polar::step_pair(previous, current) {
+            Ok(MethodCheck::Right) => Step::Right,
+            Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A conic line is judged here before the coordinate lane, which
+    // claims every non-circle conic only to refuse it. A derivative under
+    // a parabola states its whole result and keeps its own lane.
+    if (conics::is_claim(previous) && !is_derivative(current)) || conics::is_claim(current) {
+        return match conics::step_pair(previous, current) {
             Ok(MethodCheck::Right) => Step::Right,
             Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::integral(evidence),

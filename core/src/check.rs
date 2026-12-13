@@ -12,11 +12,11 @@ use crate::math::{
     is_constant_claim, is_improper_claim, is_integral_claim, is_method_claim, is_multivar_claim,
     is_radical_claim,
     is_vector_claim, is_matrix_claim, coord_claim, is_coord_value_claim, complex_claim,
-    is_complex_claim, method_claim, multivar_claim, vector_claim, matrix_claim, DivisionCheck,
+    conic_property, is_circle_equation, is_conic_equation, is_conic_property, is_complex_claim, method_claim, multivar_claim, vector_claim, matrix_claim, DivisionCheck,
     MethodCheck,
     is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
     is_sequence_claim, limit_claim, series_claim, DiscreteScope, SequenceScope, SequenceVerdict,
-    StatsScope,
+    SignChartScope, StatsScope, TriangleScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
@@ -268,6 +268,12 @@ fn check_inner_with_deps(
     // One explicit data list may serve every statistics claim in this
     // box or question, before or after the declaration line.
     let stats_scope = StatsScope::new(lines);
+    // Triangle numbers scope every triangle claim in this box or
+    // question, exactly as in a typed box.
+    let triangle_scope = TriangleScope::new(lines);
+    // Sign charts and rational-function claims read this box's stated
+    // inequality and given function, exactly as in a typed box.
+    let sign_scope = SignChartScope::new(lines);
     // Finite-set definitions scope every set claim in this box or question,
     // exactly as in a typed box, so both paths judge a claim the same way.
     let discrete_scope = DiscreteScope::new(lines);
@@ -299,6 +305,35 @@ fn check_inner_with_deps(
                 broken = true;
                 last_proven = None;
                 root = None;
+            }
+            continue;
+        }
+        // Triangle numbers are context for this box, like a `data`
+        // declaration; a malformed or conflicting one is grey where
+        // written. Neither supplies nor breaks algebra context.
+        if triangle_scope.is_given_line(i) {
+            bounded = None;
+            bounded_root = None;
+            states.push(match triangle_scope.given_error(i) {
+                Some(error) => LineState::Unsupported(error),
+                None => LineState::Premise,
+            });
+            continue;
+        }
+        // A triangle claim is judged against this box's stated numbers
+        // on its own, exactly as in a typed box.
+        if triangle_scope.claims_line(line) {
+            bounded = None;
+            bounded_root = None;
+            match triangle_scope.check(line) {
+                Ok(MethodCheck::Right) => states.push(LineState::Proven),
+                Ok(MethodCheck::Wrong { evidence }) => {
+                    deps[i] = Some(triangle_scope.claim_given_lines(line));
+                    states.push(LineState::Wrong {
+                        counterexample: Counterexample::integral(evidence),
+                    });
+                }
+                Err(error) => states.push(LineState::Unsupported(error)),
             }
             continue;
         }
@@ -482,7 +517,7 @@ fn check_inner_with_deps(
         }
         // A coordinate-geometry value claim states its whole result, so it
         // is judged on its own and neither supplies nor breaks context.
-        if is_coord_value_claim(line) {
+        if is_coord_value_claim(line) && !crate::math::is_polar_relation_line(line) {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match coord_claim(line) {
@@ -569,7 +604,7 @@ fn check_inner_with_deps(
         // An nth-term claim is judged against this box's stated sequence,
         // fresh and uncached because its verdict depends on that scope. A
         // stated term or parameter line no other line decides is context.
-        if is_sequence_claim(line) {
+        if is_sequence_claim(line) && !crate::math::is_polar_relation_line(line) {
             bounded = None;
             bounded_root = None;
             match sequence_scope.check_at(i, line) {
@@ -618,6 +653,49 @@ fn check_inner_with_deps(
                 }
                 Err(error) => states.push(LineState::Unsupported(error)),
             }
+            continue;
+        }
+        // A sign chart, its solution line, or a rational-function
+        // claim is judged against this box's stated inequality or
+        // given function. It neither supplies nor breaks context.
+        if sign_scope.claims_at(i, line) {
+            bounded = None;
+            bounded_root = None;
+            match sign_scope.check(line) {
+                Ok(MethodCheck::Right) => states.push(LineState::Proven),
+                Ok(MethodCheck::Wrong { evidence }) => {
+                    deps[i] = Some(sign_scope.used_lines(line));
+                    states.push(LineState::Wrong {
+                        counterexample: Counterexample::integral(evidence),
+                    });
+                }
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
+        if sign_scope.is_function_given(i) {
+            states.push(LineState::Premise);
+            continue;
+        }
+        // A conic's centre, focus and the like are facts about the nearest
+        // conic equation above. Each stands alone, so a list of them is
+        // judged one by one; one about a wrong equation stays grey.
+        if is_conic_property(line) {
+            let above = (0..i).rev().find(|&k| is_conic_equation(lines[k]) || is_circle_equation(lines[k]));
+            let judged = match above {
+                Some(k) if !matches!(states[k], LineState::Wrong { .. } | LineState::Carried { .. }) => {
+                    conic_property(lines[k], line)
+                }
+                _ => Err(StepError::NoContext),
+            };
+            states.push(match judged {
+                Ok(MethodCheck::Right) => LineState::Proven,
+                Ok(MethodCheck::Wrong { evidence }) => {
+                    deps[i] = Some(above.into_iter().collect());
+                    LineState::Wrong { counterexample: Counterexample::integral(evidence) }
+                }
+                Err(error) => LineState::Unsupported(error),
+            });
             continue;
         }
         // A tangent, monotonic or extremum claim is also self-contained. It is
@@ -759,7 +837,7 @@ fn check_inner_with_deps(
         }
         // A trig value or identity is also a self-contained exercise. It is
         // judged on its own and neither supplies nor breaks algebra context.
-        if is_trig_claim(line) {
+        if is_trig_claim(line) && !crate::math::is_polar_relation_line(line) {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match trig_claim(line) {
@@ -850,6 +928,17 @@ fn check_inner_with_deps(
                     broken = true;
                 }
             }
+            continue;
+        }
+        // A curve that cannot be compared with the work above starts its own:
+        // the next graph in a list, or the second equation of a system.
+        let fresh = |line: &str| is_conic_equation(line) || crate::math::is_polar_relation_line(line);
+        if (broken || last_proven.is_none()) && fresh(line) && matches!(cached_step(&mut cache, line, line), Step::Right) {
+            states.push(LineState::Premise);
+            last_proven = Some(i);
+            root = None;
+            broken = false;
+            system_premises.clear();
             continue;
         }
         if broken {
@@ -975,6 +1064,18 @@ fn check_inner_with_deps(
                     deps[i] = Some(vec![last]);
                     states.push(LineState::Wrong { counterexample });
                     root = Some(i);
+                }
+            }
+            // So does the algebra written under a curve, such as `0 = x^2 - 4`
+            // under `y = x^2 - 4`.
+            Step::Unsupported(_)
+                if (fresh(line) || fresh(lines[last])) && matches!(cached_step(&mut cache, line, line), Step::Right) =>
+            {
+                states.push(LineState::Premise);
+                last_proven = Some(i);
+                root = None;
+                if crate::system::context(&[line]).is_ok() {
+                    system_premises = vec![i];
                 }
             }
             Step::Unsupported(e) => {
@@ -1815,5 +1916,78 @@ mod tests {
         let mut cache = CheckCache::new();
         assert_eq!(check_with_cache(&lines, &mut cache), check(&lines));
         assert_eq!(check_with_cache(&lines, &mut cache), check(&lines));
+    }
+
+    /// One letter per line: premise, green, red or unsure.
+    fn letters(lines: &[&str]) -> String {
+        check(lines)
+            .lines
+            .iter()
+            .map(|state| match state {
+                LineState::Premise => 'p',
+                LineState::Wrong { .. } | LineState::Carried { .. } => 'r',
+                LineState::Unsupported(_) => '?',
+                _ => 'g',
+            })
+            .collect()
+    }
+
+    #[test]
+    fn precalculus_work_is_never_marked_on_a_guess() {
+        let cases: &[(&[&str], &str)] = &[
+            // Each fact about a conic is judged on its own.
+            (&["x^2/25 + y^2/9 = 1", "centre: (0,0)", "vertices: (5,0), (-5,0)", "foci: (4,0), (-4,0)", "eccentricity: 4/5"], "pgggg"),
+            (&["x^2/25 + y^2/9 = 1", "focus: (4,0)", "focus: (-4,0)", "focus: (3,0)"], "pggr"),
+            (&["x^2/25 + y^2/9 = 1", "vertices: (5,0), (5,0)"], "pr"),
+            (&["x^2/25 + y^2/9 = 1", "vertices: (5,0), (-5,0), (0,3), (0,-3)"], "p?"),
+            (&["x^2/25 + y^2/9 = 1", "vertices: (5,0), (-5,0), (3,12/5), (0,-3)"], "pr"),
+            (&["x^2/25 + y^2/9 = 1", "eccentricity: 5 4"], "p?"),
+            (&["y^2/9 - x^2/16 = 1", "asymptotes: y = 3/4 x, y = -3/4 x"], "pg"),
+            (&["y^2/9 - x^2/16 = 1", "asymptote: x = 4/3 y"], "pg"),
+            (&["y^2/9 - x^2/16 = 1", "asymptote: y = 4/3 x"], "pr"),
+            (&["x^2 + y^2 = 25", "centre: (1,0)"], "p?"),
+            (&["y = x^2 + 2x", "y = x(x+2)", "y = (x+1)^2 - 1", "vertex: (-1, -1)", "focus: (-1, -3/4)", "directrix: y = -5/4"], "pggggg"),
+            // Two curves in a row may be a system or the next graph.
+            (&["x^2+4y^2=16", "x^2-y^2=4"], "pp"),
+            (&["y = x^2", "y = 2x^2 - 4"], "pp"),
+            (&["y = x^2 - 4x + 7", "y = (x-2)^2 + 4"], "pr"),
+            (&["y = x^2 - 4", "0 = x^2 - 4", "x = 2 or x = -2"], "ppg"),
+            (&["y = x^2 - 4", "0 = x^2 - 4", "x = 2 or x = -3"], "ppr"),
+            // Polar lines that could be about something else stay open.
+            (&["(x-1)^2+y^2=16", "r = 4"], "pp"),
+            (&["theta = pi/6", "theta = 5pi/6"], "pp"),
+            (&["theta = pi/4", "y = x"], "pg"),
+            (&["theta = pi/4", "y = 2x"], "pr"),
+            // Numbers that make no triangle decide nothing.
+            (&["given a = 3, b = 4, c = 6, C = 90 deg", "area = 6"], "p?"),
+            (&["given a = 3, b = 4, C = 90 deg", "c = 5", "sin(A) = 3/5", "A = 390 deg"], "pgg?"),
+            (&["given a = 5, b = 5, C = 60 deg", "A = 60 deg", "A = 420 deg"], "pgr"),
+            // Open ends are how most sign charts are written.
+            (&["x^2 - 4 >= 0", "signs: (-inf,-2) +, (-2,2) -, (2,inf) +", "x <= -2 or x >= 2"], "pgg"),
+            (&["x^2 - 4 > 0", "signs: (inf,-2) +, (-2,2) -, (2,inf) +"], "p?"),
+            (&["given f(x) = (x^2-4)/(x-2)", "hole: (2, 4)", "vertical asymptote: x = 2"], "pgr"),
+            (&["given f(x) = 1/(1/x)", "hole: (0, 0)", "domain: x != 0"], "pgg"),
+            (&["given f(x) = 0", "horizontal asymptote: y = 0"], "p?"),
+        ];
+        for (lines, want) in cases {
+            assert_eq!(letters(lines), *want, "{lines:?}");
+            // A typed box marks the same lines the same way.
+            for (i, state) in crate::words::checks(&lines.join("\n")).iter().enumerate() {
+                let typed = match state {
+                    None | Some(LineState::Premise) => 'p',
+                    Some(LineState::Wrong { .. } | LineState::Carried { .. }) => 'r',
+                    Some(LineState::Unsupported(_)) => '?',
+                    Some(_) => 'g',
+                };
+                assert_eq!(Some(typed), want.chars().nth(i), "typed {lines:?}, line {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_words_are_not_precalculus_claims() {
+        for text in ["focus: finish the essay", "vertex: the top point", "signs: stop, yield"] {
+            assert!(crate::words::checks(&format!("{text}\n{text}")).iter().all(Option::is_none), "{text}");
+        }
     }
 }

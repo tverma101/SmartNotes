@@ -1864,14 +1864,16 @@ fn unsupported_coordinate_forms_stay_grey() {
         "distance((1, 2, 3), (4, 6, 3)) = 5",
         // A polar point names pi, which this lane never reads as a coord.
         "distance((0, 0), (5, pi/6)) = 5",
-        // A conic that is not a circle.
-        "x^2 - y^2 = 1",
-        "4x^2 + 9y^2 = 36",
     ] {
         assert!(
             matches!(check_step(line, line), Step::Unsupported(_)),
             "{line} must stay grey"
         );
+    }
+    // A conic that is not a circle is judged by the conics lane now: the
+    // same equation against itself is right, not grey.
+    for line in ["x^2 - y^2 = 1", "4x^2 + 9y^2 = 36"] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
     }
     // A circle step to a non-circle conic stays grey, and a coordinate
     // claim is never compared with another lane's line.
@@ -9224,3 +9226,1039 @@ fn discrete_lines_never_steal_algebra_lines() {
     );
     assert_eq!(check_step("2x+6=14", "2x=8"), Step::Right);
 }
+
+#[test]
+fn conic_equations_compare_in_every_form() {
+    // Standard form to scaled general form.
+    assert_eq!(
+        check_step("x^2/9 + y^2/4 = 1", "4x^2 + 9y^2 = 36"),
+        Step::Right
+    );
+    // A planted wrong constant is red with an exact point on one conic.
+    match check_step("x^2/9 + y^2/4 = 1", "4x^2 + 9y^2 = 13") {
+        Step::Wrong { counterexample } => {
+            let evidence = counterexample.precalc_evidence().expect("conic evidence");
+            assert!(
+                matches!(evidence, PrecalcEvidence::ConicPoint { at, .. } if at == "(3, 0)"),
+                "{evidence:?}"
+            );
+        }
+        other => panic!("expected Wrong, got {other:?}"),
+    }
+    // A completed square meets the expanded parabola.
+    assert_eq!(
+        check_step("y = x^2 - 4x + 7", "y = (x-2)^2 + 3"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step("y = x^2 - 4x + 7", "y = (x-2)^2 + 4"),
+        Step::Wrong { .. }
+    ));
+    // A moved graph under the first is the next one in a list, not a slip.
+    for (a, b) in [("y = x^2", "y = x^2 + 3"), ("y = x^2", "y = (x-2)^2"), ("y = x^2 - 4x", "y = 2x^2 - 4x")] {
+        assert!(matches!(check_step(a, b), Step::Unsupported(_)), "{a} then {b}");
+    }
+    // Hyperbola in two forms. A different kind of conic may be the other
+    // half of a system, so it is grey.
+    assert_eq!(
+        check_step("x^2/9 - y^2/16 = 1", "16x^2 - 9y^2 = 144"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step("x^2/9 - y^2/16 = 1", "16x^2 + 9y^2 = 144"),
+        Step::Unsupported(_)
+    ));
+    // Shifted ellipse, standard to general.
+    assert_eq!(
+        check_step("(x-1)^2/9 + (y+2)^2/4 = 1", "4x^2 - 8x + 9y^2 + 36y + 40 = 36"),
+        Step::Right
+    );
+    // An xy term is grey, never judged.
+    assert!(matches!(
+        check_step("xy = 4", "x^2 + xy = 4"),
+        Step::Unsupported(_)
+    ));
+    // Circles stay with the coordinate lane.
+    assert_eq!(
+        check_step("(x-1)^2 + (y-2)^2 = 9", "x^2 - 2x + y^2 - 4y = 4"),
+        Step::Right
+    );
+    // One-variable lines are never claimed as conics.
+    assert_eq!(check_step("x^2 = 4", "x = 2 or x = -2"), Step::Right);
+}
+
+#[test]
+fn conic_property_claims_are_exact() {
+    let ellipse = "x^2/9 + y^2/4 = 1";
+    assert_eq!(check_step(ellipse, "centre: (0, 0)"), Step::Right);
+    assert_eq!(check_step(ellipse, "center = (0, 0)"), Step::Right);
+    assert!(matches!(
+        check_step(ellipse, "centre: (1, 0)"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(check_step(ellipse, "major axis length: 6"), Step::Right);
+    assert_eq!(check_step(ellipse, "minor axis length: 4"), Step::Right);
+    assert!(matches!(
+        check_step(ellipse, "major axis length: 3"),
+        Step::Wrong { .. }
+    ));
+    // Foci at (±sqrt(5), 0); one named focus is a true singular claim.
+    assert_eq!(
+        check_step(ellipse, "foci: (sqrt(5), 0), (-sqrt(5), 0)"),
+        Step::Right
+    );
+    assert_eq!(check_step(ellipse, "focus: (sqrt(5), 0)"), Step::Right);
+    assert!(matches!(
+        check_step(ellipse, "foci: (sqrt(5), 0)"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(check_step(ellipse, "vertices: (3, 0), (-3, 0)"), Step::Right);
+    // e^2 = 1 - 4/9 = 5/9, so e = sqrt(5)/3.
+    assert_eq!(
+        check_step(ellipse, "eccentricity: sqrt(5)/3"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step(ellipse, "eccentricity: 5/9"),
+        Step::Wrong { .. }
+    ));
+    // Hyperbola asymptotes and foci.
+    let hyperbola = "x^2/9 - y^2/16 = 1";
+    assert_eq!(
+        check_step(hyperbola, "asymptotes: y = 4/3x, y = -4/3x"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step(hyperbola, "asymptote: y = -4/3x"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step(hyperbola, "asymptote: y = 3/4x"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(
+        check_step(hyperbola, "foci: (5, 0), (-5, 0)"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step(hyperbola, "transverse axis length: 6"),
+        Step::Right
+    );
+    // An ellipse has no asymptote: claiming one is false.
+    assert!(matches!(
+        check_step(ellipse, "asymptote: y = x"),
+        Step::Wrong { .. }
+    ));
+    // Parabola vertex, focus, directrix and eccentricity.
+    let parabola = "y = x^2 - 4x + 7";
+    assert_eq!(check_step(parabola, "vertex: (2, 3)"), Step::Right);
+    assert_eq!(check_step(parabola, "focus: (2, 13/4)"), Step::Right);
+    assert_eq!(check_step(parabola, "directrix: y = 11/4"), Step::Right);
+    assert_eq!(check_step(parabola, "eccentricity: 1"), Step::Right);
+    assert!(matches!(
+        check_step(parabola, "vertex: (2, 4)"),
+        Step::Wrong { .. }
+    ));
+    assert!(matches!(
+        check_step(parabola, "directrix: y = 3"),
+        Step::Wrong { .. }
+    ));
+    // Horizontal parabola.
+    assert_eq!(check_step("x = y^2 + 2y + 2", "vertex: (1, -1)"), Step::Right);
+    assert_eq!(
+        check_step("x = (y+1)^2 + 1", "x = y^2 + 2y + 2"),
+        Step::Right
+    );
+    // A property claim with no conic above it is grey.
+    assert!(matches!(
+        check_step("2x = 8", "centre: (0, 0)"),
+        Step::Unsupported(_)
+    ));
+    // A malformed property value is grey, not a guess.
+    assert!(matches!(
+        check_step(ellipse, "centre: (0,"),
+        Step::Unsupported(_)
+    ));
+    // Through the typed box the pair reads as a derivation.
+    let states = crate::words::checks("x^2/9 + y^2/4 = 1\ncentre: (0, 0)\ncentre: (1, 0)");
+    assert_eq!(states[1], Some(crate::check::LineState::Proven));
+    assert!(matches!(states[2], Some(crate::check::LineState::Wrong { .. })));
+}
+
+#[test]
+fn conic_malformed_huge_and_deep_inputs_stay_grey() {
+    let ellipse = "x^2/9 + y^2/4 = 1";
+    for bad in [
+        "x^2/9 + y^2/4 =",
+        "x^2/9 + y^2/4 = 1 = 2",
+        "x^2/999999999999999999999999999999999999999999999999999999999 + y^2/4 = 1",
+        "x^2/9 + y^2/4 ≈ 1",
+        "x^2/(y-2) + y^2/4 = 1",
+    ] {
+        assert!(
+            matches!(check_step(ellipse, bad), Step::Unsupported(_)),
+            "{bad:?} must stay grey, got {:?}",
+            check_step(ellipse, bad)
+        );
+    }
+    let deep = format!("{}x^2 + y^2 = 1", "(".repeat(60)) + &")".repeat(60);
+    assert!(matches!(
+        check_step(ellipse, &deep),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn conic_randomised_cross_check() {
+    // Seeded generator with known truth: equivalent rewrites must be
+    // right, perturbed equations must never be right, and a wrong
+    // property value must never be right. 2000 cases.
+    let mut state: u64 = 0x5eed_1234_5678_9abc;
+    let mut next = move |range: u64| -> u64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % range
+    };
+    let render = |a: i128, b: i128, d: i128, e: i128, f: i128| -> String {
+        let term = |coef: i128, var: &str, first: &mut bool, out: &mut String| {
+            if coef == 0 {
+                return;
+            }
+            let body = if var.is_empty() {
+                coef.unsigned_abs().to_string()
+            } else if coef.unsigned_abs() == 1 {
+                var.to_string()
+            } else {
+                format!("{}{var}", coef.unsigned_abs())
+            };
+            if *first {
+                if coef < 0 {
+                    out.push('-');
+                }
+                *first = false;
+            } else {
+                out.push_str(if coef < 0 { " - " } else { " + " });
+            }
+            out.push_str(&body);
+        };
+        let mut out = String::new();
+        let mut first = true;
+        term(a, "x^2", &mut first, &mut out);
+        term(b, "y^2", &mut first, &mut out);
+        term(d, "x", &mut first, &mut out);
+        term(e, "y", &mut first, &mut out);
+        term(f, "", &mut first, &mut out);
+        if out.is_empty() {
+            out.push('0');
+        }
+        format!("{out} = 0")
+    };
+    let axis_vals = [1i128, 2, 4, 5, 9, 16, 25];
+    for case in 0..2000u32 {
+        let h = next(7) as i128 - 3;
+        let k = next(7) as i128 - 3;
+        let a_sq = axis_vals[next(7) as usize];
+        let mut b_sq = axis_vals[next(7) as usize];
+        if a_sq == b_sq {
+            b_sq = axis_vals.iter().copied().find(|v| *v != a_sq).unwrap();
+        }
+        let hyperbola = next(2) == 1;
+        let (a, b, f0) = if hyperbola {
+            (b_sq, -a_sq, -(a_sq * b_sq))
+        } else {
+            (b_sq, a_sq, a_sq * b_sq)
+        };
+        // A(x-h)^2 + B(y-k)^2 = F expands with D = -2Ah, E = -2Bk and
+        // constant S - F where S = Ah^2 + Bk^2.
+        let (d0, e0, f00) = (
+            -2 * a * h,
+            -2 * b * k,
+            a * h * h + b * k * k - f0,
+        );
+        let premise = render(a, b, d0, e0, f00);
+        match next(4) {
+            0 => {
+                // Scaled rewrite: must be right.
+                let m = (next(5) as i128 + 1) * if next(2) == 0 { 1 } else { -1 };
+                let variant = render(a * m, b * m, d0 * m, e0 * m, f00 * m);
+                assert_eq!(
+                    check_step(&premise, &variant),
+                    Step::Right,
+                    "case {case}: {premise} vs {variant}"
+                );
+            }
+            1 => {
+                // Perturbed constant: never right; red is allowed only
+                // with an exact witness, which the lane guarantees.
+                let delta = next(5) as i128 + 1;
+                let variant = render(a, b, d0, e0, f00 + delta);
+                let verdict = check_step(&premise, &variant);
+                assert!(
+                    !matches!(verdict, Step::Right),
+                    "case {case}: {premise} vs {variant} must not be right"
+                );
+                if let Step::Wrong { counterexample } = &verdict {
+                    assert!(
+                        counterexample.precalc_evidence().is_some(),
+                        "case {case}: wrong without conic evidence"
+                    );
+                }
+            }
+            2 => {
+                // Centre claim: right exactly at (h, k).
+                let wrong_centre = next(2) == 0;
+                let (cx, cy) = if wrong_centre {
+                    (h + 1 + next(3) as i128, k)
+                } else {
+                    (h, k)
+                };
+                let claim = format!("centre: ({cx}, {cy})");
+                let verdict = check_step(&premise, &claim);
+                if wrong_centre {
+                    assert!(
+                        matches!(verdict, Step::Wrong { .. }),
+                        "case {case}: {premise} vs {claim}"
+                    );
+                } else {
+                    assert_eq!(verdict, Step::Right, "case {case}: {premise} vs {claim}");
+                }
+            }
+            _ => {
+                // Parabola in vertex form against its expansion.
+                let p_num = next(5) as i128 + 1;
+                let (ph, pk) = (h, k);
+                let premise = format!("y = (x - {ph})^2 * {p_num} + {pk}");
+                let premise = premise.replace("- -", "+ ");
+                let expanded = format!(
+                    "y = {}x^2 + {}x + {}",
+                    p_num,
+                    -2 * p_num * ph,
+                    p_num * ph * ph + pk
+                );
+                assert_eq!(
+                    check_step(&premise, &expanded),
+                    Step::Right,
+                    "case {case}: {premise} vs {expanded}"
+                );
+            }
+        }
+    }
+}
+
+
+#[test]
+fn polar_point_conversions_are_exact() {
+    let polar = "(r, theta) = (2, pi/3)";
+    let rect = "(x, y) = (1, sqrt(3))";
+    assert_eq!(check_step(polar, rect), Step::Right);
+    // The reverse accepts every equivalent polar name of the point.
+    assert_eq!(check_step(rect, polar), Step::Right);
+    assert_eq!(check_step(rect, "(r, theta) = (-2, 4pi/3)"), Step::Right);
+    assert_eq!(check_step(rect, "(r, theta) = (2, 7pi/3)"), Step::Right);
+    assert_eq!(check_step(rect, "(r, theta) = (2, -5pi/3)"), Step::Right);
+    assert_eq!(check_step(rect, "(r, θ) = (2, 60°)"), Step::Right);
+    assert_eq!(check_step(rect, "(r, theta) = (2, 60 deg)"), Step::Right);
+    // A wrong rectangular name is red with the exact actual point.
+    match check_step(polar, "(x, y) = (1, 3)") {
+        Step::Wrong { counterexample } => {
+            let evidence = counterexample.precalc_evidence().expect("polar evidence");
+            assert!(
+                matches!(evidence, PrecalcEvidence::PolarValue { actual, .. } if actual.contains('3')),
+                "{evidence:?}"
+            );
+        }
+        other => panic!("expected Wrong, got {other:?}"),
+    }
+    // A polar name of a different point is red too.
+    assert!(matches!(
+        check_step(rect, "(r, theta) = (3, pi/3)"),
+        Step::Wrong { .. }
+    ));
+    // The origin has every theta at r = 0.
+    assert_eq!(
+        check_step("(x, y) = (0, 0)", "(r, theta) = (0, pi/7)"),
+        Step::Right
+    );
+    // A non-special angle stays grey: sin and cos are not algebraic here.
+    assert!(matches!(
+        check_step("(r, theta) = (2, 1)", rect),
+        Step::Unsupported(_)
+    ));
+    // Through the typed box.
+    let states = crate::words::checks(&format!("{polar}\n{rect}"));
+    assert_eq!(states[1], Some(crate::check::LineState::Proven));
+}
+
+#[test]
+fn polar_equation_conversions_are_exact() {
+    assert_eq!(
+        check_step("r = 2cos(theta)", "x^2 + y^2 = 2x"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("x^2 + y^2 = 2x", "r = 2cos(theta)"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("r = 2sin(theta)", "x^2 + y^2 = 2y"),
+        Step::Right
+    );
+    assert_eq!(check_step("r = 3", "x^2 + y^2 = 9"), Step::Right);
+    assert_eq!(
+        check_step("r = cos(theta) + 2sin(theta)", "x^2 + y^2 = x + 2y"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("r = 2cos(theta)", "r = 4cos(theta) - 2cos(theta)"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step("r = 2cos(theta)", "x^2 + y^2 = 3x"),
+        Step::Wrong { .. }
+    ));
+    assert!(matches!(
+        check_step("r = 2cos(theta)", "x^2 + y^2 = 2y"),
+        Step::Wrong { .. }
+    ));
+    // Lines.
+    assert_eq!(
+        check_step("r cos(theta) = 2", "x = 2"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+    assert_eq!(check_step("theta = pi/4", "y = x"), Step::Right);
+    assert!(matches!(
+        check_step("theta = pi/3", "y = sqrt(3)x"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("theta = pi/4", "y = -x"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(
+        check_step("r = 5", "x^2 + y^2 = 25"),
+        Step::Right
+    );
+    // A limaçon-style constant inside r = a cos b sin is outside: grey.
+    assert!(matches!(
+        check_step("r = 1 + 2cos(theta)", "x^2 + y^2 = 2x"),
+        Step::Unsupported(_)
+    ));
+    // Malformed and huge inputs stay grey.
+    for bad in [
+        "r = cos(theta",
+        "r = 999999999999999999999999999999999999999999999999999cos(theta)",
+        "r = 2cos(2theta)",
+    ] {
+        assert!(
+            matches!(check_step(bad, "x^2 + y^2 = 2x"), Step::Unsupported(_)),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn parametric_elimination_is_exact() {
+    let linear = "x = t + 1 and y = t^2";
+    assert_eq!(check_step(linear, "y = (x-1)^2"), Step::Right);
+    assert!(matches!(
+        check_step(linear, "y = (x-1)^2 + 1"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(
+        check_step("y = t^2 and x = t + 1", "y = (x-1)^2"),
+        Step::Right
+    );
+    // A claimed restriction narrows a full graph: grey, not green.
+    assert!(matches!(
+        check_step(linear, "y = (x-1)^2, x >= 0"),
+        Step::Unsupported(_)
+    ));
+    // The widening elimination needs its restriction.
+    let even = "x = t^2 and y = t^4";
+    assert!(matches!(
+        check_step(even, "y = x^2"),
+        Step::Unsupported(_)
+    ));
+    assert_eq!(check_step(even, "y = x^2, x >= 0"), Step::Right);
+    assert_eq!(check_step(even, "y = x^2 and x >= 0"), Step::Right);
+    assert!(matches!(
+        check_step(even, "y = x^2, x >= 1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step(even, "y = x^2 + 1, x >= 0"),
+        Step::Wrong { .. }
+    ));
+    // The unit circle from sine and cosine.
+    let circle = "x = cos(t) and y = sin(t)";
+    assert_eq!(check_step(circle, "x^2 + y^2 = 1"), Step::Right);
+    assert_eq!(
+        check_step("x = 2cos(t) and y = 2sin(t)", "x^2 + y^2 = 4"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step(circle, "x^2 + y^2 = 2"),
+        Step::Wrong { .. }
+    ));
+    // A linear pair is a line.
+    assert_eq!(
+        check_step("x = 2t and y = t + 3", "y = x/2 + 3"),
+        Step::Right
+    );
+    // Not a parametric pair: plain system steps stay with their lane.
+    assert!(matches!(
+        check_step("x + y = 5 and x - y = 1", "x = 3 and y = 2"),
+        Step::Right
+    ));
+    // Deep nesting in the parameter stays grey.
+    let deep = format!("x = {}t{} and y = t^2", "(".repeat(60), ")".repeat(60));
+    assert!(matches!(
+        check_step(&deep, "y = x^2"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn polar_randomised_cross_check() {
+    // Seeded generator with known truth over 2000 cases: equivalent
+    // names and conversions must be right; perturbed ones never right.
+    let mut state: u64 = 0x9e37_85b9_7f4a_7c15;
+    let mut next = move |range: u64| -> u64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % range
+    };
+    let rat_text = |v: Rational| -> String {
+        if v.denom() == 1 {
+            format!("{}", v.numer())
+        } else {
+            format!("{}/{}", v.numer(), v.denom())
+        }
+    };
+    let turns_text = |turns: Rational| -> String {
+        let coef = turns.times(Rational::from_int(2)).unwrap_or(Rational::ZERO);
+        if coef == Rational::ONE {
+            "pi".to_string()
+        } else if coef == Rational::from_int(-1) {
+            "-pi".to_string()
+        } else {
+            format!("{}pi", rat_text(coef))
+        }
+    };
+    for case in 0..2000u32 {
+        match next(4) {
+            0 => {
+                // Point conversion at a special angle.
+                let k = next(12) as i128;
+                let turns = Rational::new(k, 12).unwrap();
+                let r_int = next(7) as i128 - 3;
+                let (sin, cos) = special_sin_cos(turns.times(Rational::from_int(2)).unwrap()).expect("special");
+                let r_alg = Algebraic::from_rat(Rational::from_int(r_int));
+                let x = r_alg.mul(cos).unwrap();
+                let y = r_alg.mul(sin).unwrap();
+                let polar = format!("(r, theta) = ({r_int}, {})", turns_text(turns));
+                let rect = format!("(x, y) = ({}, {})", x.display(), y.display());
+                assert_eq!(
+                    check_step(&polar, &rect),
+                    Step::Right,
+                    "case {case}: {polar} vs {rect}"
+                );
+                // An equivalent polar name (negative r, opposite angle).
+                let alt_turns = turns.plus(Rational::new(1, 2).unwrap()).unwrap();
+                let alt = format!("(r, theta) = ({}, {})", -r_int, turns_text(alt_turns));
+                assert_eq!(
+                    check_step(&rect, &alt),
+                    Step::Right,
+                    "case {case}: {rect} vs {alt}"
+                );
+            }
+            1 => {
+                // Diagonal polar circle to rectangular.
+                let a = next(7) as i128 - 3;
+                let b = next(7) as i128 - 3;
+                if a == 0 && b == 0 {
+                    continue;
+                }
+                let polar = format!("r = {}cos(theta) + {}sin(theta)", rat_text(Rational::from_int(a)), rat_text(Rational::from_int(b)));
+                let rect = format!("x^2 + y^2 = {}x + {}y", a, b);
+                assert_eq!(
+                    check_step(&polar, &rect),
+                    Step::Right,
+                    "case {case}: {polar} vs {rect}"
+                );
+                let wrong_rect = format!("x^2 + y^2 = {}x + {}y", a, b + 1);
+                let verdict = check_step(&polar, &wrong_rect);
+                assert!(
+                    !matches!(verdict, Step::Right),
+                    "case {case}: {polar} vs {wrong_rect} must not be right"
+                );
+                if let Step::Wrong { counterexample } = &verdict {
+                    assert!(counterexample.precalc_evidence().is_some(), "case {case}");
+                }
+            }
+            2 => {
+                // Parametric linear elimination.
+                let a = [1i128, 2, -1, 3][next(4) as usize];
+                let bb = next(7) as i128 - 3;
+                let (p2, p1, p0) = (
+                    next(5) as i128 - 2,
+                    next(5) as i128 - 2,
+                    next(5) as i128 - 2,
+                );
+                let prev = format!("x = {}t + {} and y = {}t^2 + {}t + {}", a, bb, p2, p1, p0);
+                // Q(x) = p2 ((x-b)/a)^2 + p1 (x-b)/a + p0, expanded.
+                let ar = Rational::from_int(a);
+                let br = Rational::from_int(bb);
+                let inv = Rational::ONE.over(ar).unwrap();
+                let q2 = Rational::from_int(p2).times(inv.times(inv).unwrap()).unwrap();
+                let q1 = Rational::from_int(p2)
+                    .times(inv.times(inv).unwrap())
+                    .and_then(|v| v.times(Rational::from_int(-2 * bb)))
+                    .and_then(|v| {
+                        v.plus(Rational::from_int(p1).times(inv).unwrap())
+                    })
+                    .unwrap();
+                let q0 = Rational::from_int(p2)
+                    .times(inv.times(inv).unwrap())
+                    .and_then(|v| v.times(br.times(br).unwrap_or(Rational::ZERO)))
+                    .and_then(|v| {
+                        v.plus(Rational::from_int(p1).times(inv).unwrap().times(br.negated().unwrap()).unwrap())
+                    })
+                    .and_then(|v| v.plus(Rational::from_int(p0)))
+                    .unwrap();
+                let _ = (q2, q1);
+                let claim = format!(
+                    "y = {}(((x - ({}))/({})))^2 + {}((x - ({}))/({})) + {}",
+                    rat_text(Rational::from_int(p2)),
+                    bb,
+                    a,
+                    rat_text(Rational::from_int(p1)),
+                    bb,
+                    a,
+                    p0
+                );
+                let _ = q0;
+                let verdict = check_step(&prev, &claim);
+                // The unexpanded claim is accepted by the poly reader.
+                assert_eq!(verdict, Step::Right, "case {case}: {prev} vs {claim}");
+                let wrong_claim = format!("y = {}(((x - ({}))/({})))^2 + {}((x - ({}))/({})) + {}", p2, bb, a, p1, bb, a, p0 + 1);
+                let wrong_verdict = check_step(&prev, &wrong_claim);
+                assert!(
+                    matches!(wrong_verdict, Step::Wrong { .. }),
+                    "case {case}: {prev} vs {wrong_claim} got {wrong_verdict:?}"
+                );
+            }
+            _ => {
+                // Origin circle and through-origin lines at quarters.
+                match next(3) {
+                    0 => {
+                        let k = next(6) as i128 + 1;
+                        let polar = format!("r = {k}");
+                        let rect = format!("x^2 + y^2 = {}", k * k);
+                        assert_eq!(
+                            check_step(&polar, &rect),
+                            Step::Right,
+                            "case {case}: {polar} vs {rect}"
+                        );
+                    }
+                    1 => {
+                        let (theta, rect) = [
+                            ("theta = pi/4", "y = x"),
+                            ("theta = 3pi/4", "y = -x"),
+                            ("theta = pi/2", "x = 0"),
+                            ("theta = 0", "y = 0"),
+                        ][next(4) as usize];
+                        assert_eq!(
+                            check_step(theta, rect),
+                            Step::Right,
+                            "case {case}: {theta} vs {rect}"
+                        );
+                    }
+                    _ => {
+                        let k = next(5) as i128 + 1;
+                        let polar = format!("r = {}cos(theta)", k);
+                        let rect = format!("x^2 + y^2 = {}x", k);
+                        assert_eq!(
+                            check_step(&polar, &rect),
+                            Step::Right,
+                            "case {case}: {polar} vs {rect}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+fn triangle_scope(lines: &[&str]) -> TriangleScope {
+    TriangleScope::new(lines)
+}
+
+fn triangle_verdict(lines: &[&str], claim: &str) -> Result<MethodCheck, StepError> {
+    triangle_scope(lines).check(claim)
+}
+
+#[test]
+fn triangle_ratios_and_laws_are_exact() {
+    // SAS with a special included angle: c^2 = 49 exactly.
+    let lines = ["given a = 5, b = 8, C = 60 deg"];
+    assert!(matches!(triangle_verdict(&lines, "c^2 = 49"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&lines, "c = 7"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&lines, "c = sqrt(49)"), Ok(MethodCheck::Right)));
+    // A planted wrong step is red with the exact actual value.
+    match triangle_verdict(&lines, "c = 8") {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::TriangleValue { ref actual, ref claimed, .. }) if actual == "7" && claimed == "8"), "{evidence:?}");
+        }
+        _other => panic!("expected Wrong (non-right verdict)"),
+    }
+    assert!(matches!(
+        triangle_verdict(&lines, "c^2 = 50"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // Area 1/2 * 5 * 8 * sin(60deg) = 10 sqrt(3).
+    assert!(matches!(triangle_verdict(&lines, "area = 10sqrt(3)"), Ok(MethodCheck::Right)));
+    assert!(matches!(
+        triangle_verdict(&lines, "area = 20"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // A decimal with `=` is not the irrational exact value.
+    assert!(matches!(
+        triangle_verdict(&lines, "area = 17.32"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // The given angle itself, in degrees or pi form.
+    assert!(matches!(triangle_verdict(&lines, "C = 60 deg"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&lines, "C = pi/3"), Ok(MethodCheck::Right)));
+    assert!(matches!(
+        triangle_verdict(&lines, "C = 90 deg"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // Right-triangle ratios from the 3-4-5 triangle fed through SSS.
+    let right = ["given a = 3, b = 4, c = 5"];
+    assert!(matches!(triangle_verdict(&right, "sin(A) = 3/5"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&right, "cos(A) = 4/5"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&right, "tan(A) = 3/4"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&right, "area = 6"), Ok(MethodCheck::Right)));
+    assert!(matches!(
+        triangle_verdict(&right, "sin(A) = 4/5"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // ASA: angles and a side scale the rest by the sine law.
+    let asa = ["given A = 30 deg, B = 60 deg, c = 2"];
+    assert!(matches!(triangle_verdict(&asa, "C = 90 deg"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&asa, "a = 1"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&asa, "b = sqrt(3)"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&asa, "area = sqrt(3)/2"), Ok(MethodCheck::Right)));
+    // SSS with a special angle hides in Heron too.
+    let sss = ["given a = 5, b = 8, c = 7"];
+    assert!(matches!(triangle_verdict(&sss, "area = 10sqrt(3)"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&sss, "C = 60 deg"), Ok(MethodCheck::Right)));
+}
+
+#[test]
+fn triangle_ambiguous_ssa_needs_both_answers() {
+    // a = 3 opposite A = 30deg, b = 4: sin(B) = 2/3 is not special, so
+    // the case stays grey rather than guessing a branch.
+    let grey = ["given a = 2, b = 3, A = 30 deg"];
+    // sin(B) = 3/4: also not special.
+    assert!(triangle_verdict(&grey, "b = 3").is_err());
+    // A classic two-triangle case with special branches through the
+    // supplement: A = 30deg, a = 5, b = 5*sqrt(3) gives sin(B) = sqrt(3)/2,
+    // B = 60deg or 120deg; both are valid triangles (C = 90deg or 30deg).
+    let both = ["given a = 5, b = 5sqrt(3), A = 30 deg"];
+    // One valid answer out of two is grey, never green, never red.
+    assert!(matches!(triangle_verdict(&both, "C = 90 deg"), Err(StepError::UnsupportedTriangle)));
+    assert!(matches!(triangle_verdict(&both, "C = 30 deg"), Err(StepError::UnsupportedTriangle)));
+    // An answer neither triangle has is red with both actuals.
+    match triangle_verdict(&both, "C = 45 deg") {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::TriangleValue { ref actual, .. }) if actual == "30° or 90°" || actual == "90° or 30°"), "{evidence:?}");
+        }
+        _other => panic!("expected Wrong (non-right verdict)"),
+    }
+    // An impossible SSA (sin(B) > 1) contradicts itself: grey, not red.
+    let none = ["given a = 1, b = 5, A = 90 deg"];
+    assert!(triangle_verdict(&none, "c = 2").is_err());
+}
+
+#[test]
+fn triangle_malformed_huge_and_conflicting_stay_grey() {
+    // Malformed givens are grey where written and poison claims.
+    let bad = ["given a = , b = 2, C = 60 deg"];
+    assert_eq!(triangle_scope(&bad).given_error(0), Some(StepError::UnsupportedTriangle));
+    assert!(triangle_verdict(&bad, "c = 3").is_err());
+    // Conflicting restatements are grey; agreeing ones are fine.
+    let conflict = ["given a = 5", "given a = 6, b = 8, C = 60 deg"];
+    assert!(triangle_verdict(&conflict, "c = 7").is_err());
+    let agree = ["given a = 5", "given a = 5, b = 8, C = 60 deg"];
+    assert!(matches!(triangle_verdict(&agree, "c = 7"), Ok(MethodCheck::Right)));
+    // A non-special given angle decides nothing through sin/cos.
+    let plain = ["given a = 5, b = 8, C = 50 deg"];
+    assert!(triangle_verdict(&plain, "c = 7").is_err());
+    assert!(matches!(triangle_verdict(&plain, "C = 50 deg"), Ok(MethodCheck::Right)));
+    // Huge numbers and deep nesting stay bounded and grey.
+    let huge = ["given a = 999999999999999999999999999999, b = 8, C = 60 deg"];
+    assert!(triangle_verdict(&huge, "c = 7").is_err());
+    let deep = format!("given a = {}, b = 8, C = 60 deg", "(".repeat(400) + "5" + &")".repeat(400));
+    let deep_lines = [deep.as_str()];
+    assert!(triangle_verdict(&deep_lines, "c = 7").is_err());
+    // A claim with no givens in the box is not this lane's.
+    assert!(!triangle_scope(&["x = 3"]).claims_line("c = 7"));
+    // Function givens keep their own lane.
+    assert!(!triangle_scope(&["given f(x) = x^2"]).is_given_line(0));
+    // Negative or zero stated sides are malformed.
+    let neg = ["given a = -3, b = 4, C = 60 deg"];
+    assert!(triangle_verdict(&neg, "c = 3").is_err());
+}
+
+#[test]
+fn triangle_randomised_cross_check() {
+    // Seeded generator: SAS triangles with a special included angle.
+    // Truth is computed independently with integer/rational arithmetic
+    // (c^2 = a^2 + b^2 - ab for 60deg, a^2 + b^2 + ab for 120deg).
+    let mut state: u64 = 0x5eed_1234_5678_9abc;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) % 900 + 1
+    };
+    for case in 0..2000u32 {
+        let a = next() as i64;
+        let b = next() as i64;
+        let (degrees, sign) = if case % 2 == 0 { (60i64, -1i64) } else { (120, 1) };
+        let c_sq = a * a + b * b + sign * a * b;
+        let given = format!("given a = {a}, b = {b}, C = {degrees} deg");
+        let lines = [given.as_str()];
+        // The exact c^2 claim is always green.
+        let claim = format!("c^2 = {c_sq}");
+        assert!(
+            matches!(triangle_verdict(&lines, &claim), Ok(MethodCheck::Right)),
+            "case {case}: {given} then {claim}"
+        );
+        // A perturbed claim is always red (never green, never grey).
+        let claim = format!("c^2 = {}", c_sq + 1);
+        assert!(
+            matches!(triangle_verdict(&lines, &claim), Ok(MethodCheck::Wrong { .. })),
+            "case {case}: {given} then {claim}"
+        );
+        // The included angle claim is green in degrees and pi form.
+        let claim = format!("C = {degrees}°");
+        assert!(
+            matches!(triangle_verdict(&lines, &claim), Ok(MethodCheck::Right)),
+            "case {case}"
+        );
+    }
+}
+
+
+fn sign_scope(lines: &[&str]) -> SignChartScope {
+    SignChartScope::new(lines)
+}
+
+#[test]
+fn sign_charts_are_exact() {
+    let chart = "signs: (-inf, -2) +, (-2, 3) -, (3, inf) +";
+    let box_lines = ["x^2 - x - 6 > 0", chart];
+    assert!(matches!(sign_scope(&box_lines).check(chart), Ok(MethodCheck::Right)));
+    // A flipped sign is red at an exact sample inside the interval.
+    let flipped = "signs: (-inf, -2) +, (-2, 3) +, (3, inf) +";
+    let flipped_lines = ["x^2 - x - 6 > 0", flipped];
+    match sign_scope(&flipped_lines).check(flipped) {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(
+                matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::SignSample { at, .. }) if at == Rational::new(1, 2).unwrap() || at == Rational::from_int(0) || at == Rational::ONE),
+                "{evidence:?}"
+            );
+        }
+        _ => panic!("expected a wrong sign verdict"),
+    }
+    // A missing interval is grey, never red.
+    let missing = "signs: (-inf, -2) +, (3, inf) +";
+    let missing_lines = ["x^2 - x - 6 > 0", missing];
+    assert!(sign_scope(&missing_lines).check(missing).is_err());
+    // An endpoint bracketed under a strict inequality is red.
+    let closed = "signs: (-inf, -2] +, (-2, 3) -, (3, inf) +";
+    let closed_lines = ["x^2 - x - 6 > 0", closed];
+    match sign_scope(&closed_lines).check(closed) {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::SignEndpoint { at, .. }) if at == Rational::from_int(-2)), "{evidence:?}");
+        }
+        _ => panic!("expected a wrong endpoint verdict"),
+    }
+    // Under >= the root must be included, and then the chart is right.
+    let ge_chart = "signs: (-inf, -2] +, (-2, 3) -, [3, inf) +";
+    let ge_lines = ["x^2 - x - 6 >= 0", ge_chart];
+    assert!(matches!(sign_scope(&ge_lines).check(ge_chart), Ok(MethodCheck::Right)));
+    // Open ends name the signs between the roots and claim nothing at them.
+    let ge_open = "signs: (-inf, -2) +, (-2, 3) -, (3, inf) +";
+    let ge_open_lines = ["x^2 - x - 6 >= 0", ge_open];
+    assert!(matches!(
+        sign_scope(&ge_open_lines).check(ge_open),
+        Ok(MethodCheck::Right)
+    ));
+    // A pole can never be included.
+    let pole_chart = "signs: (-inf, 1) +, (1, 2] -, (2, inf) +";
+    let pole_lines = ["(x - 1)/(x - 2) > 0", pole_chart];
+    match sign_scope(&pole_lines).check(pole_chart) {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::SignEndpoint { at, .. }) if at == Rational::from_int(2)), "{evidence:?}");
+        }
+        _ => panic!("expected a pole inclusion verdict"),
+    }
+    // The solution line after a chart matches the exact solution set.
+    let with_solution = ["x^2 - x - 6 > 0", chart, "x < -2 or x > 3"];
+    assert!(matches!(
+        sign_scope(&with_solution).check("x < -2 or x > 3"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(
+        sign_scope(&with_solution).check("x < -2 or x > 2"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // Infinity glyphs read the same way.
+    let glyph = "signs: (-\u{221e}, -2) +, (-2, 3) -, (3, \u{221e}) +";
+    let glyph_lines = ["x^2 - x - 6 > 0", glyph];
+    assert!(matches!(sign_scope(&glyph_lines).check(glyph), Ok(MethodCheck::Right)));
+}
+
+#[test]
+fn rational_function_claims_are_exact() {
+    // (x^2 - 1)/(x - 1): hole at (1, 2), no pole, domain excludes 1.
+    let hole_box = ["given f(x) = (x^2 - 1)/(x - 1)"];
+    assert!(matches!(sign_scope(&hole_box).check("domain: x != 1"), Ok(MethodCheck::Right)));
+    assert!(matches!(sign_scope(&hole_box).check("domain: x != 2"), Ok(MethodCheck::Wrong { .. })));
+    assert!(matches!(sign_scope(&hole_box).check("hole: (1, 2)"), Ok(MethodCheck::Right)));
+    assert!(matches!(sign_scope(&hole_box).check("hole: (1, 3)"), Ok(MethodCheck::Wrong { .. })));
+    assert!(matches!(
+        sign_scope(&hole_box).check("vertical asymptote: x = 1"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // Reduced to x + 1, so there is no horizontal asymptote.
+    assert!(matches!(
+        sign_scope(&hole_box).check("horizontal asymptote: y = 1"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    let equal_deg = ["given f(x) = (x^2 + 1)/(x^2 - 1)"];
+    assert!(matches!(
+        sign_scope(&equal_deg).check("horizontal asymptote: y = 1"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(
+        sign_scope(&hole_box).check("horizontal asymptote: y = 2"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // 1/(x - 2): pole at 2, horizontal asymptote y = 0.
+    let pole_box = ["given f(x) = 1/(x - 2)"];
+    assert!(matches!(
+        sign_scope(&pole_box).check("vertical asymptote: x = 2"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(
+        sign_scope(&pole_box).check("vertical asymptotes: x = 2"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(
+        sign_scope(&pole_box).check("horizontal asymptote: y = 0"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(sign_scope(&pole_box).check("hole: (2, 0)"), Ok(MethodCheck::Wrong { .. })));
+    assert!(matches!(sign_scope(&pole_box).check("domain: x != 2"), Ok(MethodCheck::Right)));
+    // (2x + 3)/(x - 1): horizontal asymptote y = 2.
+    let ratio_box = ["given f(x) = (2x + 3)/(x - 1)"];
+    assert!(matches!(
+        sign_scope(&ratio_box).check("horizontal asymptote: y = 2"),
+        Ok(MethodCheck::Right)
+    ));
+    // Two distinct given functions make claims grey.
+    let two = ["given f(x) = 1/(x - 2)", "given g(x) = 1/(x - 3)"];
+    assert!(sign_scope(&two).check("domain: x != 2").is_err());
+}
+
+#[test]
+fn sign_chart_malformed_huge_and_deep_stay_grey() {
+    // Irrational boundaries cannot be charted exactly here.
+    let huge = ["x^2 - 999999999999999999999 > 0", "signs: (-inf, 0) +, (0, inf) -"];
+    assert!(sign_scope(&huge).check("signs: (-inf, 0) +, (0, inf) -").is_err());
+    // Deep nesting refuses to parse, so no inequality is stated.
+    let deep = format!("{} > 0", "(".repeat(300) + "x" + &")".repeat(300));
+    let deep_lines = [deep.as_str(), "signs: (-inf, 0) -, (0, inf) +"];
+    assert!(sign_scope(&deep_lines).check("signs: (-inf, 0) -, (0, inf) +").is_err());
+    // Malformed charts and claims are grey or not this lane's at all.
+    let plain = ["x^2 - x - 6 > 0"];
+    assert!(sign_scope(&plain).check("signs: nonsense").is_err());
+    assert!(!sign_scope(&plain).claims_line("domain: x != "));
+    assert!(!sign_scope(&plain).claims_line("x > 3"));
+    // A chart with no stated inequality stays grey.
+    assert!(sign_scope(&["signs: (-inf, 0) +, (0, inf) -"]).check("signs: (-inf, 0) +, (0, inf) -").is_err());
+    // A second, different inequality makes the chart ambiguous.
+    let ambiguous = ["x^2 - x - 6 > 0", "x - 1 > 0", "signs: (-inf, 1) -, (1, inf) +"];
+    assert!(sign_scope(&ambiguous).check("signs: (-inf, 1) -, (1, inf) +").is_err());
+}
+
+#[test]
+fn sign_chart_randomised_cross_check() {
+    // Seeded generator: (x - r1)(x - r2) with relation > 0, >= 0, < 0
+    // or <= 0. The true chart signs are known by construction:
+    // outside the roots the product is positive, inside negative.
+    let mut state: u64 = 0xabcd_4321_8765_2109;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as i64
+    };
+    for case in 0..2000u32 {
+        let r1_raw = next().rem_euclid(19) - 9;
+        let r2_raw = next().rem_euclid(19) - 9;
+        let (r1, r2) = if r1_raw < r2_raw { (r1_raw, r2_raw) } else { (r2_raw, r1_raw) };
+        if r1 == r2 {
+            continue;
+        }
+        let rel = ["<", "<=", ">", ">="][(case % 4) as usize];
+        let factor = |r: i64| {
+            if r < 0 {
+                format!("(x + {})", -r)
+            } else {
+                format!("(x - {r})")
+            }
+        };
+        let expression = format!("{}{}", factor(r1), factor(r2));
+        let inequality = format!("{expression} {rel} 0");
+        // The chart describes the expression: positive outside the
+        // roots, negative between them, whatever the relation is.
+        let (s1, s2, s3) = ("+", "-", "+");
+        let left_close = if rel == "<" || rel == ">" { ")" } else { "]" };
+        let right_open = if rel == "<" || rel == ">" { "(" } else { "[" };
+        let chart = format!(
+            "signs: (-inf, {r1}{left_close} {s1}, {right_open}{r1}, {r2}{left_close} {s2}, {right_open}{r2}, inf) {s3}"
+        );
+        let lines = [inequality.as_str(), chart.as_str()];
+        assert!(
+            matches!(sign_scope(&lines).check(&chart), Ok(MethodCheck::Right)),
+            "case {case}: {inequality} then {chart}"
+        );
+        // Flipping the middle sign is always red.
+        let flipped = format!(
+            "signs: (-inf, {r1}{left_close} {s1}, {right_open}{r1}, {r2}{left_close} {}, {right_open}{r2}, inf) {s3}",
+            if s2 == "+" { "-" } else { "+" }
+        );
+        assert!(
+            matches!(sign_scope(&lines).check(&flipped), Ok(MethodCheck::Wrong { .. })),
+            "case {case}: {inequality} then {flipped}"
+        );
+        // Dropping the middle interval is always grey.
+        let missing = format!(
+            "signs: (-inf, {r1}{left_close} {s1}, {right_open}{r2}, inf) {s3}"
+        );
+        assert!(
+            sign_scope(&lines).check(&missing).is_err(),
+            "case {case}: {inequality} then {missing}"
+        );
+    }
+}
+

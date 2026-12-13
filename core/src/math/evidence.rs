@@ -344,6 +344,9 @@ pub enum IntegralEvidence {
         written_lo: Rational,
         written_hi: Rational,
     },
+    /// A precalculus claim (conic, polar, parametric, triangle or
+    /// sign-chart lane) is false with exact evidence.
+    Precalc(PrecalcEvidence),
 }
 
 /// What an improper-integral line claims. A value claim names one finite
@@ -819,6 +822,67 @@ pub enum DiscreteCheck {
     Wrong { evidence: DiscreteEvidence },
 }
 
+/// Exact evidence that a precalculus claim is false. Every payload is an
+/// exact point or an exact rendered value; nothing here is a decimal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrecalcEvidence {
+    /// This exact point lies on exactly one of the two conics; each string
+    /// is that conic polynomial's exact value at the point.
+    ConicPoint {
+        at: String,
+        premise: String,
+        claimed: String,
+    },
+    /// A conic property (centre, focus, axis length and the like) has this
+    /// exact actual value, not the written one.
+    ConicValue {
+        kind: String,
+        actual: String,
+        claimed: String,
+    },
+    /// This exact rectangular point lies on exactly one of the two polar
+    /// curves; each string says which side it belongs to.
+    PolarPoint {
+        at: String,
+        premise: String,
+        claimed: String,
+    },
+    /// A polar point conversion names this exact actual value.
+    PolarValue { actual: String, claimed: String },
+    /// This exact point comes from the parametric curve but does not satisfy
+    /// the claimed rectangular equation (or the reverse).
+    ParametricPoint {
+        at: String,
+        premise: String,
+        claimed: String,
+    },
+    /// A triangle quantity has this exact actual value, not the written one.
+    TriangleValue {
+        name: String,
+        actual: String,
+        claimed: String,
+    },
+    /// At this exact sample point the expression is negative, not the
+    /// written sign (or the reverse).
+    SignSample {
+        at: Rational,
+        actual: String,
+        claimed: String,
+    },
+    /// This exact endpoint is included or excluded the other way round.
+    SignEndpoint {
+        at: Rational,
+        actual: String,
+        claimed: String,
+    },
+    /// A domain, asymptote or hole claim differs from the exact one.
+    RationalClaim {
+        kind: String,
+        actual: String,
+        claimed: String,
+    },
+}
+
 /// Exact values that satisfy one line but not the other. A one-variable line
 /// names `x`; a linear system names every variable in sorted order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -859,6 +923,7 @@ pub struct Counterexample {
     /// Exact evidence for one wrong scaffold cell of a long division.
     pub(super) long_division: Option<Box<LongDivisionEvidence>>,
 }
+
 
 impl Counterexample {
     pub fn division(evidence: DivisionEvidence) -> Self {
@@ -1338,6 +1403,14 @@ impl Counterexample {
     pub fn discrete_evidence(&self) -> Option<&DiscreteEvidence> {
         self.discrete.as_deref()
     }
+
+    /// Exact evidence for a false precalculus claim.
+    pub fn precalc_evidence(&self) -> Option<&PrecalcEvidence> {
+        match self.integral.as_deref() {
+            Some(IntegralEvidence::Precalc(evidence)) => Some(evidence),
+            _ => None,
+        }
+    }
 }
 
 /// The result of checking one written line against the previous line.
@@ -1545,4 +1618,15 @@ pub enum StepError {
     DiscreteRange,
     /// Two finite-set definitions for one name in this box disagree.
     ConflictingDiscreteSet,
+    /// A conic claim is malformed or outside the exact bounded forms.
+    UnsupportedConic,
+    /// A polar or parametric claim is malformed or outside the exact
+    /// bounded forms.
+    UnsupportedPolar,
+    /// A triangle claim is malformed, outside the exact bounded forms, or
+    /// its givens do not determine the asked quantity exactly.
+    UnsupportedTriangle,
+    /// A sign-chart or rational-function claim is malformed or outside the
+    /// exact bounded forms.
+    UnsupportedSignChart,
 }
