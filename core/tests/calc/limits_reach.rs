@@ -153,6 +153,97 @@ fn one_root_written_two_ways_is_one_number() {
 }
 
 #[test]
+fn a_difference_quotient_at_a_point_is_the_derivative() {
+    for line in [
+        "lim_{x->1} (e^x-e)/(x-1) = e",
+        "lim_{x->1} (e^x-e)/(x-1) = e^1",
+        "lim_{x->2} (ln(x)-ln(2))/(x-2) = 1/2",
+        "lim_{x->0} (atan(3x-2)+atan(2))/x = 3/5",
+        "lim_{x->1} (sqrt(x)-1)/(x-1) = 1/2",
+        "lim_{x->3} (1/x-1/3)/(x-3) = -1/9",
+    ] {
+        assert!(is_green(line), "true quotient limit must be green: {line}: {:?}", state(line));
+    }
+    for line in [
+        "lim_{x->1} (e^x-e)/(x-1) = 1",
+        "lim_{x->1} (e^x-e)/(x-1) = 2e",
+        "lim_{x->2} (ln(x)-ln(2))/(x-2) = 2",
+        "lim_{x->0} (atan(3x-2)+atan(2))/x = 1",
+        // The constant side has the wrong sign: the numerator does
+        // not vanish at the point, so no finite limit stands.
+        "lim_{x->0} (atan(3x-2)-atan(2))/x = 3/5",
+        "lim_{x->1} (sqrt(x)-1)/(x-1) = 2",
+        "lim_{x->3} (1/x-1/3)/(x-3) = 1/9",
+    ] {
+        assert!(is_wrong(line), "false quotient twin must be red: {line}: {:?}", state(line));
+    }
+}
+
+#[test]
+fn a_letter_point_limit_keeps_its_letter() {
+    for line in [
+        "lim_{x->a} (x^2-a^2)/(x-a) = 2a",
+        "lim_{x->a} (x^3-a^3)/(x-a) = 3a^2",
+    ] {
+        assert!(is_green(line), "true letter-point limit must be green: {line}: {:?}", state(line));
+    }
+    for line in [
+        "lim_{x->a} (x^2-a^2)/(x-a) = a",
+        "lim_{x->a} (x^2-a^2)/(x-a) = 2x",
+        "lim_{x->a} (x^3-a^3)/(x-a) = 3a",
+    ] {
+        assert!(
+            is_wrong(line) || !is_green(line),
+            "false letter-point twin must never be green: {line}: {:?}",
+            state(line)
+        );
+    }
+}
+
+#[test]
+fn oscillation_times_growth_at_infinity_has_no_limit() {
+    for line in [
+        "lim_{x->inf} x sin(x) = DNE",
+        "lim_{x->inf} x cos(x) = DNE",
+        "lim_{x->inf} (x+1) sin(2x) = DNE",
+    ] {
+        assert!(is_green(line), "true DNE claim must be green: {line}: {:?}", state(line));
+    }
+    for line in [
+        "lim_{x->inf} x sin(x) = 0",
+        "lim_{x->inf} x sin(x) = inf",
+        "lim_{x->inf} x cos(x) = 1",
+        "lim_{x->inf} (x+1) sin(2x) = 2",
+    ] {
+        assert!(is_wrong(line), "false oscillation twin must be red: {line}: {:?}", state(line));
+    }
+}
+
+#[test]
+fn difference_quotient_pages_are_worked_line_by_line() {
+    let page = [
+        "lim_{h->0} (3x^2h + 3xh^2 + h^3)/h",
+        "= lim_{h->0} (3x^2+3xh+h^2)",
+        "= 3x^2",
+    ];
+    let states = check(&page).lines;
+    assert!(matches!(states[0], LineState::Premise), "{:?}", states[0]);
+    assert!(matches!(states[1], LineState::Proven), "{:?}", states[1]);
+    assert!(matches!(states[2], LineState::Proven), "{:?}", states[2]);
+
+    // One dropped term in the middle step: only that line is red,
+    // and the closing value still earns its mark.
+    let page = [
+        "lim_{h->0} (3x^2h + 3xh^2 + h^3)/h",
+        "= lim_{h->0} (3x^2+3xh)",
+        "= 3x^2",
+    ];
+    let states = check(&page).lines;
+    assert!(matches!(states[1], LineState::Wrong { .. }), "{:?}", states[1]);
+    assert!(matches!(states[2], LineState::Recovered), "{:?}", states[2]);
+}
+
+#[test]
 fn a_rounded_limit_is_not_called_wrong() {
     for line in ["lim_{x->inf} (1+1/x)^x = 2.718", "lim_{x->2} sqrt(x)/2 = 0.707", "lim_{x->1/3} x = 0.333"] {
         assert!(!is_green(line) && !is_wrong(line), "{line}: {:?}", state(line));

@@ -2142,11 +2142,13 @@ mod tests {
             check_step("sum_{k=1}^{5}k=15", "sum_{k=1}^{5}k=15"),
             Step::Right
         ));
-        // A limit approaching through another variable stays grey.
+        // A limit approaching through another variable with a free
+        // letter is decided: the body is constant in `y`, so its
+        // limit is `3x+1` itself and claiming `7` is wrong.
         assert_eq!(canon("\\lim_{y\\to2}(3x+1)=7"), "lim_{y->2}(3x+1)=7");
         assert!(matches!(
             check_step("lim_{y->2}(3x+1)=7", "lim_{y->2}(3x+1)=7"),
-            Step::Unsupported(_)
+            Step::Wrong { .. }
         ));
     }
     #[test]

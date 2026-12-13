@@ -3056,9 +3056,11 @@ fn unproven_lhopital_limits_stay_grey() {
         limit_claim("lim_{x->0} (e^x-1-x-x^2/2-x^3/6)/x^4 = 0"),
         Err(grey)
     );
-    // The derivative quotient limit is `e` at `x = 1`, irrational, so no
-    // rational claim can be decided.
-    assert_eq!(limit_claim("lim_{x->1} (e^x-e)/(x-1) = 1"), Err(grey));
+    // The derivative quotient at `x = 1` is `e`, so the rational
+    // claim `1` is decidedly wrong.
+    let claim = actual("lim_{x->1} (e^x-e)/(x-1) = 1");
+    assert!(!claim.holds());
+    assert_eq!(claim.claimed, LimitValue::Finite(Rational::ONE));
     // A non-quotient body is decided by exact substitution when it is
     // continuous at the point.
     let claim = actual("lim_{x->0} e^x-1 = 0");
@@ -3574,7 +3576,12 @@ fn mixed_trig_at_the_depth_cap_runs_on_a_1_mib_stack() {
     });
     let line = format!("int_0^1 {asin_sum} dx = 0");
     on_small_stack(move || {
-        assert!(integral_claim(&line).is_err(), "{line}");
+        // The closed-interval lane now decides this one: the exact
+        // value is 127*(pi/2 - 1), so claiming 0 is wrong, not grey.
+        assert!(
+            matches!(integral_claim(&line), Ok(IntegralCheck::Wrong { .. })),
+            "{line}"
+        );
     });
     let line = format!("int_0^1 {mixed_products} dx = 0");
     on_small_stack(move || {

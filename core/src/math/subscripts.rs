@@ -464,9 +464,7 @@ fn riemann_shape(builder: &Builder, rhs: &str) -> Option<RiemannShape> {
             return None;
         }
         let name = chars[0];
-        if builder.func(name).is_none() {
-            return None;
-        }
+        builder.func(name)?;
         match fname {
             None => fname = Some(name),
             Some(other) if other != name => return None,

@@ -304,6 +304,10 @@ fn check_inner_with_deps(
     // belonging to the run. Substitution definitions scope the run.
     let chain_ctx = ChainContext::new(lines);
     let mut chain_question: Option<usize> = None;
+    // The last line of an open limit page, and the index of its first
+    // wrong step when there is one.
+    let mut limit_page_prev: Option<usize> = None;
+    let mut limit_root: Option<usize> = None;
     let mut chain_value: Option<ChainValue> = None;
     let mut chain_last: Option<ChainValue> = None;
     let mut chain_root: Option<usize> = None;
@@ -431,6 +435,51 @@ fn check_inner_with_deps(
                 i
             };
             continue;
+        }
+        // A limit page's continuation (`= ...` after a limit line):
+        // judged against the last limit line, so an explained step and
+        // the final value each earn their own mark. Pages inside a
+        // function scope keep their own lane below.
+        if let Some(rest) = line.trim_start().strip_prefix('=') {
+            // This lane runs before the function-page lane: when it can
+            // decide a step it agrees with that lane, and when it
+            // cannot it returns nothing and the page lane decides.
+            let prev_ok = limit_page_prev.is_some_and(|prev_at| {
+                (prev_at + 1..i).all(|idx| chain_ctx.is_context_line(lines[idx]))
+            });
+            if prev_ok {
+                if let Some(step) =
+                    crate::math::limit_page_step(lines[limit_page_prev.unwrap()], rest)
+                {
+                    bounded = None;
+                    bounded_root = None;
+                    if step.holds {
+                        states.push(if limit_root.is_some() {
+                            LineState::Recovered
+                        } else {
+                            LineState::Proven
+                        });
+                    } else {
+                        let counterexample = step
+                            .counterexample
+                            .unwrap_or_else(|| {
+                                Counterexample::identity(crate::math::Rational::ZERO)
+                            });
+                        if let Some(carried) = limit_root {
+                            states.push(LineState::Carried {
+                                root: carried,
+                                counterexample,
+                            });
+                        } else {
+                            states.push(LineState::Wrong { counterexample });
+                            limit_root = Some(i);
+                        }
+                    }
+                    limit_page_prev = Some(i);
+                    chain_tail = i;
+                    continue;
+                }
+            }
         }
         // A chain continuation (`= ...`) is judged against the chain's
         // question value, so one wrong line does not turn later correct
@@ -572,6 +621,9 @@ fn check_inner_with_deps(
             bounded_root = None;
             let value = value_of(line).unwrap_or(ChainValue::Expr(line.trim().to_string()));
             states.push(LineState::Premise);
+            if is_limit(line) {
+                limit_page_prev = Some(i);
+            }
             chain_question = Some(i);
             chain_last = Some(value.clone());
             chain_value = Some(value);
@@ -741,8 +793,12 @@ fn check_inner_with_deps(
             });
             if matches!(state, LineState::Wrong { .. }) {
                 deps[i] = Some(Vec::new());
+                if limit_root.is_none() {
+                    limit_root = Some(i);
+                }
             }
             states.push(state);
+            limit_page_prev = Some(i);
             continue;
         }
         // A derivative claim is also an exercise in itself. It is checked on

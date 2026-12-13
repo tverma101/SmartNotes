@@ -1672,7 +1672,7 @@ fn candidate_end_limit(expr: &Expr, bound: &ExactConst) -> Option<ExactConst> {
         Expr::Number(value) => Some(ExactConst::rational(*value)),
         Expr::E => Some(ExactConst::euler()),
         Expr::Pi => Some(ExactConst::pi()),
-        Expr::X => Some(bound.clone()),
+        Expr::X => Some(*bound),
         Expr::Neg(inner) => candidate_end_limit(inner, bound)?.neg(),
         Expr::Add(a, b) => candidate_end_limit(a, bound)?.add(&candidate_end_limit(b, bound)?),
         Expr::Sub(a, b) => candidate_end_limit(a, bound)?.sub(&candidate_end_limit(b, bound)?),
