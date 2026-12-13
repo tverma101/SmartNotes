@@ -277,6 +277,9 @@ fn check_inner_with_deps(
     // the algebra beside it and the next exercise are never mixed in. Steps
     // are judged fresh against that scope, never through the pair cache.
     let implicit_scope = crate::math::ImplicitScope::new(lines);
+    // Subscripted iterates and sums, judged against the exact values the
+    // page itself establishes.
+    let subscript_scope = crate::math::SubscriptScope::new(lines);
     let mut implicit = ImplicitRun::default();
     // Premise lines of a consecutive-line system (CHK-51): linear equations
     // joined so far, judged as one context by the lines that follow them.
@@ -388,6 +391,45 @@ fn check_inner_with_deps(
             } else {
                 states.push(LineState::Premise);
             }
+            continue;
+        }
+        // Subscripted iterates and sums: judged fresh against the values
+        // the page establishes, recovering after a wrong line.
+        if subscript_scope.claims_at(i) {
+            bounded = None;
+            bounded_root = None;
+            match subscript_scope.check_at(i) {
+                Ok(crate::math::SubscriptVerdict::Context) => {
+                    states.push(LineState::Premise);
+                    premise_taken = true;
+                }
+                Ok(crate::math::SubscriptVerdict::Right { .. }) => {
+                    states.push(if root.is_some() {
+                        LineState::Recovered
+                    } else {
+                        LineState::Proven
+                    });
+                }
+                Ok(crate::math::SubscriptVerdict::Wrong {
+                    counterexample, ..
+                }) => {
+                    if let Some(carried) = root {
+                        states.push(LineState::Carried {
+                            root: carried,
+                            counterexample,
+                        });
+                    } else {
+                        states.push(LineState::Wrong { counterexample });
+                        root = Some(i);
+                    }
+                }
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            chain_tail = if chain_ctx.is_context_line(line) {
+                chain_tail
+            } else {
+                i
+            };
             continue;
         }
         // A chain continuation (`= ...`) is judged against the chain's

@@ -355,3 +355,92 @@ fn lhopital_written_steps_and_linearisation() {
     let twin = states(&["f(x) = x^2+1", "L(x) = f(2)+2(x-2)"]);
     assert!(is_wrong(&twin[1]), "wrong slope in the linearisation must be red");
 }
+
+fn wrong_count(got: &[LineState]) -> usize {
+    got.iter()
+        .filter(|state| matches!(state, LineState::Wrong { .. } | LineState::Carried { .. }))
+        .count()
+}
+
+fn is_recovered_or_proven(state: &LineState) -> bool {
+    matches!(state, LineState::Recovered | LineState::Proven)
+}
+
+#[test]
+fn newtons_method_page_with_exact_iterates() {
+    let page = [
+        "f(x) = x^2-2",
+        "x_0 = 1",
+        "x_1 = x_0 - f(x_0)/f'(x_0)",
+        "x_1 = 3/2",
+        "x_2 = 17/12",
+    ];
+    let got = states(&page);
+    assert!(matches!(got[0], LineState::Premise), "{got:?}");
+    assert!(matches!(got[1], LineState::Premise), "{got:?}");
+    assert!(matches!(got[2], LineState::Proven), "{got:?}");
+    assert!(matches!(got[3], LineState::Proven), "{got:?}");
+    assert!(matches!(got[4], LineState::Proven), "{got:?}");
+
+    // One mistake: the flipped sign in the update, judged on its own
+    // page so the iterates after it are not carried by it here.
+    let flipped = [
+        "f(x) = x^2-2",
+        "x_0 = 1",
+        "x_1 = x_0 + f(x_0)/f'(x_0)",
+        "x_1 = 3/2",
+        "x_2 = 17/12",
+    ];
+    let got = states(&flipped);
+    assert!(matches!(got[2], LineState::Wrong { .. }), "{got:?}");
+    assert!(is_recovered_or_proven(&got[3]), "{got:?}");
+    assert!(is_recovered_or_proven(&got[4]), "{got:?}");
+
+    let wrong_iterate = [
+        "f(x) = x^2-2",
+        "x_0 = 1",
+        "x_1 = 2",
+        "x_2 = 17/12",
+    ];
+    let got = states(&wrong_iterate);
+    assert!(matches!(got[2], LineState::Wrong { .. }), "{got:?}");
+    assert!(is_recovered_or_proven(&got[3]), "{got:?}");
+    assert_eq!(wrong_count(&got), 1, "{got:?}");
+}
+
+#[test]
+fn riemann_sum_pages_with_exact_values() {
+    let page = [
+        "f(x) = x^2",
+        "L_4 = (1/4)(f(0)+f(1/4)+f(1/2)+f(3/4))",
+        "L_4 = 7/32",
+    ];
+    let got = states(&page);
+    assert!(matches!(got[1], LineState::Proven), "{got:?}");
+    assert!(matches!(got[2], LineState::Proven), "{got:?}");
+
+    let right_page = [
+        "f(x) = x^2",
+        "R_4 = (1/4)(f(1/4)+f(1/2)+f(3/4)+f(1))",
+        "R_4 = 15/32",
+    ];
+    let got = states(&right_page);
+    assert!(matches!(got[1], LineState::Proven), "{got:?}");
+    assert!(matches!(got[2], LineState::Proven), "{got:?}");
+
+    let wrong_value = [
+        "f(x) = x^2",
+        "L_4 = (1/4)(f(0)+f(1/4)+f(1/2)+f(3/4))",
+        "L_4 = 7/16",
+    ];
+    let got = states(&wrong_value);
+    assert!(matches!(got[2], LineState::Wrong { .. }), "{got:?}");
+    assert_eq!(wrong_count(&got), 1, "{got:?}");
+
+    let wrong_factor = [
+        "f(x) = x^2",
+        "L_4 = (1/5)(f(0)+f(1/4)+f(1/2)+f(3/4))",
+    ];
+    let got = states(&wrong_factor);
+    assert!(matches!(got[1], LineState::Wrong { .. }), "{got:?}");
+}
