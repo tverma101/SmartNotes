@@ -149,6 +149,28 @@ pub fn pointed(pen: Rgba, on: &[Rgba]) -> Rgba {
         .unwrap_or_else(|| stand_out(PLUM, on, READABLE))
 }
 
+/// The colour a wrong term's own strokes are redrawn in, standing there
+/// with no help open: `base` (the error colour) moved towards black or
+/// white only as far as it takes to read on everything under it and to
+/// be told apart from the pen that wrote the stroke, so a red pen on
+/// white paper gets a deep red, not the same red twice. Hue is kept, so
+/// it stays the error colour.
+pub fn wrong_ink(pen: Rgba, on: &[Rgba], base: Rgba) -> Rgba {
+    let apart = |c: Rgba| (0..3).map(|k| (c[k] as i32 - pen[k] as i32).pow(2)).sum::<i32>();
+    let worst = |c: Rgba| on.iter().map(|p| contrast(c, *p)).fold(f32::MAX, f32::min);
+    let ends = [[0, 0, 0, base[3]], [255, 255, 255, base[3]]];
+    let search = |least: f32, far: i32| {
+        (0..=40)
+            .flat_map(|k| ends.map(move |end| mix(base, end, k as f32 / 40.0)))
+            .find(|c| worst(*c) >= least && apart(*c) >= far * far)
+    };
+    search(READABLE, 90)
+        .or_else(|| search(3.0, 90))
+        .or_else(|| search(READABLE, 50))
+        .or_else(|| search(3.0, 50))
+        .unwrap_or_else(|| stand_out(base, on, READABLE))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +199,34 @@ mod tests {
         }
         // A colour that already reads is left exactly as it is.
         assert_eq!(stand_out(BAD, &[PAPER], READABLE), BAD);
+    }
+
+    #[test]
+    fn wrong_ink_reads_and_differs_from_the_pen_on_every_paper() {
+        let apart = |a: Rgba, b: Rgba| (0..3).map(|k| (a[k] as i32 - b[k] as i32).pow(2)).sum::<i32>();
+        // Every pen on every paper, plain and under every highlighter
+        // (and on the grey ruling lines). Patterned paper has the same
+        // base colours as plain paper here.
+        for paper in TINTS.into_iter().chain([LINE]) {
+            for hl in MARKERS {
+                for pen0 in PALETTE {
+                    let pen = seen(pen0, paper);
+                    let on = [paper, highlighted(hl, paper)];
+                    for base in [BAD, rgb(0xd86a00)] {
+                        let c = wrong_ink(pen, &on, base);
+                        assert!(contrast(c, on[0]) >= 3.0 && contrast(c, on[1]) >= 3.0, "{c:?} base {base:?} pen {pen:?} on {on:?}");
+                        assert!(apart(c, pen) >= 50 * 50, "{c:?} too close to pen {pen:?} on {on:?}");
+                        let (was, now) = (hsv(base)[0], hsv(c)[0]);
+                        let turn = (was - now).abs();
+                        assert!(turn.min(1.0 - turn) < 0.03, "{c:?} keeps the error hue of {base:?}");
+                    }
+                }
+            }
+        }
+        // The red pen on white, seen plainly: deep red, far from the pen.
+        let red = rgb(0xe5342b);
+        let c = wrong_ink(seen(red, PAPER), &[PAPER], BAD);
+        assert!(apart(c, red) >= 90 * 90, "red pen gets a visibly different red: {c:?}");
+        assert_eq!(wrong_ink(seen(INK, PAPER), &[PAPER], BAD), BAD, "black ink on white keeps the error colour itself");
     }
 }
