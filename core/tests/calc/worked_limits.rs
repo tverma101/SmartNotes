@@ -201,20 +201,15 @@ fn limits_are_worked_one_move_to_a_line() {
 
 #[test]
 fn a_question_that_cannot_be_finished_shows_nothing() {
-    // The last three are true questions the checker cannot yet prove a
-    // step of: a limit in the letter t, a reciprocal of a line, and
-    // x^x at 0. They show nothing until the checker can follow them.
+    // `x^x` has no two-sided limit at 0, and `e^(x^2)` no antiderivative
+    // that can be written down.
     for page in [
         "",
         "hello",
         "x^2",
         "sin(x)",
-        "int x e^(x^2) dx",
-        "int_0^1 sqrt(x) dx",
-        "int_0^1 cos(x) dx",
         "lim_{x->0} x^x",
-        "int 1/(2x+1) dx",
-        "lim_{t->0} sin(t)/t",
+        "int e^(x^2) dx",
     ] {
         assert!(steps(&[page]).is_empty(), "{page}: {:?}", steps(&[page]));
     }

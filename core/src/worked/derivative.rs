@@ -830,16 +830,32 @@ fn space_before_funcs(text: &str) -> String {
 fn reorder(e: &Expr) -> Expr {
     match e {
         Expr::Mul(..) => {
-            let mut factors = Vec::new();
-            flatten_mul(e, &mut factors);
+            // A minus on any factor belongs in front of the whole product.
+            fn open<'a>(e: &'a Expr, minus: &mut bool, out: &mut Vec<&'a Expr>) {
+                match e {
+                    Expr::Mul(a, b) => {
+                        open(a, minus, out);
+                        open(b, minus, out);
+                    }
+                    Expr::Neg(inner) => {
+                        *minus = !*minus;
+                        open(inner, minus, out);
+                    }
+                    other => out.push(other),
+                }
+            }
+            let (mut minus, mut factors) = (false, Vec::new());
+            open(e, &mut minus, &mut factors);
             let mut factors: Vec<Expr> = factors.into_iter().map(reorder).collect();
             factors.sort_by_key(|f| match f {
                 Expr::Number(_) => 0,
                 Expr::X => 1,
                 Expr::Pow(base, _) if matches!(base.as_ref(), Expr::X) => 1,
+                Expr::Exp(base, _) if matches!(base.as_ref(), Expr::X) => 1,
                 _ => 2,
             });
-            rebuild_mul(&factors)
+            let product = rebuild_mul(&factors);
+            if minus { Expr::Neg(Box::new(product)) } else { product }
         }
         Expr::Add(a, b) => Expr::Add(Box::new(reorder(a)), Box::new(reorder(b))),
         Expr::Sub(a, b) => Expr::Sub(Box::new(reorder(a)), Box::new(reorder(b))),

@@ -509,6 +509,26 @@ fn candidate_core(expr: &Expr) -> Option<Expr> {
         }
     }
 
+    // The antiderivative of `|a x + b|` is `g|g| / (2a)` for
+    // `g = a x + b`, proved below by differentiation like every
+    // other candidate; the kink at `g = 0` is continuous, so the
+    // fundamental theorem applies across it.
+    if let Expr::Abs(inner) = expr {
+        if let Some((slope, _)) = affine_rational(inner) {
+            if !slope.is_zero() {
+                let double_slope = slope.times(Rational::from_int(2))?;
+                let body = Expr::Mul(
+                    inner.clone(),
+                    Box::new(Expr::Abs(inner.clone())),
+                );
+                return Some(Expr::Div(
+                    Box::new(body),
+                    Box::new(Expr::Number(double_slope)),
+                ));
+            }
+        }
+    }
+
     let mut factors = Vec::new();
     flatten_mul(expr, &mut factors);
 
@@ -1026,6 +1046,97 @@ enum TrigKind {
 /// The exact value of a trigonometric function at a whole or half turn:
 /// an argument that is an integer or odd-half multiple of pi, read as one
 /// pi monomial.
+/// An algebraic trig value `(a + b√2 + c√3 + d√6) / q` as an exact
+/// constant, for the special-angle evaluations above.
+fn algebraic_to_exact(value: Algebraic) -> Option<ExactConst> {
+    let mut out = ExactConst::rational(value.c[0]);
+    for (index, radical) in [2i128, 3, 6].iter().enumerate() {
+        let coeff = value.c[index + 1];
+        if coeff.is_zero() {
+            continue;
+        }
+        let term = ExactConst::pow_of(
+            Rational::from_int(*radical),
+            Rational::new(1, 2)?,
+        )?
+        .scale(coeff)?;
+        out = out.add(&term)?;
+    }
+    Some(out)
+}
+
+/// Whether a polynomial of degree at most two is nonnegative on the
+/// whole interval between two rational bounds: endpoints, plus the
+/// vertex when it lies inside. Higher degrees stay grey.
+fn poly_nonneg_on_interval(poly: &Polynomial, lo: Rational, hi: Rational) -> bool {
+    let reversed = matches!(
+        compare(lo, hi),
+        Ok(std::cmp::Ordering::Greater)
+    );
+    let (a, b) = if reversed { (hi, lo) } else { (lo, hi) };
+    let nonnegative = |point: Rational| match poly.evaluate(point) {
+        Some(value) => value.numer() >= 0,
+        None => false,
+    };
+    if !nonnegative(a) || !nonnegative(b) {
+        return false;
+    }
+    if poly.degree() == Some(2) {
+        let lead = poly.coeff(2);
+        if !lead.is_zero() {
+            let vertex = lead
+                .times(Rational::from_int(2))
+                .and_then(|twice| poly.coeff(1).over(twice))
+                .and_then(|v| v.negated());
+            if let Some(vertex) = vertex {
+                let inside = matches!(
+                    compare(vertex, a),
+                    Ok(std::cmp::Ordering::Greater)
+                ) && matches!(
+                    compare(vertex, b),
+                    Ok(std::cmp::Ordering::Less)
+                );
+                if inside && !nonnegative(vertex) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Continuity of a single-root integrand `c * sqrt(P)` (or the root
+/// alone) on a rational interval, by the radicand's sign there.
+fn sqrt_continuous_on(integrand: &Expr, lo: &ExactConst, hi: &ExactConst) -> bool {
+    let (Some(lo), Some(hi)) = (lo.as_rational(), hi.as_rational()) else {
+        return false;
+    };
+    let radicand = match integrand {
+        Expr::Sqrt(arg) => Some(arg.as_ref()),
+        Expr::Mul(a, b) => match (a.as_ref(), b.as_ref()) {
+            (Expr::Number(_), Expr::Sqrt(arg)) | (Expr::Sqrt(arg), Expr::Number(_)) => {
+                Some(arg.as_ref())
+            }
+            _ => None,
+        },
+        Expr::Div(a, b) => match (a.as_ref(), b.as_ref()) {
+            (Expr::Sqrt(arg), Expr::Number(_)) => Some(arg.as_ref()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(arg) = radicand else {
+        return false;
+    };
+    let Ok(poly) = Polynomial::from_expr(arg) else {
+        return false;
+    };
+    if poly.degree().is_some_and(|degree| degree > 2) {
+        return false;
+    }
+    poly_nonneg_on_interval(&poly, lo, hi)
+}
+
 fn trig_turn_value(arg: &Expr, kind: TrigKind) -> Option<ExactConst> {
     let value = const_value(arg)?;
     if value.is_zero() {
@@ -1044,6 +1155,45 @@ fn trig_turn_value(arg: &Expr, kind: TrigKind) -> Option<ExactConst> {
     let halves = coeff.times(Rational::from_int(2))?;
     let half_num = halves.numer();
     if halves.denom() != 1 {
+        // Quarter and sixth turns (`pi/4`, `pi/6`, ...) through the
+        // exact algebraic values, so `tan(pi/4) = 1` evaluates.
+        if let Some((sin, cos)) = special_sin_cos(coeff) {
+            let sin_const = algebraic_to_exact(sin)?;
+            let cos_const = algebraic_to_exact(cos)?;
+            let one = ExactConst::rational(Rational::ONE);
+            return match kind {
+                TrigKind::Sin => Some(sin_const),
+                TrigKind::Cos => Some(cos_const),
+                TrigKind::Tan => {
+                    if cos_const.sign() == Some(0) {
+                        None
+                    } else {
+                        sin_const.div(&cos_const)
+                    }
+                }
+                TrigKind::Sec => {
+                    if cos_const.sign() == Some(0) {
+                        None
+                    } else {
+                        one.div(&cos_const)
+                    }
+                }
+                TrigKind::Csc => {
+                    if sin_const.sign() == Some(0) {
+                        None
+                    } else {
+                        one.div(&sin_const)
+                    }
+                }
+                TrigKind::Cot => {
+                    if sin_const.sign() == Some(0) {
+                        None
+                    } else {
+                        cos_const.div(&sin_const)
+                    }
+                }
+            };
+        }
         return None;
     }
     let full = half_num.rem_euclid(4);
@@ -1167,6 +1317,183 @@ fn interval_clear_of_poles(
 /// is used first when the bounds are rational. `None` is grey: no proved
 /// antiderivative, an unproved continuity, or an endpoint evaluation
 /// outside the exact constants.
+/// The coefficient of `pi` in an exact constant, when it is a plain
+/// multiple of `pi` (zero included).
+fn pi_coeff(value: &ExactConst) -> Option<Rational> {
+    if value.is_zero() {
+        return Some(Rational::ZERO);
+    }
+    match value.as_monomial()? {
+        (ExactAtom::Pi(1), coeff) => Some(coeff),
+        _ => None,
+    }
+}
+
+fn floor_rational(value: Rational) -> i128 {
+    value.numer().div_euclid(value.denom())
+}
+
+fn ceil_rational(value: Rational) -> i128 {
+    let floor = floor_rational(value);
+    if value.numer().rem_euclid(value.denom()) == 0 {
+        floor
+    } else {
+        floor + 1
+    }
+}
+
+fn rational_le(left: Rational, right: Rational) -> bool {
+    matches!(
+        compare(left, right),
+        Ok(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+    )
+}
+
+/// A polynomial of degree at most two evaluated at an exact bound.
+fn poly_eval_const(poly: &Polynomial, at: &ExactConst) -> Option<ExactConst> {
+    let mut out = ExactConst::zero();
+    let mut power = ExactConst::rational(Rational::ONE);
+    for coeff in &poly.coeffs {
+        if !coeff.is_zero() {
+            let term = power.scale(*coeff)?;
+            out = out.add(&term)?;
+        }
+        power = power.mul(at)?;
+    }
+    Some(out)
+}
+
+/// Candidate points for a quadratic's signs on an interval: the
+/// endpoints, and the vertex (including it outside the interval can
+/// only make the checks below stricter, never wrong).
+fn poly_candidate_values(poly: &Polynomial, lo: &ExactConst, hi: &ExactConst) -> Option<Vec<i32>> {
+    let mut points = vec![*lo, *hi];
+    if poly.degree() == Some(2) {
+        let lead = poly.coeff(2);
+        if !lead.is_zero() {
+            let vertex = lead
+                .times(Rational::from_int(2))
+                .and_then(|twice| poly.coeff(1).over(twice))
+                .and_then(|value| value.negated())?;
+            points.push(ExactConst::rational(vertex));
+        }
+    }
+    let mut signs = Vec::with_capacity(points.len());
+    for point in &points {
+        signs.push(poly_eval_const(poly, point)?.sign()?);
+    }
+    Some(signs)
+}
+
+/// Whether `g` is nonzero at every point of the closed interval:
+/// a sine or cosine of a pure multiple turns with no zero turn
+/// inside, or a quadratic keeping one strict sign at its candidate
+/// points. Anything else stays grey.
+fn nonzero_on_interval(g: &Expr, lo: &ExactConst, hi: &ExactConst) -> bool {
+    let trig = match g {
+        Expr::Sin(arg) => Some((arg.as_ref(), false)),
+        Expr::Cos(arg) => Some((arg.as_ref(), true)),
+        _ => None,
+    };
+    if let Some((arg, is_cos)) = trig {
+        let Some((slope, intercept)) = affine_rational(arg) else {
+            return false;
+        };
+        if !intercept.is_zero() || slope.is_zero() {
+            return false;
+        }
+        let (Some(start), Some(end)) = (
+            lo.scale(slope).and_then(|value| pi_coeff(&value)),
+            hi.scale(slope).and_then(|value| pi_coeff(&value)),
+        ) else {
+            return false;
+        };
+        let (low, high) = if rational_le(start, end) {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        if is_cos {
+            // Zeros at the odd half-turns: no zero exactly when the
+            // first odd candidate turn passes the last possible one.
+            let (Some(low2), Some(high2)) = (
+                low.times(Rational::from_int(2)),
+                high.times(Rational::from_int(2)),
+            ) else {
+                return false;
+            };
+            let mut turn = ceil_rational(low2);
+            if turn % 2 == 0 {
+                turn += 1;
+            }
+            turn > floor_rational(high2)
+        } else {
+            ceil_rational(low) > floor_rational(high)
+        }
+    } else if let Ok(poly) = Polynomial::from_expr(g) {
+        if poly.degree().is_some_and(|degree| degree > 2) {
+            return false;
+        }
+        let Some(signs) = poly_candidate_values(&poly, lo, hi) else {
+            return false;
+        };
+        signs.iter().all(|sign| *sign > 0) || signs.iter().all(|sign| *sign < 0)
+    } else {
+        false
+    }
+}
+
+fn positive_on_interval(g: &Expr, lo: &ExactConst, hi: &ExactConst) -> bool {
+    // `|g|` is positive exactly where `g` is nonzero.
+    if let Expr::Abs(inner) = g {
+        return nonzero_on_interval(inner, lo, hi);
+    }
+    let Ok(poly) = Polynomial::from_expr(g) else {
+        return false;
+    };
+    if poly.degree().is_some_and(|degree| degree > 2) {
+        return false;
+    }
+    let (Some(at_lo), Some(at_hi)) = (
+        poly_eval_const(&poly, lo).and_then(|value| value.sign()),
+        poly_eval_const(&poly, hi).and_then(|value| value.sign()),
+    ) else {
+        return false;
+    };
+    at_lo > 0 && at_hi > 0 && nonzero_on_interval(g, lo, hi)
+}
+
+fn nonnegative_on_interval(g: &Expr, lo: &ExactConst, hi: &ExactConst) -> bool {
+    // An absolute value is nonnegative everywhere.
+    if matches!(g, Expr::Abs(_)) {
+        return true;
+    }
+    let Ok(poly) = Polynomial::from_expr(g) else {
+        return false;
+    };
+    if poly.degree().is_some_and(|degree| degree > 2) {
+        return false;
+    }
+    match poly_candidate_values(&poly, lo, hi) {
+        Some(signs) => signs.iter().all(|sign| *sign >= 0),
+        None => false,
+    }
+}
+
+/// Whether every domain restriction an expression carries holds at
+/// every point of the closed interval, by the checks above.
+fn interval_satisfies(expr: &Expr, lo: &ExactConst, hi: &ExactConst) -> bool {
+    let Some(restrictions) = expr_restrictions(expr) else {
+        return false;
+    };
+    restrictions.iter().all(|restriction| match restriction {
+        Restrict::Ne(g) => nonzero_on_interval(g, lo, hi),
+        Restrict::Pos(g) => positive_on_interval(g, lo, hi),
+        Restrict::NonNeg(g) => nonnegative_on_interval(g, lo, hi),
+        Restrict::AbsLe(_) => false,
+    })
+}
+
 fn definite_value(body: &str, lo_text: &str, hi_text: &str) -> Option<ExactConst> {
     let lo = rational_value(lo_text).ok();
     let hi = rational_value(hi_text).ok();
@@ -1203,12 +1530,21 @@ fn definite_value(body: &str, lo_text: &str, hi_text: &str) -> Option<ExactConst
         if !interval_clear_of_poles(&poles, &lo_const, &hi_const) {
             return None;
         }
-    } else if !entire_everywhere(&integrand) {
+    } else if !entire_everywhere(&integrand)
+        && !sqrt_continuous_on(&integrand, &lo_const, &hi_const)
+        && !interval_satisfies(&integrand, &lo_const, &hi_const)
+    {
         return None;
     }
     match derivative_claim_exprs(&candidate, &integrand) {
         Ok(DerivativeCheck::Right { .. }) => {}
         _ => return None,
+    }
+    if !entire_everywhere(&candidate)
+        && !sqrt_continuous_on(&candidate, &lo_const, &hi_const)
+        && !interval_satisfies(&candidate, &lo_const, &hi_const)
+    {
+        return None;
     }
     let at_hi = eval_candidate_at(&candidate, &hi_expr)?;
     let at_lo = eval_candidate_at(&candidate, &lo_expr)?;
@@ -1408,6 +1744,20 @@ fn family_domain_covers(integrand: &Expr, primitive: &Expr) -> bool {
     // exactly where the logarithm is.
     if let Expr::Log { base, arg } = integrand {
         if matches!(base.as_ref(), Expr::E) && primitive_covers_log(primitive, arg) {
+            return true;
+        }
+    }
+    // The general exact test: every definedness restriction of the
+    // primitive is implied by the integrand's own restrictions (or
+    // holds wherever anything is defined, as `x^2 + 1 > 0` does).
+    // A primitive undefined on part of the integrand's domain, such
+    // as `ln(2x + 3)` for `1 / (2x + 3)`, is not covered and the
+    // `+ C` claim stays grey, exactly as `ln(x) + C` for `1 / x` does.
+    if let (Some(integrand_restrictions), Some(primitive_restrictions)) = (
+        expr_restrictions(integrand),
+        expr_restrictions(primitive),
+    ) {
+        if restrictions_all_covered(&integrand_restrictions, &primitive_restrictions) {
             return true;
         }
     }

@@ -374,6 +374,9 @@ impl Parser {
             self.bump()?;
             return Ok(Expr::Abs(Box::new(out)));
         }
+        if self.keyword("abs") {
+            return Ok(Expr::Abs(Box::new(self.call_arg()?)));
+        }
         if self.keyword("sqrt") {
             return Ok(Expr::Sqrt(Box::new(self.call_arg()?)));
         }
@@ -571,6 +574,7 @@ impl Parser {
             || self.at_pi()
             || self.at_trig_name()
             || self.at_log_name()
+            || self.word_at("abs")
             || self.word_at("sqrt")
             || self.word_at("e")
     }
