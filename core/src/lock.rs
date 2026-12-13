@@ -227,8 +227,10 @@ impl App {
         let Some(s) = self.sure else { return };
         let (title, sub, go, hit) = match s {
             Sure::EmptyTrash => ("Empty the trash?".to_string(), "Its notes will be gone for good.", "Empty", Hit::EmptyTrash),
+            Sure::DestroyPicked => ("Delete these notes?".to_string(), "They will be gone for good.", "Delete", Hit::DestroyPicked),
             Sure::Destroy(i) => (format!("Delete {}?", self.notes[i].name), "It will be gone for good.", "Delete", Hit::Destroy(i)),
             Sure::DropFolder(i) => (format!("Remove {}?", self.shelf.folders[i].name), "Its notes will be in All notes.", "Remove", Hit::DropFolder(i)),
+            Sure::DropClip(i, k) => (format!("Delete recording {}?", k + 1), "It will be gone for good.", "Delete", Hit::DropClipSure(i, k)),
             Sure::ResetSettings => ("Reset settings?".into(), "Your notes, pens and PIN stay.", "Reset", Hit::ResetSettings),
             Sure::DropPin => ("Remove your PIN?".into(), "Every locked note will be unlocked.", "Remove", Hit::DropPin),
             Sure::DeleteReader => ("Delete the reader?".into(), "Handwriting reading turns off and lines stay grey. You can download it again.", "Delete", Hit::ReaderDelete),

@@ -19,7 +19,7 @@
 //! or wrong only when every plausible reading gets the same verdict.
 
 use crate::line_input::Input;
-use crate::reader::{Confidence, LineReader, MAX_ALTERNATIVES_PER_LINE, Read, Span};
+use crate::reader::{Confidence, LineReader, Read, Span};
 use crate::transcript::TextFormat;
 use std::path::{Component, Path, PathBuf};
 
@@ -829,8 +829,6 @@ pub struct Detailed {
     /// then let the decoder continue greedily from there, so a repeated
     /// glyph can change consistently), then single-token substitutions
     /// of a chosen content token by its runner-up at positions where the
-    /// runner-up probability reached [`ALT_RUNNER_MIN`]. At most
-    /// [`MAX_ALTERNATIVES_PER_LINE`] survive, most plausible first.
     pub alternatives: Vec<String>,
     /// The forced-runner-up continuation transcripts alone, in seed
     /// order (descending seed runner-up probability, then position),
@@ -1357,17 +1355,11 @@ fn has_unknown_token(ids: &[i32], table: &[String]) -> bool {
 /// that is a special id or has no nameable token is skipped, as is an
 /// alternative that detokenizes to the main text or to nothing.
 /// Substitution candidates are ordered by descending runner-up
-/// probability, then by position. The merged set is deduplicated and
-/// capped at [`MAX_ALTERNATIVES_PER_LINE`]; the construction is a pure
-/// function of the recorded evidence and the recorded continuations, so
-/// the same decode always yields the same alternatives.
 fn plausible_alternatives(out: &Detailed, table: &[String], main: &str) -> Vec<String> {
     let mut kept: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for text in &out.continuations {
-        if kept.len() >= MAX_ALTERNATIVES_PER_LINE {
-            break;
-        }
-        if !text.trim().is_empty() && text != main && !kept.contains(text) {
+        if !text.trim().is_empty() && text != main && seen.insert(text.clone()) {
             kept.push(text.clone());
         }
     }
@@ -1391,10 +1383,7 @@ fn plausible_alternatives(out: &Detailed, table: &[String], main: &str) -> Vec<S
     }
     candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
     for (_, _, text) in candidates {
-        if kept.len() >= MAX_ALTERNATIVES_PER_LINE {
-            break;
-        }
-        if !kept.contains(&text) {
+        if seen.insert(text.clone()) {
             kept.push(text);
         }
     }
@@ -2144,16 +2133,14 @@ mod tests {
     }
 
     #[test]
-    fn alternatives_are_capped_at_the_bound() {
-        // Six equally contested positions yield six candidates; only the
-        // first four (here the earliest positions, on the tie) survive.
+    fn every_distinct_alternative_is_kept() {
         let mut script: Vec<(i32, f64, i32, f64)> = vec![(18, 0.92, 19, 0.06); 6];
         script.push((2, 0.99, 18, 0.001));
         let mut r = rigged_reader(script);
         let d = r.read_detailed(&ink_input());
         assert_eq!(d.why, None, "{d:?}");
         assert_eq!(d.text.as_deref(), Some("222222"));
-        assert_eq!(d.alternatives.len(), MAX_ALTERNATIVES_PER_LINE, "{d:?}");
+        assert_eq!(d.alternatives.len(), 6, "{d:?}");
         assert_eq!(d.alternatives[0], "322222");
     }
 

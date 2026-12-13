@@ -488,3 +488,24 @@ fn blocks(body: &[Run], first: bool, tall: f32, right: f32, floor: f32) -> Vec<R
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first page may carry a title above its questions; a later page
+    /// may not, so its top row must stay a question.
+    #[test]
+    fn a_later_page_keeps_the_row_a_first_page_drops() {
+        let page = crate::print::page(
+            &[
+                crate::print::print(65., 200., 24., "Solve x + 2 = 3"),
+                crate::print::print(65., 300., 24., "Solve x + 1 = 5"),
+                crate::print::print(65., 400., 24., "Solve x - 2 = 6"),
+            ],
+            &[],
+        );
+        assert_eq!(questions(&page, true).len(), 2, "the first page's top row is a title");
+        assert_eq!(questions(&page, false).len(), 3, "a later page keeps every row");
+    }
+}

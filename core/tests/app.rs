@@ -2,7 +2,7 @@ use smartnotes::app::*;
 use smartnotes::check::LineState;
 use smartnotes::math::{
     ApplicationEvidence, Counterexample, DerivativeDomain, DerivativeEvidence, ExtremumKind,
-    ProbabilityEvidence, Rational, TrigEvidence, TrigProof,
+    ProbabilityEvidence, Rational, StepError, TrigEvidence, TrigProof,
 };
 use smartnotes::model::{page_at, Body, Nib, State};
 use smartnotes::shapes::Shape;
@@ -2461,6 +2461,20 @@ fn a_note_always_has_a_page() {
 }
 
 #[test]
+fn dropping_a_recording_asks_first() {
+    let mut d = Desk::new();
+    let i = match d.app.screen {
+        Screen::Note(i) => i,
+        _ => panic!("a note is open"),
+    };
+    d.app.notes[i].clips.push(smartnotes::model::Clip { id: 77, seconds: 5 });
+    d.app.tap(Hit::DropClip(0));
+    assert_eq!(d.app.notes[i].clips.len(), 1, "one tap must not delete a recording");
+    d.app.tap(Hit::DropClipSure(i, 0));
+    assert!(d.app.notes[i].clips.is_empty(), "the confirmed delete removes it");
+}
+
+#[test]
 fn a_pdf_takes_over_a_blank_note_but_not_a_used_one() {
     let mut d = Desk::new();
     d.app.pages_ready(500, 3, "Homework");
@@ -2472,6 +2486,71 @@ fn a_pdf_takes_over_a_blank_note_but_not_a_used_one() {
     assert_eq!((n.pages.len(), n.pages[3].back), (5, Some(900)));
 }
 
+#[test]
+fn an_import_into_a_used_note_boxes_the_first_question_on_its_first_page() {
+    let dir = folder("import-first-row");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| {
+        a.new_note();
+        // Room would split the sheet into bands; this test is about the
+        // title rule on an appended page, so import the page as it was.
+        a.tap(Hit::Set(smartnotes::settings::Set::Room));
+    });
+    stage_page(&dir, 500, "1. First sheet");
+    d.app.pages_ready(500, 1, "First");
+    let i = match d.app.screen {
+        Screen::Note(i) => i,
+        _ => panic!("a note is open"),
+    };
+    let before = d.app.notes[i].alive().count();
+    let sheet = smartnotes::print::page(
+        &[
+            smartnotes::print::print(65., 200., 24., "Solve x + 2 = 3"),
+            smartnotes::print::print(65., 300., 24., "Solve x + 1 = 5"),
+            smartnotes::print::print(65., 400., 24., "Solve x - 2 = 6"),
+        ],
+        &[],
+    );
+    smartnotes::store::save_picture(&dir, 600, &sheet).unwrap();
+    d.app.pages_ready(600, 1, "Second");
+    let n = &d.app.notes[i];
+    let on_second = n.alive().filter(|&q| smartnotes::model::page_at(n.questions[q].frame.y) == 1).count();
+    assert_eq!(on_second, 3, "every printed row on the appended page is boxed");
+    assert_eq!(n.alive().count(), before + 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_import_settles_a_text_edit_before_items_are_renumbered() {
+    let mut d = Desk::new();
+    let i = match d.app.screen {
+        Screen::Note(i) => i,
+        _ => panic!("a note is open"),
+    };
+    let note = &mut d.app.notes[i];
+    let mut dead = smartnotes::model::Item::ink(
+        vec![smartnotes::model::Point { x: 40.0, y: 80.0, r: 2.0 }, smartnotes::model::Point { x: 140.0, y: 80.0, r: 2.0 }],
+        Nib::Ball,
+        smartnotes::theme::INK,
+    );
+    dead.alive = false;
+    note.items_mut().push(dead);
+    note.items_mut().push(smartnotes::model::Item::new(
+        Body::Words { text: "hello".into(), size: 24.0, color: smartnotes::theme::INK, look: Default::default(), ticks: 0 },
+        smartnotes::draw::rect(100.0, 300.0, 500.0, 50.0),
+    ));
+    d.app.tool = Tool::Words;
+    let b = d.app.notes[i].items()[1].bounds;
+    let c = d.app.scene.camera;
+    d.tap(c.x + c.zoom * (b.x + b.w / 2.0), c.y + c.zoom * (b.y + b.h / 2.0));
+    d.write("!");
+    assert!(d.app.is_typing());
+    d.app.pages_ready(900, 1, "More");
+    assert_eq!(d.app.notes[i].items().len(), 1, "the dead item is gone");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    let Body::Words { text, .. } = &d.app.notes[i].items()[0].body else { panic!("the text box survives") };
+    assert_eq!(text, "hello!", "the edit lands before the text box moves");
+}
 // ---- library ----
 
 #[test]
@@ -2687,27 +2766,141 @@ fn notes_go_in_folders_and_search_finds_typed_words() {
 }
 
 #[test]
+fn a_search_refreshes_after_a_typed_text_edit() {
+    let mut d = Desk::new();
+    let i = d.app.notes.len() - 1;
+    let k = d.app.notes[i].items_mut().len();
+    for (row, text) in ["ZEBRA", "ÉCOLE"].into_iter().enumerate() {
+        d.app.notes[i].items_mut().push(smartnotes::model::Item::new(
+            Body::Words { text: text.into(), size: 24.0, color: smartnotes::theme::INK, look: Default::default(), ticks: 0 },
+            smartnotes::draw::rect(100.0, 100.0 + row as f32 * 70.0, 500.0, 50.0),
+        ));
+    }
+    d.app.search = "zebra".into();
+    assert!(d.app.shown().contains(&i), "the first text is found in any case");
+    d.app.search = "école".into();
+    assert!(d.app.shown().contains(&i), "typed non-ASCII text is lowered");
+    d.app.search = "ZEBRAÉCOLE".into();
+    assert!(!d.app.shown().contains(&i), "a word cannot span two text boxes");
+    let Body::Words { text, .. } = &mut d.app.notes[i].items_mut()[k].body else { unreachable!() };
+    *text = "Quokka".into();
+    d.app.search = "zebra".into();
+    assert!(!d.app.shown().contains(&i), "an edit drops the old cached text");
+    d.app.search = "QUOKKA".into();
+    assert!(d.app.shown().contains(&i), "the new text is found");
+}
+#[test]
 fn a_tag_section_shows_every_note_that_wears_that_tag() {
     let mut d = Desk::with(|_| {});
     d.app.notes[2].tags = vec!["beta".into(), "alpha".into()];
     d.app.notes[3].tags = vec!["alpha".into(), "alpha".into()];
     d.app.notes[4].tags = vec!["alpha".into()];
-    // The drawer numbers its tag rows from the same sorted list the section
-    // is indexed by, so 0 is `alpha` and 1 is `beta`.
+    // The drawer lists tags in sorted order, and a section names its tag.
     assert_eq!(d.app.tags(), ["alpha", "beta"]);
-    let shown = |d: &mut Desk, i: usize| {
-        d.app.section = Section::Tag(i);
+    let shown = |d: &mut Desk, tag: &str| {
+        (d.app.section, d.app.tag) = (Section::Tag, Some(tag.into()));
         let mut v = d.app.shown();
         v.sort_unstable();
         v
     };
-    assert_eq!(shown(&mut d, 0), [2, 3, 4]);
-    assert_eq!(shown(&mut d, 1), [2]);
+    assert_eq!(shown(&mut d, "alpha"), [2, 3, 4]);
+    assert_eq!(shown(&mut d, "beta"), [2]);
     // A note in the trash leaves the tag it wore, and the row stays.
-    d.app.section = Section::Tag(0);
+    (d.app.section, d.app.tag) = (Section::Tag, Some("alpha".into()));
     d.app.tap(Hit::Trash(3));
-    assert_eq!(shown(&mut d, 0), [2, 4]);
+    assert_eq!(shown(&mut d, "alpha"), [2, 4]);
+}
+#[test]
+fn trashing_the_last_note_of_a_tag_leaves_that_tag_section() {
+    let mut d = Desk::with(|_| {});
+    d.app.notes[2].tags = vec!["beta".into()];
+    d.app.notes[3].tags = vec!["alpha".into()];
     assert_eq!(d.app.tags(), ["alpha", "beta"]);
+    d.app.tap(Hit::Tag(0));
+    assert_eq!((d.app.section, d.app.tag.as_deref()), (Section::Tag, Some("alpha")));
+    d.app.tap(Hit::Trash(3));
+    assert_eq!(d.app.tags(), ["beta"], "the last alpha note left the live set");
+    d.wait(0.1);
+    assert_eq!((d.app.section, d.app.tag.as_deref()), (Section::All, None), "the view must not become another tag");
+}
+#[test]
+fn leaving_a_tag_section_clears_the_tag_name() {
+    let mut d = Desk::with(|a| {
+        a.notes[2].tags = vec!["alpha".into()];
+        a.notes[3].tags = vec!["alpha".into()];
+    });
+    d.app.tap(Hit::Tag(0));
+    assert_eq!((d.app.section, d.app.tag.as_deref()), (Section::Tag, Some("alpha")));
+    d.app.tap(Hit::Section(Section::All));
+    assert_eq!((d.app.section, d.app.tag.as_deref()), (Section::All, None), "All notes leaves no tag behind");
+}
+#[test]
+fn back_from_a_tag_section_clears_the_tag_name() {
+    let mut d = Desk::with(|a| {
+        a.notes[2].tags = vec!["alpha".into()];
+        a.notes[3].tags = vec!["alpha".into()];
+    });
+    d.app.tap(Hit::Tag(0));
+    assert_eq!((d.app.section, d.app.tag.as_deref()), (Section::Tag, Some("alpha")));
+    assert!(d.app.back());
+    assert_eq!((d.app.section, d.app.tag.as_deref()), (Section::All, None), "back leaves no tag behind");
+}
+#[test]
+fn a_tag_section_names_its_tag_and_highlights_its_row() {
+    let mut d = Desk::with(|a| {
+        a.notes[2].tags = vec!["alpha".into()];
+        a.notes[3].tags = vec!["alpha".into()];
+    });
+    d.app.tap(Hit::Tag(0));
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    let drawn = d.app.scene.text.drawn_text();
+    assert!(drawn.iter().any(|s| s == "#alpha"), "the header names the tag: {drawn:?}");
+    let [x, y] = d.app.place(Hit::Tag(0)).expect("the tag row is on screen");
+    let picked = d.app.scene.ui.shapes.iter().any(|s| {
+        s.fill == smartnotes::theme::PICK && s.a[0] <= x && x <= s.a[0] + s.a[2] && s.a[1] <= y && y <= s.a[1] + s.a[3]
+    });
+    assert!(picked, "the tag row is the selected one");
+}
+#[test]
+fn an_action_drops_a_picked_note_that_leaves_the_filter() {
+    let mut d = Desk::with(|a| {
+        (a.notes[0].starred, a.notes[1].starred) = (true, true);
+        a.section = Section::Starred;
+    });
+    d.app.tap(Hit::Select(0));
+    d.app.tap(Hit::Card(1));
+    d.app.tap(Hit::Star(0));
+    d.app.tap(Hit::StarPicked);
+    assert!(!d.app.notes[0].starred, "the hidden note stays untouched");
+    assert!(!d.app.notes[1].starred, "the visible note was toggled off");
+}
+#[test]
+fn closing_the_keyboard_drops_picked_notes_that_leave_the_search() {
+    let mut d = Desk::with(|a| a.notes[2].name = "alpha".into());
+    d.app.tap(Hit::Select(2));
+    d.app.tap(Hit::Search);
+    d.write("beta");
+    d.app.keyboard_gone();
+    d.app.tap(Hit::TrashPicked);
+    assert_eq!(d.app.notes[2].trashed, None, "the hidden note is not in the selection");
+}
+#[test]
+fn a_note_that_cannot_be_deleted_stays_in_the_library() {
+    let dir = folder("delete-locked-app");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let i = d.app.notes.len() - 1;
+    let id = d.app.notes[i].id;
+    d.app.save();
+    let path = dir.join(format!("note-{id}.bin"));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let before = d.app.notes.len();
+    d.app.tap(Hit::Destroy(i));
+    assert_eq!(d.app.notes.len(), before, "the note stays when its file cannot be removed");
+    assert!(d.app.notes.iter().any(|n| n.id == id));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2723,6 +2916,112 @@ fn the_trash_gives_notes_back() {
     d.app.tap(Hit::Trash(2));
     d.app.tap(Hit::EmptyTrash);
     assert_eq!(d.app.notes.len(), 6);
+}
+
+#[test]
+fn deleting_picked_notes_in_the_trash_removes_them_for_good() {
+    let dir = folder("trash-picked");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let i = d.app.notes.len() - 1;
+    d.app.go_home();
+    d.app.tap(Hit::Trash(i));
+    d.app.tap(Hit::Section(Section::Trash));
+    d.app.tap(Hit::Select(i));
+    d.app.tap(Hit::TrashPicked);
+    d.wait(0.1);
+    d.press(Hit::DestroyPicked);
+    assert_eq!(d.app.notes.len(), i, "the picked trashed note is gone");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deleting_picked_notes_in_the_trash_asks_first() {
+    let dir = folder("trash-picked-ask");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let i = d.app.notes.len() - 1;
+    d.app.go_home();
+    d.app.tap(Hit::Trash(i));
+    d.app.tap(Hit::Section(Section::Trash));
+    d.app.tap(Hit::Select(i));
+    d.app.tap(Hit::TrashPicked);
+    assert_eq!(d.app.notes.len(), i + 1, "the notes stay until the question is answered");
+    d.wait(0.1);
+    d.press(Hit::DestroyPicked);
+    assert_eq!(d.app.notes.len(), i, "the picked trashed note is gone");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_note_file_with_no_pages_gets_a_blank_page() {
+    let dir = folder("zero-pages");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut n = smartnotes::model::Note::blank(1, "No pages", smartnotes::theme::INK);
+    n.pages.clear();
+    smartnotes::store::save_note(&dir, &n).unwrap();
+    let d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |_| {});
+    assert_eq!(d.app.notes.len(), 1);
+    assert_eq!(d.app.notes[0].pages.len(), 1, "a note with no pages gets a blank one");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_trash_selection_bar_says_delete_forever() {
+    let mut d = Desk::with(|a| {
+        a.notes[2].trashed = Some(1);
+        a.section = Section::Trash;
+    });
+    d.app.tap(Hit::Select(2));
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    let drawn = d.app.scene.text.drawn_text();
+    assert!(drawn.iter().any(|s| s == "Delete forever"), "the trash says delete forever: {drawn:?}");
+}
+#[test]
+fn the_selection_bar_says_unfavorite_when_every_picked_note_is_starred() {
+    let mut d = Desk::with(|a| {
+        a.notes[2].starred = true;
+        a.notes[3].starred = true;
+        a.section = Section::Starred;
+    });
+    d.app.tap(Hit::Select(2));
+    d.app.tap(Hit::Card(3));
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    let drawn = d.app.scene.text.drawn_text();
+    assert!(drawn.iter().any(|s| s == "Unfavorite"), "the bar names the action it will take: {drawn:?}");
+}
+#[test]
+fn an_empty_selection_bar_offers_only_select_all() {
+    let mut d = Desk::with(|a| a.section = Section::Trash);
+    d.app.tap(Hit::SelectNone);
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    let drawn = d.app.scene.text.drawn_text();
+    assert!(drawn.iter().any(|s| s == "Select all"), "select all is offered: {drawn:?}");
+    assert!(!drawn.iter().any(|s| s == "Delete forever"), "nothing picked means no delete: {drawn:?}");
+}
+
+#[test]
+fn deleting_all_picked_notes_in_the_trash_uses_their_indices_not_their_order() {
+    let dir = folder("trash-picked-all");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |_| {});
+    let n = d.app.notes.len();
+    for i in 0..n {
+        d.app.notes[i].name = format!("note {}", n - i);
+        d.app.notes[i].trashed = Some(1);
+    }
+    d.app.shelf.sort = smartnotes::store::Sort::Name;
+    d.app.shelf.flipped = false;
+    d.app.section = Section::Trash;
+    d.app.tap(Hit::PickAll);
+    d.app.tap(Hit::TrashPicked);
+    d.wait(0.1);
+    d.press(Hit::DestroyPicked);
+    assert_eq!(d.app.notes.len(), 0, "every picked trashed note is gone");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2822,6 +3121,42 @@ fn a_broken_file_never_loses_the_others() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn a_new_note_does_not_reuse_a_file_id() {
+    let dir = folder("id-file");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    app.shelf.next = 49;
+    std::fs::write(dir.join("asset-50.png"), b"kept").unwrap();
+    app.new_note();
+    assert_ne!(app.notes.last().unwrap().id, 50, "the file keeps its number");
+    assert!(app.notes.last().unwrap().id > 50);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn one_unreadable_note_keeps_the_library_saveable_and_its_files() {
+    let dir = folder("partial-load");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| {
+        a.new_note();
+        a.notes.last_mut().unwrap().name = "Readable note".into();
+    });
+    d.app.save();
+    std::fs::write(dir.join("note-999.bin"), b"\x01nonsense").unwrap();
+    std::fs::write(dir.join("asset-999.png"), b"only the broken note names this").unwrap();
+    std::fs::write(dir.join("clip-999.m4a"), b"only the broken note names this").unwrap();
+    let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(app.notes.iter().any(|n| n.name == "Readable note"), "the readable notes still open");
+    assert!(dir.join("note-999.unreadable").exists(), "the bad note is set aside");
+    assert!(dir.join("asset-999.png").exists(), "its picture is kept");
+    assert!(dir.join("clip-999.m4a").exists(), "its recording is kept");
+    app.new_note();
+    app.save();
+    let again = App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(again.notes.iter().any(|n| n.name.starts_with("Untitled")), "a new note saved");
+    assert!(dir.join("asset-999.png").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
 #[test]
 fn a_second_unreadable_library_keeps_both_files() {
     let dir = folder("shelf-twice");
@@ -2931,6 +3266,71 @@ fn framing_existing_ink_checks_it_after_the_pause_and_after_redo() {
     }
 }
 
+#[test]
+fn a_long_question_with_alternatives_is_checked_on_every_line() {
+    use smartnotes::draw::rect;
+    use smartnotes::model::{Item, Note, Point, Question};
+    use smartnotes::reader::Read;
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(902, "long", INK);
+    n.questions.push(Question {
+        frame: rect(20.0, 20.0, 700.0, 9000.0),
+        alive: true,
+        script: None,
+        completed: false,
+        formatted: false,
+        premise: None,
+        division: None,
+    });
+    for k in 0..206 {
+        let y = 40.0 + k as f32 * 40.0;
+        let points = vec![Point { x: 40.0, y, r: 2.0 }, Point { x: 120.0, y: y - 4.0, r: 2.0 }, Point { x: 200.0, y: y + 3.0, r: 2.0 }];
+        let mut item = Item::ink(points, Nib::Ball, INK);
+        item.question = Some(0);
+        n.items_mut().push(item);
+    }
+    let mut d = Desk::of(App::new(1200.0, 750.0, 2.0), |a| {
+        a.notes.push(n.clone());
+        a.reader_available();
+        a.open(a.notes.len() - 1);
+    });
+    d.app.set_read_pause(0.1);
+    d.wait(1.0);
+    let batch = d.app.take_reader_batch().expect("a long question reaches the reader");
+    assert_eq!(batch.lines.len(), 206, "every seen line is in the dispatched batch");
+    assert_eq!(d.app.note().unwrap().lines(0).len(), 206);
+    let mains = ["2+2=4", "4=2+2", "2*2=4", "4=2*2"];
+    let alternatives = [
+        "2+2=4".to_string(),
+        "4=2+2".to_string(),
+        "2+2=2*2".to_string(),
+        "4=2*2".to_string(),
+        "2*2=4".to_string(),
+    ];
+    let mut reads: Vec<Read> = (0..206)
+        .map(|k| Read::sure_with_alternatives(mains[k % 4], alternatives.to_vec()))
+        .collect();
+    // Every line goes through the full derivation. The checker caches its
+    // text-pair steps and each line's lane, so the 4,100 variants stay fast
+    // without a cap. Line 100's fifth reading makes it a premise; without
+    // comparing alternatives the line stays Proven and this test fails.
+    let mut sentinel = alternatives.to_vec();
+    sentinel.push("data = [1, 2]".to_string());
+    reads[100] = Read::sure_with_alternatives(mains[0], sentinel);
+    assert!(d.app.finish_reader_batch(batch.id, reads));
+    let n = d.app.note().unwrap();
+    let states = n.line_states().get(&0).expect("every line is claimed, not left unseen");
+    assert_eq!(states.len(), 206, "every seen line gets a state");
+    assert!(
+        states.iter().all(|s| matches!(s, LineState::Proven | LineState::Premise)),
+        "every line reached a real checked verdict: {states:?}"
+    );
+    assert_eq!(states[100], LineState::Premise, "the sentinel's alternative flips its verdict: {states:?}");
+    assert!(
+        !states.iter().any(|s| matches!(s, LineState::Unsupported(StepError::Unreadable | StepError::NoContext))),
+        "no line is claimed but left unverdicted: {states:?}"
+    );
+}
 #[test]
 fn finding_questions_checks_the_ink_they_adopt() {
 
@@ -8655,7 +9055,7 @@ fn the_format_choice_saves_with_the_note() {
     let mut n = live_note();
     assert!(n.set_formatted(0, true));
     smartnotes::store::save_note(&dir, &n).unwrap();
-    let (_, notes) = smartnotes::store::load(&dir).unwrap().expect("the saved note loads");
+    let (_, notes, _) = smartnotes::store::load(&dir).unwrap().expect("the saved note loads");
     let reopened = notes.iter().find(|x| x.id == 901).expect("the note is there");
     assert!(reopened.questions[0].formatted, "the choice is kept on disk");
     assert_eq!(reopened.items().len(), n.items().len(), "the ink travels with it");
@@ -9690,7 +10090,7 @@ fn loading_unassigns_a_dangling_question_but_keeps_the_ink() {
     item.question = Some(99);
     n.items_mut().push(item);
     smartnotes::store::save_note(&dir, &n).unwrap();
-    let (_, notes) = smartnotes::store::load(&dir).unwrap().unwrap();
+    let (_, notes, _) = smartnotes::store::load(&dir).unwrap().unwrap();
     assert_eq!(notes.len(), 1);
     let item = &notes[0].items()[0];
     assert_eq!(item.question, None, "a question that is not there becomes unassigned");

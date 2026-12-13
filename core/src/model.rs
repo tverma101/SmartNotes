@@ -566,6 +566,8 @@ pub struct Note {
     /// Never saved. An ink edit bumps `rev`, so a stale row can never be seen.
     #[serde(skip)]
     pub rows: RefCell<RowCache>,
+    #[serde(skip)]
+    search: RefCell<SearchCache>,
 }
 
 /// Every question's ids and box for one revision, with the rows a caller
@@ -576,6 +578,11 @@ pub struct RowCache {
     rows: Vec<Arc<Rows>>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct SearchCache {
+    rev: Option<u32>,
+    texts: Vec<Box<str>>,
+}
 pub fn page_at(y: f32) -> usize {
     ((y + PAGE_GAP / 2.0) / STRIDE).max(0.0) as usize
 }
@@ -811,24 +818,24 @@ impl Note {
         lines
     }
 
-    /// Whether the reader proved every line of an unscripted question.
-    fn seen_solved(&self, q: usize) -> bool {
-        self.line_states.get(&q).is_some_and(|states| {
-            !states.is_empty()
-                && states.len() == self.lines(q).len()
-                && states.iter().all(|state| verdict(state) == State::Right)
-        })
+    fn solved_lines(&self, q: usize, lines: &[Line]) -> bool {
+        let Some(question) = self.questions.get(q) else { return false };
+        match &question.script {
+            Some(s) => lines.len() == s.lines.len() && lines.iter().all(|l| l.state == State::Right),
+            None => self.line_states.get(&q).is_some_and(|states| {
+                !states.is_empty()
+                    && states.len() == lines.len()
+                    && states.iter().all(|state| verdict(state) == State::Right)
+            }),
+        }
     }
 
     pub fn solved(&self, q: usize) -> bool {
         let Some(question) = self.questions.get(q) else { return false };
-        match &question.script {
-            Some(s) => {
-                let lines = self.lines(q);
-                lines.len() == s.lines.len() && lines.iter().all(|l| l.state == State::Right)
-            }
-            None => self.seen_solved(q),
+        if question.script.is_none() && !self.line_states.get(&q).is_some_and(|states| !states.is_empty()) {
+            return false;
         }
+        self.solved_lines(q, &self.lines(q))
     }
 
     pub fn state(&self, q: usize) -> State {
@@ -836,7 +843,10 @@ impl Note {
         if lines.iter().any(|l| l.state == State::Wrong) {
             return State::Wrong;
         }
-        if self.solved(q) {
+        if lines.iter().any(|l| l.state == State::DomainOnly) {
+            return State::DomainOnly;
+        }
+        if self.solved_lines(q, &lines) {
             State::Right
         } else if lines.iter().any(|l| l.state != State::Unread) {
             State::Reading
@@ -1680,12 +1690,26 @@ impl Note {
         if has(&self.name) || self.tags.iter().any(|t| tag(t)) {
             return true;
         }
-        !self.locked && self.live_items().any(|i| matches!(&i.body, Body::Words { text, .. } if has(text)))
+        if self.locked {
+            return false;
+        }
+        if self.search.borrow().rev != Some(self.rev) {
+            let text = self
+                .live_items()
+                .filter_map(|i| match &i.body {
+                    Body::Words { text, .. } => Some(text.to_lowercase().into_boxed_str()),
+                    _ => None,
+                })
+                .collect();
+            let mut cache = self.search.borrow_mut();
+            cache.texts = text;
+            cache.rev = Some(self.rev);
+        }
+        self.search.borrow().texts.iter().any(|text| text.contains(word.as_ref()))
     }
 }
 
 /// Whether `s`, lowered, contains `word`, which is already lowered. ASCII
-/// text is compared in place, so a scan of the library allocates nothing.
 fn contains(s: &str, word: &str) -> bool {
     if s.is_ascii() && word.is_ascii() {
         word.is_empty() || s.as_bytes().windows(word.len()).any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
@@ -1731,6 +1755,19 @@ mod tests {
         assert!(!n.solved(0), "the box stays grey");
     }
 
+    #[test]
+    fn a_domain_only_verdict_reports_the_yellow_state() {
+        let mut n = Note::blank(3, "domain", crate::theme::INK);
+        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        let mut item = Item::ink(vec![Point { x: 40.0, y: 80.0, r: 2.0 }, Point { x: 140.0, y: 80.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
+        item.question = Some(0);
+        n.items_mut().push(item);
+        let states: Vec<LineState> = crate::words::checks("tan(x)cos(x) = sin(x)").into_iter().map(|state| state.expect("the identity is checked")).collect();
+        assert!(matches!(states[0], LineState::TrigDomainOnly { .. }));
+        assert!(n.set_line_states(0, states));
+        assert_eq!(n.state(0), State::DomainOnly, "the box reports true where both sides are defined");
+        assert!(!n.solved(0), "a domain-only identity is not fully solved");
+    }
     #[test]
     fn a_questions_rows_name_the_strokes_it_holds() {
         let mut n = Note::blank(1, "sheet", crate::theme::INK);

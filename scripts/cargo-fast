@@ -1,0 +1,33 @@
+#!/bin/sh
+# Run Cargo with one shared target directory and an optional compiler cache.
+#
+# Defaults are repository-owned and portable. Override any of them:
+#   SMARTNOTES_TARGET_DIR=/path  (or CARGO_TARGET_DIR)
+#   CARGO_BUILD_JOBS=4
+#   SMARTNOTES_NO_SCCACHE=1
+# `--print-target` prints the target directory for the Android build script.
+set -eu
+if [ -z "${SMARTNOTES_TARGET_DIR:-}" ]; then
+    if [ -n "${CI:-}" ]; then
+        SMARTNOTES_TARGET_DIR="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)/target"
+    else
+        SMARTNOTES_TARGET_DIR="$HOME/.cache/smartnotes/target"
+    fi
+fi
+if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+    export CARGO_TARGET_DIR="$SMARTNOTES_TARGET_DIR"
+fi
+if [ "${1:-}" = "--print-target" ]; then
+    printf '%s\n' "$CARGO_TARGET_DIR"
+    exit 0
+fi
+if [ -z "${CARGO_BUILD_JOBS:-}" ]; then
+    cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+    case "$cores" in ''|*[!0-9]*) cores=4 ;; esac
+    [ "$cores" -gt 8 ] && cores=8
+    export CARGO_BUILD_JOBS="$cores"
+fi
+if [ -z "${RUSTC_WRAPPER:-}" ] && [ "${SMARTNOTES_NO_SCCACHE:-}" != "1" ] && command -v sccache >/dev/null 2>&1; then
+    export RUSTC_WRAPPER=sccache
+fi
+exec cargo "$@"
