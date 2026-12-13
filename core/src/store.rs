@@ -100,6 +100,20 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(fresh, path)
 }
 
+/// Moves a file that will not open out of the way. A second file with the
+/// same name must not replace the first, so the names gain `-2`, `-3`, and
+/// so on. The first choice keeps the original file name and bytes.
+fn set_aside(path: &Path) -> io::Result<()> {
+    let mut at = path.with_extension("unreadable");
+    let stem = path.file_stem().map_or_else(|| "note".into(), |s| s.to_string_lossy());
+    let mut n = 1;
+    while at.exists() {
+        n += 1;
+        at = path.with_file_name(format!("{stem}-{n}.unreadable"));
+    }
+    fs::rename(path, &at)
+}
+
 fn read_note(path: &Path) -> Option<Note> {
     let bytes = fs::read(path).ok()?;
     let mut note = match bytes.split_first()? {
@@ -127,25 +141,35 @@ fn read_note(path: &Path) -> Option<Note> {
     Some(note)
 }
 
-fn read_shelf(dir: &Path) -> Option<Shelf> {
-    if let Ok(b) = fs::read(dir.join(SHELF)) {
-        let shelf = serde_json::from_slice(&b).ok();
-        if shelf.is_none() {
-            // As with notes, keep what can't be read.
-            let _ = fs::rename(dir.join(SHELF), dir.join("library.unreadable"));
+fn read_shelf(dir: &Path) -> io::Result<Option<Shelf>> {
+    let bytes = match fs::read(dir.join(SHELF)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let bytes = match fs::read(dir.join("shelf.bin")) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let shelf = match bytes.split_first() {
+                Some((1, rest)) => postcard::from_bytes::<old::Shelf>(rest).ok().map(Shelf::from),
+                _ => None,
+            };
+            return Ok(shelf);
         }
-        return shelf;
+        Err(e) => return Err(e),
+    };
+    let shelf = serde_json::from_slice(&bytes).ok();
+    if shelf.is_none() {
+        // As with notes, keep what can't be read. If it cannot be moved
+        // aside, opening must fail rather than let a later save replace it.
+        set_aside(&dir.join(SHELF))?;
     }
-    let bytes = fs::read(dir.join("shelf.bin")).ok()?;
-    match bytes.split_first()? {
-        (1, rest) => postcard::from_bytes::<old::Shelf>(rest).ok().map(Shelf::from),
-        _ => None,
-    }
+    Ok(shelf)
 }
 
 pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>)>> {
     fs::create_dir_all(dir)?;
-    let shelf = read_shelf(dir);
+    let shelf = read_shelf(dir)?;
     let mut notes = Vec::new();
     for e in fs::read_dir(dir)?.flatten() {
         let path = e.path();
@@ -160,7 +184,9 @@ pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>)>> {
             match read_note(&path) {
                 Some(n) => notes.push(n),
                 // Keep what we can't read, out of the way.
-                None => fs::rename(&path, path.with_extension("unreadable"))?,
+                None => {
+                    set_aside(&path)?;
+                }
             }
         }
     }
@@ -1293,6 +1319,28 @@ mod tests {
         assert!(!path.exists(), "the unreadable file is set aside, not left in place");
         assert_eq!(fs::read(&aside).unwrap(), b"garbage");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_set_aside_name_skips_every_taken_one() {
+        let dir = temp_folder("set-aside-names");
+        let path = dir.join("note-1.bin");
+        fs::write(&path, b"third").unwrap();
+        fs::write(dir.join("note-1.unreadable"), b"first").unwrap();
+        fs::write(dir.join("note-1-2.unreadable"), b"second").unwrap();
+        set_aside(&path).unwrap();
+        assert_eq!(fs::read(dir.join("note-1.unreadable")).unwrap(), b"first");
+        assert_eq!(fs::read(dir.join("note-1-2.unreadable")).unwrap(), b"second");
+        assert_eq!(fs::read(dir.join("note-1-3.unreadable")).unwrap(), b"third");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_library_is_not_a_missing_one() {
+        let dir = temp_folder("shelf-read-error");
+        fs::create_dir_all(dir.join(SHELF)).unwrap();
+        assert!(load(&dir).is_err(), "a library that cannot be read must stop the load");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Two notes with the same name and the same number of pages, items
