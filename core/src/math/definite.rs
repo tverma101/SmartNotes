@@ -62,8 +62,183 @@ pub(crate) fn antiderivative(f: &Expr) -> Option<Expr> {
     proves(&found, f).then_some(found)
 }
 
-fn proves(candidate: &Expr, f: &Expr) -> bool {
-    diff_expr(candidate).is_some_and(|slope| calc_exprs_equal(&slope, f))
+pub(super) fn proves(candidate: &Expr, f: &Expr) -> bool {
+    let Some(slope) = diff_expr(candidate) else {
+        return false;
+    };
+    calc_exprs_equal(&slope, f)
+        || calc_exprs_equal(&sqrt_rewritten(&slope), &sqrt_rewritten(f))
+        || calc_exprs_equal(&trig_sq_rewritten(&slope), &trig_sq_rewritten(f))
+        || calc_exprs_equal(
+            &sincos_rewritten(&trig_sq_rewritten(&slope)),
+            &sincos_rewritten(f),
+        )
+}
+
+/// Every secant, cosecant, tangent and cotangent read through sine
+/// and cosine: the equality prover settles nested fractions over
+/// those two alone, where the four heads together defeat it.
+fn sincos_rewritten(expr: &Expr) -> Expr {
+    match expr {
+        Expr::Sec(g) => Expr::Div(bx(num(Rational::ONE)), bx(Expr::Cos(bx(sincos_rewritten(g))))),
+        Expr::Csc(g) => Expr::Div(bx(num(Rational::ONE)), bx(Expr::Sin(bx(sincos_rewritten(g))))),
+        Expr::Tan(g) => Expr::Div(
+            bx(Expr::Sin(bx(sincos_rewritten(g)))),
+            bx(Expr::Cos(bx(sincos_rewritten(g)))),
+        ),
+        Expr::Cot(g) => Expr::Div(
+            bx(Expr::Cos(bx(sincos_rewritten(g)))),
+            bx(Expr::Sin(bx(sincos_rewritten(g)))),
+        ),
+        Expr::Neg(a) => Expr::Neg(bx(sincos_rewritten(a))),
+        Expr::Add(a, b) => Expr::Add(bx(sincos_rewritten(a)), bx(sincos_rewritten(b))),
+        Expr::Sub(a, b) => Expr::Sub(bx(sincos_rewritten(a)), bx(sincos_rewritten(b))),
+        Expr::Mul(a, b) => Expr::Mul(bx(sincos_rewritten(a)), bx(sincos_rewritten(b))),
+        Expr::Div(a, b) => Expr::Div(bx(sincos_rewritten(a)), bx(sincos_rewritten(b))),
+        Expr::Pow(a, by) => Expr::Pow(bx(sincos_rewritten(a)), *by),
+        Expr::Exp(a, b) => Expr::Exp(bx(sincos_rewritten(a)), bx(sincos_rewritten(b))),
+        Expr::Sqrt(a) => Expr::Sqrt(bx(sincos_rewritten(a))),
+        Expr::Abs(a) => Expr::Abs(bx(sincos_rewritten(a))),
+        Expr::Log { base, arg } => Expr::Log {
+            base: bx(sincos_rewritten(base)),
+            arg: bx(sincos_rewritten(arg)),
+        },
+        Expr::Sin(a) => Expr::Sin(bx(sincos_rewritten(a))),
+        Expr::Cos(a) => Expr::Cos(bx(sincos_rewritten(a))),
+        Expr::Asin(a) => Expr::Asin(bx(sincos_rewritten(a))),
+        Expr::Acos(a) => Expr::Acos(bx(sincos_rewritten(a))),
+        Expr::Atan(a) => Expr::Atan(bx(sincos_rewritten(a))),
+        Expr::Angle(a, unit) => Expr::Angle(bx(sincos_rewritten(a)), *unit),
+        Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => expr.clone(),
+    }
+}
+
+/// `u^(1/2)` read as `sqrt(u)`: the same function wherever defined, so
+/// a derivative written with fractional powers proves against a
+/// square-root integrand (and the other way round).
+fn sqrt_rewritten(expr: &Expr) -> Expr {
+    match expr {
+        Expr::Exp(base, by)
+            if by.constant().is_some_and(|c| {
+                c.times(Rational::from_int(2)) == Some(Rational::ONE)
+            }) =>
+        {
+            Expr::Sqrt(bx(sqrt_rewritten(base)))
+        }
+        Expr::Neg(a) => Expr::Neg(bx(sqrt_rewritten(a))),
+        Expr::Add(a, b) => Expr::Add(bx(sqrt_rewritten(a)), bx(sqrt_rewritten(b))),
+        Expr::Sub(a, b) => Expr::Sub(bx(sqrt_rewritten(a)), bx(sqrt_rewritten(b))),
+        Expr::Mul(a, b) => Expr::Mul(bx(sqrt_rewritten(a)), bx(sqrt_rewritten(b))),
+        Expr::Div(a, b) => Expr::Div(bx(sqrt_rewritten(a)), bx(sqrt_rewritten(b))),
+        Expr::Pow(a, by) => Expr::Pow(bx(sqrt_rewritten(a)), *by),
+        Expr::Exp(a, b) => Expr::Exp(bx(sqrt_rewritten(a)), bx(sqrt_rewritten(b))),
+        Expr::Sqrt(a) => Expr::Sqrt(bx(sqrt_rewritten(a))),
+        Expr::Abs(a) => Expr::Abs(bx(sqrt_rewritten(a))),
+        Expr::Log { base, arg } => Expr::Log {
+            base: bx(sqrt_rewritten(base)),
+            arg: bx(sqrt_rewritten(arg)),
+        },
+        Expr::Sin(a) => Expr::Sin(bx(sqrt_rewritten(a))),
+        Expr::Cos(a) => Expr::Cos(bx(sqrt_rewritten(a))),
+        Expr::Tan(a) => Expr::Tan(bx(sqrt_rewritten(a))),
+        Expr::Sec(a) => Expr::Sec(bx(sqrt_rewritten(a))),
+        Expr::Csc(a) => Expr::Csc(bx(sqrt_rewritten(a))),
+        Expr::Cot(a) => Expr::Cot(bx(sqrt_rewritten(a))),
+        Expr::Asin(a) => Expr::Asin(bx(sqrt_rewritten(a))),
+        Expr::Acos(a) => Expr::Acos(bx(sqrt_rewritten(a))),
+        Expr::Atan(a) => Expr::Atan(bx(sqrt_rewritten(a))),
+        Expr::Angle(a, unit) => Expr::Angle(bx(sqrt_rewritten(a)), *unit),
+        Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => expr.clone(),
+    }
+}
+
+/// `tan(g)^2` read as `sec(g)^2 - 1` and `cot(g)^2` as
+/// `csc(g)^2 - 1`: exact identities wherever defined, and the step
+/// the cube reductions need after differentiating.
+fn trig_sq_rewritten(expr: &Expr) -> Expr {
+    match expr {
+        Expr::Pow(base, 2) => match base.as_ref() {
+            Expr::Tan(g) => Expr::Sub(
+                bx(Expr::Pow(bx(Expr::Sec(bx(trig_sq_rewritten(g)))), 2)),
+                bx(num(Rational::ONE)),
+            ),
+            Expr::Cot(g) => Expr::Sub(
+                bx(Expr::Pow(bx(Expr::Csc(bx(trig_sq_rewritten(g)))), 2)),
+                bx(num(Rational::ONE)),
+            ),
+            other => Expr::Pow(bx(trig_sq_rewritten(other)), 2),
+        },
+        Expr::Neg(a) => Expr::Neg(bx(trig_sq_rewritten(a))),
+        Expr::Add(a, b) => Expr::Add(bx(trig_sq_rewritten(a)), bx(trig_sq_rewritten(b))),
+        Expr::Sub(a, b) => Expr::Sub(bx(trig_sq_rewritten(a)), bx(trig_sq_rewritten(b))),
+        // A written product `tan(g) * tan(g)` is the same square: the
+        // symbolic differentiator multiplies factors where a reader
+        // writes a power, so pairs are gathered here too.
+        Expr::Mul(..) => {
+            let mut factors: Vec<&Expr> = Vec::new();
+            flatten_mul(expr, &mut factors);
+            let mut rewritten: Vec<Expr> =
+                factors.iter().map(|f| trig_sq_rewritten(f)).collect();
+            while let Some((at, other, arg, secant)) = squared_pair(&rewritten) {
+                rewritten[other] = Expr::Sub(
+                    bx(Expr::Pow(
+                        bx(if secant {
+                            Expr::Sec(bx(arg.clone()))
+                        } else {
+                            Expr::Csc(bx(arg.clone()))
+                        }),
+                        2,
+                    )),
+                    bx(num(Rational::ONE)),
+                );
+                rewritten.remove(at);
+            }
+            rebuild_mul(&rewritten)
+        }
+        Expr::Div(a, b) => Expr::Div(bx(trig_sq_rewritten(a)), bx(trig_sq_rewritten(b))),
+        Expr::Pow(a, by) => Expr::Pow(bx(trig_sq_rewritten(a)), *by),
+        Expr::Exp(a, b) => Expr::Exp(bx(trig_sq_rewritten(a)), bx(trig_sq_rewritten(b))),
+        Expr::Sqrt(a) => Expr::Sqrt(bx(trig_sq_rewritten(a))),
+        Expr::Abs(a) => Expr::Abs(bx(trig_sq_rewritten(a))),
+        Expr::Log { base, arg } => Expr::Log {
+            base: bx(trig_sq_rewritten(base)),
+            arg: bx(trig_sq_rewritten(arg)),
+        },
+        Expr::Sin(a) => Expr::Sin(bx(trig_sq_rewritten(a))),
+        Expr::Cos(a) => Expr::Cos(bx(trig_sq_rewritten(a))),
+        Expr::Tan(a) => Expr::Tan(bx(trig_sq_rewritten(a))),
+        Expr::Sec(a) => Expr::Sec(bx(trig_sq_rewritten(a))),
+        Expr::Csc(a) => Expr::Csc(bx(trig_sq_rewritten(a))),
+        Expr::Cot(a) => Expr::Cot(bx(trig_sq_rewritten(a))),
+        Expr::Asin(a) => Expr::Asin(bx(trig_sq_rewritten(a))),
+        Expr::Acos(a) => Expr::Acos(bx(trig_sq_rewritten(a))),
+        Expr::Atan(a) => Expr::Atan(bx(trig_sq_rewritten(a))),
+        Expr::Angle(a, unit) => Expr::Angle(bx(trig_sq_rewritten(a)), *unit),
+        Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => expr.clone(),
+    }
+}
+
+/// Two equal tangent or cotangent factors in a product, with the
+/// secant or cosecant head their square rewrites to.
+fn squared_pair(factors: &[Expr]) -> Option<(usize, usize, Expr, bool)> {
+    let head = |expr: &Expr| -> Option<(Expr, bool)> {
+        match expr {
+            Expr::Tan(arg) => Some(((**arg).clone(), true)),
+            Expr::Cot(arg) => Some(((**arg).clone(), false)),
+            _ => None,
+        }
+    };
+    for (at, factor) in factors.iter().enumerate() {
+        let Some((arg, secant)) = head(factor) else {
+            continue;
+        };
+        for (other, cand) in factors.iter().enumerate().skip(at + 1) {
+            if head(cand).is_some_and(|(found, sec)| found == arg && sec == secant) {
+                return Some((at, other, arg, secant));
+            }
+        }
+    }
+    None
 }
 
 fn search(f: &Expr, depth: usize) -> Option<Expr> {
@@ -263,6 +438,28 @@ fn substitution(over: &[Expr], under: &[Expr]) -> Option<Expr> {
                 }
                 _ => None,
             });
+        }
+        // The cube reductions, for a cubed secant or cosecant factor.
+        if power == Rational::from_int(3) {
+            let cube = match &inside {
+                Expr::Sec(g) => {
+                    let pair = mul(inside.clone(), Expr::Tan(g.clone()));
+                    let total = add(pair, ln_abs(add(inside.clone(), Expr::Tan(g.clone()))));
+                    Some(((**g).clone(), div(total, num(Rational::from_int(2)))))
+                }
+                Expr::Csc(g) => {
+                    let pair = mul(inside.clone(), Expr::Cot(g.clone()));
+                    let total = add(
+                        neg(pair),
+                        neg(ln_abs(add(inside.clone(), Expr::Cot(g.clone())))),
+                    );
+                    Some(((**g).clone(), div(total, num(Rational::from_int(2)))))
+                }
+                _ => None,
+            };
+            if let Some(try_) = cube {
+                tries.push(try_);
+            }
         }
         for (g, whole) in tries {
             if let Some(c) = diff_expr(&g).and_then(|slope| ratio(&rest, &slope)) {
@@ -1032,6 +1229,11 @@ pub(super) fn area_claim(body: &str, lo: &str, hi: &str, claimed: &str) -> Optio
 /// Right when the two numbers are the same one, wrong when they cannot be,
 /// and nothing when neither is settled.
 fn judged(value: &Expr, target: &Expr, written: &str, right: IntegralCheck) -> Option<IntegralCheck> {
+    // Endpoint arithmetic the equality prover leaves unfolded (a
+    // fractional power of zero, say) still folds exactly here.
+    if value.constant().is_some_and(|actual| target.constant() == Some(actual)) {
+        return Some(right);
+    }
     if calc_exprs_equal(value, target) || calc_exprs_equal(&doubled(value), target) {
         return Some(right);
     }
@@ -1270,3 +1472,4 @@ fn plain_roots(text: &str) -> String {
     }
     out
 }
+

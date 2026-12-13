@@ -8,6 +8,7 @@ pub fn is_integral_claim(input: &str) -> bool {
     let text = input.trim_start();
     text.starts_with('∫')
         || text.starts_with("area under ")
+        || text.starts_with("area between ")
         || input
             .split('=')
             .next()
@@ -186,11 +187,30 @@ fn antiderivative_left(side: &str) -> Option<&str> {
 }
 
 /// An area claim written `area under f from a to b`.
-fn area_left(side: &str) -> Option<(&str, &str, &str)> {
-    let rest = side.trim_start().strip_prefix("area under ")?;
+fn area_left(side: &str) -> Option<(String, String, String)> {
+    let side = side.trim_start();
+    if let Some(rest) = side.strip_prefix("area under ") {
+        let (body, rest) = rest.split_once(" from ")?;
+        let (lo, hi) = rest.split_once(" to ")?;
+        let body = body.trim();
+        return (!body.is_empty())
+            .then(|| (body.to_string(), lo.trim().to_string(), hi.trim().to_string()));
+    }
+    // `area between f and g from a to b` is the integral of the
+    // difference; the area lane below refuses it when the difference
+    // changes sign inside, where the signed integral is not the area.
+    let rest = side.strip_prefix("area between ")?;
     let (body, rest) = rest.split_once(" from ")?;
     let (lo, hi) = rest.split_once(" to ")?;
-    (!body.trim().is_empty()).then_some((body.trim(), lo.trim(), hi.trim()))
+    let (first, second) = body.split_once(" and ")?;
+    let (first, second) = (first.trim(), second.trim());
+    (!first.is_empty() && !second.is_empty()).then(|| {
+        (
+            format!("({first}) - ({second})"),
+            lo.trim().to_string(),
+            hi.trim().to_string(),
+        )
+    })
 }
 
 /// A rational bound or claimed value. An exact form outside the rationals is
@@ -469,7 +489,7 @@ pub(super) fn poly_to_expr(poly: &Polynomial) -> Expr {
 }
 
 /// `(slope, intercept)` of a degree-at-most-one polynomial expression.
-fn affine_rational(expr: &Expr) -> Option<(Rational, Rational)> {
+pub(super) fn affine_rational(expr: &Expr) -> Option<(Rational, Rational)> {
     let poly = Polynomial::from_expr(expr).ok()?;
     if poly.degree().unwrap_or(0) > 1 {
         return None;
@@ -786,6 +806,28 @@ fn frac_power_candidate(factors: &[&Expr]) -> Option<Expr> {
     Some(out.unwrap_or_else(|| expr_number(Rational::ZERO)))
 }
 
+/// `ln|sec(g) + tan(g)|`: the antiderivative of `sec(g)` over `g'`.
+fn sec_log_sum(arg: &Expr) -> Expr {
+    Expr::Log {
+        base: Box::new(Expr::E),
+        arg: Box::new(Expr::Abs(Box::new(Expr::Add(
+            Box::new(Expr::Sec(Box::new(arg.clone()))),
+            Box::new(Expr::Tan(Box::new(arg.clone()))),
+        )))),
+    }
+}
+
+/// `ln|csc(g) + cot(g)|`: minus the antiderivative of `csc(g)` over `g'`.
+fn csc_log_sum(arg: &Expr) -> Expr {
+    Expr::Log {
+        base: Box::new(Expr::E),
+        arg: Box::new(Expr::Abs(Box::new(Expr::Add(
+            Box::new(Expr::Csc(Box::new(arg.clone()))),
+            Box::new(Expr::Cot(Box::new(arg.clone()))),
+        )))),
+    }
+}
+
 /// Chain patterns `c*g' * F(g)` for one trigonometric factor (or the
 /// secant and cosecant pairs) over a polynomial `g`.
 fn trig_chain_candidate(factors: &[&Expr]) -> Option<Expr> {
@@ -796,28 +838,32 @@ fn trig_chain_candidate(factors: &[&Expr]) -> Option<Expr> {
             Expr::Cos(arg) => Some((1, (**arg).clone())),
             Expr::Tan(arg) => Some((2, (**arg).clone())),
             Expr::Cot(arg) => Some((3, (**arg).clone())),
-            Expr::Pow(inner, 2) => match inner.as_ref() {
-                Expr::Sec(arg) => Some((4, (**arg).clone())),
-                Expr::Csc(arg) => Some((5, (**arg).clone())),
+            Expr::Sec(arg) => Some((6, (**arg).clone())),
+            Expr::Csc(arg) => Some((7, (**arg).clone())),
+            Expr::Pow(inner, power) => match inner.as_ref() {
+                Expr::Sec(arg) if *power == 2 => Some((4, (**arg).clone())),
+                Expr::Csc(arg) if *power == 2 => Some((5, (**arg).clone())),
+                Expr::Sec(arg) if *power == 3 => Some((8, (**arg).clone())),
+                Expr::Csc(arg) if *power == 3 => Some((9, (**arg).clone())),
                 _ => None,
             },
             _ => None,
         }
     };
-    let mut found: Option<(usize, u8, Expr)> = None;
+    let mut found: Vec<(usize, u8, Expr)> = Vec::new();
     for (index, factor) in factors.iter().enumerate() {
         if let Some((kind, arg)) = shape(factor) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some((index, kind, arg));
+            found.push((index, kind, arg));
         }
     }
     // Secant/cosecant pair patterns: Sec(g)*Tan(g) and Csc(g)*Cot(g).
-    if found.is_none() {
+    // With two shaped factors the pair is the only pattern that fits,
+    // and a bare `tan(g)` beside `sec(g)` must reach it, not the
+    // single-factor chain below.
+    if found.len() != 1 {
         return trig_pair_candidate(factors);
     }
-    let (at, kind, arg) = found?;
+    let (at, kind, arg) = found.remove(0);
     let g = Polynomial::from_expr(&arg).ok()?;
     let g_prime = g.derivative().ok()?;
     let rest: Vec<Expr> = factors
@@ -848,7 +894,38 @@ fn trig_chain_candidate(factors: &[&Expr]) -> Option<Expr> {
             expr_mul_const(c, log)
         }
         4 => expr_mul_const(c, Expr::Tan(Box::new(arg))),
-        _ => expr_mul_const(c.negated()?, Expr::Cot(Box::new(arg))),
+        5 => expr_mul_const(c.negated()?, Expr::Cot(Box::new(arg))),
+        // `ln|sec(g) + tan(g)|`, whose derivative is `sec(g)` wherever
+        // both sides are defined; the cosecant twin carries a minus.
+        6 => expr_mul_const(c, sec_log_sum(&arg)),
+        7 => expr_mul_const(c.negated()?, csc_log_sum(&arg)),
+        // The reduction formulas for the cubes.
+        8 => expr_mul_const(
+            c,
+            Expr::Div(
+                Box::new(Expr::Add(
+                    Box::new(Expr::Mul(
+                        Box::new(Expr::Sec(Box::new(arg.clone()))),
+                        Box::new(Expr::Tan(Box::new(arg.clone()))),
+                    )),
+                    Box::new(sec_log_sum(&arg)),
+                )),
+                Box::new(Expr::Number(Rational::from_int(2))),
+            ),
+        ),
+        _ => expr_mul_const(
+            c,
+            Expr::Div(
+                Box::new(Expr::Add(
+                    Box::new(Expr::Neg(Box::new(Expr::Mul(
+                        Box::new(Expr::Csc(Box::new(arg.clone()))),
+                        Box::new(Expr::Cot(Box::new(arg.clone()))),
+                    )))),
+                    Box::new(Expr::Neg(Box::new(csc_log_sum(&arg)))),
+                )),
+                Box::new(Expr::Number(Rational::from_int(2))),
+            ),
+        ),
     };
     Some(out)
 }
@@ -1895,6 +1972,12 @@ fn family_domain_covers(integrand: &Expr, primitive: &Expr) -> bool {
     let primitive_negated = matches!(primitive, Expr::Neg(_));
     let primitive = unnegated(primitive);
     let integrand = unnegated(integrand);
+    // `ln|sec(g) + tan(g)|` and its cosecant twin, alone or as a part of
+    // a cube reduction: every part is defined exactly where the secant
+    // or cosecant factor is, so one constant serves on each interval.
+    if trig_family_covers(integrand, primitive, primitive_negated) {
+        return true;
+    }
     // `ln|g|` against `c/g`, and the logarithm-of-trigonometric pairs.
     if let Expr::Log { base, arg } = primitive {
         if matches!(base.as_ref(), Expr::E) {
@@ -2035,6 +2118,160 @@ fn log_abs_trig_head(expr: &Expr) -> Option<(TrigHeadName, &Expr)> {
     direct_trig_head(expr)
 }
 
+/// `(secant?, arg)` when the expression is `ln|sec(arg) + tan(arg)|`
+/// or `ln|csc(arg) + cot(arg)|`, in either written order.
+fn log_sum_head(expr: &Expr) -> Option<(bool, Expr)> {
+    let Expr::Log { base, arg } = expr else {
+        return None;
+    };
+    if !matches!(base.as_ref(), Expr::E) {
+        return None;
+    }
+    let Expr::Abs(inner) = arg.as_ref() else {
+        return None;
+    };
+    let Expr::Add(a, b) = inner.as_ref() else {
+        return None;
+    };
+    let pair = |first: &Expr, second: &Expr| -> Option<(bool, Expr)> {
+        match (first, second) {
+            (Expr::Sec(g), Expr::Tan(h)) if g == h => Some((true, (**g).clone())),
+            (Expr::Tan(g), Expr::Sec(h)) if g == h => Some((true, (**g).clone())),
+            (Expr::Csc(g), Expr::Cot(h)) if g == h => Some((false, (**g).clone())),
+            (Expr::Cot(g), Expr::Csc(h)) if g == h => Some((false, (**g).clone())),
+            _ => None,
+        }
+    };
+    pair(a.as_ref(), b.as_ref())
+}
+
+/// The expression with numeric constant factors and outer negations
+/// removed, and whether an odd number of negations was removed.
+fn signed_core(expr: &Expr) -> (bool, Expr) {
+    let mut negated = false;
+    let mut current = expr.clone();
+    loop {
+        match &current {
+            Expr::Neg(inner) => {
+                negated = !negated;
+                current = (**inner).clone();
+            }
+            Expr::Mul(..) => {
+                let mut factors: Vec<&Expr> = Vec::new();
+                flatten_mul(&current, &mut factors);
+                // Nothing to strip: rebuilding the same product would
+                // loop here forever.
+                if factors.iter().all(|f| f.constant().is_none()) {
+                    break;
+                }
+                let mut sign = Rational::ONE;
+                let mut kept: Vec<Expr> = Vec::new();
+                for factor in factors {
+                    match factor.constant() {
+                        Some(value) => {
+                            if value.numer() < 0 {
+                                sign = sign.negated().unwrap_or(sign);
+                            }
+                        }
+                        None => kept.push(factor.clone()),
+                    }
+                }
+                if sign.numer() < 0 {
+                    negated = !negated;
+                }
+                current = kept
+                    .into_iter()
+                    .reduce(|acc, f| Expr::Mul(Box::new(acc), Box::new(f)))
+                    .unwrap_or(Expr::Number(Rational::ONE));
+            }
+            Expr::Div(num, den) => match den.constant() {
+                Some(value) if !value.is_zero() => {
+                    if value.numer() < 0 {
+                        negated = !negated;
+                    }
+                    current = (**num).clone();
+                }
+                _ => break,
+            },
+            _ => break,
+        }
+    }
+    (negated, current)
+}
+
+/// Whether parts of a cube-reduction primitive are each defined exactly
+/// where the secant or cosecant factor is: the product pair and the
+/// logarithm sum, under sums, negations and constant scalings.
+fn trig_part_covered(secant: bool, arg: &Expr, part: &Expr) -> bool {
+    match part {
+        Expr::Neg(inner) => trig_part_covered(secant, arg, inner),
+        Expr::Add(a, b) | Expr::Sub(a, b) => {
+            trig_part_covered(secant, arg, a) && trig_part_covered(secant, arg, b)
+        }
+        Expr::Div(num, den) if den.constant().is_some_and(|c| !c.is_zero()) => {
+            trig_part_covered(secant, arg, num)
+        }
+        Expr::Mul(..) => {
+            let mut factors: Vec<&Expr> = Vec::new();
+            flatten_mul(part, &mut factors);
+            let kept: Vec<&Expr> = factors
+                .into_iter()
+                .filter(|f| f.constant().is_none())
+                .collect();
+            if kept.len() == 1 {
+                return trig_part_covered(secant, arg, kept[0]);
+            }
+            if kept.len() != 2 {
+                return false;
+            }
+            let pair = |first: &Expr, second: &Expr| -> bool {
+                match (first, second) {
+                    (Expr::Sec(g), Expr::Tan(h)) if g.as_ref() == arg => h.as_ref() == arg,
+                    (Expr::Tan(g), Expr::Sec(h)) if g.as_ref() == arg => h.as_ref() == arg,
+                    (Expr::Csc(g), Expr::Cot(h)) if g.as_ref() == arg => h.as_ref() == arg,
+                    (Expr::Cot(g), Expr::Csc(h)) if g.as_ref() == arg => h.as_ref() == arg,
+                    _ => false,
+                }
+            };
+            secant == matches!(kept[0], Expr::Sec(_) | Expr::Tan(_)) && pair(kept[0], kept[1])
+        }
+        Expr::Log { .. } => log_sum_head(part).is_some_and(|(sec, g)| sec == secant && g == *arg),
+        _ => false,
+    }
+}
+
+/// The secant, cosecant and cube family shapes of
+/// `family_domain_covers`: the primitive's every part is defined
+/// exactly where its integrand factor is.
+fn trig_family_covers(integrand: &Expr, primitive: &Expr, primitive_negated: bool) -> bool {
+    let (integrand_negated, integrand_core) = signed_core(integrand);
+    let (primitive_scaled_negated, primitive_core) = signed_core(primitive);
+    let primitive_negated = primitive_negated ^ primitive_scaled_negated;
+    let head = match &integrand_core {
+        Expr::Sec(arg) => (true, arg.as_ref().clone(), false),
+        Expr::Csc(arg) => (false, arg.as_ref().clone(), false),
+        Expr::Pow(inner, 3) => match inner.as_ref() {
+            Expr::Sec(arg) => (true, arg.as_ref().clone(), true),
+            Expr::Csc(arg) => (false, arg.as_ref().clone(), true),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let (secant, arg, cube) = head;
+    if cube {
+        return trig_part_covered(secant, &arg, &primitive_core);
+    }
+    // A bare secant wants the logarithm sum with the same sign as the
+    // integrand's coefficient; a bare cosecant wants the opposite.
+    let sign_matches = if secant {
+        integrand_negated == primitive_negated
+    } else {
+        integrand_negated != primitive_negated
+    };
+    sign_matches
+        && log_sum_head(&primitive_core).is_some_and(|(sec, g)| sec == secant && g == arg)
+}
+
 fn direct_trig_head(expr: &Expr) -> Option<(TrigHeadName, &Expr)> {
     match expr {
         Expr::Sin(arg) => Some((TrigHeadName::Sin, arg)),
@@ -2098,6 +2335,19 @@ fn candidate_antideriv_check(
                 return Err(StepError::UnsupportedIntegral);
             }
             Ok(IntegralCheck::Antiderivative { family, domain })
+        }
+        // The textual differentiator may refuse a shape its symbolic
+        // counterpart proves by the chain rule and a trigonometric
+        // identity (the secant cube). Differentiation into exact
+        // equality is the same proof the definite lane accepts.
+        _ if super::definite::proves(&candidate, &integrand) => {
+            if family && !family_domain_covers(&integrand, &claimed) {
+                return Err(StepError::UnsupportedIntegral);
+            }
+            Ok(IntegralCheck::Antiderivative {
+                family,
+                domain: DerivativeDomain::Unlisted,
+            })
         }
         _ => Err(StepError::UnsupportedIntegral),
     }
@@ -2238,6 +2488,35 @@ fn check_definite_candidate(
 }
 
 
+/// Whether the derivative of the primitive and the integrand are the
+/// same rational function, by exact cross-multiplication. Exclusions
+/// are not compared: the identity is read wherever the integrand is
+/// defined, which is exactly the domain the claim then stands on.
+fn rational_derivative_matches(integrand: &Expr, primitive: &Expr) -> bool {
+    let Some(diff) = diff_expr(primitive) else {
+        return false;
+    };
+    match (
+        RationalFunction::from_expr(&diff),
+        RationalFunction::from_expr(integrand),
+    ) {
+        (Ok(a), Ok(b)) => rational_functions_equal(&a, &b),
+        _ => false,
+    }
+}
+
+/// The integrand's own domain, as a `DerivativeDomain`: the rational
+/// exclusion points when there are any, else unlisted.
+fn integrand_domain(integrand: &Expr) -> DerivativeDomain {
+    let Ok(function) = RationalFunction::from_expr(integrand) else {
+        return DerivativeDomain::Unlisted;
+    };
+    match pole_points(&function) {
+        Ok(points) if !points.is_empty() => DerivativeDomain::Excludes(points),
+        _ => DerivativeDomain::Unlisted,
+    }
+}
+
 fn check_antiderivative(body: &str, claimed: &str) -> Result<IntegralCheck, StepError> {
     let integrand = body.trim();
     if integrand.is_empty() {
@@ -2273,8 +2552,32 @@ fn check_antiderivative(body: &str, claimed: &str) -> Result<IntegralCheck, Step
         }
         // A domain-only mismatch is a branch/domain question, not a false
         // value. Keep it grey instead of calling a partial primitive red.
-        Ok(DerivativeCheck::DomainOnly(_) | DerivativeCheck::Wrong { evidence: DerivativeEvidence::Domain { .. } }) => {
-            Err(StepError::UnsupportedIntegral)
+        // One exception is proved exactly here: when the integrand and
+        // the derivative of the primitive are the same rational
+        // function, the primitive holds wherever the integrand is
+        // defined, even at a removable hole where it is also defined
+        // (`x^3/3 + x` for `(x^3+x)/x` at `0`). The claim then stands
+        // on the integrand's own domain.
+        Ok(DerivativeCheck::DomainOnly(_)
+            | DerivativeCheck::Wrong { evidence: DerivativeEvidence::Domain { .. } }) => {
+            match (parse(integrand), parse(&primitive)) {
+                (Ok(integrand_expr), Ok(primitive_expr))
+                    if rational_derivative_matches(&integrand_expr, &primitive_expr) =>
+                {
+                    let domain = integrand_domain(&integrand_expr);
+                    if family
+                        && domain != DerivativeDomain::AllReals
+                        && !family_domain_covers(&integrand_expr, &primitive_expr)
+                    {
+                        return Err(StepError::UnsupportedIntegral);
+                    }
+                    Ok(IntegralCheck::Antiderivative { family, domain })
+                }
+                // The generated candidate may still prove the claim
+                // by differentiation where the textual lane stopped
+                // at the domain question.
+                _ => candidate_antideriv_check(body, &primitive, family),
+            }
         }
         Ok(DerivativeCheck::Wrong { evidence }) => Ok(IntegralCheck::Wrong {
             evidence: IntegralEvidence::Antiderivative(evidence),
@@ -2461,9 +2764,9 @@ pub fn integral_claim(input: &str) -> Result<IntegralCheck, StepError> {
     let input = &*in_x(input);
     let (left, right) = split_exact_equality(input).ok_or(StepError::IntegralForm)?;
     if let Some((body, lo, hi)) = area_left(left) {
-        return check_area(body, lo, hi, right).or_else(|error| match error {
+        return check_area(&body, &lo, &hi, right).or_else(|error| match error {
             StepError::UnsupportedIntegral | StepError::IntegralForm => {
-                super::definite::area_claim(body, lo, hi, right).ok_or(error)
+                super::definite::area_claim(&body, &lo, &hi, right).ok_or(error)
             }
             _ => Err(error),
         });

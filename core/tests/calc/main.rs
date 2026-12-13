@@ -14,5 +14,6 @@ mod pages_reach;
 mod reach;
 mod worked;
 mod worked_derivatives;
+mod worked_integrals_reach;
 mod worked_limits;
 mod worded;

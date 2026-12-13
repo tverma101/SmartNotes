@@ -84,6 +84,7 @@ pub(crate) use self::exp_solve::{solves, solves_alone};
 pub(crate) use self::subscripts::is_subscript_name;
 pub(crate) use self::derivative::{flatten_mul, rebuild_mul, subst_x};
 pub(in crate::math) use self::integrals::{ftc_text_parts, plain_bounds};
+pub(crate) use self::definite::{antiderivative as definite_antiderivative, definite_expr};
 pub(crate) use self::limit::limit_page_step;
 pub(crate) use self::integrals::{antiderivative_candidate, const_value};
 pub(in crate::math) use self::integrals::poly_to_expr;
