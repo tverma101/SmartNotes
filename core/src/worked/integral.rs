@@ -5,7 +5,7 @@
 //! plan whose every step comes back plainly right is returned, so a form
 //! the checker cannot prove is simply not shown.
 
-use super::limit::{const_text, 
+use super::limit::{const_text, diff_expr,
     mk_add, mk_div, mk_mul, mk_neg, mk_pow, mk_sub, node_count, num, poly_of_expr,
     poly_to_expr, render_expr, split_top_eq,
 };
@@ -837,6 +837,28 @@ fn parts_candidate(expr: &Expr) -> Option<Cand> {
             None => others.push(factor.clone()),
         }
     }
+    // The cyclic pair: `e^x` beside `sin(x)` or `cos(x)`, where parts
+    // applied twice lands back on the start.
+    if poly_factor.is_none() && others.len() == 2 {
+        let is_exp_x = |e: &Expr| matches!(e, Expr::Exp(base, exp) if **base == Expr::E && **exp == Expr::X);
+        let (a, b) = (&others[0], &others[1]);
+        let exp_x = Expr::Exp(Box::new(Expr::E), Box::new(Expr::X));
+        let sin_x = Expr::Sin(Box::new(Expr::X));
+        let cos_x = Expr::Cos(Box::new(Expr::X));
+        let halve = |e: Expr| mk_div(e, num(Rational::from_int(2)));
+        if (is_exp_x(a) && matches!(b, Expr::Sin(i) if **i == Expr::X))
+            || (is_exp_x(b) && matches!(a, Expr::Sin(i) if **i == Expr::X))
+        {
+            let f = halve(mk_mul(exp_x, mk_sub(sin_x, cos_x)));
+            return Some(Cand { f: with_number(coeff, f), kind: CandKind::Parts });
+        }
+        if (is_exp_x(a) && matches!(b, Expr::Cos(i) if **i == Expr::X))
+            || (is_exp_x(b) && matches!(a, Expr::Cos(i) if **i == Expr::X))
+        {
+            let f = halve(mk_mul(exp_x, mk_add(sin_x, cos_x)));
+            return Some(Cand { f: with_number(coeff, f), kind: CandKind::Parts });
+        }
+    }
     let poly = poly_factor?;
     if others.len() != 1 || poly.degree().unwrap_or(0) == 0 {
         return None;
@@ -990,7 +1012,128 @@ fn best_candidate(expr: &Expr) -> Option<Cand> {
     if let Some(f) = antiderivative_candidate(expr) {
         return Some(Cand { f, kind: CandKind::Termwise });
     }
-    parts_candidate(expr)
+    synthetic_candidate(expr).or_else(|| parts_candidate(expr))
+}
+
+/// The whole square root of a nonnegative integer, when it is one.
+fn isqrt(value: i128) -> Option<i128> {
+    if value < 0 {
+        return None;
+    }
+    let mut root = (value as f64).sqrt() as i128;
+    while (root + 1) * (root + 1) <= value {
+        root += 1;
+    }
+    while root * root > value {
+        root -= 1;
+    }
+    (root * root == value).then_some(root)
+}
+
+/// The square root of a rational that has one, when it does.
+fn rat_sqrt(value: Rational) -> Option<Rational> {
+    Rational::new(isqrt(value.numer())?, isqrt(value.denom())?)
+}
+
+/// Antiderivatives for four taught shapes the general patterns miss,
+/// each named by its substitution: `ln(x)/x`, `sin(x)cos(x)`,
+/// `1/(x^2 + a^2)`, and a linear numerator over a quadratic root.
+fn synthetic_candidate(expr: &Expr) -> Option<Cand> {
+    let ln_x = || Expr::Log { base: Box::new(Expr::E), arg: Box::new(Expr::X) };
+    let (coeff, rest) = split_coeff(expr);
+    if rest.len() == 2 {
+        let at = |pred: &dyn Fn(&Expr) -> bool| rest.iter().position(pred);
+        let is_ln = |f: &Expr| matches!(f, Expr::Log { base, arg } if **base == Expr::E && **arg == Expr::X);
+        let is_inv_x = |f: &Expr| {
+            matches!(f, Expr::Exp(a, b) if **a == Expr::X && **b == num(Rational::from_int(-1)))
+                || matches!(f, Expr::Pow(a, -1) if **a == Expr::X)
+                || matches!(f, Expr::Div(a, b) if **a == num(Rational::ONE) && **b == Expr::X)
+        };
+        if let (Some(_), Some(_)) = (at(&is_ln), at(&is_inv_x)) {
+            if at(&is_ln) != at(&is_inv_x) {
+                let g = ln_x();
+                let f = with_number(coeff, mk_div(mk_pow(g.clone(), 2), num(Rational::from_int(2))));
+                return Some(Cand {
+                    f,
+                    kind: CandKind::Chain { g_text: "ln(x)".to_string(), coeff: Rational::ONE, factor: g.clone(), g },
+                });
+            }
+        }
+        let sin_at = at(&|f: &Expr| matches!(f, Expr::Sin(a) if **a == Expr::X));
+        let cos_at = at(&|f: &Expr| matches!(f, Expr::Cos(a) if **a == Expr::X));
+        if let (Some(s), Some(c)) = (sin_at, cos_at) {
+            if s != c {
+                let g = Expr::Sin(Box::new(Expr::X));
+                let f = with_number(coeff, mk_div(mk_pow(g.clone(), 2), num(Rational::from_int(2))));
+                return Some(Cand {
+                    f,
+                    kind: CandKind::Chain { g_text: "sin(x)".to_string(), coeff: Rational::ONE, factor: g.clone(), g },
+                });
+            }
+        }
+    }
+    // `1/(x^2 + a^2)`, with any constant factor in front of it.
+    let (atom, scale) = if rest.len() == 1 {
+        (rest[0].clone(), coeff)
+    } else {
+        (expr.clone(), Rational::ONE)
+    };
+    if let Expr::Exp(den, power) = &atom {
+        if **power == num(Rational::from_int(-1)) {
+            if let Some(den_poly) = poly_of_expr(den) {
+                let a_sq = den_poly.coeff(0);
+                if den_poly.degree() == Some(2)
+                    && den_poly.coeff(2) == Rational::ONE
+                    && den_poly.coeff(1).is_zero()
+                    && a_sq.numer() > 0
+                {
+                    if let Some(a) = rat_sqrt(a_sq) {
+                        let g = mk_div(Expr::X, num(a));
+                        let g_text = render_expr(&g)?;
+                        let f = with_number(scale, mk_div(Expr::Atan(Box::new(g.clone())), num(a)));
+                        return Some(Cand {
+                            f,
+                            kind: CandKind::Chain { g_text, coeff: scale, factor: atom.clone(), g },
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // `P(x)/sqrt(Q(x))` with `P` a constant times `Q'`: the root earns
+    // a factor of two for every step `Q` takes.
+    if let Expr::Div(top, bottom) = expr {
+        if let Expr::Sqrt(radicand) = &**bottom {
+            if let (Some(p_poly), Some(q_poly)) = (poly_of_expr(top), poly_of_expr(radicand)) {
+                if let Ok(q_prime) = q_poly.derivative() {
+                    if q_prime.degree() == Some(1) && p_poly.degree() == Some(1) {
+                        let slope = q_prime.coeff(1);
+                        if !slope.is_zero() {
+                            if let Some(lambda) = p_poly.coeff(1).over(slope) {
+                                let expect = q_prime.mul(&Polynomial::constant(lambda)).ok()?;
+                                if expect == p_poly {
+                                    if let Some(two_lambda) = lambda.times(Rational::from_int(2)) {
+                                        let f = with_number(two_lambda, Expr::Sqrt(Box::new((**radicand).clone())));
+                                        let g_text = render_expr(radicand)?;
+                                        return Some(Cand {
+                                            f,
+                                            kind: CandKind::Chain {
+                                                g_text,
+                                                coeff: two_lambda,
+                                                factor: expr.clone(),
+                                                g: (**radicand).clone(),
+                                            },
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Whether an expression carries a named function beyond powers.
@@ -1074,29 +1217,79 @@ fn is_bare_named(integrand: &Expr) -> bool {
     }
 }
 
+/// `Let u = g, du = h dx.` for a substitution `g`, in the page's letter.
+fn substitution_why(g: &Expr, g_text: &str, dummy: char) -> String {
+    let g_shown = in_dummy(g_text, dummy);
+    match diff_expr(g, 0).and_then(|d| render_expr(&d)) {
+        Some(d_text) if d_text != "1" => {
+            format!("Let u = {g_shown}, du = {} d{dummy}.", in_dummy(&d_text, dummy))
+        }
+        _ => format!("Let u = {g_shown}, du = d{dummy}."),
+    }
+}
+
+/// The words by parts: the two parts named, as they are taught.
+fn parts_why(integrand: &Expr, dummy: char) -> String {
+    let (_, rest) = split_coeff(integrand);
+    let shown = |e: &Expr| render_expr(e).map(|t| in_dummy(&t, dummy)).unwrap_or_default();
+    // A bare logarithm: `u` is the logarithm and `dv` is `dx`.
+    if rest.len() == 1 {
+        if let Expr::Log { .. } = &rest[0] {
+            return format!("Let u = {}, dv = dx.", shown(&rest[0]));
+        }
+    }
+    // A logarithm with a polynomial beside it: the logarithm is `u`.
+    if let Some(at) = rest.iter().position(|f| matches!(f, Expr::Log { base, .. } if matches!(base.as_ref(), Expr::E))) {
+        let others: Vec<Expr> = rest.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, f)| (*f).clone()).collect();
+        if !others.is_empty() {
+            return format!("Let u = {}, dv = {} dx.", shown(&rest[at]), shown(&rebuild_mul(&others)));
+        }
+    }
+    // A polynomial beside one other factor: the polynomial is `u`.
+    let polys: Vec<&Expr> = rest.iter().filter(|f| poly_of_expr(f).is_some()).collect();
+    if polys.len() == 1 && rest.len() >= 2 {
+        let others: Vec<Expr> = rest.iter().filter(|f| !std::ptr::eq(*f, polys[0])).cloned().collect();
+        if !others.is_empty() {
+            return format!("Let u = {}, dv = {} dx.", shown(polys[0]), shown(&rebuild_mul(&others)));
+        }
+    }
+    // No polynomial: the first factor is `u`, as in the cyclic
+    // `e^x sin(x)` where parts is applied twice.
+    if rest.len() >= 2 {
+        return format!("Let u = {}, dv = {} dx.", shown(&rest[0]), shown(&rebuild_mul(&rest[1..])));
+    }
+    "Integrate by parts.".to_string()
+}
+
 /// The words for a finished antiderivative step, by how it was reached.
-fn final_why(integrand: &Expr, cand: &Cand) -> String {
+fn final_why(integrand: &Expr, cand: &Cand, dummy: char) -> String {
     match &cand.kind {
         // A quotient of powers can come out of this candidate too, and
         // nobody would call that parts.
         CandKind::Parts if RationalFunction::from_expr(&cand.f).is_ok() => "Power rule on each term.".to_string(),
-        CandKind::Parts => "Integrate by parts.".to_string(),
-        CandKind::Chain { g_text, .. } => {
+        CandKind::Parts => parts_why(integrand, dummy),
+        CandKind::Chain { g_text, g, .. } => {
             if power_like(integrand, 0) {
                 if has_log(&cand.f, 0) && !has_named_fn(&cand.f, 0) {
-                    "The antiderivative of 1/x is ln(|x|).".to_string()
+                    if in_dummy(g_text, dummy) == dummy.to_string() {
+                        "The antiderivative of 1/x is ln(|x|).".to_string()
+                    } else {
+                        substitution_why(g, g_text, dummy)
+                    }
                 } else {
                     "Power rule.".to_string()
                 }
-            } else if is_bare_named(integrand) {
+            } else if is_bare_named(integrand)
+                || (in_dummy(g_text, dummy) == dummy.to_string() && has_named_fn(&cand.f, 0))
+            {
                 "Standard antiderivative.".to_string()
             } else {
-                format!("Let u = {g_text}.")
+                substitution_why(g, g_text, dummy)
             }
         }
         CandKind::Termwise => {
             if looks_like_parts(integrand) {
-                return "Integrate by parts.".to_string();
+                return parts_why(integrand, dummy);
             }
             let mut terms = Vec::new();
             sum_terms(integrand, false, &mut terms, 0);
@@ -1137,8 +1330,38 @@ fn bound_expr(text: &str, dummy: char) -> Option<Expr> {
 }
 
 /// One side of the limits difference: the antiderivative put in the
-/// bound, folded to a number when it is one.
+/// bound, term by term where every term folds to a number there, so
+/// the substitution itself is written out: `8 - 4 + 2`, not just `6`.
 fn side_text(f: &Expr, bound: &Expr) -> Option<String> {
+    let mut terms: Vec<(bool, Expr)> = Vec::new();
+    sum_terms(f, false, &mut terms, 0);
+    if terms.len() > 1 {
+        let mut out = String::new();
+        let mut all_numbers = true;
+        for (index, (negated, term)) in terms.iter().enumerate() {
+            match subst_x(term, bound).constant() {
+                Some(r) => {
+                    let negative = *negated != (r.numer() < 0);
+                    let text = rat_text(r.abs_value()?);
+                    if index == 0 {
+                        if negative {
+                            out.push('-');
+                        }
+                    } else {
+                        out.push_str(if negative { " - " } else { " + " });
+                    }
+                    out.push_str(&text);
+                }
+                None => {
+                    all_numbers = false;
+                    break;
+                }
+            }
+        }
+        if all_numbers && !out.is_empty() {
+            return Some(out);
+        }
+    }
     let value = subst_x(f, bound);
     if let Some(r) = value.constant() {
         return Some(rat_text(r));
@@ -1353,7 +1576,7 @@ fn finished_step(integrand: &Expr, cand: &Cand, dummy: char) -> Option<Step> {
     let f_text = render_expr(&cand.f)?;
     Some(cont(
         in_dummy(&format!("{f_text} + C"), dummy),
-        final_why(integrand, cand),
+        final_why(integrand, cand, dummy),
     ))
 }
 
@@ -1491,12 +1714,77 @@ fn indefinite_variants(src: &ParsedInt, integrand: &Expr) -> Vec<Vec<Step>> {
                     if src.integrand_text.contains("sqrt") {
                         finished.line = finished.line.replace(&format!("2{dummy}^(1/2)"), &format!("2 sqrt({dummy})"));
                     }
-                    if let Some(text) = render_expr(&rewritten) {
+                    // When a substitution reached the answer, or the
+                    // answer is a logarithm, the powers line says
+                    // nothing the question did not.
+                    let log_answer = has_log(&cand.f, 0) && !has_named_fn(&cand.f, 0);
+                    let substitution_answer = log_answer
+                        || matches!(&cand.kind, CandKind::Chain { g, .. }
+                            if has_named_fn(&cand.f, 0) || (*g != Expr::X && g.constant().is_none()));
+                    if substitution_answer {
+                        out.push(vec![finished]);
+                    } else if let Some(text) = render_expr(&rewritten) {
                         out.push(vec![
                             cont(
                                 format!("int {} d{}", in_dummy(&text, dummy), dummy),
                                 "Write roots and reciprocals as powers.",
                             ),
+                            finished,
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+    // A squared sine, cosine or tangent first rewritten by its
+    // identity, where the checker proves that line.
+    {
+        let (coeff, rest) = split_coeff(integrand);
+        if rest.len() == 1 {
+            let two_x = mk_mul(num(Rational::from_int(2)), Expr::X);
+            let one = num(Rational::ONE);
+            let pattern: Option<(Expr, String)> = match &rest[0] {
+                Expr::Pow(base, 2) if matches!(base.as_ref(), Expr::Sin(a) if **a == Expr::X) => Some((
+                    mk_div(mk_sub(one.clone(), Expr::Cos(Box::new(two_x))), num(Rational::from_int(2))),
+                    "Use sin(x)^2 = (1-cos(2x))/2.".to_string(),
+                )),
+                Expr::Pow(base, 2) if matches!(base.as_ref(), Expr::Cos(a) if **a == Expr::X) => Some((
+                    mk_div(mk_add(one.clone(), Expr::Cos(Box::new(two_x))), num(Rational::from_int(2))),
+                    "Use cos(x)^2 = (1+cos(2x))/2.".to_string(),
+                )),
+                Expr::Pow(base, 2) if matches!(base.as_ref(), Expr::Tan(a) if **a == Expr::X) => Some((
+                    mk_sub(Expr::Pow(Box::new(Expr::Sec(Box::new(Expr::X))), 2), one.clone()),
+                    "Use tan(x)^2 = sec(x)^2 - 1.".to_string(),
+                )),
+                _ => None,
+            };
+            if let Some((body, why_first)) = pattern {
+                let rewritten = with_number(coeff, body.clone());
+                // The candidate search wants the terms separated; the
+                // line shown keeps the factored identity.
+                let (bcoeff, brest) = split_coeff(&body);
+                let (scale, inner) = if brest.len() == 1 {
+                    (coeff.times(bcoeff).unwrap_or(coeff), brest[0].clone())
+                } else {
+                    (coeff, body.clone())
+                };
+                let mut terms: Vec<(bool, Expr)> = Vec::new();
+                sum_terms(&inner, false, &mut terms, 0);
+                let mut distributed: Option<Expr> = None;
+                for (negated, term) in &terms {
+                    let piece = with_number(scale, term.clone());
+                    let piece = if *negated { mk_neg(piece) } else { piece };
+                    distributed = Some(match distributed {
+                        None => piece,
+                        Some(acc) => mk_add(acc, piece),
+                    });
+                }
+                let search = distributed.unwrap_or_else(|| rewritten.clone());
+                if let (Some(cand), Some(text)) = (best_candidate(&search), render_expr(&rewritten)) {
+                    if let Some(mut finished) = finished_step(&search, &cand, dummy) {
+                        finished.why = "Integrate term by term.".to_string();
+                        out.push(vec![
+                            cont(format!("int {} d{}", in_dummy(&text, dummy), dummy), why_first),
                             finished,
                         ]);
                     }
