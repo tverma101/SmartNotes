@@ -10,6 +10,10 @@ fn state(line: &str) -> Option<LineState> {
     check(&[line]).lines.into_iter().next()
 }
 
+fn states(lines: &[&str]) -> Vec<LineState> {
+    check(lines).lines
+}
+
 fn is_green(line: &str) -> bool {
     matches!(state(line), Some(LineState::Limit { .. }))
 }
@@ -251,4 +255,42 @@ fn a_rounded_limit_is_not_called_wrong() {
     for line in ["lim_{x->inf} (1+1/x)^x = 2.719", "lim_{x->2} x = 2.1"] {
         assert!(is_wrong(line), "{line}: {:?}", state(line));
     }
+}
+
+#[test]
+fn oscillation_and_standard_limits_refuse_terrible_twins() {
+    assert!(is_green("lim_{x->inf} x*sin(x) = DNE"), "{:?}", state("lim_{x->inf} x*sin(x) = DNE"));
+    assert!(
+        matches!(state("lim_{x->inf} x*sin(x) = inf"), Some(LineState::Wrong { .. })),
+        "{:?}",
+        state("lim_{x->inf} x*sin(x) = inf")
+    );
+    for line in [
+        "lim_{x->inf} x*sin(x) = 0",
+        "lim_{x->0} sin(x)/x = 0",
+        "lim_{x->inf} (2x+1)/x = 3",
+        "lim_{x->0} (e^x-1)/x = 2",
+    ] {
+        assert!(is_wrong(line), "{line}: {:?}", state(line));
+    }
+}
+
+#[test]
+fn difference_quotient_steps_refuse_dropped_terms() {
+    let page = [
+        "lim_{h->0} ((x+h)^3-x^3)/h",
+        "= lim_{h->0} (3x^2h+3xh^2+h^3)/h",
+        "= lim_{h->0} (3x^2+3xh+h^2)",
+        "= 3x^2",
+    ];
+    for line in states(&page).iter().skip(1) {
+        assert!(matches!(line, LineState::Proven | LineState::Limit { .. }), "{page:?}: {line:?}");
+    }
+    let twin = [
+        "lim_{h->0} ((x+h)^3-x^3)/h",
+        "= lim_{h->0} (3x^2h+h^3)/h",
+        "= lim_{h->0} (3x^2+3xh+h^2)",
+        "= 3x^2",
+    ];
+    assert!(matches!(states(&twin)[1], LineState::Wrong { .. }), "{twin:?}");
 }

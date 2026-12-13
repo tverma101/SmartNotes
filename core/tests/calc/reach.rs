@@ -24,6 +24,14 @@ fn is_green(line: &str) -> bool {
                 | LineState::Integral { .. }
                 | LineState::Definite
                 | LineState::Proven
+                | LineState::Application
+                | LineState::Area
+                | LineState::Improper { .. }
+                | LineState::Trig { .. }
+                | LineState::Unit
+                | LineState::Series { .. }
+                | LineState::Given
+                | LineState::Discrete
         )
     )
 }
@@ -44,6 +52,14 @@ fn green_state(state: &LineState) -> bool {
             | LineState::Integral { .. }
             | LineState::Definite
             | LineState::Proven
+            | LineState::Application
+            | LineState::Area
+            | LineState::Improper { .. }
+            | LineState::Trig { .. }
+            | LineState::Unit
+            | LineState::Series { .. }
+            | LineState::Given
+            | LineState::Discrete
     )
 }
 
@@ -607,4 +623,175 @@ fn exact_constant_claims_compare_canonical_values() {
     // ordering (`pi > 3`) needs a bound this slice does not prove.
     assert!(is_grey("pi > 3"));
     assert!(is_wrong("e = 2.718"));
+}
+
+#[test]
+fn concavity_claims_refuse_near_misses() {
+    for line in [
+        "x^3 is concave up on (0, inf)",
+        "x^3 is concave up on [0, inf)",
+        "x^3 is concave up when x > 0",
+        "x^3 is concave down on x < 0",
+        "x^4 is concave up on (-inf, inf)",
+        "1/x is concave up on (0, inf)",
+        "x^3-3x is concave down on (-inf, 0)",
+    ] {
+        assert!(is_green(line), "true concavity must be green: {line}: {:?}", state(line));
+    }
+    for line in [
+        // Dropped sign, swapped ends, a partial region, a hole inside
+        // the claimed interval: each is proved false at an exact point.
+        "x^3 is concave up on (-inf, 0)",
+        "x^3 is concave down on (0, inf)",
+        "x^3 is concave up on (1, inf)",
+        "1/x is concave up on (-inf, inf)",
+        "x^3+(x^2-1)/(x-1) is concave up on [0, 2]",
+        "x is concave down on (-inf, 0)",
+    ] {
+        assert!(!is_green(line), "false concavity must not be green: {line}");
+    }
+    for line in [
+        "x^3 is concave up on (-inf, 0)",
+        "x^3 is concave down on (0, inf)",
+        "x^3 is concave up on (1, inf)",
+        "1/x is concave up on (-inf, inf)",
+    ] {
+        assert!(is_wrong(line), "provably false concavity must be red: {line}: {:?}", state(line));
+    }
+    // A linear function has no strict concavity either way; the lane
+    // refuses rather than naming a sign. An undefined name is grey too.
+    assert!(is_grey("x is concave up on (0, inf)"), "{:?}", state("x is concave up on (0, inf)"));
+    assert!(!is_green("f is concave up on (0, inf)"));
+    assert!(!is_green("sin(x) is concave up on (0, pi)"));
+}
+
+#[test]
+fn inflection_claims_refuse_near_misses() {
+    for line in [
+        "x^3+3x has an inflection point at x = 0",
+        "x^4/2-3x^2 has inflection points at x = 1, x = -1",
+        "x^3-6x^2+12x has an inflection point at x = 2",
+    ] {
+        assert!(is_green(line), "true inflection must be green: {line}: {:?}", state(line));
+    }
+    for line in [
+        // Second derivative zero without a sign change, a wrong point,
+        // an extra point, a missing point: all proved, never green.
+        "x^4 has an inflection point at x = 0",
+        "x^3 has an inflection point at x = 1",
+        "x^3-6x^2+12x has an inflection point at x = 2, x = 0",
+        "x^4/2-3x^2 has an inflection point at x = 1",
+    ] {
+        assert!(is_wrong(line), "false inflection must be red: {line}: {:?}", state(line));
+    }
+    // At a point where the function itself is undefined the lane stays
+    // grey rather than blame a sign it cannot state.
+    assert!(!is_green("1/x has an inflection point at x = 0"));
+}
+
+#[test]
+fn critical_point_claims_refuse_near_misses() {
+    for line in [
+        "x^4 has critical points at x = 0",
+        "x^3 has critical points at x = 0",
+        "x^3-3x has critical points at x = -1, x = 1",
+        "x^4-2x^2 has critical points at x = 0, x = 1, x = -1",
+    ] {
+        assert!(is_green(line), "true critical set must be green: {line}: {:?}", state(line));
+    }
+    for line in [
+        // A hole named as critical, a non-root, an extra point: red.
+        "x^2/(x-1) has critical points at x = 1",
+        "x^2-1 has critical points at x = 1",
+        "x^4 has critical points at x = 0, x = 1",
+        "1/x has critical points at x = 0",
+        "(x^2-1)/(x-1) has critical points at x = 1",
+    ] {
+        assert!(is_wrong(line), "false critical point must be red: {line}: {:?}", state(line));
+    }
+    // Irrational critical points cannot be listed exactly here: grey.
+    assert!(!is_green("x^3-2x has critical points at x = 1"));
+}
+
+#[test]
+fn interval_notation_in_monotonic_claims() {
+    for line in [
+        "x^3-3x is increasing on (-inf, -1) or (1, inf)",
+        "x^2-4x+3 decreases on (-inf, 2]",
+        "1/x decreases on (-inf, 0) or (0, inf)",
+    ] {
+        assert!(is_green(line), "true interval claim must be green: {line}: {:?}", state(line));
+    }
+    for line in [
+        "x^3-3x is increasing on (-inf, -1)",
+        "1/x decreases on (-inf, inf)",
+        "x^2-4x+3 decreases on (-inf, 3]",
+    ] {
+        assert!(is_wrong(line), "false interval claim must be red: {line}: {:?}", state(line));
+    }
+}
+
+#[test]
+fn improper_exponential_integrals_are_exact() {
+    for line in [
+        "int_0^inf e^(-x) dx = 1",
+        "int_0^inf e^(-2x) dx = 1/2",
+        "int_0^inf 2e^(-x) dx = 2",
+        "int_-inf^0 e^x dx = 1",
+        "int_inf^0 e^(-x) dx = -1",
+        "int_0^inf e^x dx diverges",
+    ] {
+        assert!(is_green(line), "true improper claim must be green: {line}: {:?}", state(line));
+    }
+    for line in [
+        // Sign dropped, factor dropped, a divergent integral given a
+        // finite value, reversed reading: all proved.
+        "int_0^inf e^(-x) dx = -1",
+        "int_0^inf e^(-2x) dx = 2",
+        "int_0^inf e^x dx = 5",
+        "int_-inf^0 e^x dx = 2",
+        "int_0^inf e^x dx converges",
+    ] {
+        assert!(is_wrong(line), "false improper claim must be red: {line}: {:?}", state(line));
+    }
+    // Two infinite ends, an oscillatory primitive and a conditional
+    // value past the rational lane stay grey, never green.
+    assert!(!is_green("int_-inf^inf e^(-x^2) dx = 1"));
+    assert!(!is_green("int_0^inf sin(x)/x dx = 3.14159"));
+    assert!(!is_green("int_1^inf sin(x)/x dx = 5"));
+}
+
+#[test]
+fn mean_value_solve_lines_refuse_endpoints() {
+    let page = states(&[
+        "f(x) = x^3",
+        "f'(c) = (f(2)-f(-1))/(2-(-1))",
+        "c = 1, c = -1",
+    ]);
+    assert!(
+        matches!(page[2], LineState::Wrong { .. }),
+        "an endpoint among the values must be red: {:?}",
+        page[2]
+    );
+    // A root of the derivative equation outside the interval is not a
+    // mean value point, however neat the number.
+    let page = states(&[
+        "f(x) = x^3",
+        "f'(c) = (f(2)-f(-1))/(2-(-1))",
+        "c = 3",
+    ]);
+    assert!(matches!(page[2], LineState::Wrong { .. }), "{:?}", page[2]);
+    // With a non-rational body the ratio line itself is grey, and the
+    // solve line inherits that honesty: never green, never red.
+    let page = states(&[
+        "f(x) = sqrt(x)",
+        "f'(c) = (f(4)-f(1))/(4-1)",
+        "c = 9/4",
+    ]);
+    assert!(!green_state(&page[2]), "sqrt solve line must not be green: {:?}", page[2]);
+    assert!(
+        !matches!(page[2], LineState::Wrong { .. }),
+        "sqrt solve line must not be red either: {:?}",
+        page[2]
+    );
 }
