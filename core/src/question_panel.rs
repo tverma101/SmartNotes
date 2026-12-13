@@ -6,7 +6,7 @@
 use crate::app::{check_state, App, CheckState, Hit};
 use crate::check::LineState;
 use crate::draw::{rect, Face, Layer, Rect, Text};
-use crate::icons::{icon, CLOSE, NEXT, PREV};
+use crate::icons::{icon, CLOSE};
 use crate::mathtext::Mark;
 use crate::paper::{answer_layouts, AnswerRow};
 use crate::model::{page_at, page_rect, row_label, RowLabel, State};
@@ -22,9 +22,8 @@ pub(crate) const PHONE_W: f32 = 640.0;
 const MIN_EM: f32 = 12.0;
 /// Title row plus status row, always on show above the scrolling part.
 const FIXED_TOP: f32 = 88.0;
-/// The previous/next row, or just the bottom padding when there is one
-/// question.
-const FOOTER_H: f32 = 56.0;
+/// Room under the scrolling part.
+const FOOTER_H: f32 = 12.0;
 const PAD: f32 = 18.0;
 
 /// The open panel's own state. Everything it shows is read live from the
@@ -134,7 +133,7 @@ fn panel_status(check: CheckState) -> &'static str {
 }
 
 /// The status mark's shape, so the verdict is never colour alone.
-fn status_icon(l: &mut Layer, check: CheckState, cx: f32, cy: f32, color: Rgba) {
+pub(crate) fn status_icon(l: &mut Layer, check: CheckState, cx: f32, cy: f32, color: Rgba) {
     match check {
         CheckState::Proven => {
             l.path(&[[cx - 6.0, cy + 0.5], [cx - 2.0, cy + 4.5], [cx + 6.0, cy - 5.0]], 2.4, color);
@@ -187,26 +186,6 @@ impl App {
         }
     }
 
-    /// The panel's previous and next controls: focus and panel move to
-    /// the neighbouring question together, stopping at the ends like
-    /// the stepper.
-    pub(crate) fn question_panel_step(&mut self, next: bool) {
-        let Some(p) = &self.qpanel else { return };
-        let Some(n) = self.note() else { return };
-        let all: Vec<usize> = n.alive().collect();
-        let Some(k) = all.iter().position(|&o| o == p.q) else { return };
-        let Some(&to) = (if next { all.get(k + 1) } else { k.checked_sub(1).and_then(|k| all.get(k)) }) else {
-            return;
-        };
-        if let Some(p) = &mut self.qpanel {
-            p.q = to;
-            p.shown = false;
-            p.y = 0.0;
-        }
-        self.look_at(Some(to));
-        self.dirty = true;
-    }
-
     /// The question panel's question.
     pub fn shown_question_panel(&self) -> Option<usize> {
         self.qpanel.as_ref().map(|p| p.q)
@@ -235,11 +214,11 @@ impl App {
     }
 
     /// The settled panel rect for content of `tall`, before the slide.
-    fn qpanel_settled(&self, content_tall: f32, footer_h: f32) -> Rect {
+    fn qpanel_settled(&self, content_tall: f32) -> Rect {
         if self.qpanel_bottom() {
             let top = self.head();
             let avail = (self.floor() - top - 8.0).max(220.0);
-            let h = (FIXED_TOP + footer_h + content_tall.max(60.0)).min(self.qpanel_most()).min(avail).min((self.h - top - 8.0).max(120.0));
+            let h = (FIXED_TOP + FOOTER_H + content_tall.max(60.0)).min(self.qpanel_most()).min(avail).min((self.h - top - 8.0).max(120.0));
             let y = (self.floor() - h).max(top + 8.0);
             rect(8.0, y, self.w - 16.0, (self.floor() - y).max(120.0))
         } else {
@@ -268,7 +247,7 @@ impl App {
         let q = panel.q;
         // Everything shown is gathered owned, so the draw below never
         // holds the note borrowed.
-        let (paper, number, total, has_prev, has_next, check, done, script, printed, texts, states) = {
+        let (paper, number, check, done, script, printed, texts, states) = {
             let Some(n) = self.note() else {
                 self.qpanel = None;
                 return;
@@ -278,15 +257,10 @@ impl App {
                 self.qpanel_tall = 0.0;
                 return;
             };
-            let all: Vec<usize> = n.alive().collect();
-            let at = all.iter().position(|&o| o == q).unwrap_or(0);
             let script = question.script.as_ref().map(|s| (s.hint.clone(), s.answer.clone()));
             (
                 n.paper_at(question.frame.y),
                 n.number(q),
-                all.len(),
-                at > 0,
-                at + 1 < all.len(),
                 check_state(n, q, None, self.reader_seen),
                 n.completed(q),
                 script,
@@ -376,12 +350,11 @@ impl App {
                 content_tall += 62.0;
             }
         }
-        let footer_h = if total > 1 { FOOTER_H } else { 12.0 };
-        let settled = self.qpanel_settled(content_tall, footer_h);
+        let settled = self.qpanel_settled(content_tall);
         self.qpanel_rect = settled;
         self.qpanel_tall = settled.h;
         let mid_top = settled.y + FIXED_TOP;
-        let mid_bottom = settled.bottom() - footer_h;
+        let mid_bottom = settled.bottom() - FOOTER_H;
         let max_scroll = (content_tall - (mid_bottom - mid_top).max(0.0)).max(0.0);
         self.qpanel_max = max_scroll;
         let scroll = panel.y.clamp(0.0, max_scroll);
@@ -483,23 +456,6 @@ impl App {
                 }
             }
             cur += if section.show { 70.0 } else { 18.0 };
-        }
-        if total > 1 {
-            self.scene.ui.line(r.x + PAD, mid_bottom, r.right() - PAD, mid_bottom, 1.0, border_c);
-            let fy = r.bottom() - 52.0;
-            for (off, glyph, label, hit, live) in [
-                (12.0, PREV, "Previous", Hit::QuestionPanelPrev, has_prev),
-                (r.w - 140.0, NEXT, "Next", Hit::QuestionPanelNext, has_next),
-            ] {
-                let btn = rect(r.x + off, fy, 128.0, 44.0);
-                let fg = if live { ink_c } else { soft_c };
-                self.scene.ui.round(btn, 12.0, 1.5, fill_btn, border_c);
-                icon(&mut self.scene.ui, glyph, btn.x + 22.0, btn.y + 22.0, 0.72, fg);
-                self.scene.ui.text(&mut self.scene.text, Face::SemiBold, 15.0, btn.x + 42.0, btn.y + 29.0, fg, label);
-                if hits_on && live {
-                    self.hit(btn, hit);
-                }
-            }
         }
     }
 }

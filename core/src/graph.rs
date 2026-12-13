@@ -836,8 +836,7 @@ impl App {
         if self.aid.offer.is_some() {
             let t = &mut self.scene.text;
             let w = 24.0 + t.width(Face::Regular, 16.0, "Tidied") + 21.0 + t.width(Face::SemiBold, 16.0, "Undo") + 24.0;
-            let up = if self.focus.is_some() { 72.0 } else { 0.0 };
-            let b = rect(((self.w - w) / 2.0).round(), (self.floor() - 62.0).min(self.h - 92.0) - up, w, 46.0);
+            let b = rect(((self.w - w) / 2.0).round(), (self.floor() - 62.0).min(self.h - 92.0), w, 46.0);
             let l = &mut self.scene.ui;
             l.raised(b, 14.0, CARD);
             let x = l.text(&mut self.scene.text, Face::Regular, 16.0, b.x + 24.0, b.y + 28.0, SOFT, "Tidied");

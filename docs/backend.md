@@ -195,8 +195,8 @@ horizontal bands of blank paper between questions, never through print
 and never rescaling pixels; later bands flow onto new pages in source
 order. A page whose questions sit in columns, or with no safe split,
 keeps its page picture as it was. The same space can be opened by hand
-under one question with the stepper's "Add room" button, the handle under
-the box, or a vertical two-finger spread across the bottom edge of a
+under one question with "Add room" in its menu (tap its number once it is in
+front), the handle under the box, or a vertical two-finger spread across the bottom edge of a
 printed question in the page view. The spread previews the new edge.
 Spread far enough and release to open the room and move the print and ink
 below in one undo step. Writing just below a box can grow it into blank space

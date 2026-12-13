@@ -238,7 +238,7 @@ fn film(out: &Path) {
     f.tap(Hit::Card(0), 0.9);
     f.tap(Hit::Question(0), 1.2);
     f.tap(Hit::Question(1), 1.2);
-    f.tap(Hit::Question(1), 0.8);
+    f.tap(Hit::Focus(None), 0.8);
     f.tap(Hit::Home, 1.2);
 }
 
@@ -629,7 +629,7 @@ fn panel_note(a: &mut App, texts: &[&str], tint: u8) {
     n.set_line_states(0, states);
     a.notes.push(n);
     a.open(a.notes.len() - 1);
-    a.tap(Hit::Question(0));
+    a.tap(Hit::QuestionPanel(0));
 }
 
 /// Captures one explainer request so the scene can answer it by hand.
@@ -1850,6 +1850,35 @@ fn main() {
         ("question-panel-right", 2.0, |a| panel_note(a, &["2x + 6 = 14", "2x = 8", "x = 4"], 0)),
         ("question-panel-unsure", 2.0, |a| panel_note(a, &["2x + 6 = 14", "2x = 8", "the cat sat"], 0)),
         ("question-panel-dark", 2.0, |a| panel_note(a, &["2x + 6 = 14", "2x = 8", "x = 4"], 4)),
+        ("question-front", 3.0, |a| {
+            a.open(6);
+            a.tap(Hit::Question(1));
+        }),
+        ("question-menu", 3.0, |a| {
+            a.open(6);
+            a.tap(Hit::Question(1));
+            a.menu_at = [920.0, 30.0];
+            a.tap(Hit::Question(1));
+        }),
+        ("full", 3.0, |a| {
+            a.open(6);
+            a.tap(Hit::Full);
+        }),
+        ("full-question", 3.0, |a| {
+            a.open(6);
+            a.tap(Hit::Question(1));
+            a.tap(Hit::Full);
+        }),
+        ("full-marker", 3.0, |a| {
+            a.open(6);
+            a.tap(Hit::Tool(Tool::Marker));
+            a.tap(Hit::Full);
+        }),
+        ("full-tools", 3.0, |a| {
+            a.open(6);
+            a.tap(Hit::Full);
+            a.tap(Hit::Tools);
+        }),
         ("library-progress", 3.0, |a| {
             a.open(6);
             a.tap(Hit::QuestionDone(0));

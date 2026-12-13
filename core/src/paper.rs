@@ -1476,15 +1476,22 @@ impl App {
             }
         }
 
+        // A question marked done carries a tick beside its number, in the
+        // number's own ink: the writer's mark, never a verdict.
+        let more = if self.notes[id].completed(q) { 20.0_f32 } else { 0.0 };
         let tab = if printed {
-            let (w, h) = (46.0_f32.min(f.w), 34.0_f32.min(f.h));
+            let (w, h) = ((46.0 + more).min(f.w), 34.0_f32.min(f.h));
             rect(r - w, y, w, h)
         } else {
-            rect(x, y, 54.0, 40.0)
+            rect(x, y, 54.0 + more, 40.0)
         };
         l.fill(tab, tone(mix(if printed { mix(black, PAPER, 0.25) } else { black }, good, close)));
         let size = if printed { 17.0_f32.min(tab.h * 0.65) } else { 20.0 };
-        l.text_mid(&mut self.scene.text, Face::SemiBold, size, tab.x + tab.w / 2.0, y + tab.h / 2.0 + size * 0.35, if close > 0.5 { PAPER } else { paper }, &number);
+        let num = if close > 0.5 { PAPER } else { paper };
+        l.text_mid(&mut self.scene.text, Face::SemiBold, size, tab.x + (tab.w - more) / 2.0, y + tab.h / 2.0 + size * 0.35, num, &number);
+        if more > 0.0 {
+            icon(l, CHECK, tab.right() - more / 2.0 - 5.0, y + tab.h / 2.0, size / 24.0, num);
+        }
 
         // The visible way to grow this box by hand: a neutral grip just
         // below its bottom edge at the right margin, outside the writing

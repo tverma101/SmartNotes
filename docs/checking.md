@@ -1736,14 +1736,14 @@ no room beside the line without covering existing ink.
 ## Worksheet progress
 
 Progress is what the writer marked done, not what a checker proved and not a
-count of boxes that contain ink. The question stepper has one reversible
-`Mark done` action; its mark is saved with the note and survives an edit,
+count of boxes that contain ink. A question's menu has one reversible
+`Done` action; its mark is saved with the note and survives an edit,
 undo/redo, page reorder, leaving the note and reopening. A backup restores it
 too. The library says `N of M marked done` for real worksheets (a scripted
-demo is not one), and a checked tab carries a small tick rather than a colour
-alone.
+demo is not one), and a finished question carries a small tick rather than a
+colour alone.
 
-Checker status is shown separately in the stepper: `Not checked yet` while a
+Checker status is shown separately at the foot of that menu: `Not checked yet` while a
 reader is available but has not answered, `Checking unavailable` when the build
 has no reader, `Work proven` only from exact checker results, `A line is wrong`
 or `Some lines stay grey` otherwise. Pending and unavailable lines carry their

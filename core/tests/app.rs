@@ -84,6 +84,12 @@ impl Desk {
         let [x, y] = self.find(h);
         self.tap(x, y);
     }
+    /// Picks `h` from the menu on question `q`'s number.
+    fn pick(&mut self, q: usize, h: Hit) {
+        self.app.tap(Hit::Menu(Menu::Question(q)));
+        self.wait(0.4);
+        self.press(h);
+    }
     fn write(&mut self, s: &str) {
         s.chars().for_each(|c| self.app.key(c));
     }
@@ -3508,6 +3514,8 @@ fn read_mode_closes_a_handwritten_hint_and_leaves_it_closed() {
     assert_eq!(d.app.shown_hint(), Some("hint"));
     let ignore = d.find(Hit::Ignore);
 
+    d.app.tap(Hit::Menu(Menu::More));
+    d.wait(0.4);
     d.press(Hit::ReadMode);
     d.wait(0.6);
     assert_eq!(d.app.shown_hint(), None);
@@ -3569,15 +3577,17 @@ fn a_colour_in_the_bar_goes_back_to_the_pen() {
 }
 
 #[test]
-fn the_bar_below_steps_through_questions() {
+fn the_bar_steps_through_questions_only_while_one_is_in_front() {
     let mut d = Desk::demo();
     let all: Vec<usize> = d.app.note().unwrap().alive().collect();
-    d.app.tap(Hit::Question(all[0]));
+    assert!(d.app.place(Hit::Menu(Menu::Question(all[0]))).is_none(), "nothing about questions is in the bar yet");
+    d.press(Hit::Question(all[0]));
     d.wait(1.0);
-    // Next, next again, then nowhere further to go. The bar centres in
-    // the space beside the open question panel now.
-    for at in [1, 2, 2] {
-        d.tap(610.0, 550.0);
+    assert!(d.app.place(Hit::Focus(None)).is_none(), "and nothing sits over the page");
+    // Next, next again, then nowhere further to go.
+    for at in [1, 2] {
+        d.press(Hit::Focus(Some(all[at])));
+        d.wait(1.0);
         assert_eq!(d.app.focus, Some(all[at]));
         // Its own writing is in full colour.
         let f = d.app.note().unwrap().questions[all[at]].frame;
@@ -3585,10 +3595,52 @@ fn the_bar_below_steps_through_questions() {
         assert!(ink.peek().is_some());
         assert!(ink.all(|s| s.fill == smartnotes::theme::INK));
     }
-    d.tap(558.0, 550.0);
+    d.press(Hit::Focus(Some(all[1])));
+    d.wait(1.0);
     assert_eq!(d.app.focus, Some(all[1]));
-    d.tap(650.0, 550.0);
+    // Its number opens its menu, which has the way back out.
+    d.press(Hit::Question(all[1]));
+    d.wait(0.4);
+    d.press(Hit::Focus(None));
     assert_eq!(d.app.focus, None);
+}
+
+#[test]
+fn full_screen_leaves_the_page_and_one_pill() {
+    let mut d = Desk::demo();
+    let top = d.page(0.0, 64.0 + 16.0)[1];
+    d.press(Hit::Full);
+    d.wait(1.0);
+    assert!(d.app.full);
+    assert!(d.app.asks.iter().any(|a| matches!(a, smartnotes::app::Ask::Full(true))), "the window gives up its bars");
+    for gone in [Hit::Home, Hit::Menu(Menu::More), Hit::Tool(Tool::Pen), Hit::Redo] {
+        assert!(d.app.place(gone).is_none(), "{gone:?} is out of the way");
+    }
+    assert!((d.page(0.0, 16.0)[1] - top).abs() < 1.0, "the page keeps its place");
+    assert!(d.app.wake().is_none(), "nothing moves once it settles");
+    // The tool in use brings the tray up, and writing puts it away.
+    d.press(Hit::Tools);
+    d.wait(0.4);
+    d.press(Hit::Tool(Tool::Marker));
+    d.wait(0.4);
+    d.app.tap(Hit::Dismiss);
+    d.drag(Kind::Pen, [300.0, 300.0], [500.0, 400.0]);
+    d.wait(2.0);
+    assert!(d.app.place(Hit::Tool(Tool::Pen)).is_none());
+    assert!(d.app.place(Hit::Undo).is_some(), "the pill is back");
+    d.press(Hit::Full);
+    d.wait(0.5);
+    assert!(!d.app.full);
+    assert!((d.page(0.0, 64.0 + 16.0)[1] - top).abs() < 1.0, "and keeps it on the way out");
+    // Back leaves full screen before it leaves the note.
+    d.press(Hit::Full);
+    d.wait(0.5);
+    d.app.back();
+    assert!(!d.app.full && matches!(d.app.screen, Screen::Note(_)));
+    // Leaving the note never leaves the library without its bars.
+    d.app.tap(Hit::Full);
+    d.app.tap(Hit::Home);
+    assert!(!d.app.full);
 }
 
 #[test]
@@ -4071,10 +4123,13 @@ fn the_dense_worksheet_cards_import_grow_and_reopen() {
     assert!(matches!(d.app.screen, Screen::Note(_)), "a worksheet note is open");
     let first = d.app.note().unwrap().alive().next().expect("a boxed question");
     assert_eq!(d.app.note().unwrap().alive().count(), 3);
-    assert!(
-        d.app.note().unwrap().alive().all(|q| d.app.place(Hit::Question(q)).is_some()),
-        "every compact card can be tapped"
-    );
+    for q in d.app.note().unwrap().alive().collect::<Vec<_>>() {
+        d.app.look_at(Some(q));
+        d.wait(1.0);
+        assert!(d.app.place(Hit::Question(q)).is_some(), "compact card {q} can be tapped");
+    }
+    d.app.tap(Hit::GoPage(0));
+    d.wait(1.0);
     let before: Vec<_> = d.app.note().unwrap().questions.iter().map(|q| q.frame).collect();
     let f0 = before[first];
     assert!(
@@ -4309,7 +4364,7 @@ fn add_room_opens_space_below_one_question_and_one_undo_takes_it_back() {
     let ink_item = d.app.note().unwrap().items().iter().rposition(|s| s.alive && s.is_writing()).unwrap();
     d.app.tap(Hit::Question(q1));
     d.wait(3.0);
-    d.press(Hit::QuestionRoom(q1));
+    d.pick(q1, Hit::QuestionRoom(q1));
     {
         let n = d.app.note().unwrap();
         assert!((n.questions[q1].frame.h - frames[q1].h - smartnotes::room::ROOM_STEP).abs() < 1.0, "the box grows by the press");
@@ -5633,7 +5688,7 @@ fn add_room_refuses_when_a_lower_questions_print_would_be_torn() {
     };
     d.app.tap(Hit::Question(q1));
     d.wait(3.0);
-    d.press(Hit::QuestionRoom(q1));
+    d.pick(q1, Hit::QuestionRoom(q1));
     let n = d.app.note().unwrap();
     assert_eq!(n.questions.iter().map(|q| q.frame).collect::<Vec<_>>(), frames, "a refused press changes no box");
     assert_eq!(n.pages.iter().map(|p| p.back).collect::<Vec<_>>(), backs, "and no page picture");
@@ -5906,7 +5961,7 @@ fn add_room_on_the_last_question_adds_no_blank_page() {
     let before = d.app.note().unwrap().questions[last].frame;
     d.app.tap(Hit::Question(last));
     d.wait(3.0);
-    d.press(Hit::QuestionRoom(last));
+    d.pick(last, Hit::QuestionRoom(last));
     let n = d.app.note().unwrap();
     assert_eq!(n.pages.len(), 1, "no spurious blank page, and none exported");
     assert_ne!(n.pages[0].back, Some(1000), "the page picture was split and kept");
@@ -5956,7 +6011,7 @@ fn replaced_pictures_stay_while_undo_can_name_them_and_are_collected_at_open() {
     let q1 = d.app.note().unwrap().alive().next().unwrap();
     d.app.tap(Hit::Question(q1));
     d.wait(3.0);
-    d.press(Hit::QuestionRoom(q1));
+    d.pick(q1, Hit::QuestionRoom(q1));
     assert_eq!(assets(&dir), vec![1000], "the refused press orphaned no canvas");
     drop(d);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -5971,7 +6026,7 @@ fn replaced_pictures_stay_while_undo_can_name_them_and_are_collected_at_open() {
     let q1 = d.app.note().unwrap().alive().next().unwrap();
     d.app.tap(Hit::Question(q1));
     d.wait(3.0);
-    d.press(Hit::QuestionRoom(q1));
+    d.pick(q1, Hit::QuestionRoom(q1));
     let pressed: Vec<u64> = d.app.note().unwrap().pages.iter().filter_map(|p| p.back).collect();
     assert!(!pressed.contains(&1000), "the press swapped in new canvases");
     assert!(assets(&dir).contains(&1000), "the replaced sheet picture is kept while undo can name it");
@@ -6000,7 +6055,7 @@ fn replaced_pictures_stay_while_undo_can_name_them_and_are_collected_at_open() {
     let q1 = d.app.note().unwrap().alive().next().unwrap();
     d.app.tap(Hit::Question(q1));
     d.wait(3.0);
-    d.press(Hit::QuestionRoom(q1));
+    d.pick(q1, Hit::QuestionRoom(q1));
     d.app.undo();
     d.app.redo();
     let backs: Vec<u64> = d.app.note().unwrap().pages.iter().filter_map(|p| p.back).collect();
@@ -6037,7 +6092,7 @@ fn add_room_survives_save_and_reopen() {
     d.drag(Kind::Pen, a, b);
     d.app.tap(Hit::Question(q1));
     d.wait(3.0);
-    d.press(Hit::QuestionRoom(q1));
+    d.pick(q1, Hit::QuestionRoom(q1));
     let (id, backs, frames, ink) = {
         let n = d.app.note().unwrap();
         let item = n.items().iter().rposition(|s| s.alive && s.is_writing()).expect("the stroke");
@@ -6160,7 +6215,10 @@ fn completion_is_explicit_reversible_and_never_inferred() {
     // Marking it done is the writer's act, not a verdict on the work.
     d.app.tap(Hit::Question(0));
     d.wait(0.4);
-    d.press(Hit::QuestionDone(0));
+    let number = d.app.place(Hit::Question(0)).unwrap()[0];
+    d.pick(0, Hit::QuestionDone(0));
+    d.wait(0.1);
+    assert!(d.app.place(Hit::Question(0)).unwrap()[0] < number - 5.0, "its number has a tick beside it");
     let n = d.app.note().unwrap();
     assert!(n.completed(0));
     assert_eq!(n.completed_count(), 1);
@@ -6174,7 +6232,7 @@ fn completion_is_explicit_reversible_and_never_inferred() {
     d.wait(0.1);
 
     // The same button takes it back.
-    d.press(Hit::QuestionDone(0));
+    d.pick(0, Hit::QuestionDone(0));
     assert!(!d.app.note().unwrap().completed(0));
     assert_eq!(d.app.note().unwrap().completed_count(), 0);
 }
@@ -6191,7 +6249,7 @@ fn mark_imported_question_done(d: &mut Desk) -> (u64, usize, usize) {
     assert!(total >= 2, "the fixture has more than one box");
     d.app.tap(Hit::Question(q));
     d.wait(0.4);
-    d.press(Hit::QuestionDone(q));
+    d.pick(q, Hit::QuestionDone(q));
     let n = d.app.note().unwrap();
     assert!(n.completed(q));
     assert_eq!(n.completed_count(), 1, "the library's N of M comes from this count");
@@ -7543,6 +7601,8 @@ fn read_mode_closes_live_feedback_without_erasing_the_verdict() {
     assert!(d.app.read_due(&mut reader));
     tap_live_line(&mut d, 0, 2);
     assert!(d.app.shown_live_tip().is_some());
+    d.app.tap(Hit::Menu(Menu::More));
+    d.wait(0.4);
     d.press(Hit::ReadMode);
     d.wait(0.6);
     assert_eq!(d.app.shown_live_tip(), None);
@@ -8323,7 +8383,7 @@ fn a_batch_out_over_a_worksheet_move_is_dropped_and_the_new_ink_is_read() {
     // ink down with it, so the batch out is for ink that is no longer there.
     d.app.tap(Hit::Question(0));
     d.wait(1.0);
-    d.press(Hit::QuestionRoom(0));
+    d.pick(0, Hit::QuestionRoom(0));
     {
         let n = d.app.note().unwrap();
         assert!(
@@ -13511,26 +13571,23 @@ fn panel_states(texts: &[&str]) -> Vec<LineState> {
 }
 
 fn open_panel(d: &mut Desk, q: usize) {
-    d.press(Hit::Question(q));
+    d.pick(q, Hit::QuestionPanel(q));
     d.wait(0.8);
-    assert_eq!(d.app.shown_question_panel(), Some(q), "the tab opened the panel");
-    assert_eq!(d.app.focus, Some(q), "the tab still focuses its question");
+    assert_eq!(d.app.shown_question_panel(), Some(q), "the menu opened the panel");
+    assert_eq!(d.app.focus, Some(q), "and the question came to the front");
 }
 
 #[test]
-fn the_number_tab_opens_the_panel_and_taps_shut_with_focus() {
+fn a_questions_number_brings_it_up_with_nothing_beside_it() {
     let texts = ["2x + 6 = 14", "2x = 8"];
     let (mut d, _) = panel_desk(&texts, &panel_states(&texts), false);
-    open_panel(&mut d, 0);
-    assert!(d.app.wake().is_none(), "settled with the panel open");
-    // Tapping the tab again takes focus and panel away together, as it
-    // toggled focus alone before.
     d.press(Hit::Question(0));
     d.wait(0.8);
-    assert_eq!(d.app.shown_question_panel(), None);
-    assert_eq!(d.app.focus, None);
-    // And once more reopens both.
-    open_panel(&mut d, 0);
+    assert_eq!((d.app.focus, d.app.shown_question_panel()), (Some(0), None), "no panel unless it is asked for");
+    let f = d.app.note().unwrap().questions[0].frame;
+    let (a, b) = (screen(&d, f.x, f.y), screen(&d, f.right(), f.bottom()));
+    assert!(b[0] - a[0] > 1200.0 * 0.6 || b[1] - a[1] > 750.0 * 0.7, "it fills the window: {a:?} to {b:?}");
+    assert!(d.app.wake().is_none(), "settled");
 }
 
 #[test]
@@ -13542,14 +13599,11 @@ fn the_panel_close_button_keeps_focus_and_back_takes_layers_in_turn() {
     d.wait(0.8);
     assert_eq!(d.app.shown_question_panel(), None, "the close button put the panel away");
     assert_eq!(d.app.focus, Some(0), "focus stayed where it was");
-    // Reopen by the tab, then Back takes the panel before focus.
-    // The close on the bar below lets the question go, panel and all.
-    d.press(Hit::Focus(None));
+    // Going back to the whole page lets the question go, panel and all.
+    d.pick(0, Hit::Focus(None));
     d.wait(0.8);
-    assert_eq!((d.app.focus, d.app.shown_question_panel()), (None, None), "the bar closed the question");
-    d.press(Hit::Question(0));
-    d.wait(0.8);
-    assert_eq!(d.app.shown_question_panel(), Some(0));
+    assert_eq!((d.app.focus, d.app.shown_question_panel()), (None, None), "the menu closed the question");
+    open_panel(&mut d, 0);
     d.app.back();
     d.wait(0.8);
     assert_eq!(d.app.shown_question_panel(), None, "back took the panel first");
@@ -13568,9 +13622,7 @@ fn escape_closes_the_panel_and_changing_tool_does_not() {
     d.wait(0.8);
     assert_eq!(d.app.shown_question_panel(), None, "escape closed the panel");
     assert_eq!(d.app.focus, Some(0));
-    d.press(Hit::Question(0));
-    d.wait(0.8);
-    assert_eq!(d.app.shown_question_panel(), Some(0));
+    open_panel(&mut d, 0);
     d.press(Hit::Tool(Tool::Eraser));
     d.wait(0.8);
     assert_eq!(d.app.shown_question_panel(), Some(0), "the panel stays while working beside it");
@@ -13638,21 +13690,17 @@ fn a_box_not_read_yet_updates_live_when_the_reading_lands() {
 }
 
 #[test]
-fn the_panel_steps_between_questions_and_stops_at_the_ends() {
+fn the_panel_follows_the_bar_between_questions() {
     let texts = ["2x + 6 = 14", "2x = 8"];
     let (mut d, _) = panel_desk(&texts, &panel_states(&texts), true);
     open_panel(&mut d, 0);
-    assert!(d.app.place(Hit::QuestionPanelPrev).is_none(), "nowhere previous from the first");
-    assert!(d.app.place(Hit::QuestionPanelNext).is_some());
-    d.press(Hit::QuestionPanelNext);
+    assert!(d.app.place(Hit::Focus(Some(0))).is_none(), "nowhere previous from the first");
+    d.press(Hit::Focus(Some(1)));
     d.wait(0.8);
-    assert_eq!(d.app.shown_question_panel(), Some(1));
-    assert_eq!(d.app.focus, Some(1), "the page moved with the panel");
-    assert!(d.app.place(Hit::QuestionPanelNext).is_none(), "nowhere next from the last");
-    d.press(Hit::QuestionPanelPrev);
+    assert_eq!((d.app.focus, d.app.shown_question_panel()), (Some(1), Some(1)), "the panel moved with the page");
+    d.press(Hit::Focus(Some(0)));
     d.wait(0.8);
-    assert_eq!(d.app.shown_question_panel(), Some(0));
-    assert_eq!(d.app.focus, Some(0));
+    assert_eq!((d.app.focus, d.app.shown_question_panel()), (Some(0), Some(0)));
 }
 
 #[test]

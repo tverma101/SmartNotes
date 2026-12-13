@@ -49,7 +49,7 @@ drawn, while **Check math as you write** is on (Settings → SmartNotes AI, on b
 default; it does nothing without a reader). Lines are grouped into questions by
 the gaps between them, and only a line the checker has decided (right, wrong, or
 true only where both sides are defined) gets a mark beside it — words, doodles and unreadable ink show nothing, and
-loose verdicts never count in the worksheet totals, the question tray or
+loose verdicts never count in the worksheet totals, the question menu or
 exports. Drawing a box over loose writing hands it to the box. Loose checking
 never runs on an imported page. A written question number at the start of a
 line (“1.”, “2)”) is set aside before checking where the transcript separates

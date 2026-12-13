@@ -64,7 +64,7 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     static final int SHARE = 9, PRINT = 10, SHOT = 11, CAMERA = 12, BACKUP = 13, RESTORE = 14;
     static final int OWNER = 15, AWAKE = 16, DARK = 17;
     static final int EXPLAIN = 18, EXPLAIN_SAVE = 19;
-    static final int READER_DOWNLOAD = 20, READER_CANCEL = 21, READER_ENABLED = 22, READER_DELETE = 23;
+    static final int READER_DOWNLOAD = 20, READER_CANCEL = 21, READER_ENABLED = 22, READER_DELETE = 23, FULL = 24;
 
     private static final int BACKSPACE = 8, ESCAPE = 27;
 

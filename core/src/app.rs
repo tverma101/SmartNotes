@@ -165,6 +165,8 @@ pub enum Menu {
     Colors,
     Share,
     Info(usize),
+    /// What can be done with one question.
+    Question(usize),
     Ai,
     /// What the new note button can make.
     New,
@@ -529,6 +531,10 @@ pub enum Hit {
     ReaderDelete,
     Ignore,
     ReadMode,
+    /// Only the page, and one small pill of tools.
+    Full,
+    /// Bring the tray up in full screen.
+    Tools,
     Panel,
     AddPage,
     GoPage(usize),
@@ -589,14 +595,13 @@ pub enum Hit {
     Dismiss,
     /// Covers the page, does nothing.
     Chrome,
-    /// The bar below's arrows and its close: the question to move to. An
-    /// open panel follows; a closed one stays closed.
+    /// The question to move to, or back to the whole page. An open panel
+    /// follows; a closed one stays closed.
     Focus(Option<usize>),
+    /// Show question `.0`'s answer and hint beside the page.
+    QuestionPanel(usize),
     /// Close the question panel. Focus on its question stays.
     QuestionPanelClose,
-    /// The question panel's previous and next controls.
-    QuestionPanelPrev,
-    QuestionPanelNext,
     /// Reveal the corrected step in the panel, past the hint.
     QuestionPanelShow,
 }
@@ -665,6 +670,8 @@ pub enum Ask {
     Awake(bool),
     /// The window's own bars should be dark.
     Dark(bool),
+    /// Give the app the whole screen, or put the window's bars back.
+    Full(bool),
     Record(Id),
     StopRecording,
     Play(Id),
@@ -978,6 +985,10 @@ pub struct App {
     pub(crate) div_kind: crate::math::DivKind,
     pub focus: Option<usize>,
     pub reading: bool,
+    /// Only the page shows, with one small pill of tools.
+    pub full: bool,
+    /// The whole tray is up in full screen, until the next stroke.
+    pub(crate) tools_out: bool,
     pub panel: bool,
     pub can: Can,
     /// Which page of the settings, and how far down it.
@@ -1005,7 +1016,7 @@ pub struct App {
     pub(crate) room: u64,
     /// The tablet is in dark mode.
     night: bool,
-    told: (bool, bool),
+    told: (bool, bool, bool),
     /// The colour being mixed.
     pub(crate) hsv: [f32; 3],
     dropper: bool,
@@ -1451,6 +1462,8 @@ impl App {
             div_kind: crate::math::DivKind::Bracket,
             focus: None,
             reading: false,
+            full: false,
+            tools_out: false,
             panel: false,
             can: Can::default(),
             topic: Topic::Ai,
@@ -1472,7 +1485,7 @@ impl App {
             left: None,
             room: 0,
             night: false,
-            told: (false, false),
+            told: (false, false, false),
             hsv: [0.6, 0.8, 1.0],
             dropper: false,
             asks: Vec::new(),
@@ -1612,13 +1625,44 @@ impl App {
             self.drawer = w >= ROOMY;
             self.drawn = Ease::at(self.drawer as u8 as f32);
         }
+        let was = self.whereabouts();
         (self.w, self.h, self.scene.density) = (w, h, density);
         self.travel = None;
         self.minis.clear();
         self.minis_bytes = 0;
-        self.camera = self.rest();
+        self.keep_place(was);
         self.dirty = true;
         self.ink_stale = true;
+    }
+
+    /// Where the page is, to find again when the room around it changes:
+    /// how far down, and how much closer than the whole width.
+    fn whereabouts(&self) -> (f32, f32) {
+        (self.camera.to_world(0.0, self.head() + MARGIN)[1], self.camera.zoom / self.fit())
+    }
+
+    /// Goes back to `whereabouts`, or frames the question in focus again.
+    fn keep_place(&mut self, (y, closer): (f32, f32)) {
+        if self.focus.is_some() {
+            self.look_at(self.focus);
+            if let Some((_, to, _)) = self.travel.take() {
+                self.camera = to;
+            }
+            return;
+        }
+        let zoom = self.fit() * closer;
+        self.camera = Camera { x: (self.w - PAGE_W * zoom) / 2.0, y: self.head() + MARGIN - y * zoom, zoom };
+        self.clamp();
+    }
+
+    /// Gives the page the whole window, or brings the bars back.
+    pub(crate) fn set_full(&mut self, on: bool) {
+        let was = self.whereabouts();
+        (self.full, self.tools_out, self.panel) = (on, false, false);
+        self.keep_place(was);
+        self.chrome.go(1.0, self.now, 0.2);
+        self.ink_stale = true;
+        self.dirty = true;
     }
 
     pub fn note(&self) -> Option<&Note> {
@@ -1710,6 +1754,7 @@ impl App {
         self.pad = None;
         self.dropper = false;
         self.reading = false;
+        (self.full, self.tools_out) = (false, false);
         self.panel = false;
         self.panel_y = 0.0;
         self.picked = None;
@@ -1912,12 +1957,15 @@ impl App {
         if self.toast.as_ref().is_some_and(|t| now >= t.1) {
             self.toast = None;
         }
-        let want = (self.dark(), self.shelf.prefs.awake && self.note().is_some());
+        let want = (self.dark(), self.shelf.prefs.awake && self.note().is_some(), self.full);
         if want.0 != self.told.0 {
             self.asks.push(Ask::Dark(want.0));
         }
         if want.1 != self.told.1 {
             self.asks.push(Ask::Awake(want.1));
+        }
+        if want.2 != self.told.2 {
+            self.asks.push(Ask::Full(want.2));
         }
         self.told = want;
         if self.playing.is_some() {
@@ -3309,18 +3357,13 @@ impl App {
                 self.notes[i].unframe(q);
                 self.ink_changed();
             }
-            // The number tab focuses its question and shows its panel;
-            // tapping it again while both are up takes both away, as the
-            // tab toggled focus alone before the panel existed.
-            Hit::Question(q) => {
-                let panel_here = self.qpanel.as_ref().is_some_and(|p| p.q == q && self.qpanel_open.to == 1.0);
-                if self.focus == Some(q) && panel_here {
-                    self.close_question_panel();
-                    self.look_at(None);
-                } else {
-                    self.open_question_panel(q);
-                    self.look_at(Some(q));
-                }
+            // A question's number brings it to the front, and once there
+            // opens what can be done with it.
+            Hit::Question(q) if self.focus == Some(q) => self.menu = Some(Menu::Question(q)),
+            Hit::Question(q) => self.tap(Hit::Focus(Some(q))),
+            Hit::QuestionPanel(q) => {
+                self.open_question_panel(q);
+                self.look_at(Some(q));
             }
             Hit::Focus(to) => {
                 match to {
@@ -3330,8 +3373,6 @@ impl App {
                 self.look_at(to);
             }
             Hit::QuestionPanelClose => self.close_question_panel(),
-            Hit::QuestionPanelPrev => self.question_panel_step(false),
-            Hit::QuestionPanelNext => self.question_panel_step(true),
             Hit::QuestionPanelShow => {
                 if let Some(p) = &mut self.qpanel {
                     p.shown = true;
@@ -3438,6 +3479,8 @@ impl App {
                     self.hint_open = Ease::at(0.0);
                 }
             }
+            Hit::Full => self.set_full(!self.full),
+            Hit::Tools => self.tools_out = true,
             Hit::Panel => {
                 self.panel ^= true;
                 self.panel_y = 0.0;
@@ -4414,6 +4457,8 @@ impl App {
         } else if self.typing.is_some() {
             self.stop_typing(false);
         } else if self.menu.take().is_some() || self.selection.take().is_some() || self.picked.take().is_some() {
+        } else if self.tools_out {
+            self.tools_out = false;
         } else if self.reading || self.panel {
             (self.reading, self.panel) = (false, false);
         } else if self.qpanel.is_some() {
@@ -4421,6 +4466,8 @@ impl App {
             self.close_question_panel();
         } else if self.focus.is_some() {
             self.look_at(None);
+        } else if self.full {
+            self.set_full(false);
         } else if self.screen != Screen::Library {
             self.leave_for_home();
         } else if self.drawer && self.drawer_over() {
@@ -7983,11 +8030,11 @@ impl App {
         let to = match q.or(was) {
             Some(k) if q.is_some() && k < n.questions.len() => {
                 let f = n.questions[k].frame;
-                // The stepper and the tools sit below it. An open
-                // question panel is kept out of the framing too.
+                // The tools sit below it. An open question panel is
+                // kept out of the framing too.
                 let (side, below) = self.question_panel_takes();
-                let (head, foot) = (self.head(), self.foot() + 76.0 + below);
-                let (w, h) = ((self.w - side - 112.0).max(120.0), (self.h - head - foot - 32.0).max(80.0));
+                let (head, foot) = (self.head(), self.foot() + below);
+                let (w, h) = ((self.w - side - 56.0).max(120.0), (self.h - head - foot - 32.0).max(80.0));
                 let zoom = (w / f.w).min(h / f.h).min(self.fit() * 2.2);
                 Camera {
                     x: (self.w - side - f.w * zoom) / 2.0 - f.x * zoom,

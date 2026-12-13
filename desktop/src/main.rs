@@ -5,7 +5,7 @@ mod explainer;
 mod files;
 mod reader;
 
-use smartnotes::app::{App, Ask, Can, Kind, PdfProblem, Phase, Pointer, SaveProblem};
+use smartnotes::app::{App, Ask, Can, Hit, Kind, PdfProblem, Phase, Pointer, SaveProblem};
 use smartnotes::explainer::ExplainerReply;
 use smartnotes::gpu::Screen;
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 enum Event {
     /// A reader batch the worker has already checked in core; the UI
@@ -98,6 +98,11 @@ impl Shell {
                 // One queued worker applies saves in order, so a quick
                 // second save can never land before the first.
                 explainer::apply_save_queued(self.dir.clone(), save, self.proxy.clone());
+            }
+            Ask::Full(on) => {
+                if let Some((_, w)) = &self.out {
+                    w.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+                }
             }
             _ => {}
         }
@@ -230,6 +235,7 @@ impl ApplicationHandler<Event> for Shell {
                     Key::Named(NamedKey::Escape) => {
                         self.app.back();
                     }
+                    Key::Named(NamedKey::F11) => self.app.tap(Hit::Full),
                     Key::Named(NamedKey::Backspace) => self.app.key('\u{8}'),
                     Key::Character("z" | "Z") if command => {
                         if self.keys.shift_key() { self.app.redo() } else { self.app.undo() }

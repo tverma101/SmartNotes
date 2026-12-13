@@ -120,6 +120,7 @@ const READER_DOWNLOAD: i64 = 20;
 const READER_CANCEL: i64 = 21;
 const READER_ENABLED: i64 = 22;
 const READER_DELETE: i64 = 23;
+const FULL: i64 = 24;
 
 /// What Java should do next: a number above, and an id in the bits over it.
 static ASKS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
@@ -189,6 +190,7 @@ fn pass_on(asks: Vec<Ask>) {
             Ask::Owner => (OWNER, 0),
             Ask::Awake(on) => (AWAKE, on as u64),
             Ask::Dark(on) => (DARK, on as u64),
+            Ask::Full(on) => (FULL, on as u64),
             Ask::Record(id) => (RECORD, id),
             Ask::StopRecording => (STOP_RECORDING, 0),
             Ask::Play(id) => (PLAY, id),
