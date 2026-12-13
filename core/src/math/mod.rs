@@ -19,6 +19,7 @@ use std::cmp::Ordering;
 
 mod algebra;
 mod applications;
+mod chains;
 mod check;
 mod complex;
 mod conics;
@@ -98,6 +99,11 @@ pub use self::taylor::{is_taylor_claim, taylor_claim};
 pub use self::check::{
     check_step, is_bounded_trig_equation, is_bounded_trig_solution, is_equation, is_identity,
     is_relation, is_trig_claim, MAX_LINE_BYTES,
+};
+pub use self::chains::{
+    chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step,
+    is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation,
+    is_substitution_line, value_of, ChainContext, ChainValue, ChainVerdict,
 };
 pub use self::relation::{is_constant_claim, is_radical_claim};
 pub use self::derivative::{derivative_claim, is_derivative};

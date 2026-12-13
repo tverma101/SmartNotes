@@ -530,6 +530,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             || is_constant_claim(paras[group[0]])
             || is_complex_claim(paras[group[0]])
             || is_discrete_claim(paras[group[0]])
+            || crate::math::is_chain_claim(paras[group[0]])
             || over_budget(paras[group[0]])
         {
             let mut lines: Vec<&str> = group.iter().map(|&i| paras[i].trim()).collect();
