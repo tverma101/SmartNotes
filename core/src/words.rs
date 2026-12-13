@@ -648,6 +648,15 @@ pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32,
     })
 }
 
+/// How many laid-out lines `runs` would make, without checking the
+/// text. Sizing a box while typing asks this per keystroke; checking
+/// every line again just to count them lags the keyboard.
+pub fn wrapped_lines(t: &Text, text: &str, size: f32, look: &Look, room: f32) -> usize {
+    let face = face(look);
+    let room = (room - indent(look, size)).max(size);
+    text.split('\n').map(|para| t.wrap(face, size, para, room).len()).sum()
+}
+
 fn runs_inner(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32, sums: bool) -> Vec<Run> {
     let (face, from) = (face(look), indent(look, size));
     let room = (room - from).max(size);
@@ -857,7 +866,7 @@ pub fn answer(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, checks, context, equation, ignore_key, laid_out_bytes, runs, MAX_LAID_BYTES};
+    use super::{answer, checks, context, equation, ignore_key, laid_out_bytes, runs, wrapped_lines, MAX_LAID_BYTES};
     use crate::draw::Text;
     use crate::model::Look;
     use crate::check::LineState;
@@ -1487,6 +1496,32 @@ mod tests {
             let laid = runs(&t, &text, 20.0, &look, 0, 400.0, false);
             assert!(laid.len() > 4_000);
             assert!(laid_out_bytes() <= MAX_LAID_BYTES, "cache holds {} bytes", laid_out_bytes());
+        }
+    }
+
+    #[test]
+    fn wrapped_lines_counts_the_same_lines_as_a_layout() {
+        // The typing path sizes boxes with this count alone, so it
+        // must match a full layout exactly, indents included.
+        let t = Text::default();
+        let plain = Look::default();
+        let numbered = Look { list: crate::model::List::Numbers, ..Default::default() };
+        for (text, look, room) in [
+            ("", &plain, 400.0),
+            ("one line", &plain, 400.0),
+            ("a\nb\nc", &plain, 400.0),
+            ("aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd", &plain, 70.0),
+            ("aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd", &numbered, 70.0),
+            // At this room the indent alone forces the second line.
+            ("aaaaaaaaaa bbbbbbbbbb", &numbered, 240.0),
+            ("aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd", &numbered, 400.0),
+            ("2x+6=14\n2x=8\nx=4", &numbered, 90.0),
+        ] {
+            assert_eq!(
+                wrapped_lines(&t, text, 20.0, look, room),
+                runs(&t, text, 20.0, look, 0, room, false).len(),
+                "{text:?} room {room}"
+            );
         }
     }
 
