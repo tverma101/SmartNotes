@@ -26,7 +26,8 @@ function definitions and their exact claims; `inequality.rs`,
 `taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs`, `stats.rs`, `coord.rs`,
 `conics.rs`, `polar.rs`, `triangles.rs`, `sign_chart.rs`
 and `complex.rs` are the lane rules; `relation.rs` parses a written
-relation into an equation or inequality; `evidence.rs` holds the reported reasons;
+relation into an equation or inequality; `chains.rs` carries one value
+by equals signs and hands each link to its lane; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
 gets its own module and a routing arm, not another block in an existing lane.
@@ -653,6 +654,32 @@ Irrational bounds or values, partial fractions, radicals,
 trigonometric/exponential/logarithmic primitive forms outside the derivative
 lane, and sign-changing area integrands stay grey. Integration claims are
 self-contained and are never judged by another lane.
+
+One value may be carried down the page by equals signs. A bare question
+line such as `lim_{x->3} (x^2-9)/(x-3)`, `d/dx (x^2 + 3x)`,
+`int (x^2 + 1) dx` or `3 + 4*2` is context, never marked right, and each
+following `= ...` line is judged against that question, not only against
+its neighbour, so one wrong line does not turn later correct lines red:
+the usual wrong, carried and recovered states apply. A chain in one
+line, `a = b = c`, is green only when every link is proven, red when any
+link is proven false, and grey otherwise. An operator may stand on both
+sides: limit against limit, integral against integral with the same
+bounds, a derivative against a sum of derivatives, and constant
+multiples pulled out, as in `d/dx (x^2 + 3x) = d/dx (x^2) + d/dx (3x)`.
+A limit link is judged by the limit lane on each side, so
+`lim (x^2-9)/(x-3) = lim (x+3)` is true although the functions differ at
+3; this is also how a L'Hôpital step is judged, and if either limit is
+beyond the lane the step stays grey. Definite integrals may evaluate
+through `[F(x)]_a^b` or `F(x)|_a^b` in the reader's and typed spellings,
+including the sized `\big|` forms; the brackets are judged by the same
+antiderivative and bounds rules as a definite claim. Worked
+u-substitution is context: `u = ...` is never marked, `du = ... dx` is
+judged against its definition, and integrals in the new variable, with
+changed definite bounds or a pulled-out constant, are judged by reading
+them back through the definition. A `=` line whose question is unknown
+or grey stays grey, and an unrelated line in between ends the chain.
+Every link is handed to the existing limit, derivative, integral,
+identity and arithmetic lanes; nothing is sampled or floated.
 
 Exact improper-integral checking is the separate lane for an infinite endpoint
 or an integrand pole. A claim is `int_a^b f dx = value`, `int_a^b f dx converges`

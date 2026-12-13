@@ -3,6 +3,12 @@ use super::*;
 /// Whether a typed paragraph is a complete relation that belongs in a
 /// derivation chain. A sum such as `12 × 4 =` has an empty side and is not.
 pub fn is_relation(input: &str) -> bool {
+    if chains::is_chain_continuation(input)
+        || chains::is_chain_claim(input)
+        || chains::is_bare_chain_question(input)
+    {
+        return true;
+    }
     if is_limit(input)
         || is_derivative(input)
         || is_application_claim(input)
@@ -132,6 +138,12 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     // never an algebra step against the line after it.
     if triangles::is_given_shape(previous) || triangles::is_given_shape(current) {
         return Step::Unsupported(StepError::UnsupportedTriangle);
+    }
+    // One value carried by equals signs: a continuation of the previous
+    // value, or a chain line judged on its own links. Bare questions
+    // keep the lanes' own reading here (no verdict as a step).
+    if chains::is_chain_continuation(current) || chains::is_chain_claim(current) {
+        return chains::step(previous, current);
     }
     // A bracket-matrix claim states its whole result, so it is judged on
     // its own and is never compared with another lane's line. It is routed

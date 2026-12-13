@@ -21,6 +21,10 @@ use crate::math::{
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
     StepError, TrigCheck, TrigProof, UnitCheck, MAX_LINE_BYTES,
+    chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step,
+    is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation, value_of,
+    ChainContext,
+    ChainValue, ChainVerdict,
 };
 use std::collections::HashMap;
 
@@ -280,6 +284,15 @@ fn check_inner_with_deps(
     // Listed starts and stated sequence terms scope every nth-term claim in
     // this box or question, exactly as in a typed box.
     let sequence_scope = SequenceScope::new(lines);
+    // One value carried by equals signs: the question line's value, the
+    // last proven value, this run's own wrong root, and the last line
+    // belonging to the run. Substitution definitions scope the run.
+    let chain_ctx = ChainContext::new(lines);
+    let mut chain_question: Option<usize> = None;
+    let mut chain_value: Option<ChainValue> = None;
+    let mut chain_last: Option<ChainValue> = None;
+    let mut chain_root: Option<usize> = None;
+    let mut chain_tail = 0usize;
     for (i, line) in lines.iter().enumerate() {
         // Past the per-line input budget a line is grey, never parsed, so no
         // single line can force unbounded checker work. Context lines are
@@ -305,7 +318,174 @@ fn check_inner_with_deps(
                 broken = true;
                 last_proven = None;
                 root = None;
+                chain_question = None;
             }
+            continue;
+        }
+        // Substitution context lines: `u = ...` is context, never marked,
+        // and `du = ... dx` is judged against its definition. Neither
+        // supplies nor breaks algebra context, exactly as a declaration.
+        if chain_ctx.is_context_line(line) {
+            bounded = None;
+            bounded_root = None;
+            let lhs = line.split('=').next().unwrap_or("").trim();
+            if lhs.len() == 2 && lhs.starts_with('d') {
+                let var = lhs.chars().nth(1).unwrap_or('u');
+                match du_step(line, &chain_ctx) {
+                    ChainVerdict::Right => states.push(LineState::Proven),
+                    ChainVerdict::DomainOnly(evidence) => {
+                        states.push(LineState::TrigDomainOnly { evidence })
+                    }
+                    ChainVerdict::Wrong(counterexample) => {
+                        deps[i] = Some(
+                            chain_ctx
+                                .definition_line(var)
+                                .into_iter()
+                                .collect(),
+                        );
+                        states.push(LineState::Wrong { counterexample });
+                    }
+                    ChainVerdict::Grey(error) => {
+                        states.push(LineState::Unsupported(error))
+                    }
+                }
+            } else {
+                states.push(LineState::Premise);
+            }
+            continue;
+        }
+        // A chain continuation (`= ...`) is judged against the chain's
+        // question value, so one wrong line does not turn later correct
+        // lines red. Only spliced context may stand between the question
+        // (or the last chain line) and its continuation.
+        if is_chain_continuation(line) {
+            bounded = None;
+            bounded_root = None;
+            let spliced = (chain_tail + 1..i).all(|between| {
+                chain_ctx.is_context_line(lines[between])
+                    || stats_scope.is_declaration(between)
+                    || triangle_scope.is_given_line(between)
+                    || (discrete_scope.is_definition(between)
+                        && discrete_scope.definition_error(between).is_none())
+            });
+            let active = chain_question.is_some() && spliced;
+            if !active {
+                chain_question = None;
+                states.push(LineState::Unsupported(StepError::NoContext));
+                continue;
+            }
+            let rest = line.trim().strip_prefix('=').unwrap_or("");
+            let (verdict, used, last_elem) = continuation_claim(
+                chain_value.as_ref().unwrap(),
+                chain_last.as_ref().unwrap(),
+                rest,
+                &chain_ctx,
+            );
+            let mut context = used;
+            context.push(chain_question.unwrap());
+            context.sort_unstable();
+            context.dedup();
+            match verdict {
+                ChainVerdict::Right => {
+                    states.push(if chain_root.is_some() {
+                        LineState::Recovered
+                    } else {
+                        LineState::Proven
+                    });
+                    if let Some(value) = last_elem {
+                        chain_last = Some(value);
+                    }
+                    chain_tail = i;
+                }
+                ChainVerdict::DomainOnly(evidence) => {
+                    states.push(LineState::TrigDomainOnly { evidence });
+                    chain_tail = i;
+                }
+                ChainVerdict::Wrong(counterexample) => {
+                    match chain_root {
+                        None => {
+                            deps[i] = Some(context);
+                            states.push(LineState::Wrong { counterexample });
+                            chain_root = Some(i);
+                        }
+                        Some(root_idx) => {
+                            let mut carried = context;
+                            carried.push(root_idx);
+                            carried.sort_unstable();
+                            carried.dedup();
+                            deps[i] = Some(carried);
+                            states.push(LineState::Carried {
+                                root: root_idx,
+                                counterexample,
+                            });
+                        }
+                    }
+                    chain_tail = i;
+                }
+                ChainVerdict::Grey(error) => {
+                    states.push(LineState::Unsupported(error));
+                    chain_question = None;
+                }
+            }
+            continue;
+        }
+        // A chain line (several values, or an operator on both sides)
+        // is judged on its own links, fresh: its verdict can depend on
+        // substitution lines elsewhere in the derivation, so it is
+        // never cached without them.
+        if is_chain_claim(line) {
+            bounded = None;
+            bounded_root = None;
+            let elements = chain_elements(line);
+            let (verdict, used) = chain_claim(line, &chain_ctx);
+            let proven = matches!(verdict, ChainVerdict::Right | ChainVerdict::DomainOnly(_));
+            match verdict {
+                ChainVerdict::Right => states.push(LineState::Proven),
+                ChainVerdict::DomainOnly(evidence) => {
+                    states.push(LineState::TrigDomainOnly { evidence })
+                }
+                ChainVerdict::Wrong(counterexample) => {
+                    deps[i] = Some(used);
+                    states.push(LineState::Wrong { counterexample });
+                }
+                ChainVerdict::Grey(error) => {
+                    states.push(LineState::Unsupported(error))
+                }
+            }
+            if let Some(elements) = elements {
+                if let (Some(first), Some(last)) = (elements.first(), elements.last()) {
+                    chain_question = Some(i);
+                    chain_value = Some(first.clone());
+                    chain_last = Some(if proven { last.clone() } else { first.clone() });
+                    chain_root = if matches!(states[i], LineState::Wrong { .. }) {
+                        Some(i)
+                    } else {
+                        None
+                    };
+                    chain_tail = i;
+                }
+            }
+            continue;
+        }
+        // A bare calculus question is context for its own chain: like a
+        // premise it is never marked right, and later `= ...` lines are
+        // judged against it. A bare arithmetic value seeds a chain only
+        // when the next working line actually continues it.
+        if is_bare_chain_question(line)
+            || (is_arithmetic_value(line) && chain_continues_after(lines, i, &chain_ctx))
+        {
+            bounded = None;
+            bounded_root = None;
+            let value = value_of(line).unwrap_or(ChainValue::Expr(line.trim().to_string()));
+            states.push(LineState::Premise);
+            chain_question = Some(i);
+            chain_last = Some(value.clone());
+            chain_value = Some(value);
+            chain_root = (0..i).find(|idx| {
+                matches!(states[*idx], LineState::Wrong { .. })
+                    && chain_ctx.is_context_line(lines[*idx])
+            });
+            chain_tail = i;
             continue;
         }
         // Triangle numbers are context for this box, like a `data`
@@ -911,6 +1091,18 @@ fn check_inner_with_deps(
                 Step::Right => {
                     states.push(LineState::Premise);
                     last_proven = Some(i);
+                    // A plain value first line may be the question of a
+                    // chain whose `= ...` continuations follow.
+                    match value_of(line) {
+                        Some(value) => {
+                            chain_question = Some(i);
+                            chain_last = Some(value.clone());
+                            chain_value = Some(value);
+                            chain_root = None;
+                            chain_tail = i;
+                        }
+                        None => chain_question = None,
+                    }
                     // A linear equation first line may be the first equation
                     // of a consecutive-line system; later lines decide.
                     if crate::system::context(&[line]).is_ok() {
@@ -1055,6 +1247,18 @@ fn check_inner_with_deps(
                 states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
                 last_proven = Some(i);
                 root = None;
+                // A proven bare value may carry a chain onward: it becomes
+                // the last proven value, or the question when no chain
+                // stands yet.
+                if let Some(value) = value_of(line) {
+                    if chain_question.is_none() {
+                        chain_question = Some(i);
+                        chain_value = Some(value.clone());
+                        chain_root = None;
+                    }
+                    chain_last = Some(value);
+                    chain_tail = i;
+                }
             }
             Step::Wrong { counterexample } => {
                 if let Some(root) = root {

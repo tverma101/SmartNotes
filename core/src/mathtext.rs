@@ -2095,6 +2095,23 @@ impl Parser {
                 Some((Node::Delim { open: Some(DelimGlyph { ch: '{', src: Some(open_pos) }), body: Box::new(body), close: Some(DelimGlyph { ch: '}', src: Some(close_pos) }) }, Cls::Ord))
             }
             '|' => {
+                // An evaluation bar (`F|_a^b`) against an absolute
+                // value (`|x|`): a bar whose script starts right
+                // after it closes a preceding value, so it stands
+                // alone and the script wrapper sets its bounds.
+                let start = self.at;
+                let mut probe = start + 1;
+                while self.s.get(probe).is_some_and(|c| *c == ' ' || *c == '\t') {
+                    probe += 1;
+                }
+                if matches!(self.s.get(probe), Some('_' | '^')) {
+                    self.at += 1;
+                    return Some((Node::Delim {
+                        open: None,
+                        body: Box::new(Node::Seq(Vec::new())),
+                        close: Some(DelimGlyph { ch: '|', src: Some(start) }),
+                    }, Cls::Ord));
+                }
                 let inner = self.delimited('|', '|')?;
                 Some((inner, Cls::Ord))
             }
@@ -3238,6 +3255,31 @@ mod tests {
         assert!(near(sup.x + adv_of(&t, sup) / 2.0, adv / 2.0), "superscript centred over ∑");
         let sub1 = l.glyphs.iter().find(|g| g.ch == 'i').unwrap();
         assert!(sub1.x >= 0.0 && sub1.x < adv, "subscript under the ∑");
+    }
+
+    /// Evaluation brackets and bars set with their bounds as scripts
+    /// on the closing delimiter, while an absolute value keeps its
+    /// pair.
+    #[test]
+    fn evaluation_brackets_are_set() {
+        for (text, close) in [("[x^3/3]_0^2", ']'), ("x^3/3|_0^2", '|')] {
+            let l = lay(text);
+            let bar = glyph(&l, close);
+            let lo = l.glyphs.iter().find(|g| g.ch == '0').unwrap();
+            let hi = l.glyphs.iter().find(|g| g.ch == '2').unwrap();
+            assert!(lo.x >= bar.x && hi.x >= bar.x, "{text}: bounds sit past the {close}");
+            assert!(hi.y < lo.y, "{text}: the upper bound sits above the lower");
+            assert!(l.glyphs.iter().all(|g| g.src.is_some()), "{text}: every glyph sourced");
+        }
+        let l = lay("|x-1|");
+        assert_eq!(l.glyphs.iter().filter(|g| g.ch == '|').count(), 2, "an absolute value keeps its pair");
+        // Both spellings also set inside a judged line, bounds sourced
+        // to their own characters.
+        for text in ["[x^3/3]_0^2 = 8/3", "x^3/3|_0^2 = 8/3"] {
+            let l = lay(text);
+            let lo = l.glyphs.iter().find(|g| g.ch == '0').unwrap();
+            assert_eq!(lo.src, Some(text.find("_0").unwrap() + 1), "{text}");
+        }
     }
 
 }

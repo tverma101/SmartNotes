@@ -954,6 +954,15 @@ fn command(chars: &[char], at: usize, depth: usize) -> Option<(String, usize)> {
         | "ln" | "log" | "exp" => function_command(chars, end, &name, depth),
         "left" | "right" => bracket_at(chars, end),
         "lvert" | "rvert" => Some(("|".to_string(), end)),
+        // The evaluation bar in its sized spellings (`F\big|_a^b`).
+        "big" | "Big" | "bigg" | "Bigg" => {
+            let at = spaces(chars, end);
+            if chars.get(at) == Some(&'|') {
+                Some(("|".to_string(), at + 1))
+            } else {
+                None
+            }
+        }
         "mathrm" | "operatorname" | "text" => {
             let mut open = spaces(chars, end);
             if name == "operatorname" && chars.get(open) == Some(&'*') {
@@ -1180,6 +1189,12 @@ mod tests {
         assert_eq!(canon("\\left|x-1\\right|"), "|x-1|");
         assert_eq!(canon("\\lvert x\\rvert"), "| x|");
         assert_eq!(canon("\\left[0,3\\right]"), "[0,3]");
+        // The evaluation bar in its sized spellings.
+        assert_eq!(canon("\\frac{x^3}{3}\\big|_0^2"), "(x^3)/(3)|_0^2");
+        assert_eq!(canon("\\frac{x^3}{3}\\Big|_0^2"), "(x^3)/(3)|_0^2");
+        assert_eq!(canon("\\frac{x^3}{3}\\bigg|_0^2"), "(x^3)/(3)|_0^2");
+        assert_eq!(canon("\\frac{x^3}{3}\\Bigg|_0^2"), "(x^3)/(3)|_0^2");
+        assert_eq!(canon("\\left[\\frac{x^3}{3}\\right]_0^2"), "[(x^3)/(3)]_0^2");
         assert_eq!(canon("a\\,b\\;c\\quad d"), "a b c d");
         assert_eq!(canon("\\mathrm{cm}"), "cm");
         assert_eq!(canon("\\operatorname{sin}(x)"), "sin(x)");
