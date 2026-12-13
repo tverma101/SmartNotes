@@ -179,10 +179,12 @@ fn dx_ask(lhs: &str, compact: &str) -> Option<Ask> {
     if rest.is_empty() {
         return None;
     }
-    let body = match rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
-        Some(inner) if spans_parens(rest) => inner.to_string(),
-        _ => rest.to_string(),
-    };
+    let body = original_body(lhs, letter).unwrap_or_else(|| {
+        match rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            Some(inner) if spans_parens(rest) => inner.to_string(),
+            _ => rest.to_string(),
+        }
+    });
     if body.is_empty() {
         return None;
     }
@@ -213,6 +215,20 @@ fn dx_prefix(compact: &str) -> Option<(char, &str)> {
     let mut chars = rest.chars();
     let letter = chars.next().filter(|c| c.is_ascii_alphabetic())?;
     Some((letter, chars.as_str()))
+}
+
+/// The body in the writer's own spacing, after a plain `d/dx` opening.
+fn original_body(lhs: &str, letter: char) -> Option<String> {
+    let text = lhs.trim();
+    let rest = text.strip_prefix("d/d").and_then(|r| r.strip_prefix(letter))?;
+    let body = rest.trim();
+    if body.is_empty() {
+        return None;
+    }
+    match body.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        Some(inner) if spans_parens(body) => Some(inner.trim().to_string()),
+        _ => Some(body.to_string()),
+    }
 }
 
 /// Whether the opening bracket of `rest` closes at its very end.
@@ -355,15 +371,26 @@ fn first_steps(page: &[&str], lhs: &str, expr: &Expr, letter: char, is_dx: bool,
     }
     let derived = diff_of(expr)?;
     let rule_why = classify(expr);
+    // The second engine writes some answers in the form this one only
+    // reaches unsimplified; both get their chance, in order.
+    let mut candidates: Vec<Expr> = vec![derived];
+    if let Some(wide) = diff_wide(expr) {
+        if render_expr(&wide) != render_expr(&candidates[0]) {
+            candidates.push(wide);
+        }
+    }
     let mut variants: Vec<Vec<Step>> = Vec::new();
-    for stars in [false, true] {
-        let finals = final_texts(&derived, stars);
-        let Some(final_text) = finals.first().cloned() else { continue };
-        let rule_text = ruled_text(&derived, stars);
+    'build: for derived in &candidates {
+    for (final_text, stars) in styled_finals(derived) {
+        let rule_text = ruled_text(derived, stars);
         let mut full: Vec<Step> = Vec::new();
         if is_dx {
             if let Some(rewritten) = sqrt_rewrite(expr) {
-                full.push(named_step(lhs, &format!("d/dx ({})", rewritten), "Write the root as a power.", letter));
+                let rewritten_line = format!("d/dx ({rewritten})");
+                let already_power = lhs.contains("^(") && !lhs.contains("sqrt");
+                if !already_power && norm(&rewritten_line) != norm(lhs) {
+                    full.push(named_step(lhs, &rewritten_line, "Write the root as a power.", letter));
+                }
             }
             if let Some(split) = sum_split(expr) {
                 full.push(named_step(lhs, &split, "Split the sum.", letter));
@@ -379,15 +406,123 @@ fn first_steps(page: &[&str], lhs: &str, expr: &Expr, letter: char, is_dx: bool,
         let tail = full.len();
         full.push(named_step(lhs, &final_text, if tail == 0 { rule_why } else { "Simplify." }, letter));
         variants.push(full);
-        if rule_text.is_some() {
-            variants.push(vec![
-                named_step(lhs, rule_text.as_deref().unwrap(), rule_why, letter),
-                named_step(lhs, &final_text, "Simplify.", letter),
-            ]);
+        if let Some(rule) = &rule_text {
+            if norm(rule) != norm(&final_text) {
+                variants.push(vec![named_step(lhs, rule, rule_why, letter)]);
+            }
         }
         variants.push(vec![named_step(lhs, &final_text, rule_why, letter)]);
+        if variants.len() >= 8 {
+            break 'build;
+        }
+    }
     }
     pick(page, variants)
+}
+
+/// The finished forms, plainest first, spaced then starred.
+fn styled_finals(derived: &Expr) -> Vec<(String, bool)> {
+    let simplified = combine_numbers(&reorder(&simp(derived)));
+    let mut bases: Vec<String> = Vec::new();
+    if let Some(cancelled) = cancel_common(&simplified) {
+        bases.push(render_expr(&reorder(&cancelled)));
+    }
+    bases.push(render_expr(&simplified));
+    if let Some(nice) = render_nice(&simplified) {
+        bases.push(nice);
+    }
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for stars in [false, true] {
+        for base in &bases {
+            let text = dress(base, stars);
+            if !out.iter().any(|(seen, _)| *seen == text) {
+                out.push((text, stars));
+            }
+        }
+    }
+    out
+}
+
+/// A quotient with a factor common to top and bottom divided out:
+/// `(2x)/x^2` as `2/x`, `(2x)/(2 sqrt(x))` as `x/sqrt(x)`.
+fn cancel_common(e: &Expr) -> Option<Expr> {
+    let Expr::Div(a, b) = e else { return None };
+    let (coeff_num, mut factors_num) = split_factors(a)?;
+    let (coeff_den, mut factors_den) = split_factors(b)?;
+    let den_before = factors_den.len();
+    let mut kept_den: Vec<Expr> = Vec::new();
+    for factor in factors_den.drain(..) {
+        match factors_num.iter().position(|other| *other == factor) {
+            Some(at) => {
+                factors_num.remove(at);
+            }
+            None => kept_den.push(factor),
+        }
+    }
+    let shared = kept_den.len() < den_before;
+    let ratio = coeff_num.over(coeff_den)?;
+    let coeff_event = coeff_num.denom() == 1
+        && coeff_den.denom() == 1
+        && gcd128(coeff_num.numer(), coeff_den.numer()) > 1;
+    if !shared && !coeff_event {
+        return None;
+    }
+    let mut num_parts: Vec<Expr> = Vec::new();
+    if ratio.numer() != ratio.denom() {
+        num_parts.push(Expr::Number(ratio));
+    }
+    num_parts.extend(factors_num);
+    let numerator = rebuild_mul(&num_parts);
+    if kept_den.is_empty() {
+        return Some(numerator);
+    }
+    let denominator = rebuild_mul(&kept_den);
+    Some(Expr::Div(Box::new(numerator), Box::new(denominator)))
+}
+
+fn gcd128(mut a: i128, mut b: i128) -> i128 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// The number and the factors of a product piece, powers opened out.
+fn split_factors(e: &Expr) -> Option<(Rational, Vec<Expr>)> {
+    match e {
+        Expr::Number(r) => Some((*r, Vec::new())),
+        Expr::Neg(inner) => split_factors(inner).map(|(c, factors)| (c.negated().unwrap_or(c), factors)),
+        Expr::Mul(..) => {
+            let mut factors = Vec::new();
+            flatten_mul(e, &mut factors);
+            let mut coeff = Rational::ONE;
+            let mut rest: Vec<Expr> = Vec::new();
+            for factor in factors {
+                match factor {
+                    Expr::Number(r) => coeff = coeff.times(*r)?,
+                    Expr::Pow(base, n) if *n >= 0 && *n <= 8 => {
+                        for _ in 0..*n {
+                            rest.push((**base).clone());
+                        }
+                    }
+                    other => rest.push(other.clone()),
+                }
+            }
+            Some((coeff, rest))
+        }
+        Expr::Pow(base, n) if *n >= 0 && *n <= 8 => {
+            let mut rest = Vec::new();
+            for _ in 0..*n {
+                rest.push((**base).clone());
+            }
+            Some((Rational::ONE, rest))
+        }
+        other => Some((Rational::ONE, vec![other.clone()])),
+    }
 }
 
 /// A step named back into the writer's letter, with its words retold.
@@ -410,21 +545,226 @@ fn named_words(why: &str, letter: char) -> String {
 
 /// The rule-applied text, as the unsimplified derivative reads.
 fn ruled_text(derived: &Expr, stars: bool) -> Option<String> {
-    let text = render_expr(derived);
+    let text = render_expr(&combine_numbers(derived));
     Some(dress(&text, stars))
 }
 
-/// The finished forms of a derivative, plainest first.
-fn final_texts(derived: &Expr, stars: bool) -> Vec<String> {
-    let simplified = reorder(&simp(derived));
-    let text = render_nice(&simplified).unwrap_or_else(|| render_expr(&simplified));
-    vec![dress(&text, stars)]
+/// One negation pulled out front, and a factor cancelled against
+/// its reciprocal: `2(-sin(2x))` as `-2 sin(2x)`, `x (1/x)` as `1`.
+fn tidy_product(mut factors: Vec<Expr>) -> Expr {
+    if factors.len() > 1 {
+        factors.retain(|f| !matches!(f, Expr::Number(r) if r.numer() == r.denom()));
+    }
+    if let Some(at) = factors.iter().position(|f| matches!(f, Expr::Neg(inner) if !matches!(inner.as_ref(), Expr::Add(..) | Expr::Sub(..)))) {
+        let Expr::Neg(inner) = factors.remove(at) else { unreachable!() };
+        factors.insert(at, *inner);
+        return Expr::Neg(Box::new(rebuild_mul(&factors)));
+    }
+    let mut at = 0;
+    while at < factors.len() {
+        let reciprocal = matches!(&factors[at], Expr::Div(num, _) if matches!(num.as_ref(), Expr::Number(r) if r.numer() == r.denom()));
+        if reciprocal {
+            if let Expr::Div(_, den) = &factors[at] {
+                if let Some(other) = factors.iter().position(|f| f == den.as_ref()) {
+                    if other != at {
+                        let (hi, lo) = if at > other { (at, other) } else { (other, at) };
+                        factors.remove(hi);
+                        factors.remove(lo);
+                        continue;
+                    }
+                }
+            }
+        }
+        at += 1;
+    }
+    rebuild_mul(&factors)
 }
 
-/// `ln` for the natural log, and spaces or stars between factors.
+/// Adjacent number factors combined, so `4*3x^2` never reads as `43x^2`.
+fn combine_numbers(e: &Expr) -> Expr {
+    match e {
+        Expr::Mul(..) => {
+            let mut factors = Vec::new();
+            flatten_mul(e, &mut factors);
+            let mut out: Vec<Expr> = Vec::new();
+            for factor in factors {
+                let factor = combine_numbers(factor);
+                match (&factor, out.last_mut()) {
+                    (Expr::Number(r), Some(Expr::Number(previous))) => {
+                        if let Some(total) = previous.times(*r) {
+                            *previous = total;
+                            continue;
+                        }
+                        out.push(factor);
+                    }
+                    _ => out.push(factor),
+                }
+            }
+            tidy_product(out)
+        }
+        Expr::Add(a, b) => Expr::Add(Box::new(combine_numbers(a)), Box::new(combine_numbers(b))),
+        Expr::Sub(a, b) => Expr::Sub(Box::new(combine_numbers(a)), Box::new(combine_numbers(b))),
+        Expr::Neg(a) => Expr::Neg(Box::new(combine_numbers(a))),
+        Expr::Div(a, b) => Expr::Div(Box::new(combine_numbers(a)), Box::new(combine_numbers(b))),
+        Expr::Pow(a, n) => Expr::Pow(Box::new(combine_numbers(a)), *n),
+        Expr::Exp(a, b) => Expr::Exp(Box::new(combine_numbers(a)), Box::new(combine_numbers(b))),
+        Expr::Sqrt(a) => Expr::Sqrt(Box::new(combine_numbers(a))),
+        Expr::Abs(a) => Expr::Abs(Box::new(combine_numbers(a))),
+        Expr::Log { base, arg } => Expr::Log { base: Box::new(combine_numbers(base)), arg: Box::new(combine_numbers(arg)) },
+        Expr::Sin(a) => Expr::Sin(Box::new(combine_numbers(a))),
+        Expr::Cos(a) => Expr::Cos(Box::new(combine_numbers(a))),
+        Expr::Tan(a) => Expr::Tan(Box::new(combine_numbers(a))),
+        Expr::Sec(a) => Expr::Sec(Box::new(combine_numbers(a))),
+        Expr::Csc(a) => Expr::Csc(Box::new(combine_numbers(a))),
+        Expr::Cot(a) => Expr::Cot(Box::new(combine_numbers(a))),
+        Expr::Asin(a) => Expr::Asin(Box::new(combine_numbers(a))),
+        Expr::Acos(a) => Expr::Acos(Box::new(combine_numbers(a))),
+        Expr::Atan(a) => Expr::Atan(Box::new(combine_numbers(a))),
+        Expr::Angle(a, unit) => Expr::Angle(Box::new(combine_numbers(a)), *unit),
+        other => other.clone(),
+    }
+}
+
+/// The finished forms in one dress, plainest first.
+fn final_texts(derived: &Expr, stars: bool) -> Vec<String> {
+    styled_finals(derived).into_iter().filter(|(_, s)| *s == stars).map(|(text, _)| text).collect()
+}
+
+/// `ln` for the natural log, brackets dropped where they only boxed
+/// a sign or one letter, spaces between factors.
 fn dress(text: &str, stars: bool) -> String {
     let text = text.replace("log_e(", "ln(");
-    if stars { text } else { text.replace('*', " ") }
+    let text = unparen_singles(&text);
+    let text = paren_neg_powers(&text);
+    let text = if stars { text } else { text.replace('*', " ") };
+    space_before_funcs(&text)
+}
+
+/// `x^-1/3` as `x^(-1/3)`: a bare negative power would read as
+/// a quotient of the power by three.
+fn paren_neg_powers(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len() + 2);
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '^' && chars.get(i + 1) == Some(&'-') && chars.get(i + 2).is_some_and(|c| c.is_ascii_digit()) {
+            let mut j = i + 2;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '/' {
+                let start = j + 1;
+                let mut k = start;
+                while k < chars.len() && chars[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k > start {
+                    j = k;
+                }
+            }
+            out.push('^');
+            out.push('(');
+            out.extend(&chars[i + 1..j]);
+            out.push(')');
+            i = j;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+/// `(-3)/x^2` as `-3/x^2`, `e^(x)` as `e^x`: the brackets that only
+/// boxed a sign before a quotient, or one letter after a caret.
+fn unparen_singles(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '^' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2).is_some_and(|c| c.is_alphabetic()) && chars.get(i + 3) == Some(&')') {
+            out.push('^');
+            out.push(chars[i + 2]);
+            i += 4;
+            continue;
+        }
+        let prev_ok = out.last().is_none_or(|prev| matches!(prev, '=' | '+' | '-' | '*' | '/' | '^' | '(' | ' '));
+        if prev_ok && chars[i] == '(' && chars.get(i + 1) == Some(&'-') {
+            if let Some(close) = matching_paren(&chars, i) {
+                let content: Vec<char> = chars[i + 2..close].to_vec();
+                if !content.is_empty() && !top_level_sign(&content) {
+                    out.push('-');
+                    out.extend(content);
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        if prev_ok && chars[i] == '-' && chars.get(i + 1) == Some(&'(') {
+            if let Some(close) = matching_paren(&chars, i + 1) {
+                let content: Vec<char> = chars[i + 2..close].to_vec();
+                if !content.is_empty() && !top_level_sign(&content) {
+                    out.push('-');
+                    out.extend(content);
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+fn matching_paren(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (offset, c) in chars[open..].iter().enumerate() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a bracketed piece holds a sum sign of its own.
+fn top_level_sign(content: &[char]) -> bool {
+    let mut depth = 0i32;
+    for c in content {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '+' | '-' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A space before a function name glued to its coefficient: `2 sin(x)`.
+fn space_before_funcs(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len() + 4);
+    for (i, &c) in chars.iter().enumerate() {
+        out.push(c);
+        if c.is_ascii_digit() {
+            let rest: String = chars[i + 1..].iter().collect();
+            for name in ["asin", "acos", "atan", "sin", "cos", "tan", "sec", "csc", "cot", "ln", "log", "sqrt"] {
+                if rest.starts_with(name) && rest[name.len()..].starts_with('(') {
+                    out.push(' ');
+                    break;
+                }
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// Product factors in textbook order: number, the letter, the rest.
@@ -621,6 +961,8 @@ fn classify(expr: &Expr) -> &'static str {
                 inner_or(b, "Derivative of e^x.")
             } else if !has_x(a) {
                 inner_or(b, "Exponential rule.")
+            } else if !has_x(b) {
+                "Power rule."
             } else {
                 "Chain rule."
             }
@@ -669,10 +1011,20 @@ fn log_diff_steps(page: &[&str], lhs: &str, expr: &Expr, letter: char, is_dx: bo
     let db = diff_of(base)?;
     let dv = diff_of(expo)?;
     let ln_base = Expr::Log { base: Box::new(Expr::E), arg: base.clone() };
-    let inner = simp(&Expr::Add(
-        Box::new(Expr::Mul(Box::new(dv), Box::new(ln_base))),
-        Box::new(Expr::Mul(Box::new((**expo).clone()), Box::new(Expr::Div(Box::new(db), base.clone())))),
-    ));
+    let is_one = |e: &Expr| matches!(e, Expr::Number(r) if r.numer() == r.denom());
+    let first = if is_one(&dv) {
+        ln_base
+    } else {
+        Expr::Mul(Box::new(dv), Box::new(ln_base))
+    };
+    let second = if is_one(&db) && **expo == **base {
+        Expr::Number(Rational::ONE)
+    } else if is_one(&db) {
+        Expr::Div(Box::new((**expo).clone()), base.clone())
+    } else {
+        Expr::Mul(Box::new((**expo).clone()), Box::new(Expr::Div(Box::new(db), base.clone())))
+    };
+    let inner = simp(&Expr::Add(Box::new(first), Box::new(second)));
     let inner_text = dress(&render_expr(&inner), false);
     let body_text = dress(&render_expr(expr), false);
     let mut variants: Vec<Vec<Step>> = Vec::new();
@@ -923,8 +1275,7 @@ fn latest_def(page: &[&str], before: usize) -> Option<(char, bool, Def)> {
 
 /// The point of a tangent ask: `x = 3`, a tuple, or `(x - 3)`.
 fn tangent_point(text: &str, letter: char) -> Option<(String, Rational)> {
-    let read_number = |from: usize| -> Option<(String, Rational)> {
-        let rest = &text[from..];
+    let read_token = |rest: &str| -> Option<(String, Rational)> {
         let rest = rest.trim_start();
         let token: String = rest.chars().take_while(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '/' | '.')).collect();
         let token = token.trim_end_matches('.');
@@ -933,19 +1284,21 @@ fn tangent_point(text: &str, letter: char) -> Option<(String, Rational)> {
         }
         parse(token).ok().and_then(|e| e.constant()).map(|v| (token.to_string(), v))
     };
-    // `x = 3`
-    let mut search = text;
-    while let Some(at) = search.find(letter) {
-        let after = &search[at + letter.len_utf8()..];
-        let after = after.trim_start();
-        if let Some(rest) = after.strip_prefix('=') {
-            if let Some(hit) = read_number(text.len() - search.len() + (at + letter.len_utf8()) + (after.len() - rest.len())) {
+    // `x = 3`, with whatever spaces the writer left.
+    let chars: Vec<char> = text.chars().collect();
+    for i in 0..chars.len() {
+        if chars[i] != letter {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        if j < chars.len() && chars[j] == '=' {
+            let rest: String = chars[j + 1..].iter().collect();
+            if let Some(hit) = read_token(&rest) {
                 return Some(hit);
             }
-        }
-        search = &search[at + letter.len_utf8()..];
-        if search.is_empty() {
-            break;
         }
     }
     // `(3, 4)`
@@ -957,24 +1310,38 @@ fn tangent_point(text: &str, letter: char) -> Option<(String, Rational)> {
             }
         }
     }
-    // `(x - 3)`
-    let chars: Vec<char> = text.chars().collect();
-    for i in 0..chars.len().saturating_sub(2) {
-        if chars[i] == '(' && chars[i + 1] == letter && matches!(chars[i + 2], '-' | '+') {
-            let rest: String = chars[i + 3..].iter().collect();
-            if let Some(hit) = read_number(0) {
-                let _ = hit;
+    // `(x - 3)` in a point-slope attempt.
+    for i in 0..chars.len() {
+        if chars[i] != '(' {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        if j >= chars.len() || chars[j] != letter {
+            continue;
+        }
+        j += 1;
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        if j >= chars.len() || !matches!(chars[j], '-' | '+') {
+            continue;
+        }
+        let sign = chars[j];
+        let rest: String = chars[j + 1..].iter().collect();
+        let trimmed = rest.trim_start();
+        let token: String = trimmed.chars().take_while(|c| c.is_ascii_digit() || matches!(c, '/' | '.')).collect();
+        let token = token.trim_end_matches('.');
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(mut value) = parse(token).ok().and_then(|e| e.constant()) {
+            if sign == '+' {
+                value = value.negated()?;
             }
-            let token: String = rest.chars().take_while(|c| c.is_ascii_digit() || matches!(c, '/' | '.')).collect();
-            let token = token.trim_end_matches('.');
-            if !token.is_empty() {
-                if let Some(mut value) = parse(token).ok().and_then(|e| e.constant()) {
-                    if chars[i + 2] == '+' {
-                        value = value.negated()?;
-                    }
-                    return Some((rat_text(value), value));
-                }
-            }
+            return Some((rat_text(value), value));
         }
     }
     None
@@ -993,6 +1360,16 @@ fn lin_text(letter: char, at: Rational) -> String {
 
 /// Tangent steps: the slope, point-slope form, then collected.
 fn tangent(page: &[&str], wrong: Option<&str>) -> Option<Vec<Step>> {
+    if wrong.is_none() {
+        if let Some(line) = page.last() {
+            if line.to_ascii_lowercase().contains("tangent") {
+                let rhs = line.rsplit('=').next().unwrap_or("");
+                if !rhs.trim().is_empty() && !rhs.contains(':') {
+                    return None;
+                }
+            }
+        }
+    }
     let ask_text = match wrong {
         Some(wrong) if wrong.to_ascii_lowercase().contains("tangent") || is_point_slope(wrong) => wrong.to_string(),
         _ => page.last()?.to_string(),

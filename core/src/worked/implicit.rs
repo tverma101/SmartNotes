@@ -128,13 +128,14 @@ impl Context {
             let rate_lhs = compact == rate_lhs_form
                 || rate_token(line).is_some_and(|(d, _, _, prime)| prime && d == dep && compact == format!("{d}'"))
                 || compact == format!("d{dep}/d{ind}");
+            let own_rate = |text: &str| rate_token(text).is_some_and(|(d, i, _, prime)| d == dep && (prime || i == Some(ind)));
             if rate_lhs {
                 // A rate given up front is a known, not the answer.
                 if seen_diff {
                     stage = Stage::AfterSolved;
                     solved_lhs = Some(lhs_text);
                 }
-            } else if rate_token(line).is_some() {
+            } else if own_rate(rhs) || (own_rate(lhs) && rate_token(lhs).is_none_or(|(_, _, token, _)| token != lhs_text.trim())) {
                 seen_diff = true;
                 stage = Stage::AfterDiff;
             }
@@ -255,7 +256,7 @@ fn givens(page: &[&str], ask_at: usize, rel_at: usize, ind: char, dep: char, mod
         }
         let Some((lhs, rhs)) = split_eq_top(line) else { continue };
         let (lhs, rhs) = (lhs.trim(), rhs.trim());
-        if rhs.is_empty() {
+        if rhs.is_empty() || rate_token(rhs).is_some() {
             continue;
         }
         if let Some((d, Some(i), _, _)) = rate_token(lhs) {
@@ -738,6 +739,9 @@ fn nice(e: &A) -> A {
         A::Mul(..) => nice_product(e),
         A::Div(a, b) => {
             let (a, b) = (nice(a), nice(b));
+            if a == b {
+                return A::Num(Rational::ONE);
+            }
             if matches!(a, A::Num(ref r) if r.is_zero()) {
                 return A::Num(Rational::ZERO);
             }
@@ -755,6 +759,12 @@ fn nice(e: &A) -> A {
                         return nice(&A::Mul(Box::new(a), Box::new(A::Num(inv))));
                     }
                 }
+            }
+            if let A::Div(x, y) = &a {
+                return nice(&A::Div(x.clone(), Box::new(A::Mul(y.clone(), Box::new(b)))));
+            }
+            if let A::Div(x, y) = &b {
+                return nice(&A::Div(Box::new(A::Mul(Box::new(a), x.clone())), y.clone()));
             }
             A::Div(Box::new(a), Box::new(b))
         }
@@ -963,6 +973,7 @@ fn nice_product_parts(factors: Vec<A>) -> A {
     let mut powers: Vec<(A, i32)> = Vec::new();
     let mut others: Vec<A> = Vec::new();
     let mut stack: Vec<A> = factors;
+    stack.reverse();
     while let Some(factor) = stack.pop() {
         match factor {
             A::Num(r) => {
@@ -970,14 +981,20 @@ fn nice_product_parts(factors: Vec<A>) -> A {
             }
             A::Neg(inner) => {
                 coeff = coeff.negated().unwrap_or(coeff);
-                stack.push(*inner);
+                let mut inner_factors = Vec::new();
+                mul_factors(&inner, &mut inner_factors);
+                inner_factors.reverse();
+                stack.extend(inner_factors);
             }
             A::PowI(base, n) => add_power(&mut powers, *base, n),
             A::Div(a, b) => {
                 if let Some(r) = const_rational(&b) {
                     if let Some(inv) = Rational::ONE.over(r) {
                         coeff = coeff.times(inv).unwrap_or(coeff);
-                        stack.push(*a);
+                        let mut inner_factors = Vec::new();
+                        mul_factors(&a, &mut inner_factors);
+                        inner_factors.reverse();
+                        stack.extend(inner_factors);
                     } else {
                         others.push(A::Div(a, b));
                     }
@@ -992,7 +1009,9 @@ fn nice_product_parts(factors: Vec<A>) -> A {
         return A::Num(Rational::ZERO);
     }
     let mut parts: Vec<A> = Vec::new();
-    if coeff.numer() != coeff.denom() {
+    let unit = coeff.numer() == coeff.denom();
+    let minus_one = coeff == Rational::from_int(-1);
+    if !unit && !minus_one {
         parts.push(A::Num(coeff));
     }
     for (base, n) in &powers {
@@ -1002,7 +1021,14 @@ fn nice_product_parts(factors: Vec<A>) -> A {
         parts.push(if *n == 1 { base.clone() } else { A::PowI(Box::new(base.clone()), *n) });
     }
     parts.extend(others);
-    rebuild_product(&parts)
+    let product = rebuild_product(&parts);
+    if minus_one && !parts.is_empty() {
+        A::Neg(Box::new(product))
+    } else if minus_one {
+        A::Num(coeff)
+    } else {
+        product
+    }
 }
 
 fn add_power(powers: &mut Vec<(A, i32)>, base: A, n: i32) {
@@ -1042,14 +1068,14 @@ fn render_at(e: &A, min_prec: u8) -> String {
     match e {
         A::Num(r) => {
             let text = rat_text(*r);
-            if r.numer() < 0 && min_prec > 1 { format!("({text})") } else { text }
+            if r.numer() < 0 && min_prec > 3 { format!("({text})") } else { text }
         }
         A::Var(c) => c.to_string(),
         A::Pi => "pi".to_string(),
         A::Eul => "e".to_string(),
         A::Rate(text) => text.clone(),
         A::Neg(a) => {
-            let inner = render_at(a, 3);
+            let inner = render_at(a, 2);
             if matches!(a.as_ref(), A::Add(..) | A::Sub(..)) {
                 format!("-({})", render_at(a, 0))
             } else {
@@ -1080,7 +1106,7 @@ fn render_at(e: &A, min_prec: u8) -> String {
             for (i, factor) in factors.iter().enumerate() {
                 if i > 0 {
                     let glued = matches!(factors[i - 1], A::Num(_))
-                        && matches!(factor, A::Var(_) | A::PowI(_, _) | A::Rate(_));
+                        && matches!(factor, A::Var(_) | A::PowI(_, _));
                     if !glued {
                         out.push(' ');
                     }
@@ -1090,7 +1116,11 @@ fn render_at(e: &A, min_prec: u8) -> String {
             if min_prec > 2 { format!("({out})") } else { out }
         }
         A::Div(a, b) => {
-            let num_text = render_at(a, 3);
+            let num_text = if matches!(a.as_ref(), A::Div(..)) {
+                format!("({})", render_at(a, 0))
+            } else {
+                render_at(a, 2)
+            };
             let den = match b.as_ref() {
                 A::Mul(..) | A::Add(..) | A::Sub(..) | A::Div(..) | A::Neg(_) => format!("({})", render_at(b, 0)),
                 _ => render_at(b, 0),
@@ -1110,7 +1140,8 @@ fn render_at(e: &A, min_prec: u8) -> String {
         A::Exp(base, expo) => {
             let base_text = render_base(base);
             match expo.as_ref() {
-                A::Var(_) | A::Num(_) | A::Neg(_) => format!("{base_text}^{}", render_at(expo, 4)),
+                A::Var(_) => format!("{base_text}^{}", render_at(expo, 4)),
+                A::Num(r) if r.numer() >= 0 => format!("{base_text}^{}", render_at(expo, 4)),
                 _ => format!("{base_text}^({})", render_at(expo, 0)),
             }
         }
@@ -1657,7 +1688,7 @@ fn implicit_steps(page: &[&str], ctx: &Context) -> Option<Vec<Step>> {
     if ctx.stage == Stage::AfterSolved {
         let value = point.and_then(|values| eval_with(&solve.raw, &values))?;
         let variants = value_lines(ctx, value).into_iter().map(|(line, why)| vec![Step::new(line, why)]).collect();
-        return pick(page, variants);
+        return pick(page, variants, ctx);
     }
     if let Some(values) = &point {
         let value = eval_with(&solve.raw, values)?;
@@ -1684,7 +1715,7 @@ fn implicit_steps(page: &[&str], ctx: &Context) -> Option<Vec<Step>> {
                 _ => vec![suffixed],
             });
         }
-        return pick(page, variants);
+        return pick(page, variants, ctx);
     }
     symbolic_steps(page, ctx, &diff_line, &solve)
 }
@@ -1729,7 +1760,7 @@ fn symbolic_steps(page: &[&str], ctx: &Context, diff_line: &Step, solve: &Solve)
     no_gather.extend(finish.iter().cloned());
     push(no_gather);
     push(vec![finish.last().cloned()?]);
-    pick(page, variants)
+    pick(page, variants, ctx)
 }
 
 /// Related-rates steps: differentiate against time, put the knowns
@@ -1768,16 +1799,16 @@ fn related_steps(page: &[&str], ctx: &Context, wrong: Option<&str>) -> Option<Ve
                 Stage::AtRelation => vec![vec![diff_line.clone(), value.clone()], vec![value]],
                 _ => vec![vec![value]],
             };
-            return pick(page, variants);
+            return pick(page, variants, ctx);
         }
         if diff_attempt {
-            return pick(page, vec![vec![diff_line]]);
+            return pick(page, vec![vec![diff_line]], ctx);
         }
         return None;
     }
     if unknowns.len() != 1 {
         if diff_attempt {
-            return pick(page, vec![vec![diff_line]]);
+            return pick(page, vec![vec![diff_line]], ctx);
         }
         return None;
     }
@@ -1839,7 +1870,7 @@ fn related_steps(page: &[&str], ctx: &Context, wrong: Option<&str>) -> Option<Ve
     if diff_attempt {
         variants.push(vec![diff_line]);
     }
-    pick(page, variants)
+    pick(page, variants, ctx)
 }
 
 /// The rate named by a definition's own letter, when one side is it alone.
@@ -1873,19 +1904,39 @@ fn defined_value(ctx: &Context, d_left: &A, d_right: &A) -> Option<(String, A)> 
 }
 
 /// The first candidate the checker proves on the whole page.
-fn pick(page: &[&str], variants: Vec<Vec<Step>>) -> Option<Vec<Step>> {
+/// A line with the rate written as one mark and both sides tidied,
+/// so `2y dy/dx = -(2x)` and `2y dy/dx = -2x` compare the same.
+fn canonical_line(line: &str, ctx: &Context) -> String {
+    let mark = "\u{3c9}";
+    let mut text = line.replace(&ctx.rate, mark);
+    text = text.replace(&format!("{}'", ctx.dep), mark);
+    let side = |side: &str| -> String {
+        let side = side.trim();
+        match parse_ast(side) {
+            Some(parsed) => render(&nice(&parsed)),
+            None => side.chars().filter(|c| !c.is_whitespace()).collect(),
+        }
+    };
+    match split_eq_top(&text) {
+        Some((lhs, rhs)) => format!("{}={}", side(lhs), side(rhs)),
+        None => side(&text),
+    }
+}
+
+fn pick(page: &[&str], variants: Vec<Vec<Step>>, ctx: &Context) -> Option<Vec<Step>> {
+    let same = |a: &str, b: &str| canonical_line(a, ctx) == canonical_line(b, ctx);
     let mut seen = BTreeSet::new();
     for variant in variants {
         let mut steps: Vec<Step> = Vec::new();
         for step in variant {
-            if steps.last().is_none_or(|last: &Step| norm(&last.line) != norm(&step.line)) {
+            if steps.last().is_none_or(|last: &Step| !same(&last.line, &step.line)) {
                 steps.push(step);
             }
         }
         if steps.is_empty() || steps.len() > MAX_STEPS || steps.iter().any(|s| s.line.len() > 400) {
             continue;
         }
-        if page.last().is_some_and(|line| norm(line) == norm(&steps[0].line)) {
+        if page.last().is_some_and(|line| same(line, &steps[0].line)) {
             continue;
         }
         let key: Vec<String> = steps.iter().map(|s| norm(&s.line)).collect();
