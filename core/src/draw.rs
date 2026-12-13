@@ -241,8 +241,7 @@ fn font_of(face: Face) -> &'static fontdue::Font {
     }
 }
 
-/// A fitted string, keyed by face, size, room and a hash of the text.
-type FitKey = (Face, u32, u32, u64);
+type Fit = (Face, u32, u32, String, std::sync::Arc<str>, f32);
 
 #[derive(Clone)]
 pub struct Text {
@@ -250,10 +249,11 @@ pub struct Text {
     /// the same strings at the same sizes on every frame.
     advances: RefCell<HashMap<(Face, char, u32), f32>>,
     kerns: RefCell<HashMap<(Face, char, char, u32), f32>>,
-    /// Fitted text, keyed by the text, the size and the room, so a name is
-    /// measured once, not once per frame. The text is kept beside the fit,
-    /// so a hash collision cannot return another name's fit.
-    fits: RefCell<HashMap<FitKey, (String, String)>>,
+    /// Fitted text and its width, keyed by the text, face, size and room, so
+    /// a name is measured once, not once per frame. The text and the key's
+    /// parts are kept beside the fit, so a hash collision cannot return
+    /// another name's or room's fit.
+    fits: RefCell<HashMap<u64, Fit>>,
     glyphs: HashMap<(Face, char, u16), Glyph>,
     pub pixels: Vec<u8>,
     pub changed: bool,
@@ -350,23 +350,30 @@ impl Text {
             .sum()
     }
     /// Shortens text to fit, with a trailing "…".
-    pub fn fit(&self, face: Face, size: f32, s: &str, room: f32) -> String {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (face, size.to_bits(), room.to_bits(), s).hash(&mut h);
-        let key = (face, size.to_bits(), room.to_bits(), h.finish());
-        if let Some((text, fitted)) = self.fits.borrow().get(&key) {
-            if text == s {
-                return fitted.clone();
+    pub fn fit(&self, face: Face, size: f32, s: &str, room: f32) -> std::sync::Arc<str> {
+        self.fit_width(face, size, s, room).0
+    }
+
+    /// The fitted text and its width, from one cache lookup.
+    pub(crate) fn fit_width(&self, face: Face, size: f32, s: &str, room: f32) -> (std::sync::Arc<str>, f32) {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in s.bytes() { h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3); }
+        let key = h ^ (face as u64).rotate_left(17) ^ (size.to_bits() as u64).rotate_left(31) ^ (room.to_bits() as u64).rotate_left(47);
+        if let Some((f, z, r, text, fitted, w)) = self.fits.borrow().get(&key) {
+            // The key only says where to look; every part of the fit is checked,
+            // so a collision cannot return another name's or room's fit.
+            if *f == face && *z == size.to_bits() && *r == room.to_bits() && text == s {
+                return (std::sync::Arc::clone(fitted), *w);
             }
         }
-        let fitted = self.cut(face, size, s, room);
+        let fitted: std::sync::Arc<str> = self.cut(face, size, s, room).into();
+        let w = self.width(face, size, &fitted);
         let mut cache = self.fits.borrow_mut();
         if cache.len() >= 8192 {
             cache.clear();
         }
-        cache.insert(key, (s.to_string(), fitted.clone()));
-        fitted
+        cache.insert(key, (face, size.to_bits(), room.to_bits(), s.to_string(), std::sync::Arc::clone(&fitted), w));
+        (fitted, w)
     }
 
     fn cut(&self, face: Face, size: f32, s: &str, room: f32) -> String {
@@ -550,6 +557,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_warm_fit_shares_the_text_and_its_width() {
+        let t = Text::default();
+        let (once, width) = t.fit_width(Face::SemiBold, 15.0, "A very long note name that cannot fit", 60.0);
+        assert!(once.ends_with('…') && width > 0.0, "a cut name has a width: {once:?} {width}");
+        let (again, again_width) = t.fit_width(Face::SemiBold, 15.0, "A very long note name that cannot fit", 60.0);
+        assert_eq!(again_width, width, "the cached width is the same");
+        assert_eq!(width, t.width(Face::SemiBold, 15.0, &once), "the cached width is the text's width");
+        assert!(std::sync::Arc::ptr_eq(&once, &again), "a warm fit shares its text, it does not copy it");
+    }
+
+    #[test]
     fn fitting_a_name_twice_gives_the_same_text() {
         let t = Text::default();
         let long = "A very long note name that cannot fit";
@@ -560,6 +578,6 @@ mod tests {
         let wider = t.fit(Face::SemiBold, 15.0, long, 200.0);
         assert!(wider.len() > once.len(), "a wider room keeps more: {wider}");
         // A short name is returned as it is.
-        assert_eq!(t.fit(Face::SemiBold, 15.0, "short", 200.0), "short");
+        assert_eq!(&*t.fit(Face::SemiBold, 15.0, "short", 200.0), "short");
     }
 }
