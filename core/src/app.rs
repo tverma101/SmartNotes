@@ -214,6 +214,10 @@ pub(crate) struct WordHint {
     pub located: Option<crate::insight::Located>,
     /// The checker's exact words for the line, behind a located hint.
     pub witness: Option<String>,
+    /// The proved corrected line, when the checker proves one for this
+    /// paragraph, and the line it was proved against.
+    pub correction: Option<std::rc::Rc<crate::insight::Correction>>,
+    pub before: Option<String>,
     pub explain: Option<ExplainUi>,
     pub item: usize,
     pub para: usize,
@@ -836,14 +840,15 @@ enum PinchKind {
 
 /// One level move of a checked step's tip, taken when the gesture that
 /// claimed it settles on release. Opening reaches the local tip first,
-/// then the online consent card; closing backs out one level at a time.
+/// then its answer level, then the online consent card; closing backs
+/// out one level at a time.
 #[derive(Clone, Copy, PartialEq)]
 enum StepArm {
     OpenTip,
-    OpenEvidence,
+    OpenAnswer,
     OpenExplain,
     CloseExplain,
-    CloseEvidence,
+    CloseAnswer,
     CloseTip,
     OpenGap,
     CloseGap,
@@ -1254,6 +1259,34 @@ fn wrong_after<'a>(states: Option<&Vec<LineState>>, texts: Option<&'a Vec<String
     // A derivative claim stands on its own; a step needs the one before it.
     let before = states[..l].iter().rposition(|s| matches!(s, LineState::Premise | LineState::Proven | LineState::Recovered)).and_then(|k| texts.get(k));
     Some((before.or(crate::math::is_derivative(line).then_some(line))?, line))
+}
+
+/// The checker's evidence under a typeset answer: its words, without
+/// the reading it was read as and without any sentence that already
+/// states the corrected line the maths now shows.
+pub(crate) fn quiet_words(message: &str, correction_line: &str, answer: Option<&str>) -> String {
+    let mut s = message.trim().to_string();
+    if let Some(i) = s.rfind(". Read as ") {
+        s.truncate(i + 1);
+    }
+    let drop_sentence = |s: &mut String, needle: &str| {
+        if needle.is_empty() {
+            return;
+        }
+        if let Some(at) = s.find(needle) {
+            let start = s[..at].rfind(". ").map(|p| p + 2).unwrap_or(0);
+            let end = s[at + needle.len()..].find('.').map(|p| at + needle.len() + p + 1).unwrap_or(s.len());
+            let rest = format!("{}{}", &s[..start], &s[end..]);
+            *s = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+    };
+    if let Some(a) = answer {
+        drop_sentence(&mut s, &format!("Try {a}."));
+    }
+    drop_sentence(&mut s, &format!("Try {}.", correction_line.trim()));
+    drop_sentence(&mut s, correction_line.trim());
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.is_empty() { message.trim().to_string() } else { s }
 }
 
 /// Where wrong line `l` slips from the last checked line before it, when
@@ -2558,7 +2591,7 @@ impl App {
             || self.flip.is_some_and(|f| f.1.moving(t))
             || self.focus_fade.moving(t)
             || self.hint_open.moving(t)
-            || ((self.hint.is_some() || self.live_tip.is_some()) && self.hint_open.to == 0.0)
+            || ((self.hint.is_some() || self.live_tip.is_some() || self.word_hint.is_some() || self.opened_gap.is_some()) && self.hint_open.to == 0.0)
             || self.aid.moving()
             || self.travel.is_some()
             || self.fling.is_some()
@@ -4377,8 +4410,8 @@ impl App {
 
     /// Opens a step's tip at its first level, `at` its left, the line's
     /// bottom and its width: where a slip is, without the correction, when
-    /// one change is proved, or else the checker's evidence. A spread goes
-    /// on to the evidence, then to the online consent card.
+    /// one change is proved, or else the answer level. A spread goes on
+    /// to the typeset corrected line, then to the online consent card.
     fn show_live_tip(&mut self, q: usize, auto: Option<u64>, line: usize, at: [f32; 3], (message, answer): (String, Option<String>), located: Option<crate::insight::Located>) {
         let hint_text = located.as_ref().map(crate::insight::located_hint);
         let Screen::Note(i) = self.screen else { return };
@@ -4405,32 +4438,46 @@ impl App {
         self.hint_open.go(1.0, self.now, 0.32);
     }
 
-    /// The level of the checker's evidence: after the located hint, or
-    /// first when the writer asked for answers.
-    fn evidence_level(&self) -> u8 {
+    /// The level of the answer: the typeset corrected line when the
+    /// checker proves one, else the checker's evidence words. It sits
+    /// after the located hint, or first when the writer asked for answers.
+    pub(crate) fn answer_level(&self) -> u8 {
         if self.shelf.prefs.answers { 1 } else { 2 }
     }
 
     /// The level help opens at, with or without a located hint to give.
-    fn first_level(&self, located: bool) -> u8 {
-        if located { 1 } else { self.evidence_level() }
+    /// Asking for answers skips the hint and opens at the answer.
+    fn first_level(&self, has_hint: bool) -> u8 {
+        if has_hint && !self.shelf.prefs.answers { 1 } else { self.answer_level() }
     }
 
-    /// The level on show: the online card sits past the evidence.
+    /// The level on show: the online card sits past the answer.
     fn level_now(&self, level: u8, explain: bool) -> u8 {
-        let evidence = self.evidence_level();
-        if explain { evidence + 1 } else { level.min(evidence) }
+        let answer = self.answer_level();
+        if explain { answer + 1 } else { level.min(answer) }
+    }
+
+    /// Whether help at `level` shows its answer: at the answer level, or
+    /// anywhere once answers are asked for or the online card is open.
+    pub(crate) fn shows_answer(&self, level: u8, explain: bool) -> bool {
+        explain || self.shelf.prefs.answers || level >= self.answer_level()
+    }
+
+    /// Eases the open help in again, for a level change under it.
+    fn reopen_help(&mut self) {
+        self.hint_open = Ease::at(0.0);
+        self.hint_open.go(1.0, self.now, 0.32);
     }
 
     /// The levels a spread and a pinch would move open help to.
-    fn level_arms(&self, level: u8, located: bool, explain: Option<&ExplainUi>, can_explain: impl Fn() -> bool) -> (Option<StepArm>, Option<StepArm>) {
-        let evidence = self.evidence_level();
+    fn level_arms(&self, level: u8, has_hint: bool, explain: Option<&ExplainUi>, can_explain: impl Fn() -> bool) -> (Option<StepArm>, Option<StepArm>) {
+        let answer = self.answer_level();
         match explain {
             Some(ExplainUi::Waiting { .. }) => (None, None),
             Some(_) => (None, Some(StepArm::CloseExplain)),
-            None if level.min(evidence) < evidence => (Some(StepArm::OpenEvidence), Some(StepArm::CloseTip)),
+            None if level.min(answer) < answer => (Some(StepArm::OpenAnswer), Some(StepArm::CloseTip)),
             None => {
-                let back = if located && evidence > 1 { StepArm::CloseEvidence } else { StepArm::CloseTip };
+                let back = if has_hint && answer > 1 { StepArm::CloseAnswer } else { StepArm::CloseTip };
                 (can_explain().then_some(StepArm::OpenExplain), Some(back))
             }
         }
@@ -4604,7 +4651,7 @@ impl App {
         if self.explainer.has_key() {
             if let Some(text) = self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)) {
                 let text = text.to_string();
-                let level = self.evidence_level();
+                let level = self.answer_level();
                 if let Some(tip) = &mut self.live_tip {
                     tip.explain = Some(ExplainUi::Done(text));
                     tip.level = level;
@@ -4613,7 +4660,7 @@ impl App {
                 return;
             }
         }
-        let level = self.evidence_level();
+        let level = self.answer_level();
         let explain = match explainer::build(&self.explainer, &ctx) {
             Ok(built) => ExplainUi::Consent {
                 host: built.url.clone(),
@@ -6272,6 +6319,17 @@ impl App {
     /// makes the card stale, so it closes instead of naming a value the
     /// line no longer claims.
     fn word_hint_still(&self, text: &str, h: &WordHint) -> bool {
+        // A correction is proved against one line: if that line moved,
+        // the card goes rather than show an answer for gone text.
+        if h.correction.is_some() {
+            let now_before = words::context(text, h.para).map(|(p, _)| p.to_string()).or_else(|| {
+                let cur = words::paragraph(text, h.para);
+                cur.and_then(|cur| crate::math::is_derivative(cur).then(|| cur.to_string()))
+            });
+            if now_before.as_deref() != h.before.as_deref() {
+                return false;
+            }
+        }
         if let Some(evidence) = &h.evidence {
             return matches!(
                 words::checks(text).get(h.para),
@@ -6382,8 +6440,12 @@ impl App {
         };
         let from = previous.or(crate::math::is_derivative(current).then_some(current));
         let located = wrong.as_ref().and(from).and_then(|from| crate::insight::locate(from, current));
+        // The proved corrected line, only for a wrong paragraph: grey and
+        // carried lines never gain an answer here.
+        let correction = wrong.as_ref().and(from).and_then(|from| crate::insight::correction(from, current)).map(std::rc::Rc::new);
         let witness = located.as_ref().and(wrong).map(|state| self.state_message(&state, previous, Some(current)).0);
         let hint_text = located.as_ref().map(crate::insight::located_hint);
+        let before = from.map(str::to_string);
         self.note_help_typed(i, k, para);
         self.hint = None;
         self.live_tip = None;
@@ -6393,6 +6455,8 @@ impl App {
             hint_text,
             located,
             witness,
+            correction,
+            before,
             explain: None,
             item: k,
             para,
@@ -6418,7 +6482,7 @@ impl App {
     /// What a typed card says at its level.
     pub(crate) fn word_words<'a>(&self, h: &'a WordHint) -> &'a str {
         if self.shelf.prefs.answers {
-            return h.answer.as_deref().unwrap_or(&h.message);
+            return h.answer.as_deref().or_else(|| h.correction.as_deref().map(|c| c.line.as_str())).unwrap_or(&h.message);
         }
         let deeper = h.level > 1 || h.explain.is_some();
         let first = if deeper { &h.witness } else { &h.hint_text };
@@ -6478,6 +6542,31 @@ impl App {
 
     pub fn live_tip_answer(&self) -> Option<&str> {
         self.live_tip.as_ref().and_then(|t| t.answer.as_deref())
+    }
+
+    /// The corrected line shown typeset by the open tip, at its answer
+    /// level and when it typesets. None at the hint, with no proved
+    /// correction, or when the line cannot be typeset.
+    pub fn live_tip_correction(&self) -> Option<&str> {
+        let t = self.live_tip.as_ref()?;
+        let corr = t.correction.as_ref()?;
+        if !self.shows_answer(t.level, t.explain.is_some()) {
+            return None;
+        }
+        crate::mathtext::layout(&corr.line, &self.scene.text)?;
+        Some(corr.line.as_str())
+    }
+
+    /// The corrected line shown typeset by the open typed card, at its
+    /// answer level and when it typesets.
+    pub fn word_tip_correction(&self) -> Option<&str> {
+        let h = self.word_hint.as_ref()?;
+        let corr = h.correction.as_ref()?;
+        if !self.shows_answer(h.level, h.explain.is_some()) {
+            return None;
+        }
+        crate::mathtext::layout(&corr.line, &self.scene.text)?;
+        Some(corr.line.as_str())
     }
 
     /// What is known about one box. Never whether the writer marked it done.
@@ -6988,11 +7077,13 @@ impl App {
                     }
                 }
             },
-            StepArm::OpenEvidence | StepArm::CloseEvidence => {
+            StepArm::OpenAnswer | StepArm::CloseAnswer => {
+                let level = if arm == StepArm::OpenAnswer { self.answer_level() } else { 1 };
                 if let Some(tip) = self.live_tip.as_mut().filter(|t| same(t)) {
-                    tip.level = if arm == StepArm::OpenEvidence { 2 } else { 1 };
+                    tip.level = level;
                     tip.explain = None;
                     self.dirty = true;
+                    self.reopen_help();
                 }
             }
             StepArm::OpenExplain => {
@@ -7094,14 +7185,18 @@ impl App {
         match arm {
             StepArm::OpenExplain if self.word_explain_eligible(item, para) => self.fill_word_consent(item, para),
             StepArm::CloseTip => self.hint_open.go(0.0, self.now, 0.25),
-            StepArm::OpenEvidence | StepArm::CloseEvidence | StepArm::CloseExplain => {
+            StepArm::OpenAnswer | StepArm::CloseAnswer | StepArm::CloseExplain => {
+                let level = if arm == StepArm::OpenAnswer { self.answer_level() } else { 1 };
                 if let Some(h) = &mut self.word_hint {
                     h.explain = None;
                     match arm {
-                        StepArm::OpenEvidence => h.level = 2,
-                        StepArm::CloseEvidence => h.level = 1,
+                        StepArm::OpenAnswer => h.level = level,
+                        StepArm::CloseAnswer => h.level = 1,
                         _ => {}
                     }
+                }
+                if arm != StepArm::CloseExplain {
+                    self.reopen_help();
                 }
             }
             _ => {}
@@ -7154,7 +7249,7 @@ impl App {
     fn fill_word_consent(&mut self, item: usize, para: usize) {
         let Some(ctx) = self.word_explain_ctx(item, para) else { return };
         let fingerprint = explainer::fingerprint(&self.explainer, &ctx);
-        let level = self.evidence_level();
+        let level = self.answer_level();
         if self.explainer.has_key() {
             if let Some(text) = self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)) {
                 let text = text.to_string();
@@ -7762,7 +7857,12 @@ impl App {
     pub(crate) fn gap(&self) -> Gap {
         if let Some(g) = &self.opened_gap {
             if let Some(n) = self.note() {
-                let by = (g.lines.len() as f32 * crate::paper::GAP_ROW + 20.0) * self.hint_open.now(self.now);
+                let lines = n.lines(g.q);
+                let row = match (g.line.checked_sub(1).and_then(|l| lines.get(l)), lines.get(g.line)) {
+                    (Some(a), Some(b)) => crate::paper::gap_row_for(((a.bottom - a.top) + (b.bottom - b.top)) / 2.0),
+                    _ => crate::paper::GAP_ROW,
+                };
+                let by = (g.lines.len() as f32 * row + 20.0) * self.hint_open.now(self.now);
                 return Gap::open(n, g.q, g.line - 1, by);
             }
             return Gap::default();
@@ -7931,5 +8031,29 @@ mod tests {
         assert_eq!(app.exports_pending, 0, "a vanished worker must not strand the count");
         assert!(app.export_rx.is_none(), "the dead channel is dropped");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quiet_words_drop_what_the_answer_already_says() {
+        assert_eq!(
+            quiet_words("Not the same solutions: x = 5. Check this number. Read as x=5.", "x = 4", Some("x=4")),
+            "Not the same solutions: x = 5. Check this number.",
+            "the reading goes, the evidence stays"
+        );
+        assert_eq!(
+            quiet_words("Check this number. Try x=4.", "x = 4", Some("x=4")),
+            "Check this number.",
+            "a Try sentence the maths now shows is dropped"
+        );
+        assert_eq!(
+            quiet_words("The exact derivative is 2x. Check the rule.", "2x", None),
+            "Check the rule.",
+            "a sentence stating the corrected line is dropped"
+        );
+        assert_eq!(
+            quiet_words("Not the same solutions: x = 5. Check this number.", "x = 4", Some("x=4")),
+            "Not the same solutions: x = 5. Check this number.",
+            "evidence that does not repeat the answer is kept whole"
+        );
     }
 }

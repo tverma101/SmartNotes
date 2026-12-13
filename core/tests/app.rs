@@ -5147,7 +5147,11 @@ fn spreading_between_proven_lines_opens_the_steps_between_and_pinching_folds_the
     assert_eq!(d.app.shown_between(), None, "pinching in folded the between lines");
     d.wait(0.6);
     assert_eq!(y(&d, 0), opened.0);
-    assert!((opened.1 - y(&d, 1) - 140.0).abs() < 1.0, "three steps of room: {opened:?} then {}", y(&d, 1));
+    // Each step takes an answer row at four fifths of the lines' height.
+    let rows = d.app.note().unwrap().lines(0);
+    let line_h = ((rows[0].bottom - rows[0].top) + (rows[1].bottom - rows[1].top)) / 2.0;
+    let room = 3.0 * ((0.8 * line_h).clamp(30.0, 72.0) + 16.0) + 20.0;
+    assert!((opened.1 - y(&d, 1) - room).abs() < 1.0, "three steps of room: {opened:?} then {}", y(&d, 1));
     no_request(&mut d, &sink);
 }
 
@@ -12493,6 +12497,39 @@ fn loose_steps_open_their_help_by_pinching_one_level_at_a_time() {
 }
 
 #[test]
+fn a_loose_wrong_line_typesets_its_correction() {
+    let n = auto_note(944, &[("2x+6=14", 100.0, 200.0, 7), ("2x=20", 100.0, 310.0, 11)]);
+    let mut d = auto_desk(n);
+    assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=20")]));
+    d.wait(0.5);
+    let line = d.app.auto_specs()[0].lines[1].clone();
+    let c = screen(&d, (line.left + line.right) / 2.0, line.bottom);
+    let spread = |d: &mut Desk, out: bool| {
+        let end = if out { 95.0 } else { 8.0 };
+        pinch(d, [c[0], c[1] - 35.0], [c[0], c[1] - end], [c[0], c[1] + 35.0], [c[0], c[1] + end], 6, 0.0);
+        d.wait(0.6);
+    };
+    let zoom = d.app.scene.camera.zoom;
+    spread(&mut d, true);
+    assert_eq!(d.app.live_tip_level(), Some(1), "a loose line opens at its hint");
+    assert_eq!(d.app.live_tip_correction(), None);
+    spread(&mut d, true);
+    assert_eq!(d.app.live_tip_level(), Some(2), "then its answer");
+    assert_eq!(
+        d.app.live_tip_correction().map(|s| s.replace(' ', "")),
+        Some("2x=8".to_string()),
+        "the corrected line over loose working"
+    );
+    assert_eq!(d.app.scene.camera.zoom, zoom, "a claimed spread does not zoom");
+    assert_eq!(d.app.wake(), None, "the answer settles idle");
+    spread(&mut d, false);
+    assert_eq!(d.app.live_tip_level(), Some(1), "pinching folds back to the hint");
+    assert_eq!(d.app.live_tip_correction(), None);
+    spread(&mut d, false);
+    assert_eq!(d.app.shown_live_tip(), None, "pinching again closes");
+}
+
+#[test]
 fn only_the_characters_that_slipped_change_colour() {
     use smartnotes::theme::INK;
     let n = auto_note(943, &[("2x+6=14", 100.0, 200.0, 7), ("2x=20", 100.0, 310.0, 11)]);
@@ -12918,6 +12955,83 @@ fn spreading_on_a_typed_row_opens_hint_evidence_then_consent() {
     assert!(d.app.explain_consent().is_none());
 }
 
+/// A typed desk whose third paragraph is a proved wrong step, with the
+/// screen point of its row's bottom edge.
+fn typed_wrong_desk() -> (Desk, [f32; 2]) {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2x+6=14\n2x=8\nx=5");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    let c = {
+        let n = d.app.note().unwrap();
+        let k = (0..n.items().len()).find(|&i| n.items()[i].alive && matches!(n.items()[i].body, Body::Words { .. })).unwrap();
+        let Body::Words { text, size, look, ticks, .. } = &n.items()[k].body else { unreachable!() };
+        let runs = smartnotes::words::runs(&d.app.scene.text, text, *size, look, *ticks, n.items()[k].bounds.w, false);
+        let n0 = runs.iter().position(|r| r.para == 2).unwrap();
+        let r = &runs[n0];
+        let b = n.items()[k].bounds;
+        screen(&d, b.x + r.x + r.w / 2.0, b.y + (n0 as f32 + 1.0) * size * smartnotes::words::LEAD)
+    };
+    (d, c)
+}
+
+fn spread_typed_row(d: &mut Desk, c: [f32; 2], out: bool) {
+    let end = if out { 95.0 } else { 8.0 };
+    pinch(d, [c[0], c[1] - 35.0], [c[0], c[1] - end], [c[0], c[1] + 35.0], [c[0], c[1] + end], 6, 0.0);
+    d.wait(0.6);
+}
+
+#[test]
+fn a_typed_wrong_row_typesets_its_correction() {
+    let (mut d, c) = typed_wrong_desk();
+    d.app.tap(Hit::Word(0, 2));
+    assert_eq!(d.app.word_hint_level(), Some(1), "a tap opens the located hint");
+    assert_eq!(d.app.shown_hint(), Some("Check the arithmetic on the right side."));
+    assert_eq!(d.app.word_tip_correction(), None, "the hint gives no answer away");
+    spread_typed_row(&mut d, c, true);
+    assert_eq!(d.app.word_hint_level(), Some(2), "spreading shows the answer");
+    assert_eq!(
+        d.app.word_tip_correction().map(|s| s.replace(' ', "")),
+        Some("x=4".to_string()),
+        "the typed paragraph's corrected line typeset"
+    );
+    assert_eq!(d.app.shown_hint(), Some("Not the same solutions: x = 5. Check this number."), "the evidence words stay");
+    assert_eq!(d.app.wake(), None, "the answer settles idle");
+    spread_typed_row(&mut d, c, false);
+    assert_eq!(d.app.word_hint_level(), Some(1), "pinching folds back to the hint");
+    assert_eq!(d.app.word_tip_correction(), None);
+    assert_eq!(d.app.shown_hint(), Some("Check the arithmetic on the right side."));
+    spread_typed_row(&mut d, c, true);
+    assert!(d.app.word_tip_correction().is_some(), "and spreading shows the answer again");
+    // Fixing the paragraph closes the card instead of leaving its answer.
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.app.key('\u{8}');
+    d.app.key('4');
+    d.wait(0.6);
+    assert_eq!(d.app.shown_hint(), None, "the corrected paragraph closes its card");
+    assert_eq!(d.app.word_tip_correction(), None);
+}
+
+#[test]
+fn the_answers_setting_opens_a_typed_card_at_its_answer() {
+    let (mut d, c) = typed_wrong_desk();
+    d.app.shelf.prefs.answers = true;
+    d.app.tap(Hit::Word(0, 2));
+    assert_eq!(d.app.word_hint_level(), Some(1), "the answer level is first when answers are asked for");
+    assert_eq!(d.app.shown_hint(), Some("x=4"), "the answer in words, for anything that reads them");
+    assert_eq!(
+        d.app.word_tip_correction().map(|s| s.replace(' ', "")),
+        Some("x=4".to_string()),
+        "and typeset on the page"
+    );
+    spread_typed_row(&mut d, c, false);
+    assert_eq!(d.app.shown_hint(), None, "pinching from the answer closes: no hint was passed");
+    assert_eq!(d.app.word_tip_correction(), None);
+}
+
 #[test]
 fn the_answers_setting_puts_the_evidence_at_the_first_level() {
     let mut d = wrong_step_desk();
@@ -12925,6 +13039,107 @@ fn the_answers_setting_puts_the_evidence_at_the_first_level() {
     spread_on_step(&mut d, 2);
     assert_eq!(d.app.live_tip_level(), Some(1), "the first level is still level one");
     assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "but it shows the answer the writer asked for");
+    assert_eq!(
+        d.app.live_tip_correction().map(|s| s.replace(' ', "")),
+        Some("x=4".to_string()),
+        "asking for answers opens at the typeset corrected line"
+    );
+    pinch_on_step(&mut d, 2);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_live_tip(), None, "pinching from the answer closes: no hint was passed");
+}
+
+#[test]
+fn the_answer_level_typesets_the_corrected_line_under_the_hint() {
+    let mut d = wrong_step_desk();
+    let cam = d.app.scene.camera;
+    spread_on_step(&mut d, 2);
+    assert_eq!(d.app.live_tip_level(), Some(1));
+    assert_eq!(d.app.shown_live_tip(), Some("Check the arithmetic on the right side."), "the hint gives no answer away");
+    assert_eq!(d.app.live_tip_correction(), None, "nothing typeset at the hint");
+    spread_on_step(&mut d, 2);
+    d.wait(0.6);
+    assert_eq!(d.app.live_tip_level(), Some(2), "the next spread is the answer level");
+    assert_eq!(
+        d.app.live_tip_correction().map(|s| s.replace(' ', "")),
+        Some("x=4".to_string()),
+        "the whole corrected line, proved by the checker"
+    );
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "the evidence words stay for anything that reads them");
+    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "a claimed spread does not zoom");
+    assert_eq!(d.app.wake(), None, "the answer settles idle");
+    pinch_on_step(&mut d, 2);
+    assert_eq!(d.app.live_tip_level(), Some(1), "pinching folds back to the hint");
+    assert_eq!(d.app.live_tip_correction(), None);
+    assert_eq!(d.app.shown_live_tip(), Some("Check the arithmetic on the right side."));
+    pinch_on_step(&mut d, 2);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_live_tip(), None, "pinching again closes");
+}
+
+#[test]
+fn an_ink_edit_closes_an_open_answer() {
+    let mut d = wrong_step_desk();
+    spread_on_step(&mut d, 2);
+    spread_on_step(&mut d, 2);
+    assert!(d.app.live_tip_correction().is_some(), "the answer is showing");
+    d.app.tap(Hit::Undo);
+    assert_eq!(d.app.shown_live_tip(), None, "new ink closes the help");
+    assert_eq!(d.app.live_tip_correction(), None, "no correction for text that is no longer there");
+}
+
+#[test]
+fn a_dropped_term_shows_with_the_added_part() {
+    let mut d = checked_step_desk(vec![strong_read("x^2+3x+2=0"), strong_read("x^2+2=0")]);
+    spread_on_step(&mut d, 1);
+    spread_on_step(&mut d, 1);
+    d.wait(0.6);
+    assert_eq!(d.app.live_tip_level(), Some(2));
+    let corr = d.app.live_tip_correction().expect("the dropped term is restored");
+    assert_eq!(corr.replace(' ', ""), "x^2+3x+2=0", "the corrected line carries the term that was dropped");
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_fraction_answer_typesets_as_a_stacked_fraction() {
+    // The proved line is a fraction; the answer level hands the
+    // typesetter a plain slash form, which it stacks.
+    let mut d = checked_step_desk(vec![strong_read("2x=1"), strong_read("2x=1"), strong_read("x=1/3"), strong_read("x=1/2")]);
+    spread_on_step(&mut d, 2);
+    spread_on_step(&mut d, 2);
+    d.wait(0.6);
+    let shown = d.app.live_tip_correction().unwrap_or_default().replace(' ', "");
+    assert_eq!(shown, "x=1/2");
+}
+
+#[test]
+fn a_wrong_line_without_a_proof_shows_no_answer() {
+    // Two changes at once: proved wrong, but no single change repairs it.
+    let mut d = checked_step_desk(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("3x=9")]);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    d.app.tap(Hit::LiveStep(0, 2));
+    d.wait(1.0);
+    let shown = d.app.shown_live_tip().expect("the words still open");
+    assert_eq!(d.app.live_tip_correction(), None, "no proved correction, no typeset answer");
+    assert!(!shown.contains("Try "), "and no invented answer in words: {shown}");
+}
+
+#[test]
+fn a_carried_line_never_shows_an_answer() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    draw_line(&mut d, 380.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5"), strong_read("2x=10")]);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.8);
+    assert!(matches!(d.app.note().unwrap().line_states()[&0][3], LineState::Carried { root: 2, .. }));
+    d.app.tap(Hit::LiveStep(0, 3));
+    d.wait(1.0);
+    let shown = d.app.shown_live_tip().expect("a carried line still explains itself");
+    assert!(shown.contains("step 3"), "the root mistake is named: {shown}");
+    assert_eq!(d.app.live_tip_correction(), None, "grey and carried lines never gain an answer");
 }
 
 #[test]

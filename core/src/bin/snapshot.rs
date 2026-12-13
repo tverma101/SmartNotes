@@ -245,6 +245,121 @@ fn film(out: &Path) {
 /// Draws with the pen through these points, in screen units.
 /// A live wrong step with its tip open, built with the reader fixture:
 /// 2x+6=14, then 2x=8, then x=5, which the checker refutes.
+/// A boxed page whose wrong line corrects to a stacked fraction.
+fn fraction_line(a: &mut App) {
+    use smartnotes::model::{Item, Nib, Note, Point, Question};
+    use smartnotes::reader::Fixture;
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(902, "fraction", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    for y in [80.0, 180.0] {
+        let points = vec![
+            Point { x: 40.0, y, r: 2.0 },
+            Point { x: 140.0, y: y - 4.0, r: 2.0 },
+            Point { x: 240.0, y: y + 3.0, r: 2.0 },
+        ];
+        let mut item = Item::ink(points, Nib::Ball, INK);
+        item.question = Some(0);
+        n.items_mut().push(item);
+    }
+    a.notes.push(n);
+    a.open(a.notes.len() - 1);
+    a.set_read_pause(0.1);
+    let mut t = 0.0;
+    for _ in 0..30 {
+        a.frame(t);
+        t += 1.0 / 60.0;
+    }
+    let c = a.scene.camera;
+    for page_y in [280.0, 380.0] {
+        let pts = [
+            (c.x + c.zoom * 40.0, c.y + c.zoom * page_y),
+            (c.x + c.zoom * 140.0, c.y + c.zoom * (page_y - 4.0)),
+            (c.x + c.zoom * 240.0, c.y + c.zoom * (page_y + 3.0)),
+        ];
+        let mut send = |phase, p: (f32, f32), pressure: f32, t: &mut f64| {
+            *t += 0.008;
+            a.pointer(&Pointer { id: 1, kind: Kind::Pen, phase, x: p.0, y: p.1, pressure, time: *t });
+        };
+        send(Phase::Down, pts[0], 0.5, &mut t);
+        for i in 1..=12 {
+            let k = i as f32 / 12.0;
+            let (p, q) = if k < 0.5 { (pts[0], pts[1]) } else { (pts[1], pts[2]) };
+            let f = if k < 0.5 { k * 2.0 } else { (k - 0.5) * 2.0 };
+            send(Phase::Move, (p.0 + (q.0 - p.0) * f, p.1 + (q.1 - p.1) * f), 0.5, &mut t);
+        }
+        send(Phase::Up, pts[2], 0.5, &mut t);
+        for _ in 0..18 {
+            t += 1.0 / 60.0;
+            a.frame(t);
+        }
+    }
+    let n = a.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong("2x=1"), strong("2x=1"), strong("x=1/3"), strong("x=0")]);
+    assert!(a.read_due(&mut reader));
+    a.frame(1.2);
+    a.tap(Hit::LiveStep(0, 2));
+    a.frame(1.6);
+}
+
+/// A narrow box whose wrong line corrects to a line too wide for the
+/// room at a readable size, so the answer wraps under its equals sign.
+fn long_line(a: &mut App) {
+    use smartnotes::model::{Item, Nib, Note, Point, Question};
+    use smartnotes::reader::Fixture;
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(903, "long", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 240.0, 520.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    for y in [80.0, 180.0] {
+        let points = vec![
+            Point { x: 40.0, y, r: 2.0 },
+            Point { x: 120.0, y: y - 4.0, r: 2.0 },
+            Point { x: 220.0, y: y + 3.0, r: 2.0 },
+        ];
+        let mut item = Item::ink(points, Nib::Ball, INK);
+        item.question = Some(0);
+        n.items_mut().push(item);
+    }
+    a.notes.push(n);
+    a.open(a.notes.len() - 1);
+    a.set_read_pause(0.1);
+    let mut t = 0.0;
+    for _ in 0..30 {
+        a.frame(t);
+        t += 1.0 / 60.0;
+    }
+    let c = a.scene.camera;
+    for page_y in [280.0, 380.0] {
+        let pts = [
+            (c.x + c.zoom * 40.0, c.y + c.zoom * page_y),
+            (c.x + c.zoom * 120.0, c.y + c.zoom * (page_y - 4.0)),
+            (c.x + c.zoom * 220.0, c.y + c.zoom * (page_y + 3.0)),
+        ];
+        let mut send = |phase, p: (f32, f32), pressure: f32, t: &mut f64| {
+            *t += 0.008;
+            a.pointer(&Pointer { id: 1, kind: Kind::Pen, phase, x: p.0, y: p.1, pressure, time: *t });
+        };
+        send(Phase::Down, pts[0], 0.5, &mut t);
+        for i in 1..=12 {
+            let k = i as f32 / 12.0;
+            let (p, q) = if k < 0.5 { (pts[0], pts[1]) } else { (pts[1], pts[2]) };
+            let f = if k < 0.5 { k * 2.0 } else { (k - 0.5) * 2.0 };
+            send(Phase::Move, (p.0 + (q.0 - p.0) * f, p.1 + (q.1 - p.1) * f), 0.5, &mut t);
+        }
+        send(Phase::Up, pts[2], 0.5, &mut t);
+        for _ in 0..18 {
+            t += 1.0 / 60.0;
+            a.frame(t);
+        }
+    }
+    let n = a.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong("12345x+45678=891011"), strong("12345x+45678=891011"), strong("12345x+45678=891012"), strong("x=0")]);
+    assert!(a.read_due(&mut reader));
+    a.frame(1.2);
+    a.tap(Hit::LiveStep(0, 2));
+    a.frame(1.6);
+}
+
 fn wrong_line(a: &mut App) {
     use smartnotes::model::{Body, Item, Nib, Note, Point, Question};
     use smartnotes::reader::{Fixture, Read};
@@ -631,11 +746,8 @@ fn seed_progress(a: &mut App) {
     a.progress.events = events;
 }
 
-/// Two fingers astride a screen point, spreading vertically out.
-fn finger_spread(a: &mut App, mid: [f32; 2]) {
-    finger_spread_at(a, mid, 30.0);
-}
-
+/// Two fingers astride a screen point, spreading vertically out from
+/// time `start`, so a scene can end its spread inside its own duration.
 fn finger_spread_at(a: &mut App, mid: [f32; 2], start: f64) {
     let mut t = start;
     let mut send = |id, phase, x, y| {
@@ -1524,11 +1636,59 @@ fn main() {
             a.tap(Hit::Set(Set::Theme(Theme::Dark)));
             wrong_line(a);
         }),
-        ("wrong-evidence", 2.0, |a| {
+        ("wrong-evidence", 3.0, |a| {
             wrong_line(a);
             run(a, 0.0, 1.8);
             let line = a.note().unwrap().lines(0)[2];
-            finger_spread(a, scr(a, line.left + 60.0, line.bottom));
+            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+        }),
+        ("wrong-answer", 3.0, |a| {
+            wrong_line(a);
+            run(a, 0.0, 1.8);
+            let line = a.note().unwrap().lines(0)[2];
+            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+        }),
+        ("wrong-answer-dark", 3.0, |a| {
+            a.can = ALL;
+            a.tap(Hit::Set(Set::Theme(Theme::Dark)));
+            wrong_line(a);
+            a.notes.last_mut().unwrap().tint = 4;
+            run(a, 0.0, 1.8);
+            let line = a.note().unwrap().lines(0)[2];
+            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+        }),
+        ("answer-fraction", 3.0, |a| {
+            fraction_line(a);
+            run(a, 0.0, 1.8);
+            let line = a.note().unwrap().lines(0)[2];
+            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+        }),
+        ("answer-long", 3.0, |a| {
+            long_line(a);
+            run(a, 0.0, 1.8);
+            let line = a.note().unwrap().lines(0)[2];
+            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+        }),
+        ("typed-answer", 3.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[300.0, 300.0]], true);
+            "2x+6=14\n2x=8\nx=5".chars().for_each(|c| a.key(c));
+            a.tap(Hit::Tool(Tool::Pen));
+            a.tap(Hit::Word(0, 2));
+            run(a, 0.0, 1.0);
+            let (x, y) = {
+                let n = a.note().unwrap();
+                let k = n.items().iter().position(|it| it.alive && matches!(it.body, smartnotes::model::Body::Words { .. })).unwrap();
+                let smartnotes::model::Body::Words { text, size, look, ticks, .. } = &n.items()[k].body else { unreachable!() };
+                let b = n.items()[k].bounds;
+                let runs = smartnotes::words::runs(&a.scene.text, text, *size, look, *ticks, b.w, false);
+                let n0 = runs.iter().position(|r| r.para == 2).unwrap();
+                let r = &runs[n0];
+                (b.x + r.x + r.w / 2.0, b.y + (n0 as f32 + 1.0) * size * smartnotes::words::LEAD)
+            };
+            finger_spread_at(a, scr(a, x, y), 1.9);
         }),
         ("between-steps", 4.0, between_steps),
         ("between-steps-dark", 4.0, |a| {
