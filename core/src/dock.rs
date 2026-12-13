@@ -58,7 +58,13 @@ impl Dock {
 impl App {
     /// How much of the window's width the tray may use.
     fn span(&self) -> f32 {
-        if self.panel && self.w - PANEL >= 480.0 { self.w - PANEL } else { self.w }
+        if self.qpanel.is_some() && !self.qpanel_bottom() {
+            (self.w - crate::question_panel::QUESTION_PANEL_W).max(160.0)
+        } else if self.panel && self.w - PANEL >= 480.0 {
+            self.w - PANEL
+        } else {
+            self.w
+        }
     }
 
     /// Too narrow for the settings to sit beside the tools.

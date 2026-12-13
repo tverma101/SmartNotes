@@ -25,6 +25,9 @@ impl App {
             self.draw_dock(id, chrome);
             self.draw_stepper(id, chrome);
         }
+        // The question panel is not part of the fading chrome: it stays
+        // while the writer writes beside it.
+        self.draw_question_panel(id);
         if !on && self.recording.is_some() {
             self.scene.ui.round(rect(self.w - 34.0, 20.0, 14.0, 14.0), 7.0, 0.0, BAD, BAD);
         }
@@ -171,8 +174,15 @@ impl App {
             CheckState::DomainOnly => self.mark(State::DomainOnly),
             _ => IDLE,
         };
-        let width = (if real { 766.0f32 } else { 480.0 }).min(self.w - 24.0);
-        let b = rect((self.w - width) / 2.0, self.floor() - 76.0 * chrome, width, 60.0);
+        // Beside a docked question panel the bar narrows into the space
+        // left; above a bottom one it rides on the panel instead.
+        let (px, pw) = self.question_panel_avail();
+        let width = (if real { 766.0f32 } else { 480.0 }).min((pw - 24.0).max(200.0));
+        let mut by = self.floor() - 76.0 * chrome;
+        if self.qpanel.is_some() && self.qpanel_bottom() && self.qpanel_tall > 0.0 {
+            by = self.floor() - self.qpanel_tall - 12.0 - 60.0 + (1.0 - chrome) * 16.0;
+        }
+        let b = rect(px + (pw - width) / 2.0, by, width, 60.0);
         self.hit(b, Hit::Chrome);
         let l = &mut self.scene.ui;
         l.raised(b, 16.0, CARD);

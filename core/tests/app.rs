@@ -3574,9 +3574,10 @@ fn the_bar_below_steps_through_questions() {
     let all: Vec<usize> = d.app.note().unwrap().alive().collect();
     d.app.tap(Hit::Question(all[0]));
     d.wait(1.0);
-    // Next, next again, then nowhere further to go.
+    // Next, next again, then nowhere further to go. The bar centres in
+    // the space beside the open question panel now.
     for at in [1, 2, 2] {
-        d.tap(770.0, 614.0);
+        d.tap(610.0, 550.0);
         assert_eq!(d.app.focus, Some(all[at]));
         // Its own writing is in full colour.
         let f = d.app.note().unwrap().questions[all[at]].frame;
@@ -3584,9 +3585,9 @@ fn the_bar_below_steps_through_questions() {
         assert!(ink.peek().is_some());
         assert!(ink.all(|s| s.fill == smartnotes::theme::INK));
     }
-    d.tap(722.0, 614.0);
+    d.tap(558.0, 550.0);
     assert_eq!(d.app.focus, Some(all[1]));
-    d.tap(818.0, 614.0);
+    d.tap(650.0, 550.0);
     assert_eq!(d.app.focus, None);
 }
 
@@ -13031,4 +13032,427 @@ fn tidy_lines_as_i_write_stays_off_until_asked() {
     let before = writing_points(&d);
     d.wait(6.0);
     assert_eq!(writing_points(&d), before, "nothing moved while the setting is off");
+}
+
+/// A worksheet note with ink lines in question 0 and their readings and
+/// verdicts set directly, as the reader would leave them. The returned
+/// index is the note's.
+fn panel_desk(texts: &[&str], states: &[LineState], two: bool) -> (Desk, usize) {
+    let owned_texts: Vec<String> = texts.iter().map(|s| s.to_string()).collect();
+    let owned_states: Vec<LineState> = states.to_vec();
+    let d = Desk::with(|a| {
+        use smartnotes::model::{Item, Nib, Note, Question};
+        use smartnotes::theme::INK;
+        let mut questions = vec![Question {
+            frame: smartnotes::draw::rect(96.0, 64.0, 700.0, 520.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+        }];
+        if two {
+            questions.push(Question {
+                frame: smartnotes::draw::rect(96.0, 640.0, 700.0, 300.0),
+                alive: true,
+                script: None,
+                completed: false,
+                formatted: false,
+                premise: None,
+                division: None,
+            });
+        }
+        let mut n = Note::blank(901, "panel", INK);
+        for question in questions {
+            n.questions.push(question);
+        }
+        for (i, text) in owned_texts.iter().enumerate() {
+            for (_, strokes) in smartnotes::hand::write(text, 140.0, 120.0 + i as f32 * 100.0, 34.0, 3) {
+                for points in strokes {
+                    let mut item = Item::ink(points, Nib::Ball, INK);
+                    item.question = Some(0);
+                    n.items_mut().push(item);
+                }
+            }
+        }
+        n.line_texts.insert(0, owned_texts.clone());
+        n.set_line_states(0, owned_states.clone());
+        a.notes.push(n);
+        a.open(a.notes.len() - 1);
+    });
+    let Screen::Note(i) = d.app.screen else { panic!("the panel note is open") };
+    (d, i)
+}
+
+fn panel_states(texts: &[&str]) -> Vec<LineState> {
+    smartnotes::check::check(texts).lines
+}
+
+fn open_panel(d: &mut Desk, q: usize) {
+    d.press(Hit::Question(q));
+    d.wait(0.8);
+    assert_eq!(d.app.shown_question_panel(), Some(q), "the tab opened the panel");
+    assert_eq!(d.app.focus, Some(q), "the tab still focuses its question");
+}
+
+#[test]
+fn the_number_tab_opens_the_panel_and_taps_shut_with_focus() {
+    let texts = ["2x + 6 = 14", "2x = 8"];
+    let (mut d, _) = panel_desk(&texts, &panel_states(&texts), false);
+    open_panel(&mut d, 0);
+    assert!(d.app.wake().is_none(), "settled with the panel open");
+    // Tapping the tab again takes focus and panel away together, as it
+    // toggled focus alone before.
+    d.press(Hit::Question(0));
+    d.wait(0.8);
+    assert_eq!(d.app.shown_question_panel(), None);
+    assert_eq!(d.app.focus, None);
+    // And once more reopens both.
+    open_panel(&mut d, 0);
+}
+
+#[test]
+fn the_panel_close_button_keeps_focus_and_back_takes_layers_in_turn() {
+    let texts = ["2x + 6 = 14", "2x = 9"];
+    let (mut d, _) = panel_desk(&texts, &panel_states(&texts), false);
+    open_panel(&mut d, 0);
+    d.press(Hit::QuestionPanelClose);
+    d.wait(0.8);
+    assert_eq!(d.app.shown_question_panel(), None, "the close button put the panel away");
+    assert_eq!(d.app.focus, Some(0), "focus stayed where it was");
+    // Reopen by the tab, then Back takes the panel before focus.
+    d.press(Hit::Question(0));
+    d.wait(0.8);
+    assert_eq!(d.app.shown_question_panel(), Some(0));
+    d.app.back();
+    d.wait(0.8);
+    assert_eq!(d.app.shown_question_panel(), None, "back took the panel first");
+    assert_eq!(d.app.focus, Some(0), "focus is the next layer down");
+    d.app.back();
+    d.wait(0.8);
+    assert_eq!(d.app.focus, None, "a second back unfocuses");
+}
+
+#[test]
+fn escape_closes_the_panel_and_changing_tool_does_too() {
+    let texts = ["2x + 6 = 14", "2x = 8"];
+    let (mut d, _) = panel_desk(&texts, &panel_states(&texts), false);
+    open_panel(&mut d, 0);
+    d.app.key('\u{1b}');
+    d.wait(0.8);
+    assert_eq!(d.app.shown_question_panel(), None, "escape closed the panel");
+    assert_eq!(d.app.focus, Some(0));
+    d.press(Hit::Question(0));
+    d.wait(0.8);
+    assert_eq!(d.app.shown_question_panel(), Some(0));
+    d.press(Hit::Tool(Tool::Eraser));
+    d.wait(0.8);
+    assert_eq!(d.app.shown_question_panel(), None, "changing tool closed the panel");
+}
+
+#[test]
+fn a_wrong_line_shows_the_hint_before_the_answer() {
+    let texts = ["2x + 6 = 14", "2x = 9"];
+    let (mut d, _) = panel_desk(&texts, &panel_states(&texts), false);
+    assert_eq!(d.app.question_check(0), CheckState::Wrong);
+    open_panel(&mut d, 0);
+    assert!(d.app.place(Hit::QuestionPanelShow).is_some(), "the hint stands where the answer will");
+    d.press(Hit::QuestionPanelShow);
+    d.wait(0.3);
+    assert!(d.app.place(Hit::QuestionPanelShow).is_none(), "the corrected step replaced the hint");
+    assert_eq!(d.app.shown_question_panel(), Some(0));
+}
+
+#[test]
+fn with_answers_on_the_correction_shows_at_once() {
+    let texts = ["2x + 6 = 14", "2x = 9"];
+    let (mut d, _) = panel_desk(&texts, &panel_states(&texts), false);
+    d.app.shelf.prefs.answers = true;
+    open_panel(&mut d, 0);
+    assert!(d.app.place(Hit::QuestionPanelShow).is_none(), "no hint stands in front of the answer");
+}
+
+#[test]
+fn a_right_box_and_a_grey_box_offer_no_answer() {
+    let texts = ["2x + 6 = 14", "2x = 8", "x = 4"];
+    let (mut d, _) = panel_desk(&texts, &panel_states(&texts), false);
+    assert_eq!(d.app.question_check(0), CheckState::Proven);
+    open_panel(&mut d, 0);
+    assert!(d.app.place(Hit::QuestionPanelShow).is_none(), "right work has nothing to correct");
+    // The same box read as unsure: grey, and still nothing offered.
+    let (mut d, _) = panel_desk(
+        &texts[..2],
+        &[LineState::Premise, LineState::Unsupported(smartnotes::math::StepError::Overflow)],
+        false,
+    );
+    assert_eq!(d.app.question_check(0), CheckState::Uncertain);
+    open_panel(&mut d, 0);
+    assert!(d.app.place(Hit::QuestionPanelShow).is_none(), "unsure is never pointed at");
+}
+
+#[test]
+fn a_box_not_read_yet_updates_live_when_the_reading_lands() {
+    // Ink in the box, but no reading and no verdicts yet.
+    let (mut d, i) = panel_desk(&["2x + 6 = 14", "2x = 9"], &[], false);
+    d.app.notes[i].line_texts.remove(&0);
+    d.app.notes[i].set_line_states(0, vec![]);
+    open_panel(&mut d, 0);
+    assert!(d.app.place(Hit::QuestionPanelShow).is_none(), "nothing read, nothing shown");
+    // The reading lands while the panel is open: it must not go stale.
+    let texts = ["2x + 6 = 14", "2x = 9"];
+    d.app.notes[i].line_texts.insert(0, texts.iter().map(|s| s.to_string()).collect());
+    d.app.notes[i].set_line_states(0, panel_states(&texts));
+    d.wait(0.3);
+    assert_eq!(d.app.shown_question_panel(), Some(0));
+    assert!(d.app.place(Hit::QuestionPanelShow).is_some(), "the new wrong line reached the open panel");
+}
+
+#[test]
+fn the_panel_steps_between_questions_and_stops_at_the_ends() {
+    let texts = ["2x + 6 = 14", "2x = 8"];
+    let (mut d, _) = panel_desk(&texts, &panel_states(&texts), true);
+    open_panel(&mut d, 0);
+    assert!(d.app.place(Hit::QuestionPanelPrev).is_none(), "nowhere previous from the first");
+    assert!(d.app.place(Hit::QuestionPanelNext).is_some());
+    d.press(Hit::QuestionPanelNext);
+    d.wait(0.8);
+    assert_eq!(d.app.shown_question_panel(), Some(1));
+    assert_eq!(d.app.focus, Some(1), "the page moved with the panel");
+    assert!(d.app.place(Hit::QuestionPanelNext).is_none(), "nowhere next from the last");
+    d.press(Hit::QuestionPanelPrev);
+    d.wait(0.8);
+    assert_eq!(d.app.shown_question_panel(), Some(0));
+    assert_eq!(d.app.focus, Some(0));
+}
+
+#[test]
+fn marking_done_is_not_a_verdict_in_the_panel() {
+    let texts = ["2x + 6 = 14", "2x = 8", "x = 4"];
+    let (mut d, _) = panel_desk(&texts, &panel_states(&texts), false);
+    open_panel(&mut d, 0);
+    d.app.tap(Hit::QuestionDone(0));
+    d.wait(0.3);
+    assert!(d.app.note().unwrap().completed(0), "the writer's mark landed");
+    assert_eq!(d.app.question_check(0), CheckState::Proven, "the verdict is the checker's, marked or not");
+    assert_eq!(d.app.shown_question_panel(), Some(0), "the panel stayed open");
+}
+
+#[test]
+fn a_done_question_whose_status_is_too_long_for_the_row_still_frames() {
+    // No reader has run and no verdicts are stored, so the status is
+    // the checker's long "Checking unavailable", and the writer's
+    // done mark shares its row: clipping the words must end, not loop.
+    use smartnotes::model::{Item, Nib, Note, Question};
+    use smartnotes::theme::INK;
+    let texts = ["2x + 6 = 14", "2x = 8"];
+    let mut d = Desk::with(|a| {
+        let mut n = Note::blank(978, "unread", INK);
+        n.questions.push(Question {
+            frame: smartnotes::draw::rect(96.0, 64.0, 700.0, 520.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+        });
+        for (i, text) in texts.iter().enumerate() {
+            for (_, strokes) in smartnotes::hand::write(text, 140.0, 120.0 + i as f32 * 100.0, 34.0, 3) {
+                for points in strokes {
+                    let mut item = Item::ink(points, Nib::Ball, INK);
+                    item.question = Some(0);
+                    n.items_mut().push(item);
+                }
+            }
+        }
+        n.line_texts.insert(0, texts.iter().map(|s| s.to_string()).collect());
+        a.notes.push(n);
+        a.open(a.notes.len() - 1);
+    });
+    open_panel(&mut d, 0);
+    assert_eq!(d.app.question_check(0), CheckState::Unavailable);
+    d.app.tap(Hit::QuestionDone(0));
+    d.wait(2.0);
+    assert!(d.app.note().unwrap().completed(0));
+    assert_eq!(d.app.shown_question_panel(), Some(0), "the panel framed with the long status clipped");
+}
+
+#[test]
+fn a_box_deleted_or_undone_takes_its_panel_with_it() {
+    let texts = ["2x + 6 = 14", "2x = 8"];
+    let (mut d, i) = panel_desk(&texts, &panel_states(&texts), false);
+    open_panel(&mut d, 0);
+    d.app.notes[i].unframe(0);
+    d.wait(0.3);
+    assert_eq!(d.app.shown_question_panel(), None, "no panel for a box that is gone");
+    // Undoing the stroke that drew a box away takes its panel too.
+    let mut d = Desk::new();
+    d.app.tool = Tool::Question;
+    d.drag(Kind::Pen, [200.0, 180.0], [700.0, 420.0]);
+    d.wait(2.0);
+    assert_eq!(d.app.note().unwrap().questions.len(), 1, "the box was drawn");
+    open_panel(&mut d, 0);
+    d.app.undo();
+    d.wait(0.8);
+    assert_eq!(d.app.shown_question_panel(), None);
+    assert_eq!(d.app.focus, None);
+}
+
+#[test]
+fn leaving_the_note_puts_the_panel_away() {
+    let texts = ["2x + 6 = 14", "2x = 8"];
+    let (mut d, _) = panel_desk(&texts, &panel_states(&texts), false);
+    open_panel(&mut d, 0);
+    d.app.go_home();
+    d.wait(0.5);
+    assert_eq!(d.app.shown_question_panel(), None, "the panel does not follow you home");
+    assert!(!matches!(d.app.screen, Screen::Note(_)), "off the note");
+}
+
+#[test]
+fn writing_in_the_box_carries_on_under_the_open_panel() {
+    let texts = ["2x + 6 = 14", "2x = 8"];
+    let (mut d, _) = panel_desk(&texts, &panel_states(&texts), false);
+    open_panel(&mut d, 0);
+    let before = d.app.note().unwrap().items().len();
+    let a = screen(&d, 200.0, 300.0);
+    let b = screen(&d, 420.0, 330.0);
+    d.drag(Kind::Pen, a, b);
+    d.wait(0.5);
+    assert!(d.app.note().unwrap().items().len() > before, "the stroke landed in the box");
+    assert_eq!(d.app.shown_question_panel(), Some(0), "the panel stayed for the new reading");
+}
+
+#[test]
+fn the_panel_docks_at_the_bottom_on_a_phone_and_back() {
+    let texts = ["2x + 6 = 14", "2x = 9"];
+    let (mut d, _) = panel_desk(&texts, &panel_states(&texts), false);
+    open_panel(&mut d, 0);
+    let wide = d.app.place(Hit::QuestionPanelClose).expect("close on screen");
+    assert!(wide[0] > 900.0, "docked right on a wide screen, at {wide:?}");
+    d.app.resize(400.0, 800.0, 2.0);
+    d.wait(0.8);
+    assert_eq!(d.app.shown_question_panel(), Some(0), "the panel survived the turn");
+    let phone = d.app.place(Hit::QuestionPanelClose).expect("close on a phone");
+    assert!(phone[1] > 400.0, "at the bottom on a phone, at {phone:?}");
+    assert!(phone[0] <= 400.0 && phone[1] <= 800.0, "inside the phone screen");
+    d.app.resize(1200.0, 300.0, 2.0);
+    d.wait(0.8);
+    let short = d.app.place(Hit::QuestionPanelClose).expect("close on a short screen");
+    assert!(short[1] < 300.0, "inside a short screen, at {short:?}");
+    d.app.resize(1200.0, 750.0, 2.0);
+    d.wait(0.8);
+    assert!(d.app.place(Hit::QuestionPanelClose).unwrap()[0] > 900.0, "back on the side");
+}
+
+#[test]
+fn no_questions_means_no_panel() {
+    let mut d = Desk::new();
+    d.wait(0.3);
+    assert_eq!(d.app.shown_question_panel(), None);
+    assert!(d.app.place(Hit::QuestionPanelClose).is_none());
+    assert!(d.app.place(Hit::Question(0)).is_none(), "no tab to tap");
+}
+
+#[test]
+fn a_photo_question_opens_a_panel_without_printed_text() {
+    use smartnotes::model::{Item, Nib, Note, Question};
+    use smartnotes::theme::INK;
+    let texts = ["2x + 6 = 14", "2x = 9"];
+    let mut d = Desk::with(|a| {
+        let mut n = Note::blank(977, "photo", INK);
+        // A photographed page: a picture, no text layer to read.
+        n.pages[0].back = Some(77);
+        n.questions.push(Question {
+            frame: smartnotes::draw::rect(96.0, 64.0, 700.0, 520.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+        });
+        for (i, text) in texts.iter().enumerate() {
+            for (_, strokes) in smartnotes::hand::write(text, 140.0, 120.0 + i as f32 * 100.0, 34.0, 3) {
+                for points in strokes {
+                    let mut item = Item::ink(points, Nib::Ball, INK);
+                    item.question = Some(0);
+                    n.items_mut().push(item);
+                }
+            }
+        }
+        n.line_texts.insert(0, texts.iter().map(|s| s.to_string()).collect());
+        n.set_line_states(0, smartnotes::check::check(&texts).lines);
+        a.notes.push(n);
+        a.open(a.notes.len() - 1);
+    });
+    open_panel(&mut d, 0);
+    assert!(d.app.place(Hit::QuestionPanelShow).is_some(), "its wrong line still gets a hint");
+}
+
+#[test]
+fn a_long_printed_question_scrolls_in_the_panel() {
+    use smartnotes::model::{Item, Nib, Note, PageText, Question, SpanText};
+    use smartnotes::theme::INK;
+    let texts = ["2x + 6 = 14", "2x = 9"];
+    let long = "Solve the equation and show each step clearly. ".repeat(18);
+    let mut d = Desk::with(|a| {
+        let mut n = Note::blank(978, "long", INK);
+        n.pages[0].back = Some(77);
+        n.pages[0].text = Some(PageText {
+            spans: vec![SpanText { text: long.clone(), region: smartnotes::draw::rect(120.0, 90.0, 600.0, 28.0) }],
+            fingerprint: 9,
+        });
+        n.questions.push(Question {
+            frame: smartnotes::draw::rect(96.0, 64.0, 700.0, 520.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+        });
+        for (i, text) in texts.iter().enumerate() {
+            for (_, strokes) in smartnotes::hand::write(text, 140.0, 120.0 + i as f32 * 100.0, 34.0, 3) {
+                for points in strokes {
+                    let mut item = Item::ink(points, Nib::Ball, INK);
+                    item.question = Some(0);
+                    n.items_mut().push(item);
+                }
+            }
+        }
+        n.line_texts.insert(0, texts.iter().map(|s| s.to_string()).collect());
+        n.set_line_states(0, smartnotes::check::check(&texts).lines);
+        a.notes.push(n);
+        a.open(a.notes.len() - 1);
+    });
+    open_panel(&mut d, 0);
+    assert!(d.app.place(Hit::QuestionPanelShow).is_none(), "the answer is below the fold at first");
+    // A finger drag on the panel scrolls it, not the page.
+    let page_before = d.page(600.0, 400.0);
+    for _ in 0..8 {
+        if d.app.place(Hit::QuestionPanelShow).is_some() {
+            break;
+        }
+        d.drag(Kind::Finger, [1040.0, 420.0], [1040.0, 140.0]);
+        d.wait(0.2);
+    }
+    assert_eq!(d.page(600.0, 400.0), page_before, "scrolling the panel left the page where it was");
+    assert_eq!(d.app.shown_question_panel(), Some(0));
+    assert!(d.app.place(Hit::QuestionPanelShow).is_some(), "scrolling brought the hint into reach");
+    assert!(d.app.place(Hit::QuestionPanelClose).is_some(), "the close stayed put while scrolling");
+}
+
+#[test]
+fn the_panel_shows_the_accepted_printed_premise() {
+    let (mut d, dir) = premise_desk(&premise_rows_pdf(&["2x = 4"]));
+    let q = premise_accept(&mut d, "2x = 4");
+    premise_draw(&mut d, q, 110.0);
+    premise_read(&mut d, q, &["x = 2"]);
+    d.wait(2.0);
+    open_panel(&mut d, q);
+    assert_eq!(d.app.question_check(q), CheckState::Proven);
+    assert!(d.app.place(Hit::QuestionPanelShow).is_none(), "right work offers no correction");
+    std::fs::remove_dir_all(dir).unwrap();
 }

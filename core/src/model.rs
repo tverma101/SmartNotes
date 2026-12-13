@@ -301,13 +301,13 @@ pub(crate) fn premise_hash(page: usize, back: Id, layer: u64, region: Rect, text
 /// refusal labels matter: an answer, solution, key or example row is
 /// never a prompt, whatever the writer tapped.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum RowLabel {
+pub(crate) enum RowLabel {
     Answer,
     Example,
     Other,
 }
 
-fn row_label(text: &str) -> RowLabel {
+pub(crate) fn row_label(text: &str) -> RowLabel {
     let mut words = text
         .split(|c: char| !(c.is_alphanumeric() || c == '\''))
         .filter(|w| !w.is_empty())

@@ -321,6 +321,36 @@ fn wrong_line(a: &mut App) {
     a.tap(Hit::LiveStep(0, 2));
 }
 
+/// A worksheet note for the question panel scenes: ink lines in
+/// question 0 with their readings and verdicts already worked out,
+/// as the reader would leave them. Opens the panel on the question.
+fn panel_note(a: &mut App, texts: &[&str], tint: u8) {
+    use smartnotes::model::{Item, Nib, Note, Question};
+    use smartnotes::theme::INK;
+    let states = smartnotes::check::check(texts).lines;
+    let mut n = Note::blank(902, "panel", INK);
+    n.tint = tint;
+    n.pages[0].text = Some(smartnotes::model::PageText {
+        spans: vec![smartnotes::model::SpanText { text: "Solve for x: 2x + 6 = 14".into(), region: smartnotes::draw::rect(130.0, 90.0, 420.0, 30.0) }],
+        fingerprint: 7,
+    });
+    n.questions.push(Question { frame: smartnotes::draw::rect(96.0, 64.0, 700.0, 520.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    for (i, text) in texts.iter().enumerate() {
+        for (_, strokes) in smartnotes::hand::write(text, 140.0, 120.0 + i as f32 * 100.0, 34.0, 3) {
+            for points in strokes {
+                let mut item = Item::ink(points, Nib::Ball, INK);
+                item.question = Some(0);
+                n.items_mut().push(item);
+            }
+        }
+    }
+    n.line_texts.insert(0, texts.iter().map(|s| s.to_string()).collect());
+    n.set_line_states(0, states);
+    a.notes.push(n);
+    a.open(a.notes.len() - 1);
+    a.tap(Hit::Question(0));
+}
+
 /// Captures one explainer request so the scene can answer it by hand.
 struct DoneSink(std::cell::RefCell<Option<smartnotes::explainer::ExplainerRequest>>);
 
@@ -1486,6 +1516,14 @@ fn main() {
             a.tap(Hit::Question(0));
             a.tap(Hit::QuestionDone(0));
         }),
+        ("question-panel-hint", 2.0, |a| panel_note(a, &["2x + 6 = 14", "2x = 8", "x = 5"], 0)),
+        ("question-panel-answer", 2.0, |a| {
+            panel_note(a, &["2x + 6 = 14", "2x = 8", "x = 5"], 0);
+            a.tap(Hit::QuestionPanelShow);
+        }),
+        ("question-panel-right", 2.0, |a| panel_note(a, &["2x + 6 = 14", "2x = 8", "x = 4"], 0)),
+        ("question-panel-unsure", 2.0, |a| panel_note(a, &["2x + 6 = 14", "2x = 8", "the cat sat"], 0)),
+        ("question-panel-dark", 2.0, |a| panel_note(a, &["2x + 6 = 14", "2x = 8", "x = 4"], 4)),
         ("library-progress", 3.0, |a| {
             a.open(6);
             a.tap(Hit::QuestionDone(0));
