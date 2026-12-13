@@ -6419,13 +6419,7 @@ fn definite_integrals_use_an_exact_primitive_and_endpoints() {
         );
     }
     // A written hole makes the theorem inapplicable: grey, never evaluated.
-    for line in ["int_0^2 (x^2-1)/(x-1) dx = 4"] {
-        assert_eq!(
-            integral_claim(line),
-            Err(StepError::ImproperIntegral),
-            "{line}"
-        );
-    }
+    assert_eq!(integral_claim("int_0^2 (x^2-1)/(x-1) dx = 4"), Err(StepError::ImproperIntegral));
     // An unrepresentable bound or primitive is grey too: never substitute a
     // decimal, and never apply the theorem to an unsupported integrand.
     // A proved antiderivative with an exact constant value decides the
