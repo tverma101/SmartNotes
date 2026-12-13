@@ -573,6 +573,11 @@ pub struct Note {
     pub rows: RefCell<RowCache>,
     #[serde(skip)]
     search: RefCell<SearchCache>,
+    /// The sum of live ink points plus a share per stroke, with the ink
+    /// revision it was counted for. The Blocks view reads it for every
+    /// note on every frame; it changes only when the ink does.
+    #[serde(skip)]
+    mass: RefCell<Option<(u32, f32)>>,
 }
 
 /// Every question's ids and box for one revision, with the rows a caller
@@ -643,6 +648,21 @@ impl Note {
     pub fn live_items(&self) -> impl Iterator<Item = &Item> {
         self.items.iter().filter(|i| i.alive)
     }
+
+    /// How much ink the note carries, for the Blocks view. Counted once
+    /// per ink revision: a still library recomputes nothing.
+    pub fn ink_mass(&self) -> f32 {
+        let mut cache = self.mass.borrow_mut();
+        if let Some((rev, value)) = *cache {
+            if rev == self.rev {
+                return value;
+            }
+        }
+        let value = self.live_items().map(|i| i.points().len() as f32 + 60.0).sum();
+        *cache = Some((self.rev, value));
+        value
+    }
+
     /// 1-based number shown on the tab.
     pub fn number(&self, q: usize) -> usize {
         self.alive().position(|i| i == q).map_or(0, |n| n + 1)
@@ -1779,6 +1799,28 @@ mod tests {
             crate::theme::INK,
         ));
         assert_eq!(n.pages.len(), pages, "asking again adds nothing more");
+    }
+
+    #[test]
+    fn ink_mass_is_counted_once_but_follows_the_ink() {
+        let mut n = Note::blank(1, "mass", crate::theme::INK);
+        assert_eq!(n.ink_mass(), 0.0);
+        n.items_mut().push(Item::ink(
+            vec![Point { x: 0.0, y: 0.0, r: 1.0 }, Point { x: 40.0, y: 0.0, r: 1.0 }],
+            Nib::Ball,
+            crate::theme::INK,
+        ));
+        assert_eq!(n.ink_mass(), 62.0);
+        n.items_mut()[0].alive = false;
+        assert_eq!(n.ink_mass(), 0.0, "hiding a stroke changes the mass");
+        n.items_mut()[0].alive = true;
+        assert_eq!(n.ink_mass(), 62.0, "showing it again changes the mass back");
+        n.items_mut()[0].retrace(vec![
+            Point { x: 0.0, y: 0.0, r: 1.0 },
+            Point { x: 40.0, y: 0.0, r: 1.0 },
+            Point { x: 80.0, y: 0.0, r: 1.0 },
+        ]);
+        assert_eq!(n.ink_mass(), 63.0, "a longer stroke counts its new points");
     }
 
     #[test]
