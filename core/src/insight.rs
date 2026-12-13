@@ -57,6 +57,35 @@ pub struct Located {
     pub kind: SlipKind,
     pub start: usize,
     pub end: usize,
+    /// The whole line with that one change made, as the checker proved it.
+    pub fixed: String,
+}
+
+/// A wrong line and the proved line it should have been, with the stretch
+/// that changed in each. Byte offsets; `wrong` is empty where something was
+/// left out, `right` where something has to go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Correction {
+    pub line: String,
+    pub wrong: std::ops::Range<usize>,
+    pub right: std::ops::Range<usize>,
+    /// Only one single change repairs the line, so `wrong` is the mistake
+    /// and may be pointed at. Otherwise another small change would repair it
+    /// too, and only the corrected line may be shown.
+    pub sure: bool,
+}
+
+/// The proved correction of `line` against `previous`, or nothing when no
+/// small change is proved to repair it.
+pub fn correction(previous: &str, line: &str) -> Option<Correction> {
+    if let Some(slip) = locate(previous, line) {
+        let right = slip.start..slip.fixed.len().checked_sub(line.len() - slip.end)?;
+        return Some(Correction { line: slip.fixed, wrong: slip.start..slip.end, right, sure: true });
+    }
+    let crate::hint::Hint::Repair(r) = crate::hint::hint(previous, line)? else { return None };
+    let byte = |n: usize| line.char_indices().nth(n).map_or(line.len(), |(i, _)| i);
+    let (start, end) = (byte(r.start), byte(r.end));
+    Some(Correction { line: r.apply(line)?, wrong: start..end, right: start..start + r.to.len(), sure: false })
 }
 
 /// The first-level hint for a located slip: where to look and what kind
@@ -717,6 +746,7 @@ struct Cand {
     rank: Rank,
     start: usize,
     end: usize,
+    fixed: String,
 }
 
 /// Find the slip in `line` against `previous`, or nothing when no
@@ -824,6 +854,7 @@ pub fn locate(previous: &str, line: &str) -> Option<Located> {
                         ),
                         start: span.0,
                         end: span.1,
+                        fixed: rebuilt,
                     });
                 }
             }
@@ -881,6 +912,7 @@ pub fn locate(previous: &str, line: &str) -> Option<Located> {
                         ),
                         start: span.0,
                         end: span.1,
+                        fixed: rebuilt,
                     });
                 }
             }
@@ -942,6 +974,7 @@ pub fn locate(previous: &str, line: &str) -> Option<Located> {
                     ),
                     start: at,
                     end: at,
+                    fixed: rebuilt,
                 });
             }
         }
@@ -1091,6 +1124,7 @@ fn best_unique(mut cands: Vec<Cand>) -> Option<Located> {
             kind: w.kind,
             start: w.start,
             end: w.end,
+            fixed: w.fixed.clone(),
         });
     }
     None
@@ -1153,6 +1187,7 @@ fn locate_derivative(previous: &str, line: &str) -> Option<Located> {
                         rank: (0, 0, 1, u8::from(dd != 0), 0, 0),
                         start: at,
                         end: at,
+                        fixed: rebuilt,
                     });
                 }
             }
@@ -1173,6 +1208,7 @@ fn locate_derivative(previous: &str, line: &str) -> Option<Located> {
                         rank: (0, 0, 1, u8::from(dd != 0), 0, 0),
                         start: base + pc.start,
                         end: base + pc.end,
+                        fixed: rebuilt,
                     });
                 }
             }
@@ -1187,6 +1223,7 @@ fn locate_derivative(previous: &str, line: &str) -> Option<Located> {
                 rank: (0, 0, 1, 1, 0, 0),
                 start: base + pieces[0].start,
                 end: base + pieces[0].end,
+                fixed: rebuilt,
             });
         }
     } else if (0..=top).all(|d| coeff(&got, d).is_zero() || coeff(&got, d) == coeff(&want, d)) {
@@ -1204,6 +1241,7 @@ fn locate_derivative(previous: &str, line: &str) -> Option<Located> {
                         rank: (0, 0, 1, 0, 0, 0),
                         start: at,
                         end: at,
+                        fixed: rebuilt,
                     });
                 }
             }
@@ -1668,6 +1706,23 @@ mod tests {
         let loc = locate("y = x(x+1)", "d/dx (x(x + 1)) = 2x").expect("derivative located");
         assert_eq!(loc.side, Side::Right);
         assert_eq!(loc.kind, SlipKind::DerivativeRule);
+    }
+
+    #[test]
+    fn a_correction_is_proved_and_says_what_changed() {
+        let of = |before: &str, line: &str| {
+            let c = correction(before, line).unwrap_or_else(|| panic!("{before} -> {line}"));
+            assert_eq!(check_step(before, &c.line), Step::Right, "{before} -> {}", c.line);
+            // Outside the two stretches nothing moved.
+            assert_eq!(line[..c.wrong.start], c.line[..c.right.start]);
+            assert_eq!(line[c.wrong.end..], c.line[c.right.end..]);
+            (line[c.wrong.clone()].to_string(), c.line[c.right.clone()].to_string(), c.sure)
+        };
+        assert_eq!(of("2x + 6 = 14", "2x = 9"), ("9".into(), "8".into(), true));
+        let (wrong, right, _) = of("x^2 + 3x + 2 = 0", "x^2 + 2 = 0");
+        assert_eq!((wrong.trim(), right.replace(' ', "").as_str()), ("", "+3x"));
+        let c = correction("2x+6=14", "2x=8");
+        assert_eq!(c, None, "a right step has nothing to correct");
     }
 
     #[test]

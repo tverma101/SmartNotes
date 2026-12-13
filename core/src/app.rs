@@ -264,6 +264,8 @@ pub(crate) struct LiveTip {
     pub hint_text: Option<String>,
     /// The characters that slipped, when the one change is proved.
     pub located: Option<crate::insight::Located>,
+    /// The corrected line, when the checker proves one.
+    pub correction: Option<std::rc::Rc<crate::insight::Correction>>,
     pub bottom: f32,
     pub x: f32,
     pub w: f32,
@@ -813,6 +815,8 @@ pub(crate) struct CachedInk {
 
 /// Typeset layouts held by note, question and line, with the transcript
 /// each was laid out from.
+/// Corrections already worked out, by the line before and the wrong line.
+type Corrections = std::cell::RefCell<std::collections::HashMap<(String, String), Option<std::rc::Rc<crate::insight::Correction>>>>;
 type TypesetCache = std::collections::HashMap<(Id, usize, usize), (String, Option<std::rc::Rc<crate::mathtext::Layout>>)>;
 
 /// Most typeset layouts kept; past this the least recently used entry is
@@ -1081,6 +1085,7 @@ pub struct App {
     /// Typeset layouts by note, question and line, keyed with the transcript
     /// they were laid out from so a re-read line is laid out again.
     typeset_cache: TypesetCache,
+    corrections: Corrections,
     /// Cache keys, least recently used first, so eviction drops one old
     /// entry at a time instead of the whole cache.
     typeset_order: std::collections::VecDeque<(Id, usize, usize)>,
@@ -1238,9 +1243,9 @@ pub(crate) fn check_state(note: &Note, q: usize, rows: Option<&crate::model::Row
     }
 }
 
-/// Where wrong line `l` slips from the last checked line before it, when
-/// the checker proves one single change that repairs it.
-fn slip(states: Option<&Vec<LineState>>, texts: Option<&Vec<String>>, l: usize) -> Option<crate::insight::Located> {
+/// Wrong line `l` and the line its checking started from: the last checked
+/// line before it.
+fn wrong_after<'a>(states: Option<&Vec<LineState>>, texts: Option<&'a Vec<String>>, l: usize) -> Option<(&'a str, &'a str)> {
     let (states, texts) = (states?, texts?);
     if !matches!(states.get(l)?, LineState::Wrong { .. }) {
         return None;
@@ -1248,7 +1253,14 @@ fn slip(states: Option<&Vec<LineState>>, texts: Option<&Vec<String>>, l: usize) 
     let line = texts.get(l)?;
     // A derivative claim stands on its own; a step needs the one before it.
     let before = states[..l].iter().rposition(|s| matches!(s, LineState::Premise | LineState::Proven | LineState::Recovered)).and_then(|k| texts.get(k));
-    crate::insight::locate(before.or(crate::math::is_derivative(line).then_some(line))?, line)
+    Some((before.or(crate::math::is_derivative(line).then_some(line))?, line))
+}
+
+/// Where wrong line `l` slips from the last checked line before it, when
+/// the checker proves one single change that repairs it.
+fn slip(states: Option<&Vec<LineState>>, texts: Option<&Vec<String>>, l: usize) -> Option<crate::insight::Located> {
+    let (before, line) = wrong_after(states, texts, l)?;
+    crate::insight::locate(before, line)
 }
 
 /// The shape a decided line state carries beside its ink, without
@@ -1446,6 +1458,7 @@ impl App {
             dirty: true,
             ink_stale: true,
             typeset_cache: Default::default(),
+            corrections: Default::default(),
             typeset_order: Default::default(),
             exports_pending: 0,
             export_tx: None,
@@ -4368,6 +4381,8 @@ impl App {
     /// on to the evidence, then to the online consent card.
     fn show_live_tip(&mut self, q: usize, auto: Option<u64>, line: usize, at: [f32; 3], (message, answer): (String, Option<String>), located: Option<crate::insight::Located>) {
         let hint_text = located.as_ref().map(crate::insight::located_hint);
+        let Screen::Note(i) = self.screen else { return };
+        let correction = self.line_correction(i, q, auto, line);
         self.hint = None;
         self.word_hint = None;
         self.opened_gap = None;
@@ -4378,6 +4393,7 @@ impl App {
             level: self.first_level(hint_text.is_some()),
             hint_text,
             located,
+            correction,
             bottom: at[1],
             x: at[0],
             w: at[2],
@@ -6494,6 +6510,29 @@ impl App {
         self.notes[i].line_texts.get(&q).and_then(|t| t.get(l)).cloned()
     }
 
+    /// The proved correction of wrong line `l`: of box `q`, or of the loose
+    /// working `auto`. None unless the checker called the line wrong and
+    /// proves the corrected one. Worked out once per pair of lines, so the
+    /// paper may ask on every frame.
+    pub(crate) fn line_correction(&self, i: usize, q: usize, auto: Option<u64>, l: usize) -> Option<std::rc::Rc<crate::insight::Correction>> {
+        let n = self.notes.get(i)?;
+        let (before, line) = match auto {
+            Some(key) => wrong_after(n.auto_states.get(&key), n.auto_texts.get(&key), l)?,
+            None => wrong_after(n.line_states().get(&q), n.line_texts.get(&q), l)?,
+        };
+        let key = (before.to_string(), line.to_string());
+        if let Some(known) = self.corrections.borrow().get(&key) {
+            return known.clone();
+        }
+        let found = crate::insight::correction(before, line).map(std::rc::Rc::new);
+        let mut kept = self.corrections.borrow_mut();
+        if kept.len() >= MAX_TYPESET {
+            kept.clear();
+        }
+        kept.insert(key, found.clone());
+        found
+    }
+
     /// The typeset layout of one line's transcript, laid out once per
     /// transcript and kept. None when the line was never confidently read
     /// or its transcript cannot be laid out.
@@ -7801,6 +7840,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn only_a_wrong_line_has_a_correction() {
+        let dir = folder("correction");
+        let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+        let mut note = Note::blank(92, "correction", crate::theme::INK);
+        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        note.line_texts.insert(0, vec!["2x + 6 = 14".into(), "2x = 9".into(), "x = 4".into()]);
+        let states = crate::check::check(&["2x + 6 = 14", "2x = 9", "x = 4"]).lines;
+        assert!(matches!(states[1], LineState::Wrong { .. }));
+        assert!(note.set_line_states(0, states));
+        app.notes.push(note);
+        let i = app.notes.len() - 1;
+        assert_eq!(app.line_correction(i, 0, None, 1).unwrap().line.replace(' ', ""), "2x=8");
+        assert!(app.line_correction(i, 0, None, 0).is_none());
+        assert!(app.line_correction(i, 0, None, 2).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

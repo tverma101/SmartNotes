@@ -54,10 +54,19 @@ impl Rect {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Face {
     Regular,
     SemiBold,
+    /// Typeset maths: upright digits, signs and function names.
+    Math,
+    /// Typeset maths: slanted variables and Greek letters.
+    MathItalic,
+    /// Big operators and delimiters, smallest to tallest.
+    MathSize1,
+    MathSize2,
+    MathSize3,
+    MathSize4,
 }
 
 /// How thick outlines are, and how far blocks peek out.
@@ -223,18 +232,29 @@ struct Glyph {
     advance: f32,
 }
 
-const REGULAR_BYTES: &[u8] = include_bytes!("../../assets/fonts/Geist-Regular.ttf");
-const SEMI_BYTES: &[u8] = include_bytes!("../../assets/fonts/Geist-SemiBold.ttf");
-
 /// The bundled faces, parsed once per process instead of once per scene.
 /// Tests and the snapshot tool make a scene per screen; parsing the same
-/// font bytes every time was most of `App::new`.
+/// font bytes every time was most of `App::new`. The maths faces are parsed
+/// when the first typeset line needs them.
 fn font_of(face: Face) -> &'static fontdue::Font {
-    static REGULAR: OnceLock<fontdue::Font> = OnceLock::new();
-    static SEMI: OnceLock<fontdue::Font> = OnceLock::new();
+    macro_rules! bundled {
+        ($file:literal) => {{
+            static FONT: OnceLock<fontdue::Font> = OnceLock::new();
+            FONT.get_or_init(|| {
+                let bytes: &[u8] = include_bytes!(concat!("../../assets/fonts/", $file));
+                fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).expect("bundled font")
+            })
+        }};
+    }
     match face {
-        Face::Regular => REGULAR.get_or_init(|| fontdue::Font::from_bytes(REGULAR_BYTES, fontdue::FontSettings::default()).expect("bundled font")),
-        Face::SemiBold => SEMI.get_or_init(|| fontdue::Font::from_bytes(SEMI_BYTES, fontdue::FontSettings::default()).expect("bundled font")),
+        Face::Regular => bundled!("Geist-Regular.ttf"),
+        Face::SemiBold => bundled!("Geist-SemiBold.ttf"),
+        Face::Math => bundled!("KaTeX_Main-Regular.ttf"),
+        Face::MathItalic => bundled!("KaTeX_Math-Italic.ttf"),
+        Face::MathSize1 => bundled!("KaTeX_Size1-Regular.ttf"),
+        Face::MathSize2 => bundled!("KaTeX_Size2-Regular.ttf"),
+        Face::MathSize3 => bundled!("KaTeX_Size3-Regular.ttf"),
+        Face::MathSize4 => bundled!("KaTeX_Size4-Regular.ttf"),
     }
 }
 
@@ -263,7 +283,7 @@ pub struct Text {
 
 impl Default for Text {
     fn default() -> Self {
-        // Parse both faces now, so the first frame never pays for it. Later
+        // Parse both app faces now, so the first frame never pays for it. Later
         // scenes reuse them through `font_of`.
         font_of(Face::Regular);
         font_of(Face::SemiBold);

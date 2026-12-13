@@ -119,4 +119,6 @@ cargo run --release --example load  # speed on a very full page
 
 Copyright 2026 tverma101. Licensed under the [Apache License, Version 2.0](LICENSE).
 The [Geist](https://vercel.com/font) typeface is under the
-[Open Font License](assets/fonts/OFL.txt).
+[Open Font License](assets/fonts/OFL.txt), and so are
+[KaTeX's maths fonts](https://katex.org), under
+[their copy of it](assets/fonts/KaTeX-OFL.txt).

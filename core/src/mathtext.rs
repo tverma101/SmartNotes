@@ -23,6 +23,11 @@ pub(crate) struct Glyph {
     pub y: f32,
     /// Size as a share of the line's font size.
     pub scale: f32,
+    pub face: Face,
+    /// Which character of the text given to `layout` this glyph came from,
+    /// so a caller can mark part of the line. None for a glyph that stands
+    /// for no single character.
+    pub src: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,10 +50,19 @@ pub(crate) struct Layout {
     pub descent: f32,
 }
 
+/// A stretch of the laid-out text to draw in its own colour, as character
+/// offsets into the text given to `layout`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Mark {
+    pub chars: std::ops::Range<usize>,
+    pub color: Rgba,
+}
+
 /// Lays out one transcript line, or None when any part cannot be laid out
 /// with the bundled fonts (an unknown command, a missing glyph, unbalanced
 /// brackets, an empty stretch). Bounded: long or deeply nested lines fail.
 pub(crate) fn layout(text: &str, fonts: &Text) -> Option<Layout> {
+    let lead = text.chars().take_while(|c| c.is_whitespace()).count();
     let text = text.trim();
     if text.is_empty() || text.chars().count() > MAX_CHARS || text.contains(['\n', '\r']) {
         return None;
@@ -66,16 +80,32 @@ pub(crate) fn layout(text: &str, fonts: &Text) -> Option<Layout> {
     if out.glyphs.is_empty() || !out.width.is_finite() || out.width <= 0.0 {
         return None;
     }
+    // Glyphs are placed in reading order, so each one belongs to the next
+    // matching character; a rewritten one (`*` drawn as `×`) has no source.
+    let mut at = 0;
+    for g in &mut out.glyphs {
+        if let Some(k) = p.s[at..].iter().position(|&c| c == g.ch) {
+            g.src = Some(lead + at + k);
+            at += k + 1;
+        }
+    }
     Some(out)
 }
 
 /// Draws a layout with its left edge at `x` and its baseline at `baseline`,
 /// scaled so one em is `em` points.
 pub(crate) fn draw(layer: &mut Layer, fonts: &mut Text, lay: &Layout, em: f32, x: f32, baseline: f32, color: Rgba) {
+    draw_marked(layer, fonts, lay, em, x, baseline, color, &[]);
+}
+
+/// `draw`, with some stretches of the text in colours of their own.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_marked(layer: &mut Layer, fonts: &mut Text, lay: &Layout, em: f32, x: f32, baseline: f32, color: Rgba, marks: &[Mark]) {
     let mut buf = [0u8; 4];
     for g in &lay.glyphs {
         let it = g.ch.encode_utf8(&mut buf);
-        layer.text(fonts, Face::Regular, em * g.scale, x + g.x * em, baseline + g.y * em, color, it);
+        let c = g.src.and_then(|s| marks.iter().find(|m| m.chars.contains(&s))).map_or(color, |m| m.color);
+        layer.text(fonts, g.face, em * g.scale, x + g.x * em, baseline + g.y * em, c, it);
     }
     for r in &lay.rules {
         layer.path(&[[x + r.x1 * em, baseline + r.y1 * em], [x + r.x2 * em, baseline + r.y2 * em]], r.thick * em, color);
@@ -297,7 +327,7 @@ fn run_glyphs(chars: &[char], f: &mut Fonts, scale: f32, x: f32, y: f32, out: &m
     let mut pen = x;
     for &ch in chars {
         let g = f.glyph(ch)?;
-        out.glyphs.push(Glyph { ch, x: pen, y, scale });
+        out.glyphs.push(Glyph { ch, x: pen, y, scale, face: Face::Regular, src: None });
         pen += g.0 * scale;
     }
     Some(pen)
@@ -341,7 +371,7 @@ fn place(node: &Node, f: &mut Fonts, scale: f32, x: f32, y: f32, out: &mut Layou
                 let im = measure(i, f, scale * 0.62)?;
                 place(i, f, scale * 0.62, x + root_w * 0.30, y - (b.asc + 0.12 * scale) * 0.55 - im.desc, out)?;
             }
-            out.glyphs.push(Glyph { ch: '√', x, y, scale: gs });
+            out.glyphs.push(Glyph { ch: '√', x, y, scale: gs, face: Face::Regular, src: None });
             let bx = x + root_w + 0.04 * scale;
             place(body, f, scale, bx, y, out)?;
             let top = y - b.asc - 0.10 * scale;
@@ -372,14 +402,14 @@ fn place(node: &Node, f: &mut Fonts, scale: f32, x: f32, y: f32, out: &mut Layou
             let mut pen = x;
             if let Some(ch) = open {
                 let g = delim_scale(f, *ch, scale, b.asc + b.desc)?;
-                out.glyphs.push(Glyph { ch: *ch, x: pen, y, scale: g });
+                out.glyphs.push(Glyph { ch: *ch, x: pen, y, scale: g, face: Face::Regular, src: None });
                 pen += f.adv(*ch, g)?;
             }
             place(body, f, scale, pen, y, out)?;
             pen += b.w;
             if let Some(ch) = close {
                 let g = delim_scale(f, *ch, scale, b.asc + b.desc)?;
-                out.glyphs.push(Glyph { ch: *ch, x: pen, y, scale: g });
+                out.glyphs.push(Glyph { ch: *ch, x: pen, y, scale: g, face: Face::Regular, src: None });
             }
         }
     }
@@ -1474,6 +1504,15 @@ mod tests {
 
     fn glyph(l: &Layout, ch: char) -> &Glyph {
         l.glyphs.iter().find(|g| g.ch == ch).unwrap()
+    }
+
+    #[test]
+    fn a_glyph_knows_which_character_it_came_from() {
+        let text = " 2x/3 = 12";
+        for g in &lay(text).glyphs {
+            assert_eq!(text.chars().nth(g.src.unwrap()), Some(g.ch));
+        }
+        assert_eq!(lay(text).glyphs.last().unwrap().src, Some(9));
     }
 
     #[test]
