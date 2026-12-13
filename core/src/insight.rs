@@ -427,13 +427,13 @@ pub fn located_hint(located: &Located) -> String {
 
 // ---- polynomials as plain coefficient lists (index is the power) ----
 
-type Poly = Vec<Rational>;
+pub(crate) type Poly = Vec<Rational>;
 
-fn coeff(p: &Poly, d: usize) -> Rational {
+pub(crate) fn coeff(p: &Poly, d: usize) -> Rational {
     p.get(d).copied().unwrap_or(Rational::ZERO)
 }
 
-fn degree(p: &Poly) -> Option<usize> {
+pub(crate) fn degree(p: &Poly) -> Option<usize> {
     (0..p.len()).rev().find(|&d| !coeff(p, d).is_zero())
 }
 
@@ -453,7 +453,7 @@ fn padd(a: &Poly, b: &Poly) -> Option<Poly> {
     Some(trim(out))
 }
 
-fn psub(a: &Poly, b: &Poly) -> Option<Poly> {
+pub(crate) fn psub(a: &Poly, b: &Poly) -> Option<Poly> {
     let n = a.len().max(b.len());
     let mut out = Vec::with_capacity(n);
     for d in 0..n {
@@ -462,7 +462,7 @@ fn psub(a: &Poly, b: &Poly) -> Option<Poly> {
     Some(trim(out))
 }
 
-fn pscale(a: &Poly, k: Rational) -> Option<Poly> {
+pub(crate) fn pscale(a: &Poly, k: Rational) -> Option<Poly> {
     let mut out = Vec::with_capacity(a.len());
     for &c in a {
         out.push(c.times(k)?);
@@ -470,7 +470,7 @@ fn pscale(a: &Poly, k: Rational) -> Option<Poly> {
     Some(trim(out))
 }
 
-fn poly_of(e: &Expr) -> Option<Poly> {
+pub(crate) fn poly_of(e: &Expr) -> Option<Poly> {
     let p = Polynomial::from_expr(e).ok()?;
     let top = p.degree().unwrap_or(0);
     if top > MAX_DEGREE {
@@ -510,7 +510,7 @@ fn whole_scale(k: Rational) -> bool {
 
 // ---- rendering polynomials and expressions back to checker text ----
 
-fn rat_text(r: Rational) -> String {
+pub(crate) fn rat_text(r: Rational) -> String {
     if r.denom() == 1 {
         r.numer().to_string()
     } else {
@@ -536,7 +536,7 @@ fn coeff_text(c: Rational, with_var: bool) -> String {
 }
 
 /// A polynomial side as text: descending powers, `3x - 6 + 4` style.
-fn render_poly(p: &Poly) -> String {
+pub(crate) fn render_poly(p: &Poly) -> String {
     let mut out = String::new();
     let top = degree(p);
     let Some(top) = top else { return "0".into() };
@@ -577,7 +577,7 @@ fn signed_term(p: &Poly, index: usize) -> String {
     }
 }
 
-fn num_text(r: &Rational) -> String {
+pub(crate) fn num_text(r: &Rational) -> String {
     if r.denom() == 1 {
         r.numer().to_string()
     } else {
@@ -738,7 +738,7 @@ fn render_product(e: &Expr) -> String {
 
 /// The single top-level `=` of a plain equation, as byte offsets of the
 /// two sides. Chains, inequalities and `or` forms are not plain here.
-fn split_eq(s: &str) -> Option<(usize, usize)> {
+pub(crate) fn split_eq(s: &str) -> Option<(usize, usize)> {
     if s.contains(" or ") || s.contains('<') || s.contains('>') || s.contains('≠') {
         return None;
     }
@@ -878,12 +878,12 @@ fn side_span(line: &str, eq: (usize, usize), side: Side) -> (usize, usize) {
     }
 }
 
-fn side_text(line: &str, eq: (usize, usize), side: Side) -> &str {
+pub(crate) fn side_text(line: &str, eq: (usize, usize), side: Side) -> &str {
     let (a, b) = side_span(line, eq, side);
     line[a..b].trim()
 }
 
-fn proven(previous: &str, line: &str) -> bool {
+pub(crate) fn proven(previous: &str, line: &str) -> bool {
     check_step(previous, line) == Step::Right
 }
 
@@ -893,7 +893,7 @@ fn proven_deriv(before: &str, line: &str) -> bool {
     proven(before, line) || (is_derivative(line) && check_step(line, line) == Step::Right)
 }
 
-fn norm(s: &str) -> String {
+pub(crate) fn norm(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
@@ -3355,7 +3355,7 @@ fn finish_chain(previous: &str, stages: Vec<String>, line: &str) -> Vec<String> 
 
 /// One side with each written piece spread into its monomials, like
 /// terms not yet combined: `3(x-2)+4` becomes `3x - 6 + 4`.
-fn expand_side(side: &str) -> Option<String> {
+pub(crate) fn expand_side(side: &str) -> Option<String> {
     let pieces = terms_of(side);
     if pieces.is_empty() || pieces.len() > MAX_TERMS {
         return None;
@@ -3372,7 +3372,7 @@ fn eq_line(left: &str, right: &str) -> String {
     format!("{} = {}", left.trim(), right.trim())
 }
 
-fn gcd128(mut a: i128, mut b: i128) -> i128 {
+pub(crate) fn gcd128(mut a: i128, mut b: i128) -> i128 {
     a = a.abs();
     b = b.abs();
     while b != 0 {
@@ -3500,7 +3500,7 @@ fn linear_fallback(pl: &Poly, pr: &Poly, cl: &Poly, cr: &Poly) -> Vec<String> {
 }
 
 /// Rational roots of a quadratic coefficient list, low first.
-fn quad_roots(p: &Poly) -> Option<(Rational, Rational)> {
+pub(crate) fn quad_roots(p: &Poly) -> Option<(Rational, Rational)> {
     let a = coeff(p, 2);
     let b = coeff(p, 1);
     let c = coeff(p, 0);
