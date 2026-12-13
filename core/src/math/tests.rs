@@ -3930,10 +3930,20 @@ fn unsupported_derivative_forms_stay_grey() {
             evidence: DerivativeEvidence::Symbolic { .. }
         })
     ));
-    assert_eq!(
+    // Any single letter may be the variable now; another letter in the
+    // body is still refused grey.
+    assert!(matches!(
         derivative_claim("d/dt (t^2) = 2t"),
-        Err(StepError::DerivativeVariable)
-    );
+        Ok(DerivativeCheck::Right { .. })
+    ));
+    assert!(matches!(
+        derivative_claim("d/dt (t^2 + 3s) = 2t + 3"),
+        Err(StepError::DerivativeForm | StepError::UnsupportedDerivative)
+    ));
+    assert!(matches!(
+        derivative_claim("d/dr (pi r^2) = 2 pi r"),
+        Ok(DerivativeCheck::Right { .. })
+    ));
     assert_eq!(
         derivative_claim("d/dx (x^2)"),
         Err(StepError::DerivativeForm)
