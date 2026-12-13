@@ -73,10 +73,18 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
     }
     let chars: Vec<char> = current.chars().collect();
     let previous_numbers = numbers(previous);
+    // A claim wrong with nothing before it states its own question, so only
+    // its answer may change. Changing the question would prove a line
+    // nobody was asked for.
+    let alone = matches!(check_step("", current), Step::Wrong { .. });
+    let open = if alone { answer_span(&chars) } else { 0..chars.len() };
     let mut best: Option<(u8, Repair)> = None;
     for edit in edits(&chars, &previous_numbers) {
+        if edit.start < open.start || edit.end > open.end {
+            continue;
+        }
         let line = apply(&chars, &edit);
-        if line == current || check_step(previous, &line) != Step::Right {
+        if line == current || clumsy(&line) > clumsy(current) || check_step(previous, &line) != Step::Right {
             continue;
         }
         let repair = Repair {
@@ -95,6 +103,40 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
         }
     }
     Some(best.map_or(Hint::Generic, |(_, repair)| Hint::Repair(repair)))
+}
+
+/// The characters of a claim that state its answer: after its last equals
+/// sign and before any condition. Empty when there is no telling, as with
+/// an answer written first.
+fn answer_span(chars: &[char]) -> std::ops::Range<usize> {
+    let none = chars.len()..chars.len();
+    let lone = |i: usize| {
+        chars[i] == '=' && !(i > 0 && matches!(chars[i - 1], '<' | '>' | '!')) && chars.get(i + 1) != Some(&'=')
+    };
+    let Some(at) = (0..chars.len()).rev().find(|&i| lone(i)) else { return none };
+    let tail: String = chars[at + 1..].iter().collect();
+    if ["int", "lim", "sum", "d/d", "∫", "∑"].iter().any(|word| tail.contains(word)) {
+        return none;
+    }
+    let end = [" for ", " where ", " when ", " if ", ","]
+        .iter()
+        .filter_map(|word| tail.find(word))
+        .min()
+        .map_or(chars.len(), |byte| at + 1 + tail[..byte].chars().count());
+    at + 1..end
+}
+
+/// How many roots and powers of nought or one a line holds. A repair that
+/// adds one may be true, but it is not how anybody writes the answer.
+fn clumsy(line: &str) -> usize {
+    ["sqrt(0)", "sqrt(1)", "^0", "^1", "^(0)", "^(1)"]
+        .iter()
+        .map(|form| {
+            line.match_indices(form)
+                .filter(|(at, _)| form.ends_with(')') || !line[at + form.len()..].starts_with(|c: char| c.is_ascii_digit() || c == '.'))
+                .count()
+        })
+        .sum()
 }
 
 struct Edit {
@@ -250,6 +292,33 @@ mod tests {
     fn discrete_claims_take_no_repair_hint() {
         assert_eq!(hint("2x+6=14", "C(5,2) = 12"), None);
         assert_eq!(hint("C(5,2) = 12", "C(5,2) = 10"), None);
+    }
+
+    #[test]
+    fn a_claim_keeps_its_question() {
+        for (previous, current, want) in [
+            ("sin(pi/6) = 1/2", "sin(pi/6) = sqrt(3)/2", None),
+            ("int_0^1 x^2 dx = 1/3", "int_0^1 x^3 dx = 1/3", Some("int_0^1 x^3 dx = 1/4")),
+            ("lim_{x->2} x^2 = 4", "lim_{x->0} x^2 = 4", Some("lim_{x->0} x^2 = 0")),
+            ("int_0^1 x dx = 1/2", "int_0^1 x^2 dx = 1/2", Some("int_0^1 x^2 dx = 1/3")),
+            ("", "sum_{n=1}^10 n = 45", Some("sum_{n=1}^10 n = 55")),
+            ("", "lim_{x->1} (x+1) = 3", Some("lim_{x->1} (x+1) = 2")),
+        ] {
+            let found = hint(previous, current).unwrap_or_else(|| panic!("{current} is wrong"));
+            let fixed = match &found {
+                Hint::Repair(r) => r.apply(current),
+                Hint::Generic => None,
+            };
+            assert_eq!(fixed.as_deref(), want, "{current}");
+        }
+    }
+
+    #[test]
+    fn an_answer_written_first_is_left_alone() {
+        let chars = |s: &str| s.chars().collect::<Vec<_>>();
+        assert!(answer_span(&chars("1/3 = int_0^1 x^3 dx")).is_empty());
+        assert!(answer_span(&chars("x^2 > 4")).is_empty());
+        assert_eq!(answer_span(&chars("f(x) = 12 for 0 <= x <= 3")), 6..9);
     }
 
     #[test]
