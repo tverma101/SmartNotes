@@ -192,9 +192,17 @@ if [ "${SMARTNOTES_READER_FIXTURE:-}" = "1" ]; then
     FEATURES="--features reader-fixture"
 fi
 
+if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
+    CARGO_PROFILE_ARGS="--profile dist"
+    CARGO_PROFILE_DIR="dist"
+else
+    CARGO_PROFILE_ARGS="--release"
+    CARGO_PROFILE_DIR="release"
+fi
+
 # shellcheck disable=SC2086
-cargo build --release --locked --target aarch64-linux-android -p smartnotes-android $FEATURES
-cp ../target/aarch64-linux-android/release/libsmartnotes.so "$OUT/apk/lib/arm64-v8a/"
+cargo build $CARGO_PROFILE_ARGS --locked --target aarch64-linux-android -p smartnotes-android $FEATURES
+cp "../target/aarch64-linux-android/$CARGO_PROFILE_DIR/libsmartnotes.so" "$OUT/apk/lib/arm64-v8a/"
 
 READER_URL="${SMARTNOTES_READER_URL:-}"
 case "$READER_URL" in

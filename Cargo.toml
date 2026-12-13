@@ -51,14 +51,19 @@ opt-level = 2
 [profile.dev.package.naga]
 opt-level = 2
 
+# Fast optimized profile for local verification (`snapshot`, desktop, benches)
+# and CI. Keeping LTO off lets incremental release rebuilds run in ~1-2s;
+# shipping Play bundles use `[profile.dist]`.
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = 2
+lto = false
 panic = "abort"
 strip = true
 
-# Full single-unit fat LTO when maximum size reduction is explicitly wanted.
+# Full single-unit fat LTO for shipping releases (Play bundle / distribution).
 [profile.dist]
 inherits = "release"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
+incremental = false

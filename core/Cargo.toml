@@ -6,6 +6,17 @@ license.workspace = true
 repository.workspace = true
 default-run = "snapshot"
 
+[lib]
+doctest = false
+
+[[bin]]
+name = "snapshot"
+test = false
+
+[[bin]]
+name = "readbench"
+test = false
+
 [features]
 onnx-reader = []
 
@@ -15,7 +26,7 @@ fontdue = "0.9"
 miniz_oxide = "0.8"
 png = "0.18"
 pollster = "0.4"
-postcard = { version = "1", features = ["use-std"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
