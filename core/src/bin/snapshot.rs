@@ -510,6 +510,53 @@ fn formatted_note() -> smartnotes::model::Note {
     n
 }
 
+/// Twenty Calculus 1 lines typeset over their ink at reading size, to
+/// judge the maths faces, spacing, joins and limits against real
+/// KaTeX output. The ink is filler; every line is drawn from its text.
+fn maths_lines(a: &mut App) {
+    use smartnotes::check::LineState;
+    use smartnotes::draw::rect;
+    use smartnotes::model::{Item, Nib, Question};
+    use smartnotes::theme::INK;
+    let lines: &[&str] = &[
+        "d/dx (x^2) = 2x",
+        "lim_{x->0} sin(x)/x = 1",
+        "∫_0^1 x^2 dx = 1/3",
+        "sqrt(x+1) = 2",
+        "∑_{i=1}^n i = n(n+1)/2",
+        "e^x · e^{-x} = 1",
+        "log(x^2) = 2 log(x)",
+        "θ = π/2",
+        "x≤3",
+        "x≠0",
+        "\\frac{1}{2} + \\frac{x}{x+1} = 1",
+        "sqrt[3](x) = x^{1/3}",
+        "sin^-1(1/2) = pi/6",
+        "x^(a+b) = x^a · x^b",
+        "(1/2)^{-2} = 4",
+        "sqrt(|x-1|)",
+        "f(x) = x^3 - 2x + 1",
+        "lim_{x->∞} e^{-x} = 0",
+        "∑_{k=0}^∞ 1/2^k = 2",
+        "60 km/h",
+    ];
+    let mut n = smartnotes::model::Note::blank(993, "maths typesetting", INK);
+    n.questions.push(Question { frame: rect(40.0, 40.0, 1020.0, 1440.0), alive: true, script: None, completed: false, formatted: true, premise: None, division: None });
+    for (k, _) in lines.iter().enumerate() {
+        for (_, strokes) in hand::write("2x+6=14", 90.0, 100.0 + 68.0 * k as f32, 30.0, 7 + k as u32) {
+            for points in strokes {
+                let mut item = Item::ink(points, Nib::Ball, INK);
+                item.question = Some(0);
+                n.items_mut().push(item);
+            }
+        }
+    }
+    n.line_texts.insert(0, lines.iter().map(|s| s.to_string()).collect());
+    n.set_line_states(0, vec![LineState::Premise; lines.len()]);
+    a.notes.push(n);
+    a.open(a.notes.len() - 1);
+}
+
 /// A wrong step with its help open, part of it highlighted, on paper `tint`.
 fn wrong_ink(a: &mut App, tint: u8) {
     use smartnotes::model::{Item, Nib, Note, Point, Question};
@@ -825,6 +872,7 @@ fn main() {
             a.tap(Hit::NewFolder);
             "Biology".chars().for_each(|c| a.key(c));
         }),
+        ("maths", 2.0, maths_lines),
         ("equations", 2.0, |a| a.open(0)),
         ("wrong-ink", 2.0, |a| wrong_ink(a, 0)),
         ("wrong-ink-night", 2.0, |a| wrong_ink(a, 4)),
