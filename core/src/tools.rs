@@ -92,7 +92,7 @@ impl Gap {
         }
     }
     /// Undoes `shift` for a touch. None inside the gap itself.
-    fn unshift(&self, note: &Note, x: f32, y: f32) -> Option<f32> {
+    pub(crate) fn unshift(&self, note: &Note, x: f32, y: f32) -> Option<f32> {
         if self.q.is_none() {
             return Some(0.0);
         }
@@ -164,9 +164,26 @@ impl App {
             },
         };
         let Some(live) = live else { return };
+        if matches!(live, Live::Draw { .. }) {
+            self.last_activity = self.now;
+            self.fold();
+            if let Screen::Note(i) = self.screen {
+                let q_at = self.notes[i]
+                    .alive()
+                    .find(|&q| self.notes[i].questions[q].frame.has(x, y));
+                if let Some(q) = q_at {
+                    self.write_seen = Some((self.notes[i].id, q));
+                    self.auto_tidy_question(i, q, Some(y));
+                }
+            }
+        }
         self.aid.starting();
         let grab = matches!(live, Live::Grab { .. } | Live::Words { .. } | Live::Grow { .. });
         self.live = Some((p.id, live));
+        if !grab {
+            // The tray came up for one choice. Writing puts it away.
+            self.tools_out = false;
+        }
         if !grab && self.shelf.prefs.hide {
             self.chrome_at = None;
             self.chrome.go(0.0, self.now, 0.16);
@@ -410,7 +427,9 @@ impl App {
                 }
                 let mut s = Item { heard, ..Item::ink(points, nib, color) };
                 s.shift(0.0, -dy);
-                let (id, cramped) = n.add_drawn_ink(s, start);
+                let Screen::Note(i) = self.screen else { return };
+                let (id, cramped) = self.add_pen_ink(i, s, start);
+                self.pulls.wrote = Some(self.now);
                 self.ink_changed();
                 if cramped {
                     self.say("No room in this question. Undo or move your ink.");
@@ -698,7 +717,9 @@ impl App {
             let lines = text.split('\n').count() as u32;
             // Lines that went take their ticks with them.
             *ticks &= u64::MAX.checked_shr(64u32.saturating_sub(lines)).unwrap_or(0);
-            item.bounds.h = words::runs(&self.scene.text, text, *size, look, *ticks, item.bounds.w, false).len() as f32 * *size * LEAD;
+            // Only the line count sizes the box here. A full layout
+            // would also check every line, per keystroke, for nothing.
+            item.bounds.h = words::height(&self.scene.text, text, *size, look, item.bounds.w);
         }
         self.touch(i);
     }

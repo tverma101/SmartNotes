@@ -117,7 +117,10 @@ fn set_aside(path: &Path) -> io::Result<()> {
 fn read_note(path: &Path) -> Option<Note> {
     let bytes = fs::read(path).ok()?;
     let mut note = match bytes.split_first()? {
-        (&VERSION, rest) => postcard::from_bytes(rest).ok(),
+        (&VERSION, rest) => postcard::take_from_bytes::<Note>(rest).ok().map(|(mut n, trailer)| {
+            n.corrections = crate::reading::parse_trailer(trailer);
+            n
+        }),
         // Version 5 notes had no long-division scaffolds.
         (5, rest) => postcard::from_bytes::<v5::Note>(rest).ok().map(Note::from),
         // Version 4 notes had no printed premises or page text layers.
@@ -249,8 +252,19 @@ impl Serialize for Save<'_> {
     }
 }
 
+/// The statements whose ink is still on this note, for saving. The
+/// live note keeps the rest for undo and reading again.
+fn live_corrections(n: &Note) -> Vec<crate::reading::Correction> {
+    if n.corrections.is_empty() {
+        return Vec::new();
+    }
+    let keys = crate::reading::live_keys(n);
+    n.corrections.iter().filter(|c| keys.contains(&c.key)).cloned().collect()
+}
+
 pub fn save_note(dir: &Path, n: &Note) -> io::Result<()> {
-    let bytes = postcard::to_extend(&Save(n), vec![VERSION]).map_err(io::Error::other)?;
+    let mut bytes = postcard::to_extend(&Save(n), vec![VERSION]).map_err(io::Error::other)?;
+    bytes.extend_from_slice(&crate::reading::trailer(&live_corrections(n)));
     write(&note_file(dir, n.id), &bytes)
 }
 
@@ -486,6 +500,12 @@ pub fn restore(dir: &Path, from: &Path, shelf: &mut Shelf, have: &[Note]) -> io:
         n.id = fresh(shelf);
         n.unsaved = true;
         made.push(n);
+    }
+    // The progress history travels with a backup, merged rather than
+    // copied over: restoring must not lose lines counted since the
+    // backup was made, nor count the same line twice.
+    if from.join(crate::progress::FILE).exists() {
+        let _ = crate::progress::merge(dir, from);
     }
     Ok(made)
 }
@@ -961,9 +981,20 @@ pub fn discard_picture(dir: &Path, id: Id) {
 
 /// Keeps a picture as asset `id`.
 pub fn save_picture(dir: &Path, id: Id, b: &Bitmap) -> io::Result<()> {
+    save_packed(dir, id, b, png::Compression::Balanced)
+}
+
+/// `save_picture` for a page rearranged while the writer waits: quicker to
+/// pack and a little bigger, with exactly the same pixels.
+pub(crate) fn save_picture_now(dir: &Path, id: Id, b: &Bitmap) -> io::Result<()> {
+    save_packed(dir, id, b, png::Compression::Fast)
+}
+
+fn save_packed(dir: &Path, id: Id, b: &Bitmap, pack: png::Compression) -> io::Result<()> {
     let mut bytes = Vec::new();
     let mut e = png::Encoder::new(&mut bytes, b.w, b.h);
     e.set_color(png::ColorType::Rgba);
+    e.set_compression(pack);
     e.write_header().and_then(|mut w| w.write_image_data(&b.rgba)).map_err(io::Error::other)?;
     write(&asset(dir, id), &bytes)
 }
@@ -1363,5 +1394,46 @@ mod tests {
         assert_eq!(made[0].items()[0].points()[0].x, 20.0, "it is the other note");
         let _ = fs::remove_dir_all(from);
         let _ = fs::remove_dir_all(to);
+    }
+
+    #[test]
+    fn corrections_ride_in_the_trailer_outside_the_note() {
+        let dir = temp_folder("reading-trailer");
+        let mut n = Note::blank(77, "marked", crate::theme::INK);
+        let first = vec![Point { x: 10.0, y: 10.0, r: 2.0 }, Point { x: 60.0, y: 12.0, r: 2.0 }];
+        n.items_mut().push(Item::ink(first.clone(), Nib::Ball, crate::theme::INK));
+        n.items_mut().push(Item::ink(vec![Point { x: 10.0, y: 110.0, r: 2.0 }, Point { x: 60.0, y: 112.0, r: 2.0 }], Nib::Ball, crate::theme::INK));
+        let key = crate::reading::key_of_points(&[first.as_slice()]);
+        n.corrections.push(crate::reading::Correction { key, anchor: [10.0, 10.0], text: "9z + 31 = 77".into() });
+        save_note(&dir, &n).unwrap();
+        let bytes = fs::read(note_file(&dir, 77)).unwrap();
+        // A reader that does not know the trailer opens an ordinary
+        // note and never sees the statement: it is outside the note,
+        // so old code cannot lose the ink over it.
+        let (old, rest) = postcard::take_from_bytes::<Note>(&bytes[1..]).unwrap();
+        assert_eq!(old.items().len(), 2, "the ink is intact for old readers");
+        assert!(old.corrections.is_empty());
+        let payload = &bytes[1..bytes.len() - rest.len()];
+        assert!(!payload.windows(6).any(|w| w == b"9z + 3"), "no statement inside the note itself, so none in an export");
+        // The ordinary door restores it.
+        let (_, notes) = load(&dir).unwrap().unwrap();
+        assert_eq!(notes[0].corrections.len(), 1);
+        assert_eq!(notes[0].corrections[0].text, "9z + 31 = 77");
+        // A damaged record drops alone; the note and its good records stand.
+        let mut damaged = bytes.clone();
+        damaged.extend_from_slice(&999u32.to_le_bytes());
+        damaged.extend_from_slice(b"junk");
+        fs::write(note_file(&dir, 77), &damaged).unwrap();
+        let (_, notes) = load(&dir).unwrap().unwrap();
+        assert_eq!(notes[0].items().len(), 2, "the note survives a damaged record");
+        assert_eq!(notes[0].corrections.len(), 1, "the good record still stands");
+        // And a file written before trailers existed opens unchanged.
+        let mut old_bytes = vec![bytes[0]];
+        old_bytes.extend_from_slice(payload);
+        fs::write(note_file(&dir, 77), &old_bytes).unwrap();
+        let (_, notes) = load(&dir).unwrap().unwrap();
+        assert_eq!(notes[0].items().len(), 2);
+        assert!(notes[0].corrections.is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 }

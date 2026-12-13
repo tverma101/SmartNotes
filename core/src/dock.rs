@@ -15,6 +15,8 @@ const STRIP: f32 = 56.0;
 const LOW: f32 = 16.0;
 const GAP: f32 = 10.0;
 const PAD: f32 = 12.0;
+/// How tall the full screen pill is.
+const PILL: f32 = 52.0;
 /// Undo and redo.
 const BACKS: f32 = 2.0 * 44.0;
 /// Room around a dividing line.
@@ -58,7 +60,13 @@ impl Dock {
 impl App {
     /// How much of the window's width the tray may use.
     fn span(&self) -> f32 {
-        if self.panel && self.w - PANEL >= 480.0 { self.w - PANEL } else { self.w }
+        if self.qpanel.is_some() && !self.qpanel_bottom() {
+            self.w - self.question_panel_takes().0
+        } else if self.panel && self.w - PANEL >= 480.0 {
+            self.w - PANEL
+        } else {
+            self.w
+        }
     }
 
     /// Too narrow for the settings to sit beside the tools.
@@ -70,8 +78,74 @@ impl App {
     pub(crate) fn foot(&self) -> f32 {
         match () {
             _ if self.reading => 0.0,
-            _ if self.stacked() => LOW + TALL + GAP + STRIP,
-            _ => LOW + TALL,
+            _ if self.alone() => self.low() + PILL,
+            _ if self.stacked() => self.low() + TALL + GAP + STRIP,
+            _ => self.low() + TALL,
+        }
+    }
+
+    /// How far up from the bottom the controls start. Some systems hide
+    /// their bar in full screen but still take the taps where it was; the
+    /// page may run under that, a button may not.
+    fn low(&self) -> f32 {
+        LOW + if self.full { self.shut } else { 0.0 }
+    }
+
+    /// Full screen, with the tray put away.
+    pub(crate) fn alone(&self) -> bool {
+        self.full && !self.tools_out && self.typing.is_none()
+    }
+
+    /// All there is in full screen: undo, the tool in use, the way between
+    /// questions while one is in front, and the way out. It sits in the
+    /// corner and goes while you write.
+    fn draw_pill(&mut self, id: usize, chrome: f32) {
+        const CELL: f32 = 48.0;
+        let mut cells = Vec::new();
+        if !self.reading {
+            cells.push((Some(UNDO), Hit::Undo, !self.notes[id].done.is_empty()));
+            cells.push((None, Hit::Tools, true));
+        }
+        if let Some(b) = self.beside() {
+            cells.push((Some(PREV), Hit::Focus(b.prev), b.prev.is_some()));
+            cells.push((Some(NEXT), Hit::Focus(b.next), b.next.is_some()));
+        }
+        cells.push((Some(SHRINK), Hit::Full, true));
+        let (side, below) = self.question_panel_takes();
+        let w = cells.len() as f32 * CELL + 8.0;
+        let b = rect(self.w - side - LOW - w, self.h - below - (self.low() + PILL) * chrome, w, PILL);
+        self.scene.ui.raised(b, PILL / 2.0, CARD);
+        let on = chrome > 0.5;
+        if on {
+            self.hit(b.grow(6.0), Hit::Chrome);
+        }
+        for (i, (glyph, hit, live)) in cells.into_iter().enumerate() {
+            let c = rect(b.x + 4.0 + i as f32 * CELL, b.y, CELL, b.h);
+            match glyph {
+                Some(g) => icon(&mut self.scene.ui, g, c.x + CELL / 2.0, c.y + PILL / 2.0, 0.95, if live { TEXT } else { IDLE }),
+                None => {
+                    let kit = self.shelf.kit;
+                    // The pens stand in the tray. Here there is only room
+                    // for a picture of one, and its colour.
+                    let pen = match self.tool {
+                        Tool::Pen => Some((PEN, Some(kit.color))),
+                        Tool::Marker => Some((HIGHLIGHT, Some(kit.marker))),
+                        Tool::Eraser => Some((ERASER, None)),
+                        _ => None,
+                    };
+                    match pen {
+                        Some((glyph, _)) => icon(&mut self.scene.ui, glyph, c.x + CELL / 2.0, c.y + PILL / 2.0 - 3.0, 0.9, TEXT),
+                        None => self.draw_tool(self.tool, c, 0.0),
+                    }
+                    if let Some((_, Some(color))) = pen {
+                        let rim = self.rim(color);
+                        self.scene.ui.round(rect(c.x + 14.0, c.bottom() - 13.0, 20.0, 5.0), 2.5, 1.0, color, rim);
+                    }
+                }
+            }
+            if on && live {
+                self.hit(c, hit);
+            }
         }
     }
 
@@ -87,7 +161,8 @@ impl App {
     fn tray(&self) -> Rect {
         let t = self.now;
         let w = if self.stacked() { 2.0 * PAD + self.backs() + RULE + 7.0 * self.cell() } else { ONE_ROW };
-        let rest = self.h - LOW - TALL + (TALL + LOW - PEEK) * self.dock.tuck.now(t);
+        let low = self.low();
+        let rest = self.h - low - TALL + (TALL + low - PEEK) * self.dock.tuck.now(t);
         let away = self.h + self.foot();
         let y = away + (rest - away) * self.chrome.now(t);
         let top = self.head() + GAP + if self.stacked() { STRIP + GAP } else { 0.0 };
@@ -112,7 +187,7 @@ impl App {
 
     /// Where the open page ends and the tools begin.
     pub(crate) fn floor(&self) -> f32 {
-        if self.reading || self.note().is_none() || self.dock.up.to > 0.5 { self.h } else { self.dock_box().y.min(self.h) }
+        if self.reading || self.alone() || self.note().is_none() || self.dock.up.to > 0.5 { self.h } else { self.dock_box().y.min(self.h) }
     }
 
     /// Where the `i`th tool is.
@@ -124,10 +199,13 @@ impl App {
     /// Whether a pen here is writing where the tray goes.
     pub(crate) fn under_dock(&self, x: f32, y: f32) -> bool {
         let b = self.tray();
-        !self.reading && x > b.x - 20.0 && x < b.right() + 20.0 && y > self.h - self.foot() - 20.0
+        !self.reading && !self.alone() && x > b.x - 20.0 && x < b.right() + 20.0 && y > self.h - self.foot() - 20.0
     }
 
     pub(crate) fn draw_dock(&mut self, id: usize, chrome: f32) {
+        if self.alone() || self.full && self.reading {
+            return self.draw_pill(id, chrome);
+        }
         if self.reading {
             return;
         }

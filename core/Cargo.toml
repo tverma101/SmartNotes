@@ -6,6 +6,17 @@ license.workspace = true
 repository.workspace = true
 default-run = "snapshot"
 
+[lib]
+doctest = false
+
+[[bin]]
+name = "snapshot"
+test = false
+
+[[bin]]
+name = "readbench"
+test = false
+
 [features]
 onnx-reader = []
 

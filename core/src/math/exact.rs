@@ -51,6 +51,11 @@ impl Rational {
         self.n == 0
     }
 
+    /// The absolute value, when the numerator is representable.
+    pub fn abs_value(self) -> Option<Self> {
+        Rational::new(self.n.unsigned_abs().try_into().ok()?, self.d)
+    }
+
     pub fn negated(self) -> Option<Self> {
         Some(Rational {
             n: self.n.checked_neg()?,
@@ -140,7 +145,7 @@ impl Rational {
     }
 
     /// The exact square root, or None when it is irrational or negative.
-    pub(super) fn exact_sqrt(self) -> Option<Self> {
+    pub(crate) fn exact_sqrt(self) -> Option<Self> {
         self.exact_root(2)
     }
 
@@ -243,6 +248,8 @@ pub enum Expr {
     Exp(Box<Expr>, Box<Expr>),
     /// A principal square root.
     Sqrt(Box<Expr>),
+    /// An absolute value.
+    Abs(Box<Expr>),
     /// A logarithm with a written base, as in `log_2(x)`.
     Log {
         base: Box<Expr>,
@@ -285,6 +292,7 @@ impl Expr {
             Expr::Pow(a, by) => rational_power(a.constant()?, Rational::from_int(i128::from(*by))),
             Expr::Exp(a, b) => rational_power(a.constant()?, b.constant()?),
             Expr::Sqrt(a) => a.constant()?.exact_sqrt(),
+            Expr::Abs(a) => a.constant()?.abs_value(),
             Expr::Log { base, arg } => exact_log(base.constant()?, arg.constant()?),
             Expr::Sin(_)
             | Expr::Cos(_)
@@ -307,6 +315,7 @@ impl Expr {
             Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
             Expr::Neg(a)
             | Expr::Pow(a, _)
+            | Expr::Abs(a)
             | Expr::Sin(a)
             | Expr::Cos(a)
             | Expr::Tan(a)
@@ -332,6 +341,7 @@ impl Expr {
             Expr::Number(_) | Expr::X | Expr::Sqrt(_) | Expr::Pi | Expr::E => false,
             Expr::Neg(a)
             | Expr::Pow(a, _)
+            | Expr::Abs(a)
             | Expr::Sin(a)
             | Expr::Cos(a)
             | Expr::Tan(a)
@@ -357,6 +367,7 @@ impl Expr {
             Expr::Number(_) | Expr::X | Expr::Sqrt(_) | Expr::Pi | Expr::E => false,
             Expr::Neg(a)
             | Expr::Pow(a, _)
+            | Expr::Abs(a)
             | Expr::Sin(a)
             | Expr::Cos(a)
             | Expr::Tan(a)
@@ -387,7 +398,7 @@ impl Expr {
             | Expr::Acos(_)
             | Expr::Atan(_) => true,
             Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
-            Expr::Neg(a) | Expr::Pow(a, _) | Expr::Sqrt(a) | Expr::Angle(a, _) => a.contains_trig(),
+            Expr::Neg(a) | Expr::Pow(a, _) | Expr::Sqrt(a) | Expr::Abs(a) | Expr::Angle(a, _) => a.contains_trig(),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
             | Expr::Mul(a, b)
@@ -404,6 +415,7 @@ impl Expr {
             Expr::Neg(a)
             | Expr::Pow(a, _)
             | Expr::Sqrt(a)
+            | Expr::Abs(a)
             | Expr::Sin(a)
             | Expr::Cos(a)
             | Expr::Tan(a)
@@ -430,6 +442,7 @@ impl Expr {
             Expr::Neg(a)
             | Expr::Pow(a, _)
             | Expr::Sqrt(a)
+            | Expr::Abs(a)
             | Expr::Sin(a)
             | Expr::Cos(a)
             | Expr::Tan(a)
@@ -453,8 +466,35 @@ impl Expr {
         self.contains_log() || self.contains_written_exponent() || self.contains_e()
     }
 
+    /// Whether an absolute value bar appears anywhere in the expression.
+    pub(super) fn contains_abs(&self) -> bool {
+        match self {
+            Expr::Abs(_) => true,
+            Expr::Number(_) | Expr::X | Expr::Sqrt(_) | Expr::Pi | Expr::E => false,
+            Expr::Neg(a)
+            | Expr::Pow(a, _)
+            | Expr::Sin(a)
+            | Expr::Cos(a)
+            | Expr::Tan(a)
+            | Expr::Sec(a)
+            | Expr::Csc(a)
+            | Expr::Cot(a)
+            | Expr::Asin(a)
+            | Expr::Acos(a)
+            | Expr::Atan(a)
+            | Expr::Angle(a, _) => a.contains_abs(),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Exp(a, b) => a.contains_abs() || b.contains_abs(),
+            Expr::Log { base, arg } => base.contains_abs() || arg.contains_abs(),
+        }
+    }
+
     pub(crate) fn has_special(&self) -> bool {
-        self.contains_sqrt()
+        self.contains_abs()
+            || self.contains_sqrt()
             || self.contains_log()
             || self.contains_written_exponent()
             || self.contains_trig()
@@ -463,13 +503,14 @@ impl Expr {
     }
 
     /// Whether the expression names the variable `x` at all.
-    pub(super) fn names_x(&self) -> bool {
+    pub(crate) fn names_x(&self) -> bool {
         match self {
             Expr::X => true,
             Expr::Number(_) | Expr::Pi | Expr::E => false,
             Expr::Neg(a)
             | Expr::Sqrt(a)
             | Expr::Pow(a, _)
+            | Expr::Abs(a)
             | Expr::Sin(a)
             | Expr::Cos(a)
             | Expr::Tan(a)
@@ -495,7 +536,7 @@ impl Expr {
     pub(crate) fn has_hidden_domain(&self) -> bool {
         match self {
             Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
-            Expr::Neg(a) | Expr::Sqrt(a) | Expr::Sin(a) | Expr::Cos(a) | Expr::Angle(a, _) => {
+            Expr::Neg(a) | Expr::Sqrt(a) | Expr::Abs(a) | Expr::Sin(a) | Expr::Cos(a) | Expr::Angle(a, _) => {
                 a.has_hidden_domain()
             }
             Expr::Tan(_) | Expr::Sec(_) | Expr::Csc(_) | Expr::Cot(_) => true,
@@ -545,6 +586,12 @@ impl Algebraic {
         Self {
             c: [value, Rational::ZERO, Rational::ZERO, Rational::ZERO],
         }
+    }
+
+    /// The nearest float, for guesses only. No verdict rests on it.
+    pub(super) fn roughly(self) -> f64 {
+        let part = |at: usize| self.c[at].n as f64 / self.c[at].d as f64;
+        part(0) + part(1) * 2f64.sqrt() + part(2) * 3f64.sqrt() + part(3) * 6f64.sqrt()
     }
 
     pub(super) fn rational(self) -> Option<Rational> {
@@ -788,7 +835,9 @@ impl TrigAngle {
                 };
                 let (n, d) = (value.numer(), value.denom());
                 let body = if d == 1 {
-                    if n == 1 {
+                    if n == 0 {
+                        "0".to_string()
+                    } else if n == 1 {
                         "π".to_string()
                     } else {
                         format!("{n}π")
@@ -1106,6 +1155,7 @@ pub(super) fn needs_mixed_calculus(expr: &Expr) -> bool {
             Expr::X | Expr::Asin(_) | Expr::Acos(_) | Expr::Atan(_) => true,
             Expr::Number(_) | Expr::Pi | Expr::E => false,
             Expr::Sqrt(arg) => arg.names_x() || outside(arg),
+            Expr::Abs(arg) => outside(arg),
             Expr::Sin(arg)
             | Expr::Cos(arg)
             | Expr::Tan(arg)
@@ -1125,6 +1175,7 @@ pub(super) fn needs_mixed_calculus(expr: &Expr) -> bool {
             Expr::Asin(_) | Expr::Acos(_) | Expr::Atan(_) => true,
             Expr::Number(_) | Expr::Pi | Expr::E | Expr::X => false,
             Expr::Sqrt(arg) => arg.names_x() || inside(arg),
+            Expr::Abs(arg) => inside(arg),
             Expr::Sin(arg)
             | Expr::Cos(arg)
             | Expr::Tan(arg)
@@ -1151,6 +1202,7 @@ pub(super) fn needs_mixed_calculus(expr: &Expr) -> bool {
             | Expr::Acos(_)
             | Expr::Atan(_) => true,
             Expr::Sqrt(arg) => arg.names_x() || has_mixed_atom(arg),
+            Expr::Abs(arg) => has_mixed_atom(arg),
             Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
             Expr::Neg(arg) | Expr::Pow(arg, _) | Expr::Angle(arg, _) => has_mixed_atom(arg),
             Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b)
@@ -1160,6 +1212,910 @@ pub(super) fn needs_mixed_calculus(expr: &Expr) -> bool {
     }
 
     outside(expr) && has_mixed_atom(expr)
+}
+
+/// One irrational atom of an `ExactConst`: a power of `pi`, of `e`, or of a
+/// rational base, a logarithm of an integer, or a square root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExactAtom {
+    Pi(i32),
+    Euler(Rational),
+    PowOf(Rational, Rational),
+    Ln(i128),
+    Root(i128),
+}
+
+impl ExactAtom {
+    fn sort_key(&self) -> String {
+        match self {
+            ExactAtom::Pi(k) => format!("pi^{k}"),
+            ExactAtom::Euler(r) => format!("e^{}/{}", r.numer(), r.denom()),
+            ExactAtom::PowOf(b, r) => format!("pow^{}/{}:{}/{}", b.numer(), b.denom(), r.numer(), r.denom()),
+            ExactAtom::Ln(n) => format!("ln^{n}"),
+            ExactAtom::Root(d) => format!("root^{d}"),
+        }
+    }
+
+    /// The base and exponent of a root of either kind.
+    fn as_root(&self) -> Option<(Rational, Rational)> {
+        match *self {
+            ExactAtom::PowOf(base, exp) => Some((base, exp)),
+            ExactAtom::Root(d) => Some((Rational::from_int(d), Rational::new(1, 2)?)),
+            _ => None,
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            ExactAtom::Pi(_) => 0,
+            ExactAtom::Euler(_) => 1,
+            ExactAtom::PowOf(..) => 2,
+            ExactAtom::Root(_) => 3,
+            ExactAtom::Ln(_) => 4,
+        }
+    }
+}
+
+/// An exact constant built from a rational part and up to six irrational
+/// atoms (`pi` powers, `e` powers, rational powers, integer logarithms,
+/// square roots) with rational coefficients. Two such constants are equal
+/// only when their canonical forms agree; they are provably unequal when
+/// rigorous rational interval bounds for every atom separate their
+/// difference from zero. No float ever decides either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExactConst {
+    rat: Rational,
+    terms: [(ExactAtom, Rational); 6],
+    len: u8,
+}
+
+const EXACT_EMPTY: [(ExactAtom, Rational); 6] = [(ExactAtom::Pi(0), Rational::ZERO); 6];
+
+impl ExactConst {
+    pub(super) fn zero() -> Self {
+        Self {
+            rat: Rational::ZERO,
+            terms: EXACT_EMPTY,
+            len: 0,
+        }
+    }
+
+    pub(super) fn rational(value: Rational) -> Self {
+        Self {
+            rat: value,
+            terms: EXACT_EMPTY,
+            len: 0,
+        }
+    }
+
+    pub(super) fn is_zero(&self) -> bool {
+        self.len == 0 && self.rat.is_zero()
+    }
+
+    /// The rational value, when there are no irrational terms.
+    pub(super) fn as_rational(&self) -> Option<Rational> {
+        if self.len == 0 {
+            Some(self.rat)
+        } else {
+            None
+        }
+    }
+
+    fn add_term(&mut self, atom: ExactAtom, coeff: Rational) -> Option<()> {
+        if coeff.is_zero() {
+            return Some(());
+        }
+        // Every root has one form, so `16^(1/3)` and `2*2^(1/3)` are the
+        // same atom with the same coefficient.
+        let (atom, coeff) = match atom {
+            ExactAtom::PowOf(base, exp) => {
+                let (atom, outside) = canonical_root(base, exp)?;
+                (atom, coeff.times(outside)?)
+            }
+            _ => (atom, coeff),
+        };
+        // Atoms that collapse to a rational fold into the rational part.
+        let folded = match atom {
+            ExactAtom::Pi(0) => Some(coeff),
+            ExactAtom::Euler(r) if r.is_zero() => Some(coeff),
+            _ => None,
+        };
+        if let Some(value) = folded {
+            self.rat = self.rat.plus(value)?;
+            return Some(());
+        }
+        let key = atom.sort_key();
+        let mut at = 0usize;
+        while at < usize::from(self.len) {
+            let (existing, old) = self.terms[at];
+            if existing == atom {
+                let merged = old.plus(coeff)?;
+                if merged.is_zero() {
+                    let count = usize::from(self.len);
+                    for slot in at + 1..count {
+                        self.terms[slot - 1] = self.terms[slot];
+                    }
+                    self.len -= 1;
+                    self.terms[usize::from(self.len)] =
+                        (ExactAtom::Pi(0), Rational::ZERO);
+                } else {
+                    self.terms[at] = (atom, merged);
+                }
+                return Some(());
+            }
+            if existing.sort_key() > key {
+                break;
+            }
+            at += 1;
+        }
+        let count = usize::from(self.len);
+        if count >= 6 {
+            return None;
+        }
+        for slot in (at..count).rev() {
+            self.terms[slot + 1] = self.terms[slot];
+        }
+        self.terms[at] = (atom, coeff);
+        self.len += 1;
+        Some(())
+    }
+
+    pub(super) fn add(&self, other: &Self) -> Option<Self> {
+        let mut out = Self::rational(self.rat.plus(other.rat)?);
+        for (atom, coeff) in self.terms[..usize::from(self.len)].iter().copied() {
+            out.add_term(atom, coeff)?;
+        }
+        for (atom, coeff) in other.terms[..usize::from(other.len)].iter().copied() {
+            out.add_term(atom, coeff)?;
+        }
+        Some(out)
+    }
+
+    pub(super) fn neg(&self) -> Option<Self> {
+        self.scale(Rational::new(-1, 1)?)
+    }
+
+    pub(super) fn sub(&self, other: &Self) -> Option<Self> {
+        self.add(&other.neg()?)
+    }
+
+    pub(super) fn scale(&self, factor: Rational) -> Option<Self> {
+        if factor.is_zero() {
+            return Some(Self::zero());
+        }
+        let mut out = Self::rational(self.rat.times(factor)?);
+        for (atom, coeff) in self.terms[..usize::from(self.len)].iter().copied() {
+            out.add_term(atom, coeff.times(factor)?)?;
+        }
+        Some(out)
+    }
+
+    fn one_term(atom: ExactAtom, coeff: Rational) -> Option<Self> {
+        let mut out = Self::zero();
+        out.add_term(atom, coeff)?;
+        Some(out)
+    }
+
+    pub(super) fn pi() -> Self {
+        Self::one_term(ExactAtom::Pi(1), Rational::ONE).unwrap_or_else(Self::zero)
+    }
+
+    pub(super) fn euler() -> Self {
+        Self::one_term(ExactAtom::Euler(Rational::ONE), Rational::ONE)
+            .unwrap_or_else(Self::zero)
+    }
+
+    /// `ln n` for a positive integer `n`, as one logarithm atom.
+    pub(super) fn ln_of_int(n: i128) -> Option<Self> {
+        if n <= 0 {
+            return None;
+        }
+        if n == 1 {
+            return Some(Self::zero());
+        }
+        Self::one_term(ExactAtom::Ln(n), Rational::ONE)
+    }
+
+    /// `e^r` for a rational exponent `r`.
+    pub(super) fn euler_pow(r: Rational) -> Option<Self> {
+        Self::one_term(ExactAtom::Euler(r), Rational::ONE)
+    }
+
+    /// `base^exp` for positive rational `base` and rational `exp`, folded
+    /// to a rational when the exact value is rational.
+    pub(super) fn pow_of(base: Rational, exp: Rational) -> Option<Self> {
+        if base.numer() <= 0 {
+            return None;
+        }
+        if let Some(value) = rational_power(base, exp) {
+            return Some(Self::rational(value));
+        }
+        Self::one_term(ExactAtom::PowOf(base, exp), Rational::ONE)
+    }
+
+    pub(super) fn mul(&self, other: &Self) -> Option<Self> {
+        let mut out = Self::rational(self.rat.times(other.rat)?);
+        if !self.rat.is_zero() {
+            for (atom, coeff) in other.terms[..usize::from(other.len)].iter().copied() {
+                out.add_term(atom, coeff.times(self.rat)?)?;
+            }
+        }
+        if !other.rat.is_zero() {
+            for (atom, coeff) in self.terms[..usize::from(self.len)].iter().copied() {
+                out.add_term(atom, coeff.times(other.rat)?)?;
+            }
+        }
+        for (a1, c1) in self.terms[..usize::from(self.len)].iter().copied() {
+            for (a2, c2) in other.terms[..usize::from(other.len)].iter().copied() {
+                let coeff = c1.times(c2)?;
+                match (a1, a2) {
+                    (ExactAtom::Pi(k1), ExactAtom::Pi(k2)) => {
+                        out.add_term(ExactAtom::Pi(k1.checked_add(k2)?), coeff)?;
+                    }
+                    (ExactAtom::Euler(r1), ExactAtom::Euler(r2)) => {
+                        out.add_term(ExactAtom::Euler(r1.plus(r2)?), coeff)?;
+                    }
+                    (ExactAtom::Root(d1), ExactAtom::Root(d2)) => {
+                        let product = d1.checked_mul(d2)?;
+                        if product > 1_000_000_000_000 {
+                            return None;
+                        }
+                        let (sq, rest) = squarefree_reduce(product)?;
+                        let scaled = coeff.times(Rational::from_int(sq))?;
+                        if rest == 1 {
+                            out.add_term(ExactAtom::Pi(0), scaled)?;
+                        } else {
+                            out.add_term(ExactAtom::Root(rest), scaled)?;
+                        }
+                    }
+                    _ => {
+                        let (b1, r1) = a1.as_root()?;
+                        let (b2, r2) = a2.as_root()?;
+                        out.add_term(root_product((b1, r1), (b2, r2))?, coeff)?;
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    pub(super) fn div(&self, other: &Self) -> Option<Self> {
+        if let Some(value) = other.as_rational() {
+            if value.is_zero() {
+                return None;
+            }
+            return self.scale(Rational::ONE.over(value)?);
+        }
+        if other.rat.is_zero() && other.len == 1 {
+            let (atom, coeff) = other.terms[0];
+            let inverse = match atom {
+                ExactAtom::Euler(r) => Self::one_term(ExactAtom::Euler(r.negated()?), Rational::ONE.over(coeff)?)?,
+                ExactAtom::PowOf(b, r) => Self::one_term(ExactAtom::PowOf(b, r.negated()?), Rational::ONE.over(coeff)?)?,
+                ExactAtom::Pi(k) => Self::one_term(ExactAtom::Pi(k.checked_neg()?), Rational::ONE.over(coeff)?)?,
+                ExactAtom::Root(d) => Self::one_term(
+                    ExactAtom::Root(d),
+                    Rational::ONE.over(coeff.times(Rational::from_int(d))?)?,
+                )?,
+                ExactAtom::Ln(p) => {
+                    // A quotient of two multiples of the same logarithm
+                    // atom is the ratio of their coefficients:
+                    // `ln(8)/ln(2) = 3`, since `ln(8) = 3 ln(2)` here.
+                    if self.rat.is_zero() && self.len == 1 && self.terms[0].0 == ExactAtom::Ln(p) {
+                        return Some(Self::rational(self.terms[0].1.over(coeff)?));
+                    }
+                    return None;
+                }
+            };
+            return self.mul(&inverse);
+        }
+        None
+    }
+
+    pub(super) fn pow_int(&self, by: i32) -> Option<Self> {
+        if by == 0 {
+            return if self.is_zero() { None } else { Some(Self::rational(Rational::ONE)) };
+        }
+        if by < 0 {
+            return Self::rational(Rational::ONE).div(self)?.pow_int(by.checked_neg()?);
+        }
+        let mut out = Self::rational(Rational::ONE);
+        let mut base = *self;
+        let mut e = by;
+        while e > 0 {
+            if e & 1 == 1 {
+                out = out.mul(&base)?;
+            }
+            e >>= 1;
+            if e > 0 {
+                base = base.mul(&base)?;
+            }
+        }
+        Some(out)
+    }
+}
+
+impl ExactConst {
+    /// Rigorous rational bounds for the whole constant, when every atom
+    /// has them. The interval is sound: the true value lies inside.
+    pub(super) fn bounds(&self) -> Option<(Rational, Rational)> {
+        let mut lo = self.rat;
+        let mut hi = self.rat;
+        for (atom, coeff) in self.terms[..usize::from(self.len)].iter().copied() {
+            let (alo, ahi) = exact_atom_bounds(atom)?;
+            if coeff.numer() < 0 {
+                let flipped = coeff.abs_value()?;
+                lo = lo.minus(ahi.times(flipped)?)?;
+                hi = hi.minus(alo.times(flipped)?)?;
+            } else {
+                lo = lo.plus(alo.times(coeff)?)?;
+                hi = hi.plus(ahi.times(coeff)?)?;
+            }
+        }
+        Some((lo, hi))
+    }
+
+    /// The sign, when the bounds (or an exact zero) prove it.
+    pub(super) fn sign(&self) -> Option<i32> {
+        if self.is_zero() {
+            return Some(0);
+        }
+        let (lo, hi) = self.bounds()?;
+        if lo.numer() > 0 {
+            Some(1)
+        } else if hi.numer() < 0 {
+            Some(-1)
+        } else if lo.is_zero() && hi.is_zero() {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Whether this constant is proved different from `other`: their
+    /// difference is nonzero and either its interval excludes zero or its
+    /// atoms cannot cancel.
+    pub(super) fn proved_ne(&self, other: &Self) -> bool {
+        match self.sub(other) {
+            Some(diff) => {
+                !diff.is_zero() && (diff.atoms_cannot_cancel() || matches!(diff.sign(), Some(1 | -1)))
+            }
+            None => false,
+        }
+    }
+
+    /// Whether a nonzero canonical form is certainly a nonzero number.
+    /// Distinct canonical roots are independent over the rationals, and so
+    /// are powers of `e` over the roots (Lindemann), logarithms of distinct
+    /// primes beside a rational, and powers of `pi`. How `pi`, `e` and `ln`
+    /// relate to each other is not known, so a mixture is not claimed.
+    fn atoms_cannot_cancel(&self) -> bool {
+        let atoms = || self.terms[..usize::from(self.len)].iter().map(|(atom, _)| atom);
+        atoms().all(|a| matches!(a, ExactAtom::Euler(_) | ExactAtom::PowOf(..) | ExactAtom::Root(_)))
+            || atoms().all(|a| matches!(a, ExactAtom::Pi(_)))
+    }
+
+    pub fn text(&self) -> String {
+        if self.is_zero() {
+            return "0".to_string();
+        }
+        let mut pieces: Vec<(u8, bool, String)> = Vec::new();
+        for (atom, coeff) in self.terms[..usize::from(self.len)].iter().copied() {
+            let negative = coeff.numer() < 0;
+            let magnitude = coeff.abs_value().unwrap_or(coeff);
+            pieces.push((atom.rank(), negative, exact_piece_text(atom, magnitude)));
+        }
+        pieces.sort_by_key(|a| a.0);
+        if !self.rat.is_zero() {
+            let negative = self.rat.numer() < 0;
+            let magnitude = self.rat.abs_value().unwrap_or(self.rat);
+            pieces.push((5, negative, exact_rat_text(magnitude)));
+        }
+        let mut out = String::new();
+        for (index, (_, negative, body)) in pieces.iter().enumerate() {
+            if index == 0 {
+                if *negative {
+                    out.push('-');
+                }
+            } else if *negative {
+                out.push_str(" - ");
+            } else {
+                out.push_str(" + ");
+            }
+            out.push_str(body);
+        }
+        out
+    }
+
+    /// The single term, when the constant is one monomial `coeff * atom`
+    /// with no rational part.
+    pub(super) fn as_monomial(&self) -> Option<(ExactAtom, Rational)> {
+        if self.rat.is_zero() && self.len == 1 {
+            Some(self.terms[0])
+        } else {
+            None
+        }
+    }
+
+    /// Builds from a parsed expression. `None` whenever the shape is not
+    /// one of the exact atoms above; never an approximation.
+    pub(super) fn from_expr(expr: &Expr) -> Option<Self> {
+        if let Some(value) = expr.constant() {
+            return Some(Self::rational(value));
+        }
+        match expr {
+            Expr::Number(value) => Some(Self::rational(*value)),
+            Expr::Pi => Some(Self::pi()),
+            Expr::E => Some(Self::euler()),
+            Expr::Neg(inner) => Self::from_expr(inner)?.neg(),
+            Expr::Add(a, b) => Self::from_expr(a)?.add(&Self::from_expr(b)?),
+            Expr::Sub(a, b) => Self::from_expr(a)?.sub(&Self::from_expr(b)?),
+            Expr::Mul(a, b) => Self::from_expr(a)?.mul(&Self::from_expr(b)?),
+            Expr::Div(a, b) => Self::from_expr(a)?.div(&Self::from_expr(b)?),
+            Expr::Pow(base, by) => Self::from_expr(base)?.pow_int(*by),
+            Expr::Abs(inner) => {
+                let inner = Self::from_expr(inner)?;
+                match inner.sign() {
+                    Some(1) | Some(0) => Some(inner),
+                    Some(-1) => inner.neg(),
+                    _ => None,
+                }
+            }
+            Expr::Sqrt(arg) => {
+                let value = arg.constant()?;
+                exact_sqrt_rational(value)
+            }
+            Expr::Exp(base, exponent) => {
+                let power = exponent.constant()?;
+                match base.as_ref() {
+                    Expr::E => Self::one_term(ExactAtom::Euler(power), Rational::ONE),
+                    _ => match base.constant() {
+                        Some(value) if value.numer() > 0 => {
+                            Self::one_term(ExactAtom::PowOf(value, power), Rational::ONE)
+                        }
+                        _ => {
+                            let base_const = Self::from_expr(base)?;
+                            let (atom, coeff) = base_const.as_monomial()?;
+                            if coeff != Rational::ONE {
+                                return None;
+                            }
+                            match atom {
+                                ExactAtom::Euler(r) => {
+                                    Self::one_term(ExactAtom::Euler(r.times(power)?), Rational::ONE)
+                                }
+                                ExactAtom::PowOf(b, r) => {
+                                    Self::one_term(ExactAtom::PowOf(b, r.times(power)?), Rational::ONE)
+                                }
+                                _ => None,
+                            }
+                        }
+                    },
+                }
+            }
+            Expr::Log { base, arg } => {
+                if !matches!(base.as_ref(), Expr::E) {
+                    return None;
+                }
+                let arg_const = Self::from_expr(arg)?;
+                exact_ln_of(arg_const)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `base^exp` as a whole root with the rational part outside: every prime is
+/// left inside to a power below the index, the index is the smallest that
+/// works, and what is inside is not itself a power. Two equal numbers come
+/// out the same, so different forms are different numbers. `None` when the
+/// base does not factor within reach.
+fn canonical_root(base: Rational, exp: Rational) -> Option<(ExactAtom, Rational)> {
+    if base.numer() <= 0 {
+        return None;
+    }
+    if let Some(value) = rational_power(base, exp) {
+        return Some((ExactAtom::Pi(0), value));
+    }
+    let mut outside = Rational::ONE;
+    let mut inside: Vec<(i128, Rational)> = Vec::new();
+    let above = factor_int(base.numer().try_into().ok()?)?.into_iter().map(|(p, k)| (p, i128::from(k)));
+    let below = factor_int(base.denom().try_into().ok()?)?.into_iter().map(|(p, k)| (p, -i128::from(k)));
+    for (prime, times) in above.chain(below) {
+        let prime = i128::try_from(prime).ok()?;
+        let power = exp.times(Rational::from_int(times))?;
+        let whole = power.numer().div_euclid(power.denom());
+        outside = outside.times(Rational::from_int(prime).pow(whole.try_into().ok()?)?)?;
+        let left = power.minus(Rational::from_int(whole))?;
+        if !left.is_zero() {
+            inside.push((prime, left));
+        }
+    }
+    let mut index = 1i128;
+    for (_, left) in &inside {
+        index = lcm(index, left.denom())?;
+    }
+    let mut common = 0i128;
+    for (_, left) in &inside {
+        common = gcd(common, left.times(Rational::from_int(index))?.numer())?;
+    }
+    if index == 1 || common == 0 {
+        return Some((ExactAtom::Pi(0), outside));
+    }
+    let mut body = 1i128;
+    for (prime, left) in &inside {
+        let power = left.times(Rational::new(index, common)?)?;
+        body = body.checked_mul(prime.checked_pow(power.numer().try_into().ok()?)?)?;
+    }
+    if index == 2 {
+        return Some((ExactAtom::Root(body), outside));
+    }
+    Some((ExactAtom::PowOf(Rational::from_int(body), Rational::new(common, index)?), outside))
+}
+
+/// The product of two roots as one power, ready for `canonical_root`.
+fn root_product(a: (Rational, Rational), b: (Rational, Rational)) -> Option<ExactAtom> {
+    let index = lcm(a.1.denom(), b.1.denom())?;
+    let lift = |(base, exp): (Rational, Rational)| {
+        base.pow(exp.times(Rational::from_int(index))?.numer().try_into().ok()?)
+    };
+    Some(ExactAtom::PowOf(lift(a)?.times(lift(b)?)?, Rational::new(1, index)?))
+}
+
+fn exact_rat_text(value: Rational) -> String {
+    if value.denom() == 1 {
+        format!("{}", value.numer())
+    } else {
+        format!("{}/{}", value.numer(), value.denom())
+    }
+}
+
+/// One term as it would be written by hand: `pi/4`, `3√2/2`, `2*2^(1/3)`.
+fn exact_piece_text(atom: ExactAtom, coeff: Rational) -> String {
+    let body = match atom {
+        ExactAtom::Pi(1) => "pi".to_string(),
+        ExactAtom::Pi(k) if k > 1 => format!("pi^{k}"),
+        ExactAtom::Pi(k) => {
+            let below = if k == -1 { "pi".to_string() } else { format!("pi^{}", -k) };
+            return match coeff.denom() {
+                1 => format!("{}/{below}", coeff.numer()),
+                d => format!("{}/({d}{below})", coeff.numer()),
+            };
+        }
+        ExactAtom::Euler(r) if r == Rational::ONE => "e".to_string(),
+        ExactAtom::Euler(r) if r.denom() == 1 => format!("e^{}", r.numer()),
+        ExactAtom::Euler(r) => format!("e^({})", exact_rat_text(r)),
+        ExactAtom::PowOf(base, exp) => format!("{}^({})", exact_rat_text(base), exact_rat_text(exp)),
+        ExactAtom::Root(d) => format!("√{d}"),
+        ExactAtom::Ln(n) => format!("ln({n})"),
+    };
+    // `22^(1/3)` would be read as one number.
+    let times = if matches!(atom, ExactAtom::PowOf(..)) { "*" } else { "" };
+    let above = match coeff.numer() {
+        1 => body,
+        n => format!("{n}{times}{body}"),
+    };
+    match coeff.denom() {
+        1 => above,
+        d => format!("{above}/{d}"),
+    }
+}
+
+/// `n = sq^2 * rest` with `rest` squarefree, for `0 <= n <= 10^12`. Trial
+/// division to 1000 plus an exact square check on the residue decides
+/// every square factor in that range; a residue that is a product of two
+/// large distinct primes is squarefree and stays whole.
+pub(super) fn squarefree_reduce(n: i128) -> Option<(i128, i128)> {
+    if !(0..=1_000_000_000_000).contains(&n) {
+        return None;
+    }
+    if n == 0 {
+        return Some((0, 1));
+    }
+    let mut m = n;
+    let mut sq: i128 = 1;
+    let mut rest: i128 = 1;
+    let mut p: i128 = 2;
+    while p <= 1000 && p.checked_mul(p)? <= m {
+        let mut exp: u32 = 0;
+        while m % p == 0 {
+            m /= p;
+            exp += 1;
+        }
+        if exp > 0 {
+            for _ in 0..exp / 2 {
+                sq = sq.checked_mul(p)?;
+            }
+            if exp % 2 == 1 {
+                rest = rest.checked_mul(p)?;
+            }
+        }
+        p = if p == 2 { 3 } else { p + 2 };
+    }
+    if m > 1 {
+        if let Some(root) = integer_root(m.try_into().ok()?, 2) {
+            let root = i128::try_from(root).ok()?;
+            sq = sq.checked_mul(root)?;
+        } else if m > 1_000_000_000 {
+            // It could still hide the square of a prime past the search.
+            return None;
+        } else {
+            rest = rest.checked_mul(m)?;
+        }
+    }
+    Some((sq, rest))
+}
+
+/// The exact square root of a nonnegative rational as an `ExactConst`.
+pub(super) fn exact_sqrt_rational(value: Rational) -> Option<ExactConst> {
+    if value.numer() < 0 {
+        return None;
+    }
+    if let Some(root) = value.exact_sqrt() {
+        return Some(ExactConst::rational(root));
+    }
+    let product = value.numer().checked_mul(value.denom())?;
+    let (sq, rest) = squarefree_reduce(product)?;
+    let coeff = Rational::new(sq, value.denom())?;
+    if rest == 1 {
+        return Some(ExactConst::rational(coeff));
+    }
+    ExactConst::one_term(ExactAtom::Root(rest), coeff)
+}
+
+/// `ln v` for a positive rational `v`, as a sum of integer-log atoms.
+/// Deterministic factorization (trial division, then the residue as one
+/// atom) keeps the form canonical for a given value.
+pub(super) fn exact_ln_rational(value: Rational) -> Option<ExactConst> {
+    if value.numer() <= 0 {
+        return None;
+    }
+    if value == Rational::ONE {
+        return Some(ExactConst::zero());
+    }
+    let mut out = ExactConst::zero();
+    for (prime, exp) in factor_int(value.numer().try_into().ok()?)? {
+        let atom = ExactAtom::Ln(i128::try_from(prime).ok()?);
+        out.add_term(atom, Rational::from_int(i128::from(exp)))?;
+    }
+    for (prime, exp) in factor_int(value.denom().try_into().ok()?)? {
+        let atom = ExactAtom::Ln(i128::try_from(prime).ok()?);
+        out.add_term(atom, Rational::from_int(-i128::from(exp)))?;
+    }
+    Some(out)
+}
+
+/// The prime factors of `n`, or `None` when what is left after the small ones
+/// is too large to be sure it is prime.
+fn factor_int(mut n: u128) -> Option<Vec<(u128, u32)>> {
+    let mut out = Vec::new();
+    let mut p: u128 = 2;
+    while p <= 1000 && p.saturating_mul(p) <= n {
+        if n.is_multiple_of(p) {
+            let mut exp = 0u32;
+            while n.is_multiple_of(p) {
+                n /= p;
+                exp += 1;
+            }
+            out.push((p, exp));
+        }
+        p = if p == 2 { 3 } else { p + 2 };
+    }
+    if n >= 1_002_001 {
+        return None;
+    }
+    if n > 1 {
+        out.push((n, 1));
+    }
+    Some(out)
+}
+
+/// `ln` of a monomial exact constant, when it stays inside the atom set:
+/// the log of a rational coefficient, plus the exponent times the log of
+/// the base atom. `ln(pi)` and `ln` of a sum stay grey.
+pub(super) fn exact_ln_of(arg: ExactConst) -> Option<ExactConst> {
+    if let Some(value) = arg.as_rational() {
+        return exact_ln_rational(value);
+    }
+    let (atom, coeff) = arg.as_monomial()?;
+    let head = exact_ln_rational(coeff)?;
+    match atom {
+        ExactAtom::Euler(r) => head.add(&ExactConst::rational(r)),
+        ExactAtom::PowOf(base, r) => {
+            let logs = exact_ln_rational(base)?.scale(r)?;
+            head.add(&logs)
+        }
+        ExactAtom::Root(d) => {
+            let logs = exact_ln_rational(Rational::from_int(d))?
+                .scale(Rational::new(1, 2)?)?;
+            head.add(&logs)
+        }
+        _ => None,
+    }
+}
+
+/// Rigorous bounds for `pi` (Archimedes) and for `e` (the `1/k!` series
+/// with its tail bound), as exact rationals.
+pub(super) fn pi_bounds() -> (Rational, Rational) {
+    (Rational::new(223, 71).unwrap_or(Rational::ZERO), Rational::new(22, 7).unwrap_or(Rational::ZERO))
+}
+
+pub(super) fn euler_bounds() -> Option<(Rational, Rational)> {
+    let mut term = Rational::ONE;
+    let mut sum = Rational::ONE;
+    for k in 1..=12i128 {
+        term = term.over(Rational::from_int(k))?;
+        sum = sum.plus(term)?;
+    }
+    let factorial_12 = Rational::from_int(479_001_600);
+    let tail = Rational::new(14, 169)?.over(factorial_12)?;
+    Some((sum, sum.plus(tail)?))
+}
+
+fn floor_kth_root(n: u128, k: u32) -> u128 {
+    if k <= 1 || n <= 1 {
+        return n.min(1).max(if n == 0 { 0 } else { 1 });
+    }
+    let mut lo: u128 = 0;
+    let mut hi: u128 = 1;
+    while matches!(pow_u128(hi, k), Some(p) if p <= n) {
+        hi = hi.saturating_mul(2);
+        if hi == u128::MAX {
+            break;
+        }
+    }
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        match pow_u128(mid, k) {
+            Some(p) if p <= n => lo = mid,
+            _ => hi = mid,
+        }
+    }
+    lo
+}
+
+/// Bounds for the real `k`-th root of a nonnegative rational: the scaled
+/// floor root and the next scaled step above it.
+pub(super) fn kth_root_bounds(value: Rational, k: u32) -> Option<(Rational, Rational)> {
+    if value.numer() < 0 || k == 0 || k > 64 {
+        return None;
+    }
+    let mut scale: u32 = 10;
+    while scale > 1 && k * scale > 110 {
+        scale -= 1;
+    }
+    let bits = k.checked_mul(scale)?;
+    let pow2 = Rational::from_int(2).pow(i32::try_from(bits).ok()?)?;
+    let scaled = value.times(pow2)?;
+    let floored = scaled.numer() / scaled.denom();
+    let floored_u = u128::try_from(floored).ok()?;
+    let root = floor_kth_root(floored_u, k);
+    let step_denom: i128 = 1i128.checked_shl(scale)?;
+    let lo = Rational::new(i128::try_from(root).ok()?, step_denom)?;
+    let hi = Rational::new(i128::try_from(root).ok()?.checked_add(1)?, step_denom)?;
+    Some((lo, hi))
+}
+
+fn pow_interval(
+    iv: (Rational, Rational),
+    by: i32,
+) -> Option<(Rational, Rational)> {
+    if by >= 0 {
+        Some((iv.0.pow(by)?, iv.1.pow(by)?))
+    } else {
+        let mag = by.checked_neg()?;
+        let hi_pow = iv.1.pow(mag)?;
+        let lo_pow = iv.0.pow(mag)?;
+        if lo_pow.is_zero() || hi_pow.is_zero() {
+            return None;
+        }
+        Some((Rational::ONE.over(hi_pow)?, Rational::ONE.over(lo_pow)?))
+    }
+}
+
+/// Bounds for `iv^exp` with a rational exponent and a positive interval.
+pub(super) fn interval_pow_bounds(
+    iv: (Rational, Rational),
+    exp: Rational,
+) -> Option<(Rational, Rational)> {
+    let p = i32::try_from(exp.numer()).ok()?;
+    let q = exp.denom();
+    if q == 1 {
+        return pow_interval(iv, p);
+    }
+    let roots = u32::try_from(q).ok()?;
+    if roots > 64 {
+        return None;
+    }
+    let powered = pow_interval(iv, p)?;
+    Some((kth_root_bounds(powered.0, roots)?.0, kth_root_bounds(powered.1, roots)?.1))
+}
+
+/// Bounds for `ln v`, `v > 0`: the atanh series with its tail bound,
+/// widened never beyond the elementary `(v-1)/v <= ln v <= v-1`.
+pub(super) fn ln_bounds(value: Rational) -> Option<(Rational, Rational)> {
+    if value.numer() <= 0 {
+        return None;
+    }
+    if value == Rational::ONE {
+        return Some((Rational::ZERO, Rational::ZERO));
+    }
+    if compare(value, Rational::ONE).ok()? == Ordering::Less {
+        let (lo, hi) = ln_bounds(Rational::ONE.over(value)?)?;
+        return Some((lo.negated()?, hi.negated()?));
+    }
+    let elementary_lo = value.minus(Rational::ONE)?.over(value)?;
+    let elementary_hi = value.minus(Rational::ONE)?;
+    if compare(value, Rational::from_int(1_000_000)).ok()? == Ordering::Greater {
+        return Some((elementary_lo, elementary_hi));
+    }
+    let y = value
+        .minus(Rational::ONE)?
+        .over(value.plus(Rational::ONE)?)?;
+    let y2 = y.times(y)?;
+    let tiny = Rational::new(1, 8192)?;
+    let mut sum = Rational::ZERO;
+    let mut ypow = y;
+    let mut k: i128 = 1;
+    let mut included: i128 = 0;
+    for _ in 0..40 {
+        let term = ypow.over(Rational::from_int(k))?;
+        sum = sum.plus(term)?;
+        included = k;
+        if compare(term, tiny).ok()? == Ordering::Less {
+            break;
+        }
+        ypow = ypow.times(y2)?;
+        k = k.checked_add(2)?;
+    }
+    let mut lo = sum.times(Rational::from_int(2))?;
+    if compare(lo, elementary_lo).ok()? == Ordering::Less {
+        lo = elementary_lo;
+    }
+    let mut hi = elementary_hi;
+    if let Some(next_k) = included.checked_add(2) {
+        let next_pow = ypow.times(y2)?;
+        let shrink = Rational::ONE.minus(y2)?;
+        if !shrink.is_zero() {
+            let tail = next_pow.over(Rational::from_int(next_k).times(shrink)?)?;
+            let series_hi = sum.plus(tail)?.times(Rational::from_int(2))?;
+            if compare(series_hi, hi).ok()? == Ordering::Less && compare(series_hi, lo).ok()? != Ordering::Less {
+                hi = series_hi;
+            }
+        }
+    }
+    if compare(lo, hi).ok()? == Ordering::Greater {
+        return Some((elementary_lo, elementary_hi));
+    }
+    Some((lo, hi))
+}
+
+pub(super) fn exact_atom_bounds(atom: ExactAtom) -> Option<(Rational, Rational)> {
+    match atom {
+        ExactAtom::Pi(k) => {
+            if k == 0 || k.unsigned_abs() > 16 {
+                return None;
+            }
+            pow_interval(pi_bounds(), k)
+        }
+        ExactAtom::Euler(r) => interval_pow_bounds(euler_bounds()?, r),
+        ExactAtom::PowOf(base, exp) => {
+            if base.numer() <= 0 {
+                return None;
+            }
+            interval_pow_bounds((base, base), exp)
+        }
+        ExactAtom::Ln(n) => {
+            if n < 2 {
+                return None;
+            }
+            ln_bounds(Rational::from_int(n))
+        }
+        ExactAtom::Root(d) => {
+            if d <= 0 {
+                return None;
+            }
+            kth_root_bounds(Rational::from_int(d), 2)
+        }
+    }
 }
 
 /// The exact value of a constant expression, including trig values at special
@@ -1186,6 +2142,13 @@ pub(super) fn eval_constant(expr: &Expr) -> Result<Algebraic, StepError> {
             eval_constant(a)?
                 .div(denominator)
                 .ok_or(StepError::Overflow)
+        }
+        Expr::Abs(inner) => {
+            let value = eval_constant(inner)?;
+            let rational = value.rational().ok_or(StepError::UnsupportedTrig)?;
+            Ok(Algebraic::from_rat(
+                rational.abs_value().ok_or(StepError::Overflow)?,
+            ))
         }
         Expr::Pow(base, by) => eval_constant(base)?.pow(*by).ok_or(StepError::Overflow),
         Expr::Sqrt(inner) => {

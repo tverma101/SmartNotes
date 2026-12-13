@@ -13,9 +13,9 @@ public in this repository.
 - There is no account and no sign-in. The developer runs no server that
   receives your notes.
 - The app has no ads, no analytics, no crash reporting and no tracking.
-- The app uses the internet only for two optional things, and only when you
-  ask: explaining a step with an AI provider you choose, and downloading
-  the handwriting reader.
+- The app uses the internet only when you ask: to download the handwriting
+  reader, and, if you set up an AI provider in an earlier version, to
+  explain a step.
 
 ## What stays on your tablet
 
@@ -40,11 +40,11 @@ SmartNotes, which processes it on the tablet. SmartNotes asks for no storage
 permission. Files come in and go out through Android's file picker, which
 you control.
 
-## Optional: explaining a step online
+## Explaining a step online, if you set it up before
 
-You can choose to set up an explanation provider. You enter the provider's
-address, the model and your own API key. The key is kept encrypted in
-Android's Keystore and is never included in backups.
+The app no longer offers to set up an explanation provider. If you entered a
+provider and your own API key in an earlier version, that still works. The key
+is kept encrypted in Android's Keystore and is never included in backups.
 
 When you ask for an explanation, SmartNotes first shows a consent card
 with the exact destination and the exact text it will send: the steps

@@ -6,6 +6,17 @@ license.workspace = true
 repository.workspace = true
 description = "ONNX Runtime step session for the v2.1 line reader bundle"
 
+[lib]
+doctest = false
+
+[[bin]]
+name = "calcqual"
+test = false
+
+[[bin]]
+name = "readerqual"
+test = false
+
 [dependencies]
 smartnotes = { path = "../core", features = ["onnx-reader"] }
 serde = { version = "1", features = ["derive"] }

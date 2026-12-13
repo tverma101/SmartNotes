@@ -60,9 +60,22 @@ impl Hint {
     }
 }
 
+/// Every proven small repair of a wrong line, the best of them, and
+/// whether exactly one repair proves: only then is its place certainly
+/// the slip. `None` when the line is not proved wrong against
+/// `previous`, as in `hint`.
+pub struct Repairs {
+    pub best: Option<Repair>,
+    pub unique: bool,
+}
+
 /// Returns a hint only when `previous -> current` is proven wrong. Every
 /// candidate is bounded and deterministic; a specific repair must be proven.
 pub fn hint(previous: &str, current: &str) -> Option<Hint> {
+    Some(repairs(previous, current)?.best.map_or(Hint::Generic, Hint::Repair))
+}
+
+pub fn repairs(previous: &str, current: &str) -> Option<Repairs> {
     // Discrete claims carry their own exact witness and take no repair
     // hint, exactly as the main card already suppresses them.
     if is_discrete_claim(previous) || is_discrete_claim(current) {
@@ -73,12 +86,22 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
     }
     let chars: Vec<char> = current.chars().collect();
     let previous_numbers = numbers(previous);
+    // A claim wrong with nothing before it states its own question, so only
+    // its answer may change. Changing the question would prove a line
+    // nobody was asked for.
+    let alone = matches!(check_step("", current), Step::Wrong { .. });
+    let open = if alone { answer_span(&chars) } else { 0..chars.len() };
     let mut best: Option<(u8, Repair)> = None;
+    let mut proven: std::collections::HashSet<(usize, usize, String)> = std::collections::HashSet::new();
     for edit in edits(&chars, &previous_numbers) {
-        let line = apply(&chars, &edit);
-        if line == current || check_step(previous, &line) != Step::Right {
+        if edit.start < open.start || edit.end > open.end {
             continue;
         }
+        let line = apply(&chars, &edit);
+        if line == current || clumsy(&line) > clumsy(current) || check_step(previous, &line) != Step::Right {
+            continue;
+        }
+        proven.insert((edit.start, edit.end, edit.replacement.clone()));
         let repair = Repair {
             kind: edit.kind,
             start: edit.start,
@@ -94,7 +117,41 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
             best = Some((edit.rank, repair));
         }
     }
-    Some(best.map_or(Hint::Generic, |(_, repair)| Hint::Repair(repair)))
+    Some(Repairs { best: best.map(|(_, repair)| repair), unique: proven.len() == 1 })
+}
+
+/// The characters of a claim that state its answer: after its last equals
+/// sign and before any condition. Empty when there is no telling, as with
+/// an answer written first.
+fn answer_span(chars: &[char]) -> std::ops::Range<usize> {
+    let none = chars.len()..chars.len();
+    let lone = |i: usize| {
+        chars[i] == '=' && !(i > 0 && matches!(chars[i - 1], '<' | '>' | '!')) && chars.get(i + 1) != Some(&'=')
+    };
+    let Some(at) = (0..chars.len()).rev().find(|&i| lone(i)) else { return none };
+    let tail: String = chars[at + 1..].iter().collect();
+    if ["int", "lim", "sum", "d/d", "∫", "∑"].iter().any(|word| tail.contains(word)) {
+        return none;
+    }
+    let end = [" for ", " where ", " when ", " if ", ","]
+        .iter()
+        .filter_map(|word| tail.find(word))
+        .min()
+        .map_or(chars.len(), |byte| at + 1 + tail[..byte].chars().count());
+    at + 1..end
+}
+
+/// How many roots and powers of nought or one a line holds. A repair that
+/// adds one may be true, but it is not how anybody writes the answer.
+fn clumsy(line: &str) -> usize {
+    ["sqrt(0)", "sqrt(1)", "^0", "^1", "^(0)", "^(1)"]
+        .iter()
+        .map(|form| {
+            line.match_indices(form)
+                .filter(|(at, _)| form.ends_with(')') || !line[at + form.len()..].starts_with(|c: char| c.is_ascii_digit() || c == '.'))
+                .count()
+        })
+        .sum()
 }
 
 struct Edit {
@@ -123,9 +180,12 @@ fn apply(chars: &[char], edit: &Edit) -> String {
 fn edits(chars: &[char], previous_numbers: &[i128]) -> Vec<Edit> {
     let mut out = Vec::new();
     for (i, c) in chars.iter().enumerate() {
+        // A minus that opens an answer is unpaired: flipping it leaves
+        // nothing there, never a stray `+` after the equals sign.
+        let opens = chars[..i].iter().rev().find(|p| !p.is_whitespace()).is_none_or(|p| *p == '=');
         let replacement = match c {
             '+' => Some("-"),
-            '-' | '−' | '–' => Some("+"),
+            '-' | '−' | '–' => Some(if opens { "" } else { "+" }),
             '*' | '×' => Some("/"),
             '/' | '÷' => Some("*"),
             _ => None,
@@ -253,6 +313,33 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_keeps_its_question() {
+        for (previous, current, want) in [
+            ("sin(pi/6) = 1/2", "sin(pi/6) = sqrt(3)/2", None),
+            ("int_0^1 x^2 dx = 1/3", "int_0^1 x^3 dx = 1/3", Some("int_0^1 x^3 dx = 1/4")),
+            ("lim_{x->2} x^2 = 4", "lim_{x->0} x^2 = 4", Some("lim_{x->0} x^2 = 0")),
+            ("int_0^1 x dx = 1/2", "int_0^1 x^2 dx = 1/2", Some("int_0^1 x^2 dx = 1/3")),
+            ("", "sum_{n=1}^10 n = 45", Some("sum_{n=1}^10 n = 55")),
+            ("", "lim_{x->1} (x+1) = 3", Some("lim_{x->1} (x+1) = 2")),
+        ] {
+            let found = hint(previous, current).unwrap_or_else(|| panic!("{current} is wrong"));
+            let fixed = match &found {
+                Hint::Repair(r) => r.apply(current),
+                Hint::Generic => None,
+            };
+            assert_eq!(fixed.as_deref(), want, "{current}");
+        }
+    }
+
+    #[test]
+    fn an_answer_written_first_is_left_alone() {
+        let chars = |s: &str| s.chars().collect::<Vec<_>>();
+        assert!(answer_span(&chars("1/3 = int_0^1 x^3 dx")).is_empty());
+        assert!(answer_span(&chars("x^2 > 4")).is_empty());
+        assert_eq!(answer_span(&chars("f(x) = 12 for 0 <= x <= 3")), 6..9);
+    }
+
+    #[test]
     fn no_single_proof_means_a_generic_hint() {
         assert_eq!(hint("2x+6=14", "2x+7=20"), Some(Hint::Generic));
         assert_eq!(hint("2x+6=14", "sin(x)=0"), None);
@@ -265,6 +352,17 @@ mod tests {
         let _ = hint("2x+6=14", "2x-6=14");
         assert_eq!(before, check_step("2x+6=14", "2x-6=14"));
         assert_eq!(hint("2x+6=14", "2x-6=14"), hint("2x+6=14", "2x-6=14"));
+    }
+
+    #[test]
+    fn a_sign_flip_at_the_answer_start_deletes_the_minus() {
+        // Flipping the leading sign of an answer would leave a stray
+        // `+` after the equals sign; the repair drops the minus instead.
+        let r = repairs("x=3", "x=-3").and_then(|x| x.best).expect("a repair");
+        assert_eq!((r.from.as_str(), r.to.as_str()), ("-", ""));
+        assert_eq!(r.apply("x=-3").as_deref(), Some("x=3"));
+        let c = crate::insight::correction("x=3", "x=-3").expect("a correction");
+        assert!(!c.line[c.right.start..].starts_with('+'), "leading plus: {}", c.line);
     }
 
     #[test]

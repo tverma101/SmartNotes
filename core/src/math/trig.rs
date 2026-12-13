@@ -509,6 +509,7 @@ pub(super) fn trig_rational_inner(expr: &Expr) -> Result<RationalTrig, StepError
         | Expr::E
         | Expr::Angle(_, _)
         | Expr::Exp(_, _)
+        | Expr::Abs(_)
         | Expr::Log { .. }
         | Expr::Asin(_)
         | Expr::Acos(_)
@@ -575,12 +576,35 @@ impl TrigFactor {
 
     /// Whether every zero of `other` is also a zero of this factor. Proportional
     /// trig polynomials have the same zero set; equal function factors are an
-    /// exact shortcut. This is a proof, not a sampled check.
+    /// exact shortcut. A power of either factor is proportional too, and a
+    /// power has the same zeros as its base (as `1 - sin(x)^2 = cos(x)^2`
+    /// shows), so proportionality to a power proves it exactly as well.
+    /// This is a proof, not a sampled check.
     pub(super) fn covers(&self, other: &Self) -> Result<bool, StepError> {
         if self == other {
             return Ok(true);
         }
-        self.poly()?.proportional(&other.poly()?)
+        let known = self.poly()?;
+        let claimed = other.poly()?;
+        if known.is_constant() || claimed.is_constant() {
+            return known.proportional(&claimed);
+        }
+        if known.proportional(&claimed)? {
+            return Ok(true);
+        }
+        for power in 2..=8 {
+            if let Ok(raised) = known.pow(power) {
+                if raised.proportional(&claimed)? {
+                    return Ok(true);
+                }
+            }
+            if let Ok(raised) = claimed.pow(power) {
+                if raised.proportional(&known)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -622,6 +646,7 @@ pub(super) fn trig_form_inner(expr: &Expr) -> Result<TrigForm, StepError> {
         | Expr::E
         | Expr::Angle(_, _)
         | Expr::Exp(_, _)
+        | Expr::Abs(_)
         | Expr::Log { .. }
         | Expr::Asin(_)
         | Expr::Acos(_)
@@ -807,9 +832,7 @@ pub(super) fn trig_derivative_claim(
         }
         for angle in trig_witness_angles() {
             if derivative.value_at(angle)?.is_some() && claimed.value.value_at(angle)?.is_none() {
-                return Ok(DerivativeCheck::Wrong {
-                    evidence: DerivativeEvidence::TrigDomain { at: angle },
-                });
+                return Ok(DerivativeCheck::undefined_at(angle.display()));
             }
         }
         return Err(StepError::UnprovenTrigDomain);
@@ -973,6 +996,46 @@ fn angle_of(value: Option<ConstValue>) -> Option<TrigAngle> {
     }
 }
 
+/// Whether two sides meet at a sampled angle, or cross between two of them.
+/// This only ever turns a red line grey, so a crossing at a pole is harmless.
+fn holds_somewhere(left: &RationalTrig, right: &RationalTrig) -> Result<bool, StepError> {
+    let mut seen = [false; 2];
+    for angle in trig_witness_angles() {
+        let (Some(a), Some(b)) = (left.value_at(angle)?, right.value_at(angle)?) else {
+            continue;
+        };
+        let gap = a.sub(b).ok_or(StepError::Overflow)?;
+        if gap.is_zero() {
+            return Ok(true);
+        }
+        seen[usize::from(gap.roughly() > 0.0)] = true;
+    }
+    Ok(seen == [true; 2])
+}
+
+/// Whether `line` says again the trig equation of the line above it: the same
+/// difference of sides up to a number (`cos(x) - sin(x) = 0`, `cos(x) = sin(x)`),
+/// or the derivative above it set to zero.
+pub(crate) fn same_trig_equation(above: &str, line: &str) -> bool {
+    let gap = |text: &str, alone: bool| {
+        let (left, right) = split_exact_equality(text)?;
+        let right = trig_rational(&parse(right).ok()?).ok()?;
+        if alone {
+            return Some(right.numerator);
+        }
+        let left = trig_rational(&parse(left).ok()?).ok()?;
+        let (a, b) = (left.numerator.mul(&right.denominator), right.numerator.mul(&left.denominator));
+        a.ok()?.sub(&b.ok()?).ok()
+    };
+    let Some(here) = gap(line, false).filter(|gap| !gap.is_zero()) else {
+        return false;
+    };
+    [false, true]
+        .into_iter()
+        .filter_map(|alone| gap(above, alone))
+        .any(|known| !known.is_zero() && known.proportional(&here) == Ok(true))
+}
+
 /// Checks one trig value or identity claim. A variable equality is treated as
 /// an identity claim only when both sides carry trig structure, or one side is
 /// a constant and the other has at least two trig terms. That leaves a single
@@ -1052,6 +1115,12 @@ pub fn trig_claim(input: &str) -> Result<TrigCheck, StepError> {
         return Ok(TrigCheck::Right(TrigProof::Identity {
             exclusions: left.has_exclusions(),
         }));
+    }
+    // A sum set to zero that holds at some angles is an equation to solve,
+    // as in `cos(x) - sin(x) = 0`. Nobody states an identity that way.
+    let zero = left.numerator.is_zero() || right.numerator.is_zero();
+    if one_sum && zero && !same && holds_somewhere(&left, &right)? {
+        return Err(StepError::TrigEquation);
     }
     let mut domain_witness = None;
     for angle in trig_witness_angles() {

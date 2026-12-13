@@ -3,15 +3,23 @@ use super::*;
 /// Whether a typed paragraph is a complete relation that belongs in a
 /// derivation chain. A sum such as `12 × 4 =` has an empty side and is not.
 pub fn is_relation(input: &str) -> bool {
+    if chains::is_chain_continuation(input)
+        || chains::is_chain_claim(input)
+        || chains::is_bare_chain_question(input)
+    {
+        return true;
+    }
     if is_limit(input)
         || is_derivative(input)
         || is_application_claim(input)
         || is_integral_claim(input)
+        || is_worded_integral_claim(input)
         || is_multivar_claim(input)
         || is_series_claim(input)
         || is_sequence_claim(input)
         || is_taylor_claim(input)
         || is_stats_claim(input)
+        || functions::is_claim_shape(input)
     {
         return true;
     }
@@ -20,7 +28,12 @@ pub fn is_relation(input: &str) -> bool {
         || is_discrete_claim(input)
         || is_coord_claim(input)
         || is_complex_claim(input)
+        || conics::is_claim(input)
+        || polar::is_relation_line(input)
     {
+        return true;
+    }
+    if implicit::is_claim_line(input) || implicit::is_assignment_line(input) {
         return true;
     }
     if crate::system::shaped(input) {
@@ -56,10 +69,14 @@ pub fn is_identity(input: &str) -> bool {
 /// Whether a paragraph is one or more complete equations, with no inequality.
 /// This keeps equation-only hints away from inequality lines.
 pub fn is_equation(input: &str) -> bool {
+    if !is_derivative(input) && !is_limit(input) && implicit::is_differentiated_line(input) {
+        return true;
+    }
     if is_limit(input)
         || is_derivative(input)
         || is_application_claim(input)
         || is_integral_claim(input)
+        || is_worded_integral_claim(input)
         || is_multivar_claim(input)
         || is_series_claim(input)
         || is_sequence_claim(input)
@@ -70,6 +87,8 @@ pub fn is_equation(input: &str) -> bool {
         || is_stats_claim(input)
         || is_coord_claim(input)
         || is_complex_claim(input)
+        || conics::is_claim(input)
+        || polar::is_relation_line(input)
         || crate::system::shaped(input)
     {
         return false;
@@ -117,12 +136,145 @@ pub fn is_trig_claim(input: &str) -> bool {
 /// other unsupported line.
 pub const MAX_LINE_BYTES: usize = 8192;
 
+/// The one letter two lines of algebra are written in, when it is not `x`:
+/// `2t = 6`, `t = 3`. `e` is a number and `i` is not real.
+pub(crate) fn sole_letter(lines: &[&str]) -> Option<char> {
+    let mut found = None;
+    for word in lines.iter().flat_map(|line| line.split(|c: char| !c.is_alphabetic())) {
+        if matches!(word, "" | "or" | "pi" | "π" | "sqrt" | "e" | "ln" | "log") {
+            continue;
+        }
+        let letter = word.chars().next().filter(|c| c.is_ascii_alphabetic() && !matches!(c, 'x' | 'i'))?;
+        if word.len() > 1 || found.is_some_and(|f| f != letter) {
+            return None;
+        }
+        found = Some(letter);
+    }
+    found
+}
+
+/// `x = ±4`, `x = 4, -4` and `x = 4, x = -4` written with `or`.
+fn answers_listed(line: &str) -> Option<String> {
+    let (name, answers) = line.split_once('=')?;
+    let name = name.trim();
+    if name.len() != 1 || !name.starts_with(|c: char| c.is_ascii_alphabetic()) || answers.contains(" or ") {
+        return None;
+    }
+    let mut depth = 0i32;
+    if answers.chars().any(|c| {
+        depth += i32::from(matches!(c, '(' | '[' | '{')) - i32::from(matches!(c, ')' | ']' | '}'));
+        depth < 0 || (c == ',' && depth > 0)
+    }) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for part in answers.split(',') {
+        let part = part.trim();
+        let value = part.strip_prefix(name).map(str::trim_start).and_then(|rest| rest.strip_prefix('=')).map_or(part, str::trim);
+        if value.is_empty() || value.contains('=') {
+            return None;
+        }
+        match value.matches('±').count() {
+            0 => out.push(value.to_string()),
+            1 => {
+                let (first, rest) = value.split_once('±')?;
+                out.push(format!("{first}{}{rest}", if first.trim().is_empty() { "" } else { "+" }));
+                out.push(format!("{first}-{rest}"));
+            }
+            _ => return None,
+        }
+    }
+    (out.len() > 1).then(|| out.iter().map(|value| format!("{name} = {value}")).collect::<Vec<_>>().join(" or "))
+}
+
 /// Checks whether `current` has the same exact solution set as `previous`.
 /// `previous` is context, not proof that it is correct; a Right result says
 /// nothing about the first line of a derivation on its own.
 pub fn check_step(previous: &str, current: &str) -> Step {
+    match solve_step(previous, current) {
+        Step::Wrong { .. } if only_adds(previous, current) => Step::Unsupported(StepError::ExtraSolutions),
+        step => step,
+    }
+}
+
+/// Whether `current` follows from `previous` by squaring, clearing a fraction
+/// or joining logarithms, and only adds roots `previous` cannot take. A
+/// written answer is never excused: `x = 1` claims that 1 works.
+fn only_adds(previous: &str, current: &str) -> bool {
+    let answer = |line: &str| {
+        line.split(" or ").any(|piece| {
+            split_exact_equality(piece).is_none_or(|(l, r)| {
+                let alone = |side: &str| side.trim().chars().count() == 1;
+                let closed = |side: &str| parse(side).is_ok_and(|e| !e.names_x());
+                alone(l) && closed(r) || alone(r) && closed(l)
+            })
+        })
+    };
+    let guarded = |line: &str| {
+        split_exact_equality(line).is_some_and(|(l, r)| {
+            [l, r].iter().any(|side| parse(side).is_ok_and(|e| e.contains_sqrt() || e.contains_log() || e.has_hidden_domain()))
+        })
+    };
+    let narrows = |line: &str| parse_relation_line(line).is_ok() && split_exact_equality(line).is_some_and(|(l, r)| {
+        matches!((parse(l), parse(r)), (Ok(l), Ok(r)) if (l.names_x() || r.names_x()) && l != r)
+    });
+    guarded(previous)
+        && !guarded(current)
+        && narrows(current)
+        && !answer(current)
+        && exp_solve::check(current, previous).unwrap_or_else(|| solve_step(current, previous)) == Step::Unsupported(StepError::IncompleteSolutions)
+}
+
+fn solve_step(previous: &str, current: &str) -> Step {
+    let step = check_step_as_written(previous, current);
+    if !matches!(step, Step::Unsupported(_)) || previous.len().max(current.len()) > MAX_LINE_BYTES {
+        return step;
+    }
+    if let Some(step) = exp_solve::check(previous, current) {
+        return step;
+    }
+    // The same algebra in another letter, or with its answers listed the
+    // short way.
+    let letter = sole_letter(&[previous, current]);
+    let (before, after) = (answers_listed(previous), answers_listed(current));
+    if letter.is_none() && before.is_none() && after.is_none() {
+        return step;
+    }
+    let plain = |line: &str, listed: Option<String>| {
+        let line = listed.unwrap_or_else(|| line.to_string());
+        letter.map_or(line.clone(), |letter| chains::substitute_var(&line, letter, "x"))
+    };
+    let (previous, current) = (plain(previous, before), plain(current, after));
+    let plain = match check_step_as_written(&previous, &current) {
+        Step::Unsupported(_) => exp_solve::check(&previous, &current).unwrap_or(Step::Unsupported(StepError::NoContext)),
+        step => step,
+    };
+    match plain {
+        Step::Wrong { counterexample } => Step::Wrong {
+            counterexample: match letter {
+                Some(letter) => counterexample.named(letter),
+                None => counterexample,
+            },
+        },
+        Step::Unsupported(_) => step,
+        Step::Right => Step::Right,
+    }
+}
+
+pub(super) fn check_step_as_written(previous: &str, current: &str) -> Step {
     if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
+    }
+    // A triangle `given` line is box context, judged by its scope, and
+    // never an algebra step against the line after it.
+    if triangles::is_given_shape(previous) || triangles::is_given_shape(current) {
+        return Step::Unsupported(StepError::UnsupportedTriangle);
+    }
+    // One value carried by equals signs: a continuation of the previous
+    // value, or a chain line judged on its own links. Bare questions
+    // keep the lanes' own reading here (no verdict as a step).
+    if chains::is_chain_continuation(current) || chains::is_chain_claim(current) {
+        return chains::step(previous, current);
     }
     // A bracket-matrix claim states its whole result, so it is judged on
     // its own and is never compared with another lane's line. It is routed
@@ -167,6 +319,29 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match multivar_claim(current) {
+            Ok(MethodCheck::Right) => Step::Right,
+            Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A polar or parametric pair is judged here before the coordinate
+    // lane, whose lines it would otherwise be refused by.
+    if polar::claims_pair(previous, current) {
+        return match polar::step_pair(previous, current) {
+            Ok(MethodCheck::Right) => Step::Right,
+            Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A conic line is judged here before the coordinate lane, which
+    // claims every non-circle conic only to refuse it. A derivative under
+    // a parabola states its whole result and keeps its own lane.
+    if (conics::is_claim(previous) && !is_derivative(current)) || conics::is_claim(current) {
+        return match conics::step_pair(previous, current) {
             Ok(MethodCheck::Right) => Step::Right,
             Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::integral(evidence),
@@ -233,6 +408,25 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             Ok(ImproperCheck::Right(_)) => Step::Right,
             Ok(ImproperCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::integral(IntegralEvidence::Improper(evidence)),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A worded integral line (`area = int ... = value`) is
+    // self-contained too: it spells out the integral it claims, so it
+    // is judged before the plain integral lane would refuse its shape.
+    let prev_worded_integral = is_worded_integral_claim(previous);
+    let cur_worded_integral = is_worded_integral_claim(current);
+    if prev_worded_integral || cur_worded_integral {
+        if !cur_worded_integral {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match worded_integral_claim(current) {
+            Ok(IntegralCheck::Antiderivative { .. })
+            | Ok(IntegralCheck::Definite)
+            | Ok(IntegralCheck::Area) => Step::Right,
+            Ok(IntegralCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
             },
             Err(error) => Step::Unsupported(error),
         };
@@ -308,6 +502,31 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             Err(error) => Step::Unsupported(error),
         };
     }
+    // A named-function claim against the definition beside it is judged
+    // by expansion into the existing lanes. Lines with no definition in
+    // the pair fall through to their own lanes unchanged.
+    {
+        let scope = functions::FunctionScope::new(&[previous, current]);
+        if scope.claims_at(1, current) {
+            return match scope.check_at(1, current, None) {
+                Ok(
+                    FunctionVerdict::Right { .. }
+                    | FunctionVerdict::Recovered { .. }
+                    | FunctionVerdict::Derivative { .. }
+                    | FunctionVerdict::DomainOnly { .. }
+                    | FunctionVerdict::Limit { .. }
+                    | FunctionVerdict::Context,
+                ) => Step::Right,
+                Ok(FunctionVerdict::Wrong { counterexample, .. }) => {
+                    Step::Wrong { counterexample }
+                }
+                Ok(FunctionVerdict::Carried {
+                    counterexample, ..
+                }) => Step::Wrong { counterexample },
+                Err(error) => Step::Unsupported(error),
+            };
+        }
+    }
     // A unit claim is self-contained too. The previous line only refuses a
     // line that mixes units with another lane, so no line is judged twice.
     let prev_unit = is_unit_claim(previous);
@@ -345,6 +564,12 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             Err(error) => Step::Unsupported(error),
         };
     }
+    // An implicit differentiation or related-rates step is judged against
+    // the relation above it, before the self-contained derivative lane
+    // would claim a `d/dx (…)` operator line.
+    if let Some(step) = implicit::step_pair(previous, current) {
+        return step.unwrap_or_else(Step::Unsupported);
+    }
     let prev_derivative = is_derivative(previous);
     let cur_derivative = is_derivative(current);
     if prev_derivative || cur_derivative {
@@ -352,7 +577,7 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match derivative_claim(current) {
-            Ok(DerivativeCheck::Right { .. }) => Step::Right,
+            Ok(DerivativeCheck::Right { .. } | DerivativeCheck::DomainOnly(_)) => Step::Right,
             Ok(DerivativeCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::derivative(evidence),
             },

@@ -8,6 +8,11 @@ use serde_json::Value;
 #[cfg(any(unix, test))]
 use smartnotes::reader::{Read, TextFormat};
 
+/// What the AI page says when a configured reader can't be used. The reason
+/// goes to the log, where whoever set it up will look.
+#[cfg(unix)]
+const NOT_WORKING: &str = "The handwriting reader couldn't start. Handwritten lines stay grey.";
+
 /// The format the user selected. This is a declaration of what the reader
 /// emits; core alone decides what the notation means and translates it.
 #[cfg(unix)]
@@ -181,11 +186,7 @@ mod imp {
         pub(crate) fn from_env(proxy: EventLoopProxy<Event>) -> Result<(Self, String), String> {
             let dir = PathBuf::from(std::env::var_os("SMARTNOTES_ONNX_BUNDLE").ok_or("SMARTNOTES_ONNX_BUNDLE is not set")?);
             let found = dir.join("encoder_int8.onnx").is_file() && dir.join("decoder_step_int8.onnx").is_file();
-            let note = if found {
-                "v2.1 line reader bundle found; loads on first read".to_string()
-            } else {
-                "Line reader bundle not found; lines stay grey".to_string()
-            };
+            let note = if found { String::new() } else { super::NOT_WORKING.to_string() };
             let stop = Arc::new(AtomicBool::new(false));
             let cancel = Arc::new(AtomicBool::new(false));
             let (requests, jobs) = sync_channel::<Batch>(1);
@@ -230,13 +231,13 @@ mod imp {
                                     Ok(r) => {
                                         retry.succeeded();
                                         eprintln!("[smartnotes-reader] bundle loaded in {} ms", started.elapsed().as_millis());
-                                        let _ = proxy.send_event(Event::ReaderNote(format!("v2.1 line reader ready ({})", &r.bundle.digest[..16])));
+                                        let _ = proxy.send_event(Event::ReaderNote(String::new()));
                                         reader = Some(r);
                                     }
                                     Err(e) => {
                                         retry.failed(std::time::Instant::now());
                                         eprintln!("[smartnotes-reader] bundle load failed in {} ms: {e}", started.elapsed().as_millis());
-                                        let _ = proxy.send_event(Event::ReaderNote(format!("Line reader unavailable: {e}")));
+                                        let _ = proxy.send_event(Event::ReaderNote(super::NOT_WORKING.to_string()));
                                     }
                                 }
                             }
@@ -314,14 +315,14 @@ mod imp {
                     Ok((local, note)) => (Some(Reader::Onnx(local)), Some(note)),
                     Err(e) => {
                         eprintln!("[smartnotes-reader] ONNX reader unavailable: {e}");
-                        (None, Some(format!("Line reader unavailable: {e}")))
+                        (None, Some(super::NOT_WORKING.to_string()))
                     }
                 };
                 #[cfg(not(feature = "onnx-reader"))]
                 {
                     let _ = proxy;
                     eprintln!("[smartnotes-reader] ONNX reader unavailable: build with the onnx-reader feature");
-                    return (None, Some("Line reader unavailable: build with the onnx-reader feature".to_string()));
+                    return (None, Some(super::NOT_WORKING.to_string()));
                 }
             }
             (Local::from_env(proxy).map(Reader::External), None)
@@ -790,7 +791,7 @@ mod tests {
             strokes: Vec::new(),
             fingerprint: 1,
         };
-        let batch = Batch { id: 7, lines: vec![Some(input), None], premise: None, scaffold: None };
+        let batch = Batch { id: 7, lines: vec![Some(input), None], premise: None, scaffold: None, auto: false };
         let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         let reads = worker.read_batch(&batch, &AtomicBool::new(false)).unwrap();
         assert_eq!(reads.len(), 2);
@@ -838,7 +839,7 @@ mod tests {
             strokes: Vec::new(),
             fingerprint: 1,
         };
-        let batch = Batch { id: 7, lines: vec![Some(input)], premise: None, scaffold: None };
+        let batch = Batch { id: 7, lines: vec![Some(input)], premise: None, scaffold: None, auto: false };
         let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         assert_eq!(worker.read_batch(&batch, &AtomicBool::new(false)), Err(()));
     }

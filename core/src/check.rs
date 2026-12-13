@@ -10,17 +10,22 @@ use crate::math::{
     integral_claim, is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution,
     is_derivative, is_discrete_claim, is_discrete_set_claim, is_division_claim, division_claim,
     is_constant_claim, is_improper_claim, is_integral_claim, is_method_claim, is_multivar_claim,
+    is_worded_integral_claim, worded_integral_claim,
     is_radical_claim,
     is_vector_claim, is_matrix_claim, coord_claim, is_coord_value_claim, complex_claim,
-    is_complex_claim, method_claim, multivar_claim, vector_claim, matrix_claim, DivisionCheck,
+    conic_property, is_circle_equation, is_conic_equation, is_conic_property, is_complex_claim, method_claim, multivar_claim, vector_claim, matrix_claim, DivisionCheck,
     MethodCheck,
-    is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
+    is_limit, is_series_claim, is_stats_claim, same_trig_equation, is_taylor_claim, is_trig_claim, is_unit_claim,
     is_sequence_claim, limit_claim, series_claim, DiscreteScope, SequenceScope, SequenceVerdict,
-    StatsScope,
+    FunctionScope, FunctionVerdict, SignChartScope, StatsScope, TriangleScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
-    StepError, TrigCheck, TrigProof, UnitCheck, MAX_LINE_BYTES,
+    StepError, TrigCheck, TrigEvidence, TrigProof, UnitCheck, MAX_LINE_BYTES,
+    carried_value, chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step,
+    is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation, same_letters, value_of,
+    ChainContext,
+    ChainValue, ChainVerdict,
 };
 use std::collections::HashMap;
 
@@ -47,12 +52,18 @@ pub enum LineState {
     Derivative { domain: DerivativeDomain },
     /// A self-contained trig value or identity was proven exactly.
     Trig { proof: TrigProof },
-    /// A self-contained trig identity proven equal wherever both written
-    /// sides are defined, whose written domains differ at the exact angle
+    /// A self-contained trig identity or derivative proven equal wherever
+    /// both written sides are defined, whose written domains differ at the exact angle
     /// (or pair) in the evidence: yellow, never a guess and never red.
     /// Like the other identity claims it neither supplies nor breaks
     /// derivation context.
     TrigDomainOnly { evidence: Box<crate::math::TrigEvidence> },
+    /// An implicit differentiation step proven equal wherever both sides
+    /// are defined, whose domains differ at the exact point in the
+    /// evidence: yellow, never a guess and never red.
+    ImplicitDomainOnly {
+        evidence: Box<crate::math::ImplicitEvidence>,
+    },
     /// A self-contained unit conversion or dimensional arithmetic claim was
     /// proven in exact base units.
     Unit,
@@ -246,6 +257,51 @@ pub fn check_with_cache_and_deps(
 
 fn check_inner_with_deps(
     lines: &[&str],
+    cache: Option<&mut CheckCache>,
+) -> (Derivation, Vec<Option<Vec<usize>>>) {
+    let asked = crate::asked::read(lines);
+    let lines: &[&str] = &crate::asked::over(lines, &asked);
+    // Asking starts work of its own, whatever was solved above it.
+    let opens: Vec<bool> = asked.iter().map(|line| line.as_deref().is_some_and(|line| !line.contains('\''))).collect();
+    let rounded = crate::rounding::read(lines);
+    if rounded.iter().all(Option::is_none) {
+        return check_exact_with_deps(lines, &opens, cache);
+    }
+    let written: Vec<&str> = lines.iter().zip(&rounded).map(|(line, r)| r.as_deref().unwrap_or(line)).collect();
+    let (mut found, deps) = check_exact_with_deps(&written, &opens, cache);
+    for (state, _) in found.lines.iter_mut().zip(&rounded).filter(|(_, r)| r.is_some()) {
+        crate::rounding::settle(state);
+    }
+    (found, deps)
+}
+
+/// Whether a line written after a finished claim starts work of its own: an
+/// equation in a variable that is not already solved. `x = 1` and `3/2 = 1.5`
+/// start nothing, as the lines after them do not follow from them.
+fn opens_work(line: &str) -> bool {
+    let letters = |side: &str| {
+        let mut side = side.to_lowercase();
+        for word in ["sqrt", "log", "ln", "pi"] {
+            side = side.replace(word, " ");
+        }
+        side.chars().filter(|c| c.is_alphabetic() && !matches!(c, 'e' | 'π' | '√')).count()
+    };
+    let solved = |part: &str| {
+        let Some((left, right)) = part.split_once('=') else { return true };
+        let alone = |side: &str| side.trim().trim_start_matches(['±', '-']).chars().count() == 1;
+        match (letters(left), letters(right)) {
+            (0, 0) => true,
+            (1, 0) => alone(left),
+            (0, 1) => alone(right),
+            _ => false,
+        }
+    };
+    line.contains('=') && !line.split(" or ").flat_map(|part| part.split([',', ';'])).all(solved)
+}
+
+fn check_exact_with_deps(
+    lines: &[&str],
+    opens: &[bool],
     mut cache: Option<&mut CheckCache>,
 ) -> (Derivation, Vec<Option<Vec<usize>>>) {
     let mut states = Vec::with_capacity(lines.len());
@@ -253,28 +309,66 @@ fn check_inner_with_deps(
     let mut last_proven: Option<usize> = None;
     let mut root: Option<usize> = None;
     let mut broken = false;
-    // An over-budget set claim keeps the chain (it is spliced, not a step),
-    // but within budget its own verdict is never `Premise`, so it still
-    // takes the first line's place: algebra after it gets no premise.
-    let mut premise_taken = false;
+    // Sequence values given above are grey like context, but the lines after
+    // them are read as after any other claim.
+    let mut claimed = false;
+    // The last equation that squaring or the like gave extra roots.
+    let mut squared: Option<usize> = None;
     // A bounded trig equation is the premise for its own solution set. The
     // exercise is self-contained, so it keeps its own root and leaves the
     // algebra context untouched.
     let mut bounded: Option<usize> = None;
     let mut bounded_root: Option<usize> = None;
+    // Implicit differentiation and related rates. Each exercise keeps its own
+    // last proven rate, its own known equations and its own wrong root, so
+    // the algebra beside it and the next exercise are never mixed in. Steps
+    // are judged fresh against that scope, never through the pair cache.
+    let implicit_scope = crate::math::ImplicitScope::new(lines);
+    // Subscripted iterates and sums, judged against the exact values the
+    // page itself establishes.
+    let subscript_scope = crate::math::SubscriptScope::new(lines);
+    let mut implicit = ImplicitRun::default();
     // Premise lines of a consecutive-line system (CHK-51): linear equations
     // joined so far, judged as one context by the lines that follow them.
     let mut system_premises: Vec<usize> = Vec::new();
     // One explicit data list may serve every statistics claim in this
     // box or question, before or after the declaration line.
     let stats_scope = StatsScope::new(lines);
+    // Triangle numbers scope every triangle claim in this box or
+    // question, exactly as in a typed box.
+    let triangle_scope = TriangleScope::new(lines);
+    // Sign charts and rational-function claims read this box's stated
+    // inequality and given function, exactly as in a typed box.
+    let sign_scope = SignChartScope::new(lines);
     // Finite-set definitions scope every set claim in this box or question,
     // exactly as in a typed box, so both paths judge a claim the same way.
     let discrete_scope = DiscreteScope::new(lines);
     // Listed starts and stated sequence terms scope every nth-term claim in
     // this box or question, exactly as in a typed box.
     let sequence_scope = SequenceScope::new(lines);
+    // One value carried by equals signs: the question line's value, the
+    // last proven value, this run's own wrong root, and the last line
+    // belonging to the run. Substitution definitions scope the run.
+    let chain_ctx = ChainContext::new(lines);
+    let mut chain_question: Option<usize> = None;
+    // The last line of an open limit page, and the index of its first
+    // wrong step when there is one.
+    let mut limit_page_prev: Option<usize> = None;
+    let mut limit_root: Option<usize> = None;
+    // The line a mean value page is solving, `f'(c) = (f(b) - f(a))/(b - a)`.
+    let mut mean_value: Option<usize> = None;
+    let mut chain_value: Option<ChainValue> = None;
+    let mut chain_last: Option<ChainValue> = None;
+    let mut chain_root: Option<usize> = None;
+    let mut chain_tail = 0usize;
+    // Bare function statements scope every claim that names them in this
+    // box, exactly as a `given` does in a typed box.
+    let function_scope = FunctionScope::new(&implicit_scope.function_view(lines));
     for (i, line) in lines.iter().enumerate() {
+        if opens[i] {
+            (last_proven, root, broken, claimed, squared, mean_value) = (None, None, false, false, None, None);
+            system_premises.clear();
+        }
         // Past the per-line input budget a line is grey, never parsed, so no
         // single line can force unbounded checker work. Context lines are
         // the exception in one respect only: a `data` declaration, a valid
@@ -290,22 +384,343 @@ fn check_inner_with_deps(
             let context = stats_scope.is_declaration(i)
                 || (discrete_scope.is_definition(i)
                     && discrete_scope.definition_error(i).is_none());
-            if context {
-                // Within budget a context line is `Premise`: it neither
-                // supplies nor takes the first algebra line's place.
-            } else if is_discrete_set_claim(line) {
-                premise_taken = true;
-            } else {
+            // A context line or a set claim neither supplies nor breaks the
+            // algebra around it.
+            if !context && !is_discrete_set_claim(line) {
                 broken = true;
                 last_proven = None;
                 root = None;
+                chain_question = None;
+            }
+            continue;
+        }
+        // Substitution context lines: `u = ...` is context, never marked,
+        // and `du = ... dx` is judged against its definition. Neither
+        // supplies nor breaks algebra context, exactly as a declaration.
+        // An equation with a logarithm is this page's algebra when it has only
+        // the one unknown, and so is the answer it solves to.
+        let solving = crate::math::solves_alone(line) || last_proven.is_some_and(|last| !broken && crate::math::solves(lines[last], line));
+        if !solving && implicit_scope.owns(i) {
+            if implicit_scope.starts(i) {
+                implicit = ImplicitRun::default();
+            }
+            for (k, state) in states.iter().enumerate().filter(|(k, _)| implicit_scope.may_use(*k, i)) {
+                if !implicit.known.contains(&k) && matches!(state, LineState::Premise | LineState::Proven | LineState::Recovered) {
+                    implicit.known.push(k);
+                }
+            }
+            if let Some((state, used)) = implicit.judge(&implicit_scope, i) {
+                bounded = None;
+                bounded_root = None;
+                chain_question = None;
+                last_proven = None;
+                root = None;
+                system_premises.clear();
+                deps[i] = used;
+                states.push(state);
+                continue;
+            }
+        }
+        if !solving && chain_ctx.is_context_line(line) && !function_scope.claims_at(i, line) {
+            bounded = None;
+            bounded_root = None;
+            if let Some(var) = ChainContext::differential_letter(line) {
+                match du_step(line, &chain_ctx) {
+                    ChainVerdict::Right => states.push(LineState::Proven),
+                    ChainVerdict::DomainOnly(evidence) => {
+                        states.push(LineState::TrigDomainOnly { evidence })
+                    }
+                    ChainVerdict::Wrong(counterexample) => {
+                        deps[i] = Some(
+                            chain_ctx
+                                .definition_line(var)
+                                .into_iter()
+                                .collect(),
+                        );
+                        states.push(LineState::Wrong { counterexample });
+                    }
+                    ChainVerdict::Grey(error) => {
+                        states.push(LineState::Unsupported(error))
+                    }
+                }
+            } else {
+                states.push(LineState::Premise);
+            }
+            continue;
+        }
+        // Subscripted iterates and sums: judged fresh against the values
+        // the page establishes, recovering after a wrong line.
+        if subscript_scope.claims_at(i) {
+            bounded = None;
+            bounded_root = None;
+            match subscript_scope.check_at(i) {
+                Ok(crate::math::SubscriptVerdict::Context) => {
+                    states.push(LineState::Premise);
+                    claimed = true;
+                }
+                Ok(crate::math::SubscriptVerdict::Right { .. }) => {
+                    states.push(if root.is_some() {
+                        LineState::Recovered
+                    } else {
+                        LineState::Proven
+                    });
+                }
+                Ok(crate::math::SubscriptVerdict::Rounded) => {
+                    states.push(LineState::Unsupported(StepError::Rounded));
+                }
+                Ok(crate::math::SubscriptVerdict::Wrong {
+                    counterexample, ..
+                }) => {
+                    if let Some(carried) = root {
+                        states.push(LineState::Carried {
+                            root: carried,
+                            counterexample,
+                        });
+                    } else {
+                        states.push(LineState::Wrong { counterexample });
+                        root = Some(i);
+                    }
+                }
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            chain_tail = if chain_ctx.is_context_line(line) {
+                chain_tail
+            } else {
+                i
+            };
+            continue;
+        }
+        // A limit page's continuation (`= ...` after a limit line):
+        // judged against the last limit line, so an explained step and
+        // the final value each earn their own mark. Pages inside a
+        // function scope keep their own lane below.
+        if let Some(rest) = line.trim_start().strip_prefix('=') {
+            // This lane runs before the function-page lane: when it can
+            // decide a step it agrees with that lane, and when it
+            // cannot it returns nothing and the page lane decides.
+            let prev_ok = limit_page_prev.is_some_and(|prev_at| {
+                (prev_at + 1..i).all(|idx| chain_ctx.is_context_line(lines[idx]))
+            });
+            if prev_ok {
+                if let Some(step) =
+                    crate::math::limit_page_step(lines[limit_page_prev.unwrap()], rest)
+                {
+                    bounded = None;
+                    bounded_root = None;
+                    if step.holds {
+                        states.push(if limit_root.is_some() {
+                            LineState::Recovered
+                        } else {
+                            LineState::Proven
+                        });
+                    } else {
+                        let counterexample = step
+                            .counterexample
+                            .unwrap_or_else(|| {
+                                Counterexample::identity(crate::math::Rational::ZERO)
+                            });
+                        if let Some(carried) = limit_root {
+                            states.push(LineState::Carried {
+                                root: carried,
+                                counterexample,
+                            });
+                        } else {
+                            states.push(LineState::Wrong { counterexample });
+                            limit_root = Some(i);
+                        }
+                    }
+                    limit_page_prev = Some(i);
+                    chain_tail = i;
+                    continue;
+                }
+            }
+        }
+        // A chain continuation (`= ...`) is judged against the chain's
+        // question value, so one wrong line does not turn later correct
+        // lines red. Only spliced context may stand between the question
+        // (or the last chain line) and its continuation.
+        if is_chain_continuation(line) && !function_scope.claims_limit_continuation(i) {
+            bounded = None;
+            bounded_root = None;
+            let spliced = (chain_tail + 1..i).all(|between| {
+                chain_ctx.is_context_line(lines[between])
+                    || stats_scope.is_declaration(between)
+                    || triangle_scope.is_given_line(between)
+                    || (discrete_scope.is_definition(between)
+                        && discrete_scope.definition_error(between).is_none())
+            });
+            let rest = line.trim().strip_prefix('=').unwrap_or("");
+            // With no run going, the right side of the line above starts one:
+            // its own verdict stands, and this line says that side again.
+            if !(chain_question.is_some() && spliced) {
+                chain_question = None;
+                let above = (0..i).rev().find(|&at| !chain_ctx.is_context_line(lines[at]));
+                let holds = |at: usize| {
+                    !matches!(states[at], LineState::Wrong { .. } | LineState::Carried { .. } | LineState::Unsupported(_))
+                };
+                if let Some((at, value)) = above.filter(|&at| holds(at)).and_then(|at| Some((at, carried_value(lines[at])?))) {
+                    if same_letters(&value, rest) {
+                        chain_question = Some(at);
+                        chain_value = Some(value.clone());
+                        chain_last = Some(value);
+                        chain_root = None;
+                    }
+                }
+            }
+            if chain_question.is_none() {
+                chain_question = None;
+                states.push(LineState::Unsupported(StepError::NoContext));
+                continue;
+            }
+            let (verdict, used, last_elem) = continuation_claim(
+                chain_value.as_ref().unwrap(),
+                chain_last.as_ref().unwrap(),
+                rest,
+                &chain_ctx,
+            );
+            let mut context = used;
+            context.push(chain_question.unwrap());
+            context.sort_unstable();
+            context.dedup();
+            match verdict {
+                ChainVerdict::Right => {
+                    states.push(if chain_root.is_some() {
+                        LineState::Recovered
+                    } else {
+                        LineState::Proven
+                    });
+                    if let Some(value) = last_elem {
+                        chain_last = Some(value);
+                    }
+                    chain_tail = i;
+                }
+                ChainVerdict::DomainOnly(evidence) => {
+                    states.push(LineState::TrigDomainOnly { evidence });
+                    chain_tail = i;
+                }
+                ChainVerdict::Wrong(counterexample) => {
+                    match chain_root {
+                        None => {
+                            deps[i] = Some(context);
+                            states.push(LineState::Wrong { counterexample });
+                            chain_root = Some(i);
+                        }
+                        Some(root_idx) => {
+                            let mut carried = context;
+                            carried.push(root_idx);
+                            carried.sort_unstable();
+                            carried.dedup();
+                            deps[i] = Some(carried);
+                            states.push(LineState::Carried {
+                                root: root_idx,
+                                counterexample,
+                            });
+                        }
+                    }
+                    chain_tail = i;
+                }
+                ChainVerdict::Grey(error) => {
+                    states.push(LineState::Unsupported(error));
+                    chain_question = None;
+                }
+            }
+            continue;
+        }
+        // A chain line (several values, or an operator on both sides)
+        // is judged on its own links, fresh: its verdict can depend on
+        // substitution lines elsewhere in the derivation, so it is
+        // never cached without them.
+        if is_chain_claim(line) && !function_scope.claims_chain_line(i, line) {
+            bounded = None;
+            bounded_root = None;
+            let elements = chain_elements(line);
+            let (verdict, used) = chain_claim(line, &chain_ctx);
+            let proven = matches!(verdict, ChainVerdict::Right | ChainVerdict::DomainOnly(_));
+            match verdict {
+                ChainVerdict::Right => states.push(LineState::Proven),
+                ChainVerdict::DomainOnly(evidence) => {
+                    states.push(LineState::TrigDomainOnly { evidence })
+                }
+                ChainVerdict::Wrong(counterexample) => {
+                    deps[i] = Some(used);
+                    states.push(LineState::Wrong { counterexample });
+                }
+                ChainVerdict::Grey(error) => {
+                    states.push(LineState::Unsupported(error))
+                }
+            }
+            if let Some(elements) = elements {
+                if let (Some(first), Some(last)) = (elements.first(), elements.last()) {
+                    chain_question = Some(i);
+                    chain_value = Some(first.clone());
+                    chain_last = Some(if proven { last.clone() } else { first.clone() });
+                    chain_root = if matches!(states[i], LineState::Wrong { .. }) {
+                        Some(i)
+                    } else {
+                        None
+                    };
+                    chain_tail = i;
+                }
+            }
+            continue;
+        }
+        // A bare calculus question is context for its own chain: like a
+        // premise it is never marked right, and later `= ...` lines are
+        // judged against it. A bare arithmetic value seeds a chain only
+        // when the next working line actually continues it.
+        if is_bare_chain_question(line)
+            || (is_arithmetic_value(line) && chain_continues_after(lines, i, &chain_ctx))
+        {
+            bounded = None;
+            bounded_root = None;
+            let value = value_of(line).unwrap_or(ChainValue::Expr(line.trim().to_string()));
+            states.push(LineState::Premise);
+            if is_limit(line) {
+                limit_page_prev = Some(i);
+            }
+            chain_question = Some(i);
+            chain_last = Some(value.clone());
+            chain_value = Some(value);
+            chain_root = (0..i).find(|idx| {
+                matches!(states[*idx], LineState::Wrong { .. })
+                    && chain_ctx.is_context_line(lines[*idx])
+            });
+            chain_tail = i;
+            continue;
+        }
+        // Triangle numbers are context for this box, like a `data`
+        // declaration; a malformed or conflicting one is grey where
+        // written. Neither supplies nor breaks algebra context.
+        if triangle_scope.is_given_line(i) {
+            bounded = None;
+            bounded_root = None;
+            states.push(match triangle_scope.given_error(i) {
+                Some(error) => LineState::Unsupported(error),
+                None => LineState::Premise,
+            });
+            continue;
+        }
+        // A triangle claim is judged against this box's stated numbers
+        // on its own, exactly as in a typed box.
+        if triangle_scope.claims_line(line) {
+            bounded = None;
+            bounded_root = None;
+            match triangle_scope.check(line) {
+                Ok(MethodCheck::Right) => states.push(LineState::Proven),
+                Ok(MethodCheck::Wrong { evidence }) => {
+                    deps[i] = Some(triangle_scope.claim_given_lines(line));
+                    states.push(LineState::Wrong {
+                        counterexample: Counterexample::integral(evidence),
+                    });
+                }
+                Err(error) => states.push(LineState::Unsupported(error)),
             }
             continue;
         }
         // A unit claim is a self-contained exercise. It is judged on its own
         // and neither supplies nor breaks algebra context. It also ends a
         // pending bounded trig equation: the solution must follow it directly.
-        if is_unit_claim(line) {
+        if is_unit_claim(line) && !is_limit(line) {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match unit_claim(line) {
@@ -320,6 +735,157 @@ fn check_inner_with_deps(
             }
             states.push(state);
             continue;
+        }
+        // A named-function statement is context for this box, never
+        // marked right; a claim naming a defined function is judged
+        // against that definition and is never cached without it. Lines
+        // no definition claims keep their existing lanes below.
+        if function_scope.claims_at(i, line) {
+            mean_value = function_scope.is_mean_value(line).then_some(i);
+            bounded = None;
+            bounded_root = None;
+            let chain_prev =
+                last_proven.filter(|&known| function_scope.is_chain_eq(known));
+            let supplies = function_scope.supplies_context(i, line);
+            match function_scope.check_at(i, line, chain_prev) {
+                Ok(FunctionVerdict::Right { .. }) => {
+                    states.push(LineState::Proven);
+                    if supplies {
+                        last_proven = Some(i);
+                        root = None;
+                        system_premises.clear();
+                    }
+                }
+                Ok(FunctionVerdict::Recovered { .. }) => {
+                    states.push(LineState::Recovered);
+                    if supplies {
+                        last_proven = Some(i);
+                        root = None;
+                        system_premises.clear();
+                    }
+                }
+                Ok(FunctionVerdict::Derivative { domain, .. }) => {
+                    states.push(LineState::Derivative { domain });
+                }
+                Ok(FunctionVerdict::DomainOnly { evidence, .. }) => {
+                    states.push(LineState::TrigDomainOnly { evidence });
+                }
+                Ok(FunctionVerdict::Limit { claim, .. }) => {
+                    states.push(LineState::Limit {
+                        value: claim.actual,
+                        continuity: claim.continuity,
+                    });
+                }
+                Ok(FunctionVerdict::Wrong { counterexample, .. }) if counterexample.true_elsewhere().is_some() => {
+                    states.extend(counterexample.true_elsewhere().map(|evidence| LineState::TrigDomainOnly { evidence }));
+                    if supplies {
+                        last_proven = Some(i);
+                        root = None;
+                        system_premises.clear();
+                    }
+                }
+                Ok(FunctionVerdict::Wrong {
+                    counterexample,
+                    used,
+                }) => {
+                    deps[i] = Some(used);
+                    states.push(LineState::Wrong { counterexample });
+                    if supplies {
+                        root = Some(i);
+                    }
+                }
+                Ok(FunctionVerdict::Carried {
+                    root: carried_root,
+                    counterexample,
+                    used,
+                }) => {
+                    deps[i] = Some(used);
+                    states.push(LineState::Carried {
+                        root: carried_root,
+                        counterexample,
+                    });
+                    if supplies && root.is_none() {
+                        root = Some(i);
+                    }
+                }
+                Ok(FunctionVerdict::Context) => {
+                    states.push(LineState::Premise);
+                    if supplies {
+                        last_proven = Some(i);
+                        root = None;
+                        system_premises.clear();
+                    }
+                }
+                Err(error) => {
+                    states.push(LineState::Unsupported(error));
+                    if supplies && !matches!(error, StepError::IncompleteSolutions | StepError::ExtraSolutions) {
+                        last_proven = None;
+                        root = None;
+                        broken = true;
+                        system_premises.clear();
+                    }
+                }
+            }
+            continue;
+        }
+        if function_scope.is_definition(i) {
+            bounded = None;
+            bounded_root = None;
+            states.push(match function_scope.definition_error(i) {
+                Some(error) => LineState::Unsupported(error),
+                None => LineState::Premise,
+            });
+            continue;
+        }
+        // The rest of a mean value page: its answers are the ones inside the
+        // interval, however many steps down they come.
+        if mean_value.is_some_and(|ratio| ratio + 1 < i && function_scope.mean_value_answer(lines[ratio], line)) {
+            (bounded, bounded_root) = (None, None);
+            states.push(LineState::Proven);
+            last_proven = Some(i);
+            root = None;
+            continue;
+        }
+        // A mean-value solve line (`c = 1`) right after its ratio line is
+        // judged against that ratio, exactly, like the ratio itself.
+        if i > 0 {
+            if let Some(verdict) = function_scope.mvt_c_verdict(lines[i - 1], line) {
+                bounded = None;
+                bounded_root = None;
+                let state = match verdict {
+                    Ok(FunctionVerdict::Right { .. }) => LineState::Proven,
+                    Ok(FunctionVerdict::Wrong {
+                        counterexample,
+                        used,
+                    }) => {
+                        deps[i] = Some(used);
+                        LineState::Wrong { counterexample }
+                    }
+                    Ok(_) => LineState::Unsupported(StepError::UnsupportedGiven),
+                    Err(error) => LineState::Unsupported(error),
+                };
+                if matches!(state, LineState::Wrong { .. }) {
+                    root = Some(i);
+                }
+                states.push(state);
+                continue;
+            }
+            if let Some(step) = (mean_value == Some(i - 1)).then(|| function_scope.mean_value_step(lines[i - 1], line)).flatten() {
+                (bounded, bounded_root) = (None, None);
+                states.push(match step {
+                    Step::Right => {
+                        (last_proven, root, broken) = (Some(i), None, false);
+                        LineState::Proven
+                    }
+                    Step::Wrong { counterexample } => {
+                        deps[i] = Some(vec![i - 1]);
+                        root = Some(i);
+                        LineState::Wrong { counterexample }
+                    }
+                    Step::Unsupported(error) => LineState::Unsupported(error),
+                });
+                continue;
+            }
         }
         // A limit claim is an exercise in itself, not a step from the line
         // above. It is judged even when it is the first line, and it neither
@@ -343,8 +909,12 @@ fn check_inner_with_deps(
             });
             if matches!(state, LineState::Wrong { .. }) {
                 deps[i] = Some(Vec::new());
+                if limit_root.is_none() {
+                    limit_root = Some(i);
+                }
             }
             states.push(state);
+            limit_page_prev = Some(i);
             continue;
         }
         // A derivative claim is also an exercise in itself. It is checked on
@@ -354,6 +924,7 @@ fn check_inner_with_deps(
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match derivative_claim(line) {
                 Ok(DerivativeCheck::Right { domain }) => LineState::Derivative { domain },
+                Ok(DerivativeCheck::DomainOnly(evidence)) => LineState::TrigDomainOnly { evidence },
                 Ok(DerivativeCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::derivative(evidence),
                 },
@@ -386,10 +957,10 @@ fn check_inner_with_deps(
         // An integration claim is self-contained too: an antiderivative is
         // proven by differentiating it, and a definite integral has its own
         // exact value. It neither supplies nor breaks algebra context.
-        if is_integral_claim(line) {
+        if is_integral_claim(line) || is_worded_integral_claim(line) {
             bounded = None;
             bounded_root = None;
-            let state = cached_line(&mut cache, line, |line| match integral_claim(line) {
+            let mut state = cached_line(&mut cache, line, |line| match integral_claim(line) {
                 Ok(IntegralCheck::Antiderivative { family, domain }) => {
                     LineState::Integral { family, domain }
                 }
@@ -400,6 +971,22 @@ fn check_inner_with_deps(
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            // An `area =` / `average value =` chain line names its
+            // integral in words; the integral it spells out is judged
+            // instead, and only an undecided line reaches it.
+            if matches!(state, LineState::Unsupported(_)) && is_worded_integral_claim(line) {
+                state = match worded_integral_claim(line) {
+                    Ok(IntegralCheck::Antiderivative { family, domain }) => {
+                        LineState::Integral { family, domain }
+                    }
+                    Ok(IntegralCheck::Definite) => LineState::Definite,
+                    Ok(IntegralCheck::Area) => LineState::Area,
+                    Ok(IntegralCheck::Wrong { evidence }) => LineState::Wrong {
+                        counterexample: Counterexample::integral(evidence),
+                    },
+                    Err(error) => LineState::Unsupported(error),
+                };
+            }
             if matches!(state, LineState::Wrong { .. }) {
                 deps[i] = Some(Vec::new());
             }
@@ -482,7 +1069,7 @@ fn check_inner_with_deps(
         }
         // A coordinate-geometry value claim states its whole result, so it
         // is judged on its own and neither supplies nor breaks context.
-        if is_coord_value_claim(line) {
+        if is_coord_value_claim(line) && !crate::math::is_polar_relation_line(line) {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match coord_claim(line) {
@@ -569,7 +1156,7 @@ fn check_inner_with_deps(
         // An nth-term claim is judged against this box's stated sequence,
         // fresh and uncached because its verdict depends on that scope. A
         // stated term or parameter line no other line decides is context.
-        if is_sequence_claim(line) {
+        if is_sequence_claim(line) && !crate::math::is_polar_relation_line(line) {
             bounded = None;
             bounded_root = None;
             match sequence_scope.check_at(i, line) {
@@ -620,18 +1207,91 @@ fn check_inner_with_deps(
             }
             continue;
         }
+        // A sign chart, its solution line, or a rational-function
+        // claim is judged against this box's stated inequality or
+        // given function. It neither supplies nor breaks context.
+        if sign_scope.claims_at(i, line) {
+            bounded = None;
+            bounded_root = None;
+            match sign_scope.check(line) {
+                Ok(MethodCheck::Right) => states.push(LineState::Proven),
+                Ok(MethodCheck::Wrong { evidence }) => {
+                    deps[i] = Some(sign_scope.used_lines(line));
+                    states.push(LineState::Wrong {
+                        counterexample: Counterexample::integral(evidence),
+                    });
+                }
+                Err(error) => states.push(LineState::Unsupported(error)),
+            }
+            continue;
+        }
+        if sign_scope.is_function_given(i) {
+            states.push(LineState::Premise);
+            continue;
+        }
+        // A conic's centre, focus and the like are facts about the nearest
+        // conic equation above. Each stands alone, so a list of them is
+        // judged one by one; one about a wrong equation stays grey.
+        if is_conic_property(line) {
+            let above = (0..i).rev().find(|&k| is_conic_equation(lines[k]) || is_circle_equation(lines[k]));
+            let judged = match above {
+                Some(k) if !matches!(states[k], LineState::Wrong { .. } | LineState::Carried { .. }) => {
+                    conic_property(lines[k], line)
+                }
+                _ => Err(StepError::NoContext),
+            };
+            states.push(match judged {
+                Ok(MethodCheck::Right) => LineState::Proven,
+                Ok(MethodCheck::Wrong { evidence }) => {
+                    deps[i] = Some(above.into_iter().collect());
+                    LineState::Wrong { counterexample: Counterexample::integral(evidence) }
+                }
+                Err(error) => LineState::Unsupported(error),
+            });
+            continue;
+        }
         // A tangent, monotonic or extremum claim is also self-contained. It is
         // judged on its own and neither supplies nor breaks algebra context.
         if is_application_claim(line) {
             bounded = None;
             bounded_root = None;
-            let state = cached_line(&mut cache, line, |line| match application_claim(line) {
+            let mut state = cached_line(&mut cache, line, |line| match application_claim(line) {
                 Ok(ApplicationCheck::Right) => LineState::Application,
                 Ok(ApplicationCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::application(evidence),
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            // A page-style claim naming a defined function (`f is
+            // increasing on ...`) reads with the body's own words; only an
+            // undecided line is retried, and the retry must decide it.
+            if matches!(state, LineState::Unsupported(_)) {
+                if let Some(text) = function_scope.application_line_text(line) {
+                    if let Ok(check) = application_claim(&text) {
+                        state = match check {
+                            ApplicationCheck::Right => LineState::Application,
+                            ApplicationCheck::Wrong { evidence } => LineState::Wrong {
+                                counterexample: Counterexample::application(evidence),
+                            },
+                        };
+                    }
+                }
+            }
+            // A worded or shorthand claim the long forms do not read
+            // (`critical points at x = ...`, `f' > 0 on ...`) is
+            // normalised by the worded judge against this page's
+            // definitions; only an undecided line reaches it.
+            if matches!(state, LineState::Unsupported(_)) {
+                if let Some(judged) = function_scope.worded_application(line) {
+                    state = match judged {
+                        Ok(ApplicationCheck::Right) => LineState::Application,
+                        Ok(ApplicationCheck::Wrong { evidence }) => LineState::Wrong {
+                            counterexample: Counterexample::application(evidence),
+                        },
+                        Err(error) => LineState::Unsupported(error),
+                    };
+                }
+            }
             if matches!(state, LineState::Wrong { .. }) {
                 deps[i] = Some(Vec::new());
             }
@@ -651,6 +1311,7 @@ fn check_inner_with_deps(
                     states.push(LineState::Unsupported(error));
                     last_proven = None;
                     root = None;
+                    broken = true;
                 }
             }
             continue;
@@ -759,7 +1420,7 @@ fn check_inner_with_deps(
         }
         // A trig value or identity is also a self-contained exercise. It is
         // judged on its own and neither supplies nor breaks algebra context.
-        if is_trig_claim(line) {
+        if is_trig_claim(line) && !crate::math::is_polar_relation_line(line) {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match trig_claim(line) {
@@ -772,6 +1433,19 @@ fn check_inner_with_deps(
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            // `cos(x) = sin(x)` alone reads as an identity, and a false one.
+            // Under `f'(x) = cos(x) - sin(x)` it is the equation to solve.
+            let state = match state {
+                LineState::Wrong { ref counterexample }
+                    if i > 0
+                        && matches!(counterexample.trig_evidence(), Some(TrigEvidence::Identity { .. }))
+                        && !matches!(states[i - 1], LineState::Wrong { .. } | LineState::Carried { .. })
+                        && same_trig_equation(lines[i - 1], line) =>
+                {
+                    LineState::Unsupported(StepError::TrigEquation)
+                }
+                state => state,
+            };
             if matches!(state, LineState::Wrong { .. }) {
                 deps[i] = Some(Vec::new());
             }
@@ -814,25 +1488,40 @@ fn check_inner_with_deps(
         }
         // The first supported algebra line is the premise, wherever it
         // sits: valid definitions and data declarations before it are
-        // context lines and do not take its place. A self-contained claim
-        // first still leaves following algebra without context, exactly as
-        // a limit first does on the main checker. Transparent over-budget
-        // context lines (grey Overflow above) count as context here too;
-        // an over-budget set claim does not, as within budget.
+        // context lines and do not take its place. After a self-contained
+        // claim, such as a derivative or a limit, an equation starts its own
+        // work (`d/dx (x^2 - 4x) = 2x - 4`, then `2x - 4 = 0`). A bare value
+        // or a line of arithmetic there starts nothing: `x = 1` and then
+        // `x = -1` are a list, and neither says the other is wrong.
+        // Transparent over-budget context lines (grey Overflow above) count
+        // as context.
         if last_proven.is_none()
             && !broken
-            && !premise_taken
-            && states.iter().all(|state| {
-                matches!(
-                    state,
-                    LineState::Premise | LineState::Unsupported(StepError::Overflow)
-                )
-            })
+            && (opens_work(line)
+                || !claimed
+                    && states.iter().all(|state| {
+                        matches!(
+                            state,
+                            LineState::Premise | LineState::Unsupported(StepError::Overflow)
+                        )
+                    }))
         {
             match cached_step(&mut cache, line, line) {
                 Step::Right => {
                     states.push(LineState::Premise);
                     last_proven = Some(i);
+                    // A plain value first line may be the question of a
+                    // chain whose `= ...` continuations follow.
+                    match value_of(line) {
+                        Some(value) => {
+                            chain_question = Some(i);
+                            chain_last = Some(value.clone());
+                            chain_value = Some(value);
+                            chain_root = None;
+                            chain_tail = i;
+                        }
+                        None => chain_question = None,
+                    }
                     // A linear equation first line may be the first equation
                     // of a consecutive-line system; later lines decide.
                     if crate::system::context(&[line]).is_ok() {
@@ -850,6 +1539,17 @@ fn check_inner_with_deps(
                     broken = true;
                 }
             }
+            continue;
+        }
+        // A curve that cannot be compared with the work above starts its own:
+        // the next graph in a list, or the second equation of a system.
+        let fresh = |line: &str| is_conic_equation(line) || crate::math::is_polar_relation_line(line);
+        if (broken || last_proven.is_none()) && fresh(line) && matches!(cached_step(&mut cache, line, line), Step::Right) {
+            states.push(LineState::Premise);
+            last_proven = Some(i);
+            root = None;
+            broken = false;
+            system_premises.clear();
             continue;
         }
         if broken {
@@ -966,6 +1666,29 @@ fn check_inner_with_deps(
                 states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
                 last_proven = Some(i);
                 root = None;
+                // A proven bare value may carry a chain onward: it becomes
+                // the last proven value, or the question when no chain
+                // stands yet.
+                if let Some(value) = value_of(line) {
+                    if chain_question.is_none() {
+                        chain_question = Some(i);
+                        chain_value = Some(value.clone());
+                        chain_root = None;
+                    }
+                    chain_last = Some(value);
+                    chain_tail = i;
+                }
+            }
+            // A cancelled factor changes nothing but one point, so the steps
+            // below carry on from it.
+            Step::Wrong { counterexample } if counterexample.true_elsewhere().is_some() => {
+                states.extend(counterexample.true_elsewhere().map(|evidence| LineState::TrigDomainOnly { evidence }));
+                last_proven = Some(i);
+                root = None;
+            }
+            // The answers of a squared equation, before they are tried.
+            Step::Wrong { .. } if squared.is_some_and(|from| matches!(cached_step(&mut cache, lines[from], line), Step::Right)) => {
+                states.push(LineState::Unsupported(StepError::ExtraSolutions));
             }
             Step::Wrong { counterexample } => {
                 if let Some(root) = root {
@@ -977,13 +1700,27 @@ fn check_inner_with_deps(
                     root = Some(i);
                 }
             }
+            // So does the algebra written under a curve, such as `0 = x^2 - 4`
+            // under `y = x^2 - 4`.
+            Step::Unsupported(_)
+                if (fresh(line) || fresh(lines[last])) && matches!(cached_step(&mut cache, line, line), Step::Right) =>
+            {
+                states.push(LineState::Premise);
+                last_proven = Some(i);
+                root = None;
+                if crate::system::context(&[line]).is_ok() {
+                    system_premises = vec![i];
+                }
+            }
             Step::Unsupported(e) => {
                 states.push(LineState::Unsupported(e));
                 // A partial solution set is grey but does not break the
                 // chain: later lines are still judged against the last
                 // proven line. It is not an error, so a later false line
                 // is never blamed on it.
-                if e != StepError::IncompleteSolutions {
+                if e == StepError::ExtraSolutions {
+                    squared = Some(i);
+                } else if e != StepError::IncompleteSolutions {
                     last_proven = None;
                     root = None;
                     broken = true;
@@ -993,6 +1730,84 @@ fn check_inner_with_deps(
     }
     debug_assert_eq!(states.len(), deps.len(), "one dependency set per line");
     (Derivation { lines: states }, deps)
+}
+
+/// Where one implicit exercise has got to.
+#[derive(Default)]
+struct ImplicitRun {
+    /// The relation, then the last differentiated line that holds.
+    last: Option<usize>,
+    /// Equations and numbers of this exercise that stand.
+    known: Vec<usize>,
+    /// The first wrong rate, and the first wrong line of working beside it.
+    roots: [Option<usize>; 2],
+    /// The relation itself is wrong, so nothing under it can be trusted.
+    lost: bool,
+}
+
+impl ImplicitRun {
+    /// The line's state and the lines it rests on, or `None` when it is an
+    /// exercise of another lane's.
+    fn judge(&mut self, scope: &crate::math::ImplicitScope, i: usize) -> Option<(LineState, Option<Vec<usize>>)> {
+        use crate::math::{ImplicitLine, ImplicitVerdictKind};
+        let rate = scope.is_differentiated_at(i);
+        let relation = scope.is_relation(i);
+        let verdict = match scope.judge(i, self.last, &self.known) {
+            ImplicitLine::NotMine => return None,
+            ImplicitLine::Unsupported(error) => return Some((LineState::Unsupported(error), None)),
+            ImplicitLine::Premise => {
+                self.known.push(i);
+                if relation {
+                    self.last = Some(i);
+                }
+                return Some((LineState::Premise, None));
+            }
+            ImplicitLine::Verdict(verdict) => verdict,
+        };
+        if self.lost && rate {
+            return Some((LineState::Unsupported(StepError::NoContext), None));
+        }
+        if matches!(verdict.kind, ImplicitVerdictKind::Given) {
+            self.last = Some(i);
+            return Some((LineState::Premise, None));
+        }
+        let root = &mut self.roots[usize::from(!rate)];
+        let counterexample = match verdict.kind {
+            kind @ (ImplicitVerdictKind::Right | ImplicitVerdictKind::DomainOnly(_)) => {
+                let recovered = root.take().is_some();
+                if rate || relation {
+                    self.last = Some(i);
+                }
+                self.known.push(i);
+                return Some((
+                    match kind {
+                        ImplicitVerdictKind::DomainOnly(evidence) => LineState::ImplicitDomainOnly { evidence },
+                        _ if recovered => LineState::Recovered,
+                        _ => LineState::Proven,
+                    },
+                    None,
+                ));
+            }
+            ImplicitVerdictKind::Wrong(evidence) => crate::math::Counterexample::implicit(*evidence),
+            ImplicitVerdictKind::Algebra(counterexample) => *counterexample,
+            ImplicitVerdictKind::Given => return None,
+        };
+        self.lost |= relation;
+        let mut used = verdict.used;
+        let state = match *root {
+            Some(root) => {
+                used.push(root);
+                LineState::Carried { root, counterexample }
+            }
+            None => {
+                *root = Some(i);
+                LineState::Wrong { counterexample }
+            }
+        };
+        used.sort_unstable();
+        used.dedup();
+        Some((state, Some(used)))
+    }
 }
 
 #[cfg(test)]
@@ -1300,12 +2115,9 @@ mod tests {
         assert_eq!(states[0], LineState::Premise);
         assert!(matches!(states[1], LineState::Unsupported(_)));
         assert_eq!(states[2], LineState::Unsupported(StepError::NoContext));
-        // A self-contained claim first still leaves following algebra
-        // without context, exactly as a limit first does.
+        // The equation after a self-contained claim starts its own work.
         let states = check(&["C(5,2) = 10", "2x+6=14", "2x=8"]).lines;
-        assert_eq!(states[0], LineState::Discrete);
-        assert_eq!(states[1], LineState::Unsupported(StepError::NoContext));
-        assert_eq!(states[2], LineState::Unsupported(StepError::NoContext));
+        assert_eq!(states, vec![LineState::Discrete, LineState::Premise, LineState::Proven]);
     }
 
     #[test]
@@ -1407,9 +2219,11 @@ mod tests {
             check(&["lim_{x->0} (e^x-1-x)/x^2 = 1"]).lines.as_slice(),
             [LineState::Wrong { .. }]
         ));
+        // `sqrt(x^2+1)` is continuous at 1 with exact value `sqrt(2)`,
+        // so the claim `= 1` is wrong, not merely unproven.
         assert!(matches!(
             check(&["lim_{x->1} sqrt(x^2+1) = 1"]).lines.as_slice(),
-            [LineState::Unsupported(_)]
+            [LineState::Wrong { .. }]
         ));
     }
 
@@ -1437,10 +2251,10 @@ mod tests {
         assert!(matches!(yellow[1], LineState::TrigDomainOnly { .. }));
         assert_eq!(yellow[0], LineState::Premise);
         assert_eq!(yellow[2], LineState::Proven);
-        // On its own it supplies no context to the line after it.
+        // On its own it is never what the next line is judged against.
         let first = check(&["tan(x)cos(x) = sin(x)", "2x=8"]).lines;
         assert!(matches!(first[0], LineState::TrigDomainOnly { .. }));
-        assert_eq!(first[1], LineState::Unsupported(StepError::NoContext));
+        assert_eq!(first[1], LineState::Premise);
         // A trig equation is grey, but as a self-contained claim it neither
         // breaks nor supplies the algebra chain around it.
         assert_eq!(
@@ -1768,10 +2582,9 @@ mod tests {
     }
 
     #[test]
-    fn an_over_budget_set_claim_still_takes_the_premise_place() {
-        // A set claim before any algebra leaves that algebra without a
-        // premise. Past the budget it is grey, and the algebra after it
-        // must be judged exactly as after its within-budget twin.
+    fn algebra_after_an_over_budget_set_claim_matches_its_short_twin() {
+        // Past the budget a set claim is grey, and the algebra after it is
+        // judged exactly as after its within-budget twin.
         let pad = " ".repeat(9000);
         let long = format!("{{1}}'{pad}= {{2,3}}");
         assert!(long.len() > MAX_LINE_BYTES);
@@ -1815,5 +2628,78 @@ mod tests {
         let mut cache = CheckCache::new();
         assert_eq!(check_with_cache(&lines, &mut cache), check(&lines));
         assert_eq!(check_with_cache(&lines, &mut cache), check(&lines));
+    }
+
+    /// One letter per line: premise, green, red or unsure.
+    fn letters(lines: &[&str]) -> String {
+        check(lines)
+            .lines
+            .iter()
+            .map(|state| match state {
+                LineState::Premise => 'p',
+                LineState::Wrong { .. } | LineState::Carried { .. } => 'r',
+                LineState::Unsupported(_) => '?',
+                _ => 'g',
+            })
+            .collect()
+    }
+
+    #[test]
+    fn precalculus_work_is_never_marked_on_a_guess() {
+        let cases: &[(&[&str], &str)] = &[
+            // Each fact about a conic is judged on its own.
+            (&["x^2/25 + y^2/9 = 1", "centre: (0,0)", "vertices: (5,0), (-5,0)", "foci: (4,0), (-4,0)", "eccentricity: 4/5"], "pgggg"),
+            (&["x^2/25 + y^2/9 = 1", "focus: (4,0)", "focus: (-4,0)", "focus: (3,0)"], "pggr"),
+            (&["x^2/25 + y^2/9 = 1", "vertices: (5,0), (5,0)"], "pr"),
+            (&["x^2/25 + y^2/9 = 1", "vertices: (5,0), (-5,0), (0,3), (0,-3)"], "p?"),
+            (&["x^2/25 + y^2/9 = 1", "vertices: (5,0), (-5,0), (3,12/5), (0,-3)"], "pr"),
+            (&["x^2/25 + y^2/9 = 1", "eccentricity: 5 4"], "p?"),
+            (&["y^2/9 - x^2/16 = 1", "asymptotes: y = 3/4 x, y = -3/4 x"], "pg"),
+            (&["y^2/9 - x^2/16 = 1", "asymptote: x = 4/3 y"], "pg"),
+            (&["y^2/9 - x^2/16 = 1", "asymptote: y = 4/3 x"], "pr"),
+            (&["x^2 + y^2 = 25", "centre: (1,0)"], "p?"),
+            (&["y = x^2 + 2x", "y = x(x+2)", "y = (x+1)^2 - 1", "vertex: (-1, -1)", "focus: (-1, -3/4)", "directrix: y = -5/4"], "pggggg"),
+            // Two curves in a row may be a system or the next graph.
+            (&["x^2+4y^2=16", "x^2-y^2=4"], "pp"),
+            (&["y = x^2", "y = 2x^2 - 4"], "pp"),
+            (&["y = x^2 - 4x + 7", "y = (x-2)^2 + 4"], "pr"),
+            (&["y = x^2 - 4", "0 = x^2 - 4", "x = 2 or x = -2"], "ppg"),
+            (&["y = x^2 - 4", "0 = x^2 - 4", "x = 2 or x = -3"], "ppr"),
+            // Polar lines that could be about something else stay open.
+            (&["(x-1)^2+y^2=16", "r = 4"], "pp"),
+            (&["theta = pi/6", "theta = 5pi/6"], "pp"),
+            (&["theta = pi/4", "y = x"], "pg"),
+            (&["theta = pi/4", "y = 2x"], "pr"),
+            // Numbers that make no triangle decide nothing.
+            (&["given a = 3, b = 4, c = 6, C = 90 deg", "area = 6"], "p?"),
+            (&["given a = 3, b = 4, C = 90 deg", "c = 5", "sin(A) = 3/5", "A = 390 deg"], "pgg?"),
+            (&["given a = 5, b = 5, C = 60 deg", "A = 60 deg", "A = 420 deg"], "pgr"),
+            // Open ends are how most sign charts are written.
+            (&["x^2 - 4 >= 0", "signs: (-inf,-2) +, (-2,2) -, (2,inf) +", "x <= -2 or x >= 2"], "pgg"),
+            (&["x^2 - 4 > 0", "signs: (inf,-2) +, (-2,2) -, (2,inf) +"], "p?"),
+            (&["given f(x) = (x^2-4)/(x-2)", "hole: (2, 4)", "vertical asymptote: x = 2"], "pgr"),
+            (&["given f(x) = 1/(1/x)", "hole: (0, 0)", "domain: x != 0"], "pgg"),
+            (&["given f(x) = 0", "horizontal asymptote: y = 0"], "p?"),
+        ];
+        for (lines, want) in cases {
+            assert_eq!(letters(lines), *want, "{lines:?}");
+            // A typed box marks the same lines the same way.
+            for (i, state) in crate::words::checks(&lines.join("\n")).iter().enumerate() {
+                let typed = match state {
+                    None | Some(LineState::Premise) => 'p',
+                    Some(LineState::Wrong { .. } | LineState::Carried { .. }) => 'r',
+                    Some(LineState::Unsupported(_)) => '?',
+                    Some(_) => 'g',
+                };
+                assert_eq!(Some(typed), want.chars().nth(i), "typed {lines:?}, line {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_words_are_not_precalculus_claims() {
+        for text in ["focus: finish the essay", "vertex: the top point", "signs: stop, yield"] {
+            assert!(crate::words::checks(&format!("{text}\n{text}")).iter().all(Option::is_none), "{text}");
+        }
     }
 }

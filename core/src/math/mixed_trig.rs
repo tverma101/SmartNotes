@@ -1903,7 +1903,7 @@ fn eval_canon_zero(canon: &MixedCanon) -> ZeroEval {
     }
 }
 
-fn mixed_value_witness(
+pub(super) fn mixed_value_witness(
     derivative: &MixedCanon,
     claimed: &MixedCanon,
 ) -> Option<DerivativeEvidence> {
@@ -1913,11 +1913,6 @@ fn mixed_value_witness(
                 at: angle_zero(),
                 actual: Box::new(actual),
                 claimed: Box::new(given),
-            });
-        }
-        (ZeroEval::Defined(_), ZeroEval::Undefined) => {
-            return Some(DerivativeEvidence::Domain {
-                at: Rational::ZERO,
             });
         }
         _ => {}
@@ -1936,26 +1931,18 @@ fn mixed_value_witness(
                     claimed: given.display(),
                 });
             }
-            (MixedEval::Defined(_), MixedEval::Undefined) => {
-                return Some(DerivativeEvidence::TrigDomain { at: angle });
-            }
             _ => {}
         }
     }
     None
 }
 
-fn mixed_domain_witness(
-    derivative: &MixedCanon,
-    claimed: &MixedCanon,
-) -> Option<DerivativeEvidence> {
+fn mixed_domain_witness(derivative: &MixedCanon, claimed: &MixedCanon) -> Option<DerivativeCheck> {
     if matches!(
         (eval_canon_zero(derivative), eval_canon_zero(claimed)),
         (ZeroEval::Defined(_), ZeroEval::Undefined)
     ) {
-        return Some(DerivativeEvidence::Domain {
-            at: Rational::ZERO,
-        });
+        return Some(DerivativeCheck::undefined_at("0".into()));
     }
     for angle in trig_witness_angles() {
         if angle.turns.is_zero() {
@@ -1965,7 +1952,7 @@ fn mixed_domain_witness(
             (eval_canon_pi(derivative, angle), eval_canon_pi(claimed, angle)),
             (MixedEval::Defined(_), MixedEval::Undefined)
         ) {
-            return Some(DerivativeEvidence::TrigDomain { at: angle });
+            return Some(DerivativeCheck::undefined_at(angle.display()));
         }
     }
     None
@@ -2003,10 +1990,7 @@ pub(super) fn mixed_derivative_claim(
         if poles_covered(&claimed.poles, &function.poles)? {
             return Ok(DerivativeCheck::Right { domain });
         }
-        return match mixed_domain_witness(&derivative, &claimed.value) {
-            Some(evidence) => Ok(DerivativeCheck::Wrong { evidence }),
-            None => Err(StepError::UnprovenTrigDomain),
-        };
+        return mixed_domain_witness(&derivative, &claimed.value).ok_or(StepError::UnprovenTrigDomain);
     }
     match mixed_value_witness(&derivative, &claimed.value) {
         Some(evidence) => Ok(DerivativeCheck::Wrong { evidence }),

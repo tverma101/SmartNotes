@@ -6,13 +6,16 @@ use crate::math::{
     is_derivative, is_discrete_claim,
     is_discrete_set_claim, is_division_claim, is_equation, is_given_claim, is_identity,
     is_integral_claim, is_method_claim, is_multivar_claim, is_sequence_claim,
+    is_worded_integral_claim,
     is_two_var_identity, is_vector_claim, is_matrix_claim,
-    is_constant_claim, is_complex_claim, is_probability_claim, is_radical_claim, is_relation,
+    is_constant_claim, is_complex_claim, is_polar_relation_line, is_probability_claim,
+    is_radical_claim, is_relation,
     is_series_claim,
     is_stats_claim,
     is_trig_claim, is_unit_claim,
-    Counterexample, DiscreteCheck, DiscreteScope, GivenScope, ProbabilityCheck,
-    ProbabilityScope, Rational, SequenceScope, SequenceVerdict, SeriesResult, StatsScope, Step,
+    Counterexample, DiscreteCheck, DiscreteScope, FunctionScope, GivenScope, ProbabilityCheck,
+    MethodCheck, ProbabilityScope, Rational, SequenceScope, SequenceVerdict, SeriesResult,
+    SignChartScope, StatsScope, Step, TriangleScope,
     StepError, MAX_LINE_BYTES,
 };
 use std::cell::RefCell;
@@ -78,7 +81,12 @@ const MAX_LAID_BYTES: usize = 8 * 1024 * 1024;
 fn laid_bytes(key: &RunsKey, runs: &std::rc::Rc<Vec<Run>>) -> usize {
     key.text.capacity()
         + runs.capacity() * std::mem::size_of::<Run>()
-        + runs.iter().map(|r| r.text.capacity() + r.sum.as_ref().map_or(0, String::capacity)).sum::<usize>()
+        + runs.iter().map(|r| r.text.capacity() + r.sum.as_ref().map_or(0, String::capacity) + r.set.as_ref().map_or(0, set_bytes)).sum::<usize>()
+}
+
+fn set_bytes(set: &Set) -> usize {
+    use crate::mathtext::{Glyph, Layout, Rule};
+    std::mem::size_of::<Layout>() + set.lay.glyphs.capacity() * std::mem::size_of::<Glyph>() + set.lay.rules.capacity() * std::mem::size_of::<Rule>()
 }
 
 type LaidOut = std::collections::HashMap<u64, (RunsKey, std::rc::Rc<Vec<Run>>, usize)>;
@@ -109,6 +117,11 @@ pub struct Run {
     /// How far in it starts, and how wide it is.
     pub x: f32,
     pub w: f32,
+    /// Its row: how far down the box it starts, how tall it is, and where the
+    /// writing stands in it. A row of maths is as tall as its fractions.
+    pub y: f32,
+    pub h: f32,
+    pub base: f32,
     pub mark: Mark,
     /// The answer, if it's a sum ending in "=".
     pub sum: Option<String>,
@@ -117,6 +130,77 @@ pub struct Run {
     /// The paragraph this run belongs to, and its state on every wrapped run.
     pub para: usize,
     pub para_state: Option<LineState>,
+    /// The same line set as maths, for while it is not being typed.
+    pub(crate) set: Option<Set>,
+}
+
+/// A line of typed maths, typeset.
+#[derive(Clone)]
+pub(crate) struct Set {
+    pub lay: std::rc::Rc<crate::mathtext::Layout>,
+    /// Letter size, in page units.
+    pub em: f32,
+    /// How far in it starts. It is not as wide as the text it stands for.
+    pub x: f32,
+}
+
+impl Run {
+    /// How far in the line starts and how wide it is as it is drawn now.
+    pub(crate) fn span(&self, editing: bool) -> (f32, f32) {
+        match self.set.as_ref().filter(|_| !editing) {
+            Some(s) => (s.x, s.lay.width * s.em),
+            None => (self.x, self.w),
+        }
+    }
+}
+
+/// Whether a line is maths and nothing else: it says or asks something, with
+/// no word in it but the names maths is written with. A date or a lone letter
+/// is neither.
+fn only_maths(line: &str) -> bool {
+    const NAMES: [&str; 35] = [
+        "sin", "cos", "tan", "sec", "csc", "cot", "arcsin", "arccos", "arctan", "asin", "acos", "atan", "ln", "log", "exp", "sqrt", "abs", "lim", "int",
+        "sum", "inf", "infinity", "pi", "theta", "alpha", "beta", "phi", "or", "xy", "yx", "ab", "ac", "bc", "DNE", "deg",
+    ];
+    // A date or a page number is written with a dash too, so a difference
+    // needs its x and a sum needs a letter.
+    let (letter, digit) = (line.contains(char::is_alphabetic), line.contains(|c: char| c.is_ascii_digit()));
+    let mut says = line.contains(['=', '<', '>', '≤', '≥', '≠', '≈', '^', '√', '∫'])
+        || digit && (line.contains('+') && letter || line.contains('-') && line.contains('x'));
+    for word in line.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()) {
+        let mut c = word.chars();
+        let named = NAMES.contains(&word);
+        match (c.next(), c.next(), c.next()) {
+            (Some(_), None, _) => {}
+            (Some('d'), Some(_), None) => says |= line.contains("/d"),
+            _ if named => says |= word.len() > 2 && word != "deg",
+            _ => return false,
+        }
+    }
+    says
+}
+
+/// The line typeset, or None to leave it as typed.
+fn set_as_maths(t: &Text, line: &str, size: f32, look: &Look, room: f32) -> Option<(crate::mathtext::Layout, f32)> {
+    // Maths letters are smaller than the words' at one size; this evens them.
+    const EVEN: f32 = 1.15;
+    if look.bold || !only_maths(line) {
+        return None;
+    }
+    let lay = crate::mathtext::layout(line, t)?;
+    (lay.width * EVEN * size <= room).then_some((lay, EVEN * size))
+}
+
+/// How tall a row is and where its writing stands, with room for `set`.
+fn row(set: Option<&(crate::mathtext::Layout, f32)>, size: f32) -> (f32, f32) {
+    let Some((lay, em)) = set else { return (size * LEAD, size) };
+    // Plain maths keeps to the lines' own spacing; only what is taller than
+    // a line asks for more, and then for air above and below too.
+    let (up, down) = (lay.ascent * em, lay.descent * em);
+    let air = size * 0.16;
+    let base = if up > size * 1.02 { up + air } else { size };
+    let foot = if down > size * 0.36 { down + air } else { size * (LEAD - 1.0) };
+    (base + foot, base)
 }
 
 pub fn face(look: &Look) -> Face {
@@ -216,18 +300,29 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     let discrete = DiscreteScope::new(&paras);
     let sequences = SequenceScope::new(&paras);
     let stats = StatsScope::new(&paras);
+    let triangles = TriangleScope::new(&paras);
+    let signs = SignChartScope::new(&paras);
+    let implicit = crate::math::ImplicitScope::new(&paras);
+    let functions = FunctionScope::new(&implicit.function_view(&paras));
     let transparent = |at: usize| -> bool {
         (discrete.is_definition(at) && discrete.definition_error(at).is_none())
             || (!discrete.is_definition(at) && is_discrete_claim(paras[at].trim()))
             || givens.is_definition(at)
             || (is_given_claim(paras[at].trim())
                 && !is_series_claim(paras[at].trim())
-                && !is_discrete_claim(paras[at].trim()))
+                && !is_discrete_claim(paras[at].trim())
+                && !is_polar_relation_line(paras[at].trim())
+                && !is_integral_claim(paras[at].trim()))
             || sequences.is_list(at)
             || (is_sequence_claim(paras[at].trim())
                 && !is_series_claim(paras[at].trim())
                 && !is_discrete_claim(paras[at].trim()))
             || stats.is_declaration(at)
+            || triangles.is_given_line(at)
+            || triangles.claims_line(paras[at].trim())
+            || signs.claims_line(paras[at].trim())
+            || (!implicit.owns(at)
+                && (functions.is_definition(at) || functions.claims_at(at, paras[at].trim())))
     };
     let start = (0..para)
         .rev()
@@ -262,12 +357,48 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
 }
 
 fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
-    let paras: Vec<&str> = text.split('\n').collect();
+    let lines: Vec<&str> = text.split('\n').collect();
+    if !text.contains('≈') {
+        return checks_exact(text);
+    }
+    let rounded = crate::rounding::read(&crate::asked::over(&lines, &crate::asked::read(&lines)));
+    let written: Vec<&str> = lines.iter().zip(&rounded).map(|(line, r)| r.as_deref().unwrap_or(line)).collect();
+    let mut out = checks_exact(&written.join("\n"));
+    for (state, _) in out.iter_mut().zip(&rounded).filter(|(_, r)| r.is_some()) {
+        state.iter_mut().for_each(crate::rounding::settle);
+    }
+    out
+}
+
+fn checks_exact(text: &str) -> Vec<Option<LineState>> {
+    let written: Vec<&str> = text.split('\n').collect();
+    // `f(x) = 0` is sorted as the equation it stands for, and checked as
+    // written.
+    let asked = crate::asked::read(&written);
+    let paras = crate::asked::over(&written, &asked);
     let givens = GivenScope::new(&paras);
     let discrete = DiscreteScope::new(&paras);
     let probs = ProbabilityScope::new(&paras);
     let sequences = SequenceScope::new(&paras);
     let stats = StatsScope::new(&paras);
+    let triangles = TriangleScope::new(&paras);
+    let signs = SignChartScope::new(&paras);
+    // A stated number inside an implicit-differentiation box (`r = 3`
+    // between a relation and its rate) is context for that derivation,
+    // even when another lane reads the same shape as its own parameter
+    // (`r` the common ratio): it rides inside the run below.
+    let implicit_scope = crate::math::ImplicitScope::new(&paras);
+    let functions = FunctionScope::new(&implicit_scope.function_view(&paras));
+    let implicit_assignment = |at: usize| {
+        implicit_scope.owns(at) && implicit_scope.is_assignment_at(at)
+    };
+    // Named functions leave a page worked as an implicit derivation alone,
+    // as they do in the checker.
+    let claims = |at: usize, line: &str| !implicit_scope.owns(at) && functions.claims_at(at, line);
+    let defines = |at: usize| !implicit_scope.owns(at) && functions.is_definition(at);
+    // A lone `on [a, b]` line only states a definition's domain; it
+    // rides inside a run like a declaration and stays unmarked.
+    let domain_line = |at: usize| !implicit_scope.owns(at) && functions.is_domain_line(at);
     let mut out = vec![None; paras.len()];
     // A finite-set definition is context for its own box, not a graded
     // claim; a malformed or conflicting declaration is grey in place. A
@@ -334,6 +465,17 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
+        // Triangle numbers are context for their own box too, and are
+        // read before the function-givens lane sees the `given` prefix.
+        if triangles.is_given_line(at) {
+            out[at] = if over_budget(paras[at]) {
+                Some(LineState::Unsupported(StepError::Overflow))
+            } else {
+                triangles.given_error(at).map(LineState::Unsupported)
+            };
+            at += 1;
+            continue;
+        }
         // A given is context for its own box, not a graded claim. A malformed,
         // conflicting or circular declaration is grey where it is written.
         if givens.is_definition(at) {
@@ -367,13 +509,47 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         // such as `n(n+1)`, which are not function calls, and a discrete
         // claim keeps its lane first, so a counting call such as `C(5,2)`
         // is never read as a given-function call.
-        if is_given_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) {
+        // A triangle claim is judged against this box's stated numbers
+        // before any other lane sees the line.
+        if triangles.claims_line(line) {
+            out[at] = Some(if over_budget(line) {
+                LineState::Unsupported(StepError::Overflow)
+            } else {
+                match triangles.check(line) {
+                    Ok(MethodCheck::Right) => LineState::Proven,
+                    Ok(MethodCheck::Wrong { evidence }) => LineState::Wrong {
+                        counterexample: Counterexample::integral(evidence),
+                    },
+                    Err(error) => LineState::Unsupported(error),
+                }
+            });
+            at += 1;
+            continue;
+        }
+        // A sign chart, its solution line, or a rational-function
+        // claim is judged against this box's stated inequality or
+        // given function before any other lane sees the line.
+        if !over_budget(line) && signs.claims_at(at, line) {
+            out[at] = Some(match signs.check(line) {
+                Ok(MethodCheck::Right) => LineState::Proven,
+                Ok(MethodCheck::Wrong { evidence }) => LineState::Wrong {
+                    counterexample: Counterexample::integral(evidence),
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            at += 1;
+            continue;
+        }
+        if is_given_claim(line) && !claims(at, line) && !defines(at) && !is_series_claim(line) && !is_discrete_claim(line) && !is_polar_relation_line(line) && !is_integral_claim(line) {
             out[at] = Some(if over_budget(line) {
                 LineState::Unsupported(StepError::Overflow)
             } else {
                 match givens.check(line) {
                     Ok(Step::Right) => LineState::Given,
-                    Ok(Step::Wrong { counterexample }) => LineState::Wrong { counterexample },
+                    Ok(Step::Wrong { counterexample }) => match counterexample.true_elsewhere() {
+                        Some(evidence) => LineState::TrigDomainOnly { evidence },
+                        None => LineState::Wrong { counterexample },
+                    },
                     Ok(Step::Unsupported(error)) | Err(error) => LineState::Unsupported(error),
                 }
             });
@@ -395,7 +571,12 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         // sequence, exactly like a givens claim: it neither supplies nor
         // breaks the algebra chain around it. A stated term or parameter
         // line no other line decides stays unmarked context.
-        if is_sequence_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) {
+        if is_sequence_claim(line)
+            && !is_series_claim(line)
+            && !is_discrete_claim(line)
+            && !is_polar_relation_line(line)
+            && !implicit_assignment(at)
+        {
             out[at] = if over_budget(line) {
                 Some(LineState::Unsupported(StepError::Overflow))
             } else {
@@ -417,7 +598,12 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
-        if !relation(paras[at]) {
+        let edge = |i: usize| {
+            relation(paras[i])
+                || defines(i)
+                || claims(i, paras[i].trim())
+        };
+        if !edge(at) {
             at += 1;
             continue;
         }
@@ -429,20 +615,33 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         let end = (at..paras.len())
             .find(|&i| {
                 !transparent(i)
-                    && ((!relation(paras[i]) && !stats.is_declaration(i))
+                    && ((!edge(i) && !stats.is_declaration(i) && !domain_line(i))
                         || givens.is_definition(i)
+                        || triangles.is_given_line(i)
+                        || triangles.claims_line(paras[i].trim())
+                        || signs.claims_line(paras[i].trim())
                         || discrete.is_definition(i)
                         || probs.is_model(i)
                         || sequences.is_list(i)
                         || is_probability_claim(paras[i].trim())
                         || (is_given_claim(paras[i].trim())
+                            && !claims(i, paras[i].trim())
+                            && !defines(i)
                             && !is_series_claim(paras[i].trim())
-                            && !is_discrete_claim(paras[i].trim()))
+                            && !is_discrete_claim(paras[i].trim())
+                            && !is_polar_relation_line(paras[i].trim())
+                            && !is_integral_claim(paras[i].trim()))
                         || (is_sequence_claim(paras[i].trim())
                             && !is_series_claim(paras[i].trim())
-                            && !is_discrete_claim(paras[i].trim())))            })
+                            && !is_discrete_claim(paras[i].trim())
+                            && !is_polar_relation_line(paras[i].trim())
+                            && !implicit_assignment(i)))            })
             .unwrap_or(paras.len());
         let group: Vec<usize> = (at..end).filter(|&i| !transparent(i)).collect();
+        if group.is_empty() {
+            at += 1;
+            continue;
+        }
         // One equation is a premise, not a step; leave it and lone graph
         // equations unmarked. A lone limit, derivative, application,
         // integral, division, trigonometric claim, bounded trigonometric
@@ -454,6 +653,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             || is_derivative(paras[group[0]])
             || is_application_claim(paras[group[0]])
             || is_integral_claim(paras[group[0]])
+            || is_worded_integral_claim(paras[group[0]])
             || is_method_claim(paras[group[0]])
             || is_multivar_claim(paras[group[0]])
             || is_vector_claim(paras[group[0]])
@@ -469,9 +669,11 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             || is_constant_claim(paras[group[0]])
             || is_complex_claim(paras[group[0]])
             || is_discrete_claim(paras[group[0]])
+            || crate::math::is_chain_claim(paras[group[0]])
+            || claims(group[0], paras[group[0]].trim())
             || over_budget(paras[group[0]])
         {
-            let mut lines: Vec<&str> = group.iter().map(|&i| paras[i].trim()).collect();
+            let mut lines: Vec<&str> = group.iter().map(|&i| written[i].trim()).collect();
             // A scoped statistics claim reads its list from the whole box,
             // so carry every declaration of the box in the same call. They
             // ride at the end, where the scope scan still sees them, and
@@ -486,6 +688,25 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                         .map(|(_, s)| s.trim()),
                 );
             }
+            // A bare-function claim reads its definition from the whole
+            // box, exactly like a statistics list above, as does a
+            // worded application claim whose subject may be left out.
+            if group.iter().any(|&i| {
+                claims(i, paras[i].trim())
+                    || defines(i)
+                    || domain_line(i)
+                    || is_application_claim(paras[i].trim())
+            }) {
+                lines.extend(
+                    paras
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| {
+                            (defines(*i) || domain_line(*i)) && !over_budget(paras[*i])
+                        })
+                        .map(|(_, s)| s.trim()),
+                );
+            }
             let checked = CHECK_STEPS.with(|cache| check_with_cache(&lines, &mut cache.borrow_mut()));
             for (slot, state) in checked.lines.into_iter().enumerate() {
                 if slot >= segment_len {
@@ -497,8 +718,12 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                 // An over-budget line keeps its `Overflow` grey either way.
                 out[i] = if over_budget(paras[i]) {
                     Some(LineState::Unsupported(StepError::Overflow))
+                } else if defines(i) && matches!(state, LineState::Premise) {
+                    None
                 } else if stats.is_declaration(i) {
                     stats.declaration_error(i).map(LineState::Unsupported)
+                } else if domain_line(i) {
+                    None
                 } else {
                     Some(state)
                 };
@@ -538,22 +763,43 @@ pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32,
     })
 }
 
+/// Where the last row ends.
+pub(crate) fn foot(runs: &[Run]) -> f32 {
+    runs.last().map_or(0.0, |r| r.y + r.h)
+}
+
+/// How tall the rows `runs` would make are together, without checking the
+/// text. Sizing a box while typing asks this per keystroke; checking every
+/// line again just to add them up lags the keyboard.
+pub fn height(t: &Text, text: &str, size: f32, look: &Look, room: f32) -> f32 {
+    let face = face(look);
+    let room = (room - indent(look, size)).max(size);
+    let tall = |para| match t.wrap(face, size, para, room).len() {
+        1 => row(set_as_maths(t, para, size, look, room).as_ref(), size).0,
+        lines => lines as f32 * size * LEAD,
+    };
+    text.split('\n').map(tall).sum()
+}
+
 fn runs_inner(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32, sums: bool) -> Vec<Run> {
     let (face, from) = (face(look), indent(look, size));
     let room = (room - from).max(size);
     let states = checks(text);
     let mut out = Vec::new();
+    let mut y = 0.0;
     for (k, para) in text.split('\n').enumerate() {
         let lines = t.wrap(face, size, para, room);
         let last = lines.len() - 1;
         for (i, line) in lines.into_iter().enumerate() {
             let w = t.width(face, size, line.trim_end());
-            let x = from
-                + match look.side {
+            let start = |w: f32| {
+                from + match look.side {
                     Side::Left => 0.0,
                     Side::Middle => (room - w) / 2.0,
                     Side::Right => room - w,
-                };
+                }
+            };
+            let x = start(w);
             let mark = match look.list {
                 _ if i > 0 => Mark::None,
                 List::None => Mark::None,
@@ -564,7 +810,11 @@ fn runs_inner(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f3
             let sum = if sums && i == last { answer(para) } else { None };
             let para_state = states.get(k).cloned().flatten();
             let state = if i == last { para_state.clone() } else { None };
-            out.push(Run { text: line, x, w, mark, sum, state, para: k, para_state });
+            let maths = if last == 0 { set_as_maths(t, para, size, look, room) } else { None };
+            let (h, base) = row(maths.as_ref(), size);
+            let set = maths.map(|(lay, em)| Set { x: start(lay.width * em), lay: std::rc::Rc::new(lay), em });
+            out.push(Run { text: line, x, w, y, h, base, mark, sum, state, para: k, para_state, set });
+            y += h;
         }
     }
     out
@@ -597,13 +847,13 @@ pub fn caret_spot(t: &Text, text: &str, size: f32, look: &Look, b: &Rect, caret:
         let len = r.text.chars().count();
         if remaining <= len {
             let prefix: String = r.text.chars().take(remaining).collect();
-            return (b.x + r.x + t.width(face, size, &prefix), b.y + n as f32 * size * LEAD + size * 0.15);
+            return (b.x + r.x + t.width(face, size, &prefix), b.y + r.y + r.base - size * 0.85);
         }
         remaining -= len;
     }
     if let Some(n) = last {
         let r = &runs[n];
-        return (b.x + r.x + t.width(face, size, &r.text), b.y + n as f32 * size * LEAD + size * 0.15);
+        return (b.x + r.x + t.width(face, size, &r.text), b.y + r.y + r.base - size * 0.85);
     }
     (b.x, b.y + size * 0.15)
 }
@@ -613,12 +863,12 @@ pub fn check_at(t: &Text, text: &str, size: f32, look: &Look, b: &Rect, x: f32, 
     if look.list != List::Checks || x < b.x - 12.0 || x > b.x + indent(look, size) {
         return None;
     }
-    let at = ((y - b.y) / (size * LEAD)).floor();
     let runs = runs(t, text, size, look, 0, b.w, false);
-    if at < 0.0 || !matches!(runs.get(at as usize)?.mark, Mark::Check(_)) {
+    let at = runs.iter().position(|r| (r.y..r.y + r.h).contains(&(y - b.y)))?;
+    if !matches!(runs[at].mark, Mark::Check(_)) {
         return None;
     }
-    Some(runs[..at as usize].iter().filter(|r| r.mark != Mark::None).count()).filter(|k| *k < 64)
+    Some(runs[..at].iter().filter(|r| r.mark != Mark::None).count()).filter(|k| *k < 64)
 }
 
 // ---- sums ----
@@ -747,7 +997,7 @@ pub fn answer(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, checks, context, equation, ignore_key, laid_out_bytes, runs, MAX_LAID_BYTES};
+    use super::{answer, checks, context, equation, ignore_key, foot, height, laid_out_bytes, only_maths, runs, MAX_LAID_BYTES};
     use crate::draw::Text;
     use crate::model::Look;
     use crate::check::LineState;
@@ -843,9 +1093,11 @@ mod tests {
         assert!(matches!(states[0], Some(LineState::Limit { .. })));
         let states = checks("lim_{x->0} (e^x-1-x)/x^2 = 1");
         assert!(matches!(states[0], Some(LineState::Wrong { .. })));
-        // An unproven radical limit stays grey in the typed path too.
+        // A radical limit the radical lane cannot read is still
+        // decided by exact continuity in the typed path too: the
+        // value at 1 is `sqrt(2)`, so `= 1` is wrong.
         let states = checks("lim_{x->1} sqrt(x^2+1) = 1");
-        assert!(matches!(states[0], Some(LineState::Unsupported(_))));
+        assert!(matches!(states[0], Some(LineState::Wrong { .. })));
         assert_eq!(context("2x+6=14\nlim_{x->1} (x+1) = 3", 1), None);
         assert!(!is_equation("lim_{x->1} (x+1) = 2"));
     }
@@ -872,9 +1124,12 @@ mod tests {
         assert_eq!(states[0], Some(LineState::Premise));
         assert_eq!(states[1], Some(LineState::Proven));
         assert!(matches!(states[2], Some(LineState::Wrong { .. })));
-        let states = checks("(x^2-1)/(x-1)\nx+1");
+        // True but at x = 1, and the lines below still follow on from it.
+        let states = checks("(x^2-1)/(x-1)\nx+1\n1+x\nx+2");
         assert_eq!(states[0], Some(LineState::Premise));
-        assert!(matches!(states[1], Some(LineState::Wrong { .. })));
+        assert!(matches!(states[1], Some(LineState::TrigDomainOnly { .. })));
+        assert_eq!(states[2], Some(LineState::Proven));
+        assert!(matches!(states[3], Some(LineState::Wrong { .. })));
     }
 
     #[test]
@@ -886,6 +1141,7 @@ mod tests {
 
     #[test]
     fn rounded_numeric_work_does_not_supply_exact_context() {
+        assert_eq!(checks("ln(2) ≈ 0.693"), [Some(LineState::Proven)]);
         let states = checks("1/3 ≈ 0.333\n333/1000 = 0.333");
         assert_eq!(states[0], Some(LineState::Premise));
         assert_eq!(states[1], Some(LineState::Unsupported(crate::math::StepError::ApproximateContext)));
@@ -1366,12 +1622,65 @@ mod tests {
     fn laid_out_cache_stays_within_its_byte_budget() {
         let t = Text::default();
         let look = Look::default();
-        for i in 0..120 {
+        // 16 layouts: each retains megabytes of run structs, so the
+        // 8 MB budget fills within the first few and eviction must run
+        // again and again. 120 layouts only re-proved that, slowly.
+        for i in 0..16 {
             // Each text is only a few KB, but its 4000 runs retain far more.
             let text = format!("{}\ntail {i}", "\n".repeat(4_000));
             let laid = runs(&t, &text, 20.0, &look, 0, 400.0, false);
             assert!(laid.len() > 4_000);
             assert!(laid_out_bytes() <= MAX_LAID_BYTES, "cache holds {} bytes", laid_out_bytes());
+        }
+    }
+
+    #[test]
+    fn only_lines_of_maths_are_set_as_maths() {
+        for maths in ["x=4", "lim_{x->0} sin(x)/x", "d/dx (x^2) =", "dy/dx = 2x", "x = 1 or x = 2", "3*4 =", "int x dx", "sqrt(9)", "pi ≈ 3.14", "(x^2-1)/(x-1)", "x+1", "2x-4"] {
+            assert!(only_maths(maths), "{maths}");
+        }
+        for words in ["", "x", "a", "12/13/2026", "3-4", "see page 4", "speed = distance/time", "I do", "a/b", "then x = 4", "pi", "grade B+", "2+2 people", "4-6 x week"] {
+            assert!(!only_maths(words), "{words}");
+        }
+        let t = Text::default();
+        let look = Look::default();
+        let laid = runs(&t, "x=4\nint_0^1 (x^2+1)/2 dx = 2/3\nan ordinary line", 20.0, &look, 0, 400.0, false);
+        assert!(laid[0].set.is_some() && laid[1].set.is_some() && laid[2].set.is_none());
+        assert_eq!((laid[0].h, laid[0].base), (laid[2].h, laid[2].base), "plain maths keeps the lines' spacing");
+        assert!(laid[1].h > 1.5 * laid[0].h, "a fraction has the room it needs");
+        for r in laid.iter() {
+            if let Some(s) = &r.set {
+                assert!(s.lay.ascent * s.em <= r.base + 0.01 && s.lay.descent * s.em <= r.h - r.base + 0.01, "{} stays in its row", r.text);
+            }
+        }
+        let bold = Look { bold: true, ..Default::default() };
+        assert!(runs(&t, "x=4", 20.0, &bold, 0, 400.0, false)[0].set.is_none(), "there is no bold maths face");
+    }
+
+    #[test]
+    fn a_box_is_as_tall_as_its_rows() {
+        // The typing path sizes boxes with this alone, so it must match a
+        // full layout exactly, indents included.
+        let t = Text::default();
+        let plain = Look::default();
+        let numbered = Look { list: crate::model::List::Numbers, ..Default::default() };
+        for (text, look, room) in [
+            ("", &plain, 400.0),
+            ("one line", &plain, 400.0),
+            ("a\nb\nc", &plain, 400.0),
+            ("aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd", &plain, 70.0),
+            ("aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd", &numbered, 70.0),
+            // At this room the indent alone forces the second line.
+            ("aaaaaaaaaa bbbbbbbbbb", &numbered, 240.0),
+            ("aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd", &numbered, 400.0),
+            ("2x+6=14\n2x=8\nx=4", &numbered, 90.0),
+            ("lim_{x->0} sin(x)/x = 1\nso\nd/dx (x^2/2) = x", &plain, 400.0),
+            ("lim_{x->0} sin(x)/x = 1\nso\nd/dx (x^2/2) = x", &numbered, 60.0),
+        ] {
+            let laid = runs(&t, text, 20.0, look, 0, room, false);
+            let (a, b) = (height(&t, text, 20.0, look, room), foot(&laid));
+            assert!((a - b).abs() < 0.01, "{text:?} room {room}: {a} against {b}");
+            assert!(laid.windows(2).all(|w| w[0].y + w[0].h == w[1].y), "rows meet");
         }
     }
 

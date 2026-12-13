@@ -13,6 +13,13 @@ repository = "https://github.com/tverma101/SmartNotes"
 # Keep file:line backtraces while cutting debuginfo size and compile/link cost.
 debug = "line-tables-only"
 
+# Checking a page and drawing ink are too slow with no optimisation at all.
+# This halves the test run and adds little to a rebuild. Run tests in this
+# profile: in release every test program is optimised and linked again, which
+# takes ten times as long as the tests.
+[profile.dev.package.smartnotes]
+opt-level = 1
+
 [profile.dev.package."*"]
 debug = 0
 

@@ -47,6 +47,7 @@ public final class Main extends Activity {
 
     private Pad pad;
     private FrameLayout frame;
+    private boolean full;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -88,7 +89,11 @@ public final class Main extends Activity {
         // The clock stays in view; the page runs under the gesture bar.
         frame.setOnApplyWindowInsetsListener((v, in) -> {
             Insets top = in.getInsets(WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout());
+            // A hidden bar can still take the taps where it was. The page
+            // goes under it; the app keeps its own buttons above.
             Insets low = in.getInsets(WindowInsets.Type.tappableElement());
+            Pad.shut(low.bottom / getResources().getDisplayMetrics().density);
+            if (full) low = Insets.NONE;
             v.setPadding(Math.max(top.left, low.left), top.top, Math.max(top.right, low.right), Math.max(top.bottom, low.bottom));
             return in;
         });
@@ -301,6 +306,9 @@ public final class Main extends Activity {
             case Pad.DARK:
                 bars(id != 0);
                 break;
+            case Pad.FULL:
+                full(id != 0);
+                break;
             case Pad.EXPLAIN:
                 new Thread(() -> ExplainerHttp.post(this, id), "explainer").start();
                 break;
@@ -338,6 +346,16 @@ public final class Main extends Activity {
         frame.setBackgroundColor(on ? DARK_BASE : BASE);
         int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
         getWindow().getInsetsController().setSystemBarsAppearance(on ? 0 : light, light);
+    }
+
+    /** Hides the clock and gesture bars; a swipe from the edge shows them for a moment. */
+    private void full(boolean on) {
+        full = on;
+        WindowInsetsController c = getWindow().getInsetsController();
+        c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        if (on) c.hide(WindowInsets.Type.systemBars());
+        else c.show(WindowInsets.Type.systemBars());
+        frame.requestApplyInsets();
     }
 
     private void share(long id) {

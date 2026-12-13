@@ -8,7 +8,7 @@
 use crate::app::{App, Pointer, Screen};
 use crate::draw::{rect, Rect};
 use crate::find;
-use crate::model::{page_at, page_rect, Note, Page, PAGE_H, PAGE_W};
+use crate::model::{page_at, page_rect, Content, Item, Note, Page, PAGE_H, PAGE_W};
 use crate::store::{self, Bitmap};
 
 /// Blank working space laid under a question's print when a worksheet
@@ -20,6 +20,15 @@ pub const ROOM_STEP: f32 = 180.0;
 pub const ROOM_MAX: f32 = 600.0;
 /// The least space one opening of room is worth making.
 pub(crate) const ROOM_MIN: f32 = 24.0;
+/// Writing this close to the end of its question's space opens more: about
+/// a line and a half, so the next line always has somewhere to go.
+pub(crate) const ROOM_NEAR: f32 = 110.0;
+/// The least space writing opens by itself: a few lines at a time, so a
+/// long answer stops to make room only now and then.
+pub(crate) const ROOM_AUTO: f32 = 260.0;
+/// Print this close to the foot of a page, under the last question, is a
+/// page number or the like: it stays where it is.
+const FOOT: f32 = 110.0;
 /// Paper left under a page-filling band.
 const MARGIN: f32 = 12.0;
 /// Paper between one question's band and the next on the same page.
@@ -299,16 +308,44 @@ impl App {
     pub(crate) fn add_room(&mut self, q: usize, want: f32) -> bool {
         let Screen::Note(i) = self.screen else { return false };
         let Some(f) = self.notes[i].questions.get(q).filter(|x| x.alive).map(|x| x.frame) else { return false };
-        let extra = match self.room_check(q, want) {
-            Ok(extra) => extra,
-            Err(why) => {
+        let before = self.notes[i].keep();
+        // At the foot of its page there is only one way to go: on.
+        let n = &mut self.notes[i];
+        if n.printed(q) && room_left(f) < ROOM_MIN {
+            let premises = n.bound_premises();
+            let foot = page_rect(page_at(f.bottom())).bottom();
+            let free = n.room_end(q, f);
+            if free < foot || free - f.bottom() >= want {
+                // Already on a blank page, with paper to spare.
+                n.questions[q].frame.h = (f.bottom() + want).min(free) - f.y;
+            } else {
+                n.carry_over(q, want);
+            }
+            n.rebind_premises(&premises);
+        } else {
+            let opened = self.room_check(q, want).and_then(|extra| self.open_at(i, q, f.bottom(), extra, None));
+            if let Err(why) = opened {
                 self.say(why);
                 return false;
             }
-        };
+        }
+        let n = &mut self.notes[i];
+        n.changed_since(before);
+        n.edited = store::now();
+        self.touch(i);
+        self.ink_changed();
+        true
+    }
+
+    /// Opens `extra` units of paper at `cut`, at or below question `q`'s
+    /// bottom edge, and grows its box into them. The print, boxes and ink
+    /// below move together. Records no undo step; on an error nothing has
+    /// changed. The caller has checked that the cut tears nothing.
+    fn open_at(&mut self, i: usize, q: usize, cut: f32, extra: f32, cells: Option<&find::Cells>) -> Result<(), &'static str> {
+        const WONT_SAVE: &str = "That page won't save";
+        let f = self.notes[i].questions[q].frame;
         let page = page_at(f.y);
         let pr = page_rect(page);
-        let cut = f.bottom();
         let back = self.notes[i].pages.get(page).and_then(|p| p.back);
         let mut canvases = None;
         // A fresh page is owed only when something actually flows onto it:
@@ -316,37 +353,33 @@ impl App {
         // page edge (its print and ink still inside it) needs none.
         let mut overflow_page = false;
         if let Some(back) = back {
-            let (Some(dir), Some(b)) = (self.store_dir(), self.picture(back)) else {
-                self.say("That page won't save");
-                return false;
-            };
+            let (Some(dir), Some(b)) = (self.store_dir(), self.picture(back)) else { return Err(WONT_SAVE) };
             let boundary = PAGE_H - extra;
-            overflow_page = find::print_bottom_in(&b, 0.0, PAGE_W, boundary, PAGE_H).is_some();
+            let over = |c: &find::Cells| c.bottom_in(0.0, PAGE_W, boundary, PAGE_H).is_some();
+            overflow_page = cells.map_or_else(|| over(&find::Cells::of(&b)), over);
             let (here, next) = split(&b, cut - pr.y, extra);
             let (here_id, next_id) = (self.new_id(), self.new_id());
-            if store::save_picture(&dir, here_id, &here).is_err() {
-                self.say("That page won't save");
-                return false;
+            if store::save_picture_now(&dir, here_id, &here).is_err() {
+                return Err(WONT_SAVE);
             }
-            if store::save_picture(&dir, next_id, &next).is_err() {
+            if store::save_picture_now(&dir, next_id, &next).is_err() {
                 store::discard_picture(&dir, here_id);
-                self.say("That page won't save");
-                return false;
+                return Err(WONT_SAVE);
             }
             canvases = Some((here_id, next_id));
         }
-        let before = self.notes[i].keep();
-        let Some(inserted) = self.notes[i].insert_space(page, cut, extra, Some(q), overflow_page) else {
+        let premises = self.notes[i].bound_premises();
+        let Some(inserted) = self.notes[i].insert_space(page, cut, extra, None, overflow_page) else {
             if let (Some((here_id, next_id)), Some(dir)) = (canvases, self.store_dir()) {
                 store::discard_picture(&dir, here_id);
                 store::discard_picture(&dir, next_id);
             }
-            self.say("That space is taken by another question");
-            return false;
+            return Err("That space is taken by another question");
         };
+        let n = &mut self.notes[i];
+        n.questions[q].frame.h = (cut + extra).min(pr.bottom() - 8.0).max(f.bottom()) - f.y;
         let mut stray = None;
         if let Some((here_id, next_id)) = canvases {
-            let n = &mut self.notes[i];
             n.pages[page].back = Some(here_id);
             match inserted.first() {
                 Some(&p) => n.pages[p].back = Some(next_id),
@@ -356,6 +389,7 @@ impl App {
                 None => stray = Some(next_id),
             }
         }
+        n.rebind_premises(&premises);
         // Only the never-referenced overflow strip is discarded here. The
         // replaced page picture stays on disk while this session's undo
         // or redo entries can still name it; orphaned pictures are
@@ -363,12 +397,139 @@ impl App {
         if let (Some(dir), Some(id)) = (self.store_dir(), stray) {
             store::discard_picture(&dir, id);
         }
+        Ok(())
+    }
+
+    /// Adds a stroke the pen just drew. On a printed page its question
+    /// always has somewhere to keep going: writing near the end of its
+    /// space opens more under it, and writing near the foot of the page
+    /// carries the box onto a blank one. The stroke and the room it made are
+    /// one undo step, and nothing above or under the pen moves. Returns the
+    /// item and whether the stroke could not be kept in its question.
+    pub(crate) fn add_pen_ink(&mut self, i: usize, s: Item, start: [f32; 2]) -> (usize, bool) {
+        let n = &self.notes[i];
+        let Some(q) = n.worksheet_question(start).filter(|_| s.is_writing()) else { return self.notes[i].add_drawn_ink(s, start) };
+        let b = s.bounds;
+        if b.bottom() + ROOM_NEAR <= self.notes[i].room_end(q, b) && n.worksheet_room(q, b).is_some() {
+            return self.notes[i].add_drawn_ink(s, start);
+        }
+        // A question whose paper can't open is asked about once, not on
+        // every stroke that still fits, until its page or box changes.
+        let asked = self.no_room.is_some() && self.no_room == self.room_key(i, q);
+        let before = if asked && n.worksheet_room(q, b).is_some() { None } else { self.open_for(i, q, b) };
         let n = &mut self.notes[i];
+        let Some(before) = before else { return n.add_drawn_ink(s, start) };
+        let added = n.add_drawn_ink(s, start);
+        // The stroke's own step is folded into the one that takes back both.
+        n.done.pop();
         n.changed_since(before);
-        n.edited = store::now();
-        self.touch(i);
-        self.ink_changed();
-        true
+        added
+    }
+
+    fn room_key(&self, i: usize, q: usize) -> Option<(crate::model::Id, usize, Rect, Option<crate::model::Id>)> {
+        let n = &self.notes[i];
+        let f = n.questions.get(q)?.frame;
+        Some((n.id, q, f, n.pages.get(page_at(f.y)).and_then(|p| p.back)))
+    }
+
+    /// Makes room for ink at `b` and a little more under question `q` and
+    /// returns the note as it was, or changes nothing and returns None: when the ink is a mark on the
+    /// print, when it leaves the box some other way than downwards, and
+    /// when no cut can be made without tearing something.
+    fn open_for(&mut self, i: usize, q: usize, b: Rect) -> Option<Content> {
+        let n = &self.notes[i];
+        let f = n.questions[q].frame;
+        let first = page_rect(page_at(f.y));
+        let wide = f.union(&rect(b.x, f.y, b.w, 1.0));
+        if b.y < f.y || b.x < 0.0 || b.right() > PAGE_W || n.alive().any(|o| o != q && n.questions[o].frame.overlaps(&wide)) {
+            return None;
+        }
+        let want = b.bottom() + ROOM_NEAR;
+        let back = n.pages.get(page_at(f.y)).and_then(|p| p.back)?;
+        let print = find::Cells::of(&self.picture(back)?);
+        // Underlining the question, or an arrow to the next one, is about
+        // the print it touches, so that print must not move away from it.
+        if b.y < first.bottom() {
+            let rel = |y: f32| (y - first.y).clamp(0.0, PAGE_H);
+            let (x0, x1) = ((b.x - 12.0).max(0.0), (b.right() + 12.0).min(PAGE_W));
+            let over = print.bottom_in(x0, x1, rel(f.y), rel(f.bottom()));
+            let onto = b.bottom() > f.bottom() && print.bottom_in(x0, x1, rel(f.bottom()), rel(b.bottom() + 8.0)).is_some();
+            if onto || over.is_some_and(|bottom| b.y < first.y + bottom + 16.0) {
+                return None;
+            }
+        }
+        let kept = self.notes[i].keep();
+        if f.bottom() <= first.bottom() && !self.open_below(i, q, want, &print) {
+            self.no_room = self.room_key(i, q);
+            return None;
+        }
+        // Still short at the foot of the page: on to a blank one.
+        let n = &mut self.notes[i];
+        let foot = page_rect(page_at(n.questions[q].frame.bottom())).bottom();
+        if want > foot {
+            let premises = n.bound_premises();
+            n.carry_over(q, (want - foot).max(0.0) + ROOM_AUTO);
+            n.rebind_premises(&premises);
+        }
+        if n.worksheet_room(q, b).is_none() {
+            // Pictures made on the way are orphans, collected at next open.
+            n.put_back(kept);
+            return None;
+        }
+        Some(kept)
+    }
+
+    /// Moves what is under question `q` on its printed page down until the
+    /// box can reach `want` or the foot of the page. True when the box can
+    /// grow as far as it needs to, or to the foot with nothing under it.
+    fn open_below(&mut self, i: usize, q: usize, want: f32, print: &find::Cells) -> bool {
+        let n = &self.notes[i];
+        let f = n.questions[q].frame;
+        let page = page_at(f.y);
+        let pr = page_rect(page);
+        let occ = print.rows();
+        let boxed = |o: &usize| *o != q && page_at(n.questions[*o].frame.y) == page;
+        let boxes: Vec<Rect> = n.alive().filter(boxed).map(|o| n.questions[o].frame).collect();
+        // The end of everything a box really holds: its blank tail may be
+        // cut short at the page's foot, its print and ink may not.
+        let held: Vec<Rect> = n
+            .alive()
+            .filter(boxed)
+            .map(|o| {
+                let g = n.questions[o].frame;
+                let print = print.bottom_in(g.x.max(0.0), g.right().min(PAGE_W), g.y - pr.y, (g.bottom() - pr.y).min(PAGE_H));
+                let ink = n.in_question(o).map(|s| s.bounds.bottom() + 4.0).fold(g.y, f32::max);
+                rect(g.x, g.y, g.w, (print.map_or(g.y, |b| b + pr.y).max(ink) - g.y).max(20.0))
+            })
+            .collect();
+        let under = |y: f32| {
+            boxes.iter().any(|g| g.bottom() > y)
+                || print.bottom_in(0.0, PAGE_W, (y - pr.y).min(PAGE_H), PAGE_H - FOOT).is_some()
+                || n.live_items().any(|s| s.question.is_none() && page_at(s.middle()[1]) == page && s.middle()[1] > y)
+        };
+        if !under(f.bottom()) {
+            return true;
+        }
+        // The highest cut at or under the box through blank paper, clear of
+        // every box beside it, before the next thing under it.
+        let end = boxes.iter().filter(|g| g.y >= f.bottom() && g.x < f.right() && f.x < g.right()).map(|g| g.y).fold(pr.bottom() - 8.0, f32::min);
+        let clear = |y: f32| find::blank_rows(&occ, y - pr.y - 6.0, y - pr.y + 6.0) && !boxes.iter().any(|g| g.y < y && y < g.bottom());
+        let steps = ((end - f.bottom()) / 4.0).max(0.0) as usize;
+        let Some(cut) = (0..=steps).map(|k| f.bottom() + k as f32 * 4.0).find(|&y| clear(y)) else { return false };
+        // The least opening that is worth making and whose page break falls
+        // between questions. Sending everything below to the next page, so
+        // the break is the cut itself, always does.
+        let all = pr.bottom() - cut;
+        let least = ROOM_AUTO.max(want - cut + 12.0).min(all);
+        let whole = |extra: f32| {
+            let y = pr.bottom() - extra;
+            find::blank_rows(&occ, y - pr.y - 6.0, (y - pr.y + 6.0).min(PAGE_H))
+                && !held.iter().any(|g| g.y < y && y < g.bottom())
+                && !n.live_items().any(|s| s.question.is_none() && s.bounds.y < y && y < s.bounds.bottom())
+        };
+        let steps = ((all - least) / 4.0).max(0.0) as usize;
+        let sizes: Vec<f32> = (0..=steps).map(|k| least + k as f32 * 4.0).filter(|&x| whole(x)).take(3).chain([all]).collect();
+        sizes.into_iter().any(|extra| self.open_at(i, q, cut, extra, Some(print)).is_ok())
     }
 
     /// The question whose visible grow handle the pointer is on. Only a
@@ -488,10 +649,10 @@ impl App {
     /// or text box may be in progress, both fingers must sit within the
     /// box's span (a finger's width past either side), one above the
     /// edge and one at or below it, and the full opening must be safe to
-    /// make. The edge nearest the fingers' midpoint wins.
+    /// make. The edge nearest the fingers' midpoint wins. While a question
+    /// is in focus, only its own edge counts.
     pub(crate) fn pinch_target(&mut self, a: [f32; 2], b: [f32; 2]) -> Option<usize> {
         if self.reading
-            || self.focus.is_some()
             || self.typing.is_some()
             || self.live.is_some()
             || self.pressed.is_some()
@@ -509,6 +670,9 @@ impl App {
         let questions: Vec<usize> = self.notes[i].alive().collect();
         let mut best: Option<(f32, usize)> = None;
         for q in questions {
+            if self.focus.is_some_and(|f| f != q) {
+                continue;
+            }
             let f = self.notes[i].questions[q].frame;
             let page = page_at(f.y);
             if !self.notes[i].pages.get(page).is_some_and(|p| p.back.is_some()) {

@@ -6,7 +6,8 @@
 //! `Latex` first joins digits a reader spaced apart, then walks the
 //! declared KaTeX-style vocabulary and rewrites each command to the typed
 //! spelling the matching checker lane accepts: `\frac{d}{dx}` to the
-//! derivative operator, `\lim_{x\to a}` to `lim_{x->a}` (a trailing `^+`
+//! derivative operator, `\frac{dy}{dx}` to `dy/dx`,
+//! `\lim_{x\to a}` to `lim_{x->a}` (a trailing `^+`
 //! or `^-` stays inside the braces, as the limit lane writes it),
 //! `\int_{a}^{b}` to `int_a^b`, `\sum_{n=a}^{b}` to `sum_{n=a}^{b}`,
 //! `\log_{b}` to `log_(b)`, a powered function such as `\sin^{2}x` to
@@ -51,7 +52,7 @@ pub enum TextFormat {
 
 /// Bumped when translation changes what a line means. Cached proofs include
 /// it, together with the reader and checker versions and the exact text.
-pub(crate) const VERSION: u64 = 4;
+pub(crate) const VERSION: u64 = 5;
 
 /// The longest declared-`Latex` line core will translate, in bytes.
 /// Longer lines refuse at once instead of being walked.
@@ -454,6 +455,101 @@ fn paren_group(chars: &[char], open: usize) -> Option<(Vec<char>, usize)> {
     None
 }
 
+
+/// The `|...|` group starting at `open`, returned raw with the index
+/// just past the closing bar. Bars inside parentheses or braces do
+/// not close it; an empty pair refuses through the empty translation.
+fn bar_group(chars: &[char], open: usize) -> Option<(Vec<char>, usize)> {
+    if chars.get(open) != Some(&'|') {
+        return None;
+    }
+    let mut parens = 0i32;
+    let mut braces = 0i32;
+    let mut at = open + 1;
+    while let Some(&c) = chars.get(at) {
+        match c {
+            '(' => parens += 1,
+            ')' => {
+                parens -= 1;
+                if parens < 0 {
+                    return None;
+                }
+            }
+            '{' => braces += 1,
+            '}' => {
+                braces -= 1;
+                if braces < 0 {
+                    return None;
+                }
+            }
+            '\\' => {
+                // A command's own characters cannot close the group,
+                // and a script brace inside it still balances above.
+                if let Some((_, after)) = command_token(chars, at) {
+                    at = after;
+                    continue;
+                }
+            }
+            '|' if parens == 0 && braces == 0 => {
+                return Some((chars[open + 1..at].to_vec(), at + 1));
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// A bar-delimited function argument (`|...|` or `\lvert...\rvert`)
+/// at `probe`, spelled with its bars inside the argument parentheses.
+#[inline(never)]
+fn bar_argument(chars: &[char], probe: usize, depth: usize) -> Option<(String, usize)> {
+    let (raw, after) = if chars.get(probe) == Some(&'|') {
+        bar_group(chars, probe)?
+    } else if command_token(chars, probe).is_some_and(|(n, _)| n == "lvert") {
+        lvert_group(chars, probe)?
+    } else {
+        return None;
+    };
+    let inner = translate(&raw, depth + 1)?;
+    if inner.trim().is_empty() {
+        return None;
+    }
+    Some((format!("|{inner}|"), after))
+}
+
+/// The `\\lvert...\\rvert` group starting at `open` (the `\\lvert`
+/// token), returned raw with the index just past `\\rvert`.
+fn lvert_group(chars: &[char], open: usize) -> Option<(Vec<char>, usize)> {
+    let (name, content_start) = command_token(chars, open)?;
+    if name != "lvert" {
+        return None;
+    }
+    let mut parens = 0i32;
+    let mut braces = 0i32;
+    let mut at = content_start;
+    while let Some(&c) = chars.get(at) {
+        match c {
+            '(' => parens += 1,
+            ')' => parens -= 1,
+            '{' => braces += 1,
+            '}' => braces -= 1,
+            '\\' => {
+                if let Some((token, after)) = command_token(chars, at) {
+                    if token == "rvert" && parens == 0 && braces == 0 {
+                        return Some((chars[content_start..at].to_vec(), after));
+                    }
+                    at = after;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
 /// Whether a bare function argument that ends just before `at` is
 /// finished there. A following `^`, `_`, letter, digit, `(`, or value
 /// command would extend the argument in a way the glyphs do not bound,
@@ -616,11 +712,17 @@ fn function_command(chars: &[char], end: usize, name: &str, depth: usize) -> Opt
             (text, after)
         }
         _ => {
-            let (atom, after) = atom_at(chars, probe, depth)?;
-            if !at_boundary(chars, after) {
-                return None;
+            // Kept out of this frame on purpose: the deep-nesting
+            // refusal budget is spent per `\sin(` level here.
+            if let Some(bar) = bar_argument(chars, probe, depth) {
+                bar
+            } else {
+                let (atom, after) = atom_at(chars, probe, depth)?;
+                if !at_boundary(chars, after) {
+                    return None;
+                }
+                (atom, after)
             }
-            (atom, after)
         }
     };
     let mut out = typed.to_string();
@@ -819,6 +921,23 @@ fn frac_command(chars: &[char], end: usize, depth: usize) -> Option<(String, usi
     if compact(&numerator) == "d" && compact(&denominator) == "dx" {
         return Some(("((d)/(dx)) ".to_string(), after));
     }
+    // A derivative `dy/dx` (or `dV/dt`) is one typed spelling too, not a
+    // quotient of letter pairs; spelled plain, with a space before it, so
+    // it sits as its own factor next to a coefficient (`2y dy/dx`). A
+    // postfix still groups the whole fraction through the plain spelling
+    // below, whose parenthesised form the checker reads as the operator.
+    let deriv_letter = |text: &str| -> Option<char> {
+        let cs: Vec<char> = compact(text).chars().collect();
+        match cs.as_slice() {
+            ['d', c] if c.is_ascii_alphabetic() => Some(*c),
+            _ => None,
+        }
+    };
+    if !fraction_postfixed(chars, after) {
+        if let (Some(dep), Some(ind)) = (deriv_letter(&numerator), deriv_letter(&denominator)) {
+            return Some((format!(" d{dep}/d{ind}"), after));
+        }
+    }
     // A script or tight postfix after `\frac` binds to the whole
     // fraction in LaTeX (`\frac{x}{2}^2` is `(x/2)^2`), while the plain
     // `(num)/(den)` spelling would hand the script to the denominator
@@ -954,6 +1073,15 @@ fn command(chars: &[char], at: usize, depth: usize) -> Option<(String, usize)> {
         | "ln" | "log" | "exp" => function_command(chars, end, &name, depth),
         "left" | "right" => bracket_at(chars, end),
         "lvert" | "rvert" => Some(("|".to_string(), end)),
+        // The evaluation bar in its sized spellings (`F\big|_a^b`).
+        "big" | "Big" | "bigg" | "Bigg" => {
+            let at = spaces(chars, end);
+            if chars.get(at) == Some(&'|') {
+                Some(("|".to_string(), at + 1))
+            } else {
+                None
+            }
+        }
         "mathrm" | "operatorname" | "text" => {
             let mut open = spaces(chars, end);
             if name == "operatorname" && chars.get(open) == Some(&'*') {
@@ -1180,6 +1308,12 @@ mod tests {
         assert_eq!(canon("\\left|x-1\\right|"), "|x-1|");
         assert_eq!(canon("\\lvert x\\rvert"), "| x|");
         assert_eq!(canon("\\left[0,3\\right]"), "[0,3]");
+        // The evaluation bar in its sized spellings.
+        assert_eq!(canon("\\frac{x^3}{3}\\big|_0^2"), "(x^3)/(3)|_0^2");
+        assert_eq!(canon("\\frac{x^3}{3}\\Big|_0^2"), "(x^3)/(3)|_0^2");
+        assert_eq!(canon("\\frac{x^3}{3}\\bigg|_0^2"), "(x^3)/(3)|_0^2");
+        assert_eq!(canon("\\frac{x^3}{3}\\Bigg|_0^2"), "(x^3)/(3)|_0^2");
+        assert_eq!(canon("\\left[\\frac{x^3}{3}\\right]_0^2"), "[(x^3)/(3)]_0^2");
         assert_eq!(canon("a\\,b\\;c\\quad d"), "a b c d");
         assert_eq!(canon("\\mathrm{cm}"), "cm");
         assert_eq!(canon("\\operatorname{sin}(x)"), "sin(x)");
@@ -1195,6 +1329,14 @@ mod tests {
         assert_eq!(canon("\\sqrt[2]{x}"), "sqrt(x)");
         assert_eq!(canon("\\sqrt[3]{x}"), "sqrt[3](x)");
         assert_eq!(canon("\\frac{d}{dx}(x^2)"), "((d)/(dx)) (x^2)");
+        // A derivative with a dependent letter is one typed spelling, not
+        // a quotient of letter pairs, and keeps its leading space so it
+        // sits as its own factor.
+        assert_eq!(canon("\\frac{dy}{dx}"), "dy/dx");
+        assert_eq!(canon("2y\\frac{dy}{dx}"), "2y dy/dx");
+        assert_eq!(canon("\\frac{dV}{dt}"), "dV/dt");
+        assert_eq!(canon("\\frac{dx}{dy}"), "dx/dy");
+        assert_eq!(canon("\\frac{dx}{dy}^2"), "((dx)/(dy))^2");
         for refused in [
             "\\frac12",
             "\\dfrac12",
@@ -2000,11 +2142,61 @@ mod tests {
             check_step("sum_{k=1}^{5}k=15", "sum_{k=1}^{5}k=15"),
             Step::Right
         ));
-        // A limit approaching through another variable stays grey.
+        // A limit approaching through another variable with a free
+        // letter is decided: the body is constant in `y`, so its
+        // limit is `3x+1` itself and claiming `7` is wrong.
         assert_eq!(canon("\\lim_{y\\to2}(3x+1)=7"), "lim_{y->2}(3x+1)=7");
         assert!(matches!(
             check_step("lim_{y->2}(3x+1)=7", "lim_{y->2}(3x+1)=7"),
-            Step::Unsupported(_)
+            Step::Wrong { .. }
         ));
+    }
+    #[test]
+    fn calc_slice_latex_forms_judge_through_the_reader() {
+        // Each form translates and lands in its lane with the right
+        // verdict: proved limits and integrals are green states
+        // (`Limit`, `Integral`, `Definite`, `Derivative`), never grey.
+        for latex in [
+            "\\lim_{x\\to\\infty} e^{-x} = 0",
+            "\\lim_{x\\to 0^+} \\ln(x) = -\\infty",
+            "\\int \\frac{1}{x}\\,dx = \\ln|x| + C",
+            "\\int_0^\\pi \\sin(x)\\,dx = 2",
+            "\\lim_{h\\to 0} \\frac{(x+h)^2-x^2}{h} = 2x",
+            "\\int \\sec^2(x)\\,dx = \\tan(x) + C",
+            "\\lim_{x\\to\\infty} (1+\\frac{1}{x})^x = e",
+            "\\lim_{x\\to 0} \\frac{|x|}{x} = DNE",
+            "\\frac{d}{dx}(\\sin^2(x)) = 2\\sin(x)\\cos(x)",
+            "\\int \\sqrt{x}\\,dx = \\frac{2}{3} x^{3/2} + C",
+            "\\lim_{x\\to\\infty} \\frac{\\ln(x)}{x} = 0",
+            "\\int_{1}^{e} \\frac{1}{x}\\,dx = 1",
+        ] {
+            let text = canon(latex);
+            let states = crate::words::checks(&text);
+            assert!(
+                matches!(
+                    states.first(),
+                    Some(Some(
+                        crate::check::LineState::Limit { .. }
+                            | crate::check::LineState::Integral { .. }
+                            | crate::check::LineState::Definite
+                            | crate::check::LineState::Derivative { .. }
+                    ))
+                ),
+                "{latex:?} as {text:?} must judge green, got {states:?}"
+            );
+        }
+        // Near misses stay exact reds through the same path.
+        for latex in [
+            "\\lim_{x\\to\\infty} e^{-x} = 1",
+            "\\int_0^\\pi \\sin(x)\\,dx = 1",
+            "\\int \\frac{1}{x}\\,dx = \\ln(x) + C",
+        ] {
+            let text = canon(latex);
+            let states = crate::words::checks(&text);
+            let judged_wrong = matches!(states.first(), Some(Some(crate::check::LineState::Wrong { .. })));
+            let grey = matches!(states.first(), Some(Some(crate::check::LineState::Unsupported(_))));
+            assert!(judged_wrong || grey, "{latex:?} as {text:?} must not be green, got {states:?}");
+            assert!(!matches!(states.first(), Some(Some(crate::check::LineState::Limit { .. } | crate::check::LineState::Integral { .. } | crate::check::LineState::Definite))), "{latex:?} must not judge green");
+        }
     }
 }

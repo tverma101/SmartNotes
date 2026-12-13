@@ -20,12 +20,14 @@ walker instead walks its tree on a heap stack, so it takes the full parser
 depth on a 1 MiB thread in every profile. `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
-`rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `trig_two.rs`, `limit.rs`, `derivative.rs`,
+`rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `trig_two.rs`, `limit.rs`, `derivative.rs`, `functions.rs`, `implicit.rs`,
 `mixed_trig.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
-`taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs`, `stats.rs`, `coord.rs`
+`taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs`, `stats.rs`, `coord.rs`,
+`conics.rs`, `polar.rs`, `triangles.rs`, `sign_chart.rs`
 and `complex.rs` are the lane rules; `relation.rs` parses a written
-relation into an equation or inequality; `evidence.rs` holds the reported reasons;
+relation into an equation or inequality; `chains.rs` carries one value
+by equals signs and hands each link to its lane; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
 gets its own module and a routing arm, not another block in an existing lane.
@@ -72,6 +74,10 @@ equation solution sets in the equation, quadratic-root and
 bounded-trigonometric lanes (including an absolute-value equation read
 through the same solution sets); inequality steps are unchanged.
 
+One-variable algebra may be written in any letter: `2t = 6` then `t = 3` is
+judged as the same lines in `x`, and its counterexample names `t`. Answers may
+be listed as `x = 4 or x = -4`, `x = 4, -4`, `x = 4, x = -4` or `x = ±4`.
+
 A domain-only rewrite is yellow, not red. When the checker proves two
 sides equal on the common domain of their written forms and finds an exact
 point where exactly one side is undefined, nothing written is false where
@@ -81,9 +87,11 @@ undefined at `x = pi/2`. Yellow is a checker answer, never a guess: it
 needs both the equality proof on the common domain and the exact point. A
 false identity, whose sides differ at a point where both are defined,
 stays red with its exact witness, and anything unproven stays grey. This
-applies to the one-angle and two-angle trigonometric identity lanes. A
-yellow line is a self-contained claim, like the other identity claims: it
-neither supplies nor breaks derivation context.
+applies to the trigonometric identity lanes, to cancelling in a rational
+expression (`(x^2-1)/(x-1)` then `x+1`), and to a true derivative written with
+an extra hole (`d/dx (x^2) = 2x^2/x`). A yellow identity or derivative claim
+stands alone and neither supplies nor breaks derivation context; a yellow
+cancelling step is carried on from, so the lines below it are still judged.
 
 ## Trust before colour
 
@@ -179,9 +187,7 @@ the budget would leave the chain alone: past the budget it is not read
 closely enough to tell what it is. Context lines are the exception. A long
 `data` declaration, finite-set definition or set claim is grey where
 written, but it is context or a spliced claim rather than a step, so the
-algebra chain around it survives. In a derivation a long set claim before
-any algebra still leaves that algebra without a premise, exactly as within
-the budget. Grey context lines past the budget still supply their box
+algebra chain around it survives. Grey context lines past the budget still supply their box
 scope — a model, a declaration, a given definition or a finite-set
 definition — so claims reading them are still judged, and every proof stays
 exact. The budget is a cheap
@@ -200,6 +206,15 @@ exact base units (`m`, `kg`, `s`) with a rational coefficient; no unit value is
 a float. `100 cm = 1 m`, `1 m^2 = 10000 cm^2`, `1 L = 1000 cm^3`,
 `36 km/h = 10 m/s`, `2 m * 3 m = 6 m^2` and `10 m / 2 s = 5 m/s` are green.
 Exact decimals are rationals (`3.6 = 18/5`), never rounded measurements.
+`≈` joins a value and its rounding: `ln(2) ≈ 0.693`, `sqrt(2) ≈ 1.414`, a
+limit, a definite integral, `… = ln(2) ≈ 0.693` and a Newton iterate
+(`x_2 ≈ 1.4167`) are green when the decimal is right to the places written and
+red when it is not. Joined by `=`, a correctly rounded limit, integral or
+iterate is grey with a tip to write `≈`; the next iterate may start from the
+rounded one. Under an equation, `x ≈ ±1.414` or `t ≈ 13.86` is read as the
+exact answers it rounds and judged as them, so one answer out of two is
+still incomplete. `f(4.1) ≈ 2.025` is judged from the definition; on a page
+with a tangent line, a value that is near but not rounded stays grey.
 
 Addition and subtraction require equal dimensions. A mismatch between
 understood quantities is red with both exact sides, as in `1 m = 1 s` or
@@ -228,8 +243,8 @@ Only polynomial and rational expressions are supported; expand, factor and
 cancel steps are compared symbolically by cross-multiplying the exact rational
 functions, never by sampling. Written divisions carry their exclusions, so
 `(x^2-1)/(x-1)` and `x+1` are not interchangeable: the rewrite changes the
-domain at `x = 1`, and the checker reports that exact point instead of calling
-it identical. A rewrite that is genuinely different gets one exact rational
+domain at `x = 1`, and the line is yellow with that exact point instead of
+being called identical. A rewrite that is genuinely different gets one exact rational
 point where both sides are defined and their values differ. If the only
 difference is at irrational points, or a form contains a radical, logarithm or
 written exponent, the line stays grey. Both written lines must name `x`; a
@@ -266,7 +281,7 @@ exact rational point where both sides are defined and their values differ.
 The written domain is part of the claim: divisions inside a definition and,
 for a quotient, the divisor function itself must be nonzero, and those
 exclusions survive expansion and cancellation, so a quotient or product
-claimed as a simplified expression that drops an exclusion is red with the
+claimed as a simplified expression that drops an exclusion is yellow with the
 exact excluded point when that point is rational, and grey when the only
 domain difference is at irrational points. Dividing by a function that is
 identically zero stays grey. A written branch restricts point and inverse
@@ -318,7 +333,7 @@ that expression restricted to the image of the branch, and the checker
 proves the expression on its own written domain rather than a restated
 domain for it. When the body is proven one-to-one but a composition
 provably differs, the claim is red with the exact point where a composition
-differs from `x`, or where their written domains differ. Otherwise the
+differs from `x`; where only their written domains differ it is yellow. Otherwise the
 claim stays grey as `UnsupportedGiven`, for a named reason: the body is not
 proven one-to-one on its written branch (a quadratic with no branch or a
 branch reaching past its vertex, a cubic or other higher body, a constant
@@ -387,13 +402,28 @@ context to an algebra chain.
 Exact limit checking covers one-variable polynomial and rational functions
 written as `lim_{x->a} expression = value`, with `->` or `→`, and an optional
 one-sided suffix such as `lim_{x->2+}`. The approach point must be an exact
-rational, `inf` or `-inf`; the claimed value must be an exact rational, signed
-infinity, `DNE` or `does not exist`. Direct substitution, removable holes,
+rational, `inf` or `-inf`; the claimed value must be an exact rational, an
+exact constant built from `e`, `pi`, `ln` and roots, signed infinity, `DNE` or
+`does not exist`. The spellings `\infty`, `∞` and `\lim` are read, as is the
+braceless `lim x->2 expression = value` when it is unambiguous. A claimed
+value may also be an untidy constant such as `cos(1/3)` or `2*2^(1/3)`: it is
+compared with the body's value by an exact canonical form, and a rigorous
+interval separation of the two constants proves them different. Direct substitution, removable holes,
 poles, opposite one-sided behavior and limits at infinity are decided by exact
 rational polynomial arithmetic. The checker cancels every written factor of
 `x - a` from the numerator and denominator, so a pole's sign and order are
-exact; it never substitutes first or samples points. Irrational
-approach points or values and malformed notation stay grey.
+exact; it never substitutes first or samples points. An exact irrational
+approach point such as `pi/2` or `e` is judged by the body's value there:
+the value must be exact, or every domain condition (a denominator clear of
+zero, a logarithm or square root argument strictly positive, a tangent
+argument clear of its poles) must hold strictly at the point, proved by
+exact arithmetic or by rigorous rational interval bounds with safe error
+margins. A body built of continuous operations on those conditions has the
+substituted value as its limit, so for example
+`lim_{x->2/3} cos(x-1) = cos(1/3)` and `lim_{x->pi} x^2 e^(x-2) = pi^2 e^(pi-2)`
+are green and their false twins are red. Points that
+are not exact constants, and malformed notation, stay grey. The approach
+letter may be any letter; it is read as the variable.
 
 At a finite approach point, a body built from rational expressions in `x`
 and one square root of a linear polynomial is also decided exactly. The
@@ -405,10 +435,45 @@ every written denominator to be a nonzero function there, which its exact
 norm polynomial decides. For example `lim_{x->1} (sqrt(x)-1)/(x-1) = 1/2`
 and `lim_{x->0} x/(sqrt(x+4)-2) = 4` are green, and a wrong claim such as
 `lim_{x->1} (sqrt(x)-1)/(x-1) = 1/3` is red with the exact value `1/2`.
-A quadratic or nested radicand, two different radicands, a radicand that
-is not positive on the required side, a zero-function denominator, a
-radical limit at infinity, and a finite limit that is irrational in the
-square root of the radicand value all stay grey.
+A radicand that is not positive on the required side, a zero-function
+denominator, and any radical limit no lane can decide stay grey; a
+continuous radical body whose radicand is positive at the point is
+decided by exact substitution with its exact root value instead.
+
+At an infinite end, and at a finite point for a factored body, each
+factor is classified exactly — a constant, a vanishing power, a logarithm, an
+exponential, or bounded oscillation — and combined in the proved order:
+exponentials over powers over logarithms. So `lim_{x->inf} ln(x)/x = 0`,
+`lim_{x->inf} e^x/x^2 = inf` and `lim_{x->0+} ln(x) = -inf` are green, and
+`(1+1/x)^x` tends to `e`, with `(1+a/x)^(bx)` tending to `e^(ab)`. A vanishing
+factor times a bounded factor is `0` by squeeze, as in
+`lim_{x->0} x sin(1/x) = 0`. An exponential body `b^e` is decided by its
+exponent's limit when the base is a positive constant, by the limit of
+`(b-1)e` when the base tends to `1`, and otherwise by the limit of `e·ln(b)`,
+which requires the base positive near the approach. So
+`lim_{x->0} (1+x)^(1/x) = e`, `lim_{x->0+} x^x = 1`,
+`lim_{x->inf} x^(1/x) = 1` and `lim_{x->inf} 2^x/3^x = 0` are green, the last
+by combining the equal exponents into the one base `2/3`. At an infinite
+end, `sqrt(P) - R` for a quadratic `P` and a rational `R` is decided by
+growth order, with the exact conjugate quotient when the growths cancel,
+so `lim_{x->inf} (sqrt(x^2+x)-x) = 1/2` is green. At an infinite end a sum of
+classified terms is decided by its dominant growth: finite and bounded terms
+never outweigh a strictly faster one, so `lim_{x->inf} x^2-|x-2| = inf` and
+`lim_{x->inf} -x+(2x+1)^(3/2)+1 = inf` are green, while a sum whose growths
+cancel, or a lone bounded oscillation of a growing argument such as
+`sin(x)`, has no limit and a finite claim is red. A growing term
+times a proven unit-bounded oscillation is squeezed by the dominant
+growth, so `lim_{x->inf} (2x + x sin(x)) = inf` is green; the
+oscillation must be proven bounded (sines and cosines under products,
+powers and absolute values), never sampled. Absolute values are read on each side of the
+point, so `lim_{x->0} |x|/x = DNE` with one-sided values `1` and `-1`. A
+difference quotient `lim_{h->0} (f(x+h)-f(x))/h` for a rational, square-root,
+sine, cosine or exponential `f` is the derivative, built by the exact
+symbolic differentiator, with the free letter kept symbolic: the answer may be
+`2x`, and a constant claim is judged at exact points of the letter. A body
+continuous at a finite point is decided by exact substitution there, provided
+every restricted-domain part (a square root, a logarithm, an inverse sine) is
+defined on the required side near the point.
 
 A finite-point quotient `f/g` of forms the derivative lane differentiates
 exactly — rational, bounded `e` and `ln` forms, and bounded trigonometric
@@ -427,7 +492,11 @@ on the neighborhood where the form's finitely many rational denominators
 and domain factors stay nonzero. The derivative quotient is then taken by
 the same exact lanes. For example
 `lim_{x->0} (e^x-1-x)/x^2 = 1/2` and `lim_{x->0} sin(2x)/x = 2` are green.
-A quotient that is not `0/0`, a denominator derivative that vanishes
+A quotient that is not `0/0` is still decided when its factors classify
+exactly at the point: a nonzero numerator over a vanishing denominator is
+a pole whose one-sided infinities follow from the proved signs, so
+`lim_{x->0} -cos(x-2)/x = DNE` and `lim_{x->0} (e^x+1)/x = DNE` are green. A
+denominator derivative that vanishes
 identically or cannot be proven nonzero near the point, a limit needing
 more than three steps, and an irrational derivative-quotient limit all
 stay grey, and no divergent value is ever manufactured from an unproven
@@ -454,7 +523,10 @@ lanes.
 
 Exact derivative checking covers one first-derivative claim written as
 `d/dx body = expression`, with `(d/dx)`, `\frac{d}{dx}` and the reader's
-`((d)/(dx))` form also accepted. The body and the claimed side may be
+`((d)/(dx))` form also accepted. The letter may be any single letter
+(`d/dt (t^2+3t) = 2t+3`, `d/dr (pi r^2) = 2 pi r`): the body and the
+claimed side are read in that letter, `pi` is a constant, and a body
+written in another letter stays grey. The body and the claimed side may be
 polynomial or rational expressions in `x`, trigonometric expressions built
 from `sin`, `cos`, `tan`, `sec`, `csc` and `cot` with the arguments documented
 below, or a mixed rational-and-trigonometric form from the bounded lane
@@ -480,7 +552,7 @@ exclusions where `sin` is zero; those exclusions are tracked as written factors,
 not guessed from samples. A trigonometric derivative therefore reports its
 domain as unlisted rather than pretending the exclusions are a finite rational
 list. The claimed side must be defined everywhere the original function is;
-otherwise the claim is red with exact evidence, as in
+otherwise a claim that is right elsewhere is yellow with the exact point, as in
 `d/dx (sin(x)) = cos(x) + 0/sin(x)`, which is undefined at `x = 0` where the
 derivative exists. A claimed side that is restricted at a point the original
 function also excludes is not a mismatch. If the claimed side is narrower only
@@ -520,9 +592,10 @@ domain constraint, not assumed: the derivative is proven only on that
 original written domain, and the reported domain is unlisted when the domain
 is a positivity interval rather than a finite list of excluded rational
 points. The claimed side must be defined everywhere the original is; a
-claimed denominator or logarithm that becomes undefined inside the original
-domain is red with an exact rational point, as in
-`d/dx (ln(x)) = 1/x + 0/(x-1)` or `d/dx (ln(x)) = 1/(x ln(x))`. If the
+right claim with a denominator or logarithm that becomes undefined inside the
+original domain is yellow with an exact rational point, as in
+`d/dx (ln(x)) = 1/x + 0/(x-1)`, while `d/dx (ln(x)) = 1/(x ln(x))` is a
+different function and red. If the
 narrower point is irrational or otherwise cannot be named exactly, the line
 stays grey rather than turning green or red.
 
@@ -532,16 +605,47 @@ example `d/dx (ln(x)) = 2/x` is red at `x = 1`, and
 symbolic forms differ in a proven way is red with the exact derivative and
 the written side; for example `d/dx (2^x) = 2^x` is red. A form whose remaining
 difference involves a logarithmic product, a variable logarithm, or a
-non-affine exponent stays grey instead. `2^(x^2)`, `ln(ln(x))`, `x^(1/2)` and
-`ln(sin(x))` are refused, never approximated.
+non-affine exponent stays grey instead. `ln(ln(x))` and `ln(sin(x))` are
+checked by differentiating the composition exactly, so
+`d/dx (ln(cos(x))) = -tan(x)` and `d/dx (ln(ln(x))) = 1/(x ln(x))` are
+green. A claim missing its chain factor, such as
+`d/dx (2^(x^2)) = 2^(x^2) ln(2)`, stays grey rather than red, because no
+exact witness in the bounded set separates it.
 
 Only the first derivative is supported. Prime and Leibniz notation (`f'(x)`,
 `dy/dx`) need a page-level function definition and stay grey here. Written
 exponents outside the bounded affine exponential forms above stay grey; they
 still need an exact symbolic rule representation and are never approximated
-from a plot or a sample. Trigonometric derivative arguments are limited to
-`x`, a small integer multiple such as `2x` or `3x`, and `x` plus a special
-offset such as `x + pi/2`; `sin(x^2)`, `sin(x + 1)` and `cos(x/2)` stay grey.
+from a plot or a sample. Trigonometric derivative arguments are `x`, a small
+integer multiple such as `2x` or `3x`, `x` plus a special offset such as
+`x + pi/2`, or a polynomial such as `x^2` taken with the chain factor.
+Affine arguments with rational coefficients, offsets and halves are
+checked with their exact constant chain factor, so
+`d/dx (sin(x+1)) = cos(x+1)`, `d/dx (cos(x/2)) = -sin(x/2)/2` and
+`d/dx (sin(3x-2)) = 3cos(3x-2)` are green, and a missing factor is red.
+Products of an exponential with a trigonometric factor are checked the
+same way, so `d/dx (e^x sin(x)) = e^x(sin(x)+cos(x))` is green. An absolute
+value is differentiated away from its kink, so
+`d/dx |x| = x/|x|` is green on its written domain. Powers of a trigonometric function may
+be written `sin^2(x)` or `sec^2(x)` (never `sin^-1(x)`, which stays the
+inverse), and a bare argument `sin x` or `ln x` is read as usual where it is
+unambiguous. A bare signed variable after `^` reads as a negative power
+(`e^-x`, `x^-1`), so `d/dx (e^-x) = -e^-x` and `int e^-x dx = -e^-x + C`
+are green; a signed digit keeps its exact integer meaning, so
+`2^-1 = 1/2` still holds exactly. Fractional powers such as `d/dx (x^(2/3)) = (2/3) x^(-1/3)`,
+`x^x`, and inverse trigonometric functions of a polynomial or a scaled `x`,
+such as `asin(2x)`, are checked by the same exact lanes. So is the first
+fundamental theorem form: `d/dx (int_0^x t^2 dt) = x^2`, with the chain
+factor for an inner bound such as `int_0^(x^2)`. The integrand need not
+have an elementary antiderivative: `d/dx (int_0^x e^(t^2) dt) = e^(x^2)`
+and, through the chain rule, `d/dx (int_0^(x^2) e^(t^2) dt) = 2x e^(x^4)`
+are green, and swapped limits negate, as in
+`d/dx (int_x^1 1/t dt) = -1/x`. A claimed answer missing an inner
+bound's chain factor, such as `d/dx (int_0^(x^2) sin(t) dt) =
+sin(x^2)`, is red with the exact derivative named when the integrand
+is proven continuous on the whole spanned interval. A bound sitting
+on a singularity of the
+integrand, such as `int_0^x 1/t dt`, stays grey.
 
 Mixed rational-and-trigonometric derivatives are checked in their own
 bounded lane: rational functions of `x` times polynomials in `sin(x)` and
@@ -564,7 +668,10 @@ stays grey even behind a zero factor, as in `0*asin(2)`,
 zero at isolated points, such as `-(x-1)^2`, is refused the same way.
 Green is claimed only on an open interval where both sides are defined.
 `atan` takes any rational argument and is defined wherever that argument
-is, so `d/dx (atan(x)) = 1/(1+x^2)` is green on all reals,
+is, so `d/dx (atan(x)) = 1/(1+x^2)` is green on all reals. A derivative
+answer proportional to a power of sine or cosine with the same zero set
+counts as the same derivative on the written domain, so
+`d/dx (tan(x)) = 1/(1-sin(x)^2)` is green next to `sec(x)^2`.
 `d/dx (asin(x)) = 1/sqrt(1-x^2)` is green with its domain unlisted, and
 `d/dx (sqrt(x)) = 1/(2sqrt(x))` is green. Degrees stay where they were
 written: a trigonometric argument carrying a degree suffix is not silently
@@ -582,6 +689,47 @@ context to an algebra derivation, and it neither breaks nor carries an earlier
 algebra error. A line that mixes a derivative with algebra or a limit is grey
 rather than judged by two lanes.
 
+A named function stated bare in a box is context for the lines under it,
+exactly as a `given` is in a typed box. The first statement of a name
+(`f(x) = ...`, and a bare `y = ...` or `A = ...` once a later line
+differentiates it) is a premise, never marked right or wrong. Later lines
+are judged against that statement alone: a derivative line (`f'(x)`,
+`f''(x)`, `dy/dx`, `d^2y/dx^2`, `y'`, `A'`, `dA/dx`, with any parameter
+letter) is expanded and handed to the derivative lane, a value line
+(`f(2) = 5`, and composites such as an average rate
+`(f(3) - f(1))/(3 - 1)`) to exact evaluation, a limit naming the function
+to the limit lane, and an identity of two statements of one name to the
+identity lane. A second statement equal to the first is a proved
+rewriting; a provably different one that still names the parameter is
+red with the exact point, while one that does not asks where the function
+has that value. `f(x) = 5`, `f(x) = g(x)` and `f'(c) = 4` are read as the
+equation they stand for, which starts a derivation of its own; `f'(x) = 4`
+is read so when its derivative is already stated or the line under it
+solves it, and as a claim about the whole derivative otherwise. A derivative line after a function with
+no stated derivative is judged from the function itself, and a second
+derivative is never proved from a wrong first one: it is carried from
+the wrong line when it follows it, and recovered when it is right
+against the function. Setting a stated derivative to zero
+(`f'(x) = 0`, or the derivative written out) starts an ordinary
+equation derivation, so the work under it is judged step by step by the
+equation lane; jumping straight from `dA/dx = ...` to a solution skips
+that step and stays grey. A tangent or linearisation line is judged
+only when the box itself fixes the point, by an `f'(a)` line or by words
+such as `tangent at x = 3:`; it is compared with the exact tangent of
+the defined function at that point, carried from a wrong `f'(a)` value
+when it uses that value. An integral definition
+(`F(x) = int_0^x t^2 dt`) is context whose derivative is the integrand
+at the bound, by the fundamental theorem. An initial value problem
+(a stated `f'(x) = ...` and `f(a) = ...` with no function yet) judges
+its final statement by differentiating it and by the stated value; a
+wrong constant or a wrong derivative is red with the exact witness.
+Lines owned by other lanes keep their owners: a bare `y = ...` or
+`A = ...` with no differentiating line under it is still an equation, a
+conic, a set or a probability claim exactly as before, and a name a
+`given` line already defines stays with the givens lane, branch
+restrictions included. Every verdict here names the defining lines it
+used, and no function claim is ever cached without them.
+
 Bounded calculus applications are checked exactly on explicit functions and
 intervals. A tangent claim is written `tangent of f at x = a is y = mx + b`
 (or `tangent to`). The function must be a polynomial or rational function in
@@ -591,16 +739,91 @@ wrong line is red with the exact slope and intercept. A point where the
 function or its derivative is undefined, including a written hole or pole, is
 grey rather than a zero slope.
 
+Whole pages of working are followed line by line. A derivative chained
+to a value (`f'(x) = 3x^2-3 = 0`) is judged as a derivative, then asks
+where it is that value, so the critical points under it are proved or
+red. Only points where the function has a value count: under
+`f(x) = x^2 - 8ln(x)` the line `x = 2` is whole and `x = 2 or x = -2` still has
+one to throw out. Likewise a name for a derivative (`v(t) = s'(t)`, `a(t) = v'(t) = 6t-12`,
+`v = dh/dt = 40-10t`) is read as that derivative throughout the page.
+A comparison at a point (`f''(1) = 6 > 0`) is judged against the exact
+value there. The limit definition page (`f'(x) = lim_{h->0} ...` with
+`= lim ...` continuations) is judged step by step exactly for rational
+bodies. Two statements on one line (`y = u^3, u = 2x+1`) both stand,
+so the chain rule through the named inside function is followed. The
+mean value form `f'(c) = (f(b)-f(a))/(b-a)`, chained to its average
+slope or not, and the linearisation formula `L(x) = f(a)+f'(a)(x-a)`
+at a written point are judged as written. A solve line right after the
+mean value form (`c = 1`, or several values) is judged point by point:
+each named point must lie strictly between the two ends with the exact
+derivative there equal to the average slope, so an endpoint, an outside
+point or a wrong slope is red. The slope set equal to that average
+(`3c^2 - 1 = 3`) is judged too, and the page may end on just the answers
+inside the interval. Application claims on a page may name a
+defined function (`f is increasing on ...`, `f(x) + 1 is ...`); the name
+is then read with its definition's own words before judging. Shorthand
+wordings of the same claims are read the same way, normalised into the
+forms above before judging: the subject may be a bare name without its
+auxiliary (`f increasing on ...`, `f has a local maximum of 2 at
+x = -1`, `f(-1) = 2 is a local max`) or may be left out entirely when
+exactly one function is defined on the page (`critical points at
+x = ...`, `local max at x = ...`, `relative min at ...`, `max at
+(-1, 2)`, `inflection point (0, 0)`, `point of inflection at x = ...`),
+and with two or more definitions such a line stays grey. Intervals may
+join with `and`, `or`, a comma, `U` or `∪`, `∞` reads as `inf`, and a
+region may be written as inequalities (`concave up for x > 0`,
+`increasing when x < -1 or x > 1`). A signed derivative is the
+monotonicity or concavity claim for that region (`f'(x) < 0 on
+(-1, 1)`, `f''(x) > 0 on (0, inf)`), so a true part of the full region
+stays grey there with a point left out. Continuity and
+differentiability at a point may be said or denied in words (`f is
+continuous at x = 1`, `not differentiable at x = 0`): for a rational
+function these are exactly the definedness of the function and of its
+derivative, and for other bodies the limit lane's continuity verdict
+at the point decides. An absolute extremum may state its interval on
+the definition (`f(x) = ... on [a, b]`) or on its own line, and then
+reads `absolute max = 2 at x = 2` or `abs max 2 at x = 2`. A
+linearisation spelled out in numbers (`L(x) = 2 + (x-4)/4 at x = 4`)
+is judged against the page's one other function by its exact value
+and slope there, and `tangent line at x = ...:` reads as the tangent
+prefix above. An `area =`, `A =` or `average value = ... int ... dx =
+value` chain judges the integral it spells out. None of these shapes
+reads ordinary prose: a line is taken only when its whole tail is a
+point, a list of points, intervals or inequalities in the forms
+above, so sentences stay unmarked in a typed box.
+
 A monotonicity claim is written `<f> increases on <inequality>` or
 `decreases on <inequality>`, with the interval as exact rational inequalities
-(`x > 2`, `2 < x < 5`, `x < 0 or x > 0`) or `all real x`. The derivative's
+(`x > 2`, `2 < x < 5`, `x < 0 or x > 0`), as interval notation (`(1, inf)`,
+`(-inf, -1) or (1, inf)`, `[0, inf)`), or `all real x`. The derivative's
 sign regions are built from exact rational roots of its numerator, denominator
 and every written exclusion; a real root that is irrational refuses the claim,
 so no interval is guessed. A critical endpoint may be written open or closed.
 A claim that includes a point with the wrong sign, or spans a domain hole, is
 red with that exact point; a claim that omits part of the complete region is
-red with an exact missing point. A function whose derivative is identically
+true as far as it goes, so it stays grey and names a point it leaves out. A function whose derivative is identically
 zero is grey: strict and non-strict monotonicity cannot be distinguished.
+
+A concavity claim is written `<f> is concave up|down on <interval>` (or
+`when <inequality>`). The exact sign of the second derivative is built the
+same way as a monotonic region, from exact rational roots. A claimed point
+with the opposite sign, or where the function is not defined, is red with
+that exact point; a region left out of the claim keeps it grey, with a
+point it leaves out. A zero of the second derivative is a boundary convention,
+never a witness either way, so `x^4` is concave up on the whole line. A
+function whose second derivative is identically zero stays grey.
+
+Inflection points are written `<f> has an inflection point at x = a` (or
+several points). The complete exact set is every rational root of the
+second derivative where the function is defined and the second derivative
+changes sign there, decided by root multiplicity. A named point with no
+sign change is red, a missing inflection point keeps the line grey, and a point where
+the function is not defined stays grey. Critical points are written
+`<f> has critical points at x = ...`. The complete exact set is every
+rational root of the derivative where the function is defined, plus every
+point where the function is defined but the derivative is not; a hole is
+never critical. An extra point is red; a missing one keeps the line grey.
+An irrational root on any boundary refuses the list rather than guessing.
 
 Local extrema are written `<f> has a minimum|maximum at x = a` (optionally
 `local`). The derivative must be exactly zero at `a`; a nonzero derivative is
@@ -623,41 +846,130 @@ functions are outside this lane and stay grey. These claims are
 self-contained: they are checked even as the first line, they neither supply
 nor break algebra context, and no line is judged by two lanes.
 
+Implicit differentiation, related rates, differentials and logarithmic
+differentiation are checked as derivations in `implicit.rs`. A page is split
+into exercises: each differentiated line (`dy/dx`, `y'`, `dV/dt`, `dx`,
+`ln(y) = …`) is tied to the relation above it that it differentiates, so two
+exercises in one box, or two relations written first, never mix. A lone
+relation, a page with an integral on it and a plain function the
+one-variable lanes read (`y = x^3`, `dy/dx = 3x^2`) keep their own lanes.
+
+Each derivative is its own unknown. The relation is differentiated exactly
+into one linear form in those unknowns, over polynomials and rational
+functions with `π`, `e`, roots, sines, cosines, logarithms and written powers
+kept as exact symbols. A line is green when it is a nonzero multiple of that
+form modulo the relation, so a solved form (`dy/dx = -x/y`) and any scaling
+of it both hold. Solving for the rate on the circle is green, because the
+points it loses have no rate; where a point of the relation really is lost
+(`y^2 = x^3` at the origin) the line is yellow. Taking logarithms is yellow
+where a side can be negative, and green for `y = x^x`, which cannot.
+
+Stated numbers are context: `(3, 4)`, `x = 3`, `dr/dt = 2`, `dx = 0.1`, only
+for the lines under them. A value under them is green or red by exact
+substitution, as is a value for a letter once the others are known. A
+decimal within a last place of the exact value may be a rounded one and
+stays grey, as does `3.14` worked in for `π`. Numbers put in that the page
+never states (`100 = 4π(25) dr/dt`) are taken as written and the lines under
+them are worked from them.
+
+The algebra beside a derivation is followed too: putting one equation into
+another (`V = π h^3/12` from `V = π r^2 h/3` and `r = h/2`), solving for a
+letter (`y^2 = 16`, `y = ±4`), and setting the rate to a number (`y = 2x` for
+a level tangent). The set-up above a plain function, as in an optimisation
+question, is read here and the function by its own lane.
+
+A wrong line is red only with a witness: an exact point of the relation, the
+differing exact values, or, when roots or angles leave no handy point,
+several points of the relation trapped by a sign change at which outward
+rounded bounds keep the two rates apart (`implicit/bounds.rs`). Without one it
+is grey. Second implicit derivatives and base-ten logarithms are not read.
+
 Exact integration checking covers three written claims. An antiderivative is
 `int f dx = F` or `∫ f dx = F`; it is proven by differentiating `F` exactly
 and comparing the result with `f`. A constant offset therefore never makes a
 correct answer wrong. A trailing `+ C` (or `+ c`) is recorded as the whole
-family only when the primitive is proven on all reals; a `C` anywhere else
-stays grey rather than being silently dropped. On a partial, disconnected or
-unlisted domain the same `+ C` is an overbroad family claim and stays grey,
-because each interval carries its own constant: `ln(x) + C` for `1/x` is
-proven only where `x > 0`, and `-1/x + C` for `1/x^2` spans two intervals.
-The same primitive without `+ C` is accepted on its written domain; a global
-family such as `ln|x|` stays grey. A definite integral is
-`int_a^b f dx = value` with exact rational bounds and value, or the same
+family only when the primitive is proven defined everywhere the integrand
+is; a `C` anywhere else stays grey rather than being silently dropped.
+`ln|x| + C` for `1/x` is green, and `-1/x + C` for `1/x^2` is green because
+the primitive has the same pole. `ln(x) + C` for `1/x` stays grey, because
+each interval carries its own constant and the primitive is undefined for
+`x < 0` where the integrand is defined. The same primitive without `+ C` is
+accepted on its written domain. Chain-rule antiderivatives are proven by
+the same differentiation, so `int 2x/(x^2+1) dx = ln(x^2+1) + C`,
+`int x cos(x^2) dx = sin(x^2)/2 + C`, `int x e^(x^2) dx = e^(x^2)/2 + C`,
+`int sin(2x+1) dx = -cos(2x+1)/2 + C` and the absolute-value primitive
+`int |x| dx = x|x|/2 + C` are green. A definite integral is
+`int_a^b f dx = value` with exact bounds and value (rationals or exact
+constants in `e`, `pi`, `ln` and roots), or the same
 bounds written immediately attached with whitespace before the integrand,
 as in `∫0^1 f dx`: glued or otherwise ambiguous attached bounds stay grey
-rather than being read as an antiderivative integrand. The primitive is
-exact only when the integrand's
-denominator is a monomial and no term needs a logarithm, and the checked value
-is `F(b) - F(a)`, so reversed bounds are signed and equal bounds are zero. An
-area claim is `area under f from a to b = value`; it is the positive area,
-never the signed integral, and is checked only when the integrand has one exact
-sign on the interval. An even-multiplicity zero such as `x^2` at 0 only touches
-zero and keeps that sign; an odd-multiplicity zero inside the interval would
-need a split and stays grey. A pole, written hole or undefined point inside
-the interval makes the proper claim grey: the fundamental theorem is never
-applied to a proper integral, and cancellation never erases a singularity.
-Irrational bounds or values, partial fractions, radicals,
-trigonometric/exponential/logarithmic primitive forms outside the derivative
-lane, and sign-changing area integrands stay grey. Integration claims are
+rather than being read as an antiderivative integrand. A definite value is
+proven by an exact antiderivative and by the integrand's continuity across the
+interval; if either is unproven the claim stays grey. The antiderivative is
+searched for by the usual methods (the table, substitution, parts, powers of
+sine and cosine, a quadratic underneath, a half disc, growing waves), and
+whatever is found counts only once differentiating it gives the integrand back.
+Continuity is proven with interval arithmetic that rounds outwards, never by
+sampling points. An absolute value is split where its inside changes sign, so
+its kink does not block the fundamental theorem. So
+`int_0^(pi/4) sec(x)^2 dx = 1`, `int_0^4 sqrt(x) dx = 16/3`,
+`int_0^(pi/2) x cos(x) dx = pi/2 - 1` and `int_(-1)^2 |x| dx = 5/2` are green.
+The checked value is `F(b) - F(a)`, so reversed bounds are signed and equal
+bounds are zero. Bounds may also be written `\int_{a}^{b}`, and the variable may
+be any letter that matches its `d`. A decimal that is the exact value rounded
+stays grey: it is neither exact nor wrong.
+
+An average value `1/(b-a) int_a^b f dx = value`, or
+`average value of f on [a,b] = value`, is checked the same way. An area claim is
+`area under f from a to b = value`; it is the positive area, never the signed
+integral, and is checked only when the integrand has one proven sign on the
+interval. If the integrand is proven to grow without bound inside the interval,
+no value can be right, and the claim is wrong with that point named. Any other
+hole or undefined point makes the claim grey: the fundamental theorem is never
+applied across one, and cancellation never erases a singularity. Bounds or
+values that are not exact constants and sign-changing area integrands stay
+grey. Integration claims are
 self-contained and are never judged by another lane.
+
+One value may be carried down the page by equals signs. A bare question
+line such as `lim_{x->3} (x^2-9)/(x-3)`, `d/dx (x^2 + 3x)`,
+`int (x^2 + 1) dx` or `3 + 4*2` is context, never marked right, and each
+following `= ...` line is judged against that question, not only against
+its neighbour, so one wrong line does not turn later correct lines red:
+the usual wrong, carried and recovered states apply. A chain in one
+line, `a = b = c`, is green only when every link is proven, red when any
+link is proven false, and grey otherwise. An operator may stand on both
+sides: limit against limit, integral against integral with the same
+bounds, a derivative against a sum of derivatives, and constant
+multiples pulled out, as in `d/dx (x^2 + 3x) = d/dx (x^2) + d/dx (3x)`.
+A limit link is judged by the limit lane on each side, so
+`lim (x^2-9)/(x-3) = lim (x+3)` is true although the functions differ at
+3; this is also how a L'Hôpital step is judged, and if either limit is
+beyond the lane the step stays grey. Definite integrals may evaluate
+through `[F(x)]_a^b` or `F(x)|_a^b` in the reader's and typed spellings,
+including the sized `\big|` forms; the brackets are judged by the same
+antiderivative and bounds rules as a definite claim. Worked
+u-substitution is context: `u = ...` is never marked, `du = ... dx` is
+judged against its definition, and integrals in the new variable, with
+changed definite bounds or a pulled-out constant, are judged by reading
+them back through the definition. The two integrands may hold roots,
+exponentials, logarithms and trigonometric functions: they are compared
+exactly, never by sampling. A `=` line whose question is unknown
+or grey stays grey, and an unrelated line in between ends the chain.
+Every link is handed to the existing limit, derivative, integral,
+identity and arithmetic lanes; nothing is sampled or floated.
 
 Exact improper-integral checking is the separate lane for an infinite endpoint
 or an integrand pole. A claim is `int_a^b f dx = value`, `int_a^b f dx converges`
 or `int_a^b f dx diverges`, with `a` and `b` exact rationals or signed infinity.
 The integrand must be rational over a monomial denominator, with no other
-written exclusion. The interval is split at every infinite endpoint and at
+written exclusion. With exactly one infinite end, an everywhere-defined
+non-rational integrand is also judged: a candidate antiderivative is proved
+by exact differentiation (a missing constant factor is read off the exact
+derivative evidence and re-proved), and each end is measured by its exact
+limit through the limit lane, so `int_0^inf e^(-x) dx = 1` is green and a
+divergent exponential tail is red against any finite value. An oscillating
+limit at infinity or an irrational value stays grey. The interval is split at every infinite endpoint and at
 `x = 0`; each piece is measured by its own exact one-sided primitive limit. Any
 divergent piece makes the whole integral divergent, so two divergent pieces
 are never cancelled into a principal value. Reversed bounds negate the exact
@@ -667,14 +979,18 @@ value `1/(p-1)` for integer `p > 1` and diverges for `p <= 1`. Endpoint poles
 such as `int_0^1 1/x^2 dx` diverge, while removable written holes such as
 `0/x` or `x/x` keep their exact limiting value. Every claimed `converges`,
 `diverges` or finite value is compared with that verdict; a divergence is never
-presented as a finite number.
+presented as a finite number. A claim of `= inf` or `= -inf` is green
+exactly when the primitive's dominant end term proves divergence to
+that sign, so `int_0^1 1/x dx = inf` is green; where the direction is
+not proven (a transcendental primitive with no dominant term, or
+divergence at both ends) the signed claim stays grey.
 
 Grey boundary: fractional endpoint powers such as `1/sqrt(x)` need a
 half-integer primitive the tree does not represent; non-monomial
-denominators, partial fractions, trigonometric/exponential/logarithmic
-integrals, irrational bounds or values, `DNE` and approximate notation stay
-grey. A finite `1/x` interval without a pole is proper, belongs to the
-integration lane and stays grey there because its primitive is logarithmic.
+denominators, partial fractions, integrals no exact antiderivative lane
+proves, bounds or values that are not exact constants, `DNE` and approximate
+notation stay grey in this lane. A finite `1/x` interval without a pole is
+proper and belongs to the integration lane, where `ln|x|` is its primitive.
 This lane is self-contained and no line is judged by two lanes.
 
 Exact sequence and series checking covers finite sums, infinite series and
@@ -967,13 +1283,12 @@ through the principal square root, so `x^(1/2) = 2` compares as `x = 4` and
 `x^(3/2) = 8` as `x = 4`, with the square root's domain kept; an exponent
 that reduces to an integer stays an integer power. A bare decimal exponent
 such as `x^0.5` and every other denominator stay grey. Written exponents must have a positive constant base other than 1 and
-a linear exponent; `2^x = 8` and `4^x = 8` are exact, while `2^x = 3` stays
-grey. One power term may also carry a constant coefficient and offset, so
+a linear exponent; `2^x = 8` and `4^x = 8` are exact. One power term may also carry a constant coefficient and offset, so
 `2^x + 1 = 9` compares as `x = 3` and `2^x - 1 = 7` as `x = 3`; same-base
 powers whose exponents differ by a constant fold exactly, as in
 `2^x + 2^(x+1) = 12`. The offset must cancel to a constant and that constant
-over the coefficient must be an exact rational power of the base, so
-`2^x + 1 = 8` stays grey because 7 is not a power of 2. A compound exponent is written in parentheses, as in `2^(x+1)`;
+over the coefficient must be an exact rational power of the base here; the
+solver below takes the rest. A compound exponent is written in parentheses, as in `2^(x+1)`;
 arithmetic outside the parentheses is not parsed as part of the exponent,
 and layouts outside the bounded solver stay grey. A logarithm must have a
 positive constant base other than 1 and a linear or quadratic argument; its
@@ -982,11 +1297,38 @@ domain is checked at every candidate root, so
 differences combine into one product of argument powers, so
 `log_2(x+3) + log_2(x-1) = 5` compares as `x = 5`, with every argument
 required positive at the candidate; mixed bases stay grey. Irrational values, negative or
-undefined domains, written divisions or zero powers of a variable, nested or
-arithmetic radicals, variable bases, and any other shape are refused rather
+undefined domains, zero powers of a variable, nested radicals, variable bases, and any other shape are refused rather
 than approximated. Because the exact value at
 a candidate may be irrational, only equations whose candidates are rational
 and whose domains are decidable by rational arithmetic are proven.
+
+An equation these lanes leave is solved by factoring when it has an
+exponential or a logarithm. A power of `e` is never zero, so
+`(1-x)e^(-x) = 0` gives `x = 1`. Terms with one shared polynomial factor
+split, so `2x ln(x) + x = 0` gives `x = e^(-1/2)` and not `x = 0`, where the
+logarithm has no value. `e^x = 5` gives `x = ln(5)`, and a quadratic in `e^x`
+or `ln(x)` is solved when its roots are rational. Each root is exact, as a
+polynomial's root or a closed value. Two closed values are equal only when
+they have one symbolic form, and a written root is red only when interval
+arithmetic proves it is none of the true ones. A decimal that rounds to a
+root is grey as rounded.
+
+An equation with one square root, above or below a line, is read over that
+root as `(a + b sqrt(u))/d`, with `a`, `b`, `d` and `u` polynomials. Its
+candidates are the shared roots of `a` and `b` and the roots of `a^2 - b^2 u`,
+rational or `p + q sqrt(n)`. Interval arithmetic settles the sign at each one
+and whether the line has a value there; if it cannot, the line stays grey. So
+`1 - 1/sqrt(x) = 0` gives `x = 1`, `(4-2x^2)/sqrt(4-x^2) = 0` gives both square
+roots of 2 and not `x = 2`, and `x/sqrt(x^2+1) = 1/2` gives only the positive
+root. An equation with two different roots is left to the lanes above. Under
+a polynomial of any degree, a written `p + q sqrt(n)` is tried by its least
+polynomial, and the list is whole when it counts every real root.
+
+Squaring both sides, clearing a fraction or joining logarithms can let in a
+root the equation above does not have, as `x + 2 = x^2` does under
+`sqrt(x + 2) = x`. That step is grey and says to try each answer. So is the
+full list of answers to the squared equation. A lone answer that fails the
+first equation is red.
 
 Exact inequality checking covers one variable with rational interval
 boundaries: linear inequalities, chained comparisons such as `1 < x <= 3`,
@@ -1234,10 +1576,11 @@ step such as `(x-1)^2 + (y-2)^2 = 9` followed by `x^2 + y^2 - 2x - 4y - 4 =
 0` is judged as the same conic: both sides become polynomials in `x` and
 `y`, and the steps match exactly when one is a nonzero rational multiple
 of the other. A wrong centre or radius is red at one exact point on
-exactly one of the two circles. Three-dimensional points, a conic that is
-not a circle such as `x^2 - y^2 = 1`, polar coordinates, a circle equation
+exactly one of the two circles. Three-dimensional points, a circle equation
 written with named centre coordinates, a circle with no real points, and
 a square root nested inside a larger expression all stay grey by name.
+Non-circle conics and polar coordinates are judged by their own lanes
+below; circles stay with this lane.
 
 Two expressions in `x` and `y` written on consecutive lines are compared as
 an identity, exactly as one-variable rewrites are: `(x+y)^2` then
@@ -1265,6 +1608,88 @@ constant, even when the two domains are in fact equal, and a false identity
 whose difference is nonzero at no point of the fixed grid. The grid is small
 on purpose: one exact witness is proof, and a missing witness is never
 appearance.
+
+Conic sections are judged in `conics.rs`. An ellipse, hyperbola or
+parabola step such as `x^2/9 + y^2/4 = 1` followed by `4x^2 + 9y^2 = 36`,
+or `y = x^2 - 4x + 7` followed by `y = (x-2)^2 + 3`, is green when the two
+equations are nonzero rational multiples of one another as written
+polynomials, in standard, general, scaled or completed-square form. A
+rewrite with the wrong constant is red at one exact point on exactly one of
+the two curves. Two curves with different squares, or two separate
+`y = ...` lines, may be a system or the next graph in a list, so the second
+one starts fresh instead of being marked wrong.
+After a conic, property claims are read in exact radicals with `:` or
+`=` as the separator: `centre:`/`center:`, `vertex:`/`vertices:`, `focus:`/`foci:`,
+`major axis length:`, `minor axis length:`, `transverse axis length:`,
+`conjugate axis length:`, `eccentricity:`, `directrix:`/`directrices:` and
+`asymptote:`/`asymptotes:`. A singular word claims a member of the set
+(one focus of an ellipse); a plural word claims the whole set, except that
+naming all four ends of an ellipse as its vertices is grey, because books
+differ. Each claim is judged alone against the nearest conic above, and one
+about a wrong equation stays grey. A wrong property is red with the exact
+actual value. Circles keep the coordinate
+lane above, an `xy` term stays grey, and a degenerate or
+non-proportional pair with no exact witness in the shapes read stays
+grey rather than turning red on appearance. Property values are exact
+one-radical surds; anything wider stays grey.
+
+Polar and parametric steps are judged in `polar.rs`. Labelled points
+convert at special angles only (`(r, theta) = (2, pi/3)` then
+`(x, y) = (1, sqrt(3))`), with the angle a multiple of pi, in degrees
+with `deg` or the degree sign, or bare zero; the reverse accepts every
+equivalent polar name of the same point, negative radius and whole
+turns included, because the check is the two exact equations
+`x = r cos(theta)` and `y = r sin(theta)`. Polar equations `r = k`,
+`r = a cos(theta) + b sin(theta)`, `theta = c`, `r cos(theta) = k` and
+`r sin(theta) = k` convert to the matching rectangular line or circle
+(`r = 2cos(theta)` then `x^2 + y^2 = 2x`). Parametric elimination reads
+`x = ... and y = ...` in one parameter `t`: a linear side substituted
+into a quadratic other side, an even quadratic with an even quartic,
+and the sine/cosine ellipse (`x = cos(t) and y = sin(t)` then
+`x^2 + y^2 = 1`). An elimination that widens or narrows the curve is
+grey unless the claimed restriction matches the image exactly. A wrong
+step is red only at an exact algebraic point on exactly one curve. A
+line that could be a fact about something else, such as `r = 4` under a
+circle that is not centred on the origin, is never marked wrong. A
+lone polar equation with no rectangular partner in the box is context,
+not a verdict.
+
+Triangle claims are judged in `triangles.rs` from numbers stated in the
+same box. A `given a = 5, b = 8, C = 60 deg` line scopes side (`a`,
+`b`, `c`), squared-side (`c^2`), angle (`A`, `B`, `C`), area and
+`sin`/`cos`/`tan` of an angle claims in its box, exactly as finite-set
+definitions and statistics data scope theirs, and the scope is rebuilt
+per derivation and never cached. The stated numbers are solved by the
+sine and cosine laws and `1/2 * a * b * sin(C)`, exact at special
+angles only and in the radicals the checker reads; a decimal written
+with `=` is judged exactly as elsewhere, so it is not equal to an
+irrational exact value. The ambiguous SSA case enumerates both
+triangles: green only when every valid triangle agrees, grey for one
+valid answer out of two, and red with both exact values when neither
+matches. A correct claim the numbers do not decide, contradictory or
+malformed givens, numbers that make no triangle, and conflicting
+restatements stay grey.
+
+Sign charts and rational-function claims are judged in
+`sign_chart.rs`. A `signs:` line partitions the number line into
+intervals with claimed signs (`(-inf, -2) +, (-2, 3) -, (3, inf) +`,
+infinity also read as the infinity glyph); it is judged against the
+one inequality stated in the same box. Its breakpoints must be exactly
+the expression's roots and poles, every boundary rational or the chart
+stays grey; each interval's sign is sampled at one exact rational
+point, and a false sign is red at that sample. A square bracket claims its
+endpoint, so it is wrong at a pole or where the inequality is strict. Open
+ends claim nothing about the point itself. A chart missing an interval or a
+breakpoint is grey, never red. The solution line after a chart is
+compared with the exact solution set of the stated inequality. For the
+one rational function given in the box (`given f(x) = ...`), `domain:`,
+`vertical asymptote:`/`vertical asymptotes:`, `horizontal asymptote:`
+and `hole:`/`holes:` claims are judged with written exclusions kept,
+so a cancelled factor is a hole and still leaves the domain, poles are
+what remains in the denominator after cancelling, and the horizontal
+asymptote comes from the degrees. A singular claim names one member;
+a plural claim names the whole set. Two different stated inequalities
+or two different given functions make these claims grey.
 
 Polynomial division claims are self-contained, so one line states the whole
 result: `quotient of P by D is Q remainder R`, with any exact point where the
@@ -1510,6 +1935,12 @@ limit, derivative or trigonometric claim is the exception: it is a complete
 assertion with its own exact value, so it is checked even as a lone line and
 does not become context.
 
+After a self-contained claim, such as a derivative or a limit, the next
+equation in a variable starts its own derivation: `d/dx (x^2 - 4x) = 2x - 4`,
+then `2x - 4 = 0`, then `x = 2`. A bare value (`x = 1`) or a line of plain
+arithmetic there starts nothing and stays grey, because the values listed
+after it do not follow from it.
+
 Each following line is checked against the latest proven line. When a line is
 proven wrong, later lines are compared with that last proven line, not with the
 wrong line. A corrected line can recover and become green against the last
@@ -1528,7 +1959,8 @@ red as its own root, never carried from the partial line.
 A red mark must come with exact evidence: a value of the variable that
 satisfies one line but not the other, written as an exact rational. For a
 system the evidence is an exact point, naming every variable. For a limit the
-evidence is the exact actual limit (a rational, signed infinity or `DNE`)
+evidence is the exact actual limit (a rational, an exact constant, a
+symbolic answer, signed infinity or `DNE`)
 against the written claim, plus whether the expression was defined at the
 point. For a derivative the evidence is either an exact point where the
 original function is defined and the two sides have different rational values,
@@ -1555,14 +1987,15 @@ not red.
 
 ## Live checking
 
-In an open note the app reads only grouped pen ink in a question, after the pen
-pauses. Its states use the same table and colours above; they live with the open
+In an open note the app reads grouped pen ink in a question, after the pen
+pauses — and, while **Check math as you write** is on, loose pen ink grouped
+without a box (see below). Its states use the same table and colours above; they live with the open
 note, are never saved, and an edit clears the edited question's. A sibling
 whose ink did not move keeps its marks; one that an edit shifted, for example
 by making room, is checked again. Leaving the note clears them all. Opening a note with a reader available schedules a fresh check of
 its handwritten questions. Undoing a worksheet's done mark keeps the marks.
-A reply for different ink is dropped, and that question is read again once its ink rests. No reader means no handwriting marks, and
-typed text, pictures and worksheet print never enter the reader. A live
+A reply for different ink is dropped, and that question is read again once its ink rests. No reader means no handwriting is read, and
+typed text, pictures and worksheet print never enter the reader; a line the writer types and confirms themselves (below) is still checked. A live
 transcript can mark lines but does not close a question as solved.
 
 Both shells drive the same core batch loop. `App::pump_reader` hands out one
@@ -1588,20 +2021,126 @@ pending and unavailable apart without relying on colour. Tapping a line opens a 
 line shows its exact counterexample and, when the checker proves one, the same
 bounded repair a typed hint would offer; a carried line names its root, and a
 grey line says whether the reader is missing, the ink unreadable or the math
-unsupported. The card never edits ink, changes a verdict or closes the box, and
-it closes when the line is checked again or the note is left.
+unsupported. The card never edits ink or closes the box, and
+it closes when the line is checked again or the note is left. Its reading row,
+below, is the one place the card offers a restatement of the line itself.
+
+### Saying what you wrote
+
+A misread line used to be a dead end: the card showed the reading and the
+writer could do nothing about it. Now the card of any handwritten line that
+was read — right, wrong, carried or grey — shows the reading as typeset maths
+(plain text when it will not set), labelled quietly, with a small pen control,
+“Fix reading”. The row stays under the hint and the answer and only ever
+repeats the writer’s own line, so it cannot leak the answer. “Fix reading”
+(or “Type this line” when the ink could not be read) opens one typed line
+right under the ink, prefilled with the reading and set as maths live as it
+is typed, through the same typing path as typed maths boxes. Done or Enter
+accepts; Escape, Back or tapping away cancels and changes nothing; an empty
+line takes an earlier statement back and the reader’s own reading returns.
+When the reader returned alternatives for the line, up to three of them sit
+above the typed line as one-tap chips.
+
+The typed line is reachable for unread ink too. In a question box, through
+the line’s grey mark and its card. For loose ink, which shows nothing when
+unread, a one-line lasso selection offers “Check this line”, and spreading
+two fingers astride the line’s bottom edge opens it too — the same spread
+that asks for help on a decided line, told apart from zooming because the
+fingers separate away from the edge, mostly vertically. No mark is added to
+unread loose ink: words, doodles and diagrams still show nothing.
+
+A confirmed line is the writer’s statement, not a guess. It goes through
+exactly the same checker path as a read line, at full certainty, and the
+lines after it are judged again in its light. It belongs to the strokes
+themselves — a hash of each point’s place relative to the line’s corner, in
+stroke order — not to a line number, so it survives moving the ink, making
+room, editing other lines, undo and redo, copying, page moves and saving and
+reopening. When that line’s strokes change — a stroke added, erased or split —
+the statement no longer resolves and the reader reads the line afresh. Two
+lines written stroke for stroke identical share a key; the statement binds
+to the nearest of them, and a statement exactly between two such lines binds
+to neither, so it never lands on the wrong line. The work lives in
+`core/src/reading.rs`. Statements also work with no reader at all: a typed
+line is checked on the spot, boxed or loose, on builds that have no reader.
+
+Statements are saved with the note, as length-prefixed records in a trailer
+after the note’s own bytes, outside the note payload. Old notes open
+unchanged; code that does not know the trailer reads the note exactly as
+before and cannot lose the ink over it; a damaged record drops alone and the
+note and its sound records stand. Because statements sit outside the
+payload, they are never in exported PDFs or other exports. Verdicts are
+still never saved. Making or taking back a statement is one undo step.
+
+### Loose handwriting, without a box
+
+While **Check math as you write** is on (the default, in the SmartNotes AI
+settings) and a line reader is available, pen ink that belongs to no drawn box
+is grouped into automatic questions by `auto.rs` and read and checked through
+exactly the same path as boxed ink: same reader, same checker, same confidence
+gates, same ambiguity agreement and the same bar for red. There is no second
+path to a verdict. Automatic questions are derived from the ink and cached by
+ink fingerprint in memory; they are never saved, so the note format does not
+change and no undo step is made. Grouping runs only when ink settles, only
+changed groups are re-read, and stale replies for changed ink are dropped, as
+for boxes.
+
+Grouping is sequential and local. Lines are considered in reading order; a line
+joins the closest still-open question above it when their columns overlap and
+the vertical gap is not a clear blank line, and otherwise starts a new
+question. When unsure whether two pieces belong together they are kept apart:
+a missing link stays grey, where a false link could turn a line red. Because
+the pass never revises a question already closed above, writing below or
+beside cannot regroup or renumber what is above it, and a correction written
+directly under a wrong line stays in that line's question. A page is bounded
+(48 automatic questions, 16 lines in a question, 256 loose lines); ink past
+the bound is not read loosely. A question number written at the start of a
+line — one or two digits, then “.” or “)”, then a blank — is set aside before
+checking: on a question's first line it is stripped, and on a later line it
+starts a fresh derivation only when what follows it contains an “=”. Where the
+transcript cannot separate the number reliably from the mathematics (a spaced
+decimal such as “1. 5x” is the standing example), the number is fed to the
+checker as written and the line ordinarily stays grey rather than risk a
+false verdict.
+
+An automatic question is invisible until the checker has decided a line. There
+is no box, bar, number chip, card or grey stretch, and no room is reserved. Only
+a decided line — proven right or proven wrong — gets the usual small mark
+beside its ink, and the usual tap and spread feedback works on those lines.
+Words, doodles, diagrams, graph sketches and unreadable ink show nothing at
+all. Automatic verdicts never change the worksheet or completed counts, the
+question tray, exports, or the “tap a number to work on one” flow.
+
+Loose checking never runs on an imported PDF or photo page, on ink inside or
+overlapping a drawn box, on graph sketches, in the scripted demo, or in a
+locked or trashed note. Drawing a box over loose ink hands that ink to the box
+(box wins), in the same single undo step as drawing any box. With the setting
+off, nothing is derived and nothing is read. With no reader available, loose
+ink is not read on its own, but it is still grouped when the writer types a
+line themselves, so the statement above can be checked.
+
+With **Answer sums as I write** on (off by default, beside the typed “Work out
+sums” switch), a confident handwritten line that ends in a bare “=” after a
+complete numeric expression — “12 × 4 =” — shows the answer in soft grey
+typeset text just after the “=”, in boxes and loose alike. The value comes from
+`words::answer`, the same evaluation behind typed sums, and is shown only when
+every alternative reading of the line gives the same answer. It is never shown
+for a variable, a partial expression, a division by zero or a guess. The answer
+is a drawn hint, not ink and not a verdict: it is not saved, exported or
+selectable, it carries no green or red, it disappears the moment the line
+changes or anything is written after the “=”, and it is not drawn when there is
+no room beside the line without covering existing ink.
 
 ## Worksheet progress
 
 Progress is what the writer marked done, not what a checker proved and not a
-count of boxes that contain ink. The question stepper has one reversible
-`Mark done` action; its mark is saved with the note and survives an edit,
+count of boxes that contain ink. A question's menu has one reversible
+`Done` action; its mark is saved with the note and survives an edit,
 undo/redo, page reorder, leaving the note and reopening. A backup restores it
 too. The library says `N of M marked done` for real worksheets (a scripted
-demo is not one), and a checked tab carries a small tick rather than a colour
-alone.
+demo is not one), and a finished question carries a small tick rather than a
+colour alone.
 
-Checker status is shown separately in the stepper: `Not checked yet` while a
+Checker status is shown separately at the foot of that menu: `Not checked yet` while a
 reader is available but has not answered, `Checking unavailable` when the build
 has no reader, `Work proven` only from exact checker results, `A line is wrong`
 or `Some lines stay grey` otherwise. Pending and unavailable lines carry their
@@ -1654,6 +2193,40 @@ itself is tapped, with the same message and the same optional answer. Editing
 the line closes or refreshes the card; ignoring it mutes that paragraph to grey
 without touching its text. That choice is saved with the note and retires when
 the ignored paragraph itself is edited, so it cannot colour a different line.
+
+### Steps under a line
+
+`core/src/worked.rs` works out the rest of a problem from a line, and every
+step it returns has been through the checker: each follows from the one before
+and from the page above. A line it cannot finish gives no steps, and then none
+of the gestures below do anything to it. One kind of line is shown although it
+is not plainly right: after both sides are squared, or a root is cleared from
+below, the lines may carry an answer too many. The step says so, and the last
+one tries each answer and is proved.
+
+- **Spreading two fingers** on a line unfolds the steps under it
+  (`core/src/unfold.rs`). How far they spread decides how many show; all the
+  way shows them down to the answer. Under a wrong line the first row says
+  where to look, the next is the line as it should have read, and the rest go
+  on from there. Between two right lines only the work skipped between them
+  shows. On a computer, pinching on the trackpad over a line does the same;
+  away from one, or once every step shows, it zooms.
+- **Tapping a line and dragging it down** pulls its answer out from under it
+  (`core/src/pull.rs`). A wrong line shows how it should read, with the changed
+  part in green. A right line says what the step did and shows where the
+  problem ends. A starting line, or a question ending in `=`, says how to
+  begin and shows the answer. Resting a finger on the line first works as well
+  as the tap. Typed lines do the same, and with the text tool a mouse or a pen
+  drags them without the tap.
+
+The question in front also shows one small dot beside its number for each step
+left, counted from its last line while that line is right. The dots are
+neutral: they say nothing of what the steps are, and no dots means only that
+no way on is proved.
+
+Both gestures follow the fingers, go back if let go early, and are only drawn: they are
+never saved, exported or read back as work. A plain drag still scrolls, and
+the pen still writes: dots and strokes on a judged line are ink.
 
 ## Evidence and versioning
 
@@ -1782,7 +2355,7 @@ division is the typed claim above).
 | `lim_{x->1} (sqrt(x)-1)/(x-1) = 1/2` | Green, by exact rationalization |
 | `lim_{x->1} (sqrt(x)-1)/(x-1) = 1/3` | Red: the limit is `1/2`, not `1/3` |
 | `lim_{x->0} (e^x-1-x)/x^2 = 1/2` | Green, by two bounded L'Hôpital steps |
-| `lim_{x->1} sqrt(x^2+1) = 1` | Grey: a quadratic radicand is outside the radical lane |
+| `lim_{x->1} sqrt(x^2+1) = 1` | Red: the limit is `sqrt(2)`, not `1` |
 | `sin(pi/6) = 1/2` | Green, exact rational value |
 | `sin(pi/4) = 0.707` | Grey: no exact equality with an irrational value |
 | `sin(x)^2 + cos(x)^2 = 1` | Green, proven symbolically |
@@ -1816,7 +2389,7 @@ division is the typed claim above).
 | `|x| = x`, then `x > 0` | Red at `x = 0`: the boundary belongs to the solution |
 | `d/dx (tan(x)) = sec(x)^2` | Green, with the unlisted tangent domain |
 | `d/dx (sin(2x)) = cos(2x)` | Red: chain factor is `2`, proven at `x = 0` |
-| `d/dx (sin(x)) = cos(x) + 0/sin(x)` | Red: the claimed side is undefined at `x = 0` |
+| `d/dx (sin(x)) = cos(x) + 0/sin(x)` | Yellow: true, but the claimed side is undefined at `x = 0` |
 | `(p ∧ q) ↔ (q ∧ p)` | Green: every assignment agrees |
 | `¬(p ∧ q) ↔ (¬p ∧ ¬q)` | Red at `p = true, q = false` |
 | `{1,2} ∪ {3} = {1,2,3}` | Green: the same finite set |

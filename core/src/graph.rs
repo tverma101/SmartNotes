@@ -91,6 +91,12 @@ impl Aid {
         self.offer.is_some()
     }
     /// How this stroke was, and how far it has come, if it's being tidied.
+    /// Sets the strokes being tidied, as they were, from outside the
+    /// graph sketches (the lines-as-I-write tidy in app.rs).
+    pub(crate) fn morph_from(&mut self, at: f64, from: Vec<(usize, Vec<Point>)>) {
+        self.morph = Some((at, from));
+    }
+
     pub fn morphing(&self, i: usize, now: f64) -> Option<(&[Point], f32)> {
         let (start, all) = self.morph.as_ref()?;
         let (_, from) = all.iter().find(|m| m.0 == i)?;
@@ -830,8 +836,7 @@ impl App {
         if self.aid.offer.is_some() {
             let t = &mut self.scene.text;
             let w = 24.0 + t.width(Face::Regular, 16.0, "Tidied") + 21.0 + t.width(Face::SemiBold, 16.0, "Undo") + 24.0;
-            let up = if self.focus.is_some() { 72.0 } else { 0.0 };
-            let b = rect(((self.w - w) / 2.0).round(), (self.floor() - 62.0).min(self.h - 92.0) - up, w, 46.0);
+            let b = rect(((self.w - w) / 2.0).round(), (self.floor() - 62.0).min(self.h - 92.0), w, 46.0);
             let l = &mut self.scene.ui;
             l.raised(b, 14.0, CARD);
             let x = l.text(&mut self.scene.text, Face::Regular, 16.0, b.x + 24.0, b.y + 28.0, SOFT, "Tidied");
@@ -930,8 +935,8 @@ impl App {
             Some((_, Hit::Peek(k), ..)) => Some(k),
             _ => None,
         };
-        let bad = self.mark(State::Wrong);
         for (k, c) in self.aid.checks.clone() {
+            let bad = self.mark_on(State::Wrong, self.notes[id].paper_at(c.area.y));
             let l = &mut self.scene.over;
             for p in &c.wrong {
                 l.path(p, (4.5 / z).max(4.0), bad);

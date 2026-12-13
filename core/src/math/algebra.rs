@@ -29,7 +29,7 @@ pub enum CanonError {
     NotPolynomial,
 }
 
-pub(super) const MAX_DEGREE: usize = 16;
+pub(super) const MAX_DEGREE: usize = 24;
 pub(super) const MAX_POWER: u32 = 64;
 
 impl Polynomial {
@@ -86,6 +86,7 @@ impl Polynomial {
             }
             Expr::Exp(_, _)
             | Expr::Sqrt(_)
+            | Expr::Abs(_)
             | Expr::Log { .. }
             | Expr::Sin(_)
             | Expr::Cos(_)
@@ -116,20 +117,20 @@ impl Polynomial {
         self.coeffs.is_empty()
     }
 
-    pub(super) fn constant(v: Rational) -> Self {
+    pub(crate) fn constant(v: Rational) -> Self {
         Polynomial {
             coeffs: if v.is_zero() { Vec::new() } else { vec![v] },
         }
     }
 
-    pub(super) fn trimmed(mut coeffs: Vec<Rational>) -> Self {
+    pub(crate) fn trimmed(mut coeffs: Vec<Rational>) -> Self {
         while coeffs.last().is_some_and(|c| c.is_zero()) {
             coeffs.pop();
         }
         Polynomial { coeffs }
     }
 
-    pub(super) fn add(&self, o: &Self) -> Result<Self, CanonError> {
+    pub(crate) fn add(&self, o: &Self) -> Result<Self, CanonError> {
         let len = self.coeffs.len().max(o.coeffs.len());
         let mut coeffs = Vec::with_capacity(len);
         for i in 0..len {
@@ -138,11 +139,11 @@ impl Polynomial {
         Ok(Self::trimmed(coeffs))
     }
 
-    pub(super) fn sub(&self, o: &Self) -> Result<Self, CanonError> {
+    pub(crate) fn sub(&self, o: &Self) -> Result<Self, CanonError> {
         self.add(&o.neg()?)
     }
 
-    pub(super) fn neg(&self) -> Result<Self, CanonError> {
+    pub(crate) fn neg(&self) -> Result<Self, CanonError> {
         let mut coeffs = Vec::with_capacity(self.coeffs.len());
         for c in &self.coeffs {
             coeffs.push(c.negated().ok_or(CanonError::Overflow)?);
@@ -150,7 +151,7 @@ impl Polynomial {
         Ok(Polynomial { coeffs })
     }
 
-    pub(super) fn mul(&self, o: &Self) -> Result<Self, CanonError> {
+    pub(crate) fn mul(&self, o: &Self) -> Result<Self, CanonError> {
         if self.is_zero() || o.is_zero() {
             return Ok(Self::constant(Rational::ZERO));
         }
@@ -168,7 +169,7 @@ impl Polynomial {
         Ok(Self::trimmed(coeffs))
     }
 
-    pub(super) fn divide(&self, by: Rational) -> Result<Self, CanonError> {
+    pub(crate) fn divide(&self, by: Rational) -> Result<Self, CanonError> {
         if by.is_zero() {
             return Err(CanonError::ZeroDivisor);
         }
@@ -179,7 +180,7 @@ impl Polynomial {
         Ok(Self::trimmed(coeffs))
     }
 
-    pub(super) fn pow(&self, by: u32) -> Result<Self, CanonError> {
+    pub(crate) fn pow(&self, by: u32) -> Result<Self, CanonError> {
         let mut n = by;
         let mut base = self.clone();
         let mut out = Self::constant(Rational::ONE);
@@ -196,22 +197,22 @@ impl Polynomial {
     }
 
     /// The coefficient of the highest power, or zero for the zero polynomial.
-    pub(super) fn leading(&self) -> Rational {
+    pub(crate) fn leading(&self) -> Rational {
         self.coeffs.last().copied().unwrap_or(Rational::ZERO)
     }
 
-    pub(super) fn is_constant(&self) -> bool {
+    pub(crate) fn is_constant(&self) -> bool {
         self.coeffs.len() <= 1
     }
 
-    pub(super) fn variable() -> Self {
+    pub(crate) fn variable() -> Self {
         Polynomial {
             coeffs: vec![Rational::ZERO, Rational::ONE],
         }
     }
 
     /// One term, or zero when the value is zero.
-    pub(super) fn monomial(power: usize, value: Rational) -> Result<Self, CanonError> {
+    pub(crate) fn monomial(power: usize, value: Rational) -> Result<Self, CanonError> {
         if value.is_zero() {
             return Ok(Self::constant(Rational::ZERO));
         }
@@ -223,7 +224,7 @@ impl Polynomial {
         Ok(Polynomial { coeffs })
     }
 
-    pub(super) fn derivative(&self) -> Result<Self, CanonError> {
+    pub(crate) fn derivative(&self) -> Result<Self, CanonError> {
         let mut out = Self::constant(Rational::ZERO);
         for (power, value) in self.coeffs.iter().enumerate() {
             if power == 0 || value.is_zero() {
@@ -261,7 +262,7 @@ impl Polynomial {
         Ok(out)
     }
 
-    pub(super) fn div_rem(&self, by: &Self) -> Result<(Self, Self), CanonError> {
+    pub(crate) fn div_rem(&self, by: &Self) -> Result<(Self, Self), CanonError> {
         if by.is_zero() {
             return Err(CanonError::ZeroDivisor);
         }
@@ -290,7 +291,7 @@ impl Polynomial {
         Ok((quotient, remainder))
     }
 
-    pub(super) fn div_exact(&self, by: &Self) -> Result<Self, CanonError> {
+    pub(crate) fn div_exact(&self, by: &Self) -> Result<Self, CanonError> {
         let (quotient, remainder) = self.div_rem(by)?;
         if !remainder.is_zero() {
             return Err(CanonError::NotDivisible);
@@ -299,7 +300,7 @@ impl Polynomial {
     }
 
     /// The monic-up-to-scale greatest common divisor by Euclid's algorithm.
-    pub(super) fn gcd_poly(&self, o: &Self) -> Result<Self, CanonError> {
+    pub(crate) fn gcd_poly(&self, o: &Self) -> Result<Self, CanonError> {
         let mut a = self.scaled()?;
         let mut b = o.scaled()?;
         while !b.is_zero() {
@@ -352,7 +353,7 @@ impl Polynomial {
         Ok((at_minus - at_plus) as usize)
     }
 
-    pub(super) fn evaluate(&self, at: Rational) -> Option<Rational> {
+    pub(crate) fn evaluate(&self, at: Rational) -> Option<Rational> {
         let mut value = Rational::ZERO;
         for power in (0..self.coeffs.len()).rev() {
             value = value.times(at)?.plus(self.coeffs[power])?;
@@ -376,10 +377,10 @@ pub(super) const MAX_ROOT_CANDIDATES: usize = 20_000;
 /// that requirement survives cancellation, multiplication by zero and nested
 /// reciprocals, so `x/x` and `1` stay distinguishable.
 #[derive(Clone, Debug)]
-pub(super) struct RationalFunction {
-    pub(super) numerator: Polynomial,
-    pub(super) denominator: Polynomial,
-    pub(super) exclusions: Vec<Polynomial>,
+pub(crate) struct RationalFunction {
+    pub(crate) numerator: Polynomial,
+    pub(crate) denominator: Polynomial,
+    pub(crate) exclusions: Vec<Polynomial>,
 }
 
 pub(super) fn proportional(a: &Polynomial, b: &Polynomial) -> Result<bool, CanonError> {
@@ -461,7 +462,7 @@ impl RationalFunction {
         }
     }
 
-    pub(super) fn from_expr(e: &Expr) -> Result<Self, CanonError> {
+    pub(crate) fn from_expr(e: &Expr) -> Result<Self, CanonError> {
         Ok(match e {
             Expr::Number(v) => Self::constant(*v),
             Expr::X => Self::variable(),
@@ -480,6 +481,7 @@ impl RationalFunction {
             Expr::Pow(base, by) => Self::from_expr(base)?.pow(*by)?,
             Expr::Exp(_, _)
             | Expr::Sqrt(_)
+            | Expr::Abs(_)
             | Expr::Log { .. }
             | Expr::Sin(_)
             | Expr::Cos(_)
@@ -955,12 +957,8 @@ pub(super) struct SqrtDecomp {
 }
 
 fn neg_sqrt_term(term: SqrtTerm) -> Option<SqrtTerm> {
-    Some(SqrtTerm {
-        radicand: term.radicand,
-        factor: term.factor.neg().ok()?,
-        numerator: term.numerator.neg().ok()?,
-        reciprocal: term.reciprocal,
-    })
+    // One sign, on the part that carries it: both would cancel.
+    scale_sqrt_term(term, &Polynomial::constant(Rational::from_int(-1)))
 }
 
 fn scale_sqrt_term(term: SqrtTerm, by: &Polynomial) -> Option<SqrtTerm> {
@@ -1844,7 +1842,7 @@ pub(super) fn positive_divisors(value: i128) -> Result<Vec<i128>, CanonError> {
 
 /// Every rational root of a polynomial by the rational-root theorem: `u/v`
 /// with `u` dividing the constant coefficient and `v` the leading one.
-pub(super) fn rational_roots(poly: &Polynomial) -> Result<Vec<Rational>, CanonError> {
+pub(crate) fn rational_roots(poly: &Polynomial) -> Result<Vec<Rational>, CanonError> {
     // Linear and quadratic roots are exact by formula, so large coefficients
     // never reach the capped divisor scan below.
     match poly.degree() {
@@ -2097,7 +2095,7 @@ pub(super) fn check_function_expressions(left_expr: &Expr, right_expr: &Expr) ->
     }
     match domain_witness(&left, &right)? {
         Some(at) => Ok(Step::Wrong {
-            counterexample: Counterexample::domain(at),
+            counterexample: Counterexample::hole(at),
         }),
         None => Ok(Step::Right),
     }

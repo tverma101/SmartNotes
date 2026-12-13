@@ -2,11 +2,47 @@ use super::*;
 
 /// The exact value a limit can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum LimitValue {
     Finite(Rational),
+    /// An exact irrational constant (`e`, `pi/4`, `ln(2)`, a root), kept
+    /// in its canonical atom form in `ExactConst`.
+    Constant(ExactConst),
+    /// An exact expression in a free letter, as in a difference quotient
+    /// `lim_{h->0} ((x+h)^2-x^2)/h = 2x`, in canonical text form.
+    Symbolic(LimitSymbolic),
     PositiveInfinity,
     NegativeInfinity,
     DoesNotExist,
+}
+
+/// Canonical text of a limit that is an expression in a free letter,
+/// bounded so `LimitValue` stays copyable. A longer canonical form is
+/// refused by its lane rather than truncated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitSymbolic {
+    bytes: [u8; 48],
+    len: u8,
+}
+
+impl LimitSymbolic {
+    pub(super) fn new(text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        if bytes.len() > 48 {
+            return None;
+        }
+        let mut buf = [0u8; 48];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Some(Self {
+            bytes: buf,
+            len: u8::try_from(bytes.len()).ok()?,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)])
+            .unwrap_or_default()
+    }
 }
 
 /// Whether the written expression is defined at a finite approach point.
@@ -59,6 +95,9 @@ pub enum AlgebraicEvidence {
     /// One exact point where the two solution sets differ, and whether the
     /// proven line has it while the written one does not.
     Point { at: Surd, missing: bool },
+    /// A written root, in exact text such as `e^(1/2)`, that the line above
+    /// does not have.
+    Root { at: String },
 }
 
 /// The written domain on which a derivative claim was proven. `Excludes` is
@@ -82,8 +121,8 @@ pub enum DerivativeEvidence {
         actual: Rational,
         claimed: Rational,
     },
-    /// The written side is undefined at `at`, where the original function is
-    /// defined and therefore differentiable.
+    /// The written side is undefined at `at`, and wherever else it was tried,
+    /// where the function is differentiable.
     Domain { at: Rational },
     /// A special trigonometric angle where the derivative and the written side
     /// have different exact algebraic values.
@@ -92,9 +131,6 @@ pub enum DerivativeEvidence {
         actual: Box<Algebraic>,
         claimed: Box<Algebraic>,
     },
-    /// A special trigonometric angle where the written side is undefined but
-    /// the original function is differentiable.
-    TrigDomain { at: TrigAngle },
     /// A special trigonometric angle where a mixed rational-and-trigonometric
     /// derivative and the written side have different exact values. The values
     /// are canonical strings in the angle's own variable, such as `-4/π^2`;
@@ -115,10 +151,18 @@ pub enum DerivativeEvidence {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DerivativeCheck {
     Right { domain: DerivativeDomain },
+    /// The written side is the derivative wherever it is defined, but it is
+    /// undefined at the exact point in the evidence, an `Undefined`, where
+    /// the function is differentiable.
+    DomainOnly(Box<TrigEvidence>),
     Wrong { evidence: DerivativeEvidence },
 }
 
 impl DerivativeCheck {
+    pub(super) fn undefined_at(at: String) -> Self {
+        DerivativeCheck::DomainOnly(Box::new(TrigEvidence::Undefined { at }))
+    }
+
     pub fn holds(&self) -> bool {
         matches!(self, DerivativeCheck::Right { .. })
     }
@@ -154,6 +198,9 @@ pub enum TrigEvidence {
         left: Option<Algebraic>,
         right: Option<Algebraic>,
     },
+    /// Two sides proven equal elsewhere, of which one is undefined at `at`:
+    /// a cancelled factor, or a true derivative written with an extra hole.
+    Undefined { at: String },
     /// At an exact pair of special angles, both sides are defined but
     /// differ. `at_x` is the angle for `x` and `at_y` the angle for `y` in
     /// a two-angle identity.
@@ -262,9 +309,6 @@ pub enum ApplicationEvidence {
         slope: Rational,
         intercept: Rational,
     },
-    /// A monotonic claim omits an exact point where the function has the
-    /// claimed direction.
-    MonotonicMissing { at: Rational, increases: bool },
     /// A monotonic claim includes an exact point where the function does not
     /// have the claimed direction, or where it is undefined.
     MonotonicExtra { at: Rational, increases: bool },
@@ -272,6 +316,14 @@ pub enum ApplicationEvidence {
     NotCritical { at: Rational, slope: Rational },
     /// The derivative is zero at `at`, but it does not change sign there.
     NoExtremum { at: Rational },
+    /// A concavity claim includes an exact point where the function is not
+    /// concave the claimed way.
+    ConcaveExtra { at: Rational, up: bool },
+    /// An inflection claim names a point of the function where the second
+    /// derivative does not change sign.
+    NoInflection { at: Rational },
+    /// A critical-points claim names a point that is not critical.
+    CriticalExtra { at: Rational },
     /// The exact absolute extremum on the stated interval is `value`.
     ExtremumValue {
         kind: ExtremumKind,
@@ -282,6 +334,12 @@ pub enum ApplicationEvidence {
     ExtremumPoint { at: Rational, value: Rational },
     /// The claimed absolute extremum point is outside the stated interval.
     ExtremumOutside { at: Rational },
+    /// The function actually is (or is not) continuous at `at`, against a
+    /// worded continuity claim at that exact point.
+    Continuity { at: Rational, continuous: bool },
+    /// The function actually is (or is not) differentiable at `at`,
+    /// against a worded differentiability claim at that exact point.
+    Differentiability { at: Rational, differentiable: bool },
 }
 
 /// The exact verdict for one tangent, monotonic or extremum claim.
@@ -300,6 +358,12 @@ pub enum IntegralEvidence {
     Antiderivative(DerivativeEvidence),
     /// A signed definite integral has a different exact value.
     Value { actual: Rational, claimed: Rational },
+    /// A signed definite integral has a different exact irrational value,
+    /// rendered in canonical `ExactConst` text.
+    ValueConst { actual: String, claimed: String },
+    /// The integrand blows up at this point of the interval, so there is no
+    /// value for the claim to be.
+    Unbounded { at: String },
     /// An area claim has a different exact positive area.
     Area { actual: Rational, claimed: Rational },
     /// An improper integral has a different exact convergence verdict.
@@ -344,16 +408,36 @@ pub enum IntegralEvidence {
         written_lo: Rational,
         written_hi: Rational,
     },
+    /// A precalculus claim (conic, polar, parametric, triangle or
+    /// sign-chart lane) is false with exact evidence.
+    Precalc(PrecalcEvidence),
+    /// An implicit differentiation or related-rates claim is false with
+    /// exact evidence: a point on the relation, or the differing terms.
+    Implicit(Box<ImplicitEvidence>),
+}
+
+/// Exact evidence for a false implicit differentiation or related-rates
+/// step. `at` is the exact point on the relation where the step fails (empty
+/// when the differing terms themselves are the witness); `expected` and
+/// `claimed` render the exact forms compared there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImplicitEvidence {
+    pub at: Vec<(char, Rational)>,
+    pub expected: String,
+    pub claimed: String,
 }
 
 /// What an improper-integral line claims. A value claim names one finite
 /// number; `Converges` claims only that the limiting process has a finite
-/// value, and `Diverges` claims that it does not.
+/// value, and `Diverges` claims that it does not. The infinity claims name
+/// the signed direction the integral runs off to, as written `= inf`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImproperClaim {
     Value(Rational),
     Converges,
     Diverges,
+    PositiveInfinity,
+    NegativeInfinity,
 }
 
 /// The exact verdict for one improper integral. A convergent value is always
@@ -434,6 +518,7 @@ pub enum RadiusValue {
 /// A proven sequence, finite-sum or series result. A series sum is present
 /// only when the exact value is known; convergence alone does not invent one.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SeriesResult {
     FiniteSum { value: Rational },
     /// A symbolic finite-sum closed form, proven to hold for every upper
@@ -457,6 +542,7 @@ pub enum SeriesResult {
 
 /// Exact evidence that a sequence, finite sum or series claim is false.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SeriesEvidence {
     /// A finite sum has a different exact value.
     FiniteSum { actual: Rational, claimed: Rational },
@@ -819,6 +905,67 @@ pub enum DiscreteCheck {
     Wrong { evidence: DiscreteEvidence },
 }
 
+/// Exact evidence that a precalculus claim is false. Every payload is an
+/// exact point or an exact rendered value; nothing here is a decimal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrecalcEvidence {
+    /// This exact point lies on exactly one of the two conics; each string
+    /// is that conic polynomial's exact value at the point.
+    ConicPoint {
+        at: String,
+        premise: String,
+        claimed: String,
+    },
+    /// A conic property (centre, focus, axis length and the like) has this
+    /// exact actual value, not the written one.
+    ConicValue {
+        kind: String,
+        actual: String,
+        claimed: String,
+    },
+    /// This exact rectangular point lies on exactly one of the two polar
+    /// curves; each string says which side it belongs to.
+    PolarPoint {
+        at: String,
+        premise: String,
+        claimed: String,
+    },
+    /// A polar point conversion names this exact actual value.
+    PolarValue { actual: String, claimed: String },
+    /// This exact point comes from the parametric curve but does not satisfy
+    /// the claimed rectangular equation (or the reverse).
+    ParametricPoint {
+        at: String,
+        premise: String,
+        claimed: String,
+    },
+    /// A triangle quantity has this exact actual value, not the written one.
+    TriangleValue {
+        name: String,
+        actual: String,
+        claimed: String,
+    },
+    /// At this exact sample point the expression is negative, not the
+    /// written sign (or the reverse).
+    SignSample {
+        at: Rational,
+        actual: String,
+        claimed: String,
+    },
+    /// This exact endpoint is included or excluded the other way round.
+    SignEndpoint {
+        at: Rational,
+        actual: String,
+        claimed: String,
+    },
+    /// A domain, asymptote or hole claim differs from the exact one.
+    RationalClaim {
+        kind: String,
+        actual: String,
+        claimed: String,
+    },
+}
+
 /// Exact values that satisfy one line but not the other. A one-variable line
 /// names `x`; a linear system names every variable in sorted order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -827,8 +974,9 @@ pub struct Counterexample {
     /// Two exact numeric sides that differ, for arithmetic claims. Boxed so
     /// the shared counterexample stays pointer-sized enough for `Step`.
     pub(super) sides: Option<Box<(Rational, Rational)>>,
-    /// A point the two written expressions cannot both use.
-    pub(super) domain: Option<Rational>,
+    /// A point the two written expressions cannot both use, and whether they
+    /// are proven equal everywhere else.
+    pub(super) domain: Option<(Rational, bool)>,
     /// Exact evidence for a false quadratic-root or boundary claim.
     pub(super) algebraic: Option<Box<AlgebraicEvidence>>,
     /// This evidence is for an identity rewrite, not an equation's solutions.
@@ -858,7 +1006,10 @@ pub struct Counterexample {
     pub(super) division: Option<Box<DivisionEvidence>>,
     /// Exact evidence for one wrong scaffold cell of a long division.
     pub(super) long_division: Option<Box<LongDivisionEvidence>>,
+    /// The line's own letter when it is not `x`.
+    pub(super) letter: Option<char>,
 }
+
 
 impl Counterexample {
     pub fn division(evidence: DivisionEvidence) -> Self {
@@ -897,6 +1048,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -919,6 +1071,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -942,6 +1095,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -965,6 +1119,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -973,7 +1128,7 @@ impl Counterexample {
         Counterexample {
             values: Vec::new(),
             sides: None,
-            domain: Some(value),
+            domain: Some((value, false)),
             algebraic: None,
             identity: true,
             limit: None,
@@ -988,8 +1143,25 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
+    /// The same, where the two are proven equal wherever both are defined.
+    pub(super) fn hole(value: Rational) -> Self {
+        let mut found = Self::domain(value);
+        found.domain = Some((value, true));
+        found
+    }
+
+    /// Why a rewrite that is true wherever both sides are defined is not
+    /// simply right: yellow, never red.
+    pub(crate) fn true_elsewhere(&self) -> Option<Box<TrigEvidence>> {
+        let (at, true) = self.domain? else {
+            return None;
+        };
+        Some(Box::new(TrigEvidence::Undefined { at: rational_text(at) }))
+    }
+
 
     /// Exact evidence for a false quadratic-root or boundary claim.
     pub fn quadratic(evidence: AlgebraicEvidence) -> Self {
@@ -1011,6 +1183,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1038,6 +1211,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1061,6 +1235,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1084,6 +1259,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1107,6 +1283,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1130,10 +1307,17 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
     /// Exact evidence for a false antiderivative, definite integral or area.
+    pub(crate) fn implicit(evidence: ImplicitEvidence) -> Self {
+        let mut out = Self::integral(IntegralEvidence::Implicit(Box::new(evidence.clone())));
+        out.values = evidence.at;
+        out
+    }
+
     pub fn integral(evidence: IntegralEvidence) -> Self {
         Counterexample {
             values: Vec::new(),
@@ -1153,6 +1337,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1176,6 +1361,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1199,6 +1385,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1223,6 +1410,7 @@ impl Counterexample {
             long_division: None,
             stats: None,
             probability: None,
+            letter: None,
         }
     }
 
@@ -1246,7 +1434,22 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
+    }
+
+    /// The letter a one-variable line is written in.
+    pub fn letter(&self) -> char {
+        self.letter.unwrap_or('x')
+    }
+
+    /// The same evidence for a line written in another letter.
+    pub(super) fn named(mut self, letter: char) -> Self {
+        self.letter = Some(letter);
+        for (name, _) in &mut self.values {
+            *name = letter;
+        }
+        self
     }
 
     pub fn values(&self) -> &[(char, Rational)] {
@@ -1259,7 +1462,7 @@ impl Counterexample {
 
     /// Where a rewrite changed the written domain.
     pub fn domain_point(&self) -> Option<Rational> {
-        self.domain
+        self.domain.map(|(at, _)| at)
     }
 
     /// Exact evidence about a quadratic root or boundary.
@@ -1338,6 +1541,14 @@ impl Counterexample {
     pub fn discrete_evidence(&self) -> Option<&DiscreteEvidence> {
         self.discrete.as_deref()
     }
+
+    /// Exact evidence for a false precalculus claim.
+    pub fn precalc_evidence(&self) -> Option<&PrecalcEvidence> {
+        match self.integral.as_deref() {
+            Some(IntegralEvidence::Precalc(evidence)) => Some(evidence),
+            _ => None,
+        }
+    }
 }
 
 /// The result of checking one written line against the previous line.
@@ -1365,6 +1576,16 @@ pub enum StepError {
     /// missing. Nothing written is false, so the line is grey, never red;
     /// only the complete set is green.
     IncompleteSolutions,
+    /// The line keeps every solution of the one above and adds some that only
+    /// squaring, clearing a fraction or joining logarithms lets in. The step
+    /// is the usual one, so it is grey: its answers still need trying.
+    ExtraSolutions,
+    /// A claim about a function is true as far as it goes, but the same is
+    /// true at `at`, which it leaves out. Grey: nothing written is false.
+    LeavesOut { at: Rational },
+    /// The exact value rounded to the places written, joined by `=`. It is
+    /// not equal, so never green, but it is no mistake either.
+    Rounded,
     /// An equation and an inequality cannot be compared as one step.
     MixedRelations,
     /// A polynomial interval boundary is not rational, so no exact span exists.
@@ -1545,4 +1766,18 @@ pub enum StepError {
     DiscreteRange,
     /// Two finite-set definitions for one name in this box disagree.
     ConflictingDiscreteSet,
+    /// A conic claim is malformed or outside the exact bounded forms.
+    UnsupportedConic,
+    /// A polar or parametric claim is malformed or outside the exact
+    /// bounded forms.
+    UnsupportedPolar,
+    /// A triangle claim is malformed, outside the exact bounded forms, or
+    /// its givens do not determine the asked quantity exactly.
+    UnsupportedTriangle,
+    /// A sign-chart or rational-function claim is malformed or outside the
+    /// exact bounded forms.
+    UnsupportedSignChart,
+    /// An implicit differentiation or related-rates step is malformed or
+    /// outside the exact bounded forms.
+    UnsupportedImplicit,
 }

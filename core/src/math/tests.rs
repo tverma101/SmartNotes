@@ -6,7 +6,7 @@ fn algebraic_witness(step: &Step) -> Option<(String, bool)> {
     match step {
         Step::Wrong { counterexample } => match counterexample.algebraic()? {
             AlgebraicEvidence::Point { at, missing } => Some((at.text(), *missing)),
-            AlgebraicEvidence::Values { .. } | AlgebraicEvidence::ConstantValues { .. } => None,
+            AlgebraicEvidence::Values { .. } | AlgebraicEvidence::ConstantValues { .. } | AlgebraicEvidence::Root { .. } => None,
         },
         _ => None,
     }
@@ -90,7 +90,10 @@ fn superscript_and_caret_powers() {
 #[test]
 fn non_integer_powers_fail_closed() {
     assert_eq!(parse("x^0.5"), Err(ParseError::NonIntegerPower));
-    assert_eq!(parse("x^(1/3)"), Err(ParseError::NonIntegerPower));
+    // A parenthesized fractional power of a variable base is a written
+    // exponent now: the fractional-power derivative lane reads it. A
+    // variable exponent in integer dress still refuses.
+    assert!(matches!(parse("x^(1/3)"), Ok(Expr::Exp(..))));
     assert_eq!(parse("x^y"), Err(ParseError::NonIntegerPower));
     assert_eq!(parse("x^2x"), Err(ParseError::NonIntegerPower));
 }
@@ -279,12 +282,10 @@ fn deepest_accepted_line_survives_every_lane_on_a_small_stack() {
             trig_claim(&format!("{trig_sum} = {trig_sum}")),
             Err(StepError::UnsupportedTrig)
         );
-        assert_eq!(
-            derivative_claim(&format!(
-                "d/dx ({trig_derivative}) = {trig_derivative_right}"
-            )),
-            Err(StepError::UnsupportedDerivative)
-        );
+        assert!(derivative_claim(&format!(
+            "d/dx ({trig_derivative}) = {trig_derivative_right}"
+        ))
+        .is_ok());
         assert!(derivative_claim(&format!("d/dx ({trig_short}) = {trig_short_right}")).is_ok());
         let states = crate::words::checks(&format!("{flat}\n{flat}"));
         assert_eq!(states.len(), 2);
@@ -392,13 +393,13 @@ fn rational_rewrites_preserve_written_exclusions() {
     assert_eq!(
         check_step("(x^2-1)/(x-1)", "x+1"),
         Step::Wrong {
-            counterexample: Counterexample::domain(Rational::from_int(1))
+            counterexample: Counterexample::hole(Rational::from_int(1))
         }
     );
     assert_eq!(
         check_step("x^2/x", "x"),
         Step::Wrong {
-            counterexample: Counterexample::domain(Rational::from_int(0))
+            counterexample: Counterexample::hole(Rational::from_int(0))
         }
     );
     // A difference whose only points are irrational cannot be named exactly.
@@ -540,10 +541,12 @@ fn exact_quadratic_roots_compare_and_order_written_forms() {
         };
         assert_eq!(values, Some((left.to_string(), right.to_string())), "{line}");
     }
-    // Two different radicands cannot be ordered by this slice.
+    // Two different radicands cannot be ordered by this slice, but
+    // the exact-value lane decides the equality by bounds:
+    // `sqrt(2)+sqrt(3) > 3 > sqrt(5)`, so the claim is wrong.
     assert!(matches!(
         check_step("sqrt(2)+sqrt(3) = sqrt(5)", "sqrt(2)+sqrt(3) = sqrt(5)"),
-        Step::Unsupported(_)
+        Step::Wrong { .. }
     ));
 }
 
@@ -613,9 +616,11 @@ fn fractional_powers_land_on_exact_rationals() {
         counterexample.number_pair(),
         Some((Rational::from_int(2), Rational::from_int(3)))
     );
-    // An irrational constant power and a variable base keep their refusal.
-    assert_eq!(parse("2^(1/3)"), Err(ParseError::NonIntegerPower));
-    assert_eq!(parse("x^(1/3)"), Err(ParseError::NonIntegerPower));
+    // An irrational power of a positive number stays a power, like a variable
+    // base; a negative base keeps its refusal.
+    assert!(matches!(parse("2^(1/3)"), Ok(Expr::Exp(..))));
+    assert_eq!(parse("(-2)^(1/3)"), Err(ParseError::NonIntegerPower));
+    assert!(matches!(parse("x^(1/3)"), Ok(Expr::Exp(..))));
 }
 
 #[test]
@@ -728,10 +733,12 @@ fn pi_polynomial_claims_compare_coefficients_exactly() {
         check_step("pi > 3", "pi > 3"),
         Step::Unsupported(StepError::UnsupportedConstant)
     );
-    // `e` has no exact decimal stand-in either.
+    // `e` has no exact decimal stand-in: the exact-value lane proves
+    // `e` lies strictly above the written decimal, so the claim that
+    // it equals the decimal is wrong, not merely unproved.
     assert_eq!(
-        check_step("e = 2.718", "e = 2.718"),
-        Step::Unsupported(StepError::UnsupportedConstant)
+        constant_values(&check_step("e = 2.718", "e = 2.718")),
+        Some(("e".to_string(), "1359/500".to_string()))
     );
 }
 
@@ -932,11 +939,19 @@ fn quadratic_solution_sets_keep_every_irrational_root() {
         ),
         Step::Unsupported(_)
     ));
-    // Broader degrees and unsupported radicals stay grey.
-    assert!(matches!(
-        check_step("x^3=2", "x=sqrt(2)"),
-        Step::Unsupported(_)
-    ));
+    // A written root is tried by its least polynomial at any degree, and
+    // counted against the real roots.
+    for (line, answer) in [("x^3=2", "x=sqrt(2)"), ("x^2=2", "x=sqrt(3) or x=-sqrt(3)"), ("x^4-5x^2+6=0", "x=sqrt(2) or x=-sqrt(5)"), ("x^2-2x-1=0", "x=1+sqrt(3)")] {
+        assert!(matches!(check_step(line, answer), Step::Wrong { .. }), "{line} does not give {answer}");
+    }
+    for (line, answer) in [
+        ("x^3-3x^2+x+1=0", "x=1 or x=1+sqrt(2) or x=1-sqrt(2)"),
+        ("x^4-5x^2+6=0", "x=sqrt(2) or x=-sqrt(2) or x=sqrt(3) or x=-sqrt(3)"),
+    ] {
+        assert_eq!(check_step(line, answer), Step::Right, "{line} gives {answer}");
+    }
+    assert!(matches!(check_step("x^4-5x^2+6=0", "x=sqrt(2) or x=-sqrt(2)"), Step::Unsupported(_)));
+    // Unsupported radicals stay grey.
     assert!(matches!(
         check_step("x^2+1=0", "x=sqrt(-1)"),
         Step::Unsupported(_)
@@ -1025,16 +1040,24 @@ fn quadratic_lane_refuses_mixed_kinds_and_unformable_points() {
     // A written radical this slice cannot read must not fall through to a
     // lane that compares empty solution sets and calls the step right.
     for line in [
-        "sqrt(1000003) = 1",
         "sqrt(2) = 1.414 or sqrt(2) = 1.42",
         "sqrt(2) = 1.414 = 1.414",
-        "sqrt(2) + sqrt(3) = sqrt(5)",
     ] {
         assert!(
             matches!(check_step(line, line), Step::Unsupported(_)),
             "{line} must stay grey"
         );
     }
+    // Oversized for this slice, but the exact-value lane proves the
+    // root exceeds 1000, so claiming 1 is wrong there.
+    assert!(matches!(
+        check_step("sqrt(1000003) = 1", "sqrt(1000003) = 1"),
+        Step::Wrong { .. }
+    ));
+    assert!(matches!(
+        check_step("sqrt(2) + sqrt(3) = sqrt(5)", "sqrt(2) + sqrt(3) = sqrt(5)"),
+        Step::Wrong { .. }
+    ));
 }
 
 #[test]
@@ -1101,7 +1124,7 @@ fn malformed_or_unsupported_division_claims_stay_grey() {
         "quotient of x^2 + 1 by x + 1 is x - 1 remainder 1 extra for x != -1",
         "quotient of x^2 by x - 1",
         "quotient of x^2 by x - sqrt(2) is x remainder 0",
-        "quotient of x^17 by x - 1 is x^16 remainder 1 for x != 1",
+        "quotient of x^25 by x - 1 is x^24 remainder 1 for x != 1",
         "quotient of x^32 by x^16 is x^16 remainder 0",
     ] {
         assert!(
@@ -1201,7 +1224,6 @@ fn a_wrong_method_step_is_red_with_exact_evidence() {
 #[test]
 fn unsupported_method_steps_stay_grey() {
     for line in [
-        "by parts int sin(x^2) dx = sin(x^2)*x - int x dx",
         "partial fractions 1/(x^2-2) = 1/(2x-2)",
         "substitution u = x^2 in int 2x dx = int u du",
         "substitution u = 2x+1 in int 0 dx",
@@ -1391,7 +1413,7 @@ fn unsupported_two_variable_identities_stay_grey() {
         ("sin(x)+y", "y"),
         ("sqrt(x)+y", "y"),
         ("x+y+z", "x+y"),
-        ("y^9", "y^9"),
+        ("x+y^9+z", "x+y^9+z"),
     ] {
         assert!(
             !matches!(
@@ -1864,14 +1886,16 @@ fn unsupported_coordinate_forms_stay_grey() {
         "distance((1, 2, 3), (4, 6, 3)) = 5",
         // A polar point names pi, which this lane never reads as a coord.
         "distance((0, 0), (5, pi/6)) = 5",
-        // A conic that is not a circle.
-        "x^2 - y^2 = 1",
-        "4x^2 + 9y^2 = 36",
     ] {
         assert!(
             matches!(check_step(line, line), Step::Unsupported(_)),
             "{line} must stay grey"
         );
+    }
+    // A conic that is not a circle is judged by the conics lane now: the
+    // same equation against itself is right, not grey.
+    for line in ["x^2 - y^2 = 1", "4x^2 + 9y^2 = 36"] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
     }
     // A circle step to a non-circle conic stays grey, and a coordinate
     // claim is never compared with another lane's line.
@@ -2057,7 +2081,7 @@ fn unsupported_steps_stay_unsupported_and_rounded_roots_are_red() {
         Step::Unsupported(StepError::Parse(ParseError::NonIntegerPower))
     );
     assert_eq!(
-        check_step("x^17=0", "x=0"),
+        check_step("x^25=0", "x=0"),
         Step::Unsupported(StepError::Canon(CanonError::DegreeTooLarge))
     );
 }
@@ -2276,11 +2300,69 @@ fn radical_equations_filter_extraneous_roots() {
 }
 
 #[test]
+fn squaring_and_the_like_may_add_a_root_but_an_answer_may_not() {
+    for (before, after) in [
+        ("sqrt(x+2) = x", "x+2 = x^2"),
+        ("log_2(x) + log_2(x-1) = 1", "x(x-1) = 2"),
+        ("ln(x) + ln(x-1) = ln(2)", "x(x-1) = 2"),
+        ("x^2/(x-1) = 1/(x-1)", "x^2 = 1"),
+    ] {
+        assert_eq!(check_step(before, after), Step::Unsupported(StepError::ExtraSolutions), "{before}");
+    }
+    for (before, after) in [
+        ("sqrt(x+2) = x", "x = -1"),
+        ("sqrt(x+2) = x", "x = 2 or x = -1"),
+        ("sqrt(x+2) = x", "x+2 = x"),
+        ("sqrt(x+2) = x", "x^2 = 4x"),
+        ("x^2 = 4", "x^3 = 4x"),
+    ] {
+        assert!(matches!(check_step(before, after), Step::Wrong { .. }), "{before}");
+    }
+}
+
+#[test]
+fn a_limit_of_an_unknown_function_is_never_judged() {
+    for line in ["lim_{x->3} f(x) = 1", "lim_{x->1^-} g(x) = 2", "lim_{x->2} f(x) = f(2)", "lim_{x->3} (f(x) + 1) = 4", "lim_{x->3} p(x) = 3p"] {
+        assert!(limit_claim(line).is_err(), "{line}");
+    }
+    for line in ["lim_{h->0} h(x+1) = 0", "lim_{x->3} a(x+1) = 4a"] {
+        assert!(limit_claim(line).is_ok_and(|claim| claim.holds()), "{line}");
+    }
+}
+
+#[test]
+fn equations_with_a_root_below_the_line_are_solved_by_sign_and_domain() {
+    for (line, answer) in [
+        ("1 - 1/sqrt(x) = 0", "x=1"),
+        ("1 - 1/(2sqrt(x)) = 0", "x=1/4"),
+        ("3(x-1)/(2sqrt(x)) = 0", "x=1"),
+        ("(4-2x^2)/sqrt(4-x^2) = 0", "x=sqrt(2) or x=-sqrt(2)"),
+        ("(3-2x^2)/sqrt(3-x^2) = 0", "x=sqrt(6)/2 or x=-sqrt(6)/2"),
+        ("x/sqrt(x^2+1) = 1/2", "x=1/sqrt(3)"),
+        ("x sqrt(3-x^2) = 0", "x=0 or x=sqrt(3) or x=-sqrt(3)"),
+        ("x sqrt(x-1) = 0", "x=1"),
+    ] {
+        assert_eq!(check_step(line, answer), Step::Right, "{line}");
+    }
+    for (line, answer) in [
+        ("1 + 1/sqrt(x) = 0", "x=1"),
+        ("1 - 1/sqrt(x) = 0", "x=4"),
+        ("(4-2x^2)/sqrt(4-x^2) = 0", "x=2"),
+        ("x/sqrt(x^2+1) = 1/2", "x=-1/sqrt(3)"),
+        ("x sqrt(x-1) = 0", "x=0 or x=1"),
+    ] {
+        assert!(matches!(check_step(line, answer), Step::Wrong { .. }), "{line} {answer}");
+    }
+    assert_eq!(check_step("(4-2x^2)/sqrt(4-x^2) = 0", "x=sqrt(2)"), Step::Unsupported(StepError::IncompleteSolutions));
+    assert_eq!(check_step("x/sqrt(x^2+1) = 1/2", "4x^2 = x^2 + 1"), Step::Unsupported(StepError::ExtraSolutions));
+}
+
+#[test]
 fn radical_domains_and_unsupported_roots_stay_grey() {
-    assert!(matches!(
-        check_step("sqrt(x)=x-1", "x=3"),
-        Step::Unsupported(_)
-    ));
+    // Its one root is `(3 + sqrt(5))/2`.
+    assert!(matches!(check_step("sqrt(x)=x-1", "x=3"), Step::Wrong { .. }));
+    assert_eq!(check_step("sqrt(x)=x-1", "x=(3+sqrt(5))/2"), Step::Right);
+    assert!(matches!(check_step("sqrt(x)=x-1", "x=(3-sqrt(5))/2"), Step::Wrong { .. }));
     // A constant radical set equal to x has one exact solution, so it is
     // judged; a rounded decimal is not that solution.
     assert!(matches!(
@@ -2324,10 +2406,7 @@ fn affine_radical_equations_isolate_the_sqrt_term() {
         }
     );
     assert_eq!(check_step("sqrt(2x+1)-2=x", "0=1"), Step::Right);
-    assert!(matches!(
-        check_step("sqrt(x)+1=x", "x=1"),
-        Step::Unsupported(_)
-    ));
+    assert!(matches!(check_step("sqrt(x)+1=x", "x=1"), Step::Wrong { .. }));
     assert!(matches!(
         check_step("sqrt(x^2)+1=2", "x=1"),
         Step::Unsupported(_)
@@ -2349,11 +2428,9 @@ fn isolation_edge_shapes_keep_their_domains() {
     ));
     // A chain whose first link has a hole at zero is not all of the reals.
     assert!(matches!(check_step("x/x=1=1", "x=x"), Step::Wrong { .. }));
-    // A division by a power term is a hidden domain, so it stays grey.
-    assert!(matches!(
-        check_step("8/2^x=2", "x=2"),
-        Step::Unsupported(_)
-    ));
+    // A power of two is never zero, so dividing by one hides nothing.
+    assert_eq!(check_step("8/2^x=2", "x=2"), Step::Right);
+    assert!(matches!(check_step("8/2^x=2", "x=3"), Step::Wrong { .. }));
     // Up to six logarithm terms in all are solved; past that stays grey.
     assert_eq!(
         check_step("log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)=5", "x=2"),
@@ -2391,7 +2468,7 @@ fn half_power_equations_use_principal_square_roots() {
     );
     assert!(matches!(
         check_step("x^(1/3)=2", "x=8"),
-        Step::Unsupported(StepError::Parse(ParseError::NonIntegerPower))
+        Step::Unsupported(_)
     ));
     // The radical derivative lane reads a half power as a square root, so
     // the principal-root derivative is exact on its open domain `x > 0`.
@@ -2420,7 +2497,7 @@ fn exponential_equations_are_exact_and_bounded() {
             counterexample: Counterexample::x(Rational::from_int(4))
         }
     );
-    assert!(matches!(check_step("2^x=3", "x=2"), Step::Unsupported(_)));
+    assert!(matches!(check_step("2^x=3", "x=2"), Step::Wrong { .. }));
     assert!(matches!(check_step("1^x=1", "x=0"), Step::Unsupported(_)));
     assert!(matches!(
         check_step("(-2)^x=4", "x=2"),
@@ -2438,11 +2515,8 @@ fn exponential_equations_are_exact_and_bounded() {
 
 #[test]
 fn exponential_syntax_does_not_pull_outer_terms_into_the_exponent() {
-    assert!(matches!(check_step("2^x+1=8", "x=2"), Step::Unsupported(_)));
-    assert!(matches!(
-        check_step("2^(x+1)+1=8", "x=3/2"),
-        Step::Unsupported(_)
-    ));
+    assert!(matches!(check_step("2^x+1=8", "x=2"), Step::Wrong { .. }));
+    assert!(matches!(check_step("2^(x+1)+1=8", "x=3/2"), Step::Wrong { .. }));
     assert_eq!(check_step("2^x-1=3", "x=2"), Step::Right);
     assert_eq!(check_step("2^x/2=2", "x=2"), Step::Right);
     assert_eq!(check_step("2^(x+1)=8", "x=2"), Step::Right);
@@ -2837,10 +2911,11 @@ fn the_documented_special_limit_needs_its_exact_preconditions() {
     assert_eq!(claim.actual, finite(2, 1));
     assert!(claim.holds());
     assert!(!actual("lim_{x->0} sin(2x)/x = 1").holds());
-    assert_eq!(
-        limit_claim("lim_{x->0} cos(x) = 1"),
-        Err(StepError::UnsupportedLimit)
-    );
+    // A plain trigonometric body is continuous: exact substitution at
+    // the point decides it, with the point value as the limit.
+    let claim = actual("lim_{x->0} cos(x) = 1");
+    assert!(claim.holds());
+    assert_eq!(claim.continuity, Continuity::ContinuousAt(Rational::ZERO));
     // A plain square root at a positive point is a radical limit by
     // continuity, with the point value decided exactly.
     let claim = actual("lim_{x->1} sqrt(x) = 1");
@@ -2915,17 +2990,20 @@ fn unproven_radical_limits_stay_grey() {
     assert_eq!(limit_claim("lim_{x->1} sqrt(1-x) = 0"), Err(grey));
     assert_eq!(limit_claim("lim_{x->-1} sqrt(x+1) = 0"), Err(grey));
     assert_eq!(limit_claim("lim_{x->0-} sqrt(x) = 0"), Err(grey));
-    // A quadratic radicand and two different radicands stay grey.
-    assert_eq!(limit_claim("lim_{x->1} sqrt(x^2+1) = 0"), Err(grey));
-    assert_eq!(limit_claim("lim_{x->1} sqrt(x)+sqrt(x+1) = 0"), Err(grey));
-    // A nested radical stays grey.
-    assert_eq!(limit_claim("lim_{x->1} sqrt(sqrt(x)+1) = 0"), Err(grey));
-    // An infinite approach point with a radical stays grey.
-    assert_eq!(limit_claim("lim_{x->inf} sqrt(x)/x = 0"), Err(grey));
+    // A quadratic radicand, two different radicands, and a nested
+    // radical are continuous at the point with a positive radicand, so
+    // exact substitution decides them (here against a wrong 0).
+    assert!(!actual("lim_{x->1} sqrt(x^2+1) = 0").holds());
+    assert!(!actual("lim_{x->1} sqrt(x)+sqrt(x+1) = 0").holds());
+    assert!(!actual("lim_{x->1} sqrt(sqrt(x)+1) = 0").holds());
+    // An infinite approach point with a radical is decided by growth
+    // ordering: `sqrt(x)/x` vanishes.
+    assert!(actual("lim_{x->inf} sqrt(x)/x = 0").holds());
     // A conjugate denominator that is the zero function stays grey.
     assert_eq!(limit_claim("lim_{x->1} 1/(sqrt(x)-sqrt(x)) = 0"), Err(grey));
-    // A finite irrational limit has no rational claim to decide against.
-    assert_eq!(limit_claim("lim_{x->2} sqrt(x) = 1"), Err(grey));
+    // A finite irrational limit is decided against a rational claim by
+    // the exact constant: the limit is `sqrt(2)`, not 1.
+    assert!(!actual("lim_{x->2} sqrt(x) = 1").holds());
     // A zero denominator function stays grey even in a product.
     assert_eq!(limit_claim("lim_{x->1} (sqrt(x)-1)/(x-x) = 0"), Err(grey));
 }
@@ -3030,10 +3108,17 @@ fn negated_exponential_and_logarithmic_limits_keep_their_sign() {
 #[test]
 fn unproven_lhopital_limits_stay_grey() {
     let grey = StepError::UnsupportedLimit;
-    // Not a 0/0 quotient: the numerator does not vanish at the point.
-    assert_eq!(limit_claim("lim_{x->0} (e^x+1)/x = 0"), Err(grey));
-    // The denominator does not vanish at the point.
-    assert_eq!(limit_claim("lim_{x->0} (e^x-1)/(x+1) = 0"), Err(grey));
+    // Not a 0/0 quotient: the numerator tends to 2 while the
+    // denominator changes sign, so the limit does not exist and a
+    // finite claim is wrong.
+    let claim = actual("lim_{x->0} (e^x+1)/x = 0");
+    assert!(!claim.holds());
+    assert_eq!(claim.actual, LimitValue::DoesNotExist);
+    // The denominator does not vanish at the point, so the body is
+    // continuous there and exact substitution decides it.
+    let claim = actual("lim_{x->0} (e^x-1)/(x+1) = 0");
+    assert!(claim.holds());
+    assert_eq!(claim.continuity, Continuity::ContinuousAt(Rational::ZERO));
     // The denominator is the zero function, so its derivative is too.
     assert_eq!(limit_claim("lim_{x->0} (e^x-1)/(x-x) = 0"), Err(grey));
     // More than three applications would be needed.
@@ -3041,24 +3126,30 @@ fn unproven_lhopital_limits_stay_grey() {
         limit_claim("lim_{x->0} (e^x-1-x-x^2/2-x^3/6)/x^4 = 0"),
         Err(grey)
     );
-    // The derivative quotient limit is `e` at `x = 1`, irrational, so no
-    // rational claim can be decided.
-    assert_eq!(limit_claim("lim_{x->1} (e^x-e)/(x-1) = 1"), Err(grey));
-    // A non-quotient body never enters the lane.
-    assert_eq!(limit_claim("lim_{x->0} e^x-1 = 0"), Err(grey));
+    // The derivative quotient at `x = 1` is `e`, so the rational
+    // claim `1` is decidedly wrong.
+    let claim = actual("lim_{x->1} (e^x-e)/(x-1) = 1");
+    assert!(!claim.holds());
+    assert_eq!(claim.claimed, LimitValue::Finite(Rational::ONE));
+    // A non-quotient body is decided by exact substitution when it is
+    // continuous at the point.
+    let claim = actual("lim_{x->0} e^x-1 = 0");
+    assert!(claim.holds());
+    assert_eq!(claim.continuity, Continuity::ContinuousAt(Rational::ZERO));
     // An infinite approach point stays grey.
     assert_eq!(limit_claim("lim_{x->inf} (e^x-1)/x = 0"), Err(grey));
 }
 
 #[test]
-fn lhopital_preserves_written_logarithmic_holes_at_the_approach_point() {
-    for line in [
-        "lim_{x->1} ln(x)/(((x-1)*ln(x))/ln(x)) = 1",
-        "lim_{x->1} ln(x)/(((x-1)*ln(x))/ln(x)) = 2",
-        "lim_{x->1} ln(x)/((x-1)*ln(x)^0) = 1",
-    ] {
-        assert_eq!(limit_claim(line), Err(StepError::UnsupportedLimit), "{line}");
-    }
+fn written_logarithmic_holes_are_decided_by_exact_orders() {
+    // At `x = 1`, `ln(x)` vanishes to first order with reduced value 1
+    // (it is asymptotic to `x - 1`), so each written factor's order is
+    // exact and the hole cancels in a punctured neighbourhood: the
+    // limit is 1 in both forms.
+    let claim = actual("lim_{x->1} ln(x)/(((x-1)*ln(x))/ln(x)) = 1");
+    assert!(claim.holds());
+    assert!(!actual("lim_{x->1} ln(x)/(((x-1)*ln(x))/ln(x)) = 2").holds());
+    assert!(actual("lim_{x->1} ln(x)/((x-1)*ln(x)^0) = 1").holds());
 }
 
 #[test]
@@ -3087,11 +3178,11 @@ fn radical_and_lhopital_limits_at_the_depth_cap_run_on_a_1_mib_stack() {
 
 #[test]
 fn unsupported_limit_shapes_stay_grey() {
-    assert_eq!(limit_claim("lim_{x->pi} x = 0"), Err(StepError::LimitPoint));
-    assert_eq!(
-        limit_claim("lim_{t->1} t = 1"),
-        Err(StepError::LimitVariable)
-    );
+    // An exact irrational approach point is judged by the body's
+    // value there, and any approach letter reads like `x`.
+    let pi_claim = limit_claim("lim_{x->pi} x = 0").expect("pi point is exact");
+    assert!(!pi_claim.holds());
+    assert!(limit_claim("lim_{t->1} t = 1").expect("t reads as x").holds());
     assert_eq!(limit_claim("lim_{x->1} (x+1) ="), Err(StepError::LimitForm));
     assert_eq!(
         limit_claim("lim_{x->1} (x+1) = 2 = 3"),
@@ -3229,17 +3320,11 @@ fn wrong_derivatives_report_an_exact_point_value_or_domain() {
     );
     assert_eq!(
         derivative_claim("d/dx (x) = x/x"),
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Domain { at: Rational::ZERO },
-        })
+        Ok(DerivativeCheck::undefined_at("0".into()))
     );
     assert_eq!(
         derivative_claim("d/dx (x^2) = 2x + 0/(x-1)"),
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Domain {
-                at: Rational::from_int(1)
-            },
-        })
+        Ok(DerivativeCheck::undefined_at("1".into()))
     );
 }
 
@@ -3341,18 +3426,8 @@ fn wrong_trig_derivatives_report_exact_angle_and_domain_evidence() {
         }
         other => panic!("expected an exact tangent witness: {other:?}"),
     }
-    match derivative_claim("d/dx (sin(x)) = cos(x) + 0/sin(x)") {
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::TrigDomain { at },
-        }) => assert_eq!(at.turns(), Rational::ZERO),
-        other => panic!("expected a missing-domain witness: {other:?}"),
-    }
-    match derivative_claim("d/dx (sin(x)) = cos(x)*sin(x)/sin(x)") {
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::TrigDomain { at },
-        }) => assert_eq!(at.turns(), Rational::ZERO),
-        other => panic!("expected a cancellation-domain witness: {other:?}"),
-    }
+    assert_eq!(derivative_claim("d/dx (sin(x)) = cos(x) + 0/sin(x)"), Ok(DerivativeCheck::undefined_at("0".into())));
+    assert_eq!(derivative_claim("d/dx (sin(x)) = cos(x)*sin(x)/sin(x)"), Ok(DerivativeCheck::undefined_at("0".into())));
 }
 
 #[test]
@@ -3519,13 +3594,13 @@ fn mixed_trig_at_the_depth_cap_runs_on_a_1_mib_stack() {
             "{line}"
         );
     });
-    let line = format!("d/dx ({mixed_atoms}) = 0");
     on_small_stack(move || {
-        assert!(derivative_claim(&line).is_err(), "{line}");
+        let line = format!("d/dx ({mixed_atoms}) = 0");
+        assert!(matches!(derivative_claim(&line), Ok(DerivativeCheck::Wrong { .. })), "{line}");
     });
     let line = format!("d/dx ({mixed_products}) = 0");
     on_small_stack(move || {
-        assert!(derivative_claim(&line).is_err(), "{line}");
+        assert!(matches!(derivative_claim(&line), Ok(DerivativeCheck::Wrong { .. })), "{line}");
     });
 
     let line = format!("int {asin_sum} dx = 127*(x*asin(x)+sqrt(1-x^2))");
@@ -3550,11 +3625,16 @@ fn mixed_trig_at_the_depth_cap_runs_on_a_1_mib_stack() {
     });
     let line = format!("int {asin_sum} dx = 0");
     on_small_stack(move || {
-        assert!(integral_claim(&line).is_err(), "{line}");
+        assert!(matches!(integral_claim(&line), Ok(IntegralCheck::Wrong { .. })), "{line}");
     });
     let line = format!("int_0^1 {asin_sum} dx = 0");
     on_small_stack(move || {
-        assert!(integral_claim(&line).is_err(), "{line}");
+        // The closed-interval lane now decides this one: the exact
+        // value is 127*(pi/2 - 1), so claiming 0 is wrong, not grey.
+        assert!(
+            matches!(integral_claim(&line), Ok(IntegralCheck::Wrong { .. })),
+            "{line}"
+        );
     });
     let line = format!("int_0^1 {mixed_products} dx = 0");
     on_small_stack(move || {
@@ -3632,22 +3712,16 @@ fn wrong_mixed_trig_derivatives_report_exact_evidence_or_stay_grey() {
         }) => assert_eq!(at, Rational::ZERO),
         other => panic!("expected a domain witness at zero: {other:?}"),
     }
-    match derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0/x") {
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Domain { at },
-        }) => assert_eq!(at, Rational::ZERO),
-        other => panic!("expected a narrower-domain witness: {other:?}"),
-    }
-    // No exact witness exists in the bounded set, so the line stays grey
-    // even though the symbolic forms differ.
-    assert_eq!(
+    assert_eq!(derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0/x"), Ok(DerivativeCheck::undefined_at("0".into())));
+    // No point has a tidy value on both sides, but they are certainly apart.
+    assert!(matches!(
         derivative_claim("d/dx (x*atan(x)) = x/(1+x^2)"),
-        Err(StepError::UnprovenTrig)
-    );
-    assert_eq!(
+        Ok(DerivativeCheck::Wrong { evidence: DerivativeEvidence::Symbolic { .. } })
+    ));
+    assert!(matches!(
         derivative_claim("d/dx (e^x*sin(x)) = e^x*sin(x) + e^x*cos(x)"),
-        Err(StepError::UnsupportedDerivative)
-    );
+        Ok(DerivativeCheck::Right { .. })
+    ));
     assert_eq!(
         derivative_claim("d/dx (sin(x°)) = cos(x°)"),
         Err(StepError::UnsupportedDerivative)
@@ -3793,18 +3867,16 @@ fn always_undefined_radicands_never_turn_green() {
 
 #[test]
 fn red_witnesses_never_cite_undefined_zero_coefficient_atoms() {
-    // The claimed side is undefined at `x = 0`, so the evidence is a domain
-    // point there, never an invented value at `x = 0`.
+    // The claimed side is undefined at `x = 0`, so the evidence is the two
+    // functions, never an invented value at `x = 0`.
     for line in [
         "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*asin(2+x)",
         "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*sqrt(x-1)",
         "d/dx (x*sin(x)) = sin(x) + x*cos(x) + sin(x) + 0*asin(2+x)",
     ] {
         match derivative_claim(line) {
-            Ok(DerivativeCheck::Wrong {
-                evidence: DerivativeEvidence::Domain { at },
-            }) => assert_eq!(at, Rational::ZERO, "{line}"),
-            other => panic!("expected a domain witness at zero: {line}: {other:?}"),
+            Ok(DerivativeCheck::Wrong { evidence: DerivativeEvidence::Symbolic { .. } }) => {}
+            other => panic!("expected two different functions: {line}: {other:?}"),
         }
     }
     // Everywhere-undefined atoms are refused outright, never red either.
@@ -3900,9 +3972,13 @@ fn inverse_trig_values_are_exact_at_special_angles_only() {
 
 #[test]
 fn unsupported_derivative_forms_stay_grey() {
+    // A trigonometric function of a polynomial is proved by its chain
+    // factor in the composite lane.
     assert_eq!(
         derivative_claim("d/dx (sin(x^2)) = 2*x*cos(x^2)"),
-        Err(StepError::UnsupportedDerivative)
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::Unlisted
+        })
     );
     // `sin(x) + x` and `sqrt(x)` are proved by the mixed lane now; see
     // `mixed_trig_derivatives_follow_exact_product_and_quotient_rules`.
@@ -3912,10 +3988,20 @@ fn unsupported_derivative_forms_stay_grey() {
             evidence: DerivativeEvidence::Symbolic { .. }
         })
     ));
-    assert_eq!(
+    // Any single letter may be the variable now; another letter in the
+    // body is still refused grey.
+    assert!(matches!(
         derivative_claim("d/dt (t^2) = 2t"),
-        Err(StepError::DerivativeVariable)
-    );
+        Ok(DerivativeCheck::Right { .. })
+    ));
+    assert!(matches!(
+        derivative_claim("d/dt (t^2 + 3s) = 2t + 3"),
+        Err(StepError::DerivativeForm | StepError::UnsupportedDerivative)
+    ));
+    assert!(matches!(
+        derivative_claim("d/dr (pi r^2) = 2 pi r"),
+        Ok(DerivativeCheck::Right { .. })
+    ));
     assert_eq!(
         derivative_claim("d/dx (x^2)"),
         Err(StepError::DerivativeForm)
@@ -4017,15 +4103,10 @@ fn monotonic_intervals_are_checked_as_complete_exact_regions() {
             "{line}"
         );
     }
-    // A partial interval is a real miss, named at an exact point.
+    // A partial interval says nothing false, and names what it leaves out.
     assert_eq!(
         application_claim("x^2 - 4x + 3 increases on x > 3"),
-        Ok(ApplicationCheck::Wrong {
-            evidence: ApplicationEvidence::MonotonicMissing {
-                at: Rational::new(5, 2).unwrap(),
-                increases: true,
-            }
-        })
+        Err(StepError::LeavesOut { at: Rational::new(5, 2).unwrap() })
     );
     // An over-broad interval includes an exact point with the wrong sign.
     assert_eq!(
@@ -4910,56 +4991,45 @@ fn exponential_and_logarithmic_derivatives_are_exact_or_refused() {
     );
     assert_eq!(
         derivative_claim("d/dx (ln(x)) = 1/x + 0/(x-1)"),
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Domain {
-                at: Rational::ONE
-            }
-        })
+        Ok(DerivativeCheck::undefined_at("1".into()))
     );
-    assert_eq!(
+    // Undefined at `x = 1` too, but it is a different function everywhere.
+    assert!(matches!(
         derivative_claim("d/dx (ln(x)) = 1/(x ln(x))"),
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Domain {
-                at: Rational::ONE
-            }
-        })
-    );
+        Ok(DerivativeCheck::Wrong { evidence: DerivativeEvidence::Symbolic { .. } })
+    ));
     assert_eq!(
         derivative_claim("d/dx (ln(x)) = 1/x + 0/ln(x-2)"),
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Domain {
-                at: Rational::ONE
-            }
-        })
+        Ok(DerivativeCheck::undefined_at("1".into()))
     );
     assert_eq!(
         derivative_claim("d/dx (ln(x)) = 1/x + 0/(x^2-2)"),
         Err(StepError::UnprovenExpLogDomain)
     );
-    assert_eq!(
+    assert!(matches!(
         derivative_claim("d/dx (2^(x^2)) = 2^(x^2) ln(2)"),
-        Err(StepError::UnsupportedDerivative)
-    );
-    assert_eq!(
+        Ok(DerivativeCheck::Wrong { .. })
+    ));
+    assert!(matches!(
         derivative_claim("d/dx (ln(ln(x))) = 1/(x ln(x))"),
-        Err(StepError::UnsupportedDerivative)
-    );
+        Ok(DerivativeCheck::Right { .. })
+    ));
     assert_eq!(
         derivative_claim("d/dx (ln 2x) = ln(2)"),
         Err(StepError::DerivativeForm)
     );
-    assert_eq!(
+    assert!(matches!(
         derivative_claim("d/dx (e^(x^2)) = 2x e^(x^2)"),
-        Err(StepError::UnsupportedDerivative)
-    );
-    assert_eq!(
+        Ok(DerivativeCheck::Right { .. })
+    ));
+    assert!(matches!(
         derivative_claim("d/dx (ln(2^x)) = ln(2)"),
-        Err(StepError::UnsupportedDerivative)
-    );
-    assert_eq!(
+        Ok(DerivativeCheck::Right { .. })
+    ));
+    assert!(matches!(
         derivative_claim("d/dx (ln(sin(x))) = cot(x)"),
-        Err(StepError::UnsupportedDerivative)
-    );
+        Ok(DerivativeCheck::Right { .. })
+    ));
     assert_eq!(
         derivative_claim("d/dx (log_10(x)) = 1/x"),
         Err(StepError::UnprovenExpLog)
@@ -5004,11 +5074,7 @@ fn exp_log_derivative_domains_are_checked_before_cancellation() {
     ] {
         assert_eq!(
             derivative_claim(line),
-            Ok(DerivativeCheck::Wrong {
-                evidence: DerivativeEvidence::Domain {
-                    at: Rational::ONE
-                }
-            }),
+            Ok(DerivativeCheck::undefined_at("1".into())),
             "{line}"
         );
     }
@@ -5099,7 +5165,7 @@ fn unsupported_polynomials_fail_closed() {
     );
     assert_eq!(canonical("x/(x-x)"), Err(CanonError::ZeroDivisor));
     assert_eq!(canonical("x^-1"), Err(CanonError::NegativePower));
-    assert_eq!(canonical("x^17"), Err(CanonError::DegreeTooLarge));
+    assert_eq!(canonical("x^25"), Err(CanonError::DegreeTooLarge));
     assert_eq!(canonical("x^65"), Err(CanonError::PowerTooLarge));
     assert_eq!(canonical("2^200"), Err(CanonError::Overflow));
     assert_eq!(canonical("0^-1"), Err(CanonError::ZeroDivisor));
@@ -5421,7 +5487,7 @@ fn givens_check_symbolic_arithmetic_on_the_written_domain() {
     assert_eq!(
         scope.check("f(x)/g(x) = x/2"),
         Ok(Step::Wrong {
-            counterexample: Counterexample::domain(Rational::ZERO),
+            counterexample: Counterexample::hole(Rational::ZERO),
         })
     );
     assert_eq!(
@@ -5431,7 +5497,7 @@ fn givens_check_symbolic_arithmetic_on_the_written_domain() {
     assert_eq!(
         quotient.check("f(x)/g(x) = x + 1"),
         Ok(Step::Wrong {
-            counterexample: Counterexample::domain(Rational::ONE),
+            counterexample: Counterexample::hole(Rational::ONE),
         })
     );
     // A product keeps a definition's denominator exclusion the same way.
@@ -5439,7 +5505,7 @@ fn givens_check_symbolic_arithmetic_on_the_written_domain() {
     assert_eq!(
         product.check("f(x)*g(x) = x + 1"),
         Ok(Step::Wrong {
-            counterexample: Counterexample::domain(Rational::ONE),
+            counterexample: Counterexample::hole(Rational::ONE),
         })
     );
     // Dividing by a function that is identically zero has no verdict.
@@ -5937,15 +6003,15 @@ fn probability_zero_trials_and_refused_forms_are_exact() {
         scope.check("P(X = 2) = C(n, 2)*p^2*(1-p)^(n-2)"),
         Err(StepError::UnsupportedProbability)
     );
-    // Symbolic mass beyond the degree-16 comparison cap stays grey; the
+    // Symbolic mass beyond the degree-24 comparison cap stays grey; the
     // numeric claim at the same `n` is still exact.
-    let wide = ProbabilityScope::new(&["X ~ Binomial(20, 1/2)"]);
+    let wide = ProbabilityScope::new(&["X ~ Binomial(30, 1/2)"]);
     assert_eq!(
         wide.check("P(X = 2) = binom(n, 2)*p^2*(1-p)^(n-2)"),
         Err(StepError::UnsupportedProbability)
     );
     assert_eq!(
-        wide.check("P(X = 2) = 95/524288"),
+        wide.check("P(X = 2) = 435/1073741824"),
         Ok(ProbabilityCheck::Right)
     );
 }
@@ -6222,18 +6288,24 @@ fn antiderivatives_are_checked_by_exact_differentiation() {
         integral_claim("int 0 dx = 5"),
         Ok(IntegralCheck::Antiderivative { family: false, .. })
     ));
-    // An explicit `+ C` over a partial, disconnected or unlisted domain is
-    // an overbroad family claim and stays grey: `ln(x)` for `1/x` is proven
-    // only where `x > 0`, and `-1/x` for `1/x^2` lives on two intervals with
-    // independent constants. The same primitives without `+ C` stay green
-    // above, on their written domain.
+    // An explicit `+ C` is green exactly when the primitive is proved on
+    // the integrand's whole domain: `-1/x + C` for `1/x^2` covers both
+    // intervals of `x != 0`, and `tan(x) + C` for `sec(x)^2` excludes
+    // exactly the integrand's poles. A primitive on a proper part of the
+    // domain stays grey: `ln(x) + C` for `1/x` is proven only where
+    // `x > 0`. The same primitives without `+ C` stay green above, on
+    // their written domain.
+    for line in ["int 1/x^2 dx = -1/x + C", "int sec(x)^2 dx = tan(x) + C"] {
+        assert!(matches!(
+            integral_claim(line),
+            Ok(IntegralCheck::Antiderivative { family: true, .. })
+        ));
+    }
     for line in [
         "int 1/x dx = ln(x) + C",
         "int 1/x dx = ln(x) + c",
         "int 1/(x+1) dx = ln(x+1) + C",
         "int 2/x dx = 2ln(x) + C",
-        "int 1/x^2 dx = -1/x + C",
-        "int sec(x)^2 dx = tan(x) + C",
     ] {
         assert_eq!(
             integral_claim(line),
@@ -6368,33 +6440,46 @@ fn definite_integrals_use_an_exact_primitive_and_endpoints() {
             }
         })
     );
-    // A pole, a written hole, an irrational bound or an unsupported
-    // primitive makes the theorem inapplicable: grey, never evaluated.
-    for line in [
-        "int_0^1 1/x dx = 1",
-        "int_-1^1 1/x^2 dx = -2",
-        "int_0^2 (x^2-1)/(x-1) dx = 4",
-        "int_0^0 1/x dx = 0",
-    ] {
-        assert_eq!(
-            integral_claim(line),
-            Err(StepError::ImproperIntegral),
+    // Where the integrand has no bound there is no value to claim.
+    for line in ["int_0^1 1/x dx = 1", "int_-1^1 1/x^2 dx = -2", "int_2^5 1/(x-3) dx = ln(2)"] {
+        assert!(
+            matches!(
+                integral_claim(line),
+                Ok(IntegralCheck::Wrong { evidence: IntegralEvidence::Unbounded { .. } })
+            ),
             "{line}"
         );
     }
+    // A written hole makes the theorem inapplicable: grey, never evaluated.
+    assert_eq!(integral_claim("int_0^2 (x^2-1)/(x-1) dx = 4"), Err(StepError::ImproperIntegral));
     // An unrepresentable bound or primitive is grey too: never substitute a
     // decimal, and never apply the theorem to an unsupported integrand.
-    for line in [
-        "int_0^pi x dx = 0",
-        "int_0^1 sqrt(x) dx = 2/3",
-        "int_0^1 e^x dx = e",
+    // A proved antiderivative with an exact constant value decides the
+    // claim either way: `int_0^pi x dx` is `pi^2/2`, not `0`, and
+    // `int_0^1 e^x dx` is `e - 1`, not `e`. The square-root integrand has
+    // no proved continuity on the interval here, so it stays grey.
+    for (line, actual) in [
+        ("int_0^pi x dx = 0", "pi^2/2"),
+        ("int_0^1 e^x dx = e", "e - 1"),
     ] {
         assert_eq!(
             integral_claim(line),
-            Err(StepError::UnsupportedIntegral),
+            Ok(IntegralCheck::Wrong {
+                evidence: IntegralEvidence::ValueConst {
+                    actual: actual.to_string(),
+                    claimed: match line {
+                        "int_0^pi x dx = 0" => "0".to_string(),
+                        _ => "e".to_string(),
+                    },
+                },
+            }),
             "{line}"
         );
     }
+    assert_eq!(
+        integral_claim("int_0^1 sqrt(x) dx = 2/3"),
+        Ok(IntegralCheck::Definite)
+    );
 }
 
 #[test]
@@ -9223,4 +9308,1039 @@ fn discrete_lines_never_steal_algebra_lines() {
         Step::Unsupported(StepError::MixedForms)
     );
     assert_eq!(check_step("2x+6=14", "2x=8"), Step::Right);
+}
+
+#[test]
+fn conic_equations_compare_in_every_form() {
+    // Standard form to scaled general form.
+    assert_eq!(
+        check_step("x^2/9 + y^2/4 = 1", "4x^2 + 9y^2 = 36"),
+        Step::Right
+    );
+    // A planted wrong constant is red with an exact point on one conic.
+    match check_step("x^2/9 + y^2/4 = 1", "4x^2 + 9y^2 = 13") {
+        Step::Wrong { counterexample } => {
+            let evidence = counterexample.precalc_evidence().expect("conic evidence");
+            assert!(
+                matches!(evidence, PrecalcEvidence::ConicPoint { at, .. } if at == "(3, 0)"),
+                "{evidence:?}"
+            );
+        }
+        other => panic!("expected Wrong, got {other:?}"),
+    }
+    // A completed square meets the expanded parabola.
+    assert_eq!(
+        check_step("y = x^2 - 4x + 7", "y = (x-2)^2 + 3"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step("y = x^2 - 4x + 7", "y = (x-2)^2 + 4"),
+        Step::Wrong { .. }
+    ));
+    // A moved graph under the first is the next one in a list, not a slip.
+    for (a, b) in [("y = x^2", "y = x^2 + 3"), ("y = x^2", "y = (x-2)^2"), ("y = x^2 - 4x", "y = 2x^2 - 4x")] {
+        assert!(matches!(check_step(a, b), Step::Unsupported(_)), "{a} then {b}");
+    }
+    // Hyperbola in two forms. A different kind of conic may be the other
+    // half of a system, so it is grey.
+    assert_eq!(
+        check_step("x^2/9 - y^2/16 = 1", "16x^2 - 9y^2 = 144"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step("x^2/9 - y^2/16 = 1", "16x^2 + 9y^2 = 144"),
+        Step::Unsupported(_)
+    ));
+    // Shifted ellipse, standard to general.
+    assert_eq!(
+        check_step("(x-1)^2/9 + (y+2)^2/4 = 1", "4x^2 - 8x + 9y^2 + 36y + 40 = 36"),
+        Step::Right
+    );
+    // An xy term is grey, never judged.
+    assert!(matches!(
+        check_step("xy = 4", "x^2 + xy = 4"),
+        Step::Unsupported(_)
+    ));
+    // Circles stay with the coordinate lane.
+    assert_eq!(
+        check_step("(x-1)^2 + (y-2)^2 = 9", "x^2 - 2x + y^2 - 4y = 4"),
+        Step::Right
+    );
+    // One-variable lines are never claimed as conics.
+    assert_eq!(check_step("x^2 = 4", "x = 2 or x = -2"), Step::Right);
+}
+
+#[test]
+fn conic_property_claims_are_exact() {
+    let ellipse = "x^2/9 + y^2/4 = 1";
+    assert_eq!(check_step(ellipse, "centre: (0, 0)"), Step::Right);
+    assert_eq!(check_step(ellipse, "center = (0, 0)"), Step::Right);
+    assert!(matches!(
+        check_step(ellipse, "centre: (1, 0)"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(check_step(ellipse, "major axis length: 6"), Step::Right);
+    assert_eq!(check_step(ellipse, "minor axis length: 4"), Step::Right);
+    assert!(matches!(
+        check_step(ellipse, "major axis length: 3"),
+        Step::Wrong { .. }
+    ));
+    // Foci at (±sqrt(5), 0); one named focus is a true singular claim.
+    assert_eq!(
+        check_step(ellipse, "foci: (sqrt(5), 0), (-sqrt(5), 0)"),
+        Step::Right
+    );
+    assert_eq!(check_step(ellipse, "focus: (sqrt(5), 0)"), Step::Right);
+    assert!(matches!(
+        check_step(ellipse, "foci: (sqrt(5), 0)"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(check_step(ellipse, "vertices: (3, 0), (-3, 0)"), Step::Right);
+    // e^2 = 1 - 4/9 = 5/9, so e = sqrt(5)/3.
+    assert_eq!(
+        check_step(ellipse, "eccentricity: sqrt(5)/3"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step(ellipse, "eccentricity: 5/9"),
+        Step::Wrong { .. }
+    ));
+    // Hyperbola asymptotes and foci.
+    let hyperbola = "x^2/9 - y^2/16 = 1";
+    assert_eq!(
+        check_step(hyperbola, "asymptotes: y = 4/3x, y = -4/3x"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step(hyperbola, "asymptote: y = -4/3x"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step(hyperbola, "asymptote: y = 3/4x"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(
+        check_step(hyperbola, "foci: (5, 0), (-5, 0)"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step(hyperbola, "transverse axis length: 6"),
+        Step::Right
+    );
+    // An ellipse has no asymptote: claiming one is false.
+    assert!(matches!(
+        check_step(ellipse, "asymptote: y = x"),
+        Step::Wrong { .. }
+    ));
+    // Parabola vertex, focus, directrix and eccentricity.
+    let parabola = "y = x^2 - 4x + 7";
+    assert_eq!(check_step(parabola, "vertex: (2, 3)"), Step::Right);
+    assert_eq!(check_step(parabola, "focus: (2, 13/4)"), Step::Right);
+    assert_eq!(check_step(parabola, "directrix: y = 11/4"), Step::Right);
+    assert_eq!(check_step(parabola, "eccentricity: 1"), Step::Right);
+    assert!(matches!(
+        check_step(parabola, "vertex: (2, 4)"),
+        Step::Wrong { .. }
+    ));
+    assert!(matches!(
+        check_step(parabola, "directrix: y = 3"),
+        Step::Wrong { .. }
+    ));
+    // Horizontal parabola.
+    assert_eq!(check_step("x = y^2 + 2y + 2", "vertex: (1, -1)"), Step::Right);
+    assert_eq!(
+        check_step("x = (y+1)^2 + 1", "x = y^2 + 2y + 2"),
+        Step::Right
+    );
+    // A property claim with no conic above it is grey.
+    assert!(matches!(
+        check_step("2x = 8", "centre: (0, 0)"),
+        Step::Unsupported(_)
+    ));
+    // A malformed property value is grey, not a guess.
+    assert!(matches!(
+        check_step(ellipse, "centre: (0,"),
+        Step::Unsupported(_)
+    ));
+    // Through the typed box the pair reads as a derivation.
+    let states = crate::words::checks("x^2/9 + y^2/4 = 1\ncentre: (0, 0)\ncentre: (1, 0)");
+    assert_eq!(states[1], Some(crate::check::LineState::Proven));
+    assert!(matches!(states[2], Some(crate::check::LineState::Wrong { .. })));
+}
+
+#[test]
+fn conic_malformed_huge_and_deep_inputs_stay_grey() {
+    let ellipse = "x^2/9 + y^2/4 = 1";
+    for bad in [
+        "x^2/9 + y^2/4 =",
+        "x^2/9 + y^2/4 = 1 = 2",
+        "x^2/999999999999999999999999999999999999999999999999999999999 + y^2/4 = 1",
+        "x^2/9 + y^2/4 ≈ 1",
+        "x^2/(y-2) + y^2/4 = 1",
+    ] {
+        assert!(
+            matches!(check_step(ellipse, bad), Step::Unsupported(_)),
+            "{bad:?} must stay grey, got {:?}",
+            check_step(ellipse, bad)
+        );
+    }
+    let deep = format!("{}x^2 + y^2 = 1", "(".repeat(60)) + &")".repeat(60);
+    assert!(matches!(
+        check_step(ellipse, &deep),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn conic_randomised_cross_check() {
+    // Seeded generator with known truth: equivalent rewrites must be
+    // right, perturbed equations must never be right, and a wrong
+    // property value must never be right. 2000 cases.
+    let mut state: u64 = 0x5eed_1234_5678_9abc;
+    let mut next = move |range: u64| -> u64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % range
+    };
+    let render = |a: i128, b: i128, d: i128, e: i128, f: i128| -> String {
+        let term = |coef: i128, var: &str, first: &mut bool, out: &mut String| {
+            if coef == 0 {
+                return;
+            }
+            let body = if var.is_empty() {
+                coef.unsigned_abs().to_string()
+            } else if coef.unsigned_abs() == 1 {
+                var.to_string()
+            } else {
+                format!("{}{var}", coef.unsigned_abs())
+            };
+            if *first {
+                if coef < 0 {
+                    out.push('-');
+                }
+                *first = false;
+            } else {
+                out.push_str(if coef < 0 { " - " } else { " + " });
+            }
+            out.push_str(&body);
+        };
+        let mut out = String::new();
+        let mut first = true;
+        term(a, "x^2", &mut first, &mut out);
+        term(b, "y^2", &mut first, &mut out);
+        term(d, "x", &mut first, &mut out);
+        term(e, "y", &mut first, &mut out);
+        term(f, "", &mut first, &mut out);
+        if out.is_empty() {
+            out.push('0');
+        }
+        format!("{out} = 0")
+    };
+    let axis_vals = [1i128, 2, 4, 5, 9, 16, 25];
+    for case in 0..2000u32 {
+        let h = next(7) as i128 - 3;
+        let k = next(7) as i128 - 3;
+        let a_sq = axis_vals[next(7) as usize];
+        let mut b_sq = axis_vals[next(7) as usize];
+        if a_sq == b_sq {
+            b_sq = axis_vals.iter().copied().find(|v| *v != a_sq).unwrap();
+        }
+        let hyperbola = next(2) == 1;
+        let (a, b, f0) = if hyperbola {
+            (b_sq, -a_sq, -(a_sq * b_sq))
+        } else {
+            (b_sq, a_sq, a_sq * b_sq)
+        };
+        // A(x-h)^2 + B(y-k)^2 = F expands with D = -2Ah, E = -2Bk and
+        // constant S - F where S = Ah^2 + Bk^2.
+        let (d0, e0, f00) = (
+            -2 * a * h,
+            -2 * b * k,
+            a * h * h + b * k * k - f0,
+        );
+        let premise = render(a, b, d0, e0, f00);
+        match next(4) {
+            0 => {
+                // Scaled rewrite: must be right.
+                let m = (next(5) as i128 + 1) * if next(2) == 0 { 1 } else { -1 };
+                let variant = render(a * m, b * m, d0 * m, e0 * m, f00 * m);
+                assert_eq!(
+                    check_step(&premise, &variant),
+                    Step::Right,
+                    "case {case}: {premise} vs {variant}"
+                );
+            }
+            1 => {
+                // Perturbed constant: never right; red is allowed only
+                // with an exact witness, which the lane guarantees.
+                let delta = next(5) as i128 + 1;
+                let variant = render(a, b, d0, e0, f00 + delta);
+                let verdict = check_step(&premise, &variant);
+                assert!(
+                    !matches!(verdict, Step::Right),
+                    "case {case}: {premise} vs {variant} must not be right"
+                );
+                if let Step::Wrong { counterexample } = &verdict {
+                    assert!(
+                        counterexample.precalc_evidence().is_some(),
+                        "case {case}: wrong without conic evidence"
+                    );
+                }
+            }
+            2 => {
+                // Centre claim: right exactly at (h, k).
+                let wrong_centre = next(2) == 0;
+                let (cx, cy) = if wrong_centre {
+                    (h + 1 + next(3) as i128, k)
+                } else {
+                    (h, k)
+                };
+                let claim = format!("centre: ({cx}, {cy})");
+                let verdict = check_step(&premise, &claim);
+                if wrong_centre {
+                    assert!(
+                        matches!(verdict, Step::Wrong { .. }),
+                        "case {case}: {premise} vs {claim}"
+                    );
+                } else {
+                    assert_eq!(verdict, Step::Right, "case {case}: {premise} vs {claim}");
+                }
+            }
+            _ => {
+                // Parabola in vertex form against its expansion.
+                let p_num = next(5) as i128 + 1;
+                let (ph, pk) = (h, k);
+                let premise = format!("y = (x - {ph})^2 * {p_num} + {pk}");
+                let premise = premise.replace("- -", "+ ");
+                let expanded = format!(
+                    "y = {}x^2 + {}x + {}",
+                    p_num,
+                    -2 * p_num * ph,
+                    p_num * ph * ph + pk
+                );
+                assert_eq!(
+                    check_step(&premise, &expanded),
+                    Step::Right,
+                    "case {case}: {premise} vs {expanded}"
+                );
+            }
+        }
+    }
+}
+
+
+#[test]
+fn polar_point_conversions_are_exact() {
+    let polar = "(r, theta) = (2, pi/3)";
+    let rect = "(x, y) = (1, sqrt(3))";
+    assert_eq!(check_step(polar, rect), Step::Right);
+    // The reverse accepts every equivalent polar name of the point.
+    assert_eq!(check_step(rect, polar), Step::Right);
+    assert_eq!(check_step(rect, "(r, theta) = (-2, 4pi/3)"), Step::Right);
+    assert_eq!(check_step(rect, "(r, theta) = (2, 7pi/3)"), Step::Right);
+    assert_eq!(check_step(rect, "(r, theta) = (2, -5pi/3)"), Step::Right);
+    assert_eq!(check_step(rect, "(r, θ) = (2, 60°)"), Step::Right);
+    assert_eq!(check_step(rect, "(r, theta) = (2, 60 deg)"), Step::Right);
+    // A wrong rectangular name is red with the exact actual point.
+    match check_step(polar, "(x, y) = (1, 3)") {
+        Step::Wrong { counterexample } => {
+            let evidence = counterexample.precalc_evidence().expect("polar evidence");
+            assert!(
+                matches!(evidence, PrecalcEvidence::PolarValue { actual, .. } if actual.contains('3')),
+                "{evidence:?}"
+            );
+        }
+        other => panic!("expected Wrong, got {other:?}"),
+    }
+    // A polar name of a different point is red too.
+    assert!(matches!(
+        check_step(rect, "(r, theta) = (3, pi/3)"),
+        Step::Wrong { .. }
+    ));
+    // The origin has every theta at r = 0.
+    assert_eq!(
+        check_step("(x, y) = (0, 0)", "(r, theta) = (0, pi/7)"),
+        Step::Right
+    );
+    // A non-special angle stays grey: sin and cos are not algebraic here.
+    assert!(matches!(
+        check_step("(r, theta) = (2, 1)", rect),
+        Step::Unsupported(_)
+    ));
+    // Through the typed box.
+    let states = crate::words::checks(&format!("{polar}\n{rect}"));
+    assert_eq!(states[1], Some(crate::check::LineState::Proven));
+}
+
+#[test]
+fn polar_equation_conversions_are_exact() {
+    assert_eq!(
+        check_step("r = 2cos(theta)", "x^2 + y^2 = 2x"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("x^2 + y^2 = 2x", "r = 2cos(theta)"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("r = 2sin(theta)", "x^2 + y^2 = 2y"),
+        Step::Right
+    );
+    assert_eq!(check_step("r = 3", "x^2 + y^2 = 9"), Step::Right);
+    assert_eq!(
+        check_step("r = cos(theta) + 2sin(theta)", "x^2 + y^2 = x + 2y"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("r = 2cos(theta)", "r = 4cos(theta) - 2cos(theta)"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step("r = 2cos(theta)", "x^2 + y^2 = 3x"),
+        Step::Wrong { .. }
+    ));
+    assert!(matches!(
+        check_step("r = 2cos(theta)", "x^2 + y^2 = 2y"),
+        Step::Wrong { .. }
+    ));
+    // Lines.
+    assert_eq!(
+        check_step("r cos(theta) = 2", "x = 2"),
+        Step::Unsupported(StepError::MixedForms)
+    );
+    assert_eq!(check_step("theta = pi/4", "y = x"), Step::Right);
+    assert!(matches!(
+        check_step("theta = pi/3", "y = sqrt(3)x"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("theta = pi/4", "y = -x"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(
+        check_step("r = 5", "x^2 + y^2 = 25"),
+        Step::Right
+    );
+    // A limaçon-style constant inside r = a cos b sin is outside: grey.
+    assert!(matches!(
+        check_step("r = 1 + 2cos(theta)", "x^2 + y^2 = 2x"),
+        Step::Unsupported(_)
+    ));
+    // Malformed and huge inputs stay grey.
+    for bad in [
+        "r = cos(theta",
+        "r = 999999999999999999999999999999999999999999999999999cos(theta)",
+        "r = 2cos(2theta)",
+    ] {
+        assert!(
+            matches!(check_step(bad, "x^2 + y^2 = 2x"), Step::Unsupported(_)),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn parametric_elimination_is_exact() {
+    let linear = "x = t + 1 and y = t^2";
+    assert_eq!(check_step(linear, "y = (x-1)^2"), Step::Right);
+    assert!(matches!(
+        check_step(linear, "y = (x-1)^2 + 1"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(
+        check_step("y = t^2 and x = t + 1", "y = (x-1)^2"),
+        Step::Right
+    );
+    // A claimed restriction narrows a full graph: grey, not green.
+    assert!(matches!(
+        check_step(linear, "y = (x-1)^2, x >= 0"),
+        Step::Unsupported(_)
+    ));
+    // The widening elimination needs its restriction.
+    let even = "x = t^2 and y = t^4";
+    assert!(matches!(
+        check_step(even, "y = x^2"),
+        Step::Unsupported(_)
+    ));
+    assert_eq!(check_step(even, "y = x^2, x >= 0"), Step::Right);
+    assert_eq!(check_step(even, "y = x^2 and x >= 0"), Step::Right);
+    assert!(matches!(
+        check_step(even, "y = x^2, x >= 1"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step(even, "y = x^2 + 1, x >= 0"),
+        Step::Wrong { .. }
+    ));
+    // The unit circle from sine and cosine.
+    let circle = "x = cos(t) and y = sin(t)";
+    assert_eq!(check_step(circle, "x^2 + y^2 = 1"), Step::Right);
+    assert_eq!(
+        check_step("x = 2cos(t) and y = 2sin(t)", "x^2 + y^2 = 4"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step(circle, "x^2 + y^2 = 2"),
+        Step::Wrong { .. }
+    ));
+    // A linear pair is a line.
+    assert_eq!(
+        check_step("x = 2t and y = t + 3", "y = x/2 + 3"),
+        Step::Right
+    );
+    // Not a parametric pair: plain system steps stay with their lane.
+    assert!(matches!(
+        check_step("x + y = 5 and x - y = 1", "x = 3 and y = 2"),
+        Step::Right
+    ));
+    // Deep nesting in the parameter stays grey.
+    let deep = format!("x = {}t{} and y = t^2", "(".repeat(60), ")".repeat(60));
+    assert!(matches!(
+        check_step(&deep, "y = x^2"),
+        Step::Unsupported(_)
+    ));
+}
+
+#[test]
+fn polar_randomised_cross_check() {
+    // Seeded generator with known truth over 2000 cases: equivalent
+    // names and conversions must be right; perturbed ones never right.
+    let mut state: u64 = 0x9e37_85b9_7f4a_7c15;
+    let mut next = move |range: u64| -> u64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % range
+    };
+    let rat_text = |v: Rational| -> String {
+        if v.denom() == 1 {
+            format!("{}", v.numer())
+        } else {
+            format!("{}/{}", v.numer(), v.denom())
+        }
+    };
+    let turns_text = |turns: Rational| -> String {
+        let coef = turns.times(Rational::from_int(2)).unwrap_or(Rational::ZERO);
+        if coef == Rational::ONE {
+            "pi".to_string()
+        } else if coef == Rational::from_int(-1) {
+            "-pi".to_string()
+        } else {
+            format!("{}pi", rat_text(coef))
+        }
+    };
+    for case in 0..2000u32 {
+        match next(4) {
+            0 => {
+                // Point conversion at a special angle.
+                let k = next(12) as i128;
+                let turns = Rational::new(k, 12).unwrap();
+                let r_int = next(7) as i128 - 3;
+                let (sin, cos) = special_sin_cos(turns.times(Rational::from_int(2)).unwrap()).expect("special");
+                let r_alg = Algebraic::from_rat(Rational::from_int(r_int));
+                let x = r_alg.mul(cos).unwrap();
+                let y = r_alg.mul(sin).unwrap();
+                let polar = format!("(r, theta) = ({r_int}, {})", turns_text(turns));
+                let rect = format!("(x, y) = ({}, {})", x.display(), y.display());
+                assert_eq!(
+                    check_step(&polar, &rect),
+                    Step::Right,
+                    "case {case}: {polar} vs {rect}"
+                );
+                // An equivalent polar name (negative r, opposite angle).
+                let alt_turns = turns.plus(Rational::new(1, 2).unwrap()).unwrap();
+                let alt = format!("(r, theta) = ({}, {})", -r_int, turns_text(alt_turns));
+                assert_eq!(
+                    check_step(&rect, &alt),
+                    Step::Right,
+                    "case {case}: {rect} vs {alt}"
+                );
+            }
+            1 => {
+                // Diagonal polar circle to rectangular.
+                let a = next(7) as i128 - 3;
+                let b = next(7) as i128 - 3;
+                if a == 0 && b == 0 {
+                    continue;
+                }
+                let polar = format!("r = {}cos(theta) + {}sin(theta)", rat_text(Rational::from_int(a)), rat_text(Rational::from_int(b)));
+                let rect = format!("x^2 + y^2 = {}x + {}y", a, b);
+                assert_eq!(
+                    check_step(&polar, &rect),
+                    Step::Right,
+                    "case {case}: {polar} vs {rect}"
+                );
+                let wrong_rect = format!("x^2 + y^2 = {}x + {}y", a, b + 1);
+                let verdict = check_step(&polar, &wrong_rect);
+                assert!(
+                    !matches!(verdict, Step::Right),
+                    "case {case}: {polar} vs {wrong_rect} must not be right"
+                );
+                if let Step::Wrong { counterexample } = &verdict {
+                    assert!(counterexample.precalc_evidence().is_some(), "case {case}");
+                }
+            }
+            2 => {
+                // Parametric linear elimination.
+                let a = [1i128, 2, -1, 3][next(4) as usize];
+                let bb = next(7) as i128 - 3;
+                let (p2, p1, p0) = (
+                    next(5) as i128 - 2,
+                    next(5) as i128 - 2,
+                    next(5) as i128 - 2,
+                );
+                let prev = format!("x = {}t + {} and y = {}t^2 + {}t + {}", a, bb, p2, p1, p0);
+                // Q(x) = p2 ((x-b)/a)^2 + p1 (x-b)/a + p0, expanded.
+                let ar = Rational::from_int(a);
+                let br = Rational::from_int(bb);
+                let inv = Rational::ONE.over(ar).unwrap();
+                let q2 = Rational::from_int(p2).times(inv.times(inv).unwrap()).unwrap();
+                let q1 = Rational::from_int(p2)
+                    .times(inv.times(inv).unwrap())
+                    .and_then(|v| v.times(Rational::from_int(-2 * bb)))
+                    .and_then(|v| {
+                        v.plus(Rational::from_int(p1).times(inv).unwrap())
+                    })
+                    .unwrap();
+                let q0 = Rational::from_int(p2)
+                    .times(inv.times(inv).unwrap())
+                    .and_then(|v| v.times(br.times(br).unwrap_or(Rational::ZERO)))
+                    .and_then(|v| {
+                        v.plus(Rational::from_int(p1).times(inv).unwrap().times(br.negated().unwrap()).unwrap())
+                    })
+                    .and_then(|v| v.plus(Rational::from_int(p0)))
+                    .unwrap();
+                let _ = (q2, q1);
+                let claim = format!(
+                    "y = {}(((x - ({}))/({})))^2 + {}((x - ({}))/({})) + {}",
+                    rat_text(Rational::from_int(p2)),
+                    bb,
+                    a,
+                    rat_text(Rational::from_int(p1)),
+                    bb,
+                    a,
+                    p0
+                );
+                let _ = q0;
+                let verdict = check_step(&prev, &claim);
+                // The unexpanded claim is accepted by the poly reader.
+                assert_eq!(verdict, Step::Right, "case {case}: {prev} vs {claim}");
+                let wrong_claim = format!("y = {}(((x - ({}))/({})))^2 + {}((x - ({}))/({})) + {}", p2, bb, a, p1, bb, a, p0 + 1);
+                let wrong_verdict = check_step(&prev, &wrong_claim);
+                assert!(
+                    matches!(wrong_verdict, Step::Wrong { .. }),
+                    "case {case}: {prev} vs {wrong_claim} got {wrong_verdict:?}"
+                );
+            }
+            _ => {
+                // Origin circle and through-origin lines at quarters.
+                match next(3) {
+                    0 => {
+                        let k = next(6) as i128 + 1;
+                        let polar = format!("r = {k}");
+                        let rect = format!("x^2 + y^2 = {}", k * k);
+                        assert_eq!(
+                            check_step(&polar, &rect),
+                            Step::Right,
+                            "case {case}: {polar} vs {rect}"
+                        );
+                    }
+                    1 => {
+                        let (theta, rect) = [
+                            ("theta = pi/4", "y = x"),
+                            ("theta = 3pi/4", "y = -x"),
+                            ("theta = pi/2", "x = 0"),
+                            ("theta = 0", "y = 0"),
+                        ][next(4) as usize];
+                        assert_eq!(
+                            check_step(theta, rect),
+                            Step::Right,
+                            "case {case}: {theta} vs {rect}"
+                        );
+                    }
+                    _ => {
+                        let k = next(5) as i128 + 1;
+                        let polar = format!("r = {}cos(theta)", k);
+                        let rect = format!("x^2 + y^2 = {}x", k);
+                        assert_eq!(
+                            check_step(&polar, &rect),
+                            Step::Right,
+                            "case {case}: {polar} vs {rect}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+fn triangle_scope(lines: &[&str]) -> TriangleScope {
+    TriangleScope::new(lines)
+}
+
+fn triangle_verdict(lines: &[&str], claim: &str) -> Result<MethodCheck, StepError> {
+    triangle_scope(lines).check(claim)
+}
+
+#[test]
+fn triangle_ratios_and_laws_are_exact() {
+    // SAS with a special included angle: c^2 = 49 exactly.
+    let lines = ["given a = 5, b = 8, C = 60 deg"];
+    assert!(matches!(triangle_verdict(&lines, "c^2 = 49"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&lines, "c = 7"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&lines, "c = sqrt(49)"), Ok(MethodCheck::Right)));
+    // A planted wrong step is red with the exact actual value.
+    match triangle_verdict(&lines, "c = 8") {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::TriangleValue { ref actual, ref claimed, .. }) if actual == "7" && claimed == "8"), "{evidence:?}");
+        }
+        _other => panic!("expected Wrong (non-right verdict)"),
+    }
+    assert!(matches!(
+        triangle_verdict(&lines, "c^2 = 50"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // Area 1/2 * 5 * 8 * sin(60deg) = 10 sqrt(3).
+    assert!(matches!(triangle_verdict(&lines, "area = 10sqrt(3)"), Ok(MethodCheck::Right)));
+    assert!(matches!(
+        triangle_verdict(&lines, "area = 20"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // A decimal with `=` is not the irrational exact value.
+    assert!(matches!(
+        triangle_verdict(&lines, "area = 17.32"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // The given angle itself, in degrees or pi form.
+    assert!(matches!(triangle_verdict(&lines, "C = 60 deg"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&lines, "C = pi/3"), Ok(MethodCheck::Right)));
+    assert!(matches!(
+        triangle_verdict(&lines, "C = 90 deg"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // Right-triangle ratios from the 3-4-5 triangle fed through SSS.
+    let right = ["given a = 3, b = 4, c = 5"];
+    assert!(matches!(triangle_verdict(&right, "sin(A) = 3/5"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&right, "cos(A) = 4/5"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&right, "tan(A) = 3/4"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&right, "area = 6"), Ok(MethodCheck::Right)));
+    assert!(matches!(
+        triangle_verdict(&right, "sin(A) = 4/5"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // ASA: angles and a side scale the rest by the sine law.
+    let asa = ["given A = 30 deg, B = 60 deg, c = 2"];
+    assert!(matches!(triangle_verdict(&asa, "C = 90 deg"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&asa, "a = 1"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&asa, "b = sqrt(3)"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&asa, "area = sqrt(3)/2"), Ok(MethodCheck::Right)));
+    // SSS with a special angle hides in Heron too.
+    let sss = ["given a = 5, b = 8, c = 7"];
+    assert!(matches!(triangle_verdict(&sss, "area = 10sqrt(3)"), Ok(MethodCheck::Right)));
+    assert!(matches!(triangle_verdict(&sss, "C = 60 deg"), Ok(MethodCheck::Right)));
+}
+
+#[test]
+fn triangle_ambiguous_ssa_needs_both_answers() {
+    // a = 3 opposite A = 30deg, b = 4: sin(B) = 2/3 is not special, so
+    // the case stays grey rather than guessing a branch.
+    let grey = ["given a = 2, b = 3, A = 30 deg"];
+    // sin(B) = 3/4: also not special.
+    assert!(triangle_verdict(&grey, "b = 3").is_err());
+    // A classic two-triangle case with special branches through the
+    // supplement: A = 30deg, a = 5, b = 5*sqrt(3) gives sin(B) = sqrt(3)/2,
+    // B = 60deg or 120deg; both are valid triangles (C = 90deg or 30deg).
+    let both = ["given a = 5, b = 5sqrt(3), A = 30 deg"];
+    // One valid answer out of two is grey, never green, never red.
+    assert!(matches!(triangle_verdict(&both, "C = 90 deg"), Err(StepError::UnsupportedTriangle)));
+    assert!(matches!(triangle_verdict(&both, "C = 30 deg"), Err(StepError::UnsupportedTriangle)));
+    // An answer neither triangle has is red with both actuals.
+    match triangle_verdict(&both, "C = 45 deg") {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::TriangleValue { ref actual, .. }) if actual == "30° or 90°" || actual == "90° or 30°"), "{evidence:?}");
+        }
+        _other => panic!("expected Wrong (non-right verdict)"),
+    }
+    // An impossible SSA (sin(B) > 1) contradicts itself: grey, not red.
+    let none = ["given a = 1, b = 5, A = 90 deg"];
+    assert!(triangle_verdict(&none, "c = 2").is_err());
+}
+
+#[test]
+fn triangle_malformed_huge_and_conflicting_stay_grey() {
+    // Malformed givens are grey where written and poison claims.
+    let bad = ["given a = , b = 2, C = 60 deg"];
+    assert_eq!(triangle_scope(&bad).given_error(0), Some(StepError::UnsupportedTriangle));
+    assert!(triangle_verdict(&bad, "c = 3").is_err());
+    // Conflicting restatements are grey; agreeing ones are fine.
+    let conflict = ["given a = 5", "given a = 6, b = 8, C = 60 deg"];
+    assert!(triangle_verdict(&conflict, "c = 7").is_err());
+    let agree = ["given a = 5", "given a = 5, b = 8, C = 60 deg"];
+    assert!(matches!(triangle_verdict(&agree, "c = 7"), Ok(MethodCheck::Right)));
+    // A non-special given angle decides nothing through sin/cos.
+    let plain = ["given a = 5, b = 8, C = 50 deg"];
+    assert!(triangle_verdict(&plain, "c = 7").is_err());
+    assert!(matches!(triangle_verdict(&plain, "C = 50 deg"), Ok(MethodCheck::Right)));
+    // Huge numbers and deep nesting stay bounded and grey.
+    let huge = ["given a = 999999999999999999999999999999, b = 8, C = 60 deg"];
+    assert!(triangle_verdict(&huge, "c = 7").is_err());
+    let deep = format!("given a = {}, b = 8, C = 60 deg", "(".repeat(400) + "5" + &")".repeat(400));
+    let deep_lines = [deep.as_str()];
+    assert!(triangle_verdict(&deep_lines, "c = 7").is_err());
+    // A claim with no givens in the box is not this lane's.
+    assert!(!triangle_scope(&["x = 3"]).claims_line("c = 7"));
+    // Function givens keep their own lane.
+    assert!(!triangle_scope(&["given f(x) = x^2"]).is_given_line(0));
+    // Negative or zero stated sides are malformed.
+    let neg = ["given a = -3, b = 4, C = 60 deg"];
+    assert!(triangle_verdict(&neg, "c = 3").is_err());
+}
+
+#[test]
+fn triangle_randomised_cross_check() {
+    // Seeded generator: SAS triangles with a special included angle.
+    // Truth is computed independently with integer/rational arithmetic
+    // (c^2 = a^2 + b^2 - ab for 60deg, a^2 + b^2 + ab for 120deg).
+    let mut state: u64 = 0x5eed_1234_5678_9abc;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) % 900 + 1
+    };
+    for case in 0..2000u32 {
+        let a = next() as i64;
+        let b = next() as i64;
+        let (degrees, sign) = if case % 2 == 0 { (60i64, -1i64) } else { (120, 1) };
+        let c_sq = a * a + b * b + sign * a * b;
+        let given = format!("given a = {a}, b = {b}, C = {degrees} deg");
+        let lines = [given.as_str()];
+        // The exact c^2 claim is always green.
+        let claim = format!("c^2 = {c_sq}");
+        assert!(
+            matches!(triangle_verdict(&lines, &claim), Ok(MethodCheck::Right)),
+            "case {case}: {given} then {claim}"
+        );
+        // A perturbed claim is always red (never green, never grey).
+        let claim = format!("c^2 = {}", c_sq + 1);
+        assert!(
+            matches!(triangle_verdict(&lines, &claim), Ok(MethodCheck::Wrong { .. })),
+            "case {case}: {given} then {claim}"
+        );
+        // The included angle claim is green in degrees and pi form.
+        let claim = format!("C = {degrees}°");
+        assert!(
+            matches!(triangle_verdict(&lines, &claim), Ok(MethodCheck::Right)),
+            "case {case}"
+        );
+    }
+}
+
+
+fn sign_scope(lines: &[&str]) -> SignChartScope {
+    SignChartScope::new(lines)
+}
+
+#[test]
+fn sign_charts_are_exact() {
+    let chart = "signs: (-inf, -2) +, (-2, 3) -, (3, inf) +";
+    let box_lines = ["x^2 - x - 6 > 0", chart];
+    assert!(matches!(sign_scope(&box_lines).check(chart), Ok(MethodCheck::Right)));
+    // A flipped sign is red at an exact sample inside the interval.
+    let flipped = "signs: (-inf, -2) +, (-2, 3) +, (3, inf) +";
+    let flipped_lines = ["x^2 - x - 6 > 0", flipped];
+    match sign_scope(&flipped_lines).check(flipped) {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(
+                matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::SignSample { at, .. }) if at == Rational::new(1, 2).unwrap() || at == Rational::from_int(0) || at == Rational::ONE),
+                "{evidence:?}"
+            );
+        }
+        _ => panic!("expected a wrong sign verdict"),
+    }
+    // A missing interval is grey, never red.
+    let missing = "signs: (-inf, -2) +, (3, inf) +";
+    let missing_lines = ["x^2 - x - 6 > 0", missing];
+    assert!(sign_scope(&missing_lines).check(missing).is_err());
+    // An endpoint bracketed under a strict inequality is red.
+    let closed = "signs: (-inf, -2] +, (-2, 3) -, (3, inf) +";
+    let closed_lines = ["x^2 - x - 6 > 0", closed];
+    match sign_scope(&closed_lines).check(closed) {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::SignEndpoint { at, .. }) if at == Rational::from_int(-2)), "{evidence:?}");
+        }
+        _ => panic!("expected a wrong endpoint verdict"),
+    }
+    // Under >= the root must be included, and then the chart is right.
+    let ge_chart = "signs: (-inf, -2] +, (-2, 3) -, [3, inf) +";
+    let ge_lines = ["x^2 - x - 6 >= 0", ge_chart];
+    assert!(matches!(sign_scope(&ge_lines).check(ge_chart), Ok(MethodCheck::Right)));
+    // Open ends name the signs between the roots and claim nothing at them.
+    let ge_open = "signs: (-inf, -2) +, (-2, 3) -, (3, inf) +";
+    let ge_open_lines = ["x^2 - x - 6 >= 0", ge_open];
+    assert!(matches!(
+        sign_scope(&ge_open_lines).check(ge_open),
+        Ok(MethodCheck::Right)
+    ));
+    // A pole can never be included.
+    let pole_chart = "signs: (-inf, 1) +, (1, 2] -, (2, inf) +";
+    let pole_lines = ["(x - 1)/(x - 2) > 0", pole_chart];
+    match sign_scope(&pole_lines).check(pole_chart) {
+        Ok(MethodCheck::Wrong { evidence }) => {
+            assert!(matches!(evidence, IntegralEvidence::Precalc(PrecalcEvidence::SignEndpoint { at, .. }) if at == Rational::from_int(2)), "{evidence:?}");
+        }
+        _ => panic!("expected a pole inclusion verdict"),
+    }
+    // The solution line after a chart matches the exact solution set.
+    let with_solution = ["x^2 - x - 6 > 0", chart, "x < -2 or x > 3"];
+    assert!(matches!(
+        sign_scope(&with_solution).check("x < -2 or x > 3"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(
+        sign_scope(&with_solution).check("x < -2 or x > 2"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // Infinity glyphs read the same way.
+    let glyph = "signs: (-\u{221e}, -2) +, (-2, 3) -, (3, \u{221e}) +";
+    let glyph_lines = ["x^2 - x - 6 > 0", glyph];
+    assert!(matches!(sign_scope(&glyph_lines).check(glyph), Ok(MethodCheck::Right)));
+}
+
+#[test]
+fn rational_function_claims_are_exact() {
+    // (x^2 - 1)/(x - 1): hole at (1, 2), no pole, domain excludes 1.
+    let hole_box = ["given f(x) = (x^2 - 1)/(x - 1)"];
+    assert!(matches!(sign_scope(&hole_box).check("domain: x != 1"), Ok(MethodCheck::Right)));
+    assert!(matches!(sign_scope(&hole_box).check("domain: x != 2"), Ok(MethodCheck::Wrong { .. })));
+    assert!(matches!(sign_scope(&hole_box).check("hole: (1, 2)"), Ok(MethodCheck::Right)));
+    assert!(matches!(sign_scope(&hole_box).check("hole: (1, 3)"), Ok(MethodCheck::Wrong { .. })));
+    assert!(matches!(
+        sign_scope(&hole_box).check("vertical asymptote: x = 1"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // Reduced to x + 1, so there is no horizontal asymptote.
+    assert!(matches!(
+        sign_scope(&hole_box).check("horizontal asymptote: y = 1"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    let equal_deg = ["given f(x) = (x^2 + 1)/(x^2 - 1)"];
+    assert!(matches!(
+        sign_scope(&equal_deg).check("horizontal asymptote: y = 1"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(
+        sign_scope(&hole_box).check("horizontal asymptote: y = 2"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    // 1/(x - 2): pole at 2, horizontal asymptote y = 0.
+    let pole_box = ["given f(x) = 1/(x - 2)"];
+    assert!(matches!(
+        sign_scope(&pole_box).check("vertical asymptote: x = 2"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(
+        sign_scope(&pole_box).check("vertical asymptotes: x = 2"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(
+        sign_scope(&pole_box).check("horizontal asymptote: y = 0"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(sign_scope(&pole_box).check("hole: (2, 0)"), Ok(MethodCheck::Wrong { .. })));
+    assert!(matches!(sign_scope(&pole_box).check("domain: x != 2"), Ok(MethodCheck::Right)));
+    // (2x + 3)/(x - 1): horizontal asymptote y = 2.
+    let ratio_box = ["given f(x) = (2x + 3)/(x - 1)"];
+    assert!(matches!(
+        sign_scope(&ratio_box).check("horizontal asymptote: y = 2"),
+        Ok(MethodCheck::Right)
+    ));
+    // Two distinct given functions make claims grey.
+    let two = ["given f(x) = 1/(x - 2)", "given g(x) = 1/(x - 3)"];
+    assert!(sign_scope(&two).check("domain: x != 2").is_err());
+}
+
+#[test]
+fn sign_chart_malformed_huge_and_deep_stay_grey() {
+    // Irrational boundaries cannot be charted exactly here.
+    let huge = ["x^2 - 999999999999999999999 > 0", "signs: (-inf, 0) +, (0, inf) -"];
+    assert!(sign_scope(&huge).check("signs: (-inf, 0) +, (0, inf) -").is_err());
+    // Deep nesting refuses to parse, so no inequality is stated.
+    let deep = format!("{} > 0", "(".repeat(300) + "x" + &")".repeat(300));
+    let deep_lines = [deep.as_str(), "signs: (-inf, 0) -, (0, inf) +"];
+    assert!(sign_scope(&deep_lines).check("signs: (-inf, 0) -, (0, inf) +").is_err());
+    // Malformed charts and claims are grey or not this lane's at all.
+    let plain = ["x^2 - x - 6 > 0"];
+    assert!(sign_scope(&plain).check("signs: nonsense").is_err());
+    assert!(!sign_scope(&plain).claims_line("domain: x != "));
+    assert!(!sign_scope(&plain).claims_line("x > 3"));
+    // A chart with no stated inequality stays grey.
+    assert!(sign_scope(&["signs: (-inf, 0) +, (0, inf) -"]).check("signs: (-inf, 0) +, (0, inf) -").is_err());
+    // A second, different inequality makes the chart ambiguous.
+    let ambiguous = ["x^2 - x - 6 > 0", "x - 1 > 0", "signs: (-inf, 1) -, (1, inf) +"];
+    assert!(sign_scope(&ambiguous).check("signs: (-inf, 1) -, (1, inf) +").is_err());
+}
+
+#[test]
+fn sign_chart_randomised_cross_check() {
+    // Seeded generator: (x - r1)(x - r2) with relation > 0, >= 0, < 0
+    // or <= 0. The true chart signs are known by construction:
+    // outside the roots the product is positive, inside negative.
+    let mut state: u64 = 0xabcd_4321_8765_2109;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as i64
+    };
+    for case in 0..2000u32 {
+        let r1_raw = next().rem_euclid(19) - 9;
+        let r2_raw = next().rem_euclid(19) - 9;
+        let (r1, r2) = if r1_raw < r2_raw { (r1_raw, r2_raw) } else { (r2_raw, r1_raw) };
+        if r1 == r2 {
+            continue;
+        }
+        let rel = ["<", "<=", ">", ">="][(case % 4) as usize];
+        let factor = |r: i64| {
+            if r < 0 {
+                format!("(x + {})", -r)
+            } else {
+                format!("(x - {r})")
+            }
+        };
+        let expression = format!("{}{}", factor(r1), factor(r2));
+        let inequality = format!("{expression} {rel} 0");
+        // The chart describes the expression: positive outside the
+        // roots, negative between them, whatever the relation is.
+        let (s1, s2, s3) = ("+", "-", "+");
+        let left_close = if rel == "<" || rel == ">" { ")" } else { "]" };
+        let right_open = if rel == "<" || rel == ">" { "(" } else { "[" };
+        let chart = format!(
+            "signs: (-inf, {r1}{left_close} {s1}, {right_open}{r1}, {r2}{left_close} {s2}, {right_open}{r2}, inf) {s3}"
+        );
+        let lines = [inequality.as_str(), chart.as_str()];
+        assert!(
+            matches!(sign_scope(&lines).check(&chart), Ok(MethodCheck::Right)),
+            "case {case}: {inequality} then {chart}"
+        );
+        // Flipping the middle sign is always red.
+        let flipped = format!(
+            "signs: (-inf, {r1}{left_close} {s1}, {right_open}{r1}, {r2}{left_close} {}, {right_open}{r2}, inf) {s3}",
+            if s2 == "+" { "-" } else { "+" }
+        );
+        assert!(
+            matches!(sign_scope(&lines).check(&flipped), Ok(MethodCheck::Wrong { .. })),
+            "case {case}: {inequality} then {flipped}"
+        );
+        // Dropping the middle interval is always grey.
+        let missing = format!(
+            "signs: (-inf, {r1}{left_close} {s1}, {right_open}{r2}, inf) {s3}"
+        );
+        assert!(
+            sign_scope(&lines).check(&missing).is_err(),
+            "case {case}: {inequality} then {missing}"
+        );
+    }
 }

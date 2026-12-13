@@ -305,6 +305,7 @@ impl App {
                 if self.can.export || self.can.share || self.can.shot || self.can.print {
                     v.push(row(SHARE, "Share and save", Hit::Menu(Menu::Share)));
                 }
+                v.push(Row { on: self.reading, ..row(BOOK, "Read only", Hit::ReadMode) });
                 v.push(Row { on: kit.finger, ..row(HAND, "Draw with finger", Hit::Finger) });
                 v.push(Row { on: self.shelf.prefs.still, ..row(SEARCH, "Lock zoom", Hit::Set(Set::Still)) });
                 v.push(row(INFO, "Details", Hit::Menu(Menu::Info(i))));
@@ -314,6 +315,7 @@ impl App {
                 v.push(row(TRASH, "Move to Trash", Hit::Trash(i)));
                 self.rows(v, self.w, under);
             }
+            Menu::Question(q) => self.draw_question_menu(q),
             Menu::Share => {
                 let mut v = Vec::new();
                 if self.can.share {
@@ -619,6 +621,32 @@ impl App {
         v.push(row(SPARK, "SmartNotes AI", Hit::Settings(Topic::Ai)));
         let x = self.w;
         self.rows(v, x, y);
+    }
+
+    /// What can be done with one question, and how it stands.
+    fn draw_question_menu(&mut self, q: usize) {
+        let Some(n) = self.note() else { return };
+        let Some(question) = n.questions.get(q).filter(|x| x.alive) else { return };
+        let check = check_state(n, q, None, self.reader_seen);
+        let mut v = Vec::new();
+        if question.script.is_none() {
+            v.push(Row { on: n.completed(q), ..row(CHECK, "Done", Hit::QuestionDone(q)) });
+            v.push(row(MOVE, "Add room", Hit::QuestionRoom(q)));
+            v.push(Row { on: n.formatted(q), ..row(WORDS, "Format", Hit::Format(q)) });
+            if self.can.export {
+                v.push(row(EXPORT, "Clean copy", Hit::CleanCopy(q)));
+            }
+        }
+        v.push(row(INFO, "Answer and hint", Hit::QuestionPanel(q)));
+        if self.focus == Some(q) {
+            v.push(row(PAGES, "Whole page", Hit::Focus(None)));
+        }
+        let [x, y] = self.menu_at;
+        let b = self.rows_and(v, x - 130.0, (y + 24.0).max(self.head() + 8.0), 46.0);
+        let (c, cy) = (self.check_mark(check), b.bottom() - 28.0);
+        self.divider(b, b.bottom() - 50.0);
+        crate::question_panel::status_icon(&mut self.scene.ui, check, b.x + 34.0, cy, c);
+        self.scene.ui.text(&mut self.scene.text, Face::Regular, 15.0, b.x + 62.0, cy + 5.0, SOFT, check.words());
     }
 
     fn draw_info(&mut self, i: usize) {

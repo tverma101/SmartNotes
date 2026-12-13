@@ -4,3 +4,4 @@
 *.aab
 *.keystore
 .DS_Store
+core/tests/katex/dist

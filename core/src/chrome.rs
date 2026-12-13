@@ -14,6 +14,16 @@ pub(crate) fn on_pick(yes: bool) -> Rgba {
     if yes { CARD } else { TEXT }
 }
 
+/// The question in front: its place, counted from one, and the questions
+/// before and after it.
+pub(crate) struct Beside {
+    pub q: usize,
+    pub at: usize,
+    pub of: usize,
+    pub prev: Option<usize>,
+    pub next: Option<usize>,
+}
+
 impl App {
     pub(crate) fn draw_chrome(&mut self, id: usize, chrome: f32) {
         let on = chrome > 0.5;
@@ -21,10 +31,14 @@ impl App {
             if self.panel {
                 self.draw_pages(id, chrome);
             }
-            self.draw_head(id, chrome);
+            if !self.full {
+                self.draw_head(id, chrome);
+            }
             self.draw_dock(id, chrome);
-            self.draw_stepper(id, chrome);
         }
+        // The question panel is not part of the fading chrome: it stays
+        // while the writer writes beside it.
+        self.draw_question_panel(id);
         if !on && self.recording.is_some() {
             self.scene.ui.round(rect(self.w - 34.0, 20.0, 14.0, 14.0), 7.0, 0.0, BAD, BAD);
         }
@@ -35,7 +49,7 @@ impl App {
 
     /// How much of the top the bar covers.
     pub(crate) fn head(&self) -> f32 {
-        HEAD
+        if self.full { 0.0 } else { HEAD }
     }
 
     fn draw_head(&mut self, id: usize, chrome: f32) {
@@ -49,32 +63,16 @@ impl App {
         let mut spots = vec![(rect(8.0, 6.0, CELL, CELL), Hit::Home)];
         let note = &self.notes[id];
         let name = note.name.clone();
-        let reader = self.reader_seen;
-        let qs: Vec<(usize, bool)> = note.alive().map(|q| (q, note.questions[q].completed)).collect();
-        // Written in, per question, in one pass over the items.
-        let mut answered = vec![false; note.questions.len()];
-        for (q, _) in note.writing() {
-            // A loaded note can point at a question that is not there. It
-            // answers nothing, but its ink still shows.
-            if let Some(a) = answered.get_mut(q) {
-                *a = true;
-            }
-        }
-        // The question you're on, or the one in the middle of the screen.
-        let [mx, my] = self.camera.to_world(w / 2.0, self.h / 2.0);
-        let near = |q: usize| {
-            let f = note.questions[q].frame;
-            (f.x + f.w / 2.0 - mx).abs() * 0.3 + if my < f.y { f.y - my } else if my > f.bottom() { my - f.bottom() } else { 0.0 }
-        };
-        let seen = qs.iter().position(|&(q, ..)| Some(q) == self.focus).or_else(|| (0..qs.len()).min_by(|&a, &b| near(qs[a].0).total_cmp(&near(qs[b].0))));
-        let (reading, panel, menu, focus) = (self.reading, self.panel, self.menu, self.focus);
-        let (mark_right, mark_wrong) = (self.mark(State::Right), self.mark(State::Wrong));
-        let mark_domain = self.mark(State::DomainOnly);
+        let (reading, panel, menu) = (self.reading, self.panel, self.menu);
+        let front = self.beside().map(|b| {
+            let check = check_state(&self.notes[id], b.q, None, self.reader_seen);
+            (b, check, self.check_mark(check))
+        });
 
-        // From the right: more, read, pages, questions, insert.
+        // From the right: more, full screen, pages, helper, insert.
         let l = &mut self.scene.ui;
         let mut x = w - 6.0;
-        let mut buttons = vec![(MORE, Hit::Menu(Menu::More), menu == Some(Menu::More)), (if reading { PEN } else { BOOK }, Hit::ReadMode, false)];
+        let mut buttons = vec![(MORE, Hit::Menu(Menu::More), menu == Some(Menu::More)), if reading { (PEN, Hit::ReadMode, false) } else { (EXPAND, Hit::Full, false) }];
         if !reading {
             buttons.push((PAGES, Hit::Panel, panel));
             if w >= 560.0 {
@@ -92,43 +90,38 @@ impl App {
             spots.push((b, hit));
         }
 
-        // The questions, as far as there's room.
-        let room = ((x - 16.0 - 220.0) / 42.0).max(0.0) as usize;
-        // Those around where you are, when they don't all fit.
-        let first = seen.unwrap_or(0).saturating_sub(room / 2).min(qs.len().saturating_sub(room));
-        let shown = qs.len().min(first + room);
-        // Checked: its mark. Written in but not checked: grey. Nothing yet: no
-        // bar. A done mark is a separate check glyph, never a checker colour.
-        // Only the questions actually shown need their state, and only a
-        // mark needs its rows: a box with no verdict reads from its ids.
-        let marks: Vec<Option<Rgba>> = (first..shown)
-            .map(|k| {
-                let q = qs[k].0;
-                let rows = note.row(q);
-                match check_state(note, q, rows.as_deref(), reader) {
-                    CheckState::Proven => Some(mark_right),
-                    CheckState::Wrong => Some(mark_wrong),
-                    CheckState::DomainOnly => Some(mark_domain),
-                    _ if answered[q] => Some(IDLE),
-                    _ => None,
-                }
-            })
-            .collect();
+        // The question in front, and the ones either side of it. Nothing
+        // about questions is up here until one is opened on the page.
         let t = &mut self.scene.text;
         let mut end = x;
-        for (k, (q, completed)) in qs.iter().enumerate().take(shown).skip(first) {
-            let b = rect(x - 8.0 - (shown - k) as f32 * 42.0, y + 15.0, 34.0, 34.0);
-            let here = focus == Some(*q);
-            l.round(b, 9.0, EDGE, if here { PICK } else { CARD }, TEXT);
-            if let Some(c) = marks[k - first] {
-                l.round(rect(b.x + 6.0, b.bottom() - 9.0, 22.0, 4.0), 2.0, 0.0, c, c);
+        if let Some((b, check, color)) = front {
+            let arrows = x - 64.0 >= 220.0;
+            let says = if arrows { format!("{} of {}", b.at, b.of) } else { format!("{}/{}", b.at, b.of) };
+            let wide = t.width(Face::SemiBold, 17.0, &says) + 46.0;
+            let open = menu == Some(Menu::Question(b.q));
+            let mid = y + HEAD / 2.0;
+            let mut parts = vec![(None, wide, Some(Hit::Menu(Menu::Question(b.q))))];
+            if arrows {
+                parts.insert(0, (Some(NEXT), 40.0, b.next.map(|q| Hit::Focus(Some(q)))));
+                parts.push((Some(PREV), 40.0, b.prev.map(|q| Hit::Focus(Some(q)))));
             }
-            if *completed {
-                icon(l, CHECK, b.x + 8.0, b.y + 8.0, 0.3, on_pick(here));
+            for (glyph, w, hit) in parts {
+                end -= w;
+                let c = rect(end, mid - 22.0, w, 44.0);
+                match glyph {
+                    Some(g) => icon(l, g, c.x + w / 2.0, mid, 0.8, if hit.is_some() { TEXT } else { IDLE }),
+                    None => {
+                        if open {
+                            l.chosen(c, 12.0);
+                        }
+                        crate::question_panel::status_icon(l, check, c.x + 18.0, mid, if open { CARD } else { color });
+                        l.text(t, Face::SemiBold, 17.0, c.x + 34.0, mid + 6.0, on_pick(open), &says);
+                    }
+                }
+                if let Some(hit) = hit {
+                    spots.push((c, hit));
+                }
             }
-            l.text_mid(t, Face::SemiBold, 15.0, b.x + 17.0, b.y + 20.0, on_pick(here), &(k + 1).to_string());
-            spots.push((b.grow(4.0), Hit::Question(*q)));
-            end = end.min(b.x);
         }
 
         let room = end - 64.0 - 20.0;
@@ -152,75 +145,21 @@ impl App {
         }
     }
 
-    /// Steps through the questions while one fills the screen. The status
-    /// words distinguish what a checker knows from what the writer marked.
-    fn draw_stepper(&mut self, id: usize, chrome: f32) {
-        let Some(q) = self.focus else { return };
-        let note = &self.notes[id];
-        let Some(question) = note.questions.get(q) else { return };
-        let all: Vec<usize> = note.alive().collect();
-        let Some(k) = all.iter().position(|&o| o == q) else { return };
-        let rows = note.row(q);
-        let check = check_state(note, q, rows.as_deref(), self.reader_seen);
-        let done = note.completed(q);
-        let shown_typeset = note.formatted(q);
-        let real = question.script.is_none();
-        let c = match check {
+    /// The question in front, and where it is among the rest.
+    pub(crate) fn beside(&self) -> Option<Beside> {
+        let (q, n) = (self.focus?, self.note()?);
+        let all: Vec<usize> = n.alive().collect();
+        let k = all.iter().position(|&o| o == q)?;
+        Some(Beside { q, at: k + 1, of: all.len(), prev: k.checked_sub(1).map(|k| all[k]), next: all.get(k + 1).copied() })
+    }
+
+    /// The colour a check is told in.
+    pub(crate) fn check_mark(&self, check: CheckState) -> Rgba {
+        match check {
             CheckState::Proven => self.mark(State::Right),
             CheckState::Wrong => self.mark(State::Wrong),
             CheckState::DomainOnly => self.mark(State::DomainOnly),
-            _ => IDLE,
-        };
-        let width = (if real { 766.0f32 } else { 480.0 }).min(self.w - 24.0);
-        let b = rect((self.w - width) / 2.0, self.floor() - 76.0 * chrome, width, 60.0);
-        self.hit(b, Hit::Chrome);
-        let l = &mut self.scene.ui;
-        l.raised(b, 16.0, CARD);
-        l.round(rect(b.x + 20.0, b.y + 30.0, 11.0, 11.0), 3.0, 0.0, c, c);
-        l.text(&mut self.scene.text, Face::SemiBold, 16.0, b.x + 40.0, b.y + 24.0, TEXT, &format!("Question {} of {}", k + 1, all.len()));
-        l.text(&mut self.scene.text, Face::Regular, 13.5, b.x + 40.0, b.y + 45.0, SOFT, check.words());
-        let step = |d: usize| all.get(k.wrapping_add(d)).copied();
-        let (prev, next) = (step(usize::MAX), step(1));
-        if real {
-            // Wide enough that the label clears the icon.
-            let room = rect(b.right() - 356.0, b.y + 11.0, 98.0, 38.0);
-            l.frame(room, 1.5, LINE, SOFT);
-            icon(l, MOVE, room.x + 16.0, room.y + 19.0, 0.55, SOFT);
-            l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, room.x + 58.0, room.y + 20.0, TEXT, "Add room");
-            let mark = rect(b.right() - 250.0, b.y + 11.0, 96.0, 38.0);
-            l.round(mark, 10.0, 0.0, if done { PICK } else { SOFT }, if done { PICK } else { SOFT });
-            if done {
-                icon(l, CHECK, mark.x + 18.0, mark.y + 19.0, 0.52, CARD);
-            }
-            l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, mark.x + if done { 56.0 } else { 48.0 }, mark.y + 20.0, if done { CARD } else { TEXT }, if done { "Done" } else { "Mark done" });
-            l.fill(rect(b.right() - 144.0, b.y + 16.0, 1.0, 28.0), LINE);
-            // Typeset instead of ink, and a clean copy of this question,
-            // left of the room button. Narrow bars leave them to the menu.
-            let format = (width >= 762.0).then(|| rect(b.right() - 574.0, b.y + 11.0, 88.0, 38.0));
-            let copy = format.filter(|_| self.can.export).map(|_| rect(b.right() - 478.0, b.y + 11.0, 112.0, 38.0));
-            if let Some(format) = format {
-                l.round(format, 10.0, 0.0, if shown_typeset { PICK } else { SOFT }, if shown_typeset { PICK } else { SOFT });
-                l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, format.x + 44.0, format.y + 20.0, if shown_typeset { CARD } else { TEXT }, "Format");
-            }
-            if let Some(copy) = copy {
-                l.round(copy, 10.0, 0.0, SOFT, SOFT);
-                l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, copy.x + 56.0, copy.y + 20.0, TEXT, "Clean copy");
-            }
-            self.hit(room, Hit::QuestionRoom(q));
-            self.hit(mark, Hit::QuestionDone(q));
-            if let Some(format) = format {
-                self.hit(format, Hit::Format(q));
-            }
-            if let Some(copy) = copy {
-                self.hit(copy, Hit::CleanCopy(q));
-            }
-        }
-        for (x, glyph, to) in [(b.right() - 140.0, PREV, prev), (b.right() - 92.0, NEXT, next), (b.right() - 44.0, CLOSE, Some(q))] {
-            let c = rect(x, b.y + 4.0, 44.0, 52.0);
-            icon(&mut self.scene.ui, glyph, c.x + 22.0, c.y + 26.0, 0.85, if to.is_some() { TEXT } else { IDLE });
-            if let Some(to) = to {
-                self.hit(c, Hit::Question(to));
-            }
+            _ => SOFT,
         }
     }
 
@@ -308,6 +247,19 @@ impl App {
             icon(&mut self.scene.ui, glyph, c.x + CELL / 2.0, c.y + CELL / 2.0, 0.9, TEXT);
             self.hit(c, hit);
         }
+        // One loose line at a time can be typed over, so it can be
+        // checked even when nothing was read from it.
+        if self.check_line_target().is_some() {
+            let label = "Check this line";
+            let pw = self.scene.text.width(Face::SemiBold, 17.0, label) + 56.0;
+            let py = if bar.y - 62.0 >= top + 8.0 { bar.y - 62.0 } else { (bar.bottom() + 14.0).min(floor - 58.0).max(top + 8.0) };
+            let pill = rect((b.x + b.w / 2.0 - pw / 2.0).clamp(12.0, (self.w - pw - 12.0).max(12.0)), py, pw, 44.0);
+            let l = &mut self.scene.ui;
+            l.raised(pill, 22.0, CARD);
+            icon(l, crate::icons::PEN, pill.x + 22.0, pill.y + 22.0, 0.8, COBALT);
+            l.text(&mut self.scene.text, Face::SemiBold, 17.0, pill.x + 38.0, pill.y + 29.0, TEXT, label);
+            self.hit(pill, Hit::CheckLine);
+        }
     }
 
     pub(crate) fn draw_dialog(&mut self) {
@@ -317,13 +269,9 @@ impl App {
             Field::FolderName(_) => "Rename folder",
             Field::NewFolder(_) => "New folder",
             Field::Tags(_) => "Tags",
-            Field::ExplainerEndpoint => "Provider address",
-            Field::ExplainerModel => "Model",
-            Field::ExplainerKey => "API key",
-            Field::Search | Field::Words(..) => return,
+            Field::Search | Field::Words(..) | Field::ReadingCorrection => return,
         };
         let text = t.text.clone();
-        let masking = t.field == Field::ExplainerKey;
         self.scene.ui.fill(rect(0.0, 0.0, self.w, self.h), alpha(INK, 0.45));
         self.hit(rect(0.0, 0.0, self.w, self.h), Hit::Dismiss);
         let w = 420f32.min(self.w - 40.0);
@@ -333,14 +281,6 @@ impl App {
         l.text(t, Face::SemiBold, 19.0, b.x + 28.0, b.y + 44.0, TEXT, title);
         let field = rect(b.x + 28.0, b.y + 64.0, b.w - 56.0, 48.0);
         l.fill(rect(field.x, field.bottom() - 2.0, field.w, 2.0), COBALT);
-        // A typed API key is masked as it goes in and never shown again.
-        let masked;
-        let text = if masking {
-            masked = "•".repeat(text.chars().count());
-            &masked
-        } else {
-            &text
-        };
         // The end being typed stays in view.
         let mut shown = text.as_str();
         while t.width(Face::Regular, 19.0, shown) > field.w - 12.0 {
@@ -370,7 +310,7 @@ impl App {
         let t = &mut self.scene.text;
         let w = t.width(Face::Regular, 16.0, s) + 48.0;
         // Above anything else floating down there.
-        let up = if self.focus.is_some() || self.picked.is_some() || self.aid.said() { 72.0 } else { 0.0 };
+        let up = if self.picked.is_some() || self.aid.said() { 72.0 } else { 0.0 };
         let r = rect((self.w - w) / 2.0, (floor - 64.0).min(self.h - 92.0) - up, w, 48.0);
         self.scene.ui.round(r, 14.0, 0.0, TEXT, TEXT);
         self.scene.ui.text_mid(t, Face::Regular, 16.0, self.w / 2.0, r.y + 30.0, CARD, s);

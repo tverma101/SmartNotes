@@ -76,6 +76,8 @@ enum Msg {
     },
     /// The tablet went into dark mode, or out of it.
     Night(bool),
+    /// The bottom strip, in dp, the system takes taps in.
+    Shut(f32),
     /// Back in view.
     Show,
     /// Another app sent a PDF.
@@ -120,6 +122,7 @@ const READER_DOWNLOAD: i64 = 20;
 const READER_CANCEL: i64 = 21;
 const READER_ENABLED: i64 = 22;
 const READER_DELETE: i64 = 23;
+const FULL: i64 = 24;
 
 /// What Java should do next: a number above, and an id in the bits over it.
 static ASKS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
@@ -189,6 +192,7 @@ fn pass_on(asks: Vec<Ask>) {
             Ask::Owner => (OWNER, 0),
             Ask::Awake(on) => (AWAKE, on as u64),
             Ask::Dark(on) => (DARK, on as u64),
+            Ask::Full(on) => (FULL, on as u64),
             Ask::Record(id) => (RECORD, id),
             Ask::StopRecording => (STOP_RECORDING, 0),
             Ask::Play(id) => (PLAY, id),
@@ -399,6 +403,7 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
     let mut out: Option<(Screen, Window)> = None;
     let mut due: Option<f64> = None;
     let mut night = false;
+    let mut shut = 0.0;
     let mut waiting = false;
     #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
     let mut frames_drawn: u64 = 0;
@@ -472,6 +477,7 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                                 key_from_environment: false,
                             });
                             a.set_night(night);
+                            a.set_shut(shut);
                             if std::mem::take(&mut waiting) {
                                 a.worksheet_in();
                             }
@@ -551,6 +557,12 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     night = on;
                     if let Some(a) = &mut app {
                         a.set_night(on);
+                    }
+                }
+                Msg::Shut(strip) => {
+                    shut = strip;
+                    if let Some(a) = &mut app {
+                        a.set_shut(strip);
                     }
                 }
                 Msg::Worksheet => match &mut app {
@@ -812,11 +824,13 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_hover(_: *mut c_void, _
     send(Msg::Hover);
 }
 
+const CANT_READ: &str = "This version can't read handwriting. Typed lines are still checked.";
+
 /// Reports whether a provisioned bundle is present. Paths arrive in the
 /// SMARTNOTES_READER_DIR and SMARTNOTES_READER_LIB environment variables,
 /// set by Java on its provisioning thread. Nothing is opened here: the
 /// reader worker loads the bundle lazily on its first read, so startup
-/// stays fast. The worker replaces this note once loading finishes.
+/// stays fast. The worker says so if loading then fails.
 #[no_mangle]
 pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(
     _: *mut c_void,
@@ -831,19 +845,15 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(
                     .is_file()
             })
             .unwrap_or(false);
-        let note = if found {
-            "v2.1 line reader bundle found; loads on first read".to_string()
-        } else {
-            "Line reader bundle not found; lines stay grey".to_string()
-        };
         send(Msg::ReaderInstalled(found));
-        send(Msg::ReaderNote(note));
+        // Where the reader can be downloaded, the page says so itself.
+        if !found && std::env::var("SMARTNOTES_READER_URL_SET").as_deref() != Ok("1") {
+            send(Msg::ReaderNote(CANT_READ.to_string()));
+        }
     }
     #[cfg(not(all(feature = "onnx-reader", not(feature = "reader-fixture"))))]
     {
-        send(Msg::ReaderNote(
-            "Line reader unavailable in this build".to_string(),
-        ));
+        send(Msg::ReaderNote(CANT_READ.to_string()));
     }
 }
 
@@ -937,6 +947,15 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_night(
     on: u8,
 ) {
     send(Msg::Night(on != 0));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_shut(
+    _: *mut c_void,
+    _: *mut c_void,
+    strip: f32,
+) {
+    send(Msg::Shut(strip));
 }
 
 #[no_mangle]

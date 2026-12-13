@@ -56,6 +56,12 @@ impl ExplainerSettings {
         self.key_saved || self.key_from_environment
     }
 
+    /// Whether a writer can be offered an online explanation at all: a
+    /// usable address, a model and a key are all in place.
+    pub fn ready(&self) -> bool {
+        self.configured() && self.has_key() && self.origin().is_some()
+    }
+
     /// The endpoint origin, when the saved address still validates.
     pub fn origin(&self) -> Option<String> {
         parse_endpoint(&self.base_url).ok().map(|e| e.origin())
@@ -239,21 +245,6 @@ pub fn validate_model(raw: &str) -> Result<String, String> {
     Ok(model.to_string())
 }
 
-/// Validate a freshly typed API key before it goes to the shell's store.
-pub fn validate_key(raw: &str) -> Result<String, String> {
-    let key = raw.trim();
-    if key.is_empty() {
-        return Err("Enter the API key, or leave the field empty to keep the saved one.".into());
-    }
-    if key.chars().count() > MAX_SETTING_CHARS {
-        return Err("That key is too long.".into());
-    }
-    if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("The key has a space in it.".into());
-    }
-    Ok(key.to_string())
-}
-
 /// Which checker lane proved the step wrong, as one short word.
 pub fn lane_of(counterexample: &Counterexample) -> &'static str {
     if counterexample.limit_pair().is_some() {
@@ -275,6 +266,20 @@ pub fn lane_of(counterexample: &Counterexample) -> &'static str {
         "trigonometric"
     } else if counterexample.unit_evidence().is_some() {
         "units"
+    } else if counterexample.precalc_evidence().is_some() {
+        match counterexample.precalc_evidence() {
+            Some(
+                crate::math::PrecalcEvidence::ConicPoint { .. }
+                | crate::math::PrecalcEvidence::ConicValue { .. },
+            ) => "conic",
+            Some(
+                crate::math::PrecalcEvidence::PolarPoint { .. }
+                | crate::math::PrecalcEvidence::PolarValue { .. }
+                | crate::math::PrecalcEvidence::ParametricPoint { .. },
+            ) => "polar",
+            Some(crate::math::PrecalcEvidence::TriangleValue { .. }) => "triangle",
+            _ => "sign chart",
+        }
     } else if counterexample.is_identity() {
         "identity"
     } else {
@@ -474,21 +479,21 @@ impl ExplainerError {
     pub fn message(&self) -> String {
         match self {
             ExplainerError::NotSetUp => {
-                "Set up online explanations in AI settings first.".to_string()
+                "This step can't be explained online.".to_string()
             }
-            ExplainerError::NoKey => "No API key is saved for this provider.".to_string(),
+            ExplainerError::NoKey => "Online explanations are off.".to_string(),
             ExplainerError::Offline => {
-                "Couldn't reach the explainer. Your work is unchanged.".into()
+                "Couldn't get an explanation. Your work is unchanged.".into()
             }
             ExplainerError::Timeout => {
-                "The explainer timed out. Your work is unchanged.".into()
+                "The explanation took too long. Your work is unchanged.".into()
             }
-            ExplainerError::Unauthorized => "The explainer refused the API key.".into(),
-            ExplainerError::RateLimited => "The explainer is rate limiting. Try again later.".into(),
-            ExplainerError::Server => "The explainer failed. Try again later.".into(),
-            ExplainerError::Http(status) => format!("The explainer returned HTTP {status}."),
-            ExplainerError::Malformed => "The explainer sent a reply that could not be read.".into(),
-            ExplainerError::Oversize => "The explainer reply was too large to show.".into(),
+            ExplainerError::Unauthorized => "The saved key was refused.".into(),
+            ExplainerError::RateLimited => "Too many questions just now. Try again later.".into(),
+            ExplainerError::Server => "Couldn't get an explanation. Try again later.".into(),
+            ExplainerError::Http(status) => format!("Couldn't get an explanation (error {status})."),
+            ExplainerError::Malformed => "The explanation could not be read.".into(),
+            ExplainerError::Oversize => "The explanation was too long to show.".into(),
         }
     }
 }

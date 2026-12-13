@@ -81,11 +81,25 @@ pub struct Prefs {
     pub sums: bool,
     /// A new worksheet gets its questions boxed.
     pub find: bool,
+    /// Keep a private history of checked lines, on this tablet only.
+    /// On unless turned off; an old shelf without the field means on.
+    #[serde(default = "progress_default")]
+    pub progress: bool,
     /// Each boxed question gets working room under its print.
     pub room: bool,
+    /// Loose handwriting is grouped and checked without a box.
+    pub auto_check: bool,
+    /// A handwritten sum ending in a bare '=' shows its answer.
+    pub live_sums: bool,
     pub pens: Vec<Saved>,
     /// Colours mixed lately.
     pub inks: Vec<Rgba>,
+    /// A finished handwritten line straightens itself.
+    pub tidy_lines: bool,
+}
+
+fn progress_default() -> bool {
+    true
 }
 
 impl Default for Prefs {
@@ -113,9 +127,13 @@ impl Default for Prefs {
             party: true,
             sums: true,
             find: true,
+            progress: true,
             room: true,
+            auto_check: true,
+            live_sums: false,
             pens: Vec::new(),
             inks: Vec::new(),
+            tidy_lines: false,
         }
     }
 }
@@ -129,6 +147,7 @@ pub enum Set {
     Dated(bool),
     Button(Button),
     Tidy,
+    TidyLines,
     Graphs,
     Hide,
     Steady(u8),
@@ -142,11 +161,14 @@ pub enum Set {
     Safe,
     Party,
     Sums,
+    LiveSums,
     Find,
     Room,
+    AutoCheck,
     Finger,
     /// Sort the other way round.
     Flipped,
+    Progress,
     Sort(store::Sort),
 }
 
@@ -183,7 +205,6 @@ pub(crate) enum End {
     Pick(Vec<(&'static str, Hit, bool)>),
     Go(Hit),
     Word(String),
-    Soon,
 }
 
 pub(crate) struct Line {
@@ -224,6 +245,7 @@ impl App {
         let p = &self.shelf.prefs;
         match s {
             Set::Tidy => p.tidy,
+            Set::TidyLines => p.tidy_lines,
             Set::Graphs => p.graphs,
             Set::Hide => p.hide,
             Set::Still => p.still,
@@ -232,8 +254,11 @@ impl App {
             Set::Safe => p.safe,
             Set::Party => p.party,
             Set::Sums => p.sums,
+            Set::LiveSums => p.live_sums,
             Set::Find => p.find,
             Set::Room => p.room,
+            Set::AutoCheck => p.auto_check,
+            Set::Progress => p.progress,
             Set::Finger => self.shelf.kit.finger,
             Set::Flipped => self.shelf.flipped,
             _ => false,
@@ -255,6 +280,7 @@ impl App {
             Set::Answers(a) => p.answers = a,
             Set::Bar(k) => p.bar = k,
             Set::Tidy => p.tidy ^= true,
+            Set::TidyLines => p.tidy_lines ^= true,
             Set::Graphs => p.graphs ^= true,
             Set::Hide => p.hide ^= true,
             Set::Still => p.still ^= true,
@@ -263,8 +289,11 @@ impl App {
             Set::Safe => p.safe ^= true,
             Set::Party => p.party ^= true,
             Set::Sums => p.sums ^= true,
+            Set::LiveSums => p.live_sums ^= true,
             Set::Find => p.find ^= true,
             Set::Room => p.room ^= true,
+            Set::AutoCheck => p.auto_check ^= true,
+            Set::Progress => p.progress ^= true,
             Set::Finger => self.shelf.kit.finger ^= true,
             Set::Flipped => self.shelf.flipped ^= true,
             Set::Sort(s) => self.shelf.sort = s,
@@ -273,6 +302,11 @@ impl App {
             let mut e = Ease::at(was as u8 as f32);
             e.go(!was as u8 as f32, self.now, 0.16);
             self.flip = Some((s, e));
+        }
+        if matches!(s, Set::AutoCheck) {
+            // The loose groups are derived afresh under the new setting.
+            self.auto_now = None;
+            self.dirty = true;
         }
         self.shelf_changed();
     }
@@ -295,28 +329,6 @@ impl App {
                 self.shelf_changed();
                 self.say("Settings reset");
             }
-            Hit::ExplainerEndpoint => {
-                let current = self
-                    .explain_endpoint
-                    .clone()
-                    .unwrap_or_else(|| self.explainer.base_url.clone());
-                self.explainer_error.clear();
-                self.type_into(Field::ExplainerEndpoint, current);
-            }
-            Hit::ExplainerModel => {
-                let current = self
-                    .explain_model
-                    .clone()
-                    .unwrap_or_else(|| self.explainer.model.clone());
-                self.explainer_error.clear();
-                self.type_into(Field::ExplainerModel, current);
-            }
-            Hit::ExplainerKey => {
-                // A saved key is never shown again, so this starts empty.
-                self.explainer_error.clear();
-                self.type_into(Field::ExplainerKey, String::new());
-            }
-            Hit::ExplainerSaveSettings => self.save_explainer_settings(),
             Hit::ExplainerRemoveKey => self.remove_explainer_key(),
             Hit::ReaderDownload => self.start_reader_download(),
             Hit::ReaderDownloadCancel => self.cancel_reader_download(),
@@ -421,7 +433,6 @@ impl App {
                     End::Pick(v) => v.iter().map(|p| t.width(Face::SemiBold, 15.0, p.0) + 28.0).fold(64.0, f32::max) * v.len() as f32,
                     End::Go(_) => 16.0,
                     End::Word(s) => t.width(Face::Regular, 16.0, s),
-                    End::Soon => t.width(Face::Regular, 14.0, "Not ready yet") + 24.0,
                 };
                 // Choices that would squeeze the words go underneath.
                 let under = matches!(l.end, End::Pick(_)) && end > c.w * 0.52;
@@ -450,10 +461,9 @@ impl App {
                 l.round(rect(x, mid - 7.0, 14.0, 14.0), 4.0, 0.0, dot, dot);
                 x += 28.0;
             }
-            let soft = matches!(line.end, End::Soon);
             let first = mid - words / 2.0 + 17.0;
             let name = t.fit(Face::SemiBold, 17.0, &line.name, r.right() - PAD - x - if under { 0.0 } else { end + 12.0 });
-            l.text(t, Face::SemiBold, 17.0, x, first, if soft { SOFT } else { TEXT }, &name);
+            l.text(t, Face::SemiBold, 17.0, x, first, TEXT, &name);
             for (k, s) in sub.iter().enumerate() {
                 l.text(t, Face::Regular, 15.0, x, first + 22.0 + k as f32 * 21.0, SOFT, s.trim_end());
             }
@@ -482,12 +492,6 @@ impl App {
                 }
                 End::Word(s) => {
                     self.scene.ui.text(&mut self.scene.text, Face::Regular, 16.0, right - end, mid + 6.0, SOFT, &s);
-                }
-                End::Soon => {
-                    let b = rect(right - end, mid - 14.0, end, 28.0);
-                    let l = &mut self.scene.ui;
-                    l.round(b, 14.0, 1.0, CARD, IDLE);
-                    l.text_mid(&mut self.scene.text, Face::Regular, 14.0, b.x + end / 2.0, mid + 5.0, SOFT, "Not ready yet");
                 }
             }
             y += h;
@@ -562,6 +566,7 @@ impl App {
                 line("Pen button", "While you hold it down", End::Pick(vec![b(Button::Erase, "Erase"), b(Button::Select, "Select"), b(Button::Highlight, "Highlight"), b(Button::Nothing, "Nothing")])),
                 line("Steady my lines", "Smooths out a shaky hand", End::Pick(vec![s(0, "Off"), s(1, "Some"), s(2, "A lot")])),
                 line("Tidy shapes", "Hold the pen still at the end of a line or shape", End::Switch(Set::Tidy)),
+                line("Tidy lines as I write", "A checked line in a question straightens itself", End::Switch(Set::TidyLines)),
                 line("Tidy graphs", "Rough axes and curves straighten themselves out", End::Switch(Set::Graphs)),
                 line("Draw with a finger", "Two fingers still scroll", End::Switch(Set::Finger)),
             ],
@@ -674,6 +679,8 @@ impl App {
                 tip("Undo", "Tap with two fingers"),
                 tip("Redo", "Tap with three fingers"),
                 tip("Zoom", "Pinch"),
+                tip("See the steps", "Spread two fingers on a line"),
+                tip("See the answer", "Tap a line, then drag it down"),
                 tip("Straight line", "Hold the pen still at the end"),
                 tip("Check a graph", "Hold and drag an equation"),
                 tip("A note's menu", "Hold the note"),
