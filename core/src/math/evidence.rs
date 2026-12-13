@@ -1567,6 +1567,9 @@ pub enum StepError {
     /// A claim about a function is true as far as it goes, but the same is
     /// true at `at`, which it leaves out. Grey: nothing written is false.
     LeavesOut { at: Rational },
+    /// The exact value rounded to the places written, joined by `=`. It is
+    /// not equal, so never green, but it is no mistake either.
+    Rounded,
     /// An equation and an inequality cannot be compared as one step.
     MixedRelations,
     /// A polynomial interval boundary is not rational, so no exact span exists.

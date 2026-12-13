@@ -503,7 +503,7 @@ impl Expr {
     }
 
     /// Whether the expression names the variable `x` at all.
-    pub(super) fn names_x(&self) -> bool {
+    pub(crate) fn names_x(&self) -> bool {
         match self {
             Expr::X => true,
             Expr::Number(_) | Expr::Pi | Expr::E => false,

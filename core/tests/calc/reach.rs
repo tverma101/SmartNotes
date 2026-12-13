@@ -6,6 +6,7 @@
 //! hypothesis, never from a sampled value.
 
 use smartnotes::check::{check, LineState};
+use smartnotes::math::StepError;
 
 fn state(line: &str) -> Option<LineState> {
     check(&[line]).lines.into_iter().next()
@@ -818,4 +819,41 @@ fn a_true_derivative_with_an_extra_hole_is_yellow() {
     ] {
         assert!(matches!(states(page).last(), Some(LineState::Wrong { .. })), "{page:?}: {:?}", states(page));
     }
+}
+
+#[test]
+fn a_rounded_value_is_proven_after_approx_and_never_red_after_equals() {
+    let last = |page: &[&str]| states(page).pop();
+    let newton = ["f(x) = x^2-2", "x_0 = 1", "x_1 = 1.5"];
+    let with = |more: &[&'static str]| [&newton[..], more].concat();
+    for page in [
+        &["ln(2) ≈ 0.693"][..],
+        &["sqrt(2) ≈ 1.414"],
+        &["int_1^2 1/x dx ≈ 0.693"],
+        &["int_1^2 1/x dx = ln(2) ≈ 0.693"],
+        &["lim_{x->0} (2^x-1)/x ≈ 0.693"],
+        &with(&["x_2 ≈ 1.4167", "x_3 ≈ 1.4142"]),
+        &["f(x) = cos(x)-x", "x_0 = 1", "x_1 ≈ 0.7504", "x_2 ≈ 0.7391"],
+    ] {
+        assert!(
+            matches!(last(page), Some(LineState::Proven | LineState::Definite)),
+            "{page:?}: {:?}",
+            states(page)
+        );
+    }
+    // Joined by `=` it is not equal, but no mistake either. The next iterate
+    // may start from the rounded one.
+    for page in [
+        &["int_1^2 1/x dx = 0.693"][..],
+        &["lim_{x->0} (2^x-1)/x = 0.693"],
+        &with(&["x_2 = 1.4167"]),
+        &with(&["x_2 = 1.4", "x_3 = 1.4143"]),
+    ] {
+        assert_eq!(last(page), Some(LineState::Unsupported(StepError::Rounded)), "{page:?}");
+    }
+    for page in [&["ln(2) ≈ 0.6"][..], &["int_1^2 1/x dx ≈ 0.694"], &with(&["x_2 ≈ 1.4145"])] {
+        assert!(matches!(last(page), Some(LineState::Wrong { .. })), "{page:?}: {:?}", states(page));
+    }
+    // An unknown may round to its solution, which is not judged here.
+    assert!(matches!(last(&["x^2 = 2", "x ≈ 1.414"]), Some(LineState::Unsupported(_))));
 }

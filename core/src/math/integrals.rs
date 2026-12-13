@@ -2476,11 +2476,11 @@ pub fn integral_claim(input: &str) -> Result<IntegralCheck, StepError> {
             Ok(IntegralCheck::Wrong {
                 evidence:
                     IntegralEvidence::ValueConst { ref actual, .. },
-            }) if super::definite::rounds_to(actual, right) => Err(StepError::UnsupportedIntegral),
+            }) if super::definite::rounds_to(actual, right) => Err(StepError::Rounded),
             Ok(IntegralCheck::Wrong { evidence: IntegralEvidence::Value { actual, .. } })
                 if super::definite::rounds_to(&format!("{}/{}", actual.numer(), actual.denom()), right) =>
             {
-                Err(StepError::UnsupportedIntegral)
+                Err(StepError::Rounded)
             }
             judged => judged,
         };

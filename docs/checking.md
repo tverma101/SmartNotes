@@ -208,6 +208,12 @@ exact base units (`m`, `kg`, `s`) with a rational coefficient; no unit value is
 a float. `100 cm = 1 m`, `1 m^2 = 10000 cm^2`, `1 L = 1000 cm^3`,
 `36 km/h = 10 m/s`, `2 m * 3 m = 6 m^2` and `10 m / 2 s = 5 m/s` are green.
 Exact decimals are rationals (`3.6 = 18/5`), never rounded measurements.
+`≈` joins a value and its rounding: `ln(2) ≈ 0.693`, `sqrt(2) ≈ 1.414`, a
+limit, a definite integral, `… = ln(2) ≈ 0.693` and a Newton iterate
+(`x_2 ≈ 1.4167`) are green when the decimal is right to the places written and
+red when it is not. Joined by `=`, a correctly rounded limit, integral or
+iterate is grey with a tip to write `≈`; the next iterate may start from the
+rounded one. `x ≈ 1.414` for an unknown stays grey.
 
 Addition and subtraction require equal dimensions. A mismatch between
 understood quantities is red with both exact sides, as in `1 m = 1 s` or

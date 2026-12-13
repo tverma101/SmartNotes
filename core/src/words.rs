@@ -352,6 +352,19 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
 }
 
 fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
+    if !text.contains('≈') {
+        return checks_exact(text);
+    }
+    let rounded: Vec<Option<String>> = text.split('\n').map(crate::check::rounded_value).collect();
+    let written: Vec<&str> = text.split('\n').zip(&rounded).map(|(line, r)| r.as_deref().unwrap_or(line)).collect();
+    let mut out = checks_exact(&written.join("\n"));
+    for (state, _) in out.iter_mut().zip(&rounded).filter(|(_, r)| r.is_some()) {
+        state.iter_mut().for_each(crate::check::settle_rounded);
+    }
+    out
+}
+
+fn checks_exact(text: &str) -> Vec<Option<LineState>> {
     let paras: Vec<&str> = text.split('\n').collect();
     let givens = GivenScope::new(&paras);
     let discrete = DiscreteScope::new(&paras);
@@ -1106,6 +1119,7 @@ mod tests {
 
     #[test]
     fn rounded_numeric_work_does_not_supply_exact_context() {
+        assert_eq!(checks("ln(2) ≈ 0.693"), [Some(LineState::Proven)]);
         let states = checks("1/3 ≈ 0.333\n333/1000 = 0.333");
         assert_eq!(states[0], Some(LineState::Premise));
         assert_eq!(states[1], Some(LineState::Unsupported(crate::math::StepError::ApproximateContext)));

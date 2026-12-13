@@ -1210,7 +1210,7 @@ fn never_below(f: &Expr, lo: &Expr, hi: &Expr) -> bool {
 
 /// Whether a claim is the true value rounded to the places written, such as
 /// `0.693` for `ln 2`. That is not equal, but it is no mistake either.
-pub(super) fn rounds_to(actual: &str, claimed: &str) -> bool {
+pub(crate) fn rounds_to(actual: &str, claimed: &str) -> bool {
     let claimed = claimed.trim();
     let Some((_, places)) = claimed.split_once('.') else {
         return false;
@@ -1218,12 +1218,20 @@ pub(super) fn rounds_to(actual: &str, claimed: &str) -> bool {
     if !places.bytes().all(|b| b.is_ascii_digit()) || places.is_empty() || places.len() > 12 {
         return false;
     }
-    let nowhere = Span::at(0.0);
-    let read = |text: &str| span(&parse(&plain_roots(text)).ok()?, nowhere).map(Span::middle);
-    let (Some(actual), Some(claimed)) = (read(actual), read(claimed)) else {
+    let (Some(actual), Ok(claimed)) = (decimal(actual), claimed.parse::<f64>()) else {
         return false;
     };
     (actual - claimed).abs() <= 0.5 * 10f64.powi(-(places.len() as i32)) * (1.0 + 1e-6)
+}
+
+/// A closed value as a decimal.
+fn decimal(text: &str) -> Option<f64> {
+    span(&parse(&plain_roots(text)).ok()?, Span::at(0.0)).map(Span::middle)
+}
+
+/// [`rounds_to`] for a value with no text of its own.
+pub(super) fn expr_rounds_to(actual: &Expr, claimed: &str) -> bool {
+    !actual.names_x() && span(actual, Span::at(0.0)).is_some_and(|v| rounds_to(&format!("{:.14}", v.middle()), claimed))
 }
 
 /// `3√2/2` as the parser reads it, `3sqrt(2)/2`.

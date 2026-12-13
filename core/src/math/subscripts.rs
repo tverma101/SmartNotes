@@ -9,6 +9,8 @@ pub enum SubscriptVerdict {
     Right {
         used: Vec<usize>,
     },
+    /// The next iterate, rounded to the places written.
+    Rounded,
     Wrong {
         counterexample: Counterexample,
         used: Vec<usize>,
@@ -62,6 +64,10 @@ fn plain_name(base: char, index: &str) -> String {
 
 fn braced_name(base: char, index: &str) -> String {
     format!("{base}_{{{index}}}")
+}
+
+pub(crate) fn is_subscript_name(text: &str) -> bool {
+    parse_subscript_name(text).is_some()
 }
 
 /// A name like `x_1`, `L_4` or `x_{10}`: one letter, an underscore, and a
@@ -162,6 +168,8 @@ struct Builder {
     conflicted: Vec<char>,
     assigns: HashMap<SubName, usize>,
     values: HashMap<SubName, ExactConst>,
+    /// Iterates as rounded on the page, which the next one may start from.
+    rounded: HashMap<SubName, ExactConst>,
     verdicts: HashMap<usize, SubscriptVerdict>,
     /// Bases that already have a recurrence written with subscripts or
     /// function calls on the page.
@@ -303,6 +311,23 @@ impl Builder {
             return None;
         }
         from.sub(&value.div(&deriv)?)
+    }
+
+    /// Whether `claimed` is one Newton step on from the iterate `prev`, or
+    /// from that iterate as the page rounded it, to the places written.
+    fn newton_rounds(&self, func: &Func, prev: &SubName, claimed: &str) -> bool {
+        let Some(slope) = diff_expr(&func.expr) else {
+            return false;
+        };
+        let starts = [self.values.get(prev), self.rounded.get(prev)];
+        starts.into_iter().flatten().filter_map(ExactConst::as_rational).any(|from| {
+            let from = Expr::Number(from);
+            let next = Expr::Sub(
+                Box::new(from.clone()),
+                Box::new(Expr::Div(Box::new(subst_x(&func.expr, &from)), Box::new(subst_x(&slope, &from)))),
+            );
+            super::definite::expr_rounds_to(&next, claimed)
+        })
     }
 
     /// The Newton pattern for this line, if it is written: the proved
@@ -610,10 +635,15 @@ impl Builder {
                 let prev_name = (base, (step - 1).to_string());
                 if let Some(prev_value) = self.values.get(&prev_name).cloned() {
                     if let Some(func) = self.single_func() {
-                        if let Some(expected) = self.newton_step(func, &prev_value) {
+                        let expected = self.newton_step(func, &prev_value);
+                        let rounds = expected.as_ref() != Some(&claimed) && self.newton_rounds(func, &prev_name, rhs);
+                        if let Some(expected) = expected {
                             let used = vec![func.at];
                             if expected == claimed {
                                 self.verdicts.insert(at, SubscriptVerdict::Right { used });
+                            } else if rounds {
+                                self.rounded.insert(name.clone(), claimed);
+                                self.verdicts.insert(at, SubscriptVerdict::Rounded);
                             } else if let Some(counterexample) =
                                 numbers_counterexample(&expected, &claimed)
                             {
@@ -626,6 +656,11 @@ impl Builder {
                                 );
                             }
                             self.values.insert(name, expected);
+                            return;
+                        }
+                        if rounds {
+                            self.values.insert(name, claimed);
+                            self.verdicts.insert(at, SubscriptVerdict::Rounded);
                             return;
                         }
                     }
@@ -678,6 +713,7 @@ impl SubscriptScope {
             conflicted: Vec::new(),
             assigns: HashMap::new(),
             values: HashMap::new(),
+            rounded: HashMap::new(),
             verdicts: HashMap::new(),
             recurred: Vec::new(),
         };

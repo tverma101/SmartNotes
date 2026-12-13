@@ -61,7 +61,7 @@ pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
             if split_exact_equality(input)
                 .is_some_and(|(_, written)| super::definite::rounds_to(&actual.text(), written)) =>
         {
-            Err(StepError::UnsupportedLimit)
+            Err(StepError::Rounded)
         }
         _ => Ok(claim),
     }

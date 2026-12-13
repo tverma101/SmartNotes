@@ -254,7 +254,57 @@ pub fn check_with_cache_and_deps(
     check_inner_with_deps(lines, Some(cache))
 }
 
+/// A value a page may round: `ln(2) ≈ 0.693`, or a limit, an integral or a
+/// Newton iterate. Plain arithmetic has its own rounding rule. The line comes
+/// back joined by `=`, or by its own exact side where that settles it.
+pub(crate) fn rounded_value(line: &str) -> Option<String> {
+    let (left, right) = line.split_once('≈')?;
+    let (left, right) = (left.trim(), right.trim());
+    if left.is_empty() || right.parse::<f64>().is_err() || line.matches('≈').count() > 1 || crate::numeric::is_relation(line) {
+        return None;
+    }
+    // `… = ln(2) ≈ 0.693`: the exact part is judged, where the last of it
+    // does round that way.
+    if let Some((_, last)) = left.rsplit_once('=').filter(|(_, last)| !last.contains('{')) {
+        let closed = crate::math::parse(last).is_ok_and(|e| !e.names_x());
+        return (closed && crate::math::rounds_to(last, right)).then(|| left.to_string());
+    }
+    let equal = format!("{left} = {right}");
+    if is_limit(left) || is_limit(&equal) || is_integral_claim(&equal) || crate::math::is_subscript_name(left) {
+        return Some(equal);
+    }
+    // A closed value only: an unknown may round to its solution.
+    let closed = crate::math::parse(left).is_ok_and(|e| !e.names_x());
+    closed.then(|| if crate::math::rounds_to(left, right) { format!("{left} = {left}") } else { equal })
+}
+
+/// The verdict on a `≈` line, from the one on its [`rounded_value`].
+pub(crate) fn settle_rounded(state: &mut LineState) {
+    match state {
+        LineState::Unsupported(StepError::Rounded) => *state = LineState::Proven,
+        // Read as a premise, so nothing was judged.
+        LineState::Premise => *state = LineState::Unsupported(StepError::NoEquals),
+        _ => {}
+    }
+}
+
 fn check_inner_with_deps(
+    lines: &[&str],
+    cache: Option<&mut CheckCache>,
+) -> (Derivation, Vec<Option<Vec<usize>>>) {
+    let rounded: Vec<Option<String>> = lines.iter().map(|line| rounded_value(line)).collect();
+    if rounded.iter().all(Option::is_none) {
+        return check_exact_with_deps(lines, cache);
+    }
+    let written: Vec<&str> = lines.iter().zip(&rounded).map(|(line, r)| r.as_deref().unwrap_or(line)).collect();
+    let (mut found, deps) = check_exact_with_deps(&written, cache);
+    for (state, _) in found.lines.iter_mut().zip(&rounded).filter(|(_, r)| r.is_some()) {
+        settle_rounded(state);
+    }
+    (found, deps)
+}
+
+fn check_exact_with_deps(
     lines: &[&str],
     mut cache: Option<&mut CheckCache>,
 ) -> (Derivation, Vec<Option<Vec<usize>>>) {
@@ -413,6 +463,9 @@ fn check_inner_with_deps(
                     } else {
                         LineState::Proven
                     });
+                }
+                Ok(crate::math::SubscriptVerdict::Rounded) => {
+                    states.push(LineState::Unsupported(StepError::Rounded));
                 }
                 Ok(crate::math::SubscriptVerdict::Wrong {
                     counterexample, ..
