@@ -11,7 +11,7 @@ A fast handwritten notes app for Android tablets.
 | Worksheets | Open a PDF, share one from another app, or photograph a page. Box the questions and add working room where the page has a safe blank cut. The library shows how many you've marked done |
 | Check handwritten math | Enable an experimental offline reader to check supported work in a question box, or loose on a plain page with no box drawn. Uncertain lines stay grey |
 | Answer sums as you write | With “Answer sums as I write” on, a confident handwritten sum ending in “=” shows its answer in grey beside the ink |
-| Hints on a step | Spread across a wrong step to see where to look, then the exact evidence. Nothing is sent anywhere unless you tap Send on the consent card |
+| Steps and answers on the page | Spread two fingers on a line and the next steps unfold under it, one at a time, each with its reason. Tap a line and drag it down to see the right answer and what to do. Both work offline, and only steps the checker proved are shown |
 | Format checked work | Show recognized math in typeset form and export a clean copy of a question |
 | Write | Ball pen, fountain pen, brush and pencil, in five widths and 18 colours. A checked line can level itself as you write (Settings → Writing) |
 | Highlight | Freehand or ruler-straight |
@@ -66,7 +66,9 @@ it reliably; where it cannot be, the line stays grey.
 |---|---|
 | Move around | One finger to scroll, two to zoom |
 | Add worksheet room | On the page view, put one finger above a question's bottom edge and one below it. Spread vertically and release |
-| Open checked-step feedback | In the page view, spread vertically across a checked step, handwritten or typed, or tap it. On a wrong step the spreads open one level at a time: where to look, then the checker's exact evidence, then online explanation consent if a provider is set. Spread between two right lines to see the steps between them in soft ink. Pinch inward to fold back one level |
+| See the steps | Spread two fingers on a line, handwritten or typed. A little shows the next step, all the way shows every step to the answer. Between two right lines it shows the work you skipped. Pinch to fold them away |
+| See the answer | Tap a line, then drag it down. A wrong line shows how it should read, a right one shows what you did and where it ends up. Let go early to put it back |
+| Check a line | Tap it to see why it is right, wrong or unsure |
 | Undo, redo | Two-finger tap, three-finger tap |
 | Erase quickly | Hold the pen's button (or choose what it does in Settings) |
 | Straighten a line | Hold the pen still at the end of it |

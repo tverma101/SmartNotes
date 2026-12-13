@@ -5071,88 +5071,330 @@ fn pinch_on_step(d: &mut Desk, l: usize) {
     pinch(d, [c[0], c[1] - 35.0], [c[0], c[1] - 8.0], [c[0], c[1] + 35.0], [c[0], c[1] + 8.0], 6, 0.0);
 }
 
+/// A finger taps `at` and then drags from there, `by` dp down the page.
+fn tap_and_drag(d: &mut Desk, at: [f32; 2], by: f32) {
+    d.wait(1.0);
+    d.send(3, Kind::Finger, Phase::Down, at[0], at[1]);
+    d.send(3, Kind::Finger, Phase::Up, at[0], at[1]);
+    d.wait(0.1);
+    drag_slowly(d, at, by);
+    d.wait(0.6);
+}
+
+/// A finger drags `by` dp down from `at`, stopping before it lifts.
+fn drag_slowly(d: &mut Desk, [x, y]: [f32; 2], by: f32) {
+    d.send(3, Kind::Finger, Phase::Down, x, y);
+    for k in 1..=20 {
+        d.send(3, Kind::Finger, Phase::Move, x, y + by * k as f32 / 20.0);
+        d.wait(0.01);
+    }
+    d.wait(0.2);
+    d.send(3, Kind::Finger, Phase::Up, x, y + by);
+    d.app.frame(d.t);
+}
+
+/// The middle of a live line on screen.
+fn step_middle(d: &Desk, l: usize) -> [f32; 2] {
+    let line = d.app.note().unwrap().lines(0)[l];
+    screen(d, (line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0)
+}
+
+/// Brings the answer out from under a live line.
+fn pull_step(d: &mut Desk, l: usize) {
+    let at = step_middle(d, l);
+    tap_and_drag(d, at, 120.0);
+}
+
 #[test]
-fn spreading_on_a_wrong_step_opens_its_tip_and_sends_nothing() {
+fn spreading_on_a_wrong_step_shows_how_it_should_go_and_sends_nothing() {
     let mut d = wrong_step_desk();
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
-    assert!(d.app.place(Hit::LiveStep(0, 2)).is_some(), "the step is tappable");
     let (cam, ink) = (d.app.scene.camera, d.ink());
+    let c = step_screen(&d, 2);
+    // A small spread says where to look and gives nothing away.
+    pinch(&mut d, [c[0], c[1] - 35.0], [c[0], c[1] - 50.0], [c[0], c[1] + 35.0], [c[0], c[1] + 50.0], 6, 0.0);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_steps(), Some(vec!["Check the arithmetic on the right side."]), "first where it slipped");
+    // Spreading on shows the line it should have been.
     spread_on_step(&mut d, 2);
-    assert_eq!(d.app.shown_live_tip(), Some("Check the arithmetic on the right side."), "the first spread locates the slip, without the correction");
-    assert_eq!(d.app.live_tip_level(), Some(1));
+    d.wait(0.6);
+    assert_eq!(d.app.shown_steps(), Some(vec!["Check the arithmetic on the right side.", "x=4"]), "then every step");
     assert_eq!(d.app.scene.camera.zoom, cam.zoom, "a claimed spread does not zoom");
     assert_eq!((d.app.scene.camera.x, d.app.scene.camera.y), (cam.x, cam.y), "and does not pan");
     assert_eq!(d.ink(), ink, "and writes no ink");
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong), "proof is untouched");
     assert!(!d.app.note().unwrap().solved(0));
-    assert!(d.app.explain_consent().is_none(), "the tip alone is shown");
+    assert!(d.app.explain_consent().is_none() && d.app.shown_live_tip().is_none(), "the steps alone are shown");
     no_request(&mut d, &sink);
     d.wait(1.0);
     assert_eq!(d.app.wake(), None, "settled idle after opening");
 }
 
+#[test]
+fn steps_unfold_with_the_fingers_and_fold_back_with_them() {
+    let mut d = checked_step_desk(vec![strong_read("2(x-3)+4=10")]);
+    let c = step_screen(&d, 0);
+    let count = |d: &Desk| d.app.shown_steps().map_or(0, |s| s.len());
+    let (zoom, start) = (d.app.scene.camera.zoom, 35.0);
+    d.send(1, Kind::Finger, Phase::Down, c[0], c[1] - start);
+    d.send(2, Kind::Finger, Phase::Down, c[0], c[1] + start);
+    let go = |d: &mut Desk, from: f32, to: f32| {
+        for k in 1..=10 {
+            let span = from + (to - from) * k as f32 / 10.0;
+            d.send(1, Kind::Finger, Phase::Move, c[0], c[1] - span);
+            d.send(2, Kind::Finger, Phase::Move, c[0], c[1] + span);
+            d.wait(0.01);
+        }
+    };
+    let mut seen = vec![count(&d)];
+    for (from, to) in [(35.0, 55.0), (55.0, 75.0), (75.0, 95.0), (95.0, 135.0)] {
+        go(&mut d, from, to);
+        seen.push(count(&d));
+    }
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "spreading only ever shows more: {seen:?}");
+    let all = *seen.last().unwrap();
+    assert!(all >= 3, "fingers wide apart show every step: {seen:?}");
+    assert!(seen.iter().any(|&n| n > 0 && n < all), "and some on the way: {seen:?}");
+    assert_eq!(d.app.shown_steps().unwrap().last(), Some(&"x = 6"), "down to the answer");
+    // The same fingers, closing, put them away again.
+    go(&mut d, 135.0, 36.0);
+    assert!(count(&d) < all, "closing takes steps back");
+    d.send(1, Kind::Finger, Phase::Up, c[0], c[1] - 36.0);
+    d.send(2, Kind::Finger, Phase::Up, c[0], c[1] + 36.0);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_steps(), None, "let go where it began, nothing stays open");
+    assert_eq!(d.app.scene.camera.zoom, zoom);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn steps_unfold_on_a_phone_where_fingers_reach_past_the_next_line() {
+    let mut d = wrong_step_desk();
+    d.app.resize(400.0, 800.0, 2.0);
+    d.wait(0.6);
+    let zoom = d.app.scene.camera.zoom;
+    assert!(zoom < 0.7, "the page is small: {zoom}");
+    let c = step_screen(&d, 2);
+    assert!(c[1] - 35.0 < step_screen(&d, 1)[1], "the upper finger rests on a line above the one it is about");
+    spread_on_step(&mut d, 2);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_steps().and_then(|s| s.last().copied()), Some("x=4"));
+    assert_eq!(d.app.scene.camera.zoom, zoom, "the page did not zoom");
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_third_finger_puts_unfolding_steps_back() {
+    let mut d = checked_step_desk(vec![strong_read("2(x-3)+4=10")]);
+    let c = step_screen(&d, 0);
+    d.send(1, Kind::Finger, Phase::Down, c[0], c[1] - 35.0);
+    d.send(2, Kind::Finger, Phase::Down, c[0], c[1] + 35.0);
+    for k in 1..=10 {
+        d.send(1, Kind::Finger, Phase::Move, c[0], c[1] - 35.0 - 6.0 * k as f32);
+        d.send(2, Kind::Finger, Phase::Move, c[0], c[1] + 35.0 + 6.0 * k as f32);
+    }
+    assert!(d.app.shown_steps().is_some());
+    d.send(3, Kind::Finger, Phase::Down, c[0] + 80.0, c[1]);
+    for id in 1..=3 {
+        d.send(id, Kind::Finger, Phase::Up, c[0], c[1]);
+    }
+    d.wait(0.6);
+    assert_eq!(d.app.shown_steps(), None);
+    assert_eq!(d.app.wake(), None);
+}
+
+// ---- tap a line and drag it ----
+
+#[test]
+fn tapping_and_dragging_a_wrong_step_brings_out_the_correct_one() {
+    let mut d = wrong_step_desk();
+    let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    let (cam, ink) = (d.app.scene.camera, d.ink());
+    pull_step(&mut d, 2);
+    assert_eq!(d.app.live_tip_level(), Some(2), "straight to the answer");
+    assert_eq!(d.app.shown_answer(), Some("x=4"));
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "with what went wrong");
+    assert_eq!((d.app.scene.camera.x, d.app.scene.camera.y, d.app.scene.camera.zoom), (cam.x, cam.y, cam.zoom), "the page stays put");
+    assert_eq!(d.ink(), ink, "and nothing is written");
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong), "nor is the verdict changed");
+    no_request(&mut d, &sink);
+    assert_eq!(d.app.wake(), None, "settled idle");
+}
+
+#[test]
+fn tapping_and_dragging_a_right_step_says_what_was_done_and_where_it_leads() {
+    let mut d = checked_step_desk(vec![strong_read("2x+6=14"), strong_read("2x=8")]);
+    tap_live_line(&mut d, 0, 1);
+    assert_eq!(d.app.shown_answer(), None, "a tap alone gives no answer away");
+    pull_step(&mut d, 1);
+    assert_eq!(d.app.shown_answer(), Some("x = 4"));
+    assert_eq!(d.app.shown_live_tip(), Some("This step: Subtract 6 from both sides."));
+    // The equation itself.
+    pull_step(&mut d, 0);
+    assert_eq!(d.app.shown_answer(), Some("x = 4"));
+    assert_eq!(d.app.shown_live_tip(), Some("Start here: Subtract 6 from both sides."));
+    assert_eq!(d.app.line_check(0, 0), Some(CheckState::Context), "the given line gains no verdict");
+}
+
+#[test]
+fn a_drag_let_go_early_goes_back_to_what_was_there() {
+    let mut d = wrong_step_desk();
+    let at = step_middle(&d, 2);
+    // Resting a finger on the line and then dragging does it too.
+    let rest_and_drag = |d: &mut Desk, by: f32| {
+        d.send(3, Kind::Finger, Phase::Down, at[0], at[1]);
+        d.wait(0.35);
+        for k in 1..=20 {
+            d.send(3, Kind::Finger, Phase::Move, at[0], at[1] + by * k as f32 / 20.0);
+            d.wait(0.01);
+        }
+        d.wait(0.2);
+        d.send(3, Kind::Finger, Phase::Up, at[0], at[1] + by);
+        d.wait(0.6);
+    };
+    rest_and_drag(&mut d, 30.0);
+    assert_eq!(d.app.shown_live_tip(), None, "let go early, nothing stays");
+    rest_and_drag(&mut d, 110.0);
+    assert_eq!(d.app.shown_answer(), Some("x=4"), "drawn all the way, it does");
+    // With the hint open, a drag down and back leaves the hint.
+    let mut d = wrong_step_desk();
+    tap_live_line(&mut d, 0, 2);
+    let y = at[1];
+    d.wait(1.0);
+    d.send(3, Kind::Finger, Phase::Down, at[0], y);
+    for by in [10.0, 20.0, 40.0, 60.0, 80.0] {
+        d.send(3, Kind::Finger, Phase::Move, at[0], y + by);
+    }
+    assert_eq!(d.app.shown_answer(), Some("x=4"), "the answer comes with the finger");
+    for by in [60.0, 40.0, 20.0, 5.0] {
+        d.send(3, Kind::Finger, Phase::Move, at[0], y + by);
+    }
+    d.wait(0.2);
+    d.send(3, Kind::Finger, Phase::Up, at[0], y + 5.0);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_live_tip(), Some("Check the arithmetic on the right side."));
+    assert_eq!(d.app.shown_answer(), None);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_plain_drag_on_a_line_still_scrolls() {
+    let mut d = wrong_step_desk();
+    let at = step_middle(&d, 2);
+    let y = d.app.scene.camera.y;
+    d.send(3, Kind::Finger, Phase::Down, at[0], at[1]);
+    for k in 1..=10 {
+        d.send(3, Kind::Finger, Phase::Move, at[0], at[1] - 12.0 * k as f32);
+    }
+    d.send(3, Kind::Finger, Phase::Up, at[0], at[1] - 120.0);
+    d.wait(1.0);
+    assert!(d.app.scene.camera.y < y - 60.0, "the page moved");
+    assert_eq!(d.app.shown_live_tip(), None);
+    // Nor does an unread line pull, however long it is held.
+    use smartnotes::reader::Read;
+    let mut d = checked_step_desk(vec![strong_read("2x+6=14"), Read::unsure()]);
+    pull_step(&mut d, 1);
+    assert_eq!(d.app.shown_answer(), None, "grey ink has no answer to give");
+}
+
+#[test]
+fn a_second_finger_or_the_pen_takes_a_pull_away() {
+    for kind in [Kind::Finger, Kind::Pen] {
+        let mut d = wrong_step_desk();
+        let at = step_middle(&d, 2);
+        d.send(3, Kind::Finger, Phase::Down, at[0], at[1]);
+        d.wait(0.35);
+        for k in 1..=10 {
+            d.send(3, Kind::Finger, Phase::Move, at[0], at[1] + 11.0 * k as f32);
+        }
+        assert_eq!(d.app.shown_answer(), Some("x=4"));
+        d.send(4, kind, Phase::Down, at[0] + 90.0, at[1] + 200.0);
+        d.send(4, kind, Phase::Move, at[0] + 130.0, at[1] + 200.0);
+        d.send(4, kind, Phase::Up, at[0] + 130.0, at[1] + 200.0);
+        d.send(3, Kind::Finger, Phase::Up, at[0], at[1] + 110.0);
+        d.wait(4.0);
+        assert_eq!(d.app.shown_live_tip(), None, "{kind:?}");
+        assert_eq!(d.app.wake(), None, "{kind:?}");
+    }
+}
+
+// ---- writing on lines ----
+
+#[test]
+fn dots_and_strokes_on_a_line_are_written() {
+    let mut d = wrong_step_desk();
+    let line = d.app.note().unwrap().lines(0)[2];
+    // Adding a decimal point and a digit to a line already marked.
+    let p = screen(&d, line.right + 3.0, line.bottom);
+    let ink = d.ink();
+    d.path(Kind::Pen, &[p, [p[0] + 0.5, p[1]]]);
+    assert_eq!((d.ink(), d.app.shown_live_tip()), (ink + 1, None), "a dot beside the ink is a dot");
+    let mut d = wrong_step_desk();
+    let p = screen(&d, line.left + 20.0, (line.top + line.bottom) / 2.0);
+    d.path(Kind::Pen, &[p, [p[0] + 60.0, p[1] + 4.0]]);
+    assert_eq!(d.ink(), ink + 1, "a stroke across a marked line is a stroke");
+    // While writing, a touch on the ink itself is a dot as well.
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let line = *d.app.note().unwrap().lines(0).last().unwrap();
+    let ink = d.ink();
+    let p = screen(&d, line.left, (line.top + line.bottom) / 2.0);
+    d.path(Kind::Pen, &[p, p]);
+    assert_eq!(d.ink(), ink + 1);
+    // And the mark is always there to be tapped.
+    let mut d = wrong_step_desk();
+    let line = d.app.note().unwrap().lines(0)[2];
+    let p = screen(&d, line.right + 18.0, (line.top + line.bottom) / 2.0);
+    d.path(Kind::Pen, &[p, p]);
+    assert!(d.app.shown_live_tip().is_some());
+}
+
 /// Tapping a question's number puts it in focus and opens its panel, so
 /// help has to open there as well.
 #[test]
-fn spreading_on_a_step_opens_its_tip_while_its_question_is_in_focus() {
+fn lines_give_their_help_while_their_question_is_in_focus() {
     let texts = ["2x + 6 = 14", "2x = 8", "x = 5"];
     let (mut d, _) = panel_desk(&texts, &panel_states(&texts), false);
     open_panel(&mut d, 0);
     let cam = d.app.scene.camera;
     spread_on_step(&mut d, 2);
-    assert_eq!(d.app.shown_live_tip(), Some("Check the arithmetic on the right side."));
+    assert!(d.app.shown_steps().is_some_and(|s| s.contains(&"x = 4")), "{:?}", d.app.shown_steps());
+    pull_step(&mut d, 2);
+    assert_eq!(d.app.shown_answer(), Some("x = 4"));
     assert_eq!(d.app.scene.camera.zoom, cam.zoom, "the page stays put");
     assert_eq!(d.app.focus, Some(0), "and the question stays in focus");
     assert_eq!(d.app.shown_question_panel(), Some(0), "with its panel open");
 }
 
 #[test]
-fn spreading_thrice_reaches_consent_and_pinching_backs_out_one_level_at_a_time() {
+fn closing_fingers_back_out_of_consent_one_level_at_a_time() {
     let mut d = wrong_step_desk();
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
-    spread_on_step(&mut d, 2);
-    assert_eq!(d.app.shown_live_tip(), Some("Check the arithmetic on the right side."), "first spread is the located hint");
-    assert!(d.app.explain_consent().is_none());
-    d.wait(0.6);
-    // Second spread: the checker's evidence, still no consent.
-    spread_on_step(&mut d, 2);
-    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "second spread shows the evidence");
-    assert!(d.app.explain_consent().is_none(), "no consent at the evidence level");
-    d.wait(0.6);
-    let cam = d.app.scene.camera;
-    spread_on_step(&mut d, 2);
-    let (host, preview) = d.app.explain_consent().expect("third spread reveals consent");
+    pull_step(&mut d, 2);
+    assert!(d.app.explain_consent().is_none(), "no consent beside the answer");
+    let zoom = d.app.scene.camera.zoom;
+    d.app.tap(Hit::ExplainOnline);
+    let (host, preview) = d.app.explain_consent().expect("the button asks first");
     assert!(host.contains("explainer.example.com"), "consent names the destination: {host}");
     assert!(preview.contains("x=5"), "consent shows the exact step: {preview}");
-    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "local words stay above consent");
-    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "revealing consent does not zoom");
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
-    no_request(&mut d, &sink);
-    // Spreading again past the top level is ordinary zoom, and the
-    // consent card stays exactly as shown.
-    let z = d.app.scene.camera.zoom;
-    spread_on_step(&mut d, 2);
-    assert!(d.app.scene.camera.zoom > z * 1.2, "spreading past consent zooms");
-    assert!(d.app.explain_consent().is_some(), "consent survives the zoom");
     no_request(&mut d, &sink);
     // One pinch-in hides only the consent layer, back to the evidence.
     pinch_on_step(&mut d, 2);
     assert!(d.app.explain_consent().is_none(), "pinching in hid consent");
     assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "the evidence remains");
-    no_request(&mut d, &sink);
     // A second pinch-in folds back to the located hint.
     pinch_on_step(&mut d, 2);
     assert_eq!(d.app.shown_live_tip(), Some("Check the arithmetic on the right side."), "pinching in again shows the located hint");
-    no_request(&mut d, &sink);
     // A third pinch-in closes the tip itself.
     pinch_on_step(&mut d, 2);
     d.wait(0.6);
     assert_eq!(d.app.shown_live_tip(), None, "pinching in again closed the tip");
+    assert_eq!(d.app.scene.camera.zoom, zoom, "none of it zoomed");
     // Pinching in on a closed tip is ordinary zoom, opening nothing.
-    let z = d.app.scene.camera.zoom;
     pinch_on_step(&mut d, 2);
-    assert!(d.app.scene.camera.zoom < z * 0.9, "a closing pinch on a closed tip zooms out");
+    assert!(d.app.scene.camera.zoom < zoom * 0.9, "a closing pinch on a closed tip zooms out");
     assert_eq!(d.app.shown_live_tip(), None);
     no_request(&mut d, &sink);
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong), "proof never moved");
@@ -5167,23 +5409,21 @@ fn reversing_a_step_spread_past_its_start_leaves_a_closed_tip_closed() {
     let zoom = d.app.scene.camera.zoom;
     reverse_step_pinch(&mut d, c, 80.0, 10.0);
     assert_eq!(d.app.scene.camera.zoom, zoom, "the spread claimed the gesture");
-    assert!(d.app.shown_live_tip().is_none(), "release ended pinched in");
+    assert!(d.app.shown_live_tip().is_none() && d.app.shown_steps().is_none(), "release ended pinched in");
 }
 
 #[test]
-fn reversing_a_step_pinch_past_its_start_opens_the_next_level() {
+fn reversing_a_step_pinch_past_its_start_unfolds_instead() {
     let mut d = wrong_step_desk();
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
     spread_on_step(&mut d, 2);
     d.wait(0.6);
-    assert!(d.app.shown_live_tip().is_some());
+    let all = d.app.shown_steps().unwrap().len();
     let c = step_screen(&d, 2);
     let zoom = d.app.scene.camera.zoom;
     reverse_step_pinch(&mut d, c, 8.0, 65.0);
     assert_eq!(d.app.scene.camera.zoom, zoom, "the inward pinch claimed the gesture");
-    assert!(d.app.explain_consent().is_none(), "release ended spread out at the evidence level");
-    assert_eq!(d.app.live_tip_level(), Some(2), "the next level is the evidence");
-    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"));
+    assert_eq!(d.app.shown_steps().map(|s| s.len()), Some(all), "release ended spread out, so every step is back");
     no_request(&mut d, &sink);
 }
 
@@ -5214,7 +5454,7 @@ fn spreading_between_proven_lines_opens_the_steps_between_and_pinching_folds_the
     let (cam, ink) = (d.app.scene.camera, d.ink());
     pinch(&mut d, [c[0], c[1] - 35.0], [c[0], c[1] - 95.0], [c[0], c[1] + 35.0], [c[0], c[1] + 95.0], 6, 0.0);
     assert_eq!(
-        d.app.shown_between().map(|ls| ls.iter().map(|x| x.as_str()).collect::<Vec<_>>()),
+        d.app.shown_steps(),
         Some(vec!["3x - 6 + 4 = 13", "3x - 2 = 13", "3x = 15"]),
         "the skipped steps open between the lines"
     );
@@ -5229,35 +5469,32 @@ fn spreading_between_proven_lines_opens_the_steps_between_and_pinching_folds_the
     // Pinching back in across the same edge folds them away.
     pinch(&mut d, [c[0], c[1] - 35.0], [c[0], c[1] - 8.0], [c[0], c[1] + 35.0], [c[0], c[1] + 8.0], 6, 0.0);
     d.wait(0.6);
-    assert_eq!(d.app.shown_between(), None, "pinching in folded the between lines");
+    assert_eq!(d.app.shown_steps(), None, "pinching in folded the between lines");
     d.wait(0.6);
     assert_eq!(y(&d, 0), opened.0);
-    // Each step takes an answer row at four fifths of the lines' height.
-    let rows = d.app.note().unwrap().lines(0);
-    let line_h = ((rows[0].bottom - rows[0].top) + (rows[1].bottom - rows[1].top)) / 2.0;
-    let room = 3.0 * ((0.8 * line_h).clamp(30.0, 72.0) + 16.0) + 20.0;
-    assert!((opened.1 - y(&d, 1) - room).abs() < 1.0, "three steps of room: {opened:?} then {}", y(&d, 1));
+    let room = opened.1 - y(&d, 1);
+    assert!((120.0..320.0).contains(&room), "room for three steps: {room}");
     no_request(&mut d, &sink);
 }
 
 #[test]
-fn spreading_on_a_proven_step_opens_its_tip_but_no_consent_follows() {
-    let mut d = wrong_step_desk();
+fn a_proven_step_with_nothing_left_opens_its_tip_and_no_consent() {
+    let mut d = checked_step_desk(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")]);
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
-    assert_eq!(d.app.line_check(0, 1), Some(CheckState::Proven));
-    spread_on_step(&mut d, 1);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
+    spread_on_step(&mut d, 2);
     assert!(d.app.shown_live_tip().is_some(), "a proven step's tip opens");
-    assert!(d.app.explain_consent().is_none());
+    assert_eq!(d.app.shown_steps(), None, "there are no steps left to show");
     d.wait(0.6);
     // No online level exists for a proven step: spreading is zoom again.
     let z = d.app.scene.camera.zoom;
-    spread_on_step(&mut d, 1);
+    spread_on_step(&mut d, 2);
     assert!(d.app.scene.camera.zoom > z * 1.2, "spreading past the only level zooms");
     assert!(d.app.explain_consent().is_none(), "no consent for a proven step");
     assert!(d.app.shown_live_tip().is_some(), "zooming leaves the tip open");
     no_request(&mut d, &sink);
     // Pinching in still backs the local tip out.
-    pinch_on_step(&mut d, 1);
+    pinch_on_step(&mut d, 2);
     d.wait(0.6);
     assert_eq!(d.app.shown_live_tip(), None, "pinching in closed the proven tip");
     no_request(&mut d, &sink);
@@ -5265,19 +5502,20 @@ fn spreading_on_a_proven_step_opens_its_tip_but_no_consent_follows() {
 
 #[test]
 fn sideways_and_off_step_spreads_still_zoom() {
-    let mut d = wrong_step_desk();
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    let mut d = wrong_step_desk();
     let z = d.app.scene.camera.zoom;
     let c = step_screen(&d, 2);
     pinch(&mut d, [c[0] - 35.0, c[1]], [c[0] - 95.0, c[1]], [c[0] + 35.0, c[1]], [c[0] + 95.0, c[1]], 6, 0.0);
     assert!(d.app.scene.camera.zoom > z * 1.3, "a sideways spread zooms");
-    assert_eq!(d.app.shown_live_tip(), None, "and opens no tip");
-    // Both fingers between two steps, astride neither line's bottom.
-    let z = d.app.scene.camera.zoom;
+    assert_eq!((d.app.shown_live_tip(), d.app.shown_steps()), (None, None), "and opens nothing");
+    no_request(&mut d, &sink);
+    // Both fingers well below the last line.
+    let mut d = wrong_step_desk();
     let c = step_screen(&d, 2);
-    pinch(&mut d, [c[0], c[1] - 70.0], [c[0], c[1] - 130.0], [c[0], c[1] - 20.0], [c[0], c[1] + 40.0], 6, 0.0);
+    pinch(&mut d, [c[0], c[1] + 30.0], [c[0], c[1] - 10.0], [c[0], c[1] + 90.0], [c[0], c[1] + 150.0], 6, 0.0);
     assert!(d.app.scene.camera.zoom > z * 1.2, "a spread off every step zooms");
-    assert_eq!(d.app.shown_live_tip(), None, "and opens no tip");
+    assert_eq!((d.app.shown_live_tip(), d.app.shown_steps()), (None, None), "and opens nothing");
     no_request(&mut d, &sink);
 }
 
@@ -6858,6 +7096,8 @@ fn draw_line(d: &mut Desk, page_y: f32) {
 }
 
 fn tap_live_line(d: &mut Desk, q: usize, l: usize) {
+    // Straight after writing, a tap on a line is a dot.
+    d.wait(1.0);
     let line = d.app.note().unwrap().lines(q)[l];
     let c = d.app.scene.camera;
     d.tap(
@@ -7000,11 +7240,11 @@ fn a_weak_wrong_read_is_grey_and_its_tip_says_why() {
 fn a_strong_wrong_read_is_red_and_its_tip_shows_what_was_read() {
     let mut d = wrong_step_desk();
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
-    spread_on_step(&mut d, 2);
+    tap_live_line(&mut d, 0, 2);
     let tip = d.app.shown_live_tip().expect("the red tip opens");
-    assert_eq!(tip, "Check the arithmetic on the right side.", "first spread locates without the correction");
+    assert_eq!(tip, "Check the arithmetic on the right side.", "a tap locates without the correction");
     assert_eq!(d.app.live_tip_level(), Some(1));
-    spread_on_step(&mut d, 2);
+    pull_step(&mut d, 2);
     let tip = d.app.shown_live_tip().expect("the red tip opens");
     assert!(tip.contains("x = 5"), "the exact witness is shown: {tip}");
     assert!(tip.contains("Read as x=5"), "the reading behind the red is shown: {tip}");
@@ -7194,7 +7434,7 @@ fn a_wrong_live_step_explains_its_exact_witness() {
     assert!(d.app.place(Hit::LiveStep(0, 2)).is_some(), "the live row is tappable");
     tap_live_line(&mut d, 0, 2);
     assert_eq!(d.app.shown_live_tip(), Some("Check the arithmetic on the right side."), "a tap locates the slip first");
-    spread_on_step(&mut d, 2);
+    pull_step(&mut d, 2);
     assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "the exact witness is shown");
     assert!(d.app.shown_live_tip().unwrap().contains("Check this number."), "the proven repair is offered");
     assert_eq!(d.app.live_tip_answer(), Some("x=4"));
@@ -7388,7 +7628,7 @@ fn a_consecutive_line_system_checks_against_the_whole_system() {
     // A wrong value is red at the system's exact point.
     assert_eq!(d.app.live_mark(0, 3), Some(LiveMark::Cross));
     tap_live_line(&mut d, 0, 3);
-    spread_on_step(&mut d, 3);
+    pull_step(&mut d, 3);
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("x = 3, y = 2"), "the exact point witness is shown: {tip}");
     assert!(!d.app.note().unwrap().solved(0), "feedback never closes the box");
@@ -7495,7 +7735,7 @@ fn live_derivative_claims_explain_their_exact_domain_and_evidence() {
 
     tap_live_line(&mut d, 0, 1);
     assert_eq!(d.app.shown_live_tip(), Some("Check which derivative rule fits on the right side."), "a tap names the rule to recheck");
-    spread_on_step(&mut d, 1);
+    pull_step(&mut d, 1);
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("Not the derivative"), "the false claim is named: {tip}");
     assert!(tip.contains("at x = 1"), "the exact point is shown: {tip}");
@@ -9145,8 +9385,8 @@ fn an_online_explanation_needs_consent_and_never_moves_the_verdict() {
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
     assert_eq!(d.app.question_check(0), CheckState::Wrong);
     assert_eq!(d.app.shown_live_tip(), Some("Check the arithmetic on the right side."), "the tap locates the slip");
-    spread_on_step(&mut d, 2);
-    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "spreading shows the evidence");
+    pull_step(&mut d, 2);
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "dragging shows the evidence");
 
     // Consent shows the destination and the exact payload; nothing is sent.
     d.app.tap(Hit::ExplainOnline);
@@ -9210,10 +9450,8 @@ fn an_online_explanation_is_not_offered_until_it_can_work() {
         d.wait(0.5);
         let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
         assert_eq!(d.app.place(Hit::ExplainOnline), None, "no button for {url:?} {model:?} {key}");
-        // The pinch stops at the checker's own evidence too.
-        for _ in 0..3 {
-            spread_on_step(&mut d, 2);
-        }
+        // The drag stops at the checker's own evidence too.
+        pull_step(&mut d, 2);
         assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "the evidence still opens");
         d.app.tap(Hit::ExplainOnline);
         d.app.tap(Hit::ExplainSend);
@@ -12009,6 +12247,7 @@ fn a_wrong_steps_ink_stands_out_while_its_help_is_open() {
         let ink = d.app.note().unwrap().items().to_vec();
         let pen = seen(INK, paper);
         assert_eq!(ink_colours(&d).into_iter().collect::<Vec<_>>(), vec![pen], "closed, the ink is all the writer's own");
+        // Steps unfolded under it or its card, it is the same.
         spread_on_step(&mut d, 2);
         d.wait(1.0);
         let colours = ink_colours(&d);
@@ -12743,73 +12982,51 @@ fn a_loose_domain_only_identity_is_yellow_and_never_green() {
 }
 
 #[test]
-fn loose_steps_open_their_help_by_pinching_one_level_at_a_time() {
+fn loose_steps_unfold_and_pull_like_boxed_ones() {
     let n = auto_note(942, &[("2x+6=14", 100.0, 200.0, 7), ("2x=20", 100.0, 310.0, 11)]);
     let mut d = auto_desk(n);
     assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=20")]));
     d.app.apply_explainer_settings(ExplainerSettings { base_url: "https://explainer.example.com".into(), model: "demo-model".into(), key_saved: true, key_from_environment: false });
     d.wait(0.5);
-    let line = d.app.auto_specs()[0].lines[1].clone();
-    let c = screen(&d, (line.left + line.right) / 2.0, line.bottom);
+    let key = d.app.auto_specs()[0].key;
+    let lines = d.app.auto_specs()[0].lines.clone();
+    let c = screen(&d, (lines[1].left + lines[1].right) / 2.0, lines[1].bottom);
     let spread = |d: &mut Desk, out: bool| {
         let end = if out { 95.0 } else { 8.0 };
         pinch(d, [c[0], c[1] - 35.0], [c[0], c[1] - end], [c[0], c[1] + 35.0], [c[0], c[1] + end], 6, 0.0);
         d.wait(0.6);
     };
-    let zoom = d.app.scene.camera.zoom;
+    let (zoom, ink) = (d.app.scene.camera.zoom, d.ink());
     spread(&mut d, true);
+    assert_eq!(d.app.shown_steps(), Some(vec!["Check the arithmetic on the right side.", "2x=8", "x = 4"]));
+    spread(&mut d, false);
+    assert_eq!(d.app.shown_steps(), None, "closing folds them away");
+    d.app.tap(Hit::LiveStepAuto(key, 1));
+    d.wait(0.6);
     assert_eq!((d.app.live_tip_level(), d.app.shown_live_tip()), (Some(1), Some("Check the arithmetic on the right side.")));
-    spread(&mut d, true);
+    d.app.tap(Hit::LiveStepAuto(key, 1));
+    d.wait(0.6);
+    let middle = |d: &Desk, l: usize| screen(d, (lines[l].left + lines[l].right) / 2.0, (lines[l].top + lines[l].bottom) / 2.0);
+    let at = middle(&d, 1);
+    tap_and_drag(&mut d, at, 120.0);
     assert_eq!(d.app.live_tip_level(), Some(2));
-    assert!(d.app.shown_live_tip().unwrap().contains("x = 10"), "then the checker's evidence");
-    spread(&mut d, true);
-    assert_eq!(d.app.live_tip_level(), Some(3));
+    assert_eq!(d.app.shown_answer(), Some("2x=8"));
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 10"), "with the checker's evidence");
+    d.app.tap(Hit::ExplainOnline);
     assert!(d.app.explain_consent().is_some() && !d.app.explain_waiting(), "asked, not sent");
-    // Cancelling goes back to the evidence, from which a spread asks again.
-    d.app.tap(Hit::ExplainCancel);
-    assert_eq!(d.app.live_tip_level(), Some(2));
-    spread(&mut d, true);
-    assert!(d.app.explain_consent().is_some());
     for level in [Some(2), Some(1), None] {
         spread(&mut d, false);
         assert_eq!(d.app.live_tip_level(), level);
     }
-    assert_eq!(d.app.scene.camera.zoom, zoom, "none of it zoomed the page");
+    // The given line has no mark, but its answer comes out all the same.
+    let at = middle(&d, 0);
+    tap_and_drag(&mut d, at, 120.0);
+    assert_eq!(d.app.shown_answer(), Some("x = 4"));
+    assert_eq!((d.app.scene.camera.zoom, d.ink()), (zoom, ink), "none of it zoomed or wrote");
     assert_eq!(d.app.wake(), None);
 }
 
-#[test]
-fn a_loose_wrong_line_typesets_its_correction() {
-    let n = auto_note(944, &[("2x+6=14", 100.0, 200.0, 7), ("2x=20", 100.0, 310.0, 11)]);
-    let mut d = auto_desk(n);
-    assert!(auto_read(&mut d, vec![strong_read("2x+6=14"), strong_read("2x=20")]));
-    d.wait(0.5);
-    let line = d.app.auto_specs()[0].lines[1].clone();
-    let c = screen(&d, (line.left + line.right) / 2.0, line.bottom);
-    let spread = |d: &mut Desk, out: bool| {
-        let end = if out { 95.0 } else { 8.0 };
-        pinch(d, [c[0], c[1] - 35.0], [c[0], c[1] - end], [c[0], c[1] + 35.0], [c[0], c[1] + end], 6, 0.0);
-        d.wait(0.6);
-    };
-    let zoom = d.app.scene.camera.zoom;
-    spread(&mut d, true);
-    assert_eq!(d.app.live_tip_level(), Some(1), "a loose line opens at its hint");
-    assert_eq!(d.app.live_tip_correction(), None);
-    spread(&mut d, true);
-    assert_eq!(d.app.live_tip_level(), Some(2), "then its answer");
-    assert_eq!(
-        d.app.live_tip_correction().map(|s| s.replace(' ', "")),
-        Some("2x=8".to_string()),
-        "the corrected line over loose working"
-    );
-    assert_eq!(d.app.scene.camera.zoom, zoom, "a claimed spread does not zoom");
-    assert_eq!(d.app.wake(), None, "the answer settles idle");
-    spread(&mut d, false);
-    assert_eq!(d.app.live_tip_level(), Some(1), "pinching folds back to the hint");
-    assert_eq!(d.app.live_tip_correction(), None);
-    spread(&mut d, false);
-    assert_eq!(d.app.shown_live_tip(), None, "pinching again closes");
-}
+
 
 #[test]
 fn only_the_characters_that_slipped_change_colour() {
@@ -13193,49 +13410,33 @@ fn seeded_steps_never_leak_a_correction_and_between_always_proves() {
 }
 
 #[test]
-fn spreading_on_a_typed_row_opens_hint_evidence_then_consent() {
-    let mut d = Desk::new();
-    d.app.tool = Tool::Words;
-    d.tap(300.0, 240.0);
-    d.write("2x+6=14\n2x=8\nx=5");
-    d.app.tap(Hit::Tool(Tool::Pen));
+fn typed_rows_unfold_and_pull_like_handwritten_ones() {
+    let (mut d, c) = typed_wrong_desk();
     d.app.apply_explainer_settings(ExplainerSettings {
         base_url: "https://explainer.example.com".into(),
         model: "demo-model".into(),
         key_saved: true,
         key_from_environment: false,
     });
-    d.wait(1.0);
-    let (x, y_bottom) = {
-        let n = d.app.note().unwrap();
-        let k = (0..n.items().len()).find(|&i| n.items()[i].alive && matches!(n.items()[i].body, Body::Words { .. })).unwrap();
-        let Body::Words { text, size, look, ticks, .. } = &n.items()[k].body else { unreachable!() };
-        let runs = smartnotes::words::runs(&d.app.scene.text, text, *size, look, *ticks, n.items()[k].bounds.w, false);
-        let n0 = runs.iter().position(|r| r.para == 2).unwrap();
-        let r = &runs[n0];
-        let b = n.items()[k].bounds;
-        (b.x + r.x + r.w / 2.0, b.y + (n0 as f32 + 1.0) * size * smartnotes::words::LEAD)
-    };
-    let c = screen(&d, x, y_bottom);
-    let spread_row = |d: &mut Desk| {
-        pinch(d, [c[0], c[1] - 35.0], [c[0], c[1] - 95.0], [c[0], c[1] + 35.0], [c[0], c[1] + 95.0], 6, 0.0);
-    };
+    let zoom = d.app.scene.camera.zoom;
+    spread_typed_row(&mut d, c, true);
+    assert_eq!(d.app.shown_steps(), Some(vec!["Check the arithmetic on the right side.", "x=4"]));
+    spread_typed_row(&mut d, c, false);
+    assert_eq!(d.app.shown_steps(), None);
     d.app.tap(Hit::Word(0, 2));
     assert_eq!(d.app.word_hint_level(), Some(1), "a tap opens the located hint");
     assert_eq!(d.app.shown_hint(), Some("Check the arithmetic on the right side."));
-    spread_row(&mut d);
-    assert_eq!(d.app.word_hint_level(), Some(2), "spreading shows the evidence");
-    assert_eq!(d.app.shown_hint(), Some("Not the same solutions: x = 5. Check this number."));
-    assert!(d.app.explain_consent().is_none());
-    d.wait(0.6);
-    spread_row(&mut d);
-    assert_eq!(d.app.word_hint_level(), Some(3), "spreading again offers the online layer");
+    d.app.tap(Hit::WordExplainOnline);
+    assert_eq!(d.app.word_hint_level(), Some(3));
     assert!(d.app.explain_consent().is_some(), "the consent card shows");
     assert!(!d.app.explain_waiting(), "nothing was sent");
-    // Pinching back hides consent, back to the evidence.
-    pinch(&mut d, [c[0], c[1] - 35.0], [c[0], c[1] - 8.0], [c[0], c[1] + 35.0], [c[0], c[1] + 8.0], 6, 0.0);
+    // Closing hides consent, back to the evidence.
+    spread_typed_row(&mut d, c, false);
     assert_eq!(d.app.word_hint_level(), Some(2));
     assert!(d.app.explain_consent().is_none());
+    assert_eq!(d.app.shown_hint(), Some("x = 5 fits one line but not the other. Check this number."));
+    assert_eq!(d.app.scene.camera.zoom, zoom);
+    assert_eq!(d.app.wake(), None);
 }
 
 /// A typed desk whose third paragraph is a proved wrong step, with the
@@ -13266,6 +13467,14 @@ fn spread_typed_row(d: &mut Desk, c: [f32; 2], out: bool) {
     d.wait(0.6);
 }
 
+/// Drags the mark beside the wrong typed row down, its card being open.
+fn pull_typed_row(d: &mut Desk) {
+    let at = d.app.place(Hit::Word(0, 2)).expect("the mark shows");
+    d.wait(1.0);
+    drag_slowly(d, at, 120.0);
+    d.wait(0.6);
+}
+
 #[test]
 fn a_typed_wrong_row_typesets_its_correction() {
     let (mut d, c) = typed_wrong_desk();
@@ -13273,21 +13482,21 @@ fn a_typed_wrong_row_typesets_its_correction() {
     assert_eq!(d.app.word_hint_level(), Some(1), "a tap opens the located hint");
     assert_eq!(d.app.shown_hint(), Some("Check the arithmetic on the right side."));
     assert_eq!(d.app.word_tip_correction(), None, "the hint gives no answer away");
-    spread_typed_row(&mut d, c, true);
-    assert_eq!(d.app.word_hint_level(), Some(2), "spreading shows the answer");
+    pull_typed_row(&mut d);
+    assert_eq!(d.app.word_hint_level(), Some(2), "dragging shows the answer");
     assert_eq!(
         d.app.word_tip_correction().map(|s| s.replace(' ', "")),
         Some("x=4".to_string()),
         "the typed paragraph's corrected line typeset"
     );
-    assert_eq!(d.app.shown_hint(), Some("Not the same solutions: x = 5. Check this number."), "the evidence words stay");
+    assert_eq!(d.app.shown_hint(), Some("x = 5 fits one line but not the other. Check this number."), "the evidence words stay");
     assert_eq!(d.app.wake(), None, "the answer settles idle");
     spread_typed_row(&mut d, c, false);
     assert_eq!(d.app.word_hint_level(), Some(1), "pinching folds back to the hint");
     assert_eq!(d.app.word_tip_correction(), None);
     assert_eq!(d.app.shown_hint(), Some("Check the arithmetic on the right side."));
-    spread_typed_row(&mut d, c, true);
-    assert!(d.app.word_tip_correction().is_some(), "and spreading shows the answer again");
+    pull_typed_row(&mut d);
+    assert!(d.app.word_tip_correction().is_some(), "and dragging shows the answer again");
     // Fixing the paragraph closes the card instead of leaving its answer.
     d.app.tool = Tool::Words;
     d.tap(300.0, 240.0);
@@ -13319,14 +13528,10 @@ fn the_answers_setting_opens_a_typed_card_at_its_answer() {
 fn the_answers_setting_puts_the_evidence_at_the_first_level() {
     let mut d = wrong_step_desk();
     d.app.shelf.prefs.answers = true;
-    spread_on_step(&mut d, 2);
+    tap_live_line(&mut d, 0, 2);
     assert_eq!(d.app.live_tip_level(), Some(1), "the first level is still level one");
     assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "but it shows the answer the writer asked for");
-    assert_eq!(
-        d.app.live_tip_correction().map(|s| s.replace(' ', "")),
-        Some("x=4".to_string()),
-        "asking for answers opens at the typeset corrected line"
-    );
+    assert_eq!(d.app.live_tip_correction(), Some("x=4"), "asking for answers opens at the typeset corrected line");
     pinch_on_step(&mut d, 2);
     d.wait(0.6);
     assert_eq!(d.app.shown_live_tip(), None, "pinching from the answer closes: no hint was passed");
@@ -13335,26 +13540,18 @@ fn the_answers_setting_puts_the_evidence_at_the_first_level() {
 #[test]
 fn the_answer_level_typesets_the_corrected_line_under_the_hint() {
     let mut d = wrong_step_desk();
-    let cam = d.app.scene.camera;
-    spread_on_step(&mut d, 2);
+    tap_live_line(&mut d, 0, 2);
     assert_eq!(d.app.live_tip_level(), Some(1));
     assert_eq!(d.app.shown_live_tip(), Some("Check the arithmetic on the right side."), "the hint gives no answer away");
     assert_eq!(d.app.live_tip_correction(), None, "nothing typeset at the hint");
-    spread_on_step(&mut d, 2);
-    d.wait(0.6);
-    assert_eq!(d.app.live_tip_level(), Some(2), "the next spread is the answer level");
-    assert_eq!(
-        d.app.live_tip_correction().map(|s| s.replace(' ', "")),
-        Some("x=4".to_string()),
-        "the whole corrected line, proved by the checker"
-    );
+    pull_step(&mut d, 2);
+    assert_eq!(d.app.live_tip_level(), Some(2), "a drag goes on to the answer");
+    assert_eq!(d.app.live_tip_correction(), Some("x=4"), "the whole corrected line, proved by the checker");
     assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "the evidence words stay for anything that reads them");
-    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "a claimed spread does not zoom");
     assert_eq!(d.app.wake(), None, "the answer settles idle");
     pinch_on_step(&mut d, 2);
     assert_eq!(d.app.live_tip_level(), Some(1), "pinching folds back to the hint");
     assert_eq!(d.app.live_tip_correction(), None);
-    assert_eq!(d.app.shown_live_tip(), Some("Check the arithmetic on the right side."));
     pinch_on_step(&mut d, 2);
     d.wait(0.6);
     assert_eq!(d.app.shown_live_tip(), None, "pinching again closes");
@@ -13363,8 +13560,7 @@ fn the_answer_level_typesets_the_corrected_line_under_the_hint() {
 #[test]
 fn an_ink_edit_closes_an_open_answer() {
     let mut d = wrong_step_desk();
-    spread_on_step(&mut d, 2);
-    spread_on_step(&mut d, 2);
+    pull_step(&mut d, 2);
     assert!(d.app.live_tip_correction().is_some(), "the answer is showing");
     d.app.tap(Hit::Undo);
     assert_eq!(d.app.shown_live_tip(), None, "new ink closes the help");
@@ -13374,8 +13570,7 @@ fn an_ink_edit_closes_an_open_answer() {
 #[test]
 fn a_dropped_term_shows_with_the_added_part() {
     let mut d = checked_step_desk(vec![strong_read("x^2+3x+2=0"), strong_read("x^2+2=0")]);
-    spread_on_step(&mut d, 1);
-    spread_on_step(&mut d, 1);
+    pull_step(&mut d, 1);
     d.wait(0.6);
     assert_eq!(d.app.live_tip_level(), Some(2));
     let corr = d.app.live_tip_correction().expect("the dropped term is restored");
@@ -13388,8 +13583,7 @@ fn a_fraction_answer_typesets_as_a_stacked_fraction() {
     // The proved line is a fraction; the answer level hands the
     // typesetter a plain slash form, which it stacks.
     let mut d = checked_step_desk(vec![strong_read("2x=1"), strong_read("2x=1"), strong_read("x=1/3"), strong_read("x=1/2")]);
-    spread_on_step(&mut d, 2);
-    spread_on_step(&mut d, 2);
+    pull_step(&mut d, 2);
     d.wait(0.6);
     let shown = d.app.live_tip_correction().unwrap_or_default().replace(' ', "");
     assert_eq!(shown, "x=1/2");
@@ -13426,25 +13620,28 @@ fn a_carried_line_never_shows_an_answer() {
 }
 
 #[test]
-fn without_a_provider_the_third_spread_is_ordinary_zoom() {
-    use smartnotes::reader::Fixture;
-    let mut d = live_desk();
-    draw_line(&mut d, 280.0);
-    let n = d.app.note().unwrap().clone();
-    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
-    assert!(d.app.read_due(&mut reader));
-    d.wait(0.8);
-    spread_on_step(&mut d, 2);
-    assert_eq!(d.app.live_tip_level(), Some(1));
-    d.wait(0.6);
-    spread_on_step(&mut d, 2);
-    assert_eq!(d.app.live_tip_level(), Some(2), "the evidence level");
-    d.wait(0.6);
-    let z = d.app.scene.camera.zoom;
-    spread_on_step(&mut d, 2);
-    assert!(d.app.scene.camera.zoom > z * 1.2, "no provider configured: spreading zooms");
-    assert_eq!(d.app.live_tip_level(), Some(2), "the evidence stays where it was");
-    assert!(d.app.explain_consent().is_none(), "no consent without a provider");
+fn spreads_reach_consent_only_where_no_steps_are_proved() {
+    // Proved wrong at a point, with no small change that mends it.
+    let desk = |key_saved| {
+        let mut d = checked_step_desk(vec![strong_read("sin(x)+cos(x)=1")]);
+        d.app.apply_explainer_settings(ExplainerSettings { base_url: "https://explainer.example.com".into(), model: "demo-model".into(), key_saved, key_from_environment: false });
+        d.wait(0.5);
+        d
+    };
+    for key_saved in [true, false] {
+        let mut d = desk(key_saved);
+        assert_eq!(d.app.line_check(0, 0), Some(CheckState::Wrong));
+        let zoom = d.app.scene.camera.zoom;
+        spread_on_step(&mut d, 0);
+        assert_eq!((d.app.live_tip_level(), d.app.shown_steps()), (Some(2), None), "the evidence, as no step is proved");
+        assert_eq!(d.app.shown_answer(), None, "and no answer is made up");
+        assert_eq!(d.app.scene.camera.zoom, zoom);
+        d.wait(0.6);
+        spread_on_step(&mut d, 0);
+        assert_eq!(d.app.explain_consent().is_some(), key_saved, "asked only where there is someone to ask");
+        assert_eq!(d.app.scene.camera.zoom > zoom * 1.2, !key_saved, "and otherwise it is ordinary zoom");
+        assert!(!d.app.explain_waiting());
+    }
 }
 
 #[test]
@@ -13453,10 +13650,10 @@ fn pen_down_folds_the_opened_between_lines() {
     let line = d.app.note().unwrap().lines(0)[1];
     let c = screen(&d, line.left + 60.0, line.top);
     pinch(&mut d, [c[0], c[1] - 35.0], [c[0], c[1] - 95.0], [c[0], c[1] + 35.0], [c[0], c[1] + 95.0], 6, 0.0);
-    assert!(d.app.shown_between().is_some(), "the between lines opened");
+    assert!(d.app.shown_steps().is_some(), "the between lines opened");
     let p = screen(&d, 300.0, 700.0);
     d.path(Kind::Pen, &[p, [p[0] + 60.0, p[1]]]);
-    assert_eq!(d.app.shown_between(), None, "pen down folds them away");
+    assert_eq!(d.app.shown_steps(), None, "pen down folds them away");
 }
 
 /// Three tall strokes on one row whose bottoms disagree by a little:

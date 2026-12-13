@@ -1141,6 +1141,11 @@ fn seed_progress(a: &mut App) {
 /// Two fingers astride a screen point, spreading vertically out from
 /// time `start`, so a scene can end its spread inside its own duration.
 fn finger_spread_at(a: &mut App, mid: [f32; 2], start: f64) {
+    spread_by(a, mid, 120.0, start);
+}
+
+/// [`finger_spread_at`], the fingers ending `by` dp further apart.
+fn spread_by(a: &mut App, mid: [f32; 2], by: f32, start: f64) {
     let mut t = start;
     let mut send = |id, phase, x, y| {
         t += 0.03;
@@ -1150,12 +1155,50 @@ fn finger_spread_at(a: &mut App, mid: [f32; 2], start: f64) {
     send(1, Phase::Down, mid[0], mid[1] - 35.0);
     send(2, Phase::Down, mid[0], mid[1] + 35.0);
     for i in 1..=6 {
-        let span = 35.0 + 60.0 * i as f32 / 6.0;
+        let span = 35.0 + by / 2.0 * i as f32 / 6.0;
         send(1, Phase::Move, mid[0], mid[1] - span);
         send(2, Phase::Move, mid[0], mid[1] + span);
     }
-    send(1, Phase::Up, mid[0], mid[1] - 95.0);
-    send(2, Phase::Up, mid[0], mid[1] + 95.0);
+    send(1, Phase::Up, mid[0], mid[1] - 35.0 - by / 2.0);
+    send(2, Phase::Up, mid[0], mid[1] + 35.0 + by / 2.0);
+}
+
+/// A finger rests on a line and then drags `by` dp down, which brings the
+/// answer out from under it.
+fn drag_from(a: &mut App, [x, y]: [f32; 2], by: f32, start: f64, lift: bool) {
+    let mut t = start;
+    let mut send = |phase, y, wait| {
+        t += wait;
+        a.pointer(&Pointer { id: 1, kind: Kind::Finger, phase, x, y, pressure: 0.5, time: t });
+        a.frame(t);
+    };
+    send(Phase::Down, y, 0.0);
+    send(Phase::Move, y, 0.35);
+    for i in 1..=10 {
+        send(Phase::Move, y + by * i as f32 / 10.0, 0.02);
+    }
+    if lift {
+        send(Phase::Up, y + by, 0.1);
+    }
+}
+
+/// Written lines with their steps unfolded under line `l` by fingers that
+/// spread `by` dp.
+fn steps_under(a: &mut App, lines: &[&str], l: usize, by: f32) {
+    let ink: Vec<String> = lines.iter().map(|l| l.replace('-', "−").replace("^2", "²")).collect();
+    wrong_term(a, &ink.iter().map(String::as_str).collect::<Vec<_>>(), lines);
+    run(a, 1.0, 1.8);
+    let line = a.note().unwrap().lines(0)[l];
+    spread_by(a, scr(a, line.left + 60.0, line.bottom), by, 1.9);
+}
+
+/// The same lines with the answer dragged out from under line `l`.
+fn dragged_out(a: &mut App, lines: &[&str], l: usize, by: f32, lift: bool) {
+    let ink: Vec<String> = lines.iter().map(|l| l.replace('-', "−").replace("^2", "²")).collect();
+    wrong_term(a, &ink.iter().map(String::as_str).collect::<Vec<_>>(), lines);
+    run(a, 1.0, 1.8);
+    let line = a.note().unwrap().lines(0)[l];
+    drag_from(a, scr(a, (line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0), by, 1.9, lift);
 }
 
 /// Screen point for a world point under the app's current camera.
@@ -2070,13 +2113,13 @@ fn main() {
             wrong_line(a);
             run(a, 0.0, 1.8);
             let line = a.note().unwrap().lines(0)[2];
-            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+            drag_from(a, scr(a, (line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0), 120.0, 1.9, true);
         }),
         ("wrong-answer", 3.0, |a| {
             wrong_line(a);
             run(a, 0.0, 1.8);
             let line = a.note().unwrap().lines(0)[2];
-            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+            drag_from(a, scr(a, (line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0), 120.0, 1.9, true);
         }),
         ("wrong-answer-dark", 3.0, |a| {
             a.can = ALL;
@@ -2085,19 +2128,19 @@ fn main() {
             a.notes.last_mut().unwrap().tint = 4;
             run(a, 0.0, 1.8);
             let line = a.note().unwrap().lines(0)[2];
-            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+            drag_from(a, scr(a, (line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0), 120.0, 1.9, true);
         }),
         ("answer-fraction", 3.0, |a| {
             fraction_line(a);
             run(a, 0.0, 1.8);
             let line = a.note().unwrap().lines(0)[2];
-            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+            drag_from(a, scr(a, (line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0), 120.0, 1.9, true);
         }),
         ("answer-long", 3.0, |a| {
             long_line(a);
             run(a, 0.0, 1.8);
             let line = a.note().unwrap().lines(0)[2];
-            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+            drag_from(a, scr(a, (line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0), 120.0, 1.9, true);
         }),
         ("typed-answer", 3.0, |a| {
             a.new_note();
@@ -2108,17 +2151,8 @@ fn main() {
             a.tap(Hit::Tool(Tool::Pen));
             a.tap(Hit::Word(0, 2));
             run(a, 0.0, 1.0);
-            let (x, y) = {
-                let n = a.note().unwrap();
-                let k = n.items().iter().position(|it| it.alive && matches!(it.body, smartnotes::model::Body::Words { .. })).unwrap();
-                let smartnotes::model::Body::Words { text, size, look, ticks, .. } = &n.items()[k].body else { unreachable!() };
-                let b = n.items()[k].bounds;
-                let runs = smartnotes::words::runs(&a.scene.text, text, *size, look, *ticks, b.w, false);
-                let n0 = runs.iter().position(|r| r.para == 2).unwrap();
-                let r = &runs[n0];
-                (b.x + r.x + r.w / 2.0, b.y + (n0 as f32 + 1.0) * size * smartnotes::words::LEAD)
-            };
-            finger_spread_at(a, scr(a, x, y), 1.9);
+            let at = a.place(Hit::Word(0, 2)).unwrap();
+            drag_from(a, at, 120.0, 1.9, true);
         }),
         ("wrong-number", 2.0, |a| wrong_term(a, &["2x+6=14", "2x=8", "x=5"], &["2x+6=14", "2x=8", "x=5"])),
         ("wrong-number-dark", 2.0, |a| {
@@ -2151,8 +2185,7 @@ fn main() {
             wrong_chain_scene(a);
             run(a, 0.0, 1.8);
             let line = a.note().unwrap().lines(0)[0];
-            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
-            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 2.8);
+            drag_from(a, scr(a, (line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0), 120.0, 1.9, true);
         }),
         ("wrong-chain-dark", 4.0, |a| {
             a.can = ALL;
@@ -2161,14 +2194,13 @@ fn main() {
             a.notes.last_mut().unwrap().tint = 4;
             run(a, 0.0, 1.8);
             let line = a.note().unwrap().lines(0)[0];
-            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
-            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 2.8);
+            drag_from(a, scr(a, (line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0), 120.0, 1.9, true);
         }),
         ("wrong-integral", 4.0, |a| {
             wrong_integral_scene(a);
             run(a, 0.0, 1.8);
             let line = a.note().unwrap().lines(0)[0];
-            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+            drag_from(a, scr(a, (line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0), 120.0, 1.9, true);
         }),
         ("wrong-integral-dark", 4.0, |a| {
             a.can = ALL;
@@ -2177,7 +2209,7 @@ fn main() {
             a.notes.last_mut().unwrap().tint = 4;
             run(a, 0.0, 1.8);
             let line = a.note().unwrap().lines(0)[0];
-            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+            drag_from(a, scr(a, (line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0), 120.0, 1.9, true);
         }),
         ("wrong-numerator", 2.0, |a| wrong_fraction_scene(a)),
         ("wrong-numerator-dark", 2.0, |a| {
@@ -2203,6 +2235,41 @@ fn main() {
             a.tap(Hit::Set(Set::Theme(Theme::Dark)));
             between_steps(a);
         }),
+        ("steps-some", 4.0, |a| steps_under(a, &["3(x-2)+4=13"], 0, 60.0)),
+        ("steps-all", 4.0, |a| steps_under(a, &["3(x-2)+4=13"], 0, 220.0)),
+        ("steps-all-dark", 4.0, |a| {
+            a.can = ALL;
+            a.tap(Hit::Set(Set::Theme(Theme::Dark)));
+            wrong_term(a, &["3(x−2)+4=13"], &["3(x-2)+4=13"]);
+            a.tap(Hit::Tint(4));
+            run(a, 1.0, 1.8);
+            let line = a.note().unwrap().lines(0)[0];
+            spread_by(a, scr(a, line.left + 60.0, line.bottom), 220.0, 1.9);
+        }),
+        ("steps-first", 4.0, |a| steps_under(a, &["2x+6=14", "2x=8", "x=5"], 0, 220.0)),
+        ("steps-wrong", 4.0, |a| steps_under(a, &["2x+6=14", "2x=20"], 1, 220.0)),
+        ("steps-quadratic", 4.0, |a| steps_under(a, &["x^2-5x+6=0"], 0, 220.0)),
+        ("steps-loose", 4.0, |a| {
+            loose_marks(a);
+            run(a, 1.0, 1.8);
+            let line = a.auto_specs()[0].lines[2].clone();
+            spread_by(a, scr(a, line.left + 60.0, line.bottom), 220.0, 1.9);
+        }),
+        ("steps-typed", 4.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[300.0, 300.0]], true);
+            "2x+6=14\n2x=8".chars().for_each(|c| a.key(c));
+            a.tap(Hit::Tool(Tool::Pen));
+            run(a, 1.0, 1.8);
+            let b = a.note().unwrap().items()[0].bounds;
+            spread_by(a, scr(a, b.x + 60.0, b.bottom()), 220.0, 1.9);
+        }),
+        ("drag-half", 2.45, |a| dragged_out(a, &["2x+6=14", "2x=20"], 1, 55.0, false)),
+        ("drag-wrong", 4.0, |a| dragged_out(a, &["2x+6=14", "2x=20"], 1, 120.0, true)),
+        ("drag-right", 4.0, |a| dragged_out(a, &["2x+6=14", "2x=8"], 1, 120.0, true)),
+        ("drag-given", 4.0, |a| dragged_out(a, &["x^2-5x+6=0"], 0, 120.0, true)),
         ("tidy-auto-before", 2.0, |a| tidy_auto(a, false)),
         ("tidy-auto-after", 8.0, |a| tidy_auto(a, true)),
         ("fix-reading-row", 2.0, fix_reading_row),

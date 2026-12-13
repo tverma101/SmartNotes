@@ -92,7 +92,7 @@ impl Gap {
         }
     }
     /// Undoes `shift` for a touch. None inside the gap itself.
-    fn unshift(&self, note: &Note, x: f32, y: f32) -> Option<f32> {
+    pub(crate) fn unshift(&self, note: &Note, x: f32, y: f32) -> Option<f32> {
         if self.q.is_none() {
             return Some(0.0);
         }
@@ -166,10 +166,7 @@ impl App {
         let Some(live) = live else { return };
         if matches!(live, Live::Draw { .. }) {
             self.last_activity = self.now;
-            if self.opened_gap.is_some() {
-                self.opened_gap = None;
-                self.hint_open.go(0.0, self.now, 0.25);
-            }
+            self.fold();
             if let Screen::Note(i) = self.screen {
                 let q_at = self.notes[i]
                     .alive()
@@ -432,6 +429,7 @@ impl App {
                 s.shift(0.0, -dy);
                 let Screen::Note(i) = self.screen else { return };
                 let (id, cramped) = self.add_pen_ink(i, s, start);
+                self.pulls.wrote = Some(self.now);
                 self.ink_changed();
                 if cramped {
                     self.say("No room in this question. Undo or move your ink.");

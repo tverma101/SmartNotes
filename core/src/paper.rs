@@ -8,6 +8,7 @@ use crate::model::{page_at, page_rect, Body, Item, Look, Nib, Note, Point, State
 use crate::shapes;
 use crate::theme::*;
 use crate::tools::{Gap, Live};
+use crate::unfold::Work;
 use crate::words::{self, LEAD};
 
 /// How thick a mark is, for each size it comes in.
@@ -64,16 +65,6 @@ fn typeset_caret(lay: &crate::mathtext::Layout, ci: usize) -> Option<f32> {
 
 const NOTCH: f32 = 13.0;
 pub(crate) const RULE: f32 = 36.0;
-/// The space each step shown between two lines takes, when the lines'
-/// own height is not at hand.
-pub(crate) const GAP_ROW: f32 = 40.0;
-
-/// The row pitch for a step shown between two lines of this height: the
-/// answer size rule (four fifths of the writer's line), with air above
-/// and below so the line under it is never touched.
-pub(crate) fn gap_row_for(line_h: f32) -> f32 {
-    (0.8 * line_h).clamp(30.0, 72.0) + 16.0
-}
 
 /// The smallest and largest sizes a typeset answer is set at: readable,
 /// but never shouting over the writer's own line.
@@ -84,10 +75,16 @@ const ANSWER_WRAP_EM: f32 = 26.0;
 /// The air between two wrapped rows of a typeset answer.
 const ANSWER_ROW_GAP: f32 = 10.0;
 
+/// How much of something `deep` units into a card `tall` units high shows
+/// when `k` of the card is out: cards come out from under their line.
+fn comes_out(k: f32, tall: f32, deep: f32) -> f32 {
+    ((k * (tall + 30.0) - deep) / 30.0).clamp(0.0, 1.0)
+}
+
 /// The size at which a corrected line is set: four fifths of the size that
 /// matches the writer's own line, `wrote`, at its height of `line_h`. Sized
 /// by what was written, so a plain answer under a tall fraction stays small.
-fn answer_em(wrote: &str, fonts: &Text, line_h: f32) -> f32 {
+pub(crate) fn answer_em(wrote: &str, fonts: &Text, line_h: f32) -> f32 {
     let total = crate::mathtext::layout(wrote, fonts).map_or(0.75, |l| (l.ascent + l.descent).max(0.4));
     (0.8 * line_h / total).clamp(ANSWER_MIN_EM, ANSWER_MAX_EM)
 }
@@ -111,7 +108,7 @@ struct AnswerPrep {
 }
 
 /// The character offsets of a byte range.
-fn chars_of(s: &str, bytes: &std::ops::Range<usize>) -> std::ops::Range<usize> {
+pub(crate) fn chars_of(s: &str, bytes: &std::ops::Range<usize>) -> std::ops::Range<usize> {
     let count = |to: usize| s.char_indices().take_while(|(i, _)| *i < to).count();
     count(bytes.start)..count(bytes.end)
 }
@@ -205,7 +202,7 @@ pub(crate) fn answer_layouts(text: &str, fonts: &Text, want: f32, avail: f32) ->
 
 /// The baselines of answer rows stacked from `top`, and the bottom of the
 /// last one.
-fn answer_baselines(rows: &[AnswerRow], em: f32, top: f32) -> (Vec<f32>, f32) {
+pub(crate) fn answer_baselines(rows: &[AnswerRow], em: f32, top: f32) -> (Vec<f32>, f32) {
     let mut y = top - ANSWER_ROW_GAP;
     let baselines = rows
         .iter()
@@ -543,7 +540,7 @@ impl App {
         let (tinted_now, carets_now) = self.tinted_strokes(id);
         let full_ink = self.ink_stale
             || self.hint.is_some()
-            || self.opened_gap.is_some()
+            || self.unfolded.is_some()
             || self.ink_tinted != tinted_now
             || self.ink_carets != carets_now
             || self.focus_fade.moving(self.now)
@@ -569,7 +566,7 @@ impl App {
         if let Some(anchor) = word_hint_anchor {
             self.draw_word_hint(anchor);
         }
-        self.draw_opened_gap(id);
+        self.draw_unfolded();
         self.draw_live_tip();
         self.draw_reading_panel();
         self.draw_premise_pick();
@@ -638,8 +635,10 @@ impl App {
                     set(l, &mut self.scene.text, b, &runs, *size, look, c, paper, &muted, verdicts);
                     // While its hint is open, the part that slipped is laid
                     // over with the help colour: not a verdict, not a guess.
-                    if let Some((para, loc)) = self.word_hint.as_ref().filter(|h| h.item == k).and_then(|h| Some((h.para, h.located.as_ref()?))) {
-                        let (help, kk) = (stand_out(PLUM, &[paper], READABLE), self.hint_open.now(self.now));
+                    let card = self.word_hint.as_ref().filter(|h| h.item == k).and_then(|h| Some((h.para, h.located.as_ref()?, self.hint_open.now(self.now))));
+                    let steps = self.unfolded.as_ref().filter(|u| u.work == Work::Typed(k)).and_then(|u| Some((u.line, u.located.as_ref()?, u.open.now(self.now).min(1.0))));
+                    if let Some((para, loc, kk)) = card.or(steps) {
+                        let help = stand_out(PLUM, &[paper], READABLE);
                         for r in slip_rects(&self.scene.text, text, &runs, para, loc.start..loc.end, b, *size, look) {
                             l.round(rect(r.x - 2.0, r.y + size * 0.08, r.w + 4.0, size * 1.15), 4.0, 0.0, alpha(help, 0.16 * kk), alpha(help, 0.16 * kk));
                             l.fill(rect(r.x, r.y + size * 1.28, r.w, 2.0), alpha(help, kk));
@@ -710,9 +709,9 @@ impl App {
             _ => 28.0,
         };
         let eligible = self.word_explain_eligible(h.item, h.para);
-        let at_answer = h.correction.is_some() && self.shows_answer(h.level, h.explain.is_some());
+        let at_answer = h.shown().is_some() && self.shows_answer(h.level, h.explain.is_some());
         let prep = if at_answer {
-            let corr = h.correction.as_ref().unwrap();
+            let corr = h.shown().unwrap();
             let quiet = crate::app::quiet_words(h.witness.as_deref().unwrap_or(&h.message), &corr.line, h.answer.as_deref());
             self.answer_prep(corr, &quiet, [x, y, w], em)
         } else {
@@ -725,37 +724,43 @@ impl App {
             if self.shelf.prefs.answers {
                 Some(self.word_words(&h).to_string())
             } else {
-                let corr = h.correction.as_ref().unwrap();
+                let corr = h.shown().unwrap();
                 let target = h.answer.as_deref().unwrap_or(&corr.line);
                 Some(format!("{} Try {}.", h.witness.as_deref().unwrap_or(&h.message), target))
             }
         } else {
             Some(self.word_words(&h).to_string())
         };
+        let near = self.near();
         let rows: Vec<String> = match &words {
-            Some(text) => self.scene.text.wrap(Face::Regular, 21.0, text, w),
+            Some(text) => self.scene.text.wrap(Face::Regular, 21.0 * near, text, w),
             None => Vec::new(),
         };
         let foot = match &prep {
             Some(p) => p.foot,
-            None => y + 40.0 + rows.len() as f32 * 27.0,
+            None => y + 19.0 + (21.0 + rows.len() as f32 * 27.0) * near,
         };
         // Whatever is written below must not show through the words.
-        self.help_paper(rect(x - 8.0, y + 4.0, w + 16.0, foot + 14.0 - y), alpha(paper, k));
+        let tall = foot + 14.0 - y;
+        let out = |at: f32| comes_out(k, tall, at - y - 4.0);
+        self.help_paper(rect(x - 8.0, y + 4.0, w + 16.0, tall * k), alpha(paper, (4.0 * k).min(1.0)));
         self.scene.over.fill(rect(x, y + 4.0, w, 1.0), alpha(rule, k));
         if let Some(p) = &prep {
             let good = self.mark_on(State::Right, paper);
-            self.draw_answer_rows(h.correction.as_ref().unwrap(), p, x, k, plum, good);
+            self.draw_answer_rows(h.shown().unwrap(), p, x, &out, plum, good);
             let (t, l) = (&mut self.scene.text, &mut self.scene.over);
             for (i, row) in p.quiet.iter().enumerate() {
-                l.text(t, Face::Regular, 18.0, x, p.first + i as f32 * 23.0, alpha(soft, k), row.trim_end());
+                let at = p.first + i as f32 * 23.0 * near;
+                l.text(t, Face::Regular, 18.0 * near, x, at, alpha(soft, out(at)), row.trim_end());
             }
         } else {
             let (t, l) = (&mut self.scene.text, &mut self.scene.over);
             for (i, row) in rows.iter().enumerate() {
-                l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(plum, k), row.trim_end());
+                let at = y + 19.0 + (21.0 + i as f32 * 27.0) * near;
+                l.text(t, Face::Regular, 21.0 * near, x, at, alpha(plum, out(at)), row.trim_end());
             }
         }
+        let k = out(foot);
         if let Some(explain) = &h.explain {
             self.draw_explain(explain, [x, foot, w], k, inks, [Hit::WordExplainSend, Hit::WordExplainCancel]);
             return;
@@ -772,65 +777,6 @@ impl App {
         l.fill(rect(x, baseline + 4.0, e - x, 1.0), alpha(soft, k));
         let r = self.camera.to_screen(rect(x - 8.0, baseline - 20.0, e - x + 16.0, 40.0));
         self.hit(r, Hit::Ignore);
-    }
-
-    /// The proved steps between two right lines, set in the space the page
-    /// opens for them, at the answer size of the lines they sit between.
-    /// Drawn only: never saved, never exported.
-    fn draw_opened_gap(&mut self, id: usize) {
-        let Some(g) = self.opened_gap.clone() else { return };
-        let k = self.hint_open.now(self.now);
-        let lines = self.notes[id].lines(g.q);
-        let (Some(prev), Some(next)) = (lines.get(g.line - 1), lines.get(g.line)) else { return };
-        if k <= 0.0 {
-            return;
-        }
-        // The page parts half way between the two lines.
-        let top = (prev.bottom + next.top) / 2.0 + 10.0;
-        let x = prev.left.min(next.left);
-        let [paper, _, _, soft, _] = self.help_inks(prev.bottom);
-        let line_h = ((prev.bottom - prev.top) + (next.bottom - next.top)) / 2.0;
-        let row_h = gap_row_for(line_h);
-        // Lay every step out first, so the paper can cover their extent
-        // and the last one never reaches the line below.
-        enum Prepared {
-            Maths(crate::mathtext::Layout, f32),
-            Words(f32),
-        }
-        let mut prepared: Vec<Prepared> = Vec::with_capacity(g.lines.len());
-        let mut width = 0.0f32;
-        let mut top_edge = f32::MAX;
-        let mut bottom_edge = f32::MIN;
-        for (i, line) in g.lines.iter().enumerate() {
-            let y = top + (i as f32 + 0.6) * row_h * k;
-            match crate::mathtext::layout(line, &self.scene.text) {
-                Some(lay) => {
-                    let em = (0.8 * line_h / (lay.ascent + lay.descent)).clamp(ANSWER_MIN_EM, ANSWER_MAX_EM);
-                    width = width.max(lay.width * em);
-                    top_edge = top_edge.min(y - lay.ascent * em);
-                    bottom_edge = bottom_edge.max(y + lay.descent * em);
-                    prepared.push(Prepared::Maths(lay, em));
-                }
-                None => {
-                    let size = (0.8 * line_h / 0.75).clamp(18.0, 44.0);
-                    width = width.max(self.scene.text.width(Face::Regular, size, line));
-                    top_edge = top_edge.min(y - size * 0.8);
-                    bottom_edge = bottom_edge.max(y + size * 0.25);
-                    prepared.push(Prepared::Words(size));
-                }
-            }
-        }
-        if width > 0.0 {
-            self.help_paper(rect(x - 8.0, top_edge - 6.0, width + 16.0, bottom_edge - top_edge + 12.0), alpha(paper, k));
-        }
-        for (i, (line, prep)) in g.lines.iter().zip(&prepared).enumerate() {
-            let y = top + (i as f32 + 0.6) * row_h * k;
-            let t = &mut self.scene.text;
-            match prep {
-                Prepared::Maths(lay, em) => crate::mathtext::draw(&mut self.scene.over, t, lay, *em, x, y, alpha(soft, k)),
-                Prepared::Words(size) => _ = self.scene.over.text(t, Face::Regular, *size, x, y, alpha(soft, k), line),
-            }
-        }
     }
 
     /// Rebuilds the finished-ink layers for the current view: both layers
@@ -948,12 +894,30 @@ impl App {
     /// Whether the line help is open on is one the checker itself proved
     /// wrong, in a box or loose on the page.
     fn tip_is_wrong(&self, tip: &crate::app::LiveTip) -> bool {
+        self.is_wrong(tip.q, tip.auto, tip.line)
+    }
+
+    fn is_wrong(&self, q: usize, auto: Option<u64>, line: usize) -> bool {
         let Some(n) = self.note() else { return false };
-        let states = match tip.auto {
+        let states = match auto {
             Some(key) => n.auto_states.get(&key),
-            None => n.line_states().get(&tip.q),
+            None => n.line_states().get(&q),
         };
-        matches!(states.and_then(|s| s.get(tip.line)), Some(LineState::Wrong { .. }))
+        matches!(states.and_then(|s| s.get(line)), Some(LineState::Wrong { .. }))
+    }
+
+    /// The handwritten line whose card or steps are open: its question,
+    /// loose key, line and where it slipped.
+    fn asked(&self) -> Option<(usize, Option<u64>, usize, Option<&crate::insight::Located>)> {
+        if let Some(tip) = self.live_tip.as_ref().filter(|_| self.hint_open.to > 0.0) {
+            return Some((tip.q, tip.auto, tip.line, tip.located.as_ref()));
+        }
+        let steps = self.unfolded.as_ref().filter(|u| !u.closing())?;
+        match steps.work {
+            Work::Boxed(q) => Some((q, None, steps.line, steps.located.as_ref())),
+            Work::Loose(key) => Some((0, Some(key), steps.line, steps.located.as_ref())),
+            Work::Typed(_) => None,
+        }
     }
 
     /// The strokes of `ids` that drew `span` of `text`, worked out once
@@ -994,10 +958,10 @@ impl App {
 
     /// Of the strokes `ids` of the line an open tip is about, the ones that drew
     /// the part that slipped, or all of them when that is not certain.
-    fn slipped(&self, n: &Note, tip: &crate::app::LiveTip, texts: Option<&Vec<String>>, ids: &[usize]) -> std::collections::HashSet<usize> {
+    fn slipped(&self, n: &Note, located: Option<&crate::insight::Located>, text: Option<&String>, ids: &[usize]) -> std::collections::HashSet<usize> {
         let fallback = || ids.iter().copied().collect();
-        let Some(loc) = tip.located.as_ref() else { return fallback() };
-        let Some(text) = texts.and_then(|t| t.get(tip.line)) else { return fallback() };
+        let Some(loc) = located else { return fallback() };
+        let Some(text) = text else { return fallback() };
         let got = self.line_match(n, "help", text, loc.start..loc.end, ids);
         if got.strokes.is_empty() {
             fallback()
@@ -1011,8 +975,7 @@ impl App {
         if let Some((q, line)) = self.hint {
             return Some((Some(q), None, line));
         }
-        let tip = self.live_tip.as_ref().filter(|_| self.hint_open.to > 0.0)?;
-        Some((Some(tip.q), tip.auto, tip.line))
+        self.asked().map(|(q, auto, line, _)| (Some(q), auto, line))
     }
 
     /// The strokes the open help is about, drawn in a colour of their own
@@ -1023,20 +986,20 @@ impl App {
         if let Some((q, _)) = self.hint {
             return (0..n.items().len()).filter(|&k| n.items()[k].question == Some(q) && n.items()[k].reading.is_some_and(|r| r.wrong)).collect();
         }
-        let Some(tip) = self.live_tip.as_ref().filter(|_| self.hint_open.to > 0.0) else { return Default::default() };
+        let Some((q, auto, line, located)) = self.asked() else { return Default::default() };
         // Only the step that went wrong, not the ones it carried along.
-        if !self.tip_is_wrong(tip) {
+        if !self.is_wrong(q, auto, line) {
             return Default::default();
         }
-        if let Some(key) = tip.auto {
+        if let Some(key) = auto {
             let Some((_, _, specs)) = self.auto_now.as_ref().filter(|(id, ..)| *id == n.id) else { return Default::default() };
-            let Some(line) = crate::auto::at(n, specs, key).and_then(|s| s.lines.get(tip.line)) else { return Default::default() };
-            return self.slipped(n, tip, n.auto_texts.get(&key), &line.strokes);
+            let Some(written) = crate::auto::at(n, specs, key).and_then(|s| s.lines.get(line)) else { return Default::default() };
+            return self.slipped(n, located, n.auto_texts.get(&key).and_then(|t| t.get(line)), &written.strokes);
         }
-        let rows = n.rows(tip.q);
-        let Some(group) = rows.groups.get(tip.line) else { return Default::default() };
+        let rows = n.rows(q);
+        let Some(group) = rows.groups.get(line) else { return Default::default() };
         let ids: Vec<usize> = group.strokes.iter().map(|&k| rows.ids[k]).collect();
-        self.slipped(n, tip, n.line_texts.get(&tip.q), &ids)
+        self.slipped(n, located, n.line_texts.get(&q).and_then(|t| t.get(line)), &ids)
     }
 
     /// Every proved wrong handwritten term in this note, standing tinted
@@ -1117,7 +1080,7 @@ impl App {
 
     /// What help written at `y` on the open note is drawn with: the page's
     /// own colour, to lay it on, then help, plain, quiet and rule.
-    fn help_inks(&self, y: f32) -> [Rgba; 5] {
+    pub(crate) fn help_inks(&self, y: f32) -> [Rgba; 5] {
         let paper = self.note().map_or(PAPER, |n| n.paper_at(y));
         let text = seen(TEXT, paper);
         [paper, stand_out(PLUM, &[paper], READABLE), text, stand_out(SOFT, &[paper], READABLE), mix(paper, text, 0.15)]
@@ -1125,7 +1088,7 @@ impl App {
 
     /// Paper for a help card over `r`, stretched so that a line of work it
     /// would cut through is covered whole, never left showing in slivers.
-    fn help_paper(&mut self, r: Rect, paper: Rgba) {
+    pub(crate) fn help_paper(&mut self, r: Rect, paper: Rgba) {
         let Some(n) = self.note() else { return };
         let boxed = n.alive().flat_map(|q| n.lines(q)).map(|l| (l.left, l.top, l.right, l.bottom));
         let loose = self.auto_now.iter().filter(|(id, _, _)| *id == n.id).flat_map(|(_, _, specs)| specs);
@@ -1631,6 +1594,12 @@ impl App {
                         }
                     }
                     None => {
+                        // A given line has no mark, but its working can be
+                        // brought out from it.
+                        if !self.reading && matches!(state, LineState::Premise) && self.rows_under(Work::Loose(spec.key), i).is_some() {
+                            let r = rect(line.left - 16.0, line.top - 4.0, (line.right - line.left) + 32.0, (line.bottom - line.top) + 8.0);
+                            self.hit(cam.to_screen(r), Hit::LiveStepAuto(spec.key, i));
+                        }
                         if self.shelf.prefs.live_sums {
                             if let Some(answer) = self.notes[id].auto_answers.get(&spec.key).and_then(|a| a.get(i)).cloned().flatten() {
                                 self.live_answer_at(id, line.right, line.top, line.bottom, &answer);
@@ -1759,20 +1728,28 @@ impl App {
         let avail = w.min(PAGE_W - x - 20.0).max(80.0);
         let (rows, em) = answer_layouts(&corr.line, &self.scene.text, want, avail)?;
         let (baselines, bottom) = answer_baselines(&rows, em, y + 14.0);
-        let quiet = self.scene.text.wrap(Face::Regular, 18.0, quiet, w);
-        let first = bottom + 26.0;
-        let foot = first + quiet.len() as f32 * 23.0;
+        let near = self.near();
+        let quiet = self.scene.text.wrap(Face::Regular, 18.0 * near, quiet, w);
+        let first = bottom + 8.0 + 18.0 * near;
+        let foot = first + quiet.len() as f32 * 23.0 * near;
         Some(AnswerPrep { rows, em, quiet, baselines, first, foot })
     }
 
     /// Draws laid-out answer rows: the changed stretch in the right
     /// green, the rest in the help ink, over the card's paper.
-    fn draw_answer_rows(&mut self, corr: &crate::insight::Correction, prep: &AnswerPrep, x: f32, k: f32, plum: Rgba, good: Rgba) {
-        let marks = [crate::mathtext::Mark { chars: chars_of(&corr.line, &corr.right), color: alpha(good, k) }];
+    fn draw_answer_rows(&mut self, corr: &crate::insight::Correction, prep: &AnswerPrep, x: f32, out: &dyn Fn(f32) -> f32, plum: Rgba, good: Rgba) {
         let t = &mut self.scene.text;
         for (row, baseline) in prep.rows.iter().zip(&prep.baselines) {
+            let k = out(*baseline);
+            let marks = [crate::mathtext::Mark { chars: chars_of(&corr.line, &corr.right), color: alpha(good, k) }];
             crate::mathtext::draw_marked(&mut self.scene.over, t, &row.lay, prep.em, x + row.x_off, *baseline, alpha(plum, k), &marks);
         }
+    }
+
+    /// How much larger help is set on a page shown small, as on a phone,
+    /// so its words stay easy to read without zooming in first.
+    pub(crate) fn near(&self) -> f32 {
+        (0.75 / self.camera.zoom.max(0.05)).clamp(1.0, 1.5)
     }
 
     /// A small read-only explanation under a live handwritten line.
@@ -1785,15 +1762,16 @@ impl App {
         let x = h.x;
         let y = h.bottom + 6.0;
         let w = h.w.clamp(180.0, 620.0);
+        let near = self.near();
         let inks @ [paper, plum, _, _, rule] = self.help_inks(h.bottom);
         // Only a step the checker proved wrong itself may be explained
         // online, and only where that is set up; carried and grey lines
         // point at their root instead.
         let can_explain = self.tip_is_wrong(&h) && (h.explain.is_some() || self.can_explain());
-        let at_answer = h.correction.is_some() && self.shows_answer(h.level, h.explain.is_some());
+        let at_answer = h.shown().is_some() && self.shows_answer(h.level, h.explain.is_some());
         // Lay the answer out first, so its paper covers the whole card.
         let prep = if at_answer {
-            let corr = h.correction.as_ref().unwrap();
+            let corr = h.shown().unwrap();
             let quiet = crate::app::quiet_words(&h.message, &corr.line, h.answer.as_deref());
             self.answer_prep(corr, &quiet, [x, y, w], self.tip_em(&h))
         } else {
@@ -1803,14 +1781,14 @@ impl App {
             (Some(_), _) => None,
             // The corrected line will not typeset: say it in words.
             (None, answer) if at_answer => {
-                let target = answer.as_deref().or(h.correction.as_deref().map(|c| c.line.as_str())).unwrap_or_default();
+                let target = answer.as_deref().or(h.shown().map(|c| c.line.as_str())).unwrap_or_default();
                 Some(format!("{} Try {target}.", h.message))
             }
             (None, Some(answer)) if self.shelf.prefs.answers => Some(format!("{} Try {answer}.", h.message)),
             _ => Some(self.tip_words(&h).to_string()),
         };
-        let lines = text.map_or_else(Vec::new, |text| self.scene.text.wrap(Face::Regular, 21.0, &text, w));
-        let content_foot = prep.as_ref().map_or(y + 40.0 + lines.len() as f32 * 27.0, |p| p.foot);
+        let lines = text.map_or_else(Vec::new, |text| self.scene.text.wrap(Face::Regular, 21.0 * near, &text, w));
+        let content_foot = prep.as_ref().map_or(y + 19.0 + (21.0 + lines.len() as f32 * 27.0) * near, |p| p.foot);
         // Work written below must not show through the words. The consent
         // card and the answer lay down their own paper further on.
         let rest = match &h.explain {
@@ -1820,21 +1798,27 @@ impl App {
             Some(_) => 10.0,
         };
         let reading_h = self.reading_row_h(&h, w);
-        self.help_paper(rect(x - 8.0, y + 4.0, w + 16.0, content_foot + reading_h + rest - y - 4.0), alpha(paper, k));
+        let tall = content_foot + reading_h + rest - y - 4.0;
+        let out = |at: f32| comes_out(k, tall, at - y - 4.0);
+        self.help_paper(rect(x - 8.0, y + 4.0, w + 16.0, tall * k), alpha(paper, (4.0 * k).min(1.0)));
         self.scene.over.fill(rect(x, y + 4.0, w, 1.0), alpha(rule, k));
-        if let (Some(p), Some(corr)) = (&prep, &h.correction) {
+        if let (Some(p), Some(corr)) = (&prep, h.shown()) {
             let (good, soft) = (self.mark_on(State::Right, paper), inks[3]);
-            self.draw_answer_rows(corr, p, x, k, plum, good);
+            self.draw_answer_rows(corr, p, x, &out, plum, good);
             let (t, l) = (&mut self.scene.text, &mut self.scene.over);
             for (i, row) in p.quiet.iter().enumerate() {
-                l.text(t, Face::Regular, 18.0, x, p.first + i as f32 * 23.0, alpha(soft, k), row.trim_end());
+                let at = p.first + i as f32 * 23.0 * near;
+                l.text(t, Face::Regular, 18.0 * near, x, at, alpha(soft, out(at)), row.trim_end());
             }
         } else {
             let (t, l) = (&mut self.scene.text, &mut self.scene.over);
             for (i, line) in lines.iter().enumerate() {
-                l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(plum, k), line.trim_end());
+                let at = y + 19.0 + (21.0 + i as f32 * 27.0) * near;
+                l.text(t, Face::Regular, 21.0 * near, x, at, alpha(plum, out(at)), line.trim_end());
             }
         }
+        // What is below the words comes last, once the card is nearly out.
+        let k = out(content_foot + reading_h);
         if reading_h > 0.0 {
             self.draw_reading_row(&h, x, content_foot, w, k, inks);
         }
@@ -2320,13 +2304,6 @@ mod tests {
         assert!(plain.len() == 1 && plain[0].lay.width * em <= 90.5);
         // What will not typeset at all refuses, for the words fallback.
         assert!(answer_layouts("x₁₂", &t, 48.0, 500.0).is_none());
-    }
-
-    #[test]
-    fn an_answer_row_pitch_grows_with_the_line() {
-        use super::gap_row_for;
-        assert!(gap_row_for(80.0) > gap_row_for(40.0), "taller writing takes taller rows");
-        assert!((gap_row_for(40.0) - 48.0).abs() < 0.5, "four fifths of 40, plus air");
     }
 
     #[test]

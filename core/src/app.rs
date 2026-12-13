@@ -6,7 +6,7 @@ use crate::draw::{rect, Camera, Rect, Scene, Shape as Mark};
 use crate::lock::Pad;
 use crate::graph::Aid;
 use crate::model::{page_at, Body, Clip, Graph, Id, Item, Look, Nib, Note, State, Template, Undo, PAGE_W, STRIDE};
-use crate::settings::{Button, Set, Theme, Topic};
+use crate::settings::{Set, Theme, Topic};
 use crate::shapes::Shape;
 use crate::lock::Goal;
 use crate::settings::{Saved, MOST_PENS};
@@ -22,6 +22,7 @@ use crate::math::{
 use crate::store::{self, Folder, Shelf, Sort, View};
 use crate::theme::*;
 use crate::tools::{Gap, Live, Selection};
+use crate::unfold::Work;
 use crate::words;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -219,6 +220,9 @@ pub(crate) struct WordHint {
     /// The proved corrected line, when the checker proves one for this
     /// paragraph, and the line it was proved against.
     pub correction: Option<std::rc::Rc<crate::insight::Correction>>,
+    /// The line a pull brings out where there is no correction to show:
+    /// the line it should have been, or the answer the working leads to.
+    pub goal: Option<std::rc::Rc<crate::insight::Correction>>,
     pub before: Option<String>,
     pub explain: Option<ExplainUi>,
     pub item: usize,
@@ -272,6 +276,9 @@ pub(crate) struct LiveTip {
     pub located: Option<crate::insight::Located>,
     /// The corrected line, when the checker proves one.
     pub correction: Option<std::rc::Rc<crate::insight::Correction>>,
+    /// The line a pull brings out where there is no correction to show:
+    /// the line it should have been, or the answer the working leads to.
+    pub goal: Option<std::rc::Rc<crate::insight::Correction>>,
     pub bottom: f32,
     pub x: f32,
     pub w: f32,
@@ -279,17 +286,6 @@ pub(crate) struct LiveTip {
     pub answer: Option<String>,
     /// The optional online explanation under the checker's own words.
     pub explain: Option<ExplainUi>,
-}
-
-/// The proved steps shown between two right lines, drawn in the gap
-/// the spread opened. Display only: never ink, never saved.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct OpenedGap {
-    pub q: usize,
-    pub line: usize,
-    pub lines: Vec<String>,
-    pub before: String,
-    pub after: String,
 }
 
 /// Where the online explanation of a wrong step has got to. None of this is
@@ -874,6 +870,9 @@ pub(crate) struct CachedInk {
 /// each was laid out from.
 /// Corrections already worked out, by the line before and the wrong line.
 type Corrections = std::cell::RefCell<std::collections::HashMap<(String, String), Option<std::rc::Rc<crate::insight::Correction>>>>;
+/// Rows already worked out, by the page's lines, the line they go under and
+/// what the checker said of the page.
+type Unfolds = std::cell::RefCell<std::collections::HashMap<(String, usize, String), std::rc::Rc<Vec<crate::unfold::Row>>>>;
 type TypesetCache = std::collections::HashMap<(Id, usize, usize), (String, Option<std::rc::Rc<crate::mathtext::Layout>>)>;
 
 /// Most typeset layouts kept; past this the least recently used entry is
@@ -887,7 +886,8 @@ const MAX_TYPESET: usize = 512;
 enum PinchKind {
     Room,
     Step,
-    Gap,
+    /// Steps unfolding under a line, following the fingers.
+    Unfold,
     Word,
     /// A spread over an unread loose line: on release, type it.
     Type,
@@ -905,8 +905,6 @@ enum StepArm {
     CloseExplain,
     CloseAnswer,
     CloseTip,
-    OpenGap,
-    CloseGap,
     /// Spread over an unread loose line: type it on release.
     TypeLine,
 }
@@ -916,6 +914,9 @@ enum StepArm {
 #[derive(Clone, Copy)]
 struct StepTarget {
     kind: PinchKind,
+    work: Work,
+    /// Whether steps can unfold here, or already have.
+    steps: bool,
     item: usize,
     q: usize,
     auto: Option<u64>,
@@ -925,6 +926,17 @@ struct StepTarget {
     close: Option<StepArm>,
     /// The line's ink key, for `PinchKind::Type`.
     fix_key: u64,
+}
+
+/// Where one line of work is for two fingers: its bottom edge, the top and
+/// bottom of the line under it, how far each way counts, and whether its tip is open.
+struct Spot {
+    bottom: f32,
+    next: Option<[f32; 2]>,
+    left: f32,
+    right: f32,
+    floor: f32,
+    tip: bool,
 }
 
 /// Two fingers astride a worksheet question's bottom edge, deciding
@@ -941,6 +953,13 @@ struct StepTarget {
 #[derive(Clone, Copy)]
 struct PinchRoom {
     kind: PinchKind,
+    work: Work,
+    /// Whether steps can unfold here, or already have.
+    steps: bool,
+    /// How many rows were showing when the fingers came down, and how many
+    /// there are.
+    base: f32,
+    all: usize,
     /// The step row for `PinchKind::Step`; unused for `PinchKind::Room`.
     line: usize,
     /// The automatic question's key for a step on loose handwriting.
@@ -1090,7 +1109,11 @@ pub struct App {
     pub(crate) live_tip: Option<LiveTip>,
     /// The handwritten line being typed over, while one is.
     pub(crate) reading_target: Option<crate::reading::ReadingTarget>,
-    pub(crate) opened_gap: Option<OpenedGap>,
+    pub(crate) unfolded: Option<crate::unfold::Unfolded>,
+    /// What the last touches on lines were, and the line being dragged.
+    pub(crate) pulls: crate::pull::Pulls,
+    /// What unfolds under each line, by page text, line and verdicts.
+    pub(crate) unfolds: Unfolds,
     /// Last pen or hover moment, for the lines-as-I-write tidy pause.
     pub(crate) last_activity: f64,
     /// The note and question last written in, for that same tidy.
@@ -1557,7 +1580,9 @@ impl App {
             word_hint: None,
             live_tip: None,
             reading_target: None,
-            opened_gap: None,
+            unfolded: None,
+            pulls: Default::default(),
+            unfolds: Default::default(),
             last_activity: 0.0,
             write_seen: None,
             tidy_seen: None,
@@ -2034,9 +2059,7 @@ impl App {
         if self.live_tip.is_some() && self.hint_open.to == 0.0 && !self.hint_open.moving(now) {
             self.live_tip = None;
         }
-        if self.opened_gap.is_some() && self.hint_open.to == 0.0 && !self.hint_open.moving(now) {
-            self.opened_gap = None;
-        }
+        self.tend_unfolded();
         if self.qpanel.is_some() && self.qpanel_open.to == 0.0 && !self.qpanel_open.moving(now) {
             self.qpanel = None;
             self.qpanel_tall = 0.0;
@@ -2047,13 +2070,6 @@ impl App {
             self.qpanel = None;
             self.qpanel_open = Ease::at(0.0);
             self.qpanel_tall = 0.0;
-        }
-        if let Some(g) = self.opened_gap.clone() {
-            let still = matches!(self.screen, Screen::Note(i) if self.gap_still(i, &g));
-            if !still {
-                self.opened_gap = None;
-                self.hint_open.go(0.0, now, 0.25);
-            }
         }
         self.auto_tidy_idle();
         self.refresh_word_hint();
@@ -2788,7 +2804,8 @@ impl App {
             || self.focus_fade.moving(t)
             || self.hint_open.moving(t)
             || self.qpanel_open.moving(t)
-            || ((self.hint.is_some() || self.live_tip.is_some() || self.word_hint.is_some() || self.opened_gap.is_some()) && self.hint_open.to == 0.0)
+            || ((self.hint.is_some() || self.live_tip.is_some() || self.word_hint.is_some()) && self.hint_open.to == 0.0)
+            || self.unfolded.as_ref().is_some_and(|u| u.open.moving(t) || u.open.to == 0.0)
             || self.aid.moving()
             || self.travel.is_some()
             || self.fling.is_some()
@@ -2942,6 +2959,14 @@ impl App {
             self.forget_touches();
             self.dirty = true;
         }
+        if let Some(id) = self.pulls.held.as_ref().map(|pull| pull.id) {
+            match p.phase {
+                Phase::Move if p.id == id => return self.pull_to(p),
+                Phase::Up if p.id == id => return self.end_pull(p),
+                Phase::Down | Phase::Cancel => self.drop_pull(),
+                _ => {}
+            }
+        }
         if self.aid_pointer(p) {
             return;
         }
@@ -2957,23 +2982,14 @@ impl App {
                 if let Some((_, h @ (Hit::Hue | Hit::Shade | Hit::Weight), ..)) = self.pressed.filter(|h| h.0 == p.id) {
                     return self.slide_on(h, p.x, p.y);
                 }
-                // A stroke that starts inside a line with no verdict yet is
-                // writing, not a tap that wandered: while the press could
-                // still become either, keep its path, so once it moves like
-                // a stroke it can begin where the pointer came down. A tap
-                // that stays put still opens the line's feedback.
+                // A stroke that starts inside a line is writing, not a tap
+                // that wandered: while the press could still become either,
+                // keep its path, so once it moves like a stroke it can begin
+                // where the pointer came down. A tap that stays put still
+                // opens the line's feedback.
                 let ink = matches!(self.tool, Tool::Pen | Tool::Marker | Tool::Eraser)
                     || (self.tool == Tool::Shape && self.shelf.kit.shape == Shape::Any);
-                // Rubbing is never a wandered tap, so an eraser (the pen's
-                // other end, its button, or the tool) erases a checked
-                // line even when the rub starts on its ink.
-                let erasing = match (p.kind, self.shelf.prefs.button) {
-                    (Kind::Eraser, _) | (Kind::Button, Button::Erase) => true,
-                    (Kind::Button, Button::Select | Button::Highlight) => false,
-                    _ => self.tool == Tool::Eraser,
-                };
-                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(q, l), _, _)) if id == p.id && (erasing || !self.line_judged(q, l)))
-                    || matches!(self.pressed, Some((id, Hit::LiveStepAuto(key, l), _, _)) if id == p.id && (erasing || !self.line_judged_auto(key, l)));
+                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(..) | Hit::LiveStepAuto(..), _, _)) if id == p.id);
                 let on_print =
                     matches!(self.pressed, Some((id, Hit::PrintLine(..), _, _)) if id == p.id);
                 let write = ink
@@ -2983,8 +2999,14 @@ impl App {
                 if write {
                     self.pressed_path.push([p.x, p.y]);
                 }
-                if self.pressed.is_some_and(|(id, _, x, y)| id == p.id && far(x, y, 18.0)) {
-                    let at = self.pressed.map(|(_, _, x, y)| (x, y));
+                if self.pulls.stirred.is_none() && self.pressed.is_some_and(|(id, _, x, y)| id == p.id && far(x, y, crate::pull::STRAY)) {
+                    self.pulls.stirred = Some(self.now);
+                }
+                if let Some((_, h, x, y)) = self.pressed.filter(|(id, _, x, y)| *id == p.id && far(*x, *y, 18.0)) {
+                    if self.begin_pull(h, [x, y], p) {
+                        return;
+                    }
+                    let at = Some((x, y));
                     self.pressed = None;
                     self.dirty = true;
                     if write {
@@ -3033,7 +3055,13 @@ impl App {
                         Hit::Weight => return self.shelf_changed(),
                         _ => {}
                     }
+                    if self.tap_writes(h, p) {
+                        self.begin(p);
+                        self.extend(p);
+                        return self.end();
+                    }
                     self.tap(h);
+                    self.pulls.tapped = Some((h, self.now, [p.x, p.y]));
                 } else if self.live.as_ref().is_some_and(|l| l.0 == p.id) {
                     self.extend(p);
                     // Don't come back over what's being written.
@@ -3050,6 +3078,7 @@ impl App {
                 self.drop_plot();
                 self.pressed = None;
                 self.held = None;
+                self.drop_unfolding();
                 self.touches = Touches::default();
                 self.pinch = None;
                 self.cancel();
@@ -3074,6 +3103,7 @@ impl App {
         if let Some(h) = hit {
             self.menu_at = [p.x, p.y];
             self.pressed = Some((p.id, h, p.x, p.y));
+            (self.pulls.pressed, self.pulls.stirred) = (self.now, None);
             if matches!(h, Hit::Hue | Hit::Shade | Hit::Weight) {
                 return self.slide_on(h, p.x, p.y);
             }
@@ -3481,7 +3511,7 @@ impl App {
                 if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.auto.is_none() && t.line == l) && self.hint_open.to == 1.0 {
                     self.hint_open.go(0.0, self.now, 0.25);
                 } else {
-                    self.open_live_tip(q, l);
+                    self.open_help(h);
                 }
             }
             Hit::LiveFix => {
@@ -3510,7 +3540,7 @@ impl App {
                 if self.live_tip.as_ref().is_some_and(|t| t.auto == Some(key) && t.line == l) && self.hint_open.to == 1.0 {
                     self.hint_open.go(0.0, self.now, 0.25);
                 } else {
-                    self.open_live_tip_auto(key, l);
+                    self.open_help(h);
                 }
             }
             Hit::Word(k, para) => {
@@ -3532,8 +3562,8 @@ impl App {
                     let end = text.split('\n').nth(para).map_or(0, |p| p.chars().count());
                     let caret = (start + end).min(text.chars().count());
                     self.words_edit_at(b.x + 12.0, b.y + 12.0, Some(caret));
-                } else if !self.ignored(k, para) {
-                    self.open_word_hint(k, para);
+                } else {
+                    self.open_help(h);
                 }
             }
             Hit::Ignore => {
@@ -4656,6 +4686,16 @@ impl App {
         self.hint_open.go(1.0, self.now, 0.32);
     }
 
+    /// Opens the help card of the line a tap or a drag landed on.
+    pub(crate) fn open_help(&mut self, h: Hit) {
+        match h {
+            Hit::LiveStep(q, l) => self.open_live_tip(q, l),
+            Hit::LiveStepAuto(key, l) => self.open_live_tip_auto(key, l),
+            Hit::Word(k, para) if !self.ignored(k, para) => self.open_word_hint(k, para),
+            _ => {}
+        }
+    }
+
     fn open_live_tip(&mut self, q: usize, l: usize) {
         let Screen::Note(i) = self.screen else { return };
         let n = &self.notes[i];
@@ -4681,7 +4721,8 @@ impl App {
             return;
         }
         let Some(line) = spec.lines.get(l) else { return };
-        if self.live_mark_auto(key, l).is_none() {
+        let given = matches!(self.notes[i].auto_states.get(&key).and_then(|s| s.get(l)), Some(LineState::Premise));
+        if !given && self.live_mark_auto(key, l).is_none() {
             return;
         }
         let n = &self.notes[i];
@@ -4704,7 +4745,7 @@ impl App {
         let correction = self.line_correction(i, q, auto, line);
         self.hint = None;
         self.word_hint = None;
-        self.opened_gap = None;
+        self.unfolded = None;
         self.live_tip = Some(LiveTip {
             q,
             auto,
@@ -4713,6 +4754,7 @@ impl App {
             hint_text,
             located,
             correction,
+            goal: None,
             bottom: at[1],
             x: at[0],
             w: at[2],
@@ -6463,6 +6505,9 @@ impl App {
                     format!("Not identical: {}.", witness(counterexample))
                 } else if numeric {
                     format!("Not equal: {}.", witness(counterexample))
+                } else if counterexample.algebraic().is_none() && counterexample.number_pair().is_none() {
+                    // One point where exactly one of the two lines holds.
+                    format!("{} fits one line but not the other.", witness(counterexample))
                 } else {
                     format!("Not the same solutions: {}.", witness(counterexample))
                 };
@@ -6497,7 +6542,7 @@ impl App {
             && self.live.is_none()
             && self.live_tip.is_none()
             && self.word_hint.is_none()
-            && self.opened_gap.is_none()
+            && self.unfolded.is_none()
             && self.pinch.is_none()
             && self.menu.is_none()
             && self.sure.is_none()
@@ -6773,13 +6818,14 @@ impl App {
         self.note_help_typed(i, k, para);
         self.hint = None;
         self.live_tip = None;
-        self.opened_gap = None;
+        self.unfolded = None;
         self.word_hint = Some(WordHint {
             level: self.first_level(hint_text.is_some()),
             hint_text,
             located,
             witness,
             correction,
+            goal: None,
             before,
             explain: None,
             item: k,
@@ -6832,11 +6878,6 @@ impl App {
     /// The hint level the open tip sits at, for tests and the shell.
     pub fn live_tip_level(&self) -> Option<u8> {
         self.live_tip.as_ref().map(|t| self.level_now(t.level, t.explain.is_some()))
-    }
-
-    /// The between-lines steps on show, for tests and the shell.
-    pub fn shown_between(&self) -> Option<&[String]> {
-        self.opened_gap.as_ref().map(|g| g.lines.as_slice())
     }
 
     /// The short notice the app is showing, for tests and accessibility.
@@ -6908,16 +6949,6 @@ impl App {
     }
 
     /// Whether the checker has left a verdict on this line of work.
-    fn line_judged(&self, q: usize, l: usize) -> bool {
-        let Screen::Note(i) = self.screen else { return false };
-        self.notes[i].line_states().get(&q).and_then(|s| s.get(l)).is_some()
-    }
-
-    fn line_judged_auto(&self, key: u64, l: usize) -> bool {
-        let Screen::Note(i) = self.screen else { return false };
-        self.notes[i].auto_states.get(&key).and_then(|s| s.get(l)).is_some()
-    }
-
     /// The confident transcript of one handwritten line, if it has been read.
     pub(crate) fn line_transcript(&self, i: usize, q: usize, l: usize) -> Option<String> {
         self.notes[i].line_texts.get(&q).and_then(|t| t.get(l)).cloned()
@@ -7283,7 +7314,13 @@ impl App {
         self.touches.tapped = true;
     }
 
+    /// How many fingers and pens are down and free to move the page.
+    pub(crate) fn touches_down(&self) -> usize {
+        self.touches.down.len()
+    }
+
     pub(crate) fn forget_touches(&mut self) {
+        self.drop_unfolding();
         (self.pressed, self.held, self.touches) = (None, None, Touches::default());
         self.pinch = None;
     }
@@ -7342,12 +7379,14 @@ impl App {
         let mid_y = (self.camera.to_world(a[0], a[1])[1] + self.camera.to_world(b[0], b[1])[1]) / 2.0;
         let room = room_q.and_then(|q| {
             let anchor = self.note()?.questions[q].frame.bottom();
-            Some(StepTarget { kind: PinchKind::Room, item: 0, q, auto: None, line: 0, anchor, open: None, close: None, fix_key: 0 })
+            Some(StepTarget { kind: PinchKind::Room, work: Work::Boxed(q), steps: false, item: 0, q, auto: None, line: 0, anchor, open: None, close: None, fix_key: 0 })
         });
         let far = |t: &StepTarget| (t.anchor - mid_y).abs();
         // Equal distances go to the step, as the smaller target.
         let Some(target) = step.into_iter().chain(word).chain(room).min_by(|a, b| far(a).total_cmp(&far(b))) else { return };
-        let StepTarget { kind, item, q, auto, line, open: step_open, close: step_close, fix_key, .. } = target;
+        let StepTarget { kind, work, steps, item, q, auto, line, open: step_open, close: step_close, fix_key, .. } = target;
+        let base = self.unfolded_here(work, line).map_or(0.0, |u| u.open.to);
+        let all = if steps { self.rows_under(work, line).map_or(0, |rows| rows.len()) } else { 0 };
         let Some(n) = self.note() else { return };
         let max_extra = if kind == PinchKind::Word || auto.is_some() {
             0.0
@@ -7356,6 +7395,10 @@ impl App {
         };
         self.pinch = Some(PinchRoom {
             kind,
+            work,
+            steps: all > 0,
+            base,
+            all,
             line,
             auto,
             step_open,
@@ -7458,14 +7501,6 @@ impl App {
                     }
                 }
             }
-            StepArm::OpenGap => {
-                self.open_gap(q, l);
-            }
-            StepArm::CloseGap => {
-                if self.opened_gap.as_ref().is_some_and(|g| g.q == q && g.line == l) {
-                    self.close_gap();
-                }
-            }
             // A spread over an unread loose line never reaches here:
             // the pinch settles it as a typed line instead.
             StepArm::TypeLine => {}
@@ -7476,61 +7511,6 @@ impl App {
                 }
             }
         }
-    }
-
-    /// Opens the proved steps between lines `l - 1` and `l` in the
-    /// space between them. Display only: the lines are typeset soft
-    /// ink, never saved, and fold away on pinch-in, pen down or edit.
-    fn open_gap(&mut self, q: usize, l: usize) {
-        let Screen::Note(i) = self.screen else { return };
-        let Some((before, after, lines)) = self.steps_between(i, q, l) else { return };
-        self.hint = None;
-        self.live_tip = None;
-        self.word_hint = None;
-        self.opened_gap = Some(OpenedGap {
-            q,
-            line: l,
-            lines,
-            before,
-            after,
-        });
-        self.hint_open = Ease::at(0.0);
-        self.hint_open.go(1.0, self.now, 0.32);
-        self.dirty = true;
-    }
-
-    fn close_gap(&mut self) {
-        if self.opened_gap.is_some() {
-            self.hint_open.go(0.0, self.now, 0.25);
-            self.dirty = true;
-        }
-    }
-
-    /// The work skipped between line `l` of question `q` and the one
-    /// before it, with both lines' words. None unless both are proved, or
-    /// the first is the given, and something was skipped.
-    fn steps_between(&self, i: usize, q: usize, l: usize) -> Option<(String, String, Vec<String>)> {
-        let (before, after) = self.proved_pair(i, q, l)?;
-        let lines = crate::insight::between(before, after);
-        (!lines.is_empty()).then(|| (before.to_string(), after.to_string(), lines))
-    }
-
-    /// What lines `l - 1` and `l` say, when both are proved.
-    fn proved_pair(&self, i: usize, q: usize, l: usize) -> Option<(&str, &str)> {
-        let n = &self.notes[i];
-        let above = l.checked_sub(1)?;
-        let (states, texts, lines) = (n.line_states().get(&q)?, n.line_texts.get(&q)?, n.lines(q));
-        let right = |k: usize| lines.get(k).is_some_and(|line| line.state == State::Right);
-        let given = above == 0 && matches!(states.first(), Some(LineState::Given | LineState::Premise));
-        if !n.questions.get(q)?.alive || !right(l) || !(right(above) || given) {
-            return None;
-        }
-        Some((texts.get(above)?, texts.get(l)?))
-    }
-
-    /// Whether the opened steps still belong between the same two lines.
-    fn gap_still(&self, i: usize, g: &OpenedGap) -> bool {
-        self.proved_pair(i, g.q, g.line) == Some((&g.before, &g.after))
     }
 
     /// The level move a settled typed-box gesture takes.
@@ -7727,14 +7707,15 @@ impl App {
         {
             return None;
         }
-        // A finger already pressing this very step may still begin the
-        // gesture: claiming it below lifts that press, so its release
-        // settles the gesture instead of tapping the tip. Any other
-        // press — a button, a card, consent's Send — guards the gesture.
+        // A finger resting on a step of the same work may still begin the
+        // gesture, and on a small page it often rests a line or two away:
+        // claiming it lifts that press, so its release settles the gesture
+        // instead of tapping the tip. Any other press — a button, a card,
+        // consent's Send — guards the gesture.
         let (pressed_boxed, pressed_auto) = match self.pressed {
             None => (None, None),
-            Some((_, Hit::LiveStep(q, l), _, _)) => (Some((q, l)), None),
-            Some((_, Hit::LiveStepAuto(key, l), _, _)) => (None, Some((key, l))),
+            Some((_, Hit::LiveStep(q, _), _, _)) => (Some(q), None),
+            Some((_, Hit::LiveStepAuto(key, _), _, _)) => (None, Some(key)),
             Some(_) => return None,
         };
         let Screen::Note(i) = self.screen else { return None };
@@ -7745,14 +7726,16 @@ impl App {
             return None;
         }
         let margin = 24.0 / cam.zoom.max(0.05);
-        let (lo, hi) = (wa[1].min(wb[1]), wa[1].max(wb[1]));
+        let lo = wa[1].min(wb[1]);
         let mid_y = (wa[1] + wb[1]) / 2.0;
         let open_tip = self.live_tip.as_ref().filter(|_| self.hint_open.to == 1.0).map(|t| (t.auto, t.q, t.line));
-        let gap_open = self.opened_gap.as_ref().filter(|_| self.hint_open.to == 1.0).map(|g| (g.q, g.line));
         let mut best: Option<(f32, StepTarget)> = None;
         for q in n.alive() {
             let frame = n.questions[q].frame;
             if n.questions[q].script.is_some() || self.focus.is_some_and(|f| f != q) {
+                continue;
+            }
+            if pressed_auto.is_some() || pressed_boxed.is_some_and(|p| p != q) {
                 continue;
             }
             let inside_x = |x: f32| x >= frame.x - margin && x <= frame.right() + margin;
@@ -7763,56 +7746,31 @@ impl App {
                 continue;
             }
             let lines = n.lines(q);
+            let work = Work::Boxed(q);
+            // Lines under open steps have moved down with their ink.
+            let moved = |l: usize| self.unfolded.as_ref().filter(|u| u.work == work && l > u.line).map_or(0.0, |_| self.unfolded_height());
             for (l, line) in lines.iter().enumerate() {
-                // A press on either line beside a gap may lift into it.
-                let pressed = |k: usize| pressed_auto.is_none() && pressed_boxed.is_none_or(|p| p == (q, k));
-                if l > 0 && lo < line.top && line.top <= hi && (pressed(l) || pressed(l - 1)) {
-                    let prev = &lines[l - 1];
-                    let is_open = gap_open == Some((q, l));
-                    let (lx, lx1) = (prev.left.min(line.left) - 16.0 - margin, prev.right.max(line.right) + 32.0 + margin);
-                    let astride = lo >= prev.top - margin && hi <= frame.bottom() + margin && mid_y <= line.bottom + margin && [wa[0], wb[0]].iter().all(|x| (lx..=lx1).contains(x));
-                    let fits = if is_open { hi <= line.bottom + 340.0 } else { astride && self.steps_between(i, q, l).is_some() };
-                    if fits {
-                        // Anywhere in the space between is on the mark, and
-                        // beats the tip of the line whose edge it starts at.
-                        let anchor = mid_y.max(prev.bottom.min(line.top)).min(line.top.max(prev.bottom));
-                        let d = (mid_y - anchor).abs() - 0.01;
-                        let (open, close) = if is_open { (None, Some(StepArm::CloseGap)) } else { (Some(StepArm::OpenGap), None) };
-                        if best.is_none_or(|(bd, _)| d < bd) {
-                            best = Some((d, StepTarget { kind: PinchKind::Gap, item: 0, q, auto: None, line: l, anchor, open, close, fix_key: 0 }));
-                        }
+                let judged = matches!(line.state, State::Right | State::Wrong | State::DomainOnly);
+                let spot = Spot {
+                    bottom: line.bottom + moved(l),
+                    next: lines.get(l + 1).map(|n| [n.top + moved(l + 1), n.bottom + moved(l + 1)]),
+                    left: line.left.min(lines.get(l + 1).map_or(line.left, |n| n.left)),
+                    right: line.right.max(lines.get(l + 1).map_or(line.right, |n| n.right)),
+                    floor: frame.bottom() + self.unfolded_height(),
+                    tip: open_tip == Some((None, q, l)),
+                };
+                let (open, close) = if judged { self.step_arms(i, q, l, None) } else { (None, None) };
+                if let Some((d, target)) = self.spot_target(spot, [wa, wb], StepTarget { kind: PinchKind::Step, work, steps: false, item: 0, q, auto: None, line: l, anchor: 0.0, open, close, fix_key: 0 }) {
+                    if best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, target));
                     }
-                }
-                if !matches!(line.state, State::Right | State::Wrong | State::DomainOnly) || !pressed(l) {
-                    continue;
-                }
-                if !(lo < line.bottom && hi >= line.bottom) {
-                    continue;
-                }
-                if open_tip == Some((None, q, l)) {
-                    // The lower finger may rest on the open tip below
-                    // the line, even past the box's bottom edge, but
-                    // never into another question (checked above).
-                    if hi > line.bottom + 340.0 {
-                        continue;
-                    }
-                } else {
-                    let (lx, lx1) = (line.left - 16.0 - margin, line.right + 32.0 + margin);
-                    if !(lx <= wa[0] && wa[0] <= lx1 && lx <= wb[0] && wb[0] <= lx1) || hi > frame.bottom() + margin {
-                        continue;
-                    }
-                }
-                let (open, close) = self.step_arms(i, q, l, None);
-                let d = (mid_y - line.bottom).abs();
-                if (open.is_some() || close.is_some()) && best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, StepTarget { kind: PinchKind::Step, item: 0, q, auto: None, line: l, anchor: line.bottom, open, close, fix_key: 0 }));
                 }
             }
         }
         // The same gesture on a decided line of loose handwriting, with
         // the question's ink bounds standing in for a box frame.
         for spec in self.auto_specs() {
-            if !crate::auto::valid(n, &spec) {
+            if !crate::auto::valid(n, &spec) || pressed_boxed.is_some() || pressed_auto.is_some_and(|p| p != spec.key) {
                 continue;
             }
             let frame = spec.bounds();
@@ -7823,25 +7781,25 @@ impl App {
             if n.alive().any(|o| n.questions[o].frame.has(wa[0], wa[1]) || n.questions[o].frame.has(wb[0], wb[1])) {
                 continue;
             }
+            let work = Work::Loose(spec.key);
             for (l, line) in spec.lines.iter().enumerate() {
-                if !matches!(self.live_mark_auto(spec.key, l), Some(LiveMark::Check | LiveMark::Cross | LiveMark::Diamond)) || pressed_auto.is_some_and(|p| p != (spec.key, l)) || pressed_boxed.is_some() {
-                    continue;
-                }
-                if !(lo < line.bottom && hi >= line.bottom) {
-                    continue;
-                }
-                // Ink bounds end at the last line, so a finger below it
-                // has further to reach than in a drawn box.
-                if open_tip != Some((Some(spec.key), 0, l)) {
-                    let (lx, lx1) = (line.left - 16.0 - margin, line.right + 32.0 + margin);
-                    if !(lx <= wa[0] && wa[0] <= lx1 && lx <= wb[0] && wb[0] <= lx1) || hi > frame.bottom() + 4.0 * margin {
-                        continue;
+                let judged = matches!(self.live_mark_auto(spec.key, l), Some(LiveMark::Check | LiveMark::Cross | LiveMark::Diamond));
+                let next = spec.lines.get(l + 1);
+                let spot = Spot {
+                    bottom: line.bottom,
+                    next: next.map(|n| [n.top, n.bottom]),
+                    left: line.left.min(next.map_or(line.left, |n| n.left)),
+                    right: line.right.max(next.map_or(line.right, |n| n.right)),
+                    // Ink bounds end at the last line, so a finger below it
+                    // has further to reach than in a drawn box.
+                    floor: frame.bottom() + 3.0 * margin,
+                    tip: open_tip == Some((Some(spec.key), 0, l)),
+                };
+                let (open, close) = if judged { self.step_arms(i, 0, l, Some(spec.key)) } else { (None, None) };
+                if let Some((d, target)) = self.spot_target(spot, [wa, wb], StepTarget { kind: PinchKind::Step, work, steps: false, item: 0, q: 0, auto: Some(spec.key), line: l, anchor: 0.0, open, close, fix_key: 0 }) {
+                    if best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, target));
                     }
-                }
-                let (open, close) = self.step_arms(i, 0, l, Some(spec.key));
-                let d = (mid_y - line.bottom).abs();
-                if (open.is_some() || close.is_some()) && best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, StepTarget { kind: PinchKind::Step, item: 0, q: 0, auto: Some(spec.key), line: l, anchor: line.bottom, open, close, fix_key: 0 }));
                 }
             }
         }
@@ -7853,10 +7811,47 @@ impl App {
             let anchor = target.bounds.bottom();
             let d = (mid_y - anchor).abs();
             if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
-                best = Some((d, StepTarget { kind: PinchKind::Type, item: 0, q: 0, auto: target.auto, line: target.line, anchor, open: Some(StepArm::TypeLine), close: None, fix_key: target.key }));
+                best = Some((d, StepTarget { kind: PinchKind::Type, work: Work::Loose(0), steps: false, item: 0, q: 0, auto: target.auto, line: target.line, anchor, open: Some(StepArm::TypeLine), close: None, fix_key: target.key }));
             }
         }
         best.map(|(_, st)| st)
+    }
+
+    /// What two fingers at world `a` and `b` would do to one line of work.
+    /// They must lie across its bottom edge, the top edge of the line below,
+    /// or the steps already open between; anywhere in that space is on the
+    /// mark. Steps win wherever there are any, and the line's tip only moves
+    /// when the fingers are across the line itself.
+    fn spot_target(&self, spot: Spot, [a, b]: [[f32; 2]; 2], target: StepTarget) -> Option<(f32, StepTarget)> {
+        let margin = 24.0 / self.camera.zoom.max(0.05);
+        let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
+        let mid = (a[1] + b[1]) / 2.0;
+        let shown = self.unfolded_here(target.work, target.line).is_some();
+        let across = |y: f32| lo < y && y <= hi;
+        let foot = spot.next.map_or(spot.bottom, |[top, _]| top).max(spot.bottom);
+        let on_line = across(spot.bottom);
+        let on_steps = shown && lo < spot.bottom + self.unfolded_height() && hi >= spot.bottom;
+        // Fingers centred on the line below are about that line, not this one.
+        let on_gap = spot.next.is_some_and(|[top, bottom]| across(top) && mid <= top + 0.35 * (bottom - top));
+        if !(on_line || on_steps || on_gap) {
+            return None;
+        }
+        if shown || spot.tip {
+            // The lower finger may rest on what is open below the line.
+            if hi > foot.max(spot.bottom + self.unfolded_height()) + 340.0 {
+                return None;
+            }
+        } else {
+            let (left, right) = (spot.left - 16.0 - margin, spot.right + 32.0 + margin);
+            if hi > spot.floor + margin || [a[0], b[0]].iter().any(|x| !(left..=right).contains(x)) {
+                return None;
+            }
+        }
+        let steps = self.rows_under(target.work, target.line).is_some();
+        let anchor = if steps { mid.clamp(spot.bottom, foot) } else { spot.bottom };
+        let (open, close) = if on_line { (target.open.filter(|_| !steps), target.close) } else { (None, None) };
+        let target = StepTarget { anchor, steps, open, close, ..target };
+        (steps || open.is_some() || close.is_some()).then(|| ((mid - anchor).abs() - if steps { 0.01 } else { 0.0 }, target))
     }
 
     /// The typed paragraph row two fingers astride can move a hint
@@ -7878,7 +7873,7 @@ impl App {
         }
         let pressed_word = match self.pressed {
             None => None,
-            Some((_, Hit::Word(k, p), _, _)) => Some((k, p)),
+            Some((_, Hit::Word(k, _), _, _)) => Some(k),
             Some(_) => return None,
         };
         let Screen::Note(i) = self.screen else { return None };
@@ -7904,42 +7899,63 @@ impl App {
             let runs = words::runs(&self.scene.text, text, *size, look, *ticks, b.w, self.shelf.prefs.sums);
             for (row, run) in runs.iter().enumerate() {
                 let para = run.para;
-                if pressed_word.is_some_and(|p| p != (k, para)) {
+                if pressed_word.is_some_and(|p| p != k) {
                     continue;
                 }
-                if !matches!(run.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. })) {
+                if run.para_state.is_none() || runs.get(row + 1).is_some_and(|r| r.para == para) {
                     continue;
                 }
-                if self.ignored(k, para) {
-                    continue;
-                }
+                let work = Work::Typed(k);
+                let shown = self.unfolded_here(work, para).map_or(0.0, |_| self.unfolded_height());
                 let top = b.y + row as f32 * size * words::LEAD;
                 let bottom = top + size * words::LEAD;
-                if !(lo < bottom && hi >= bottom) {
+                if !(lo < bottom + shown && hi >= bottom) {
                     continue;
                 }
                 let (lx, lx1) = (b.x - margin, b.x + b.w + margin);
                 if !(lx <= wa[0] && wa[0] <= lx1 && lx <= wb[0] && wb[0] <= lx1) {
                     continue;
                 }
-                if !(top - margin <= mid_y && mid_y <= bottom + margin) {
+                if !(top - margin <= mid_y && mid_y <= bottom + shown + margin) {
                     continue;
                 }
-                // A line with nothing to say keeps ordinary zoom.
-                if self.word_hint_content(text, para).is_none() {
+                // A line the writer chose to ignore stays quiet, and one with
+                // nothing to say keeps ordinary zoom.
+                if self.ignored(k, para) {
                     continue;
                 }
-                let (open, close) = self.word_arms(k, para);
-                if open.is_none() && close.is_none() {
+                let steps = self.rows_under(work, para).is_some();
+                let wrong = matches!(run.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. }));
+                let (open, close) = if wrong && self.word_hint_content(text, para).is_some() { self.word_arms(k, para) } else { (None, None) };
+                let open = open.filter(|_| !steps);
+                if !steps && open.is_none() && close.is_none() {
                     continue;
                 }
                 let d = (mid_y - bottom).abs();
                 if best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, StepTarget { kind: PinchKind::Word, item: k, q: k, auto: None, line: para, anchor: bottom, open, close, fix_key: 0 }));
+                    best = Some((d, StepTarget { kind: PinchKind::Word, work, steps, item: k, q: k, auto: None, line: para, anchor: bottom, open, close, fix_key: 0 }));
                 }
             }
         }
         best.map(|(_, st)| st)
+    }
+
+    /// Whether fingers are moving steps open or shut right now.
+    pub(crate) fn pinch_unfolding(&self) -> bool {
+        self.pinch.is_some_and(|pr| pr.claimed && pr.kind == PinchKind::Unfold)
+    }
+
+    /// The gesture was taken away: the steps go back to how they were.
+    fn drop_unfolding(&mut self) {
+        if let Some(pr) = self.pinch.filter(|pr| pr.claimed && pr.kind == PinchKind::Unfold) {
+            self.unfold_to(pr.base);
+            self.settle_unfold(false);
+        }
+    }
+
+    /// The steps showing under this very line.
+    fn unfolded_here(&self, work: Work, l: usize) -> Option<&crate::unfold::Unfolded> {
+        self.unfolded.as_ref().filter(|u| (u.work, u.line) == (work, l) && u.open.to > 0.0)
     }
 
     /// A third finger came down: an undecided gesture is handed back to
@@ -7949,6 +7965,7 @@ impl App {
     fn pinch_overflow(&mut self) {
         let Some(pr) = self.pinch else { return };
         if pr.claimed {
+            self.drop_unfolding();
             self.pinch = Some(PinchRoom { claimed: false, drained: true, extra: 0.0, ..pr });
             self.pressed = None;
             self.held = None;
@@ -8014,6 +8031,9 @@ impl App {
                         if pr.kind == PinchKind::Room {
                             pr.extra = ((span_y - pr.start_span_y) / zoom.max(0.05)).clamp(0.0, pr.max_extra);
                         }
+                        if pr.kind == PinchKind::Unfold {
+                            self.unfold_to(crate::unfold::reach(pr.base, pr.all, span_y - pr.start_span_y, pr.start_span_y));
+                        }
                         self.pinch = Some(pr);
                         self.dirty = true;
                     }
@@ -8021,11 +8041,11 @@ impl App {
                         let extra = ((span_y - pr.start_span_y) / zoom.max(0.05)).clamp(0.0, pr.max_extra);
                         let decide = match pr.kind {
                             PinchKind::Room => crate::room::pinch_decide(span_x - pr.start_span_x, span_y - pr.start_span_y),
-                            PinchKind::Step | PinchKind::Gap | PinchKind::Word | PinchKind::Type => crate::room::pinch_decide_two_way(
+                            PinchKind::Step | PinchKind::Unfold | PinchKind::Word | PinchKind::Type => crate::room::pinch_decide_two_way(
                                 span_x - pr.start_span_x,
                                 span_y - pr.start_span_y,
-                                pr.step_open.is_some(),
-                                pr.step_close.is_some(),
+                                pr.step_open.is_some() || pr.steps && pr.base < pr.all as f32,
+                                pr.step_close.is_some() || pr.base > 0.0,
                             ),
                         };
                         match decide {
@@ -8040,19 +8060,19 @@ impl App {
                                 // Claiming lifts a press on this very step,
                                 // so the release settles this gesture
                                 // instead of tapping the tip.
-                                let lifts = |h: Hit| match pr.auto {
-                                    Some(key) => h == Hit::LiveStepAuto(key, pr.line),
-                                    None => h == Hit::LiveStep(pr.q, pr.line) || pr.kind == PinchKind::Gap && pr.line > 0 && h == Hit::LiveStep(pr.q, pr.line - 1),
+                                let lifts = |h: Hit| match (pr.work, h) {
+                                    (Work::Loose(key), Hit::LiveStepAuto(k, l)) => k == key && (l == pr.line || pr.steps && l == pr.line + 1),
+                                    (Work::Boxed(q), Hit::LiveStep(k, l)) => k == q && (l == pr.line || pr.steps && l == pr.line + 1),
+                                    (Work::Typed(item), Hit::Word(k, l)) => (k, l) == (item, pr.line),
+                                    _ => false,
                                 };
-                                if matches!(pr.kind, PinchKind::Step | PinchKind::Gap)
-                                    && self.pressed.is_some_and(|(_, h, ..)| lifts(h))
-                                {
+                                if matches!(pr.kind, PinchKind::Step | PinchKind::Word) && self.pressed.is_some_and(|(_, h, ..)| lifts(h)) {
                                     self.pressed = None;
                                 }
-                                if pr.kind == PinchKind::Word
-                                    && self.pressed.is_some_and(|(_, h, ..)| h == Hit::Word(pr.item, pr.line))
-                                {
-                                    self.pressed = None;
+                                // Spreading unfolds the steps wherever there are
+                                // any; closing folds them, or the open tip.
+                                if pr.steps && (span_y > pr.start_span_y || pr.base > 0.0) && self.begin_unfold(pr.work, pr.line) {
+                                    pr.kind = PinchKind::Unfold;
                                 }
                                 self.pinch = Some(pr);
                                 self.dirty = true;
@@ -8108,7 +8128,17 @@ impl App {
                         self.add_room(pr.q, pr.extra);
                     }
                 }
-                PinchKind::Step | PinchKind::Gap => {
+                PinchKind::Unfold => {
+                    // Too little travel to mean anything puts it back.
+                    if span_change.abs() < crate::room::PINCH_STEP_MIN {
+                        self.unfold_to(pr.base);
+                        self.settle_unfold(false);
+                    } else {
+                        self.unfold_to(crate::unfold::reach(pr.base, pr.all, span_change, pr.start_span_y));
+                        self.settle_unfold(span_change > 0.0);
+                    }
+                }
+                PinchKind::Step => {
                     let arm = if span_change > 0.0 { pr.step_open } else { pr.step_close };
                     if let Some(arm) = arm.filter(|_| crate::room::pinch_settles_step(span_change, pr.velocity)) {
                         self.apply_step_arm(pr.q, pr.line, pr.auto, arm);
@@ -8230,17 +8260,8 @@ impl App {
     }
 
     pub(crate) fn gap(&self) -> Gap {
-        if let Some(g) = &self.opened_gap {
-            if let Some(n) = self.note() {
-                let lines = n.lines(g.q);
-                let row = match (g.line.checked_sub(1).and_then(|l| lines.get(l)), lines.get(g.line)) {
-                    (Some(a), Some(b)) => crate::paper::gap_row_for(((a.bottom - a.top) + (b.bottom - b.top)) / 2.0),
-                    _ => crate::paper::GAP_ROW,
-                };
-                let by = (g.lines.len() as f32 * row + 20.0) * self.hint_open.now(self.now);
-                return Gap::open(n, g.q, g.line - 1, by);
-            }
-            return Gap::default();
+        if let Some(open) = self.note().and_then(|n| self.unfolded_gap(n)) {
+            return open;
         }
         let (Some((q, l)), Some(n)) = (self.hint, self.note()) else { return Gap::default() };
         Gap::open(n, q, l, HINT * self.hint_open.now(self.now))
@@ -8432,8 +8453,8 @@ mod tests {
     #[test]
     fn quiet_words_drop_what_the_answer_already_says() {
         assert_eq!(
-            quiet_words("Not the same solutions: x = 5. Check this number. Read as x=5.", "x = 4", Some("x=4")),
-            "Not the same solutions: x = 5. Check this number.",
+            quiet_words("x = 5 fits one line but not the other. Check this number. Read as x=5.", "x = 4", Some("x=4")),
+            "x = 5 fits one line but not the other. Check this number.",
             "the reading goes, the evidence stays"
         );
         assert_eq!(
@@ -8447,8 +8468,8 @@ mod tests {
             "a sentence stating the corrected line is dropped"
         );
         assert_eq!(
-            quiet_words("Not the same solutions: x = 5. Check this number.", "x = 4", Some("x=4")),
-            "Not the same solutions: x = 5. Check this number.",
+            quiet_words("x = 5 fits one line but not the other. Check this number.", "x = 4", Some("x=4")),
+            "x = 5 fits one line but not the other. Check this number.",
             "evidence that does not repeat the answer is kept whole"
         );
     }

@@ -679,6 +679,8 @@ impl App {
                 tip("Undo", "Tap with two fingers"),
                 tip("Redo", "Tap with three fingers"),
                 tip("Zoom", "Pinch"),
+                tip("See the steps", "Spread two fingers on a line"),
+                tip("See the answer", "Tap a line, then drag it down"),
                 tip("Straight line", "Hold the pen still at the end"),
                 tip("Check a graph", "Hold and drag an equation"),
                 tip("A note's menu", "Hold the note"),

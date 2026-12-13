@@ -920,7 +920,8 @@ impl App {
         if self.reading_row(t).is_none() {
             return 0.0;
         }
-        if w < 340.0 { 96.0 } else { 54.0 }
+        let n = self.near();
+        if w < 340.0 * n { 104.0 * n } else { 62.0 * n }
     }
 
     /// Draws the reading row at `foot`, returning nothing: the paper
@@ -928,45 +929,48 @@ impl App {
     pub(crate) fn draw_reading_row(&mut self, t: &LiveTip, x: f32, foot: f32, w: f32, k: f32, inks: [crate::theme::Rgba; 5]) {
         let Some((label, text, action)) = self.reading_row(t) else { return };
         let [paper, plum, plain, soft, rule] = inks;
-        let stacked = w < 340.0;
-        let baseline = foot + 34.0;
-        let action_w = self.scene.text.width(Face::SemiBold, 16.0, action) + 46.0;
+        let n = self.near();
+        let stacked = w < 340.0 * n;
+        let baseline = foot + 40.0 * n;
+        let action_w = self.scene.text.width(Face::SemiBold, 16.0 * n, action) + 46.0 * n;
         let button = |app: &mut App, bx: f32, by: f32| {
-            let r = Rect { x: bx, y: by, w: action_w, h: 36.0 };
+            let r = Rect { x: bx, y: by, w: action_w, h: 36.0 * n };
             let l = &mut app.scene.over;
-            l.round(r, 10.0, 1.5, alpha(paper, k), alpha(plum, k));
-            crate::icons::icon(l, crate::icons::PEN, bx + 19.0, by + 18.0, 0.72, alpha(plum, k));
-            l.text(&mut app.scene.text, Face::SemiBold, 16.0, bx + 32.0, by + 24.0, alpha(plum, k), action);
+            l.round(r, 10.0 * n, 1.5, alpha(paper, k), alpha(plum, k));
+            crate::icons::icon(l, crate::icons::PEN, bx + 19.0 * n, by + 18.0 * n, 0.72 * n, alpha(plum, k));
+            l.text(&mut app.scene.text, Face::SemiBold, 16.0 * n, bx + 32.0 * n, by + 24.0 * n, alpha(plum, k), action);
             let scale = (app.camera.zoom * app.scene.density).max(0.05);
-            let pad = ((40.0 / scale) - 36.0).max(0.0) / 2.0;
+            let pad = ((40.0 / scale) - 36.0 * n).max(0.0) / 2.0;
             let hit = app.camera.to_screen(r.grow(pad));
             app.hit(hit, Hit::LiveFix);
         };
-        self.scene.over.fill(Rect { x, y: foot + 8.0, w, h: 1.0 }, alpha(rule, k));
-        let label_w = self.scene.text.width(Face::SemiBold, 15.0, &label);
-        self.scene.over.text(&mut self.scene.text, Face::SemiBold, 15.0, x, baseline, alpha(soft, k), &label);
+        self.scene.over.fill(Rect { x, y: foot + 5.0 * n, w, h: 1.0 }, alpha(rule, k));
+        let label_w = self.scene.text.width(Face::SemiBold, 15.0 * n, &label);
+        self.scene.over.text(&mut self.scene.text, Face::SemiBold, 15.0 * n, x, baseline, alpha(soft, k), &label);
         if !text.trim().is_empty() {
-            let room = if stacked { w - label_w - 20.0 } else { w - label_w - action_w - 28.0 };
-            let mx = x + label_w + 12.0;
+            let room = if stacked { w - label_w - 20.0 * n } else { w - label_w - action_w - 28.0 * n };
+            let mx = x + label_w + 12.0 * n;
             match crate::mathtext::layout(&text, &self.scene.text) {
                 Some(lay) => {
-                    let em = (room / lay.width.max(0.1)).clamp(11.0, 25.0).min(25.0);
+                    // A tall fraction stays between the rule and the card's edge.
+                    let tall = (32.0 * n / lay.ascent.max(0.1)).min(24.0 * n / lay.descent.max(0.1));
+                    let em = (room / lay.width.max(0.1)).min(tall).clamp(11.0, 25.0 * n);
                     crate::mathtext::draw(&mut self.scene.over, &mut self.scene.text, &lay, em, mx, baseline + 2.0, alpha(plain, k));
                 }
                 None => {
-                    let size = if stacked { 19.0 } else { 19.0f32.min(room.max(60.0) / text.chars().count().max(1) as f32 * 1.8) };
-                    self.scene.over.text(&mut self.scene.text, Face::Regular, size.clamp(13.0, 19.0), mx, baseline, alpha(plain, k), &text);
+                    let size = if stacked { 19.0 * n } else { (19.0 * n).min(room.max(60.0) / text.chars().count().max(1) as f32 * 1.8) };
+                    self.scene.over.text(&mut self.scene.text, Face::Regular, size.clamp(13.0, 19.0 * n), mx, baseline, alpha(plain, k), &text);
                 }
             }
             if stacked {
-                button(self, x + (w - action_w).max(0.0), foot + 52.0);
+                button(self, x + (w - action_w).max(0.0), foot + 60.0 * n);
             } else {
-                button(self, x + w - action_w, baseline - 28.0);
+                button(self, x + w - action_w, baseline - 24.0 * n);
             }
         } else if stacked {
-            button(self, x, foot + 52.0);
+            button(self, x, foot + 60.0 * n);
         } else {
-            button(self, x + label_w + 14.0, baseline - 28.0);
+            button(self, x + label_w + 14.0 * n, baseline - 24.0 * n);
         }
     }
 

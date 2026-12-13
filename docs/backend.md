@@ -202,11 +202,11 @@ Spread far enough and release to open the room and move the print and ink
 below in one undo step. Writing just below a box can grow it into blank space
 without covering another question's print.
 
-In the page view, a vertical spread across a checked handwritten step opens
-its local feedback. A second spread on a proven-wrong step with a configured
-provider opens the consent card or shows an already approved explanation.
-Pinching inward folds back one level. The online request still requires a
-separate tap on Send.
+In the page view, a vertical spread across a line of work unfolds its proved
+steps. Only where there are none to show does it open the line's card, and a
+further spread on a proven-wrong step with a configured provider opens the
+consent card or shows an already approved explanation. Pinching inward folds
+back one level. The online request still requires a separate tap on Send.
 
 `Save as PDF` uses the native save dialog and copies the shared exporter's
 PDF. Share, print and save-page-as-picture remain Android-only and are not

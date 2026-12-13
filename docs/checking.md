@@ -1981,6 +1981,29 @@ the line closes or refreshes the card; ignoring it mutes that paragraph to grey
 without touching its text. That choice is saved with the note and retires when
 the ignored paragraph itself is edited, so it cannot colour a different line.
 
+### Steps under a line
+
+`core/src/worked.rs` works out the rest of a problem from a line, and every
+step it returns has been through the checker: each follows from the one before
+and from the page above. A line it cannot finish gives no steps, and then none
+of the gestures below do anything to it.
+
+- **Spreading two fingers** on a line unfolds the steps under it
+  (`core/src/unfold.rs`). How far they spread decides how many show; all the
+  way shows them down to the answer. Under a wrong line the first row says
+  where to look, the next is the line as it should have read, and the rest go
+  on from there. Between two right lines only the work skipped between them
+  shows.
+- **Tapping a line and dragging it down** pulls its answer out from under it
+  (`core/src/pull.rs`). A wrong line shows how it should read, with the changed
+  part in green. A right line says what the step did and shows where the
+  problem ends. A starting line says how to begin. Resting a finger on the
+  line first works as well as the tap.
+
+Both follow the fingers, go back if let go early, and are only drawn: they are
+never saved, exported or read back as work. A plain drag still scrolls, and
+the pen still writes: dots and strokes on a judged line are ink.
+
 ## Evidence and versioning
 
 Every verdict is tied to the exact input it was computed from, the reader,
