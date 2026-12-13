@@ -2823,6 +2823,33 @@ fn a_broken_file_never_loses_the_others() {
 }
 
 #[test]
+fn a_second_unreadable_library_keeps_both_files() {
+    let dir = folder("shelf-twice");
+    App::load(1200.0, 750.0, 2.0, &dir);
+    std::fs::write(dir.join("library.json"), b"not json").unwrap();
+    std::fs::write(dir.join("library.unreadable"), b"earlier library").unwrap();
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(!app.notes.is_empty(), "the notes still open");
+    assert_eq!(std::fs::read(dir.join("library.unreadable")).unwrap(), b"earlier library");
+    assert_eq!(std::fs::read(dir.join("library-2.unreadable")).unwrap(), b"not json");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_second_set_aside_note_does_not_replace_the_first() {
+    let dir = folder("set-aside-twice");
+    App::load(1200.0, 750.0, 2.0, &dir);
+    // A note already set aside for a recovery, then another bad file with
+    // the same name (after an id was reused). Both must survive.
+    std::fs::write(dir.join("note-3.unreadable"), b"earlier recovery").unwrap();
+    std::fs::write(dir.join("note-3.bin"), b"\x01nonsense").unwrap();
+    App::load(1200.0, 750.0, 2.0, &dir);
+    assert_eq!(std::fs::read(dir.join("note-3.unreadable")).unwrap(), b"earlier recovery");
+    assert_eq!(std::fs::read(dir.join("note-3-2.unreadable")).unwrap(), b"\x01nonsense");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_set_aside_note_keeps_its_pictures() {
     // A note that won't open is set aside, and opening must not collect
     // the pictures only it names, or it could never be recovered whole.
