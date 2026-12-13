@@ -1488,7 +1488,15 @@ impl ExactConst {
                     ExactAtom::Root(d),
                     Rational::ONE.over(coeff.times(Rational::from_int(d))?)?,
                 )?,
-                ExactAtom::Ln(_) => return None,
+                ExactAtom::Ln(p) => {
+                    // A quotient of two multiples of the same logarithm
+                    // atom is the ratio of their coefficients:
+                    // `ln(8)/ln(2) = 3`, since `ln(8) = 3 ln(2)` here.
+                    if self.rat.is_zero() && self.len == 1 && self.terms[0].0 == ExactAtom::Ln(p) {
+                        return Some(Self::rational(self.terms[0].1.over(coeff)?));
+                    }
+                    return None;
+                }
             };
             return self.mul(&inverse);
         }

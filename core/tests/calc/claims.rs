@@ -185,11 +185,8 @@ fn unproved_lookalikes_stay_grey() {
         "lim_{x->0} sqrt(x) = 0",
         "lim_{x->0-} sqrt(x) = 0",
         "lim_{x->1} sqrt(1-x) = 0",
-        // Bounded oscillation times a growing factor proves nothing.
-        "lim_{x->inf} x*sin(x) = inf",
         // A sum inside the growth lane is not classified factor by factor.
         "lim_{x->inf} (e^x-1)/x = inf",
-        "lim_{x->1} (e^x-e)/(x-1) = e",
         // A symbolic answer the rational lane cannot state.
         "lim_{x->1} (x+1) = 2x",
     ] {
@@ -198,6 +195,9 @@ fn unproved_lookalikes_stay_grey() {
     // Sine at infinity attains separated values on and on, so the
     // limit does not exist: claiming 0 is decidedly wrong.
     assert!(is_wrong("lim_{x->inf} sin(x) = 0"));
+    // The same oscillation times a growing factor still has no limit:
+    // claiming infinity is decidedly wrong, not merely unproved.
+    assert!(is_wrong("lim_{x->inf} x*sin(x) = inf"));
     // The contract's two-interval rule: `ln(x) + C` is not proved an
     // antiderivative of `1/x` on both intervals, so it stays grey
     // while `ln|x|` is green.

@@ -132,7 +132,7 @@ const LIM_CASES: &[Case] = &[
         ("= 0", "Put in x = 0."),
     ]),
     (&["lim x->2 (x^2-4)/(x-2)"], &[
-        ("lim_{x->2} (x^2-4)/(x-2) = lim_{x->2} (x - 2)(x + 2)/(x - 2)", "Factor."),
+        ("= lim_{x->2} (x - 2)(x + 2)/(x - 2)", "Factor."),
         ("= lim_{x->2} (x + 2)", "Cancel x - 2."),
         ("= 4", "Put in x = 2."),
     ]),

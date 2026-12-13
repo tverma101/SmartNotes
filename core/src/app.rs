@@ -6032,6 +6032,32 @@ impl App {
                         "the derivative does not change sign at x = {}",
                         number(*at)
                     ),
+                    ApplicationEvidence::ConcaveMissing { at, up } => format!(
+                        "the function is concave {} at x = {} too",
+                        if *up { "up" } else { "down" },
+                        number(*at)
+                    ),
+                    ApplicationEvidence::ConcaveExtra { at, up } => format!(
+                        "the function is not concave {} at x = {}",
+                        if *up { "up" } else { "down" },
+                        number(*at)
+                    ),
+                    ApplicationEvidence::NoInflection { at } => format!(
+                        "the second derivative does not change sign at x = {}",
+                        number(*at)
+                    ),
+                    ApplicationEvidence::InflectionMissing { at } => format!(
+                        "x = {} is an inflection point too",
+                        number(*at)
+                    ),
+                    ApplicationEvidence::CriticalMissing { at } => format!(
+                        "x = {} is a critical point too",
+                        number(*at)
+                    ),
+                    ApplicationEvidence::CriticalExtra { at } => format!(
+                        "x = {} is not a critical point",
+                        number(*at)
+                    ),
                     ApplicationEvidence::ExtremumValue { kind, value } => format!(
                         "the {} is {}",
                         match kind {
@@ -6503,6 +6529,18 @@ impl App {
                         Some(ApplicationEvidence::MonotonicMissing { .. })
                         | Some(ApplicationEvidence::MonotonicExtra { .. }) => {
                             "Not the monotonic interval"
+                        }
+                        Some(ApplicationEvidence::ConcaveMissing { .. })
+                        | Some(ApplicationEvidence::ConcaveExtra { .. }) => {
+                            "Not the concavity"
+                        }
+                        Some(ApplicationEvidence::NoInflection { .. })
+                        | Some(ApplicationEvidence::InflectionMissing { .. }) => {
+                            "Not the inflection point"
+                        }
+                        Some(ApplicationEvidence::CriticalMissing { .. })
+                        | Some(ApplicationEvidence::CriticalExtra { .. }) => {
+                            "Not the critical points"
                         }
                         _ => "Not the extremum",
                     };

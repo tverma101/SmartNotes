@@ -308,6 +308,21 @@ pub enum ApplicationEvidence {
     NotCritical { at: Rational, slope: Rational },
     /// The derivative is zero at `at`, but it does not change sign there.
     NoExtremum { at: Rational },
+    /// A concavity claim omits an exact point where the function is concave
+    /// the claimed way.
+    ConcaveMissing { at: Rational, up: bool },
+    /// A concavity claim includes an exact point where the function is not
+    /// concave the claimed way.
+    ConcaveExtra { at: Rational, up: bool },
+    /// An inflection claim names a point of the function where the second
+    /// derivative does not change sign.
+    NoInflection { at: Rational },
+    /// An inflection claim omits an exact inflection point.
+    InflectionMissing { at: Rational },
+    /// A critical-points claim omits an exact critical point.
+    CriticalMissing { at: Rational },
+    /// A critical-points claim names a point that is not critical.
+    CriticalExtra { at: Rational },
     /// The exact absolute extremum on the stated interval is `value`.
     ExtremumValue {
         kind: ExtremumKind,

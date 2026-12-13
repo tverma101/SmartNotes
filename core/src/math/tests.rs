@@ -541,10 +541,12 @@ fn exact_quadratic_roots_compare_and_order_written_forms() {
         };
         assert_eq!(values, Some((left.to_string(), right.to_string())), "{line}");
     }
-    // Two different radicands cannot be ordered by this slice.
+    // Two different radicands cannot be ordered by this slice, but
+    // the exact-value lane decides the equality by bounds:
+    // `sqrt(2)+sqrt(3) > 3 > sqrt(5)`, so the claim is wrong.
     assert!(matches!(
         check_step("sqrt(2)+sqrt(3) = sqrt(5)", "sqrt(2)+sqrt(3) = sqrt(5)"),
-        Step::Unsupported(_)
+        Step::Wrong { .. }
     ));
 }
 
@@ -731,10 +733,12 @@ fn pi_polynomial_claims_compare_coefficients_exactly() {
         check_step("pi > 3", "pi > 3"),
         Step::Unsupported(StepError::UnsupportedConstant)
     );
-    // `e` has no exact decimal stand-in either.
+    // `e` has no exact decimal stand-in: the exact-value lane proves
+    // `e` lies strictly above the written decimal, so the claim that
+    // it equals the decimal is wrong, not merely unproved.
     assert_eq!(
-        check_step("e = 2.718", "e = 2.718"),
-        Step::Unsupported(StepError::UnsupportedConstant)
+        constant_values(&check_step("e = 2.718", "e = 2.718")),
+        Some(("e".to_string(), "1359/500".to_string()))
     );
 }
 
@@ -1028,16 +1032,24 @@ fn quadratic_lane_refuses_mixed_kinds_and_unformable_points() {
     // A written radical this slice cannot read must not fall through to a
     // lane that compares empty solution sets and calls the step right.
     for line in [
-        "sqrt(1000003) = 1",
         "sqrt(2) = 1.414 or sqrt(2) = 1.42",
         "sqrt(2) = 1.414 = 1.414",
-        "sqrt(2) + sqrt(3) = sqrt(5)",
     ] {
         assert!(
             matches!(check_step(line, line), Step::Unsupported(_)),
             "{line} must stay grey"
         );
     }
+    // Oversized for this slice, but the exact-value lane proves the
+    // root exceeds 1000, so claiming 1 is wrong there.
+    assert!(matches!(
+        check_step("sqrt(1000003) = 1", "sqrt(1000003) = 1"),
+        Step::Wrong { .. }
+    ));
+    assert!(matches!(
+        check_step("sqrt(2) + sqrt(3) = sqrt(5)", "sqrt(2) + sqrt(3) = sqrt(5)"),
+        Step::Wrong { .. }
+    ));
 }
 
 #[test]
@@ -3056,9 +3068,11 @@ fn unproven_lhopital_limits_stay_grey() {
         limit_claim("lim_{x->0} (e^x-1-x-x^2/2-x^3/6)/x^4 = 0"),
         Err(grey)
     );
-    // The derivative quotient limit is `e` at `x = 1`, irrational, so no
-    // rational claim can be decided.
-    assert_eq!(limit_claim("lim_{x->1} (e^x-e)/(x-1) = 1"), Err(grey));
+    // The derivative quotient at `x = 1` is `e`, so the rational
+    // claim `1` is decidedly wrong.
+    let claim = actual("lim_{x->1} (e^x-e)/(x-1) = 1");
+    assert!(!claim.holds());
+    assert_eq!(claim.claimed, LimitValue::Finite(Rational::ONE));
     // A non-quotient body is decided by exact substitution when it is
     // continuous at the point.
     let claim = actual("lim_{x->0} e^x-1 = 0");
@@ -3574,7 +3588,12 @@ fn mixed_trig_at_the_depth_cap_runs_on_a_1_mib_stack() {
     });
     let line = format!("int_0^1 {asin_sum} dx = 0");
     on_small_stack(move || {
-        assert!(integral_claim(&line).is_err(), "{line}");
+        // The closed-interval lane now decides this one: the exact
+        // value is 127*(pi/2 - 1), so claiming 0 is wrong, not grey.
+        assert!(
+            matches!(integral_claim(&line), Ok(IntegralCheck::Wrong { .. })),
+            "{line}"
+        );
     });
     let line = format!("int_0^1 {mixed_products} dx = 0");
     on_small_stack(move || {

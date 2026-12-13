@@ -365,6 +365,129 @@ pub fn is_improper_claim(input: &str) -> bool {
     monomial.pole && contains_zero(Bound::Finite(low), Bound::Finite(high)).unwrap_or(false)
 }
 
+/// Renders an expression back to fully parenthesised text the parser reads
+/// as the same tree, for the shapes a candidate antiderivative takes.
+/// `None` on any shape outside the whitelist.
+fn render_expr(expr: &Expr) -> Option<String> {
+    fn number(value: Rational) -> String {
+        if value.denom() == 1 {
+            value.numer().to_string()
+        } else {
+            format!("({}/{})", value.numer(), value.denom())
+        }
+    }
+    Some(match expr {
+        Expr::Number(value) => number(*value),
+        Expr::X => "x".to_string(),
+        Expr::E => "e".to_string(),
+        Expr::Pi => "pi".to_string(),
+        Expr::Neg(a) => format!("(-{})", render_expr(a)?),
+        Expr::Add(a, b) => format!("({}+{})", render_expr(a)?, render_expr(b)?),
+        Expr::Sub(a, b) => format!("({}-{})", render_expr(a)?, render_expr(b)?),
+        Expr::Mul(a, b) => format!("({}*{})", render_expr(a)?, render_expr(b)?),
+        Expr::Div(a, b) => format!("({}/{})", render_expr(a)?, render_expr(b)?),
+        Expr::Pow(base, by) => format!("({})^({})", render_expr(base)?, by),
+        Expr::Exp(base, by) => format!("({})^({})", render_expr(base)?, render_expr(by)?),
+        Expr::Sqrt(a) => format!("sqrt({})", render_expr(a)?),
+        Expr::Abs(a) => format!("abs({})", render_expr(a)?),
+        Expr::Log { base, arg } if matches!(base.as_ref(), Expr::E) => {
+            format!("ln({})", render_expr(arg)?)
+        }
+        Expr::Sin(a) => format!("sin({})", render_expr(a)?),
+        Expr::Cos(a) => format!("cos({})", render_expr(a)?),
+        Expr::Tan(a) => format!("tan({})", render_expr(a)?),
+        Expr::Asin(a) => format!("asin({})", render_expr(a)?),
+        Expr::Acos(a) => format!("acos({})", render_expr(a)?),
+        Expr::Atan(a) => format!("atan({})", render_expr(a)?),
+        _ => return None,
+    })
+}
+
+/// The exact rational limit of the rendered candidate at one end, through
+/// the limit lane. Infinite ends are limits at infinity; a finite end of an
+/// everywhere-defined candidate is its value. `None` refuses: an
+/// oscillation, an irrational limit, or anything the limit lane leaves grey.
+fn candidate_end_value(candidate: &Expr, at: Bound) -> Option<Option<Rational>> {
+    let text = render_expr(candidate)?;
+    let point = match at {
+        Bound::PositiveInfinity => "inf".to_string(),
+        Bound::NegativeInfinity => "-inf".to_string(),
+        Bound::Finite(value) => {
+            if value.denom() == 1 {
+                value.numer().to_string()
+            } else {
+                format!("({}/{})", value.numer(), value.denom())
+            }
+        }
+    };
+    let claim = format!("lim_{{x->{point}}} {text} = 0");
+    let actual = limit_claim(&claim).ok()?.actual;
+    Some(match actual {
+        LimitValue::Finite(value) => Some(value),
+        LimitValue::PositiveInfinity | LimitValue::NegativeInfinity => None,
+        _ => return None,
+    })
+}
+
+/// An improper integral with a non-rational integrand (`e^-x` and kin):
+/// the candidate antiderivative is proved by exact differentiation, both
+/// sides must be defined at every finite point, and each end is measured
+/// by its exact limit. One infinite end only; an oscillation at infinity
+/// or an irrational value stays grey.
+fn transcendental_evaluate(body: &str, lo: Bound, hi: Bound) -> Option<ImproperVerdict> {
+    let infinite = [lo, hi]
+        .iter()
+        .filter(|bound| bound.is_infinite())
+        .count();
+    if infinite != 1 {
+        return None;
+    }
+    let integrand = parse(body).ok()?;
+    if !entire_everywhere(&integrand) {
+        return None;
+    }
+    let candidate = antiderivative_candidate(&integrand)?;
+    // The candidate search may miss a constant factor (`e^-x` for
+    // `e^-x`'s own integral). The derivative evidence at one exact point
+    // names the missing scale; the scaled candidate is then proved by
+    // differentiation again, so a wrong guess only ever stays grey.
+    let mut tries = vec![candidate.clone()];
+    if let Ok(DerivativeCheck::Wrong {
+        evidence: DerivativeEvidence::Value { actual, claimed, .. },
+    }) = derivative_claim_exprs(&candidate, &integrand)
+    {
+        if let Some(scale) = claimed.over(actual) {
+            if scale != Rational::ONE {
+                tries.push(Expr::Mul(
+                    Box::new(candidate),
+                    Box::new(Expr::Number(scale)),
+                ));
+            }
+        }
+    }
+    let candidate = tries.into_iter().find(|candidate| {
+        entire_everywhere(candidate)
+            && matches!(
+                derivative_claim_exprs(candidate, &integrand),
+                Ok(DerivativeCheck::Right { .. })
+            )
+    })?;
+    let (low, high, sign) = match compare_bounds(lo, hi).ok()? {
+        Ordering::Greater => (hi, lo, Rational::from_int(-1)),
+        _ => (lo, hi, Rational::ONE),
+    };
+    if low == high {
+        return None;
+    }
+    let at_low = candidate_end_value(&candidate, low)?;
+    let at_high = candidate_end_value(&candidate, high)?;
+    let (Some(at_low), Some(at_high)) = (at_low, at_high) else {
+        return Some(ImproperVerdict::Diverges);
+    };
+    let value = at_high.minus(at_low)?.times(sign)?;
+    Some(ImproperVerdict::Converges { value })
+}
+
 /// Checks one improper-integral claim exactly. The interval is split at every
 /// endpoint that can make a primitive unbounded, and each piece is measured by
 /// its own one-sided limit. A proper integral is refused with `NotImproper`,
@@ -375,8 +498,11 @@ pub fn improper_claim(input: &str) -> Result<ImproperCheck, StepError> {
     let claimed = parse_claim(right)?;
     let lo = parse_bound(lo)?;
     let hi = parse_bound(hi)?;
-    let function = rational_integrand(body)?;
-    let actual = evaluate(&function, lo, hi)?;
+    let actual = match rational_integrand(body) {
+        Ok(function) => evaluate(&function, lo, hi)?,
+        Err(_) => transcendental_evaluate(body, lo, hi)
+            .ok_or(StepError::UnsupportedImproper)?,
+    };
     if claim_holds(actual, claimed) {
         Ok(ImproperCheck::Right(actual))
     } else {

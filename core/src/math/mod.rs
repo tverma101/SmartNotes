@@ -48,6 +48,7 @@ mod multivar;
 mod parser;
 mod polar;
 mod sign_chart;
+mod subscripts;
 mod triangles;
 mod probability;
 mod quadratic;
@@ -76,7 +77,8 @@ pub(in crate::math) use self::derivative::{
     expr_restrictions, exact_value, poly_term_expr, restrictions_all_covered, Restrict,
 };
 pub(crate) use self::derivative::{flatten_mul, rebuild_mul, subst_x};
-pub(in crate::math) use self::integrals::ftc_text_parts;
+pub(in crate::math) use self::integrals::{ftc_text_parts, plain_bounds};
+pub(crate) use self::limit::limit_page_step;
 pub(crate) use self::integrals::{antiderivative_candidate, const_value};
 pub(in crate::math) use self::integrals::poly_to_expr;
 pub(in crate::math) use self::exact::*;
@@ -161,6 +163,7 @@ pub use self::stats::{is_stats_claim, is_stats_declaration, stats_claim, StatsSc
 pub use self::long_division::{check_bracket, check_partial, parse_cell, CellVerdict, DivKind};
 pub use self::exact::{Algebraic, AngleUnit, ExactConst, Expr, Rational, TrigAngle};
 pub use self::functions::{FunctionScope, FunctionVerdict};
+pub use self::subscripts::{SubscriptScope, SubscriptVerdict};
 pub use self::givens::{is_claim as is_given_claim, is_definition_line, GivenScope};
 pub(in crate::math) use self::givens::one_var_definition;
 pub use self::probability::{

@@ -103,6 +103,9 @@ fn read_limit_claim(input: &str) -> Result<LimitClaim, StepError> {
     let (variable, point, side) = match target_result {
         Ok(parts) => parts,
         Err(StepError::LimitPoint) => {
+            if let Some(result) = symbolic_parameter_limit(target, body, written) {
+                return result;
+            }
             return constant_point_limit_claim(target, body, written);
         }
         Err(error) => return Err(error),
@@ -119,6 +122,15 @@ fn read_limit_claim(input: &str) -> Result<LimitClaim, StepError> {
     // the approach letter through `parse_var`, so `n` or `t` limits
     // take the same lanes as `x` limits.
     if let Some(result) = difference_quotient_limit(body, written, variable, point) {
+        return result;
+    }
+    if let Some(result) = point_difference_quotient_limit(body, written, variable, point, side) {
+        return result;
+    }
+    if let Some(result) = parameter_limit(body, written, variable, point, side) {
+        return result;
+    }
+    if let Some(result) = oscillation_limit(body, written, variable, point) {
         return result;
     }
     let claimed_result = parse_limit_value(written);
@@ -989,6 +1001,133 @@ fn replace_standalone_letter(text: &str, from: char, to: &str) -> String {
     out
 }
 
+/// Replaces every token of one letter by the parked letter `pi`,
+/// including letters inside implicit products like `xh`. Function
+/// names and a written `pi` are left alone, and a replaced letter
+/// right after `^` gets brackets so the parser reads the parked
+/// letter as the whole exponent.
+fn park_letter(text: &str, letter: char) -> String {
+    const WORDS: [&str; 10] = [
+        "sin", "cos", "tan", "exp", "ln", "log", "sqrt", "asin", "acos", "atan",
+    ];
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 4);
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index].is_alphabetic() {
+            let start = index;
+            while index < chars.len() && chars[index].is_alphabetic() {
+                index += 1;
+            }
+            let run: String = chars[start..index].iter().collect();
+            if run == "pi" || WORDS.contains(&run.as_str()) {
+                out.push_str(&run);
+            } else {
+                let run_chars: Vec<char> = run.chars().collect();
+                for (i, c) in run_chars.iter().enumerate() {
+                    if *c == letter {
+                        let after = chars.get(start + i + 1).copied();
+                        if out.ends_with('^') {
+                            out.push_str("(pi)");
+                        } else if after == Some('^') && run_chars.get(i + 1).is_none() {
+                            // `pi^2h` does not parse; `(pi)^2h` does.
+                            out.push_str("(pi)");
+                        } else {
+                            out.push_str("pi");
+                            // `pih` would read as one unknown word;
+                            // the product needs its `*`.
+                            if run_chars.get(i + 1).is_some_and(|n| n.is_alphabetic()) {
+                                out.push('*');
+                            }
+                        }
+                    } else {
+                        out.push(*c);
+                    }
+                }
+            }
+        } else {
+            out.push(chars[index]);
+            index += 1;
+        }
+    }
+    exponent_star_fix(&out)
+}
+
+/// Insert `*` after a simple exponent when a letter follows it: the
+/// exponent reader would otherwise swallow that letter into the
+/// exponent (`x^2h` for `x^2 * h`). A bracketed exponent is measured
+/// by its brackets; a bare one by its digits, letters and one `/`.
+fn exponent_star_fix(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 4);
+    let mut index = 0;
+    while index < chars.len() {
+        out.push(chars[index]);
+        if chars[index] != '^' {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if chars.get(index) == Some(&'(') {
+            let mut depth = 0;
+            while index < chars.len() {
+                out.push(chars[index]);
+                match chars[index] {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        index += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+        } else {
+            if chars.get(index) == Some(&'-') {
+                out.push('-');
+                index += 1;
+            }
+            // The span is the token a writer means as the exponent:
+            // digits (with one `/` fraction part), one letter, or the
+            // word `pi`. A letter after it is a factor, not exponent.
+            let take = |index: &mut usize, out: &mut String| {
+                if *index < chars.len() {
+                    out.push(chars[*index]);
+                    *index += 1;
+                }
+            };
+            if chars.get(index) == Some(&'p') && chars.get(index + 1) == Some(&'i') {
+                take(&mut index, &mut out);
+                take(&mut index, &mut out);
+            } else if chars.get(index).is_some_and(|c| c.is_ascii_digit()) {
+                while chars.get(index).is_some_and(|c| c.is_ascii_digit() || *c == '.') {
+                    take(&mut index, &mut out);
+                }
+                if chars.get(index) == Some(&'/') {
+                    take(&mut index, &mut out);
+                    if chars.get(index).is_some_and(|c| c.is_ascii_digit()) {
+                        while chars.get(index).is_some_and(|c| c.is_ascii_digit()) {
+                            take(&mut index, &mut out);
+                        }
+                    } else {
+                        take(&mut index, &mut out);
+                    }
+                }
+            } else {
+                take(&mut index, &mut out);
+            }
+        }
+        if chars.get(index).is_some_and(|c| c.is_alphabetic()) {
+            out.push('*');
+        }
+    }
+    out
+}
+
 /// Replaces every `pi` node by `replacement`, leaving the variable nodes
 /// untouched. Used to read a difference quotient body with the free
 /// letter parked on the `pi` node, which the parser reads as a constant.
@@ -1042,6 +1181,1013 @@ fn replace_pi_with(expr: &Expr, replacement: &Expr) -> Expr {
 /// Whether an expression is the shift picked out above: the function
 /// read at `pi + h` must become the written shifted term, and the sign
 /// and denominator must be the plain difference-quotient ones.
+/// Coefficients in the parked free letter (`pi` as a symbol), by power.
+type PiCoeffs = std::collections::HashMap<u32, Rational>;
+
+fn pi_add(a: &PiCoeffs, b: &PiCoeffs) -> PiCoeffs {
+    let mut out = a.clone();
+    for (exp, coeff) in b {
+        let entry = out.entry(*exp).or_insert(Rational::ZERO);
+        if let Some(sum) = entry.plus(*coeff) {
+            *entry = sum;
+        }
+    }
+    out.retain(|_, coeff| !coeff.is_zero());
+    out
+}
+
+fn pi_neg(a: &PiCoeffs) -> PiCoeffs {
+    a.iter()
+        .filter_map(|(exp, coeff)| coeff.negated().map(|value| (*exp, value)))
+        .collect()
+}
+
+#[allow(dead_code)]
+fn pi_sub(a: &PiCoeffs, b: &PiCoeffs) -> PiCoeffs {
+    pi_add(a, &pi_neg(b))
+}
+
+fn pi_mul(a: &PiCoeffs, b: &PiCoeffs) -> Option<PiCoeffs> {
+    if a.len() * b.len() > 512 {
+        return None;
+    }
+    let mut out: PiCoeffs = std::collections::HashMap::new();
+    for (ea, ca) in a {
+        for (eb, cb) in b {
+            let exp = ea.checked_add(*eb)?;
+            let term = ca.times(*cb)?;
+            let entry = out.entry(exp).or_insert(Rational::ZERO);
+            *entry = entry.plus(term)?;
+        }
+    }
+    out.retain(|_, coeff| !coeff.is_zero());
+    Some(out)
+}
+
+fn pi_scale(a: &PiCoeffs, scale: Rational) -> Option<PiCoeffs> {
+    if scale.is_zero() {
+        return Some(std::collections::HashMap::new());
+    }
+    let mut out = std::collections::HashMap::new();
+    for (exp, coeff) in a {
+        out.insert(*exp, coeff.times(scale)?);
+    }
+    Some(out)
+}
+
+fn pi_is_zero(a: &PiCoeffs) -> bool {
+    a.values().all(|coeff| coeff.is_zero())
+}
+
+/// A polynomial in the approach letter with parked-letter coefficients,
+/// ascending by power.
+type BiPoly = Vec<PiCoeffs>;
+
+fn bi_trim(mut poly: BiPoly) -> BiPoly {
+    while poly.len() > 1 && pi_is_zero(poly.last().unwrap()) {
+        poly.pop();
+    }
+    if poly.is_empty() {
+        poly.push(std::collections::HashMap::new());
+    }
+    poly
+}
+
+fn bi_is_zero(poly: &[PiCoeffs]) -> bool {
+    poly.iter().all(pi_is_zero)
+}
+
+fn bi_add(a: &[PiCoeffs], b: &[PiCoeffs]) -> BiPoly {
+    let len = a.len().max(b.len());
+    (0..len)
+        .map(|i| {
+            pi_add(
+                a.get(i).unwrap_or(&EMPTY_COEFFS),
+                b.get(i).unwrap_or(&EMPTY_COEFFS),
+            )
+        })
+        .collect()
+}
+
+static EMPTY_COEFFS: std::sync::LazyLock<PiCoeffs> =
+    std::sync::LazyLock::new(PiCoeffs::new);
+
+fn bi_neg(a: &[PiCoeffs]) -> BiPoly {
+    a.iter().map(pi_neg).collect()
+}
+
+fn bi_sub(a: &[PiCoeffs], b: &[PiCoeffs]) -> BiPoly {
+    bi_add(a, &bi_neg(b))
+}
+
+fn bi_mul(a: &[PiCoeffs], b: &[PiCoeffs]) -> Option<BiPoly> {
+    if bi_is_zero(a) || bi_equal(a, &[]) {
+        return Some(vec![std::collections::HashMap::new()]);
+    }
+    let mut out: BiPoly = vec![std::collections::HashMap::new(); a.len() + b.len() - 1];
+    for (i, ca) in a.iter().enumerate() {
+        if pi_is_zero(ca) {
+            continue;
+        }
+        for (j, cb) in b.iter().enumerate() {
+            if pi_is_zero(cb) {
+                continue;
+            }
+            let term = pi_mul(ca, cb)?;
+            out[i + j] = pi_add(&out[i + j], &term);
+        }
+    }
+    if out.iter().map(|coeff| coeff.len()).sum::<usize>() > 512 {
+        return None;
+    }
+    Some(bi_trim(out))
+}
+
+fn bi_equal(a: &[PiCoeffs], b: &[PiCoeffs]) -> bool {
+    let len = a.len().max(b.len());
+    (0..len).all(|i| {
+        pi_is_zero(a.get(i).unwrap_or(&EMPTY_COEFFS))
+            && pi_is_zero(b.get(i).unwrap_or(&EMPTY_COEFFS))
+            || a.get(i).unwrap_or(&EMPTY_COEFFS) == b.get(i).unwrap_or(&EMPTY_COEFFS)
+    })
+}
+
+fn bi_eval(poly: &[PiCoeffs], at: Rational) -> PiCoeffs {
+    let mut out: PiCoeffs = std::collections::HashMap::new();
+    let mut power = Rational::ONE;
+    for coeff in poly {
+        if !pi_is_zero(coeff) {
+            if let Some(scaled) = pi_scale(coeff, power) {
+                out = pi_add(&out, &scaled);
+            }
+        }
+        power = match power.times(at) {
+            Some(value) => value,
+            None => Rational::ZERO,
+        };
+    }
+    out
+}
+
+/// Divide by `(t - at)`, given the remainder there is zero.
+fn bi_divide_shift(poly: &[PiCoeffs], at: Rational) -> Option<BiPoly> {
+    if poly.len() < 2 {
+        return None;
+    }
+    let top = poly.len() - 1;
+    let mut out: BiPoly = vec![std::collections::HashMap::new(); top];
+    out[top - 1] = poly[top].clone();
+    for k in (1..top).rev() {
+        let scaled = pi_scale(&out[k], at)?;
+        out[k - 1] = pi_add(&poly[k], &scaled);
+    }
+    let remainder = pi_add(&poly[0], &pi_scale(&out[0], at)?);
+    if !pi_is_zero(&remainder) {
+        return None;
+    }
+    Some(bi_trim(out))
+}
+
+/// Multiply every parked power by the parked letter once.
+fn pi_shift(a: &PiCoeffs, by: u32) -> PiCoeffs {
+    a.iter().map(|(exp, coeff)| (exp + by, *coeff)).collect()
+}
+
+/// Evaluate at the parked letter itself: the approach letter becomes
+/// the free letter, which is what an approach to a letter point means.
+fn bi_eval_parked(poly: &[PiCoeffs]) -> PiCoeffs {
+    let mut out: PiCoeffs = std::collections::HashMap::new();
+    for (power, coeff) in poly.iter().enumerate() {
+        if pi_is_zero(coeff) {
+            continue;
+        }
+        out = pi_add(&out, &pi_shift(coeff, power as u32));
+    }
+    out
+}
+
+/// Divide by `(t - pi)`, given the remainder there is zero.
+fn bi_divide_parked(poly: &[PiCoeffs]) -> Option<BiPoly> {
+    if poly.len() < 2 {
+        return None;
+    }
+    let top = poly.len() - 1;
+    let mut out: BiPoly = vec![std::collections::HashMap::new(); top];
+    out[top - 1] = poly[top].clone();
+    for k in (1..top).rev() {
+        out[k - 1] = pi_add(&poly[k], &pi_shift(&out[k], 1));
+    }
+    let remainder = pi_add(&poly[0], &pi_shift(&out[0], 1));
+    if !pi_is_zero(&remainder) {
+        return None;
+    }
+    Some(bi_trim(out))
+}
+
+/// A rational function of the approach letter over the parked letter,
+/// read off a parsed body: the approach letter is the variable node,
+/// the parked free letter is `pi`.
+struct BiRat {
+    num: BiPoly,
+    den: BiPoly,
+}
+
+impl BiRat {
+    fn constant(value: Rational) -> BiRat {
+        let mut coeff: PiCoeffs = std::collections::HashMap::new();
+        if !value.is_zero() {
+            coeff.insert(0, value);
+        }
+        BiRat {
+            num: vec![coeff],
+            den: vec![{
+                let mut one: PiCoeffs = std::collections::HashMap::new();
+                one.insert(0, Rational::ONE);
+                one
+            }],
+        }
+    }
+
+    fn parked() -> BiRat {
+        let mut coeff: PiCoeffs = std::collections::HashMap::new();
+        coeff.insert(1, Rational::ONE);
+        BiRat {
+            num: vec![coeff],
+            den: vec![{
+                let mut one: PiCoeffs = std::collections::HashMap::new();
+                one.insert(0, Rational::ONE);
+                one
+            }],
+        }
+    }
+
+    fn approach() -> BiRat {
+        BiRat {
+            num: vec![
+                std::collections::HashMap::new(),
+                {
+                    let mut one: PiCoeffs = std::collections::HashMap::new();
+                    one.insert(0, Rational::ONE);
+                    one
+                },
+            ],
+            den: vec![{
+                let mut one: PiCoeffs = std::collections::HashMap::new();
+                one.insert(0, Rational::ONE);
+                one
+            }],
+        }
+    }
+
+    fn from_expr(expr: &Expr) -> Option<BiRat> {
+        match expr {
+            Expr::Number(value) => Some(BiRat::constant(*value)),
+            Expr::Pi => Some(BiRat::parked()),
+            Expr::X => Some(BiRat::approach()),
+            Expr::Neg(inner) => {
+                let mut rat = BiRat::from_expr(inner)?;
+                rat.num = bi_neg(&rat.num);
+                Some(rat)
+            }
+            Expr::Add(a, b) => BiRat::from_expr(a)?.plus(&BiRat::from_expr(b)?),
+            Expr::Sub(a, b) => BiRat::from_expr(a)?.minus(&BiRat::from_expr(b)?),
+            Expr::Mul(a, b) => BiRat::from_expr(a)?.times(&BiRat::from_expr(b)?),
+            Expr::Div(a, b) => {
+                let top = BiRat::from_expr(a)?;
+                let bottom = BiRat::from_expr(b)?;
+                if bi_is_zero(&bottom.num) {
+                    return None;
+                }
+                BiRat {
+                    num: bi_mul(&top.num, &bottom.den)?,
+                    den: bi_mul(&top.den, &bottom.num)?,
+                }
+                .normalized()
+            }
+            Expr::Pow(base, by) if *by >= 0 && *by <= 12 => {
+                let base = BiRat::from_expr(base)?;
+                let mut out = BiRat::constant(Rational::ONE);
+                for _ in 0..*by {
+                    out = out.times(&base)?;
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// The same, reading the variable node as the parked letter: for a
+    /// claimed answer written in the free letter.
+    fn from_claimed(expr: &Expr) -> Option<BiRat> {
+        match expr {
+            Expr::X => Some(BiRat::parked()),
+            Expr::Pi => Some(BiRat::parked()),
+            Expr::Number(value) => Some(BiRat::constant(*value)),
+            Expr::Neg(inner) => {
+                let mut rat = BiRat::from_claimed(inner)?;
+                rat.num = bi_neg(&rat.num);
+                Some(rat)
+            }
+            Expr::Add(a, b) => BiRat::from_claimed(a)?.plus(&BiRat::from_claimed(b)?),
+            Expr::Sub(a, b) => BiRat::from_claimed(a)?.minus(&BiRat::from_claimed(b)?),
+            Expr::Mul(a, b) => BiRat::from_claimed(a)?.times(&BiRat::from_claimed(b)?),
+            Expr::Div(a, b) => {
+                let top = BiRat::from_claimed(a)?;
+                let bottom = BiRat::from_claimed(b)?;
+                if bi_is_zero(&bottom.num) {
+                    return None;
+                }
+                BiRat {
+                    num: bi_mul(&top.num, &bottom.den)?,
+                    den: bi_mul(&top.den, &bottom.num)?,
+                }
+                .normalized()
+            }
+            Expr::Pow(base, by) if *by >= 0 && *by <= 12 => {
+                let base = BiRat::from_claimed(base)?;
+                let mut out = BiRat::constant(Rational::ONE);
+                for _ in 0..*by {
+                    out = out.times(&base)?;
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    fn normalized(self) -> Option<BiRat> {
+        let den = bi_trim(self.den);
+        if bi_is_zero(&den) {
+            return None;
+        }
+        Some(BiRat {
+            num: bi_trim(self.num),
+            den,
+        })
+    }
+
+    fn plus(&self, other: &BiRat) -> Option<BiRat> {
+        BiRat {
+            num: bi_add(
+                &bi_mul(&self.num, &other.den)?,
+                &bi_mul(&other.num, &self.den)?,
+            ),
+            den: bi_mul(&self.den, &other.den)?,
+        }
+        .normalized()
+    }
+
+    fn minus(&self, other: &BiRat) -> Option<BiRat> {
+        BiRat {
+            num: bi_sub(
+                &bi_mul(&self.num, &other.den)?,
+                &bi_mul(&other.num, &self.den)?,
+            ),
+            den: bi_mul(&self.den, &other.den)?,
+        }
+        .normalized()
+    }
+
+    fn times(&self, other: &BiRat) -> Option<BiRat> {
+        BiRat {
+            num: bi_mul(&self.num, &other.num)?,
+            den: bi_mul(&self.den, &other.den)?,
+        }
+        .normalized()
+    }
+
+    fn equal(&self, other: &BiRat) -> Option<bool> {
+        Some(bi_equal(
+            &bi_mul(&self.num, &other.den)?,
+            &bi_mul(&other.num, &self.den)?,
+        ))
+    }
+
+    /// The limit at a finite approach point: cancel the common factor
+    /// `(t - at)` while both sides vanish there, then read the values.
+    /// `None` when the denominator still vanishes there.
+    fn limit_at(&self, at: Rational) -> Option<(PiCoeffs, PiCoeffs)> {
+        let mut num = self.num.clone();
+        let mut den = self.den.clone();
+        for _ in 0..(num.len() + den.len() + 1) {
+            if pi_is_zero(&bi_eval(&num, at)) && pi_is_zero(&bi_eval(&den, at)) {
+                num = bi_divide_shift(&num, at)?;
+                den = bi_divide_shift(&den, at)?;
+            } else {
+                break;
+            }
+        }
+        let den_at = bi_eval(&den, at);
+        if pi_is_zero(&den_at) {
+            return None;
+        }
+        Some((bi_eval(&num, at), den_at))
+    }
+
+    /// The limit at the parked letter point: cancel the common factor
+    /// `(t - pi)` while both sides vanish there, then read the values.
+    fn limit_at_parked(&self) -> Option<(PiCoeffs, PiCoeffs)> {
+        let mut num = self.num.clone();
+        let mut den = self.den.clone();
+        for _ in 0..(num.len() + den.len() + 1) {
+            if pi_is_zero(&bi_eval_parked(&num)) && pi_is_zero(&bi_eval_parked(&den)) {
+                num = bi_divide_parked(&num)?;
+                den = bi_divide_parked(&den)?;
+            } else {
+                break;
+            }
+        }
+        let den_at = bi_eval_parked(&den);
+        if pi_is_zero(&den_at) {
+            return None;
+        }
+        Some((bi_eval_parked(&num), den_at))
+    }
+
+    /// This rational function as parked-letter coefficients, when it
+    /// does not use the approach letter.
+    fn as_parked(&self) -> Option<(PiCoeffs, PiCoeffs)> {
+        if self.num.len() > 1 && !bi_is_zero(&self.num[1..]) {
+            return None;
+        }
+        if self.den.len() > 1 && !bi_is_zero(&self.den[1..]) {
+            return None;
+        }
+        Some((self.num[0].clone(), self.den[0].clone()))
+    }
+}
+
+fn render_pi_coeffs(coeffs: &PiCoeffs, letter: char) -> String {
+    if pi_is_zero(coeffs) {
+        return "0".to_string();
+    }
+    let mut exps: Vec<u32> = coeffs.keys().copied().collect();
+    exps.sort_unstable_by(|a, b| b.cmp(a));
+    let mut out = String::new();
+    for (index, exp) in exps.iter().enumerate() {
+        let coeff = coeffs[exp];
+        let negative = coeff.numer() < 0;
+        let magnitude = if negative {
+            coeff.negated().unwrap_or(coeff)
+        } else {
+            coeff
+        };
+        if index == 0 {
+            if negative {
+                out.push('-');
+            }
+        } else if negative {
+            out.push_str(" - ");
+        } else {
+            out.push_str(" + ");
+        }
+        let term = if *exp == 0 {
+            rat_text(magnitude)
+        } else {
+            let factor = if *exp == 1 {
+                format!("{letter}")
+            } else {
+                format!("{letter}^{exp}")
+            };
+            if magnitude == Rational::ONE {
+                factor
+            } else if magnitude.denom() == 1 {
+                format!("{}{factor}", rat_text(magnitude))
+            } else {
+                format!("({})*{factor}", rat_text(magnitude))
+            }
+        };
+        out.push_str(&term);
+    }
+    out
+}
+
+fn render_pi_rational(num: &PiCoeffs, den: &PiCoeffs, letter: char) -> String {
+    let top = render_pi_coeffs(num, letter);
+    if den.len() == 1 && den.get(&0) == Some(&Rational::ONE) {
+        return top;
+    }
+    let bottom = render_pi_coeffs(den, letter);
+    if den.len() > 1 || bottom.starts_with('-') {
+        format!("{top}/({bottom})")
+    } else {
+        format!("{top}/{bottom}")
+    }
+}
+
+/// The free letter a limit body or answer is written in, besides the
+/// approach letter: the written answer's first, else the body's.
+fn limit_free_letter(body: &str, written: &str, variable: char) -> Option<(char, Expr)> {
+    for candidate in std::iter::once('x').chain('a'..='z') {
+        if candidate == variable {
+            continue;
+        }
+        if let Ok(expr) = parse_var(written.trim(), candidate) {
+            if expr.names_x() {
+                return Some((candidate, expr));
+            }
+        }
+    }
+    for candidate in std::iter::once('x').chain('a'..='z') {
+        if candidate == variable {
+            continue;
+        }
+        if replace_standalone_letter(body.trim(), candidate, "pi") != body.trim() {
+            let expr = parse_var(written.trim(), candidate).ok()?;
+            return Some((candidate, expr));
+        }
+    }
+    None
+}
+
+/// The body read with its free letter parked on `pi`, and the letter.
+fn parked_body(body: &str, written: &str, variable: char) -> Option<(char, Expr, Expr)> {
+    let (free, claimed_expr) = limit_free_letter(body, written, variable)?;
+    let parked = park_letter(body.trim(), free);
+    if parked == body.trim() {
+        return None;
+    }
+    let parked: String = {
+        let chars: Vec<char> = parked.chars().collect();
+        let mut out = String::with_capacity(parked.len() + 4);
+        let mut index = 0;
+        while index < chars.len() {
+            if chars[index] == '^'
+                && chars.get(index + 1) == Some(&'p')
+                && chars.get(index + 2) == Some(&'i')
+                && !matches!(chars.get(index + 3), Some(c) if c.is_alphabetic() || *c == '(')
+            {
+                out.push_str("^(pi)");
+                index += 3;
+            } else {
+                out.push(chars[index]);
+                index += 1;
+            }
+        }
+        out
+    };
+    let body_expr = parse_var(&parked, variable).ok()?;
+    Some((free, claimed_expr, body_expr))
+}
+
+/// Whether two exact values agree the way a difference quotient needs:
+/// equal constants, or `atan` arguments equal up to the odd sign. The
+/// function value at the point may itself be past exact constants
+/// (`atan(-2)`), which the structural check still reads.
+fn quotient_const_equal(
+    func: &Expr,
+    const_side: &Expr,
+    at: &Expr,
+    func_at: Option<&ExactConst>,
+    negated: bool,
+) -> bool {
+    if let (Expr::Atan(u), Expr::Atan(v)) = (func, const_side) {
+        if let (Some(u_at), Some(v_at)) = (
+            const_value(&subst_x(u, at)).and_then(|value| value.as_rational()),
+            const_value(v).and_then(|value| value.as_rational()),
+        ) {
+            return if negated {
+                u_at.plus(v_at).is_some_and(|sum| sum.is_zero())
+            } else {
+                u_at.minus(v_at).is_some_and(|diff| diff.is_zero())
+            };
+        }
+    }
+    let (Some(func_at), Some(other)) = (func_at, const_value(const_side)) else {
+        return false;
+    };
+    if negated {
+        match func_at.neg() {
+            Some(want) => other == want,
+            None => false,
+        }
+    } else {
+        other == *func_at
+    }
+}
+
+/// A difference quotient at a finite point, `(g(x) - g(a)) / (x - a)`
+/// in any of its written forms: the limit is `g'(a)`, read off the
+/// derivative the checker can prove and evaluated exactly there.
+/// A written answer that was already handled by the zero-point lane
+/// never reaches here with a symbolic answer.
+fn point_difference_quotient_limit(
+    body: &str,
+    written: &str,
+    variable: char,
+    point: LimitPoint,
+    side: LimitSide,
+) -> Option<Result<LimitClaim, StepError>> {
+    let LimitPoint::Finite(at) = point else {
+        return None;
+    };
+    let claimed = parse_limit_value(written).ok()?;
+    let expr = parse_var(body, variable).ok()?;
+    let Expr::Div(num, den) = &expr else {
+        return None;
+    };
+    // The denominator must be a nonzero constant times `(x - a)`.
+    let den_rf = RationalFunction::from_expr(den).ok()?;
+    let at_expr = Expr::Number(at);
+    let shift = Polynomial::from_expr(&Expr::Sub(
+        Box::new(Expr::X),
+        Box::new(at_expr.clone()),
+    ))
+    .ok()?;
+    let scale = den_rf.numerator.leading().over(den_rf.denominator.leading())?;
+    if scale.is_zero() {
+        return None;
+    }
+    // `den == scale * (x - a)` as rational functions.
+    let expected_num = shift
+        .mul(&den_rf.denominator)
+        .ok()?
+        .mul(&Polynomial::constant(scale))
+        .ok()?;
+    if !matches!(expected_num.sub(&den_rf.numerator), Ok(diff) if diff.is_zero()) {
+        return None;
+    }
+    // The numerator names its function and the value at the point.
+    let (func, const_side, negated, flipped): (&Expr, Option<&Expr>, bool, bool) = match num.as_ref()
+    {
+        Expr::Sub(a, b) if a.names_x() && !b.names_x() => (a, Some(b), false, false),
+        Expr::Sub(a, b) if b.names_x() && !a.names_x() => (b, Some(a), false, true),
+        Expr::Add(a, b) if a.names_x() && !b.names_x() => (a, Some(b), true, false),
+        Expr::Add(a, b) if b.names_x() && !a.names_x() => (b, Some(a), true, false),
+        single if single.names_x() => (single, None, false, false),
+        _ => return None,
+    };
+    let func_at = const_value(&subst_x(func, &at_expr));
+    match const_side {
+        Some(side) => {
+            if !quotient_const_equal(func, side, &at_expr, func_at.as_ref(), negated) {
+                return None;
+            }
+        }
+        None => {
+            if !func_at.is_some_and(|value| value.is_zero()) {
+                return None;
+            }
+        }
+    }
+    let deriv = diff_expr(func)?;
+    let deriv_at = const_value(&subst_x(&deriv, &at_expr))?;
+    let mut actual = deriv_at.div(&ExactConst::rational(scale))?;
+    if flipped {
+        actual = actual.neg()?;
+    }
+    let continuity = if const_value(&subst_x(&expr, &at_expr)).is_some() {
+        Continuity::ContinuousAt(at)
+    } else {
+        match side {
+            LimitSide::Both | LimitSide::Left | LimitSide::Right => {
+                Continuity::NotContinuousAt(at)
+            }
+        }
+    };
+    Some(Ok(LimitClaim {
+        actual: constant_limit_value(actual),
+        claimed,
+        continuity,
+    }))
+}
+
+/// A body rational in the approach letter and one free letter, with
+/// the free letter parked: the limit is read by cancelling the common
+/// factor at the point, exactly, and compared with the claimed answer
+/// as a rational function of the free letter.
+fn parameter_limit(
+    body: &str,
+    written: &str,
+    variable: char,
+    point: LimitPoint,
+    side: LimitSide,
+) -> Option<Result<LimitClaim, StepError>> {
+    let LimitPoint::Finite(at) = point else {
+        return None;
+    };
+    let (free, claimed_expr, body_expr) = parked_body(body, written, variable)?;
+    let body_rat = BiRat::from_expr(&body_expr)?;
+    let (num_at, den_at) = body_rat.limit_at(at)?;
+    let claimed_rat = BiRat::from_claimed(&claimed_expr)?;
+    let (claimed_num, claimed_den) = claimed_rat.as_parked()?;
+    let equal = pi_mul(&num_at, &claimed_den)? == pi_mul(&claimed_num, &den_at)?;
+    let actual_text = render_pi_rational(&num_at, &den_at, free);
+    let actual = LimitValue::Symbolic(LimitSymbolic::new(&actual_text)?);
+    // Green stores the canonical text itself, as the zero-point
+    // difference-quotient lane does; red stores the written answer
+    // rendered the same way. The two rational functions differ at
+    // every free-letter value outside finitely many roots, so a
+    // proved difference is never an accident of one point.
+    let claimed = if equal {
+        actual
+    } else {
+        let claimed_text = render_pi_rational(&claimed_num, &claimed_den, free);
+        LimitValue::Symbolic(LimitSymbolic::new(&claimed_text)?)
+    };
+    let continuity = match side {
+        LimitSide::Both | LimitSide::Left | LimitSide::Right => {
+            Continuity::NotContinuousAt(at)
+        }
+    };
+    Some(Ok(LimitClaim {
+        actual,
+        claimed,
+        continuity,
+    }))
+}
+
+/// A limit to a letter point (`x -> a`): the point letter is the free
+/// letter, parked on `pi`, and the body is cancelled at that point
+/// exactly as at a rational point. Only a single-letter point counts,
+/// and it must be the body's free letter.
+fn symbolic_parameter_limit(
+    target: &str,
+    body: &str,
+    written: &str,
+) -> Option<Result<LimitClaim, StepError>> {
+    let (var_text, point_text) = target.split_once("->")?;
+    let var_text = var_text.trim();
+    let mut var_chars = var_text.chars();
+    let variable = var_chars.next()?;
+    if !variable.is_alphabetic() || var_chars.next().is_some() {
+        return None;
+    }
+    let point_text = point_text.trim();
+    let point_text = point_text
+        .strip_suffix("^{-}")
+        .or_else(|| point_text.strip_suffix("^-"))
+        .or_else(|| point_text.strip_suffix("^+"))
+        .or_else(|| point_text.strip_suffix("^{+}"))
+        .unwrap_or(point_text)
+        .trim();
+    let mut point_chars = point_text.chars();
+    let point_letter = point_chars.next()?;
+    if !point_letter.is_alphabetic() || point_chars.next().is_some() || point_letter == variable
+    {
+        return None;
+    }
+    let (free, claimed_expr, body_expr) = parked_body(body, written, variable)?;
+    if free != point_letter {
+        return None;
+    }
+    let body_rat = BiRat::from_expr(&body_expr)?;
+    let (num_at, den_at) = body_rat.limit_at_parked()?;
+    let claimed_rat = BiRat::from_claimed(&claimed_expr)?;
+    let (claimed_num, claimed_den) = claimed_rat.as_parked()?;
+    let equal = pi_mul(&num_at, &claimed_den)? == pi_mul(&claimed_num, &den_at)?;
+    let actual_text = render_pi_rational(&num_at, &den_at, free);
+    let actual = LimitValue::Symbolic(LimitSymbolic::new(&actual_text)?);
+    let claimed = if equal {
+        actual
+    } else {
+        let claimed_text = render_pi_rational(&claimed_num, &claimed_den, free);
+        LimitValue::Symbolic(LimitSymbolic::new(&claimed_text)?)
+    };
+    // No rational point exists to name; continuity goes unreported.
+    Some(Ok(LimitClaim {
+        actual,
+        claimed,
+        continuity: Continuity::AtInfinity,
+    }))
+}
+
+/// An oscillating factor times a rational factor with a nonzero limit
+/// at infinity (`x sin(x)`): the zeros of the sine give the sequence
+/// limit `0`, a peak gives the other factor's limit, and two different
+/// sequence limits prove there is no limit.
+fn oscillation_limit(
+    body: &str,
+    written: &str,
+    variable: char,
+    point: LimitPoint,
+) -> Option<Result<LimitClaim, StepError>> {
+    if point != LimitPoint::PositiveInfinity {
+        return None;
+    }
+    let claimed = parse_limit_value(written).ok()?;
+    let expr = parse_var(body, variable).ok()?;
+    let mut factors: Vec<&Expr> = Vec::new();
+    flatten_mul(&expr, &mut factors);
+    if factors.len() < 2 {
+        return None;
+    }
+    let mut trig: Option<&Expr> = None;
+    let mut rest: Vec<&Expr> = Vec::new();
+    for factor in &factors {
+        match factor {
+            Expr::Sin(_) | Expr::Cos(_) if trig.is_none() => trig = Some(factor),
+            _ => rest.push(factor),
+        }
+    }
+    let trig = trig?;
+    let arg = match trig {
+        Expr::Sin(arg) | Expr::Cos(arg) => arg,
+        _ => return None,
+    };
+    // The argument must be affine with nonzero slope, so its zeros and
+    // peaks march to infinity.
+    let arg_rf = RationalFunction::from_expr(arg).ok()?;
+    if arg_rf.denominator.degree().is_some_and(|d| d > 0) {
+        return None;
+    }
+    let den_const = arg_rf.denominator.evaluate(Rational::ZERO)?;
+    if den_const.is_zero() || arg_rf.numerator.degree() != Some(1) {
+        return None;
+    }
+    // The remaining factor, as one expression, must have a nonzero
+    // limit at infinity (finite nonzero, or either infinity).
+    let mut other = Expr::Number(Rational::ONE);
+    for factor in rest {
+        other = match other {
+            Expr::Number(value) if value == Rational::ONE => (*factor).clone(),
+            left => Expr::Mul(Box::new(left), Box::new((*factor).clone())),
+        };
+    }
+    let other_rf = RationalFunction::from_expr(&other).ok()?;
+    let other_limit = limit_at_infinity(&other_rf, true).ok()?;
+    let unbounded_or_nonzero = match &other_limit {
+        LimitValue::PositiveInfinity | LimitValue::NegativeInfinity => true,
+        LimitValue::Finite(value) => !value.is_zero(),
+        LimitValue::Constant(value) => value.sign() != Some(0),
+        _ => false,
+    };
+    if !unbounded_or_nonzero {
+        return None;
+    }
+    Some(Ok(LimitClaim {
+        actual: LimitValue::DoesNotExist,
+        claimed,
+        continuity: Continuity::AtInfinity,
+    }))
+}
+
+/// One step of a limit page: a continuation line after a limit line.
+/// The step holds when the bodies are the same rational function of
+/// the approach letter (for a following limit) or when the following
+/// value is the body's limit (for a following plain answer).
+pub(crate) struct LimitPageStep {
+    pub holds: bool,
+    pub counterexample: Option<Counterexample>,
+}
+
+/// Split a limit line into its target as written, variable, and body.
+fn split_limit_line(text: &str) -> Option<(String, char, String, Option<String>)> {
+    let rest = limit_rest(text.trim())?;
+    let mut rest = rest.trim_start();
+    if let Some(after) = rest.strip_prefix('_') {
+        rest = after.trim_start();
+    }
+    let (target, tail) = if let Some(after) = rest.strip_prefix('{') {
+        let end = after.find('}')?;
+        (&after[..end], &after[end + 1..])
+    } else {
+        let end = rest.find(char::is_whitespace)?;
+        (&rest[..end], &rest[end..])
+    };
+    let (variable, _, _) = parse_limit_target(target).ok()?;
+    let tail = tail.trim();
+    let (body, claimed) = match split_exact_equality(tail) {
+        Some((body, claimed)) => (body.trim().to_string(), Some(claimed.trim().to_string())),
+        None => (tail.to_string(), None),
+    };
+    Some((target.to_string(), variable, body, claimed))
+}
+
+fn symbolic_counterexample(prev_body: &str, rest_body: &str, point: LimitPoint) -> Counterexample {
+    let continuity = match point {
+        LimitPoint::Finite(at) => Continuity::NotContinuousAt(at),
+        _ => Continuity::AtInfinity,
+    };
+    let actual = LimitSymbolic::new(prev_body.trim());
+    let claimed = LimitSymbolic::new(rest_body.trim());
+    match (actual, claimed) {
+        (Some(actual), Some(claimed)) => Counterexample::limit(
+            LimitValue::Symbolic(actual),
+            LimitValue::Symbolic(claimed),
+            continuity,
+        ),
+        _ => Counterexample::identity(Rational::ZERO),
+    }
+}
+
+pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageStep> {
+    // A continuation line still wears its leading `=`.
+    let previous = previous.trim().strip_prefix('=').unwrap_or(previous);
+    let (prev_target, variable, prev_body, _) = split_limit_line(previous)?;
+    let (_, prev_point, prev_side) = parse_limit_target(&prev_target).ok()?;
+    let rest = rest.trim();
+    if limit_rest(rest).is_some() {
+        // A following limit: same target, and the same body as a
+        // rational function of the approach and free letters.
+        let (rest_target, _, rest_body, rest_claimed) = split_limit_line(rest)?;
+        let (_, rest_point, rest_side) = parse_limit_target(&rest_target).ok()?;
+        if rest_point != prev_point || rest_side != prev_side {
+            return Some(LimitPageStep {
+                holds: false,
+                counterexample: Some(symbolic_counterexample(
+                    &prev_body,
+                    rest.trim(),
+                    prev_point,
+                )),
+            });
+        }
+        // Free letter from either body.
+        let mut free: Option<char> = None;
+        for candidate in std::iter::once('x').chain('a'..='z') {
+            if candidate == variable {
+                continue;
+            }
+            if park_letter(prev_body.trim(), candidate) != prev_body.trim()
+                || park_letter(rest_body.trim(), candidate) != rest_body.trim()
+            {
+                free = Some(candidate);
+                break;
+            }
+        }
+        let bodies_equal = match free {
+            Some(free) => {
+                let park = |body: &str| -> Option<BiRat> {
+                    let parked = park_letter(body.trim(), free);
+                    let expr = parse_var(&parked, variable).ok()?;
+                    BiRat::from_expr(&expr)
+                };
+                park(&prev_body)?.equal(&park(&rest_body)?)?
+            }
+            None => {
+                // No free letter: the bodies must agree as rational
+                // functions in the approach letter alone.
+                let a = parse_var(prev_body.trim(), variable).ok()?;
+                let b = parse_var(rest_body.trim(), variable).ok()?;
+                match (
+                    RationalFunction::from_expr(&a),
+                    RationalFunction::from_expr(&b),
+                ) {
+                    (Ok(fa), Ok(fb)) => rational_functions_equal_pub(&fa, &fb),
+                    _ => return None,
+                }
+            }
+        };
+        if !bodies_equal {
+            return Some(LimitPageStep {
+                holds: false,
+                counterexample: Some(symbolic_counterexample(
+                    &prev_body,
+                    &rest_body,
+                    prev_point,
+                )),
+            });
+        }
+        if rest_claimed.is_some() {
+            // `= lim ... = value`: the value must be the limit too.
+            let synthetic = rest.to_string();
+            let claim = limit_claim(&synthetic).ok()?;
+            if claim.actual != claim.claimed {
+                return Some(LimitPageStep {
+                    holds: false,
+                    counterexample: Some(Counterexample::limit(
+                        claim.actual,
+                        claim.claimed,
+                        claim.continuity,
+                    )),
+                });
+            }
+        }
+        return Some(LimitPageStep {
+            holds: true,
+            counterexample: None,
+        });
+    }
+    // A following plain answer: the limit of the previous body, read
+    // through the whole limit lane on a synthetic claim line.
+    let synthetic = format!("lim_{{{prev_target}}} {prev_body} = {rest}");
+    let claim = limit_claim(&synthetic).ok()?;
+    let holds = claim.actual == claim.claimed;
+    Some(LimitPageStep {
+        holds,
+        counterexample: (!holds).then(|| {
+            Counterexample::limit(claim.actual, claim.claimed, claim.continuity)
+        }),
+    })
+}
+
+fn rational_functions_equal_pub(left: &RationalFunction, right: &RationalFunction) -> bool {
+    // Numerators cross-multiply. Exclusions need not agree: a limit
+    // step rewrites the body on a punctured neighbourhood of the
+    // approach point, where equal rational functions agree, and a
+    // cancelled factor's pole at the point itself is the point of
+    // the step.
+    match (
+        left.numerator.mul(&right.denominator),
+        right.numerator.mul(&left.denominator),
+    ) {
+        (Ok(left_cross), Ok(right_cross)) => {
+            matches!(left_cross.sub(&right_cross), Ok(diff) if diff.is_zero())
+        }
+        _ => false,
+    }
+}
+
 fn difference_quotient_limit(
     body: &str,
     written: &str,
@@ -1079,7 +2225,7 @@ fn difference_quotient_limit(
                 if candidate == variable {
                     continue;
                 }
-                if replace_standalone_letter(body.trim(), candidate, "pi") != body.trim() {
+                if park_letter(body.trim(), candidate) != body.trim() {
                     found = Some(candidate);
                     break;
                 }
@@ -1092,7 +2238,7 @@ fn difference_quotient_limit(
     // Read the body with the free letter parked on `pi`, so the approach
     // letter is the one variable node and the free letter stays a
     // distinct constant atom the algebra can substitute back out.
-    let parked = replace_standalone_letter(body.trim(), free, "pi");
+    let parked = park_letter(body.trim(), free);
     if parked == body.trim() {
         return None;
     }

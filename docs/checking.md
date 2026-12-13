@@ -724,11 +724,18 @@ bodies. Two statements on one line (`y = u^3, u = 2x+1`) both stand,
 so the chain rule through the named inside function is followed. The
 mean value form `f'(c) = (f(b)-f(a))/(b-a)`, chained to its average
 slope or not, and the linearisation formula `L(x) = f(a)+f'(a)(x-a)`
-at a written point are judged as written.
+at a written point are judged as written. A solve line right after the
+mean value form (`c = 1`, or several values) is judged point by point:
+each named point must lie strictly between the two ends with the exact
+derivative there equal to the average slope, so an endpoint, an outside
+point or a wrong slope is red. Application claims on a page may name a
+defined function (`f is increasing on ...`, `f(x) + 1 is ...`); the name
+is then read with its definition's own words before judging.
 
 A monotonicity claim is written `<f> increases on <inequality>` or
 `decreases on <inequality>`, with the interval as exact rational inequalities
-(`x > 2`, `2 < x < 5`, `x < 0 or x > 0`) or `all real x`. The derivative's
+(`x > 2`, `2 < x < 5`, `x < 0 or x > 0`), as interval notation (`(1, inf)`,
+`(-inf, -1) or (1, inf)`, `[0, inf)`), or `all real x`. The derivative's
 sign regions are built from exact rational roots of its numerator, denominator
 and every written exclusion; a real root that is irrational refuses the claim,
 so no interval is guessed. A critical endpoint may be written open or closed.
@@ -736,6 +743,27 @@ A claim that includes a point with the wrong sign, or spans a domain hole, is
 red with that exact point; a claim that omits part of the complete region is
 red with an exact missing point. A function whose derivative is identically
 zero is grey: strict and non-strict monotonicity cannot be distinguished.
+
+A concavity claim is written `<f> is concave up|down on <interval>` (or
+`when <inequality>`). The exact sign of the second derivative is built the
+same way as a monotonic region, from exact rational roots. A claimed point
+with the opposite sign, or where the function is not defined, is red with
+that exact point; a region left out of the claim is red with an exact
+missing point. A zero of the second derivative is a boundary convention,
+never a witness either way, so `x^4` is concave up on the whole line. A
+function whose second derivative is identically zero stays grey.
+
+Inflection points are written `<f> has an inflection point at x = a` (or
+several points). The complete exact set is every rational root of the
+second derivative where the function is defined and the second derivative
+changes sign there, decided by root multiplicity. A named point with no
+sign change is red, a missing inflection point is red, and a point where
+the function is not defined stays grey. Critical points are written
+`<f> has critical points at x = ...`. The complete exact set is every
+rational root of the derivative where the function is defined, plus every
+point where the function is defined but the derivative is not; a hole is
+never critical. An extra or a missing point is red with that exact point.
+An irrational root on any boundary refuses the list rather than guessing.
 
 Local extrema are written `<f> has a minimum|maximum at x = a` (optionally
 `local`). The derivative must be exactly zero at `a`; a nonzero derivative is
@@ -873,7 +901,13 @@ Exact improper-integral checking is the separate lane for an infinite endpoint
 or an integrand pole. A claim is `int_a^b f dx = value`, `int_a^b f dx converges`
 or `int_a^b f dx diverges`, with `a` and `b` exact rationals or signed infinity.
 The integrand must be rational over a monomial denominator, with no other
-written exclusion. The interval is split at every infinite endpoint and at
+written exclusion. With exactly one infinite end, an everywhere-defined
+non-rational integrand is also judged: a candidate antiderivative is proved
+by exact differentiation (a missing constant factor is read off the exact
+derivative evidence and re-proved), and each end is measured by its exact
+limit through the limit lane, so `int_0^inf e^(-x) dx = 1` is green and a
+divergent exponential tail is red against any finite value. An oscillating
+limit at infinity or an irrational value stays grey. The interval is split at every infinite endpoint and at
 `x = 0`; each piece is measured by its own exact one-sided primitive limit. Any
 divergent piece makes the whole integral divergent, so two divergent pieces
 are never cancelled into a principal value. Reversed bounds negate the exact

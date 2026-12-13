@@ -19,7 +19,42 @@ fn is_green(state: &LineState) -> bool {
             | LineState::Integral { .. }
             | LineState::Definite
             | LineState::Proven
+            | LineState::Application
+            | LineState::Area
+            | LineState::Improper { .. }
+            | LineState::Trig { .. }
+            | LineState::Unit
+            | LineState::Series { .. }
+            | LineState::Given
+            | LineState::Discrete
     )
+}
+
+/// A whole page: every line decided green or premise, except the one
+/// marked line when `red` is given, which must be the only red line.
+/// Lines after a red line may recover instead of proving.
+fn assert_page(lines: &[&str], red: Option<usize>) {
+    let got = states(lines);
+    assert_eq!(got.len(), lines.len(), "page {lines:?}");
+    for (at, state) in got.iter().enumerate() {
+        if red == Some(at) {
+            assert!(is_wrong(state), "line {at} ({}) must be red in {lines:?}", lines[at]);
+        } else {
+            assert!(
+                !is_wrong(state),
+                "line {at} ({}) must not be red in {lines:?}",
+                lines[at]
+            );
+            assert!(
+                is_green(state)
+                    || matches!(state, LineState::Premise)
+                    || (red.is_some_and(|r| at > r)
+                        && matches!(state, LineState::Recovered)),
+                "line {at} ({}) must be decided in {lines:?}, got {state:?}",
+                lines[at]
+            );
+        }
+    }
 }
 
 fn is_wrong(state: &LineState) -> bool {
@@ -354,4 +389,485 @@ fn lhopital_written_steps_and_linearisation() {
 
     let twin = states(&["f(x) = x^2+1", "L(x) = f(2)+2(x-2)"]);
     assert!(is_wrong(&twin[1]), "wrong slope in the linearisation must be red");
+}
+
+fn wrong_count(got: &[LineState]) -> usize {
+    got.iter()
+        .filter(|state| matches!(state, LineState::Wrong { .. } | LineState::Carried { .. }))
+        .count()
+}
+
+fn is_recovered_or_proven(state: &LineState) -> bool {
+    matches!(state, LineState::Recovered | LineState::Proven)
+}
+
+#[test]
+fn newtons_method_page_with_exact_iterates() {
+    let page = [
+        "f(x) = x^2-2",
+        "x_0 = 1",
+        "x_1 = x_0 - f(x_0)/f'(x_0)",
+        "x_1 = 3/2",
+        "x_2 = 17/12",
+    ];
+    let got = states(&page);
+    assert!(matches!(got[0], LineState::Premise), "{got:?}");
+    assert!(matches!(got[1], LineState::Premise), "{got:?}");
+    assert!(matches!(got[2], LineState::Proven), "{got:?}");
+    assert!(matches!(got[3], LineState::Proven), "{got:?}");
+    assert!(matches!(got[4], LineState::Proven), "{got:?}");
+
+    // One mistake: the flipped sign in the update, judged on its own
+    // page so the iterates after it are not carried by it here.
+    let flipped = [
+        "f(x) = x^2-2",
+        "x_0 = 1",
+        "x_1 = x_0 + f(x_0)/f'(x_0)",
+        "x_1 = 3/2",
+        "x_2 = 17/12",
+    ];
+    let got = states(&flipped);
+    assert!(matches!(got[2], LineState::Wrong { .. }), "{got:?}");
+    assert!(is_recovered_or_proven(&got[3]), "{got:?}");
+    assert!(is_recovered_or_proven(&got[4]), "{got:?}");
+
+    let wrong_iterate = [
+        "f(x) = x^2-2",
+        "x_0 = 1",
+        "x_1 = 2",
+        "x_2 = 17/12",
+    ];
+    let got = states(&wrong_iterate);
+    assert!(matches!(got[2], LineState::Wrong { .. }), "{got:?}");
+    assert!(is_recovered_or_proven(&got[3]), "{got:?}");
+    assert_eq!(wrong_count(&got), 1, "{got:?}");
+}
+
+#[test]
+fn riemann_sum_pages_with_exact_values() {
+    let page = [
+        "f(x) = x^2",
+        "L_4 = (1/4)(f(0)+f(1/4)+f(1/2)+f(3/4))",
+        "L_4 = 7/32",
+    ];
+    let got = states(&page);
+    assert!(matches!(got[1], LineState::Proven), "{got:?}");
+    assert!(matches!(got[2], LineState::Proven), "{got:?}");
+
+    let right_page = [
+        "f(x) = x^2",
+        "R_4 = (1/4)(f(1/4)+f(1/2)+f(3/4)+f(1))",
+        "R_4 = 15/32",
+    ];
+    let got = states(&right_page);
+    assert!(matches!(got[1], LineState::Proven), "{got:?}");
+    assert!(matches!(got[2], LineState::Proven), "{got:?}");
+
+    let wrong_value = [
+        "f(x) = x^2",
+        "L_4 = (1/4)(f(0)+f(1/4)+f(1/2)+f(3/4))",
+        "L_4 = 7/16",
+    ];
+    let got = states(&wrong_value);
+    assert!(matches!(got[2], LineState::Wrong { .. }), "{got:?}");
+    assert_eq!(wrong_count(&got), 1, "{got:?}");
+
+    let wrong_factor = [
+        "f(x) = x^2",
+        "L_4 = (1/5)(f(0)+f(1/4)+f(1/2)+f(3/4))",
+    ];
+    let got = states(&wrong_factor);
+    assert!(matches!(got[1], LineState::Wrong { .. }), "{got:?}");
+}
+
+#[test]
+fn concavity_page_for_a_cubic() {
+    assert_page(
+        &[
+            "f(x) = x^3",
+            "f'(x) = 3x^2",
+            "f''(x) = 6x",
+            "f is concave down on (-inf, 0)",
+            "f is concave up on (0, inf)",
+        ],
+        None,
+    );
+    assert_page(
+        &[
+            "f(x) = x^3",
+            "f'(x) = 3x^2",
+            "f''(x) = 6x",
+            "f is concave down on (-inf, 0)",
+            "f is concave down on (0, inf)",
+        ],
+        Some(4),
+    );
+}
+
+#[test]
+fn inflection_point_page() {
+    assert_page(
+        &["f(x) = x^3-3x^2", "f''(x) = 6x-6", "f has an inflection point at x = 1"],
+        None,
+    );
+    assert_page(
+        &["f(x) = x^3-3x^2", "f''(x) = 6x-6", "f has an inflection point at x = 2"],
+        Some(2),
+    );
+}
+
+#[test]
+fn critical_points_pages() {
+    assert_page(
+        &[
+            "f(x) = x^3-3x",
+            "f'(x) = 3x^2-3",
+            "f has critical points at x = 1, x = -1",
+        ],
+        None,
+    );
+    // A missing critical point is a red claim, not a partial truth.
+    assert_page(
+        &[
+            "f(x) = x^3-3x",
+            "f'(x) = 3x^2-3",
+            "f has critical points at x = 1",
+        ],
+        Some(2),
+    );
+    // The hole at x = 1 is not a critical point: the function is not
+    // defined there.
+    assert_page(
+        &["f(x) = x^2/(x-1)", "f has critical points at x = 0, x = 2"],
+        None,
+    );
+    assert_page(
+        &[
+            "f(x) = x^2/(x-1)",
+            "f has critical points at x = 0, x = 1, x = 2",
+        ],
+        Some(1),
+    );
+}
+
+#[test]
+fn mean_value_solve_pages() {
+    assert_page(
+        &["f(x) = x^3", "f'(c) = (f(2)-f(-1))/(2-(-1))", "c = 1"],
+        None,
+    );
+    assert_page(
+        &["f(x) = x^3", "f'(c) = (f(2)-f(-1))/(2-(-1))", "c = 2"],
+        Some(2),
+    );
+    // The other algebraic root sits on the endpoint, outside the open
+    // interval the theorem needs.
+    assert_page(
+        &["f(x) = x^3", "f'(c) = (f(2)-f(-1))/(2-(-1))", "c = -1"],
+        Some(2),
+    );
+    assert_page(
+        &["f(x) = x^2-2x", "f'(c) = (f(2)-f(0))/(2-0)", "c = 1"],
+        None,
+    );
+    assert_page(
+        &["f(x) = x^2-2x", "f'(c) = (f(2)-f(0))/(2-0)", "c = 0"],
+        Some(2),
+    );
+}
+
+#[test]
+fn monotonic_complete_regions_pages() {
+    assert_page(
+        &[
+            "f(x) = x^3-3x",
+            "f is increasing on (-inf, -1) or (1, inf)",
+            "f is decreasing on (-1, 1)",
+        ],
+        None,
+    );
+    assert_page(
+        &[
+            "f(x) = x^3-3x",
+            "f is increasing on (-inf, inf)",
+            "f is decreasing on (-1, 1)",
+        ],
+        Some(1),
+    );
+}
+
+#[test]
+fn local_extrema_page() {
+    assert_page(
+        &[
+            "f(x) = x^3-3x",
+            "f has a local maximum at x = -1",
+            "f has a local minimum at x = 1",
+        ],
+        None,
+    );
+    assert_page(
+        &[
+            "f(x) = x^3-3x",
+            "f has a local maximum at x = -1",
+            "f has a local maximum at x = 1",
+        ],
+        Some(2),
+    );
+}
+
+#[test]
+fn closed_interval_extrema_page() {
+    assert_page(
+        &[
+            "f(x) = x^2-4x+3",
+            "f(x) on [0, 5] has minimum -1 at x = 2",
+            "f(x) on [0, 5] has maximum 8 at x = 5",
+        ],
+        None,
+    );
+    assert_page(
+        &[
+            "f(x) = x^2-4x+3",
+            "f(x) on [0, 5] has minimum 0 at x = 2",
+            "f(x) on [0, 5] has maximum 8 at x = 5",
+        ],
+        Some(1),
+    );
+    // The endpoint value is not the maximum here.
+    assert_page(
+        &[
+            "f(x) = x^2-4x+3",
+            "f(x) on [0, 5] has minimum -1 at x = 2",
+            "f(x) on [0, 5] has maximum 3 at x = 5",
+        ],
+        Some(2),
+    );
+}
+
+#[test]
+fn tangent_and_normal_line_page() {
+    assert_page(
+        &[
+            "f(x) = x^2",
+            "tangent at x = 2: y = 4x-4",
+            "normal at x = 2: y = -1/4(x-2)+4",
+        ],
+        None,
+    );
+    assert_page(
+        &[
+            "f(x) = x^2",
+            "tangent at x = 2: y = 4x-4",
+            "normal at x = 2: y = 1/4(x-2)+4",
+        ],
+        Some(2),
+    );
+}
+
+#[test]
+fn linearisation_page() {
+    assert_page(&["f(x) = x^3", "L(x) = f(2)+f'(2)(x-2)"], None);
+    assert_page(&["f(x) = x^3", "L(x) = f(2)+8(x-2)"], Some(1));
+}
+
+#[test]
+fn optimisation_page() {
+    assert_page(
+        &["A = x(24-2x)", "dA/dx = 24-4x", "x = 6", "A = 72"],
+        None,
+    );
+    assert_page(
+        &["A = x(24-2x)", "dA/dx = 24-4x", "x = 6", "A = 70"],
+        Some(3),
+    );
+}
+
+#[test]
+fn fundamental_theorem_page() {
+    assert_page(
+        &[
+            r"d/dx \int_{0}^{x} t^2 dt = x^2",
+            r"d/dx \int_{0}^{x} e^t dt = e^x",
+            "int_0^x t^2 dt = x^3/3",
+        ],
+        None,
+    );
+    assert_page(
+        &[
+            r"d/dx \int_{0}^{x} t^2 dt = x^2",
+            r"d/dx \int_{0}^{x} e^t dt = e^x",
+            "int_0^x t^2 dt = x^3",
+        ],
+        Some(2),
+    );
+}
+
+#[test]
+fn disc_and_washer_value_page() {
+    assert_page(
+        &["int_0^3 (9-x^2) dx = 18", "int_0^3 sqrt(9-x^2) dx = 9pi/4"],
+        None,
+    );
+    assert_page(
+        &["int_0^3 (9-x^2) dx = 18", "int_0^3 sqrt(9-x^2) dx = 9pi/2"],
+        Some(1),
+    );
+}
+
+#[test]
+fn improper_integral_pages() {
+    assert_page(
+        &["int_1^inf 1/x^2 dx = 1", "int_0^inf e^(-x) dx = 1"],
+        None,
+    );
+    assert_page(
+        &["int_1^inf 1/x^2 dx = 1", "int_0^inf e^(-x) dx = 2"],
+        Some(1),
+    );
+    assert_page(
+        &["int_0^1 ln(x) dx = -1", "int_0^4 1/sqrt(x) dx = 4"],
+        None,
+    );
+    assert_page(
+        &["int_0^1 ln(x) dx = 1", "int_0^4 1/sqrt(x) dx = 4"],
+        Some(0),
+    );
+}
+
+#[test]
+fn partial_fractions_page() {
+    assert_page(
+        &["1/(x^2-1)", "= (1/2)/(x-1) - (1/2)/(x+1)"],
+        None,
+    );
+    assert_page(
+        &["1/(x^2-1)", "= (1/2)/(x-1) + (1/2)/(x+1)"],
+        Some(1),
+    );
+    // A repeated root, split and recombined.
+    assert_page(
+        &["1/(x*(x-1)^2)", "= 1/x - 1/(x-1) + 1/(x-1)^2"],
+        None,
+    );
+    assert_page(
+        &["1/(x*(x-1)^2)", "= 1/x - 1/(x-1) - 1/(x-1)^2"],
+        Some(1),
+    );
+}
+
+#[test]
+fn second_derivative_operator_page() {
+    assert_page(
+        &["d^2/dx^2 (x^4) = 12x^2", "d^2/dx^2 (x^5) = 20x^3"],
+        None,
+    );
+    assert_page(
+        &["d^2/dx^2 (x^4) = 12x^2", "d^2/dx^2 (x^5) = 20x^2"],
+        Some(1),
+    );
+    assert_page(&["y = x^4", "y'' = 12x^2"], None);
+    assert_page(&["y = x^4", "y'' = 4x^3"], Some(1));
+}
+
+#[test]
+fn concave_quartic_page() {
+    assert_page(
+        &[
+            "f(x) = x^4",
+            "f''(x) = 12x^2",
+            "f is concave up on (-inf, 0) or (0, inf)",
+        ],
+        None,
+    );
+    assert_page(
+        &[
+            "f(x) = x^4",
+            "f''(x) = 12x^2",
+            "f is concave down on (-inf, 0)",
+        ],
+        Some(2),
+    );
+}
+
+#[test]
+fn mixed_limit_value_page() {
+    assert_page(
+        &[
+            "lim_{x->0} (e^x-1)/x = 1",
+            "lim_{x->inf} (3x^2+1)/(x^2-4) = 3",
+        ],
+        None,
+    );
+    assert_page(
+        &[
+            "lim_{x->0} (e^x-1)/x = 1",
+            "lim_{x->inf} (3x^2+1)/(x^2-4) = 1",
+        ],
+        Some(1),
+    );
+}
+
+#[test]
+fn antiderivative_and_evaluation_page() {
+    assert_page(&["int 2x dx = x^2 + C", "int_0^2 2x dx = 4"], None);
+    assert_page(&["int 2x dx = 2x^2 + C", "int_0^2 2x dx = 4"], Some(0));
+}
+
+#[test]
+fn named_product_page() {
+    assert_page(
+        &["f(x) = x^2", "g(x) = x^3", "f(x)*g(x) = x^5"],
+        None,
+    );
+    assert_page(
+        &["f(x) = x^2", "g(x) = x^3", "f(x)*g(x) = x^6"],
+        Some(2),
+    );
+}
+
+#[test]
+fn area_pages() {
+    assert_page(
+        &[
+            "area under x^2 from 0 to 1 = 1/3",
+            "area under -x^2 from 0 to 1 = 1/3",
+        ],
+        None,
+    );
+    assert_page(
+        &[
+            "area under x^2 from 0 to 1 = 1/3",
+            "area under -x^2 from 0 to 1 = -1/3",
+        ],
+        Some(1),
+    );
+}
+
+#[test]
+fn related_rates_page() {
+    assert_page(
+        &[
+            "V = pi r^2 h",
+            "dV/dt = pi(2r*h*dr/dt + r^2*dh/dt)",
+            "r = 3",
+            "h = 6",
+            "dr/dt = 2",
+            "dh/dt = 3",
+            "dV/dt = 99pi",
+        ],
+        None,
+    );
+    assert_page(
+        &[
+            "V = pi r^2 h",
+            "dV/dt = pi(2r*h*dr/dt + r^2*dh/dt)",
+            "r = 3",
+            "h = 6",
+            "dr/dt = 2",
+            "dh/dt = 3",
+            "dV/dt = 98pi",
+        ],
+        Some(6),
+    );
 }

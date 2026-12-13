@@ -4,7 +4,59 @@ use super::*;
 /// still count: they must be refused by the derivative lane rather than fall
 /// through to an algebra lane that could judge them differently.
 pub fn is_derivative(input: &str) -> bool {
-    derivative_parts(input).is_some()
+    derivative_parts(input).is_some() || second_derivative_parts(input).is_some()
+}
+
+/// The second-derivative operator and its variable: `d^2/dx^2 (body)`,
+/// `(d^2)/(dx^2) (body)`, `\frac{d^2}{dx^2} (body)` and the trailing
+/// `d^2 (body)/dx^2` spelling. The letter may be any one letter.
+pub(super) fn second_derivative_parts(input: &str) -> Option<(char, &str)> {
+    let text = input.trim_start();
+    // Bracketed and fraction spellings, in any single letter.
+    for (open, close) in [
+        ("((d^2)/(d", ")^2)"),
+        ("(d^2)/(d", "^2)"),
+        ("\\frac{d^2}{d", "^2}"),
+    ] {
+        if let Some(after) = text.strip_prefix(open) {
+            let variable = after.chars().next()?;
+            if !variable.is_ascii_alphabetic() {
+                continue;
+            }
+            if let Some(rest) = after[variable.len_utf8()..].strip_prefix(close) {
+                return derivative_boundary(rest).then(|| (variable, rest.trim_start()));
+            }
+        }
+    }
+    // The bare prefix spelling `d^2/dx^2`.
+    if let Some(rest) = text.strip_prefix("d^2/d") {
+        let variable = rest.chars().next()?;
+        if variable.is_ascii_alphabetic() {
+            if let Some(after) = rest[variable.len_utf8()..].strip_prefix("^2") {
+                if derivative_boundary(after) {
+                    return Some((variable, after.trim_start()));
+                }
+            }
+        }
+    }
+    // The trailing spelling `d^2 body/dx^2`.
+    let rest = text.strip_prefix("d^2")?.trim_start();
+    let mut search = 0;
+    let mut found = None;
+    while let Some(pos) = rest[search..].find("/d") {
+        let at = search + pos;
+        let after = &rest[at + 2..];
+        let variable = after.chars().next()?;
+        if variable.is_ascii_alphabetic() {
+            if let Some(tail) = after[variable.len_utf8()..].strip_prefix("^2") {
+                if tail.is_empty() || tail.starts_with(|c: char| c.is_whitespace()) {
+                    found = Some((variable, rest[..at].trim_end()));
+                }
+            }
+        }
+        search = at + 2;
+    }
+    found
 }
 
 /// The derivative operator and the variable it differentiates with respect to.
@@ -81,6 +133,21 @@ pub(super) fn derivative_canon_error(error: CanonError) -> StepError {
 /// the original function is. Every other form is refused, never approximated.
 pub fn derivative_claim(input: &str) -> Result<DerivativeCheck, StepError> {
     let (left, right) = split_exact_equality(input).ok_or(StepError::DerivativeForm)?;
+    // A second-derivative claim: differentiate the body once with the
+    // exact rules, then judge the result as a first-derivative claim
+    // against the written side.
+    if let Some((variable, body)) = second_derivative_parts(left) {
+        if variable == 'e' {
+            return Err(StepError::DerivativeVariable);
+        }
+        if body.is_empty() {
+            return Err(StepError::DerivativeForm);
+        }
+        let expression = parse_var(body, variable).map_err(derivative_parse_error)?;
+        let written = parse_var(right, variable).map_err(derivative_parse_error)?;
+        let first = diff_expr(&expression).ok_or(StepError::UnsupportedDerivative)?;
+        return derivative_claim_exprs(&first, &written);
+    }
     let (variable, body) = derivative_parts(left).ok_or(StepError::DerivativeForm)?;
     // `e` already names Euler's number in the one grammar, so a body read
     // in `e` would not be read in the written letter at all: stay grey.
@@ -1665,7 +1732,9 @@ fn ftc_derivative_claim(
         .strip_prefix('(')
         .and_then(|rest| rest.strip_suffix(')'))
         .unwrap_or(body);
-    let (lo_text, hi_text, integrand_text, dummy) = ftc_text_parts(body.trim())?;
+    // Braced integral bounds read the same as plain ones here too.
+    let plain = plain_bounds(body);
+    let (lo_text, hi_text, integrand_text, dummy) = ftc_text_parts(plain.trim())?;
     let lo = parse(lo_text).ok()?;
     let hi = parse(hi_text).ok()?;
     if expr_uses_x(&lo) && RationalFunction::from_expr(&lo).is_err() {

@@ -1072,7 +1072,10 @@ pub(super) fn check(previous: &str, current: &str) -> Option<Step> {
         }
         // A written radical this slice cannot read must not fall through to
         // a lane that compares empty solution sets and calls it right.
-        if mentions_radical(current) {
+        // A pure constant claim is the exception: the constants lane
+        // judges it on its exact values below, radical products and
+        // all, so this slice yields there instead of greying it.
+        if mentions_radical(current) && !is_constant_claim(current) {
             return Some(Step::Unsupported(StepError::UnsupportedRadical));
         }
         return None;
