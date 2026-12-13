@@ -386,6 +386,20 @@ pub enum IntegralEvidence {
     /// A precalculus claim (conic, polar, parametric, triangle or
     /// sign-chart lane) is false with exact evidence.
     Precalc(PrecalcEvidence),
+    /// An implicit differentiation or related-rates claim is false with
+    /// exact evidence: a point on the relation, or the differing terms.
+    Implicit(Box<ImplicitEvidence>),
+}
+
+/// Exact evidence for a false implicit differentiation or related-rates
+/// step. `at` is the exact point on the relation where the step fails (empty
+/// when the differing terms themselves are the witness); `expected` and
+/// `claimed` render the exact forms compared there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImplicitEvidence {
+    pub at: Vec<(char, Rational)>,
+    pub expected: String,
+    pub claimed: String,
 }
 
 /// What an improper-integral line claims. A value claim names one finite
@@ -963,6 +977,8 @@ pub struct Counterexample {
     pub(super) division: Option<Box<DivisionEvidence>>,
     /// Exact evidence for one wrong scaffold cell of a long division.
     pub(super) long_division: Option<Box<LongDivisionEvidence>>,
+    /// The line's own letter when it is not `x`.
+    pub(super) letter: Option<char>,
 }
 
 
@@ -1003,6 +1019,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1025,6 +1042,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1048,6 +1066,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1071,6 +1090,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1094,6 +1114,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1117,6 +1138,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1144,6 +1166,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1167,6 +1190,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1190,6 +1214,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1213,6 +1238,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1236,10 +1262,17 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
     /// Exact evidence for a false antiderivative, definite integral or area.
+    pub(crate) fn implicit(evidence: ImplicitEvidence) -> Self {
+        let mut out = Self::integral(IntegralEvidence::Implicit(Box::new(evidence.clone())));
+        out.values = evidence.at;
+        out
+    }
+
     pub fn integral(evidence: IntegralEvidence) -> Self {
         Counterexample {
             values: Vec::new(),
@@ -1259,6 +1292,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1282,6 +1316,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1305,6 +1340,7 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
     }
 
@@ -1329,6 +1365,7 @@ impl Counterexample {
             long_division: None,
             stats: None,
             probability: None,
+            letter: None,
         }
     }
 
@@ -1352,7 +1389,22 @@ impl Counterexample {
             discrete: None,
             division: None,
             long_division: None,
+            letter: None,
         }
+    }
+
+    /// The letter a one-variable line is written in.
+    pub fn letter(&self) -> char {
+        self.letter.unwrap_or('x')
+    }
+
+    /// The same evidence for a line written in another letter.
+    pub(super) fn named(mut self, letter: char) -> Self {
+        self.letter = Some(letter);
+        for (name, _) in &mut self.values {
+            *name = letter;
+        }
+        self
     }
 
     pub fn values(&self) -> &[(char, Rational)] {
@@ -1670,4 +1722,7 @@ pub enum StepError {
     /// A sign-chart or rational-function claim is malformed or outside the
     /// exact bounded forms.
     UnsupportedSignChart,
+    /// An implicit differentiation or related-rates step is malformed or
+    /// outside the exact bounded forms.
+    UnsupportedImplicit,
 }

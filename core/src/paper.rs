@@ -423,7 +423,7 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
                 | LineState::Stats
                 | LineState::LongDivision => icon(l, CHECK, cx, cy, size * 0.04, right),
                 LineState::Wrong { .. } | LineState::Carried { .. } => icon(l, CLOSE, cx, cy, size * 0.035, wrong),
-                LineState::TrigDomainOnly { .. } => icon(l, DIAMOND, cx, cy, size * 0.035, domain),
+                LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => icon(l, DIAMOND, cx, cy, size * 0.035, domain),
                 LineState::Unsupported(_) => {
                     let w = size * 0.36;
                     l.fill(rect(cx - w / 2.0, cy - size * 0.03, w, (size * 0.06).max(1.2)), mix(IDLE, paper, 0.1));
@@ -1532,7 +1532,7 @@ impl App {
                         | LineState::Stats
                         | LineState::Discrete
                         | LineState::LongDivision => Some(LiveMark::Check),
-                        LineState::TrigDomainOnly { .. } => Some(LiveMark::Diamond),
+                        LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => Some(LiveMark::Diamond),
                         LineState::Wrong { .. } => Some(LiveMark::Cross),
                         LineState::Carried { .. } => Some(LiveMark::Link),
                         LineState::Unsupported(_) | LineState::Premise => None,

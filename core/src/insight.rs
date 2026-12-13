@@ -93,7 +93,7 @@ pub fn correction(previous: &str, line: &str) -> Option<Correction> {
     if previous.len() > MAX_BYTES || line.len() > MAX_BYTES {
         return None;
     }
-    if let Some(letter) = own_letter(line) {
+    if let Some(letter) = own_letter(line).or_else(|| crate::math::sole_letter(&[previous, line])) {
         let x = |s: &str| substitute_var(s, letter, "x");
         let c = correction(&x(previous), &x(line))?;
         let line = substitute_var(&c.line, 'x', &letter.to_string());

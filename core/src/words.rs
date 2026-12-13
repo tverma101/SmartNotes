@@ -220,7 +220,8 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     let stats = StatsScope::new(&paras);
     let triangles = TriangleScope::new(&paras);
     let signs = SignChartScope::new(&paras);
-    let functions = FunctionScope::new(&paras);
+    let implicit = crate::math::ImplicitScope::new(&paras);
+    let functions = FunctionScope::new(&implicit.function_view(&paras));
     let transparent = |at: usize| -> bool {
         (discrete.is_definition(at) && discrete.definition_error(at).is_none())
             || (!discrete.is_definition(at) && is_discrete_claim(paras[at].trim()))
@@ -238,8 +239,8 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
             || triangles.is_given_line(at)
             || triangles.claims_line(paras[at].trim())
             || signs.claims_line(paras[at].trim())
-            || functions.is_definition(at)
-            || functions.claims_at(at, paras[at].trim())
+            || (!implicit.owns(at)
+                && (functions.is_definition(at) || functions.claims_at(at, paras[at].trim())))
     };
     let start = (0..para)
         .rev()
@@ -282,7 +283,19 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     let stats = StatsScope::new(&paras);
     let triangles = TriangleScope::new(&paras);
     let signs = SignChartScope::new(&paras);
-    let functions = FunctionScope::new(&paras);
+    // A stated number inside an implicit-differentiation box (`r = 3`
+    // between a relation and its rate) is context for that derivation,
+    // even when another lane reads the same shape as its own parameter
+    // (`r` the common ratio): it rides inside the run below.
+    let implicit_scope = crate::math::ImplicitScope::new(&paras);
+    let functions = FunctionScope::new(&implicit_scope.function_view(&paras));
+    let implicit_assignment = |at: usize| {
+        implicit_scope.owns(at) && implicit_scope.is_assignment_at(at)
+    };
+    // Named functions leave a page worked as an implicit derivation alone,
+    // as they do in the checker.
+    let claims = |at: usize, line: &str| !implicit_scope.owns(at) && functions.claims_at(at, line);
+    let defines = |at: usize| !implicit_scope.owns(at) && functions.is_definition(at);
     let mut out = vec![None; paras.len()];
     // A finite-set definition is context for its own box, not a graded
     // claim; a malformed or conflicting declaration is grey in place. A
@@ -424,7 +437,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
-        if is_given_claim(line) && !functions.claims_at(at, line) && !functions.is_definition(at) && !is_series_claim(line) && !is_discrete_claim(line) && !is_polar_relation_line(line) && !is_integral_claim(line) {
+        if is_given_claim(line) && !claims(at, line) && !defines(at) && !is_series_claim(line) && !is_discrete_claim(line) && !is_polar_relation_line(line) && !is_integral_claim(line) {
             out[at] = Some(if over_budget(line) {
                 LineState::Unsupported(StepError::Overflow)
             } else {
@@ -456,6 +469,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             && !is_series_claim(line)
             && !is_discrete_claim(line)
             && !is_polar_relation_line(line)
+            && !implicit_assignment(at)
         {
             out[at] = if over_budget(line) {
                 Some(LineState::Unsupported(StepError::Overflow))
@@ -480,8 +494,8 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         }
         let edge = |i: usize| {
             relation(paras[i])
-                || functions.is_definition(i)
-                || functions.claims_at(i, paras[i].trim())
+                || defines(i)
+                || claims(i, paras[i].trim())
         };
         if !edge(at) {
             at += 1;
@@ -505,8 +519,8 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                         || sequences.is_list(i)
                         || is_probability_claim(paras[i].trim())
                         || (is_given_claim(paras[i].trim())
-                            && !functions.claims_at(i, paras[i].trim())
-                            && !functions.is_definition(i)
+                            && !claims(i, paras[i].trim())
+                            && !defines(i)
                             && !is_series_claim(paras[i].trim())
                             && !is_discrete_claim(paras[i].trim())
                             && !is_polar_relation_line(paras[i].trim())
@@ -514,7 +528,8 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                         || (is_sequence_claim(paras[i].trim())
                             && !is_series_claim(paras[i].trim())
                             && !is_discrete_claim(paras[i].trim())
-                            && !is_polar_relation_line(paras[i].trim())))            })
+                            && !is_polar_relation_line(paras[i].trim())
+                            && !implicit_assignment(i)))            })
             .unwrap_or(paras.len());
         let group: Vec<usize> = (at..end).filter(|&i| !transparent(i)).collect();
         if group.is_empty() {
@@ -548,7 +563,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             || is_complex_claim(paras[group[0]])
             || is_discrete_claim(paras[group[0]])
             || crate::math::is_chain_claim(paras[group[0]])
-            || functions.claims_at(group[0], paras[group[0]].trim())
+            || claims(group[0], paras[group[0]].trim())
             || over_budget(paras[group[0]])
         {
             let mut lines: Vec<&str> = group.iter().map(|&i| paras[i].trim()).collect();
@@ -569,13 +584,13 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             // A bare-function claim reads its definition from the whole
             // box, exactly like a statistics list above.
             if group.iter().any(|&i| {
-                functions.claims_at(i, paras[i].trim()) || functions.is_definition(i)
+                claims(i, paras[i].trim()) || defines(i)
             }) {
                 lines.extend(
                     paras
                         .iter()
                         .enumerate()
-                        .filter(|(i, _)| functions.is_definition(*i) && !over_budget(paras[*i]))
+                        .filter(|(i, _)| defines(*i) && !over_budget(paras[*i]))
                         .map(|(_, s)| s.trim()),
                 );
             }
@@ -590,7 +605,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                 // An over-budget line keeps its `Overflow` grey either way.
                 out[i] = if over_budget(paras[i]) {
                     Some(LineState::Unsupported(StepError::Overflow))
-                } else if functions.is_definition(i) && matches!(state, LineState::Premise) {
+                } else if defines(i) && matches!(state, LineState::Premise) {
                     None
                 } else if stats.is_declaration(i) {
                     stats.declaration_error(i).map(LineState::Unsupported)

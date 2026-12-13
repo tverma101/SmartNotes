@@ -1181,6 +1181,7 @@ mod tests {
             Derivative { .. } => "derivative",
             Trig { .. } => "trig",
             TrigDomainOnly { .. } => "trig-domain-only",
+            ImplicitDomainOnly { .. } => "implicit-domain-only",
             Unit => "unit",
             Application => "application",
             Integral { .. } => "integral",

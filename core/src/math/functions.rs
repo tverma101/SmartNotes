@@ -653,7 +653,107 @@ fn infer_bare_param(body: &str, name: char, shapes: &[LineShape]) -> char {
     }
 }
 
+/// An exact number written without letters: `12`, `-3/4`, `pi/3`, `sqrt(2)`.
+fn is_number(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty()
+        && text.len() <= 128
+        && !text.contains(['=', '<', '>', ',', '{'])
+        && text.chars().any(|c| c.is_ascii_digit() || c.is_alphabetic())
+        && text
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|word| !word.is_empty())
+            .all(|word| matches!(word, "pi" | "π" | "e" | "sqrt" | "ln" | "sin" | "cos" | "tan" | "sec" | "csc" | "cot"))
+}
+
 impl FunctionScope {
+    /// The value a letter is given on its own line, `x = 2`.
+    fn stated_value(&self, at: usize, letter: char) -> Option<&str> {
+        let (left, right) = split_exact_equality(self.lines.get(at)?)?;
+        (left.trim().chars().eq([letter]) && is_number(right)).then(|| right.trim())
+    }
+
+    /// The nearest value of `letter` stated between a function and line
+    /// `at`: the point a bare `dy/dx = 12` or `y = 8` then speaks of.
+    fn standing_point(&self, at: usize, name: char) -> Option<(String, usize)> {
+        let def = self.defs.get(&name)?;
+        (def.at + 1..at).rev().find_map(|i| {
+            [def.param, def.param.to_ascii_uppercase()]
+                .into_iter()
+                .find_map(|letter| Some((self.stated_value(i, letter)?.to_string(), i)))
+        })
+    }
+
+    /// Whether the line only picks the point that a later bare value of the
+    /// function or its derivative is read at. Once an equation has been
+    /// solved above it, `x = 2` is an answer and stays with the algebra.
+    fn picks_point(&self, at: usize) -> bool {
+        self.defs.values().any(|def| {
+            def.at < at
+                && self.stated_value(at, def.param).is_some()
+                && (def.at + 1..at).all(|i| {
+                    !matches!(self.shapes[i], LineShape::Other) || self.stated_value(i, def.param).is_some()
+                })
+                && (at + 1..self.shapes.len()).any(|i| match &self.shapes[i] {
+                    LineShape::Deriv { lhs, rhs } => {
+                        self.defs.get(&lhs.name).is_some_and(|d| d.at == def.at) && is_number(rhs)
+                    }
+                    LineShape::BareDef { name, body } => {
+                        self.defs.get(name).is_some_and(|d| d.at == def.at) && is_number(body)
+                    }
+                    _ => false,
+                })
+        })
+    }
+
+    /// Whether a derivative was already written as a function, so that a
+    /// bare number after it is a slope to solve for, not a second answer.
+    fn stated_as_function(&self, at: usize, name: char, order: u8) -> bool {
+        self.deriv_stmts.get(&(name, order)).is_some_and(|stmt| stmt.at < at && !is_number(&stmt.body))
+    }
+
+    /// A bare number for the function (`order` 0) or its derivative, read
+    /// at the point stated above it.
+    fn check_standing_value(&self, name: char, order: u8, point: &str, point_at: usize, claimed: &str) -> Result<FunctionVerdict, StepError> {
+        self.check_conflict(name)?;
+        let def = self.defs.get(&name).ok_or(StepError::UnknownGiven)?;
+        let used = vec![def.at, point_at];
+        if let (Some(at), Some(claimed)) = (rational_value(point), rational_value(claimed)) {
+            let actual = match order {
+                0 => self.eval_def_at(name, at),
+                1 => self.true_deriv_value(name, at),
+                _ => self.deriv_body_text(name, order, BodyMode::True).and_then(|body| self.eval_text_at(&body, at)),
+            };
+            if let Some(actual) = actual {
+                return Ok(if actual == claimed {
+                    FunctionVerdict::Right { used }
+                } else {
+                    FunctionVerdict::Wrong { counterexample: Counterexample::numbers(actual, claimed), used }
+                });
+            }
+        }
+        // Angles and roots: put the point in and let the exact constant
+        // lanes compare the two numbers.
+        let body = match order {
+            0 => self.expand_text(&def.body).ok(),
+            _ => self.deriv_body_text(name, order, BodyMode::True),
+        }
+        .ok_or(StepError::UnsupportedGiven)?;
+        let value = super::substitute_var(&body, 'x', &format!("({point})"));
+        if value.len() > MAX_FUNCTION_LINE {
+            return Err(StepError::UnsupportedGiven);
+        }
+        if super::implicit::same_number(&value, claimed) {
+            return Ok(FunctionVerdict::Right { used });
+        }
+        let value = ChainValue::Expr(value);
+        match continuation_claim(&value, &value, claimed, &ChainContext::new(&[])).0 {
+            ChainVerdict::Right | ChainVerdict::DomainOnly(_) => Ok(FunctionVerdict::Right { used }),
+            ChainVerdict::Wrong(counterexample) => Ok(FunctionVerdict::Wrong { counterexample, used }),
+            ChainVerdict::Grey(_) => Err(StepError::UnsupportedGiven),
+        }
+    }
+
     pub fn new(lines: &[&str]) -> Self {
         let owned: Vec<String> = lines.iter().map(|line| line.trim().to_string()).collect();
         let mut given_names: HashSet<char> = HashSet::new();
@@ -1222,10 +1322,21 @@ impl FunctionScope {
         if !matches!(lhs.arg, DerivArg::Symbolic(_) | DerivArg::Bare) {
             return None;
         }
-        if rational_value(rhs) == Some(Rational::ZERO) {
-            Some((lhs.name, lhs.order))
-        } else {
-            None
+        // `dy/dx = 0`, or `dy/dx = 12` under the derivative itself, asks
+        // where the slope is that number. With a point stated above it, it
+        // is the slope there instead.
+        let asks = rational_value(rhs) == Some(Rational::ZERO)
+            || (is_number(rhs)
+                && self.stated_as_function(at, lhs.name, lhs.order)
+                && self.standing_point(at, lhs.name).is_none());
+        asks.then_some((lhs.name, lhs.order))
+    }
+
+    /// The number a `dy/dx = 12` line sets the derivative to.
+    fn slope_asked(&self, at: usize) -> Option<&str> {
+        match self.shapes.get(at)? {
+            LineShape::Deriv { rhs, .. } if is_number(rhs) => Some(rhs.trim()),
+            _ => None,
         }
     }
 
@@ -1236,7 +1347,7 @@ impl FunctionScope {
         if split_exact_equality(text).is_none() && !text.contains(" or ") {
             return false;
         }
-        matches!(parse_relation_line(text), Ok(LineSet::Equation(_)))
+        matches!(parse_relation_line(&self.rewrite_params(text)), Ok(LineSet::Equation(_)))
     }
 
     fn is_starter_at(&self, at: usize) -> bool {
@@ -1254,7 +1365,7 @@ impl FunctionScope {
         let Some((_, right)) = split_exact_equality(&self.lines[at]) else {
             return false;
         };
-        if rational_value(right) != Some(Rational::ZERO) {
+        if rational_value(right) != Some(Rational::ZERO) && !(is_number(right) && self.stated_as_function(at, lhs.name, lhs.order)) {
             return false;
         }
         for mode in [BodyMode::True, BodyMode::Stated] {
@@ -1306,7 +1417,7 @@ impl FunctionScope {
     pub fn expanded_line_text(&self, at: usize) -> Option<String> {
         if let Some((name, order)) = self.deriv_eq_info(at) {
             let body = self.deriv_body_text(name, order, BodyMode::True)?;
-            return Some(format!("{body} = 0"));
+            return Some(format!("{body} = {}", self.slope_asked(at).unwrap_or("0")));
         }
         self.expand_text(self.lines.get(at)?).ok()
     }
@@ -1380,7 +1491,7 @@ impl FunctionScope {
         if let Some((_, rest)) = parse_tangent_words(text) {
             return !self.defs.is_empty() && split_exact_equality(&rest).is_some();
         }
-        if self.linearisation_ats.contains(&at) {
+        if self.linearisation_ats.contains(&at) || self.picks_point(at) {
             return true;
         }
         match &self.shapes[at] {
@@ -1397,7 +1508,9 @@ impl FunctionScope {
                 let Some(def) = self.defs.get(name) else {
                     return false;
                 };
-                at != def.at && self.rhs_names_param(body, def.param)
+                at != def.at
+                    && (self.rhs_names_param(body, def.param)
+                        || (is_number(body) && self.standing_point(at, *name).is_some()))
             }
             LineShape::Deriv { lhs, rhs } => {
                 if rhs.trim_start().starts_with('{') {
@@ -1827,8 +1940,17 @@ impl FunctionScope {
     /// `f'(x) = 0` asks where the slope is nought. It claims nothing, so it
     /// is context for the lines that solve it, unless the slope really is
     /// nought everywhere.
-    fn check_deriv_eq(&self, name: char, order: u8) -> Result<FunctionVerdict, StepError> {
+    fn check_deriv_eq(&self, at: usize, name: char, order: u8) -> Result<FunctionVerdict, StepError> {
         self.check_conflict(name)?;
+        if rational_value(self.slope_asked(at).unwrap_or("0")) != Some(Rational::ZERO) {
+            let body = self.deriv_body_text(name, order, BodyMode::True).ok_or(StepError::UnsupportedGiven)?;
+            // A slope that never changes is stated, not solved for.
+            if parse(&body).is_ok_and(|expr| !expr.names_x()) {
+                let LineShape::Deriv { lhs, rhs } = &self.shapes[at] else { return Err(StepError::UnsupportedGiven) };
+                return self.check_deriv_token(lhs, rhs);
+            }
+            return Ok(FunctionVerdict::Context);
+        }
         let def = self.defs.get(&name).ok_or(StepError::UnknownGiven)?;
         let body = self.deriv_body_text(name, order, BodyMode::True).ok_or(StepError::UnsupportedGiven)?;
         let flat = parse(&body).ok().and_then(|expr| expr.constant()) == Some(Rational::ZERO);
@@ -1849,7 +1971,7 @@ impl FunctionScope {
                     {
                         return None;
                     }
-                    if rational_value(rhs) == Some(Rational::ZERO) {
+                    if rational_value(rhs) == Some(Rational::ZERO) || self.deriv_eq_info(i).is_some() {
                         let stated = self.deriv_stmts.get(&(lhs.name, lhs.order)).map_or(i, |stmt| stmt.at);
                         return Some((lhs.name, lhs.order, stated));
                     }
@@ -1878,6 +2000,11 @@ impl FunctionScope {
             Some(info) => info,
             None => return Err(StepError::UnsupportedGiven),
         };
+        // The first equation asks where the slope is that number: nothing
+        // above it says so, and nothing can be wrong with asking.
+        if chain_prev.is_none() && split_exact_equality(&current).is_some_and(|(_, right)| rational_value(right) != Some(Rational::ZERO)) {
+            return if self.is_starter_at(at) { Ok(FunctionVerdict::Context) } else { Err(StepError::UnsupportedGiven) };
+        }
         let status = self.stmt_status(stmt_name, stmt_order);
         let stmt_wrong = matches!(status, StmtStatus::Wrong { .. });
         let mut used: Vec<usize> = Vec::new();
@@ -2157,6 +2284,28 @@ impl FunctionScope {
         line: &str,
         chain_prev: Option<usize>,
     ) -> Result<FunctionVerdict, StepError> {
+        // The work is done in `x`; what it shows is said in the letter the
+        // functions are written in.
+        let mut letters = self.defs.values().map(|def| def.param);
+        let own = letters.next().filter(|first| *first != 'x' && letters.all(|other| other == *first));
+        let verdict = self.check_at_in_x(at, line, chain_prev)?;
+        Ok(match (verdict, own) {
+            (FunctionVerdict::Wrong { counterexample, used }, Some(own)) => {
+                FunctionVerdict::Wrong { counterexample: counterexample.named(own), used }
+            }
+            (FunctionVerdict::Carried { root, counterexample, used }, Some(own)) => {
+                FunctionVerdict::Carried { root, counterexample: counterexample.named(own), used }
+            }
+            (verdict, _) => verdict,
+        })
+    }
+
+    fn check_at_in_x(
+        &self,
+        at: usize,
+        line: &str,
+        chain_prev: Option<usize>,
+    ) -> Result<FunctionVerdict, StepError> {
         let text = line.trim();
         if at >= self.lines.len() {
             return Err(StepError::GivenForm);
@@ -2170,6 +2319,9 @@ impl FunctionScope {
         }
         if self.linearisation_ats.contains(&at) {
             return self.check_linearisation(at);
+        }
+        if self.picks_point(at) {
+            return Ok(FunctionVerdict::Context);
         }
         match &self.shapes[at] {
             LineShape::CallDef { name, body, .. } => {
@@ -2199,13 +2351,22 @@ impl FunctionScope {
                 }
                 self.second_statement_or_equation(at, *name, body)
             }
+            LineShape::BareDef { name, body } if is_number(body) => match self.standing_point(at, *name) {
+                Some((point, point_at)) => self.check_standing_value(*name, 0, &point, point_at, body),
+                None => Err(StepError::UnsupportedGiven),
+            },
             LineShape::BareDef { name, body } => self.second_statement_or_equation(at, *name, body),
             LineShape::Deriv { lhs, rhs } => {
                 if self.ivps.contains_key(&lhs.name) && !self.defs.contains_key(&lhs.name) {
                     return self.check_ivp_deriv_line(lhs, rhs);
                 }
                 if let Some((name, order)) = self.deriv_eq_info(at) {
-                    return self.check_deriv_eq(name, order);
+                    return self.check_deriv_eq(at, name, order);
+                }
+                if is_number(rhs) && !matches!(lhs.arg, DerivArg::Point(_)) {
+                    if let Some((point, point_at)) = self.standing_point(at, lhs.name) {
+                        return self.check_standing_value(lhs.name, lhs.order, &point, point_at, rhs);
+                    }
                 }
                 self.check_deriv_token(lhs, rhs)
             }

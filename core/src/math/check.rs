@@ -32,6 +32,9 @@ pub fn is_relation(input: &str) -> bool {
     {
         return true;
     }
+    if implicit::is_claim_line(input) || implicit::is_assignment_line(input) {
+        return true;
+    }
     if crate::system::shaped(input) {
         return crate::system::parses(input);
     }
@@ -65,6 +68,9 @@ pub fn is_identity(input: &str) -> bool {
 /// Whether a paragraph is one or more complete equations, with no inequality.
 /// This keeps equation-only hints away from inequality lines.
 pub fn is_equation(input: &str) -> bool {
+    if !is_derivative(input) && !is_limit(input) && implicit::is_differentiated_line(input) {
+        return true;
+    }
     if is_limit(input)
         || is_derivative(input)
         || is_application_claim(input)
@@ -128,10 +134,89 @@ pub fn is_trig_claim(input: &str) -> bool {
 /// other unsupported line.
 pub const MAX_LINE_BYTES: usize = 8192;
 
+/// The one letter two lines of algebra are written in, when it is not `x`:
+/// `2t = 6`, `t = 3`. `e` is a number and `i` is not real.
+pub(crate) fn sole_letter(lines: &[&str]) -> Option<char> {
+    let mut found = None;
+    for word in lines.iter().flat_map(|line| line.split(|c: char| !c.is_alphabetic())) {
+        if matches!(word, "" | "or" | "pi" | "π" | "sqrt" | "e") {
+            continue;
+        }
+        let letter = word.chars().next().filter(|c| c.is_ascii_alphabetic() && !matches!(c, 'x' | 'i'))?;
+        if word.len() > 1 || found.is_some_and(|f| f != letter) {
+            return None;
+        }
+        found = Some(letter);
+    }
+    found
+}
+
+/// `x = ±4`, `x = 4, -4` and `x = 4, x = -4` written with `or`.
+fn answers_listed(line: &str) -> Option<String> {
+    let (name, answers) = line.split_once('=')?;
+    let name = name.trim();
+    if name.len() != 1 || !name.starts_with(|c: char| c.is_ascii_alphabetic()) || answers.contains(" or ") {
+        return None;
+    }
+    let mut depth = 0i32;
+    if answers.chars().any(|c| {
+        depth += i32::from(matches!(c, '(' | '[' | '{')) - i32::from(matches!(c, ')' | ']' | '}'));
+        depth < 0 || (c == ',' && depth > 0)
+    }) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for part in answers.split(',') {
+        let part = part.trim();
+        let value = part.strip_prefix(name).map(str::trim_start).and_then(|rest| rest.strip_prefix('=')).map_or(part, str::trim);
+        if value.is_empty() || value.contains('=') {
+            return None;
+        }
+        match value.matches('±').count() {
+            0 => out.push(value.to_string()),
+            1 => {
+                let (first, rest) = value.split_once('±')?;
+                out.push(format!("{first}{}{rest}", if first.trim().is_empty() { "" } else { "+" }));
+                out.push(format!("{first}-{rest}"));
+            }
+            _ => return None,
+        }
+    }
+    (out.len() > 1).then(|| out.iter().map(|value| format!("{name} = {value}")).collect::<Vec<_>>().join(" or "))
+}
+
 /// Checks whether `current` has the same exact solution set as `previous`.
 /// `previous` is context, not proof that it is correct; a Right result says
 /// nothing about the first line of a derivation on its own.
 pub fn check_step(previous: &str, current: &str) -> Step {
+    let step = check_step_as_written(previous, current);
+    if !matches!(step, Step::Unsupported(_)) || previous.len().max(current.len()) > MAX_LINE_BYTES {
+        return step;
+    }
+    // The same algebra in another letter, or with its answers listed the
+    // short way.
+    let letter = sole_letter(&[previous, current]);
+    let (before, after) = (answers_listed(previous), answers_listed(current));
+    if letter.is_none() && before.is_none() && after.is_none() {
+        return step;
+    }
+    let plain = |line: &str, listed: Option<String>| {
+        let line = listed.unwrap_or_else(|| line.to_string());
+        letter.map_or(line.clone(), |letter| chains::substitute_var(&line, letter, "x"))
+    };
+    match check_step_as_written(&plain(previous, before), &plain(current, after)) {
+        Step::Wrong { counterexample } => Step::Wrong {
+            counterexample: match letter {
+                Some(letter) => counterexample.named(letter),
+                None => counterexample,
+            },
+        },
+        Step::Unsupported(_) => step,
+        Step::Right => Step::Right,
+    }
+}
+
+fn check_step_as_written(previous: &str, current: &str) -> Step {
     if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
     }
@@ -413,6 +498,12 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             },
             Err(error) => Step::Unsupported(error),
         };
+    }
+    // An implicit differentiation or related-rates step is judged against
+    // the relation above it, before the self-contained derivative lane
+    // would claim a `d/dx (…)` operator line.
+    if let Some(step) = implicit::step_pair(previous, current) {
+        return step.unwrap_or_else(Step::Unsupported);
     }
     let prev_derivative = is_derivative(previous);
     let cur_derivative = is_derivative(current);

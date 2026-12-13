@@ -24,7 +24,7 @@ use std::collections::{HashMap, VecDeque};
 pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
-pub(crate) const CHECKER_VERSION: u64 = 33;
+pub(crate) const CHECKER_VERSION: u64 = 34;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
@@ -976,7 +976,7 @@ fn verdict_of(state: &LineState) -> Verdict {
         | LineState::Stats
         | LineState::LongDivision => Verdict::Right,
         LineState::Wrong { .. } | LineState::Carried { .. } => Verdict::Wrong,
-        LineState::TrigDomainOnly { .. } => Verdict::DomainOnly,
+        LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => Verdict::DomainOnly,
         LineState::Premise => Verdict::Premise,
         LineState::Unsupported(_) => Verdict::Grey,
     }

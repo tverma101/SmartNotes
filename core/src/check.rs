@@ -57,6 +57,12 @@ pub enum LineState {
     /// Like the other identity claims it neither supplies nor breaks
     /// derivation context.
     TrigDomainOnly { evidence: Box<crate::math::TrigEvidence> },
+    /// An implicit differentiation step proven equal wherever both sides
+    /// are defined, whose domains differ at the exact point in the
+    /// evidence: yellow, never a guess and never red.
+    ImplicitDomainOnly {
+        evidence: Box<crate::math::ImplicitEvidence>,
+    },
     /// A self-contained unit conversion or dimensional arithmetic claim was
     /// proven in exact base units.
     Unit,
@@ -266,6 +272,12 @@ fn check_inner_with_deps(
     // algebra context untouched.
     let mut bounded: Option<usize> = None;
     let mut bounded_root: Option<usize> = None;
+    // Implicit differentiation and related rates. Each exercise keeps its own
+    // last proven rate, its own known equations and its own wrong root, so
+    // the algebra beside it and the next exercise are never mixed in. Steps
+    // are judged fresh against that scope, never through the pair cache.
+    let implicit_scope = crate::math::ImplicitScope::new(lines);
+    let mut implicit = ImplicitRun::default();
     // Premise lines of a consecutive-line system (CHK-51): linear equations
     // joined so far, judged as one context by the lines that follow them.
     let mut system_premises: Vec<usize> = Vec::new();
@@ -295,7 +307,7 @@ fn check_inner_with_deps(
     let mut chain_tail = 0usize;
     // Bare function statements scope every claim that names them in this
     // box, exactly as a `given` does in a typed box.
-    let function_scope = FunctionScope::new(lines);
+    let function_scope = FunctionScope::new(&implicit_scope.function_view(lines));
     for (i, line) in lines.iter().enumerate() {
         // Past the per-line input budget a line is grey, never parsed, so no
         // single line can force unbounded checker work. Context lines are
@@ -328,7 +340,28 @@ fn check_inner_with_deps(
         // Substitution context lines: `u = ...` is context, never marked,
         // and `du = ... dx` is judged against its definition. Neither
         // supplies nor breaks algebra context, exactly as a declaration.
-        if chain_ctx.is_context_line(line) {
+        if implicit_scope.owns(i) {
+            if implicit_scope.starts(i) {
+                implicit = ImplicitRun::default();
+            }
+            for (k, state) in states.iter().enumerate().filter(|(k, _)| implicit_scope.may_use(*k, i)) {
+                if !implicit.known.contains(&k) && matches!(state, LineState::Premise | LineState::Proven | LineState::Recovered) {
+                    implicit.known.push(k);
+                }
+            }
+            if let Some((state, used)) = implicit.judge(&implicit_scope, i) {
+                bounded = None;
+                bounded_root = None;
+                chain_question = None;
+                last_proven = None;
+                root = None;
+                system_premises.clear();
+                deps[i] = used;
+                states.push(state);
+                continue;
+            }
+        }
+        if chain_ctx.is_context_line(line) && !function_scope.claims_at(i, line) {
             bounded = None;
             bounded_root = None;
             let lhs = line.split('=').next().unwrap_or("").trim();
@@ -1406,6 +1439,84 @@ fn check_inner_with_deps(
     }
     debug_assert_eq!(states.len(), deps.len(), "one dependency set per line");
     (Derivation { lines: states }, deps)
+}
+
+/// Where one implicit exercise has got to.
+#[derive(Default)]
+struct ImplicitRun {
+    /// The relation, then the last differentiated line that holds.
+    last: Option<usize>,
+    /// Equations and numbers of this exercise that stand.
+    known: Vec<usize>,
+    /// The first wrong rate, and the first wrong line of working beside it.
+    roots: [Option<usize>; 2],
+    /// The relation itself is wrong, so nothing under it can be trusted.
+    lost: bool,
+}
+
+impl ImplicitRun {
+    /// The line's state and the lines it rests on, or `None` when it is an
+    /// exercise of another lane's.
+    fn judge(&mut self, scope: &crate::math::ImplicitScope, i: usize) -> Option<(LineState, Option<Vec<usize>>)> {
+        use crate::math::{ImplicitLine, ImplicitVerdictKind};
+        let rate = scope.is_differentiated_at(i);
+        let relation = scope.is_relation(i);
+        let verdict = match scope.judge(i, self.last, &self.known) {
+            ImplicitLine::NotMine => return None,
+            ImplicitLine::Unsupported(error) => return Some((LineState::Unsupported(error), None)),
+            ImplicitLine::Premise => {
+                self.known.push(i);
+                if relation {
+                    self.last = Some(i);
+                }
+                return Some((LineState::Premise, None));
+            }
+            ImplicitLine::Verdict(verdict) => verdict,
+        };
+        if self.lost && rate {
+            return Some((LineState::Unsupported(StepError::NoContext), None));
+        }
+        if matches!(verdict.kind, ImplicitVerdictKind::Given) {
+            self.last = Some(i);
+            return Some((LineState::Premise, None));
+        }
+        let root = &mut self.roots[usize::from(!rate)];
+        let counterexample = match verdict.kind {
+            kind @ (ImplicitVerdictKind::Right | ImplicitVerdictKind::DomainOnly(_)) => {
+                let recovered = root.take().is_some();
+                if rate || relation {
+                    self.last = Some(i);
+                }
+                self.known.push(i);
+                return Some((
+                    match kind {
+                        ImplicitVerdictKind::DomainOnly(evidence) => LineState::ImplicitDomainOnly { evidence },
+                        _ if recovered => LineState::Recovered,
+                        _ => LineState::Proven,
+                    },
+                    None,
+                ));
+            }
+            ImplicitVerdictKind::Wrong(evidence) => crate::math::Counterexample::implicit(*evidence),
+            ImplicitVerdictKind::Algebra(counterexample) => *counterexample,
+            ImplicitVerdictKind::Given => return None,
+        };
+        self.lost |= relation;
+        let mut used = verdict.used;
+        let state = match *root {
+            Some(root) => {
+                used.push(root);
+                LineState::Carried { root, counterexample }
+            }
+            None => {
+                *root = Some(i);
+                LineState::Wrong { counterexample }
+            }
+        };
+        used.sort_unstable();
+        used.dedup();
+        Some((state, Some(used)))
+    }
 }
 
 #[cfg(test)]

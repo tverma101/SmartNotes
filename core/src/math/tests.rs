@@ -1395,7 +1395,7 @@ fn unsupported_two_variable_identities_stay_grey() {
         ("sin(x)+y", "y"),
         ("sqrt(x)+y", "y"),
         ("x+y+z", "x+y"),
-        ("y^9", "y^9"),
+        ("x+y^9+z", "x+y^9+z"),
     ] {
         assert!(
             !matches!(

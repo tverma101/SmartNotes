@@ -1698,9 +1698,10 @@ impl Parser {
         Some(Node::Frac { num: Box::new(run_srcs(&num, Pref::Italic)), den: Box::new(den), src: Some(start..at + 3) })
     }
 
-    /// `\frac{d}{dx}` as the same small stacked fraction. Only that exact
-    /// shape counts, and only at a derivative boundary, as the checker
-    /// admits it; anything else leaves the cursor untouched.
+    /// `\frac{d}{dx}` (or `\frac{dy}{dx}`) as the same small stacked
+    /// fraction. Only that exact shape counts, and only at a derivative
+    /// boundary, as the checker admits it; anything else leaves the
+    /// cursor untouched.
     fn frac_derivative(&mut self) -> Option<Node> {
         if !self.starts("\\frac") {
             return None;
@@ -1713,6 +1714,17 @@ impl Parser {
             let d1 = self.at;
             if self.bump()? != 'd' {
                 return None;
+            }
+            // An optional dependent letter in the numerator: `\frac{dy}{dx}`.
+            let mut dep: Option<(char, usize)> = None;
+            if braced {
+                if let Some(c) = self.peek() {
+                    if c.is_ascii_alphabetic() {
+                        let pos = self.at;
+                        self.bump()?;
+                        dep = Some((c, pos));
+                    }
+                }
             }
             if braced && !self.eat('}') {
                 return None;
@@ -1737,7 +1749,11 @@ impl Parser {
                 Some(c) => c.is_whitespace() || "([{=".contains(c),
             };
             boundary.then(|| {
-                let num = Node::Run(vec![Rune { ch: 'd', pref: Pref::Italic, src: Some(d1) }]);
+                let mut num_runes = vec![Rune { ch: 'd', pref: Pref::Italic, src: Some(d1) }];
+                if let Some((c, pos)) = dep {
+                    num_runes.push(Rune { ch: c, pref: Pref::Italic, src: Some(pos) });
+                }
+                let num = Node::Run(num_runes);
                 let den = Node::Run(vec![
                     Rune { ch: 'd', pref: Pref::Italic, src: Some(d2) },
                     Rune { ch: var, pref: Pref::Italic, src: Some(var_pos) },
@@ -2623,6 +2639,14 @@ mod tests {
         assert_eq!(chars(&lay("2\\times x")), "2×x");
         assert_eq!(chars(&lay("\\pi")), "π");
         assert_eq!(lay("\\frac{d}{dx} (x^2)").rules.len(), 1);
+        // A derivative with a dependent letter lays out as the same
+        // stacked fraction, letter included.
+        let l = lay("\\frac{dy}{dx} = -x/y");
+        assert_eq!(l.rules.len(), 2);
+        // Glyphs in emission order: numerator letters, then denominator.
+        assert_eq!(chars(&lay("\\frac{dV}{dt}")), "dVdt");
+        assert_eq!(chars(&lay("\\frac{dy}{dx}")), "dydx");
+        assert_eq!(lay("\\frac{dV}{dt}").rules.len(), 1);
     }
 
     #[test]

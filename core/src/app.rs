@@ -1238,7 +1238,7 @@ fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<Chec
             | LineState::Stats
             | LineState::LongDivision => CheckState::Proven,
             LineState::Wrong { .. } | LineState::Carried { .. } => CheckState::Wrong,
-            LineState::TrigDomainOnly { .. } => CheckState::DomainOnly,
+            LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => CheckState::DomainOnly,
             LineState::Unsupported(_) => CheckState::Uncertain,
             LineState::Premise => CheckState::Context,
         });
@@ -1299,7 +1299,7 @@ pub(crate) fn check_state(note: &Note, q: usize, rows: Option<&crate::model::Row
         match state {
             LineState::Wrong { .. } | LineState::Carried { .. } => return CheckState::Wrong,
             LineState::Unsupported(_) => unsupported = true,
-            LineState::TrigDomainOnly { .. } => domain_only = true,
+            LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => domain_only = true,
             LineState::Premise => context += 1,
             _ => proven += 1,
         }
@@ -1396,7 +1396,7 @@ pub(crate) fn state_live_mark(state: &LineState) -> Option<LiveMark> {
         | LineState::Probability
         | LineState::Stats
         | LineState::LongDivision => Some(LiveMark::Check),
-        LineState::TrigDomainOnly { .. } => Some(LiveMark::Diamond),
+        LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => Some(LiveMark::Diamond),
         LineState::Wrong { .. } => Some(LiveMark::Cross),
         LineState::Carried { .. } => Some(LiveMark::Link),
         LineState::Unsupported(_) | LineState::Premise => None,
@@ -5349,6 +5349,19 @@ impl App {
             }
             _ => "True wherever both sides are defined.".to_string(),
         };
+        let implicit_domain_tip = |evidence: &crate::math::ImplicitEvidence| {
+            let at = evidence
+                .at
+                .iter()
+                .map(|(v, x)| format!("{v} = {}", number(*x)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if at.is_empty() {
+                "True wherever both sides are defined.".to_string()
+            } else {
+                format!("True wherever both sides are defined; the written domains differ at {at}.")
+            }
+        };
         let witness = |c: &crate::math::Counterexample| {
             if let Some(evidence) = c.precalc_evidence() {
                 use crate::math::PrecalcEvidence::*;
@@ -5653,6 +5666,19 @@ impl App {
                     }
                     crate::math::IntegralEvidence::Precalc(_) => {
                         "the exact precalculus value differs".to_string()
+                    }
+                    crate::math::IntegralEvidence::Implicit(evidence) => {
+                        let at = evidence
+                            .at
+                            .iter()
+                            .map(|(v, x)| format!("{v} = {}", number(*x)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if at.is_empty() {
+                            format!("{}, not {}", evidence.expected, evidence.claimed)
+                        } else {
+                            format!("at {at}, {}, not {}", evidence.expected, evidence.claimed)
+                        }
                     }
                 };
             }
@@ -5970,18 +5996,18 @@ impl App {
                     crate::math::AlgebraicEvidence::Point {
                         at,
                         missing: true,
-                    } => format!("x = {} also solves the line above", at.written()),
+                    } => format!("{} = {} also solves the line above", c.letter(), at.written()),
                     crate::math::AlgebraicEvidence::Point { at, missing: false } => {
-                        format!("x = {} does not solve the line above", at.written())
+                        format!("{} = {} does not solve the line above", c.letter(), at.written())
                     }
                 };
             }
             if c.is_identity() {
                 if let Some(at) = c.domain_point() {
-                    return format!("one side is undefined at x = {}", number(at));
+                    return format!("one side is undefined at {} = {}", c.letter(), number(at));
                 }
                 if let Some((_, value)) = c.values().first() {
-                    return format!("the sides differ at x = {}", number(*value));
+                    return format!("the sides differ at {} = {}", c.letter(), number(*value));
                 }
                 return "the two sides are not the same".to_string();
             }
@@ -6025,6 +6051,7 @@ impl App {
                 ),
             },
             LineState::TrigDomainOnly { evidence } => (trig_domain_tip(evidence), None),
+            LineState::ImplicitDomainOnly { evidence } => (implicit_domain_tip(evidence), None),
             LineState::Unit => ("The unit conversion is exact.".into(), None),
             LineState::Discrete => ("The discrete claim is exact.".into(), None),
             LineState::LongDivision => ("This part of the long division is exact.".into(), None),
@@ -7771,7 +7798,7 @@ impl App {
                 if pressed_word.is_some_and(|p| p != (k, para)) {
                     continue;
                 }
-                if !matches!(run.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. })) {
+                if !matches!(run.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. })) {
                     continue;
                 }
                 if self.ignored(k, para) {

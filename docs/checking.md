@@ -20,7 +20,7 @@ walker instead walks its tree on a heap stack, so it takes the full parser
 depth on a 1 MiB thread in every profile. `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
-`rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `trig_two.rs`, `limit.rs`, `derivative.rs`, `functions.rs`,
+`rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `trig_two.rs`, `limit.rs`, `derivative.rs`, `functions.rs`, `implicit.rs`,
 `mixed_trig.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
 `taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs`, `stats.rs`, `coord.rs`,
@@ -73,6 +73,10 @@ proven set it keeps a missing witness and stays red. This applies to
 equation solution sets in the equation, quadratic-root and
 bounded-trigonometric lanes (including an absolute-value equation read
 through the same solution sets); inequality steps are unchanged.
+
+One-variable algebra may be written in any letter: `2t = 6` then `t = 3` is
+judged as the same lines in `x`, and its counterexample names `t`. Answers may
+be listed as `x = 4 or x = -4`, `x = 4, -4`, `x = 4, x = -4` or `x = ±4`.
 
 A domain-only rewrite is yellow, not red. When the checker proves two
 sides equal on the common domain of their written forms and finds an exact
@@ -687,6 +691,44 @@ written, non-differentiable pieces, radicals and trigonometric or exponential
 functions are outside this lane and stay grey. These claims are
 self-contained: they are checked even as the first line, they neither supply
 nor break algebra context, and no line is judged by two lanes.
+
+Implicit differentiation, related rates, differentials and logarithmic
+differentiation are checked as derivations in `implicit.rs`. A page is split
+into exercises: each differentiated line (`dy/dx`, `y'`, `dV/dt`, `dx`,
+`ln(y) = …`) is tied to the relation above it that it differentiates, so two
+exercises in one box, or two relations written first, never mix. A lone
+relation, a page with an integral on it and a plain function the
+one-variable lanes read (`y = x^3`, `dy/dx = 3x^2`) keep their own lanes.
+
+Each derivative is its own unknown. The relation is differentiated exactly
+into one linear form in those unknowns, over polynomials and rational
+functions with `π`, `e`, roots, sines, cosines, logarithms and written powers
+kept as exact symbols. A line is green when it is a nonzero multiple of that
+form modulo the relation, so a solved form (`dy/dx = -x/y`) and any scaling
+of it both hold. Solving for the rate on the circle is green, because the
+points it loses have no rate; where a point of the relation really is lost
+(`y^2 = x^3` at the origin) the line is yellow. Taking logarithms is yellow
+where a side can be negative, and green for `y = x^x`, which cannot.
+
+Stated numbers are context: `(3, 4)`, `x = 3`, `dr/dt = 2`, `dx = 0.1`, only
+for the lines under them. A value under them is green or red by exact
+substitution, as is a value for a letter once the others are known. A
+decimal within a last place of the exact value may be a rounded one and
+stays grey, as does `3.14` worked in for `π`. Numbers put in that the page
+never states (`100 = 4π(25) dr/dt`) are taken as written and the lines under
+them are worked from them.
+
+The algebra beside a derivation is followed too: putting one equation into
+another (`V = π h^3/12` from `V = π r^2 h/3` and `r = h/2`), solving for a
+letter (`y^2 = 16`, `y = ±4`), and setting the rate to a number (`y = 2x` for
+a level tangent). The set-up above a plain function, as in an optimisation
+question, is read here and the function by its own lane.
+
+A wrong line is red only with a witness: an exact point of the relation, the
+differing exact values, or, when roots or angles leave no handy point,
+several points of the relation trapped by a sign change at which outward
+rounded bounds keep the two rates apart (`implicit/bounds.rs`). Without one it
+is grey. Second implicit derivatives and base-ten logarithms are not read.
 
 Exact integration checking covers three written claims. An antiderivative is
 `int f dx = F` or `∫ f dx = F`; it is proven by differentiating `F` exactly
