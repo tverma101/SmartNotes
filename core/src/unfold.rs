@@ -458,6 +458,23 @@ impl App {
         }
         u.open.go(to, now, SETTLE);
         self.dirty = true;
+        if outward {
+            self.bring_steps_up(to);
+        }
+    }
+
+    /// Lifts the page when the steps would end behind the tools, as far as
+    /// their line can go without leaving the top.
+    fn bring_steps_up(&mut self, open: f32) {
+        let Some(u) = &self.unfolded else { return };
+        let Some([left, top, _, bottom]) = self.line_at(u.work, u.line) else { return };
+        let Some(end) = (open as usize).checked_sub(1).and_then(|n| u.laid.ends.get(n)) else { return };
+        let end = bottom + end + 2.0 * PAD;
+        let (from, to) = (self.camera.to_screen(rect(left, top, 1.0, 1.0)).y, self.camera.to_screen(rect(left, end, 1.0, 1.0)).y);
+        let over = (to - self.floor() + 8.0).min(from - self.head() - 16.0);
+        if over > 0.0 {
+            self.glide(-over);
+        }
     }
 
     /// Folds the steps away.

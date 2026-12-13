@@ -2093,7 +2093,11 @@ impl App {
         self.dirty = false;
         let typing = matches!(&self.typing, Some(t) if matches!(t.field, Field::Words(..) | Field::ReadingCorrection));
         self.dock.pick.go(place_of(self.tool) as f32, now, 0.34);
+        let back = !typing && self.dock.up.to > 0.5;
         self.dock.up.go(typing as u8 as f32, now, 0.24);
+        if back {
+            self.settle_page();
+        }
         if typing {
             self.dock.tuck.go(0.0, now, 0.22);
         }
@@ -8207,6 +8211,20 @@ impl App {
 
     fn rest(&self) -> Camera {
         Camera { x: MARGIN, y: self.head() + MARGIN, zoom: self.fit() }
+    }
+
+    /// Takes back the room the tools needed at the top while typing. Not
+    /// under a pen or a finger, which would be writing on a moving page.
+    fn settle_page(&mut self) {
+        if self.screen == Screen::Library || self.live.is_some() || self.touches_down() > 0 || self.travel.is_some() {
+            return;
+        }
+        let was = self.camera;
+        self.clamp();
+        let to = std::mem::replace(&mut self.camera, was);
+        if to.y != was.y {
+            self.glide(to.y - was.y);
+        }
     }
 
     fn clamp(&mut self) {

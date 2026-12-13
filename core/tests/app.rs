@@ -13643,6 +13643,33 @@ fn a_typed_question_unfolds_its_working() {
 }
 
 #[test]
+fn steps_that_would_end_behind_the_tools_lift_the_page() {
+    let (mut d, c) = typed_desk("x^3 + y^3 = 6xy\ndy/dx =", 1);
+    let before = d.app.scene.camera;
+    spread_typed_row(&mut d, c, true);
+    assert_eq!(d.app.shown_steps().map(|s| s.len()), Some(4));
+    let after = d.app.scene.camera;
+    assert!(after.y < before.y, "{} then {}", before.y, after.y);
+    assert_eq!((after.x, after.zoom), (before.x, before.zoom), "it only moves up");
+    assert!(c[1] + after.y - before.y > 90.0, "and the line they explain stays in sight");
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn typing_gives_back_the_room_it_took_for_the_tools() {
+    let mut d = Desk::new();
+    let rest = d.app.scene.camera;
+    d.app.tool = Tool::Words;
+    d.tap(400.0, 110.0);
+    assert!(d.app.scene.camera.y > rest.y, "the page came down to clear the tools");
+    d.write("hi");
+    d.press(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    assert_eq!(d.app.scene.camera.y, rest.y, "and went back up after");
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn a_typed_wrong_row_typesets_its_correction() {
     let (mut d, c) = typed_wrong_desk();
     d.app.tap(Hit::Word(0, 2));
