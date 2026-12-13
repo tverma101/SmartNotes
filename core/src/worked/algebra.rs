@@ -2,16 +2,24 @@
 
 use super::Step;
 use crate::insight::{coeff, degree, expand_side, gcd128, norm, poly_of, pscale, psub, quad_roots, rat_text, render_poly, side_text, split_eq, Poly, Side};
-use crate::math::{parse, substitute_var, Rational};
+use crate::math::{no_value_at, parse, rational_roots, substitute_var, Polynomial, Rational, RationalFunction};
 
 /// The steps from the last line of `page` to the answer.
 pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
     let last = page.last()?.trim();
+    if let Some(steps) = super::explog::plan(last) {
+        return Some(steps);
+    }
     let letter = letter_of(last)?;
     let asked = substitute_var(last, letter, "x");
-    let steps = if asked.contains(" or ") { branches(&asked)? } else { equation(&asked)? };
+    let steps = if asked.contains(" or ") { branches(&asked)? } else { plain(&asked)? };
     let named = |s: &str| substitute_var(s, 'x', &letter.to_string());
     Some(steps.into_iter().map(|s| Step::new(named(&s.line), named_words(&s.why, letter))).collect())
+}
+
+/// The steps of an equation in `x` with no exponential or logarithm.
+pub(super) fn plain(line: &str) -> Option<Vec<Step>> {
+    equation(line).or_else(|| higher(line)).or_else(|| fractions(line)).or_else(|| super::root::plan(line))
 }
 
 /// The one letter an equation is in.
@@ -19,12 +27,12 @@ fn letter_of(line: &str) -> Option<char> {
     if let Some(letter) = crate::math::sole_letter(&[line]) {
         return Some(letter);
     }
-    let words: Vec<&str> = line.split(|c: char| !c.is_alphabetic()).filter(|w| !matches!(*w, "" | "or")).collect();
+    let words: Vec<&str> = line.split(|c: char| !c.is_alphabetic()).filter(|w| !matches!(*w, "" | "or" | "sqrt")).collect();
     (!words.is_empty() && words.iter().all(|w| *w == "x")).then_some('x')
 }
 
 /// The letter in a step's words, which are written about `x`.
-fn named_words(why: &str, letter: char) -> String {
+pub(super) fn named_words(why: &str, letter: char) -> String {
     let mut out = String::with_capacity(why.len());
     let chars: Vec<char> = why.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
@@ -78,6 +86,126 @@ fn branches(line: &str) -> Option<Vec<Step>> {
     }
     let solved = answers.join(" or ");
     (norm(&solved) != norm(line)).then(|| vec![Step::new(solved, "Solve each one.")])
+}
+
+/// `x^3 - 2x = 0` and up: every rational root is a factor, and what is left
+/// is a number, a square that is never zero, or a quadratic to solve.
+fn higher(line: &str) -> Option<Vec<Step>> {
+    let (l, r) = sides(line)?;
+    let p = psub(&l, &r)?;
+    if !(3..=8).contains(&degree(&p)?) {
+        return None;
+    }
+    let mut rest = Polynomial::trimmed(p.clone());
+    let mut found = rational_roots(&rest).ok()?;
+    found.sort_by(|a, b| (a.numer() * b.denom()).cmp(&(b.numer() * a.denom())));
+    found.dedup();
+    // `x` in front, then the factors from the left along the number line.
+    let mut front = String::new();
+    let mut product = String::new();
+    for at in &found {
+        let (written, _) = factor(*at)?;
+        let mut times = 0;
+        loop {
+            let (next, over) = rest.div_rem(&Polynomial::trimmed(written.clone())).ok()?;
+            if !over.is_zero() {
+                break;
+            }
+            rest = next;
+            times += 1;
+        }
+        let power = if times > 1 { format!("^{times}") } else { String::new() };
+        if at.is_zero() {
+            front = format!("x{power}");
+        } else {
+            product.push_str(&format!("({}){power}", render_poly(&written)));
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    let top = rest.degree().unwrap_or(0);
+    if top > 0 {
+        // `x(4x^2 - 8)` is `4x(x^2 - 2)`.
+        let parts: Vec<Rational> = (0..=top).map(|d| rest.coeff(d)).collect();
+        if parts.iter().all(|c| c.denom() == 1) {
+            let shared = parts.iter().fold(0, |g, c| gcd128(g, c.numer())) * parts[top].numer().signum();
+            if shared != 0 && shared != 1 {
+                rest = rest.mul(&Polynomial::constant(Rational::new(1, shared)?)).ok()?;
+                front = format!("{}{front}", if shared == -1 { "-".into() } else { shared.to_string() });
+            }
+        }
+        product.push_str(&format!("({})", super::limit::render_poly_of(&rest)));
+    } else if rest.coeff(0) != Rational::ONE {
+        let lead = rat_text(rest.coeff(0));
+        front = format!("{}{front}", if lead == "-1" { "-" } else { &lead });
+    }
+    let mut steps = Vec::new();
+    if !factored_to_zero(line) {
+        if !r.iter().all(|c| c.is_zero()) {
+            steps.push(Step::new(format!("{} = 0", render_poly(&p)), "Bring everything to one side."));
+        }
+        steps.push(Step::new(format!("{front}{product} = 0"), "Factor."));
+    }
+    let mut answers: Vec<String> = found.iter().map(|at| format!("x = {}", rat_text(*at))).collect();
+    let mut why = "One of the factors must be zero.".to_string();
+    match top {
+        0 => {}
+        2 => {
+            let line = format!("{} = 0", super::limit::render_poly_of(&rest));
+            let (a, b, c) = (rest.coeff(2), rest.coeff(1), rest.coeff(0));
+            let disc = b.times(b)?.minus(Rational::from_int(4).times(a)?.times(c)?)?;
+            if disc.numer() < 0 {
+                why = format!("One of the factors must be zero, and {} never is.", super::limit::render_poly_of(&rest));
+            } else {
+                steps.push(Step::new(format!("{} or {line}", answers.join(" or ")), why));
+                answers.push(equation(&line)?.pop()?.line);
+                why = "Solve each one.".into();
+            }
+        }
+        _ => return None,
+    }
+    steps.push(Step::new(answers.join(" or "), why));
+    Some(steps)
+}
+
+/// `3/(x + 1) = 2`, with the letter in a denominator: both sides are
+/// multiplied clear of it, and a root the equation has no value at is left out.
+fn fractions(line: &str) -> Option<Vec<Step>> {
+    let eq = split_eq(line)?;
+    let side = |side| parse(side_text(line, eq, side)).ok();
+    let (l, r) = (side(Side::Left)?, side(Side::Right)?);
+    if [&l, &r].iter().any(|e| e.has_special()) {
+        return None;
+    }
+    let (left, right) = (RationalFunction::from_expr(&l).ok()?, RationalFunction::from_expr(&r).ok()?);
+    let shared = left.denominator.gcd_poly(&right.denominator).ok()?;
+    let mut clear = left.denominator.mul(&right.denominator.div_exact(&shared).ok()?).ok()?;
+    let top = clear.degree().filter(|d| *d > 0)?;
+    if clear.coeff(top).numer() < 0 {
+        clear = clear.mul(&Polynomial::constant(Rational::ONE.negated()?)).ok()?;
+    }
+    let times = |f: &RationalFunction| -> Option<Poly> {
+        let whole = f.numerator.mul(&clear.div_exact(&f.denominator).ok()?).ok()?;
+        (0..=whole.degree().unwrap_or(0)).map(|d| Some(whole.coeff(d))).collect::<Option<Poly>>().map(|p| if p.iter().all(|c| c.is_zero()) { Poly::new() } else { p })
+    };
+    let cleared = shown(&times(&left)?, &times(&right)?);
+    let by = super::limit::render_poly_of(&clear);
+    let mut steps = vec![Step::new(cleared.clone(), format!("Multiply both sides by {by}."))];
+    if let Some(more) = equation(&cleared).or_else(|| higher(&cleared)) {
+        steps.extend(more);
+    }
+    let last = steps.last_mut()?;
+    let outside = |piece: &str| {
+        piece.split_once('=').and_then(|(_, v)| parse(v.trim()).ok()).is_some_and(|v| !v.names_x() && (no_value_at(&l, &v) || no_value_at(&r, &v)))
+    };
+    let (out, kept): (Vec<&str>, Vec<&str>) = last.line.split(" or ").partition(|piece| outside(piece));
+    if !out.is_empty() {
+        let why = format!("{} The equation has no value at {}.", last.why, out.join(" or "));
+        let line = kept.join(" or ");
+        *last = Step::new(line, why);
+    }
+    (!last.line.is_empty()).then_some(steps)
 }
 
 fn equation(line: &str) -> Option<Vec<Step>> {
@@ -168,7 +296,13 @@ fn finish_linear(mut steps: Vec<Step>, mut left: Poly, mut right: Poly) -> Optio
         steps.push(Step::new(shown(&left, &right), moved(many, 1)?));
     }
     let extra = coeff(&left, 0);
-    if !extra.is_zero() {
+    // `3 - 2x = 0` is `2x = 3`, in one move.
+    if !extra.is_zero() && coeff(&left, 1).numer() < 0 && right.iter().all(|c| c.is_zero()) {
+        let turned = power(coeff(&left, 1).negated()?, 1);
+        let why = format!("Add {} to both sides.", render_poly(&turned));
+        (left, right) = (turned, number(extra));
+        steps.push(Step::new(shown(&left, &right), why));
+    } else if !extra.is_zero() {
         (left, right) = (psub(&left, &number(extra))?, psub(&right, &number(extra))?);
         steps.push(Step::new(shown(&left, &right), moved(extra, 0)?));
     }
@@ -214,13 +348,18 @@ fn factor(root: Rational) -> Option<(Poly, Rational)> {
 }
 
 fn finish_quadratic(mut steps: Vec<Step>, left: Poly, right: Poly, line: &str) -> Option<Vec<Step>> {
-    let p = psub(&left, &right)?;
+    let mut p = psub(&left, &right)?;
+    let swapped = coeff(&p, 2).numer() < 0 && !right.iter().all(|c| c.is_zero());
+    if swapped {
+        // Keep the square positive: move the left side over instead.
+        p = psub(&right, &left)?;
+    }
     let (a, b, c) = (coeff(&p, 2), coeff(&p, 1), coeff(&p, 0));
     if b.is_zero() && !factored_to_zero(line) {
         return pure_square(steps, left, right);
     }
     let Some((low, high)) = quad_roots(&p) else {
-        return by_formula(steps, &left, &right, [a, b, c]);
+        return if swapped { by_formula(steps, &right, &left, [a, b, c], true) } else { by_formula(steps, &left, &right, [a, b, c], false) };
     };
     if !factored_to_zero(line) {
         if !right.iter().all(|c| c.is_zero()) {
@@ -265,7 +404,12 @@ fn pure_square(mut steps: Vec<Step>, left: Poly, right: Poly) -> Option<Vec<Step
         steps.push(Step::new(shown(&l, &r), "Swap the two sides."));
     }
     let many = coeff(&r, 2);
-    if !many.is_zero() {
+    let less = coeff(&l, 2);
+    if less.minus(many)?.numer() < 0 && (r.iter().all(|c| c.is_zero()) || !many.is_zero()) {
+        // Move the smaller square, so what is left is positive.
+        (l, r) = (psub(&r, &power(less, 2))?, psub(&l, &power(less, 2))?);
+        steps.push(Step::new(shown(&l, &r), moved(less, 2)?));
+    } else if !many.is_zero() {
         (l, r) = (psub(&l, &power(many, 2))?, psub(&r, &power(many, 2))?);
         steps.push(Step::new(shown(&l, &r), moved(many, 2)?));
     }
@@ -326,9 +470,9 @@ fn surd(front: Rational, inside: i128) -> String {
 }
 
 /// The formula, for real answers that do not factor.
-fn by_formula(mut steps: Vec<Step>, left: &Poly, right: &Poly, [a, b, c]: [Rational; 3]) -> Option<Vec<Step>> {
+fn by_formula(mut steps: Vec<Step>, left: &Poly, right: &Poly, [a, b, c]: [Rational; 3], moved: bool) -> Option<Vec<Step>> {
     let p = psub(left, right)?;
-    if !right.iter().all(|c| c.is_zero()) {
+    if moved || !right.iter().all(|c| c.is_zero()) {
         steps.push(Step::new(format!("{} = 0", render_poly(&p)), "Bring everything to one side."));
     }
     let disc = b.times(b)?.minus(Rational::from_int(4).times(a)?.times(c)?)?;

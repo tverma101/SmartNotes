@@ -291,7 +291,7 @@ impl Polynomial {
         Ok((quotient, remainder))
     }
 
-    pub(super) fn div_exact(&self, by: &Self) -> Result<Self, CanonError> {
+    pub(crate) fn div_exact(&self, by: &Self) -> Result<Self, CanonError> {
         let (quotient, remainder) = self.div_rem(by)?;
         if !remainder.is_zero() {
             return Err(CanonError::NotDivisible);
@@ -300,7 +300,7 @@ impl Polynomial {
     }
 
     /// The monic-up-to-scale greatest common divisor by Euclid's algorithm.
-    pub(super) fn gcd_poly(&self, o: &Self) -> Result<Self, CanonError> {
+    pub(crate) fn gcd_poly(&self, o: &Self) -> Result<Self, CanonError> {
         let mut a = self.scaled()?;
         let mut b = o.scaled()?;
         while !b.is_zero() {
@@ -957,12 +957,8 @@ pub(super) struct SqrtDecomp {
 }
 
 fn neg_sqrt_term(term: SqrtTerm) -> Option<SqrtTerm> {
-    Some(SqrtTerm {
-        radicand: term.radicand,
-        factor: term.factor.neg().ok()?,
-        numerator: term.numerator.neg().ok()?,
-        reciprocal: term.reciprocal,
-    })
+    // One sign, on the part that carries it: both would cancel.
+    scale_sqrt_term(term, &Polynomial::constant(Rational::from_int(-1)))
 }
 
 fn scale_sqrt_term(term: SqrtTerm, by: &Polynomial) -> Option<SqrtTerm> {
@@ -1846,7 +1842,7 @@ pub(super) fn positive_divisors(value: i128) -> Result<Vec<i128>, CanonError> {
 
 /// Every rational root of a polynomial by the rational-root theorem: `u/v`
 /// with `u` dividing the constant coefficient and `v` the leading one.
-pub(super) fn rational_roots(poly: &Polynomial) -> Result<Vec<Rational>, CanonError> {
+pub(crate) fn rational_roots(poly: &Polynomial) -> Result<Vec<Rational>, CanonError> {
     // Linear and quadratic roots are exact by formula, so large coefficients
     // never reach the capped divisor scan below.
     match poly.degree() {

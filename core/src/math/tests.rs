@@ -939,11 +939,19 @@ fn quadratic_solution_sets_keep_every_irrational_root() {
         ),
         Step::Unsupported(_)
     ));
-    // Broader degrees and unsupported radicals stay grey.
-    assert!(matches!(
-        check_step("x^3=2", "x=sqrt(2)"),
-        Step::Unsupported(_)
-    ));
+    // A written root is tried by its least polynomial at any degree, and
+    // counted against the real roots.
+    for (line, answer) in [("x^3=2", "x=sqrt(2)"), ("x^2=2", "x=sqrt(3) or x=-sqrt(3)"), ("x^4-5x^2+6=0", "x=sqrt(2) or x=-sqrt(5)"), ("x^2-2x-1=0", "x=1+sqrt(3)")] {
+        assert!(matches!(check_step(line, answer), Step::Wrong { .. }), "{line} does not give {answer}");
+    }
+    for (line, answer) in [
+        ("x^3-3x^2+x+1=0", "x=1 or x=1+sqrt(2) or x=1-sqrt(2)"),
+        ("x^4-5x^2+6=0", "x=sqrt(2) or x=-sqrt(2) or x=sqrt(3) or x=-sqrt(3)"),
+    ] {
+        assert_eq!(check_step(line, answer), Step::Right, "{line} gives {answer}");
+    }
+    assert!(matches!(check_step("x^4-5x^2+6=0", "x=sqrt(2) or x=-sqrt(2)"), Step::Unsupported(_)));
+    // Unsupported radicals stay grey.
     assert!(matches!(
         check_step("x^2+1=0", "x=sqrt(-1)"),
         Step::Unsupported(_)
@@ -2313,11 +2321,38 @@ fn squaring_and_the_like_may_add_a_root_but_an_answer_may_not() {
 }
 
 #[test]
+fn equations_with_a_root_below_the_line_are_solved_by_sign_and_domain() {
+    for (line, answer) in [
+        ("1 - 1/sqrt(x) = 0", "x=1"),
+        ("1 - 1/(2sqrt(x)) = 0", "x=1/4"),
+        ("3(x-1)/(2sqrt(x)) = 0", "x=1"),
+        ("(4-2x^2)/sqrt(4-x^2) = 0", "x=sqrt(2) or x=-sqrt(2)"),
+        ("(3-2x^2)/sqrt(3-x^2) = 0", "x=sqrt(6)/2 or x=-sqrt(6)/2"),
+        ("x/sqrt(x^2+1) = 1/2", "x=1/sqrt(3)"),
+        ("x sqrt(3-x^2) = 0", "x=0 or x=sqrt(3) or x=-sqrt(3)"),
+        ("x sqrt(x-1) = 0", "x=1"),
+    ] {
+        assert_eq!(check_step(line, answer), Step::Right, "{line}");
+    }
+    for (line, answer) in [
+        ("1 + 1/sqrt(x) = 0", "x=1"),
+        ("1 - 1/sqrt(x) = 0", "x=4"),
+        ("(4-2x^2)/sqrt(4-x^2) = 0", "x=2"),
+        ("x/sqrt(x^2+1) = 1/2", "x=-1/sqrt(3)"),
+        ("x sqrt(x-1) = 0", "x=0 or x=1"),
+    ] {
+        assert!(matches!(check_step(line, answer), Step::Wrong { .. }), "{line} {answer}");
+    }
+    assert_eq!(check_step("(4-2x^2)/sqrt(4-x^2) = 0", "x=sqrt(2)"), Step::Unsupported(StepError::IncompleteSolutions));
+    assert_eq!(check_step("x/sqrt(x^2+1) = 1/2", "4x^2 = x^2 + 1"), Step::Unsupported(StepError::ExtraSolutions));
+}
+
+#[test]
 fn radical_domains_and_unsupported_roots_stay_grey() {
-    assert!(matches!(
-        check_step("sqrt(x)=x-1", "x=3"),
-        Step::Unsupported(_)
-    ));
+    // Its one root is `(3 + sqrt(5))/2`.
+    assert!(matches!(check_step("sqrt(x)=x-1", "x=3"), Step::Wrong { .. }));
+    assert_eq!(check_step("sqrt(x)=x-1", "x=(3+sqrt(5))/2"), Step::Right);
+    assert!(matches!(check_step("sqrt(x)=x-1", "x=(3-sqrt(5))/2"), Step::Wrong { .. }));
     // A constant radical set equal to x has one exact solution, so it is
     // judged; a rounded decimal is not that solution.
     assert!(matches!(
@@ -2361,10 +2396,7 @@ fn affine_radical_equations_isolate_the_sqrt_term() {
         }
     );
     assert_eq!(check_step("sqrt(2x+1)-2=x", "0=1"), Step::Right);
-    assert!(matches!(
-        check_step("sqrt(x)+1=x", "x=1"),
-        Step::Unsupported(_)
-    ));
+    assert!(matches!(check_step("sqrt(x)+1=x", "x=1"), Step::Wrong { .. }));
     assert!(matches!(
         check_step("sqrt(x^2)+1=2", "x=1"),
         Step::Unsupported(_)

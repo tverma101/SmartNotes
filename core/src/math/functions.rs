@@ -685,6 +685,12 @@ fn render_rational(function: &RationalFunction) -> Option<String> {
     }
 }
 
+/// The closed values of `x = a or x = b`.
+fn stated_answers(line: &str) -> Option<Vec<Expr>> {
+    let value = |piece: &str| split_exact_equality(piece).filter(|(l, _)| l.trim() == "x").and_then(|(_, r)| parse(r).ok()).filter(|e| !e.names_x());
+    split_disjunction(line).ok()?.into_iter().map(value).collect()
+}
+
 /// Splits on the equals signs at the top level, for lines written as one
 /// chain (`a = b = c`). A comparison, comma or colon at the top level, or
 /// an unbalanced bracket, refuses the split.
@@ -2163,7 +2169,7 @@ impl FunctionScope {
             return false;
         }
         let text = self.rewrite_params(text);
-        matches!(parse_relation_line(&text), Ok(LineSet::Equation(_))) || solves_alone(&text)
+        matches!(parse_relation_line(&text), Ok(LineSet::Equation(_))) || solves_alone(&text) || stated_answers(&text).is_some()
     }
 
     fn is_starter_at(&self, at: usize) -> bool {
@@ -4083,6 +4089,41 @@ impl FunctionScope {
         None
     }
 
+    /// The step from `f'(x) = 0` judged where `f` has a value. Under
+    /// `f(x) = x^2 - 8ln(x)` the equation `2x - 8/x = 0` is solved by `-2`
+    /// too, but that is no critical point: `x = 2` is the whole answer, and
+    /// `x = 2 or x = -2` still has one to throw out.
+    fn within_domain(&self, name: char, previous: &str, current: &str) -> Step {
+        let step = check_step(previous, current);
+        if !matches!(step, Step::Right | Step::Unsupported(StepError::IncompleteSolutions)) {
+            return step;
+        }
+        let body = self.defs.get(&name).and_then(|def| parse(&self.expand_text(&def.body).ok()?).ok());
+        let answers = stated_answers(current);
+        let (Some(body), Some(answers)) = (body, answers) else { return step };
+        let outside = |at: &Expr| no_value_at(&body, at);
+        if answers.iter().any(outside) {
+            return Step::Unsupported(StepError::ExtraSolutions);
+        }
+        if step == Step::Right {
+            return step;
+        }
+        // The roots that may be missing: those of the top, and the other
+        // root of a square.
+        let mut left_out: Vec<String> = answers.iter().map(|at| Expr::Neg(Box::new(at.clone()))).filter(outside).filter_map(|at| crate::insight::render_nice(&at)).collect();
+        let top = split_exact_equality(previous).and_then(|(l, r)| self.rational_of(&format!("({l}) - ({r})")));
+        for root in top.and_then(|f| rational_roots(&f.numerator).ok()).unwrap_or_default() {
+            let root = Expr::Number(root);
+            if outside(&root) {
+                left_out.extend(crate::insight::render_nice(&root));
+            }
+        }
+        let whole = |extra: &[String]| extra.iter().fold(current.to_string(), |line, at| format!("{line} or x = {at}"));
+        let whole_answer = !left_out.is_empty()
+            && (check_step(previous, &whole(&left_out)) == Step::Right || left_out.iter().any(|at| check_step(previous, &whole(std::slice::from_ref(at))) == Step::Right));
+        if whole_answer { Step::Right } else { step }
+    }
+
     fn check_chain_eq(
         &self,
         at: usize,
@@ -4119,13 +4160,25 @@ impl FunctionScope {
         let Some(prev_true) = prev_true else {
             return Err(StepError::UnsupportedGiven);
         };
-        match check_step(&prev_true, &current) {
+        match self.within_domain(stmt_name, &prev_true, &current) {
             Step::Right => {
                 if stmt_wrong {
                     Ok(FunctionVerdict::Recovered { used })
                 } else {
                     Ok(FunctionVerdict::Right { used })
                 }
+            }
+            // The answers of a squared equation, before they are tried.
+            Step::Wrong { .. }
+                if !stmt_wrong
+                    && chain_prev.is_some_and(|prev| {
+                        (prev + 1..at).rev().filter_map(|k| self.expanded_line_text(k)).any(|line| {
+                            check_step(&line, &current) == Step::Right
+                                && self.within_domain(stmt_name, &prev_true, &line) == Step::Unsupported(StepError::ExtraSolutions)
+                        })
+                    }) =>
+            {
+                Err(StepError::ExtraSolutions)
             }
             Step::Wrong { counterexample } => {
                 if stmt_wrong {

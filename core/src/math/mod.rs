@@ -79,8 +79,8 @@ pub(in crate::math) use self::derivative::{
     calc_exprs_equal, derivative_claim_exprs, diff_expr, entire_everywhere, expr_node_count,
     expr_restrictions, exact_value, poly_term_expr, restrictions_all_covered, Restrict,
 };
-pub(crate) use self::definite::rounds_to;
-pub(crate) use self::exp_solve::{solves, solves_alone};
+pub(crate) use self::definite::{no_value_at, rounds_to};
+pub(crate) use self::exp_solve::{one_root, solves, solves_alone};
 pub(crate) use self::subscripts::is_subscript_name;
 pub(crate) use self::derivative::{flatten_mul, rebuild_mul, subst_x};
 pub(in crate::math) use self::integrals::{ftc_text_parts, plain_bounds};
@@ -108,7 +108,7 @@ pub(in crate::math) use self::series::{evaluate_term, geometric_form};
 pub(in crate::math) use self::trig::*;
 
 pub use self::algebra::{equivalent, CanonError, Polynomial};
-pub(crate) use self::algebra::RationalFunction;
+pub(crate) use self::algebra::{rational_roots, RationalFunction};
 pub use self::conics::{conic_property, is_circle_equation, is_conic_equation, is_property_claim as is_conic_property};
 pub use self::polar::is_relation_line as is_polar_relation_line;
 pub use self::sign_chart::SignChartScope;

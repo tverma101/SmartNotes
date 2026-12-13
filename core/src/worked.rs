@@ -8,13 +8,16 @@
 
 mod algebra;
 mod derivative;
+mod explog;
 mod gather;
 mod implicit;
 mod integral;
 pub(crate) use self::integral::antiderivative;
 mod limit;
+mod root;
 
 use crate::check::{check, LineState};
+use crate::math::StepError;
 
 const MAX_BYTES: usize = 400;
 const MAX_LINES: usize = 40;
@@ -88,12 +91,29 @@ fn holds(page: &[&str], steps: &[Step]) -> bool {
     let mut whole = page.to_vec();
     whole.extend(steps.iter().map(|s| s.line.as_str()));
     let states = check(&whole).lines;
-    states.len() == whole.len() && states[page.len()..].iter().zip(steps).all(|(state, step)| allowed(state, step))
+    states.len() == whole.len() && settled(&states[page.len()..], steps)
 }
 
 /// What a step that divides by something says after naming it, when the
 /// line is only right where that is not zero.
 pub(crate) const WHERE_NOT_ZERO: &str = ", where that is not 0.";
+
+/// What a step that squares both sides, or clears a root from below, says
+/// after naming it when more may solve the new line.
+pub(crate) const MAY_ADD: &str = ", which can add answers.";
+
+/// Whether every step may be shown. After both sides are squared the lines
+/// may carry an answer too many, as that step says, until it is thrown out.
+pub(crate) fn settled(states: &[LineState], steps: &[Step]) -> bool {
+    let mut squared = false;
+    for (state, step) in states.iter().zip(steps) {
+        squared |= step.why.ends_with(MAY_ADD);
+        if !allowed(state, step) && !(squared && matches!(state, LineState::Unsupported(StepError::ExtraSolutions))) {
+            return false;
+        }
+    }
+    states.last().is_none_or(|last| !matches!(last, LineState::Unsupported(_)))
+}
 
 /// A step may be shown when it is plainly right, or when it is right
 /// wherever both sides mean something and says so itself.

@@ -52,7 +52,7 @@ fn derivatives_are_worked_out_step_by_step() {
         (&["d/dx (x^5 - x)"], &["d/dx (x^5 - x) = d/dx (x^5) - d/dx (x)", "d/dx (x^5 - x) = 5x^4 - 1"]),
         (&["d/dx (x^2 sin(x))"], &["d/dx (x^2 sin(x)) = 2x sin(x) + x^2 cos(x)"]),
         (&["d/dx (sin(cos(x)))"], &["d/dx (sin(cos(x))) = cos(cos(x)) * (-sin(x))", "d/dx (sin(cos(x))) = -cos(cos(x)) sin(x)"]),
-        (&["d/dx (e^(-x^2))"], &["d/dx (e^(-x^2)) = -2x e^(-x^2)"]),
+        (&["d/dx (e^(-x^2))"], &["d/dx (e^(-x^2)) = e^(-x^2) * (-2x)", "d/dx (e^(-x^2)) = -2x e^(-x^2)"]),
         (&["d/dx (e^x sin(x))"], &["d/dx (e^x sin(x)) = e^x sin(x) + e^x cos(x)", "d/dx (e^x sin(x)) = e^x (sin(x) + cos(x))"]),
         (&["d/dx (x/(e^x+1))"], &["d/dx (x/(e^x+1)) = (e^x + 1 - x e^x)/(e^x + 1)^2"]),
         (&["d/dx (x^(1/3))"], &["d/dx (x^(1/3)) = (1/3)x^(-2/3)"]),
@@ -114,8 +114,8 @@ fn named_derivatives_keep_the_writers_notation() {
         (&["f(t) = t^2", "f'(t) ="], &["f'(t) = 2t"]),
         (&["y = x^3", "y'' ="], &["y' = 3x^2", "y'' = 6x"]),
         (&["f(x) = x^3", "f''(x) ="], &["f'(x) = 3x^2", "f''(x) = 6x"]),
-        (&["f(x) = x^2", "f'(2) ="], &["f'(2) = 2(2)", "f'(2) = 4"]),
-        (&["f(x) = 2x^3", "f'(1) ="], &["f'(1) = 6(1)^2", "f'(1) = 6"]),
+        (&["f(x) = x^2", "f'(2) ="], &["f'(x) = 2x", "f'(2) = 2(2)", "f'(2) = 4"]),
+        (&["f(x) = 2x^3", "f'(1) ="], &["f'(x) = 6x^2", "f'(1) = 6(1)^2", "f'(1) = 6"]),
         (&["f(x) = x^(2/3)", "f'(x) ="], &["f'(x) = (2/3)x^(-1/3)"]),
         (&["y = e^x sin(x)", "dy/dx ="], &["dy/dx = e^x sin(x) + e^x cos(x)", "dy/dx = e^x (sin(x) + cos(x))"]),
         (&["f(x) = x^2", "tangent at x = 3: y ="], &["f'(3) = 6", "tangent at x = 3: y - 9 = 6(x - 3)", "tangent at x = 3: y = 6x - 9"]),
@@ -190,7 +190,7 @@ fn implicit_and_related_rates_are_worked_out() {
 fn each_step_says_what_was_done() {
     let whys = |page: &[&str]| -> Vec<String> { rest(page).into_iter().map(|s| s.why).collect() };
     assert_eq!(whys(&["d/dx (x^2 sin(x))"]), ["Product rule with parts x^2 and sin(x)."]);
-    assert_eq!(whys(&["d/dx (e^(-x^2))"]), ["Let u = -x^2, du/dx = -2x."]);
+    assert_eq!(whys(&["d/dx (e^(-x^2))"]), ["Let u = -x^2, du/dx = -2x.", "Put the factors in order."]);
     assert_eq!(whys(&["d/dx ((x+1)/(x^2+1))"])[0], "Quotient rule.");
     assert_eq!(whys(&["d/dx (x^3 + 2x)"]), ["Split the sum.", "Differentiate each part."]);
     assert_eq!(whys(&["d/dx (3x^2)"]), ["Take the constant out.", "Power rule."]);
@@ -460,13 +460,12 @@ fn applied_derivative_questions_are_worked_out() {
         ),
         (&["S = 4 pi r^2", "dS/dt"], &["dS/dt = 8 pi r dr/dt"]),
         // The derivative at a point.
-        (&["f(x) = ln(x)", "f'(1)"], &["f'(x) = 1/x", "f'(1) = 1/(1)", "f'(1) = 1"]),
-        (&["f(x) = sqrt(x)", "f'(4)"], &["f'(4) = 1/(2 sqrt(4))", "f'(4) = 1/4"]),
+        (&["f(x) = ln(x)", "f'(1)"], &["f'(x) = 1/x", "f'(1) = 1/1", "f'(1) = 1"]),
+        (&["f(x) = sqrt(x)", "f'(4)"], &["f'(x) = 1/(2 sqrt(x))", "f'(4) = 1/(2 sqrt(4))", "f'(4) = 1/4"]),
         (&["y = x^2", "x = 3", "dy/dx"], &["dy/dx = 2(3)", "dy/dx = 6"]),
-        (&["f(x) = 1/x", "f'(2)"], &["f'(2) = -1/(2)^2", "f'(2) = -1/4"]),
-        // No plainly-right value line for these yet: nothing is shown.
-        (&["f(x) = sin(x)", "f'(0)"], &[]),
-        (&["f(x) = x e^x", "f'(0)"], &[]),
+        (&["f(x) = 1/x", "f'(2)"], &["f'(x) = -1/x^2", "f'(2) = -1/2^2", "f'(2) = -1/4"]),
+        (&["f(x) = sin(x)", "f'(0)"], &["f'(x) = cos(x)", "f'(0) = cos(0)", "f'(0) = 1"]),
+        (&["f(x) = x e^x", "f'(0)"], &["f'(x) = e^x (1 + x)", "f'(0) = e^(0) (1 + 0)", "f'(0) = 1"]),
         // Critical points beyond cubics, and extremes on a closed interval.
         (
             &["f(x) = x^4 - 2x^2", "f'(x) = 0"],
@@ -476,7 +475,7 @@ fn applied_derivative_questions_are_worked_out() {
             &["f(x) = x + 1/x", "f'(x) = 0"],
             &["1 - 1/x^2 = 0", "(x^2 - 1)/x^2 = 0", "(x - 1) (x + 1)/x^2 = 0", "x = 1 or x = -1", "f(1) = 2", "f(-1) = -2"],
         ),
-        (&["f(x) = x e^(-x)", "f'(x) = 0"], &["f'(x) = e^(-x) - x e^(-x)"]),
+        (&["f(x) = x e^(-x)", "f'(x) = 0"], &["e^(-x) (1 - x) = 0", "x = 1"]),
         (
             &["f(x) = x^3 - 3x", "[0, 3]"],
             &[

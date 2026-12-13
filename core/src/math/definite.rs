@@ -787,6 +787,10 @@ impl Span {
     }
 
     fn power(self, by: i32) -> Option<Self> {
+        // `0^0` has no value.
+        if by == 0 && self.lo <= 0.0 && self.hi >= 0.0 {
+            return None;
+        }
         let size = i32::try_from(by.unsigned_abs()).ok()?;
         if Span::lost(self.lo, self.lo.powi(size)) || Span::lost(self.hi, self.hi.powi(size)) {
             return None;
@@ -820,6 +824,27 @@ impl Span {
             lo: if holds(FRAC_PI_2 + PI) { -1.0 } else { a.min(b) - slack },
             hi: if holds(FRAC_PI_2) { 1.0 } else { a.max(b) + slack },
         })
+    }
+}
+
+/// Whether `expr` certainly has no value at the closed value `at`.
+pub(crate) fn no_value_at(expr: &Expr, at: &Expr) -> bool {
+    span(at, Span::at(0.0)).is_some_and(|at| valueless(expr, at))
+}
+
+/// Whether the written expression certainly has no value at `at`: a
+/// logarithm of nothing above zero, a root of a negative, a zero below.
+pub(super) fn valueless(expr: &Expr, at: Span) -> bool {
+    let inside = |e: &Expr| span(e, at);
+    match expr {
+        Expr::Number(_) | Expr::X | Expr::E | Expr::Pi => false,
+        Expr::Log { base, arg } => inside(arg).is_some_and(|v| v.hi <= 0.0) || valueless(base, at) || valueless(arg, at),
+        Expr::Sqrt(a) => inside(a).is_some_and(|v| v.hi < 0.0) || valueless(a, at),
+        Expr::Div(a, b) => inside(b).is_some_and(|v| v.lo == 0.0 && v.hi == 0.0) || valueless(a, at) || valueless(b, at),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Exp(a, b) => valueless(a, at) || valueless(b, at),
+        Expr::Neg(a) | Expr::Abs(a) | Expr::Pow(a, _) | Expr::Angle(a, _) => valueless(a, at),
+        Expr::Sin(a) | Expr::Cos(a) | Expr::Tan(a) | Expr::Sec(a) | Expr::Csc(a) | Expr::Cot(a) => valueless(a, at),
+        Expr::Asin(a) | Expr::Acos(a) | Expr::Atan(a) => valueless(a, at),
     }
 }
 

@@ -3,7 +3,7 @@
 //! `int cos(u) du`. Everything is read in `x` by the time it gets here.
 
 use super::definite::{apart_somewhere, certainly_apart, definite_expr, expr_rounds_to, said, unbroken_between};
-use super::derivative::{calc_exprs_equal, collect_diff_restrictions, expr_restrictions, restrictions_all_covered, subst_x};
+use super::derivative::{calc_exprs_equal, expr_restrictions, restrictions_all_covered, subst_x};
 use super::*;
 
 pub(super) enum Same {
@@ -38,12 +38,6 @@ pub(super) fn functions(left: &str, right: &str) -> Same {
 /// The derivative of a substitution's right side, as written text.
 pub(super) fn slope(body: &str) -> Option<String> {
     let body = parse(body).ok()?;
-    let mut limits = Vec::new();
-    collect_diff_restrictions(&body, &mut limits);
-    // `|x|` and the like have corners, where `du` says nothing.
-    if !limits.is_empty() && !restrictions_all_covered(&expr_restrictions(&body)?, &limits) {
-        return None;
-    }
     Some(crate::insight::render_expr(&super::derivative::diff_expr(&body)?))
 }
 

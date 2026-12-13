@@ -4,12 +4,12 @@
 use smartnotes::check::{check, LineState};
 use smartnotes::worked::{rest, why};
 
-fn lines(page: &[&str]) -> Vec<String> {
+pub(crate) fn lines(page: &[&str]) -> Vec<String> {
     rest(page).into_iter().map(|s| s.line).collect()
 }
 
 /// Every step shown is one the checker calls right under the page.
-fn proved(page: &[&str]) {
+pub(crate) fn proved(page: &[&str]) {
     let steps = lines(page);
     let mut whole = page.to_vec();
     whole.extend(steps.iter().map(String::as_str));

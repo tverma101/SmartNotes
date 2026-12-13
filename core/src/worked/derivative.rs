@@ -8,10 +8,10 @@
 //! here, so a grey intermediate simply drops out.
 
 use super::gather::{gathered, hidden_power, Roots};
-use super::{plainly_right, Step, MAX_STEPS};
+use super::{settled, Step, MAX_STEPS};
 use crate::check::check;
 use crate::insight::{diff, norm, rat_text, render_expr, render_nice, render_poly, simp};
-use crate::math::{const_value, names_var, parse, substitute_var, Expr, Polynomial, Rational, RationalFunction};
+use crate::math::{const_value, names_var, no_value_at, parse, substitute_var, Expr, Polynomial, Rational, RationalFunction};
 
 /// The steps from the last line of `page` to the answer.
 pub(super) fn plan(page: &[&str], wrong: Option<&str>) -> Option<Vec<Step>> {
@@ -1014,7 +1014,7 @@ fn trig_identity_candidate(derived: &Expr) -> Option<Expr> {
 
 /// A sum with a factor common to every term, factored back out:
 /// `2x (x + 1)^3 + 3x^2 (x + 1)^2` as `x (x + 1)^2 (5x + 2)`.
-fn factored_candidate(derived: &Expr) -> Option<Expr> {
+pub(super) fn factored_candidate(derived: &Expr) -> Option<Expr> {
     let mut terms: Vec<(bool, Expr)> = Vec::new();
     flatten_sum(derived, false, &mut terms);
     if terms.len() < 2 {
@@ -1049,12 +1049,45 @@ fn factored_candidate(derived: &Expr) -> Option<Expr> {
     // An integer content in the last bracket comes out in front:
     // `(10x - 4)` as `2 (5x - 2)`.
     let (rest, content) = pull_poly_content(&rest).unwrap_or((rest, Rational::ONE));
+    let rest = plain_sum(&rest).unwrap_or(rest);
     let mut whole: Vec<Expr> = packed_factors(&common);
     if content.numer() != content.denom() {
         whole.insert(0, num(content));
     }
     whole.push(rest);
     Some(rebuild_mul(&whole))
+}
+
+/// `-2x^2 + 1` as `1 - 2x^2` and `-x*(1/2) + 1` as `1 - x/2`. None when the
+/// sum already reads well.
+fn plain_sum(e: &Expr) -> Option<Expr> {
+    let poly = Polynomial::from_expr(e).ok()?;
+    let top = poly.degree().filter(|d| *d > 0)?;
+    let falling = poly.coeff(top).numer() < 0;
+    if !falling && (0..=top).all(|d| poly.coeff(d).denom() == 1) {
+        return None;
+    }
+    let mut powers: Vec<usize> = (0..=top).filter(|d| !poly.coeff(*d).is_zero()).collect();
+    if !(falling && poly.coeff(powers[0]).numer() > 0) {
+        powers.reverse();
+    }
+    let mut out = num(Rational::ZERO);
+    for d in powers {
+        let c = poly.coeff(d);
+        let size = if c.numer() < 0 { c.negated()? } else { c };
+        let letter = match d {
+            0 => num(Rational::from_int(size.numer())),
+            1 => mk_mul(num(Rational::from_int(size.numer())), Expr::X),
+            _ => mk_mul(num(Rational::from_int(size.numer())), Expr::Pow(Box::new(Expr::X), d as i32)),
+        };
+        let term = match (d, size.denom()) {
+            (_, 1) => letter,
+            (0, _) => num(size),
+            (_, down) => Expr::Div(Box::new(letter), Box::new(num(Rational::from_int(down)))),
+        };
+        out = if c.numer() < 0 { mk_sub(out, term) } else { mk_add(out, term) };
+    }
+    Some(out)
 }
 
 /// The factors every split piece shares, with multiplicities.
@@ -1484,7 +1517,7 @@ fn inner_deriv_text(inner: &Expr, depth: usize) -> Option<String> {
 
 /// The words for a chain line: the inside named, and its derivative.
 fn chain_why(inner: &Expr, inner_text: &str) -> String {
-    format!("Let u = {}, du/dx = {}.", render_expr(inner), inner_text)
+    format!("Let u = {}, du/dx = {}.", render_nice(inner).unwrap_or_else(|| render_expr(inner)), dress(inner_text, false))
 }
 
 /// The words after a quotient's substituted line: expanding the
@@ -1740,7 +1773,7 @@ fn dress(text: &str, stars: bool) -> String {
     let text = strip_caret_one(&text);
     let text = unparen_simple_products(&text);
     let text = unparen_denoms(&text);
-    let text = bare_products(&text).replace(" - -", " + ");
+    let text = bare_products(&text).replace(" - -", " + ").replace(" + -", " - ").replace(" - 1x", " - x");
     let text = if stars { text } else { text.replace('*', " ") };
     space_before_funcs(&text)
 }
@@ -1941,20 +1974,28 @@ fn unparen_singles(text: &str) -> String {
             i += 4;
             continue;
         }
-        let prev_ok = out.last().is_none_or(|prev| matches!(prev, '=' | '+' | '-' | '*' | '/' | '^' | '(' | ' '));
-        // After a star or slash a sign still needs its brackets:
-        // `cos(x) * (-sin(x))`, not `cos(x) * -sin(x)`.
+        let prev_ok = out.last().is_none_or(|prev| matches!(prev, '=' | '+' | '-' | '*' | '/' | '(' | ' '));
+        // After a star, a slash or a caret a sign still needs its brackets:
+        // `cos(x) * (-sin(x))`, not `cos(x) * -sin(x)`, and `e^(-x/2)`.
         let prev_sign_ok = out
             .iter()
             .rev()
             .find(|prev| **prev != ' ')
-            .is_none_or(|prev| matches!(prev, '=' | '+' | '-' | '^' | '('));
+            .is_none_or(|prev| matches!(prev, '=' | '+' | '-' | '('));
         if prev_sign_ok && chars[i] == '(' && chars.get(i + 1) == Some(&'-') {
             if let Some(close) = matching_paren(&chars, i) {
                 let content: Vec<char> = chars[i + 2..close].to_vec();
                 if !content.is_empty() && !top_level_sign(&content) {
+                    // `(-1/2)x` is `-(1/2)x`: `-1/2x` could be read another way.
+                    let split = content.contains(&'/') && chars.get(close + 1).is_some_and(|c| c.is_alphanumeric() || *c == '(');
                     out.push('-');
+                    if split {
+                        out.push('(');
+                    }
                     out.extend(content);
+                    if split {
+                        out.push(')');
+                    }
                     i = close + 1;
                     continue;
                 }
@@ -2089,6 +2130,18 @@ fn flatten_mul<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
         }
         other => out.push(other),
     }
+}
+
+/// The factors of a product, one by one.
+pub(super) fn factors_of(e: &Expr) -> Vec<Expr> {
+    let mut out = Vec::new();
+    flatten_mul(e, &mut out);
+    out.into_iter().cloned().collect()
+}
+
+/// An expression as a writer would put it.
+pub(super) fn dressed(e: &Expr) -> String {
+    dress(&render_expr(&reorder(&combine_numbers(e))), false)
 }
 
 fn rebuild_mul(factors: &[Expr]) -> Expr {
@@ -2467,6 +2520,15 @@ fn critical_steps(page: &[&str], ask: &Ask, ask_at: usize) -> Option<Vec<Step>> 
         },
     );
     let Some((middle, roots)) = solve_zero_steps(&derived, letter, &derived_text) else {
+        // Any other equation is solved as one: `2x ln(x) + x = 0`.
+        if let Some(solved) = super::algebra::plan(&[&zero_line.line], None).and_then(|solved| kept_inside(solved, &f_expr, named?, letter)) {
+            let mut whole = steps.clone();
+            whole.push(zero_line.clone());
+            whole.extend(solved);
+            if let Some(picked) = pick(page, vec![whole]) {
+                return Some(picked);
+            }
+        }
         // No solve past the derivative itself: show the derivative
         // line, which is as far as the checker follows.
         if named.is_some() {
@@ -2477,6 +2539,10 @@ fn critical_steps(page: &[&str], ask: &Ask, ask_at: usize) -> Option<Vec<Step>> 
         }
         return None;
     };
+    // A root where the function has no value is no critical point.
+    let name = named.unwrap_or('f');
+    let middle = kept_inside(middle, &f_expr, name, letter)?;
+    let roots: Vec<_> = roots.into_iter().filter(|(at, _)| !no_value_at(&f_expr, &num(*at))).collect();
     let divided = middle.iter().any(|s| s.why.starts_with("Divide by"));
     let solutions_step = middle.last().cloned()?;
     steps.push(zero_line.clone());
@@ -2553,6 +2619,23 @@ fn critical_steps(page: &[&str], ask: &Ask, ask_at: usize) -> Option<Vec<Step>> 
         return pick(page, fallback);
     }
     None
+}
+
+/// The steps with every answer left out where `f` has no value, and the
+/// reason said. None when no answer is left.
+fn kept_inside(mut steps: Vec<Step>, f: &Expr, name: char, letter: char) -> Option<Vec<Step>> {
+    let at = |piece: &str| split_eq_top(piece).filter(|(l, _)| l.trim().chars().eq([letter])).and_then(|(_, r)| parse(r.trim()).ok());
+    let last = steps.last_mut()?;
+    let pieces: Vec<String> = last.line.split(" or ").map(str::to_string).collect();
+    let (out, kept): (Vec<String>, Vec<String>) = pieces.into_iter().partition(|piece| at(piece).is_some_and(|v| no_value_at(f, &v)));
+    if kept.is_empty() {
+        return None;
+    }
+    if !out.is_empty() {
+        last.line = kept.join(" or ");
+        last.why = format!("{} {name}({letter}) has no value at {}.", last.why, out.join(" or "));
+    }
+    Some(steps)
 }
 
 /// The steps that solve an equation set to zero, with their roots.
@@ -2634,7 +2717,7 @@ fn solve_rational_zero(derived: &Expr, letter: char, derived_text: &str) -> Opti
     let mut steps: Vec<Step> = Vec::new();
     let whole = Expr::Div(Box::new(super::limit::poly_to_expr(&poly)), Box::new(den_e.clone()));
     let div_text = dress(&render_expr(&whole), false);
-    if norm(&div_text) != norm(derived_text) {
+    if !matches!(derived, Expr::Div(..)) && norm(&div_text) != norm(derived_text) {
         steps.push(Step::new(format!("{div_text} = 0"), "Put over one denominator."));
     }
     if poly.degree().is_some_and(|d| d >= 2) {
@@ -2880,28 +2963,47 @@ fn value_of(page: &[&str], lhs: &str, derived: &Expr, letter: char, point: &(Str
     };
     let symbolic_text = final_texts(derived, false).into_iter().next()?;
     let bracketed = format!("({point_text})");
-    let substituted = substitute_var(&symbolic_text, 'x', &bracketed).replace(&format!("({bracketed})"), &bracketed);
-    let mut variants = vec![
-        vec![
-            Step::new(format!("{lhs} = {substituted}"), "Substitute the value."),
-            Step::new(format!("{lhs} = {value_text}"), "Simplify."),
-        ],
-        vec![Step::new(format!("{lhs} = {value_text}"), "Substitute the value.")],
-    ];
-    // With no derivative line stated, showing it first can be what lets
-    // the value line through.
-    if written.is_none() {
-        if let Some(sym_lhs) = symbolic_lhs(lhs, letter) {
-            let sym = named_step(&sym_lhs, &symbolic_text, "Differentiate the function.", letter);
-            variants.push(vec![
-                sym.clone(),
-                Step::new(format!("{lhs} = {substituted}"), "Substitute the value."),
-                Step::new(format!("{lhs} = {value_text}"), "Simplify."),
-            ]);
-            variants.push(vec![sym, Step::new(format!("{lhs} = {value_text}"), "Substitute the value.")]);
-        }
+    let substituted = plain_numbers(&substitute_var(&symbolic_text, 'x', &bracketed).replace(&format!("({bracketed})"), &bracketed));
+    let value = Step::new(format!("{lhs} = {value_text}"), "Simplify.");
+    let put_in = Step::new(format!("{lhs} = {substituted}"), "Substitute the value.");
+    let direct = Step::new(value.line.clone(), "Substitute the value.");
+    let mut variants = Vec::new();
+    // With no derivative line on the page, it is the first thing to show.
+    if let Some(sym_lhs) = symbolic_lhs(lhs, letter).filter(|_| written.is_none()) {
+        let sym = named_step(&sym_lhs, &symbolic_text, "Differentiate the function.", letter);
+        variants.push(vec![sym.clone(), put_in.clone(), value.clone()]);
+        variants.push(vec![sym, direct.clone()]);
     }
+    variants.push(vec![put_in, value]);
+    variants.push(vec![direct]);
     pick(page, variants)
+}
+
+/// `1/(1)` as `1/1` and `(1 + (0))` as `(1 + 0)`: a number put in keeps its
+/// brackets only where a product or a power needs them.
+fn plain_numbers(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '(' {
+            if let Some(close) = matching_paren(&chars, i) {
+                let inside = &chars[i + 1..close];
+                let before = out.trim_end().chars().next_back();
+                let after = chars[close + 1..].iter().find(|c| !c.is_whitespace());
+                let whole = !inside.is_empty() && inside.iter().all(char::is_ascii_digit);
+                let alone = matches!(before, None | Some('(' | '+' | '-' | '/' | '=')) && matches!(after, None | Some(')' | '+' | '-' | '^'));
+                if whole && alone {
+                    out.extend(inside);
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 /// `f'(2)` with no stated derivative line: the symbolic left side.
@@ -3786,5 +3888,5 @@ fn proved(page: &[&str], steps: &[Step]) -> bool {
     let mut whole = page.to_vec();
     whole.extend(steps.iter().map(|s| s.line.as_str()));
     let states = check(&whole).lines;
-    states.len() == whole.len() && states[page.len()..].iter().all(plainly_right)
+    states.len() == whole.len() && settled(&states[page.len()..], steps)
 }

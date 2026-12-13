@@ -736,7 +736,9 @@ grey rather than a zero slope.
 Whole pages of working are followed line by line. A derivative chained
 to a value (`f'(x) = 3x^2-3 = 0`) is judged as a derivative, then asks
 where it is that value, so the critical points under it are proved or
-red; a name for a derivative (`v(t) = s'(t)`, `a(t) = v'(t) = 6t-12`,
+red. Only points where the function has a value count: under
+`f(x) = x^2 - 8ln(x)` the line `x = 2` is whole and `x = 2 or x = -2` still has
+one to throw out. Likewise a name for a derivative (`v(t) = s'(t)`, `a(t) = v'(t) = 6t-12`,
 `v = dh/dt = 40-10t`) is read as that derivative throughout the page.
 A comparison at a point (`f''(1) = 6 > 0`) is judged against the exact
 value there. The limit definition page (`f'(x) = lim_{h->0} ...` with
@@ -942,7 +944,9 @@ antiderivative and bounds rules as a definite claim. Worked
 u-substitution is context: `u = ...` is never marked, `du = ... dx` is
 judged against its definition, and integrals in the new variable, with
 changed definite bounds or a pulled-out constant, are judged by reading
-them back through the definition. A `=` line whose question is unknown
+them back through the definition. The two integrands may hold roots,
+exponentials, logarithms and trigonometric functions: they are compared
+exactly, never by sampling. A `=` line whose question is unknown
 or grey stays grey, and an unrelated line in between ends the chain.
 Every link is handed to the existing limit, derivative, integral,
 identity and arithmetic lanes; nothing is sampled or floated.
@@ -1285,8 +1289,7 @@ domain is checked at every candidate root, so
 differences combine into one product of argument powers, so
 `log_2(x+3) + log_2(x-1) = 5` compares as `x = 5`, with every argument
 required positive at the candidate; mixed bases stay grey. Irrational values, negative or
-undefined domains, written divisions or zero powers of a variable, nested or
-arithmetic radicals, variable bases, and any other shape are refused rather
+undefined domains, zero powers of a variable, nested radicals, variable bases, and any other shape are refused rather
 than approximated. Because the exact value at
 a candidate may be irrational, only equations whose candidates are rational
 and whose domains are decidable by rational arithmetic are proven.
@@ -1301,6 +1304,17 @@ polynomial's root or a closed value. Two closed values are equal only when
 they have one symbolic form, and a written root is red only when interval
 arithmetic proves it is none of the true ones. A decimal that rounds to a
 root is grey as rounded.
+
+An equation with one square root, above or below a line, is read over that
+root as `(a + b sqrt(u))/d`, with `a`, `b`, `d` and `u` polynomials. Its
+candidates are the shared roots of `a` and `b` and the roots of `a^2 - b^2 u`,
+rational or `p + q sqrt(n)`. Interval arithmetic settles the sign at each one
+and whether the line has a value there; if it cannot, the line stays grey. So
+`1 - 1/sqrt(x) = 0` gives `x = 1`, `(4-2x^2)/sqrt(4-x^2) = 0` gives both square
+roots of 2 and not `x = 2`, and `x/sqrt(x^2+1) = 1/2` gives only the positive
+root. An equation with two different roots is left to the lanes above. Under
+a polynomial of any degree, a written `p + q sqrt(n)` is tried by its least
+polynomial, and the list is whole when it counts every real root.
 
 Squaring both sides, clearing a fraction or joining logarithms can let in a
 root the equation above does not have, as `x + 2 = x^2` does under
@@ -2177,7 +2191,10 @@ the ignored paragraph itself is edited, so it cannot colour a different line.
 `core/src/worked.rs` works out the rest of a problem from a line, and every
 step it returns has been through the checker: each follows from the one before
 and from the page above. A line it cannot finish gives no steps, and then none
-of the gestures below do anything to it.
+of the gestures below do anything to it. One kind of line is shown although it
+is not plainly right: after both sides are squared, or a root is cleared from
+below, the lines may carry an answer too many. The step says so, and the last
+one tries each answer and is proved.
 
 - **Spreading two fingers** on a line unfolds the steps under it
   (`core/src/unfold.rs`). How far they spread decides how many show; all the

@@ -990,3 +990,23 @@ fn integration_by_parts_pages() {
     assert_page(&["int x e^x dx", "= x e^x + int e^x dx"], Some(1));
     assert_page(&["int x sin(x) dx", "= -x cos(x) - int cos(x) dx"], Some(1));
 }
+
+#[test]
+fn critical_points_stay_where_the_function_has_a_value() {
+    let states = |page: &[&str]| smartnotes::check::check(page).lines;
+    // 2x - 8/x is zero at -2 too, but ln(-2) has no value.
+    let top = ["f(x) = x^2 - 8ln(x)", "f'(x) = 2x - 8/x", "2x - 8/x = 0"];
+    let after = |line: &str| states(&[top[0], top[1], top[2], line]).pop().unwrap();
+    assert_eq!(after("x = 2"), LineState::Proven);
+    for line in ["x = 2 or x = -2", "x = -2"] {
+        assert_eq!(after(line), LineState::Unsupported(smartnotes::math::StepError::ExtraSolutions), "{line}");
+    }
+    // The line after the thrown-out root is judged as before.
+    assert_eq!(states(&[top[0], top[1], top[2], "x = 2 or x = -2", "x = 2"]).pop().unwrap(), LineState::Proven);
+    assert!(matches!(after("x = 3"), LineState::Wrong { .. }));
+    // With a value at both, one root is not the whole answer.
+    assert_eq!(
+        states(&["f(x) = x^3 - 3x", "f'(x) = 3x^2 - 3", "3x^2 - 3 = 0", "x = 1"]).pop().unwrap(),
+        LineState::Unsupported(smartnotes::math::StepError::IncompleteSolutions)
+    );
+}

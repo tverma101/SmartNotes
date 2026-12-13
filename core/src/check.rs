@@ -840,7 +840,7 @@ fn check_exact_with_deps(
                 }
                 Err(error) => {
                     states.push(LineState::Unsupported(error));
-                    if supplies && error != StepError::IncompleteSolutions {
+                    if supplies && !matches!(error, StepError::IncompleteSolutions | StepError::ExtraSolutions) {
                         last_proven = None;
                         root = None;
                         broken = true;

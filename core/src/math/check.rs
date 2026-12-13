@@ -141,7 +141,7 @@ pub const MAX_LINE_BYTES: usize = 8192;
 pub(crate) fn sole_letter(lines: &[&str]) -> Option<char> {
     let mut found = None;
     for word in lines.iter().flat_map(|line| line.split(|c: char| !c.is_alphabetic())) {
-        if matches!(word, "" | "or" | "pi" | "π" | "sqrt" | "e") {
+        if matches!(word, "" | "or" | "pi" | "π" | "sqrt" | "e" | "ln" | "log") {
             continue;
         }
         let letter = word.chars().next().filter(|c| c.is_ascii_alphabetic() && !matches!(c, 'x' | 'i'))?;
