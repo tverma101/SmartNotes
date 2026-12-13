@@ -576,12 +576,35 @@ impl TrigFactor {
 
     /// Whether every zero of `other` is also a zero of this factor. Proportional
     /// trig polynomials have the same zero set; equal function factors are an
-    /// exact shortcut. This is a proof, not a sampled check.
+    /// exact shortcut. A power of either factor is proportional too, and a
+    /// power has the same zeros as its base (as `1 - sin(x)^2 = cos(x)^2`
+    /// shows), so proportionality to a power proves it exactly as well.
+    /// This is a proof, not a sampled check.
     pub(super) fn covers(&self, other: &Self) -> Result<bool, StepError> {
         if self == other {
             return Ok(true);
         }
-        self.poly()?.proportional(&other.poly()?)
+        let known = self.poly()?;
+        let claimed = other.poly()?;
+        if known.is_constant() || claimed.is_constant() {
+            return known.proportional(&claimed);
+        }
+        if known.proportional(&claimed)? {
+            return Ok(true);
+        }
+        for power in 2..=8 {
+            if let Ok(raised) = known.pow(power) {
+                if raised.proportional(&claimed)? {
+                    return Ok(true);
+                }
+            }
+            if let Ok(raised) = claimed.pow(power) {
+                if raised.proportional(&known)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 }
 

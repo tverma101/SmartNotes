@@ -1848,6 +1848,33 @@ fn ftc_derivative_claim(
     if let Some(wrong) = witness_between(&expected, &written, &points) {
         return Some(Ok(wrong));
     }
+    // No rational witness exists when the two sides differ by a chain
+    // factor against an irrational value (`sin(x^2)` for `2x sin(x^2)`):
+    // the factor forms differ structurally, and the rigorous interval
+    // spans in `apart_somewhere` separate the sides at some exact point
+    // where the everywhere-continuous integrand makes the fundamental
+    // theorem give the expected side. That separation is the proof.
+    if entire_everywhere(&integrand) {
+        if let (Some(expected_form), Some(written_form)) =
+            (factor_form(&expected), factor_form(&written))
+        {
+            if !factor_forms_equal(&expected_form, &written_form)
+                && super::definite::apart_somewhere(&expected, &expected, &written)
+            {
+                if let (Some(expected_text), Some(written_text)) = (
+                    crate::insight::render_nice(&expected),
+                    crate::insight::render_nice(&written),
+                ) {
+                    return Some(Ok(DerivativeCheck::Wrong {
+                        evidence: DerivativeEvidence::Symbolic {
+                            expected: expected_text,
+                            claimed: written_text,
+                        },
+                    }));
+                }
+            }
+        }
+    }
     None
 }
 

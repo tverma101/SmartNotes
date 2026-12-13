@@ -5832,6 +5832,8 @@ impl App {
                             }
                             crate::math::ImproperClaim::Converges => "converges".to_string(),
                             crate::math::ImproperClaim::Diverges => "diverges".to_string(),
+                            crate::math::ImproperClaim::PositiveInfinity => "+inf".to_string(),
+                            crate::math::ImproperClaim::NegativeInfinity => "-inf".to_string(),
                         };
                         format!("the improper integral {actual}, not {claimed}")
                     }
@@ -6059,6 +6061,16 @@ impl App {
                     ),
                     ApplicationEvidence::ExtremumOutside { at } => format!(
                         "x = {} is outside the stated interval",
+                        number(*at)
+                    ),
+                    ApplicationEvidence::Continuity { at, continuous } => format!(
+                        "the function is{} continuous at x = {}",
+                        if *continuous { "" } else { " not" },
+                        number(*at)
+                    ),
+                    ApplicationEvidence::Differentiability { at, differentiable } => format!(
+                        "the function is{} differentiable at x = {}",
+                        if *differentiable { "" } else { " not" },
                         number(*at)
                     ),
                 };

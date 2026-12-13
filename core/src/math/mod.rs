@@ -66,6 +66,7 @@ mod trig_two;
 mod units;
 mod vectors;
 mod whole;
+mod worded;
 
 #[cfg(test)]
 mod tests;
@@ -186,3 +187,4 @@ pub use self::implicit::{
 pub use self::trig::trig_claim;
 pub(crate) use self::trig::same_trig_equation;
 pub use self::units::{is_unit_claim, unit_claim};
+pub use self::worded::{is_worded_integral_claim, worded_integral_claim};

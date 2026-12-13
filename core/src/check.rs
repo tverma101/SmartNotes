@@ -10,6 +10,7 @@ use crate::math::{
     integral_claim, is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution,
     is_derivative, is_discrete_claim, is_discrete_set_claim, is_division_claim, division_claim,
     is_constant_claim, is_improper_claim, is_integral_claim, is_method_claim, is_multivar_claim,
+    is_worded_integral_claim, worded_integral_claim,
     is_radical_claim,
     is_vector_claim, is_matrix_claim, coord_claim, is_coord_value_claim, complex_claim,
     conic_property, is_circle_equation, is_conic_equation, is_conic_property, is_complex_claim, method_claim, multivar_claim, vector_claim, matrix_claim, DivisionCheck,
@@ -953,10 +954,10 @@ fn check_exact_with_deps(
         // An integration claim is self-contained too: an antiderivative is
         // proven by differentiating it, and a definite integral has its own
         // exact value. It neither supplies nor breaks algebra context.
-        if is_integral_claim(line) {
+        if is_integral_claim(line) || is_worded_integral_claim(line) {
             bounded = None;
             bounded_root = None;
-            let state = cached_line(&mut cache, line, |line| match integral_claim(line) {
+            let mut state = cached_line(&mut cache, line, |line| match integral_claim(line) {
                 Ok(IntegralCheck::Antiderivative { family, domain }) => {
                     LineState::Integral { family, domain }
                 }
@@ -967,6 +968,22 @@ fn check_exact_with_deps(
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            // An `area =` / `average value =` chain line names its
+            // integral in words; the integral it spells out is judged
+            // instead, and only an undecided line reaches it.
+            if matches!(state, LineState::Unsupported(_)) && is_worded_integral_claim(line) {
+                state = match worded_integral_claim(line) {
+                    Ok(IntegralCheck::Antiderivative { family, domain }) => {
+                        LineState::Integral { family, domain }
+                    }
+                    Ok(IntegralCheck::Definite) => LineState::Definite,
+                    Ok(IntegralCheck::Area) => LineState::Area,
+                    Ok(IntegralCheck::Wrong { evidence }) => LineState::Wrong {
+                        counterexample: Counterexample::integral(evidence),
+                    },
+                    Err(error) => LineState::Unsupported(error),
+                };
+            }
             if matches!(state, LineState::Wrong { .. }) {
                 deps[i] = Some(Vec::new());
             }
@@ -1255,6 +1272,21 @@ fn check_exact_with_deps(
                             },
                         };
                     }
+                }
+            }
+            // A worded or shorthand claim the long forms do not read
+            // (`critical points at x = ...`, `f' > 0 on ...`) is
+            // normalised by the worded judge against this page's
+            // definitions; only an undecided line reaches it.
+            if matches!(state, LineState::Unsupported(_)) {
+                if let Some(judged) = function_scope.worded_application(line) {
+                    state = match judged {
+                        Ok(ApplicationCheck::Right) => LineState::Application,
+                        Ok(ApplicationCheck::Wrong { evidence }) => LineState::Wrong {
+                            counterexample: Counterexample::application(evidence),
+                        },
+                        Err(error) => LineState::Unsupported(error),
+                    };
                 }
             }
             if matches!(state, LineState::Wrong { .. }) {

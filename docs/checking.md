@@ -458,7 +458,11 @@ classified terms is decided by its dominant growth: finite and bounded terms
 never outweigh a strictly faster one, so `lim_{x->inf} x^2-|x-2| = inf` and
 `lim_{x->inf} -x+(2x+1)^(3/2)+1 = inf` are green, while a sum whose growths
 cancel, or a lone bounded oscillation of a growing argument such as
-`sin(x)`, has no limit and a finite claim is red. Absolute values are read on each side of the
+`sin(x)`, has no limit and a finite claim is red. A growing term
+times a proven unit-bounded oscillation is squeezed by the dominant
+growth, so `lim_{x->inf} (2x + x sin(x)) = inf` is green; the
+oscillation must be proven bounded (sines and cosines under products,
+powers and absolute values), never sampled. Absolute values are read on each side of the
 point, so `lim_{x->0} |x|/x = DNE` with one-sided values `1` and `-1`. A
 difference quotient `lim_{h->0} (f(x+h)-f(x))/h` for a rational, square-root,
 sine, cosine or exponential `f` is the derivative, built by the exact
@@ -622,7 +626,10 @@ value is differentiated away from its kink, so
 `d/dx |x| = x/|x|` is green on its written domain. Powers of a trigonometric function may
 be written `sin^2(x)` or `sec^2(x)` (never `sin^-1(x)`, which stays the
 inverse), and a bare argument `sin x` or `ln x` is read as usual where it is
-unambiguous. Fractional powers such as `d/dx (x^(2/3)) = (2/3) x^(-1/3)`,
+unambiguous. A bare signed variable after `^` reads as a negative power
+(`e^-x`, `x^-1`), so `d/dx (e^-x) = -e^-x` and `int e^-x dx = -e^-x + C`
+are green; a signed digit keeps its exact integer meaning, so
+`2^-1 = 1/2` still holds exactly. Fractional powers such as `d/dx (x^(2/3)) = (2/3) x^(-1/3)`,
 `x^x`, and inverse trigonometric functions of a polynomial or a scaled `x`,
 such as `asin(2x)`, are checked by the same exact lanes. So is the first
 fundamental theorem form: `d/dx (int_0^x t^2 dt) = x^2`, with the chain
@@ -630,7 +637,11 @@ factor for an inner bound such as `int_0^(x^2)`. The integrand need not
 have an elementary antiderivative: `d/dx (int_0^x e^(t^2) dt) = e^(x^2)`
 and, through the chain rule, `d/dx (int_0^(x^2) e^(t^2) dt) = 2x e^(x^4)`
 are green, and swapped limits negate, as in
-`d/dx (int_x^1 1/t dt) = -1/x`. A bound sitting on a singularity of the
+`d/dx (int_x^1 1/t dt) = -1/x`. A claimed answer missing an inner
+bound's chain factor, such as `d/dx (int_0^(x^2) sin(t) dt) =
+sin(x^2)`, is red with the exact derivative named when the integrand
+is proven continuous on the whole spanned interval. A bound sitting
+on a singularity of the
 integrand, such as `int_0^x 1/t dt`, stays grey.
 
 Mixed rational-and-trigonometric derivatives are checked in their own
@@ -654,7 +665,10 @@ stays grey even behind a zero factor, as in `0*asin(2)`,
 zero at isolated points, such as `-(x-1)^2`, is refused the same way.
 Green is claimed only on an open interval where both sides are defined.
 `atan` takes any rational argument and is defined wherever that argument
-is, so `d/dx (atan(x)) = 1/(1+x^2)` is green on all reals,
+is, so `d/dx (atan(x)) = 1/(1+x^2)` is green on all reals. A derivative
+answer proportional to a power of sine or cosine with the same zero set
+counts as the same derivative on the written domain, so
+`d/dx (tan(x)) = 1/(1-sin(x)^2)` is green next to `sec(x)^2`.
 `d/dx (asin(x)) = 1/sqrt(1-x^2)` is green with its domain unlisted, and
 `d/dx (sqrt(x)) = 1/(2sqrt(x))` is green. Degrees stay where they were
 written: a trigonometric argument carrying a degree suffix is not silently
@@ -737,7 +751,36 @@ each named point must lie strictly between the two ends with the exact
 derivative there equal to the average slope, so an endpoint, an outside
 point or a wrong slope is red. Application claims on a page may name a
 defined function (`f is increasing on ...`, `f(x) + 1 is ...`); the name
-is then read with its definition's own words before judging.
+is then read with its definition's own words before judging. Shorthand
+wordings of the same claims are read the same way, normalised into the
+forms above before judging: the subject may be a bare name without its
+auxiliary (`f increasing on ...`, `f has a local maximum of 2 at
+x = -1`, `f(-1) = 2 is a local max`) or may be left out entirely when
+exactly one function is defined on the page (`critical points at
+x = ...`, `local max at x = ...`, `relative min at ...`, `max at
+(-1, 2)`, `inflection point (0, 0)`, `point of inflection at x = ...`),
+and with two or more definitions such a line stays grey. Intervals may
+join with `and`, `or`, a comma, `U` or `∪`, `∞` reads as `inf`, and a
+region may be written as inequalities (`concave up for x > 0`,
+`increasing when x < -1 or x > 1`). A signed derivative is the
+monotonicity or concavity claim for that region (`f'(x) < 0 on
+(-1, 1)`, `f''(x) > 0 on (0, inf)`), so a true part of the full region
+stays grey there with a point left out. Continuity and
+differentiability at a point may be said or denied in words (`f is
+continuous at x = 1`, `not differentiable at x = 0`): for a rational
+function these are exactly the definedness of the function and of its
+derivative, and for other bodies the limit lane's continuity verdict
+at the point decides. An absolute extremum may state its interval on
+the definition (`f(x) = ... on [a, b]`) or on its own line, and then
+reads `absolute max = 2 at x = 2` or `abs max 2 at x = 2`. A
+linearisation spelled out in numbers (`L(x) = 2 + (x-4)/4 at x = 4`)
+is judged against the page's one other function by its exact value
+and slope there, and `tangent line at x = ...:` reads as the tangent
+prefix above. An `area =`, `A =` or `average value = ... int ... dx =
+value` chain judges the integral it spells out. None of these shapes
+reads ordinary prose: a line is taken only when its whole tail is a
+point, a list of points, intervals or inequalities in the forms
+above, so sentences stay unmarked in a typed box.
 
 A monotonicity claim is written `<f> increases on <inequality>` or
 `decreases on <inequality>`, with the interval as exact rational inequalities
@@ -924,7 +967,11 @@ value `1/(p-1)` for integer `p > 1` and diverges for `p <= 1`. Endpoint poles
 such as `int_0^1 1/x^2 dx` diverge, while removable written holes such as
 `0/x` or `x/x` keep their exact limiting value. Every claimed `converges`,
 `diverges` or finite value is compared with that verdict; a divergence is never
-presented as a finite number.
+presented as a finite number. A claim of `= inf` or `= -inf` is green
+exactly when the primitive's dominant end term proves divergence to
+that sign, so `int_0^1 1/x dx = inf` is green; where the direction is
+not proven (a transcendental primitive with no dominant term, or
+divergence at both ends) the signed claim stays grey.
 
 Grey boundary: fractional endpoint powers such as `1/sqrt(x)` need a
 half-integer primitive the tree does not represent; non-monomial
