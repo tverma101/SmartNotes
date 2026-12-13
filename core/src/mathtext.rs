@@ -1286,6 +1286,23 @@ impl Parser {
         out
     }
 
+    /// Whether a typed `*` here is better left out, as a book would: `2*x` is
+    /// `2x` and `2x*(x+1)` is `2x(x+1)`. It stays before a digit, where
+    /// `2 3` would be another number, between two of one letter, and between
+    /// a function's letter and a bracket, which would read as its value.
+    fn star_unsaid(&self) -> bool {
+        let near = |mut at: usize, step: isize| loop {
+            at = at.checked_add_signed(step)?;
+            match self.s.get(at)? {
+                ' ' => {}
+                c => break Some((at, *c)),
+            }
+        };
+        let (Some((at, before)), Some((_, after))) = (near(self.at, -1), near(self.at, 1)) else { return false };
+        let lone = before.is_alphabetic() && at.checked_sub(1).and_then(|i| self.s.get(i)).is_none_or(|c| !c.is_alphabetic());
+        (after.is_alphabetic() || after == '(') && !(lone && (after == before || after == '(' && "fghFGH".contains(before)))
+    }
+
     fn seq(&mut self, stops: &[char]) -> Option<Node> {
         let mut items: Vec<Item> = Vec::new();
         let mut operand = true;
@@ -1343,6 +1360,10 @@ impl Parser {
                     let pos = self.at;
                     self.at += 1;
                     items.push(Item { node: one('−', Pref::Math, pos), cls: Cls::Bin });
+                    operand = true;
+                }
+                '*' if self.star_unsaid() => {
+                    self.at += 1;
                     operand = true;
                 }
                 '×' | '*' => {
@@ -2458,7 +2479,7 @@ mod tests {
     fn operators_and_relations() {
         // `·` is drawn with the maths face's dot operator.
         assert_eq!(chars(&lay("a×b÷c·d")), "a×b÷c⋅d");
-        assert_eq!(chars(&lay("a*b")), "a×b");
+        assert_eq!(chars(&lay("3*4")), "3×4");
         assert_eq!(chars(&lay("x≤3")), "x≤3");
         assert_eq!(chars(&lay("x>=3")), "x≥3");
         // `≠` is built from `=` under the not overlay, both glyphs
@@ -2642,6 +2663,10 @@ mod tests {
         assert!(glyph(&l, '3').scale < 0.8, "index is small");
         assert!(glyph(&l, '√').x < glyph(&l, '3').x && glyph(&l, '3').x < glyph(&l, 'x').x, "index between root and radicand");
         assert_eq!(chars(&lay("2\\times x")), "2×x");
+        // A typed star is left out where a book would leave it out.
+        for (typed, set) in [("2*x", "2x"), ("2x*(x+1)", "2x(x+1)"), ("x * sin(x)", "xsin(x)"), ("3*2", "3×2"), ("x*x", "x×x"), ("f*(x)", "f×(x)"), ("2*2^3", "2×23")] {
+            assert_eq!(chars(&lay(typed)), set, "{typed}");
+        }
         assert_eq!(chars(&lay("\\pi")), "π");
         assert_eq!(lay("\\frac{d}{dx} (x^2)").rules.len(), 1);
         // A derivative with a dependent letter lays out as the same
@@ -3268,7 +3293,7 @@ mod tests {
     fn src_is_exact_through_every_construct() {
         let srcs = |text: &str| lay(text).glyphs.iter().map(|g| g.src).collect::<Vec<_>>();
         assert_eq!(srcs("x<=3"), [Some(0), Some(1), Some(3)]);
-        assert_eq!(srcs("a*b"), [Some(0), Some(1), Some(2)]);
+        assert_eq!(srcs("a×b"), [Some(0), Some(1), Some(2)]);
         assert_eq!(srcs("sqrt(x)"), [Some(0), Some(5)]);
         assert_eq!(srcs("pi"), [Some(0)]);
         assert_eq!(srcs("x^2"), [Some(0), Some(2)]);
