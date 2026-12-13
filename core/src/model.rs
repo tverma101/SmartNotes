@@ -550,8 +550,9 @@ pub struct Note {
     #[serde(skip)]
     rev: u32,
     /// Goes up when typed text may have changed. The wide `items_mut` door
-    /// bumps it; an edit that cannot touch typed text uses `items_ink_mut`
-    /// and leaves it, so a search keeps its lowered text.
+    /// bumps it, as does an undo step that can touch a typed box. An edit
+    /// that cannot touch typed text uses `items_ink_mut` and leaves it, so
+    /// a search keeps its lowered text.
     #[serde(skip)]
     text_rev: u32,
     #[serde(skip)]
@@ -1585,7 +1586,16 @@ impl Note {
     }
 
     fn toggle(&mut self, u: &mut Undo) {
-        self.text_rev += 1;
+        let words = |i: &Item| matches!(i.body, Body::Words { .. });
+        let touches_text = match u {
+            Undo::Flip(ids) => ids.iter().any(|&i| words(&self.items()[i])),
+            Undo::Swap(old) => old.iter().any(|(i, o)| words(&self.items()[*i]) || words(o)),
+            Undo::All(c) => self.items().iter().any(words) || c.items.iter().any(words),
+            _ => false,
+        };
+        if touches_text {
+            self.text_rev += 1;
+        }
         match u {
             Undo::Flip(ids) => {
                 let items = self.items.edit(&mut self.rev);
@@ -1907,6 +1917,25 @@ mod tests {
             Point { x: 80.0, y: 0.0, r: 1.0 },
         ]);
         assert_eq!(n.ink_mass(), 63.0, "a longer stroke counts its new points");
+    }
+
+    #[test]
+    fn undoing_a_stroke_keeps_the_text_warm() {
+        let mut n = Note::blank(4, "ink undo", crate::theme::INK);
+        n.items_mut().push(words("ZEBRA"));
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.search.borrow().builds, 1);
+        n.add(Item::ink(
+            vec![Point { x: 1.0, y: 1.0, r: 1.0 }, Point { x: 9.0, y: 9.0, r: 1.0 }],
+            Nib::Ball,
+            crate::theme::INK,
+        ));
+        assert!(n.undo());
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.search.borrow().builds, 1, "undoing a stroke keeps the text");
+        assert!(n.redo());
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.search.borrow().builds, 1, "redoing a stroke keeps the text");
     }
 
     #[test]
