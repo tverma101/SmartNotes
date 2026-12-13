@@ -6,8 +6,8 @@
 //! solving. Each candidate is checked against the whole page here, so
 //! a form the checker only holds yellow drops away to nothing.
 
-use super::{plainly_right, Step, MAX_STEPS};
-use crate::check::check;
+use super::{allowed, Step, MAX_STEPS, WHERE_NOT_ZERO};
+use crate::check::{check, LineState};
 use crate::insight::{norm, rat_text};
 use crate::math::Rational;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,13 +19,27 @@ pub(super) fn plan(page: &[&str], wrong: Option<&str>) -> Option<Vec<Step>> {
     let any_rate = page.iter().any(|line| rate_token(line).is_some() || operator_line(line))
         || wrong.is_some_and(|line| rate_token(line).is_some());
     if !any_rate {
-        return None;
+        return rate_forgotten(page, wrong?);
     }
     let ctx = Context::build(page, wrong)?;
     match ctx.mode {
         Mode::Implicit => implicit_steps(page, &ctx),
         Mode::Related => related_steps(page, &ctx, wrong),
     }
+}
+
+/// `2x + 2y = 0` under `x^2 + y^2 = 25`: differentiated, with the `dy/dx`
+/// that comes of differentiating `y` left out.
+fn rate_forgotten(page: &[&str], wrong: &str) -> Option<Vec<Step>> {
+    let ctx = Context::build(page, Some("dy/dx ="))?;
+    if ctx.mode != Mode::Implicit || ctx.stage != Stage::AtRelation || ctx.vars != BTreeSet::from(['x', 'y']) {
+        return None;
+    }
+    let rates = BTreeMap::from([('y', ctx.rate.clone())]);
+    let one = BTreeMap::from([(ctx.rate.clone(), A::Num(Rational::ONE))]);
+    let side = |e: &A| Some(nice(&subst(&diff_total(e, 'x', &rates)?, &BTreeMap::new(), &one)));
+    let without = eq_line(&side(&ctx.left)?, &side(&ctx.right)?);
+    (canonical_line(wrong, &ctx) == canonical_line(&without, &ctx)).then(|| implicit_steps(page, &ctx))?
 }
 
 /// Everything read off the page for one relation.
@@ -129,9 +143,18 @@ impl Context {
                 || rate_token(line).is_some_and(|(d, _, _, prime)| prime && d == dep && compact == format!("{d}'"))
                 || compact == format!("d{dep}/d{ind}");
             let own_rate = |text: &str| rate_token(text).is_some_and(|(d, i, _, prime)| d == dep && (prime || i == Some(ind)));
-            if rate_lhs {
-                // A rate given up front is a known, not the answer.
-                if seen_diff {
+            if rate_lhs && rate_token(rhs).is_some() {
+                // `dV/dt = 4 pi r^2 dr/dt` is differentiated, not solved.
+                seen_diff = true;
+                stage = Stage::AfterDiff;
+            } else if rate_lhs {
+                // A number given up front for the rate is a known, not the
+                // answer; a rate in terms of the letters is the answer.
+                let mut letters = BTreeSet::new();
+                if let Some(read) = parse_ast(rhs.trim()) {
+                    collect_vars(&read, &mut letters);
+                }
+                if seen_diff || letters.contains(&ind) || letters.contains(&dep) {
                     stage = Stage::AfterSolved;
                     solved_lhs = Some(lhs_text);
                 }
@@ -738,7 +761,7 @@ fn nice(e: &A) -> A {
         A::Add(..) | A::Sub(..) => nice_sum(e),
         A::Mul(..) => nice_product(e),
         A::Div(a, b) => {
-            let (a, b) = (nice(a), nice(b));
+            let (mut a, mut b) = (nice(a), nice(b));
             if a == b {
                 return A::Num(Rational::ONE);
             }
@@ -760,6 +783,12 @@ fn nice(e: &A) -> A {
                     }
                 }
             }
+            match (a, b) {
+                (A::Neg(top), A::Neg(foot)) => return nice(&A::Div(top, foot)),
+                (A::Neg(top), b) => return nice(&A::Neg(Box::new(A::Div(top, Box::new(b))))),
+                (a, A::Neg(foot)) => return nice(&A::Neg(Box::new(A::Div(Box::new(a), foot)))),
+                (top, foot) => (a, b) = (top, foot),
+            }
             if let Some(folded) = fold_quotient_coeffs(&a, &b) {
                 return nice(&folded);
             }
@@ -770,7 +799,15 @@ fn nice(e: &A) -> A {
                 return nice(&A::Div(x.clone(), Box::new(A::Mul(y.clone(), Box::new(b)))));
             }
             if let A::Div(x, y) = &b {
-                return nice(&A::Div(Box::new(A::Mul(Box::new(a), x.clone())), y.clone()));
+                return nice(&A::Div(Box::new(A::Mul(Box::new(a), y.clone())), x.clone()));
+            }
+            let mut below = Vec::new();
+            mul_factors(&b, &mut below);
+            if let Some(at) = below.iter().position(|f| matches!(f, A::Div(..))) {
+                if let A::Div(x, y) = below.remove(at) {
+                    below.push(*x);
+                    return nice(&A::Div(Box::new(A::Mul(Box::new(a), y)), Box::new(rebuild_product(&below))));
+                }
             }
             A::Div(Box::new(a), Box::new(b))
         }
@@ -839,6 +876,15 @@ fn sum_terms(e: &A, neg: bool, out: &mut Vec<(bool, A)>) {
             sum_terms(b, !neg, out);
         }
         A::Neg(a) => sum_terms(a, !neg, out),
+        A::Num(r) if r.numer() < 0 => out.push((!neg, r.negated().map_or_else(|| e.clone(), A::Num))),
+        A::Mul(..) if split_coeff(e).0.numer() < 0 => {
+            let (coeff, rest) = split_coeff(e);
+            match coeff.negated() {
+                Some(one) if one == Rational::ONE => out.push((!neg, rest)),
+                Some(size) => out.push((!neg, rebuild_product(&[A::Num(size), rest]))),
+                None => out.push((neg, e.clone())),
+            }
+        }
         _ => out.push((neg, e.clone())),
     }
 }
@@ -1024,7 +1070,7 @@ fn cancel_shared_factors(top: &A, bottom: &A) -> Option<A> {
             A::Mul(..) => {
                 let mut factors = Vec::new();
                 mul_factors(e, &mut factors);
-                factors
+                factors.iter().flat_map(opened).collect()
             }
             A::PowI(base, n) if *n > 0 && *n <= 8 => {
                 let mut factors = Vec::new();
@@ -1206,6 +1252,25 @@ fn render_at(e: &A, min_prec: u8) -> String {
             }
             if min_prec > 2 { format!("({out})") } else { out }
         }
+        // A number under a line belongs with what is already there:
+        // `1/(2y)`, never `1/2/y`.
+        A::Div(a, b) if split_coeff(a).0.denom() != 1 => {
+            let (coeff, rest) = split_coeff(a);
+            let one = |n: i128| n == 1;
+            let top = match (coeff.numer(), rest) {
+                (n, A::Num(_)) => A::Num(Rational::from_int(n)),
+                (n, rest) if one(n) => rest,
+                (n, rest) => A::Mul(Box::new(A::Num(Rational::from_int(n))), Box::new(rest)),
+            };
+            let foot = A::Mul(Box::new(A::Num(Rational::from_int(coeff.denom()))), b.clone());
+            render_at(&A::Div(Box::new(top), Box::new(foot)), min_prec)
+        }
+        // A rate over something reads as a fraction times the rate.
+        A::Div(a, b) if rate_split(a).is_some() => {
+            let (rest, rate) = rate_split(a).unwrap_or((A::Num(Rational::ONE), String::new()));
+            let out = format!("({}) {rate}", render_at(&A::Div(Box::new(rest), b.clone()), 0));
+            if min_prec > 2 { format!("({out})") } else { out }
+        }
         A::Div(a, b) => {
             let num_text = if matches!(a.as_ref(), A::Div(..)) {
                 format!("({})", render_at(a, 0))
@@ -1242,6 +1307,15 @@ fn render_at(e: &A, min_prec: u8) -> String {
         A::LogN(a) => format!("ln({})", render_at(a, 0)),
         A::LogB(base, a) => format!("log_{}({})", render_at(base, 4), render_at(a, 0)),
     }
+}
+
+/// A product with one bare rate in it, as what is left and that rate.
+fn rate_split(e: &A) -> Option<(A, String)> {
+    let mut factors = Vec::new();
+    mul_factors(e, &mut factors);
+    let at = factors.iter().position(|f| matches!(f, A::Rate(_)))?;
+    let A::Rate(rate) = factors.remove(at) else { return None };
+    Some((rebuild_product(&factors), rate))
 }
 
 /// One factor of a product, bracketed where it needs it.
@@ -1520,9 +1594,9 @@ struct Solve {
 /// Signed terms of `left - right`, split at the rate.
 fn solve_for(left: &A, right: &A, rate: &str) -> Option<Solve> {
     let mut terms = Vec::new();
-    sum_terms(&nice(left), false, &mut terms);
+    sum_terms(&nice(&rate_opened(left, rate)), false, &mut terms);
     let mut right_terms = Vec::new();
-    sum_terms(&nice(right), false, &mut right_terms);
+    sum_terms(&nice(&rate_opened(right, rate)), false, &mut right_terms);
     terms.extend(right_terms.into_iter().map(|(neg, term)| (!neg, term)));
     let mut coeff_parts: Vec<(bool, A)> = Vec::new();
     let mut plain: Vec<(bool, A)> = Vec::new();
@@ -1538,13 +1612,19 @@ fn solve_for(left: &A, right: &A, rate: &str) -> Option<Solve> {
     }
     let mut coeff = signed_sum(&coeff_parts);
     let mut rhs = nice(&negated(signed_sum(&plain)));
-    if strip_coeff(&coeff).0.numer() < 0 {
-        coeff = nice(&negated(coeff));
+    let mut signs = Vec::new();
+    sum_terms(&coeff, false, &mut signs);
+    if signs.iter().all(|(neg, _)| *neg) {
+        for (neg, _) in &mut signs {
+            *neg = false;
+        }
+        coeff = signed(&signs)?;
         rhs = nice(&negated(rhs));
     }
     if matches!(coeff, A::Num(ref r) if r.is_zero()) {
         return None;
     }
+    rhs = opened_sign(rhs);
     let raw = if matches!(coeff, A::Num(ref r) if r.numer() == r.denom()) {
         rhs.clone()
     } else {
@@ -1552,6 +1632,30 @@ fn solve_for(left: &A, right: &A, rate: &str) -> Option<Solve> {
     };
     let cancelled = cancel_common(&rhs, &coeff);
     Some(Solve { coeff, rhs, raw, cancelled })
+}
+
+/// `6y - 3x^2` for `-(3x^2 - 6y)`: a minus in front goes in when a term
+/// inside takes it away again.
+fn opened_sign(e: A) -> A {
+    let A::Neg(inner) = &e else { return e };
+    let mut terms = Vec::new();
+    sum_terms(inner, true, &mut terms);
+    let Some(first) = terms.iter().position(|(neg, _)| !neg) else { return e };
+    let first = terms.remove(first);
+    terms.insert(0, first);
+    signed(&terms).unwrap_or(e)
+}
+
+fn signed(terms: &[(bool, A)]) -> Option<A> {
+    terms.iter().fold(None, |sum: Option<A>, (neg, term)| {
+        let term = Box::new(term.clone());
+        Some(match (sum, neg) {
+            (None, false) => *term,
+            (None, true) => A::Neg(term),
+            (Some(sum), false) => A::Add(Box::new(sum), term),
+            (Some(sum), true) => A::Sub(Box::new(sum), term),
+        })
+    })
 }
 
 fn signed_sum(parts: &[(bool, A)]) -> A {
@@ -1607,6 +1711,56 @@ fn coeff_part(term: &A, rate: &str) -> Option<A> {
     }
 }
 
+/// Every term of a sum times one number.
+fn scaled(e: &A, by: Rational) -> A {
+    let mut terms = Vec::new();
+    sum_terms(e, false, &mut terms);
+    for (_, term) in &mut terms {
+        *term = nice(&A::Mul(Box::new(A::Num(by)), Box::new(term.clone())));
+    }
+    signed(&terms).unwrap_or_else(|| e.clone())
+}
+
+/// Brackets with the rate inside multiplied out, so its terms can be
+/// gathered: `2(x + y)(1 + dy/dx)`, `(y + x dy/dx) cos(x y)`.
+fn rate_opened(e: &A, rate: &str) -> A {
+    let each = |sum: &A, wrap: &dyn Fn(A) -> A| {
+        let mut terms = Vec::new();
+        sum_terms(sum, false, &mut terms);
+        for (_, term) in &mut terms {
+            *term = rate_opened(&wrap(term.clone()), rate);
+        }
+        signed(&terms).unwrap_or_else(|| e.clone())
+    };
+    let is_sum = |a: &A| matches!(a, A::Add(..) | A::Sub(..));
+    match e {
+        _ if !has_rate(e, rate) => e.clone(),
+        A::Neg(a) => {
+            let mut terms = Vec::new();
+            sum_terms(&rate_opened(a, rate), true, &mut terms);
+            signed(&terms).unwrap_or_else(|| e.clone())
+        }
+        A::Add(..) | A::Sub(..) => each(e, &|term| term),
+        A::Mul(..) => {
+            let mut factors = Vec::new();
+            mul_factors(e, &mut factors);
+            match factors.iter().position(|f| is_sum(f) && has_rate(f, rate)) {
+                Some(at) => {
+                    let sum = factors.remove(at);
+                    let rest = rebuild_product(&factors);
+                    each(&sum, &|term| A::Mul(Box::new(rest.clone()), Box::new(term)))
+                }
+                None => e.clone(),
+            }
+        }
+        A::Div(a, b) if has_rate(a, rate) => {
+            let top = nice(&rate_opened(a, rate));
+            if is_sum(&top) { each(&top, &|term| A::Div(Box::new(term), b.clone())) } else { e.clone() }
+        }
+        _ => e.clone(),
+    }
+}
+
 /// The quotient with any common number or monomial divided out.
 fn cancel_common(num: &A, den: &A) -> Option<A> {
     let (mut top, mut bottom) = (num.clone(), den.clone());
@@ -1627,8 +1781,8 @@ fn cancel_common(num: &A, den: &A) -> Option<A> {
         }
         if g > 1 {
             if let Some(inv) = Rational::ONE.over(Rational::from_int(g)) {
-                top = nice(&A::Mul(Box::new(top), Box::new(A::Num(inv))));
-                bottom = nice(&A::Mul(Box::new(bottom), Box::new(A::Num(inv))));
+                top = scaled(&top, inv);
+                bottom = scaled(&bottom, inv);
                 // The inverse scaled the denominator sum; keep its terms whole.
             }
         }
@@ -1808,11 +1962,13 @@ fn implicit_steps(page: &[&str], ctx: &Context) -> Option<Vec<Step>> {
         }
         return pick(page, variants, ctx);
     }
-    symbolic_steps(page, ctx, &diff_line, &solve)
+    let opened = eq_line(&nice(&rate_opened(&d_left, &ctx.rate)), &nice(&rate_opened(&d_right, &ctx.rate)));
+    let opened = (norm(&opened) != norm(&diff_line.line)).then(|| Step::new(opened, "Multiply out the brackets."));
+    symbolic_steps(page, ctx, &diff_line, opened, &solve)
 }
 
 /// Gather, isolate, and simplify, with plainer falls after each piece.
-fn symbolic_steps(page: &[&str], ctx: &Context, diff_line: &Step, solve: &Solve) -> Option<Vec<Step>> {
+fn symbolic_steps(page: &[&str], ctx: &Context, diff_line: &Step, opened: Option<Step>, solve: &Solve) -> Option<Vec<Step>> {
     let rate = &ctx.rate;
     let gather = Step::new(gather_line(solve, rate), format!("Collect the {rate} terms."));
     let raw = Step::new(format!("{rate} = {}", render(&solve.raw)), divide_why(solve, rate));
@@ -1829,6 +1985,9 @@ fn symbolic_steps(page: &[&str], ctx: &Context, diff_line: &Step, solve: &Solve)
     let mut full: Vec<Step> = Vec::new();
     if let Some(step) = &head {
         full.push(step.clone());
+    }
+    if !gathered_already {
+        full.extend(opened);
     }
     if with_gather {
         full.push(gather.clone());
@@ -1921,7 +2080,8 @@ fn related_steps(page: &[&str], ctx: &Context, wrong: Option<&str>) -> Option<Ve
     let raw = Step::new(format!("{unknown} = {}", render(&solve.raw)), divide_why(&solve, unknown));
     let simplified = solve.cancelled.as_ref().map(|expr| Step::new(format!("{unknown} = {}", render(expr)), "Simplify."));
     let at_one = matches!(solve.coeff, A::Num(ref r) if r.numer() == r.denom());
-    let with_gather = !at_one && norm(&gather.line) != norm(&substituted.line);
+    let turned = split_eq_top(&substituted.line).is_some_and(|(a, b)| norm(&gather.line) == norm(&format!("{b} = {a}")));
+    let with_gather = !at_one && !turned && norm(&gather.line) != norm(&substituted.line);
     let finish: Vec<Step> = simplified.as_ref().map_or_else(|| vec![raw.clone()], |step| vec![raw.clone(), step.clone()]);
     let mut variants: Vec<Vec<Step>> = Vec::new();
     let mut full: Vec<Step> = Vec::new();
@@ -2034,17 +2194,30 @@ fn pick(page: &[&str], variants: Vec<Vec<Step>>, ctx: &Context) -> Option<Vec<St
         if !seen.insert(key) {
             continue;
         }
-        if proved(page, &steps) {
+        if let Some(steps) = proved(page, steps) {
             return Some(steps);
         }
     }
     None
 }
 
-/// Whether every step is plainly right under the page.
-fn proved(page: &[&str], steps: &[Step]) -> bool {
+/// The steps when every one is right under the page. A division that only
+/// holds where the divisor is not zero says so in its words, and whatever
+/// is tidied after it is said in the same breath.
+fn proved(page: &[&str], mut steps: Vec<Step>) -> Option<Vec<Step>> {
     let mut whole = page.to_vec();
     whole.extend(steps.iter().map(|s| s.line.as_str()));
     let states = check(&whole).lines;
-    states.len() == whole.len() && states[page.len()..].iter().all(plainly_right)
+    if states.len() != whole.len() {
+        return None;
+    }
+    for (state, step) in states[page.len()..].iter().zip(&mut steps) {
+        if matches!(state, LineState::ImplicitDomainOnly { .. }) && step.why.starts_with("Divide both sides by ") {
+            step.why = format!("{}{WHERE_NOT_ZERO}", step.why.trim_end_matches('.'));
+        }
+        if !allowed(state, step) {
+            return None;
+        }
+    }
+    Some(steps)
 }

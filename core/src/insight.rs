@@ -634,7 +634,7 @@ fn expr_at(e: &Expr, min_prec: u8) -> String {
             let b = match base.as_ref() {
                 Expr::X => expr_at(base, 0),
                 Expr::Number(r) if r.numer() >= 0 => expr_at(base, 0),
-                Expr::Sqrt(_) | Expr::Sin(_) | Expr::Cos(_) => expr_at(base, 0),
+                Expr::Sqrt(_) | Expr::Sin(_) | Expr::Cos(_) | Expr::Tan(_) | Expr::Sec(_) | Expr::Csc(_) | Expr::Cot(_) => expr_at(base, 0),
                 _ => format!("({})", expr_at(base, 0)),
             };
             if *n >= 0 {

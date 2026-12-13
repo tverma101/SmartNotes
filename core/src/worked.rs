@@ -8,6 +8,7 @@
 
 mod algebra;
 mod derivative;
+mod gather;
 mod implicit;
 mod integral;
 mod limit;
@@ -86,7 +87,17 @@ fn holds(page: &[&str], steps: &[Step]) -> bool {
     let mut whole = page.to_vec();
     whole.extend(steps.iter().map(|s| s.line.as_str()));
     let states = check(&whole).lines;
-    states.len() == whole.len() && states[page.len()..].iter().all(plainly_right)
+    states.len() == whole.len() && states[page.len()..].iter().zip(steps).all(|(state, step)| allowed(state, step))
+}
+
+/// What a step that divides by something says after naming it, when the
+/// line is only right where that is not zero.
+pub(crate) const WHERE_NOT_ZERO: &str = ", where that is not 0.";
+
+/// A step may be shown when it is plainly right, or when it is right
+/// wherever both sides mean something and says so itself.
+pub(crate) fn allowed(state: &LineState, step: &Step) -> bool {
+    plainly_right(state) || matches!(state, LineState::ImplicitDomainOnly { .. }) && step.why.ends_with(WHERE_NOT_ZERO)
 }
 
 /// Said plainly right: not context, not a guess, not right only in places.

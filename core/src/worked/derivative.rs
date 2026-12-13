@@ -7,6 +7,7 @@
 //! answer alone. Every candidate is checked against the whole page
 //! here, so a grey intermediate simply drops out.
 
+use super::gather::{gathered, hidden_power, Roots};
 use super::{plainly_right, Step, MAX_STEPS};
 use crate::check::check;
 use crate::insight::{diff, norm, rat_text, render_expr, render_nice, render_poly, simp};
@@ -370,7 +371,11 @@ fn first_steps(page: &[&str], lhs: &str, expr: &Expr, letter: char, is_dx: bool,
         return Some(steps);
     }
     let derived = diff_of(expr)?;
-    let rule_why = classify(expr);
+    // A root or a power under a line is still the power rule, and its
+    // working by quotient or product says less than the rule does.
+    let hidden = hidden_power(expr);
+    let rule_why = if hidden { "Power rule." } else { classify(expr) };
+    let roots = if lhs.contains("/2)") || page.iter().any(|line| line.contains("/2)")) { Roots::Powers } else { Roots::Signs };
     // The second engine writes some answers in the form this one only
     // reaches unsimplified; both get their chance, in order.
     let mut candidates: Vec<Expr> = vec![derived];
@@ -381,9 +386,10 @@ fn first_steps(page: &[&str], lhs: &str, expr: &Expr, letter: char, is_dx: bool,
     }
     let mut variants: Vec<Vec<Step>> = Vec::new();
     'build: for derived in &candidates {
-    for (final_text, stars) in styled_finals(derived) {
-        let rule_text = ruled_text(derived, stars);
+    for (final_text, stars) in styled_finals(derived, roots) {
+        let rule_text = if hidden { None } else { ruled_text(derived, stars) };
         let mut full: Vec<Step> = Vec::new();
+        let mut last_why = rule_why;
         if is_dx {
             if let Some(rewritten) = sqrt_rewrite(expr) {
                 let rewritten_line = format!("d/dx ({rewritten})");
@@ -394,25 +400,30 @@ fn first_steps(page: &[&str], lhs: &str, expr: &Expr, letter: char, is_dx: bool,
             }
             if let Some(split) = sum_split(expr) {
                 full.push(named_step(lhs, &split, "Split the sum.", letter));
+                last_why = "Differentiate each part.";
             } else if let Some(step) = constant_step(lhs, expr, letter) {
                 full.push(step);
             }
         }
-        if norm(rule_text.as_deref().unwrap_or_default()) != norm(&final_text) {
+        if !same_pieces(rule_text.as_deref().unwrap_or_default(), &final_text) {
             if let Some(rule) = &rule_text {
-                full.push(named_step(lhs, rule, rule_why, letter));
+                full.push(named_step(lhs, rule, last_why, letter));
+                last_why = "Simplify.";
             }
         }
-        let tail = full.len();
-        full.push(named_step(lhs, &final_text, if tail == 0 { rule_why } else { "Simplify." }, letter));
+        full.push(named_step(lhs, &final_text, last_why, letter));
         variants.push(full);
-        if let Some(rule) = &rule_text {
-            if norm(rule) != norm(&final_text) {
-                variants.push(vec![named_step(lhs, rule, rule_why, letter)]);
+        let finished = named_step(lhs, &final_text, rule_why, letter);
+        match rule_text.filter(|rule| !same_pieces(rule, &final_text)) {
+            Some(rule) => {
+                let ruled = named_step(lhs, &rule, rule_why, letter);
+                variants.push(vec![ruled.clone(), named_step(lhs, &final_text, "Simplify.", letter)]);
+                variants.push(vec![finished]);
+                variants.push(vec![ruled]);
             }
+            None => variants.push(vec![finished]),
         }
-        variants.push(vec![named_step(lhs, &final_text, rule_why, letter)]);
-        if variants.len() >= 8 {
+        if variants.len() >= 12 {
             break 'build;
         }
     }
@@ -420,10 +431,24 @@ fn first_steps(page: &[&str], lhs: &str, expr: &Expr, letter: char, is_dx: bool,
     pick(page, variants)
 }
 
+/// Whether two texts say the same things in another order, as
+/// `1 + x^2` and `x^2 + 1` do: not worth a step of its own.
+fn same_pieces(a: &str, b: &str) -> bool {
+    let sorted = |text: &str| {
+        let mut chars: Vec<char> = norm(text).chars().collect();
+        chars.sort_unstable();
+        chars
+    };
+    sorted(a) == sorted(b)
+}
+
 /// The finished forms, plainest first, spaced then starred.
-fn styled_finals(derived: &Expr) -> Vec<(String, bool)> {
+fn styled_finals(derived: &Expr, roots: Roots) -> Vec<(String, bool)> {
     let simplified = combine_numbers(&reorder(&simp(derived)));
     let mut bases: Vec<String> = Vec::new();
+    if let Some(plain) = gathered(derived, roots) {
+        bases.push(render_expr(&reorder(&plain)));
+    }
     if let Some(cancelled) = cancel_common(&simplified) {
         bases.push(render_expr(&reorder(&cancelled)));
     }
@@ -627,7 +652,7 @@ fn combine_numbers(e: &Expr) -> Expr {
 
 /// The finished forms in one dress, plainest first.
 fn final_texts(derived: &Expr, stars: bool) -> Vec<String> {
-    styled_finals(derived).into_iter().filter(|(_, s)| *s == stars).map(|(text, _)| text).collect()
+    styled_finals(derived, Roots::Signs).into_iter().filter(|(_, s)| *s == stars).map(|(text, _)| text).collect()
 }
 
 /// `ln` for the natural log, brackets dropped where they only boxed
@@ -636,8 +661,42 @@ fn dress(text: &str, stars: bool) -> String {
     let text = text.replace("log_e(", "ln(");
     let text = unparen_singles(&text);
     let text = paren_neg_powers(&text);
+    let text = bare_products(&text).replace(" - -", " + ");
     let text = if stars { text } else { text.replace('*', " ") };
     space_before_funcs(&text)
+}
+
+/// `(2x)/(x^2 + 1)` as `2x/(x^2 + 1)`: a product over a line needs no
+/// brackets where nothing stands before it to be drawn in.
+fn bare_products(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let first = match i {
+            0 => true,
+            1 => chars[0] == '-',
+            _ => chars[i - 1] == '(' || chars[i - 1] == ' ' && matches!(chars[i - 2], '+' | '-') || chars[i - 1] == '-' && chars[i - 2] == '(',
+        };
+        if first && chars[i] == '(' {
+            if let Some(close) = matching_paren(&chars, i).filter(|c| chars.get(c + 1) == Some(&'/')) {
+                let inside = &chars[i + 1..close];
+                let mut depth = 0;
+                let product = inside.iter().all(|c| {
+                    depth += (*c == '(') as i32 - (*c == ')') as i32;
+                    depth > 0 || !matches!(c, '+' | '-' | '/')
+                });
+                if product {
+                    out.extend(inside);
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 /// `x^-1/3` as `x^(-1/3)`: a bare negative power would read as
@@ -1135,7 +1194,8 @@ fn value_of(page: &[&str], lhs: &str, derived: &Expr, letter: char, point: &(Str
     let value = eval_at(derived, *point_value)?;
     let symbolic_text = final_texts(derived, false).into_iter().next()?;
     let _ = letter;
-    let substituted = substitute_var(&symbolic_text, 'x', &format!("({point_text})"));
+    let bracketed = format!("({point_text})");
+    let substituted = substitute_var(&symbolic_text, 'x', &bracketed).replace(&format!("({bracketed})"), &bracketed);
     let value_text = rat_text(value);
     let variants = vec![
         vec![

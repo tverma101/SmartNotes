@@ -2,7 +2,7 @@
 //! every step the checker proves, to a finished answer, or nothing.
 
 use smartnotes::check::{check, LineState};
-use smartnotes::worked::{instead, rest};
+use smartnotes::worked::{instead, rest, Step};
 
 fn lines(page: &[&str]) -> Vec<String> {
     rest(page).into_iter().map(|s| s.line).collect()
@@ -20,14 +20,22 @@ fn plainly_right(state: &LineState) -> bool {
     )
 }
 
-/// Every step shown is one the checker proves under the whole page.
-fn proved(page: &[&str]) {
-    let steps = lines(page);
+/// Every step is one the checker proves under the whole page. One that
+/// divides by something that can be 0 is right only elsewhere, and has to
+/// say so in its own words.
+fn all_proved(page: &[&str], steps: &[Step]) {
     let mut whole = page.to_vec();
-    whole.extend(steps.iter().map(String::as_str));
-    for (i, state) in check(&whole).lines.iter().enumerate().skip(page.len()) {
-        assert!(plainly_right(state), "{whole:?} line {i}: {state:?}");
+    whole.extend(steps.iter().map(|s| s.line.as_str()));
+    let states = check(&whole).lines;
+    assert_eq!(states.len(), whole.len());
+    for (state, step) in states[page.len()..].iter().zip(steps) {
+        let said = matches!(state, LineState::ImplicitDomainOnly { .. }) && step.why.ends_with(", where that is not 0.");
+        assert!(plainly_right(state) || said, "{whole:?} {step:?}: {state:?}");
     }
+}
+
+fn proved(page: &[&str]) {
+    all_proved(page, &rest(page));
     for step in rest(page) {
         assert!(!step.why.is_empty() && step.why.ends_with('.') && !step.why.contains('!'), "why: {:?}", step.why);
     }
@@ -44,32 +52,34 @@ fn derivatives_are_worked_out_step_by_step() {
         (&["d/dx (x^5 - x)"], &["d/dx (x^5 - x) = d/dx (x^5) - d/dx (x)", "d/dx (x^5 - x) = 5x^4 - 1"]),
         (&["d/dx (x^2 sin(x))"], &["d/dx (x^2 sin(x)) = 2x sin(x) + x^2 cos(x)"]),
         (&["d/dx (x^2 sin(x)) ="], &["d/dx (x^2 sin(x)) = 2x sin(x) + x^2 cos(x)"]),
-        (&["d/dx (sin(x)/x)"], &["d/dx (sin(x)/x) = (cos(x) x - sin(x))/x^2", "d/dx (sin(x)/x) = (x cos(x) - sin(x))/x^2"]),
-        (&["d/dx (x^2 / (x+1))"], &["d/dx (x^2 / (x+1)) = (2x (x + 1) - x^2)/(x + 1)^2"]),
+        (&["d/dx (sin(x)/x)"], &["d/dx (sin(x)/x) = (x cos(x) - sin(x))/x^2"]),
+        (&["d/dx (x^2 / (x+1))"], &["d/dx (x^2 / (x+1)) = (2x (x + 1) - x^2)/(x + 1)^2", "d/dx (x^2 / (x+1)) = (x^2 + 2x)/(x + 1)^2"]),
         (&["d/dx (3x^2)"], &["d/dx (3x^2) = 3 * d/dx (x^2)", "d/dx (3x^2) = 6x"]),
         (&["d/dx (2x)"], &["d/dx (2x) = 2 * d/dx (x)", "d/dx (2x) = 2"]),
         (&["d/dx (7)"], &["d/dx (7) = 0"]),
         (&["d/dx (e^(3x))"], &["d/dx (e^(3x)) = 3e^(3x)"]),
         (&["d/dx (2^x)"], &["d/dx (2^x) = 2^x ln(2)"]),
         (&["d/dx ((x^2+1)^5)"], &["d/dx ((x^2+1)^5) = 10x (x^2 + 1)^4"]),
-        (&["d/dx ((x^2+1)^-1)"], &["d/dx ((x^2+1)^-1) = -2x (x^2 + 1)^(-2)"]),
+        (&["d/dx ((x^2+1)^-1)"], &["d/dx ((x^2+1)^-1) = -2x/(x^2 + 1)^2"]),
         (&["d/dx (sqrt(x))"], &["d/dx (sqrt(x)) = d/dx (x^(1/2))", "d/dx (sqrt(x)) = 1/(2 sqrt(x))"]),
-        (&["d/dx (sqrt(x^2 + 1))"], &["d/dx (sqrt(x^2 + 1)) = d/dx ((x^2 + 1)^(1/2))", "d/dx (sqrt(x^2 + 1)) = (2x)/(2 sqrt(x^2 + 1))", "d/dx (sqrt(x^2 + 1)) = x/sqrt(x^2 + 1)"]),
+        (&["d/dx (sqrt(x^2 + 1))"], &["d/dx (sqrt(x^2 + 1)) = d/dx ((x^2 + 1)^(1/2))", "d/dx (sqrt(x^2 + 1)) = 2x/(2 sqrt(x^2 + 1))", "d/dx (sqrt(x^2 + 1)) = x/sqrt(x^2 + 1)"]),
         (&["d/dx (x^(2/3))"], &["d/dx (x^(2/3)) = (2/3)x^(-1/3)"]),
-        (&["d/dx (x^(1/2))"], &["d/dx (x^(1/2)) = 1/(2 sqrt(x))"]),
-        (&["d/dx (ln(x^2))"], &["d/dx (ln(x^2)) = (2x)/x^2", "d/dx (ln(x^2)) = 2/x"]),
+        (&["d/dx (x^(1/2))"], &["d/dx (x^(1/2)) = (1/2)x^(-1/2)"]),
+        (&["d/dx (ln(x^2))"], &["d/dx (ln(x^2)) = 2x/x^2", "d/dx (ln(x^2)) = 2/x"]),
         (&["d/dx (ln(x))"], &["d/dx (ln(x)) = 1/x"]),
         (&["d/dx (sin(x^2))"], &["d/dx (sin(x^2)) = 2x cos(x^2)"]),
         (&["d/dx (cos(2x))"], &["d/dx (cos(2x)) = -2 sin(2x)"]),
         (&["d/dx (cos(x))"], &["d/dx (cos(x)) = -sin(x)"]),
-        (&["d/dx (tan(x))"], &["d/dx (tan(x)) = (sec(x))^2"]),
-        (&["d/dx (tan(2x))"], &["d/dx (tan(2x)) = 2(sec(2x))^2"]),
+        (&["d/dx (tan(x))"], &["d/dx (tan(x)) = sec(x)^2"]),
+        (&["d/dx (tan(2x))"], &["d/dx (tan(2x)) = 2 sec(2x)^2"]),
         (&["d/dx (sec(x))"], &["d/dx (sec(x)) = sec(x) tan(x)"]),
         (&["d/dx (asin(x))"], &["d/dx (asin(x)) = 1/sqrt(1 - x^2)"]),
         (&["d/dx (atan(x))"], &["d/dx (atan(x)) = 1/(1 + x^2)"]),
         (&["d/dx (x^x)"], &["d/dx (x^x) = x^x (ln(x) + 1)"]),
         (&["d/dx (x ln(x))"], &["d/dx (x ln(x)) = ln(x) + 1"]),
         (&["d/dx (x^2 e^x)"], &["d/dx (x^2 e^x) = 2x e^x + x^2 e^x"]),
+        (&["d/dx (1/x^3)"], &["d/dx (1/x^3) = -3/x^4"]),
+        (&["d/dx (x^(5/2))"], &["d/dx (x^(5/2)) = (5/2)x^(3/2)"]),
         (&["d/dx (1/x)"], &["d/dx (1/x) = -1/x^2"]),
         (&["d/dx (3/(x-1))"], &["d/dx (3/(x-1)) = -3/(x - 1)^2"]),
         (&["d/dx (x^2 + sin(x))"], &["d/dx (x^2 + sin(x)) = d/dx (x^2) + d/dx (sin(x))", "d/dx (x^2 + sin(x)) = 2x + cos(x)"]),
@@ -128,12 +138,37 @@ fn implicit_and_related_rates_are_worked_out() {
         (&["xy = 6", "dy/dx ="], &["y + x dy/dx = 0", "x dy/dx = -y", "dy/dx = -y/x"]),
         (&["x^2 y + y = 4", "dy/dx ="], &["2x y + x^2 dy/dx + dy/dx = 0", "(x^2 + 1) dy/dx = -2x y", "dy/dx = -2x y/(x^2 + 1)"]),
         (&["e^y = x", "dy/dx ="], &["e^y dy/dx = 1", "dy/dx = 1/e^y"]),
-        (&["x^3 + y^3 = 6xy", "dy/dx ="], &["dy/dx = -(3x^2 - 6y)/(3y^2 - 6x)"]),
-        (&["V = (4/3) pi r^3", "dV/dt = 100", "r = 5"], &["dV/dt = 4 pi r^2 dr/dt", "100 = 100 pi dr/dt", "100 pi dr/dt = 100", "dr/dt = 1/pi"]),
-        (&["V = (4/3) pi r^3", "dV/dt = 100", "r = 5", "dV/dt = 4 pi r^2 dr/dt"], &["dr/dt = 1/pi"]),
-        (&["V = (4/3) pi r^3", "dV/dt = 100", "r = 5", "100 = 4 pi r^2 dr/dt"], &["100 = 100 pi dr/dt", "100 pi dr/dt = 100", "dr/dt = 1/pi"]),
-        (&["V = (4/3) pi r^3", "dV/dt = 72 pi", "r = 3"], &["dV/dt = 4 pi r^2 dr/dt", "72 pi = 36 pi dr/dt", "36 pi dr/dt = 72 pi", "dr/dt = 2"]),
-        (&["A = pi r^2", "dA/dt = 12 pi", "r = 6"], &["dA/dt = 2 pi r dr/dt", "12 pi = 12 pi dr/dt", "12 pi dr/dt = 12 pi", "dr/dt = 1"]),
+        (&["x^3 + y^3 = 6xy", "dy/dx ="], &[
+            "3x^2 + 3y^2 dy/dx = 6y + 6x dy/dx",
+            "(3y^2 - 6x) dy/dx = 6y - 3x^2",
+            "dy/dx = (6y - 3x^2)/(3y^2 - 6x)",
+            "dy/dx = (2y - x^2)/(y^2 - 2x)",
+        ]),
+        (&["y^2 = x", "dy/dx ="], &["2y dy/dx = 1", "dy/dx = 1/(2y)"]),
+        (&["x^2 y^2 = 9", "dy/dx ="], &["2x y^2 + 2x^2 y dy/dx = 0", "2x^2 y dy/dx = -2x y^2", "dy/dx = -y/x"]),
+        (&["x^2 + y^2 = 4x", "dy/dx ="], &["2x + 2y dy/dx = 4", "2y dy/dx = 4 - 2x", "dy/dx = (4 - 2x)/(2y)", "dy/dx = (2 - x)/y"]),
+        (&["sqrt(x) + sqrt(y) = 1", "dy/dx ="], &[
+            "1/(2 sqrt(x)) + (1/(2 sqrt(y))) dy/dx = 0",
+            "1/(2 sqrt(y)) dy/dx = -1/(2 sqrt(x))",
+            "dy/dx = -sqrt(y)/sqrt(x)",
+        ]),
+        (&["sin(x y) = x", "dy/dx ="], &[
+            "cos(x y) (y + x dy/dx) = 1",
+            "cos(x y) y + cos(x y) x dy/dx = 1",
+            "cos(x y) x dy/dx = 1 - cos(x y) y",
+            "dy/dx = (1 - cos(x y) y)/(cos(x y) x)",
+        ]),
+        (&["cos(x+y) = y", "dy/dx ="], &[
+            "-sin(x + y) (1 + dy/dx) = dy/dx",
+            "-sin(x + y) - sin(x + y) dy/dx = dy/dx",
+            "(sin(x + y) + 1) dy/dx = -sin(x + y)",
+            "dy/dx = -sin(x + y)/(sin(x + y) + 1)",
+        ]),
+        (&["V = (4/3) pi r^3", "dV/dt = 100", "r = 5"], &["dV/dt = 4 pi r^2 dr/dt", "100 = 100 pi dr/dt", "dr/dt = 1/pi"]),
+        (&["V = (4/3) pi r^3", "dV/dt = 100", "r = 5", "dV/dt = 4 pi r^2 dr/dt"], &["100 = 100 pi dr/dt", "dr/dt = 1/pi"]),
+        (&["V = (4/3) pi r^3", "dV/dt = 100", "r = 5", "100 = 4 pi r^2 dr/dt"], &["100 = 100 pi dr/dt", "dr/dt = 1/pi"]),
+        (&["V = (4/3) pi r^3", "dV/dt = 72 pi", "r = 3"], &["dV/dt = 4 pi r^2 dr/dt", "72 pi = 36 pi dr/dt", "dr/dt = 2"]),
+        (&["A = pi r^2", "dA/dt = 12 pi", "r = 6"], &["dA/dt = 2 pi r dr/dt", "12 pi = 12 pi dr/dt", "dr/dt = 1"]),
     ];
     let mut off = Vec::new();
     for (from, want) in cases {
@@ -150,12 +185,16 @@ fn implicit_and_related_rates_are_worked_out() {
 fn each_step_says_what_was_done() {
     let whys = |page: &[&str]| -> Vec<String> { rest(page).into_iter().map(|s| s.why).collect() };
     assert_eq!(whys(&["d/dx (x^2 sin(x))"]), ["Product rule."]);
-    assert_eq!(whys(&["d/dx (x^3 + 2x)"]), ["Split the sum.", "Simplify."]);
-    assert_eq!(whys(&["d/dx (3x^2)"]), ["Take the constant out.", "Simplify."]);
-    assert_eq!(whys(&["d/dx (sqrt(x))"]), ["Write the root as a power.", "Simplify."]);
+    assert_eq!(whys(&["d/dx (x^3 + 2x)"]), ["Split the sum.", "Differentiate each part."]);
+    assert_eq!(whys(&["d/dx (3x^2)"]), ["Take the constant out.", "Power rule."]);
+    assert_eq!(whys(&["d/dx (sqrt(x))"]), ["Write the root as a power.", "Power rule."]);
     assert_eq!(
         whys(&["x^2 + y^2 = 25", "dy/dx ="]),
         ["Differentiate both sides.", "Collect the dy/dx terms.", "Divide both sides by 2y."]
+    );
+    assert_eq!(
+        whys(&["sin(x y) = x", "dy/dx ="]),
+        ["Differentiate both sides.", "Multiply out the brackets.", "Collect the dy/dx terms.", "Divide both sides by cos(x y) x, where that is not 0."]
     );
     assert_eq!(
         whys(&["V = (4/3) pi r^3", "dV/dt = 100", "r = 5"])[0],
@@ -171,7 +210,6 @@ fn pages_that_ask_nothing_or_cannot_be_proved_give_nothing() {
         &["x^2 + y^2 = 25"],
         &["e^y = x"],
         &["x^3 + y^3 = 6xy"],
-        &["sqrt(x) + sqrt(y) = 1", "dy/dx ="],
         &["d/dx (sin(cos(x)))"],
         &["d/dx (e^x sin(x))"],
         &["f(x) = e^x sin(x)", "f'(x) ="],
@@ -199,19 +237,17 @@ fn a_wrong_step_is_worked_out_instead() {
         (&["d/dx (sin(x))"], "d/dx (sin(x)) = sin(x)", &["d/dx (sin(x)) = cos(x)"]),
         (&["f(x) = x^2", "tangent at x = 3:"], "y = 3x - 1", &["f'(3) = 6", "tangent at x = 3: y - 9 = 6(x - 3)", "tangent at x = 3: y = 6x - 9"]),
         (&["x^2 + y^2 = 25"], "dy/dx = 2x", &["2x + 2y dy/dx = 0", "2y dy/dx = -2x", "dy/dx = -x/y"]),
+        (&["x^2 + y^2 = 25"], "2x + 2y = 0", &["2x + 2y dy/dx = 0", "2y dy/dx = -2x", "dy/dx = -x/y"]),
         (&["x^2 + y^2 = 25", "2x + 2y dy/dx = 0"], "dy/dx = x/y", &["2y dy/dx = -2x", "dy/dx = -x/y"]),
-        (&["V = (4/3) pi r^3", "dV/dt = 100", "r = 5"], "dr/dt = 24", &["dV/dt = 4 pi r^2 dr/dt", "100 = 100 pi dr/dt", "100 pi dr/dt = 100", "dr/dt = 1/pi"]),
+        (&["V = (4/3) pi r^3", "dV/dt = 100", "r = 5"], "dr/dt = 24", &["dV/dt = 4 pi r^2 dr/dt", "100 = 100 pi dr/dt", "dr/dt = 1/pi"]),
     ];
     for (page, wrong, want) in cases {
-        let got: Vec<String> = instead(page, wrong).into_iter().map(|s| s.line).collect();
+        let steps = instead(page, wrong);
+        let got: Vec<&str> = steps.iter().map(|s| s.line.as_str()).collect();
         assert_eq!(&got, want, "{page:?} wrong={wrong:?}");
-        let mut whole: Vec<&str> = page.to_vec();
-        whole.extend(got.iter().map(String::as_str));
-        for (i, state) in check(&whole).lines.iter().enumerate().skip(page.len()) {
-            assert!(plainly_right(state), "{whole:?} line {i}: {state:?}");
-        }
+        all_proved(page, &steps);
     }
-    assert!(instead(&["x^2 + y^2 = 25"], "2x + 2y = 0").is_empty(), "no rate attempted");
+    assert!(instead(&["x^2 + y^2 = 25"], "x + y = 5").is_empty(), "no derivative was attempted");
 }
 
 #[test]
@@ -336,12 +372,7 @@ fn every_cut_of_the_calculus_pages_shows_only_proved_steps() {
                 continue;
             }
             finished += 1;
-            let step_lines: Vec<String> = steps.iter().map(|s| s.line.clone()).collect();
-            let mut whole: Vec<&str> = head.to_vec();
-            whole.extend(step_lines.iter().map(String::as_str));
-            for (i, state) in check(&whole).lines.iter().enumerate().skip(cut) {
-                assert!(plainly_right(state), "{whole:?} line {i}: {state:?}");
-            }
+            all_proved(head, &steps);
         }
     }
     println!("sweep: {finished} of {cuts} cuts finished across {} pages", pages.len());
