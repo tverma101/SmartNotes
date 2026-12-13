@@ -2248,6 +2248,10 @@ fn main() {
         }),
         ("steps-first", 4.0, |a| steps_under(a, &["2x+6=14", "2x=8", "x=5"], 0, 220.0)),
         ("steps-wrong", 4.0, |a| steps_under(a, &["2x+6=14", "2x=20"], 1, 220.0)),
+        ("steps-limit", 4.0, |a| steps_under(a, &["lim_{x->0} (sqrt(x+4)-2)/x"], 0, 220.0)),
+        ("steps-implicit", 4.0, |a| steps_under(a, &["x^3+y^3=6xy", "dy/dx="], 1, 220.0)),
+        ("steps-integral", 4.0, |a| steps_under(a, &["int_0^(pi/2) cos(x) dx"], 0, 220.0)),
+        ("steps-derivative", 4.0, |a| steps_under(a, &["d/dx(x^2/(x+1))"], 0, 220.0)),
         ("steps-quadratic", 4.0, |a| steps_under(a, &["x^2-5x+6=0"], 0, 220.0)),
         ("steps-loose", 4.0, |a| {
             loose_marks(a);

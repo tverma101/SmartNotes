@@ -5,7 +5,7 @@
 //! plan whose every step comes back plainly right is returned, so a form
 //! the checker cannot prove is simply not shown.
 
-use super::limit::{
+use super::limit::{const_text, 
     mk_add, mk_div, mk_mul, mk_neg, mk_pow, mk_sub, node_count, num, poly_of_expr,
     poly_to_expr, render_expr, split_top_eq,
 };
@@ -14,7 +14,7 @@ use crate::check::check;
 use crate::insight::{norm, rat_text};
 use crate::math::{
     antiderivative_candidate, const_value, flatten_mul, integral_claim, parse, parse_var,
-    rebuild_mul, subst_x, substitute_var, Expr, Polynomial, Rational,
+    rebuild_mul, subst_x, substitute_var, Expr, Polynomial, Rational, RationalFunction,
 };
 
 /// One substitution definition written on the page: `u = g(x)`, with its
@@ -1077,18 +1077,21 @@ fn is_bare_named(integrand: &Expr) -> bool {
 /// The words for a finished antiderivative step, by how it was reached.
 fn final_why(integrand: &Expr, cand: &Cand) -> String {
     match &cand.kind {
+        // A quotient of powers can come out of this candidate too, and
+        // nobody would call that parts.
+        CandKind::Parts if RationalFunction::from_expr(&cand.f).is_ok() => "Power rule on each term.".to_string(),
         CandKind::Parts => "Integrate by parts.".to_string(),
-        CandKind::Chain { .. } => {
+        CandKind::Chain { g_text, .. } => {
             if power_like(integrand, 0) {
                 if has_log(&cand.f, 0) && !has_named_fn(&cand.f, 0) {
-                    "Power rule, and a logarithm for 1/x.".to_string()
+                    "The antiderivative of 1/x is ln(|x|).".to_string()
                 } else {
-                    "Use the power rule.".to_string()
+                    "Power rule.".to_string()
                 }
             } else if is_bare_named(integrand) {
-                "Use the standard antiderivatives.".to_string()
+                "Standard antiderivative.".to_string()
             } else {
-                "Integrate by substitution.".to_string()
+                format!("Let u = {g_text}.")
             }
         }
         CandKind::Termwise => {
@@ -1104,11 +1107,11 @@ fn final_why(integrand: &Expr, cand: &Cand) -> String {
                     "Integrate term by term.".to_string()
                 }
             } else if has_log(&cand.f, 0) && !has_named_fn(&cand.f, 0) {
-                "Power rule, and a logarithm for 1/x.".to_string()
+                "The antiderivative of 1/x is ln(|x|).".to_string()
             } else if has_named_fn(&cand.f, 0) {
-                "Use the standard antiderivatives.".to_string()
+                "Standard antiderivative.".to_string()
             } else {
-                "Use the power rule.".to_string()
+                "Power rule.".to_string()
             }
         }
     }
@@ -1169,7 +1172,7 @@ fn definite_value(
         None => diff,
         Some(text) => mk_mul(bound_expr(text, dummy)?, diff),
     };
-    const_value(&scaled).map(|c| c.text())
+    const_value(&scaled).map(|c| const_text(&c))
 }
 
 /// The scaled factor in front of a bracket line, when the question
@@ -1260,8 +1263,8 @@ fn definite_variants(
             continue;
         };
         let bracket = cont(
-            format!("{prefix}[{inner}]_{{{lo_text}}}^{{{hi_text}}}"),
-            "Put the antiderivative in brackets at the limits.",
+            format!("{prefix}[{inner}]_{}^{}", bound_text(lo_text), bound_text(hi_text)),
+            "Find the antiderivative.",
         );
         let Some(diff) = diff_text(inner_expr, lo, hi) else {
             continue;
@@ -1282,6 +1285,67 @@ fn definite_variants(
     }
     out.push(vec![cont(value, "Put in the limits and subtract.")]);
     out
+}
+
+/// A limit as it is written by the bracket: braces only where it has
+/// more than one mark, as in `_{-1}^{pi/4}`.
+fn bound_text(text: &str) -> String {
+    let text = text.trim();
+    let text = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')).filter(|t| !t.contains('(')).unwrap_or(text);
+    if text.chars().all(|c| c.is_ascii_digit()) || text.chars().count() == 1 { text.to_string() } else { format!("{{{text}}}") }
+}
+
+/// Whether a polynomial already stands as a sum of unlike powers, in
+/// whatever order its writer chose.
+fn laid_out(expr: &Expr) -> bool {
+    let mut terms = Vec::new();
+    sum_terms(expr, false, &mut terms, 0);
+    let mut powers: Vec<usize> = Vec::new();
+    terms.iter().all(|(_, term)| {
+        let Some(poly) = poly_of_expr(term) else { return false };
+        let Some(top) = poly.degree() else { return false };
+        let alone = (0..top).all(|p| poly.coeff(p).is_zero()) && !powers.contains(&top);
+        powers.push(top);
+        alone
+    })
+}
+
+/// A polynomial as a plain sum, highest power first.
+fn plain(f: Expr) -> Expr {
+    if laid_out(&f) {
+        return f;
+    }
+    poly_of_expr(&f).map_or(f, |poly| poly_to_expr(&poly))
+}
+
+/// A product or a quotient of sums as a plain sum: `x^2 + 2x + 1` for
+/// `(x + 1)^2`, `x + 1/x` for `(x^2 + 1)/x`.
+fn opened(expr: &Expr) -> Option<(Expr, String)> {
+    if laid_out(expr) {
+        return None;
+    }
+    if let Some(poly) = poly_of_expr(expr) {
+        let terms = (0..=poly.degree()?).filter(|p| !poly.coeff(*p).is_zero()).count();
+        return (poly.degree()? <= 4 && terms > 1).then(|| (poly_to_expr(&poly), "Multiply out.".to_string()));
+    }
+    let Expr::Div(top, bottom) = expr else { return None };
+    let (top, below) = (poly_of_expr(top)?, poly_of_expr(bottom)?);
+    let k = below.degree()?;
+    if (0..k).any(|p| !below.coeff(p).is_zero()) {
+        return None;
+    }
+    let mut out = num(Rational::ZERO);
+    for power in (0..=top.degree()?).rev() {
+        let coeff = top.coeff(power).over(below.coeff(k))?;
+        if !coeff.is_zero() {
+            let term = match power.checked_sub(k) {
+                Some(up) => with_number(coeff, mk_pow(Expr::X, up as i32)),
+                None => mk_div(num(coeff), mk_pow(Expr::X, (k - power) as i32)),
+            };
+            out = mk_add(out, term);
+        }
+    }
+    matches!(out, Expr::Add(..) | Expr::Sub(..)).then(|| (out, format!("Divide each term by {}.", render_expr(bottom).unwrap_or_default())))
 }
 
 /// The finished indefinite step for one candidate: `F + C`.
@@ -1337,6 +1401,17 @@ fn split_pieces(terms: &[(bool, Expr)], dummy: char, take_coeff: bool) -> Option
 fn indefinite_variants(src: &ParsedInt, integrand: &Expr) -> Vec<Vec<Step>> {
     let mut out: Vec<Vec<Step>> = Vec::new();
     let dummy = src.dummy;
+    let by_substitution = chain_candidate(integrand).is_some() && poly_of_expr(integrand).and_then(|p| p.degree()).is_some_and(|n| n > 2);
+    if let Some((sum, why)) = opened(integrand).filter(|_| !by_substitution) {
+        if let Some(text) = render_expr(&sum).filter(|text| render_expr(integrand).as_ref() != Some(text)) {
+            let text = in_dummy(&text, dummy);
+            if let (Some(cand), true) = (antiderivative_candidate(&sum), parse_var(&text, dummy).is_ok()) {
+                if let Some(finished) = finished_step(&sum, &Cand { f: cand, kind: CandKind::Termwise }, dummy) {
+                    out.push(vec![cont(format!("int ({text}) d{dummy}"), why), finished]);
+                }
+            }
+        }
+    }
     let mut terms: Vec<(bool, Expr)> = Vec::new();
     sum_terms(integrand, false, &mut terms, 0);
     // Term by term, with each term's own antiderivative.
@@ -1406,11 +1481,16 @@ fn indefinite_variants(src: &ParsedInt, integrand: &Expr) -> Vec<Vec<Step>> {
         }
     }
     // Roots and reciprocals as powers.
-    if has_rewritable(integrand, 0) {
+    // `1/x` is known as it stands; no power rule reaches it.
+    let one_over_x = matches!(integrand, Expr::Div(a, b) if matches!(&**a, Expr::Number(_)) && matches!(&**b, Expr::X));
+    if has_rewritable(integrand, 0) && !one_over_x {
         let rewritten = rewrite_powers(integrand, 0);
         if render_expr(&rewritten) != render_expr(integrand) {
             if let Some(cand) = best_candidate(&rewritten) {
-                if let Some(finished) = finished_step(&rewritten, &cand, dummy) {
+                if let Some(mut finished) = finished_step(&rewritten, &cand, dummy) {
+                    if src.integrand_text.contains("sqrt") {
+                        finished.line = finished.line.replace(&format!("2{dummy}^(1/2)"), &format!("2 sqrt({dummy})"));
+                    }
                     if let Some(text) = render_expr(&rewritten) {
                         out.push(vec![
                             cont(
@@ -1579,7 +1659,7 @@ fn expr_variants(
         // it is the limits difference not yet subtracted.
         if let Ok(expr) = parse_var(text, q.dummy) {
             if let Some(c) = const_value(&expr) {
-                let value = c.text();
+                let value = const_text(&c);
                 if norm(&value) != norm(text) {
                     if let Some(cand) = best_candidate(integrand) {
                         if let Some((lo_t, hi_t)) = &q.bounds {
@@ -1734,7 +1814,7 @@ fn definite_from_question(
                 let u_expr = with_number(coeff, factor_u.clone());
                 if let Some(cand_u) = best_candidate(&u_expr) {
                     let mapped = |bound: &Expr, g: &Expr| {
-                        const_value(&subst_x(g, bound)).map(|c| c.text())
+                        const_value(&subst_x(g, bound)).map(|c| const_text(&c))
                     };
                     let CandKind::Chain { g, .. } = &cand.kind else {
                         return out;
@@ -1776,7 +1856,7 @@ fn definite_from_question(
     if let Some(cand) = &chain {
         fs.push(cand.f.clone());
     }
-    if let Some(f) = antiderivative_candidate(integrand) {
+    if let Some(f) = antiderivative_candidate(integrand).map(plain) {
         if !fs.iter().any(|seen| render_expr(seen) == render_expr(&f)) {
             fs.push(f);
         }
@@ -1788,6 +1868,21 @@ fn definite_from_question(
     }
     for f in &fs {
         out.extend(definite_variants(f, src, &lo_e, &hi_e));
+    }
+    // Multiplied out or divided through first, when that is the way in.
+    if let (None, Some((sum, why))) = (&chain, opened(integrand)) {
+        if let (Some(f), Some(text)) = (antiderivative_candidate(&sum).map(plain), render_expr(&sum)) {
+            if render_expr(integrand).as_ref() != Some(&text) {
+                let text = in_dummy(&text, src.dummy);
+                let prefix = scaled_prefix(src).unwrap_or_default();
+                let first = cont(format!("{prefix}int_{}^{} ({text}) d{}", bound_text(lo_t), bound_text(hi_t), src.dummy), why);
+                let opened: Vec<Vec<Step>> = definite_variants(&f, src, &lo_e, &hi_e)
+                    .into_iter()
+                    .map(|steps| std::iter::once(first.clone()).chain(steps).collect())
+                    .collect();
+                out.splice(0..0, opened);
+            }
+        }
     }
     out
 }
