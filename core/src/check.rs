@@ -394,7 +394,7 @@ fn check_inner_with_deps(
         // question value, so one wrong line does not turn later correct
         // lines red. Only spliced context may stand between the question
         // (or the last chain line) and its continuation.
-        if is_chain_continuation(line) {
+        if is_chain_continuation(line) && !function_scope.claims_limit_continuation(i) {
             bounded = None;
             bounded_root = None;
             let spliced = (chain_tail + 1..i).all(|between| {
@@ -485,7 +485,7 @@ fn check_inner_with_deps(
         // is judged on its own links, fresh: its verdict can depend on
         // substitution lines elsewhere in the derivation, so it is
         // never cached without them.
-        if is_chain_claim(line) {
+        if is_chain_claim(line) && !function_scope.claims_chain_line(i, line) {
             bounded = None;
             bounded_root = None;
             let elements = chain_elements(line);
