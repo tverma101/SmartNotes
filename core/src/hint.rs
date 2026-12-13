@@ -60,9 +60,22 @@ impl Hint {
     }
 }
 
+/// Every proven small repair of a wrong line, the best of them, and
+/// whether exactly one repair proves: only then is its place certainly
+/// the slip. `None` when the line is not proved wrong against
+/// `previous`, as in `hint`.
+pub struct Repairs {
+    pub best: Option<Repair>,
+    pub unique: bool,
+}
+
 /// Returns a hint only when `previous -> current` is proven wrong. Every
 /// candidate is bounded and deterministic; a specific repair must be proven.
 pub fn hint(previous: &str, current: &str) -> Option<Hint> {
+    Some(repairs(previous, current)?.best.map_or(Hint::Generic, Hint::Repair))
+}
+
+pub fn repairs(previous: &str, current: &str) -> Option<Repairs> {
     // Discrete claims carry their own exact witness and take no repair
     // hint, exactly as the main card already suppresses them.
     if is_discrete_claim(previous) || is_discrete_claim(current) {
@@ -79,6 +92,7 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
     let alone = matches!(check_step("", current), Step::Wrong { .. });
     let open = if alone { answer_span(&chars) } else { 0..chars.len() };
     let mut best: Option<(u8, Repair)> = None;
+    let mut proven: std::collections::HashSet<(usize, usize, String)> = std::collections::HashSet::new();
     for edit in edits(&chars, &previous_numbers) {
         if edit.start < open.start || edit.end > open.end {
             continue;
@@ -87,6 +101,7 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
         if line == current || clumsy(&line) > clumsy(current) || check_step(previous, &line) != Step::Right {
             continue;
         }
+        proven.insert((edit.start, edit.end, edit.replacement.clone()));
         let repair = Repair {
             kind: edit.kind,
             start: edit.start,
@@ -102,7 +117,7 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
             best = Some((edit.rank, repair));
         }
     }
-    Some(best.map_or(Hint::Generic, |(_, repair)| Hint::Repair(repair)))
+    Some(Repairs { best: best.map(|(_, repair)| repair), unique: proven.len() == 1 })
 }
 
 /// The characters of a claim that state its answer: after its last equals
@@ -165,9 +180,12 @@ fn apply(chars: &[char], edit: &Edit) -> String {
 fn edits(chars: &[char], previous_numbers: &[i128]) -> Vec<Edit> {
     let mut out = Vec::new();
     for (i, c) in chars.iter().enumerate() {
+        // A minus that opens an answer is unpaired: flipping it leaves
+        // nothing there, never a stray `+` after the equals sign.
+        let opens = chars[..i].iter().rev().find(|p| !p.is_whitespace()).is_none_or(|p| *p == '=');
         let replacement = match c {
             '+' => Some("-"),
-            '-' | '−' | '–' => Some("+"),
+            '-' | '−' | '–' => Some(if opens { "" } else { "+" }),
             '*' | '×' => Some("/"),
             '/' | '÷' => Some("*"),
             _ => None,
@@ -334,6 +352,17 @@ mod tests {
         let _ = hint("2x+6=14", "2x-6=14");
         assert_eq!(before, check_step("2x+6=14", "2x-6=14"));
         assert_eq!(hint("2x+6=14", "2x-6=14"), hint("2x+6=14", "2x-6=14"));
+    }
+
+    #[test]
+    fn a_sign_flip_at_the_answer_start_deletes_the_minus() {
+        // Flipping the leading sign of an answer would leave a stray
+        // `+` after the equals sign; the repair drops the minus instead.
+        let r = repairs("x=3", "x=-3").and_then(|x| x.best).expect("a repair");
+        assert_eq!((r.from.as_str(), r.to.as_str()), ("-", ""));
+        assert_eq!(r.apply("x=-3").as_deref(), Some("x=3"));
+        let c = crate::insight::correction("x=3", "x=-3").expect("a correction");
+        assert!(!c.line[c.right.start..].starts_with('+'), "leading plus: {}", c.line);
     }
 
     #[test]

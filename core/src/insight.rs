@@ -6,7 +6,12 @@
 //! doubt (several single changes, an unparseable line, work past the
 //! budget) refuses rather than guesses. Calculus 1 is the ceiling.
 
-use crate::math::{check_step, is_derivative, parse, AngleUnit, Expr, Polynomial, Rational, Step};
+use crate::math::{
+    check_step, derivative_claim, integral_claim, is_constant_claim, is_derivative, is_integral_claim,
+    is_limit, is_series_claim, is_trig_claim, limit_claim, parse, series_claim, trig_claim, AngleUnit,
+    DerivativeCheck, DerivativeEvidence, Expr, IntegralCheck, IntegralEvidence, LimitValue, Polynomial,
+    Rational, SeriesCheck, SeriesEvidence, Step, TrigCheck, TrigEvidence,
+};
 
 const MAX_BYTES: usize = 400;
 const MAX_TERMS: usize = 8;
@@ -45,6 +50,12 @@ pub enum SlipKind {
     Exponent,
     LostSolution,
     DerivativeRule,
+    ChainRule,
+    ProductRule,
+    QuotientRule,
+    ConstantOfIntegration,
+    AntiderivativeRule,
+    Evaluation,
 }
 
 /// One proved single change: the term at `term_index` on one side.
@@ -78,14 +89,48 @@ pub struct Correction {
 /// The proved correction of `line` against `previous`, or nothing when no
 /// small change is proved to repair it.
 pub fn correction(previous: &str, line: &str) -> Option<Correction> {
+    if previous.len() > MAX_BYTES || line.len() > MAX_BYTES {
+        return None;
+    }
     if let Some(slip) = locate(previous, line) {
         let right = slip.start..slip.fixed.len().checked_sub(line.len() - slip.end)?;
         return Some(Correction { line: slip.fixed, wrong: slip.start..slip.end, right, sure: true });
     }
-    let crate::hint::Hint::Repair(r) = crate::hint::hint(previous, line)? else { return None };
+    if let Some(fix) = exact_fix(previous, line) {
+        return Some(fix.correction());
+    }
+    let repairs = crate::hint::repairs(previous, line)?;
+    let r = repairs.best?;
+    let fixed = r.apply(line)?;
+    // Never offer a line whose answer opens with a stray `+`.
+    if answer_opens_with_plus(&fixed) {
+        return None;
+    }
     let byte = |n: usize| line.char_indices().nth(n).map_or(line.len(), |(i, _)| i);
     let (start, end) = (byte(r.start), byte(r.end));
-    Some(Correction { line: r.apply(line)?, wrong: start..end, right: start..start + r.to.len(), sure: false })
+    // A lone proved small repair points at the slip for certain, except
+    // on a plain polynomial step, where `locate` has already weighed
+    // every single change and refused: there its refusal stands.
+    let sure = repairs.unique && !poly_eq_step(previous, line);
+    Some(Correction { line: fixed, wrong: start..end, right: start..start + r.to.len(), sure })
+}
+
+/// Whether the first character of the answer side is `+`.
+fn answer_opens_with_plus(line: &str) -> bool {
+    claim_eq(line).is_some_and(|at| line[at + 1..].trim_start().starts_with('+'))
+}
+
+/// A plain polynomial equation step: both lines split at `=` with
+/// polynomial sides on all four.
+fn poly_eq_step(previous: &str, line: &str) -> bool {
+    let both = |s: &str| {
+        let eq = split_eq(s)?;
+        [Side::Left, Side::Right]
+            .iter()
+            .all(|&side| parse(side_text(s, eq, side)).ok().and_then(|e| poly_of(&e)).is_some())
+            .then_some(())
+    };
+    both(previous).is_some() && both(line).is_some()
 }
 
 /// The first-level hint for a located slip: where to look and what kind
@@ -107,6 +152,16 @@ pub fn located_hint(located: &Located) -> String {
         SlipKind::DerivativeRule => {
             format!("Check which derivative rule fits on the {side} side.")
         }
+        SlipKind::ChainRule => format!("Check the chain rule on the {side} side."),
+        SlipKind::ProductRule => format!("Check the product rule on the {side} side."),
+        SlipKind::QuotientRule => format!("Check the quotient rule on the {side} side."),
+        SlipKind::ConstantOfIntegration => {
+            format!("Check the constant of integration on the {side} side.")
+        }
+        SlipKind::AntiderivativeRule => {
+            format!("Check which antiderivative rule fits on the {side} side.")
+        }
+        SlipKind::Evaluation => format!("Check the evaluation on the {side} side."),
     }
 }
 
@@ -698,7 +753,1347 @@ fn diff(e: &Expr) -> Option<Expr> {
                 Box::new(mk_mul(num_expr(Rational::from_int(2)), Expr::Sqrt(a.clone()))),
             ))
         }
+        Expr::Sin(a) => diff(a).map(|d| mk_mul(Expr::Cos(a.clone()), d)),
+        Expr::Cos(a) => diff(a).map(|d| mk_mul(Expr::Neg(Box::new(Expr::Sin(a.clone()))), d)),
+        Expr::Tan(a) => diff(a).map(|d| mk_mul(mk_pow(Expr::Sec(a.clone()), 2), d)),
+        Expr::Sec(a) => {
+            diff(a).map(|d| mk_mul(mk_mul(Expr::Sec(a.clone()), Expr::Tan(a.clone())), d))
+        }
+        Expr::Csc(a) => diff(a).map(|d| {
+            mk_mul(Expr::Neg(Box::new(mk_mul(Expr::Csc(a.clone()), Expr::Cot(a.clone())))), d)
+        }),
+        Expr::Cot(a) => {
+            diff(a).map(|d| mk_mul(Expr::Neg(Box::new(mk_pow(Expr::Csc(a.clone()), 2))), d))
+        }
+        Expr::Exp(a, b) => {
+            if matches!(a.as_ref(), Expr::E) {
+                diff(b).map(|d| mk_mul(Expr::Exp(a.clone(), b.clone()), d))
+            } else if !has_x(a) {
+                let db = diff(b)?;
+                let log = Expr::Log { base: Box::new(Expr::E), arg: a.clone() };
+                Some(mk_mul(mk_mul(Expr::Exp(a.clone(), b.clone()), log), db))
+            } else {
+                None
+            }
+        }
+        Expr::Log { base, arg } => {
+            let da = diff(arg)?;
+            match base.as_ref() {
+                Expr::E => Some(Expr::Div(Box::new(da), arg.clone())),
+                _ if !has_x(base) => {
+                    let log = Expr::Log { base: Box::new(Expr::E), arg: base.clone() };
+                    Some(Expr::Div(Box::new(da), Box::new(mk_mul((**arg).clone(), log))))
+                }
+                _ => None,
+            }
+        }
+        Expr::Asin(a) => diff(a).map(|d| {
+            let inside = mk_sub(num_expr(Rational::ONE), mk_pow((**a).clone(), 2));
+            Expr::Div(Box::new(d), Box::new(Expr::Sqrt(Box::new(inside))))
+        }),
+        Expr::Acos(a) => diff(a).map(|d| {
+            let inside = mk_sub(num_expr(Rational::ONE), mk_pow((**a).clone(), 2));
+            Expr::Neg(Box::new(Expr::Div(Box::new(d), Box::new(Expr::Sqrt(Box::new(inside))))))
+        }),
+        Expr::Atan(a) => diff(a).map(|d| {
+            Expr::Div(Box::new(d), Box::new(mk_add(num_expr(Rational::ONE), mk_pow((**a).clone(), 2))))
+        }),
+        Expr::Pi | Expr::E => Some(num_expr(Rational::ZERO)),
         _ => None,
+    }
+}
+
+/// Additive terms of an expression, signs folded into each term.
+fn sum_terms(e: &Expr) -> Vec<Expr> {
+    let s = simp(e);
+    let mut out = Vec::new();
+    fn walk(e: Expr, neg: bool, out: &mut Vec<Expr>) {
+        match e {
+            Expr::Add(a, b) => {
+                walk(*a, neg, out);
+                walk(*b, neg, out);
+            }
+            Expr::Sub(a, b) => {
+                walk(*a, neg, out);
+                walk(*b, !neg, out);
+            }
+            Expr::Neg(a) => walk(*a, !neg, out),
+            other => out.push(if neg { Expr::Neg(Box::new(other)) } else { other }),
+        }
+    }
+    walk(s, false, &mut out);
+    out
+}
+
+/// Which derivative rule the claimed side provably slips on: the
+/// outer derivative without its inner factor, a product term or
+/// every factor differentiated, or a quotient with the denominator
+/// rule dropped. Anything else is the plain derivative rule.
+fn derivative_kind(body: &Expr, claimed: &Expr, want: &Expr) -> SlipKind {
+    let body_s = simp(body);
+    if let Some(outer) = chain_outer(&body_s) {
+        if equiv_expr(claimed, &outer) {
+            if let Some(inner) = chain_inner(&body_s) {
+                if diff(inner).is_some_and(|d| !equiv_expr(&d, &Expr::Number(Rational::ONE))) {
+                    return SlipKind::ChainRule;
+                }
+            }
+        }
+    }
+    let mut flat: Vec<&Expr> = Vec::new();
+    flatten_mul(&body_s, &mut flat);
+    let xs: Vec<Expr> = flat.iter().filter(|f| has_x(f)).map(|f| (*f).clone()).collect();
+    if xs.len() >= 2 {
+        let consts: Vec<Expr> = flat.iter().filter(|f| !has_x(f)).map(|f| (*f).clone()).collect();
+        let prod = |parts: &[Expr]| {
+            parts.iter().cloned().reduce(|a, b| Expr::Mul(Box::new(a), Box::new(b)))
+        };
+        let mut cands: Vec<Expr> = Vec::new();
+        if xs.iter().all(|f| diff(f).is_some()) {
+            let mut all: Vec<Expr> = consts.clone();
+            all.extend(xs.iter().map(|f| diff(f).expect("checked")));
+            if let Some(p) = prod(&all) {
+                cands.push(p);
+            }
+        }
+        for i in 0..xs.len() {
+            if let Some(d) = diff(&xs[i]) {
+                let mut parts: Vec<Expr> = consts.clone();
+                for (j, f) in xs.iter().enumerate() {
+                    parts.push(if j == i { d.clone() } else { f.clone() });
+                }
+                if let Some(p) = prod(&parts) {
+                    cands.push(p);
+                }
+            }
+        }
+        for t in sum_terms(want) {
+            cands.push(t);
+        }
+        if cands.iter().any(|c| equiv_expr(claimed, c)) {
+            return SlipKind::ProductRule;
+        }
+    }
+    if let Expr::Div(a, b) = &body_s {
+        if has_x(a) && has_x(b) {
+            if let (Some(da), Some(db)) = (diff(a), diff(b)) {
+                let numer = Expr::Sub(
+                    Box::new(mk_mul(da.clone(), (**b).clone())),
+                    Box::new(mk_mul((**a).clone(), db.clone())),
+                );
+                let cands = [
+                    Expr::Div(Box::new(da), b.clone()),
+                    Expr::Div(Box::new(numer.clone()), b.clone()),
+                    numer,
+                ];
+                if cands.iter().any(|c| equiv_expr(claimed, c)) {
+                    return SlipKind::QuotientRule;
+                }
+            }
+        }
+    }
+    SlipKind::DerivativeRule
+}
+
+/// A trailing `+ C` or `- C` on a claimed primitive, as written.
+fn family_suffix(claimed: &str) -> Option<&'static str> {
+    let t = claimed.trim();
+    let head = t.strip_suffix('C')?.trim_end();
+    if head.ends_with('+') {
+        Some(" + C")
+    } else if head.ends_with('-') {
+        Some(" - C")
+    } else {
+        None
+    }
+}
+
+fn strip_family_text(claimed: &str) -> &str {
+    let t = claimed.trim();
+    if family_suffix(t).is_none() {
+        return t;
+    }
+    let head = t.strip_suffix('C').unwrap_or(t).trim_end();
+    head.strip_suffix('+')
+        .or_else(|| head.strip_suffix('-'))
+        .unwrap_or(head)
+        .trim_end()
+}
+
+fn with_family(prim: String, claimed: &str) -> String {
+    match family_suffix(claimed) {
+        Some(s) => format!("{prim}{s}"),
+        None => prim,
+    }
+}
+
+/// Which antiderivative rule the claimed side provably slips on:
+/// the integrand differentiated instead, the power raised without
+/// dividing, or a primitive differing only by a constant.
+fn antiderivative_kind(integrand: &Expr, claimed: &str) -> SlipKind {
+    let Ok(ce) = parse(strip_family_text(claimed)) else {
+        return SlipKind::AntiderivativeRule;
+    };
+    let f = simp(integrand);
+    if let Some(d) = diff(&f) {
+        if equiv_expr(&ce, &d) {
+            return SlipKind::AntiderivativeRule;
+        }
+    }
+    if let (Some(cp), Some(ip)) = (poly_of(&ce), poly_of(&f)) {
+        if let (Some((cc, dd)), Some((kc, kd))) = (monomial(&cp), monomial(&ip)) {
+            if kc == cc && kd + 1 == dd {
+                return SlipKind::AntiderivativeRule;
+            }
+        }
+        let mut prim: Poly = Vec::new();
+        let mut built = true;
+        for d in 0..ip.len() {
+            let c = coeff(&ip, d);
+            if c.is_zero() {
+                continue;
+            }
+            match over_int(c, i128::try_from(d).unwrap_or(0) + 1) {
+                Some(v) => {
+                    while prim.len() <= d + 1 {
+                        prim.push(Rational::ZERO);
+                    }
+                    prim[d + 1] = v;
+                }
+                None => built = false,
+            }
+        }
+        if built {
+            if let Some(delta) = psub(&cp, &prim) {
+                if monomial(&delta).is_some_and(|(_, d)| d == 0) {
+                    return SlipKind::ConstantOfIntegration;
+                }
+            }
+        }
+    }
+    SlipKind::AntiderivativeRule
+}
+
+fn limit_text(v: LimitValue) -> String {
+    match v {
+        LimitValue::Finite(r) => rat_text(r),
+        LimitValue::PositiveInfinity => "inf".to_string(),
+        LimitValue::NegativeInfinity => "-inf".to_string(),
+        LimitValue::DoesNotExist => "DNE".to_string(),
+    }
+}
+
+/// An exact algebraic value in checker spelling: roots as `sqrt(..)`,
+/// an implied product written out.
+fn surd_display(s: &str) -> String {
+    let mut t = s.to_string();
+    for (a, b) in [("√2", "sqrt(2)"), ("√3", "sqrt(3)"), ("√5", "sqrt(5)"), ("√6", "sqrt(6)")] {
+        t = t.replace(a, b);
+    }
+    let mut out = String::new();
+    let mut prev: Option<char> = None;
+    let mut rest = t.as_str();
+    while !rest.is_empty() {
+        if rest.starts_with("sqrt(") && prev.is_some_and(|p| p.is_ascii_digit()) {
+            out.push('*');
+        }
+        let c = rest.chars().next().expect("a char");
+        out.push(c);
+        prev = Some(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// Candidate right sides carrying the checker's own exact value for
+/// an evaluated claim: a limit, a definite integral, a sum, a trig
+/// value, or a constant claim.
+fn evaluated_rhs(line: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if is_limit(line) {
+        if let Ok(c) = limit_claim(line) {
+            if !c.holds() {
+                out.push(limit_text(c.actual));
+            }
+        }
+    }
+    if is_integral_claim(line) {
+        if let Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::Value { actual, .. } | IntegralEvidence::Area { actual, .. },
+        }) = integral_claim(line)
+        {
+            out.push(rat_text(actual));
+        }
+    }
+    if is_series_claim(line) {
+        if let Ok(SeriesCheck::Wrong { evidence }) = series_claim(line) {
+            match evidence {
+                SeriesEvidence::FiniteSum { actual, .. } | SeriesEvidence::Value { actual, .. } => {
+                    out.push(rat_text(actual));
+                }
+                SeriesEvidence::Sequence { actual, .. } => out.push(limit_text(actual)),
+                _ => {}
+            }
+        }
+    }
+    if is_trig_claim(line) {
+        if let Ok(TrigCheck::Wrong { evidence: TrigEvidence::Value { actual, .. } }) = trig_claim(line) {
+            out.push(surd_display(&actual.display()));
+        }
+    }
+    if is_constant_claim(line) {
+        if let Some(eq) = claim_eq(line) {
+            let sides = (parse(line[..eq].trim()), parse(line[eq + 1..].trim()));
+            if let (Ok(l), Ok(r)) = sides {
+                if let (Some(lv), Some(rv)) = (l.constant(), r.constant()) {
+                    if lv != rv {
+                        out.push(rat_text(lv));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a candidate right side is written cleanly: no stray
+/// leading `+`, no unit coefficients or powers, no uneven spacing.
+fn clean_rhs(s: &str) -> bool {
+    if s.trim() != s
+        || s.is_empty()
+        || s.starts_with('+')
+        || s.contains("++")
+        || s.contains("  ")
+        || s.contains("()")
+        || s.contains("sqrt(1)")
+        || s.contains("sqrt(0)")
+        || s.contains("*(1)")
+    {
+        return false;
+    }
+    let cs: Vec<char> = s.chars().collect();
+    for i in 0..cs.len() {
+        if cs[i] == '^' {
+            let mut j = i + 1;
+            if j < cs.len() && cs[j] == '(' {
+                j += 1;
+            }
+            let neg = j < cs.len() && cs[j] == '-';
+            if neg {
+                j += 1;
+            }
+            let start = j;
+            while j < cs.len() && cs[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start && !neg {
+                let run: String = cs[start..j].iter().collect();
+                if run == "0" || run == "1" {
+                    return false;
+                }
+            }
+        }
+        if cs[i] == '1' && i + 1 < cs.len() && cs[i + 1] == 'x' && !(i > 0 && cs[i - 1].is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The byte of the claim `=` in a line: the last top-level equals
+/// sign that is not part of a comparison, outside any braces.
+fn claim_eq(line: &str) -> Option<usize> {
+    let v: Vec<(usize, char)> = line.char_indices().collect();
+    let mut depth = 0i32;
+    let mut found = None;
+    for (idx, &(i, c)) in v.iter().enumerate() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '=' if depth == 0 => {
+                let prev = (idx > 0).then(|| v[idx - 1].1);
+                let next = v.get(idx + 1).map(|&(_, c)| c);
+                if !matches!(prev, Some('<' | '>' | '!' | '=')) && next != Some('=') {
+                    found = Some(i);
+                }
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    found
+}
+
+fn alone_wrong(line: &str) -> bool {
+    matches!(check_step("", line), Step::Wrong { .. })
+        || (is_derivative(line) && matches!(check_step(line, line), Step::Wrong { .. }))
+}
+
+fn proves_claim(previous: &str, candidate: &str) -> bool {
+    proven(previous, candidate)
+        || proven("", candidate)
+        || (is_derivative(candidate) && matches!(check_step(candidate, candidate), Step::Right))
+}
+
+/// The integrand text of an indefinite integral claim's left side.
+fn indefinite_integrand(lhs: &str) -> Option<String> {
+    let t = lhs.trim();
+    let rest = t.strip_prefix("int").or_else(|| t.strip_prefix('∫'))?;
+    let r = rest.trim_start();
+    if r.starts_with('_') {
+        return None;
+    }
+    if r.starts_with(|c: char| c.is_ascii_digit()) {
+        let head = r.split_whitespace().next().unwrap_or("");
+        if head.contains('^') {
+            return None;
+        }
+    }
+    let body = r.strip_suffix("dx")?.trim();
+    (!body.is_empty()).then(|| body.to_string())
+}
+
+/// A proved correction built from the exact answer: the corrected
+/// line, the wrong span in the student's line, the written span in
+/// the corrected line, and which rule the slip provably is.
+struct ExactFix {
+    corrected: String,
+    wrong: std::ops::Range<usize>,
+    right: std::ops::Range<usize>,
+    kind: SlipKind,
+    term_index: usize,
+    sure: bool,
+}
+
+impl ExactFix {
+    fn correction(&self) -> Correction {
+        Correction {
+            line: self.corrected.clone(),
+            wrong: self.wrong.clone(),
+            right: self.right.clone(),
+            sure: self.sure,
+        }
+    }
+    fn located(&self) -> Located {
+        Located {
+            side: Side::Right,
+            term_index: self.term_index,
+            kind: self.kind,
+            start: self.wrong.start,
+            end: self.wrong.end,
+            fixed: self.corrected.clone(),
+        }
+    }
+}
+
+fn splice_rhs(line: &str, eq: usize, rhs_end: usize, new_rhs: &str) -> String {
+    format!("{}= {}{}", &line[..eq], new_rhs.trim(), &line[rhs_end..])
+}
+
+/// Narrow a proved whole-answer correction to the one claimed term
+/// whose replacement by written terms of the true answer proves the
+/// line, when exactly one term can. Returns the wrong span in the
+/// student's line, the written span in the corrected line, and the
+/// term index.
+fn term_splice(
+    previous: &str,
+    line: &str,
+    corrected: &str,
+    claimed: &str,
+    cand: &str,
+    rhs: (usize, usize, usize),
+) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>, usize)> {
+    let (rhs_start, rhs_end, eq) = rhs;
+    let ct = terms_of(claimed);
+    let nt = terms_of(cand);
+    if ct.is_empty() || nt.is_empty() || ct.len() > 8 || nt.len() > 8 {
+        return None;
+    }
+    let mut hits: Vec<(usize, std::ops::Range<usize>, std::ops::Range<usize>, String)> = Vec::new();
+    let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for i in 0..ct.len() {
+        for j in 0..=nt.len() {
+            for k in j..=nt.len() {
+                let raw = if k > j { &cand[nt[j].start..nt[k - 1].end] } else { "" };
+                let mut repl = raw.to_string();
+                if i == 0 {
+                    if let Some(rest) = repl.strip_prefix('+') {
+                        repl = rest.trim_start().to_string();
+                    }
+                } else if !repl.is_empty() && !repl.starts_with('+') && !repl.starts_with('-') {
+                    repl = format!("+ {repl}");
+                }
+                let new_rhs = format!("{}{}{}", &claimed[..ct[i].start], repl, &claimed[ct[i].end..]);
+                let new_line = splice_rhs(line, eq, rhs_end, &new_rhs);
+                if new_line == line || !tried.insert(new_line.clone()) {
+                    continue;
+                }
+                if !proves_claim(previous, &new_line) {
+                    continue;
+                }
+                let right = if k > j {
+                    (eq + 2 + nt[j].start)..(eq + 2 + nt[k - 1].end)
+                } else {
+                    let at = if j < nt.len() { eq + 2 + nt[j].start } else { eq + 2 + cand.len() };
+                    at..at
+                };
+                hits.push((i, rhs_start + ct[i].start..rhs_start + ct[i].end, right, new_line));
+            }
+        }
+    }
+    let mut terms: Vec<usize> = hits.iter().map(|h| h.0).collect();
+    terms.sort_unstable();
+    terms.dedup();
+    if terms.len() != 1 {
+        return None;
+    }
+    let i = terms[0];
+    let chosen = hits
+        .iter()
+        .filter(|h| h.0 == i)
+        .min_by_key(|h| (h.3 != corrected, h.2.len()))
+        .expect("a hit");
+    Some((chosen.1.clone(), chosen.2.clone(), i))
+}
+
+/// The wrong span for a proved exact correction: a lone small repair
+/// of the same line first, then the one replaceable term, then the
+/// whole answer, which is certainly wrong on a claim judged alone.
+fn choose_span(
+    previous: &str,
+    line: &str,
+    corrected: &str,
+    claimed: &str,
+    cand: &str,
+    rhs: (usize, usize, usize),
+    kind: SlipKind,
+) -> (std::ops::Range<usize>, std::ops::Range<usize>, bool, usize) {
+    let (rhs_start, rhs_end, eq) = rhs;
+    let byte = |n: usize| line.char_indices().nth(n).map_or(line.len(), |(i, _)| i);
+    for prev in [previous, ""] {
+        if let Some(reps) = crate::hint::repairs(prev, line) {
+            if reps.unique {
+                if let Some(r) = reps.best {
+                    if r.apply(line).as_deref() == Some(corrected) {
+                        let (s, e) = (byte(r.start), byte(r.end));
+                        let off = s.saturating_sub(rhs_start);
+                        let ti = terms_of(claimed)
+                            .iter()
+                            .position(|t| t.start <= off && off < t.end)
+                            .unwrap_or(0);
+                        return (s..e, s..s + r.to.len(), true, ti);
+                    }
+                }
+            }
+        }
+        if prev.is_empty() {
+            break;
+        }
+    }
+    if let Some((wrong, right, ti)) =
+        term_splice(previous, line, corrected, claimed, cand, rhs)
+    {
+        return (wrong, right, true, ti);
+    }
+    let sure = kind == SlipKind::Evaluation || terms_of(claimed).len() == 1;
+    ((rhs_start..rhs_end), (eq + 2)..(eq + 2 + cand.len()), sure, 0)
+}
+
+/// A correction built from the exact derivative, antiderivative or
+/// evaluated value of a claim judged on its own. The question side
+/// is kept character for character; the candidate is offered only
+/// once the checker proves the whole corrected line.
+fn exact_fix(previous: &str, line: &str) -> Option<ExactFix> {
+    if !alone_wrong(line) {
+        return None;
+    }
+    let eq = claim_eq(line)?;
+    let after = &line[eq + 1..];
+    let rhs_start = eq + 1 + (after.len() - after.trim_start().len());
+    let rhs_end = eq + 1 + after.trim_end().len();
+    if rhs_start >= rhs_end || line[..eq].trim().is_empty() {
+        return None;
+    }
+    let claimed = &line[rhs_start..rhs_end];
+    let lhs = line[..eq].trim();
+    let mut options: Vec<(String, SlipKind)> = Vec::new();
+    if is_derivative(line) {
+        if let Some((_, body_text, _)) = derivative_body(line) {
+            if let Ok(body) = parse(&body_text) {
+                if let Some(want) = diff(&body) {
+                    let kind = parse(claimed)
+                        .map(|c| derivative_kind(&body, &c, &want))
+                        .unwrap_or(SlipKind::DerivativeRule);
+                    options.extend(render_nice_variants(&want).into_iter().map(|t| (t, kind)));
+                    if let Ok(DerivativeCheck::Wrong {
+                        evidence: DerivativeEvidence::Symbolic { expected, .. },
+                    }) = derivative_claim(line)
+                    {
+                        options.push((expected, kind));
+                    }
+                }
+            }
+        }
+    }
+    if options.is_empty() && is_integral_claim(line) {
+        if let Some(text) = indefinite_integrand(lhs) {
+            if let Ok(integrand) = parse(&text) {
+                let kind = antiderivative_kind(&integrand, claimed);
+                options.extend(
+                    antiderivative_texts(&integrand)
+                        .into_iter()
+                        .map(|t| (with_family(t, claimed), kind)),
+                );
+            }
+        }
+    }
+    if options.is_empty() {
+        options.extend(evaluated_rhs(line).into_iter().map(|t| (t, SlipKind::Evaluation)));
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (cand, kind) in options {
+        if cand == claimed || !clean_rhs(&cand) || !seen.insert(cand.clone()) {
+            continue;
+        }
+        let corrected = splice_rhs(line, eq, rhs_end, &cand);
+        if corrected == line || !proves_claim(previous, &corrected) {
+            continue;
+        }
+        let (wrong, right, sure, term_index) =
+            choose_span(previous, line, &corrected, claimed, &cand, (rhs_start, rhs_end, eq), kind);
+        return Some(ExactFix { corrected, wrong, right, kind, term_index, sure });
+    }
+    None
+}
+
+/// Whether a derivative claim is in the plain polynomial lane, where
+/// `locate_derivative` has already weighed every monomial change.
+fn derivative_poly_applicable(line: &str) -> bool {
+    let Some((_, body, claimed)) = derivative_body(line) else { return false };
+    let (Ok(f), Ok(g)) = (parse(&body), parse(&claimed)) else { return false };
+    diff(&f).is_some_and(|d| poly_of(&d).is_some()) && poly_of(&g).is_some()
+}
+
+/// `(a, b)` when the expression is `a*x + b` as a polynomial.
+fn affine(e: &Expr) -> Option<(Rational, Rational)> {
+    let p = poly_of(&simp(e))?;
+    if degree(&p).is_some_and(|d| d > 1) {
+        return None;
+    }
+    Some((coeff(&p, 1), coeff(&p, 0)))
+}
+
+fn over_int(r: Rational, d: i128) -> Option<Rational> {
+    r.over(Rational::from_int(d))
+}
+
+/// A primitive of the integrand, built rule by rule; `None` where no
+/// plain rule reaches. The checker still has the last word.
+fn antideriv_expr(e: &Expr) -> Option<Expr> {
+    let e = simp(e);
+    if !has_x(&e) {
+        if let Some(c) = e.constant() {
+            return Some(mk_mul(num_expr(c), Expr::X));
+        }
+    }
+    let x = Expr::X;
+    match &e {
+        Expr::Number(c) => Some(mk_mul(num_expr(*c), x)),
+        Expr::X => Some(Expr::Div(Box::new(mk_pow(x.clone(), 2)), Box::new(num_expr(Rational::from_int(2))))),
+        Expr::Pi => Some(mk_mul(Expr::Pi, x)),
+        Expr::E => Some(mk_mul(Expr::E, x)),
+        Expr::Neg(a) => antideriv_expr(a).map(|f| Expr::Neg(Box::new(f))),
+        Expr::Add(a, b) => Some(mk_add(antideriv_expr(a)?, antideriv_expr(b)?)),
+        Expr::Sub(a, b) => Some(mk_sub(antideriv_expr(a)?, antideriv_expr(b)?)),
+        Expr::Mul(..) => {
+            let mut flat: Vec<&Expr> = Vec::new();
+            flatten_mul(&e, &mut flat);
+            let mut coeff = Rational::ONE;
+            let mut pulled = false;
+            let mut rest: Vec<Expr> = Vec::new();
+            for f in flat {
+                if has_x(f) {
+                    rest.push(f.clone());
+                } else {
+                    coeff = coeff.times(f.constant()?)?;
+                    pulled = true;
+                }
+            }
+            if !pulled {
+                return None;
+            }
+            if rest.is_empty() {
+                return Some(mk_mul(num_expr(coeff), x));
+            }
+            let joined = rest.into_iter().reduce(|a, b| Expr::Mul(Box::new(a), Box::new(b)))?;
+            let inner = antideriv_expr(&joined)?;
+            if coeff == Rational::ONE {
+                Some(inner)
+            } else {
+                Some(simp_product(vec![num_expr(coeff), inner]))
+            }
+        }
+        Expr::Div(a, b) => {
+            if !has_x(b) {
+                let c = b.constant()?;
+                let f = antideriv_expr(a)?;
+                return if c == Rational::ONE {
+                    Some(f)
+                } else {
+                    Some(Expr::Div(Box::new(f), Box::new(num_expr(c))))
+                };
+            }
+            if let (Some(num_p), Some((dc, dk))) = (poly_of(a), poly_of(b).and_then(|p| monomial(&p))) {
+                let _ = dc;
+                let mut acc: Option<Expr> = None;
+                for d in 0..num_p.len() {
+                    let c = coeff(&num_p, d);
+                    if c.is_zero() {
+                        continue;
+                    }
+                    let power = i32::try_from(d).ok()? - i32::try_from(dk).ok()?;
+                    let term = if power == -1 {
+                        mk_mul(num_expr(c), Expr::Log { base: Box::new(Expr::E), arg: Box::new(x.clone()) })
+                    } else {
+                        let cc = over_int(c, i128::from(power) + 1)?;
+                        mk_mul(num_expr(cc), mk_pow(x.clone(), power + 1))
+                    };
+                    acc = Some(match acc {
+                        None => term,
+                        Some(prev) => mk_add(prev, term),
+                    });
+                }
+                return acc.or(Some(num_expr(Rational::ZERO)));
+            }
+            if let Expr::Number(c) = **a {
+                let (slope, _) = affine(b)?;
+                if slope.is_zero() {
+                    return None;
+                }
+                let cc = c.over(slope)?;
+                return Some(mk_mul(num_expr(cc), Expr::Log { base: Box::new(Expr::E), arg: b.clone() }));
+            }
+            None
+        }
+        Expr::Pow(base, n) => {
+            let (slope, _) = affine(base)?;
+            if slope.is_zero() {
+                return None;
+            }
+            if *n == -1 {
+                let log = Expr::Log { base: Box::new(Expr::E), arg: base.clone() };
+                return if slope == Rational::ONE {
+                    Some(log)
+                } else {
+                    Some(Expr::Div(Box::new(log), Box::new(num_expr(slope))))
+                };
+            }
+            let exp = n.checked_add(1)?;
+            let denom = slope.times(Rational::from_int(i128::from(exp)))?;
+            let power = mk_pow((**base).clone(), exp);
+            if denom == Rational::ONE {
+                Some(power)
+            } else {
+                Some(Expr::Div(Box::new(power), Box::new(num_expr(denom))))
+            }
+        }
+        Expr::Sqrt(u) => {
+            let (slope, _) = affine(u)?;
+            if slope.is_zero() {
+                return None;
+            }
+            let denom = slope.times(Rational::from_int(3))?;
+            let cc = Rational::from_int(2).over(denom)?;
+            Some(simp_product(vec![num_expr(cc), mk_pow(e.clone(), 3)]))
+        }
+        Expr::Sin(u) => {
+            let (slope, _) = affine(u)?;
+            let cos = Expr::Cos(u.clone());
+            if slope == Rational::ONE {
+                Some(Expr::Neg(Box::new(cos)))
+            } else if slope.is_zero() {
+                None
+            } else {
+                Some(Expr::Div(Box::new(Expr::Neg(Box::new(cos))), Box::new(num_expr(slope))))
+            }
+        }
+        Expr::Cos(u) => {
+            let (slope, _) = affine(u)?;
+            if slope.is_zero() {
+                None
+            } else if slope == Rational::ONE {
+                Some(Expr::Sin(u.clone()))
+            } else {
+                Some(Expr::Div(Box::new(Expr::Sin(u.clone())), Box::new(num_expr(slope))))
+            }
+        }
+        Expr::Tan(u) => {
+            let (slope, _) = affine(u)?;
+            if slope.is_zero() {
+                return None;
+            }
+            let log = Expr::Log { base: Box::new(Expr::E), arg: Box::new(Expr::Cos(u.clone())) };
+            let neg = Expr::Neg(Box::new(log));
+            if slope == Rational::ONE {
+                Some(neg)
+            } else {
+                Some(Expr::Div(Box::new(neg), Box::new(num_expr(slope))))
+            }
+        }
+        Expr::Exp(a, b) => {
+            let (slope, _) = affine(b)?;
+            if slope.is_zero() {
+                return None;
+            }
+            if matches!(a.as_ref(), Expr::E) {
+                let whole = e.clone();
+                return if slope == Rational::ONE {
+                    Some(whole)
+                } else {
+                    Some(Expr::Div(Box::new(whole), Box::new(num_expr(slope))))
+                };
+            }
+            if has_x(a) {
+                return None;
+            }
+            let log = Expr::Log { base: Box::new(Expr::E), arg: a.clone() };
+            let denom = mk_mul((**a).clone(), log);
+            let denom = if slope == Rational::ONE {
+                denom
+            } else {
+                mk_mul(denom, num_expr(slope))
+            };
+            Some(Expr::Div(Box::new(e.clone()), Box::new(denom)))
+        }
+        Expr::Log { base, arg } if matches!(base.as_ref(), Expr::E) && matches!(arg.as_ref(), Expr::X) => {
+            let log = Expr::Log { base: Box::new(Expr::E), arg: Box::new(x.clone()) };
+            Some(mk_sub(mk_mul(x, log), Expr::X))
+        }
+        _ => None,
+    }
+}
+
+/// Written primitives of the integrand: the integrated polynomial, or
+/// the ruled primitive written plainly.
+fn antiderivative_texts(integrand: &Expr) -> Vec<String> {
+    let e = simp(integrand);
+    if let Some(p) = poly_of(&e) {
+        let mut out: Poly = Vec::new();
+        for d in 0..p.len() {
+            let c = coeff(&p, d);
+            if c.is_zero() {
+                continue;
+            }
+            let Some(v) = over_int(c, i128::try_from(d).unwrap_or(0) + 1) else { return Vec::new() };
+            while out.len() <= d + 1 {
+                out.push(Rational::ZERO);
+            }
+            out[d + 1] = v;
+        }
+        return vec![render_poly_nice(&out)];
+    }
+    match antideriv_expr(&e) {
+        Some(f) => render_nice_variants(&f),
+        None => Vec::new(),
+    }
+}
+
+/// A polynomial written the way a person writes it: descending
+/// powers, no unit coefficients, fractions over their variable part.
+fn render_poly_nice(p: &Poly) -> String {
+    if p.is_empty() {
+        return "0".to_string();
+    }
+    let mut out = String::new();
+    for d in (0..=degree(p).unwrap_or(0)).rev() {
+        let c = coeff(p, d);
+        if c.is_zero() {
+            continue;
+        }
+        let abs = if c.numer() < 0 { c.negated().unwrap_or(Rational::ZERO) } else { c };
+        let var = if d == 0 {
+            String::new()
+        } else if d == 1 {
+            "x".to_string()
+        } else {
+            format!("x^{d}")
+        };
+        let body = if d == 0 {
+            rat_text(abs)
+        } else if abs == Rational::ONE {
+            var
+        } else if abs.denom() == 1 {
+            format!("{}{var}", abs.numer())
+        } else if abs.numer() == 1 {
+            format!("{var}/{}", abs.denom())
+        } else {
+            format!("{}{var}/{}", abs.numer(), abs.denom())
+        };
+        if out.is_empty() {
+            if c.numer() < 0 {
+                out.push('-');
+            }
+            out.push_str(&body);
+        } else if c.numer() < 0 {
+            out.push_str(" - ");
+            out.push_str(&body);
+        } else {
+            out.push_str(" + ");
+            out.push_str(&body);
+        }
+    }
+    if out.is_empty() { "0".to_string() } else { out }
+}
+
+/// A rational function in lowest plain terms: a common power of `x`
+/// and a common integer content cancelled, no constant denominator.
+fn render_rat(num: &Poly, den: &Poly) -> String {
+    if num.is_empty() {
+        return "0".to_string();
+    }
+    let trim_low = |p: &[Rational], k: usize| -> Poly {
+        p.iter().skip(k).copied().collect()
+    };
+    let low = |p: &Poly| (0..p.len()).find(|&d| !coeff(p, d).is_zero()).unwrap_or(0);
+    let k = low(num).min(low(den));
+    if k > 0 {
+        return render_rat(&trim_low(num, k), &trim_low(den, k));
+    }
+    if degree(den).is_none_or(|d| d == 0) {
+        let c = coeff(den, 0);
+        if c == Rational::ONE {
+            return render_poly_nice(num);
+        }
+        if c == Rational::from_int(-1) {
+            return render_poly_nice(&pscale(num, Rational::from_int(-1)).unwrap_or_else(|| num.clone()));
+        }
+        let scaled: Option<Poly> = num.iter().map(|v| v.over(c)).collect();
+        return scaled.map(|p| render_poly_nice(&p)).unwrap_or_else(|| {
+            format!("({})/({})", render_poly_nice(num), render_poly_nice(den))
+        });
+    }
+    let (mut n, mut d) = (num.clone(), den.clone());
+    let dtop = coeff(&d, degree(&d).unwrap_or(0));
+    if dtop.numer() < 0 {
+        if let (Some(nn), Some(dd)) = (pscale(&n, Rational::from_int(-1)), pscale(&d, Rational::from_int(-1))) {
+            n = nn;
+            d = dd;
+        }
+    }
+    let mut lcm: i128 = 1;
+    for v in n.iter().chain(d.iter()) {
+        let g = gcd_i128(lcm, v.denom().abs());
+        lcm = match lcm.checked_mul(v.denom().abs() / g.max(1)) {
+            Some(v) => v,
+            None => return format!("({})/({})", render_poly_nice(&n), render_poly_nice(&d)),
+        };
+        if lcm > 1_000_000 {
+            return format!("({})/({})", render_poly_nice(&n), render_poly_nice(&d));
+        }
+    }
+    let scale = |p: &Poly| -> Option<Poly> {
+        p.iter().map(|v| v.times(Rational::from_int(lcm))).collect()
+    };
+    let (Some(mut n), Some(mut d)) = (scale(&n), scale(&d)) else {
+        return format!("({})/({})", render_poly_nice(num), render_poly_nice(den));
+    };
+    let mut content: i128 = 0;
+    for v in n.iter().chain(d.iter()) {
+        content = gcd_i128(content, v.numer().abs());
+    }
+    if content > 1 {
+        let div = |p: &Poly| -> Option<Poly> {
+            p.iter().map(|v| v.over(Rational::from_int(content))).collect()
+        };
+        if let (Some(nn), Some(dd)) = (div(&n), div(&d)) {
+            n = nn;
+            d = dd;
+        }
+    }
+    let (ns, ds) = (render_poly_nice(&n), render_poly_nice(&d));
+    let nterms = n.iter().filter(|v| !v.is_zero()).count();
+    let dterms = d.iter().filter(|v| !v.is_zero()).count();
+    if dterms == 1 {
+        if nterms > 1 {
+            format!("({ns})/{ds}")
+        } else {
+            format!("{ns}/{ds}")
+        }
+    } else {
+        format!("({ns})/({ds})")
+    }
+}
+
+fn gcd_i128(a: i128, b: i128) -> i128 {
+    let (mut a, mut b) = (a.abs(), b.abs());
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// The plainest written form of an exact expression: a polynomial
+/// expands, a rational function reduces, anything else keeps its
+/// factors with the coefficient first.
+fn render_nice(e: &Expr) -> Option<String> {
+    let s = simp(e);
+    if let Some(p) = poly_of(&s) {
+        return Some(render_poly_nice(&p));
+    }
+    if let Expr::Div(a, b) = &s {
+        if let (Some(n), Some(d)) = (poly_of(a), poly_of(b)) {
+            return Some(render_rat(&n, &d));
+        }
+    }
+    Some(render_expr(&s))
+}
+
+fn render_nice_variants(e: &Expr) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(s) = render_nice(e) {
+        out.push(s);
+    }
+    let plain = render_expr(&simp(e));
+    if !out.contains(&plain) {
+        out.push(plain);
+    }
+    out
+}
+
+/// The same touched expression, said exactly: equal as polynomials,
+/// or letter for letter once both are simplified and written plainly.
+fn equiv_expr(a: &Expr, b: &Expr) -> bool {
+    let (x, y) = (simp(a), simp(b));
+    if let (Some(pa), Some(pb)) = (poly_of(&x), poly_of(&y)) {
+        return pa == pb;
+    }
+    render_nice(&x).is_some_and(|r| Some(r) == render_nice(&y))
+}
+
+fn flatten_mul<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match e {
+        Expr::Mul(a, b) => {
+            flatten_mul(a, out);
+            flatten_mul(b, out);
+        }
+        other => out.push(other),
+    }
+}
+
+/// The outer derivative of a composed function, without the inner
+/// factor the chain rule must still multiply by.
+fn chain_outer(body: &Expr) -> Option<Expr> {
+    let (one, two) = (num_expr(Rational::ONE), num_expr(Rational::from_int(2)));
+    match body {
+        Expr::Sin(u) => Some(Expr::Cos(u.clone())),
+        Expr::Cos(u) => Some(Expr::Neg(Box::new(Expr::Sin(u.clone())))),
+        Expr::Tan(u) => Some(Expr::Pow(Box::new(Expr::Sec(u.clone())), 2)),
+        Expr::Sec(u) => Some(Expr::Mul(Box::new(Expr::Sec(u.clone())), Box::new(Expr::Tan(u.clone())))),
+        Expr::Csc(u) => {
+            Some(Expr::Neg(Box::new(Expr::Mul(Box::new(Expr::Csc(u.clone())), Box::new(Expr::Cot(u.clone()))))))
+        }
+        Expr::Cot(u) => Some(Expr::Neg(Box::new(Expr::Pow(Box::new(Expr::Csc(u.clone())), 2)))),
+        Expr::Exp(a, b) if matches!(a.as_ref(), Expr::E) => Some(Expr::Exp(a.clone(), b.clone())),
+        Expr::Exp(a, b) if !has_x(a) => {
+            let log = Expr::Log { base: Box::new(Expr::E), arg: a.clone() };
+            Some(Expr::Mul(Box::new(Expr::Exp(a.clone(), b.clone())), Box::new(log)))
+        }
+        Expr::Log { base, arg } if matches!(base.as_ref(), Expr::E) => {
+            Some(Expr::Div(Box::new(one), arg.clone()))
+        }
+        Expr::Log { base, arg } if !has_x(base) => {
+            let log = Expr::Log { base: Box::new(Expr::E), arg: base.clone() };
+            Some(Expr::Div(Box::new(one), Box::new(mk_mul((**arg).clone(), log))))
+        }
+        Expr::Sqrt(u) => Some(Expr::Div(
+            Box::new(one),
+            Box::new(mk_mul(two, Expr::Sqrt(u.clone()))),
+        )),
+        Expr::Pow(base, n) if !matches!(base.as_ref(), Expr::X) && *n != 0 => {
+            Some(mk_mul(num_expr(Rational::from_int(i128::from(*n))), mk_pow((**base).clone(), n - 1)))
+        }
+        _ => None,
+    }
+}
+
+fn chain_inner(body: &Expr) -> Option<&Expr> {
+    match body {
+        Expr::Sin(u) | Expr::Cos(u) | Expr::Tan(u) | Expr::Sec(u) | Expr::Csc(u) | Expr::Cot(u)
+        | Expr::Sqrt(u) => Some(u),
+        Expr::Exp(_, b) => Some(b),
+        Expr::Log { arg, .. } => Some(arg),
+        Expr::Pow(base, _) => Some(base),
+        _ => None,
+    }
+}
+
+/// Fold numbers, carry coefficients first, combine like terms, and
+/// drop units: same value in plainer dress, for rendering only.
+fn simp(e: &Expr) -> Expr {
+    match e {
+        Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => e.clone(),
+        Expr::Neg(a) => match simp(a) {
+            Expr::Number(r) => num_expr(r.negated().unwrap_or(Rational::ZERO)),
+            Expr::Neg(inner) => *inner,
+            other => Expr::Neg(Box::new(other)),
+        },
+        Expr::Add(a, b) | Expr::Sub(a, b) => {
+            let neg_b = matches!(e, Expr::Sub(..));
+            let mut terms: Vec<(bool, Expr)> = Vec::new();
+            fn collect(expr: Expr, neg: bool, terms: &mut Vec<(bool, Expr)>) {
+                match expr {
+                    Expr::Add(a, b) => {
+                        collect(*a, neg, terms);
+                        collect(*b, neg, terms);
+                    }
+                    Expr::Sub(a, b) => {
+                        collect(*a, neg, terms);
+                        collect(*b, !neg, terms);
+                    }
+                    Expr::Neg(a) => collect(*a, !neg, terms),
+                    other => terms.push((neg, other)),
+                }
+            }
+            collect(simp(a), false, &mut terms);
+            collect(simp(b), neg_b, &mut terms);
+            let mut combined: Vec<(Expr, Rational)> = Vec::new();
+            let mut overflow = false;
+            for (neg, t) in terms {
+                let (coeff, key) = strip_coeff(&t);
+                let add = if neg { coeff.negated().unwrap_or(Rational::ZERO) } else { coeff };
+                match combined.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, total)) => match total.plus(add) {
+                        Some(v) => *total = v,
+                        None => overflow = true,
+                    },
+                    None => combined.push((key, add)),
+                }
+            }
+            if overflow {
+                return e.clone();
+            }
+            let made: Vec<Expr> = combined
+                .into_iter()
+                .filter(|(_, c)| !c.is_zero())
+                .map(|(key, c)| {
+                    if c == Rational::ONE {
+                        key
+                    } else if matches!(key, Expr::Number(_)) {
+                        num_expr(c)
+                    } else {
+                        simp_product(vec![num_expr(c), key])
+                    }
+                })
+                .collect();
+            match made.split_first() {
+                None => num_expr(Rational::ZERO),
+                Some((first, rest)) => {
+                    let mut acc = first.clone();
+                    for t in rest {
+                        let (neg, body) = match t {
+                            Expr::Neg(inner) => (true, (**inner).clone()),
+                            Expr::Number(r) if r.numer() < 0 => {
+                                (true, num_expr(r.negated().unwrap_or(Rational::ZERO)))
+                            }
+                            Expr::Mul(a, b) if matches!(a.as_ref(), Expr::Number(r) if r.numer() < 0) => {
+                                let r = match a.as_ref() {
+                                    Expr::Number(r) => *r,
+                                    _ => Rational::ONE,
+                                };
+                                (true, simp_product(vec![num_expr(r.negated().unwrap_or(Rational::ZERO)), (**b).clone()]))
+                            }
+                            other => (false, other.clone()),
+                        };
+                        acc = if neg {
+                            Expr::Sub(Box::new(acc), Box::new(body))
+                        } else {
+                            Expr::Add(Box::new(acc), Box::new(body))
+                        };
+                    }
+                    acc
+                }
+            }
+        }
+        Expr::Mul(a, b) => simp_product(vec![simp(a), simp(b)]),
+        Expr::Div(a, b) => {
+            let (x, y) = (simp(a), simp(b));
+            match (&x, &y) {
+                (Expr::Number(p), Expr::Number(q)) => match p.over(*q) {
+                    Some(v) => num_expr(v),
+                    None => Expr::Div(Box::new(x), Box::new(y)),
+                },
+                (Expr::Number(p), _) if p.is_zero() => num_expr(Rational::ZERO),
+                _ if matches!(&y, Expr::Number(r) if *r == Rational::ONE) => x,
+                _ => Expr::Div(Box::new(x), Box::new(y)),
+            }
+        }
+        Expr::Pow(base, n) => {
+            let b = simp(base);
+            if *n == 0 {
+                num_expr(Rational::ONE)
+            } else if *n == 1 {
+                b
+            } else if let Expr::Number(r) = b {
+                match r.pow(*n) {
+                    Some(v) => num_expr(v),
+                    None => Expr::Pow(Box::new(Expr::Number(r)), *n),
+                }
+            } else if let Expr::Pow(inner, m) = b {
+                match m.checked_mul(*n) {
+                    Some(k) if k != 0 => simp(&Expr::Pow(inner, k)),
+                    _ => Expr::Pow(Box::new(Expr::Pow(inner, m)), *n),
+                }
+            } else {
+                Expr::Pow(Box::new(b), *n)
+            }
+        }
+        Expr::Sqrt(a) => {
+            let inner = simp(a);
+            match &inner {
+                Expr::Number(r) => match exact_sqrt_rat(*r) {
+                    Some(v) => num_expr(v),
+                    None => Expr::Sqrt(Box::new(inner)),
+                },
+                _ => Expr::Sqrt(Box::new(inner)),
+            }
+        }
+        Expr::Exp(a, b) => Expr::Exp(Box::new(simp(a)), Box::new(simp(b))),
+        Expr::Log { base, arg } => {
+            Expr::Log { base: Box::new(simp(base)), arg: Box::new(simp(arg)) }
+        }
+        Expr::Sin(a) => Expr::Sin(Box::new(simp(a))),
+        Expr::Cos(a) => Expr::Cos(Box::new(simp(a))),
+        Expr::Tan(a) => Expr::Tan(Box::new(simp(a))),
+        Expr::Sec(a) => Expr::Sec(Box::new(simp(a))),
+        Expr::Csc(a) => Expr::Csc(Box::new(simp(a))),
+        Expr::Cot(a) => Expr::Cot(Box::new(simp(a))),
+        Expr::Asin(a) => Expr::Asin(Box::new(simp(a))),
+        Expr::Acos(a) => Expr::Acos(Box::new(simp(a))),
+        Expr::Atan(a) => Expr::Atan(Box::new(simp(a))),
+        Expr::Angle(a, unit) => Expr::Angle(Box::new(simp(a)), *unit),
+    }
+}
+
+/// The exact square root of a rational, when both parts are squares.
+fn exact_sqrt_rat(r: Rational) -> Option<Rational> {
+    fn isqrt(n: i128) -> Option<i128> {
+        if n < 0 {
+            return None;
+        }
+        let mut x = n;
+        let mut y = (n + 1) / 2;
+        while y < x {
+            x = y;
+            y = (x + n / x.max(1)) / 2;
+        }
+        (x.checked_mul(x) == Some(n)).then_some(x)
+    }
+    Rational::new(isqrt(r.numer())?, isqrt(r.denom())?)
+}
+
+/// A product of already-simplified factors with its numeric coefficient
+/// carried first, like powers combined, and a lone `-1` written as a
+/// negation. Unchanged in value.
+fn simp_product(factors: Vec<Expr>) -> Expr {
+    let mut flat: Vec<Expr> = Vec::new();
+    fn push(e: Expr, flat: &mut Vec<Expr>) {
+        match e {
+            Expr::Mul(a, b) => {
+                push(*a, flat);
+                push(*b, flat);
+            }
+            other => flat.push(other),
+        }
+    }
+    for f in factors {
+        push(f, &mut flat);
+    }
+    let mut coeff = Rational::ONE;
+    let mut rest: Vec<Expr> = Vec::new();
+    for f in flat {
+        match f {
+            Expr::Number(r) => match coeff.times(r) {
+                Some(v) => coeff = v,
+                None => rest.push(num_expr(r)),
+            },
+            other => rest.push(other),
+        }
+    }
+    if coeff.is_zero() {
+        return num_expr(Rational::ZERO);
+    }
+    let mut powers: Vec<(Expr, i32)> = Vec::new();
+    for f in rest {
+        let (base, n) = match f {
+            Expr::Pow(b, n) => (*b, n),
+            other => (other, 1),
+        };
+        match powers.iter_mut().find(|(b, _)| *b == base) {
+            Some((_, e)) => *e += n,
+            None => powers.push((base, n)),
+        }
+    }
+    let body: Vec<Expr> = powers
+        .into_iter()
+        .filter(|(_, n)| *n != 0)
+        .map(|(b, n)| if n == 1 { b } else { Expr::Pow(Box::new(b), n) })
+        .collect();
+    let join = |parts: Vec<Expr>| parts.into_iter().reduce(|a, b| Expr::Mul(Box::new(a), Box::new(b)));
+    match (body.is_empty(), coeff == Rational::ONE, coeff == Rational::from_int(-1)) {
+        (true, _, _) => num_expr(coeff),
+        (false, true, _) => join(body).expect("a part"),
+        (false, _, true) => Expr::Neg(Box::new(join(body).expect("a part"))),
+        (false, _, _) => {
+            let mut parts = vec![num_expr(coeff)];
+            parts.extend(body);
+            join(parts).expect("a part")
+        }
+    }
+}
+
+/// Split a simplified term into its numeric coefficient and the rest.
+fn strip_coeff(e: &Expr) -> (Rational, Expr) {
+    match e {
+        Expr::Number(r) => (*r, num_expr(Rational::ONE)),
+        Expr::Neg(a) => {
+            let (c, k) = strip_coeff(a);
+            (c.negated().unwrap_or(Rational::ZERO), k)
+        }
+        Expr::Mul(..) => {
+            let mut flat: Vec<&Expr> = Vec::new();
+            fn push<'a>(e: &'a Expr, flat: &mut Vec<&'a Expr>) {
+                match e {
+                    Expr::Mul(a, b) => {
+                        push(a, flat);
+                        push(b, flat);
+                    }
+                    other => flat.push(other),
+                }
+            }
+            push(e, &mut flat);
+            let mut coeff = Rational::ONE;
+            let mut rest: Vec<Expr> = Vec::new();
+            for f in flat {
+                match f {
+                    Expr::Number(r) => {
+                        if let Some(v) = coeff.times(*r) {
+                            coeff = v;
+                        } else {
+                            rest.push(f.clone());
+                        }
+                    }
+                    other => rest.push(other.clone()),
+                }
+            }
+            let key = rest
+                .into_iter()
+                .reduce(|a, b| Expr::Mul(Box::new(a), Box::new(b)))
+                .unwrap_or_else(|| num_expr(Rational::ONE));
+            (coeff, key)
+        }
+        other => (Rational::ONE, other.clone()),
     }
 }
 
@@ -751,13 +2146,342 @@ struct Cand {
 
 /// Find the slip in `line` against `previous`, or nothing when no
 /// single change is uniquely proved by the checker.
+/// The located slip of an exact-fix claim, but only when the claim
+/// stands on its own: no previous line, or the app's derivative
+/// convention of passing the line itself. Against a real previous
+/// line the tap opens at the answer instead, as before.
+fn exact_located(previous: &str, line: &str) -> Option<Located> {
+    let p = previous.trim();
+    if !p.is_empty() && p != line.trim() {
+        return None;
+    }
+    let loc = exact_fix(previous, line).map(|f| f.located())?;
+    // The self-passed derivative claim opens with a hint only for a
+    // named rule slip (chain, product, quotient). A generic rule or
+    // value slip opens at the checker witness, as before.
+    if p == line.trim() && !matches!(loc.kind, SlipKind::ChainRule | SlipKind::ProductRule | SlipKind::QuotientRule) {
+        return None;
+    }
+    Some(loc)
+}
+
 pub fn locate(previous: &str, line: &str) -> Option<Located> {
     if previous.len() > MAX_BYTES || line.len() > MAX_BYTES {
         return None;
     }
     if is_derivative(line) || is_derivative(previous) {
-        return locate_derivative(previous, line);
+        if let Some(r) = locate_derivative(previous, line) {
+            return Some(r);
+        }
+        if derivative_poly_applicable(line) {
+            return None;
+        }
+        return exact_located(previous, line);
     }
+    if proven(previous, line) {
+        return None;
+    }
+    if let Some(r) = locate_poly(previous, line) {
+        return Some(r);
+    }
+    if let Some(r) = locate_general(previous, line) {
+        return Some(r);
+    }
+    exact_located(previous, line)
+}
+
+/// A rational function as two polynomials, for steps whose sides
+/// are not plain polynomials.
+#[derive(Clone, PartialEq)]
+struct RatFn {
+    num: Poly,
+    den: Poly,
+}
+
+fn trim_poly(mut p: Poly) -> Poly {
+    while p.last().is_some_and(|v| v.is_zero()) {
+        p.pop();
+    }
+    p
+}
+
+fn pmul(a: &Poly, b: &Poly) -> Option<Poly> {
+    if a.len() + b.len() > 20 {
+        return None;
+    }
+    let mut out = vec![Rational::ZERO; a.len() + b.len()];
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            if coeff(a, i).is_zero() || coeff(b, j).is_zero() {
+                continue;
+            }
+            out[i + j] = out[i + j].plus(coeff(a, i).times(coeff(b, j))?)?;
+        }
+    }
+    Some(trim_poly(out))
+}
+
+fn pow_poly(p: &Poly, k: u32) -> Option<Poly> {
+    if k > 12 {
+        return None;
+    }
+    let mut acc: Poly = vec![Rational::ONE];
+    for _ in 0..k {
+        acc = pmul(&acc, p)?;
+    }
+    Some(acc)
+}
+
+fn rfn(num: Poly, den: Poly) -> Option<RatFn> {
+    let (num, den) = (trim_poly(num), trim_poly(den));
+    if den.is_empty() || num.len() > 12 || den.len() > 12 {
+        return None;
+    }
+    Some(RatFn { num, den })
+}
+
+fn rat_of(e: &Expr) -> Option<RatFn> {
+    match e {
+        Expr::Number(r) => rfn(vec![*r], vec![Rational::ONE]),
+        Expr::X => rfn(vec![Rational::ZERO, Rational::ONE], vec![Rational::ONE]),
+        Expr::Neg(a) => rat_of(a).and_then(|r| rfn(pscale(&r.num, Rational::from_int(-1))?, r.den)),
+        Expr::Add(a, b) => {
+            let (x, y) = (rat_of(a)?, rat_of(b)?);
+            rfn(
+                padd(&pmul(&x.num, &y.den)?, &pmul(&y.num, &x.den)?)?,
+                pmul(&x.den, &y.den)?,
+            )
+        }
+        Expr::Sub(a, b) => {
+            let (x, y) = (rat_of(a)?, rat_of(b)?);
+            rfn(
+                psub(&pmul(&x.num, &y.den)?, &pmul(&y.num, &x.den)?)?,
+                pmul(&x.den, &y.den)?,
+            )
+        }
+        Expr::Mul(a, b) => {
+            let (x, y) = (rat_of(a)?, rat_of(b)?);
+            rfn(pmul(&x.num, &y.num)?, pmul(&x.den, &y.den)?)
+        }
+        Expr::Div(a, b) => {
+            let (x, y) = (rat_of(a)?, rat_of(b)?);
+            rfn(pmul(&x.num, &y.den)?, pmul(&x.den, &y.num)?)
+        }
+        Expr::Pow(base, n) => {
+            let r = rat_of(base)?;
+            let k = n.unsigned_abs();
+            if *n >= 0 {
+                rfn(pow_poly(&r.num, k)?, pow_poly(&r.den, k)?)
+            } else {
+                rfn(pow_poly(&r.den, k)?, pow_poly(&r.num, k)?)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn rat_add(a: &RatFn, b: &RatFn) -> Option<RatFn> {
+    rfn(padd(&pmul(&a.num, &b.den)?, &pmul(&b.num, &a.den)?)?, pmul(&a.den, &b.den)?)
+}
+
+fn rat_sub(a: &RatFn, b: &RatFn) -> Option<RatFn> {
+    rfn(psub(&pmul(&a.num, &b.den)?, &pmul(&b.num, &a.den)?)?, pmul(&a.den, &b.den)?)
+}
+
+fn rat_eq(a: &RatFn, b: &RatFn) -> bool {
+    matches!((pmul(&a.num, &b.den), pmul(&b.num, &a.den)), (Some(x), Some(y)) if x == y)
+}
+
+/// The one top-level relation of a line and its span: `=`, a
+/// comparison, or `≠`, outside any braces. An arrow is none of these.
+fn split_rel(s: &str) -> Option<((usize, usize), &'static str)> {
+    if s.contains(" or ") {
+        return None;
+    }
+    let v: Vec<(usize, char)> = s.char_indices().collect();
+    let mut depth = 0i32;
+    let mut found: Option<((usize, usize), &'static str)> = None;
+    for (idx, &(i, c)) in v.iter().enumerate() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '<' | '>' if depth == 0 => {
+                let prev = (idx > 0).then(|| v[idx - 1].1);
+                if !(c == '>' && prev == Some('-')) {
+                    let two = v.get(idx + 1).map(|&(_, n)| n) == Some('=');
+                    let rel: &'static str = match (c, two) {
+                        ('<', true) => "<=",
+                        ('<', false) => "<",
+                        (_, true) => ">=",
+                        _ => ">",
+                    };
+                    let span = if two { (i, i + 2) } else { (i, i + 1) };
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((span, rel));
+                }
+            }
+            '=' if depth == 0 => {
+                let prev = (idx > 0).then(|| v[idx - 1].1);
+                let next = v.get(idx + 1).map(|&(_, n)| n);
+                if !matches!(prev, Some('<' | '>' | '!' | '=')) && next != Some('=') {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(((i, i + 1), "="));
+                }
+            }
+            '≠' if depth == 0 => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(((i, i + c.len_utf8()), "≠"));
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    found
+}
+
+/// The slip in a rational-function or inequality step: the same
+/// single-change weighing as `locate_poly`, on the numerators of
+/// the side differences, with the checker proving each candidate.
+fn locate_general(previous: &str, line: &str) -> Option<Located> {
+    let (peq, prel) = split_rel(previous)?;
+    let (eq, rel) = split_rel(line)?;
+    if prel != rel {
+        return None;
+    }
+    let side_rat = |s: &str, span: (usize, usize), side: Side| -> Option<RatFn> {
+        rat_of(&parse(side_text(s, span, side)).ok()?)
+    };
+    let pl = side_rat(previous, peq, Side::Left)?;
+    let pr = side_rat(previous, peq, Side::Right)?;
+    let cl = side_rat(line, eq, Side::Left)?;
+    let cr = side_rat(line, eq, Side::Right)?;
+    let p = rat_sub(&pl, &pr)?.num;
+    let c = rat_sub(&cl, &cr)?.num;
+    let left_kept = rat_eq(&pl, &cl);
+    let right_kept = rat_eq(&pr, &cr);
+    let one_kept = left_kept ^ right_kept;
+    let lost = rel == "=" && degree(&p) == Some(2) && degree(&c).is_none_or(|d| d < 2);
+    let mut cands: Vec<Cand> = Vec::new();
+    for side in [Side::Left, Side::Right] {
+        if one_kept && ((side == Side::Left) == left_kept) {
+            continue;
+        }
+        let text = side_text(line, eq, side);
+        let pieces = terms_of(text);
+        if pieces.is_empty() || pieces.len() > MAX_TERMS {
+            continue;
+        }
+        let span0 = side_span(line, eq, side).0;
+        let base = span0 + (line[span0..].len() - line[span0..].trim_start().len());
+        let same_prev = if side == Side::Left { &pl } else { &pr };
+        let same_cur = if side == Side::Left { &cl } else { &cr };
+        let other_prev = if side == Side::Left { &pr } else { &pl };
+        let other_cur = if side == Side::Left { &cr } else { &cl };
+        for (i, piece) in pieces.iter().enumerate() {
+            let start = base + piece.start;
+            let end = base + piece.end;
+            let Ok(p_expr) = parse(text[piece.start..piece.end].trim()) else { continue };
+            let Some(pt) = rat_of(&p_expr) else { continue };
+            if trim_poly(pt.den.clone()) == vec![Rational::ONE] && !p.is_empty() {
+                if let Some((coef, e)) = monomial(&pt.num) {
+                    for f in 0..=3usize {
+                        let Some((_, u)) = solve_monomial(&p, &c, side.dir(), coef, e, f) else {
+                            continue;
+                        };
+                        if f == e && u == coef {
+                            continue;
+                        }
+                        let mut pu: Poly = vec![Rational::ZERO; f + 1];
+                        pu[f] = u;
+                        let fixed = rebuild(line, eq, side, i, false, &signed_term(&pu, i));
+                        if !proven(previous, &fixed) {
+                            continue;
+                        }
+                        let kind = if lost && pieces.len() == 1 {
+                            SlipKind::LostSolution
+                        } else if f == e && u == coef.negated().unwrap_or(Rational::ZERO) {
+                            SlipKind::Sign
+                        } else if f != e {
+                            SlipKind::Exponent
+                        } else {
+                            SlipKind::Arithmetic
+                        };
+                        cands.push(Cand {
+                            side,
+                            index: i,
+                            kind,
+                            rank: (
+                                u8::from(f != e),
+                                u8::from(pu.is_empty()),
+                                u8::from(kind != SlipKind::Sign),
+                                u8::from(f != 0),
+                                u8::from(side == Side::Left),
+                                u8::from(f != e),
+                            ),
+                            start,
+                            end,
+                            fixed,
+                        });
+                    }
+                }
+            }
+            let mut expects: Vec<(RatFn, bool)> = Vec::new();
+            if rat_eq(other_prev, other_cur) {
+                expects.push((same_prev.clone(), false));
+            }
+            if factored(&p_expr) {
+                if let (Some(delta), Some(whole)) =
+                    (rat_sub(other_cur, other_prev), rat_add(same_prev, &rat_sub(other_cur, other_prev)?))
+                {
+                    let _ = delta;
+                    expects.push((whole, true));
+                }
+            }
+            for (expect, by_delta) in expects {
+                let (Some(_), Some(pu)) = (rat_sub(&expect, same_cur), rat_sub(&expect, same_cur).and_then(|r| rat_add(&pt, &r))) else {
+                    continue;
+                };
+                if rat_eq(&pu, &pt) {
+                    continue;
+                }
+                let body = render_rat(&pu.num, &pu.den);
+                let repl = if i == 0 {
+                    body.clone()
+                } else if let Some(rest) = body.strip_prefix('-') {
+                    format!(" - {rest}")
+                } else {
+                    format!(" + {body}")
+                };
+                let fixed = rebuild(line, eq, side, i, false, &repl);
+                if !proven(previous, &fixed) {
+                    continue;
+                }
+                let negated = rat_add(&pt, &pu).is_some_and(|r| r.num.is_empty());
+                let kind = if negated { SlipKind::Sign } else { SlipKind::Arithmetic };
+                cands.push(Cand {
+                    side,
+                    index: i,
+                    kind,
+                    rank: (u8::from(by_delta), u8::from(pu.num.is_empty()), u8::from(kind != SlipKind::Sign), 1, u8::from(side == Side::Left), 0),
+                    start,
+                    end,
+                    fixed,
+                });
+            }
+        }
+    }
+    best_unique(cands)
+}
+
+fn locate_poly(previous: &str, line: &str) -> Option<Located> {
     if proven(previous, line) {
         return None;
     }
@@ -1778,5 +3502,97 @@ mod tests {
     fn between_refuses_unproved_pairs() {
         assert!(between("2x+6=14", "x=5").is_empty(), "wrong next line");
         assert!(between("2x+6=14", "2x+6=14").is_empty(), "no skip");
+    }
+
+    /// A proved-wrong claim with no previous line still gets its exact
+    /// correction: built from the true derivative, antiderivative or
+    /// value, kept off the question side, re-proved, and typeset.
+    fn exact_of(line: &str, want: &str) -> Correction {
+        let c = correction("", line).unwrap_or_else(|| panic!("{line}"));
+        assert_eq!(c.line, want, "{line}");
+        assert!(c.sure, "{line} -> {want}");
+        let q = line.find('=').unwrap();
+        assert_eq!(&c.line[..q], &line[..q], "the question moved: {line}");
+        assert!(!c.line[q + 1..].trim_start().starts_with('+'), "leading plus: {want}");
+        assert_eq!(check_step("", &c.line), Step::Right, "{line} -> {want}");
+        assert!(
+            crate::mathtext::layout(&c.line, &crate::draw::Text::default()).is_some(),
+            "does not typeset: {want}"
+        );
+        c
+    }
+
+    #[test]
+    fn exact_derivative_corrections() {
+        let c = exact_of("d/dx (e^(2x)) = e^(2x)", "d/dx (e^(2x)) = 2e^(2x)");
+        assert_eq!(&"d/dx (e^(2x)) = e^(2x)"[c.wrong.clone()], "e^(2x)");
+        exact_of("d/dx (sin(2x)) = cos(2x)", "d/dx (sin(2x)) = 2cos(2x)");
+        exact_of(
+            "d/dx (x^2 sin(x)) = 2x cos(x)",
+            "d/dx (x^2 sin(x)) = 2x*sin(x) + x^2*cos(x)",
+        );
+        exact_of("d/dx ((x+1)/x) = 1/x", "d/dx ((x+1)/x) = -1/x^2");
+    }
+
+    #[test]
+    fn exact_integral_corrections() {
+        let c = exact_of("int x dx = x^2 + C", "int x dx = x^2/2 + C");
+        assert_eq!(&c.line[c.right.clone()], "x^2/2");
+        exact_of("int x^2 dx = 2x + C", "int x^2 dx = x^3/3 + C");
+        // Only the denominator is wrong here, so only it is pointed at.
+        let c = exact_of("int x^2 dx = x^3/2 + C", "int x^2 dx = x^3/3 + C");
+        assert_eq!(&"int x^2 dx = x^3/2 + C"[c.wrong.clone()], "2");
+    }
+
+    #[test]
+    fn evaluated_corrections_come_from_the_checker() {
+        for (line, want) in [
+            ("int_0^1 x^2 dx = 5/7", "int_0^1 x^2 dx = 1/3"),
+            ("lim_{x->2} x^2 = 11", "lim_{x->2} x^2 = 4"),
+            ("sum_{n=1}^10 n = 3", "sum_{n=1}^10 n = 55"),
+            ("sin(pi/6) = sqrt(3)/2", "sin(pi/6) = 1/2"),
+            ("lim_{x->0} sin(x)/x = 0", "lim_{x->0} sin(x)/x = 1"),
+        ] {
+            exact_of(line, want);
+        }
+    }
+
+    #[test]
+    fn rule_slips_are_named_without_giving_the_answer() {
+        for (line, kind, word) in [
+            ("d/dx (e^(2x)) = e^(2x)", SlipKind::ChainRule, "chain rule"),
+            ("d/dx (x^2 sin(x)) = 2x cos(x)", SlipKind::ProductRule, "product rule"),
+            ("d/dx ((x+1)/x) = 1/x", SlipKind::QuotientRule, "quotient rule"),
+            ("int x^2 dx = 2x + C", SlipKind::AntiderivativeRule, "antiderivative rule"),
+        ] {
+            let loc = locate("", line).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(loc.kind, kind, "{line}");
+            let hint = located_hint(&loc);
+            assert!(hint.contains(word), "{line}: {hint}");
+            assert!(!hint.chars().any(|ch| ch.is_ascii_digit()), "answer values leak: {hint}");
+        }
+    }
+
+    #[test]
+    fn listed_steps_get_tight_sure_spans() {
+        let of = |previous: &str, line: &str, wrong: &str, right: &str| {
+            let c = correction(previous, line).unwrap_or_else(|| panic!("{previous} -> {line}"));
+            assert!(c.sure, "{previous} -> {line}: {c:?}");
+            assert_eq!(&line[c.wrong.clone()], wrong, "{previous} -> {line}");
+            assert_eq!(&c.line[c.right.clone()], right, "{previous} -> {line}");
+            assert_eq!(check_step(previous, &c.line), Step::Right, "{previous} -> {line}");
+        };
+        of("sqrt(x+1)=3", "x+1=6", "6", "9");
+        of("x/(x+1)=2", "x=2x+1", "+1", " + 2");
+        of("2x>6", "x>4", "4", "3");
+        of("y=(2x+4)/2", "y=(2x+5)/2", "5", "4");
+        of("y=(x+1)^2", "y=x^2+2x+2", "2", "1");
+    }
+
+    #[test]
+    fn a_tie_stays_unsure() {
+        // Two different single changes repair this step equally well, so
+        // neither may be pointed at for certain.
+        assert_ne!(correction("2x=3+4", "2x=5+4").map(|c| c.sure), Some(true));
     }
 }

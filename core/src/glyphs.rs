@@ -455,11 +455,6 @@ impl Parser {
         }
         popped.reverse();
         self.link(&popped);
-        let bar = {
-            let id = self.toks.len();
-            self.toks.push(Tok { start: s, end: e, forms: vec![Form { kind: Kind::Bar, min: 1, max: 1 }, Form { kind: Kind::Slash, min: 1, max: 1 }] });
-            id
-        };
         self.skip_ws();
         let mut den: Vec<usize> = Vec::new();
         match self.peek() {
@@ -478,10 +473,42 @@ impl Parser {
             _ => {}
         }
         let (den_toks, den_cls, bare) = self.factor()?;
+        // `d/dx` written across the line is one operator shape, not a
+        // fraction of d over dx: a lone d, a slash, d and a variable.
+        let num0 = Self::flatten(&popped);
+        let is_ch = |t: usize, want: char| {
+            self.toks[t].forms.iter().any(|f| f.kind == Kind::Ch(want))
+        };
+        let is_var = |t: usize| {
+            self.toks[t]
+                .forms
+                .iter()
+                .any(|f| matches!(f.kind, Kind::Ch(c) if c.is_ascii_alphabetic()))
+        };
+        let is_deriv = den.is_empty()
+            && num0.len() == 1
+            && is_ch(num0[0], 'd')
+            && den_toks.len() == 2
+            && is_ch(den_toks[0], 'd')
+            && is_var(den_toks[1]);
+        if is_deriv {
+            let slash = self.tok(s, e, Kind::Slash, 1, 1);
+            let mut toks = num0;
+            toks.push(slash);
+            toks.extend(den_toks);
+            self.link_toks(&toks);
+            items.push(Item { toks, cls: Cls::Ord });
+            return Some(());
+        }
         if matches!(den_cls, Cls::Prefix | Cls::Big) || (bare && den_cls != Cls::Unit) {
             return None;
         }
         den.extend(den_toks);
+        let bar = {
+            let id = self.toks.len();
+            self.toks.push(Tok { start: s, end: e, forms: vec![Form { kind: Kind::Bar, min: 1, max: 1 }, Form { kind: Kind::Slash, min: 1, max: 1 }] });
+            id
+        };
         let num = Self::flatten(&popped);
         for &t in &num {
             self.cons.push(Cons::Above { a: t, b: bar, cond: Some((bar, 0)) });
@@ -1014,6 +1041,18 @@ impl Parser {
             "deg" | "degree" | "degrees" => {
                 let t = self.tok(lo, hi, Kind::Degree, 1, 1);
                 Some((vec![t], Cls::Tight, t, false))
+            }
+            // A differential: two letter shapes in a row, as written.
+            "dx" | "dy" | "dz" | "dt" | "du" | "dv" | "dw" => {
+                let mut toks = Vec::new();
+                for (i, ch) in w.char_indices() {
+                    let (_, mn, mx) = char_kind(ch);
+                    let t = self.tok(lo + i, lo + i + ch.len_utf8(), Kind::Ch(ch), mn, mx);
+                    toks.push(t);
+                }
+                self.link_toks(&toks);
+                let head = *toks.last().unwrap();
+                Some((toks, Cls::Ord, head, false))
             }
             _ => {
                 let mut toks = Vec::new();
@@ -2070,6 +2109,181 @@ mod tests {
         b.piece("3", 0, 0.0, 40.0, 36.0, 2);
         b.piece("π", 1, 44.0, 40.0, 34.0, 2);
         assert_eq!(caret_of("π", 1, &b.strokes[1..]), None);
+    }
+
+    /// Generated-ink measure: over a varied set of proved slips, how
+    /// many get their wrong term tinted? A sure match must always be
+    /// exactly the strokes written for that span, never ink outside it.
+    #[test]
+    fn slip_tints_are_measured_on_generated_ink() {
+        fn right(b: &Built) -> f32 {
+            b.strokes.iter().map(|r| r.x + r.w).fold(0.0, f32::max)
+        }
+        fn plain(b: &mut Built, text: &str, at: usize, seed: u32) {
+            b.piece(text, at, 40.0, 80.0, 40.0, seed);
+        }
+        fn sup(b: &mut Built, text: &str, at: usize, x: f32, seed: u32) {
+            b.piece(text, at, x, 52.0, 24.0, seed);
+        }
+        // (name, previous, line, builder)
+        type MeasureCase = (&'static str, &'static str, &'static str, fn(&mut Built, u32));
+        let cases: Vec<MeasureCase> = vec![
+            ("linear", "2x+6=14", "2x+8=14", |b, s| plain(b, "2x+8=14", 0, s)),
+            ("sign", "x+5=9", "x-5=9", |b, s| plain(b, "x-5=9", 0, s)),
+            ("exponent", "x=2", "x^3=4", |b, s| {
+                plain(b, "x", 0, s);
+                let r = right(b);
+                sup(b, "3", 2, r + 2.0, s);
+                let r = right(b);
+                b.piece("=4", 3, r + 4.0, 80.0, 40.0, s);
+            }),
+            ("inline-fraction", "1/2+x=3", "1/3+x=3", |b, s| plain(b, "1/3+x=3", 0, s)),
+            ("stacked-fraction", "2x/2=4", "2x/2=5", |b, s| {
+                b.piece("2x", 0, 20.0, 30.0, 28.0, s);
+                b.rect(rect(12.0, 34.0, 52.0, 2.0), 2..3);
+                b.piece("2", 3, 20.0, 72.0, 28.0, s);
+                b.piece("=5", 4, 84.0, 58.0, 30.0, s);
+            }),
+            ("root", "sqrt(x+1)=3", "sqrt(x+1)=2", |b, s| {
+                b.rect(rect(0.0, 10.0, 16.0, 34.0), 0..4);
+                b.rect(rect(8.0, 6.0, 58.0, 2.5), 0..4);
+                b.piece("x+1", 5, 20.0, 44.0, 30.0, s);
+                b.piece("=2", 9, 92.0, 44.0, 30.0, s);
+            }),
+            ("rational", "x/(x+1)=2", "x=2x+1", |b, s| plain(b, "x=2x+1", 0, s)),
+            ("inequality", "2x>6", "x>4", |b, s| {
+                plain(b, "x", 0, s);
+                b.rect(rect(84.0, 84.0, 22.0, 24.0), 1..2);
+                b.piece("4", 2, 118.0, 80.0, 40.0, s);
+            }),
+            ("expansion", "y=(x+1)^2", "y=x^2+2x+2", |b, s| {
+                b.piece("y=x", 0, 40.0, 80.0, 40.0, s);
+                let r = right(b);
+                sup(b, "2", 4, r + 2.0, s);
+                let r = right(b);
+                b.piece("+2x+2", 5, r + 4.0, 80.0, 40.0, s);
+            }),
+            ("quadratic", "x^2+3x+2=0", "x^2+3x+3=0", |b, s| {
+                plain(b, "x", 0, s);
+                let r = right(b);
+                sup(b, "2", 2, r + 2.0, s);
+                let r = right(b);
+                b.piece("+3x+3=0", 3, r + 4.0, 80.0, 40.0, s);
+            }),
+            ("chain", "", "d/dx (e^(2x)) = e^(2x)", |b, s| {
+                b.piece("d/dx (e", 0, 40.0, 100.0, 36.0, s);
+                let r = right(b);
+                b.piece("(2x)", 8, r + 2.0, 72.0, 22.0, s);
+                let r = right(b);
+                b.piece(") = e", 12, r + 2.0, 100.0, 36.0, s);
+                let r = right(b);
+                b.piece("(2x)", 18, r + 2.0, 72.0, 22.0, s);
+            }),
+            ("product", "", "d/dx (x^2 sin(x)) = 2x cos(x)", |b, s| {
+                b.piece("d/dx (x", 0, 40.0, 100.0, 36.0, s);
+                let r = right(b);
+                b.piece("2", 8, r + 2.0, 72.0, 22.0, s);
+                let r = right(b);
+                b.piece(" sin(x)) = 2x cos(x)", 9, r + 2.0, 100.0, 36.0, s);
+            }),
+            ("integral", "f(x)=x^2", "int x^2 dx = 2x + C", |b, s| {
+                b.rect(rect(42.0, 72.0, 16.0, 52.0), 0..3);
+                b.piece("x", 4, 64.0, 100.0, 36.0, s);
+                let r = right(b);
+                b.piece("2", 6, r + 2.0, 72.0, 22.0, s);
+                let r = right(b);
+                b.piece(" dx = 2x + ", 7, r + 2.0, 100.0, 36.0, s);
+                let r = right(b);
+                b.rect(rect(r + 2.0, 100.0, 16.0, 30.0), 18..19);
+            }),
+            ("integral-denominator", "", "int x^2 dx = x^3/2 + C", |b, s| {
+                b.rect(rect(42.0, 72.0, 16.0, 52.0), 0..3);
+                b.piece("x", 4, 64.0, 100.0, 36.0, s);
+                let r = right(b);
+                b.piece("2", 6, r + 2.0, 72.0, 22.0, s);
+                let r = right(b);
+                b.piece(" dx = x", 7, r + 2.0, 100.0, 36.0, s);
+                let r = right(b);
+                b.piece("3", 15, r + 2.0, 72.0, 22.0, s);
+                let r = right(b);
+                b.piece("/2 + ", 16, r + 2.0, 100.0, 36.0, s);
+                let r = right(b);
+                b.rect(rect(r + 2.0, 100.0, 16.0, 30.0), 21..22);
+            }),
+            ("definite", "", "int_0^1 x^2 dx = 5/7", |b, s| {
+                b.rect(rect(42.0, 72.0, 16.0, 52.0), 0..3);
+                let r = right(b);
+                b.piece("0", 4, r + 2.0, 122.0, 22.0, s);
+                b.piece("1", 6, r + 2.0, 72.0, 22.0, s);
+                let r2 = right(b);
+                b.piece(" x", 7, r2 + 2.0, 100.0, 36.0, s);
+                let r = right(b);
+                b.piece("2", 10, r + 2.0, 72.0, 22.0, s);
+                let r = right(b);
+                b.piece(" dx = 5/7", 11, r + 2.0, 100.0, 36.0, s);
+            }),
+            ("limit", "", "lim_{x->0} sin(x)/x = 0", |b, s| {
+                b.piece("lim", 0, 40.0, 56.0, 36.0, s);
+                let at = "lim_{x->0} sin(x)/x = 0".find('x').unwrap();
+                b.piece("x", at, 34.0, 92.0, 26.0, s);
+                b.rect(rect(58.0, 84.0, 18.0, 2.0), at + 1..at + 3);
+                b.rect(rect(76.0, 80.0, 8.0, 10.0), at + 1..at + 3);
+                b.piece("0", at + 3, 88.0, 92.0, 26.0, s);
+                b.piece(" sin(x)/x = 0", 10, 140.0, 56.0, 36.0, s);
+            }),
+            ("trig-value", "", "sin(pi/6) = sqrt(3)/2", |b, s| {
+                b.piece("sin(pi/6) = ", 0, 40.0, 100.0, 36.0, s);
+                let r = right(b);
+                b.rect(rect(r, 76.0, 16.0, 34.0), 12..16);
+                b.rect(rect(r + 8.0, 72.0, 58.0, 2.5), 12..16);
+                let r2 = right(b);
+                b.piece("(3)", 16, r2 - 46.0, 92.0, 30.0, s);
+                let r3 = right(b);
+                b.piece("/2", 19, r3 + 2.0, 100.0, 36.0, s);
+            }),
+            ("sum", "", "sum_{n=1}^10 n = 3", |b, s| {
+                b.piece("sum", 0, 40.0, 100.0, 36.0, s);
+                let r = right(b);
+                b.piece("n=1", 5, r + 2.0, 124.0, 22.0, s);
+                b.piece("10", 9, r + 2.0, 72.0, 22.0, s);
+                let r2 = right(b);
+                b.piece(" n = 3", 12, r2 + 2.0, 100.0, 36.0, s);
+            }),
+        ];
+        let (mut tinted, mut sure_n, mut matched, mut total) = (0usize, 0usize, 0usize, 0usize);
+        let mut violations = 0usize;
+        for (name, prev, line, build) in &cases {
+            let corr = crate::insight::correction(prev, line);
+            let (mut t, mut su, mut ma) = (0usize, 0usize, 0usize);
+            for seed in 0..4u32 {
+                total += 1;
+                let mut b = Built::default();
+                build(&mut b, seed);
+                let Some(c) = &corr else { continue };
+                if c.sure {
+                    su += 1;
+                }
+                let want = b.want(&c.wrong);
+                let got = strokes_of(line, c.wrong.clone(), &b.strokes);
+                if let Some(g) = &got {
+                    if *g != want {
+                        violations += 1;
+                        eprintln!("SAFETY {name} seed {seed}: got {g:?} want {want:?} span {:?} owners {:?}", c.wrong, b.owner);
+                    }
+                    ma += 1;
+                }
+                if c.sure && got.as_deref() == Some(want.as_slice()) && !want.is_empty() {
+                    t += 1;
+                }
+            }
+            tinted += t;
+            sure_n += su;
+            matched += ma;
+            eprintln!("measure {name}: tinted {t}/4 (sure {su}, matched {ma}, correction {corr:?})");
+        }
+        eprintln!("measure total: tinted {tinted}/{total}, sure {sure_n}, matched {matched}, violations {violations}");
+        assert_eq!(violations, 0, "a sure match never tints ink outside its span");
+        assert!(tinted >= 60, "generated ink slips should mostly tint, got {tinted}/{total}");
     }
 }
 
