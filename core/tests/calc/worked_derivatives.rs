@@ -438,3 +438,188 @@ fn textbook_pages_unfold_into_steps() {
     }
     assert!(off.is_empty(), "{}", off.join("\n"));
 }
+
+#[test]
+fn applied_derivative_questions_are_worked_out() {
+    let cases: &[(&[&str], &[&str])] = &[
+        // Related rates with a bare ask, with and without values.
+        (&["V = (4/3) pi r^3", "dV/dt"], &["dV/dt = 4 pi r^2 dr/dt"]),
+        (
+            &["V = (4/3) pi r^3", "r = 3", "dr/dt = 2", "dV/dt"],
+            &["dV/dt = 4 pi r^2 dr/dt", "dV/dt = 72 pi"],
+        ),
+        (&["A = pi r^2", "dA/dt"], &["dA/dt = 2 pi r dr/dt"]),
+        (
+            &["x^2 + y^2 = 25", "x = 3", "y = 4", "dx/dt = 2", "dy/dt"],
+            &["2x dx/dt + 2y dy/dt = 0", "12 + 8 dy/dt = 0", "8 dy/dt = -12", "dy/dt = -3/2"],
+        ),
+        (&["V = (1/3) pi r^2 h", "dV/dt"], &["dV/dt = 2/3 pi r dr/dt h + 1/3 pi r^2 dh/dt"]),
+        (
+            &["x^2 + y^2 = 100", "y = 6", "x = 8", "dx/dt = -2", "dy/dt"],
+            &["2x dx/dt + 2y dy/dt = 0", "-32 + 12 dy/dt = 0", "12 dy/dt = 32", "dy/dt = 8/3"],
+        ),
+        (&["S = 4 pi r^2", "dS/dt"], &["dS/dt = 8 pi r dr/dt"]),
+        // The derivative at a point.
+        (&["f(x) = ln(x)", "f'(1)"], &["f'(x) = 1/x", "f'(1) = 1/(1)", "f'(1) = 1"]),
+        (&["f(x) = sqrt(x)", "f'(4)"], &["f'(4) = 1/(2 sqrt(4))", "f'(4) = 1/4"]),
+        (&["y = x^2", "x = 3", "dy/dx"], &["dy/dx = 2(3)", "dy/dx = 6"]),
+        (&["f(x) = 1/x", "f'(2)"], &["f'(2) = -1/(2)^2", "f'(2) = -1/4"]),
+        // No plainly-right value line for these yet: nothing is shown.
+        (&["f(x) = sin(x)", "f'(0)"], &[]),
+        (&["f(x) = x e^x", "f'(0)"], &[]),
+        // Critical points beyond cubics, and extremes on a closed interval.
+        (
+            &["f(x) = x^4 - 2x^2", "f'(x) = 0"],
+            &["4x^3 - 4x = 0", "x^3 - x = 0", "(x - 1) x (x + 1) = 0", "x = 1 or x = 0 or x = -1", "f(1) = -1", "f(0) = 0", "f(-1) = -1"],
+        ),
+        (
+            &["f(x) = x + 1/x", "f'(x) = 0"],
+            &["1 - 1/x^2 = 0", "(x^2 - 1)/x^2 = 0", "(x - 1) (x + 1)/x^2 = 0", "x = 1 or x = -1", "f(1) = 2", "f(-1) = -2"],
+        ),
+        (&["f(x) = x e^(-x)", "f'(x) = 0"], &["f'(x) = e^(-x) - x e^(-x)"]),
+        (
+            &["f(x) = x^3 - 3x", "[0, 3]"],
+            &[
+                "f'(x) = 3x^2 - 3",
+                "3x^2 - 3 = 0",
+                "x^2 - 1 = 0",
+                "(x - 1)(x + 1) = 0",
+                "x = 1 or x = -1",
+                "f(1) = -2",
+                "f(0) = 0",
+                "f(3) = 18",
+                "x^3 - 3x on [0, 3] has maximum 18 at x = 3",
+                "x^3 - 3x on [0, 3] has minimum -2 at x = 1",
+            ],
+        ),
+        (
+            &["f(x) = x^2 - 4x", "on [-1, 5]"],
+            &[
+                "f'(x) = 2x - 4",
+                "2x - 4 = 0",
+                "x - 2 = 0",
+                "x = 2",
+                "f(2) = -4",
+                "f(-1) = 5",
+                "f(5) = 5",
+                "x^2 - 4x on [-1, 5] has maximum 5 at x = -1",
+                "x^2 - 4x on [-1, 5] has minimum -4 at x = 2",
+            ],
+        ),
+        // Inflection points.
+        (
+            &["f(x) = x^3 - 3x^2", "f''(x) = 0"],
+            &["f'(x) = 3x^2 - 6x", "f''(x) = 6x - 6", "6x - 6 = 0", "x - 1 = 0", "x = 1", "f(1) = -2"],
+        ),
+        (
+            &["f(x) = x^4 - 6x^2", "f''(x) = 0"],
+            &["f'(x) = 4x^3 - 12x", "f''(x) = 12x^2 - 12", "12x^2 - 12 = 0", "x^2 - 1 = 0", "(x - 1)(x + 1) = 0", "x = 1 or x = -1", "f(1) = -5", "f(-1) = -5"],
+        ),
+        // Optimisation.
+        (
+            &["A = x (20 - x)", "dA/dx = 0"],
+            &["-2x + 20 = 0", "-x + 10 = 0", "x = 10", "A(10) = 100"],
+        ),
+        (
+            &["x + y = 20", "A = x y"],
+            &["y = 20 - x", "A = x (20 - x)", "dA/dx = 20 - 2x", "20 - 2x = 0", "x = 10", "A(10) = 100"],
+        ),
+        (&["s + t = 12", "B = s t"], &["t = 12 - s", "B = s (12 - s)", "dB/ds = 12 - 2s"]),
+        (&["P = 2x + 2y", "A = x y"], &[]),
+        // Linear approximation and the mean value theorem.
+        (
+            &["f(x) = sqrt(x)", "a = 4", "L(x)"],
+            &["f(4) = 2", "f'(x) = 1/(2 sqrt(x))", "f'(4) = 1/4", "L(x) = 2 + (1/4)(x - 4)"],
+        ),
+        (
+            &["f(x) = 1/x", "a = 1", "L(x)"],
+            &["f(1) = 1", "f'(x) = -1/x^2", "f'(1) = -1", "L(x) = 1 - 1(x - 1)"],
+        ),
+        (
+            &["f(x) = x^2", "[0, 2]", "f'(c)"],
+            &["f(2) = 4", "f(0) = 0", "(f(2) - f(0))/(2 - 0) = 2", "f'(c) = (f(2) - f(0))/(2 - 0)", "f'(x) = 2x"],
+        ),
+        // Logarithmic differentiation.
+        (&["d/dx (x^x)"], &["d/dx (x^x) = x^x (ln(x) + 1)"]),
+        (
+            &["y = x^sin(x)", "dy/dx ="],
+            &["ln(y) = sin(x) ln(x)", "y'/y = cos(x) ln(x) + sin(x)/x", "dy/dx = x^(sin(x)) (cos(x) ln(x) + sin(x)/x)"],
+        ),
+        (&["d/dx ((x^2 + 1)^x)"], &["d/dx ((x^2 + 1)^x) = (x^2 + 1)^x (ln(x^2 + 1) + 2x^2/(x^2 + 1))"]),
+        (&["d/dx (x^sin(x))"], &[]),
+        // Implicit differentiation, with and without a point.
+        (
+            &["xy = 1", "dy/dx ="],
+            &["y + x dy/dx = 0", "x dy/dx = -y", "dy/dx = -y/x"],
+        ),
+        (
+            &["x^2 + xy + y^2 = 7", "dy/dx ="],
+            &["2x + y + x dy/dx + 2y dy/dx = 0", "(x + 2y) dy/dx = -(2x + y)", "dy/dx = -(2x + y)/(x + 2y)"],
+        ),
+        (&["sin(y) = x", "dy/dx ="], &["cos(y) dy/dx = 1", "dy/dx = 1/cos(y)"]),
+        (
+            &["x^3 + y^3 = 6xy", "dy/dx ="],
+            &[
+                "3x^2 + 3y^2 dy/dx = 6y + 6x dy/dx",
+                "(3y^2 - 6x) dy/dx = 6y - 3x^2",
+                "dy/dx = (6y - 3x^2)/(3y^2 - 6x)",
+                "dy/dx = (2y - x^2)/(y^2 - 2x)",
+            ],
+        ),
+        (
+            &["e^y = xy", "dy/dx ="],
+            &["e^y dy/dx = y + x dy/dx", "(e^y - x) dy/dx = y", "dy/dx = y/(e^y - x)"],
+        ),
+        (
+            &["x^2 + y^2 = 25", "x = 3", "y = 4", "dy/dx ="],
+            &["2x + 2y dy/dx = 0", "6 + 8 dy/dx = 0", "dy/dx = -3/4"],
+        ),
+        (
+            &["x^2 - y^2 = 1", "dy/dx ="],
+            &["2x - 2y dy/dx = 0", "2y dy/dx = 2x", "dy/dx = x/y"],
+        ),
+        (
+            &["sin(x + y) = 1", "dy/dx ="],
+            &["cos(x + y) (1 + dy/dx) = 0", "cos(x + y) + cos(x + y) dy/dx = 0", "cos(x + y) dy/dx = -cos(x + y)", "dy/dx = -1"],
+        ),
+        // Finals written the textbook way.
+        (
+            &["d/dx (x/(x^2 + 1))"],
+            &["d/dx (x/(x^2 + 1)) = (x^2 + 1 - 2x*x)/(x^2 + 1)^2", "d/dx (x/(x^2 + 1)) = (1 - x^2)/(x^2 + 1)^2"],
+        ),
+        (&["d/dx (sin(x)/x^2)"], &["d/dx (sin(x)/x^2) = (x cos(x) - 2 sin(x))/x^3"]),
+        (
+            &["d/dx (e^x/(x + 1))"],
+            &["d/dx (e^x/(x + 1)) = (e^x*(x + 1) - e^x)/(x + 1)^2", "d/dx (e^x/(x + 1)) = x e^x/(x + 1)^2"],
+        ),
+        (
+            &["d/dx ((2x + 1)^3 (x - 1)^2)"],
+            &[
+                "d/dx ((2x + 1)^3 (x - 1)^2) = 6(2x + 1)^2 (x - 1)^2 + 2(2x + 1)^3 (x - 1)",
+                "d/dx ((2x + 1)^3 (x - 1)^2) = 2(2x + 1)^2 (x - 1) (5x - 2)",
+            ],
+        ),
+        // More related rates with other letters.
+        (
+            &["V = (4/3) pi r^3", "dV/dt = 100 pi", "r = 5", "dr/dt"],
+            &["dV/dt = 4 pi r^2 dr/dt", "100 pi = 100 pi dr/dt", "dr/dt = 1"],
+        ),
+        (
+            &["V = l w h", "dl/dt = 1", "dw/dt = 2", "dh/dt = 3", "l = 2", "w = 3", "h = 4", "dV/dt"],
+            &["dV/dt = (dl/dt w + l dw/dt) h + l w dh/dt", "dV/dt = 46"],
+        ),
+        (
+            &["h^2 + s^2 = 25", "dh/dt = 1", "h = 3", "s = 4", "ds/dt"],
+            &["2h dh/dt + 2s ds/dt = 0", "6 + 8 ds/dt = 0", "8 ds/dt = -6", "ds/dt = -3/4"],
+        ),
+    ];
+    let mut off = Vec::new();
+    for (from, want) in cases {
+        proved(from);
+        let got = lines(from);
+        if got != *want {
+            off.push(format!("{from:?}: {got:?}"));
+        }
+    }
+    assert!(off.is_empty(), "{}", off.join("\n"));
+}
