@@ -90,18 +90,21 @@ const INDEFINITE_CASES: &[Case] = &[
     ),
     (
         &["int 1/(1+e^x) dx"],
-        &[("= x - ln(1 + e^x) + C", "The antiderivative of 1/x is ln(|x|).")],
+        &[
+            ("= int (1 - e^x/(1 + e^x)) dx", "Add and take away the same term on top."),
+            ("= x - ln(1 + e^x) + C", "The antiderivative of 1/x is ln(|x|)."),
+        ],
     ),
 ];
 
 const DEFINITE_CASES: &[Case] = &[
     (
         &["int_0^3 sqrt(9-x^2) dx"],
-        &[("= (9/4) pi", "Put in the limits and subtract.")],
+        &[("= (9/4) pi", "A quarter of a disc of radius 3.")],
     ),
     (
         &["int_(-2)^2 sqrt(4-x^2) dx"],
-        &[("= 2 pi", "Put in the limits and subtract.")],
+        &[("= 2 pi", "Half a disc of radius 2.")],
     ),
     (
         &["int_0^(pi/2) sin(x)^2 dx"],
@@ -167,11 +170,17 @@ const IMPROPER_AND_WORDS_CASES: &[Case] = &[
     ),
     (
         &["int_0^4 1/sqrt(x) dx"],
-        &[("lim_{b->0+} (4 - 2b^(1/2)) = 4", "As a limit: integrate, then take the limit.")],
+        &[
+            ("lim_{b->0+} (4 - 2 sqrt(b)) = 4", "As a limit: integrate, then take the limit."),
+            ("int_0^4 1/sqrt(x) dx = 4", "So it converges."),
+        ],
     ),
     (
         &["int_0^1 1/sqrt(1-x) dx"],
-        &[("lim_{b->1-} (-2(1 - b)^(1/2) - (-2)) = 2", "As a limit: integrate, then take the limit.")],
+        &[
+            ("lim_{b->1-} (-2 sqrt(1 - b) - (-2)) = 2", "As a limit: integrate, then take the limit."),
+            ("int_0^1 1/sqrt(1-x) dx = 2", "So it converges."),
+        ],
     ),
     (
         &["average value of x^2 on [0,3]"],
@@ -210,23 +219,31 @@ const IMPROPER_AND_WORDS_CASES: &[Case] = &[
 const CONTINUATION_CASES: &[Case] = &[
     (
         &["int x e^x dx", "= x e^x - int e^x dx"],
-        &[("int x e^x dx = e^x (-1 + x) + C", "Let u = x, dv = e^x dx.")],
+        &[("= x e^x - e^x + C", "Integrate what is left.")],
     ),
     (
         &["u = x^2+1", "int 2x sqrt(x^2+1) dx", "= int sqrt(u) du"],
-        &[("int 2x sqrt(x^2+1) dx = (2/3)(x^2 + 1)^(3/2) + C", "Substitute back.")],
+        &[
+            ("= (2/3)u^(3/2) + C", "Power rule."),
+            ("= (2/3)(x^2 + 1)^(3/2) + C", "Substitute back."),
+        ],
     ),
 ];
 
 fn run(cases: &[Case]) {
+    let mut off = Vec::new();
     for (page, expected) in cases {
         let want: Vec<(String, String)> = expected
             .iter()
             .map(|(line, why)| (line.to_string(), why.to_string()))
             .collect();
-        assert_eq!(steps(page), want, "{page:?}");
         proved(page);
+        let got = steps(page);
+        if got != want {
+            off.push(format!("{page:?}: {got:?}"));
+        }
     }
+    assert!(off.is_empty(), "{}", off.join("\n"));
 }
 
 #[test]

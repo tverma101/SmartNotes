@@ -1850,7 +1850,8 @@ fn definite_variants(
     let mut inners: Vec<Expr> = vec![f.clone()];
     let stripped = naked_log(f, 0);
     if render_expr(&stripped) != render_expr(f) {
-        inners.push(stripped);
+        // The checker only takes `ln(x)` where `x` stays above zero.
+        inners.insert(0, stripped);
     }
     for inner_expr in &inners {
         let Some(inner) = render_expr(inner_expr).map(|t| in_dummy(&t, src.dummy)) else {
@@ -2086,7 +2087,11 @@ fn indefinite_variants(src: &ParsedInt, integrand: &Expr) -> Vec<Vec<Step>> {
         let term = &terms[0].1;
         let (coeff, rest) = split_coeff(term);
         if coeff != Rational::ONE && !rest.is_empty() {
-            if let Some(rest_cand) = best_candidate(&rebuild_mul(&rest)) {
+            // `2x cos(x^2)` is already `cos(u) du`, so nothing comes out.
+            let fits = chain_candidate(integrand)
+                .and_then(|cand| u_integrand(&cand))
+                .is_some_and(|(left, _)| left == Rational::ONE);
+            if let Some(rest_cand) = best_candidate(&rebuild_mul(&rest)).filter(|_| !fits) {
                 let f = with_number(coeff, rest_cand.f.clone());
                 let cand = Cand { f, kind: rest_cand.kind };
                 if let Some(finished) = finished_step(integrand, &cand, dummy) {
@@ -2283,7 +2288,7 @@ fn indefinite_variants(src: &ParsedInt, integrand: &Expr) -> Vec<Vec<Step>> {
             }
         }
     }
-    // `1/(1 + e^x)`: one minus the sloping quotient.
+    // `1/(1 + e^x)` is `1 - e^x/(1 + e^x)`.
     if let Expr::Div(top, bottom) = integrand {
         let slopes = match bottom.as_ref() {
             Expr::Add(a, b) => {
@@ -2311,8 +2316,8 @@ fn indefinite_variants(src: &ParsedInt, integrand: &Expr) -> Vec<Vec<Step>> {
             {
                 out.push(vec![
                     cont(
-                        format!("int {} d{}", in_dummy(&text, dummy), dummy),
-                        "One minus the sloping quotient.".to_string(),
+                        format!("int ({}) d{}", in_dummy(&text, dummy), dummy),
+                        "Add and take away the same term on top.".to_string(),
                     ),
                     finished.clone(),
                 ]);
@@ -2655,10 +2660,22 @@ fn expr_variants(
     if strip_family_c(text).is_some() {
         return out;
     }
-    out.push(vec![cont(format!("{text} + C"), "Add the constant.")]);
+    // `x e^x - int e^x dx` still has an integral to do.
+    let left_over = text.contains("int ") || text.contains('∫');
+    if !left_over {
+        out.push(vec![cont(format!("{text} + C"), "Add the constant.")]);
+    }
     if let Some(cand) = best_candidate(integrand) {
-        if let Some(finished) = finished_step(integrand, &cand, q.dummy) {
-            if finished.line != out[0][0].line {
+        if let Some(mut finished) = finished_step(integrand, &cand, q.dummy) {
+            if left_over {
+                // The answer as the question alone would have it.
+                if let Some(last) = indefinite_variants(q, integrand).first().and_then(|steps| steps.last()) {
+                    finished = last.clone();
+                }
+                finished.why = "Integrate what is left.".to_string();
+                out.push(vec![finished.clone()]);
+            }
+            if out.iter().all(|steps| finished.line != steps[0].line) || left_over {
                 // A full claim still settles it after a choice line
                 // the checker cannot read as a continuation.
                 if let Some(content) = finished.line.strip_prefix("= ") {
@@ -2916,7 +2933,7 @@ fn definite_from_question(
                 .and_then(|e| const_value(&e))
                 .map(|c| const_text(&c))
             {
-                out.push(vec![cont(value, why)]);
+                out.insert(0, vec![cont(value, why)]);
             }
         }
     }
@@ -2959,8 +2976,8 @@ fn definite_from_question(
             }
         }
     }
-    out.extend(improper);
-    out
+    // An integrand with no value at a bound is a limit before anything else.
+    improper.into_iter().chain(out).collect()
 }
 
 /// Whether a written bound is an infinity of the asked sign.

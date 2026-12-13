@@ -368,7 +368,6 @@ const INT_CASES: &[Case] = &[
     (&["int 1/(1+x^2) dx"], &[("= arctan(x) + C", "Standard antiderivative.")]),
     (&["int 2x cos(x^2) dx"], &[("= sin(x^2) + C", "Let u = x^2, du = 2x dx.")]),
     (&["int 2x (x^2+1)^3 dx"], &[
-        ("= 2 int x (x^2 + 1)^3 dx", "Take the constant out."),
         ("= (x^2 + 1)^4/4 + C", "Let u = x^2 + 1, du = 2x dx."),
     ]),
     (&["int x e^x dx"], &[("= x e^x - e^x + C", "Let u = x, dv = e^x dx.")]),
