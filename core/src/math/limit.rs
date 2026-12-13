@@ -7370,6 +7370,10 @@ enum Growth {
     Zero,
     OscBounded,
     OscUnbounded,
+    /// A power times a proven unit oscillation (`x sin(x)`): the term lies
+    /// between `bound * x^exp` and its negation at the positive end, so a
+    /// same-order power with a larger coefficient still decides the sign.
+    OscPow { exp: Rational, bound: ExactConst },
 }
 
 fn growth_of(kind: InfKind, positive_end: bool) -> Option<Growth> {
@@ -7460,8 +7464,22 @@ fn growth_negate(growth: Growth) -> Option<Growth> {
         Growth::Pow(exp, coeff) => Growth::Pow(exp, coeff.neg()?),
         Growth::Log(m, coeff) => Growth::Log(m, coeff.negated()?),
         Growth::Const(value) => Growth::Const(value.neg()?),
-        Growth::Zero | Growth::OscBounded | Growth::OscUnbounded => growth,
+        Growth::Zero | Growth::OscBounded | Growth::OscUnbounded | Growth::OscPow { .. } => growth,
     })
+}
+
+/// Whether every value of this factor lies between -1 and 1 wherever it
+/// is defined: a sine or cosine, possibly under absolute values,
+/// negations, nonnegative powers and products of such factors. A sum
+/// like `2 + sin(x)` is bounded but not a unit factor, so it fails here.
+fn unit_bounded_factor(expr: &Expr) -> bool {
+    match expr {
+        Expr::Sin(_) | Expr::Cos(_) => true,
+        Expr::Abs(inner) | Expr::Neg(inner) => unit_bounded_factor(inner),
+        Expr::Pow(base, by) if *by >= 0 => unit_bounded_factor(base),
+        Expr::Mul(a, b) => unit_bounded_factor(a) && unit_bounded_factor(b),
+        _ => false,
+    }
 }
 
 /// Growth of a product term such as `x*sqrt(x)`, by adding the power
@@ -7476,6 +7494,7 @@ fn growth_of_product(term: &Expr, positive_end: bool) -> Option<Growth> {
     let mut coeff: Option<ExactConst> = None;
     let mut any_pow = false;
     let mut osc = false;
+    let mut osc_unit = true;
     let mut has_zero = false;
     for (sign, factor) in &factors {
         let kind = inf_classify(factor, positive_end)?;
@@ -7500,8 +7519,15 @@ fn growth_of_product(term: &Expr, positive_end: bool) -> Option<Growth> {
             }
             Growth::OscBounded => {
                 osc = true;
+                // An inverted factor is no longer the written unit factor,
+                // and a bounded sum such as `2 + sin(x)` exceeds one.
+                if *sign < 0 || !unit_bounded_factor(factor) {
+                    osc_unit = false;
+                }
             }
-            Growth::OscUnbounded | Growth::ExpInf(_) | Growth::Log(..) => return None,
+            Growth::OscUnbounded | Growth::OscPow { .. } | Growth::ExpInf(_) | Growth::Log(..) => {
+                return None;
+            }
         }
     }
     if negated {
@@ -7518,12 +7544,27 @@ fn growth_of_product(term: &Expr, positive_end: bool) -> Option<Growth> {
         return Some(Growth::Zero);
     }
     if osc {
-        return Some(if total_exp.numer() < 0 {
-            Growth::Zero
-        } else if total_exp.is_zero() {
-            Growth::OscBounded
-        } else {
-            Growth::OscUnbounded
+        if total_exp.numer() < 0 {
+            return Some(Growth::Zero);
+        }
+        if total_exp.is_zero() {
+            return Some(Growth::OscBounded);
+        }
+        if !osc_unit {
+            return Some(Growth::OscUnbounded);
+        }
+        // The term is the coefficient times a power times a factor in
+        // [-1, 1], so its magnitude is at most the coefficient's.
+        return Some(match coeff.sign()? {
+            s if s < 0 => Growth::OscPow {
+                exp: total_exp,
+                bound: coeff.neg()?,
+            },
+            s if s > 0 => Growth::OscPow {
+                exp: total_exp,
+                bound: coeff,
+            },
+            _ => Growth::Zero,
         });
     }
     if total_exp.is_zero() {
@@ -7571,7 +7612,7 @@ fn sum_inf_limit(expr: &Expr, positive_end: bool) -> Option<LimitValue> {
     }
     let mut growths: Vec<Growth> = Vec::new();
     for (sign, term) in &raw {
-        let growth = inf_classify(term, positive_end)
+        let mut growth = inf_classify(term, positive_end)
             .and_then(|kind| {
                 let kind = if *sign < 0 {
                     inf_negate(kind)?
@@ -7587,11 +7628,25 @@ fn sum_inf_limit(expr: &Expr, positive_end: bool) -> Option<LimitValue> {
                 }
                 Some(g)
             })?;
+        // A product the whole-term classifier only saw as an unbounded
+        // oscillation may still be a power times a unit oscillation,
+        // which the sum rule below can bound exactly.
+        if matches!(growth, Growth::OscUnbounded) {
+            if let Some(mut g) = growth_of_product(term, positive_end) {
+                if *sign < 0 {
+                    g = growth_negate(g)?;
+                }
+                if matches!(g, Growth::OscPow { .. }) {
+                    growth = g;
+                }
+            }
+        }
         growths.push(growth);
     }
     let mut osc_count = 0usize;
     let mut exp_count = 0usize;
     let mut exp_sign = 0i32;
+    let mut osc_pows: Vec<(Rational, ExactConst)> = Vec::new();
     let mut best_pow: Option<(Rational, ExactConst)> = None;
     let mut best_log: Option<(i64, Rational)> = None;
     let mut const_sum: Option<ExactConst> = None;
@@ -7607,6 +7662,9 @@ fn sum_inf_limit(expr: &Expr, positive_end: bool) -> Option<LimitValue> {
             Growth::ExpInf(s) => {
                 exp_count += 1;
                 exp_sign = *s;
+            }
+            Growth::OscPow { exp, bound } => {
+                osc_pows.push((*exp, *bound));
             }
             Growth::Pow(exp, coeff) => {
                 best_pow = Some(match &best_pow {
@@ -7654,6 +7712,63 @@ fn sum_inf_limit(expr: &Expr, positive_end: bool) -> Option<LimitValue> {
         } else {
             LimitValue::NegativeInfinity
         });
+    }
+    // At the positive end a power times a unit oscillation is trapped
+    // between plus and minus its bound times the power. When the leading
+    // power's true coefficient exceeds the total oscillation bound at
+    // that order (or falls short of its negation), every lower term is
+    // negligible beside it and the sign decides. A tie or overlap says
+    // nothing, and at the negative end the power's sign is not tracked
+    // here, so both stay grey exactly as the unbounded refusal did.
+    if !osc_pows.is_empty() {
+        if !positive_end {
+            return None;
+        }
+        let mut lead: Option<Rational> = None;
+        for (exp, _) in &osc_pows {
+            lead = Some(match lead {
+                None => *exp,
+                Some(cur) => {
+                    if rat_cmp(*exp, cur) == Ordering::Greater {
+                        *exp
+                    } else {
+                        cur
+                    }
+                }
+            });
+        }
+        if let Some((pow_exp, _)) = best_pow {
+            if pow_exp.numer() > 0 {
+                lead = Some(match lead {
+                    None => pow_exp,
+                    Some(cur) => {
+                        if rat_cmp(pow_exp, cur) == Ordering::Greater {
+                            pow_exp
+                        } else {
+                            cur
+                        }
+                    }
+                });
+            }
+        }
+        let lead = lead?;
+        let coeff = match best_pow {
+            Some((pow_exp, c)) if rat_cmp(pow_exp, lead) == Ordering::Equal => c,
+            _ => ExactConst::rational(Rational::ZERO),
+        };
+        let mut bound = ExactConst::rational(Rational::ZERO);
+        for (exp, b) in &osc_pows {
+            if rat_cmp(*exp, lead) == Ordering::Equal {
+                bound = bound.add(b)?;
+            }
+        }
+        if coeff.sub(&bound)?.sign() == Some(1) {
+            return Some(LimitValue::PositiveInfinity);
+        }
+        if coeff.add(&bound)?.sign() == Some(-1) {
+            return Some(LimitValue::NegativeInfinity);
+        }
+        return None;
     }
     if let Some((_, coeff)) = best_pow {
         if coeff.is_zero() {
