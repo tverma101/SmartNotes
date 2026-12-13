@@ -719,7 +719,7 @@ impl App {
             *ticks &= u64::MAX.checked_shr(64u32.saturating_sub(lines)).unwrap_or(0);
             // Only the line count sizes the box here. A full layout
             // would also check every line, per keystroke, for nothing.
-            item.bounds.h = words::wrapped_lines(&self.scene.text, text, *size, look, item.bounds.w) as f32 * *size * LEAD;
+            item.bounds.h = words::height(&self.scene.text, text, *size, look, item.bounds.w);
         }
         self.touch(i);
     }

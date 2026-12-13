@@ -405,10 +405,9 @@ impl App {
                 let item = n.items().get(item).filter(|it| it.alive)?;
                 let Body::Words { text, size, look, ticks, .. } = &item.body else { return None };
                 let runs = crate::words::runs(&self.scene.text, text, *size, look, *ticks, item.bounds.w, self.shelf.prefs.sums);
-                let row = runs.iter().rposition(|r| r.para == l)?;
-                let (b, lead) = (item.bounds, size * crate::words::LEAD);
-                let top = b.y + row as f32 * lead;
-                Some([b.x + runs[row].x, top, b.x + runs[row].x + runs[row].w, top + lead])
+                let row = runs.iter().rfind(|r| r.para == l)?;
+                let b = item.bounds;
+                Some([b.x + row.x, b.y + row.y, b.x + row.x + row.w, b.y + row.y + row.h])
             }
         }
     }

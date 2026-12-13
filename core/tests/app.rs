@@ -3167,18 +3167,10 @@ fn a_typed_wrong_line_opens_a_proven_hint_and_a_correction_closes_it() {
     d.write("2x+6=14\n2x=8\nx=5");
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(1.0);
-    let (k, x, y) = {
-        let n = d.app.note().unwrap();
-        let k = (0..n.items().len()).find(|&i| n.items()[i].alive && matches!(n.items()[i].body, Body::Words { .. })).unwrap();
-        let Body::Words { text, size, look, ticks, .. } = &n.items()[k].body else { unreachable!() };
-        let runs = smartnotes::words::runs(&d.app.scene.text, text, *size, look, *ticks, n.items()[k].bounds.w, false);
-        let r = runs.iter().find(|r| r.para == 2).unwrap();
-        let line = runs.iter().position(|r| r.para == 2).unwrap();
-        let b = n.items()[k].bounds;
-        (k, b.x + r.x + r.w + size * 0.55, b.y + line as f32 * size * smartnotes::words::LEAD + size * 0.55)
-    };
-    let c = d.app.scene.camera;
-    d.tap(c.x + c.zoom * x, c.y + c.zoom * y);
+    let k = d.app.note().unwrap().items().iter().position(|i| i.alive && matches!(i.body, Body::Words { .. })).unwrap();
+    // The mark stands past the line as it is set, and takes the tap.
+    let [x, y] = d.app.place(Hit::Word(k, 2)).expect("the mark shows");
+    d.tap(x, y);
     assert_eq!(d.app.shown_hint(), Some("Check the arithmetic on the right side."));
     assert!(matches!(d.app.paragraph_state(k, 2), Some(LineState::Wrong { .. })));
     // The answer preference reveals the proven correction, nothing more.
@@ -13578,7 +13570,7 @@ fn typed_desk(text: &str, para: usize) -> (Desk, [f32; 2]) {
         let n0 = runs.iter().position(|r| r.para == para).unwrap();
         let r = &runs[n0];
         let b = n.items()[k].bounds;
-        screen(&d, b.x + r.x + r.w / 2.0, b.y + (n0 as f32 + 1.0) * size * smartnotes::words::LEAD)
+        screen(&d, b.x + r.x + r.w / 2.0, b.y + r.y + r.h)
     };
     (d, c)
 }
@@ -13595,6 +13587,33 @@ fn pull_typed_row(d: &mut Desk) {
     d.wait(1.0);
     drag_slowly(d, at, 120.0);
     d.wait(0.6);
+}
+
+#[test]
+fn typed_maths_stands_as_maths_until_it_is_typed_in_again() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("Week 3\nint_0^1 (x^2+1)/2 dx = 2/3\nx=4");
+    d.wait(0.3);
+    // Typed out it takes a sign for every `_`, `^`, `/` and bracket over a
+    // fraction; set as maths those are gone.
+    let signs = |d: &Desk| d.app.scene.mid.shapes.iter().filter(|s| s.kind == 2).count();
+    let typed = signs(&d);
+    let h = d.app.note().unwrap().items()[0].bounds.h;
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(0.6);
+    assert!(signs(&d) < typed, "it is set once it is put down: {} of {typed}", signs(&d));
+    let Body::Words { text, .. } = &d.app.note().unwrap().items()[0].body else { unreachable!() };
+    assert_eq!(text, "Week 3\nint_0^1 (x^2+1)/2 dx = 2/3\nx=4", "the note keeps what was typed");
+    assert_eq!(d.app.note().unwrap().items()[0].bounds.h, h, "nothing moves when it is put down");
+    let b = d.app.note().unwrap().items()[0].bounds;
+    d.app.tool = Tool::Words;
+    let c = d.app.scene.camera;
+    d.tap(c.x + c.zoom * (b.x + 20.0), c.y + c.zoom * (b.y + 10.0));
+    d.wait(0.3);
+    assert_eq!((d.app.is_typing(), signs(&d)), (true, typed), "typing in it again shows what was typed");
+    assert_eq!(d.app.wake(), None);
 }
 
 #[test]

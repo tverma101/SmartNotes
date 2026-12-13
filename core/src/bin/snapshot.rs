@@ -2259,6 +2259,27 @@ fn main() {
             let line = a.auto_specs()[0].lines[2].clone();
             spread_by(a, scr(a, line.left + 60.0, line.bottom), 220.0, 1.9);
         }),
+        ("typed-maths", 2.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[200.0, 160.0]], true);
+            "Limits and slopes, week 3\nlim_{x->0} sin(3x)/x = 3\nd/dx (x^2/(x+1)) = (x^2+2x)/(x+1)^2\nint_0^2 (3x^2-2x+1) dx = 6\nint_1^e 1/x dx = 2\nsqrt(x^2+1) = 3/4\n\n2x + 6 = 14\nx = 4"
+                .chars()
+                .for_each(|c| a.key(c));
+            a.tap(Hit::Tool(Tool::Pen));
+        }),
+        ("typed-calculus", 4.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[200.0, 160.0]], true);
+            "x^3 + y^3 = 6xy\ndy/dx =".chars().for_each(|c| a.key(c));
+            a.tap(Hit::Tool(Tool::Pen));
+            run(a, 1.0, 1.8);
+            let b = a.note().unwrap().items()[0].bounds;
+            spread_by(a, scr(a, b.x + 60.0, b.bottom()), 220.0, 1.9);
+        }),
         ("steps-typed", 4.0, |a| {
             a.new_note();
             a.frame(0.5);

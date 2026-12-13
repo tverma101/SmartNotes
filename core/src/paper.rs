@@ -9,7 +9,7 @@ use crate::shapes;
 use crate::theme::*;
 use crate::tools::{Gap, Live};
 use crate::unfold::Work;
-use crate::words::{self, LEAD};
+use crate::words;
 
 /// How thick a mark is, for each size it comes in.
 pub(crate) fn bar_width(size: u8) -> f32 {
@@ -358,15 +358,16 @@ pub(crate) fn ruling(t: Template) -> Vec<([f32; 2], [f32; 2], bool)> {
 /// Sets a text box on the page from its laid-out runs. Returns where the
 /// last line ends.
 #[allow(clippy::too_many_arguments)]
-fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, look: &Look, c: Rgba, paper: Rgba, muted: &[usize], (right, wrong, domain): (Rgba, Rgba, Rgba)) -> (f32, f32) {
+fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, look: &Look, c: Rgba, paper: Rgba, muted: &[usize], editing: bool, (right, wrong, domain): (Rgba, Rgba, Rgba)) -> (f32, f32) {
     let face = words::face(look);
     let mut end = (b.x, b.y);
     let mut ticked = false;
-    for (n, r) in runs.iter().enumerate() {
-        let (x, y) = (b.x + r.x, b.y + n as f32 * size * LEAD);
-        if look.fill && r.w > 0.0 {
+    for r in runs {
+        let (from, w) = r.span(editing);
+        let (x, y) = (b.x + from, b.y + r.y + r.base - size);
+        if look.fill && w > 0.0 {
             let f = if dark(paper) { mix(MARKERS[0], paper, 0.7) } else { MARKERS[0] };
-            l.round(rect(x - 4.0, y + size * 0.1, r.w + 8.0, size * 1.2), 4.0, 0.0, f, f);
+            l.round(rect(x - 4.0, b.y + r.y + size * 0.1, w + 8.0, r.h - size * 0.15), 4.0, 0.0, f, f);
         }
         match r.mark {
             words::Mark::None => {}
@@ -390,19 +391,25 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
             }
         }
         let c = if ticked { mix(c, paper, 0.5) } else { c };
-        let wide = l.text(t, face, size, x, y + size, c, &r.text);
+        let wide = match r.set.as_ref().filter(|_| !editing) {
+            Some(set) => {
+                crate::mathtext::draw(l, t, &set.lay, set.em, x, y + size, c);
+                x + w
+            }
+            None => l.text(t, face, size, x, y + size, c, &r.text),
+        };
         let thin = (size * 0.06).max(1.0);
-        if look.under && r.w > 0.0 {
-            l.fill(rect(x, y + size * 1.1, r.w, thin), c);
+        if look.under && w > 0.0 {
+            l.fill(rect(x, y + size * 1.1, w, thin), c);
         }
-        if (look.strike || ticked) && r.w > 0.0 {
-            l.fill(rect(x, y + size * 0.66, r.w, thin), c);
+        if (look.strike || ticked) && w > 0.0 {
+            l.fill(rect(x, y + size * 0.66, w, thin), c);
         }
         if let Some(s) = &r.sum {
-            l.text(t, Face::SemiBold, size, x + r.w + size * 0.3, y + size, right, s);
+            l.text(t, Face::SemiBold, size, x + w + size * 0.3, y + size, right, s);
         }
         if let Some(state) = r.state.as_ref().filter(|_| !muted.contains(&r.para)) {
-            let (cx, cy) = (x + r.w + size * 0.55, y + size * 0.55);
+            let (cx, cy) = (x + w + size * 0.55, y + size * 0.55);
             match state {
                 LineState::Premise => {}
                 LineState::Proven
@@ -438,13 +445,13 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
 /// The space each wrapped row gives the bytes `span` of paragraph `para`.
 /// An empty span is a place something is missing, and gets a small mark.
 #[allow(clippy::too_many_arguments)]
-fn slip_rects(t: &Text, text: &str, runs: &[words::Run], para: usize, span: std::ops::Range<usize>, b: Rect, size: f32, look: &Look) -> Vec<Rect> {
+fn slip_rects(t: &Text, text: &str, runs: &[words::Run], para: usize, span: std::ops::Range<usize>, b: Rect, size: f32, look: &Look, editing: bool) -> Vec<Rect> {
     let face = words::face(look);
     let raw = text.split('\n').nth(para).unwrap_or("");
     let lead = raw.len() - raw.trim_start().len();
     let (lo, hi) = (lead + span.start, lead + span.end);
     let (mut out, mut from) = (Vec::new(), 0);
-    for (n, r) in runs.iter().enumerate().filter(|(_, r)| r.para == para) {
+    for r in runs.iter().filter(|r| r.para == para) {
         // Rows are the paragraph's own words in order, so each is found
         // after the one before it.
         let Some(at) = raw.get(from..).and_then(|rest| rest.find(r.text.trim_end())).map(|k| from + k) else { break };
@@ -455,8 +462,18 @@ fn slip_rects(t: &Text, text: &str, runs: &[words::Run], para: usize, span: std:
             continue;
         }
         let (Some(before), Some(part)) = (raw.get(at..a), raw.get(a..z)) else { continue };
+        if let Some(set) = r.set.as_ref().filter(|_| !editing) {
+            // Set as maths, the part is wherever its signs ended up.
+            let (lo, hi) = (before.chars().count(), before.chars().count() + part.chars().count().max(1));
+            let ends = |g: &crate::mathtext::Glyph| (g.x, g.x + t.glyph_em(g.face, g.ch).map_or(0.4, |m| m.0) * g.scale);
+            let part = set.lay.glyphs.iter().filter(|g| g.src.is_some_and(|s| (lo..hi).contains(&s))).map(ends);
+            if let Some((from, to)) = part.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) {
+                out.push(rect(b.x + set.x + from * set.em, b.y + r.y, (to - from) * set.em, r.h));
+                continue;
+            }
+        }
         let x = b.x + r.x + t.width(face, size, before);
-        out.push(rect(x, b.y + n as f32 * size * LEAD, t.width(face, size, part).max(size * 0.4), size * LEAD));
+        out.push(rect(x, b.y + r.y, t.width(face, size, part).max(size * 0.4), r.h));
     }
     out
 }
@@ -612,14 +629,14 @@ impl App {
                     let muted: Vec<usize> = (0..text.split('\n').count()).filter(|p| self.ignored(k, *p)).collect();
                     let sums = self.shelf.prefs.sums;
                     let runs = words::runs(&self.scene.text, text, *size, look, *ticks, b.w, sums);
-                    let extent = b.union(&rect(b.x, b.y, b.w, runs.len() as f32 * size * LEAD));
+                    let extent = b.union(&rect(b.x, b.y, b.w, words::foot(&runs)));
                     if !extent.overlaps(&view) {
                         continue;
                     }
                     if self.word_hint.as_ref().is_some_and(|h| h.item == k) {
                         // Keep the evidence below the entire layout so a
                         // card for an early claim cannot cover later work.
-                        let bottom = b.y + runs.len() as f32 * size * LEAD;
+                        let bottom = b.y + words::foot(&runs);
                         hint_anchor = Some(rect(b.x, bottom, b.w, 0.0));
                     }
                     let verdicts = (self.mark_on(State::Right, paper), self.mark_on(State::Wrong, paper), self.mark_on(State::DomainOnly, paper));
@@ -635,33 +652,33 @@ impl App {
                         None => 0,
                     };
                     let spot = (editing == Some(k)).then(|| words::caret_spot(&self.scene.text, text, *size, look, &b, caret));
-                    set(l, &mut self.scene.text, b, &runs, *size, look, c, paper, &muted, verdicts);
+                    set(l, &mut self.scene.text, b, &runs, *size, look, c, paper, &muted, editing == Some(k), verdicts);
                     // While its hint is open, the part that slipped is laid
                     // over with the help colour: not a verdict, not a guess.
                     let card = self.word_hint.as_ref().filter(|h| h.item == k).and_then(|h| Some((h.para, h.located.as_ref()?, self.hint_open.now(self.now))));
                     let steps = self.unfolded.as_ref().filter(|u| u.work == Work::Typed(k)).and_then(|u| Some((u.line, u.located.as_ref()?, u.open.now(self.now).min(1.0))));
                     if let Some((para, loc, kk)) = card.or(steps) {
                         let help = stand_out(PLUM, &[paper], READABLE);
-                        for r in slip_rects(&self.scene.text, text, &runs, para, loc.start..loc.end, b, *size, look) {
-                            l.round(rect(r.x - 2.0, r.y + size * 0.08, r.w + 4.0, size * 1.15), 4.0, 0.0, alpha(help, 0.16 * kk), alpha(help, 0.16 * kk));
-                            l.fill(rect(r.x, r.y + size * 1.28, r.w, 2.0), alpha(help, kk));
+                        for r in slip_rects(&self.scene.text, text, &runs, para, loc.start..loc.end, b, *size, look, editing == Some(k)) {
+                            l.round(rect(r.x - 2.0, r.y + size * 0.08, r.w + 4.0, r.h - size * 0.2), 4.0, 0.0, alpha(help, 0.16 * kk), alpha(help, 0.16 * kk));
+                            l.fill(rect(r.x, r.bottom() - size * 0.07, r.w, 2.0), alpha(help, kk));
                         }
                     }
                     if let Some((x, y)) = spot {
                         l.fill(rect(x + 1.0, y, 2.0, *size * 1.05), COBALT);
                     }
                     let mut rows: Vec<Option<Rect>> = vec![None; text.split('\n').count()];
-                    for (n, r) in runs.iter().enumerate() {
+                    for r in runs.iter() {
+                        let (from, w) = r.span(editing == Some(k));
                         let flagged = matches!(r.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. }));
                         if flagged && !muted.contains(&r.para) {
-                            let y = b.y + n as f32 * size * LEAD;
-                            let row = rect(b.x + r.x - size * 0.2, y, r.w.max(size * 0.8) + size * 0.4, size * LEAD);
+                            let row = rect(b.x + from - size * 0.2, b.y + r.y, w.max(size * 0.8) + size * 0.4, r.h);
                             rows[r.para] = Some(rows[r.para].map_or(row, |old| old.union(&row)));
                         }
                         let marked = matches!(r.state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. }));
                         if marked && !muted.contains(&r.para) {
-                            let cx = b.x + r.x + r.w + size * 0.55;
-                            let cy = b.y + n as f32 * size * LEAD + size * 0.55;
+                            let cx = b.x + from + w + size * 0.55;
+                            let cy = b.y + r.y + r.base - size * 0.45;
                             marks.push((rect(cx - size * 0.8, cy - size * 0.8, size * 1.6, size * 1.6), Hit::Word(k, r.para)));
                         }
                     }
@@ -2033,8 +2050,8 @@ impl App {
                         }
                     }
                     Body::Words { text, size, color, look, .. } => {
-                        for (j, r) in words::runs(&self.scene.text, text, *size, look, 0, s.bounds.w, false).iter().enumerate() {
-                            let (x, y) = (s.bounds.x + r.x, s.bounds.y + (j as f32 * LEAD + 0.68) * size);
+                        for r in words::runs(&self.scene.text, text, *size, look, 0, s.bounds.w, false).iter() {
+                            let (x, y) = (s.bounds.x + r.x, s.bounds.y + r.y + r.base - 0.32 * size);
                             if r.mark != words::Mark::None {
                                 let k0 = size * 0.4;
                                 l.capsule(pt(s.bounds.x + k0, y), pt(s.bounds.x + k0 + 0.1, y), size * k * 0.3, size * k * 0.3, seen(*color, paper));

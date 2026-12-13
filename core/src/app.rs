@@ -7911,8 +7911,7 @@ impl App {
                 }
                 let work = Work::Typed(k);
                 let shown = self.unfolded_here(work, para).map_or(0.0, |_| self.unfolded_height());
-                let top = b.y + row as f32 * size * words::LEAD;
-                let bottom = top + size * words::LEAD;
+                let (top, bottom) = (b.y + run.y, b.y + run.y + run.h);
                 if !(lo < bottom + shown && hi >= bottom) {
                     continue;
                 }

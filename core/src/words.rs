@@ -80,7 +80,12 @@ const MAX_LAID_BYTES: usize = 8 * 1024 * 1024;
 fn laid_bytes(key: &RunsKey, runs: &std::rc::Rc<Vec<Run>>) -> usize {
     key.text.capacity()
         + runs.capacity() * std::mem::size_of::<Run>()
-        + runs.iter().map(|r| r.text.capacity() + r.sum.as_ref().map_or(0, String::capacity)).sum::<usize>()
+        + runs.iter().map(|r| r.text.capacity() + r.sum.as_ref().map_or(0, String::capacity) + r.set.as_ref().map_or(0, set_bytes)).sum::<usize>()
+}
+
+fn set_bytes(set: &Set) -> usize {
+    use crate::mathtext::{Glyph, Layout, Rule};
+    std::mem::size_of::<Layout>() + set.lay.glyphs.capacity() * std::mem::size_of::<Glyph>() + set.lay.rules.capacity() * std::mem::size_of::<Rule>()
 }
 
 type LaidOut = std::collections::HashMap<u64, (RunsKey, std::rc::Rc<Vec<Run>>, usize)>;
@@ -111,6 +116,11 @@ pub struct Run {
     /// How far in it starts, and how wide it is.
     pub x: f32,
     pub w: f32,
+    /// Its row: how far down the box it starts, how tall it is, and where the
+    /// writing stands in it. A row of maths is as tall as its fractions.
+    pub y: f32,
+    pub h: f32,
+    pub base: f32,
     pub mark: Mark,
     /// The answer, if it's a sum ending in "=".
     pub sum: Option<String>,
@@ -119,6 +129,73 @@ pub struct Run {
     /// The paragraph this run belongs to, and its state on every wrapped run.
     pub para: usize,
     pub para_state: Option<LineState>,
+    /// The same line set as maths, for while it is not being typed.
+    pub(crate) set: Option<Set>,
+}
+
+/// A line of typed maths, typeset.
+#[derive(Clone)]
+pub(crate) struct Set {
+    pub lay: std::rc::Rc<crate::mathtext::Layout>,
+    /// Letter size, in page units.
+    pub em: f32,
+    /// How far in it starts. It is not as wide as the text it stands for.
+    pub x: f32,
+}
+
+impl Run {
+    /// How far in the line starts and how wide it is as it is drawn now.
+    pub(crate) fn span(&self, editing: bool) -> (f32, f32) {
+        match self.set.as_ref().filter(|_| !editing) {
+            Some(s) => (s.x, s.lay.width * s.em),
+            None => (self.x, self.w),
+        }
+    }
+}
+
+/// Whether a line is maths and nothing else: it says or asks something, with
+/// no word in it but the names maths is written with. A date or a lone letter
+/// is neither.
+fn only_maths(line: &str) -> bool {
+    const NAMES: [&str; 35] = [
+        "sin", "cos", "tan", "sec", "csc", "cot", "arcsin", "arccos", "arctan", "asin", "acos", "atan", "ln", "log", "exp", "sqrt", "abs", "lim", "int",
+        "sum", "inf", "infinity", "pi", "theta", "alpha", "beta", "phi", "or", "xy", "yx", "ab", "ac", "bc", "DNE", "deg",
+    ];
+    let mut says = line.contains(['=', '<', '>', '≤', '≥', '≠']);
+    for word in line.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()) {
+        let mut c = word.chars();
+        let named = NAMES.contains(&word);
+        match (c.next(), c.next(), c.next()) {
+            (Some(_), None, _) => {}
+            (Some('d'), Some(_), None) => says |= line.contains("/d"),
+            _ if named => says |= word.len() > 2 && word != "deg",
+            _ => return false,
+        }
+    }
+    says
+}
+
+/// The line typeset, or None to leave it as typed.
+fn set_as_maths(t: &Text, line: &str, size: f32, look: &Look, room: f32) -> Option<(crate::mathtext::Layout, f32)> {
+    // Maths letters are smaller than the words' at one size; this evens them.
+    const EVEN: f32 = 1.15;
+    if look.bold || !only_maths(line) {
+        return None;
+    }
+    let lay = crate::mathtext::layout(line, t)?;
+    (lay.width * EVEN * size <= room).then_some((lay, EVEN * size))
+}
+
+/// How tall a row is and where its writing stands, with room for `set`.
+fn row(set: Option<&(crate::mathtext::Layout, f32)>, size: f32) -> (f32, f32) {
+    let Some((lay, em)) = set else { return (size * LEAD, size) };
+    // Plain maths keeps to the lines' own spacing; only what is taller than
+    // a line asks for more, and then for air above and below too.
+    let (up, down) = (lay.ascent * em, lay.descent * em);
+    let air = size * 0.16;
+    let base = if up > size * 1.02 { up + air } else { size };
+    let foot = if down > size * 0.36 { down + air } else { size * (LEAD - 1.0) };
+    (base + foot, base)
 }
 
 pub fn face(look: &Look) -> Face {
@@ -648,13 +725,22 @@ pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32,
     })
 }
 
-/// How many laid-out lines `runs` would make, without checking the
-/// text. Sizing a box while typing asks this per keystroke; checking
-/// every line again just to count them lags the keyboard.
-pub fn wrapped_lines(t: &Text, text: &str, size: f32, look: &Look, room: f32) -> usize {
+/// Where the last row ends.
+pub(crate) fn foot(runs: &[Run]) -> f32 {
+    runs.last().map_or(0.0, |r| r.y + r.h)
+}
+
+/// How tall the rows `runs` would make are together, without checking the
+/// text. Sizing a box while typing asks this per keystroke; checking every
+/// line again just to add them up lags the keyboard.
+pub fn height(t: &Text, text: &str, size: f32, look: &Look, room: f32) -> f32 {
     let face = face(look);
     let room = (room - indent(look, size)).max(size);
-    text.split('\n').map(|para| t.wrap(face, size, para, room).len()).sum()
+    let tall = |para| match t.wrap(face, size, para, room).len() {
+        1 => row(set_as_maths(t, para, size, look, room).as_ref(), size).0,
+        lines => lines as f32 * size * LEAD,
+    };
+    text.split('\n').map(tall).sum()
 }
 
 fn runs_inner(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32, sums: bool) -> Vec<Run> {
@@ -662,17 +748,20 @@ fn runs_inner(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f3
     let room = (room - from).max(size);
     let states = checks(text);
     let mut out = Vec::new();
+    let mut y = 0.0;
     for (k, para) in text.split('\n').enumerate() {
         let lines = t.wrap(face, size, para, room);
         let last = lines.len() - 1;
         for (i, line) in lines.into_iter().enumerate() {
             let w = t.width(face, size, line.trim_end());
-            let x = from
-                + match look.side {
+            let start = |w: f32| {
+                from + match look.side {
                     Side::Left => 0.0,
                     Side::Middle => (room - w) / 2.0,
                     Side::Right => room - w,
-                };
+                }
+            };
+            let x = start(w);
             let mark = match look.list {
                 _ if i > 0 => Mark::None,
                 List::None => Mark::None,
@@ -683,7 +772,11 @@ fn runs_inner(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f3
             let sum = if sums && i == last { answer(para) } else { None };
             let para_state = states.get(k).cloned().flatten();
             let state = if i == last { para_state.clone() } else { None };
-            out.push(Run { text: line, x, w, mark, sum, state, para: k, para_state });
+            let maths = if last == 0 { set_as_maths(t, para, size, look, room) } else { None };
+            let (h, base) = row(maths.as_ref(), size);
+            let set = maths.map(|(lay, em)| Set { x: start(lay.width * em), lay: std::rc::Rc::new(lay), em });
+            out.push(Run { text: line, x, w, y, h, base, mark, sum, state, para: k, para_state, set });
+            y += h;
         }
     }
     out
@@ -716,13 +809,13 @@ pub fn caret_spot(t: &Text, text: &str, size: f32, look: &Look, b: &Rect, caret:
         let len = r.text.chars().count();
         if remaining <= len {
             let prefix: String = r.text.chars().take(remaining).collect();
-            return (b.x + r.x + t.width(face, size, &prefix), b.y + n as f32 * size * LEAD + size * 0.15);
+            return (b.x + r.x + t.width(face, size, &prefix), b.y + r.y + r.base - size * 0.85);
         }
         remaining -= len;
     }
     if let Some(n) = last {
         let r = &runs[n];
-        return (b.x + r.x + t.width(face, size, &r.text), b.y + n as f32 * size * LEAD + size * 0.15);
+        return (b.x + r.x + t.width(face, size, &r.text), b.y + r.y + r.base - size * 0.85);
     }
     (b.x, b.y + size * 0.15)
 }
@@ -732,12 +825,12 @@ pub fn check_at(t: &Text, text: &str, size: f32, look: &Look, b: &Rect, x: f32, 
     if look.list != List::Checks || x < b.x - 12.0 || x > b.x + indent(look, size) {
         return None;
     }
-    let at = ((y - b.y) / (size * LEAD)).floor();
     let runs = runs(t, text, size, look, 0, b.w, false);
-    if at < 0.0 || !matches!(runs.get(at as usize)?.mark, Mark::Check(_)) {
+    let at = runs.iter().position(|r| (r.y..r.y + r.h).contains(&(y - b.y)))?;
+    if !matches!(runs[at].mark, Mark::Check(_)) {
         return None;
     }
-    Some(runs[..at as usize].iter().filter(|r| r.mark != Mark::None).count()).filter(|k| *k < 64)
+    Some(runs[..at].iter().filter(|r| r.mark != Mark::None).count()).filter(|k| *k < 64)
 }
 
 // ---- sums ----
@@ -866,7 +959,7 @@ pub fn answer(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, checks, context, equation, ignore_key, laid_out_bytes, runs, wrapped_lines, MAX_LAID_BYTES};
+    use super::{answer, checks, context, equation, ignore_key, foot, height, laid_out_bytes, only_maths, runs, MAX_LAID_BYTES};
     use crate::draw::Text;
     use crate::model::Look;
     use crate::check::LineState;
@@ -1500,9 +1593,32 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_lines_counts_the_same_lines_as_a_layout() {
-        // The typing path sizes boxes with this count alone, so it
-        // must match a full layout exactly, indents included.
+    fn only_lines_of_maths_are_set_as_maths() {
+        for maths in ["x=4", "lim_{x->0} sin(x)/x", "d/dx (x^2) =", "dy/dx = 2x", "x = 1 or x = 2", "3*4 =", "int x dx", "sqrt(9)"] {
+            assert!(only_maths(maths), "{maths}");
+        }
+        for words in ["", "x", "a", "12/13/2026", "3-4", "see page 4", "speed = distance/time", "I do", "a/b", "then x = 4", "pi"] {
+            assert!(!only_maths(words), "{words}");
+        }
+        let t = Text::default();
+        let look = Look::default();
+        let laid = runs(&t, "x=4\nint_0^1 (x^2+1)/2 dx = 2/3\nan ordinary line", 20.0, &look, 0, 400.0, false);
+        assert!(laid[0].set.is_some() && laid[1].set.is_some() && laid[2].set.is_none());
+        assert_eq!((laid[0].h, laid[0].base), (laid[2].h, laid[2].base), "plain maths keeps the lines' spacing");
+        assert!(laid[1].h > 1.5 * laid[0].h, "a fraction has the room it needs");
+        for r in laid.iter() {
+            if let Some(s) = &r.set {
+                assert!(s.lay.ascent * s.em <= r.base + 0.01 && s.lay.descent * s.em <= r.h - r.base + 0.01, "{} stays in its row", r.text);
+            }
+        }
+        let bold = Look { bold: true, ..Default::default() };
+        assert!(runs(&t, "x=4", 20.0, &bold, 0, 400.0, false)[0].set.is_none(), "there is no bold maths face");
+    }
+
+    #[test]
+    fn a_box_is_as_tall_as_its_rows() {
+        // The typing path sizes boxes with this alone, so it must match a
+        // full layout exactly, indents included.
         let t = Text::default();
         let plain = Look::default();
         let numbered = Look { list: crate::model::List::Numbers, ..Default::default() };
@@ -1516,12 +1632,13 @@ mod tests {
             ("aaaaaaaaaa bbbbbbbbbb", &numbered, 240.0),
             ("aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd", &numbered, 400.0),
             ("2x+6=14\n2x=8\nx=4", &numbered, 90.0),
+            ("lim_{x->0} sin(x)/x = 1\nso\nd/dx (x^2/2) = x", &plain, 400.0),
+            ("lim_{x->0} sin(x)/x = 1\nso\nd/dx (x^2/2) = x", &numbered, 60.0),
         ] {
-            assert_eq!(
-                wrapped_lines(&t, text, 20.0, look, room),
-                runs(&t, text, 20.0, look, 0, room, false).len(),
-                "{text:?} room {room}"
-            );
+            let laid = runs(&t, text, 20.0, look, 0, room, false);
+            let (a, b) = (height(&t, text, 20.0, look, room), foot(&laid));
+            assert!((a - b).abs() < 0.01, "{text:?} room {room}: {a} against {b}");
+            assert!(laid.windows(2).all(|w| w[0].y + w[0].h == w[1].y), "rows meet");
         }
     }
 

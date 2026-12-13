@@ -5,7 +5,7 @@ use crate::model::{page_rect, Body, Id, Nib, Note, Point, Template, PAGE_H, PAGE
 use crate::paper::{ruling, RULE};
 use crate::store;
 use crate::theme::*;
-use crate::words::{self as set, Mark, LEAD};
+use crate::words::{self as set, Mark};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::io;
@@ -216,6 +216,16 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
     // Highlighter on dark paper. A worksheet's page is light in any note.
     let glow = p.add("<</BM/Lighten/CA 0.4>>", None);
 
+    // Typed maths is set as it is on screen, in the faces it uses there.
+    let typed: Vec<_> = n
+        .live_items()
+        .filter_map(|i| match &i.body {
+            Body::Words { text: t, size, look, ticks, .. } => Some(set::runs(text, t, *size, look, *ticks, i.bounds.w, sums)),
+            _ => None,
+        })
+        .collect();
+    let (maths, glyph_fonts) = embed_maths(&mut p, text, typed.iter().flat_map(|runs| runs.iter()).filter_map(|r| r.set.as_ref()).map(|s| &*s.lay));
+
     let mut images: Vec<(Id, usize)> = Vec::new();
     let mut image = |p: &mut Pdf, id: Id| -> io::Result<usize> {
         if let Some(i) = images.iter().find(|i| i.0 == id) {
@@ -271,12 +281,13 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
                         out.push_str("ET\n");
                     };
                     let mut ticked = false;
-                    for (k, r) in set::runs(text, t, *size, look, *ticks, s.bounds.w, sums).iter().enumerate() {
-                        let y = s.bounds.y - top + k as f32 * size * LEAD;
-                        let (left, x) = (s.bounds.x, s.bounds.x + r.x);
-                        if look.fill && r.w > 0.0 {
+                    for r in set::runs(text, t, *size, look, *ticks, s.bounds.w, sums).iter() {
+                        let y = s.bounds.y - top + r.y + r.base - size;
+                        let (from, w) = r.span(false);
+                        let (left, x) = (s.bounds.x, s.bounds.x + from);
+                        if look.fill && w > 0.0 {
                             let f = if dark(paper) { mix(MARKERS[0], paper, 0.7) } else { MARKERS[0] };
-                            let _ = writeln!(out, "{} rg {:.2} {:.2} {:.2} {:.2} re f", rgb_of(f), x - 4.0, y + size * 0.1, r.w + 8.0, size * 1.2);
+                            let _ = writeln!(out, "{} rg {:.2} {:.2} {:.2} {:.2} re f", rgb_of(f), x - 4.0, s.bounds.y - top + r.y + size * 0.1, w + 8.0, r.h - size * 0.15);
                         }
                         match r.mark {
                             Mark::None => {}
@@ -295,15 +306,18 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
                             }
                         }
                         let c = if ticked { mix(c, paper, 0.5) } else { c };
-                        say(&mut out, font, x, y + size, c, &r.text);
+                        match &r.set {
+                            Some(set) => draw_maths(&mut out, &set.lay, &glyph_fonts, set.em, [x, y + size], c),
+                            None => say(&mut out, font, x, y + size, c, &r.text),
+                        }
                         for (on, at) in [(look.under, 1.12), (look.strike || ticked, 0.68)] {
-                            if on && r.w > 0.0 {
+                            if on && w > 0.0 {
                                 let y = y + size * at;
-                                let _ = writeln!(out, "{} RG {:.2} w {x:.2} {y:.2} m {:.2} {y:.2} l S", rgb_of(c), size * 0.06, x + r.w);
+                                let _ = writeln!(out, "{} RG {:.2} w {x:.2} {y:.2} m {:.2} {y:.2} l S", rgb_of(c), size * 0.06, x + w);
                             }
                         }
                         if let Some(sum) = &r.sum {
-                            say(&mut out, "F2", x + r.w + size * 0.3, y + size, OK, sum);
+                            say(&mut out, "F2", x + w + size * 0.3, y + size, OK, sum);
                         }
                     }
                 }
@@ -351,7 +365,7 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
         }
         pages.push(p.add(
             &format!(
-                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 {:.2}]/Contents {content} 0 R/Resources<</Font<</F1 3 0 R/F2 4 0 R/F3 6 0 R>>/ExtGState<</M {marker} 0 R>>/XObject<<{x}>>>>>>",
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 {:.2}]/Contents {content} 0 R/Resources<</Font<</F1 3 0 R/F2 4 0 R/F3 6 0 R{maths}>>/ExtGState<</M {marker} 0 R>>/XObject<<{x}>>>>>>",
                 PAGE_H * K
             ),
             None,
@@ -483,6 +497,39 @@ fn embed_face(p: &mut Pdf, text: &Text, face: Face, name: &str, glyphs: &BTreeSe
     (font, ids.into_iter().map(|(gid, ch)| ((face, ch), (name.to_string(), gid))).collect())
 }
 
+/// Embeds the faces these lines actually use, whole, so the page matches the
+/// screen glyph for glyph and its text stays selectable. Returns them as font
+/// resources, named from F4 on.
+fn embed_maths<'a>(p: &mut Pdf, text: &Text, lays: impl Iterator<Item = &'a crate::mathtext::Layout>) -> (String, FaceGlyphs) {
+    let mut used: HashMap<Face, BTreeSet<char>> = HashMap::new();
+    for g in lays.flat_map(|lay| &lay.glyphs) {
+        used.entry(g.face).or_default().insert(g.ch);
+    }
+    let (mut fonts, mut glyphs, mut next) = (String::new(), FaceGlyphs::new(), 4);
+    for face in [Face::Math, Face::MathItalic, Face::MathSize1, Face::MathSize2, Face::MathSize3, Face::MathSize4, Face::Regular, Face::SemiBold] {
+        let Some(chars) = used.get(&face) else { continue };
+        let name = format!("F{next}");
+        next += 1;
+        let (obj, map) = embed_face(p, text, face, &name, chars);
+        let _ = write!(fonts, "/{name} {obj} 0 R");
+        glyphs.extend(map);
+    }
+    (fonts, glyphs)
+}
+
+/// Writes one typeset line from its left end and baseline.
+fn draw_maths(out: &mut String, lay: &crate::mathtext::Layout, fonts: &FaceGlyphs, em: f32, [x, y]: [f32; 2], c: Rgba) {
+    for r in &lay.rules {
+        let _ = writeln!(out, "{} RG {:.2} w {:.2} {:.2} m {:.2} {:.2} l S", rgb_of(c), r.thick * em, x + r.x1 * em, y + r.y1 * em, x + r.x2 * em, y + r.y2 * em);
+    }
+    for g in &lay.glyphs {
+        // Its face was embedded from these very lines, and the code shown is
+        // its glyph index in that face.
+        let Some((font, gid)) = fonts.get(&(g.face, g.ch)) else { continue };
+        let _ = writeln!(out, "{} rg BT 1 0 0 -1 {:.2} {:.2} Tm /{font} {:.2} Tf <{gid:04X}> Tj ET", rgb_of(c), x + g.x * em, y + g.y * em, em * g.scale);
+    }
+}
+
 /// One typeset question as a clean PDF: the worksheet crop first when the
 /// question sits on a printed page, then each readable line typeset as
 /// vector text with its verdict mark. None when no line can be typeset.
@@ -508,25 +555,8 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
     p.add("<</BM/Multiply>>", None);
     p.add("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", None);
 
-    // The faces these lines actually use, embedded whole, so the copy
-    // matches the screen glyph for glyph and its text stays selectable.
-    let mut used_faces: HashMap<Face, BTreeSet<char>> = HashMap::new();
-    for (lay, _) in &rows {
-        for g in &lay.glyphs {
-            used_faces.entry(g.face).or_default().insert(g.ch);
-        }
-    }
-    let mut glyph_fonts: HashMap<(Face, char), (String, u16)> = HashMap::new();
-    let mut font_res = String::from("/F1 3 0 R/F2 4 0 R");
-    let mut next_font = 4;
-    for face in [Face::Math, Face::MathItalic, Face::MathSize1, Face::MathSize2, Face::MathSize3, Face::MathSize4, Face::Regular, Face::SemiBold] {
-        let Some(chars) = used_faces.get(&face) else { continue };
-        let name = format!("F{next_font}");
-        next_font += 1;
-        let (obj, map) = embed_face(&mut p, text, face, &name, chars);
-        let _ = write!(font_res, "/{name} {obj} 0 R");
-        glyph_fonts.extend(map);
-    }
+    let (maths, glyph_fonts) = embed_maths(&mut p, text, rows.iter().map(|(lay, _)| lay));
+    let font_res = format!("/F1 3 0 R/F2 4 0 R{maths}");
 
     const W: f32 = 612.0;
     const H: f32 = 792.0;
@@ -575,15 +605,7 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
             cursor = MARGIN;
         }
         let baseline = cursor + lay.ascent * em;
-        for r in &lay.rules {
-            let _ = writeln!(out, "{} RG {:.2} w {:.2} {:.2} m {:.2} {:.2} l S", rgb_of(seen(INK, PAPER)), r.thick * em, MARGIN + r.x1 * em, baseline + r.y1 * em, MARGIN + r.x2 * em, baseline + r.y2 * em);
-        }
-        for g in &lay.glyphs {
-            // Each glyph's face was embedded above from these very
-            // rows, and the code shown is its glyph index in that face.
-            let Some((font, gid)) = glyph_fonts.get(&(g.face, g.ch)) else { continue };
-            let _ = writeln!(out, "{} rg BT 1 0 0 -1 {:.2} {:.2} Tm /{font} {:.2} Tf <{gid:04X}> Tj ET", rgb_of(seen(INK, PAPER)), MARGIN + g.x * em, baseline + g.y * em, em * g.scale);
-        }
+        draw_maths(&mut out, lay, &glyph_fonts, em, [MARGIN, baseline], seen(INK, PAPER));
         if let Some(mark) = mark {
             let (mx, my) = (W - MARGIN - 16.0, baseline - (lay.ascent - lay.descent) / 2.0 * em);
             match mark {
@@ -930,5 +952,24 @@ mod tests {
         assert!(clip < text, "the crop comes before the typeset lines: {content}");
         assert!(content.contains("/I"), "the worksheet picture is drawn: {content}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Typed maths leaves as it looks on the page, in the same faces, and
+    /// words and sums beside it stay words.
+    #[test]
+    fn typed_maths_is_exported_as_maths() {
+        let mut n = Note::blank(1, "x", INK);
+        let text = "Limits, week 3\nlim_{x->0} sin(3x)/x = 3\nd/dx (x^2/(x+1)) = (x^2+2x)/(x+1)^2\n3*4 =";
+        for (k, look) in [crate::model::Look::default(), crate::model::Look { bold: true, ..Default::default() }].into_iter().enumerate() {
+            n.items_mut().push(Item::new(Body::Words { text: text.into(), size: 22.0, color: INK, look, ticks: 0 }, rect(60.0, 60.0 + 420.0 * k as f32, 600.0, 300.0)));
+        }
+        let dir = folder("typed-maths");
+        let file = pdf(&n, &Text::default(), true, &dir).unwrap();
+        let file = String::from_utf8_lossy(&file);
+        assert!(file.contains("/BaseFont/KaTeX_Main-Regular") && file.contains("/F4 "), "the maths faces come along");
+        n.items_mut().remove(0);
+        let plain = pdf(&n, &Text::default(), true, &dir).unwrap();
+        assert!(!String::from_utf8_lossy(&plain).contains("KaTeX"), "bold text is not set as maths, so needs no such face");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
