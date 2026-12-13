@@ -2602,8 +2602,8 @@ impl App {
         self.tap_library(h);
         self.tap_settings(h);
         self.tap_note(h, menu);
-        // "Select notes" starts an empty selection on purpose.
-        if h != Hit::SelectNone {
+        // "Select notes" and "Select all" set the selection on purpose.
+        if h != Hit::SelectNone && h != Hit::PickAll {
             self.keep_picked_visible();
         }
     }
