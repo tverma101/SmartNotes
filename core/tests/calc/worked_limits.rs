@@ -478,6 +478,27 @@ const INT_CASES: &[Case] = &[
 ];
 
 #[test]
+fn numeric_difference_quotients_expand_cancel_and_put_in() {
+    let cases: &[Case] = &[
+        (&["lim_{h->0} ((2+h)^2-4)/h"], &[
+            ("= lim_{h->0} (h^2 + 4h)/h", "Expand."),
+            ("= lim_{h->0} h + 4", "Cancel h."),
+            ("= 4", "Put in h = 0."),
+        ]),
+        (&["lim_{h->0} ((2+h)^3-8)/h"], &[
+            ("= lim_{h->0} (h^3 + 6h^2 + 12h)/h", "Expand."),
+            ("= lim_{h->0} h^2 + 6h + 12", "Cancel h."),
+            ("= 12", "Put in h = 0."),
+        ]),
+    ];
+    for (page, want) in cases {
+        proved(page);
+        let want: Vec<(String, String)> = want.iter().map(|(l, w)| (l.to_string(), w.to_string())).collect();
+        assert_eq!(steps(page), want, "{page:?}");
+    }
+}
+
+#[test]
 fn integrals_are_worked_one_move_to_a_line() {
     let mut off = Vec::new();
     for (page, want) in INT_CASES {

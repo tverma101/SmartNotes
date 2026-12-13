@@ -11,14 +11,42 @@ use super::gather::{gathered, hidden_power, Roots};
 use super::{plainly_right, Step, MAX_STEPS};
 use crate::check::check;
 use crate::insight::{diff, norm, rat_text, render_expr, render_nice, render_poly, simp};
-use crate::math::{names_var, parse, substitute_var, Expr, Rational};
+use crate::math::{const_value, names_var, parse, substitute_var, Expr, Polynomial, Rational};
 
 /// The steps from the last line of `page` to the answer.
 pub(super) fn plan(page: &[&str], wrong: Option<&str>) -> Option<Vec<Step>> {
     if tangent_asked(page, wrong) {
         return tangent(page, wrong);
     }
+    // `f'(x) = 0`: solve it, whether it stands on the page or was attempted.
+    if let Some(lhs) = wrong.and_then(zero_lhs) {
+        if let Some(ask) = parse_ask(lhs) {
+            if let Some(steps) = critical_steps(page, &ask, page.len()) {
+                return Some(steps);
+            }
+        }
+    }
     let last = page.last()?.trim();
+    if let Some(lhs) = zero_lhs(last) {
+        if let Some(ask) = parse_ask(lhs) {
+            if let Some(steps) = critical_steps(page, &ask, page.len() - 1) {
+                return Some(steps);
+            }
+        }
+    }
+    // A words-only last line after `f'(x) = 0` (a second derivative test
+    // ask) still takes the solve steps from that line.
+    if !last.contains('=') {
+        for (index, line) in page.iter().enumerate().rev() {
+            if let Some(lhs) = zero_lhs(line) {
+                if let Some(ask) = parse_ask(lhs) {
+                    if let Some(steps) = critical_steps(page, &ask, index) {
+                        return Some(steps);
+                    }
+                }
+            }
+        }
+    }
     // A pending claim, or a bare `d/dx (...)` question, is the ask.
     if let Some(ask) = pending_ask(last).or_else(|| bare_ask(last)) {
         return work(page, &ask, page.len() - 1);
@@ -49,15 +77,41 @@ fn work(page: &[&str], ask: &Ask, ask_at: usize) -> Option<Vec<Step>> {
     match &ask.kind {
         Kind::Dx { body, letter } => {
             let body_x = renamed(body, *letter)?;
+            if let Some(steps) = ftc_steps(page, &ask.lhs, &body_x, *letter) {
+                return Some(steps);
+            }
             let expr = parse_shallow(&body_x)?;
             first_steps(page, &ask.lhs, &expr, *letter, true, None)
+        }
+        Kind::Dx2 { body, letter } => {
+            let body_x = renamed(body, *letter)?;
+            let expr = parse_shallow(&body_x)?;
+            let first = diff_of(&expr)?;
+            let second = diff_of(&first)?;
+            let first_text = final_texts(&first, false).into_iter().next()?;
+            let second_text = final_texts(&second, false).into_iter().next()?;
+            let first_lhs = format!("d/d{letter} ({body})");
+            let step1 = named_step(&first_lhs, &first_text, classify(&expr), *letter);
+            let second_lhs = format!("d/d{letter} ({})", named_text(&first_text, *letter));
+            let step2 = named_step(&second_lhs, &second_text, "Differentiate again.", *letter);
+            pick(page, vec![vec![step1.clone(), step2.clone()], vec![step2]])
         }
         Kind::Named(named) => {
             let def = find_def(page, named.name, ask_at)?;
             let letter = def.letter;
             let body_x = renamed(&def.body, letter)?;
+            if named.order == 1 {
+                if let Some(steps) = ftc_steps(page, &ask.lhs, &body_x, letter) {
+                    return Some(steps);
+                }
+            }
             let expr = parse_shallow(&body_x)?;
-            if named.order == 2 {
+            if named.order == 0 {
+                match &named.point {
+                    Some(point) => function_value_steps(page, &ask.lhs, &expr, letter, point),
+                    None => None,
+                }
+            } else if named.order == 2 {
                 second_steps(page, ask, named, &def, &expr, ask_at)
             } else if let Some(point) = &named.point {
                 value_steps(page, ask, named, &def, &expr, point, ask_at)
@@ -65,6 +119,198 @@ fn work(page: &[&str], ask: &Ask, ask_at: usize) -> Option<Vec<Step>> {
                 first_steps(page, &ask.lhs, &expr, letter, false, Some(named.name))
             }
         }
+    }
+}
+
+/// `int_a^b f(t) dt` read apart: lower limit, upper limit,
+/// integrand, dummy letter.
+fn parse_integral(text: &str) -> Option<(String, String, String, char)> {
+    fn limit(rest: &str, braced: bool, stop_at_caret: bool) -> Option<(String, &str)> {
+        let rest = rest.trim_start();
+        if braced {
+            let inner = rest.strip_prefix('{')?;
+            let mut depth = 1i32;
+            for (i, c) in inner.char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((inner[..i].trim().to_string(), &inner[i + 1..]));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        } else {
+            let mut end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            if stop_at_caret {
+                end = end.min(rest.find('^').unwrap_or(rest.len()));
+            }
+            if end == 0 {
+                None
+            } else {
+                Some((rest[..end].trim().to_string(), &rest[end..]))
+            }
+        }
+    }
+    let text = text.trim();
+    let rest = text
+        .strip_prefix("int")
+        .or_else(|| text.strip_prefix('∫'))?
+        .trim_start();
+    let (lower, rest) = match rest.strip_prefix('_') {
+        Some(r) => limit(r, r.trim_start().starts_with('{'), true)?,
+        None => ("0".to_string(), rest),
+    };
+    let rest = rest.trim_start().strip_prefix('^')?;
+    let (upper, rest) = limit(rest, rest.trim_start().starts_with('{'), false)?;
+    let tail = rest.trim();
+    let (integrand, dummy) = match tail.strip_suffix(|c: char| c.is_ascii_alphabetic()) {
+        Some(without) if without.ends_with('d') => {
+            let dummy = tail.chars().last()?;
+            (without[..without.len() - 1].trim_end().to_string(), dummy)
+        }
+        _ => (tail.to_string(), 'x'),
+    };
+    if integrand.is_empty() {
+        return None;
+    }
+    Some((lower, upper, integrand, dummy))
+}
+
+/// Differentiate an integral with a moving limit. The integrand at
+/// the limit, times the limit's derivative, with the chain rule
+/// spelled out when the limit itself moves.
+fn ftc_steps(page: &[&str], lhs: &str, body_x: &str, letter: char) -> Option<Vec<Step>> {
+    let (lower_text, upper_text, integrand_text, dummy) = parse_integral(body_x)?;
+    let lower = parse_shallow(&lower_text)?;
+    let upper = parse_shallow(&upper_text)?;
+    let integrand_x = if dummy == 'x' {
+        integrand_text
+    } else {
+        substitute_var(&integrand_text, dummy, "x")
+    };
+    let integrand = parse_shallow(&integrand_x)?;
+    // (integrand at the limit, the limit's derivative, negated?)
+    let mut parts: Vec<(Expr, Expr, bool)> = Vec::new();
+    if has_x(&upper) {
+        parts.push((subst_expr_with(&integrand, &upper), diff_of(&upper)?, false));
+    }
+    if has_x(&lower) {
+        parts.push((subst_expr_with(&integrand, &lower), diff_of(&lower)?, true));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if parts.len() == 1 && !parts[0].2 && is_one(&parts[0].1) {
+        let outer_text = dress(&render_expr(&parts[0].0), false);
+        let step = named_step(lhs, &outer_text, "Fundamental theorem of calculus.", letter);
+        return pick(page, vec![vec![step]]);
+    }
+    let mut text1 = String::new();
+    let mut why1 = "Fundamental theorem of calculus.".to_string();
+    for (at, (outer, dg, neg)) in parts.iter().enumerate() {
+        let outer_text = render_expr(outer);
+        let dg_text = render_expr(dg);
+        let core = chain_text(&outer_text, &dg_text);
+        let piece = if *neg { format!("-{core}") } else { core };
+        if at == 0 {
+            text1 = piece;
+            if parts.len() == 1 {
+                let inner = if *neg { &lower } else { &upper };
+                why1 = chain_why(inner, &dg_text);
+            }
+        } else if let Some(stripped) = piece.strip_prefix('-') {
+            text1 = format!("{text1} - {stripped}");
+        } else {
+            text1 = format!("{text1} + {piece}");
+        }
+    }
+    let mut total = num(Rational::ZERO);
+    for (outer, dg, neg) in &parts {
+        let term = mk_mul(dg.clone(), outer.clone());
+        total = if *neg { mk_sub(total, term) } else { mk_add(total, term) };
+    }
+    let final_text = final_texts(&total, false)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| dress(&render_expr(&combine_numbers(&reorder(&total))), false));
+    let step1 = named_step(lhs, &text1, &why1, letter);
+    let step2 = named_step(lhs, &final_text, "Put the factors in order.", letter);
+    let step2_chain = named_step(lhs, &final_text, &why1, letter);
+    pick(page, vec![
+        vec![step1.clone(), step2],
+        vec![step2_chain],
+        vec![step1],
+    ])
+}
+
+fn is_one(e: &Expr) -> bool {
+    matches!(e, Expr::Number(r) if r.numer() == r.denom())
+}
+
+/// `expr` with every `x` replaced by `replacement`.
+fn subst_expr_with(expr: &Expr, replacement: &Expr) -> Expr {
+    match expr {
+        Expr::X => replacement.clone(),
+        Expr::Number(_) | Expr::Pi | Expr::E => expr.clone(),
+        Expr::Neg(a) => Expr::Neg(Box::new(subst_expr_with(a, replacement))),
+        Expr::Add(a, b) => Expr::Add(
+            Box::new(subst_expr_with(a, replacement)),
+            Box::new(subst_expr_with(b, replacement)),
+        ),
+        Expr::Sub(a, b) => Expr::Sub(
+            Box::new(subst_expr_with(a, replacement)),
+            Box::new(subst_expr_with(b, replacement)),
+        ),
+        Expr::Mul(a, b) => Expr::Mul(
+            Box::new(subst_expr_with(a, replacement)),
+            Box::new(subst_expr_with(b, replacement)),
+        ),
+        Expr::Div(a, b) => Expr::Div(
+            Box::new(subst_expr_with(a, replacement)),
+            Box::new(subst_expr_with(b, replacement)),
+        ),
+        Expr::Pow(a, n) => Expr::Pow(Box::new(subst_expr_with(a, replacement)), *n),
+        Expr::Exp(a, b) => Expr::Exp(
+            Box::new(subst_expr_with(a, replacement)),
+            Box::new(subst_expr_with(b, replacement)),
+        ),
+        Expr::Sqrt(a) => Expr::Sqrt(Box::new(subst_expr_with(a, replacement))),
+        Expr::Abs(a) => Expr::Abs(Box::new(subst_expr_with(a, replacement))),
+        Expr::Log { base, arg } => Expr::Log {
+            base: Box::new(subst_expr_with(base, replacement)),
+            arg: Box::new(subst_expr_with(arg, replacement)),
+        },
+        Expr::Sin(a) => Expr::Sin(Box::new(subst_expr_with(a, replacement))),
+        Expr::Cos(a) => Expr::Cos(Box::new(subst_expr_with(a, replacement))),
+        Expr::Tan(a) => Expr::Tan(Box::new(subst_expr_with(a, replacement))),
+        Expr::Sec(a) => Expr::Sec(Box::new(subst_expr_with(a, replacement))),
+        Expr::Csc(a) => Expr::Csc(Box::new(subst_expr_with(a, replacement))),
+        Expr::Cot(a) => Expr::Cot(Box::new(subst_expr_with(a, replacement))),
+        Expr::Asin(a) => Expr::Asin(Box::new(subst_expr_with(a, replacement))),
+        Expr::Acos(a) => Expr::Acos(Box::new(subst_expr_with(a, replacement))),
+        Expr::Atan(a) => Expr::Atan(Box::new(subst_expr_with(a, replacement))),
+        Expr::Angle(a, u) => Expr::Angle(Box::new(subst_expr_with(a, replacement)), *u),
+    }
+}
+
+/// `outer * inner` with the brackets off a plain inner derivative,
+/// and no `* 1` at all: `cos(x^2) * 2x`, not `cos(x^2) * (2x)`.
+fn chain_text(outer: &str, dg: &str) -> String {
+    if dg == "1" {
+        return outer.to_string();
+    }
+    let plain = !dg.starts_with('-')
+        && !dg.contains('+')
+        && !dg.contains('*')
+        && !dg.contains(" - ");
+    if plain {
+        format!("{outer} * {dg}")
+    } else {
+        format!("{outer} * ({dg})")
     }
 }
 
@@ -106,6 +352,7 @@ struct Ask {
 
 enum Kind {
     Dx { body: String, letter: char },
+    Dx2 { body: String, letter: char },
     Named(Box<Named>),
 }
 
@@ -169,6 +416,9 @@ fn split_eq_top(line: &str) -> Option<(&str, &str)> {
 fn parse_ask(lhs: &str) -> Option<Ask> {
     let compact: String = lhs.chars().filter(|c| !c.is_whitespace()).collect();
     if let Some(ask) = dx_ask(lhs, &compact) {
+        return Some(ask);
+    }
+    if let Some(ask) = dx2_ask(lhs, &compact) {
         return Some(ask);
     }
     named_ask(lhs, &compact).map(|named| Ask { lhs: lhs.trim().to_string(), kind: Kind::Named(Box::new(named)) })
@@ -250,6 +500,28 @@ fn spans_parens(rest: &str) -> bool {
     depth == 0
 }
 
+/// A bare second derivative: `d^2/dx^2 (x^4)`.
+fn dx2_ask(lhs: &str, compact: &str) -> Option<Ask> {
+    let rest = compact.strip_prefix("d^2/d")?;
+    let mut chars = rest.chars();
+    let letter = chars.next().filter(|c| c.is_ascii_alphabetic())?;
+    let rest = chars.as_str().strip_prefix("^2")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let body = match rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        Some(inner) if spans_parens(rest) => inner.to_string(),
+        _ => rest.to_string(),
+    };
+    if body.is_empty() {
+        return None;
+    }
+    Some(Ask {
+        lhs: lhs.trim().to_string(),
+        kind: Kind::Dx2 { body, letter },
+    })
+}
+
 /// `f'(x)`, `f''(2)`, `dy/dx`, `d^2y/dx^2`, `y'`: who is differentiated.
 fn named_ask(_lhs: &str, compact: &str) -> Option<Named> {
     let chars: Vec<char> = compact.chars().collect();
@@ -268,6 +540,21 @@ fn named_ask(_lhs: &str, compact: &str) -> Option<Named> {
             return Some(Named { name: dep, order: 1, arg_var: None, point: None, ind });
         }
         return None;
+    }
+    // f(3): the value of the function itself.
+    if chars.len() >= 4
+        && chars[0].is_ascii_alphabetic()
+        && chars[1] == '('
+        && chars[chars.len() - 1] == ')'
+    {
+        let arg: String = chars[2..chars.len() - 1].iter().collect();
+        return parse(&arg).ok().and_then(|e| e.constant()).map(|value| Named {
+            name: chars[0],
+            order: 0,
+            arg_var: None,
+            point: Some((arg, value)),
+            ind: 'x',
+        });
     }
     // f'(x), f''(2)
     if chars.len() >= 4 && chars[0].is_ascii_alphabetic() && is_prime(chars[1]) {
@@ -426,10 +713,10 @@ fn first_steps(page: &[&str], lhs: &str, expr: &Expr, letter: char, is_dx: bool,
             if pre_steps > 0 && is_dx { last_why.clone() } else { own.to_string() }
         };
         if let Some((text, why_first, why_second)) = sub {
-            // Kept starred and bracketed: dropping the stars would
-            // strip the brackets after them and turn `* (-2x)` into
-            // ` -2x`, and unparen would bare `e^(-x^2)` to `e^-x^2`.
-            let text = text.replace("log_e(", "ln(");
+            // Kept starred, so the brackets a plain factor needs
+            // stay: dropping the stars would strip them and turn
+            // `* (-2x)` into ` -2x`.
+            let text = dress(&text.replace("log_e(", "ln("), true);
             let first = named_step(lhs, &text, &after_rule_why(why_first), letter);
             let mut two = full.clone();
             two.push(first);
@@ -486,6 +773,7 @@ fn styled_finals(derived: &Expr, roots: Roots) -> Vec<(String, bool)> {
     let simplified = combine_numbers(&reorder(&simp(derived)));
     let mut bases: Vec<String> = Vec::new();
     if let Some(plain) = gathered(derived, roots) {
+        let plain = cancel_numeric(&plain).unwrap_or(plain);
         bases.push(render_expr(&reorder(&plain)));
     }
     if let Some(cancelled) = cancel_common(&simplified) {
@@ -494,6 +782,22 @@ fn styled_finals(derived: &Expr, roots: Roots) -> Vec<(String, bool)> {
     bases.push(render_expr(&simplified));
     if let Some(nice) = render_nice(&simplified) {
         bases.push(nice);
+    }
+    // A shorter factored or trig-identity form goes first: it reads
+    // better than the multiplied-out one.
+    if let Some(text) = trig_identity_candidate(&simplified)
+        .map(|e| render_expr(&reorder(&combine_numbers(&e))))
+    {
+        if bases.first().is_none_or(|first| text.len() < first.len()) {
+            bases.insert(0, text);
+        }
+    }
+    if let Some(text) = factored_candidate(derived)
+        .map(|e| render_expr(&reorder(&combine_numbers(&e))))
+    {
+        if bases.first().is_none_or(|first| text.len() < first.len()) {
+            bases.insert(0, text);
+        }
     }
     let mut out: Vec<(String, bool)> = Vec::new();
     for stars in [false, true] {
@@ -505,6 +809,146 @@ fn styled_finals(derived: &Expr, roots: Roots) -> Vec<(String, bool)> {
         }
     }
     out
+}
+
+/// A quotient whose top numbers and bottom number share a factor,
+/// divided through: `(2x + 2)/(2 sqrt(x))` as `(x + 1)/sqrt(x)`.
+fn cancel_numeric(e: &Expr) -> Option<Expr> {
+    let Expr::Div(top, bottom) = e else { return None };
+    let poly = super::limit::poly_of_expr(top)?;
+    let degree = poly.degree()?;
+    let coeffs: Vec<Rational> = (0..=degree).map(|p| poly.coeff(p)).collect();
+    if coeffs.iter().any(|c| c.is_zero()) && coeffs.iter().all(|c| c.is_zero()) {
+        return None;
+    }
+    if !coeffs.iter().all(|c| c.denom() == 1) {
+        return None;
+    }
+    let content = coeffs.iter().fold(0i128, |a, c| gcd128(a, c.numer()));
+    let (den_coeff, den_factors) = split_factors(bottom)?;
+    if den_coeff.denom() != 1 {
+        return None;
+    }
+    let g = gcd128(content, den_coeff.numer());
+    if g <= 1 {
+        return None;
+    }
+    let new_top = super::limit::poly_to_expr(&poly.divide(Rational::from_int(g)).ok()?);
+    let mut den_parts: Vec<Expr> = Vec::new();
+    let new_coeff = den_coeff.numer() / g;
+    if new_coeff != 1 {
+        den_parts.push(num(Rational::from_int(new_coeff)));
+    }
+    den_parts.extend(den_factors);
+    if den_parts.is_empty() {
+        return Some(new_top);
+    }
+    Some(Expr::Div(
+        Box::new(new_top),
+        Box::new(rebuild_mul(&den_parts)),
+    ))
+}
+
+/// `sin(u)^2 + cos(u)^2` in a numerator read as `1`, as in
+/// `(-sin(x)^2 - cos(x)^2)/sin(x)^2` becoming `-1/sin(x)^2`.
+fn trig_identity_candidate(derived: &Expr) -> Option<Expr> {
+    let Expr::Div(top, bottom) = derived else { return None };
+    let mut terms: Vec<(bool, Expr)> = Vec::new();
+    flatten_sum(top, false, &mut terms);
+    if terms.len() < 2 {
+        return None;
+    }
+    let piece = |term: &Expr| -> Option<(Rational, Expr, bool)> {
+        let (coeff, factors) = split_factors(term)?;
+        if factors.len() != 2 || factors[0] != factors[1] {
+            return None;
+        }
+        match &factors[0] {
+            Expr::Sin(u) => Some((coeff, (**u).clone(), false)),
+            Expr::Cos(u) => Some((coeff, (**u).clone(), true)),
+            _ => None,
+        }
+    };
+    let mut sin_at: Option<(usize, Rational, Expr)> = None;
+    let mut cos_at: Option<(usize, Rational, Expr)> = None;
+    for (at, (neg, term)) in terms.iter().enumerate() {
+        if let Some((coeff, u, is_cos)) = piece(term) {
+            let signed = if *neg { coeff.negated().unwrap_or(coeff) } else { coeff };
+            if is_cos {
+                cos_at = Some((at, signed, u));
+            } else {
+                sin_at = Some((at, signed, u));
+            }
+        }
+    }
+    let (sin_i, sin_c, sin_u) = sin_at?;
+    let (cos_i, cos_c, cos_u) = cos_at?;
+    if sin_u != cos_u || sin_c != cos_c || sin_c.is_zero() {
+        return None;
+    }
+    let mut new_top = num(Rational::ZERO);
+    for (at, (neg, term)) in terms.iter().enumerate() {
+        if at == sin_i || at == cos_i {
+            continue;
+        }
+        new_top = if *neg { mk_sub(new_top, term.clone()) } else { mk_add(new_top, term.clone()) };
+    }
+    new_top = if cos_c.numer() < 0 {
+        mk_sub(new_top, num(cos_c.negated().unwrap_or(cos_c)))
+    } else {
+        mk_add(new_top, num(cos_c))
+    };
+    Some(Expr::Div(Box::new(new_top), bottom.clone()))
+}
+
+/// A sum with a factor common to every term, factored back out:
+/// `2x (x + 1)^3 + 3x^2 (x + 1)^2` as `x (x + 1)^2 (5x + 2)`.
+fn factored_candidate(derived: &Expr) -> Option<Expr> {
+    let mut terms: Vec<(bool, Expr)> = Vec::new();
+    flatten_sum(derived, false, &mut terms);
+    if terms.len() < 2 {
+        return None;
+    }
+    let mut split: Vec<(Rational, Vec<Expr>)> = Vec::new();
+    for (_, term) in &terms {
+        split.push(split_factors(term)?);
+    }
+    let mut common: Vec<Expr> = Vec::new();
+    for factor in &split[0].1 {
+        let used = common.iter().filter(|f| *f == factor).count();
+        let shared = split
+            .iter()
+            .map(|(_, fs)| fs.iter().filter(|f| *f == factor).count())
+            .min()
+            .unwrap_or(0);
+        if used < shared {
+            common.push(factor.clone());
+        }
+    }
+    if common.is_empty() {
+        return None;
+    }
+    let mut rest = num(Rational::ZERO);
+    for (at, (neg, _)) in terms.iter().enumerate() {
+        let (coeff, factors) = &split[at];
+        let mut remaining = factors.clone();
+        for c in &common {
+            if let Some(at) = remaining.iter().position(|f| f == c) {
+                remaining.remove(at);
+            }
+        }
+        let mut parts: Vec<Expr> = Vec::new();
+        if *coeff != Rational::ONE || remaining.is_empty() {
+            parts.push(num(*coeff));
+        }
+        parts.extend(remaining);
+        let term = rebuild_mul(&parts);
+        rest = if *neg { mk_sub(rest, term) } else { mk_add(rest, term) };
+    }
+    let rest = gathered(&rest, super::gather::Roots::Signs).unwrap_or(rest);
+    let mut whole = common;
+    whole.push(rest);
+    Some(rebuild_mul(&whole))
 }
 
 /// A quotient with a factor common to top and bottom divided out:
@@ -596,12 +1040,16 @@ fn named_step(lhs: &str, rhs: &str, why: &str, letter: char) -> Step {
     Step::new(format!("{lhs} = {rhs}"), why)
 }
 
-/// The lone `x` in a step's words takes the writer's letter.
+/// The lone `x` in a step's words takes the writer's letter,
+/// including the `x` of `du/dx`.
 fn named_words(why: &str, letter: char) -> String {
     let mut out = String::with_capacity(why.len());
     let chars: Vec<char> = why.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
-        let lone = c == 'x' && !chars.get(i + 1).is_some_and(|n| n.is_alphabetic()) && !(i > 0 && chars[i - 1].is_alphabetic());
+        let after_dx = i > 1 && chars[i - 1] == 'd' && chars[i - 2] == '/';
+        let lone = c == 'x'
+            && !chars.get(i + 1).is_some_and(|n| n.is_alphabetic())
+            && (!(i > 0 && chars[i - 1].is_alphabetic()) || after_dx);
         out.push(if lone { letter } else { c });
     }
     out
@@ -826,36 +1274,36 @@ fn substituted_rule_at(expr: &Expr, depth: usize, derived: Option<&Expr>) -> Opt
         }
         Expr::Sin(inner) if inner_moves(inner) => {
             let dg = inner_deriv_text(inner, depth)?;
-            let text = format!("{} * ({})", render_expr(&Expr::Cos(inner.clone())), dg);
+            let text = chain_text(&render_expr(&Expr::Cos(inner.clone())), &dg);
             Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
         }
         Expr::Cos(inner) if inner_moves(inner) => {
             let dg = inner_deriv_text(inner, depth)?;
-            let text = format!("-{} * ({})", render_expr(&Expr::Sin(inner.clone())), dg);
+            let text = chain_text(&format!("-{}", render_expr(&Expr::Sin(inner.clone()))), &dg);
             Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
         }
         Expr::Tan(inner) if inner_moves(inner) => {
             let dg = inner_deriv_text(inner, depth)?;
             let outer = Expr::Pow(Box::new(Expr::Sec(inner.clone())), 2);
-            let text = format!("{} * ({})", render_expr(&outer), dg);
+            let text = chain_text(&render_expr(&outer), &dg);
             Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
         }
         Expr::Sec(inner) if inner_moves(inner) => {
             let dg = inner_deriv_text(inner, depth)?;
             let outer = Expr::Mul(Box::new(Expr::Sec(inner.clone())), Box::new(Expr::Tan(inner.clone())));
-            let text = format!("{} * ({})", render_expr(&outer), dg);
+            let text = chain_text(&render_expr(&outer), &dg);
             Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
         }
         Expr::Csc(inner) if inner_moves(inner) => {
             let dg = inner_deriv_text(inner, depth)?;
             let outer = Expr::Mul(Box::new(Expr::Csc(inner.clone())), Box::new(Expr::Cot(inner.clone())));
-            let text = format!("-{} * ({})", render_expr(&outer), dg);
+            let text = chain_text(&format!("-{}", render_expr(&outer)), &dg);
             Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
         }
         Expr::Cot(inner) if inner_moves(inner) => {
             let dg = inner_deriv_text(inner, depth)?;
             let outer = Expr::Pow(Box::new(Expr::Csc(inner.clone())), 2);
-            let text = format!("-{} * ({})", render_expr(&outer), dg);
+            let text = chain_text(&format!("-{}", render_expr(&outer)), &dg);
             Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
         }
         Expr::Exp(base, inner) if matches!(base.as_ref(), Expr::E) && inner_moves(inner) => {
@@ -863,20 +1311,20 @@ fn substituted_rule_at(expr: &Expr, depth: usize, derived: Option<&Expr>) -> Opt
             // The limit renderer's brackets: `e^(-x^2)`, not `e^-x^2`,
             // which the checker will not read back.
             let outer = super::limit::render_expr(expr).unwrap_or_else(|| render_expr(expr));
-            let text = format!("{} * ({})", outer, dg);
+            let text = chain_text(&outer, &dg);
             Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
         }
         Expr::Exp(base, inner) if !has_x(base) && inner_moves(inner) => {
             let dg = inner_deriv_text(inner, depth)?;
             let log_base = Expr::Log { base: Box::new(Expr::E), arg: base.clone() };
             let outer = super::limit::render_expr(expr).unwrap_or_else(|| render_expr(expr));
-            let text = format!("{} * {} * ({})", outer, render_expr(&log_base), dg);
+            let text = chain_text(&format!("{} * {}", outer, render_expr(&log_base)), &dg);
             Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
         }
         Expr::Pow(inner, k) if *k != 1 && inner_moves(inner) => {
             let dg = inner_deriv_text(inner, depth)?;
-            let head = mk_mul(num(Rational::from_int(i128::from(*k))), Expr::Pow(inner.clone(), *k - 1));
-            let text = format!("{} * ({})", render_expr(&head), dg);
+            let head = mk_mul(num(Rational::from_int(i128::from(*k))), pow_factor((**inner).clone(), *k - 1));
+            let text = chain_text(&render_expr(&head), &dg);
             Some((text, chain_why(inner, &dg), "Put the factors in order.".to_string()))
         }
         Expr::Log { base, arg: inner } if matches!(base.as_ref(), Expr::E) && inner_moves(inner) => {
@@ -979,11 +1427,132 @@ fn final_texts(derived: &Expr, stars: bool) -> Vec<String> {
 /// a sign or one letter, spaces between factors.
 fn dress(text: &str, stars: bool) -> String {
     let text = text.replace("log_e(", "ln(");
+    // `-1(` multiplies by minus one; the bracket already says it.
+    let text = text.replace("= -1(", "= -(").replace("(-1(", "(-(").replace(" -1(", " -(");
+    let text = text.strip_prefix("-1(").map(|rest| format!("-({rest}")).unwrap_or(text);
     let text = unparen_singles(&text);
     let text = paren_neg_powers(&text);
+    let text = strip_caret_one(&text);
+    let text = unparen_simple_products(&text);
+    let text = unparen_denoms(&text);
     let text = bare_products(&text).replace(" - -", " + ");
     let text = if stars { text } else { text.replace('*', " ") };
     space_before_funcs(&text)
+}
+
+/// `sin(x)^1` as `sin(x)`: a power of one is no power at all.
+/// `x^10` and `x^1/2` are left alone.
+fn strip_caret_one(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '^'
+            && chars.get(i + 1) == Some(&'1')
+            && !chars.get(i + 2).is_some_and(|c| c.is_ascii_digit() || *c == '/')
+        {
+            i += 2;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `cos(x) * (2x)` as `cos(x) * 2x`: brackets around a plain
+/// factor after a star only box what needs no box.
+fn unparen_simple_products(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '*'
+            && chars.get(i + 1) == Some(&' ')
+            && chars.get(i + 2) == Some(&'(')
+        {
+            if let Some(close) = matching_paren(&chars, i + 2) {
+                let inside = &chars[i + 3..close];
+                if simple_factor(inside) {
+                    out.push('*');
+                    out.push(' ');
+                    out.extend(inside);
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// No top-level sign, so the brackets do no work.
+fn simple_factor(inside: &[char]) -> bool {
+    if inside.is_empty() {
+        return false;
+    }
+    let mut depth = 0i32;
+    for c in inside.iter() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '+' if depth == 0 => return false,
+            '-' if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// `cos(x)/sin(x)`, not `cos(x)/(sin(x))`: brackets around one
+/// plain denominator factor do no work.
+fn unparen_denoms(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '/' && chars.get(i + 1) == Some(&'(') {
+            if let Some(close) = matching_paren(&chars, i + 1) {
+                let inside = &chars[i + 2..close];
+                if plain_denominator(inside) {
+                    out.push('/');
+                    out.extend(inside);
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// One plain factor: `sin(x)`, `x^2`, `x`, `3`. A product like
+/// `2x` keeps its brackets, or `1/2x` would read wrong.
+fn plain_denominator(inside: &[char]) -> bool {
+    if inside.is_empty() || inside[0] == '(' {
+        return false;
+    }
+    let mut depth = 0i32;
+    for (at, c) in inside.iter().enumerate() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '+' | '*' | '/' | ' ' if depth == 0 => return false,
+            '-' if depth == 0 && inside.get(at.wrapping_sub(1)) != Some(&'^') => return false,
+            c if depth == 0
+                && c.is_ascii_digit()
+                && inside.get(at + 1).is_some_and(|n| n.is_ascii_alphabetic()) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// `(2x)/(x^2 + 1)` as `2x/(x^2 + 1)`: a product over a line needs no
@@ -1068,7 +1637,14 @@ fn unparen_singles(text: &str) -> String {
             continue;
         }
         let prev_ok = out.last().is_none_or(|prev| matches!(prev, '=' | '+' | '-' | '*' | '/' | '^' | '(' | ' '));
-        if prev_ok && chars[i] == '(' && chars.get(i + 1) == Some(&'-') {
+        // After a star or slash a sign still needs its brackets:
+        // `cos(x) * (-sin(x))`, not `cos(x) * -sin(x)`.
+        let prev_sign_ok = out
+            .iter()
+            .rev()
+            .find(|prev| **prev != ' ')
+            .is_none_or(|prev| matches!(prev, '=' | '+' | '-' | '^' | '('));
+        if prev_sign_ok && chars[i] == '(' && chars.get(i + 1) == Some(&'-') {
             if let Some(close) = matching_paren(&chars, i) {
                 let content: Vec<char> = chars[i + 2..close].to_vec();
                 if !content.is_empty() && !top_level_sign(&content) {
@@ -1369,7 +1945,7 @@ fn classify(expr: &Expr) -> &'static str {
                 inner_or(arg, "Chain rule.")
             }
         }
-        Expr::Abs(_) => "Differentiate.",
+        Expr::Abs(_) => "Differentiate the absolute value.",
         Expr::Angle(a, _) => classify(a),
     }
 }
@@ -1492,6 +2068,263 @@ fn second_steps(page: &[&str], ask: &Ask, named: &Named, def: &Def, expr: &Expr,
     pick(page, variants)
 }
 
+/// The left side of a line that sets a derivative to zero: `f'(x) = 0`.
+fn zero_lhs(line: &str) -> Option<&str> {
+    let (lhs, rhs) = split_eq_top(line)?;
+    parse(rhs.trim()).ok().and_then(|e| e.constant()).filter(|v| *v == Rational::ZERO)?;
+    Some(lhs.trim())
+}
+
+/// Solve `f'(x) = 0`: differentiate, factor, give the solutions, then
+/// the critical points, classified when the page asks for the test.
+fn critical_steps(page: &[&str], ask: &Ask, ask_at: usize) -> Option<Vec<Step>> {
+    let (named, letter, f_expr, stated) = match &ask.kind {
+        Kind::Dx { body, letter } => {
+            let body_x = renamed(body, *letter)?;
+            let expr = parse_shallow(&body_x)?;
+            (None, *letter, expr, None)
+        }
+        Kind::Named(named) if named.order == 1 && named.point.is_none() => {
+            let def = find_def(page, named.name, ask_at)?;
+            let letter = def.letter;
+            let body_x = renamed(&def.body, letter)?;
+            let expr = parse_shallow(&body_x)?;
+            let stated = derivative_line(page, &ask.lhs, 0, ask_at)
+                .or_else(|| {
+                    derivative_line(page, &format!("{}'({})", named.name, letter), 0, ask_at)
+                })
+                .or_else(|| derivative_line(page, &format!("d{}/d{}", named.name, letter), 0, ask_at))
+                .map(|(_, rhs)| rhs);
+            (Some(named.name), letter, expr, stated)
+        }
+        _ => return None,
+    };
+    let derived = match &stated {
+        Some(rhs) => {
+            let body = renamed(rhs, letter)?;
+            parse_shallow(&body)?
+        }
+        None => diff_of(&f_expr)?,
+    };
+    let mut poly = Polynomial::from_expr(&derived).ok()?;
+    if poly.degree().is_none_or(|d| d == 0) {
+        return None;
+    }
+    let derived_text = final_texts(&derived, false).into_iter().next()?;
+    let why1 = if stated.is_some() {
+        "Substitute the derivative.".to_string()
+    } else if let Some(name) = named {
+        format!("Differentiate {}({}).", name, letter)
+    } else {
+        "Differentiate.".to_string()
+    };
+    // Words after the `= 0` line break the checker's context; restate
+    // the derivative so the lines after it still prove.
+    let mut steps = Vec::new();
+    if ask_at + 1 < page.len() && named.is_some() {
+        steps.push(named_step(&ask.lhs, &derived_text, &why1, letter));
+    }
+    steps.push(Step::new(
+        format!("{derived_text} = 0"),
+        if steps.is_empty() { why1 } else { "Set the derivative to zero.".to_string() },
+    ));
+    // Divide by the number every coefficient shares.
+    let mut divided = false;
+    {
+        let degree = poly.degree()?;
+        let coeffs: Vec<Rational> = (0..=degree).map(|p| poly.coeff(p)).collect();
+        if coeffs.iter().all(|c| c.denom() == 1) {
+            let g = coeffs.iter().fold(0i128, |a, c| gcd128(a, c.numer()));
+            if g > 1 {
+                if let Ok(scaled) = poly.divide(Rational::from_int(g)) {
+                    poly = scaled;
+                    steps.push(Step::new(
+                        format!("{} = 0", super::limit::render_poly_of(&poly)),
+                        format!("Divide by {g}."),
+                    ));
+                    divided = true;
+                }
+            }
+        }
+    }
+    let roots = rational_roots(&poly)?;
+    if poly.degree().is_some_and(|d| d >= 2) {
+        if let Some(eq) = factored_eq_text(&poly, &roots) {
+            if steps.last().is_none_or(|s| s.line != eq) {
+                steps.push(Step::new(eq, "Factor."));
+            }
+        }
+    }
+    let solutions = roots
+        .iter()
+        .map(|(r, _)| format!("{letter} = {}", rat_text(*r)))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let solutions_step = Step::new(solutions, "Set each factor to zero.");
+    steps.push(solutions_step.clone());
+    let mut full = steps.clone();
+    if let Some(name) = named {
+        let test_asked = page
+            .iter()
+            .any(|line| line.to_ascii_lowercase().contains("second derivative"));
+        let second = if test_asked { diff_of(&derived) } else { None };
+        let mut values: Vec<(Rational, Rational)> = Vec::new();
+        let mut values_ok = true;
+        for (r, _) in &roots {
+            match eval_at(&f_expr, *r) {
+                Some(v) => values.push((*r, v)),
+                None => {
+                    values_ok = false;
+                    break;
+                }
+            }
+        }
+        if values_ok {
+            for (r, v) in &values {
+                let rr = rat_text(*r);
+                full.push(Step::new(
+                    format!("{}({}) = {}", name, rr, rat_text(*v)),
+                    format!("Put in {letter} = {rr}."),
+                ));
+                if test_asked {
+                    if let (Some(_), Some(w)) = (&second, second.as_ref().and_then(|e| eval_at(e, *r))) {
+                        let vv = rat_text(w);
+                        let why = if w.numer() > 0 {
+                            format!("{name}''({rr}) = {vv} > 0, so it is a local minimum.")
+                        } else if w.numer() < 0 {
+                            format!("{name}''({rr}) = {vv} < 0, so it is a local maximum.")
+                        } else {
+                            "The second derivative test is inconclusive there.".to_string()
+                        };
+                        full.push(Step::new(format!("{name}''({rr}) = {vv}"), why));
+                    }
+                }
+            }
+        }
+    }
+    let mut variants = vec![full.clone()];
+    if divided {
+        let mut without = full.clone();
+        if let Some(at) = without.iter().position(|s| s.why.starts_with("Divide by")) {
+            without.remove(at);
+        }
+        variants.push(without);
+    }
+    variants.push(vec![steps[0].clone(), solutions_step]);
+    pick(page, variants)
+}
+
+/// Every rational root of `poly` with its multiplicity, largest first.
+/// None when a root is not rational, or the numbers are too large
+/// to search.
+fn rational_roots(poly: &Polynomial) -> Option<Vec<(Rational, usize)>> {
+    fn bump(roots: &mut Vec<(Rational, usize)>, r: Rational) {
+        match roots.iter_mut().find(|(at, _)| *at == r) {
+            Some((_, n)) => *n += 1,
+            None => roots.push((r, 1)),
+        }
+    }
+    fn divisors(mut n: i128) -> Vec<i128> {
+        if n < 0 {
+            n = -n;
+        }
+        let mut out = Vec::new();
+        let mut d = 1i128;
+        while d * d <= n {
+            if n % d == 0 {
+                out.push(d);
+                if d * d != n {
+                    out.push(n / d);
+                }
+            }
+            d += 1;
+        }
+        out
+    }
+    let mut rest = poly.clone();
+    let mut roots: Vec<(Rational, usize)> = Vec::new();
+    while !rest.is_zero() && rest.coeff(0).is_zero() {
+        let linear = Polynomial::trimmed(vec![Rational::ZERO, Rational::ONE]);
+        let (q, rem) = rest.div_rem(&linear).ok()?;
+        if !rem.is_zero() {
+            break;
+        }
+        rest = q;
+        bump(&mut roots, Rational::ZERO);
+    }
+    if rest.degree().is_some_and(|d| d >= 1) {
+        let degree = rest.degree()?;
+        let coeffs: Vec<Rational> = (0..=degree).map(|p| rest.coeff(p)).collect();
+        let mut scale: i128 = 1;
+        for c in &coeffs {
+            scale = scale.checked_mul(c.denom())?;
+            if scale > 1_000_000 {
+                return None;
+            }
+        }
+        let ints: Vec<i128> = coeffs.iter().map(|c| c.numer() * (scale / c.denom())).collect();
+        if ints.iter().any(|n| n.abs() > 1_000_000) {
+            return None;
+        }
+        let (a0, an) = (ints[0].abs(), ints[degree].abs());
+        if a0 == 0 || an == 0 {
+            return None;
+        }
+        let mut candidates: Vec<Rational> = Vec::new();
+        for p in divisors(a0) {
+            for q in divisors(an) {
+                for sign in [1i128, -1] {
+                    if let Some(r) = Rational::new(sign * p, q) {
+                        if !candidates.contains(&r) {
+                            candidates.push(r);
+                        }
+                    }
+                }
+            }
+        }
+        candidates.sort_by(|a, b| {
+            (b.numer() * a.denom()).cmp(&(a.numer() * b.denom()))
+        });
+        for r in candidates {
+            let mut count = 0usize;
+            loop {
+                if rest.is_zero() || rest.degree().is_none() {
+                    break;
+                }
+                let linear = Polynomial::trimmed(vec![r.negated().unwrap_or(r), Rational::ONE]);
+                let (q, rem) = rest.div_rem(&linear).ok()?;
+                if !rem.is_zero() {
+                    break;
+                }
+                rest = q;
+                count += 1;
+            }
+            if count > 0 {
+                roots.push((r, count));
+            }
+        }
+        if !rest.is_zero() && rest.degree().is_some_and(|d| d >= 1) {
+            return None;
+        }
+    }
+    roots.sort_by(|a, b| (b.0.numer() * a.0.denom()).cmp(&(a.0.numer() * b.0.denom())));
+    Some(roots)
+}
+
+/// The factored form of `poly = 0`, from its roots: `(x - 1)(x + 1) = 0`.
+fn factored_eq_text(poly: &Polynomial, roots: &[(Rational, usize)]) -> Option<String> {
+    let mut factors: Vec<Expr> = Vec::new();
+    if poly.leading() != Rational::ONE {
+        factors.push(num(poly.leading()));
+    }
+    for (r, m) in roots {
+        let lin = super::limit::mk_sub(Expr::X, num(*r));
+        factors.push(super::limit::mk_pow(lin, *m as i32));
+    }
+    let whole = factors.into_iter().reduce(super::limit::mk_mul)?;
+    super::limit::render_expr(&whole).map(|t| format!("{t} = 0"))
+}
+
 /// The first-derivative left side matching a second-derivative ask.
 fn first_lhs_of(ask: &Ask, named: &Named, def: &Def) -> String {
     let compact: String = ask.lhs.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1503,6 +2336,32 @@ fn first_lhs_of(ask: &Ask, named: &Named, def: &Def) -> String {
         let _ = def;
         format!("{}'", named.name)
     }
+}
+
+/// `f(3)`: put the point into the function itself, then simplify.
+fn function_value_steps(
+    page: &[&str],
+    lhs: &str,
+    expr: &Expr,
+    letter: char,
+    point: &(String, Rational),
+) -> Option<Vec<Step>> {
+    let (point_text, point_value) = point;
+    let value_text = match eval_at(expr, *point_value) {
+        Some(v) => rat_text(v),
+        None => const_value(&subst_number(expr, *point_value))?.text(),
+    };
+    let substituted = subst_number(expr, *point_value);
+    let sub_text = dress(&render_expr(&combine_numbers(&reorder(&substituted))), false);
+    let put_in = format!("Put in {letter} = {point_text}.");
+    let variants = vec![
+        vec![
+            named_step(lhs, &sub_text, &put_in, letter),
+            named_step(lhs, &value_text, "Simplify.", letter),
+        ],
+        vec![named_step(lhs, &value_text, &put_in, letter)],
+    ];
+    pick(page, variants)
 }
 
 /// Value-at-a-point steps for `f'(2)`, from the function itself.
@@ -1527,12 +2386,14 @@ fn value_steps(page: &[&str], ask: &Ask, named: &Named, def: &Def, expr: &Expr, 
 /// Put the point into a derivative and finish: substituted, then value.
 fn value_of(page: &[&str], lhs: &str, derived: &Expr, letter: char, point: &(String, Rational), _written: Option<&str>) -> Option<Vec<Step>> {
     let (point_text, point_value) = point;
-    let value = eval_at(derived, *point_value)?;
+    let value_text = match eval_at(derived, *point_value) {
+        Some(v) => rat_text(v),
+        None => const_value(&subst_number(derived, *point_value))?.text(),
+    };
     let symbolic_text = final_texts(derived, false).into_iter().next()?;
     let _ = letter;
     let bracketed = format!("({point_text})");
     let substituted = substitute_var(&symbolic_text, 'x', &bracketed).replace(&format!("({bracketed})"), &bracketed);
-    let value_text = rat_text(value);
     let variants = vec![
         vec![
             Step::new(format!("{lhs} = {substituted}"), "Substitute the value."),
@@ -1559,7 +2420,7 @@ fn value_after_point(page: &[&str]) -> Option<Vec<Step>> {
         let (dlhs, drhs) = (dlhs.trim(), drhs.trim());
         if drhs.is_empty() || parse_ask(dlhs).is_none_or(|a| match &a.kind {
             Kind::Named(n) => n.order != 1 || n.point.is_some(),
-            Kind::Dx { .. } => true,
+            Kind::Dx { .. } | Kind::Dx2 { .. } => true,
         }) {
             continue;
         }
@@ -1630,6 +2491,43 @@ fn tangent_asked(page: &[&str], wrong: Option<&str>) -> bool {
     let word = |text: &str| text.to_ascii_lowercase().contains("tangent");
     if page.last().is_some_and(|line| word(line)) || wrong.is_some_and(word) {
         return true;
+    }
+    // A bare `x = 1` after a definition asks for the tangent there,
+    // unless a derivative line above makes it a value to put in.
+    // The checker leaves such a line unproved, so it also arrives
+    // as the page's wrong line.
+    let last_is_wrong = wrong.is_some_and(|w| page.last().is_some_and(|l| l.trim() == w.trim()));
+    if wrong.is_none() || last_is_wrong {
+        if let Some(last) = page.last() {
+            let text = last.trim();
+            let text = if text.len() > 3 && text.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("at ")) {
+                text[3..].trim()
+            } else {
+                text
+            };
+            if let Some((lhs, rhs)) = split_eq_top(text) {
+                let lhs = lhs.trim();
+                if lhs.len() == 1
+                    && lhs.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && parse(rhs.trim()).ok().and_then(|e| e.constant()).is_some()
+                {
+                    if let Some((name, _, def)) = latest_def(page, page.len().saturating_sub(1)) {
+                        if lhs.starts_with(def.letter) {
+                            let has_deriv = page[..page.len().saturating_sub(1)].iter().any(|line| {
+                                split_eq_top(line).is_some_and(|(l, _)| {
+                                    parse_ask(l.trim()).is_some_and(|ask| {
+                                        matches!(ask.kind, Kind::Named(ref n) if n.name == name && n.order == 1)
+                                    })
+                                })
+                            });
+                            if !has_deriv {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     let Some(wrong) = wrong else { return false };
     let compact: String = wrong.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1770,7 +2668,18 @@ fn tangent(page: &[&str], wrong: Option<&str>) -> Option<Vec<Step>> {
         Some(wrong) if wrong.to_ascii_lowercase().contains("tangent") || is_point_slope(wrong) => wrong.to_string(),
         _ => page.last()?.to_string(),
     };
-    let (name, is_call, def) = latest_def(page, page.len())?;
+    // The point line itself can look like a definition (`x = 1`); when it
+    // is the ask, the definition is the line above it.
+    let before = if wrong.is_none()
+        && split_eq_top(&ask_text).is_some_and(|(lhs, rhs)| {
+            lhs.trim().len() == 1
+                && parse(rhs.trim()).ok().and_then(|e| e.constant()).is_some()
+        }) {
+        page.len().saturating_sub(1)
+    } else {
+        page.len()
+    };
+    let (name, is_call, def) = latest_def(page, before)?;
     let letter = def.letter;
     let (point_text, point) = tangent_point(&ask_text, letter)?;
     let body_x = renamed(&def.body, letter)?;
@@ -1835,8 +2744,12 @@ fn tangent(page: &[&str], wrong: Option<&str>) -> Option<Vec<Step>> {
             steps.push(step.clone());
         }
         steps.push(Step::new(point_slope.clone(), "Use the point-slope form."));
+        let without_final = steps.clone();
         steps.push(Step::new(final_line.clone(), "Simplify."));
         list.push(steps);
+        // After a words line the collected form may stay grey while
+        // point-slope proves; prefer the full sequence when it does.
+        list.push(without_final);
         list.push(vec![Step::new(final_line, "Find the tangent line.")]);
         list
     };
@@ -1934,7 +2847,7 @@ fn diff_wide(e: &Expr) -> Option<Expr> {
             if matches!(db, Expr::Number(r) if r.is_zero()) {
                 return Some(num(Rational::ZERO));
             }
-            Some(mk_mul(mk_mul(num(Rational::from_int(i128::from(*n))), Expr::Pow(Box::new((**base).clone()), n - 1)), db))
+            Some(mk_mul(mk_mul(num(Rational::from_int(i128::from(*n))), pow_factor((**base).clone(), n - 1)), db))
         }
         Expr::Sqrt(a) => {
             let da = diff_wide(a)?;
@@ -1985,7 +2898,22 @@ fn diff_wide(e: &Expr) -> Option<Expr> {
         }),
         Expr::Atan(a) => diff_wide(a).map(|d| Expr::Div(Box::new(d), Box::new(mk_add(num(Rational::ONE), Expr::Pow(a.clone(), 2))))),
         Expr::Angle(a, _) => diff_wide(a),
-        Expr::Abs(_) => None,
+        // |u| differentiates to u times u' over |u|.
+        Expr::Abs(a) => diff_wide(a).map(|d| {
+            Expr::Div(
+                Box::new(mk_mul((**a).clone(), d)),
+                Box::new(Expr::Abs(a.clone())),
+            )
+        }),
+    }
+}
+
+/// A power with the `^1` and `^0` folded away.
+fn pow_factor(base: Expr, k: i32) -> Expr {
+    match k {
+        0 => num(Rational::ONE),
+        1 => base,
+        _ => Expr::Pow(Box::new(base), k),
     }
 }
 

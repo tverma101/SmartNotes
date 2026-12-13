@@ -52,8 +52,8 @@ fn derivatives_are_worked_out_step_by_step() {
         (&["d/dx (x^5 - x)"], &["d/dx (x^5 - x) = d/dx (x^5) - d/dx (x)", "d/dx (x^5 - x) = 5x^4 - 1"]),
         (&["d/dx (x^2 sin(x))"], &["d/dx (x^2 sin(x)) = 2x sin(x) + x^2 cos(x)"]),
         (&["d/dx (sin(cos(x)))"], &["d/dx (sin(cos(x))) = cos(cos(x)) * (-sin(x))", "d/dx (sin(cos(x))) = -cos(cos(x)) sin(x)"]),
-        (&["d/dx (e^(-x^2))"], &["d/dx (e^(-x^2)) = e^(-x^2) * (-2x)", "d/dx (e^(-x^2)) = -2x e^(-x^2)"]),
-        (&["d/dx (e^x sin(x))"], &["d/dx (e^x sin(x)) = e^x sin(x) + e^x cos(x)"]),
+        (&["d/dx (e^(-x^2))"], &["d/dx (e^(-x^2)) = -2x e^(-x^2)"]),
+        (&["d/dx (e^x sin(x))"], &["d/dx (e^x sin(x)) = e^x sin(x) + e^x cos(x)", "d/dx (e^x sin(x)) = e^x (sin(x) + cos(x))"]),
         (&["d/dx (x/(e^x+1))"], &["d/dx (x/(e^x+1)) = (e^x + 1 - x e^x)/(e^x + 1)^2"]),
         (&["d/dx (x^(1/3))"], &["d/dx (x^(1/3)) = (1/3)x^(-2/3)"]),
         (&["d/dx (x^2 sin(x)) ="], &["d/dx (x^2 sin(x)) = 2x sin(x) + x^2 cos(x)"]),
@@ -62,27 +62,27 @@ fn derivatives_are_worked_out_step_by_step() {
         (&["d/dx (3x^2)"], &["d/dx (3x^2) = 3 * d/dx (x^2)", "d/dx (3x^2) = 6x"]),
         (&["d/dx (2x)"], &["d/dx (2x) = 2 * d/dx (x)", "d/dx (2x) = 2"]),
         (&["d/dx (7)"], &["d/dx (7) = 0"]),
-        (&["d/dx (e^(3x))"], &["d/dx (e^(3x)) = e^(3x) * (3)", "d/dx (e^(3x)) = 3e^(3x)"]),
+        (&["d/dx (e^(3x))"], &["d/dx (e^(3x)) = e^(3x) * 3", "d/dx (e^(3x)) = 3e^(3x)"]),
         (&["d/dx (2^x)"], &["d/dx (2^x) = 2^x ln(2)"]),
-        (&["d/dx ((x^2+1)^5)"], &["d/dx ((x^2+1)^5) = 5(x^2 + 1)^4 * (2x)", "d/dx ((x^2+1)^5) = 10x (x^2 + 1)^4"]),
-        (&["d/dx ((x^2+1)^-1)"], &["d/dx ((x^2+1)^-1) = -1(x^2 + 1)^(-2) * (2x)", "d/dx ((x^2+1)^-1) = -2x/(x^2 + 1)^2"]),
+        (&["d/dx ((x^2+1)^5)"], &["d/dx ((x^2+1)^5) = 5(x^2 + 1)^4 * 2x", "d/dx ((x^2+1)^5) = 10x (x^2 + 1)^4"]),
+        (&["d/dx ((x^2+1)^-1)"], &["d/dx ((x^2+1)^-1) = -(x^2 + 1)^(-2) * 2x", "d/dx ((x^2+1)^-1) = -2x/(x^2 + 1)^2"]),
         (&["d/dx (sqrt(x))"], &["d/dx (sqrt(x)) = d/dx (x^(1/2))", "d/dx (sqrt(x)) = 1/(2 sqrt(x))"]),
         (&["d/dx (sqrt(x^2 + 1))"], &["d/dx (sqrt(x^2 + 1)) = d/dx ((x^2 + 1)^(1/2))", "d/dx (sqrt(x^2 + 1)) = 2x/(2 sqrt(x^2 + 1))", "d/dx (sqrt(x^2 + 1)) = x/sqrt(x^2 + 1)"]),
         (&["d/dx (x^(2/3))"], &["d/dx (x^(2/3)) = (2/3)x^(-1/3)"]),
         (&["d/dx (x^(1/2))"], &["d/dx (x^(1/2)) = (1/2)x^(-1/2)"]),
-        (&["d/dx (ln(x^2))"], &["d/dx (ln(x^2)) = (2x)/x^2", "d/dx (ln(x^2)) = 2/x"]),
+        (&["d/dx (ln(x^2))"], &["d/dx (ln(x^2)) = 2x/x^2", "d/dx (ln(x^2)) = 2/x"]),
         (&["d/dx (ln(x))"], &["d/dx (ln(x)) = 1/x"]),
-        (&["d/dx (sin(x^2))"], &["d/dx (sin(x^2)) = cos(x^2) * (2x)", "d/dx (sin(x^2)) = 2x cos(x^2)"]),
-        (&["d/dx (cos(2x))"], &["d/dx (cos(2x)) = -sin(2x) * (2)", "d/dx (cos(2x)) = -2 sin(2x)"]),
+        (&["d/dx (sin(x^2))"], &["d/dx (sin(x^2)) = cos(x^2) * 2x", "d/dx (sin(x^2)) = 2x cos(x^2)"]),
+        (&["d/dx (cos(2x))"], &["d/dx (cos(2x)) = -sin(2x) * 2", "d/dx (cos(2x)) = -2 sin(2x)"]),
         (&["d/dx (cos(x))"], &["d/dx (cos(x)) = -sin(x)"]),
         (&["d/dx (tan(x))"], &["d/dx (tan(x)) = sec(x)^2"]),
-        (&["d/dx (tan(2x))"], &["d/dx (tan(2x)) = sec(2x)^2 * (2)", "d/dx (tan(2x)) = 2 sec(2x)^2"]),
+        (&["d/dx (tan(2x))"], &["d/dx (tan(2x)) = sec(2x)^2 * 2", "d/dx (tan(2x)) = 2 sec(2x)^2"]),
         (&["d/dx (sec(x))"], &["d/dx (sec(x)) = sec(x) tan(x)"]),
         (&["d/dx (asin(x))"], &["d/dx (asin(x)) = 1/sqrt(1 - x^2)"]),
         (&["d/dx (atan(x))"], &["d/dx (atan(x)) = 1/(1 + x^2)"]),
         (&["d/dx (x^x)"], &["d/dx (x^x) = x^x (ln(x) + 1)"]),
         (&["d/dx (x ln(x))"], &["d/dx (x ln(x)) = ln(x) + x/x", "d/dx (x ln(x)) = ln(x) + 1"]),
-        (&["d/dx (x^2 e^x)"], &["d/dx (x^2 e^x) = 2x e^x + x^2 e^x"]),
+        (&["d/dx (x^2 e^x)"], &["d/dx (x^2 e^x) = 2x e^x + x^2 e^x", "d/dx (x^2 e^x) = x e^x (2 + x)"]),
         (&["d/dx (1/x^3)"], &["d/dx (1/x^3) = -3/x^4"]),
         (&["d/dx (x^(5/2))"], &["d/dx (x^(5/2)) = (5/2)x^(3/2)"]),
         (&["d/dx (1/x)"], &["d/dx (1/x) = -1/x^2"]),
@@ -109,7 +109,7 @@ fn named_derivatives_keep_the_writers_notation() {
         (&["f(x) = cos(x)", "f'(x) ="], &["f'(x) = -sin(x)"]),
         (&["y = x^2", "dy/dx ="], &["dy/dx = 2x"]),
         (&["y = sin(x)", "y' ="], &["y' = cos(x)"]),
-        (&["y = e^(2x)", "y' ="], &["y' = e^(2x) * (2)", "y' = 2e^(2x)"]),
+        (&["y = e^(2x)", "y' ="], &["y' = e^(2x) * 2", "y' = 2e^(2x)"]),
         (&["y = x^2 + 1", "dy/dx ="], &["dy/dx = 2x"]),
         (&["f(t) = t^2", "f'(t) ="], &["f'(t) = 2t"]),
         (&["y = x^3", "y'' ="], &["y' = 3x^2", "y'' = 6x"]),
@@ -117,7 +117,7 @@ fn named_derivatives_keep_the_writers_notation() {
         (&["f(x) = x^2", "f'(2) ="], &["f'(2) = 2(2)", "f'(2) = 4"]),
         (&["f(x) = 2x^3", "f'(1) ="], &["f'(1) = 6(1)^2", "f'(1) = 6"]),
         (&["f(x) = x^(2/3)", "f'(x) ="], &["f'(x) = (2/3)x^(-1/3)"]),
-        (&["y = e^x sin(x)", "dy/dx ="], &["dy/dx = e^x sin(x) + e^x cos(x)"]),
+        (&["y = e^x sin(x)", "dy/dx ="], &["dy/dx = e^x sin(x) + e^x cos(x)", "dy/dx = e^x (sin(x) + cos(x))"]),
         (&["f(x) = x^2", "tangent at x = 3: y ="], &["f'(3) = 6", "tangent at x = 3: y - 9 = 6(x - 3)", "tangent at x = 3: y = 6x - 9"]),
     ];
     let mut off = Vec::new();
@@ -190,7 +190,7 @@ fn implicit_and_related_rates_are_worked_out() {
 fn each_step_says_what_was_done() {
     let whys = |page: &[&str]| -> Vec<String> { rest(page).into_iter().map(|s| s.why).collect() };
     assert_eq!(whys(&["d/dx (x^2 sin(x))"]), ["Product rule with parts x^2 and sin(x)."]);
-    assert_eq!(whys(&["d/dx (e^(-x^2))"]), ["Let u = -x^2, du/dx = -2x.", "Put the factors in order."]);
+    assert_eq!(whys(&["d/dx (e^(-x^2))"]), ["Let u = -x^2, du/dx = -2x."]);
     assert_eq!(whys(&["d/dx ((x+1)/(x^2+1))"])[0], "Quotient rule.");
     assert_eq!(whys(&["d/dx (x^3 + 2x)"]), ["Split the sum.", "Differentiate each part."]);
     assert_eq!(whys(&["d/dx (3x^2)"]), ["Take the constant out.", "Power rule."]);
@@ -384,4 +384,57 @@ fn every_cut_of_the_calculus_pages_shows_only_proved_steps() {
         println!("sweep cannot finish: {page}");
     }
     assert!(finished >= 25, "only {finished} of {cuts} cuts could be finished");
+}
+
+#[test]
+fn textbook_pages_unfold_into_steps() {
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["d/dx |x|"], &["d/dx |x| = x/|x|"]),
+        (&["d/dx int_0^x t^2 dt"], &["d/dx int_0^x t^2 dt = x^2"]),
+        (&["d/dx int_0^(x^2) sin(t) dt"], &[
+            "d/dx int_0^(x^2) sin(t) dt = sin(x^2) * 2x",
+            "d/dx int_0^(x^2) sin(t) dt = 2x sin(x^2)",
+        ]),
+        (&["d^2/dx^2 x^4"], &["d/dx (x^4) = 4x^3", "d/dx (4x^3) = 12x^2"]),
+        (&["d^2/dx^2 sin(x)"], &["d/dx (sin(x)) = cos(x)", "d/dx (cos(x)) = -sin(x)"]),
+        (&["f(x) = x^2+1", "f(3)"], &["f(3) = 3^2 + 1", "f(3) = 10"]),
+        (&["f(x) = x^3-3x", "f'(x) = 0"], &[
+            "3x^2 - 3 = 0",
+            "x^2 - 1 = 0",
+            "(x - 1)(x + 1) = 0",
+            "x = 1 or x = -1",
+            "f(1) = -2",
+            "f(-1) = 2",
+        ]),
+        (&["f(x) = x^3-3x", "f'(x) = 0", "second derivative test"], &[
+            "f'(x) = 3x^2 - 3",
+            "3x^2 - 3 = 0",
+            "x^2 - 1 = 0",
+            "(x - 1)(x + 1) = 0",
+            "x = 1 or x = -1",
+            "f(1) = -2",
+            "f''(1) = 6",
+            "f(-1) = 2",
+            "f''(-1) = -6",
+        ]),
+        (&["f(x) = x^2", "x = 1"], &["f'(1) = 2", "y - 1 = 2(x - 1)", "y = 2x - 1"]),
+        (&["d/dx sin(x)^2"], &["d/dx sin(x)^2 = 2 sin(x) cos(x)"]),
+        (&["d/dx sin(3x + 1)"], &[
+            "d/dx sin(3x + 1) = cos(3x + 1) * 3",
+            "d/dx sin(3x + 1) = 3 cos(3x + 1)",
+        ]),
+        (&["d/dx (cos(x)/(sin(x)))"], &[
+            "d/dx (cos(x)/(sin(x))) = (-sin(x)*sin(x) - cos(x)*cos(x))/sin(x)^2",
+            "d/dx (cos(x)/(sin(x))) = -1/sin(x)^2",
+        ]),
+    ];
+    let mut off = Vec::new();
+    for (from, want) in cases {
+        proved(from);
+        let got = lines(from);
+        if got != *want {
+            off.push(format!("{from:?}: {got:?}"));
+        }
+    }
+    assert!(off.is_empty(), "{}", off.join("\n"));
 }
