@@ -583,10 +583,29 @@ fn resolve(f: &mut Fonts, pref: Pref, ch: char, style: Style) -> Option<Resolved
     None
 }
 
+/// The Greek letter a word spells.
+fn greek(word: &str) -> Option<char> {
+    Some(match word {
+        "pi" => 'π',
+        "theta" => 'θ',
+        "alpha" => 'α',
+        "beta" => 'β',
+        "phi" => 'φ',
+        _ => return None,
+    })
+}
+
 /// A big operator's ink centred on the math axis: its extent above and
 /// below the baseline at `style`, and how far its own baseline drops.
 fn big_op_extent(res: &Resolved, style: Style) -> (f32, f32, f32) {
     let s = style.scale();
+    // TeX keeps a little room around the sum sign, so its limits stand
+    // clear of the ink.
+    match res.glyphs.first() {
+        Some((Face::MathSize2, '∑')) => return (res.adv * s, 1.05 * s, 0.55 * s),
+        Some((Face::MathSize1, '∑')) => return (res.adv * s, 0.75 * s, 0.25 * s),
+        _ => {}
+    }
     let dy = -style.axis() - (res.desc - res.asc) * s / 2.0;
     (res.adv * s, res.asc * s - dy, res.desc * s + dy)
 }
@@ -822,7 +841,7 @@ struct SqrtLayout {
 fn sqrt_layout(body: &Node, index: &Option<Box<Node>>, f: &mut Fonts, style: Style) -> Option<SqrtLayout> {
     let b = measure(body, f, style.cramp())?;
     let theta = style.rule();
-    let phi = if style.level >= 2 { style.x_height() } else { theta };
+    let phi = if style.level == 0 { style.x_height() } else { theta };
     let clearance = theta + phi / 4.0;
     let want_total = b.asc + b.desc + clearance + theta;
     let mut pick: Option<(Face, f32, (f32, f32, f32))> = None;
@@ -861,7 +880,8 @@ fn sqrt_layout(body: &Node, index: &Option<Box<Node>>, f: &mut Fonts, style: Sty
     let spare = (g.1 + g.2) * surd_scale - thick - b.asc - b.desc - clearance;
     let top_up = b.asc + clearance + spare.max(0.0) / 2.0 + thick;
     let surd_dy = -top_up + g.1 * surd_scale;
-    let asc = top_up.max(b.asc);
+    // As much room again as the rule is thick is kept above it.
+    let asc = (top_up + thick).max(b.asc);
     let desc = b.desc.max((g.1 + g.2) * surd_scale - top_up);
     let em = style.scale();
     let mut surd_x = 0.0;
@@ -1344,14 +1364,10 @@ impl Parser {
                     // Units pop with their number, as the unit lane reads
                     // `60 km/h` as (60 km)/h, and a function call pops whole.
                     // Prefix and big operators stop the pop, so their body
-                    // keeps the fraction.
-                    while matches!(items.last().map(|i| &i.cls), Some(Cls::Ord | Cls::Tight | Cls::Unit | Cls::Op)) {
-                        let it = items.pop()?;
-                        let tight = it.cls == Cls::Tight;
-                        num.push(it);
-                        if tight {
-                            break;
-                        }
+                    // keeps the fraction. A leading sign stays outside, level
+                    // with the bar, as `-x/y` is written by hand.
+                    while matches!(items.last(), Some(i) if matches!(i.cls, Cls::Ord | Cls::Tight | Cls::Unit | Cls::Op) && !node_starts_with_sign(&i.node)) {
+                        num.push(items.pop()?);
                     }
                     if num.is_empty() {
                         return None;
@@ -1844,7 +1860,7 @@ impl Parser {
                 let start = self.at;
                 let w = self.word();
                 match w.as_str() {
-                    "pi" => Some((one('π', Pref::Italic, start), None)),
+                    _ if greek(&w).is_some() => Some((one(greek(&w)?, Pref::Italic, start), None)),
                     "inf" | "infinity" => Some((one('∞', Pref::Math, start), None)),
                     _ if w.chars().count() == 1 => Some((one(w.chars().next().unwrap(), Pref::Italic, start), None)),
                     _ => None,
@@ -2192,7 +2208,7 @@ impl Parser {
                 // so a fraction after it is its body, never its numerator.
                 Some((node, Cls::Prefix))
             }
-            "pi" => Some((one('π', Pref::Italic, start), Cls::Ord)),
+            w if greek(w).is_some() => Some((one(greek(w)?, Pref::Italic, start), Cls::Ord)),
             "inf" | "infinity" => Some((one('∞', Pref::Math, start), Cls::Ord)),
             "deg" | "degree" | "degrees" => Some((one('°', Pref::Math, start), Cls::Tight)),
             "rad" | "radian" | "radians" => Some((word_run("rad", Pref::Math, start), Cls::Unit)),
@@ -2221,7 +2237,7 @@ impl Parser {
                 let body = self.tex_arg()?;
                 Some((Node::Sqrt { body: Box::new(body), index: index.map(Box::new), src: Some(start), range: Some(start..self.at) }, Cls::Ord))
             }
-            "pi" => Some((one('π', Pref::Italic, start), Cls::Ord)),
+            w if greek(w).is_some() => Some((one(greek(w)?, Pref::Italic, start), Cls::Ord)),
             "infty" => Some((one('∞', Pref::Math, start), Cls::Ord)),
             "int" => Some((one('∫', Pref::Op, start), Cls::Big)),
             "sum" => Some((one('∑', Pref::Op, start), Cls::Big)),
@@ -2287,7 +2303,7 @@ impl Parser {
                 let start = self.at;
                 let w = self.word();
                 match w.as_str() {
-                    "pi" => Some(one('π', Pref::Italic, start)),
+                    _ if greek(&w).is_some() => Some(one(greek(&w)?, Pref::Italic, start)),
                     "inf" | "infinity" => Some(one('∞', Pref::Math, start)),
                     _ if w.chars().count() == 1 => Some(one(w.chars().next().unwrap(), Pref::Italic, start)),
                     _ => None,
@@ -2330,6 +2346,55 @@ mod tests {
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.02
+    }
+
+    /// Every character stands where KaTeX puts it. The table was measured
+    /// in a browser with `tests/katex/measure.html`, which says how to make
+    /// it again. Delimiters and root signs KaTeX draws as pictures are not
+    /// in it, and are passed over here.
+    #[test]
+    fn a_postfix_sign_goes_over_the_bar() {
+        let t = Text::default();
+        for (text, n) in [("90°/2", 4), ("3!/2", 3)] {
+            let l = layout(text, &t).unwrap();
+            assert_eq!(l.glyphs.len(), n, "{text}");
+            assert!(l.glyphs[..n - 1].iter().all(|g| g.y < -0.5), "{text}: all of it is the numerator");
+        }
+    }
+
+    #[test]
+    fn characters_stand_where_katex_puts_them() {
+        const FAR: f32 = 0.03;
+        let t = Text::default();
+        let mut off = Vec::new();
+        for line in include_str!("../tests/katex/positions.tsv").lines() {
+            let mut cells = line.split('\t');
+            let text = cells.next().unwrap();
+            let mut theirs: Vec<(char, f32, f32)> = cells
+                .map(|c| {
+                    let mut c = c.split(' ');
+                    (c.next().unwrap().chars().next().unwrap(), c.next().unwrap().parse().unwrap(), c.next().unwrap().parse().unwrap())
+                })
+                .collect();
+            let lay = layout(text, &t).unwrap_or_else(|| panic!("{text} typesets"));
+            let mut ours: Vec<(char, f32, f32)> = lay.glyphs.iter().map(|g| (if g.ch == '|' { '∣' } else { g.ch }, g.x, g.y)).collect();
+            let order = |a: &(char, f32, f32), b: &(char, f32, f32)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2));
+            theirs.sort_by(order);
+            ours.sort_by(order);
+            let known = |c: char| theirs.iter().any(|t| t.0 == c);
+            ours.retain(|g| known(g.0));
+            if ours.len() != theirs.len() {
+                off.push(format!("{text}: {} characters, KaTeX has {}", ours.len(), theirs.len()));
+                continue;
+            }
+            for (a, b) in ours.iter().zip(&theirs) {
+                let (dx, dy) = (a.1 - b.1, a.2 - b.2);
+                if dx.abs() > FAR || dy.abs() > FAR {
+                    off.push(format!("{text}: {} is {dx:+.3} across and {dy:+.3} down from KaTeX", a.0));
+                }
+            }
+        }
+        assert!(off.is_empty(), "{}", off.join("\n"));
     }
 
     #[test]
@@ -2575,7 +2640,7 @@ mod tests {
             "x^^2",
             "sqrt",
             "sqrt(x",
-            "\\alpha",
+            "\\gamma",
             "x = = 3",
             "((x)",
             "x + * 2",
