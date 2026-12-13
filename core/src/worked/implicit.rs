@@ -760,6 +760,12 @@ fn nice(e: &A) -> A {
                     }
                 }
             }
+            if let Some(folded) = fold_quotient_coeffs(&a, &b) {
+                return nice(&folded);
+            }
+            if let Some(cancelled) = cancel_shared_factors(&a, &b) {
+                return nice(&cancelled);
+            }
             if let A::Div(x, y) = &a {
                 return nice(&A::Div(x.clone(), Box::new(A::Mul(y.clone(), Box::new(b)))));
             }
@@ -968,6 +974,91 @@ fn nice_product(e: &A) -> A {
 }
 
 /// Factors with one number first and like powers together.
+/// The number in front of an expression, and what is left behind it.
+fn split_coeff(e: &A) -> (Rational, A) {
+    match e {
+        A::Num(r) => (*r, A::Num(Rational::ONE)),
+        A::Neg(inner) => {
+            let (coeff, rest) = split_coeff(inner);
+            (coeff.negated().unwrap_or(coeff), rest)
+        }
+        A::Mul(..) => {
+            let mut factors = Vec::new();
+            mul_factors(e, &mut factors);
+            let mut coeff = Rational::ONE;
+            let mut rest: Vec<A> = Vec::new();
+            for factor in factors {
+                match factor {
+                    A::Num(r) => coeff = coeff.times(r).unwrap_or(coeff),
+                    other => rest.push(other.clone()),
+                }
+            }
+            (coeff, rebuild_product(&rest))
+        }
+        other => (Rational::ONE, other.clone()),
+    }
+}
+
+/// A quotient's two numbers folded into one: `(1/3) x / ((1/3) y)` as `-x/y` shape.
+fn fold_quotient_coeffs(top: &A, bottom: &A) -> Option<A> {
+    let (coeff_top, rest_top) = split_coeff(top);
+    let (coeff_bottom, rest_bottom) = split_coeff(bottom);
+    if coeff_bottom.numer() == coeff_bottom.denom() {
+        return None;
+    }
+    let ratio = coeff_top.over(coeff_bottom)?;
+    let numerator = match rest_top {
+        A::Num(r) if r.numer() == r.denom() => A::Num(ratio),
+        rest => rebuild_product(&[A::Num(ratio), rest]),
+    };
+    match rest_bottom {
+        A::Num(r) if r.numer() == r.denom() => Some(numerator),
+        denominator => Some(A::Div(Box::new(numerator), Box::new(denominator))),
+    }
+}
+
+/// A quotient with a factor shared by top and bottom divided out.
+fn cancel_shared_factors(top: &A, bottom: &A) -> Option<A> {
+    fn opened(e: &A) -> Vec<A> {
+        match e {
+            A::Mul(..) => {
+                let mut factors = Vec::new();
+                mul_factors(e, &mut factors);
+                factors
+            }
+            A::PowI(base, n) if *n > 0 && *n <= 8 => {
+                let mut factors = Vec::new();
+                for _ in 0..*n {
+                    factors.push((**base).clone());
+                }
+                factors
+            }
+            A::Neg(inner) => vec![A::Neg(inner.clone())],
+            other => vec![other.clone()],
+        }
+    }
+    let mut top_factors = opened(top);
+    let mut bottom_factors: Vec<A> = Vec::new();
+    let mut shared = false;
+    for factor in opened(bottom) {
+        match top_factors.iter().position(|other| *other == factor) {
+            Some(at) => {
+                top_factors.remove(at);
+                shared = true;
+            }
+            None => bottom_factors.push(factor),
+        }
+    }
+    if !shared {
+        return None;
+    }
+    let numerator = rebuild_product(&top_factors);
+    match rebuild_product(&bottom_factors) {
+        A::Num(r) if r.numer() == r.denom() => Some(numerator),
+        denominator => Some(A::Div(Box::new(numerator), Box::new(denominator))),
+    }
+}
+
 fn nice_product_parts(factors: Vec<A>) -> A {
     let mut coeff = Rational::ONE;
     let mut powers: Vec<(A, i32)> = Vec::new();
