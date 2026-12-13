@@ -349,13 +349,16 @@ impl Text {
             })
             .sum()
     }
-    /// Shortens text to fit, with a trailing "…".
+    /// Shortens text to fit, with a trailing "…". The result is shared with
+    /// the cache, so a warm frame does not copy it.
     pub fn fit(&self, face: Face, size: f32, s: &str, room: f32) -> std::sync::Arc<str> {
         self.fit_width(face, size, s, room).0
     }
 
     /// The fitted text and its width, from one cache lookup.
     pub(crate) fn fit_width(&self, face: Face, size: f32, s: &str, room: f32) -> (std::sync::Arc<str>, f32) {
+        // FNV-1a over the bytes; every key part and the text are kept and
+        // checked below, so a collision costs a miss, not a wrong fit.
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for b in s.bytes() { h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3); }
         let key = h ^ (face as u64).rotate_left(17) ^ (size.to_bits() as u64).rotate_left(31) ^ (room.to_bits() as u64).rotate_left(47);
@@ -565,6 +568,13 @@ mod tests {
         assert_eq!(again_width, width, "the cached width is the same");
         assert_eq!(width, t.width(Face::SemiBold, 15.0, &once), "the cached width is the text's width");
         assert!(std::sync::Arc::ptr_eq(&once, &again), "a warm fit shares its text, it does not copy it");
+        // A wider room keeps more text, so the room must be part of the fit.
+        let (wide, wide_width) = t.fit_width(Face::SemiBold, 15.0, "A very long note name that cannot fit", 300.0);
+        assert_ne!(&*wide, &*once, "a wider room keeps more of the name");
+        assert!(wide_width > width, "a wider fit is wider: {wide_width} > {width}");
+        let (wide_again, wide_again_width) = t.fit_width(Face::SemiBold, 15.0, "A very long note name that cannot fit", 300.0);
+        assert_eq!(wide_again_width, wide_width, "the wide fit keeps its own width");
+        assert!(std::sync::Arc::ptr_eq(&wide, &wide_again), "a warm wide fit shares its text");
     }
 
     #[test]
