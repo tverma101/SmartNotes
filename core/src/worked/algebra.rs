@@ -19,7 +19,7 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
 
 /// The steps of an equation in `x` with no exponential or logarithm.
 pub(super) fn plain(line: &str) -> Option<Vec<Step>> {
-    equation(line).or_else(|| higher(line)).or_else(|| fractions(line)).or_else(|| super::root::plan(line))
+    equation(line).or_else(|| higher(line)).or_else(|| lone_power(line)).or_else(|| fractions(line)).or_else(|| super::root::plan(line))
 }
 
 /// The one letter an equation is in.
@@ -169,6 +169,64 @@ fn higher(line: &str) -> Option<Vec<Step>> {
     Some(steps)
 }
 
+/// `2x^3 - 500 = 0`: get the power alone and take its root.
+fn lone_power(line: &str) -> Option<Vec<Step>> {
+    let (l, r) = sides(line)?;
+    let p = psub(&l, &r)?;
+    let top = degree(&p).filter(|top| (3..=8).contains(top))?;
+    if (1..top).any(|d| !coeff(&p, d).is_zero()) || coeff(&p, 0).is_zero() {
+        return None;
+    }
+    let (a, c) = (coeff(&p, top), coeff(&p, 0).negated()?);
+    let (a, c) = if a.numer() < 0 { (a.negated()?, c.negated()?) } else { (a, c) };
+    let mut steps = Vec::new();
+    let alone = shown(&power(a, top), &number(c));
+    if norm(&alone) != norm(line) {
+        steps.push(Step::new(alone, "Get the power alone."));
+    }
+    let c = c.over(a)?;
+    if a != Rational::ONE {
+        steps.push(Step::new(format!("x^{top} = {}", rat_text(c)), format!("Divide both sides by {}.", rat_text(a))));
+    }
+    if top % 2 == 0 && c.numer() < 0 {
+        return None;
+    }
+    // Whole powers come out: `250^(1/3)` is `5*2^(1/3)`.
+    let whole_part = |mut n: i128| {
+        let (mut out, mut k) = (1i128, 2i128);
+        while k < 200 && k.checked_pow(top as u32).is_some_and(|whole| whole <= n) {
+            let whole = k.pow(top as u32);
+            while n % whole == 0 {
+                (n, out) = (n / whole, out * k);
+            }
+            k += 1;
+        }
+        (n, out)
+    };
+    let c_size = positive(c)?;
+    let ((over, over_out), (under, under_out)) = (whole_part(c_size.numer()), whole_part(c_size.denom()));
+    let inside = Rational::from_int(over).over(Rational::from_int(under))?;
+    let out = Rational::from_int(over_out).over(Rational::from_int(under_out))?;
+    let base = if inside.denom() == 1 { rat_text(inside) } else { format!("({})", rat_text(inside)) };
+    let root = if inside == Rational::ONE {
+        rat_text(out)
+    } else if out == Rational::ONE {
+        format!("{base}^(1/{top})")
+    } else { format!("{}*{base}^(1/{top})", rat_text(out)) };
+    let name = match top {
+        3 => "cube root".to_string(),
+        4 => "fourth root".to_string(),
+        5 => "fifth root".to_string(),
+        _ => format!("{top}th root"),
+    };
+    steps.push(if top % 2 == 0 {
+        Step::new(format!("x = {root} or x = -{root}"), format!("Take the {name} of both sides, and its opposite."))
+    } else {
+        Step::new(format!("x = {}{root}", if c.numer() < 0 { "-" } else { "" }), format!("Take the {name} of both sides."))
+    });
+    Some(steps)
+}
+
 /// `3/(x + 1) = 2`, with the letter in a denominator: both sides are
 /// multiplied clear of it, and a root the equation has no value at is left out.
 fn fractions(line: &str) -> Option<Vec<Step>> {
@@ -192,7 +250,7 @@ fn fractions(line: &str) -> Option<Vec<Step>> {
     let cleared = shown(&times(&left)?, &times(&right)?);
     let by = super::limit::render_poly_of(&clear);
     let mut steps = vec![Step::new(cleared.clone(), format!("Multiply both sides by {by}."))];
-    if let Some(more) = equation(&cleared).or_else(|| higher(&cleared)) {
+    if let Some(more) = equation(&cleared).or_else(|| higher(&cleared)).or_else(|| lone_power(&cleared)) {
         steps.extend(more);
     }
     let last = steps.last_mut()?;

@@ -754,7 +754,7 @@ impl Span {
         from != 0.0 && to == 0.0
     }
 
-    fn middle(self) -> f64 {
+    pub(super) fn middle(self) -> f64 {
         self.lo / 2.0 + self.hi / 2.0
     }
 

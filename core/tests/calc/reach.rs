@@ -847,6 +847,25 @@ fn a_rounded_value_is_proven_after_approx_and_never_red_after_equals() {
     for page in [&["ln(2) ≈ 0.6"][..], &["int_1^2 1/x dx ≈ 0.694"], &with(&["x_2 ≈ 1.4145"])] {
         assert!(matches!(last(page), Some(LineState::Wrong { .. })), "{page:?}: {:?}", states(page));
     }
-    // An unknown may round to its solution, which is not judged here.
-    assert!(matches!(last(&["x^2 = 2", "x ≈ 1.414"]), Some(LineState::Unsupported(_))));
+    // An unknown may round to its solution. One answer out of two is not all.
+    for page in [
+        &["x^2 = 2", "x ≈ ±1.414"][..],
+        &["x^2 = 2", "x ≈ 1.414 or x ≈ -1.414"],
+        &["e^(0.05t) = 2", "t ≈ 13.86"],
+        &["f(x) = sqrt(x)", "f(4.1) ≈ 2.025"],
+        &["f(x) = sqrt(x)", "L(x) = 2 + (x-4)/4", "f(4.1) ≈ L(4.1) = 2.025"],
+        &["f(x) = x^2 + 500/x", "f'(x) = 2x - 500/x^2", "f'(x) = 0", "x = 250^(1/3)", "x ≈ 6.3"],
+    ] {
+        assert_eq!(last(page), Some(LineState::Proven), "{page:?}: {:?}", states(page));
+    }
+    for page in [&["x^2 = 2", "x ≈ ±1.42"][..], &["e^(0.05t) = 2", "t ≈ 13.87"], &["f(x) = sqrt(x)", "L(x) = 2 + (x-4)/4", "f(4.1) ≈ L(4.1) = 2.026"]] {
+        assert!(matches!(last(page), Some(LineState::Wrong { .. })), "{page:?}: {:?}", states(page));
+    }
+    for page in [
+        &["x^2 = 2", "x ≈ 1.414"][..],
+        // Near the value along the tangent line, not the value rounded.
+        &["f(x) = sqrt(x)", "L(x) = 2 + (x-4)/4", "f(4.5) ≈ 2.125"],
+    ] {
+        assert!(matches!(last(page), Some(LineState::Unsupported(_))), "{page:?}: {:?}", states(page));
+    }
 }

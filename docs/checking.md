@@ -211,7 +211,10 @@ limit, a definite integral, `… = ln(2) ≈ 0.693` and a Newton iterate
 (`x_2 ≈ 1.4167`) are green when the decimal is right to the places written and
 red when it is not. Joined by `=`, a correctly rounded limit, integral or
 iterate is grey with a tip to write `≈`; the next iterate may start from the
-rounded one. `x ≈ 1.414` for an unknown stays grey.
+rounded one. Under an equation, `x ≈ ±1.414` or `t ≈ 13.86` is read as the
+exact answers it rounds and judged as them, so one answer out of two is
+still incomplete. `f(4.1) ≈ 2.025` is judged from the definition; on a page
+with a tangent line, a value that is near but not rounded stays grey.
 
 Addition and subtraction require equal dimensions. A mismatch between
 understood quantities is red with both exact sides, as in `1 m = 1 s` or
@@ -698,8 +701,11 @@ letter) is expanded and handed to the derivative lane, a value line
 to the limit lane, and an identity of two statements of one name to the
 identity lane. A second statement equal to the first is a proved
 rewriting; a provably different one that still names the parameter is
-red with the exact point, while one that does not (an equation to solve,
-such as `f(x) = 5`) stays grey. A derivative line after a function with
+red with the exact point, while one that does not asks where the function
+has that value. `f(x) = 5`, `f(x) = g(x)` and `f'(c) = 4` are read as the
+equation they stand for, which starts a derivation of its own; `f'(x) = 4`
+is read so when its derivative is already stated or the line under it
+solves it, and as a claim about the whole derivative otherwise. A derivative line after a function with
 no stated derivative is judged from the function itself, and a second
 derivative is never proved from a wrong first one: it is carried from
 the wrong line when it follows it, and recovered when it is right
@@ -751,7 +757,9 @@ at a written point are judged as written. A solve line right after the
 mean value form (`c = 1`, or several values) is judged point by point:
 each named point must lie strictly between the two ends with the exact
 derivative there equal to the average slope, so an endpoint, an outside
-point or a wrong slope is red. Application claims on a page may name a
+point or a wrong slope is red. The slope set equal to that average
+(`3c^2 - 1 = 3`) is judged too, and the page may end on just the answers
+inside the interval. Application claims on a page may name a
 defined function (`f is increasing on ...`, `f(x) + 1 is ...`); the name
 is then read with its definition's own words before judging. Shorthand
 wordings of the same claims are read the same way, normalised into the

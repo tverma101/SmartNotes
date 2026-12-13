@@ -3367,25 +3367,9 @@ fn mean_value_steps(page: &[&str]) -> Option<Vec<Step>> {
     );
     let deriv_line = named_step(&format!("{name}'({letter})"), &derived_text, classify(&expr), letter);
     let mut variants: Vec<Vec<Step>> = Vec::new();
-    // Setting the derivative at c equal to the average slope, solved
-    // for c when the derivative is linear enough to read off.
-    let c0 = eval_at(&derived, Rational::ZERO);
-    let slope = match (c0, eval_at(&derived, Rational::ONE)) {
-        (Some(a), Some(b)) => b.minus(a).filter(|v| !v.is_zero()),
-        _ => None,
-    };
-    if let (Some(c0), Some(slope)) = (c0, slope) {
-        if let Some(root) = avg.minus(c0).and_then(|d| d.over(slope)) {
-            let at_c = substitute_var(&derived_text, 'x', &other.to_string());
-            variants.push(vec![
-                f_hi.clone(),
-                f_lo.clone(),
-                avg_line.clone(),
-                mvt_line.clone(),
-                Step::new(format!("{at_c} = {}", rat_text(avg)), "Set the derivative equal to the average slope."),
-                Step::new(format!("{other} = {}", rat_text(root)), format!("Solve for {other}.")),
-            ]);
-        }
+    // Set equal to the average slope, and solved for the point inside.
+    if let Some(solved) = super::asked::mean_value(&crate::math::FunctionScope::new(page), &mvt_line.line) {
+        variants.push([f_hi.clone(), f_lo.clone(), avg_line.clone(), mvt_line.clone()].into_iter().chain(solved).collect());
     }
     variants.push(vec![f_hi.clone(), f_lo.clone(), avg_line.clone(), mvt_line.clone(), deriv_line]);
     variants.push(vec![f_hi.clone(), f_lo.clone(), avg_line, mvt_line]);

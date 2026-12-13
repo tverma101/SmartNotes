@@ -255,52 +255,22 @@ pub fn check_with_cache_and_deps(
     check_inner_with_deps(lines, Some(cache))
 }
 
-/// A value a page may round: `ln(2) ≈ 0.693`, or a limit, an integral or a
-/// Newton iterate. Plain arithmetic has its own rounding rule. The line comes
-/// back joined by `=`, or by its own exact side where that settles it.
-pub(crate) fn rounded_value(line: &str) -> Option<String> {
-    let (left, right) = line.split_once('≈')?;
-    let (left, right) = (left.trim(), right.trim());
-    if left.is_empty() || right.parse::<f64>().is_err() || line.matches('≈').count() > 1 || crate::numeric::is_relation(line) {
-        return None;
-    }
-    // `… = ln(2) ≈ 0.693`: the exact part is judged, where the last of it
-    // does round that way.
-    if let Some((_, last)) = left.rsplit_once('=').filter(|(_, last)| !last.contains('{')) {
-        let closed = crate::math::parse(last).is_ok_and(|e| !e.names_x());
-        return (closed && crate::math::rounds_to(last, right)).then(|| left.to_string());
-    }
-    let equal = format!("{left} = {right}");
-    if is_limit(left) || is_limit(&equal) || is_integral_claim(&equal) || crate::math::is_subscript_name(left) {
-        return Some(equal);
-    }
-    // A closed value only: an unknown may round to its solution.
-    let closed = crate::math::parse(left).is_ok_and(|e| !e.names_x());
-    closed.then(|| if crate::math::rounds_to(left, right) { format!("{left} = {left}") } else { equal })
-}
-
-/// The verdict on a `≈` line, from the one on its [`rounded_value`].
-pub(crate) fn settle_rounded(state: &mut LineState) {
-    match state {
-        LineState::Unsupported(StepError::Rounded) => *state = LineState::Proven,
-        // Read as a premise, so nothing was judged.
-        LineState::Premise => *state = LineState::Unsupported(StepError::NoEquals),
-        _ => {}
-    }
-}
-
 fn check_inner_with_deps(
     lines: &[&str],
     cache: Option<&mut CheckCache>,
 ) -> (Derivation, Vec<Option<Vec<usize>>>) {
-    let rounded: Vec<Option<String>> = lines.iter().map(|line| rounded_value(line)).collect();
+    let asked = crate::asked::read(lines);
+    let lines: &[&str] = &crate::asked::over(lines, &asked);
+    // Asking starts work of its own, whatever was solved above it.
+    let opens: Vec<bool> = asked.iter().map(|line| line.as_deref().is_some_and(|line| !line.contains('\''))).collect();
+    let rounded = crate::rounding::read(lines);
     if rounded.iter().all(Option::is_none) {
-        return check_exact_with_deps(lines, cache);
+        return check_exact_with_deps(lines, &opens, cache);
     }
     let written: Vec<&str> = lines.iter().zip(&rounded).map(|(line, r)| r.as_deref().unwrap_or(line)).collect();
-    let (mut found, deps) = check_exact_with_deps(&written, cache);
+    let (mut found, deps) = check_exact_with_deps(&written, &opens, cache);
     for (state, _) in found.lines.iter_mut().zip(&rounded).filter(|(_, r)| r.is_some()) {
-        settle_rounded(state);
+        crate::rounding::settle(state);
     }
     (found, deps)
 }
@@ -331,6 +301,7 @@ fn opens_work(line: &str) -> bool {
 
 fn check_exact_with_deps(
     lines: &[&str],
+    opens: &[bool],
     mut cache: Option<&mut CheckCache>,
 ) -> (Derivation, Vec<Option<Vec<usize>>>) {
     let mut states = Vec::with_capacity(lines.len());
@@ -384,6 +355,8 @@ fn check_exact_with_deps(
     // wrong step when there is one.
     let mut limit_page_prev: Option<usize> = None;
     let mut limit_root: Option<usize> = None;
+    // The line a mean value page is solving, `f'(c) = (f(b) - f(a))/(b - a)`.
+    let mut mean_value: Option<usize> = None;
     let mut chain_value: Option<ChainValue> = None;
     let mut chain_last: Option<ChainValue> = None;
     let mut chain_root: Option<usize> = None;
@@ -392,6 +365,10 @@ fn check_exact_with_deps(
     // box, exactly as a `given` does in a typed box.
     let function_scope = FunctionScope::new(&implicit_scope.function_view(lines));
     for (i, line) in lines.iter().enumerate() {
+        if opens[i] {
+            (last_proven, root, broken, claimed, squared, mean_value) = (None, None, false, false, None, None);
+            system_premises.clear();
+        }
         // Past the per-line input budget a line is grey, never parsed, so no
         // single line can force unbounded checker work. Context lines are
         // the exception in one respect only: a `data` declaration, a valid
@@ -764,6 +741,7 @@ fn check_exact_with_deps(
         // against that definition and is never cached without it. Lines
         // no definition claims keep their existing lanes below.
         if function_scope.claims_at(i, line) {
+            mean_value = function_scope.is_mean_value(line).then_some(i);
             bounded = None;
             bounded_root = None;
             let chain_prev =
@@ -859,6 +837,15 @@ fn check_exact_with_deps(
             });
             continue;
         }
+        // The rest of a mean value page: its answers are the ones inside the
+        // interval, however many steps down they come.
+        if mean_value.is_some_and(|ratio| ratio + 1 < i && function_scope.mean_value_answer(lines[ratio], line)) {
+            (bounded, bounded_root) = (None, None);
+            states.push(LineState::Proven);
+            last_proven = Some(i);
+            root = None;
+            continue;
+        }
         // A mean-value solve line (`c = 1`) right after its ratio line is
         // judged against that ratio, exactly, like the ratio itself.
         if i > 0 {
@@ -881,6 +868,22 @@ fn check_exact_with_deps(
                     root = Some(i);
                 }
                 states.push(state);
+                continue;
+            }
+            if let Some(step) = (mean_value == Some(i - 1)).then(|| function_scope.mean_value_step(lines[i - 1], line)).flatten() {
+                (bounded, bounded_root) = (None, None);
+                states.push(match step {
+                    Step::Right => {
+                        (last_proven, root, broken) = (Some(i), None, false);
+                        LineState::Proven
+                    }
+                    Step::Wrong { counterexample } => {
+                        deps[i] = Some(vec![i - 1]);
+                        root = Some(i);
+                        LineState::Wrong { counterexample }
+                    }
+                    Step::Unsupported(error) => LineState::Unsupported(error),
+                });
                 continue;
             }
         }

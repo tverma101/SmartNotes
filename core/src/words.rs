@@ -357,20 +357,25 @@ pub fn checks(text: &str) -> Vec<Option<LineState>> {
 }
 
 fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
+    let lines: Vec<&str> = text.split('\n').collect();
     if !text.contains('≈') {
         return checks_exact(text);
     }
-    let rounded: Vec<Option<String>> = text.split('\n').map(crate::check::rounded_value).collect();
-    let written: Vec<&str> = text.split('\n').zip(&rounded).map(|(line, r)| r.as_deref().unwrap_or(line)).collect();
+    let rounded = crate::rounding::read(&crate::asked::over(&lines, &crate::asked::read(&lines)));
+    let written: Vec<&str> = lines.iter().zip(&rounded).map(|(line, r)| r.as_deref().unwrap_or(line)).collect();
     let mut out = checks_exact(&written.join("\n"));
     for (state, _) in out.iter_mut().zip(&rounded).filter(|(_, r)| r.is_some()) {
-        state.iter_mut().for_each(crate::check::settle_rounded);
+        state.iter_mut().for_each(crate::rounding::settle);
     }
     out
 }
 
 fn checks_exact(text: &str) -> Vec<Option<LineState>> {
-    let paras: Vec<&str> = text.split('\n').collect();
+    let written: Vec<&str> = text.split('\n').collect();
+    // `f(x) = 0` is sorted as the equation it stands for, and checked as
+    // written.
+    let asked = crate::asked::read(&written);
+    let paras = crate::asked::over(&written, &asked);
     let givens = GivenScope::new(&paras);
     let discrete = DiscreteScope::new(&paras);
     let probs = ProbabilityScope::new(&paras);
@@ -668,7 +673,7 @@ fn checks_exact(text: &str) -> Vec<Option<LineState>> {
             || claims(group[0], paras[group[0]].trim())
             || over_budget(paras[group[0]])
         {
-            let mut lines: Vec<&str> = group.iter().map(|&i| paras[i].trim()).collect();
+            let mut lines: Vec<&str> = group.iter().map(|&i| written[i].trim()).collect();
             // A scoped statistics claim reads its list from the whole box,
             // so carry every declaration of the box in the same call. They
             // ride at the end, where the scope scan still sees them, and

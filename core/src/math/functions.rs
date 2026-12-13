@@ -2374,6 +2374,76 @@ impl FunctionScope {
         Some(Ok(FunctionVerdict::Right { used }))
     }
 
+    /// The equation a mean value line sets, `3x^2 - 1 = 3`, and the interval
+    /// its answers must lie inside.
+    fn mean_equation(&self, ratio: &str) -> Option<(String, Rational, Rational)> {
+        let (lhs, rhs) = ratio.split_once('=')?;
+        let name = parse_deriv_lhs(lhs).filter(|lhs| lhs.order == 1 && lhs.arg == DerivArg::Symbolic('c'))?.name;
+        let (low, high) = parse_mvt_rhs(rhs.split('=').next()?, name)?;
+        let slope = self.eval_def_at(name, high)?.minus(self.eval_def_at(name, low)?)?.over(high.minus(low)?)?;
+        let (low, high) = if compare(low, high).ok()? == std::cmp::Ordering::Less { (low, high) } else { (high, low) };
+        Some((format!("{} = {}", self.body_at(name, 1)?, format_rational(slope)), low, high))
+    }
+
+    /// Whether `line` opens a mean value page.
+    pub(crate) fn is_mean_value(&self, line: &str) -> bool {
+        self.mean_equation(line).is_some()
+    }
+
+    /// That equation in `c`, and the two ends as they are written.
+    pub(crate) fn mean_value_equation(&self, ratio: &str) -> Option<(String, String, String)> {
+        let (equation, low, high) = self.mean_equation(ratio)?;
+        Some((crate::asked::out_of_x(&equation, 'c')?, format_rational(low), format_rational(high)))
+    }
+
+    /// Whether an answer of the equation lies inside the interval, or None
+    /// when its value cannot be told from an end.
+    fn inside(&self, root: &Expr, low: Rational, high: Rational) -> Option<bool> {
+        use super::definite::{span, Span};
+        let value = |e: &Expr| span(e, Span::at(0.0));
+        let (at, low, high) = (value(root)?, value(&Expr::Number(low))?, value(&Expr::Number(high))?);
+        (at.apart(low) && at.apart(high)).then(|| low.middle() < at.middle() && at.middle() < high.middle())
+    }
+
+    /// The answers of a mean value line that lie inside its interval.
+    fn mean_value_roots(&self, ratio: &str) -> Option<Vec<Expr>> {
+        let (equation, low, high) = self.mean_equation(ratio)?;
+        let mut kept = Vec::new();
+        for root in super::closed_roots(&equation)? {
+            if self.inside(&root, low, high)? {
+                kept.push(root);
+            }
+        }
+        Some(kept)
+    }
+
+    /// Whether `c = ...` is inside the interval of the mean value line.
+    pub(crate) fn mean_value_keeps(&self, ratio: &str, answer: &str) -> bool {
+        let value = answer.split_once('=').and_then(|(_, value)| parse(value).ok());
+        self.mean_equation(ratio).zip(value).and_then(|((_, low, high), value)| self.inside(&value, low, high)).unwrap_or(false)
+    }
+
+    /// Whether `line` gives just the answers inside the interval of the mean
+    /// value line above it, out of all its equation has.
+    pub(crate) fn mean_value_answer(&self, ratio: &str, line: &str) -> bool {
+        let Some(inside) = self.mean_value_roots(ratio).filter(|inside| !inside.is_empty()) else { return false };
+        let written: Option<Vec<String>> = inside.iter().map(|root| Some(format!("c = {}", crate::insight::render_nice(root)?))).collect();
+        written.is_some_and(|written| check_step(&written.join(" or "), line) == Step::Right)
+    }
+
+    /// A line under a mean value line, as a step in solving it.
+    pub(crate) fn mean_value_step(&self, ratio: &str, line: &str) -> Option<Step> {
+        if super::sole_letter(&[line]) != Some('c') {
+            return None;
+        }
+        if self.mean_value_answer(ratio, line) {
+            return Some(Step::Right);
+        }
+        let step = check_step(&self.mean_value_equation(ratio)?.0, line);
+        let answers = line.split(" or ").all(|part| part.trim_start().strip_prefix('c').is_some_and(|rest| rest.trim_start().starts_with('=')));
+        Some(if answers && step == Step::Right { Step::Unsupported(StepError::ExtraSolutions) } else { step })
+    }
+
     pub fn supplies_context(&self, at: usize, line: &str) -> bool {
         if !self.has_function {
             return false;
@@ -4222,6 +4292,9 @@ impl FunctionScope {
         let (low, high) = parse_mvt_rhs(rhs, lhs.name)?;
         let def = self.defs.get(&lhs.name)?;
         let used = vec![def.at];
+        if low != high && self.mean_value_roots(&format!("{}'(c) = {rhs}", lhs.name)).is_some_and(|inside| !inside.is_empty()) {
+            return Some(Ok(FunctionVerdict::Right { used }));
+        }
         let grey = Some(Err(StepError::UnsupportedGiven));
         if low == high {
             return grey;
@@ -4300,6 +4373,34 @@ impl FunctionScope {
             }
         }
         grey
+    }
+
+    /// The letter `name` is defined in, where one body settles it.
+    pub(crate) fn letter_of(&self, name: char) -> Option<char> {
+        let def = self.defs.get(&name).filter(|def| def.integral.is_none())?;
+        (!self.conflicted.contains(&name)).then_some(def.param)
+    }
+
+    /// The body of `name`, or of its first or second derivative, in `x`.
+    pub(crate) fn body_at(&self, name: char, order: u8) -> Option<String> {
+        self.letter_of(name)?;
+        let body = match order {
+            0 => self.expand_text(&self.defs.get(&name)?.body).ok()?,
+            _ => {
+                let body = self.deriv_body_text(name, order, BodyMode::True)?;
+                parse(&body).ok().and_then(|e| crate::insight::render_nice(&e)).unwrap_or(body)
+            }
+        };
+        let one_letter = standalone_letters(&body).iter().all(|c| matches!(c, 'x' | 'e'));
+        (one_letter && parse(&body).is_ok_and(|e| e.names_x())).then_some(body)
+    }
+
+    /// `(f(2) - f(0))/(2 - 0)` out of a line that gives it the value `slope`.
+    pub(crate) fn average_slope(&self, name: char, line: &str, slope: &str) -> Option<String> {
+        let ratio = line.split('=').next()?.trim();
+        let (low, high) = parse_mvt_rhs(ratio, name)?;
+        let rise = self.eval_def_at(name, high)?.minus(self.eval_def_at(name, low)?)?;
+        (rise.over(high.minus(low)?)? == rational_value(slope)?).then(|| ratio.to_string())
     }
 
     /// The text with named calls expanded and every other defined letter

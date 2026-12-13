@@ -7,6 +7,7 @@
 //! shown. Nothing here can change a verdict.
 
 mod algebra;
+mod asked;
 mod derivative;
 mod explog;
 mod gather;
@@ -44,7 +45,7 @@ impl Step {
 /// the next step belongs if there is one, the steps to the answer.
 type Lane = fn(&[&str], Option<&str>) -> Option<Vec<Step>>;
 
-const LANES: [Lane; 5] = [limit::plan, integral::plan, implicit::plan, derivative::plan, algebra::plan];
+const LANES: [Lane; 6] = [limit::plan, integral::plan, implicit::plan, derivative::plan, asked::plan, algebra::plan];
 
 /// Every step from the last line of `page` to the answer, in order. Empty
 /// when the page is already answered, when the question is not one this

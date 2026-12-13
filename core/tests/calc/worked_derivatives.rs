@@ -536,7 +536,7 @@ fn applied_derivative_questions_are_worked_out() {
         ),
         (
             &["f(x) = x^2", "[0, 2]", "f'(c)"],
-            &["f(2) = 4", "f(0) = 0", "(f(2) - f(0))/(2 - 0) = 2", "f'(c) = (f(2) - f(0))/(2 - 0)", "f'(x) = 2x"],
+            &["f(2) = 4", "f(0) = 0", "(f(2) - f(0))/(2 - 0) = 2", "f'(c) = (f(2) - f(0))/(2 - 0)", "2c = 2", "c = 1"],
         ),
         // Logarithmic differentiation.
         (&["d/dx (x^x)"], &["d/dx (x^x) = x^x (ln(x) + 1)"]),

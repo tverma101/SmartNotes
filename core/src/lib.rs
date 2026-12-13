@@ -44,6 +44,8 @@ pub mod reader;
 #[cfg(feature = "onnx-reader")]
 pub mod reader_onnx;
 pub mod room;
+mod asked;
+mod rounding;
 pub mod scaffold;
 pub mod settings;
 pub mod shapes;

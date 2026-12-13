@@ -404,3 +404,63 @@ fn solving_where_two_functions_meet_is_not_a_wrong_rewrite() {
     let lines = check(&["f(x) = (x+1)^2", "f(x) = x^2 + 1"]).lines;
     assert!(matches!(lines[1], LineState::Wrong { .. }));
 }
+
+/// The verdicts on a page, which must be the same typed as written. A typed
+/// definition has none.
+fn both(page: &[&str]) -> Vec<LineState> {
+    let written = check(page).lines;
+    let typed: Vec<LineState> = checks(&page.join("\n")).into_iter().map(|state| state.unwrap_or(LineState::Premise)).collect();
+    assert_eq!(written, typed, "{page:?}");
+    written
+}
+
+#[test]
+fn asking_where_a_function_has_a_value_starts_an_equation() {
+    for page in [
+        &["f(x) = x^2 - 1", "f(x) = 0", "x = 1 or x = -1"][..],
+        &["f(x) = x^2", "g(x) = 2x", "f(x) = g(x)", "x^2 = 2x", "x = 0 or x = 2"],
+        &["P(t) = 100e^(2t)", "P(t) = 200", "e^(2t) = 2", "t = ln(2)/2"],
+        &["f(x) = x^2", "f'(c) = 4", "2c = 4", "c = 2"],
+        &["f(x) = x^2 + 1", "f'(x) = 2", "2x = 2", "x = 1"],
+        // Each question starts over, whatever was solved above it.
+        &["s(t) = t^2 - 4t", "s(t) = 0", "t = 0 or t = 4", "v(t) = s'(t)", "v(t) = 2t - 4", "v(t) = 0", "t = 2"],
+        &["R(x) = 10x", "C(x) = x^2 + 1", "P(x) = R(x) - C(x)", "P(x) = 10x - x^2 - 1", "P'(x) = 10 - 2x", "P'(x) = 0", "x = 5"],
+    ] {
+        let got = both(page);
+        assert!(got.iter().all(|s| is_proved(s) || *s == LineState::Premise), "{page:?}: {got:?}");
+        assert_eq!(got.last(), Some(&LineState::Proven), "{page:?}: {got:?}");
+    }
+    for page in [
+        &["f(x) = x^2", "g(x) = 2x", "f(x) = g(x)", "x^2 = 3x"][..],
+        &["f(x) = x^2", "f'(c) = 4", "2c = 5"],
+        &["f(x) = x^2 - 1", "f(x) = 0", "x = 2"],
+        &["f(x) = x^3 - x", "f'(c) = 3c^2 + 1"],
+        // Nothing under it solves it, so it says what the derivative is.
+        &["f(x) = x^2 + 1", "f'(x) = 2"],
+    ] {
+        let got = both(page);
+        assert!(matches!(got.last(), Some(LineState::Wrong { .. })), "{page:?}: {got:?}");
+    }
+    // One of two answers, and a slope whose logarithm ends where it does not.
+    for page in [&["f(x) = x^2", "f(x) = 4", "x = 2"][..], &["f(x) = x^2 - 8ln(x)", "f'(c) = 0", "c = 2 or c = -2"]] {
+        assert!(matches!(both(page).last(), Some(LineState::Unsupported(_))), "{page:?}");
+    }
+}
+
+#[test]
+fn a_mean_value_page_ends_on_the_answers_inside_the_interval() {
+    for page in [
+        &["f(x) = x^3 - x", "(f(2) - f(0))/(2 - 0) = 3", "f'(c) = 3", "3c^2 - 1 = 3", "3c^2 = 4", "c = 2/sqrt(3)"][..],
+        &["f(x) = x^3 - 3x", "f'(c) = (f(3) - f(0))/(3 - 0)", "3c^2 - 3 = 6", "c = sqrt(3) or c = -sqrt(3)", "c = sqrt(3)"],
+        &["f(x) = sqrt(x)", "f'(c) = (f(9) - f(1))/(9 - 1) = 1/4", "1/(2sqrt(c)) = 1/4", "c = 4"],
+        &["f(x) = x^3 - x", "f'(c) = (f(1) - f(-1))/(1 - (-1))", "c = 1/sqrt(3) or c = -1/sqrt(3)"],
+    ] {
+        let got = both(page);
+        assert!(got[1..].iter().all(is_proved), "{page:?}: {got:?}");
+    }
+    let got = both(&["f(x) = x^2", "f'(c) = (f(3) - f(1))/(3 - 1)", "2c = 5"]);
+    assert!(matches!(got[2], LineState::Wrong { .. }), "{got:?}");
+    // Outside the interval, or not told apart from what is inside.
+    let got = both(&["f(x) = x^3 - x", "f'(c) = (f(2) - f(0))/(2 - 0)", "3c^2 - 1 = 3", "c = -2/sqrt(3)"]);
+    assert!(matches!(got[3], LineState::Unsupported(_)), "{got:?}");
+}

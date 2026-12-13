@@ -91,8 +91,8 @@ fn one_letter(line: &str) -> Option<String> {
 /// line is not an equation this lane solves.
 pub(super) fn check(previous: &str, current: &str) -> Option<Step> {
     // A written root, as in `x = sqrt(3)` under `x^2 = 2`, is tried exactly.
-    if current.contains("sqrt") {
-        if let Some(step) = square_roots(previous, current) {
+    if current.contains("sqrt") || current.contains("^(") {
+        if let Some(step) = written_roots(previous, current) {
             return Some(step);
         }
     }
@@ -105,27 +105,38 @@ pub(super) fn check(previous: &str, current: &str) -> Option<Step> {
 /// `x = 1 or x = 1 + sqrt(2) or x = 1 - sqrt(2)` under a polynomial
 /// equation of any degree: each written root is tried by its least
 /// polynomial, and their number is compared with the number of real roots.
-fn square_roots(previous: &str, current: &str) -> Option<Step> {
+fn written_roots(previous: &str, current: &str) -> Option<Step> {
     let before = solve(previous).filter(|roots| roots.exact.is_empty() && roots.decimals.is_empty() && !roots.poly.is_constant())?;
-    let mut seen: Vec<(Rational, Rational, i128)> = Vec::new();
+    let mut seen: Vec<Span> = Vec::new();
     for piece in split_disjunction(current).ok()? {
         let (left, right) = split_exact_equality(piece)?;
         let written = match (parse(left).ok()?, parse(right).ok()?) {
             (Expr::X, value) | (value, Expr::X) => value,
             _ => return None,
         };
-        let root = quadratic_number(&written)?;
-        let (a, b, n) = root;
-        let least = if b.is_zero() {
-            Polynomial::trimmed(vec![a.negated()?, Rational::ONE])
-        } else {
-            let norm = a.times(a)?.minus(b.times(b)?.times(Rational::from_int(n))?)?;
-            Polynomial::trimmed(vec![norm, a.times(Rational::from_int(-2))?, Rational::ONE])
+        let here = span(&written, Span::at(0.0))?;
+        // A polynomial the written value is a zero of.
+        let least = match quadratic_number(&written) {
+            Some((a, b, _)) if b.is_zero() => Polynomial::trimmed(vec![a.negated()?, Rational::ONE]),
+            Some((a, b, n)) => {
+                let norm = a.times(a)?.minus(b.times(b)?.times(Rational::from_int(n))?)?;
+                Polynomial::trimmed(vec![norm, a.times(Rational::from_int(-2))?, Rational::ONE])
+            }
+            None => {
+                let (front, inside, root) = whole_root(&written)?;
+                let power = (0..root).try_fold(Rational::ONE, |out, _| out.times(front))?.times(inside)?;
+                let mut least = vec![Rational::ZERO; root as usize + 1];
+                (least[0], least[root as usize]) = (power.negated()?, Rational::ONE);
+                Polynomial::trimmed(least)
+            }
         };
         if before.poly.div_rem(&least).ok()?.1.is_zero() {
-            if !seen.contains(&root) {
-                seen.push(root);
+            // `4^(1/6)` is `2^(1/3)` again.
+            if seen.iter().all(|other| other.apart(here)) {
+                seen.push(here);
             }
+        } else if quadratic_number(&written).is_none() && !misses(&before.poly, here) {
+            return None;
         } else {
             return Some(Step::Wrong {
                 counterexample: Counterexample::quadratic(AlgebraicEvidence::Root { at: crate::insight::render_nice(&written)? }),
@@ -133,6 +144,38 @@ fn square_roots(previous: &str, current: &str) -> Option<Step> {
         }
     }
     Some(if before.poly.real_roots().ok()? == seen.len() { Step::Right } else { Step::Unsupported(StepError::IncompleteSolutions) })
+}
+
+/// `3*2^(1/3)/2` as `(3/2, 2, 3)`: a number times a third or higher root.
+fn whole_root(e: &Expr) -> Option<(Rational, Rational, u32)> {
+    match e {
+        Expr::Neg(a) => whole_root(a).and_then(|(k, c, n)| Some((k.negated()?, c, n))),
+        Expr::Mul(a, b) => match (a.constant(), b.constant()) {
+            (Some(by), _) => whole_root(b).and_then(|(k, c, n)| Some((k.times(by)?, c, n))),
+            (_, Some(by)) => whole_root(a).and_then(|(k, c, n)| Some((k.times(by)?, c, n))),
+            _ => None,
+        },
+        Expr::Div(a, b) => {
+            let by = b.constant().filter(|by| !by.is_zero())?;
+            whole_root(a).and_then(|(k, c, n)| Some((k.over(by)?, c, n)))
+        }
+        Expr::Exp(base, by) => {
+            let (base, by) = (base.constant().filter(|c| c.numer() > 0)?, by.constant()?);
+            let (times, root) = (by.numer(), u32::try_from(by.denom()).ok().filter(|n| (2..=8).contains(n))?);
+            let power = (0..u32::try_from(times.unsigned_abs()).ok().filter(|n| (1..=8).contains(n))?).try_fold(Rational::ONE, |out, _| out.times(base))?;
+            Some((Rational::ONE, if times < 0 { Rational::ONE.over(power)? } else { power }, root))
+        }
+        _ => None,
+    }
+}
+
+/// Every real answer of an equation in one letter, as closed values, or None
+/// when one of them has no closed value here.
+pub(crate) fn closed_roots(line: &str) -> Option<Vec<Expr>> {
+    let Roots { poly, exact, decimals } = solve(&one_letter(line)?)?;
+    let mut out = real_numbers(&poly)?;
+    out.extend(exact);
+    decimals.is_empty().then_some(out)
 }
 
 /// A closed value as `a + b sqrt(n)`, with `n` free of squares.
@@ -376,9 +419,13 @@ fn equation(left: &Expr, right: &Expr) -> Option<Roots> {
     let poly = if everywhere == Some(true) || poly.real_roots().ok()? == 0 {
         poly
     } else {
-        let RootSet::Finite(roots) = rational_root_set(&poly).ok()? else { return None };
-        let mut kept = Vec::new();
-        for at in roots {
+        let mut kept = poly.clone();
+        for root in real_numbers(&poly)? {
+            let Some(at) = root.constant() else {
+                // An irrational root leaves with its twin, so it must stay.
+                span(&whole, span(&root, Span::at(0.0))?)?;
+                continue;
+            };
             let here = match (&masked, everywhere) {
                 (Some(masked), Some(_)) => exp_written_defined_at(masked, at),
                 // A square root below the line: its value there says it.
@@ -392,11 +439,11 @@ fn equation(left: &Expr, right: &Expr) -> Option<Roots> {
                     }
                 }
             };
-            if here {
-                kept.push(at);
+            if !here {
+                kept = kept.div_exact(&Polynomial::trimmed(vec![at.negated()?, Rational::ONE])).ok()?;
             }
         }
-        polynomial_from_roots(&kept).ok()?
+        kept
     };
     for root in &found.exact {
         span(&whole, span(root, Span::at(0.0))?)?;
@@ -595,7 +642,7 @@ fn polynomial_expr(poly: &Polynomial) -> Expr {
 }
 
 /// The real roots of a polynomial that is linear and quadratic factors over
-/// the rationals, as closed values.
+/// the rationals, or one like `x^3 - 2`, as closed values.
 fn real_numbers(poly: &Polynomial) -> Option<Vec<Expr>> {
     if poly.degree().unwrap_or(0) == 0 {
         return (!poly.is_zero()).then(Vec::new);
@@ -609,7 +656,21 @@ fn real_numbers(poly: &Polynomial) -> Option<Vec<Expr>> {
     if rest.real_roots().ok()? == 0 {
         return Some(out);
     }
-    if rest.degree() != Some(2) {
+    let top = rest.degree()?;
+    if (3..=8).contains(&top) && (1..top).all(|d| rest.coeff(d).is_zero()) {
+        let power = rest.coeff(0).negated()?.over(rest.coeff(top))?;
+        let size = if power.numer() < 0 { power.negated()? } else { power };
+        let by = Rational::new(1, i128::try_from(top).ok()?)?;
+        let root = Expr::Exp(Box::new(Expr::Number(size)), Box::new(Expr::Number(by)));
+        if top % 2 == 0 || power.numer() > 0 {
+            out.push(root.clone());
+        }
+        if top % 2 == 0 || power.numer() < 0 {
+            out.push(Expr::Neg(Box::new(root)));
+        }
+        return Some(out);
+    }
+    if top != 2 {
         return None;
     }
     let (a, b, c) = (rest.coeff(2), rest.coeff(1), rest.coeff(0));
