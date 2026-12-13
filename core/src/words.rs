@@ -1478,7 +1478,10 @@ mod tests {
     fn laid_out_cache_stays_within_its_byte_budget() {
         let t = Text::default();
         let look = Look::default();
-        for i in 0..120 {
+        // 16 layouts: each retains megabytes of run structs, so the
+        // 8 MB budget fills within the first few and eviction must run
+        // again and again. 120 layouts only re-proved that, slowly.
+        for i in 0..16 {
             // Each text is only a few KB, but its 4000 runs retain far more.
             let text = format!("{}\ntail {i}", "\n".repeat(4_000));
             let laid = runs(&t, &text, 20.0, &look, 0, 400.0, false);
