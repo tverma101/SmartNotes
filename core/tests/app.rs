@@ -829,10 +829,14 @@ fn typed_radical_and_lhopital_limit_claims_are_checked_exactly() {
             smartnotes::math::LimitValue::Finite(Rational::ONE),
         ))
     );
-    assert!(
-        matches!(states[4], Some(LineState::Unsupported(_))),
-        "a quadratic radicand stays grey"
-    );
+    // A quadratic radicand at a point where it is continuous and
+    // positive is decided by exact substitution: the value is
+    // `sqrt(2)`, so the claim `= 1` is red, not grey.
+    let Some(LineState::Wrong { counterexample }) = &states[4] else {
+        panic!("a continuous quadratic radicand must be decided exactly: {states:?}");
+    };
+    let (actual, claimed) = counterexample.limit_pair().expect("limit evidence");
+    assert_ne!(actual, claimed, "the exact value sqrt(2) is not 1");
 }
 
 #[test]

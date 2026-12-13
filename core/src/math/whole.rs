@@ -213,7 +213,7 @@ impl Span {
             || match e {
                 Expr::Number(v) => v.is_zero(),
                 Expr::Pow(_, by) => by % 2 == 0,
-                Expr::Sqrt(_) => true,
+                Expr::Sqrt(_) | Expr::Abs(_) => true,
                 Expr::Mul(a, b) | Expr::Add(a, b) => self.least(a, depth + 1) && self.least(b, depth + 1),
                 _ => false,
             }
@@ -226,7 +226,7 @@ impl Span {
         let ok = |e: &Expr| self.whole(e, depth + 1);
         match e {
             Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => true,
-            Expr::Neg(v) | Expr::Sin(v) | Expr::Cos(v) | Expr::Atan(v) => ok(v),
+            Expr::Neg(v) | Expr::Sin(v) | Expr::Cos(v) | Expr::Atan(v) | Expr::Abs(v) => ok(v),
             Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => ok(a) && ok(b),
             Expr::Div(a, b) => ok(a) && ok(b) && self.clear(b, 0),
             Expr::Pow(base, by) => ok(base) && (*by >= 0 || self.clear(base, 0)),

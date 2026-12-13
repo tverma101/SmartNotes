@@ -228,7 +228,8 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
             || (is_given_claim(paras[at].trim())
                 && !is_series_claim(paras[at].trim())
                 && !is_discrete_claim(paras[at].trim())
-                && !is_polar_relation_line(paras[at].trim()))
+                && !is_polar_relation_line(paras[at].trim())
+                && !is_integral_claim(paras[at].trim()))
             || sequences.is_list(at)
             || (is_sequence_claim(paras[at].trim())
                 && !is_series_claim(paras[at].trim())
@@ -423,7 +424,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
-        if is_given_claim(line) && !functions.claims_at(at, line) && !functions.is_definition(at) && !is_series_claim(line) && !is_discrete_claim(line) && !is_polar_relation_line(line) {
+        if is_given_claim(line) && !functions.claims_at(at, line) && !functions.is_definition(at) && !is_series_claim(line) && !is_discrete_claim(line) && !is_polar_relation_line(line) && !is_integral_claim(line) {
             out[at] = Some(if over_budget(line) {
                 LineState::Unsupported(StepError::Overflow)
             } else {
@@ -508,7 +509,8 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                             && !functions.is_definition(i)
                             && !is_series_claim(paras[i].trim())
                             && !is_discrete_claim(paras[i].trim())
-                            && !is_polar_relation_line(paras[i].trim()))
+                            && !is_polar_relation_line(paras[i].trim())
+                            && !is_integral_claim(paras[i].trim()))
                         || (is_sequence_claim(paras[i].trim())
                             && !is_series_claim(paras[i].trim())
                             && !is_discrete_claim(paras[i].trim())
@@ -936,9 +938,11 @@ mod tests {
         assert!(matches!(states[0], Some(LineState::Limit { .. })));
         let states = checks("lim_{x->0} (e^x-1-x)/x^2 = 1");
         assert!(matches!(states[0], Some(LineState::Wrong { .. })));
-        // An unproven radical limit stays grey in the typed path too.
+        // A radical limit the radical lane cannot read is still
+        // decided by exact continuity in the typed path too: the
+        // value at 1 is `sqrt(2)`, so `= 1` is wrong.
         let states = checks("lim_{x->1} sqrt(x^2+1) = 1");
-        assert!(matches!(states[0], Some(LineState::Unsupported(_))));
+        assert!(matches!(states[0], Some(LineState::Wrong { .. })));
         assert_eq!(context("2x+6=14\nlim_{x->1} (x+1) = 3", 1), None);
         assert!(!is_equation("lim_{x->1} (x+1) = 2"));
     }

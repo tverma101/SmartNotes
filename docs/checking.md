@@ -389,13 +389,14 @@ context to an algebra chain.
 Exact limit checking covers one-variable polynomial and rational functions
 written as `lim_{x->a} expression = value`, with `->` or `→`, and an optional
 one-sided suffix such as `lim_{x->2+}`. The approach point must be an exact
-rational, `inf` or `-inf`; the claimed value must be an exact rational, signed
-infinity, `DNE` or `does not exist`. Direct substitution, removable holes,
+rational, `inf` or `-inf`; the claimed value must be an exact rational, an
+exact constant built from `e`, `pi`, `ln` and roots, signed infinity, `DNE` or
+`does not exist`. Direct substitution, removable holes,
 poles, opposite one-sided behavior and limits at infinity are decided by exact
 rational polynomial arithmetic. The checker cancels every written factor of
 `x - a` from the numerator and denominator, so a pole's sign and order are
 exact; it never substitutes first or samples points. Irrational
-approach points or values and malformed notation stay grey.
+approach points and malformed notation stay grey.
 
 At a finite approach point, a body built from rational expressions in `x`
 and one square root of a linear polynomial is also decided exactly. The
@@ -407,10 +408,26 @@ every written denominator to be a nonzero function there, which its exact
 norm polynomial decides. For example `lim_{x->1} (sqrt(x)-1)/(x-1) = 1/2`
 and `lim_{x->0} x/(sqrt(x+4)-2) = 4` are green, and a wrong claim such as
 `lim_{x->1} (sqrt(x)-1)/(x-1) = 1/3` is red with the exact value `1/2`.
-A quadratic or nested radicand, two different radicands, a radicand that
-is not positive on the required side, a zero-function denominator, a
-radical limit at infinity, and a finite limit that is irrational in the
-square root of the radicand value all stay grey.
+A radicand that is not positive on the required side, a zero-function
+denominator, and any radical limit no lane can decide stay grey; a
+continuous radical body whose radicand is positive at the point is
+decided by exact substitution with its exact root value instead.
+
+At an infinite end, and at a finite point for a factored body, each
+factor is classified exactly — a constant, a vanishing power, a logarithm, an
+exponential, or bounded oscillation — and combined in the proved order:
+exponentials over powers over logarithms. So `lim_{x->inf} ln(x)/x = 0`,
+`lim_{x->inf} e^x/x^2 = inf` and `lim_{x->0+} ln(x) = -inf` are green, and
+`(1+1/x)^x` tends to `e`, with `(1+a/x)^(bx)` tending to `e^(ab)`. A vanishing
+factor times a bounded factor is `0` by squeeze, as in
+`lim_{x->0} x sin(1/x) = 0`. Absolute values are read on each side of the
+point, so `lim_{x->0} |x|/x = DNE` with one-sided values `1` and `-1`. A
+difference quotient `lim_{h->0} (f(x+h)-f(x))/h` for a rational or square-root
+`f` is the derivative, with the free letter kept symbolic: the answer may be
+`2x`, and a constant claim is judged at exact points of the letter. A body
+continuous at a finite point is decided by exact substitution there, provided
+every restricted-domain part (a square root, a logarithm, an inverse sine) is
+defined on the required side near the point.
 
 A finite-point quotient `f/g` of forms the derivative lane differentiates
 exactly — rational, bounded `e` and `ln` forms, and bounded trigonometric
@@ -534,16 +551,24 @@ example `d/dx (ln(x)) = 2/x` is red at `x = 1`, and
 symbolic forms differ in a proven way is red with the exact derivative and
 the written side; for example `d/dx (2^x) = 2^x` is red. A form whose remaining
 difference involves a logarithmic product, a variable logarithm, or a
-non-affine exponent stays grey instead. `2^(x^2)`, `ln(ln(x))`, `x^(1/2)` and
+non-affine exponent stays grey instead. `2^(x^2)`, `ln(ln(x))` and
 `ln(sin(x))` are refused, never approximated.
 
 Only the first derivative is supported. Prime and Leibniz notation (`f'(x)`,
 `dy/dx`) need a page-level function definition and stay grey here. Written
 exponents outside the bounded affine exponential forms above stay grey; they
 still need an exact symbolic rule representation and are never approximated
-from a plot or a sample. Trigonometric derivative arguments are limited to
-`x`, a small integer multiple such as `2x` or `3x`, and `x` plus a special
-offset such as `x + pi/2`; `sin(x^2)`, `sin(x + 1)` and `cos(x/2)` stay grey.
+from a plot or a sample. Trigonometric derivative arguments are `x`, a small
+integer multiple such as `2x` or `3x`, `x` plus a special offset such as
+`x + pi/2`, or a polynomial such as `x^2` taken with the chain factor;
+`sin(x + 1)` and `cos(x/2)` stay grey. Powers of a trigonometric function may
+be written `sin^2(x)` or `sec^2(x)` (never `sin^-1(x)`, which stays the
+inverse), and a bare argument `sin x` or `ln x` is read as usual where it is
+unambiguous. Fractional powers such as `d/dx (x^(2/3)) = (2/3) x^(-1/3)`,
+`x^x`, and inverse trigonometric functions of a polynomial or a scaled `x`,
+such as `asin(2x)`, are checked by the same exact lanes. So is the first
+fundamental theorem form: `d/dx (int_0^x t^2 dt) = x^2`, with the chain
+factor for an inner bound such as `int_0^(x^2)`.
 
 Mixed rational-and-trigonometric derivatives are checked in their own
 bounded lane: rational functions of `x` times polynomials in `sin(x)` and
@@ -667,20 +692,23 @@ Exact integration checking covers three written claims. An antiderivative is
 `int f dx = F` or `∫ f dx = F`; it is proven by differentiating `F` exactly
 and comparing the result with `f`. A constant offset therefore never makes a
 correct answer wrong. A trailing `+ C` (or `+ c`) is recorded as the whole
-family only when the primitive is proven on all reals; a `C` anywhere else
-stays grey rather than being silently dropped. On a partial, disconnected or
-unlisted domain the same `+ C` is an overbroad family claim and stays grey,
-because each interval carries its own constant: `ln(x) + C` for `1/x` is
-proven only where `x > 0`, and `-1/x + C` for `1/x^2` spans two intervals.
-The same primitive without `+ C` is accepted on its written domain; a global
-family such as `ln|x|` stays grey. A definite integral is
-`int_a^b f dx = value` with exact rational bounds and value, or the same
+family only when the primitive is proven defined everywhere the integrand
+is; a `C` anywhere else stays grey rather than being silently dropped.
+`ln|x| + C` for `1/x` is green, and `-1/x + C` for `1/x^2` is green because
+the primitive has the same pole. `ln(x) + C` for `1/x` stays grey, because
+each interval carries its own constant and the primitive is undefined for
+`x < 0` where the integrand is defined. The same primitive without `+ C` is
+accepted on its written domain. A definite integral is
+`int_a^b f dx = value` with exact bounds and value (rationals or exact
+constants in `e`, `pi`, `ln` and roots), or the same
 bounds written immediately attached with whitespace before the integrand,
 as in `∫0^1 f dx`: glued or otherwise ambiguous attached bounds stay grey
-rather than being read as an antiderivative integrand. The primitive is
-exact only when the integrand's
-denominator is a monomial and no term needs a logarithm, and the checked value
-is `F(b) - F(a)`, so reversed bounds are signed and equal bounds are zero. An
+rather than being read as an antiderivative integrand. A definite value is
+proven by an exact antiderivative found by differentiation and by the
+integrand's continuity across the interval; if either is unproven the claim
+stays grey. The checked value
+is `F(b) - F(a)`, so reversed bounds are signed and equal bounds are zero.
+An average value `1/(b-a) int_a^b f dx = value` is checked the same way. An
 area claim is `area under f from a to b = value`; it is the positive area,
 never the signed integral, and is checked only when the integrand has one exact
 sign on the interval. An even-multiplicity zero such as `x^2` at 0 only touches
@@ -688,9 +716,8 @@ zero and keeps that sign; an odd-multiplicity zero inside the interval would
 need a split and stays grey. A pole, written hole or undefined point inside
 the interval makes the proper claim grey: the fundamental theorem is never
 applied to a proper integral, and cancellation never erases a singularity.
-Irrational bounds or values, partial fractions, radicals,
-trigonometric/exponential/logarithmic primitive forms outside the derivative
-lane, and sign-changing area integrands stay grey. Integration claims are
+Bounds or values that are not exact constants, partial fractions, and
+sign-changing area integrands stay grey. Integration claims are
 self-contained and are never judged by another lane.
 
 One value may be carried down the page by equals signs. A bare question
@@ -737,10 +764,10 @@ presented as a finite number.
 
 Grey boundary: fractional endpoint powers such as `1/sqrt(x)` need a
 half-integer primitive the tree does not represent; non-monomial
-denominators, partial fractions, trigonometric/exponential/logarithmic
-integrals, irrational bounds or values, `DNE` and approximate notation stay
-grey. A finite `1/x` interval without a pole is proper, belongs to the
-integration lane and stays grey there because its primitive is logarithmic.
+denominators, partial fractions, integrals no exact antiderivative lane
+proves, bounds or values that are not exact constants, `DNE` and approximate
+notation stay grey in this lane. A finite `1/x` interval without a pole is
+proper and belongs to the integration lane, where `ln|x|` is its primitive.
 This lane is self-contained and no line is judged by two lanes.
 
 Exact sequence and series checking covers finite sums, infinite series and
@@ -1677,7 +1704,8 @@ red as its own root, never carried from the partial line.
 A red mark must come with exact evidence: a value of the variable that
 satisfies one line but not the other, written as an exact rational. For a
 system the evidence is an exact point, naming every variable. For a limit the
-evidence is the exact actual limit (a rational, signed infinity or `DNE`)
+evidence is the exact actual limit (a rational, an exact constant, a
+symbolic answer, signed infinity or `DNE`)
 against the written claim, plus whether the expression was defined at the
 point. For a derivative the evidence is either an exact point where the
 original function is defined and the two sides have different rational values,
@@ -1989,7 +2017,7 @@ division is the typed claim above).
 | `lim_{x->1} (sqrt(x)-1)/(x-1) = 1/2` | Green, by exact rationalization |
 | `lim_{x->1} (sqrt(x)-1)/(x-1) = 1/3` | Red: the limit is `1/2`, not `1/3` |
 | `lim_{x->0} (e^x-1-x)/x^2 = 1/2` | Green, by two bounded L'Hôpital steps |
-| `lim_{x->1} sqrt(x^2+1) = 1` | Grey: a quadratic radicand is outside the radical lane |
+| `lim_{x->1} sqrt(x^2+1) = 1` | Red: the limit is `sqrt(2)`, not `1` |
 | `sin(pi/6) = 1/2` | Green, exact rational value |
 | `sin(pi/4) = 0.707` | Grey: no exact equality with an irrational value |
 | `sin(x)^2 + cos(x)^2 = 1` | Green, proven symbolically |

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 /// `used` lists the defining lines the verdict depended on, so a wrong
 /// verdict is never shown while one of them is still grey.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum FunctionVerdict {
     Right {
         used: Vec<usize>,

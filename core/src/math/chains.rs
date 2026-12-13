@@ -1185,6 +1185,7 @@ fn rendered_derivative(body: &str) -> Option<String> {
 
 /// An exact value a lane decides for one side of a chain.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum Known {
     Limit {
         value: LimitValue,

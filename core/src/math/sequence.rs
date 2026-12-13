@@ -15,6 +15,7 @@ const WITNESS_STEPS: i32 = 16;
 /// carries the sequence name for the proven result; `Wrong` carries the
 /// context lines the verdict rests on, for dependency reporting.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SequenceVerdict {
     Right {
         name: char,

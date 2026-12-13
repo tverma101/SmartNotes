@@ -68,7 +68,11 @@ mod tests;
 // The glob re-exports stay inside `math`; only the `pub use` list below is
 // reachable from the rest of the crate.
 pub(in crate::math) use self::algebra::*;
-pub(in crate::math) use self::derivative::exact_value;
+pub(in crate::math) use self::derivative::{
+    derivative_claim_exprs, entire_everywhere, exact_value, flatten_mul, poly_term_expr, rebuild_mul,
+    subst_x,
+};
+pub(in crate::math) use self::integrals::{antiderivative_candidate, const_value, ftc_text_parts};
 pub(in crate::math) use self::exact::*;
 pub(in crate::math) use self::exp_log::{
     constant_log_equal, constant_log_text, exp_log_derivative_claim, exp_written_defined_at,
@@ -78,7 +82,8 @@ pub(in crate::math) use self::exp_log::{
 pub(in crate::math) use self::inequality::*;
 pub(in crate::math) use self::mixed_trig::{
     mixed_canon_as_rational, mixed_canon_derivative, mixed_canon_eval_zero, mixed_canon_is_zero,
-    mixed_derivative_claim, mixed_form_canon, mixed_written_defined_at_zero,
+    mixed_derivative_claim, mixed_form_canon, mixed_value_witness,
+    mixed_written_defined_at_zero,
 };
 #[cfg(test)]
 pub(in crate::math) use self::limit::negate_limit;
@@ -136,7 +141,7 @@ pub use self::evidence::{
     DerivativeDomain, DerivativeEvidence, DiscreteCheck, DiscreteElement, DiscreteEvidence,
     DivisionEvidence,
     ExtremumKind, ImproperCheck, ImproperClaim, ImproperEvidence, ImproperVerdict, IntegralCheck,
-    IntegralEvidence, LimitClaim, LimitValue, LongDivisionEvidence, PrecalcEvidence,
+    IntegralEvidence, LimitClaim, LimitSymbolic, LimitValue, LongDivisionEvidence, PrecalcEvidence,
     ProbabilityCheck,
     ProbabilityEvidence, RadiusValue,
     SequenceClaim, SeriesCheck, SeriesClaim, SeriesEvidence, SeriesResult, SeriesVerdict, StatKind,
@@ -146,7 +151,7 @@ pub use self::evidence::{
 };
 pub use self::stats::{is_stats_claim, is_stats_declaration, stats_claim, StatsScope};
 pub use self::long_division::{check_bracket, check_partial, parse_cell, CellVerdict, DivKind};
-pub use self::exact::{Algebraic, AngleUnit, Expr, Rational, TrigAngle};
+pub use self::exact::{Algebraic, AngleUnit, ExactConst, Expr, Rational, TrigAngle};
 pub use self::functions::{FunctionScope, FunctionVerdict};
 pub use self::givens::{is_claim as is_given_claim, is_definition_line, GivenScope};
 pub(in crate::math) use self::givens::one_var_definition;

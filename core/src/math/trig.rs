@@ -509,6 +509,7 @@ pub(super) fn trig_rational_inner(expr: &Expr) -> Result<RationalTrig, StepError
         | Expr::E
         | Expr::Angle(_, _)
         | Expr::Exp(_, _)
+        | Expr::Abs(_)
         | Expr::Log { .. }
         | Expr::Asin(_)
         | Expr::Acos(_)
@@ -622,6 +623,7 @@ pub(super) fn trig_form_inner(expr: &Expr) -> Result<TrigForm, StepError> {
         | Expr::E
         | Expr::Angle(_, _)
         | Expr::Exp(_, _)
+        | Expr::Abs(_)
         | Expr::Log { .. }
         | Expr::Asin(_)
         | Expr::Acos(_)

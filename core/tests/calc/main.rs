@@ -2,6 +2,8 @@
 //! is linked once for all of them.
 
 mod chains;
+mod claims;
+mod colours;
 mod functions;
 mod high_school;
 mod one;

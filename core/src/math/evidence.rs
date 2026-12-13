@@ -2,11 +2,47 @@ use super::*;
 
 /// The exact value a limit can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum LimitValue {
     Finite(Rational),
+    /// An exact irrational constant (`e`, `pi/4`, `ln(2)`, a root), kept
+    /// in its canonical atom form in `ExactConst`.
+    Constant(ExactConst),
+    /// An exact expression in a free letter, as in a difference quotient
+    /// `lim_{h->0} ((x+h)^2-x^2)/h = 2x`, in canonical text form.
+    Symbolic(LimitSymbolic),
     PositiveInfinity,
     NegativeInfinity,
     DoesNotExist,
+}
+
+/// Canonical text of a limit that is an expression in a free letter,
+/// bounded so `LimitValue` stays copyable. A longer canonical form is
+/// refused by its lane rather than truncated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitSymbolic {
+    bytes: [u8; 48],
+    len: u8,
+}
+
+impl LimitSymbolic {
+    pub(super) fn new(text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        if bytes.len() > 48 {
+            return None;
+        }
+        let mut buf = [0u8; 48];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Some(Self {
+            bytes: buf,
+            len: u8::try_from(bytes.len()).ok()?,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)])
+            .unwrap_or_default()
+    }
 }
 
 /// Whether the written expression is defined at a finite approach point.
@@ -300,6 +336,9 @@ pub enum IntegralEvidence {
     Antiderivative(DerivativeEvidence),
     /// A signed definite integral has a different exact value.
     Value { actual: Rational, claimed: Rational },
+    /// A signed definite integral has a different exact irrational value,
+    /// rendered in canonical `ExactConst` text.
+    ValueConst { actual: String, claimed: String },
     /// An area claim has a different exact positive area.
     Area { actual: Rational, claimed: Rational },
     /// An improper integral has a different exact convergence verdict.
@@ -437,6 +476,7 @@ pub enum RadiusValue {
 /// A proven sequence, finite-sum or series result. A series sum is present
 /// only when the exact value is known; convergence alone does not invent one.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SeriesResult {
     FiniteSum { value: Rational },
     /// A symbolic finite-sum closed form, proven to hold for every upper
@@ -460,6 +500,7 @@ pub enum SeriesResult {
 
 /// Exact evidence that a sequence, finite sum or series claim is false.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SeriesEvidence {
     /// A finite sum has a different exact value.
     FiniteSum { actual: Rational, claimed: Rational },

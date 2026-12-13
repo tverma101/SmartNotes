@@ -103,7 +103,7 @@ const CASES: &[Case] = &[
 
 /// How many cases get their right colour. Raise it as lanes are added; it
 /// must never come down.
-const JUDGED: usize = 58;
+const JUDGED: usize = 80;
 
 fn proved(s: &LineState) -> bool {
     !matches!(s, LineState::Unsupported(_) | LineState::Premise | LineState::Wrong { .. } | LineState::Carried { .. })

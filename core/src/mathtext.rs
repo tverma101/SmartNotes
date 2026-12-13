@@ -2823,6 +2823,7 @@ mod tests {
             Expr::Pow(b, i) => format!("(^ {} {i}/1)", ck_sexp(b)),
             Expr::Exp(b, x) => format!("(^ {} {})", ck_sexp(b), ck_sexp(x)),
             Expr::Sqrt(a) => format!("(√ {})", ck_sexp(a)),
+            Expr::Abs(a) => format!("(abs {})", ck_sexp(a)),
             Expr::Log { base, arg } => format!("(log {} {})", ck_sexp(base), ck_sexp(arg)),
             Expr::Sin(a) => format!("(sin {})", ck_sexp(a)),
             Expr::Cos(a) => format!("(cos {})", ck_sexp(a)),

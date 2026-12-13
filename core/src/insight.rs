@@ -645,6 +645,7 @@ fn expr_at(e: &Expr, min_prec: u8) -> String {
         }
         Expr::Exp(a, b) => format!("{}^({})", expr_at(a, 4), expr_at(b, 0)),
         Expr::Sqrt(a) => format!("sqrt({})", expr_at(a, 0)),
+        Expr::Abs(a) => format!("|{}|", expr_at(a, 0)),
         Expr::Log { base, arg } => {
             format!("log_{}({})", expr_at(base, 4), expr_at(arg, 0))
         }
@@ -961,7 +962,7 @@ fn has_x(e: &Expr) -> bool {
     match e {
         Expr::X => true,
         Expr::Number(_) | Expr::Pi | Expr::E => false,
-        Expr::Neg(a) | Expr::Sqrt(a) | Expr::Sin(a) | Expr::Cos(a) | Expr::Tan(a)
+        Expr::Neg(a) | Expr::Abs(a) | Expr::Sqrt(a) | Expr::Sin(a) | Expr::Cos(a) | Expr::Tan(a)
         | Expr::Sec(a) | Expr::Csc(a) | Expr::Cot(a) | Expr::Asin(a) | Expr::Acos(a)
         | Expr::Atan(a) | Expr::Angle(a, _) => has_x(a),
         Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b)
@@ -1242,6 +1243,8 @@ fn antiderivative_kind(integrand: &Expr, claimed: &str) -> SlipKind {
 fn limit_text(v: LimitValue) -> String {
     match v {
         LimitValue::Finite(r) => rat_text(r),
+        LimitValue::Constant(c) => c.text(),
+        LimitValue::Symbolic(s) => s.as_str().to_string(),
         LimitValue::PositiveInfinity => "inf".to_string(),
         LimitValue::NegativeInfinity => "-inf".to_string(),
         LimitValue::DoesNotExist => "DNE".to_string(),
@@ -1283,11 +1286,12 @@ fn evaluated_rhs(line: &str) -> Vec<String> {
         }
     }
     if is_integral_claim(line) {
-        if let Ok(IntegralCheck::Wrong {
-            evidence: IntegralEvidence::Value { actual, .. } | IntegralEvidence::Area { actual, .. },
-        }) = integral_claim(line)
-        {
-            out.push(rat_text(actual));
+        if let Ok(IntegralCheck::Wrong { evidence }) = integral_claim(line) {
+            match evidence {
+                IntegralEvidence::Value { actual, .. } | IntegralEvidence::Area { actual, .. } => out.push(rat_text(actual)),
+                IntegralEvidence::ValueConst { actual, .. } => out.push(actual),
+                _ => {}
+            }
         }
     }
     if is_series_claim(line) {
@@ -2238,6 +2242,7 @@ fn simp(e: &Expr) -> Expr {
         Expr::Acos(a) => Expr::Acos(Box::new(simp(a))),
         Expr::Atan(a) => Expr::Atan(Box::new(simp(a))),
         Expr::Angle(a, unit) => Expr::Angle(Box::new(simp(a)), *unit),
+        Expr::Abs(a) => Expr::Abs(Box::new(simp(a))),
     }
 }
 

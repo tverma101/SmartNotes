@@ -67,9 +67,6 @@ pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
         (&rest[..end], &rest[end..])
     };
     let (variable, point, side) = parse_limit_target(target)?;
-    if variable != 'x' {
-        return Err(StepError::LimitVariable);
-    }
     if matches!(
         point,
         LimitPoint::PositiveInfinity | LimitPoint::NegativeInfinity
@@ -82,27 +79,45 @@ pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
         return Err(StepError::LimitForm);
     }
     let (body, written) = split_exact_equality(claim).ok_or(StepError::LimitForm)?;
+    // A difference quotient is the one form whose answer may name a free
+    // letter, under any approach letter; everything else keeps the
+    // historical `x`-only approach variable.
+    if let Some(result) = difference_quotient_limit(body, written, variable, point) {
+        return result;
+    }
+    if variable != 'x' {
+        return Err(StepError::LimitVariable);
+    }
     let claimed = parse_limit_value(written)?;
     let (actual, continuity) = if let Some(value) = special_limit(body, point) {
         (value, Continuity::NotContinuousAt(Rational::ZERO))
     } else {
-        let expression = parse(body).map_err(|_| StepError::UnsupportedLimit)?;
+        let expression = parse_var(body, variable).map_err(|_| StepError::UnsupportedLimit)?;
         if !expression.has_special() {
-            let function = RationalFunction::from_expr(&expression).map_err(|error| match error {
-                CanonError::NotPolynomial => StepError::UnsupportedLimit,
-                other => StepError::Canon(other),
-            })?;
-            evaluate_limit(&function, point, side)?
+            match RationalFunction::from_expr(&expression) {
+                Ok(function) => evaluate_limit(&function, point, side)?,
+                Err(CanonError::NotPolynomial) => match widened_limit(&expression, point, side) {
+                    Some(pair) => pair,
+                    None => return Err(StepError::UnsupportedLimit),
+                },
+                Err(other) => return Err(StepError::Canon(other)),
+            }
         } else if let LimitPoint::Finite(at) = point {
             match radical_limit(&expression, at, side) {
                 Some(pair) => pair,
                 None => match lhopital_limit(&expression, at, side) {
                     Some(pair) => pair,
-                    None => return Err(StepError::UnsupportedLimit),
+                    None => match widened_finite_limit(&expression, at, side) {
+                        Some(pair) => pair,
+                        None => return Err(StepError::UnsupportedLimit),
+                    },
                 },
             }
         } else {
-            return Err(StepError::UnsupportedLimit);
+            match widened_limit(&expression, point, side) {
+                Some(pair) => pair,
+                None => return Err(StepError::UnsupportedLimit),
+            }
         }
     };
     Ok(LimitClaim {
@@ -186,8 +201,15 @@ pub(super) fn parse_limit_value(text: &str) -> Result<LimitValue, StepError> {
         "-inf" | "-infinity" | "-oo" => Ok(LimitValue::NegativeInfinity),
         _ => {
             let expression = parse(text).map_err(|_| StepError::LimitValue)?;
-            let value = expression.constant().ok_or(StepError::LimitValue)?;
-            Ok(LimitValue::Finite(value))
+            if let Some(value) = expression.constant() {
+                return Ok(LimitValue::Finite(value));
+            }
+            // An exact irrational constant (`e`, `pi/4`, `ln(2)`, a root)
+            // as the claimed answer, in canonical atom form.
+            if let Some(value) = ExactConst::from_expr(&expression) {
+                return Ok(constant_limit_value(value));
+            }
+            Err(StepError::LimitValue)
         }
     }
 }
@@ -546,6 +568,677 @@ impl RadFrac {
 /// The one linear radicand of a radical body, when every square root in it
 /// has exactly that radicand and nothing else special appears. A nested or
 /// multiple or quadratic radicand, and any other special form, is refused.
+/// A finite exact constant as a limit value: a rational result stays in
+/// the rational form so older comparisons are unchanged.
+fn constant_limit_value(value: ExactConst) -> LimitValue {
+    match value.as_rational() {
+        Some(rational) => LimitValue::Finite(rational),
+        None => LimitValue::Constant(value),
+    }
+}
+
+fn rat_text(value: Rational) -> String {
+    ExactConst::rational(value).text()
+}
+
+/// The canonical text of a polynomial in the free letter, for symbolic
+/// limit answers such as a difference quotient's `2*x`.
+fn limit_poly_text(poly: &Polynomial) -> String {
+    if poly.is_zero() {
+        return "0".to_string();
+    }
+    let mut out = String::new();
+    for power in (0..=poly.degree().unwrap_or(0)).rev() {
+        let coeff = poly.coeff(power);
+        if coeff.is_zero() {
+            continue;
+        }
+        let negative = coeff.numer() < 0;
+        let magnitude = if negative {
+            coeff.negated().unwrap_or(coeff)
+        } else {
+            coeff
+        };
+        let body = if power == 0 {
+            rat_text(magnitude)
+        } else {
+            let variable = if power == 1 {
+                "x".to_string()
+            } else {
+                format!("x^{power}")
+            };
+            if magnitude == Rational::ONE {
+                variable
+            } else {
+                format!("{}*{variable}", rat_text(magnitude))
+            }
+        };
+        if out.is_empty() {
+            if negative {
+                out.push('-');
+            }
+        } else if negative {
+            out.push_str(" - ");
+        } else {
+            out.push_str(" + ");
+        }
+        out.push_str(&body);
+    }
+    out
+}
+
+fn limit_rational_text(function: &RationalFunction) -> String {
+    if function.numerator.is_zero() {
+        return "0".to_string();
+    }
+    if function.denominator.degree().unwrap_or(0) == 0 {
+        let scale = Rational::ONE
+            .over(function.denominator.coeff(0))
+            .unwrap_or(Rational::ONE);
+        if let Ok(scaled) = function
+            .numerator
+            .mul(&Polynomial::constant(scale))
+        {
+            return limit_poly_text(&scaled);
+        }
+    }
+    format!(
+        "{}/({})",
+        limit_poly_text(&function.numerator),
+        limit_poly_text(&function.denominator)
+    )
+}
+
+/// A structural atom name for canonical symbolic texts. Nested additions
+/// keep their written order, so this is used only inside products, where
+/// the difference quotient lane re-proves equality before trusting it.
+fn limit_atom_text(expr: &Expr) -> Option<String> {
+    Some(match expr {
+        Expr::X => "x".to_string(),
+        Expr::Number(value) => rat_text(*value),
+        Expr::Pi => "pi".to_string(),
+        Expr::E => "e".to_string(),
+        Expr::Neg(inner) => format!("-{}", limit_atom_text(inner)?),
+        Expr::Add(a, b) => format!("({} + {})", limit_atom_text(a)?, limit_atom_text(b)?),
+        Expr::Sub(a, b) => format!("({} - {})", limit_atom_text(a)?, limit_atom_text(b)?),
+        Expr::Mul(..) | Expr::Div(..) => {
+            symbolic_limit_text(expr).unwrap_or_else(|| "?".to_string())
+        }
+        Expr::Pow(base, by) => format!("{}^{}", limit_atom_text(base)?, by),
+        Expr::Sqrt(inner) => format!("sqrt({})", limit_atom_text(inner)?),
+        Expr::Abs(inner) => format!("abs({})", limit_atom_text(inner)?),
+        Expr::Sin(arg) => format!("sin({})", limit_atom_text(arg)?),
+        Expr::Cos(arg) => format!("cos({})", limit_atom_text(arg)?),
+        Expr::Tan(arg) => format!("tan({})", limit_atom_text(arg)?),
+        Expr::Sec(arg) => format!("sec({})", limit_atom_text(arg)?),
+        Expr::Csc(arg) => format!("csc({})", limit_atom_text(arg)?),
+        Expr::Cot(arg) => format!("cot({})", limit_atom_text(arg)?),
+        Expr::Exp(base, by) => {
+            format!("{}^({})", limit_atom_text(base)?, limit_atom_text(by)?)
+        }
+        Expr::Log { base, arg } => {
+            if matches!(base.as_ref(), Expr::E) {
+                format!("ln({})", limit_atom_text(arg)?)
+            } else {
+                format!(
+                    "log{}({})",
+                    limit_atom_text(base)?,
+                    limit_atom_text(arg)?
+                )
+            }
+        }
+        Expr::Asin(arg) => format!("asin({})", limit_atom_text(arg)?),
+        Expr::Acos(arg) => format!("acos({})", limit_atom_text(arg)?),
+        Expr::Atan(arg) => format!("atan({})", limit_atom_text(arg)?),
+        Expr::Angle(inner, _) => limit_atom_text(inner)?,
+    })
+}
+
+/// Collects a product form into a folded scale and integer factor
+/// exponents keyed by atom text, for canonical symbolic texts.
+fn collect_symbolic_factors(
+    expr: &Expr,
+    mult: i64,
+    scale: &mut Rational,
+    factors: &mut std::collections::BTreeMap<String, i64>,
+) -> bool {
+    match expr {
+        Expr::Number(value) => {
+            let Ok(by) = i32::try_from(mult) else { return false };
+            match value.pow(by) {
+                Some(part) => {
+                    *scale = match scale.times(part) {
+                        Some(next) => next,
+                        None => return false,
+                    };
+                    true
+                }
+                None => false,
+            }
+        }
+        Expr::Neg(inner) => {
+            if mult % 2 != 0 {
+                *scale = match scale.times(Rational::new(-1, 1).unwrap_or(Rational::ONE)) {
+                    Some(next) => next,
+                    None => return false,
+                };
+            }
+            collect_symbolic_factors(inner, mult, scale, factors)
+        }
+        Expr::Mul(a, b) => {
+            collect_symbolic_factors(a, mult, scale, factors)
+                && collect_symbolic_factors(b, mult, scale, factors)
+        }
+        Expr::Div(a, b) => {
+            collect_symbolic_factors(a, mult, scale, factors)
+                && collect_symbolic_factors(b, -mult, scale, factors)
+        }
+        Expr::Pow(base, by) => {
+            let Some(total) = mult.checked_mul(i64::from(*by)) else {
+                return false;
+            };
+            collect_symbolic_factors(base, total, scale, factors)
+        }
+        _ => {
+            let Some(key) = limit_atom_text(expr) else {
+                return false;
+            };
+            let entry = factors.entry(key).or_insert(0);
+            let Some(next) = entry.checked_add(mult) else {
+                return false;
+            };
+            *entry = next;
+            true
+        }
+    }
+}
+
+/// The canonical text of an expression in one free letter, used for
+/// difference quotient answers. Rational forms go through the rational
+/// normal form; anything else goes through the folded product form, so
+/// `1/(2*sqrt(x))` and `(1/2)/sqrt(x)` share one text.
+fn symbolic_limit_text(expr: &Expr) -> Option<String> {
+    if let Ok(function) = RationalFunction::from_expr(expr) {
+        return Some(limit_rational_text(&function));
+    }
+    let mut scale = Rational::ONE;
+    let mut factors: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    if !collect_symbolic_factors(expr, 1, &mut scale, &mut factors) {
+        return None;
+    }
+    if scale.is_zero() {
+        return Some("0".to_string());
+    }
+    let mut numerator: Vec<String> = Vec::new();
+    let mut denominator: Vec<String> = Vec::new();
+    for (key, power) in factors {
+        if power == 0 {
+            continue;
+        }
+        let part = if power == 1 || power == -1 {
+            key
+        } else if power > 1 {
+            format!("{key}^{power}")
+        } else {
+            format!("{key}^{}", -power)
+        };
+        if power > 0 {
+            numerator.push(part);
+        } else {
+            denominator.push(part);
+        }
+    }
+    if scale != Rational::ONE || numerator.is_empty() {
+        numerator.insert(0, rat_text(scale));
+    }
+    if denominator.is_empty() {
+        Some(numerator.join("*"))
+    } else {
+        Some(format!("{}/({})", numerator.join("*"), denominator.join("*")))
+    }
+}
+
+/// Replaces standalone occurrences of one letter in a written body by a
+/// replacement text. A letter flanked by letters belongs to a word (the
+/// `x` in `exp`) and is left alone; digits and brackets bound a token.
+fn replace_standalone_letter(text: &str, from: char, to: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (index, c) in chars.iter().enumerate() {
+        let replaceable = *c == from
+            && !chars
+                .get(index.wrapping_sub(1))
+                .is_some_and(|prev| prev.is_alphabetic())
+            && !chars.get(index + 1).is_some_and(|next| next.is_alphabetic());
+        if replaceable {
+            out.push_str(to);
+        } else {
+            out.push(*c);
+        }
+    }
+    out
+}
+
+/// Replaces every `pi` node by `replacement`, leaving the variable nodes
+/// untouched. Used to read a difference quotient body with the free
+/// letter parked on the `pi` node, which the parser reads as a constant.
+fn replace_pi_with(expr: &Expr, replacement: &Expr) -> Expr {
+    match expr {
+        Expr::Pi => replacement.clone(),
+        Expr::X | Expr::Number(_) | Expr::E => expr.clone(),
+        Expr::Neg(inner) => Expr::Neg(Box::new(replace_pi_with(inner, replacement))),
+        Expr::Add(a, b) => Expr::Add(
+            Box::new(replace_pi_with(a, replacement)),
+            Box::new(replace_pi_with(b, replacement)),
+        ),
+        Expr::Sub(a, b) => Expr::Sub(
+            Box::new(replace_pi_with(a, replacement)),
+            Box::new(replace_pi_with(b, replacement)),
+        ),
+        Expr::Mul(a, b) => Expr::Mul(
+            Box::new(replace_pi_with(a, replacement)),
+            Box::new(replace_pi_with(b, replacement)),
+        ),
+        Expr::Div(a, b) => Expr::Div(
+            Box::new(replace_pi_with(a, replacement)),
+            Box::new(replace_pi_with(b, replacement)),
+        ),
+        Expr::Pow(base, by) => Expr::Pow(Box::new(replace_pi_with(base, replacement)), *by),
+        Expr::Exp(base, by) => Expr::Exp(
+            Box::new(replace_pi_with(base, replacement)),
+            Box::new(replace_pi_with(by, replacement)),
+        ),
+        Expr::Log { base, arg } => Expr::Log {
+            base: Box::new(replace_pi_with(base, replacement)),
+            arg: Box::new(replace_pi_with(arg, replacement)),
+        },
+        Expr::Sqrt(inner) => Expr::Sqrt(Box::new(replace_pi_with(inner, replacement))),
+        Expr::Abs(inner) => Expr::Abs(Box::new(replace_pi_with(inner, replacement))),
+        Expr::Sin(arg) => Expr::Sin(Box::new(replace_pi_with(arg, replacement))),
+        Expr::Cos(arg) => Expr::Cos(Box::new(replace_pi_with(arg, replacement))),
+        Expr::Tan(arg) => Expr::Tan(Box::new(replace_pi_with(arg, replacement))),
+        Expr::Sec(arg) => Expr::Sec(Box::new(replace_pi_with(arg, replacement))),
+        Expr::Csc(arg) => Expr::Csc(Box::new(replace_pi_with(arg, replacement))),
+        Expr::Cot(arg) => Expr::Cot(Box::new(replace_pi_with(arg, replacement))),
+        Expr::Asin(arg) => Expr::Asin(Box::new(replace_pi_with(arg, replacement))),
+        Expr::Acos(arg) => Expr::Acos(Box::new(replace_pi_with(arg, replacement))),
+        Expr::Atan(arg) => Expr::Atan(Box::new(replace_pi_with(arg, replacement))),
+        Expr::Angle(inner, unit) => {
+            Expr::Angle(Box::new(replace_pi_with(inner, replacement)), *unit)
+        }
+    }
+}
+
+/// Whether an expression is the shift picked out above: the function
+/// read at `pi + h` must become the written shifted term, and the sign
+/// and denominator must be the plain difference-quotient ones.
+fn difference_quotient_limit(
+    body: &str,
+    written: &str,
+    variable: char,
+    point: LimitPoint,
+) -> Option<Result<LimitClaim, StepError>> {
+    if point != LimitPoint::Finite(Rational::ZERO) {
+        return None;
+    }
+    // The free letter is the one the written answer uses: try `x` first,
+    // then every other letter except the approach letter.
+    let mut free_letter: Option<char> = None;
+    let mut claimed_expr: Option<Expr> = None;
+    for candidate in std::iter::once('x').chain('a'..='z') {
+        if candidate == variable {
+            continue;
+        }
+        if let Ok(expr) = parse_var(written.trim(), candidate) {
+            if expr.names_x() {
+                free_letter = Some(candidate);
+                claimed_expr = Some(expr);
+                break;
+            }
+        }
+    }
+    let (free, claimed_expr) = match (free_letter, claimed_expr) {
+        (Some(free), Some(expr)) => (free, expr),
+        _ => {
+            // A constant written answer names no free letter. Try `x`
+            // first, then the body's own letters: the parked-body test
+            // below refuses a letter the body does not use, and the red
+            // side then needs an exact witness point.
+            let mut found = None;
+            for candidate in std::iter::once('x').chain('a'..='z') {
+                if candidate == variable {
+                    continue;
+                }
+                if replace_standalone_letter(body.trim(), candidate, "pi") != body.trim() {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            let candidate = found?;
+            let expr = parse_var(written.trim(), candidate).ok()?;
+            (candidate, expr)
+        }
+    };
+    // Read the body with the free letter parked on `pi`, so the approach
+    // letter is the one variable node and the free letter stays a
+    // distinct constant atom the algebra can substitute back out.
+    let parked = replace_standalone_letter(body.trim(), free, "pi");
+    if parked == body.trim() {
+        return None;
+    }
+    let parked_expr = parse_var(&parked, variable).ok()?;
+    // The body must be `(F(pi + h) - F(pi)) / h`, up to order and a
+    // numeric denominator factor, with `F` read off the untouched term.
+    let (diff, denom_scale) = match &parked_expr {
+        Expr::Div(num, den) => {
+            let scale = match den.as_ref() {
+                Expr::X => 1_i64,
+                Expr::Mul(coeff, other) if matches!(other.as_ref(), Expr::X) => match coeff.as_ref() {
+                    Expr::Number(value) if value.denom() == 1 => {
+                        i64::try_from(value.numer()).ok()?
+                    }
+                    _ => return None,
+                },
+                Expr::Mul(other, coeff) if matches!(other.as_ref(), Expr::X) => match coeff.as_ref() {
+                    Expr::Number(value) if value.denom() == 1 => {
+                        i64::try_from(value.numer()).ok()?
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            if scale == 0 {
+                return None;
+            }
+            (num.as_ref(), scale)
+        }
+        _ => return None,
+    };
+    let (plain, sign) = match diff {
+        Expr::Sub(a, b) => {
+            let shifted_expr = Expr::Add(
+                Box::new(Expr::Pi),
+                Box::new(Expr::X),
+            );
+            let a_is_shift = replace_pi_with(b, &shifted_expr) == **a;
+            let b_is_shift = replace_pi_with(a, &shifted_expr) == **b;
+            if a_is_shift && !b_is_shift {
+                (b.as_ref(), 1_i64)
+            } else if b_is_shift && !a_is_shift {
+                (a.as_ref(), -1_i64)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    // The function of the free letter, recovered by putting the variable
+    // node back where `pi` was parked.
+    let function = replace_pi_with(plain, &Expr::X);
+    if !function.names_x() {
+        return None;
+    }
+    let derivative = difference_function_derivative(&function)?;
+    let derivative = if sign * denom_scale < 0 {
+        Expr::Neg(Box::new(derivative))
+    } else {
+        derivative
+    };
+    let derivative = if denom_scale.abs() != 1 {
+        Expr::Div(
+            Box::new(derivative),
+            Box::new(Expr::Number(Rational::from_int(
+                denom_scale.abs() as i128,
+            ))),
+        )
+    } else {
+        derivative
+    };
+    let actual_text = symbolic_limit_text(&derivative)?;
+    let actual = LimitValue::Symbolic(LimitSymbolic::new(&actual_text)?);
+    let continuity = Continuity::NotContinuousAt(Rational::ZERO);
+    // Green needs a proved equality of the written answer with the
+    // derivative; the stored claim is then the canonical text itself.
+    let claimed_text = symbolic_limit_text(&claimed_expr)?;
+    if provably_equal_exprs(&claimed_expr, &derivative) || claimed_text == actual_text {
+        return Some(Ok(LimitClaim {
+            actual,
+            claimed: actual,
+            continuity,
+        }));
+    }
+    // Red needs an exact rational point in the free letter where the two
+    // answers differ.
+    let claimed = LimitValue::Symbolic(LimitSymbolic::new(&claimed_text)?);
+    if difference_witness(&derivative, &claimed_expr) {
+        return Some(Ok(LimitClaim {
+            actual,
+            claimed,
+            continuity,
+        }));
+    }
+    None
+}
+
+/// The derivative expression of a difference-quotient function: rational
+/// functions through the rational derivative, and a square root of a
+/// rational function through `g' / (2 sqrt(g))`.
+fn difference_function_derivative(function: &Expr) -> Option<Expr> {
+    if let Ok(rational) = RationalFunction::from_expr(function) {
+        let derivative = rational.derivative().ok()?;
+        return Some(Expr::Div(
+            Box::new(poly_term_expr(&derivative.numerator)),
+            Box::new(poly_term_expr(&derivative.denominator)),
+        ));
+    }
+    let radicand = match function {
+        Expr::Sqrt(inner) => inner.as_ref(),
+        _ => return None,
+    };
+    let radicand_rational = RationalFunction::from_expr(radicand).ok()?;
+    let prime = radicand_rational.derivative().ok()?;
+    Some(Expr::Div(
+        Box::new(Expr::Div(
+            Box::new(poly_term_expr(&prime.numerator)),
+            Box::new(poly_term_expr(&prime.denominator)),
+        )),
+        Box::new(Expr::Mul(
+            Box::new(Expr::Number(Rational::from_int(2))),
+            Box::new(Expr::Sqrt(Box::new(radicand.clone()))),
+        )),
+    ))
+}
+
+/// Whether two free-letter expressions are provably the same: equal as
+/// rational functions, or the same folded product shape.
+fn provably_equal_exprs(left: &Expr, right: &Expr) -> bool {
+    if left == right {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (
+        RationalFunction::from_expr(left),
+        RationalFunction::from_expr(right),
+    ) {
+        if let (Ok(x), Ok(y)) = (a.numerator.mul(&b.denominator), b.numerator.mul(&a.denominator))
+        {
+            if x == y {
+                return true;
+            }
+        }
+    }
+    let shape = |expr: &Expr| -> Option<(Rational, Vec<String>)> {
+        let mut factors: Vec<&Expr> = Vec::new();
+        flatten_mul(expr, &mut factors);
+        let mut scale = Rational::ONE;
+        let mut names: Vec<String> = Vec::new();
+        for factor in factors {
+            match factor {
+                Expr::Number(value) => scale = scale.times(*value)?,
+                Expr::Neg(inner) => {
+                    scale = scale.times(Rational::new(-1, 1)?)?;
+                    names.push(format!("{inner:?}"));
+                }
+                Expr::Pow(base, 1) => names.push(format!("{base:?}")),
+                Expr::Div(a, b) => {
+                    names.push(format!("{a:?}/{b:?}"));
+                }
+                other => names.push(format!("{other:?}")),
+            }
+        }
+        names.sort();
+        Some((scale, names))
+    };
+    shape(left).is_some_and(|a| shape(right).is_some_and(|b| a == b))
+}
+
+/// An exact rational point in the free letter where a derivative value
+/// and a written answer differ, both evaluated exactly there.
+fn difference_witness(derivative: &Expr, claimed: &Expr) -> bool {
+    for at in [0, 1, -1, 2, 3] {
+        let value = Rational::from_int(i128::from(at));
+        let replacement = Expr::Number(value);
+        let actual = const_value(&subst_x(derivative, &replacement));
+        let shown = const_value(&subst_x(claimed, &replacement));
+        if let (Some(a), Some(b)) = (actual, shown) {
+            if a.proved_ne(&b) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The exact value of a body at a finite point, when substitution and
+/// exact constant evaluation decide it. Success here means every
+/// operation is defined at the point, so the body is continuous there
+/// and the value is the limit from either side.
+fn eval_at_point(expr: &Expr, at: Rational) -> Option<ExactConst> {
+    const_value(&subst_x(expr, &Expr::Number(at)))
+}
+
+/// The vanishing order, reduced value and side sign of a rational
+/// function at a point. `None` on any overflow.
+fn rf_order_at(
+    function: &RationalFunction,
+    at: Rational,
+) -> Option<(Rational, Rational, i32)> {
+    let numerator_power = multiplicity(&function.numerator, at).ok()?;
+    let denominator_power = multiplicity(&function.denominator, at).ok()?;
+    let linear = linear_factor(at).ok()?;
+    let numerator = divide_repeatedly(&function.numerator, &linear, numerator_power).ok()?;
+    let denominator =
+        divide_repeatedly(&function.denominator, &linear, denominator_power).ok()?;
+    let reduced = numerator
+        .evaluate(at)?
+        .over(denominator.evaluate(at)?)?;
+    if reduced.is_zero() {
+        return None;
+    }
+    let order = i64::try_from(numerator_power).ok()? - i64::try_from(denominator_power).ok()?;
+    let _ = &reduced;
+    Some((Rational::from_int(order as i128), reduced, 1))
+}
+
+/// Rewrites each absolute value to the branch its argument takes on one
+/// side of a point. `None` when some argument's side sign is unproved.
+fn rewrite_abs_for_side(expr: &Expr, at: Rational, from_right: bool) -> Option<Expr> {
+    match expr {
+        Expr::Abs(inner) => {
+            let sign = abs_argument_sign(inner, at, from_right)?;
+            let rewritten = rewrite_abs_for_side(inner, at, from_right)?;
+            Some(match sign {
+                0 => Expr::Number(Rational::ZERO),
+                -1 => Expr::Neg(Box::new(rewritten)),
+                _ => rewritten,
+            })
+        }
+        Expr::X | Expr::Number(_) | Expr::E | Expr::Pi => Some(expr.clone()),
+        Expr::Neg(inner) => Some(Expr::Neg(Box::new(rewrite_abs_for_side(
+            inner, at, from_right,
+        )?))),
+        Expr::Add(a, b) => Some(Expr::Add(
+            Box::new(rewrite_abs_for_side(a, at, from_right)?),
+            Box::new(rewrite_abs_for_side(b, at, from_right)?),
+        )),
+        Expr::Sub(a, b) => Some(Expr::Sub(
+            Box::new(rewrite_abs_for_side(a, at, from_right)?),
+            Box::new(rewrite_abs_for_side(b, at, from_right)?),
+        )),
+        Expr::Mul(a, b) => Some(Expr::Mul(
+            Box::new(rewrite_abs_for_side(a, at, from_right)?),
+            Box::new(rewrite_abs_for_side(b, at, from_right)?),
+        )),
+        Expr::Div(a, b) => Some(Expr::Div(
+            Box::new(rewrite_abs_for_side(a, at, from_right)?),
+            Box::new(rewrite_abs_for_side(b, at, from_right)?),
+        )),
+        Expr::Pow(base, by) => Some(Expr::Pow(
+            Box::new(rewrite_abs_for_side(base, at, from_right)?),
+            *by,
+        )),
+        Expr::Exp(base, by) => Some(Expr::Exp(
+            Box::new(rewrite_abs_for_side(base, at, from_right)?),
+            Box::new(rewrite_abs_for_side(by, at, from_right)?),
+        )),
+        Expr::Log { base, arg } => Some(Expr::Log {
+            base: Box::new(rewrite_abs_for_side(base, at, from_right)?),
+            arg: Box::new(rewrite_abs_for_side(arg, at, from_right)?),
+        }),
+        Expr::Sqrt(inner) => Some(Expr::Sqrt(Box::new(rewrite_abs_for_side(
+            inner, at, from_right,
+        )?))),
+        Expr::Sin(arg) => Some(Expr::Sin(Box::new(rewrite_abs_for_side(
+            arg, at, from_right,
+        )?))),
+        Expr::Cos(arg) => Some(Expr::Cos(Box::new(rewrite_abs_for_side(
+            arg, at, from_right,
+        )?))),
+        Expr::Tan(arg) => Some(Expr::Tan(Box::new(rewrite_abs_for_side(
+            arg, at, from_right,
+        )?))),
+        Expr::Sec(arg) => Some(Expr::Sec(Box::new(rewrite_abs_for_side(
+            arg, at, from_right,
+        )?))),
+        Expr::Csc(arg) => Some(Expr::Csc(Box::new(rewrite_abs_for_side(
+            arg, at, from_right,
+        )?))),
+        Expr::Cot(arg) => Some(Expr::Cot(Box::new(rewrite_abs_for_side(
+            arg, at, from_right,
+        )?))),
+        Expr::Asin(arg) => Some(Expr::Asin(Box::new(rewrite_abs_for_side(
+            arg, at, from_right,
+        )?))),
+        Expr::Acos(arg) => Some(Expr::Acos(Box::new(rewrite_abs_for_side(
+            arg, at, from_right,
+        )?))),
+        Expr::Atan(arg) => Some(Expr::Atan(Box::new(rewrite_abs_for_side(
+            arg, at, from_right,
+        )?))),
+        Expr::Angle(inner, unit) => Some(Expr::Angle(
+            Box::new(rewrite_abs_for_side(inner, at, from_right)?),
+            *unit,
+        )),
+    }
+}
+
+/// The eventual sign of an absolute-value argument on one side of a
+/// point, from its rational form or its exact value at the point.
+fn abs_argument_sign(inner: &Expr, at: Rational, from_right: bool) -> Option<i32> {
+    if let Ok(function) = RationalFunction::from_expr(inner) {
+        if function.numerator.is_zero() {
+            return Some(0);
+        }
+        let (order, reduced, _) = rf_order_at(&function, at)?;
+        let mut sign = if reduced.numer() < 0 { -1 } else { 1 };
+        if !from_right && order.denom() == 1 && order.numer() % 2 != 0 {
+            sign = -sign;
+        }
+        return Some(sign);
+    }
+    let value = eval_at_point(inner, at)?;
+    value.sign()
+}
+
 fn radical_linear(expression: &Expr) -> Option<Polynomial> {
     let mut found: Option<Polynomial> = None;
     let mut stack = vec![expression];
@@ -1280,6 +1973,8 @@ fn lhopital_limit(
 pub(super) fn negate_limit(value: LimitValue) -> Option<LimitValue> {
     match value {
         LimitValue::Finite(r) => r.negated().map(LimitValue::Finite),
+        LimitValue::Constant(c) => c.neg().map(LimitValue::Constant),
+        LimitValue::Symbolic(_) => None,
         LimitValue::PositiveInfinity => Some(LimitValue::NegativeInfinity),
         LimitValue::NegativeInfinity => Some(LimitValue::PositiveInfinity),
         LimitValue::DoesNotExist => Some(LimitValue::DoesNotExist),
@@ -1320,5 +2015,1655 @@ fn lhopital_rec(
             lhopital_rec(&fp, &gp, at, side, budget - 1)
         }
         _ => None,
+    }
+}
+/// The direct trigonometric heads for limit classification.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LimitTrigFn {
+    Sin,
+    Cos,
+    Tan,
+    Sec,
+    Csc,
+    Cot,
+}
+
+impl LimitTrigFn {
+    fn bounded_oscillation(self) -> bool {
+        matches!(self, LimitTrigFn::Sin | LimitTrigFn::Cos)
+    }
+
+    fn at_rational(self, value: Rational) -> Expr {
+        let arg = Box::new(Expr::Number(value));
+        match self {
+            LimitTrigFn::Sin => Expr::Sin(arg),
+            LimitTrigFn::Cos => Expr::Cos(arg),
+            LimitTrigFn::Tan => Expr::Tan(arg),
+            LimitTrigFn::Sec => Expr::Sec(arg),
+            LimitTrigFn::Csc => Expr::Csc(arg),
+            LimitTrigFn::Cot => Expr::Cot(arg),
+        }
+    }
+}
+
+/// Flattens a product form into signed factors: `sign` is `+1` for
+/// numerator factors and `-1` for denominator factors, and `negated`
+/// records an odd number of leading negations as one `-1` factor.
+fn collect_sign_factors<'a>(
+    expr: &'a Expr,
+    sign: i64,
+    negated: &mut bool,
+    out: &mut Vec<(i64, &'a Expr)>,
+) {
+    match expr {
+        Expr::Mul(a, b) => {
+            collect_sign_factors(a, sign, negated, out);
+            collect_sign_factors(b, sign, negated, out);
+        }
+        Expr::Div(a, b) => {
+            collect_sign_factors(a, sign, negated, out);
+            collect_sign_factors(b, -sign, negated, out);
+        }
+        Expr::Neg(inner) => {
+            *negated = !*negated;
+            collect_sign_factors(inner, sign, negated, out);
+        }
+        other => out.push((sign, other)),
+    }
+}
+
+fn collect_product(expr: &Expr) -> (bool, Vec<(i64, &Expr)>) {
+    let mut negated = false;
+    let mut out = Vec::new();
+    collect_sign_factors(expr, 1, &mut negated, &mut out);
+    (negated, out)
+}
+
+/// How one factor grows at an infinite end.
+#[derive(Clone)]
+enum InfKind {
+    Const(ExactConst),
+    Zero,
+    Power {
+        exp: Rational,
+        coeff: ExactConst,
+        sign: i32,
+    },
+    Log {
+        m: i64,
+        d: Rational,
+        sign: i32,
+    },
+    Exp {
+        group: InfExpGroup,
+        poly: Polynomial,
+        sign: i32,
+    },
+    Osc {
+        bounded: bool,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum InfExpGroup {
+    E,
+    Base(Rational),
+}
+
+fn inf_negate(kind: InfKind) -> Option<InfKind> {
+    Some(match kind {
+        InfKind::Const(value) => InfKind::Const(value.neg()?),
+        InfKind::Zero => InfKind::Zero,
+        InfKind::Power { exp, coeff, sign } => InfKind::Power {
+            exp,
+            coeff: coeff.neg()?,
+            sign: -sign,
+        },
+        InfKind::Log { m, d, sign } => InfKind::Log { m, d, sign: -sign },
+        InfKind::Exp { group, poly, sign } => InfKind::Exp {
+            group,
+            poly,
+            sign: -sign,
+        },
+        InfKind::Osc { bounded } => InfKind::Osc { bounded },
+    })
+}
+
+fn inf_invert(kind: InfKind) -> Option<InfKind> {
+    Some(match kind {
+        InfKind::Const(value) => InfKind::Const(ExactConst::rational(Rational::ONE).div(&value)?),
+        InfKind::Zero => return None,
+        InfKind::Power { exp, coeff, sign } => InfKind::Power {
+            exp: exp.negated()?,
+            coeff: ExactConst::rational(Rational::ONE).div(&coeff)?,
+            sign,
+        },
+        InfKind::Log { m, d, sign } => InfKind::Log { m: -m, d, sign },
+        InfKind::Exp { group, poly, sign } => InfKind::Exp {
+            group,
+            poly: poly.mul(&Polynomial::constant(Rational::new(-1, 1)?)).ok()?,
+            sign,
+        },
+        InfKind::Osc { bounded } => InfKind::Osc { bounded },
+    })
+}
+
+fn inf_kind_sign(kind: &InfKind) -> Option<i32> {
+    match kind {
+        InfKind::Const(value) => value.sign(),
+        InfKind::Zero => Some(0),
+        InfKind::Power { sign, .. } => Some(*sign),
+        InfKind::Log { sign, .. } => Some(*sign),
+        InfKind::Exp { sign, .. } => Some(*sign),
+        InfKind::Osc { .. } => None,
+    }
+}
+
+fn inf_const_exp(group: &InfExpGroup, power: Rational) -> Option<ExactConst> {
+    match group {
+        InfExpGroup::E => ExactConst::euler_pow(power),
+        InfExpGroup::Base(base) => ExactConst::pow_of(*base, power),
+    }
+}
+
+/// The growth of one factor at `x -> +inf` (`positive_end`) or
+/// `x -> -inf`. Only the shapes named here are classified; anything
+/// else is refused rather than guessed.
+fn inf_classify(expr: &Expr, positive_end: bool) -> Option<InfKind> {
+    match expr {
+        Expr::Number(value) => {
+            if value.is_zero() {
+                Some(InfKind::Zero)
+            } else {
+                Some(InfKind::Const(ExactConst::rational(*value)))
+            }
+        }
+        Expr::Neg(inner) => inf_classify(inner, positive_end).and_then(inf_negate),
+        Expr::Log { base, arg } if matches!(base.as_ref(), Expr::E) => {
+            inf_log_factor(arg, positive_end)
+        }
+        Expr::Pow(base, by) => {
+            let kind = inf_classify(base, positive_end)?;
+            if *by == 0 {
+                return match kind {
+                    InfKind::Zero => None,
+                    _ => Some(InfKind::Const(ExactConst::rational(Rational::ONE))),
+                };
+            }
+            inf_scale_power(kind, *by)
+        }
+        Expr::Exp(base, by) => match base.as_ref() {
+            Expr::E => inf_exp_factor(&InfExpGroup::E, by, positive_end),
+            Expr::Number(value) if value.numer() > 0 => {
+                if *value == Rational::ONE {
+                    Some(InfKind::Const(ExactConst::rational(Rational::ONE)))
+                } else {
+                    inf_exp_factor(&InfExpGroup::Base(*value), by, positive_end)
+                }
+            }
+            _ => {
+                // A fractional power `g^r` with a written exponent.
+                let exponent = const_value(by)?.as_rational()?;
+                inf_fractional_power(base, exponent, positive_end)
+            }
+        },
+        Expr::Sqrt(inner) => inf_fractional_power(inner, Rational::new(1, 2)?, positive_end),
+        Expr::Sin(arg) => inf_trig_factor(LimitTrigFn::Sin, arg, positive_end),
+        Expr::Cos(arg) => inf_trig_factor(LimitTrigFn::Cos, arg, positive_end),
+        Expr::Tan(arg) => inf_trig_factor(LimitTrigFn::Tan, arg, positive_end),
+        Expr::Sec(arg) => inf_trig_factor(LimitTrigFn::Sec, arg, positive_end),
+        Expr::Csc(arg) => inf_trig_factor(LimitTrigFn::Csc, arg, positive_end),
+        Expr::Cot(arg) => inf_trig_factor(LimitTrigFn::Cot, arg, positive_end),
+        Expr::Abs(inner) => {
+            let kind = inf_classify(inner, positive_end)?;
+            Some(match kind {
+                InfKind::Zero => InfKind::Zero,
+                InfKind::Const(value) => InfKind::Const(match value.sign() {
+                    Some(-1) => value.neg()?,
+                    Some(1) | Some(0) => value,
+                    _ => return None,
+                }),
+                InfKind::Power { exp, coeff, .. } => {
+                    let coeff = match coeff.sign() {
+                        Some(-1) => coeff.neg()?,
+                        Some(1) => coeff,
+                        _ => return None,
+                    };
+                    InfKind::Power {
+                        exp,
+                        coeff,
+                        sign: 1,
+                    }
+                }
+                InfKind::Log { m, d, .. } => InfKind::Log { m, d, sign: 1 },
+                InfKind::Exp { group, poly, .. } => InfKind::Exp {
+                    group,
+                    poly,
+                    sign: 1,
+                },
+                InfKind::Osc { bounded } => InfKind::Osc { bounded },
+            })
+        }
+        Expr::Atan(arg) => inf_atan_factor(arg, positive_end),
+        Expr::Asin(arg) => inf_asin_factor(arg, positive_end, true),
+        Expr::Acos(arg) => inf_asin_factor(arg, positive_end, false),
+        _ => {
+            if let Ok(function) = RationalFunction::from_expr(expr) {
+                if function.numerator.is_zero() {
+                    return Some(InfKind::Zero);
+                }
+                let num_deg = function.numerator.degree().unwrap_or(0);
+                let den_deg = function.denominator.degree().unwrap_or(0);
+                let diff = i64::try_from(num_deg).ok()? - i64::try_from(den_deg).ok()?;
+                let ratio = function
+                    .numerator
+                    .leading()
+                    .over(function.denominator.leading())?;
+                let mut sign = if ratio.numer() < 0 { -1 } else { 1 };
+                if !positive_end && diff % 2 != 0 {
+                    sign = -sign;
+                }
+                // Against `|x|`, not `x`: a root further out is a power of
+                // `|x|`, and the two have to cancel with the right sign.
+                let size = if ratio.numer() < 0 { ratio.negated()? } else { ratio };
+                return Some(InfKind::Power {
+                    exp: Rational::from_int(diff as i128),
+                    coeff: ExactConst::rational(if sign < 0 { size.negated()? } else { size }),
+                    sign,
+                });
+            }
+            None
+        }
+    }
+}
+
+fn inf_scale_power(kind: InfKind, by: i32) -> Option<InfKind> {
+    let odd = by.rem_euclid(2) == 1;
+    Some(match kind {
+        InfKind::Zero => {
+            if by > 0 {
+                InfKind::Zero
+            } else {
+                return None;
+            }
+        }
+        InfKind::Const(value) => InfKind::Const(value.pow_int(by)?),
+        InfKind::Power { exp, coeff, sign } => InfKind::Power {
+            exp: exp.times(Rational::from_int(i128::from(by)))?,
+            coeff: coeff.pow_int(by)?,
+            sign: if odd { sign } else { 1 },
+        },
+        InfKind::Log { m, d, sign } => InfKind::Log {
+            m: m.checked_mul(i64::from(by))?,
+            d,
+            sign: if odd { sign } else { 1 },
+        },
+        InfKind::Exp { group, poly, sign } => InfKind::Exp {
+            group,
+            poly: poly
+                .mul(&Polynomial::constant(Rational::from_int(i128::from(by))))
+                .ok()?,
+            sign: if odd { sign } else { 1 },
+        },
+        InfKind::Osc { bounded } => InfKind::Osc { bounded },
+    })
+}
+
+fn inf_log_factor(arg: &Expr, positive_end: bool) -> Option<InfKind> {
+    if let Expr::Exp(base, by) = arg {
+        if matches!(base.as_ref(), Expr::E) {
+            // `ln(e^h)` is `h` itself.
+            return inf_classify(by, positive_end);
+        }
+    }
+    match inf_classify(arg, positive_end)? {
+        InfKind::Power { exp: d, coeff, sign } if sign > 0 => {
+            if d.is_zero() {
+                let q = coeff.as_rational()?;
+                if q.numer() <= 0 {
+                    return None;
+                }
+                Some(InfKind::Const(const_value(&Expr::Log {
+                    base: Box::new(Expr::E),
+                    arg: Box::new(Expr::Number(q)),
+                })?))
+            } else if d.numer() > 0 {
+                Some(InfKind::Log {
+                    m: 1,
+                    d,
+                    sign: 1,
+                })
+            } else {
+                Some(InfKind::Log {
+                    m: 1,
+                    d,
+                    sign: -1,
+                })
+            }
+        }
+        InfKind::Const(value) => {
+            let q = value.as_rational()?;
+            if q.numer() <= 0 {
+                return None;
+            }
+            Some(InfKind::Const(const_value(&Expr::Log {
+                base: Box::new(Expr::E),
+                arg: Box::new(Expr::Number(q)),
+            })?))
+        }
+        _ => None,
+    }
+}
+
+fn inf_exp_factor(
+    group: &InfExpGroup,
+    by: &Expr,
+    positive_end: bool,
+) -> Option<InfKind> {
+    if let Ok(poly) = Polynomial::from_expr(by) {
+        if poly.is_zero() {
+            return Some(InfKind::Const(ExactConst::rational(Rational::ONE)));
+        }
+        return Some(InfKind::Exp {
+            group: group.clone(),
+            poly,
+            sign: 1,
+        });
+    }
+    match inf_classify(by, positive_end)? {
+        InfKind::Power { exp: d, coeff, .. } => {
+            if d.numer() < 0 {
+                Some(InfKind::Const(ExactConst::rational(Rational::ONE)))
+            } else if d.is_zero() {
+                Some(InfKind::Const(inf_const_exp(
+                    group,
+                    coeff.as_rational()?,
+                )?))
+            } else {
+                None
+            }
+        }
+        InfKind::Const(value) => Some(InfKind::Const(inf_const_exp(
+            group,
+            value.as_rational()?,
+        )?)),
+        InfKind::Zero => Some(InfKind::Const(ExactConst::rational(Rational::ONE))),
+        _ => None,
+    }
+}
+
+fn inf_fractional_power(base: &Expr, power: Rational, positive_end: bool) -> Option<InfKind> {
+    match inf_classify(base, positive_end)? {
+        InfKind::Zero => {
+            if power.numer() > 0 {
+                Some(InfKind::Zero)
+            } else {
+                None
+            }
+        }
+        InfKind::Const(value) => {
+            let q = value.as_rational()?;
+            if q.numer() <= 0 {
+                return None;
+            }
+            Some(InfKind::Const(ExactConst::pow_of(q, power)?))
+        }
+        InfKind::Power { exp: d, coeff, sign } => {
+            if sign < 0 {
+                return None;
+            }
+            let q = coeff.as_rational()?;
+            if q.numer() <= 0 {
+                return None;
+            }
+            Some(InfKind::Power {
+                exp: d.times(power)?,
+                coeff: ExactConst::pow_of(q, power)?,
+                sign: 1,
+            })
+        }
+        InfKind::Exp { group, poly, sign } => {
+            if sign < 0 {
+                return None;
+            }
+            Some(InfKind::Exp {
+                group,
+                poly: poly.mul(&Polynomial::constant(power)).ok()?,
+                sign: 1,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn inf_trig_factor(head: LimitTrigFn, arg: &Expr, positive_end: bool) -> Option<InfKind> {
+    match inf_classify(arg, positive_end)? {
+        InfKind::Zero => Some(match head {
+            LimitTrigFn::Sin | LimitTrigFn::Tan => InfKind::Zero,
+            LimitTrigFn::Cos | LimitTrigFn::Sec => {
+                InfKind::Const(ExactConst::rational(Rational::ONE))
+            }
+            LimitTrigFn::Csc | LimitTrigFn::Cot => return None,
+        }),
+        InfKind::Const(value) => {
+            let q = value.as_rational()?;
+            const_value(&head.at_rational(q)).map(InfKind::Const)
+        }
+        InfKind::Power { exp: d, coeff, sign } => {
+            if d.numer() > 0 {
+                Some(InfKind::Osc {
+                    bounded: head.bounded_oscillation(),
+                })
+            } else if d.is_zero() {
+                let q = coeff.as_rational()?;
+                const_value(&head.at_rational(q)).map(InfKind::Const)
+            } else {
+                Some(match head {
+                    LimitTrigFn::Sin | LimitTrigFn::Tan => InfKind::Power {
+                        exp: d,
+                        coeff,
+                        sign,
+                    },
+                    LimitTrigFn::Cos | LimitTrigFn::Sec => {
+                        InfKind::Const(ExactConst::rational(Rational::ONE))
+                    }
+                    LimitTrigFn::Csc | LimitTrigFn::Cot => InfKind::Power {
+                        exp: d.negated()?,
+                        coeff: ExactConst::rational(Rational::ONE).div(&coeff)?,
+                        sign,
+                    },
+                })
+            }
+        }
+        InfKind::Exp { .. } | InfKind::Log { .. } => Some(InfKind::Osc {
+            bounded: head.bounded_oscillation(),
+        }),
+        InfKind::Osc { .. } => Some(InfKind::Osc {
+            bounded: head.bounded_oscillation(),
+        }),
+    }
+}
+
+fn inf_atan_factor(arg: &Expr, positive_end: bool) -> Option<InfKind> {
+    match inf_classify(arg, positive_end)? {
+        InfKind::Power {
+            exp: d,
+            coeff: _,
+            sign,
+        } if d.numer() > 0 => {
+            let half = ExactConst::pi().scale(Rational::new(1, 2)?)?;
+            Some(InfKind::Const(if sign > 0 {
+                half
+            } else {
+                half.neg()?
+            }))
+        }
+        InfKind::Power { exp: d, coeff, sign } if d.numer() < 0 => {
+            Some(InfKind::Power {
+                exp: d,
+                coeff,
+                sign,
+            })
+        }
+        InfKind::Power { coeff, .. } => {
+            let q = coeff.as_rational()?;
+            const_value(&Expr::Atan(Box::new(Expr::Number(q)))).map(InfKind::Const)
+        }
+        InfKind::Const(value) => {
+            let q = value.as_rational()?;
+            const_value(&Expr::Atan(Box::new(Expr::Number(q)))).map(InfKind::Const)
+        }
+        InfKind::Zero => Some(InfKind::Zero),
+        _ => None,
+    }
+}
+
+fn inf_asin_factor(arg: &Expr, positive_end: bool, sine: bool) -> Option<InfKind> {
+    match inf_classify(arg, positive_end)? {
+        InfKind::Power { exp: d, coeff, sign } if d.numer() < 0 => {
+            if sine {
+                Some(InfKind::Power {
+                    exp: d,
+                    coeff,
+                    sign,
+                })
+            } else {
+                let half = ExactConst::pi().scale(Rational::new(1, 2)?)?;
+                Some(InfKind::Const(half))
+            }
+        }
+        InfKind::Power { coeff, .. } => {
+            let q = coeff.as_rational()?;
+            let expr = if sine {
+                Expr::Asin(Box::new(Expr::Number(q)))
+            } else {
+                Expr::Acos(Box::new(Expr::Number(q)))
+            };
+            const_value(&expr).map(InfKind::Const)
+        }
+        InfKind::Const(value) => {
+            let q = value.as_rational()?;
+            let expr = if sine {
+                Expr::Asin(Box::new(Expr::Number(q)))
+            } else {
+                Expr::Acos(Box::new(Expr::Number(q)))
+            };
+            const_value(&expr).map(InfKind::Const)
+        }
+        InfKind::Zero => {
+            if sine {
+                Some(InfKind::Zero)
+            } else {
+                ExactConst::pi()
+                    .scale(Rational::new(1, 2)?)
+                    .map(InfKind::Const)
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PolyEnd {
+    ToInf,
+    ToNegInf,
+    Const(Rational),
+}
+
+fn poly_end_behavior(poly: &Polynomial, positive_end: bool) -> PolyEnd {
+    match poly.degree() {
+        None => PolyEnd::Const(Rational::ZERO),
+        Some(0) => PolyEnd::Const(poly.coeff(0)),
+        Some(deg) => {
+            let mut sign = if poly.leading().numer() < 0 { -1 } else { 1 };
+            if !positive_end && deg % 2 == 1 {
+                sign = -sign;
+            }
+            if sign > 0 {
+                PolyEnd::ToInf
+            } else {
+                PolyEnd::ToNegInf
+            }
+        }
+    }
+}
+
+/// The one exponential limit `e^(a*b)` for `(1 + a/x)^(b*x)` written in
+/// either factor order, at either infinite end.
+fn euler_pattern_limit(expr: &Expr) -> Option<LimitValue> {
+    let Expr::Exp(base, expo) = expr else {
+        return None;
+    };
+    let inner = |e: &Expr| -> Option<Rational> {
+        let Expr::Div(num, den) = e else { return None };
+        let Expr::Number(a) = num.as_ref() else {
+            return None;
+        };
+        if matches!(den.as_ref(), Expr::X) {
+            Some(*a)
+        } else {
+            None
+        }
+    };
+    let a = match base.as_ref() {
+        Expr::Add(one, frac) => {
+            if !matches!(one.as_ref(), Expr::Number(v) if *v == Rational::ONE) {
+                return None;
+            }
+            inner(frac)?
+        }
+        Expr::Sub(one, frac) => {
+            if !matches!(one.as_ref(), Expr::Number(v) if *v == Rational::ONE) {
+                return None;
+            }
+            inner(frac)?.negated()?
+        }
+        _ => return None,
+    };
+    let exponent = RationalFunction::from_expr(expo).ok()?;
+    if exponent.denominator.degree().unwrap_or(0) != 0
+        || exponent.numerator.degree() != Some(1)
+    {
+        return None;
+    }
+    let b = exponent
+        .numerator
+        .leading()
+        .over(exponent.denominator.leading())?;
+    let product = a.times(b)?;
+    if product.is_zero() {
+        return Some(LimitValue::Finite(Rational::ONE));
+    }
+    Some(LimitValue::Constant(ExactConst::euler_pow(product)?))
+}
+
+/// The limit at an infinite end by proved growth ordering: exponentials
+/// over powers over logarithms, with the sign read factor by factor.
+fn infinity_limit_value(expr: &Expr, positive_end: bool) -> Option<LimitValue> {
+    if let Some(value) = euler_pattern_limit(expr) {
+        return Some(value);
+    }
+    let (negated, factors) = collect_product(expr);
+    let mut kinds: Vec<InfKind> = Vec::new();
+    let mut numerator_zero = false;
+    for (sign, factor) in factors {
+        let mut kind = inf_classify(factor, positive_end)?;
+        if sign < 0 {
+            kind = inf_invert(kind)?;
+        }
+        if matches!(kind, InfKind::Zero) {
+            if sign < 0 {
+                return None;
+            }
+            numerator_zero = true;
+        }
+        kinds.push(kind);
+    }
+    if negated {
+        kinds.push(InfKind::Const(ExactConst::rational(Rational::new(-1, 1)?)));
+    }
+    if numerator_zero {
+        return Some(LimitValue::Finite(Rational::ZERO));
+    }
+    // A constant factor that is exactly zero makes the whole product
+    // identically zero, whatever the other factors do.
+    if kinds
+        .iter()
+        .any(|k| matches!(k, InfKind::Const(value) if value.is_zero()))
+    {
+        return Some(LimitValue::Finite(Rational::ZERO));
+    }
+    let has_unbounded_osc = kinds
+        .iter()
+        .any(|k| matches!(k, InfKind::Osc { bounded: false }));
+    let has_any_osc = kinds.iter().any(|k| matches!(k, InfKind::Osc { .. }));
+
+    // The exponential factors combine into one exponent polynomial.
+    let mut exp_group: Option<InfExpGroup> = None;
+    let mut exp_poly = Polynomial::constant(Rational::ZERO);
+    let mut exp_sign_product = 1_i32;
+    for kind in &kinds {
+        if let InfKind::Exp { group, poly, sign } = kind {
+            match &exp_group {
+                None => exp_group = Some(group.clone()),
+                Some(existing) if existing == group => {}
+                Some(_) => return None,
+            }
+            exp_poly = exp_poly.add(poly).ok()?;
+            exp_sign_product *= *sign;
+        }
+    }
+    let mut const_product = ExactConst::rational(Rational::ONE);
+    let mut sign_product = 1_i32;
+    for kind in &kinds {
+        match kind {
+            InfKind::Exp { .. } => {}
+            InfKind::Osc { .. } => {}
+            _ => {
+                sign_product = sign_product.checked_mul(inf_kind_sign(kind)?)?;
+            }
+        }
+    }
+    if let Some(group) = &exp_group {
+        match poly_end_behavior(&exp_poly, positive_end) {
+            PolyEnd::ToInf | PolyEnd::ToNegInf => {
+                let to_inf = match (group, poly_end_behavior(&exp_poly, positive_end)) {
+                    (InfExpGroup::E, PolyEnd::ToInf) => true,
+                    (InfExpGroup::E, PolyEnd::ToNegInf) => false,
+                    (InfExpGroup::Base(base), PolyEnd::ToInf) => base.numer() > base.denom(),
+                    (InfExpGroup::Base(base), PolyEnd::ToNegInf) => base.numer() < base.denom(),
+                    _ => unreachable!(),
+                };
+                if to_inf {
+                    if has_any_osc {
+                        return None;
+                    }
+                    let sign = exp_sign_product.checked_mul(sign_product)?;
+                    return Some(if sign > 0 {
+                        LimitValue::PositiveInfinity
+                    } else {
+                        LimitValue::NegativeInfinity
+                    });
+                }
+                if has_unbounded_osc {
+                    return None;
+                }
+                return Some(LimitValue::Finite(Rational::ZERO));
+            }
+            PolyEnd::Const(power) => {
+                let mut value = inf_const_exp(group, power)?;
+                if exp_sign_product < 0 {
+                    value = value.neg()?;
+                }
+                const_product = const_product.mul(&value)?;
+                sign_product = sign_product.checked_mul(value.sign()?)?;
+            }
+        }
+    }
+
+    let mut total_power = Rational::ZERO;
+    let mut total_log: i64 = 0;
+    for kind in &kinds {
+        match kind {
+            InfKind::Power { exp, .. } => {
+                total_power = total_power.plus(*exp)?;
+            }
+            InfKind::Log { m, .. } => {
+                total_log = total_log.checked_add(*m)?;
+            }
+            _ => {}
+        }
+    }
+    if total_power.numer() > 0 {
+        if has_any_osc {
+            return None;
+        }
+        return Some(if sign_product > 0 {
+            LimitValue::PositiveInfinity
+        } else {
+            LimitValue::NegativeInfinity
+        });
+    }
+    if total_power.numer() < 0 {
+        if has_unbounded_osc {
+            return None;
+        }
+        return Some(LimitValue::Finite(Rational::ZERO));
+    }
+    if total_log > 0 {
+        if has_any_osc {
+            return None;
+        }
+        return Some(if sign_product > 0 {
+            LimitValue::PositiveInfinity
+        } else {
+            LimitValue::NegativeInfinity
+        });
+    }
+    if total_log < 0 {
+        if has_unbounded_osc {
+            return None;
+        }
+        return Some(LimitValue::Finite(Rational::ZERO));
+    }
+    if has_any_osc {
+        return None;
+    }
+    for kind in &kinds {
+        match kind {
+            InfKind::Const(value) => {
+                const_product = const_product.mul(value)?;
+            }
+            InfKind::Power { coeff, .. } => {
+                const_product = const_product.mul(coeff)?;
+            }
+            InfKind::Log { m, d, .. } => {
+                let part = d.pow(i32::try_from(*m).ok()?)?;
+                const_product = const_product.mul(&ExactConst::rational(part))?;
+            }
+            _ => {}
+        }
+    }
+    Some(constant_limit_value(const_product))
+}
+
+/// How one factor behaves on one side of a finite point.
+#[derive(Clone)]
+enum FinKind {
+    Const(ExactConst),
+    ZeroConst,
+    Power {
+        order: Rational,
+        reduced: ExactConst,
+        sign: i32,
+    },
+    LogInf {
+        m: i64,
+        o: Rational,
+        flip: bool,
+    },
+    ExpInf {
+        group: InfExpGroup,
+        exponent: RationalFunction,
+        sign: i32,
+    },
+    Osc {
+        bounded: bool,
+    },
+}
+
+fn log_inf_sign(m: i64, o: &Rational, flip: bool) -> i32 {
+    let base = if o.numer() > 0 { -1 } else { 1 };
+    let value = if m.rem_euclid(2) == 1 { base } else { 1 };
+    if flip {
+        -value
+    } else {
+        value
+    }
+}
+
+fn fin_negate(kind: FinKind) -> Option<FinKind> {
+    Some(match kind {
+        FinKind::Const(value) => FinKind::Const(value.neg()?),
+        FinKind::ZeroConst => FinKind::ZeroConst,
+        FinKind::Power {
+            order,
+            reduced,
+            sign,
+        } => FinKind::Power {
+            order,
+            reduced: reduced.neg()?,
+            sign: -sign,
+        },
+        FinKind::LogInf { m, o, flip } => FinKind::LogInf {
+            m,
+            o,
+            flip: !flip,
+        },
+        FinKind::ExpInf {
+            group,
+            exponent,
+            sign,
+        } => FinKind::ExpInf {
+            group,
+            exponent,
+            sign: -sign,
+        },
+        FinKind::Osc { bounded } => FinKind::Osc { bounded },
+    })
+}
+
+fn fin_invert(kind: FinKind) -> Option<FinKind> {
+    let one = ExactConst::rational(Rational::ONE);
+    Some(match kind {
+        FinKind::Const(value) => FinKind::Const(one.div(&value)?),
+        FinKind::ZeroConst => return None,
+        FinKind::Power {
+            order,
+            reduced,
+            sign,
+        } => FinKind::Power {
+            order: order.negated()?,
+            reduced: one.div(&reduced)?,
+            sign,
+        },
+        FinKind::LogInf { m, o, flip } => FinKind::LogInf { m: -m, o, flip },
+        FinKind::ExpInf {
+            group,
+            exponent,
+            sign,
+        } => FinKind::ExpInf {
+            group,
+            exponent: exponent
+                .mul(&RationalFunction::constant(Rational::new(-1, 1)?))
+                .ok()?,
+            sign,
+        },
+        FinKind::Osc { bounded } => FinKind::Osc { bounded },
+    })
+}
+
+fn fin_kind_sign(kind: &FinKind) -> Option<i32> {
+    match kind {
+        FinKind::Const(value) => value.sign(),
+        FinKind::ZeroConst => Some(0),
+        FinKind::Power { sign, .. } => Some(*sign),
+        FinKind::LogInf { m, o, flip } => Some(log_inf_sign(*m, o, *flip)),
+        FinKind::ExpInf { sign, .. } => Some(*sign),
+        FinKind::Osc { .. } => None,
+    }
+}
+
+fn side_sign_of(order: &Rational, reduced: Rational, from_right: bool) -> i32 {
+    let mut sign = if reduced.numer() < 0 { -1 } else { 1 };
+    if !from_right && order.denom() == 1 && order.numer() % 2 != 0 {
+        sign = -sign;
+    }
+    sign
+}
+
+/// The classification of one factor on one side of a finite point.
+fn fin_classify(expr: &Expr, at: Rational, from_right: bool) -> Option<FinKind> {
+    match expr {
+        Expr::Number(value) => {
+            if value.is_zero() {
+                Some(FinKind::ZeroConst)
+            } else {
+                Some(FinKind::Const(ExactConst::rational(*value)))
+            }
+        }
+        Expr::Neg(inner) => fin_classify(inner, at, from_right).and_then(fin_negate),
+        Expr::Log { base, arg } if matches!(base.as_ref(), Expr::E) => {
+            fin_log_factor(arg, at, from_right)
+        }
+        Expr::Pow(base, by) => {
+            let kind = fin_classify(base, at, from_right)?;
+            if *by == 0 {
+                return match kind {
+                    FinKind::ZeroConst => None,
+                    _ => Some(FinKind::Const(ExactConst::rational(Rational::ONE))),
+                };
+            }
+            fin_scale_power(kind, *by)
+        }
+        Expr::Exp(base, by) => match base.as_ref() {
+            Expr::E => fin_exp_factor(&InfExpGroup::E, base, by, at, from_right),
+            Expr::Number(value) if value.numer() > 0 => {
+                if *value == Rational::ONE {
+                    Some(FinKind::Const(ExactConst::rational(Rational::ONE)))
+                } else {
+                    fin_exp_factor(&InfExpGroup::Base(*value), base, by, at, from_right)
+                }
+            }
+            _ => {
+                let exponent = const_value(by)?.as_rational()?;
+                fin_fractional_power(base, exponent, at, from_right)
+            }
+        },
+        Expr::Sqrt(inner) => fin_fractional_power(inner, Rational::new(1, 2)?, at, from_right),
+        Expr::Sin(arg) => fin_trig_factor(LimitTrigFn::Sin, arg, at, from_right),
+        Expr::Cos(arg) => fin_trig_factor(LimitTrigFn::Cos, arg, at, from_right),
+        Expr::Tan(arg) => fin_trig_factor(LimitTrigFn::Tan, arg, at, from_right),
+        Expr::Sec(arg) => fin_trig_factor(LimitTrigFn::Sec, arg, at, from_right),
+        Expr::Csc(arg) => fin_trig_factor(LimitTrigFn::Csc, arg, at, from_right),
+        Expr::Cot(arg) => fin_trig_factor(LimitTrigFn::Cot, arg, at, from_right),
+        Expr::Abs(_) => {
+            // Absolute values are rewritten for the side before
+            // classification, so none remain here.
+            None
+        }
+        Expr::Atan(arg) => fin_atan_factor(arg, at, from_right),
+        Expr::Asin(arg) => fin_asin_factor(arg, at, from_right, true),
+        Expr::Acos(arg) => fin_asin_factor(arg, at, from_right, false),
+        _ => {
+            if let Ok(function) = RationalFunction::from_expr(expr) {
+                if function.numerator.is_zero() {
+                    return Some(FinKind::ZeroConst);
+                }
+                let (order, reduced, _) = rf_order_at(&function, at)?;
+                let sign = side_sign_of(&order, reduced, from_right);
+                return Some(FinKind::Power {
+                    order,
+                    reduced: ExactConst::rational(reduced),
+                    sign,
+                });
+            }
+            None
+        }
+    }
+}
+
+fn fin_scale_power(kind: FinKind, by: i32) -> Option<FinKind> {
+    let odd = by.rem_euclid(2) == 1;
+    Some(match kind {
+        FinKind::ZeroConst => {
+            if by > 0 {
+                FinKind::ZeroConst
+            } else {
+                return None;
+            }
+        }
+        FinKind::Const(value) => FinKind::Const(value.pow_int(by)?),
+        FinKind::Power {
+            order,
+            reduced,
+            sign,
+        } => FinKind::Power {
+            order: order.times(Rational::from_int(i128::from(by)))?,
+            reduced: reduced.pow_int(by)?,
+            sign: if odd { sign } else { 1 },
+        },
+        FinKind::LogInf { m, o, flip } => FinKind::LogInf {
+            m: m.checked_mul(i64::from(by))?,
+            o,
+            flip: if odd { flip } else { false },
+        },
+        FinKind::ExpInf {
+            group,
+            exponent,
+            sign,
+        } => FinKind::ExpInf {
+            group,
+            exponent: exponent
+                .mul(&RationalFunction::constant(Rational::from_int(i128::from(by))))
+                .ok()?,
+            sign: if odd { sign } else { 1 },
+        },
+        FinKind::Osc { bounded } => FinKind::Osc { bounded },
+    })
+}
+
+fn fin_log_factor(arg: &Expr, at: Rational, from_right: bool) -> Option<FinKind> {
+    if let Expr::Exp(base, by) = arg {
+        if matches!(base.as_ref(), Expr::E) {
+            return fin_classify(by, at, from_right);
+        }
+    }
+    match fin_classify(arg, at, from_right)? {
+        FinKind::Power {
+            order: o,
+            reduced,
+            sign,
+        } => {
+            if o.numer() != 0 {
+                if sign <= 0 {
+                    return None;
+                }
+                Some(FinKind::LogInf {
+                    m: 1,
+                    o,
+                    flip: false,
+                })
+            } else if reduced.as_rational() == Some(Rational::ONE) {
+                // `ln g ~ g - 1`: the logarithm vanishes to the order of
+                // `g - 1`, with its reduced value, for rational `g`.
+                let function = RationalFunction::from_expr(arg).ok()?;
+                let minus_one = function
+                    .add(&RationalFunction::constant(Rational::ONE), true)
+                    .ok()?;
+                if minus_one.numerator.is_zero() {
+                    return Some(FinKind::ZeroConst);
+                }
+                let (order, reduced_value, _) = rf_order_at(&minus_one, at)?;
+                let sign = side_sign_of(&order, reduced_value, from_right);
+                Some(FinKind::Power {
+                    order,
+                    reduced: ExactConst::rational(reduced_value),
+                    sign,
+                })
+            } else {
+                match reduced.as_rational() {
+                    Some(q) if q.numer() > 0 => Some(FinKind::Const(const_value(&Expr::Log {
+                        base: Box::new(Expr::E),
+                        arg: Box::new(Expr::Number(q)),
+                    })?)),
+                    _ => match reduced.as_monomial() {
+                        Some((ExactAtom::Euler(r), coeff)) if coeff == Rational::ONE => {
+                            Some(FinKind::Const(ExactConst::rational(r)))
+                        }
+                        _ => None,
+                    },
+                }
+            }
+        }
+        FinKind::Const(value) => {
+            let q = value.as_rational()?;
+            if q.numer() <= 0 {
+                return None;
+            }
+            Some(FinKind::Const(const_value(&Expr::Log {
+                base: Box::new(Expr::E),
+                arg: Box::new(Expr::Number(q)),
+            })?))
+        }
+        _ => None,
+    }
+}
+
+fn fin_exp_factor(
+    group: &InfExpGroup,
+    base: &Expr,
+    by: &Expr,
+    at: Rational,
+    from_right: bool,
+) -> Option<FinKind> {
+    let exponent = RationalFunction::from_expr(by).ok()?;
+    match one_sided_limit(&exponent, at, from_right).ok()? {
+        LimitValue::Finite(limit) => {
+            let value = const_value(&Expr::Exp(
+                Box::new(base.clone()),
+                Box::new(Expr::Number(limit)),
+            ))?;
+            Some(FinKind::Const(value))
+        }
+        LimitValue::PositiveInfinity | LimitValue::NegativeInfinity => Some(FinKind::ExpInf {
+            group: group.clone(),
+            exponent,
+            sign: 1,
+        }),
+        _ => None,
+    }
+}
+
+fn fin_fractional_power(
+    base: &Expr,
+    power: Rational,
+    at: Rational,
+    from_right: bool,
+) -> Option<FinKind> {
+    match fin_classify(base, at, from_right)? {
+        FinKind::ZeroConst => {
+            if power.numer() > 0 {
+                Some(FinKind::ZeroConst)
+            } else {
+                None
+            }
+        }
+        FinKind::Const(value) => {
+            let q = value.as_rational()?;
+            if q.numer() <= 0 {
+                return None;
+            }
+            Some(FinKind::Const(ExactConst::pow_of(q, power)?))
+        }
+        FinKind::Power {
+            order,
+            reduced,
+            sign,
+        } => {
+            if sign <= 0 {
+                return None;
+            }
+            let q = reduced.as_rational()?;
+            let magnitude = if q.numer() < 0 { q.negated()? } else { q };
+            if magnitude.numer() <= 0 {
+                return None;
+            }
+            Some(FinKind::Power {
+                order: order.times(power)?,
+                reduced: ExactConst::pow_of(magnitude, power)?,
+                sign: 1,
+            })
+        }
+        FinKind::ExpInf {
+            group,
+            exponent,
+            sign,
+        } => {
+            if sign <= 0 {
+                return None;
+            }
+            Some(FinKind::ExpInf {
+                group,
+                exponent: exponent
+                    .mul(&RationalFunction::constant(power))
+                    .ok()?,
+                sign: 1,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn fin_trig_factor(
+    head: LimitTrigFn,
+    arg: &Expr,
+    at: Rational,
+    from_right: bool,
+) -> Option<FinKind> {
+    match fin_classify(arg, at, from_right)? {
+        FinKind::ZeroConst => Some(match head {
+            LimitTrigFn::Sin | LimitTrigFn::Tan => FinKind::ZeroConst,
+            LimitTrigFn::Cos | LimitTrigFn::Sec => {
+                FinKind::Const(ExactConst::rational(Rational::ONE))
+            }
+            LimitTrigFn::Csc | LimitTrigFn::Cot => return None,
+        }),
+        FinKind::Const(value) => {
+            let q = value.as_rational()?;
+            const_value(&head.at_rational(q)).map(FinKind::Const)
+        }
+        FinKind::Power {
+            order: o,
+            reduced,
+            sign,
+        } => {
+            if o.numer() > 0 {
+                Some(match head {
+                    LimitTrigFn::Sin | LimitTrigFn::Tan => FinKind::Power {
+                        order: o,
+                        reduced,
+                        sign,
+                    },
+                    LimitTrigFn::Cos | LimitTrigFn::Sec => {
+                        FinKind::Const(ExactConst::rational(Rational::ONE))
+                    }
+                    LimitTrigFn::Csc | LimitTrigFn::Cot => FinKind::Power {
+                        order: o.negated()?,
+                        reduced: ExactConst::rational(Rational::ONE).div(&reduced)?,
+                        sign,
+                    },
+                })
+            } else if o.numer() < 0 {
+                Some(FinKind::Osc {
+                    bounded: head.bounded_oscillation(),
+                })
+            } else {
+                let q = reduced.as_rational()?;
+                const_value(&head.at_rational(q)).map(FinKind::Const)
+            }
+        }
+        FinKind::ExpInf { .. } | FinKind::LogInf { .. } => Some(FinKind::Osc {
+            bounded: head.bounded_oscillation(),
+        }),
+        FinKind::Osc { .. } => Some(FinKind::Osc {
+            bounded: head.bounded_oscillation(),
+        }),
+    }
+}
+
+fn fin_atan_factor(arg: &Expr, at: Rational, from_right: bool) -> Option<FinKind> {
+    match fin_classify(arg, at, from_right)? {
+        FinKind::Power {
+            order: o,
+            reduced,
+            sign,
+        } => {
+            if o.numer() > 0 {
+                Some(FinKind::Power {
+                    order: o,
+                    reduced,
+                    sign,
+                })
+            } else if o.numer() < 0 {
+                let half = ExactConst::pi().scale(Rational::new(1, 2)?)?;
+                Some(FinKind::Const(if sign > 0 { half } else { half.neg()? }))
+            } else {
+                let q = reduced.as_rational()?;
+                const_value(&Expr::Atan(Box::new(Expr::Number(q)))).map(FinKind::Const)
+            }
+        }
+        FinKind::Const(value) => {
+            let q = value.as_rational()?;
+            const_value(&Expr::Atan(Box::new(Expr::Number(q)))).map(FinKind::Const)
+        }
+        FinKind::ZeroConst => Some(FinKind::ZeroConst),
+        _ => None,
+    }
+}
+
+fn fin_asin_factor(
+    arg: &Expr,
+    at: Rational,
+    from_right: bool,
+    sine: bool,
+) -> Option<FinKind> {
+    match fin_classify(arg, at, from_right)? {
+        FinKind::Power {
+            order: o,
+            reduced,
+            sign,
+        } => {
+            if o.numer() > 0 && sine {
+                return Some(FinKind::Power {
+                    order: o,
+                    reduced,
+                    sign,
+                });
+            }
+            if o.numer() != 0 {
+                return None;
+            }
+            let q = reduced.as_rational()?;
+            let expr = if sine {
+                Expr::Asin(Box::new(Expr::Number(q)))
+            } else {
+                Expr::Acos(Box::new(Expr::Number(q)))
+            };
+            const_value(&expr).map(FinKind::Const)
+        }
+        FinKind::Const(value) => {
+            let q = value.as_rational()?;
+            let expr = if sine {
+                Expr::Asin(Box::new(Expr::Number(q)))
+            } else {
+                Expr::Acos(Box::new(Expr::Number(q)))
+            };
+            const_value(&expr).map(FinKind::Const)
+        }
+        FinKind::ZeroConst => {
+            if sine {
+                Some(FinKind::ZeroConst)
+            } else {
+                ExactConst::pi()
+                    .scale(Rational::new(1, 2)?)
+                    .map(FinKind::Const)
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+#[allow(clippy::large_enum_variant)]
+enum SideVal {
+    Val(LimitValue),
+    Osc,
+}
+
+/// One side of a finite-point limit by factor combination: vanishing
+/// orders against logarithmic growth, exponentials combined first, and
+/// bounded oscillation squeezed to zero.
+fn finite_side(expr: &Expr, at: Rational, from_right: bool) -> Option<SideVal> {
+    let expr = rewrite_abs_for_side(expr, at, from_right)?;
+    let (negated, factors) = collect_product(&expr);
+    let mut kinds: Vec<FinKind> = Vec::new();
+    for (sign, factor) in factors {
+        let mut kind = fin_classify(factor, at, from_right)?;
+        if sign < 0 {
+            kind = fin_invert(kind)?;
+        }
+        kinds.push(kind);
+    }
+    if negated {
+        kinds.push(FinKind::Const(ExactConst::rational(Rational::new(-1, 1)?)));
+    }
+    if kinds.iter().any(|k| matches!(k, FinKind::ZeroConst)) {
+        return Some(SideVal::Val(LimitValue::Finite(Rational::ZERO)));
+    }
+    // A constant factor that is exactly zero makes the whole product
+    // identically zero on this side, whatever the other factors do.
+    if kinds
+        .iter()
+        .any(|k| matches!(k, FinKind::Const(value) if value.is_zero()))
+    {
+        return Some(SideVal::Val(LimitValue::Finite(Rational::ZERO)));
+    }
+    let has_unbounded_osc = kinds
+        .iter()
+        .any(|k| matches!(k, FinKind::Osc { bounded: false }));
+    let has_any_osc = kinds.iter().any(|k| matches!(k, FinKind::Osc { .. }));
+
+    // Exponential factors combine into one exponent sum.
+    let mut exp_group: Option<InfExpGroup> = None;
+    let mut exp_h = RationalFunction::constant(Rational::ZERO);
+    let mut exp_present = false;
+    for kind in &kinds {
+        if let FinKind::ExpInf {
+            group,
+            exponent,
+            sign,
+        } = kind
+        {
+            exp_present = true;
+            match &exp_group {
+                None => exp_group = Some(group.clone()),
+                Some(existing) if existing == group => {}
+                Some(_) => return None,
+            }
+            if *sign < 0 {
+                return None;
+            }
+            exp_h = exp_h.add(exponent, false).ok()?;
+        }
+    }
+    let mut exp_const: Option<ExactConst> = None;
+    let mut exp_to_inf: Option<bool> = None;
+    if exp_present {
+        let group = exp_group.as_ref()?;
+        match one_sided_limit(&exp_h, at, from_right).ok()? {
+            LimitValue::Finite(limit) => {
+                exp_const = Some(match group {
+                    InfExpGroup::E => ExactConst::euler_pow(limit)?,
+                    InfExpGroup::Base(base) => ExactConst::pow_of(*base, limit)?,
+                });
+            }
+            LimitValue::PositiveInfinity => {
+                let h_to_inf = true;
+                let to_inf = match group {
+                    InfExpGroup::E => h_to_inf,
+                    InfExpGroup::Base(base) => {
+                        (base.numer() > base.denom()) == h_to_inf
+                    }
+                };
+                exp_to_inf = Some(to_inf);
+            }
+            LimitValue::NegativeInfinity => {
+                let h_to_inf = false;
+                let to_inf = match group {
+                    InfExpGroup::E => h_to_inf,
+                    InfExpGroup::Base(base) => (base.numer() > base.denom()) == h_to_inf,
+                };
+                exp_to_inf = Some(to_inf);
+            }
+            _ => return None,
+        }
+    }
+
+    let mut sign_product = 1_i32;
+    for kind in &kinds {
+        if matches!(kind, FinKind::Osc { .. } | FinKind::ExpInf { .. }) {
+            continue;
+        }
+        sign_product = sign_product.checked_mul(fin_kind_sign(kind)?)?;
+    }
+    if let Some(constant) = &exp_const {
+        sign_product = sign_product.checked_mul(constant.sign()?)?;
+    }
+    let infinity = |sign: i32| {
+        SideVal::Val(if sign > 0 {
+            LimitValue::PositiveInfinity
+        } else {
+            LimitValue::NegativeInfinity
+        })
+    };
+    match exp_to_inf {
+        Some(true) => {
+            if has_any_osc {
+                return Some(SideVal::Osc);
+            }
+            return Some(infinity(sign_product));
+        }
+        Some(false) => {
+            if has_unbounded_osc {
+                return None;
+            }
+            return Some(SideVal::Val(LimitValue::Finite(Rational::ZERO)));
+        }
+        None => {}
+    }
+
+    let mut total_order = Rational::ZERO;
+    let mut total_log: i64 = 0;
+    for kind in &kinds {
+        match kind {
+            FinKind::Power { order, .. } => {
+                total_order = total_order.plus(*order)?;
+            }
+            FinKind::LogInf { m, .. } => {
+                total_log = total_log.checked_add(*m)?;
+            }
+            _ => {}
+        }
+    }
+    if total_order.numer() > 0 {
+        if has_unbounded_osc {
+            return None;
+        }
+        return Some(SideVal::Val(LimitValue::Finite(Rational::ZERO)));
+    }
+    if total_order.numer() < 0 {
+        if has_any_osc {
+            return Some(SideVal::Osc);
+        }
+        return Some(infinity(sign_product));
+    }
+    if total_log > 0 {
+        if has_any_osc {
+            return Some(SideVal::Osc);
+        }
+        return Some(infinity(sign_product));
+    }
+    if total_log < 0 {
+        if has_unbounded_osc {
+            return None;
+        }
+        return Some(SideVal::Val(LimitValue::Finite(Rational::ZERO)));
+    }
+    if has_any_osc {
+        return Some(SideVal::Osc);
+    }
+    let mut product = ExactConst::rational(Rational::ONE);
+    if let Some(constant) = &exp_const {
+        product = product.mul(constant)?;
+    }
+    for kind in &kinds {
+        match kind {
+            FinKind::Const(value) => product = product.mul(value)?,
+            FinKind::Power { reduced, .. } => product = product.mul(reduced)?,
+            FinKind::LogInf { m, o, .. } => {
+                let part = o.pow(i32::try_from(*m).ok()?)?;
+                product = product.mul(&ExactConst::rational(part))?;
+            }
+            _ => {}
+        }
+    }
+    Some(SideVal::Val(constant_limit_value(product)))
+}
+
+
+/// The subexpressions of a node, for side-safety walks.
+fn expr_children(expr: &Expr) -> Vec<&Expr> {
+    match expr {
+        Expr::X | Expr::Number(_) | Expr::E | Expr::Pi => Vec::new(),
+        Expr::Neg(a) | Expr::Abs(a) | Expr::Sqrt(a) | Expr::Sin(a) | Expr::Cos(a)
+        | Expr::Tan(a) | Expr::Sec(a) | Expr::Csc(a) | Expr::Cot(a) | Expr::Asin(a)
+        | Expr::Acos(a) | Expr::Atan(a) => vec![a.as_ref()],
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+            vec![a.as_ref(), b.as_ref()]
+        }
+        Expr::Pow(a, _) => vec![a.as_ref()],
+        Expr::Exp(a, b) => vec![a.as_ref(), b.as_ref()],
+        Expr::Log { base, arg } => vec![base.as_ref(), arg.as_ref()],
+        Expr::Angle(a, _) => vec![a.as_ref()],
+    }
+}
+
+/// Whether a radicand is nonnegative on one side of a point: positive
+/// at the point, or vanishing to even order (or not at all) there.
+fn radicand_side_safe(arg: &Expr, at: Rational, from_right: bool) -> bool {
+    match eval_at_point(arg, at).and_then(|value| value.sign()) {
+        Some(1) => true,
+        Some(0) => {
+            if let Ok(function) = RationalFunction::from_expr(arg) {
+                if function.numerator.is_zero() {
+                    return true;
+                }
+                match rf_order_at(&function, at) {
+                    Some((order, reduced, _)) => {
+                        side_sign_of(&order, reduced, from_right) > 0
+                    }
+                    None => false,
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether exact substitution at a point may be trusted on one side:
+/// every restricted-domain operation in the body must be defined on
+/// that side near the point. A square root (or even-denominator
+/// fractional power) of an argument vanishing to odd order is
+/// undefined on one side; a logarithm argument must be positive at
+/// the point, and an inverse-sine argument must lie strictly inside
+/// its domain there. Anything unproved refuses the shortcut.
+fn eval_side_safe(expr: &Expr, at: Rational, from_right: bool) -> bool {
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match node {
+            Expr::Sqrt(arg) => {
+                if !radicand_side_safe(arg, at, from_right) {
+                    return false;
+                }
+            }
+            Expr::Exp(base, by) => {
+                let substituted = subst_x(by, &Expr::Number(at));
+                match const_value(&substituted).and_then(|v| v.as_rational()) {
+                    Some(r) if r.denom() != 1 && r.denom() % 2 == 0 => {
+                        if !radicand_side_safe(base, at, from_right) {
+                            return false;
+                        }
+                    }
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+            Expr::Log { arg, .. } => {
+                let positive = matches!(
+                    eval_at_point(arg, at).and_then(|value| value.sign()),
+                    Some(1)
+                );
+                if !positive {
+                    return false;
+                }
+            }
+            Expr::Asin(arg) | Expr::Acos(arg) => {
+                let inside = eval_at_point(arg, at)
+                    .and_then(|value| value.as_rational())
+                    .is_some_and(|q| q.numer().abs() < q.denom());
+                if !inside {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        stack.extend(expr_children(node));
+    }
+    true
+}
+
+/// The widened finite-point lanes: exact evaluation at the point when
+/// the body is continuous there, then factor combination. Absolute
+/// values are read on their own side inside the combination.
+fn widened_finite_limit(
+    expr: &Expr,
+    at: Rational,
+    side: LimitSide,
+) -> Option<(LimitValue, Continuity)> {
+    let substitution_safe = match side {
+        LimitSide::Both => {
+            eval_side_safe(expr, at, true) && eval_side_safe(expr, at, false)
+        }
+        LimitSide::Left => eval_side_safe(expr, at, false),
+        LimitSide::Right => eval_side_safe(expr, at, true),
+    };
+    if substitution_safe {
+        if let Some(value) = eval_at_point(expr, at) {
+            return Some((constant_limit_value(value), Continuity::ContinuousAt(at)));
+        }
+    }
+    let continuity = Continuity::NotContinuousAt(at);
+    let to_value = |v: SideVal| match v {
+        SideVal::Val(value) => value,
+        SideVal::Osc => LimitValue::DoesNotExist,
+    };
+    match side {
+        LimitSide::Both => {
+            let left = finite_side(expr, at, false)?;
+            let right = finite_side(expr, at, true)?;
+            let (left_value, right_value) = (to_value(left), to_value(right));
+            Some((
+                if left_value == right_value {
+                    left_value
+                } else {
+                    LimitValue::DoesNotExist
+                },
+                continuity,
+            ))
+        }
+        LimitSide::Left => finite_side(expr, at, false).map(|v| (to_value(v), continuity)),
+        LimitSide::Right => finite_side(expr, at, true).map(|v| (to_value(v), continuity)),
+    }
+}
+
+/// The widened lanes for a body the rational lane cannot read, chosen
+/// by the approach point: factor combination at a finite point, growth
+/// ordering at an infinite end.
+fn widened_limit(
+    expr: &Expr,
+    point: LimitPoint,
+    side: LimitSide,
+) -> Option<(LimitValue, Continuity)> {
+    match point {
+        LimitPoint::Finite(at) => widened_finite_limit(expr, at, side),
+        LimitPoint::PositiveInfinity => {
+            infinity_limit_value(expr, true).map(|value| (value, Continuity::AtInfinity))
+        }
+        LimitPoint::NegativeInfinity => {
+            infinity_limit_value(expr, false).map(|value| (value, Continuity::AtInfinity))
+        }
     }
 }

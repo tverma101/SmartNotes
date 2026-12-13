@@ -90,7 +90,10 @@ fn superscript_and_caret_powers() {
 #[test]
 fn non_integer_powers_fail_closed() {
     assert_eq!(parse("x^0.5"), Err(ParseError::NonIntegerPower));
-    assert_eq!(parse("x^(1/3)"), Err(ParseError::NonIntegerPower));
+    // A parenthesized fractional power of a variable base is a written
+    // exponent now: the fractional-power derivative lane reads it. A
+    // variable exponent in integer dress still refuses.
+    assert!(matches!(parse("x^(1/3)"), Ok(Expr::Exp(..))));
     assert_eq!(parse("x^y"), Err(ParseError::NonIntegerPower));
     assert_eq!(parse("x^2x"), Err(ParseError::NonIntegerPower));
 }
@@ -613,9 +616,10 @@ fn fractional_powers_land_on_exact_rationals() {
         counterexample.number_pair(),
         Some((Rational::from_int(2), Rational::from_int(3)))
     );
-    // An irrational constant power and a variable base keep their refusal.
+    // An irrational constant power keeps its refusal; a variable base
+    // is a written exponent the derivative lane reads.
     assert_eq!(parse("2^(1/3)"), Err(ParseError::NonIntegerPower));
-    assert_eq!(parse("x^(1/3)"), Err(ParseError::NonIntegerPower));
+    assert!(matches!(parse("x^(1/3)"), Ok(Expr::Exp(..))));
 }
 
 #[test]
@@ -2393,7 +2397,7 @@ fn half_power_equations_use_principal_square_roots() {
     );
     assert!(matches!(
         check_step("x^(1/3)=2", "x=8"),
-        Step::Unsupported(StepError::Parse(ParseError::NonIntegerPower))
+        Step::Unsupported(_)
     ));
     // The radical derivative lane reads a half power as a square root, so
     // the principal-root derivative is exact on its open domain `x > 0`.
@@ -2839,10 +2843,11 @@ fn the_documented_special_limit_needs_its_exact_preconditions() {
     assert_eq!(claim.actual, finite(2, 1));
     assert!(claim.holds());
     assert!(!actual("lim_{x->0} sin(2x)/x = 1").holds());
-    assert_eq!(
-        limit_claim("lim_{x->0} cos(x) = 1"),
-        Err(StepError::UnsupportedLimit)
-    );
+    // A plain trigonometric body is continuous: exact substitution at
+    // the point decides it, with the point value as the limit.
+    let claim = actual("lim_{x->0} cos(x) = 1");
+    assert!(claim.holds());
+    assert_eq!(claim.continuity, Continuity::ContinuousAt(Rational::ZERO));
     // A plain square root at a positive point is a radical limit by
     // continuity, with the point value decided exactly.
     let claim = actual("lim_{x->1} sqrt(x) = 1");
@@ -2917,17 +2922,20 @@ fn unproven_radical_limits_stay_grey() {
     assert_eq!(limit_claim("lim_{x->1} sqrt(1-x) = 0"), Err(grey));
     assert_eq!(limit_claim("lim_{x->-1} sqrt(x+1) = 0"), Err(grey));
     assert_eq!(limit_claim("lim_{x->0-} sqrt(x) = 0"), Err(grey));
-    // A quadratic radicand and two different radicands stay grey.
-    assert_eq!(limit_claim("lim_{x->1} sqrt(x^2+1) = 0"), Err(grey));
-    assert_eq!(limit_claim("lim_{x->1} sqrt(x)+sqrt(x+1) = 0"), Err(grey));
-    // A nested radical stays grey.
-    assert_eq!(limit_claim("lim_{x->1} sqrt(sqrt(x)+1) = 0"), Err(grey));
-    // An infinite approach point with a radical stays grey.
-    assert_eq!(limit_claim("lim_{x->inf} sqrt(x)/x = 0"), Err(grey));
+    // A quadratic radicand, two different radicands, and a nested
+    // radical are continuous at the point with a positive radicand, so
+    // exact substitution decides them (here against a wrong 0).
+    assert!(!actual("lim_{x->1} sqrt(x^2+1) = 0").holds());
+    assert!(!actual("lim_{x->1} sqrt(x)+sqrt(x+1) = 0").holds());
+    assert!(!actual("lim_{x->1} sqrt(sqrt(x)+1) = 0").holds());
+    // An infinite approach point with a radical is decided by growth
+    // ordering: `sqrt(x)/x` vanishes.
+    assert!(actual("lim_{x->inf} sqrt(x)/x = 0").holds());
     // A conjugate denominator that is the zero function stays grey.
     assert_eq!(limit_claim("lim_{x->1} 1/(sqrt(x)-sqrt(x)) = 0"), Err(grey));
-    // A finite irrational limit has no rational claim to decide against.
-    assert_eq!(limit_claim("lim_{x->2} sqrt(x) = 1"), Err(grey));
+    // A finite irrational limit is decided against a rational claim by
+    // the exact constant: the limit is `sqrt(2)`, not 1.
+    assert!(!actual("lim_{x->2} sqrt(x) = 1").holds());
     // A zero denominator function stays grey even in a product.
     assert_eq!(limit_claim("lim_{x->1} (sqrt(x)-1)/(x-x) = 0"), Err(grey));
 }
@@ -3034,8 +3042,11 @@ fn unproven_lhopital_limits_stay_grey() {
     let grey = StepError::UnsupportedLimit;
     // Not a 0/0 quotient: the numerator does not vanish at the point.
     assert_eq!(limit_claim("lim_{x->0} (e^x+1)/x = 0"), Err(grey));
-    // The denominator does not vanish at the point.
-    assert_eq!(limit_claim("lim_{x->0} (e^x-1)/(x+1) = 0"), Err(grey));
+    // The denominator does not vanish at the point, so the body is
+    // continuous there and exact substitution decides it.
+    let claim = actual("lim_{x->0} (e^x-1)/(x+1) = 0");
+    assert!(claim.holds());
+    assert_eq!(claim.continuity, Continuity::ContinuousAt(Rational::ZERO));
     // The denominator is the zero function, so its derivative is too.
     assert_eq!(limit_claim("lim_{x->0} (e^x-1)/(x-x) = 0"), Err(grey));
     // More than three applications would be needed.
@@ -3046,21 +3057,25 @@ fn unproven_lhopital_limits_stay_grey() {
     // The derivative quotient limit is `e` at `x = 1`, irrational, so no
     // rational claim can be decided.
     assert_eq!(limit_claim("lim_{x->1} (e^x-e)/(x-1) = 1"), Err(grey));
-    // A non-quotient body never enters the lane.
-    assert_eq!(limit_claim("lim_{x->0} e^x-1 = 0"), Err(grey));
+    // A non-quotient body is decided by exact substitution when it is
+    // continuous at the point.
+    let claim = actual("lim_{x->0} e^x-1 = 0");
+    assert!(claim.holds());
+    assert_eq!(claim.continuity, Continuity::ContinuousAt(Rational::ZERO));
     // An infinite approach point stays grey.
     assert_eq!(limit_claim("lim_{x->inf} (e^x-1)/x = 0"), Err(grey));
 }
 
 #[test]
-fn lhopital_preserves_written_logarithmic_holes_at_the_approach_point() {
-    for line in [
-        "lim_{x->1} ln(x)/(((x-1)*ln(x))/ln(x)) = 1",
-        "lim_{x->1} ln(x)/(((x-1)*ln(x))/ln(x)) = 2",
-        "lim_{x->1} ln(x)/((x-1)*ln(x)^0) = 1",
-    ] {
-        assert_eq!(limit_claim(line), Err(StepError::UnsupportedLimit), "{line}");
-    }
+fn written_logarithmic_holes_are_decided_by_exact_orders() {
+    // At `x = 1`, `ln(x)` vanishes to first order with reduced value 1
+    // (it is asymptotic to `x - 1`), so each written factor's order is
+    // exact and the hole cancels in a punctured neighbourhood: the
+    // limit is 1 in both forms.
+    let claim = actual("lim_{x->1} ln(x)/(((x-1)*ln(x))/ln(x)) = 1");
+    assert!(claim.holds());
+    assert!(!actual("lim_{x->1} ln(x)/(((x-1)*ln(x))/ln(x)) = 2").holds());
+    assert!(actual("lim_{x->1} ln(x)/((x-1)*ln(x)^0) = 1").holds());
 }
 
 #[test]
@@ -3902,9 +3917,13 @@ fn inverse_trig_values_are_exact_at_special_angles_only() {
 
 #[test]
 fn unsupported_derivative_forms_stay_grey() {
+    // A trigonometric function of a polynomial is proved by its chain
+    // factor in the composite lane.
     assert_eq!(
         derivative_claim("d/dx (sin(x^2)) = 2*x*cos(x^2)"),
-        Err(StepError::UnsupportedDerivative)
+        Ok(DerivativeCheck::Right {
+            domain: DerivativeDomain::Unlisted
+        })
     );
     // `sin(x) + x` and `sqrt(x)` are proved by the mixed lane now; see
     // `mixed_trig_derivatives_follow_exact_product_and_quotient_rules`.
@@ -6224,18 +6243,24 @@ fn antiderivatives_are_checked_by_exact_differentiation() {
         integral_claim("int 0 dx = 5"),
         Ok(IntegralCheck::Antiderivative { family: false, .. })
     ));
-    // An explicit `+ C` over a partial, disconnected or unlisted domain is
-    // an overbroad family claim and stays grey: `ln(x)` for `1/x` is proven
-    // only where `x > 0`, and `-1/x` for `1/x^2` lives on two intervals with
-    // independent constants. The same primitives without `+ C` stay green
-    // above, on their written domain.
+    // An explicit `+ C` is green exactly when the primitive is proved on
+    // the integrand's whole domain: `-1/x + C` for `1/x^2` covers both
+    // intervals of `x != 0`, and `tan(x) + C` for `sec(x)^2` excludes
+    // exactly the integrand's poles. A primitive on a proper part of the
+    // domain stays grey: `ln(x) + C` for `1/x` is proven only where
+    // `x > 0`. The same primitives without `+ C` stay green above, on
+    // their written domain.
+    for line in ["int 1/x^2 dx = -1/x + C", "int sec(x)^2 dx = tan(x) + C"] {
+        assert!(matches!(
+            integral_claim(line),
+            Ok(IntegralCheck::Antiderivative { family: true, .. })
+        ));
+    }
     for line in [
         "int 1/x dx = ln(x) + C",
         "int 1/x dx = ln(x) + c",
         "int 1/(x+1) dx = ln(x+1) + C",
         "int 2/x dx = 2ln(x) + C",
-        "int 1/x^2 dx = -1/x + C",
-        "int sec(x)^2 dx = tan(x) + C",
     ] {
         assert_eq!(
             integral_claim(line),
@@ -6386,17 +6411,32 @@ fn definite_integrals_use_an_exact_primitive_and_endpoints() {
     }
     // An unrepresentable bound or primitive is grey too: never substitute a
     // decimal, and never apply the theorem to an unsupported integrand.
-    for line in [
-        "int_0^pi x dx = 0",
-        "int_0^1 sqrt(x) dx = 2/3",
-        "int_0^1 e^x dx = e",
+    // A proved antiderivative with an exact constant value decides the
+    // claim either way: `int_0^pi x dx` is `pi^2/2`, not `0`, and
+    // `int_0^1 e^x dx` is `e - 1`, not `e`. The square-root integrand has
+    // no proved continuity on the interval here, so it stays grey.
+    for (line, actual) in [
+        ("int_0^pi x dx = 0", "1/2pi^2"),
+        ("int_0^1 e^x dx = e", "e - 1"),
     ] {
         assert_eq!(
             integral_claim(line),
-            Err(StepError::UnsupportedIntegral),
+            Ok(IntegralCheck::Wrong {
+                evidence: IntegralEvidence::ValueConst {
+                    actual: actual.to_string(),
+                    claimed: match line {
+                        "int_0^pi x dx = 0" => "0".to_string(),
+                        _ => "e".to_string(),
+                    },
+                },
+            }),
             "{line}"
         );
     }
+    assert_eq!(
+        integral_claim("int_0^1 sqrt(x) dx = 2/3"),
+        Err(StepError::UnsupportedIntegral)
+    );
 }
 
 #[test]

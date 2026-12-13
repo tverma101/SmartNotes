@@ -139,7 +139,7 @@ fn several_equals_signs_in_one_line_judge_every_link() {
     assert!(wrong(&states(&["int_0^2 x^2 dx = 8/3 - 1 = 5/3"])[0]));
     assert!(wrong(&states(&["lim_{x->0} sin(x)/x = lim_{x->0} sin(x)/1 = 1"])[0]));
     // An unprovable link is grey, never green, when nothing is proved false.
-    assert!(grey(&states(&["lim_{x->0} x sin(1/x) = 0 = 0"])[0]));
+    assert!(grey(&states(&["lim_{x->inf} x^(1/x) = 1 = 1"])[0]));
     typed_agrees(&["lim_{x->0} sin(x)/x = lim_{x->0} cos(x)/1 = 1"]);
 }
 
@@ -169,8 +169,9 @@ fn lhopital_steps_need_both_limits_exactly_known() {
     assert!(proven(&states(&["lim_{x->0} sin(x)/x = lim_{x->0} cos(x)/1"])[0]));
     assert!(proven(&states(&["lim_{x->0} sin(x)/x = lim_{x->0} cos(x)/1 = 1"])[0]));
     // Either limit beyond the lane leaves the step grey.
-    assert!(grey(&states(&["lim_{x->inf} ln(x)/x = lim_{x->inf} (1/x)/1 = 0"])[0]));
-    assert!(grey(&states(&["lim_{x->0} x sin(1/x)", "= 0"])[1]));
+    assert!(proven(&states(&["lim_{x->inf} ln(x)/x = lim_{x->inf} (1/x)/1 = 0"])[0]));
+    assert!(proven(&states(&["lim_{x->0} x sin(1/x)", "= 0"])[1]));
+    assert!(grey(&states(&["lim_{x->inf} x^(1/x)", "= 1"])[1]));
 }
 
 #[test]
