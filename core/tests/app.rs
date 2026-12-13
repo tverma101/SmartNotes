@@ -5245,6 +5245,31 @@ fn steps_unfold_on_a_phone_where_fingers_reach_past_the_next_line() {
 }
 
 #[test]
+fn a_calculus_question_unfolds_its_working() {
+    let shown = |lines: &[&str], l: usize| {
+        let mut d = checked_step_desk(lines.iter().map(|l| strong_read(*l)).collect());
+        spread_on_step(&mut d, l);
+        d.wait(0.6);
+        assert_eq!(d.app.wake(), None, "settled idle");
+        d.app.shown_steps().map(|s| s.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    };
+    // The line that asks is not yet a claim, so it has no mark of its own.
+    let slope = shown(&["x^2+y^2=25", "dy/dx ="], 1).expect("the question unfolds");
+    assert_eq!(slope, ["2x + 2y dy/dx = 0", "2y dy/dx = -2x", "dy/dx = -x/y"]);
+    assert_eq!(shown(&["A=pi r^2", "dA/dt ="], 1).unwrap(), ["dA/dt = 2 pi r dr/dt"]);
+    let limit = shown(&["lim_{x->0} sin(3x)/x ="], 0).expect("a limit unfolds");
+    assert_eq!(limit.last().unwrap(), "= 3");
+    // Once every step is on the page there is nothing more to show.
+    assert_eq!(shown(&["A=pi r^2", "dA/dt =", "dA/dt = 2pi r dr/dt"], 1), None);
+    // Words and scribbles are no question.
+    assert_eq!(shown(&["hello there"], 0), None);
+    let mut d = checked_step_desk(vec![strong_read("x^2+y^2=25"), strong_read("dy/dx =")]);
+    d.app.look_at(Some(0));
+    d.wait(1.0);
+    assert_eq!(d.app.steps_left(), Some(3), "and its steps are counted");
+}
+
+#[test]
 fn the_question_in_front_counts_the_steps_left() {
     // Nothing while no question is in front.
     let mut d = checked_step_desk(vec![strong_read("2(x-3)+4=10")]);

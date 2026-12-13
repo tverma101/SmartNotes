@@ -2040,7 +2040,7 @@ fn related_steps(page: &[&str], ctx: &Context, wrong: Option<&str>) -> Option<Ve
         let Some((lhs, _)) = split_eq_top(text) else { return false };
         rate_token(lhs.trim()).is_some_and(|(_, _, written, _)| defined_rate(ctx, &written).is_some())
             && rate_token(text).is_some_and(|(_, _, written, _)| unknowns.contains(&written) || ctx.rate_givens.contains_key(&written))
-    });
+    }) || asks_to_differentiate(page, ctx);
     if unknowns.is_empty() {
         if let Some((asked, other)) = defined_value(ctx, &d_left, &d_right) {
             let value_ast = nice(&subst(&other, &ctx.var_givens, &ctx.rate_givens));
@@ -2122,6 +2122,17 @@ fn related_steps(page: &[&str], ctx: &Context, wrong: Option<&str>) -> Option<Ve
         variants.push(vec![diff_line]);
     }
     pick(page, variants, ctx)
+}
+
+/// `dA/dt =` under `A = pi r^2` with nothing known yet: differentiating is
+/// all there is to do.
+fn asks_to_differentiate(page: &[&str], ctx: &Context) -> bool {
+    let Some((lhs, rhs)) = page.last().and_then(|last| split_eq_top(last)) else { return false };
+    rhs.trim().is_empty()
+        && ctx.stage == Stage::AtRelation
+        && ctx.var_givens.is_empty()
+        && ctx.rate_givens.is_empty()
+        && rate_token(lhs.trim()).is_some_and(|(_, _, written, _)| defined_rate(ctx, &written).is_some())
 }
 
 /// The rate named by a definition's own letter, when one side is it alone.

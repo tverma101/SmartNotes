@@ -71,10 +71,15 @@ pub(crate) fn layout(text: &str, fonts: &Text) -> Option<Layout> {
         return None;
     }
     let mut p = Parser { s: text.chars().collect(), at: 0, depth: 0 };
-    let node = p.parse_seq(&[])?;
+    // A line that carries on from the one above starts with its sign.
+    let opening = p.relation();
+    let mut node = p.parse_seq(&[])?;
     p.space();
     if p.at != p.s.len() {
         return None;
+    }
+    if let (Some(sign), Node::Seq(items)) = (opening, &mut node) {
+        items.insert(0, Item { node: word_run(sign, Pref::Math, 0), cls: Cls::Rel });
     }
     let mut f = Fonts { t: fonts, cache: HashMap::new() };
     // A single line's top-level fractions are display style.
@@ -2673,6 +2678,18 @@ mod tests {
         }
     }
 
+    /// A line that carries on from the one above opens with its sign.
+    #[test]
+    fn a_continued_line_opens_with_its_sign() {
+        let l = lay("= lim_{x->0} 1/(sqrt(x + 4) + 2)");
+        assert_eq!(l.glyphs[0].src, Some(0));
+        assert!(chars(&l).starts_with("=lim"), "{}", chars(&l));
+        let (sign, l) = (glyph(&l, '='), glyph(&l, 'l'));
+        assert!(l.x > sign.x + sign.scale * 0.9, "room after the sign");
+        assert_eq!(chars(&lay("= [sin(x)]_0^{pi/2}")), "=[sin(x)]π20");
+        assert_eq!(chars(&lay("<= 4")), "≤4");
+    }
+
     #[test]
     fn what_cannot_lay_out_stays_ink() {
         let t = Text::default();
@@ -2688,6 +2705,8 @@ mod tests {
             "sqrt(x",
             "\\gamma",
             "x = = 3",
+            "=",
+            "= = 3",
             "((x)",
             "x + * 2",
         ] {

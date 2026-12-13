@@ -47,13 +47,56 @@ pub struct Row {
 
 impl Row {
     fn step(line: impl Into<String>, why: impl Into<String>) -> Row {
-        Row { line: Some(line.into()), why: why.into(), fixed: None }
+        Row { line: Some(line.into()), why: in_words(&why.into()), fixed: None }
     }
 
     /// The row in plain text.
     pub fn text(&self) -> &str {
         self.line.as_deref().unwrap_or(&self.why)
     }
+}
+
+/// A reason as it reads in a sentence: `Divide both sides by 3x^2.` with the
+/// power raised, and the signs a book would print.
+fn in_words(why: &str) -> String {
+    let raised = |c: char| "⁰¹²³⁴⁵⁶⁷⁸⁹".chars().nth(c.to_digit(10)? as usize);
+    let c: Vec<char> = why.chars().collect();
+    let (mut out, mut i) = (String::with_capacity(why.len()), 0);
+    while i < c.len() {
+        let before = i.checked_sub(1).map(|b| c[b]);
+        if c[i].is_ascii_alphabetic() {
+            let end = (i..c.len()).find(|&k| !c[k].is_ascii_alphabetic()).unwrap_or(c.len());
+            let word: String = c[i..end].iter().collect();
+            match word.as_str() {
+                "pi" => out.push('π'),
+                "inf" => out.push('∞'),
+                "sqrt" if c.get(end) == Some(&'(') => out.push('√'),
+                _ => out.push_str(&word),
+            }
+            i = end;
+        } else if c[i] == '^' {
+            let end = (i + 1..c.len()).find(|&k| !c[k].is_ascii_digit()).unwrap_or(c.len());
+            // `x^2.5` is not x squared; a full stop after a power is.
+            let decimal = c.get(end) == Some(&'.') && c.get(end + 1).is_some_and(char::is_ascii_digit);
+            if end == i + 1 || decimal {
+                out.push('^');
+                i += 1;
+            } else {
+                out.extend(c[i + 1..end].iter().filter_map(|d| raised(*d)));
+                i = end;
+            }
+        } else if c[i] == '-' && c.get(i + 1) == Some(&'>') {
+            out.push('→');
+            i += 2;
+        } else if c[i] == '-' && !before.is_some_and(|b| b.is_alphabetic()) {
+            out.push('−');
+            i += 1;
+        } else {
+            out.push(c[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 fn holds(state: &LineState) -> bool {
@@ -92,8 +135,37 @@ fn rows_from(page: &[&str], states: &[LineState], at: usize) -> Vec<Row> {
             good.push(line);
             onward(page, states, at, good)
         }
+        _ if asks(line) => {
+            // `A = pi r^2` claims nothing by itself, so the checker may have
+            // no word on it until `dA/dt` is asked of it.
+            let given: Vec<&str> = (0..at).filter(|&k| !matches!(states[k], LineState::Wrong { .. } | LineState::Carried { .. })).map(|k| page[k]).collect();
+            let rows = [good, given]
+                .into_iter()
+                .map(|mut lines| {
+                    let before = lines.last().copied();
+                    lines.push(line);
+                    named(before, worked::rest(&lines))
+                })
+                .find(|rows| !rows.is_empty())
+                .unwrap_or_default();
+            // Nothing to show once every step of it is on the page.
+            let written = |row: &Row| page[at + 1..].iter().any(|l| insight::norm(l) == insight::norm(row.text()));
+            if rows.iter().all(written) {
+                Vec::new()
+            } else {
+                rows
+            }
+        }
         _ => Vec::new(),
     }
+}
+
+/// `dy/dx =`, or `lim_{x->0} sin(x)/x` on its own: a question the writer has
+/// put down and not yet answered.
+fn asks(line: &str) -> bool {
+    let line = line.trim();
+    let asked = line.strip_suffix('=').unwrap_or(line).replace("->", "");
+    !asked.trim().is_empty() && !asked.contains(['=', '<', '>', '≤', '≥', '≠'])
 }
 
 /// Rows for worked steps that follow `before`.
@@ -103,7 +175,7 @@ fn named(before: Option<&str>, steps: Vec<worked::Step>) -> Vec<Row> {
     for step in steps {
         let why = if step.why.is_empty() { last.as_deref().and_then(|b| worked::why(b, &step.line)).unwrap_or_default() } else { step.why };
         last = Some(step.line.clone());
-        rows.push(Row { line: Some(step.line), why, fixed: None });
+        rows.push(Row::step(step.line, why));
     }
     rows
 }
@@ -136,7 +208,7 @@ fn instead(page: &[&str], at: usize, good: &[&str]) -> Vec<Row> {
             let mut whole = good.to_vec();
             whole.push(&right.line);
             let rest = named(Some(&right.line), worked::rest(&whole));
-            rows.push(Row { line: Some(right.line.clone()), why, fixed: Some(right.right.clone()) });
+            rows.push(Row { line: Some(right.line.clone()), why: in_words(&why), fixed: Some(right.right.clone()) });
             rows.extend(rest);
         }
         None => rows.extend(named(good.last().copied(), worked::instead(good, line))),
@@ -272,7 +344,7 @@ impl App {
     pub fn steps_left(&self) -> Option<usize> {
         let page = self.page_of(Work::Boxed(self.focus?))?;
         let last = page.lines.len().checked_sub(1)?;
-        if !holds(&page.states[last]) {
+        if !holds(&page.states[last]) && !asks(&page.lines[last]) {
             return None;
         }
         let left = self.rows_of(&page, last.checked_sub(page.printed)?);
@@ -552,5 +624,70 @@ impl App {
                 l.text(t, Face::Regular, row.size, x + row.at[0], y + row.at[1] + n as f32 * lead, alpha(ink, k), words.trim_end());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_words;
+    use crate::draw::Face;
+
+    #[test]
+    fn a_reason_reads_like_a_sentence() {
+        for (from, to) in [
+            ("Divide both sides by (3y^2 - 6x), where that is not 0.", "Divide both sides by (3y² − 6x), where that is not 0."),
+            ("Divide by x^12.", "Divide by x¹²."),
+            ("Put in x = -2.", "Put in x = −2."),
+            ("Multiply by sqrt(x) and pi/2.", "Multiply by √(x) and π/2."),
+            ("Let u = x^2.5 as x->inf.", "Let u = x^2.5 as x→∞."),
+            ("The left-hand limit of sin(x)^n.", "The left-hand limit of sin(x)^n."),
+            ("Put it in, keeping the spin.", "Put it in, keeping the spin."),
+        ] {
+            assert_eq!(in_words(from), to);
+        }
+        let t = crate::draw::Text::default();
+        for c in "⁰¹²³⁴⁵⁶⁷⁸⁹−√π∞→".chars() {
+            assert!(t.glyph_em(Face::Regular, c).is_some(), "the reasons are set in a face with no {c}");
+        }
+    }
+
+    /// Steps a student opens are maths, set as maths.
+    #[test]
+    fn every_calculus_step_typesets() {
+        let t = crate::draw::Text::default();
+        let mut bad = Vec::new();
+        for page in [
+            "lim_{x->0} (sqrt(x+4)-2)/x =",
+            "lim_{x->0+} x ln(x) =",
+            "lim_{x->3-} 1/(x-3) =",
+            "lim_{x->inf} (3x^2-x)/(x^2+5) =",
+            "lim_{x->0} sin(3x)/x =",
+            "lim_{x->0} x^2 sin(1/x) =",
+            "lim_{h->0} ((x+h)^2-x^2)/h =",
+            "int_0^{pi/2} cos(x) dx =",
+            "int 2x (x^2+1)^3 dx =",
+            "int x e^x dx =",
+            "int 1/x dx =",
+            "int_0^2 (3x^2-2x+1) dx =",
+            "int sec(x)^2 dx =",
+            "d/dx (x^2 sin(x)) =",
+            "d/dx (ln(x^2+1)/x) =",
+            "d/dx sqrt(x^2+1) =",
+            "x^3+y^3=6xy;dy/dx =",
+            "V=4/3 pi r^3;dV/dt =",
+            "A = pi r^2;dA/dt =",
+            "f(x)=x^3-3x;f'(x) =",
+        ] {
+            let steps = crate::worked::rest(&page.split(';').collect::<Vec<_>>());
+            if steps.is_empty() {
+                bad.push(format!("{page}: no steps"));
+            }
+            for s in steps {
+                if crate::mathtext::layout(&s.line, &t).is_none() {
+                    bad.push(format!("{page}: {}", s.line));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }
