@@ -5245,6 +5245,32 @@ fn steps_unfold_on_a_phone_where_fingers_reach_past_the_next_line() {
 }
 
 #[test]
+fn the_question_in_front_counts_the_steps_left() {
+    // Nothing while no question is in front.
+    let mut d = checked_step_desk(vec![strong_read("2(x-3)+4=10")]);
+    assert_eq!(d.app.steps_left(), None);
+    d.app.look_at(Some(0));
+    d.wait(1.0);
+    let all = d.app.steps_left().expect("a given equation counts every step");
+    assert!(all >= 3, "{all}");
+    assert_eq!(d.app.wake(), None, "the dots are still");
+    let left = |lines: &[&str]| {
+        let mut d = checked_step_desk(lines.iter().map(|l| strong_read(*l)).collect());
+        d.app.look_at(Some(0));
+        d.wait(1.0);
+        d.app.steps_left()
+    };
+    // Any right way on brings it down, the shown one or not.
+    assert_eq!(left(&["2x+6=14", "2x=8"]), Some(1));
+    assert_eq!(left(&["2x+6=14", "x+3=7"]), Some(1));
+    // Finished, wrong and unread say nothing.
+    assert_eq!(left(&["2x+6=14", "2x=8", "x=4"]), None);
+    assert_eq!(left(&["2x+6=14", "2x=20"]), None);
+    assert_eq!(left(&["2x+6=14", "2x=8", "hello there"]), None);
+    assert_eq!(left(&["sin(x)+cos(x)=1"]), None, "no proved way, no count");
+}
+
+#[test]
 fn a_third_finger_puts_unfolding_steps_back() {
     let mut d = checked_step_desk(vec![strong_read("2(x-3)+4=10")]);
     let c = step_screen(&d, 0);

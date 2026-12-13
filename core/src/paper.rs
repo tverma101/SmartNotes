@@ -66,6 +66,9 @@ fn typeset_caret(lay: &crate::mathtext::Layout, ci: usize) -> Option<f32> {
 const NOTCH: f32 = 13.0;
 pub(crate) const RULE: f32 = 36.0;
 
+/// The most steps-left dots beside a question's number.
+const MOST_DOTS: usize = 12;
+
 /// The smallest and largest sizes a typeset answer is set at: readable,
 /// but never shouting over the writer's own line.
 const ANSWER_MIN_EM: f32 = 18.0;
@@ -1359,6 +1362,8 @@ impl App {
         let bar = bar_width(self.shelf.prefs.bar);
         let good = self.mark_on(State::Right, paper);
         let marks = (good, self.mark_on(State::Wrong, paper), self.mark_on(State::Reading, paper), self.mark(State::Unread), self.mark_on(State::DomainOnly, paper));
+        let left = if self.focus == Some(q) && !self.reading { self.steps_left().unwrap_or(0).min(MOST_DOTS) } else { 0 };
+        let near = self.near();
 
         let l = &mut self.scene.mid;
         let (x, y, r, b) = (f.x, f.y, f.right(), f.bottom());
@@ -1455,6 +1460,14 @@ impl App {
         l.text_mid(&mut self.scene.text, Face::SemiBold, size, tab.x + (tab.w - more) / 2.0, y + tab.h / 2.0 + size * 0.35, num, &number);
         if more > 0.0 {
             icon(l, CHECK, tab.right() - more / 2.0 - 5.0, y + tab.h / 2.0, size / 24.0, num);
+        }
+        // One quiet dot by the number for each step left. It only counts:
+        // no colour of a verdict, and no word of what the steps are.
+        for i in 0..left {
+            let along = (14.0 + 13.0 * i as f32) * near;
+            let cx = if printed { tab.x - along } else { tab.right() + along };
+            let at = [cx, y + 13.0 * near];
+            l.capsule(at, at, 3.2 * near, 3.2 * near, tone(mix(edge, paper, 0.35)));
         }
 
         // The visible way to grow this box by hand: a neutral grip just

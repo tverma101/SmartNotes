@@ -2266,6 +2266,12 @@ fn main() {
             let b = a.note().unwrap().items()[0].bounds;
             spread_by(a, scr(a, b.x + 60.0, b.bottom()), 220.0, 1.9);
         }),
+        ("steps-left", 4.0, |a| {
+            let lines = ["3(x−2)+4=13", "3x−2=13"];
+            wrong_term(a, &lines, &["3(x-2)+4=13", "3x-2=13"]);
+            run(a, 1.0, 1.8);
+            a.look_at(Some(0));
+        }),
         ("drag-half", 2.45, |a| dragged_out(a, &["2x+6=14", "2x=20"], 1, 55.0, false)),
         ("drag-wrong", 4.0, |a| dragged_out(a, &["2x+6=14", "2x=20"], 1, 120.0, true)),
         ("drag-right", 4.0, |a| dragged_out(a, &["2x+6=14", "2x=8"], 1, 120.0, true)),

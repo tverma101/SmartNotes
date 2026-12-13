@@ -2000,7 +2000,12 @@ of the gestures below do anything to it.
   problem ends. A starting line says how to begin. Resting a finger on the
   line first works as well as the tap.
 
-Both follow the fingers, go back if let go early, and are only drawn: they are
+The question in front also shows one small dot beside its number for each step
+left, counted from its last line while that line is right. The dots are
+neutral: they say nothing of what the steps are, and no dots means only that
+no way on is proved.
+
+Both gestures follow the fingers, go back if let go early, and are only drawn: they are
 never saved, exported or read back as work. A plain drag still scrolls, and
 the pen still writes: dots and strokes on a judged line are ink.
 

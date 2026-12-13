@@ -266,6 +266,19 @@ impl App {
         found
     }
 
+    /// How many steps are left in the question in front, counted from its
+    /// last line while that line is right. None when nothing is proved to
+    /// follow, which is not the same as being finished.
+    pub fn steps_left(&self) -> Option<usize> {
+        let page = self.page_of(Work::Boxed(self.focus?))?;
+        let last = page.lines.len().checked_sub(1)?;
+        if !holds(&page.states[last]) {
+            return None;
+        }
+        let left = self.rows_of(&page, last.checked_sub(page.printed)?);
+        (!left.is_empty() && left.iter().all(|row| row.line.is_some())).then_some(left.len())
+    }
+
     /// The checked lines of one place, with the printed question first when
     /// the writer has said which it is.
     fn page_of(&self, work: Work) -> Option<Page> {
