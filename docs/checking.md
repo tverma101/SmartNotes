@@ -399,8 +399,11 @@ exact constant built from `e`, `pi`, `ln` and roots, signed infinity, `DNE` or
 poles, opposite one-sided behavior and limits at infinity are decided by exact
 rational polynomial arithmetic. The checker cancels every written factor of
 `x - a` from the numerator and denominator, so a pole's sign and order are
-exact; it never substitutes first or samples points. Irrational
-approach points and malformed notation stay grey.
+exact; it never substitutes first or samples points. An exact irrational
+approach point such as `pi/2` or `e` is judged by the body's exact value
+there, but only when the body evaluates exactly at that point. Points that
+are not exact constants, and malformed notation, stay grey. The approach
+letter may be any letter; it is read as the variable.
 
 At a finite approach point, a body built from rational expressions in `x`
 and one square root of a linear polynomial is also decided exactly. The
@@ -424,10 +427,20 @@ exponentials over powers over logarithms. So `lim_{x->inf} ln(x)/x = 0`,
 `lim_{x->inf} e^x/x^2 = inf` and `lim_{x->0+} ln(x) = -inf` are green, and
 `(1+1/x)^x` tends to `e`, with `(1+a/x)^(bx)` tending to `e^(ab)`. A vanishing
 factor times a bounded factor is `0` by squeeze, as in
-`lim_{x->0} x sin(1/x) = 0`. Absolute values are read on each side of the
+`lim_{x->0} x sin(1/x) = 0`. An exponential body `b^e` is decided by its
+exponent's limit when the base is a positive constant, by the limit of
+`(b-1)e` when the base tends to `1`, and otherwise by the limit of `e·ln(b)`,
+which requires the base positive near the approach. So
+`lim_{x->0} (1+x)^(1/x) = e`, `lim_{x->0+} x^x = 1`,
+`lim_{x->inf} x^(1/x) = 1` and `lim_{x->inf} 2^x/3^x = 0` are green, the last
+by combining the equal exponents into the one base `2/3`. At an infinite
+end, `sqrt(P) - R` for a quadratic `P` and a rational `R` is decided by
+growth order, with the exact conjugate quotient when the growths cancel,
+so `lim_{x->inf} (sqrt(x^2+x)-x) = 1/2` is green. Absolute values are read on each side of the
 point, so `lim_{x->0} |x|/x = DNE` with one-sided values `1` and `-1`. A
-difference quotient `lim_{h->0} (f(x+h)-f(x))/h` for a rational or square-root
-`f` is the derivative, with the free letter kept symbolic: the answer may be
+difference quotient `lim_{h->0} (f(x+h)-f(x))/h` for a rational, square-root,
+sine, cosine or exponential `f` is the derivative, built by the exact
+symbolic differentiator, with the free letter kept symbolic: the answer may be
 `2x`, and a constant claim is judged at exact points of the letter. A body
 continuous at a finite point is decided by exact substitution there, provided
 every restricted-domain part (a square root, a logarithm, an inverse sine) is
@@ -555,8 +568,12 @@ example `d/dx (ln(x)) = 2/x` is red at `x = 1`, and
 symbolic forms differ in a proven way is red with the exact derivative and
 the written side; for example `d/dx (2^x) = 2^x` is red. A form whose remaining
 difference involves a logarithmic product, a variable logarithm, or a
-non-affine exponent stays grey instead. `2^(x^2)`, `ln(ln(x))` and
-`ln(sin(x))` are refused, never approximated.
+non-affine exponent stays grey instead. `ln(ln(x))` and `ln(sin(x))` are
+checked by differentiating the composition exactly, so
+`d/dx (ln(cos(x))) = -tan(x)` and `d/dx (ln(ln(x))) = 1/(x ln(x))` are
+green. A claim missing its chain factor, such as
+`d/dx (2^(x^2)) = 2^(x^2) ln(2)`, stays grey rather than red, because no
+exact witness in the bounded set separates it.
 
 Only the first derivative is supported. Prime and Leibniz notation (`f'(x)`,
 `dy/dx`) need a page-level function definition and stay grey here. Written
@@ -564,15 +581,27 @@ exponents outside the bounded affine exponential forms above stay grey; they
 still need an exact symbolic rule representation and are never approximated
 from a plot or a sample. Trigonometric derivative arguments are `x`, a small
 integer multiple such as `2x` or `3x`, `x` plus a special offset such as
-`x + pi/2`, or a polynomial such as `x^2` taken with the chain factor;
-`sin(x + 1)` and `cos(x/2)` stay grey. Powers of a trigonometric function may
+`x + pi/2`, or a polynomial such as `x^2` taken with the chain factor.
+Affine arguments with rational coefficients, offsets and halves are
+checked with their exact constant chain factor, so
+`d/dx (sin(x+1)) = cos(x+1)`, `d/dx (cos(x/2)) = -sin(x/2)/2` and
+`d/dx (sin(3x-2)) = 3cos(3x-2)` are green, and a missing factor is red.
+Products of an exponential with a trigonometric factor are checked the
+same way, so `d/dx (e^x sin(x)) = e^x(sin(x)+cos(x))` is green. An absolute
+value is differentiated away from its kink, so
+`d/dx |x| = x/|x|` is green on its written domain. Powers of a trigonometric function may
 be written `sin^2(x)` or `sec^2(x)` (never `sin^-1(x)`, which stays the
 inverse), and a bare argument `sin x` or `ln x` is read as usual where it is
 unambiguous. Fractional powers such as `d/dx (x^(2/3)) = (2/3) x^(-1/3)`,
 `x^x`, and inverse trigonometric functions of a polynomial or a scaled `x`,
 such as `asin(2x)`, are checked by the same exact lanes. So is the first
 fundamental theorem form: `d/dx (int_0^x t^2 dt) = x^2`, with the chain
-factor for an inner bound such as `int_0^(x^2)`.
+factor for an inner bound such as `int_0^(x^2)`. The integrand need not
+have an elementary antiderivative: `d/dx (int_0^x e^(t^2) dt) = e^(x^2)`
+and, through the chain rule, `d/dx (int_0^(x^2) e^(t^2) dt) = 2x e^(x^4)`
+are green, and swapped limits negate, as in
+`d/dx (int_x^1 1/t dt) = -1/x`. A bound sitting on a singularity of the
+integrand, such as `int_0^x 1/t dt`, stays grey.
 
 Mixed rational-and-trigonometric derivatives are checked in their own
 bounded lane: rational functions of `x` times polynomials in `sin(x)` and
@@ -740,7 +769,11 @@ is; a `C` anywhere else stays grey rather than being silently dropped.
 the primitive has the same pole. `ln(x) + C` for `1/x` stays grey, because
 each interval carries its own constant and the primitive is undefined for
 `x < 0` where the integrand is defined. The same primitive without `+ C` is
-accepted on its written domain. A definite integral is
+accepted on its written domain. Chain-rule antiderivatives are proven by
+the same differentiation, so `int 2x/(x^2+1) dx = ln(x^2+1) + C`,
+`int x cos(x^2) dx = sin(x^2)/2 + C`, `int x e^(x^2) dx = e^(x^2)/2 + C`,
+`int sin(2x+1) dx = -cos(2x+1)/2 + C` and the absolute-value primitive
+`int |x| dx = x|x|/2 + C` are green. A definite integral is
 `int_a^b f dx = value` with exact bounds and value (rationals or exact
 constants in `e`, `pi`, `ln` and roots), or the same
 bounds written immediately attached with whitespace before the integrand,
@@ -748,7 +781,13 @@ as in `∫0^1 f dx`: glued or otherwise ambiguous attached bounds stay grey
 rather than being read as an antiderivative integrand. A definite value is
 proven by an exact antiderivative found by differentiation and by the
 integrand's continuity across the interval; if either is unproven the claim
-stays grey. The checked value
+stays grey. Continuity across the interval is also proven for a single
+square-root integrand whose radicand stays nonnegative there, and for a
+trigonometric integrand whose written exclusions avoid the whole
+interval, with the antiderivative checked the same way. So
+`int_0^(pi/4) sec(x)^2 dx = 1`, `int_0^4 sqrt(x) dx = 16/3` and
+`int_(-1)^2 |x| dx = 5/2` are green; the absolute value's kink inside the
+interval does not block the fundamental theorem. The checked value
 is `F(b) - F(a)`, so reversed bounds are signed and equal bounds are zero.
 An average value `1/(b-a) int_a^b f dx = value` is checked the same way. An
 area claim is `area under f from a to b = value`; it is the positive area,

@@ -2773,10 +2773,7 @@ fn calc_normalize(mut terms: Vec<CalcTerm>, reduce_trig: bool) -> Option<CalcCan
                     continue;
                 };
                 let magnitude = if value.numer() < 0 {
-                    match value.negated() {
-                        Some(magnitude) => magnitude,
-                        None => return None,
-                    }
+                    value.negated()?
                 } else {
                     value
                 };
@@ -2891,10 +2888,9 @@ fn calc_normalize(mut terms: Vec<CalcTerm>, reduce_trig: bool) -> Option<CalcCan
                 return None;
             }
             let mut reduced = terms[index].clone();
-            let sin_key = format!("s{}", &cos_key[1..]);
-            let Some(arg) = terms[index].args.get(&cos_key).cloned() else {
-                return None;
-            };
+            let mut sin_key = cos_key.clone();
+            sin_key.replace_range(0..1, "s");
+            let arg = terms[index].args.get(&cos_key).cloned()?;
             // First copy: `cos^(p-2)` with the original coefficient.
             *terms[index].atoms.get_mut(&cos_key).unwrap() -= 2;
             if terms[index].atoms[&cos_key] == 0 {
@@ -2924,7 +2920,7 @@ fn calc_normalize(mut terms: Vec<CalcTerm>, reduce_trig: bool) -> Option<CalcCan
     let mut merged: Vec<CalcTerm> = Vec::with_capacity(terms.len());
     for term in terms {
         if let Some(last) = merged.last_mut() {
-            if calc_terms_equal(&last, &term) {
+            if calc_terms_equal(last, &term) {
                 last.coeff = last.coeff.add(&term.coeff, false).ok()?;
                 continue;
             }

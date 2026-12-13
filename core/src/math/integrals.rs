@@ -1367,7 +1367,7 @@ fn poly_eval_const(poly: &Polynomial, at: &ExactConst) -> Option<ExactConst> {
 /// endpoints, and the vertex (including it outside the interval can
 /// only make the checks below stricter, never wrong).
 fn poly_candidate_values(poly: &Polynomial, lo: &ExactConst, hi: &ExactConst) -> Option<Vec<i32>> {
-    let mut points = vec![lo.clone(), hi.clone()];
+    let mut points = vec![*lo, *hi];
     if poly.degree() == Some(2) {
         let lead = poly.coeff(2);
         if !lead.is_zero() {

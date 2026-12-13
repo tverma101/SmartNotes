@@ -149,17 +149,12 @@ pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
 /// an exact constant, so `pi/2+` is one-sided but `inf+` is not.
 fn limit_target_parts(target: &str) -> Option<(char, String, LimitSide)> {
     let target = target.trim();
-    let (at, arrow) = if let Some(at) = target.find("\\rightarrow") {
-        (at, "\\rightarrow".len())
-    } else if let Some(at) = target.find("\\to") {
-        (at, "\\to".len())
-    } else if let Some(at) = target.find("->") {
-        (at, "->".len())
-    } else if let Some(at) = target.find('→') {
-        (at, '→'.len_utf8())
-    } else {
-        return None;
-    };
+    let (at, arrow) = target
+        .find("\\rightarrow")
+        .map(|at| (at, "\\rightarrow".len()))
+        .or_else(|| target.find("\\to").map(|at| (at, "\\to".len())))
+        .or_else(|| target.find("->").map(|at| (at, "->".len())))
+        .or_else(|| target.find('→').map(|at| (at, '→'.len_utf8())))?;
     let variable = target[..at].trim();
     let mut name = variable.chars();
     let variable = name.next()?;
