@@ -29,14 +29,14 @@ pub(super) fn limit_rest(input: &str) -> Option<&str> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LimitPoint {
+pub(crate) enum LimitPoint {
     Finite(Rational),
     PositiveInfinity,
     NegativeInfinity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LimitSide {
+pub(crate) enum LimitSide {
     Both,
     Left,
     Right,
@@ -127,7 +127,7 @@ pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
     })
 }
 
-pub(super) fn parse_limit_target(target: &str) -> Result<(char, LimitPoint, LimitSide), StepError> {
+pub(crate) fn parse_limit_target(target: &str) -> Result<(char, LimitPoint, LimitSide), StepError> {
     let target = target.trim();
     let (at, arrow) = if let Some(at) = target.find("\\rightarrow") {
         (at, "\\rightarrow".len())

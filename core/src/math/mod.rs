@@ -70,10 +70,11 @@ mod tests;
 // reachable from the rest of the crate.
 pub(in crate::math) use self::algebra::*;
 pub(in crate::math) use self::derivative::{
-    derivative_claim_exprs, entire_everywhere, exact_value, flatten_mul, poly_term_expr, rebuild_mul,
-    subst_x,
+    derivative_claim_exprs, entire_everywhere, exact_value, poly_term_expr,
 };
-pub(in crate::math) use self::integrals::{antiderivative_candidate, const_value, ftc_text_parts};
+pub(crate) use self::derivative::{flatten_mul, rebuild_mul, subst_x};
+pub(in crate::math) use self::integrals::ftc_text_parts;
+pub(crate) use self::integrals::{antiderivative_candidate, const_value};
 pub(in crate::math) use self::exact::*;
 pub(in crate::math) use self::exp_log::{
     constant_log_equal, constant_log_text, exp_log_derivative_claim, exp_written_defined_at,
@@ -94,6 +95,7 @@ pub(in crate::math) use self::series::{evaluate_term, geometric_form};
 pub(in crate::math) use self::trig::*;
 
 pub use self::algebra::{equivalent, CanonError, Polynomial};
+pub(crate) use self::algebra::RationalFunction;
 pub use self::conics::{conic_property, is_circle_equation, is_conic_equation, is_property_claim as is_conic_property};
 pub use self::polar::is_relation_line as is_polar_relation_line;
 pub use self::sign_chart::SignChartScope;
@@ -161,6 +163,8 @@ pub use self::probability::{
     is_claim as is_probability_claim, is_model_line as is_probability_model_line, ProbabilityScope,
 };
 pub use self::limit::{is_limit, limit_claim};
+pub(crate) use self::limit::{parse_limit_target, LimitPoint, LimitSide};
+pub(crate) use self::parser::parse_var;
 pub use self::parser::{parse, ParseError};
 pub use self::quadratic::Surd;
 pub use self::implicit::{

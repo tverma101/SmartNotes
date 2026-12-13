@@ -145,7 +145,7 @@ impl Rational {
     }
 
     /// The exact square root, or None when it is irrational or negative.
-    pub(super) fn exact_sqrt(self) -> Option<Self> {
+    pub(crate) fn exact_sqrt(self) -> Option<Self> {
         self.exact_root(2)
     }
 

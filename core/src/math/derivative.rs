@@ -289,7 +289,7 @@ pub(super) fn covers_real_roots(
 }
 
 /// The factors of a product, left to right. A negation stays a factor.
-pub(super) fn flatten_mul<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+pub(crate) fn flatten_mul<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     match expr {
         Expr::Mul(a, b) => {
             flatten_mul(a, out);
@@ -302,7 +302,7 @@ pub(super) fn flatten_mul<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
-pub(super) fn rebuild_mul(factors: &[Expr]) -> Expr {
+pub(crate) fn rebuild_mul(factors: &[Expr]) -> Expr {
     let mut iter = factors.iter();
     let first = iter.next().cloned().unwrap_or(Expr::Number(Rational::ONE));
     iter.fold(first, |acc, factor| {
@@ -996,7 +996,7 @@ fn factor_forms_equal(left: &FactorForm, right: &FactorForm) -> bool {
 /// Replaces every variable node by `replacement`. The tree is already
 /// depth-bounded by the parser, and constructed expressions here stay
 /// shallow, so plain recursion cannot run away.
-pub(super) fn subst_x(expr: &Expr, replacement: &Expr) -> Expr {
+pub(crate) fn subst_x(expr: &Expr, replacement: &Expr) -> Expr {
     match expr {
         Expr::X => replacement.clone(),
         Expr::Number(_) | Expr::E | Expr::Pi => expr.clone(),
