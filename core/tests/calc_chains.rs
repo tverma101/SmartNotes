@@ -284,3 +284,71 @@ fn hostile_chain_lines_stay_bounded_and_grey() {
     let lines = states(&[&line]);
     assert!(grey(&lines[0]), "{lines:?}");
 }
+
+/// Every line after the question, in short: `+` proven, `x` wrong or
+/// carried, `?` anything that claims nothing.
+fn marks(lines: &[&str]) -> String {
+    states(lines)
+        .iter()
+        .map(|s| match s {
+            LineState::Proven | LineState::Recovered => '+',
+            LineState::Wrong { .. } | LineState::Carried { .. } => 'x',
+            _ => '?',
+        })
+        .collect()
+}
+
+#[test]
+fn equal_integrals_need_not_look_alike() {
+    for line in [
+        "int_-1^1 x^2 dx = 2 int_0^1 x^2 dx",
+        "int_-1^1 x dx = int_-2^2 x dx",
+        "int_0^1 x dx = int_1^2 (x-1) dx",
+        "int_0^1 x dx = int_0^1 t dt",
+        "int_0^1 x dx = -int_1^0 x dx",
+        "int_0^2 x dx = int_0^1 x dx + int_1^2 x dx",
+        "int_0^1 x dx + int_1^2 x dx = int_1^2 x dx + int_0^1 x dx",
+        "lim_{x->0} x + lim_{x->0} (x+1) = lim_{x->0} (x+1) + lim_{x->0} x",
+        "int_1^e 1/x dx = [ln(x)]_1^e",
+        "int_0^(pi/4) sec(x)^2 dx = [tan(x)]_0^(pi/4) = 1",
+    ] {
+        assert_eq!(marks(&[line]), "+", "{line}");
+    }
+    assert_eq!(marks(&["2 int x dx = int x^2 dx"]), "x");
+}
+
+#[test]
+fn a_break_between_the_bounds_is_never_stepped_over() {
+    for lines in [
+        &["int_-1^1 1/x^2 dx", "= [-1/x]_-1^1", "= -2"][..],
+        &["int_0^pi sec(x)^2 dx", "= [tan(x)]_0^pi", "= 0"],
+        &["int_0^2 1/(x-1)^2 dx", "= [-1/(x-1)]_0^2", "= -2"],
+        &["int_-1^1 1/x dx", "= [ln|x|]_-1^1", "= 0"],
+    ] {
+        assert_eq!(marks(lines), "???", "{lines:?}");
+    }
+    // Nor hidden by a change of variable.
+    assert_eq!(marks(&["int_-1^1 2x/x^4 dx", "u = x^2", "du = 2x dx", "= int_1^1 u^-2 du", "= 0"]), "??+??");
+}
+
+#[test]
+fn a_definite_substitution_runs_to_its_number() {
+    assert_eq!(
+        marks(&["int_0^1 2x(x^2+1)^3 dx", "u = x^2+1", "du = 2x dx", "= int_1^2 u^3 du", "= [u^4/4]_1^2", "= 4 - 1/4", "= 15/4"]),
+        "??+++++"
+    );
+    assert_eq!(
+        marks(&["int_0^(pi/2) sin(x)^2 cos(x) dx", "u = sin(x)", "du = cos(x) dx", "= int_0^1 u^2 du", "= [u^3/3]_0^1", "= 1/3"]),
+        "??++++"
+    );
+    // The old bounds on the new letter.
+    assert_eq!(marks(&["int_0^1 2x(x^2+1)^3 dx", "u = x^2+1", "du = 2x dx", "= int_0^1 u^3 du"]), "??+x");
+    // A wrong du proves nothing after it.
+    assert_eq!(marks(&["int sin(x)^2 cos(x) dx", "u = sin(x)", "du = -cos(x) dx", "= -int u^2 du"]), "??x?");
+}
+
+#[test]
+fn the_right_number_from_the_wrong_antiderivative_is_not_proven() {
+    assert_eq!(marks(&["int_0^1 x dx = [x/2]_0^1"]), "?");
+    assert_eq!(marks(&["int_0^2 x^2 dx = [x^2/2]_0^2"]), "x");
+}

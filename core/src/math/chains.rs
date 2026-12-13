@@ -16,6 +16,7 @@ use super::*;
 use super::derivative::derivative_parts;
 use super::limit::{limit_rest, parse_limit_target, parse_limit_value, LimitPoint};
 use super::trig::has_trig_word;
+use super::whole::whole_between;
 
 /// How many equals-linked values one line may carry. Past this the line is
 /// grey rather than trusted to lane calls without bound.
@@ -764,6 +765,13 @@ fn parse_value(text: &str, depth: usize) -> Option<ChainValue> {
             return None;
         }
     }
+    // A lone negated operator value, as in `-int_1^0 x dx`.
+    if let [(true, term)] = terms.as_slice() {
+        if operator_start(term) {
+            let inner = parse_value(term, depth + 1)?;
+            return is_operator_value(&inner).then(|| ChainValue::Scaled("-1".to_string(), Box::new(inner)));
+        }
+    }
     if let Some(limit) = parse_limit_chain(trimmed) {
         return Some(limit);
     }
@@ -1402,9 +1410,21 @@ fn eval_at(inner: &str, bound: &str) -> Option<Algebraic> {
     known_trig(&substituted)
 }
 
+/// The letter an evaluation bracket's bounds stand for: `x`, or the one
+/// other letter the inside names.
+fn eval_letter(inner: &str) -> Option<char> {
+    if names_var(inner, 'x') {
+        return Some('x');
+    }
+    let mut others = ('a'..='z').filter(|var| *var != 'e' && names_var(inner, *var));
+    let letter = others.next().unwrap_or('x');
+    others.next().is_none().then_some(letter)
+}
+
 /// `F(hi) - F(lo)` for an evaluation bracket, exactly, when decided.
 fn eval_value(inner: &str, lo: &str, hi: &str) -> Option<Algebraic> {
-    eval_at(inner, hi)?.sub(eval_at(inner, lo)?)
+    let inner = normalize_var(inner, eval_letter(inner)?);
+    eval_at(&inner, hi)?.sub(eval_at(&inner, lo)?)
 }
 
 /// The exact known value of one side, when a lane decides it outright.
@@ -1495,9 +1515,12 @@ fn known_value(value: &ChainValue, depth: usize) -> Option<Known> {
             }
             Some(Known::Algebraic(sum))
         }
-        ChainValue::Integral { bounds, .. } => {
+        ChainValue::Integral { bounds, integrand, var } => {
             let bounds = bounds.as_ref()?;
-            let claim = synthetic(&norm_text(value), "0")?;
+            let claim = synthetic(
+                &integral_text(Some(bounds), &normalize_var(integrand, *var), 'x'),
+                "0",
+            )?;
             match integral_claim(&claim) {
                 Ok(IntegralCheck::Wrong {
                     evidence:
@@ -1510,7 +1533,6 @@ fn known_value(value: &ChainValue, depth: usize) -> Option<Known> {
                     | IntegralCheck::Definite
                     | IntegralCheck::Area,
                 ) => {
-                    let _ = bounds;
                     Some(Known::Algebraic(Algebraic::from_rat(Rational::ZERO)))
                 }
                 _ => None,
@@ -1532,16 +1554,17 @@ fn record_def(ctx: &ChainContext, var: char, used: &mut Vec<usize>) {
 
 /// The written `g'(x)` text for a substitution: the exact rendered
 /// derivative when the rational lane decides it, else the written `du`
-/// coefficient of the working.
+/// coefficient of the working, once the derivative lane has proven it.
 fn gprime_text(def: &SubstDef) -> Option<String> {
-    rendered_derivative(&def.body).or_else(|| def.du_coeff.clone())
+    rendered_derivative(&def.body).or_else(|| {
+        let coeff = def.du_coeff.clone()?;
+        matches!(derivative_link('x', &def.body, &coeff), Link::Right).then_some(coeff)
+    })
 }
 
-/// One bound of `g` evaluated exactly at a rational bound.
+/// One bound of `g` evaluated exactly at a written bound.
 fn mapped_bound(body: &str, bound: &str) -> Option<Rational> {
-    let function = RationalFunction::from_expr(&parse(body).ok()?).ok()?;
-    let at = parse(bound).ok()?.constant()?;
-    exact_value(&function, at)
+    eval_at(body, bound)?.rational()
 }
 
 /// An integral value read in the `x` variable: its coefficient, written
@@ -1553,6 +1576,9 @@ struct XIntegral {
     integrand: String,
     var_was: char,
     def_body: Option<String>,
+    /// For a changed variable, what must be unbroken over the `x` bounds
+    /// for the change to keep the value: the outer form in `x`, and `g`.
+    parts: Vec<String>,
 }
 
 /// Normalizes a (possibly scaled) integral value to `x` space.
@@ -1578,10 +1604,21 @@ fn normalize_integral(
             integrand: integrand.clone(),
             var_was: 'x',
             def_body: None,
+            parts: Vec::new(),
         });
     }
+    let Some(def) = ctx.substitution(*var) else {
+        // The letter of a definite integral is a dummy: any name will do.
+        return bounds.is_some().then(|| XIntegral {
+            coeff,
+            bounds: bounds.clone(),
+            integrand: normalize_var(integrand, *var),
+            var_was: 'x',
+            def_body: None,
+            parts: Vec::new(),
+        });
+    };
     record_def(ctx, *var, used);
-    let def = ctx.substitution(*var)?;
     let gp = gprime_text(def)?;
     let substituted = substitute_var(integrand, *var, &format!("({})", def.body));
     Some(XIntegral {
@@ -1590,6 +1627,7 @@ fn normalize_integral(
         integrand: format!("({substituted})*({gp})"),
         var_was: *var,
         def_body: Some(def.body.clone()),
+        parts: vec![substituted, def.body.clone(), gp],
     })
 }
 
@@ -1615,6 +1653,9 @@ fn bounds_match(
 ) -> Option<bool> {
     if int_var == other_var {
         return bounds_compare(int_bounds, other_bounds);
+    }
+    if int_var != 'x' && other_var != 'x' {
+        return None;
     }
     let (x_bounds, u_bounds, u_var) = if int_var == 'x' {
         (int_bounds, other_bounds, other_var)
@@ -1695,6 +1736,24 @@ fn prove_antiderivative(
     ctx: &ChainContext,
     used: &mut Vec<usize>,
 ) -> Link {
+    // `int u^3 du = u^4/4 + C` is a claim about `u` alone.
+    if let (Some(coeff), ChainValue::Integral { integrand, var, .. }) = unscale(value) {
+        if *var != 'x' && !names_var(claimed, 'x') && !names_var(integrand, 'x') {
+            let own = XIntegral {
+                coeff,
+                bounds: None,
+                integrand: normalize_var(integrand, *var),
+                var_was: 'x',
+                def_body: None,
+                parts: Vec::new(),
+            };
+            let claim = synthetic(
+                &integral_text(None, &folded_integrand(&own), 'x'),
+                &normalize_var(claimed, *var),
+            );
+            return claim.map_or(Link::Grey, |claim| integral_link(&claim));
+        }
+    }
     let Some(norm) = normalize_integral(value, ctx, used) else {
         return Link::Grey;
     };
@@ -1775,47 +1834,91 @@ fn prove_integral_plain(
     prove_antiderivative(value, plain, ctx, used)
 }
 
-/// Two integral values: integrands identical in `x` space (with the
-/// substitution factor and coefficients), and bounds matching across
-/// variables for definite integrals.
+/// Renames two integrals over the same other letter to `x`: what stands
+/// between them is about that letter alone.
+fn same_letter(left: &ChainValue, right: &ChainValue) -> Option<(ChainValue, ChainValue)> {
+    let (ChainValue::Integral { var: a, .. }, ChainValue::Integral { var: b, .. }) =
+        (unscale(left).1, unscale(right).1)
+    else {
+        return None;
+    };
+    (a == b && *a != 'x').then(|| (in_x(left), in_x(right)))
+}
+
+/// An integral with its own letter written as `x`.
+fn in_x(value: &ChainValue) -> ChainValue {
+    match value {
+        ChainValue::Scaled(k, inner) => ChainValue::Scaled(k.clone(), Box::new(in_x(inner))),
+        ChainValue::Integral { bounds, integrand, var } => ChainValue::Integral {
+            bounds: bounds.clone(),
+            integrand: normalize_var(integrand, *var),
+            var: 'x',
+        },
+        other => other.clone(),
+    }
+}
+
+/// Two integral values. Indefinite ones are equal when their integrands
+/// are, read in `x` with the substitution factor and coefficients.
+/// Definite ones are equal when the bounds match as well. Different
+/// integrands or bounds do not make two definite integrals different:
+/// `int_-1^1 x^2 dx = 2 int_0^1 x^2 dx`. Only their values can do that.
 fn prove_integrals(
     left: &ChainValue,
     right: &ChainValue,
     ctx: &ChainContext,
     used: &mut Vec<usize>,
 ) -> Link {
+    if let Some((left, right)) = same_letter(left, right) {
+        return prove_integrals(&left, &right, ctx, used);
+    }
     let (Some(a), Some(b)) = (
         normalize_integral(left, ctx, used),
         normalize_integral(right, ctx, used),
     ) else {
         return Link::Grey;
     };
-    match identity_link(&folded_integrand(&a), &folded_integrand(&b), false) {
-        Link::Right => match (&a.bounds, &b.bounds) {
-            (None, None) => Link::Right,
-            (Some(ab), Some(bb)) => {
-                match bounds_match(ab, a.var_was, bb, b.var_was, ctx, used) {
-                    Some(true) => Link::Right,
-                    Some(false) => {
-                        match method_bounds(ab, a.var_was, bb, b.var_was, ctx, used) {
-                            Some(evidence) => {
-                                Link::Wrong(Counterexample::integral(evidence))
-                            }
-                            None => Link::Grey,
-                        }
-                    }
-                    None => Link::Grey,
+    let same = identity_link(&folded_integrand(&a), &folded_integrand(&b), true);
+    let (ab, bb) = match (&a.bounds, &b.bounds) {
+        (None, None) => return same,
+        (Some(ab), Some(bb)) => (ab, bb),
+        _ => return Link::Grey,
+    };
+    if matches!(same, Link::Right) {
+        match bounds_match(ab, a.var_was, bb, b.var_was, ctx, used) {
+            Some(true) if unbroken(&a, &b) => return Link::Right,
+            Some(false) => {
+                if let (Link::Wrong(_), Some(evidence)) = (
+                    known_finish(left, right),
+                    method_bounds(ab, a.var_was, bb, b.var_was, ctx, used),
+                ) {
+                    return Link::Wrong(Counterexample::integral(evidence));
                 }
             }
-            _ => Link::Grey,
-        },
-        other => other,
+            _ => {}
+        }
     }
+    Link::Grey
+}
+
+/// Whether a change of variable between two definite integrals keeps the
+/// value: everything is unbroken over the `x` bounds. Nothing to ask when
+/// the letter did not change.
+fn unbroken(a: &XIntegral, b: &XIntegral) -> bool {
+    if a.var_was == b.var_was {
+        return true;
+    }
+    let (x, u) = if a.var_was == 'x' { (a, b) } else { (b, a) };
+    let Some((lo, hi)) = &x.bounds else { return false };
+    let parts: Vec<&str> = std::iter::once(x.integrand.as_str())
+        .chain(u.parts.iter().map(String::as_str))
+        .collect();
+    x.var_was == 'x' && whole_between(&parts, lo, hi)
 }
 
 /// A definite integral against an evaluation bracket: the bracket's
-/// inner form must be an antiderivative of the integrand, and the
-/// bounds must match.
+/// inner form must be an antiderivative of the integrand, the bounds must
+/// match, and neither may break anywhere between them.
 fn prove_integral_eval(
     integral: &ChainValue,
     eval_inner: &str,
@@ -1823,32 +1926,63 @@ fn prove_integral_eval(
     ctx: &ChainContext,
     used: &mut Vec<usize>,
 ) -> Link {
+    let Some(letter) = eval_letter(eval_inner) else {
+        return Link::Grey;
+    };
+    let (_, ChainValue::Integral { bounds: Some(bounds), var, .. }) = unscale(integral) else {
+        return Link::Grey;
+    };
+    if *var != 'x' && letter == *var {
+        let inner = normalize_var(eval_inner, letter);
+        return prove_integral_eval(&in_x(integral), &inner, eval_bounds, ctx, used);
+    }
+    let eval = ChainValue::Eval {
+        text: String::new(),
+        inner: eval_inner.to_string(),
+        lo: eval_bounds.0.clone(),
+        hi: eval_bounds.1.clone(),
+    };
     match prove_antiderivative(integral, eval_inner, ctx, used) {
-        Link::Right => {
-            let (_, inner) = unscale(integral);
-            let ChainValue::Integral { bounds, var, .. } = inner else {
-                return Link::Grey;
-            };
-            let Some(bounds) = bounds else {
-                return Link::Grey;
-            };
-            match bounds_match(bounds, *var, eval_bounds, 'x', ctx, used) {
-                Some(true) => Link::Right,
-                Some(false) => match method_bounds(
-                    bounds,
-                    *var,
-                    eval_bounds,
-                    'x',
-                    ctx,
-                    used,
-                ) {
-                    Some(evidence) => Link::Wrong(Counterexample::integral(evidence)),
-                    None => Link::Grey,
-                },
-                None => Link::Grey,
+        Link::Right => {}
+        // The wrong form inside can still come to the right number.
+        Link::Wrong(ce) => {
+            return match known_finish(integral, &eval) {
+                Link::Right => Link::Grey,
+                _ => Link::Wrong(ce),
             }
         }
-        other => other,
+        other => return other,
+    }
+    match bounds_match(bounds, *var, eval_bounds, letter, ctx, used) {
+        Some(true) => {
+            let Some(norm) = normalize_integral(integral, ctx, used) else {
+                return Link::Grey;
+            };
+            // Every letter but `x` is read through its definition.
+            let in_x = |text: &str, letter: char| match ctx.substitution(letter) {
+                Some(def) if letter != 'x' => substitute_var(text, letter, &format!("({})", def.body)),
+                _ => text.to_string(),
+            };
+            let (lo, hi) = if *var == 'x' { bounds } else { eval_bounds };
+            let inner = in_x(eval_inner, letter);
+            let mut parts = vec![norm.integrand.as_str(), inner.as_str()];
+            parts.extend(norm.parts.iter().map(String::as_str));
+            if whole_between(&parts, lo, hi) {
+                Link::Right
+            } else {
+                Link::Grey
+            }
+        }
+        Some(false) => {
+            match (
+                known_finish(integral, &eval),
+                method_bounds(bounds, *var, eval_bounds, letter, ctx, used),
+            ) {
+                (Link::Wrong(_), Some(evidence)) => Link::Wrong(Counterexample::integral(evidence)),
+                _ => Link::Grey,
+            }
+        }
+        None => Link::Grey,
     }
 }
 
@@ -1883,8 +2017,11 @@ fn prove_eval_plain(
             return link;
         }
     }
-    let at_hi = substitute_var(inner, 'x', &format!("({hi})"));
-    let at_lo = substitute_var(inner, 'x', &format!("({lo})"));
+    let Some(letter) = eval_letter(inner) else {
+        return Link::Grey;
+    };
+    let at_hi = substitute_var(inner, letter, &format!("({hi})"));
+    let at_lo = substitute_var(inner, letter, &format!("({lo})"));
     let difference = format!("({at_hi})-({at_lo})");
     identity_link(&difference, plain, true)
 }
@@ -1897,7 +2034,9 @@ fn prove_evals(
     b_inner: &str,
     b_bounds: &(String, String),
 ) -> Link {
-    if bounds_compare(a_bounds, b_bounds) != Some(true) {
+    if bounds_compare(a_bounds, b_bounds) != Some(true)
+        || !whole_between(&[a_inner, b_inner], &a_bounds.0, &a_bounds.1)
+    {
         return Link::Grey;
     }
     let difference = format!("({a_inner})-({b_inner})");
@@ -1989,6 +2128,16 @@ fn limit_link(text: &str, claimed: &str) -> Link {
 /// An identity of two plain readings through the identity lane.
 /// A domain-only difference is grey when `soft_domain` holds.
 fn identity_link(left: &str, right: &str, soft_domain: bool) -> Link {
+    if has_trig_word(left) || has_trig_word(right) {
+        let Some(claim) = synthetic(&format!("({left})"), &format!("({right})")) else {
+            return Link::Grey;
+        };
+        return match trig_claim(&claim) {
+            Ok(TrigCheck::Right(_)) => Link::Right,
+            Ok(TrigCheck::Wrong { evidence }) => Link::Wrong(Counterexample::trig(evidence)),
+            _ => Link::Grey,
+        };
+    }
     let (Ok(a), Ok(b)) = (parse(left), parse(right)) else {
         return Link::Grey;
     };
@@ -2144,6 +2293,17 @@ fn joined_integral(terms: &[(bool, ChainValue)]) -> Option<ChainValue> {
     })
 }
 
+/// `k [F]` written as `[k F]`, when a constant stands in front.
+fn folded(value: &ChainValue) -> Option<ChainValue> {
+    let (Some(k), ChainValue::Eval { inner, lo, hi, .. }) = unscale(value) else {
+        return None;
+    };
+    (k != Rational::ONE).then(|| {
+        let inner = format!("({})*({inner})", rat_text(k));
+        ChainValue::Eval { text: format!("[{inner}]_{{{lo}}}^{{{hi}}}"), inner, lo: lo.clone(), hi: hi.clone() }
+    })
+}
+
 /// Proves (or disproves) one equals link between two written values,
 /// handing each reading to the existing exact lanes.
 fn prove_equal(
@@ -2159,6 +2319,9 @@ fn prove_equal(
     if same_value(left, right) {
         return Link::Right;
     }
+    if let Some((a, b)) = folded(left).zip(Some(right.clone())).or_else(|| Some((left.clone(), folded(right)?))) {
+        return prove_equal(&a, &b, ctx, used, depth + 1);
+    }
     let (left_coeff, left_inner) = unscale(left);
     let (right_coeff, right_inner) = unscale(right);
     // Sums split first: derivative and integral sums join into one
@@ -2166,6 +2329,9 @@ fn prove_equal(
     let left_sum = matches!(left_inner, ChainValue::Sum(_));
     let right_sum = matches!(right_inner, ChainValue::Sum(_));
     if left_sum || right_sum {
+        if left_coeff != Some(Rational::ONE) || right_coeff != Some(Rational::ONE) {
+            return known_finish(left, right);
+        }
         let joined_left = match left_inner {
             ChainValue::Sum(terms) => joined_derivative(terms),
             _ => None,
@@ -2204,35 +2370,17 @@ fn prove_equal(
             if a.len() == b.len()
                 && a.iter().zip(b.iter()).all(|((na, _), (nb, _))| !na && !nb)
             {
-                let mut first_wrong = None;
-                let mut first_domain = None;
-                let mut saw_grey = false;
+                // Term by term can only prove it: the same terms in another
+                // order are still the same sum.
+                let mut domain = None;
                 for ((_, av), (_, bv)) in a.iter().zip(b.iter()) {
                     match prove_equal(av, bv, ctx, used, depth + 1) {
                         Link::Right => {}
-                        Link::Wrong(ce) => {
-                            if first_wrong.is_none() {
-                                first_wrong = Some(ce);
-                            }
-                        }
-                        Link::DomainOnly(ev) => {
-                            if first_domain.is_none() {
-                                first_domain = Some(ev);
-                            }
-                        }
-                        Link::Grey => saw_grey = true,
+                        Link::DomainOnly(ev) => domain = domain.or(Some(ev)),
+                        _ => return known_finish(left, right),
                     }
                 }
-                if let Some(ce) = first_wrong {
-                    return Link::Wrong(ce);
-                }
-                if saw_grey {
-                    return known_finish(left, right);
-                }
-                if let Some(ev) = first_domain {
-                    return Link::DomainOnly(ev);
-                }
-                return Link::Right;
+                return domain.map_or(Link::Right, Link::DomainOnly);
             }
         }
         return known_finish(left, right);
@@ -2319,16 +2467,18 @@ fn prove_equal(
             ChainValue::Eval {
                 inner, lo, hi, ..
             },
-        ) if unit(left_coeff) && unit(right_coeff) => {
-            prove_integral_eval(left, inner, &(lo.clone(), hi.clone()), ctx, used)
+        ) => {
+            // The right number from the wrong form inside is not a proof.
+            return prove_integral_eval(left, inner, &(lo.clone(), hi.clone()), ctx, used);
         }
         (
             ChainValue::Eval {
                 inner, lo, hi, ..
             },
             ChainValue::Integral { .. },
-        ) if unit(left_coeff) && unit(right_coeff) => {
-            prove_integral_eval(right, inner, &(lo.clone(), hi.clone()), ctx, used)
+        ) => {
+            // The right number from the wrong form inside is not a proof.
+            return prove_integral_eval(right, inner, &(lo.clone(), hi.clone()), ctx, used);
         }
         (
             ChainValue::Eval { inner, lo, hi, .. },
@@ -2508,8 +2658,8 @@ pub fn continuation_claim(
         }
         let stepwise = aggregate(step_links);
         match (&direct, &stepwise) {
-            (ChainVerdict::Right, ChainVerdict::Wrong(_))
-            | (ChainVerdict::Wrong(_), ChainVerdict::Right) => {
+            (ChainVerdict::Right | ChainVerdict::DomainOnly(_), ChainVerdict::Wrong(_))
+            | (ChainVerdict::Wrong(_), ChainVerdict::Right | ChainVerdict::DomainOnly(_)) => {
                 ChainVerdict::Grey(StepError::NoCounterexample)
             }
             (ChainVerdict::Right, _) | (_, ChainVerdict::Right) => ChainVerdict::Right,

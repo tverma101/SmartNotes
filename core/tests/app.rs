@@ -8847,6 +8847,8 @@ fn clean_copy_writes_a_typeset_pdf_and_refuses_unread_work() {
         if !exported(&dir).is_empty() {
             break;
         }
+        // The thread runs on the real clock, not the desk's.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         d.wait(0.05);
     }
     let pdfs = exported(&dir);

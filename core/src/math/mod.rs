@@ -58,6 +58,7 @@ mod trig_solutions;
 mod trig_two;
 mod units;
 mod vectors;
+mod whole;
 
 #[cfg(test)]
 mod tests;

@@ -184,7 +184,7 @@ fn sturm_variations(chain: &[Polynomial], at: Rational) -> Result<usize, StepErr
 
 /// Distinct real roots of `poly` strictly inside `(lo, hi)` by Sturm's
 /// theorem. Endpoint roots are divided out first, so they are not counted.
-fn roots_between(poly: &Polynomial, lo: Rational, hi: Rational) -> Result<usize, StepError> {
+pub(super) fn roots_between(poly: &Polynomial, lo: Rational, hi: Rational) -> Result<usize, StepError> {
     let mut reduced = poly.squarefree().map_err(StepError::Canon)?;
     if reduced.degree().unwrap_or(0) < 1 {
         return Ok(0);
