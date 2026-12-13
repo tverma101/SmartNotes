@@ -66,7 +66,7 @@ it reliably; where it cannot be, the line stays grey.
 |---|---|
 | Move around | One finger to scroll, two to zoom |
 | Add worksheet room | On the page view, put one finger above a question's bottom edge and one below it. Spread vertically and release |
-| See the steps | Spread two fingers on a line, handwritten or typed, or on a question such as `dy/dx =`. A little shows the next step, all the way shows every step to the answer. Between two right lines it shows the work you skipped. Pinch to fold them away |
+| See the steps | Spread two fingers on a line, handwritten or typed, or on a question such as `dy/dx =`. A little shows the next step, all the way shows every step to the answer. Between two right lines it shows the work you skipped. Pinch to fold them away. A trackpad works too |
 | See the answer | Tap a line, then drag it down. A wrong line shows how it should read, a right one shows what you did and where it ends up. Let go early to put it back |
 | Check a line | Tap it to see why it is right, wrong or unsure |
 | Undo, redo | Two-finger tap, three-finger tap |

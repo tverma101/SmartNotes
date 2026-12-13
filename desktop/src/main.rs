@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use rfd::FileDialog;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
@@ -227,7 +227,15 @@ impl ApplicationHandler<Event> for Shell {
                     self.app.scroll_at(self.at.0, self.at.1, dx, dy);
                 }
             }
-            WindowEvent::PinchGesture { delta, .. } => self.app.zoom(self.at.0, self.at.1, 1.0 + delta as f32),
+            WindowEvent::PinchGesture { delta, phase, .. } => {
+                let phase = match phase {
+                    TouchPhase::Started => Phase::Down,
+                    TouchPhase::Moved => Phase::Move,
+                    TouchPhase::Ended => Phase::Up,
+                    TouchPhase::Cancelled => Phase::Cancel,
+                };
+                self.app.pinch(self.at.0, self.at.1, 1.0 + delta as f32, phase);
+            }
             WindowEvent::ModifiersChanged(m) => self.keys = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let command = self.keys.super_key() || self.keys.control_key();

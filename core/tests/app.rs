@@ -13090,6 +13090,27 @@ fn a_loose_domain_only_identity_is_yellow_and_never_green() {
 }
 
 #[test]
+fn a_written_question_with_no_answer_yet_is_dragged_for_it() {
+    const ASKED: &str = "int_0^2 (3x^2-2x+1) dx =";
+    let said = "Not answered yet. Spread on it for the steps, or drag it down for the answer.";
+    let mut boxed = checked_step_desk(vec![strong_read(ASKED)]);
+    let tap = step_middle(&boxed, 0);
+    let mut loose = auto_desk(auto_note(943, &[(ASKED, 100.0, 200.0, 7)]));
+    assert!(auto_read(&mut loose, vec![strong_read(ASKED)]));
+    loose.wait(0.5);
+    let line = loose.app.auto_specs()[0].lines[0].clone();
+    let at = screen(&loose, (line.left + line.right) / 2.0, (line.top + line.bottom) / 2.0);
+    for (d, at) in [(&mut boxed, tap), (&mut loose, at)] {
+        d.send(3, Kind::Finger, Phase::Down, at[0], at[1]);
+        d.send(3, Kind::Finger, Phase::Up, at[0], at[1]);
+        d.wait(0.6);
+        assert_eq!((d.app.shown_live_tip(), d.app.shown_answer()), (Some(said), None), "a tap gives nothing away");
+        tap_and_drag(d, at, 120.0);
+        assert_eq!(d.app.shown_answer(), Some("= 6"));
+    }
+}
+
+#[test]
 fn loose_steps_unfold_and_pull_like_boxed_ones() {
     let n = auto_note(942, &[("2x+6=14", 100.0, 200.0, 7), ("2x=20", 100.0, 310.0, 11)]);
     let mut d = auto_desk(n);
@@ -13556,9 +13577,14 @@ fn typed_wrong_desk() -> (Desk, [f32; 2]) {
 /// A desk with `text` typed on it, and the screen point of the bottom edge
 /// of paragraph `para`.
 fn typed_desk(text: &str, para: usize) -> (Desk, [f32; 2]) {
+    typed_desk_at(240.0, text, para)
+}
+
+/// [`typed_desk`] with the text starting `y` down the screen.
+fn typed_desk_at(y: f32, text: &str, para: usize) -> (Desk, [f32; 2]) {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
-    d.tap(300.0, 240.0);
+    d.tap(300.0, y);
     d.write(text);
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(1.0);
@@ -13587,6 +13613,110 @@ fn pull_typed_row(d: &mut Desk) {
     d.wait(1.0);
     drag_slowly(d, at, 120.0);
     d.wait(0.6);
+}
+
+/// The middle of the typed row whose bottom edge is `c`.
+fn row_middle(c: [f32; 2]) -> [f32; 2] {
+    [c[0], c[1] - 14.0]
+}
+
+#[test]
+fn a_typed_question_is_dragged_for_its_answer_like_a_handwritten_one() {
+    // A finger with the pen in hand, or with the text tool still up.
+    for tool in [Tool::Pen, Tool::Words] {
+        let (mut d, c) = typed_desk_at(460.0, "int_0^2 (3x^2-2x+1) dx =", 0);
+        // Typing lifted the line. Put it back down where the tools, which go
+        // to the top while typing, do not land on it.
+        let was = d.app.scene.camera.y;
+        d.drag(Kind::Finger, [800.0, 420.0], [800.0, 620.0]);
+        d.wait(1.5);
+        let c = [c[0], c[1] + d.app.scene.camera.y - was];
+        assert!(c[1] > 380.0, "{c:?}");
+        d.app.tool = tool;
+        let (cam, at) = (d.app.scene.camera, row_middle(c));
+        tap_and_drag(&mut d, at, 120.0);
+        assert_eq!(d.app.shown_answer(), Some("= 6"), "with {tool:?}");
+        assert!(!d.app.is_typing());
+        // What it says has to fit what is typed.
+        d.app.tool = Tool::Words;
+        d.tap(at[0], at[1]);
+        d.wait(0.6);
+        assert!(d.app.is_typing(), "a tap still edits the line");
+        assert_eq!(d.app.shown_answer(), None);
+        assert!(d.app.scene.camera.zoom == cam.zoom);
+    }
+    // Resting on it first does the same, and lets go early to put it back.
+    let (mut d, c) = typed_desk("int_0^2 (3x^2-2x+1) dx =", 0);
+    let [x, y] = row_middle(c);
+    for (far, shown) in [(30.0, None), (120.0, Some("= 6"))] {
+        d.wait(1.0);
+        d.send(3, Kind::Finger, Phase::Down, x, y);
+        d.wait(0.7);
+        d.app.frame(d.t);
+        for k in 1..=20 {
+            d.send(3, Kind::Finger, Phase::Move, x, y + far * k as f32 / 20.0);
+            d.wait(0.02);
+        }
+        d.wait(0.2);
+        d.send(3, Kind::Finger, Phase::Up, x, y + far);
+        d.wait(0.6);
+        assert_eq!(d.app.shown_answer(), shown, "after {far}");
+    }
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_mouse_drags_a_typed_question_for_its_answer() {
+    let (mut d, c) = typed_desk("d/dx (x^2 sin(x)) =", 0);
+    d.app.tool = Tool::Words;
+    let [x, y] = row_middle(c);
+    d.drag(Kind::Mouse, [x, y], [x, y + 120.0]);
+    d.wait(0.6);
+    assert!(d.app.shown_answer().is_some_and(|a| a.contains("cos(x)")), "{:?}", d.app.shown_answer());
+    assert!(!d.app.is_typing(), "and does not start typing");
+}
+
+#[test]
+fn a_drag_on_typed_words_still_scrolls() {
+    let (mut d, c) = typed_desk("read chapter 4", 0);
+    let y0 = d.app.scene.camera.y;
+    let at = row_middle(c);
+    tap_and_drag(&mut d, at, -120.0);
+    assert!(d.app.scene.camera.y < y0 - 60.0, "nothing to show, so the page moves");
+    assert_eq!(d.app.shown_answer(), None);
+}
+
+/// A trackpad pinch at `at` that ends `wide` times as wide as it began.
+fn trackpad(d: &mut Desk, at: [f32; 2], wide: f32) {
+    d.app.pinch(at[0], at[1], 1.0, Phase::Down);
+    for _ in 0..10 {
+        d.app.pinch(at[0], at[1], wide.powf(0.1), Phase::Move);
+        d.wait(0.01);
+    }
+    d.app.pinch(at[0], at[1], 1.0, Phase::Up);
+    d.wait(0.6);
+}
+
+#[test]
+fn a_trackpad_pinch_over_a_line_opens_its_steps_and_zooms_elsewhere() {
+    let (mut d, c) = typed_desk("int_0^2 (3x^2-2x+1) dx =", 0);
+    let (at, zoom) = (row_middle(c), d.app.scene.camera.zoom);
+    trackpad(&mut d, at, 1.2);
+    let some = d.app.shown_steps().expect("a small pinch shows a step").len();
+    trackpad(&mut d, at, 3.0);
+    let all = d.app.shown_steps().expect("a full one shows them all");
+    assert!(all.len() > some, "{some} then {}", all.len());
+    assert_eq!(all.last(), Some(&"= 6"));
+    assert_eq!(d.app.scene.camera.zoom, zoom, "and the page stays put");
+    trackpad(&mut d, at, 0.3);
+    assert_eq!(d.app.shown_steps(), None, "closing folds them");
+    trackpad(&mut d, at, 0.8);
+    assert!(d.app.scene.camera.zoom < zoom, "with nothing to fold it zooms out");
+    let zoom = d.app.scene.camera.zoom;
+    trackpad(&mut d, [at[0], at[1] + 300.0], 1.5);
+    assert!(d.app.scene.camera.zoom > zoom && d.app.shown_steps().is_none(), "and away from the line it zooms in");
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None);
 }
 
 #[test]

@@ -4,7 +4,7 @@
 //! What unfolds is drawn, never written: it is not ink, is not saved and
 //! changes no verdict. Every step is one the checker proved.
 
-use crate::app::{App, Ease, Screen};
+use crate::app::{App, Ease, Phase, Screen};
 use crate::check::LineState;
 use crate::draw::{rect, Face};
 use crate::insight;
@@ -22,6 +22,10 @@ use std::rc::Rc;
 const STEP_TRAVEL: f32 = 34.0;
 const ALL_LEAST: f32 = 60.0;
 const ALL_MOST: f32 = 190.0;
+/// How far apart a trackpad's fingers count as starting, and how far they
+/// have to go to mean anything, in dp.
+const PAD_SPAN: f32 = 150.0;
+const PAD_LEAST: f32 = 8.0;
 /// How long the rows take to settle once the fingers lift.
 const SETTLE: f64 = 0.26;
 /// The gap above the first row and below the last.
@@ -316,6 +320,15 @@ pub(crate) fn reach(base: f32, all: usize, change: f32, start: f32) -> f32 {
     (base + change / step).clamp(0.0, all)
 }
 
+/// A trackpad pinch moving the steps under one line: how many were out when
+/// it began, how many there are, and how wide it has gone since.
+#[derive(Clone, Copy)]
+pub(crate) struct Pad {
+    pub base: f32,
+    pub all: usize,
+    pub wide: f32,
+}
+
 impl App {
     /// What unfolds under line `l`, worked out once per page of lines.
     pub(crate) fn rows_under(&self, work: Work, l: usize) -> Option<Rc<Vec<Row>>> {
@@ -385,6 +398,14 @@ impl App {
         Some(page)
     }
 
+    /// Whether a line is a question that is still open and that the working
+    /// is known for.
+    pub(crate) fn unanswered(&self, work: Work, l: usize) -> bool {
+        self.line_in(work, l).is_some_and(|(line, _, state)| {
+            !holds(&state) && !matches!(state, LineState::Wrong { .. } | LineState::Carried { .. }) && asks(&line)
+        }) && self.rows_under(work, l).is_some()
+    }
+
     /// One line, the last line before it that was right, and what the
     /// checker said of it.
     pub(crate) fn line_in(&self, work: Work, l: usize) -> Option<(String, Option<String>, LineState)> {
@@ -443,6 +464,40 @@ impl App {
         if let Some(u) = &mut self.unfolded {
             u.open = Ease::at(open);
             self.dirty = true;
+        }
+    }
+
+    /// A trackpad pinch at the pointer, `by` times as wide as a moment ago.
+    /// Over a line with steps it opens and folds them, as two fingers on a
+    /// screen do, and anywhere else it zooms.
+    pub fn pinch(&mut self, x: f32, y: f32, by: f32, phase: Phase) {
+        if phase == Phase::Down {
+            self.trackpad = None;
+            self.pad_decided = false;
+        }
+        let by = if by.is_finite() && by > 0.0 { by } else { 1.0 };
+        if by != 1.0 && !self.pad_decided {
+            self.pad_decided = true;
+            self.trackpad = self.steps_near(x, y, by > 1.0);
+        }
+        let Some(mut pad) = self.trackpad else {
+            if by != 1.0 {
+                self.zoom(x, y, by);
+            }
+            return;
+        };
+        pad.wide *= by;
+        let change = (pad.wide - 1.0) * PAD_SPAN;
+        self.trackpad = Some(pad);
+        self.unfold_to(reach(pad.base, pad.all, change, PAD_SPAN));
+        if matches!(phase, Phase::Up | Phase::Cancel) {
+            self.trackpad = None;
+            if phase == Phase::Cancel || change.abs() < PAD_LEAST {
+                self.unfold_to(pad.base);
+                self.settle_unfold(false);
+            } else {
+                self.settle_unfold(change > 0.0);
+            }
         }
     }
 

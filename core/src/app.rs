@@ -39,6 +39,8 @@ const MARGIN: f32 = 16.0;
 const ROOMY: f32 = 900.0;
 pub(crate) const CHROME_BACK: f64 = 1.1;
 const HOLD: f64 = 0.5;
+/// Said of a question with no answer yet, when its working is known.
+const UNANSWERED: &str = "Not answered yet. Spread on it for the steps, or drag it down for the answer.";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -233,6 +235,8 @@ pub(crate) struct WordHint {
     pub previous: Option<String>,
     pub evidence: Option<Counterexample>,
     pub domain: Option<Box<TrigEvidence>>,
+    /// The text the card was made for, when nothing is wrong with its line.
+    pub plain: Option<String>,
 }
 
 /// The contents of a typed card before its place on the page is known.
@@ -1114,6 +1118,10 @@ pub struct App {
     pub(crate) unfolded: Option<crate::unfold::Unfolded>,
     /// What the last touches on lines were, and the line being dragged.
     pub(crate) pulls: crate::pull::Pulls,
+    /// The steps a trackpad pinch is moving, and whether the pinch under way
+    /// has been given to steps or to zoom yet.
+    pub(crate) trackpad: Option<crate::unfold::Pad>,
+    pub(crate) pad_decided: bool,
     /// What unfolds under each line, by page text, line and verdicts.
     pub(crate) unfolds: Unfolds,
     /// Last pen or hover moment, for the lines-as-I-write tidy pause.
@@ -1584,6 +1592,8 @@ impl App {
             reading_target: None,
             unfolded: None,
             pulls: Default::default(),
+            trackpad: None,
+            pad_decided: false,
             unfolds: Default::default(),
             last_activity: 0.0,
             write_seen: None,
@@ -2984,6 +2994,9 @@ impl App {
                 }
             }
             Phase::Move => {
+                if self.pull_typed(p) {
+                    return;
+                }
                 let far = |x: f32, y: f32, d: f32| (p.x - x).hypot(p.y - y) > d;
                 if let Some((_, h @ (Hit::Hue | Hit::Shade | Hit::Weight), ..)) = self.pressed.filter(|h| h.0 == p.id) {
                     return self.slide_on(h, p.x, p.y);
@@ -3043,6 +3056,9 @@ impl App {
             }
             Phase::Up => {
                 self.held = None;
+                if let Some((_, h, at)) = self.pulls.typed.take().filter(|(id, ..)| *id == p.id) {
+                    self.pulls.tapped = Some((h, self.now, at));
+                }
                 if finger && self.pinch.is_some() {
                     self.pressed = None;
                     self.touch_up(p);
@@ -3104,6 +3120,7 @@ impl App {
         self.player = None;
         self.fling = None;
         self.pressed_path.clear();
+        self.pulls.typed = None;
         self.dirty = true;
         let hit = self.hits.iter().rev().find(|(a, _)| a.has(p.x, p.y)).map(|(_, h)| *h);
         if let Some(h) = hit {
@@ -3137,6 +3154,10 @@ impl App {
         if self.aid_down(p) {
             return;
         }
+        if let Some(h) = self.typed_row_at(p) {
+            self.pulls.typed = Some((p.id, h, [p.x, p.y]));
+            (self.pulls.pressed, self.pulls.stirred) = (self.now, None);
+        }
         // The tap that puts a text box down doesn't start another.
         if wrote && self.tool == Tool::Words {
             if finger {
@@ -3159,7 +3180,7 @@ impl App {
                 self.cancel();
                 self.chrome.go(1.0, self.now, 0.2);
             }
-            if self.touches.down.is_empty() && !self.aid.lifting() {
+            if self.touches.down.is_empty() && !self.aid.lifting() && self.pulls.typed.is_none() {
                 self.held = Some((p.id, p.x, p.y, self.now));
             }
             self.touch_down(p);
@@ -4711,7 +4732,7 @@ impl App {
         let Some(line) = n.lines(q).get(l).copied() else { return };
         let frame = n.questions[q].frame;
         let located = slip(n.line_states().get(&q), n.line_texts.get(&q), l);
-        let words = self.live_message(i, q, l);
+        let words = if self.unanswered(Work::Boxed(q), l) { (UNANSWERED.to_string(), None) } else { self.live_message(i, q, l) };
         let x = line.left.max(frame.x + 16.0);
         let w = (frame.right() - x - 24.0).max(180.0);
         self.note_help_handwritten(i, q, l);
@@ -4728,12 +4749,13 @@ impl App {
         }
         let Some(line) = spec.lines.get(l) else { return };
         let given = matches!(self.notes[i].auto_states.get(&key).and_then(|s| s.get(l)), Some(LineState::Premise));
-        if !given && self.live_mark_auto(key, l).is_none() {
+        let open = self.unanswered(Work::Loose(key), l);
+        if !given && !open && self.live_mark_auto(key, l).is_none() {
             return;
         }
         let n = &self.notes[i];
         let located = slip(n.auto_states.get(&key), n.auto_texts.get(&key), l);
-        let words = self.live_message_auto(i, key, l);
+        let words = if open { (UNANSWERED.to_string(), None) } else { self.live_message_auto(i, key, l) };
         let x = line.left.min(PAGE_W - 204.0);
         // With no box to stay in, the words may run to the page's edge.
         let w = (PAGE_W - x - 24.0).clamp(180.0, 620.0);
@@ -6697,6 +6719,9 @@ impl App {
     /// makes the card stale, so it closes instead of naming a value the
     /// line no longer claims.
     fn word_hint_still(&self, text: &str, h: &WordHint) -> bool {
+        if let Some(was) = &h.plain {
+            return was == text;
+        }
         // A correction is proved against one line: if that line moved,
         // the card goes rather than show an answer for gone text.
         if h.correction.is_some() {
@@ -6845,9 +6870,24 @@ impl App {
             previous: card.previous,
             evidence: card.evidence,
             domain: card.domain,
+            plain: None,
         });
         self.hint_open = Ease::at(0.0);
         self.hint_open.go(1.0, self.now, 0.32);
+    }
+
+    /// A card under a typed line that is not wrong, saying `message`. A drag
+    /// on the line opens it.
+    pub(crate) fn open_plain_card(&mut self, k: usize, para: usize, message: String) {
+        let Screen::Note(i) = self.screen else { return };
+        let Body::Words { text, .. } = &self.notes[i].items()[k].body else { return };
+        let Some(source) = words::paragraph(text, para).map(str::to_string) else { return };
+        let plain = Some(text.clone());
+        self.note_help_typed(i, k, para);
+        self.hint = None;
+        self.live_tip = None;
+        self.unfolded = None;
+        self.word_hint = Some(WordHint { level: 1, hint_text: None, located: None, witness: None, correction: None, goal: None, before: None, explain: None, item: k, para, source, message, answer: None, previous: None, evidence: None, domain: None, plain });
     }
 
     /// The visible hint text, for tests and accessibility.
@@ -7366,6 +7406,22 @@ impl App {
     /// A claimed pinch opening room, as (question, space in page units).
     pub(crate) fn pinch_opening(&self) -> Option<(usize, f32)> {
         self.pinch.filter(|pr| pr.kind == PinchKind::Room && pr.claimed).map(|pr| (pr.q, pr.extra))
+    }
+
+    /// Takes hold of the steps under the line at the pointer, when there are
+    /// any left to bring `out` or to fold away.
+    pub(crate) fn steps_near(&mut self, x: f32, y: f32, out: bool) -> Option<crate::unfold::Pad> {
+        let reach = 34.0;
+        let (a, b) = ([x, y - reach], [x, y + reach]);
+        let target = [self.step_pinch_target(a, b), self.word_pinch_target(a, b)].into_iter().flatten().filter(|t| t.steps).min_by(|p, q| {
+            let far = |t: &StepTarget| (t.anchor - self.camera.to_world(x, y)[1]).abs();
+            far(p).total_cmp(&far(q))
+        })?;
+        let (work, line) = (target.work, target.line);
+        let base = self.unfolded_here(work, line).map_or(0.0, |u| u.open.to);
+        let all = self.rows_under(work, line).map_or(0, |rows| rows.len());
+        let room = if out { base < all as f32 } else { base > 0.0 };
+        (room && self.begin_unfold(work, line)).then_some(crate::unfold::Pad { base, all, wide: 1.0 })
     }
 
     /// Takes hold of the edge two fingers landed astride, if there is one:

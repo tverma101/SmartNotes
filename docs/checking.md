@@ -2074,12 +2074,15 @@ of the gestures below do anything to it.
   way shows them down to the answer. Under a wrong line the first row says
   where to look, the next is the line as it should have read, and the rest go
   on from there. Between two right lines only the work skipped between them
-  shows.
+  shows. On a computer, pinching on the trackpad over a line does the same;
+  away from one, or once every step shows, it zooms.
 - **Tapping a line and dragging it down** pulls its answer out from under it
   (`core/src/pull.rs`). A wrong line shows how it should read, with the changed
   part in green. A right line says what the step did and shows where the
-  problem ends. A starting line says how to begin. Resting a finger on the
-  line first works as well as the tap.
+  problem ends. A starting line, or a question ending in `=`, says how to
+  begin and shows the answer. Resting a finger on the line first works as well
+  as the tap. Typed lines do the same, and with the text tool a mouse or a pen
+  drags them without the tap.
 
 The question in front also shows one small dot beside its number for each step
 left, counted from its last line while that line is right. The dots are

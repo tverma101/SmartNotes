@@ -431,6 +431,8 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
                 | LineState::LongDivision => icon(l, CHECK, cx, cy, size * 0.04, right),
                 LineState::Wrong { .. } | LineState::Carried { .. } => icon(l, CLOSE, cx, cy, size * 0.035, wrong),
                 LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => icon(l, DIAMOND, cx, cy, size * 0.035, domain),
+                // Nothing has been claimed yet, and a dash there reads as a minus.
+                LineState::Unsupported(_) if r.text.trim_end().ends_with('=') => {}
                 LineState::Unsupported(_) => {
                     let w = size * 0.36;
                     l.fill(rect(cx - w / 2.0, cy - size * 0.03, w, (size * 0.06).max(1.2)), mix(IDLE, paper, 0.1));
@@ -783,6 +785,10 @@ impl App {
         let k = out(foot);
         if let Some(explain) = &h.explain {
             self.draw_explain(explain, [x, foot, w], k, inks, [Hit::WordExplainSend, Hit::WordExplainCancel]);
+            return;
+        }
+        // Nothing is marked on a line that is not wrong, so nothing to ignore.
+        if h.plain.is_some() {
             return;
         }
         let mut baseline = foot;
@@ -1626,7 +1632,8 @@ impl App {
                     None => {
                         // A given line has no mark, but its working can be
                         // brought out from it.
-                        if !self.reading && matches!(state, LineState::Premise) && self.rows_under(Work::Loose(spec.key), i).is_some() {
+                        let work = Work::Loose(spec.key);
+                        if !self.reading && (matches!(state, LineState::Premise) && self.rows_under(work, i).is_some() || self.unanswered(work, i)) {
                             let r = rect(line.left - 16.0, line.top - 4.0, (line.right - line.left) + 32.0, (line.bottom - line.top) + 8.0);
                             self.hit(cam.to_screen(r), Hit::LiveStepAuto(spec.key, i));
                         }

@@ -8,6 +8,7 @@
 use crate::app::{App, Ease, Hit, Kind, LiveTip, Pointer, Screen, Tool, WordHint};
 use crate::check::LineState;
 use crate::insight::Correction;
+use crate::model::Body;
 use crate::shapes::Shape;
 use crate::unfold::{Unfolded, Work};
 use crate::worked;
@@ -42,6 +43,8 @@ pub(crate) struct Pulls {
     /// When the last ink was finished.
     pub wrote: Option<f64>,
     pub held: Option<Pull>,
+    /// A press on a typed line, which has no button of its own there.
+    pub typed: Option<(i32, Hit, [f32; 2])>,
 }
 
 /// A line being dragged.
@@ -111,6 +114,53 @@ impl App {
         !(x >= left && x <= right && y >= top && y <= bottom)
     }
 
+    /// The typed line under a press that a drag could bring an answer out
+    /// of. Not where the press would draw or move a selection.
+    pub(crate) fn typed_row_at(&self, p: &Pointer) -> Option<Hit> {
+        let blocked = self.reading || self.typing.is_some() || self.menu.is_some() || self.touches_down() > 0 || matches!(p.kind, Kind::Eraser | Kind::Button);
+        if blocked || self.inks(p.kind) || p.kind != Kind::Finger && self.tool != Tool::Words || self.on_selection(p.x, p.y) {
+            return None;
+        }
+        // A tap with the text tool opens the line to type in, and the page may
+        // move to make room. A drag from the same spot is still about it.
+        if let Some((h @ Hit::Word(k, para), at, [x, y])) = self.pulls.tapped.filter(|_| self.tool == Tool::Words) {
+            if self.now - at < AFTER_TAP && (p.x - x).hypot(p.y - y) < PEN_NEAR && self.told(Work::Typed(k), para).is_some() {
+                return Some(h);
+            }
+        }
+        let [x, y] = self.camera.to_world(p.x, p.y);
+        let gap = self.gap();
+        let n = self.note()?;
+        n.items().iter().enumerate().rev().filter(|(_, item)| item.alive && self.focus.is_none_or(|q| item.question == Some(q))).find_map(|(k, item)| {
+            let Body::Words { text, size, look, ticks, .. } = &item.body else { return None };
+            let [mx, my] = item.middle();
+            let (x, y) = (x - item.bounds.x, y - item.bounds.y - gap.shift(item.question, mx, my));
+            let runs = crate::words::runs(&self.scene.text, text, *size, look, *ticks, item.bounds.w, self.shelf.prefs.sums);
+        let row = runs.iter().find(|r| r.para_state.is_some() && y >= r.y && y < r.y + r.h && x >= r.x - 12.0 && x <= r.x + r.w + 12.0)?;
+            (!self.ignored(k, row.para) && self.told(Work::Typed(k), row.para).is_some()).then_some(Hit::Word(k, row.para))
+        })
+    }
+
+    /// A press on a typed line has moved. True once it is a pull.
+    pub(crate) fn pull_typed(&mut self, p: &Pointer) -> bool {
+        let Some((_, h, from)) = self.pulls.typed.filter(|(id, ..)| *id == p.id) else { return false };
+        let gone = (p.x - from[0]).hypot(p.y - from[1]);
+        if gone > STRAY && self.pulls.stirred.is_none() {
+            self.pulls.stirred = Some(self.now);
+        }
+        if gone <= 18.0 {
+            return false;
+        }
+        self.pulls.typed = None;
+        if !self.begin_pull(h, from, p) {
+            return false;
+        }
+        if self.live.is_some() {
+            self.cancel();
+        }
+        true
+    }
+
     /// A drag has left the spot on line `h` where it was pressed. Takes it
     /// as a pull when the line was tapped just before, when a finger
     /// rested on it first, or when its card is open and it is drawn down.
@@ -121,6 +171,8 @@ impl App {
         let Some((work, l)) = self.line_of(h) else { return false };
         let hand = p.kind == Kind::Finger && !self.inks(p.kind);
         let tapped = self.pulls.tapped.is_some_and(|(was, at, [x, y])| was == h && self.pulls.pressed - at < AFTER_TAP && (hand || (from[0] - x).hypot(from[1] - y) < PEN_NEAR));
+        // Dragging on a text box does nothing else with a mouse or a pen.
+        let typed = p.kind != Kind::Finger && self.tool == Tool::Words && matches!(work, Work::Typed(_));
         let rested = hand && self.pulls.stirred.unwrap_or(self.now) - self.pulls.pressed >= REST;
         let open = self.hint_open.to == 1.0
             && match work {
@@ -130,12 +182,18 @@ impl App {
             };
         let (dx, dy) = (p.x - from[0], p.y - from[1]);
         let drawn_down = hand && open && dy > dx.abs();
-        if !(tapped || rested || drawn_down) {
+        if !(tapped || rested || typed || drawn_down) {
             return false;
         }
         let Some(told) = self.told(work, l) else { return false };
         let before = Before { tip: self.live_tip.clone(), word: self.word_hint.clone(), steps: self.unfolded.clone() };
         self.open_help(h);
+        // A typed line with nothing wrong has no card of its own.
+        if let Work::Typed(item) = work {
+            if self.word_hint.as_ref().is_none_or(|card| (card.item, card.para) != (item, l)) {
+                self.open_plain_card(item, l, told.words.clone().unwrap_or_default());
+            }
+        }
         let level = self.answer_level();
         match work {
             Work::Typed(item) => match &mut self.word_hint {
@@ -224,6 +282,7 @@ impl App {
         let (line, before, state) = self.line_in(work, l)?;
         let rows = self.rows_under(work, l);
         let maths = |r: &crate::unfold::Row| r.line.clone().map(|line| Rc::new(Correction { right: 0..0, wrong: 0..0, sure: false, line }));
+        let asked = self.unanswered(work, l);
         let last = rows.as_ref().and_then(|rows| rows.iter().rev().find_map(maths));
         Some(match state {
             // The card already has the corrected line when one change mends
@@ -231,12 +290,12 @@ impl App {
             LineState::Wrong { .. } => Told { goal: rows.as_ref().and_then(|rows| rows.iter().find_map(maths)), words: None },
             LineState::Carried { .. } => Told { goal: last, words: None },
             LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => Told { goal: None, words: None },
-            state if matches!(state, LineState::Premise) || worked::plainly_right(&state) => {
+            state if matches!(state, LineState::Premise) || asked || worked::plainly_right(&state) => {
                 let done = before.and_then(|before| worked::why(&before, &line)).map(|why| format!("This step: {why}"));
                 let first = || rows.as_ref().and_then(|rows| rows.iter().map(|r| r.why.as_str()).find(|why| !why.is_empty())).map(|why| format!("Start here: {why}"));
                 let words = match (done, &last) {
                     (Some(done), _) => Some(done),
-                    (None, Some(_)) if matches!(state, LineState::Premise) => first().or(Some("Worked out from this line.".into())),
+                    (None, Some(_)) if asked || matches!(state, LineState::Premise) => first().or(Some("Worked out from this line.".into())),
                     (None, Some(_)) => Some("This step is right. Worked out from here.".into()),
                     (None, None) => None,
                 };
