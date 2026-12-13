@@ -347,7 +347,7 @@ fn split_additive(text: &str) -> Vec<(bool, String)> {
 
 /// Whether `var` stands as its own letter in `text` (not inside a word
 /// such as the `x` of `dx` or the `u` of `sqrt`).
-fn names_var(text: &str, var: char) -> bool {
+pub(crate) fn names_var(text: &str, var: char) -> bool {
     let chars: Vec<char> = text.chars().collect();
     chars.iter().enumerate().any(|(index, c)| {
         *c == var
@@ -358,7 +358,7 @@ fn names_var(text: &str, var: char) -> bool {
 
 /// Replaces every standalone `var` in `text` with `replacement`, in one
 /// pass over the written text.
-fn substitute_var(text: &str, var: char, replacement: &str) -> String {
+pub(crate) fn substitute_var(text: &str, var: char, replacement: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     for (index, c) in chars.iter().enumerate() {

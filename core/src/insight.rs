@@ -8,9 +8,9 @@
 
 use crate::math::{
     check_step, derivative_claim, integral_claim, is_constant_claim, is_derivative, is_integral_claim,
-    is_limit, is_series_claim, is_trig_claim, limit_claim, parse, series_claim, trig_claim, AngleUnit,
+    is_limit, is_series_claim, is_trig_claim, limit_claim, names_var, parse, series_claim, trig_claim, AngleUnit,
     DerivativeCheck, DerivativeEvidence, Expr, IntegralCheck, IntegralEvidence, LimitValue, Polynomial,
-    Rational, SeriesCheck, SeriesEvidence, Step, TrigCheck, TrigEvidence,
+    Rational, SeriesCheck, SeriesEvidence, Step, substitute_var, TrigCheck, TrigEvidence,
 };
 
 const MAX_BYTES: usize = 400;
@@ -47,6 +47,7 @@ pub enum SlipKind {
     DroppedTerm,
     Arithmetic,
     Distribution,
+    Factoring,
     Exponent,
     LostSolution,
     DerivativeRule,
@@ -92,9 +93,44 @@ pub fn correction(previous: &str, line: &str) -> Option<Correction> {
     if previous.len() > MAX_BYTES || line.len() > MAX_BYTES {
         return None;
     }
+    if let Some(letter) = own_letter(line) {
+        let x = |s: &str| substitute_var(s, letter, "x");
+        let c = correction(&x(previous), &x(line))?;
+        let line = substitute_var(&c.line, 'x', &letter.to_string());
+        return (line.len() == c.line.len() && (proven(previous, &line) || proven("", &line))).then_some(Correction { line, ..c });
+    }
     if let Some(slip) = locate(previous, line) {
-        let right = slip.start..slip.fixed.len().checked_sub(line.len() - slip.end)?;
-        return Some(Correction { line: slip.fixed, wrong: slip.start..slip.end, right, sure: true });
+        if slip.kind == SlipKind::LostSolution {
+            return lost_root(previous, line);
+        }
+        let other = other_side(previous, line, slip.side);
+        if slip.kind == SlipKind::DroppedTerm {
+            if let Some(c) = gathered(previous, line) {
+                return Some(c);
+            }
+        }
+        // A term miscopied from the line above is put back. But a side
+        // that was rewritten is not mended by writing the old one again:
+        // the rewriting, or the other side, is put right instead.
+        if restates(previous, &slip.fixed) {
+            let lone = split_eq(line).is_some_and(|eq| terms_of(side_text(line, eq, slip.side)).len() == 1);
+            match slip.kind {
+                SlipKind::Factoring => return other,
+                SlipKind::DroppedTerm if other.is_some() => return other,
+                SlipKind::Sign if lone && other.is_some() => return other,
+                _ => {}
+            }
+        }
+        // A sign could as well be wrong on the other side.
+        let sure = !(slip.kind == SlipKind::Sign && other.is_some_and(|c| only_sign(line, &c)));
+        // A term that goes takes the space before it along.
+        let kept = line.char_indices().zip(slip.fixed.chars()).find(|((_, a), b)| a != b).map_or(line.len().min(slip.fixed.len()), |((i, _), _)| i);
+        let start = slip.start.min(kept);
+        let right = start..slip.fixed.len().checked_sub(line.len() - slip.end)?;
+        return Some(Correction { line: slip.fixed, wrong: start..slip.end, right, sure });
+    }
+    if let Some(fix) = named_derivative(previous, line) {
+        return Some(fix);
     }
     if let Some(fix) = exact_fix(previous, line) {
         return Some(fix.correction());
@@ -113,6 +149,227 @@ pub fn correction(previous: &str, line: &str) -> Option<Correction> {
     // every single change and refused: there its refusal stands.
     let sure = repairs.unique && !poly_eq_step(previous, line);
     Some(Correction { line: fixed, wrong: start..end, right: start..start + r.to.len(), sure })
+}
+
+/// The proved correction of wrong line `l` of a whole page. `before` is the
+/// last checked line above it. Where that line alone does not settle it, the
+/// question an `= ...` goes on from, or any earlier line, may; whatever is
+/// offered, the page with that one line changed has to check.
+pub fn page_correction(lines: &[&str], l: usize, before: &str) -> Option<Correction> {
+    let line = *lines.get(l)?;
+    let holds = |c: &Correction| {
+        let mut page = lines[..=l].to_vec();
+        page[l] = &c.line;
+        use crate::check::LineState;
+        // Said plainly right: not context, not a guess, not right only in places.
+        !matches!(
+            crate::check::check(&page).lines.get(l),
+            None | Some(
+                LineState::Premise
+                    | LineState::Wrong { .. }
+                    | LineState::Carried { .. }
+                    | LineState::Unsupported(_)
+                    | LineState::TrigDomainOnly { .. }
+            )
+        )
+    };
+    if let Some(c) = correction(before, line).filter(holds) {
+        return Some(c);
+    }
+    let goes_on = line.trim_start().starts_with('=');
+    let signs = equals_at(line);
+    if goes_on || signs.len() > 1 {
+        let asked = if goes_on { lines[..l].iter().rev().find(|t| !t.trim_start().starts_with('='))? } else { line };
+        let head = asked[..equals_at(asked).first().copied().unwrap_or(asked.len())].trim();
+        for (i, at) in signs.iter().enumerate() {
+            let (from, to) = (at + 1, signs.get(i + 1).copied().unwrap_or(line.len()));
+            let claim = format!("{head} ={}", &line[from..to]);
+            let lead = claim.len() - (to - from);
+            let Some(c) = correction("", &claim).filter(|c| c.line.starts_with(&claim[..lead])) else { continue };
+            let back = |r: &std::ops::Range<usize>| r.start - lead + from..r.end - lead + from;
+            let found = Correction {
+                line: format!("{}{}{}", &line[..from], &c.line[lead..], &line[to..]),
+                wrong: back(&c.wrong),
+                right: back(&c.right),
+                sure: c.sure,
+            };
+            if holds(&found) {
+                return Some(found);
+            }
+        }
+    }
+    lines[..l].iter().rev().take(MAX_TERMS).filter(|t| **t != before).find_map(|t| correction(t, line).filter(holds))
+}
+
+/// The equals signs of a line outside any bracket, as byte offsets.
+fn equals_at(line: &str) -> Vec<usize> {
+    let mut depth = 0i32;
+    let mut found = Vec::new();
+    for (i, c) in line.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '=' if depth == 0 && !line[..i].ends_with(['<', '>', '!']) => found.push(i),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The letter a derivative line is about when it is not `x`. The rules are
+/// written in `x`, so such a line is worked in `x` and named back.
+fn own_letter(line: &str) -> Option<char> {
+    let letter = line.trim_start().strip_prefix("d/d")?.chars().next().filter(|c| c.is_ascii_lowercase() && *c != 'x')?;
+    (!names_var(line, 'x') && names_var(line, letter)).then_some(letter)
+}
+
+/// `5x = 4` under `3x + 1 = 2x + 5`, where the numbers were gathered rightly
+/// and the letters were not, or the other way round: the one that went wrong.
+fn gathered(previous: &str, line: &str) -> Option<Correction> {
+    let (peq, eq) = (split_eq(previous)?, split_eq(line)?);
+    let poly = |s: &str, eq, side| parse(side_text(s, eq, side)).ok().and_then(|e| poly_of(&e));
+    let p = psub(&poly(previous, peq, Side::Left)?, &poly(previous, peq, Side::Right)?)?;
+    let (l, r) = (poly(line, eq, Side::Left)?, poly(line, eq, Side::Right)?);
+    if degree(&p) != Some(1) || monomial(&l)?.1 != 1 || degree(&r).is_some_and(|d| d > 0) {
+        return None;
+    }
+    let (many, number) = (coeff(&p, 1), coeff(&p, 0).negated()?);
+    let (wrote_many, wrote) = (coeff(&l, 1), coeff(&r, 0));
+    let turned = |a: Rational, b: Rational| a == b || b.negated() == Some(a);
+    let (many_right, number_right) = (turned(wrote_many, many), turned(wrote, number) && !number.is_zero());
+    if many_right == number_right {
+        return None;
+    }
+    let (side, with) = if number_right {
+        let a = if wrote == number { many } else { many.negated()? };
+        (Side::Left, render_poly(&vec![Rational::ZERO, a]))
+    } else {
+        (Side::Right, rat_text(if wrote_many == many { number } else { number.negated()? }))
+    };
+    let (a, b) = side_span(line, eq, side);
+    let text = &line[a..b];
+    let start = a + (text.len() - text.trim_start().len());
+    let end = a + text.trim_end().len();
+    let fixed = format!("{}{with}{}", &line[..start], &line[end..]);
+    proven(previous, &fixed).then(|| Correction { line: fixed, wrong: start..end, right: start..start + with.len(), sure: true })
+}
+
+/// Whether `fixed` only says the line above again. Spreading a factor the
+/// line above still holds is a step of its own, not a repeat.
+fn restates(previous: &str, fixed: &str) -> bool {
+    let sides = |s: &str| {
+        let eq = split_eq(s)?;
+        let side = |side| parse(side_text(s, eq, side)).ok().and_then(|e| Some((factored(&e), poly_of(&e)?)));
+        Some([side(Side::Left)?, side(Side::Right)?])
+    };
+    match (sides(previous), sides(fixed)) {
+        (Some([a, b]), Some([c, d])) => (a == c && b == d) || (a == d && b == c),
+        _ => norm(previous) == norm(fixed),
+    }
+}
+
+/// Whether a correction changes nothing but a leading minus.
+fn only_sign(line: &str, c: &Correction) -> bool {
+    let bare = |s: &str| norm(s).trim_start_matches(['-', '\u{2212}']).to_string();
+    bare(&line[c.wrong.clone()]) == bare(&c.line[c.right.clone()])
+}
+
+/// The line with the side across from `slipped` put right: the number that
+/// side must be, or the left side's true factors when it equals nought. Never
+/// sure, because the change could have been made on either side.
+fn other_side(previous: &str, line: &str, slipped: Side) -> Option<Correction> {
+    let (peq, eq) = (split_eq(previous)?, split_eq(line)?);
+    let poly = |s: &str, eq, side| parse(side_text(s, eq, side)).ok().and_then(|e| poly_of(&e));
+    let p = psub(&poly(previous, peq, Side::Left)?, &poly(previous, peq, Side::Right)?)?;
+    let top = degree(&p).filter(|&d| d > 0)?;
+    let kept = poly(line, eq, slipped)?;
+    let across = if slipped == Side::Left { Side::Right } else { Side::Left };
+    let offer = |side: Side, with: String| {
+        let (a, b) = side_span(line, eq, side);
+        let text = &line[a..b];
+        let start = a + (text.len() - text.trim_start().len());
+        let end = a + text.trim_end().len();
+        let fixed = format!("{}{with}{}", &line[..start], &line[end..]);
+        (start < end && fixed != line && !restates(previous, &fixed) && proven(previous, &fixed))
+            .then(|| Correction { line: fixed, wrong: start..end, right: start..start + with.len(), sure: false })
+    };
+    // Everything but the number has to match the line above already.
+    if degree(&poly(line, eq, across)?).is_none_or(|d| d == 0) && degree(&kept) == Some(top) {
+        let k = coeff(&kept, top).over(coeff(&p, top))?;
+        let rest = psub(&kept, &pscale(&p, k)?)?;
+        if degree(&rest).is_none_or(|d| d == 0) {
+            if let Some(c) = offer(across, rat_text(coeff(&rest, 0))) {
+                return Some(c);
+            }
+        }
+    }
+    let written = parse(side_text(line, eq, slipped)).ok()?;
+    if factored(&written) && poly(line, eq, across)?.is_empty() {
+        let (r1, r2) = quad_roots(&p)?;
+        let a = coeff(&p, 2);
+        let lead = if a == Rational::ONE { String::new() } else { num_text(&a) };
+        let both = if r1 == r2 { format!("{}^2", factor_text(r1)) } else { format!("{}{}", factor_text(r1), factor_text(r2)) };
+        return offer(slipped, format!("{lead}{both}"));
+    }
+    None
+}
+
+/// `x = 3` where the line above has two roots: the one left out, added.
+fn lost_root(previous: &str, line: &str) -> Option<Correction> {
+    let peq = split_eq(previous)?;
+    let eq = split_eq(line)?;
+    let poly = |side| parse(side_text(previous, peq, side)).ok().and_then(|e| poly_of(&e));
+    let (r1, r2) = quad_roots(&psub(&poly(Side::Left)?, &poly(Side::Right)?)?)?;
+    let var = side_text(line, eq, Side::Left);
+    if var.len() != 1 || !var.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let end = line.trim_end().len();
+    [r1, r2].into_iter().find_map(|r| {
+        let add = format!(" or {var} = {}", rat_text(r));
+        let fixed = format!("{}{add}", &line[..end]);
+        proven(previous, &fixed).then(|| Correction { line: fixed, wrong: end..end, right: end..end + add.len(), sure: true })
+    })
+}
+
+/// The letter `f(t) = ...` takes.
+fn argument(line: &str) -> Option<char> {
+    let mut name = line.split_once('=')?.0.trim().strip_suffix(')')?.split_once('(')?.1.trim().chars();
+    name.next().filter(|c| c.is_ascii_lowercase() && name.next().is_none())
+}
+
+/// `f'(x) = ...` or `dy/dx = ...` under the function it comes from: the
+/// rule is worked on the written body, and only its answer is carried back.
+fn named_derivative(previous: &str, line: &str) -> Option<Correction> {
+    if let Some(letter) = argument(previous).filter(|c| *c != 'x') {
+        if !names_var(previous, 'x') && !names_var(line, 'x') {
+            let x = |s: &str| substitute_var(s, letter, "x").replace(&format!("/d{letter}"), "/dx");
+            let c = named_derivative(&x(previous), &x(line))?;
+            let fixed = substitute_var(&c.line, 'x', &letter.to_string()).replace("/dx", &format!("/d{letter}"));
+            return Some(Correction { line: fixed, ..c });
+        }
+    }
+    let (name, body) = previous.split_once('=')?;
+    let (claim, _) = line.split_once('=')?;
+    let (name, claim) = (norm(name), norm(claim));
+    let var = match name.strip_suffix(')').and_then(|n| n.split_once('(')) {
+        Some((f, var)) => {
+            let prime = format!("{f}'({var})");
+            let quotient = format!("d{f}/d{var}");
+            (claim == prime || claim == quotient).then(|| var.to_string())?
+        }
+        None => match (name.as_str(), claim.as_str()) {
+            ("y", "y'" | "dy/dx") | ("y'", "y''") | ("dy/dx", "d^2y/dx^2") => "x".to_string(),
+            _ => return None,
+        },
+    };
+    let answer = line.find('=')? + 1;
+    let alone = format!("d/d{var} ({}) =", body.trim());
+    let c = correction("", &format!("{alone}{}", &line[answer..]))?;
+    let back = |r: &std::ops::Range<usize>| Some(r.start.checked_sub(alone.len())? + answer..r.end.checked_sub(alone.len())? + answer);
+    // Proved as the rule on the written body, which is all it says.
+    let fixed = format!("{}{}", &line[..answer], c.line.strip_prefix(&alone)?);
+    Some(Correction { line: fixed, wrong: back(&c.wrong)?, right: back(&c.right)?, sure: c.sure })
 }
 
 /// Whether the first character of the answer side is `+`.
@@ -144,6 +401,9 @@ pub fn located_hint(located: &Located) -> String {
         SlipKind::Arithmetic => format!("Check the arithmetic on the {side} side."),
         SlipKind::Distribution => {
             format!("Check whether every term was spread on the {side} side.")
+        }
+        SlipKind::Factoring => {
+            format!("Multiply out the {side} side and compare it with the line above.")
         }
         SlipKind::Exponent => format!("Check the exponent on the {side} side."),
         SlipKind::LostSolution => {
@@ -592,9 +852,14 @@ fn rebuild(line: &str, eq: (usize, usize), side: Side, index: usize, insert: boo
         s
     } else {
         let Some(p) = pieces.get(index) else { return line.into() };
+        // A term put right to nought goes, rather than staying as `+ 0`.
+        let repl = if index > 0 && matches!(norm(repl).as_str(), "+0" | "-0") { "" } else { repl };
         let mut s = String::with_capacity(text.len() + repl.len());
         s.push_str(&text[..p.start]);
-        s.push_str(repl);
+        if repl.is_empty() {
+            s.truncate(s.trim_end().len());
+        }
+        s.push_str(if s.ends_with(' ') { repl.trim_start() } else { repl });
         s.push_str(&text[p.end..]);
         s
     };
@@ -1188,8 +1453,8 @@ impl ExactFix {
     }
 }
 
-fn splice_rhs(line: &str, eq: usize, rhs_end: usize, new_rhs: &str) -> String {
-    format!("{}= {}{}", &line[..eq], new_rhs.trim(), &line[rhs_end..])
+fn splice_rhs(line: &str, rhs_start: usize, rhs_end: usize, new_rhs: &str) -> String {
+    format!("{}{}{}", &line[..rhs_start], new_rhs.trim(), &line[rhs_end..])
 }
 
 /// Narrow a proved whole-answer correction to the one claimed term
@@ -1203,9 +1468,9 @@ fn term_splice(
     corrected: &str,
     claimed: &str,
     cand: &str,
-    rhs: (usize, usize, usize),
+    rhs: (usize, usize),
 ) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>, usize)> {
-    let (rhs_start, rhs_end, eq) = rhs;
+    let (rhs_start, rhs_end) = rhs;
     let ct = terms_of(claimed);
     let nt = terms_of(cand);
     if ct.is_empty() || nt.is_empty() || ct.len() > 8 || nt.len() > 8 {
@@ -1226,7 +1491,7 @@ fn term_splice(
                     repl = format!("+ {repl}");
                 }
                 let new_rhs = format!("{}{}{}", &claimed[..ct[i].start], repl, &claimed[ct[i].end..]);
-                let new_line = splice_rhs(line, eq, rhs_end, &new_rhs);
+                let new_line = splice_rhs(line, rhs_start, rhs_end, &new_rhs);
                 if new_line == line || !tried.insert(new_line.clone()) {
                     continue;
                 }
@@ -1234,9 +1499,9 @@ fn term_splice(
                     continue;
                 }
                 let right = if k > j {
-                    (eq + 2 + nt[j].start)..(eq + 2 + nt[k - 1].end)
+                    (rhs_start + nt[j].start)..(rhs_start + nt[k - 1].end)
                 } else {
-                    let at = if j < nt.len() { eq + 2 + nt[j].start } else { eq + 2 + cand.len() };
+                    let at = if j < nt.len() { rhs_start + nt[j].start } else { rhs_start + cand.len() };
                     at..at
                 };
                 hits.push((i, rhs_start + ct[i].start..rhs_start + ct[i].end, right, new_line));
@@ -1267,10 +1532,10 @@ fn choose_span(
     corrected: &str,
     claimed: &str,
     cand: &str,
-    rhs: (usize, usize, usize),
+    rhs: (usize, usize),
     kind: SlipKind,
 ) -> (std::ops::Range<usize>, std::ops::Range<usize>, bool, usize) {
-    let (rhs_start, rhs_end, eq) = rhs;
+    let (rhs_start, rhs_end) = rhs;
     let byte = |n: usize| line.char_indices().nth(n).map_or(line.len(), |(i, _)| i);
     for prev in [previous, ""] {
         if let Some(reps) = crate::hint::repairs(prev, line) {
@@ -1298,7 +1563,7 @@ fn choose_span(
         return (wrong, right, true, ti);
     }
     let sure = kind == SlipKind::Evaluation || terms_of(claimed).len() == 1;
-    ((rhs_start..rhs_end), (eq + 2)..(eq + 2 + cand.len()), sure, 0)
+    ((rhs_start..rhs_end), rhs_start..(rhs_start + cand.len()), sure, 0)
 }
 
 /// A correction built from the exact derivative, antiderivative or
@@ -1357,12 +1622,12 @@ fn exact_fix(previous: &str, line: &str) -> Option<ExactFix> {
         if cand == claimed || !clean_rhs(&cand) || !seen.insert(cand.clone()) {
             continue;
         }
-        let corrected = splice_rhs(line, eq, rhs_end, &cand);
+        let corrected = splice_rhs(line, rhs_start, rhs_end, &cand);
         if corrected == line || !proves_claim(previous, &corrected) {
             continue;
         }
         let (wrong, right, sure, term_index) =
-            choose_span(previous, line, &corrected, claimed, &cand, (rhs_start, rhs_end, eq), kind);
+            choose_span(previous, line, &corrected, claimed, &cand, (rhs_start, rhs_end), kind);
         return Some(ExactFix { corrected, wrong, right, kind, term_index, sure });
     }
     None
@@ -2618,7 +2883,7 @@ fn locate_poly(previous: &str, line: &str) -> Option<Located> {
                     } else if lost {
                         SlipKind::LostSolution
                     } else if factored(&expr) {
-                        SlipKind::Distribution
+                        SlipKind::Factoring
                     } else {
                         SlipKind::Arithmetic
                     };
@@ -3594,5 +3859,44 @@ mod tests {
         // Two different single changes repair this step equally well, so
         // neither may be pointed at for certain.
         assert_ne!(correction("2x=3+4", "2x=5+4").map(|c| c.sure), Some(true));
+    }
+
+    #[test]
+    fn a_correction_says_something_the_line_above_did_not() {
+        for (above, line, want) in [
+            ("x^2=9", "x=3", "x=3 or x = -3"),
+            ("x^2-5x+6=0", "(x-2)(x+3)=0", "(x - 2)(x - 3)=0"),
+            ("x^2+6x=7", "(x+3)^2=7", "(x+3)^2=16"),
+            ("2x+6=14", "2x=14", "2x=8"),
+            ("3x+1=2x+5", "5x=4", "x=4"),
+            ("2(x+3)=10", "2x+3=10", "2x + 6=10"),
+            ("-x=4", "x=4", "x=-4"),
+        ] {
+            let c = correction(above, line).unwrap_or_else(|| panic!("{above} -> {line}"));
+            assert_eq!(c.line, want);
+            assert_eq!(check_step(above, &c.line), Step::Right, "{above} -> {want}");
+        }
+        // A sign could have been lost on either side.
+        assert!(!correction("5-2x=1", "2x=-4").unwrap().sure);
+    }
+
+    #[test]
+    fn a_whole_page_settles_what_one_line_cannot() {
+        for (page, want) in [
+            (&["int_0^1 x^2 dx", "= [x^3/2]_0^1"][..], "= [x^3/3]_0^1"),
+            (&["int_0^1 x^2 dx", "= [x^3/3]_0^1", "= 1/2"], "= 1/3"),
+            (&["lim_{x->2} (x^2-4)/(x-2)", "= lim_{x->2} (x+2)", "= 5"], "= 4"),
+            (&["d/dx x^2", "= 2"], "= 2x"),
+            (&["f(x) = x^2 + 3x", "2+2=4", "f'(x) = 2x"], "f'(x) = 2x + 3"),
+            (&["f(x) = x^3", "f'(x) = 3x^2", "f''(x) = 6"], "f''(x) = 6x"),
+            (&["h(t) = t^2 + 1", "h'(t) = 2t + 1"], "h'(t) = 2t"),
+            (&["f(x) = sin(3x)", "f'(x) = cos(3x)"], "f'(x) = 3cos(3x)"),
+        ] {
+            let l = page.len() - 1;
+            let c = page_correction(page, l, page[l - 1]).unwrap_or_else(|| panic!("{page:?}"));
+            assert_eq!(c.line, want, "{page:?}");
+            assert_eq!(page[l][..c.wrong.start], c.line[..c.right.start], "{page:?}");
+            assert_eq!(page[l][c.wrong.end..], c.line[c.right.end..], "{page:?}");
+        }
     }
 }

@@ -115,9 +115,21 @@ fn critical_points_are_an_ordinary_equation_derivation() {
         "3x^2 - 3 = 0",
         "x = 1 or x = -1",
     ]);
-    assert!(matches!(got[2], LineState::Proven), "{got:?}");
+    // Setting the slope to nought is a question, not a result.
+    assert!(matches!(got[2], LineState::Premise), "{got:?}");
     assert!(matches!(got[3], LineState::Proven), "{got:?}");
     assert!(matches!(got[4], LineState::Proven), "{got:?}");
+    for (page, last) in [
+        (["f(x) = x^3 - 3x", "f'(x) = 0", "x = 1 or x = -1"], true),
+        (["f(x) = x^3 - 3x", "f'(x) = 0", "x = 2"], false),
+        (["f(x) = x^3", "f''(x) = 0", "x = 0"], true),
+    ] {
+        let got = states(&page);
+        assert!(matches!(got[1], LineState::Premise), "{page:?} {got:?}");
+        assert_eq!(matches!(got[2], LineState::Proven), last, "{page:?} {got:?}");
+        assert_eq!(matches!(got[2], LineState::Wrong { .. }), !last, "{page:?} {got:?}");
+    }
+    assert!(matches!(states(&["f(x) = 2x + 1", "f''(x) = 0"])[1], LineState::Proven));
 
     let got = states(&[
         "f(x) = x^3 - 3x",

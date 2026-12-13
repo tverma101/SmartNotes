@@ -1823,26 +1823,15 @@ impl FunctionScope {
         }
     }
 
+    /// `f'(x) = 0` asks where the slope is nought. It claims nothing, so it
+    /// is context for the lines that solve it, unless the slope really is
+    /// nought everywhere.
     fn check_deriv_eq(&self, name: char, order: u8) -> Result<FunctionVerdict, StepError> {
         self.check_conflict(name)?;
         let def = self.defs.get(&name).ok_or(StepError::UnknownGiven)?;
-        if let Some(stmt) = self.deriv_stmts.get(&(name, order)) {
-            let used = vec![def.at, stmt.at];
-            return match self.stmt_status(name, order) {
-                StmtStatus::Proven => Ok(FunctionVerdict::Right { used }),
-                StmtStatus::Wrong { counterexample, .. } => Ok(FunctionVerdict::Carried {
-                    root: stmt.at,
-                    counterexample,
-                    used,
-                }),
-                StmtStatus::Unsupported => Err(StepError::UnsupportedGiven),
-            };
-        }
-        if self.deriv_body_text(name, order, BodyMode::True).is_some() {
-            Ok(FunctionVerdict::Right { used: vec![def.at] })
-        } else {
-            Err(StepError::UnsupportedGiven)
-        }
+        let body = self.deriv_body_text(name, order, BodyMode::True).ok_or(StepError::UnsupportedGiven)?;
+        let flat = parse(&body).ok().and_then(|expr| expr.constant()) == Some(Rational::ZERO);
+        Ok(if flat { FunctionVerdict::Right { used: vec![def.at] } } else { FunctionVerdict::Context })
     }
 
     fn chain_stmt(&self, at: usize) -> Option<(char, u8, usize)> {
@@ -1860,10 +1849,8 @@ impl FunctionScope {
                         return None;
                     }
                     if rational_value(rhs) == Some(Rational::ZERO) {
-                        return self
-                            .deriv_stmts
-                            .get(&(lhs.name, lhs.order))
-                            .map(|stmt| (lhs.name, lhs.order, stmt.at));
+                        let stated = self.deriv_stmts.get(&(lhs.name, lhs.order)).map_or(i, |stmt| stmt.at);
+                        return Some((lhs.name, lhs.order, stated));
                     }
                     return Some((lhs.name, lhs.order, i));
                 }

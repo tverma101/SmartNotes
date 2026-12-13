@@ -102,6 +102,7 @@ pub use self::check::{
     check_step, is_bounded_trig_equation, is_bounded_trig_solution, is_equation, is_identity,
     is_relation, is_trig_claim, MAX_LINE_BYTES,
 };
+pub(crate) use self::chains::{names_var, substitute_var};
 pub use self::chains::{
     carried_value, chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step,
     is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation,

@@ -6793,19 +6793,21 @@ impl App {
 
     /// The proved correction of wrong line `l`: of box `q`, or of the loose
     /// working `auto`. None unless the checker called the line wrong and
-    /// proves the corrected one. Worked out once per pair of lines, so the
+    /// proves the corrected one. Worked out once per page of lines, so the
     /// paper may ask on every frame.
     pub(crate) fn line_correction(&self, i: usize, q: usize, auto: Option<u64>, l: usize) -> Option<std::rc::Rc<crate::insight::Correction>> {
         let n = self.notes.get(i)?;
-        let (before, line) = match auto {
-            Some(key) => wrong_after(n.auto_states.get(&key), n.auto_texts.get(&key), l)?,
-            None => wrong_after(n.line_states().get(&q), n.line_texts.get(&q), l)?,
+        let (states, texts) = match auto {
+            Some(key) => (n.auto_states.get(&key), n.auto_texts.get(&key)),
+            None => (n.line_states().get(&q), n.line_texts.get(&q)),
         };
-        let key = (before.to_string(), line.to_string());
+        let (before, line) = wrong_after(states, texts, l)?;
+        let page: Vec<&str> = texts?.iter().map(String::as_str).collect();
+        let key = (page[..l].join("\n"), line.to_string());
         if let Some(known) = self.corrections.borrow().get(&key) {
             return known.clone();
         }
-        let found = crate::insight::correction(before, line).map(std::rc::Rc::new);
+        let found = crate::insight::page_correction(&page, l, before).map(std::rc::Rc::new);
         let mut kept = self.corrections.borrow_mut();
         if kept.len() >= MAX_TYPESET {
             kept.clear();

@@ -615,7 +615,14 @@ fn check_inner_with_deps(
                         root = Some(i);
                     }
                 }
-                Ok(FunctionVerdict::Context) => states.push(LineState::Premise),
+                Ok(FunctionVerdict::Context) => {
+                    states.push(LineState::Premise);
+                    if supplies {
+                        last_proven = Some(i);
+                        root = None;
+                        system_premises.clear();
+                    }
+                }
                 Err(error) => {
                     states.push(LineState::Unsupported(error));
                     if supplies && error != StepError::IncompleteSolutions {
