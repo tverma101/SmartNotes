@@ -118,8 +118,8 @@ pub enum DerivativeEvidence {
         actual: Rational,
         claimed: Rational,
     },
-    /// The written side is undefined at `at`, where the original function is
-    /// defined and therefore differentiable.
+    /// The written side is undefined at `at`, and wherever else it was tried,
+    /// where the function is differentiable.
     Domain { at: Rational },
     /// A special trigonometric angle where the derivative and the written side
     /// have different exact algebraic values.
@@ -128,9 +128,6 @@ pub enum DerivativeEvidence {
         actual: Box<Algebraic>,
         claimed: Box<Algebraic>,
     },
-    /// A special trigonometric angle where the written side is undefined but
-    /// the original function is differentiable.
-    TrigDomain { at: TrigAngle },
     /// A special trigonometric angle where a mixed rational-and-trigonometric
     /// derivative and the written side have different exact values. The values
     /// are canonical strings in the angle's own variable, such as `-4/π^2`;
@@ -151,10 +148,18 @@ pub enum DerivativeEvidence {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DerivativeCheck {
     Right { domain: DerivativeDomain },
+    /// The written side is the derivative wherever it is defined, but it is
+    /// undefined at the exact point in the evidence, an `Undefined`, where
+    /// the function is differentiable.
+    DomainOnly(Box<TrigEvidence>),
     Wrong { evidence: DerivativeEvidence },
 }
 
 impl DerivativeCheck {
+    pub(super) fn undefined_at(at: String) -> Self {
+        DerivativeCheck::DomainOnly(Box::new(TrigEvidence::Undefined { at }))
+    }
+
     pub fn holds(&self) -> bool {
         matches!(self, DerivativeCheck::Right { .. })
     }
@@ -190,6 +195,9 @@ pub enum TrigEvidence {
         left: Option<Algebraic>,
         right: Option<Algebraic>,
     },
+    /// Two sides proven equal elsewhere, of which one is undefined at `at`:
+    /// a cancelled factor, or a true derivative written with an extra hole.
+    Undefined { at: String },
     /// At an exact pair of special angles, both sides are defined but
     /// differ. `at_x` is the angle for `x` and `at_y` the angle for `y` in
     /// a two-angle identity.
@@ -954,8 +962,9 @@ pub struct Counterexample {
     /// Two exact numeric sides that differ, for arithmetic claims. Boxed so
     /// the shared counterexample stays pointer-sized enough for `Step`.
     pub(super) sides: Option<Box<(Rational, Rational)>>,
-    /// A point the two written expressions cannot both use.
-    pub(super) domain: Option<Rational>,
+    /// A point the two written expressions cannot both use, and whether they
+    /// are proven equal everywhere else.
+    pub(super) domain: Option<(Rational, bool)>,
     /// Exact evidence for a false quadratic-root or boundary claim.
     pub(super) algebraic: Option<Box<AlgebraicEvidence>>,
     /// This evidence is for an identity rewrite, not an equation's solutions.
@@ -1107,7 +1116,7 @@ impl Counterexample {
         Counterexample {
             values: Vec::new(),
             sides: None,
-            domain: Some(value),
+            domain: Some((value, false)),
             algebraic: None,
             identity: true,
             limit: None,
@@ -1125,6 +1134,22 @@ impl Counterexample {
             letter: None,
         }
     }
+    /// The same, where the two are proven equal wherever both are defined.
+    pub(super) fn hole(value: Rational) -> Self {
+        let mut found = Self::domain(value);
+        found.domain = Some((value, true));
+        found
+    }
+
+    /// Why a rewrite that is true wherever both sides are defined is not
+    /// simply right: yellow, never red.
+    pub(crate) fn true_elsewhere(&self) -> Option<Box<TrigEvidence>> {
+        let (at, true) = self.domain? else {
+            return None;
+        };
+        Some(Box::new(TrigEvidence::Undefined { at: rational_text(at) }))
+    }
+
 
     /// Exact evidence for a false quadratic-root or boundary claim.
     pub fn quadratic(evidence: AlgebraicEvidence) -> Self {
@@ -1425,7 +1450,7 @@ impl Counterexample {
 
     /// Where a rewrite changed the written domain.
     pub fn domain_point(&self) -> Option<Rational> {
-        self.domain
+        self.domain.map(|(at, _)| at)
     }
 
     /// Exact evidence about a quadratic root or boundary.

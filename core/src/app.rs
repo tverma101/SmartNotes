@@ -5449,6 +5449,7 @@ impl App {
                 ),
                 _ => format!("the written domains differ at x = {}", at.display()),
             },
+            TrigEvidence::Undefined { at } => format!("the written derivative is undefined at x = {at}"),
             TrigEvidence::IdentityPair(pair) => format!(
                 "at x = {}, y = {}, the sides are {} and {}",
                 pair.at_x.display(),
@@ -5510,6 +5511,9 @@ impl App {
                     pair.at_x.display(),
                     pair.at_y.display()
                 )
+            }
+            TrigEvidence::Undefined { at } => {
+                format!("True wherever both sides are defined, but one of them is undefined at x = {at}.")
             }
             _ => "True wherever both sides are defined.".to_string(),
         };
@@ -6076,10 +6080,6 @@ impl App {
                         at.display(),
                         actual.display(),
                         claimed.display()
-                    ),
-                    DerivativeEvidence::TrigDomain { at } => format!(
-                        "the claimed side is undefined at x = {}, where the original function is differentiable",
-                        at.display()
                     ),
                     DerivativeEvidence::MixedTrigValue { at, actual, claimed } => format!(
                         "at x = {}, the derivative is {}, not {}",

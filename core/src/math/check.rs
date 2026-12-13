@@ -449,6 +449,7 @@ fn check_step_as_written(previous: &str, current: &str) -> Step {
                     FunctionVerdict::Right { .. }
                     | FunctionVerdict::Recovered { .. }
                     | FunctionVerdict::Derivative { .. }
+                    | FunctionVerdict::DomainOnly { .. }
                     | FunctionVerdict::Limit { .. }
                     | FunctionVerdict::Context,
                 ) => Step::Right,
@@ -512,7 +513,7 @@ fn check_step_as_written(previous: &str, current: &str) -> Step {
             return Step::Unsupported(StepError::MixedForms);
         }
         return match derivative_claim(current) {
-            Ok(DerivativeCheck::Right { .. }) => Step::Right,
+            Ok(DerivativeCheck::Right { .. } | DerivativeCheck::DomainOnly(_)) => Step::Right,
             Ok(DerivativeCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::derivative(evidence),
             },

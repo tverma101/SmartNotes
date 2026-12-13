@@ -1054,15 +1054,12 @@ fn wrong_trig_derivatives_report_exact_angle_evidence() {
         ),
         "the exact chain-factor angle is named: {counterexample:?}"
     );
-    let Some(LineState::Wrong { counterexample }) = &states[2] else {
-        panic!("a missing domain must be red: {states:?}");
+    let Some(LineState::TrigDomainOnly { evidence }) = &states[2] else {
+        panic!("a true derivative with a hole must be yellow: {states:?}");
     };
     assert!(
-        matches!(
-            counterexample.derivative_evidence(),
-            Some(DerivativeEvidence::TrigDomain { at }) if at.turns() == Rational::ZERO
-        ),
-        "the exact missing-domain angle is named: {counterexample:?}"
+        matches!(&**evidence, smartnotes::math::TrigEvidence::Undefined { at } if at == "0"),
+        "the exact missing-domain angle is named: {evidence:?}"
     );
 }
 
@@ -7871,7 +7868,7 @@ fn live_trig_derivative_claims_show_exact_angle_evidence() {
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 0), Some(LiveMark::Check));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Cross));
-    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Diamond));
 
     tap_live_line(&mut d, 0, 1);
     let tip = d.app.shown_live_tip().unwrap();

@@ -2092,17 +2092,11 @@ pub(super) fn exp_log_derivative_claim(
     let domain = body_domain.domain();
 
     let audit = check_claimed_domain(&body_domain, &claimed_domain, &claimed)?;
-    if let Some(at) = audit.witness {
-        return Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Domain { at },
-        });
-    }
-
     if expected.equivalent(&claimed)? {
         if audit.covered {
             return Ok(DerivativeCheck::Right { domain });
         }
-        return Err(StepError::UnprovenExpLogDomain);
+        return audit.witness.map(|at| DerivativeCheck::undefined_at(rational_text(at))).ok_or(StepError::UnprovenExpLogDomain);
     }
 
     if let Some(at) = exact_witness(&body_domain, &expected, &claimed) {
@@ -2124,6 +2118,11 @@ pub(super) fn exp_log_derivative_claim(
                 claimed: claimed.text(),
             },
         });
+    }
+    if audit.witness.is_some() && super::derivative::proven_apart(body, written) {
+        if let Some(evidence) = super::derivative::symbolic_evidence(body, written) {
+            return Ok(DerivativeCheck::Wrong { evidence });
+        }
     }
     Err(StepError::UnprovenExpLog)
 }

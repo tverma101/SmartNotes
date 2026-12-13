@@ -2122,6 +2122,7 @@ fn derivative_link(var: char, body: &str, claimed: &str) -> Link {
     };
     match derivative_claim(&claim) {
         Ok(DerivativeCheck::Right { .. }) => Link::Right,
+        Ok(DerivativeCheck::DomainOnly(evidence)) => Link::DomainOnly(evidence),
         Ok(DerivativeCheck::Wrong { evidence }) => {
             Link::Wrong(Counterexample::derivative(evidence))
         }
@@ -2171,13 +2172,11 @@ fn identity_link(left: &str, right: &str, soft_domain: bool) -> Link {
     };
     match check_function_expressions(&a, &b) {
         Ok(Step::Right) => Link::Right,
-        Ok(Step::Wrong { counterexample }) => {
-            if soft_domain && counterexample.domain_point().is_some() {
-                Link::Grey
-            } else {
-                Link::Wrong(counterexample)
-            }
-        }
+        Ok(Step::Wrong { counterexample }) => match counterexample.true_elsewhere() {
+            Some(_) if soft_domain => Link::Grey,
+            Some(evidence) => Link::DomainOnly(evidence),
+            None => Link::Wrong(counterexample),
+        },
         _ => Link::Grey,
     }
 }

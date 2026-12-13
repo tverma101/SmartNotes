@@ -646,6 +646,7 @@ fn expr_at(e: &Expr, min_prec: u8) -> String {
         Expr::Exp(a, b) => format!("{}^({})", expr_at(a, 4), expr_at(b, 0)),
         Expr::Sqrt(a) => format!("sqrt({})", expr_at(a, 0)),
         Expr::Abs(a) => format!("|{}|", expr_at(a, 0)),
+        Expr::Log { base, arg } if **base == Expr::E => format!("ln({})", expr_at(arg, 0)),
         Expr::Log { base, arg } => {
             format!("log_{}({})", expr_at(base, 4), expr_at(arg, 0))
         }

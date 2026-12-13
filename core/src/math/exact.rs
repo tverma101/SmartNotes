@@ -829,7 +829,9 @@ impl TrigAngle {
                 };
                 let (n, d) = (value.numer(), value.denom());
                 let body = if d == 1 {
-                    if n == 1 {
+                    if n == 0 {
+                        "0".to_string()
+                    } else if n == 1 {
                         "π".to_string()
                     } else {
                         format!("{n}π")

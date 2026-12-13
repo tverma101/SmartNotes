@@ -393,13 +393,13 @@ fn rational_rewrites_preserve_written_exclusions() {
     assert_eq!(
         check_step("(x^2-1)/(x-1)", "x+1"),
         Step::Wrong {
-            counterexample: Counterexample::domain(Rational::from_int(1))
+            counterexample: Counterexample::hole(Rational::from_int(1))
         }
     );
     assert_eq!(
         check_step("x^2/x", "x"),
         Step::Wrong {
-            counterexample: Counterexample::domain(Rational::from_int(0))
+            counterexample: Counterexample::hole(Rational::from_int(0))
         }
     );
     // A difference whose only points are irrational cannot be named exactly.
@@ -3262,17 +3262,11 @@ fn wrong_derivatives_report_an_exact_point_value_or_domain() {
     );
     assert_eq!(
         derivative_claim("d/dx (x) = x/x"),
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Domain { at: Rational::ZERO },
-        })
+        Ok(DerivativeCheck::undefined_at("0".into()))
     );
     assert_eq!(
         derivative_claim("d/dx (x^2) = 2x + 0/(x-1)"),
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Domain {
-                at: Rational::from_int(1)
-            },
-        })
+        Ok(DerivativeCheck::undefined_at("1".into()))
     );
 }
 
@@ -3374,18 +3368,8 @@ fn wrong_trig_derivatives_report_exact_angle_and_domain_evidence() {
         }
         other => panic!("expected an exact tangent witness: {other:?}"),
     }
-    match derivative_claim("d/dx (sin(x)) = cos(x) + 0/sin(x)") {
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::TrigDomain { at },
-        }) => assert_eq!(at.turns(), Rational::ZERO),
-        other => panic!("expected a missing-domain witness: {other:?}"),
-    }
-    match derivative_claim("d/dx (sin(x)) = cos(x)*sin(x)/sin(x)") {
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::TrigDomain { at },
-        }) => assert_eq!(at.turns(), Rational::ZERO),
-        other => panic!("expected a cancellation-domain witness: {other:?}"),
-    }
+    assert_eq!(derivative_claim("d/dx (sin(x)) = cos(x) + 0/sin(x)"), Ok(DerivativeCheck::undefined_at("0".into())));
+    assert_eq!(derivative_claim("d/dx (sin(x)) = cos(x)*sin(x)/sin(x)"), Ok(DerivativeCheck::undefined_at("0".into())));
 }
 
 #[test]
@@ -3556,10 +3540,9 @@ fn mixed_trig_at_the_depth_cap_runs_on_a_1_mib_stack() {
         let line = format!("d/dx ({mixed_atoms}) = 0");
         assert!(matches!(derivative_claim(&line), Ok(DerivativeCheck::Wrong { .. })), "{line}");
     });
-    // Too long to settle, so it stays grey: what matters is that it answers.
     let line = format!("d/dx ({mixed_products}) = 0");
     on_small_stack(move || {
-        assert_eq!(derivative_claim(&line), Err(StepError::UnprovenTrig), "{line}");
+        assert!(matches!(derivative_claim(&line), Ok(DerivativeCheck::Wrong { .. })), "{line}");
     });
 
     let line = format!("int {asin_sum} dx = 127*(x*asin(x)+sqrt(1-x^2))");
@@ -3584,7 +3567,7 @@ fn mixed_trig_at_the_depth_cap_runs_on_a_1_mib_stack() {
     });
     let line = format!("int {asin_sum} dx = 0");
     on_small_stack(move || {
-        assert!(integral_claim(&line).is_err(), "{line}");
+        assert!(matches!(integral_claim(&line), Ok(IntegralCheck::Wrong { .. })), "{line}");
     });
     let line = format!("int_0^1 {asin_sum} dx = 0");
     on_small_stack(move || {
@@ -3671,18 +3654,12 @@ fn wrong_mixed_trig_derivatives_report_exact_evidence_or_stay_grey() {
         }) => assert_eq!(at, Rational::ZERO),
         other => panic!("expected a domain witness at zero: {other:?}"),
     }
-    match derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0/x") {
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Domain { at },
-        }) => assert_eq!(at, Rational::ZERO),
-        other => panic!("expected a narrower-domain witness: {other:?}"),
-    }
-    // No exact witness exists in the bounded set, so the line stays grey
-    // even though the symbolic forms differ.
-    assert_eq!(
+    assert_eq!(derivative_claim("d/dx (x*sin(x)) = sin(x) + x*cos(x) + 0/x"), Ok(DerivativeCheck::undefined_at("0".into())));
+    // No point has a tidy value on both sides, but they are certainly apart.
+    assert!(matches!(
         derivative_claim("d/dx (x*atan(x)) = x/(1+x^2)"),
-        Err(StepError::UnprovenTrig)
-    );
+        Ok(DerivativeCheck::Wrong { evidence: DerivativeEvidence::Symbolic { .. } })
+    ));
     assert!(matches!(
         derivative_claim("d/dx (e^x*sin(x)) = e^x*sin(x) + e^x*cos(x)"),
         Ok(DerivativeCheck::Right { .. })
@@ -3832,18 +3809,16 @@ fn always_undefined_radicands_never_turn_green() {
 
 #[test]
 fn red_witnesses_never_cite_undefined_zero_coefficient_atoms() {
-    // The claimed side is undefined at `x = 0`, so the evidence is a domain
-    // point there, never an invented value at `x = 0`.
+    // The claimed side is undefined at `x = 0`, so the evidence is the two
+    // functions, never an invented value at `x = 0`.
     for line in [
         "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*asin(2+x)",
         "d/dx (x*sin(x)) = sin(x) + x*cos(x) + 1 + 0*sqrt(x-1)",
         "d/dx (x*sin(x)) = sin(x) + x*cos(x) + sin(x) + 0*asin(2+x)",
     ] {
         match derivative_claim(line) {
-            Ok(DerivativeCheck::Wrong {
-                evidence: DerivativeEvidence::Domain { at },
-            }) => assert_eq!(at, Rational::ZERO, "{line}"),
-            other => panic!("expected a domain witness at zero: {line}: {other:?}"),
+            Ok(DerivativeCheck::Wrong { evidence: DerivativeEvidence::Symbolic { .. } }) => {}
+            other => panic!("expected two different functions: {line}: {other:?}"),
         }
     }
     // Everywhere-undefined atoms are refused outright, never red either.
@@ -4958,27 +4933,16 @@ fn exponential_and_logarithmic_derivatives_are_exact_or_refused() {
     );
     assert_eq!(
         derivative_claim("d/dx (ln(x)) = 1/x + 0/(x-1)"),
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Domain {
-                at: Rational::ONE
-            }
-        })
+        Ok(DerivativeCheck::undefined_at("1".into()))
     );
-    assert_eq!(
+    // Undefined at `x = 1` too, but it is a different function everywhere.
+    assert!(matches!(
         derivative_claim("d/dx (ln(x)) = 1/(x ln(x))"),
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Domain {
-                at: Rational::ONE
-            }
-        })
-    );
+        Ok(DerivativeCheck::Wrong { evidence: DerivativeEvidence::Symbolic { .. } })
+    ));
     assert_eq!(
         derivative_claim("d/dx (ln(x)) = 1/x + 0/ln(x-2)"),
-        Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Domain {
-                at: Rational::ONE
-            }
-        })
+        Ok(DerivativeCheck::undefined_at("1".into()))
     );
     assert_eq!(
         derivative_claim("d/dx (ln(x)) = 1/x + 0/(x^2-2)"),
@@ -5052,11 +5016,7 @@ fn exp_log_derivative_domains_are_checked_before_cancellation() {
     ] {
         assert_eq!(
             derivative_claim(line),
-            Ok(DerivativeCheck::Wrong {
-                evidence: DerivativeEvidence::Domain {
-                    at: Rational::ONE
-                }
-            }),
+            Ok(DerivativeCheck::undefined_at("1".into())),
             "{line}"
         );
     }
@@ -5469,7 +5429,7 @@ fn givens_check_symbolic_arithmetic_on_the_written_domain() {
     assert_eq!(
         scope.check("f(x)/g(x) = x/2"),
         Ok(Step::Wrong {
-            counterexample: Counterexample::domain(Rational::ZERO),
+            counterexample: Counterexample::hole(Rational::ZERO),
         })
     );
     assert_eq!(
@@ -5479,7 +5439,7 @@ fn givens_check_symbolic_arithmetic_on_the_written_domain() {
     assert_eq!(
         quotient.check("f(x)/g(x) = x + 1"),
         Ok(Step::Wrong {
-            counterexample: Counterexample::domain(Rational::ONE),
+            counterexample: Counterexample::hole(Rational::ONE),
         })
     );
     // A product keeps a definition's denominator exclusion the same way.
@@ -5487,7 +5447,7 @@ fn givens_check_symbolic_arithmetic_on_the_written_domain() {
     assert_eq!(
         product.check("f(x)*g(x) = x + 1"),
         Ok(Step::Wrong {
-            counterexample: Counterexample::domain(Rational::ONE),
+            counterexample: Counterexample::hole(Rational::ONE),
         })
     );
     // Dividing by a function that is identically zero has no verdict.

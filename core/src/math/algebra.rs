@@ -2099,7 +2099,7 @@ pub(super) fn check_function_expressions(left_expr: &Expr, right_expr: &Expr) ->
     }
     match domain_witness(&left, &right)? {
         Some(at) => Ok(Step::Wrong {
-            counterexample: Counterexample::domain(at),
+            counterexample: Counterexample::hole(at),
         }),
         None => Ok(Step::Right),
     }

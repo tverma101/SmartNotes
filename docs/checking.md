@@ -87,9 +87,11 @@ undefined at `x = pi/2`. Yellow is a checker answer, never a guess: it
 needs both the equality proof on the common domain and the exact point. A
 false identity, whose sides differ at a point where both are defined,
 stays red with its exact witness, and anything unproven stays grey. This
-applies to the one-angle and two-angle trigonometric identity lanes. A
-yellow line is a self-contained claim, like the other identity claims: it
-neither supplies nor breaks derivation context.
+applies to the trigonometric identity lanes, to cancelling in a rational
+expression (`(x^2-1)/(x-1)` then `x+1`), and to a true derivative written with
+an extra hole (`d/dx (x^2) = 2x^2/x`). A yellow identity or derivative claim
+stands alone and neither supplies nor breaks derivation context; a yellow
+cancelling step is carried on from, so the lines below it are still judged.
 
 ## Trust before colour
 
@@ -234,8 +236,8 @@ Only polynomial and rational expressions are supported; expand, factor and
 cancel steps are compared symbolically by cross-multiplying the exact rational
 functions, never by sampling. Written divisions carry their exclusions, so
 `(x^2-1)/(x-1)` and `x+1` are not interchangeable: the rewrite changes the
-domain at `x = 1`, and the checker reports that exact point instead of calling
-it identical. A rewrite that is genuinely different gets one exact rational
+domain at `x = 1`, and the line is yellow with that exact point instead of
+being called identical. A rewrite that is genuinely different gets one exact rational
 point where both sides are defined and their values differ. If the only
 difference is at irrational points, or a form contains a radical, logarithm or
 written exponent, the line stays grey. Both written lines must name `x`; a
@@ -272,7 +274,7 @@ exact rational point where both sides are defined and their values differ.
 The written domain is part of the claim: divisions inside a definition and,
 for a quotient, the divisor function itself must be nonzero, and those
 exclusions survive expansion and cancellation, so a quotient or product
-claimed as a simplified expression that drops an exclusion is red with the
+claimed as a simplified expression that drops an exclusion is yellow with the
 exact excluded point when that point is rational, and grey when the only
 domain difference is at irrational points. Dividing by a function that is
 identically zero stays grey. A written branch restricts point and inverse
@@ -324,7 +326,7 @@ that expression restricted to the image of the branch, and the checker
 proves the expression on its own written domain rather than a restated
 domain for it. When the body is proven one-to-one but a composition
 provably differs, the claim is red with the exact point where a composition
-differs from `x`, or where their written domains differ. Otherwise the
+differs from `x`; where only their written domains differ it is yellow. Otherwise the
 claim stays grey as `UnsupportedGiven`, for a named reason: the body is not
 proven one-to-one on its written branch (a quadratic with no branch or a
 branch reaching past its vertex, a cubic or other higher body, a constant
@@ -539,7 +541,7 @@ exclusions where `sin` is zero; those exclusions are tracked as written factors,
 not guessed from samples. A trigonometric derivative therefore reports its
 domain as unlisted rather than pretending the exclusions are a finite rational
 list. The claimed side must be defined everywhere the original function is;
-otherwise the claim is red with exact evidence, as in
+otherwise a claim that is right elsewhere is yellow with the exact point, as in
 `d/dx (sin(x)) = cos(x) + 0/sin(x)`, which is undefined at `x = 0` where the
 derivative exists. A claimed side that is restricted at a point the original
 function also excludes is not a mismatch. If the claimed side is narrower only
@@ -579,9 +581,10 @@ domain constraint, not assumed: the derivative is proven only on that
 original written domain, and the reported domain is unlisted when the domain
 is a positivity interval rather than a finite list of excluded rational
 points. The claimed side must be defined everywhere the original is; a
-claimed denominator or logarithm that becomes undefined inside the original
-domain is red with an exact rational point, as in
-`d/dx (ln(x)) = 1/x + 0/(x-1)` or `d/dx (ln(x)) = 1/(x ln(x))`. If the
+right claim with a denominator or logarithm that becomes undefined inside the
+original domain is yellow with an exact rational point, as in
+`d/dx (ln(x)) = 1/x + 0/(x-1)`, while `d/dx (ln(x)) = 1/(x ln(x))` is a
+different function and red. If the
 narrower point is irrational or otherwise cannot be named exactly, the line
 stays grey rather than turning green or red.
 
@@ -2288,7 +2291,7 @@ division is the typed claim above).
 | `|x| = x`, then `x > 0` | Red at `x = 0`: the boundary belongs to the solution |
 | `d/dx (tan(x)) = sec(x)^2` | Green, with the unlisted tangent domain |
 | `d/dx (sin(2x)) = cos(2x)` | Red: chain factor is `2`, proven at `x = 0` |
-| `d/dx (sin(x)) = cos(x) + 0/sin(x)` | Red: the claimed side is undefined at `x = 0` |
+| `d/dx (sin(x)) = cos(x) + 0/sin(x)` | Yellow: true, but the claimed side is undefined at `x = 0` |
 | `(p ∧ q) ↔ (q ∧ p)` | Green: every assignment agrees |
 | `¬(p ∧ q) ↔ (¬p ∧ ¬q)` | Red at `p = true, q = false` |
 | `{1,2} ∪ {3} = {1,2,3}` | Green: the same finite set |

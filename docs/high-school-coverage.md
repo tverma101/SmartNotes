@@ -26,8 +26,7 @@ How to read a row:
   the premise, because a lone equation in a typed box is context, not a
   step. Givens (`given f(x) = ...`), probability models and `data` lists
   ride in the same box, as they do for a student.
-- Wrong steps are planted wrong on purpose: a sign slip, a dropped
-  exclusion, an off-by-one, a flipped inequality. A correct step coming out
+- Wrong steps are planted wrong on purpose: a sign slip, an off-by-one, a flipped inequality. A correct step coming out
   red, or a wrong step coming out green, would be a bug. None was found
   among the wrong steps. A correct-but-partial solution set is grey
   (incomplete), not red; see [Notable findings](#notable-findings).
@@ -126,7 +125,7 @@ negative and compound inequalities. **Next step:** none.
 ## Polynomials and rational expressions
 
 **Summary:** covered. An identity rewrite that drops a written exclusion
-is red on purpose: `(x^2-1)/(x-1)` rewritten as `x+1` changes the domain
+is yellow, not green: `(x^2-1)/(x-1)` rewritten as `x+1` is true except
 at `x = 1`. **Next step:** none.
 
 | Step | Verdict today |
@@ -134,7 +133,7 @@ at `x = 1`. **Next step:** none.
 | (x+1)^2 → x^2 + 2x + 1 | green |
 | (x+1)^2 → x^2 + 1 | red |
 | x^2 - 9 → (x-3)(x+3) | green |
-| (x^2-1)/(x-1) → x+1 | red |
+| (x^2-1)/(x-1) → x+1 | yellow |
 | (x^2-1)/(x-1) = x+1 | green |
 | (x^2-1)/(x-1) = x+1 → (x^2-1)/(x-1) = x+2 | red |
 
@@ -206,7 +205,7 @@ claimed side) stay grey. **Next step:** none.
 | given f(x) = x^2 and g(x) = 2x, then f(x)*g(x) = 2x^3 | green |
 | given f(x) = x^2 and g(x) = 2x, then f(x)*g(x) = 2x^2 | red |
 | given f(x) = x^2 - 1 and g(x) = x - 1, then f(x)/g(x) = (x^2-1)/(x-1) | green |
-| given f(x) = x^2 - 1 and g(x) = x - 1, then f(x)/g(x) = x + 1 | red |
+| given f(x) = x^2 - 1 and g(x) = x - 1, then f(x)/g(x) = x + 1 | yellow |
 | given f(x) = 2x + 1 with x >= 0, then f^-1(x) = (x-1)/2 | green |
 | given f(x) = 2x + 1 with x >= 0, then f^-1(x) = (x+1)/2 | red |
 | given f(x) = x^2, then f^-1(x) = x | grey |

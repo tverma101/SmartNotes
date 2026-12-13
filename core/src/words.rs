@@ -520,7 +520,10 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             } else {
                 match givens.check(line) {
                     Ok(Step::Right) => LineState::Given,
-                    Ok(Step::Wrong { counterexample }) => LineState::Wrong { counterexample },
+                    Ok(Step::Wrong { counterexample }) => match counterexample.true_elsewhere() {
+                        Some(evidence) => LineState::TrigDomainOnly { evidence },
+                        None => LineState::Wrong { counterexample },
+                    },
                     Ok(Step::Unsupported(error)) | Err(error) => LineState::Unsupported(error),
                 }
             });
@@ -1086,9 +1089,12 @@ mod tests {
         assert_eq!(states[0], Some(LineState::Premise));
         assert_eq!(states[1], Some(LineState::Proven));
         assert!(matches!(states[2], Some(LineState::Wrong { .. })));
-        let states = checks("(x^2-1)/(x-1)\nx+1");
+        // True but at x = 1, and the lines below still follow on from it.
+        let states = checks("(x^2-1)/(x-1)\nx+1\n1+x\nx+2");
         assert_eq!(states[0], Some(LineState::Premise));
-        assert!(matches!(states[1], Some(LineState::Wrong { .. })));
+        assert!(matches!(states[1], Some(LineState::TrigDomainOnly { .. })));
+        assert_eq!(states[2], Some(LineState::Proven));
+        assert!(matches!(states[3], Some(LineState::Wrong { .. })));
     }
 
     #[test]

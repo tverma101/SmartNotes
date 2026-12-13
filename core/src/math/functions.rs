@@ -28,6 +28,11 @@ pub enum FunctionVerdict {
         domain: DerivativeDomain,
         used: Vec<usize>,
     },
+    /// True, but written in a form that is undefined at one more point.
+    DomainOnly {
+        evidence: Box<TrigEvidence>,
+        used: Vec<usize>,
+    },
     Limit {
         claim: LimitClaim,
         used: Vec<usize>,
@@ -3245,7 +3250,7 @@ impl FunctionScope {
                 at: stmt.at,
                 counterexample: Counterexample::derivative(evidence),
             },
-            Err(_) => StmtStatus::Unsupported,
+            Ok(DerivativeCheck::DomainOnly(_)) | Err(_) => StmtStatus::Unsupported,
         }
     }
 
@@ -3494,6 +3499,7 @@ impl FunctionScope {
         };
         match self.judge_derivative(&claimed, &deriv_rhs) {
             Ok(DerivativeCheck::Right { .. }) => {}
+            Ok(DerivativeCheck::DomainOnly(evidence)) => return Ok(FunctionVerdict::DomainOnly { evidence, used }),
             Ok(DerivativeCheck::Wrong { evidence }) => {
                 return Ok(FunctionVerdict::Wrong {
                     counterexample: Counterexample::derivative(evidence),
@@ -3674,6 +3680,7 @@ impl FunctionScope {
                 domain,
                 used,
             }),
+            DerivativeCheck::DomainOnly(evidence) => Ok(FunctionVerdict::DomainOnly { evidence, used }),
             DerivativeCheck::Wrong { evidence } => Ok(FunctionVerdict::Wrong {
                 counterexample: Counterexample::derivative(evidence),
                 used,
@@ -4110,6 +4117,7 @@ impl FunctionScope {
                 }
                 Ok(FunctionVerdict::Derivative { domain, used })
             }
+            DerivativeCheck::DomainOnly(evidence) => Ok(FunctionVerdict::DomainOnly { evidence, used }),
             DerivativeCheck::Wrong { evidence } => {
                 let counterexample = Counterexample::derivative(evidence);
                 if lhs.order == 1 {
@@ -4415,7 +4423,7 @@ impl FunctionScope {
                     .and_then(|parent| self.judge_derivative(&parent, &true_body).ok())
                     .map_or(DerivativeDomain::Unlisted, |check| match check {
                         DerivativeCheck::Right { domain } => domain,
-                        DerivativeCheck::Wrong { .. } => DerivativeDomain::Unlisted,
+                        _ => DerivativeDomain::Unlisted,
                     });
                 Some(Ok(FunctionVerdict::Derivative { domain, used }))
             }
@@ -4498,6 +4506,7 @@ impl FunctionScope {
                 DerivativeCheck::Right { domain } => {
                     Ok(FunctionVerdict::Derivative { domain, used })
                 }
+                DerivativeCheck::DomainOnly(evidence) => Ok(FunctionVerdict::DomainOnly { evidence, used }),
                 DerivativeCheck::Wrong { evidence } => Ok(FunctionVerdict::Wrong {
                     counterexample: Counterexample::derivative(evidence),
                     used,
@@ -4524,6 +4533,7 @@ impl FunctionScope {
                         FunctionVerdict::Derivative { domain, used }
                     });
                 }
+                Ok(DerivativeCheck::DomainOnly(evidence)) => return Ok(FunctionVerdict::DomainOnly { evidence, used }),
                 Ok(DerivativeCheck::Wrong { evidence }) => {
                     let counterexample = Counterexample::derivative(evidence);
                     if let Some((stmt_at, _)) = stmt_wrong {
@@ -4615,6 +4625,7 @@ impl FunctionScope {
         let expanded_rhs = self.expand_text(right)?;
         match self.judge_derivative(&expanded_body, &expanded_rhs)? {
             DerivativeCheck::Right { domain } => Ok(FunctionVerdict::Derivative { domain, used }),
+            DerivativeCheck::DomainOnly(evidence) => Ok(FunctionVerdict::DomainOnly { evidence, used }),
             DerivativeCheck::Wrong { evidence } => Ok(FunctionVerdict::Wrong {
                 counterexample: Counterexample::derivative(evidence),
                 used,

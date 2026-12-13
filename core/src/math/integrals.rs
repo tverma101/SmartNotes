@@ -2271,16 +2271,14 @@ fn check_antiderivative(body: &str, claimed: &str) -> Result<IntegralCheck, Step
             }
             Ok(IntegralCheck::Antiderivative { family, domain })
         }
-        Ok(DerivativeCheck::Wrong { evidence }) => match evidence {
-            // A domain-only mismatch is a branch/domain question, not a false
-            // value. Keep it grey instead of calling a partial primitive red.
-            DerivativeEvidence::Domain { .. } | DerivativeEvidence::TrigDomain { .. } => {
-                Err(StepError::UnsupportedIntegral)
-            }
-            evidence => Ok(IntegralCheck::Wrong {
-                evidence: IntegralEvidence::Antiderivative(evidence),
-            }),
-        },
+        // A domain-only mismatch is a branch/domain question, not a false
+        // value. Keep it grey instead of calling a partial primitive red.
+        Ok(DerivativeCheck::DomainOnly(_) | DerivativeCheck::Wrong { evidence: DerivativeEvidence::Domain { .. } }) => {
+            Err(StepError::UnsupportedIntegral)
+        }
+        Ok(DerivativeCheck::Wrong { evidence }) => Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::Antiderivative(evidence),
+        }),
         Err(_) => candidate_antideriv_check(body, &primitive, family),
     }
 }

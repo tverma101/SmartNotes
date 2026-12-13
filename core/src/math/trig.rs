@@ -809,9 +809,7 @@ pub(super) fn trig_derivative_claim(
         }
         for angle in trig_witness_angles() {
             if derivative.value_at(angle)?.is_some() && claimed.value.value_at(angle)?.is_none() {
-                return Ok(DerivativeCheck::Wrong {
-                    evidence: DerivativeEvidence::TrigDomain { at: angle },
-                });
+                return Ok(DerivativeCheck::undefined_at(angle.display()));
             }
         }
         return Err(StepError::UnprovenTrigDomain);

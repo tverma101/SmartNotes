@@ -168,7 +168,38 @@ pub fn derivative_claim(input: &str) -> Result<DerivativeCheck, StepError> {
     // is refused grey by the parser, and `pi` stays a constant.
     let expression = parse_var(body, variable).map_err(derivative_parse_error)?;
     let written = parse_var(right, variable).map_err(derivative_parse_error)?;
-    derivative_claim_exprs(&expression, &written)
+    match derivative_claim_exprs(&expression, &written) {
+        Err(StepError::UnprovenTrig) if proven_apart(&expression, &written) => Ok(DerivativeCheck::Wrong {
+            evidence: symbolic_evidence(&expression, &written).ok_or(StepError::UnprovenTrig)?,
+        }),
+        Err(error) => match missed_everywhere(&expression, &written) {
+            Some(at) => Ok(DerivativeCheck::Wrong { evidence: DerivativeEvidence::Domain { at } }),
+            None => Err(error),
+        },
+        judged => judged,
+    }
+}
+
+/// A point where the derivative exists and the written side does not, when
+/// the written side only exists where the function does not: `1/sqrt(x^2-1)`
+/// for `asin(x)`. A side that meets the derivative somewhere is left to the
+/// exact comparison, and one that exists nowhere is not read at all.
+fn missed_everywhere(expression: &Expr, written: &Expr) -> Option<Rational> {
+    let derivative = diff_expr(expression)?;
+    let mut missed = Vec::new();
+    let mut written_somewhere = false;
+    for (n, d) in [(0, 1), (1, 2), (-1, 2), (1, 3), (-1, 3), (1, 1), (-1, 1), (2, 1), (-2, 1), (5, 4), (-5, 4)] {
+        let at = Rational::new(n, d)?;
+        if expr_defined_at(expression, at) == Some(true) && expr_defined_at(&derivative, at) == Some(true) {
+            match expr_defined_at(written, at) {
+                Some(false) => missed.push(at),
+                _ => return None,
+            }
+        } else {
+            written_somewhere |= expr_defined_at(written, at) == Some(true);
+        }
+    }
+    (written_somewhere && missed.len() >= 3).then(|| missed[0])
 }
 
 /// The shared core of `derivative_claim`, over already-parsed sides. The
@@ -271,9 +302,7 @@ fn derivative_claim_exprs_inner(
         });
     }
     if let Some(at) = derivative_missing_domain(&derivative, &claimed)? {
-        return Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Domain { at },
-        });
+        return Ok(DerivativeCheck::undefined_at(rational_text(at)));
     }
     Ok(DerivativeCheck::Right { domain })
 }
@@ -626,9 +655,7 @@ fn fractional_power_derivative(
             let g_at_zero = power.numer() < 0
                 && g.evaluate(at).is_some_and(|value| value.is_zero());
             if !g_at_zero {
-                return Some(Ok(DerivativeCheck::Wrong {
-                    evidence: DerivativeEvidence::Domain { at },
-                }));
+                return Some(Ok(DerivativeCheck::undefined_at(rational_text(at))));
             }
             return Some(Err(StepError::UnsupportedDerivative));
         }
@@ -846,9 +873,7 @@ fn variable_exponent_derivative(
                 if !positive {
                     return Some(Err(StepError::UnsupportedDerivative));
                 }
-                return Some(Ok(DerivativeCheck::Wrong {
-                    evidence: DerivativeEvidence::Domain { at },
-                }));
+                return Some(Ok(DerivativeCheck::undefined_at(rational_text(at))));
             }
         }
         return Some(Ok(DerivativeCheck::Right {
@@ -1360,8 +1385,8 @@ fn witness_points(extra_polys: &[&Polynomial]) -> Vec<Rational> {
     points
 }
 
-/// Either a value mismatch or a written-side hole at one sample point,
-/// with both sides evaluated exactly there.
+/// A value mismatch at one sample point, with both sides evaluated exactly
+/// there. A hole in the written side alone says nothing about the rest.
 fn witness_between(
     expected: &Expr,
     written: &Expr,
@@ -1379,11 +1404,6 @@ fn witness_between(
                         actual: a,
                         claimed: b,
                     },
-                });
-            }
-            (ConstEval::Value(_), ConstEval::Undefined) => {
-                return Some(DerivativeCheck::Wrong {
-                    evidence: DerivativeEvidence::Domain { at: *at },
                 });
             }
             _ => {}
@@ -1497,9 +1517,7 @@ fn composite_trig_derivative(
             if let Ok(Some(at)) =
                 derivative_missing_domain(&expected_form.rational, &written_form.rational)
             {
-                return Some(Ok(DerivativeCheck::Wrong {
-                    evidence: DerivativeEvidence::Domain { at },
-                }));
+                return Some(Ok(DerivativeCheck::undefined_at(rational_text(at))));
             }
             return Some(Ok(DerivativeCheck::Right {
                 domain: DerivativeDomain::Unlisted,
@@ -1789,9 +1807,7 @@ fn ftc_derivative_claim(
             if let Ok(Some(at)) =
                 derivative_missing_domain(&expected_form.rational, &written_form.rational)
             {
-                return Some(Ok(DerivativeCheck::Wrong {
-                    evidence: DerivativeEvidence::Domain { at },
-                }));
+                return Some(Ok(DerivativeCheck::undefined_at(rational_text(at))));
             }
             return Some(Ok(DerivativeCheck::Right {
                 domain: DerivativeDomain::Unlisted,
@@ -3868,6 +3884,11 @@ fn defined_closed(expr: &Expr) -> Option<bool> {
             (_, Some(false), _) | (Some(false), _, _) => Some(false),
             (Some(true), Some(true), ConstEval::Value(v)) => Some(!v.is_zero()),
             (Some(true), Some(true), ConstEval::Undefined) => Some(false),
+            // `sqrt(3)/2` has no rational value, but it is not zero.
+            (Some(true), Some(true), ConstEval::Unsupported) => match b.as_ref() {
+                Expr::Sqrt(inner) if matches!(eval_const(inner), ConstEval::Value(v) if v.numer() > 0) => Some(true),
+                _ => None,
+            },
             _ => None,
         },
         Expr::Pow(base, by) => {
@@ -4071,9 +4092,7 @@ fn calc_derivative_claim(
                 .iter()
                 .all(|r| restriction_holds_at(r, at) == Some(true));
             if body_ok && expr_defined_at(written, at) == Some(false) {
-                return Some(Ok(DerivativeCheck::Wrong {
-                    evidence: DerivativeEvidence::Domain { at },
-                }));
+                return Some(Ok(DerivativeCheck::undefined_at(rational_text(at))));
             }
         }
         return None;
@@ -4090,12 +4109,20 @@ fn calc_derivative_claim(
         }
     }
     if super::definite::apart_somewhere(expression, &expected, written) {
-        return Some(Ok(DerivativeCheck::Wrong {
-            evidence: DerivativeEvidence::Symbolic {
-                expected: crate::insight::render_nice(&expected)?,
-                claimed: crate::insight::render_nice(written)?,
-            },
-        }));
+        return Some(Ok(DerivativeCheck::Wrong { evidence: symbolic_evidence(expression, written)? }));
     }
     None
+}
+
+/// Whether the written side certainly differs from the derivative at some
+/// point where both exist, however awkward the numbers there.
+pub(super) fn proven_apart(expression: &Expr, written: &Expr) -> bool {
+    diff_expr(expression).is_some_and(|expected| super::definite::apart_somewhere(expression, &expected, written))
+}
+
+pub(super) fn symbolic_evidence(expression: &Expr, written: &Expr) -> Option<DerivativeEvidence> {
+    Some(DerivativeEvidence::Symbolic {
+        expected: crate::insight::render_nice(&diff_expr(expression)?)?,
+        claimed: crate::insight::render_nice(written)?,
+    })
 }

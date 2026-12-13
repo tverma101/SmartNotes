@@ -51,8 +51,8 @@ pub enum LineState {
     Derivative { domain: DerivativeDomain },
     /// A self-contained trig value or identity was proven exactly.
     Trig { proof: TrigProof },
-    /// A self-contained trig identity proven equal wherever both written
-    /// sides are defined, whose written domains differ at the exact angle
+    /// A self-contained trig identity or derivative proven equal wherever
+    /// both written sides are defined, whose written domains differ at the exact angle
     /// (or pair) in the evidence: yellow, never a guess and never red.
     /// Like the other identity claims it neither supplies nor breaks
     /// derivation context.
@@ -712,11 +712,22 @@ fn check_inner_with_deps(
                 Ok(FunctionVerdict::Derivative { domain, .. }) => {
                     states.push(LineState::Derivative { domain });
                 }
+                Ok(FunctionVerdict::DomainOnly { evidence, .. }) => {
+                    states.push(LineState::TrigDomainOnly { evidence });
+                }
                 Ok(FunctionVerdict::Limit { claim, .. }) => {
                     states.push(LineState::Limit {
                         value: claim.actual,
                         continuity: claim.continuity,
                     });
+                }
+                Ok(FunctionVerdict::Wrong { counterexample, .. }) if counterexample.true_elsewhere().is_some() => {
+                    states.extend(counterexample.true_elsewhere().map(|evidence| LineState::TrigDomainOnly { evidence }));
+                    if supplies {
+                        last_proven = Some(i);
+                        root = None;
+                        system_premises.clear();
+                    }
                 }
                 Ok(FunctionVerdict::Wrong {
                     counterexample,
@@ -833,6 +844,7 @@ fn check_inner_with_deps(
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match derivative_claim(line) {
                 Ok(DerivativeCheck::Right { domain }) => LineState::Derivative { domain },
+                Ok(DerivativeCheck::DomainOnly(evidence)) => LineState::TrigDomainOnly { evidence },
                 Ok(DerivativeCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::derivative(evidence),
                 },
@@ -1538,6 +1550,13 @@ fn check_inner_with_deps(
                     chain_last = Some(value);
                     chain_tail = i;
                 }
+            }
+            // A cancelled factor changes nothing but one point, so the steps
+            // below carry on from it.
+            Step::Wrong { counterexample } if counterexample.true_elsewhere().is_some() => {
+                states.extend(counterexample.true_elsewhere().map(|evidence| LineState::TrigDomainOnly { evidence }));
+                last_proven = Some(i);
+                root = None;
             }
             Step::Wrong { counterexample } => {
                 if let Some(root) = root {

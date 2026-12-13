@@ -796,3 +796,26 @@ fn mean_value_solve_lines_refuse_endpoints() {
         page[2]
     );
 }
+
+#[test]
+fn a_true_derivative_with_an_extra_hole_is_yellow() {
+    let yellow = |page: &[&str]| matches!(states(page).last(), Some(LineState::TrigDomainOnly { .. }));
+    for page in [
+        &["d/dx (x^2) = 2x^2/x"][..],
+        &["d/dx (sin(x)^2) = 2tan(x)cos(x)^2"],
+        &["d/dx (ln(x)) = ln(x)/(x ln(x))"],
+        &["f(x) = x^2", "f'(x) = 2x^2/x"],
+        &["f(x) = x^3", "f'(x) = 3x^2", "f''(x) = 6x^2/x"],
+    ] {
+        assert!(yellow(page), "{page:?}: {:?}", states(page));
+    }
+    // A hole does not excuse a wrong rule.
+    for page in [
+        &["d/dx (x^2) = 3x^2/x"][..],
+        &["d/dx (ln(x)) = 1/(x ln(x))"],
+        &["d/dx (asin(x)) = 1/sqrt(x^2-1)"],
+        &["f(x) = x^2", "f'(x) = x^2/x"],
+    ] {
+        assert!(matches!(states(page).last(), Some(LineState::Wrong { .. })), "{page:?}: {:?}", states(page));
+    }
+}

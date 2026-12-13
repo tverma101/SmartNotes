@@ -225,7 +225,8 @@ fn by_parts(input: &str) -> Result<MethodCheck, StepError> {
             Some(evidence) => Ok(MethodCheck::Wrong { evidence }),
             None => Err(StepError::UnsupportedIntegral),
         },
-        Err(_) => Err(StepError::UnsupportedIntegral),
+        // A domain-only difference is a branch question, not a false step.
+        Ok(DerivativeCheck::DomainOnly(_)) | Err(_) => Err(StepError::UnsupportedIntegral),
     }
 }
 
