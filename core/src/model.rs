@@ -549,6 +549,11 @@ pub struct Note {
     /// leave it alone and keep their warm caches.
     #[serde(skip)]
     rev: u32,
+    /// Goes up when typed text may have changed. The wide `items_mut` door
+    /// bumps it; an edit that cannot touch typed text uses `items_ink_mut`
+    /// and leaves it, so a search keeps its lowered text.
+    #[serde(skip)]
+    text_rev: u32,
     #[serde(skip)]
     pub unsaved: bool,
     /// Reader results for the open note, per question. Never saved. Read it
@@ -589,13 +594,12 @@ pub struct RowCache {
     rows: Vec<Arc<Rows>>,
 }
 
-/// The lowered text of a note's live typed boxes, built for one revision.
-/// A search reads it instead of walking the note's ink. Only an item edit
-/// raises the revision, so a rename keeps it and an ink edit rebuilds only
-/// the note that was edited.
+/// The lowered text of a note's live typed boxes, built for one text
+/// revision. A search reads it instead of walking the note's ink. A rename
+/// keeps it, and an ink-only edit does not raise the text revision.
 #[derive(Clone, Debug, Default)]
 struct SearchCache {
-    rev: Option<u32>,
+    text_rev: Option<u32>,
     texts: Vec<Box<str>>,
     #[cfg(test)]
     builds: usize,
@@ -803,9 +807,18 @@ impl Note {
         self.states_changed();
     }
 
-    /// The note's ink, ready to change. Bumps `rev` in the same call, so
-    /// every cache keyed on it (the rows and the drawn ink) sees the edit.
+    /// The note's ink, ready to change. Bumps both revisions in the same
+    /// call: typed text can change through this door, so every cache keyed
+    /// on `rev` or the text revision sees the edit. An edit that cannot
+    /// touch typed text uses `items_ink_mut`.
     pub fn items_mut(&mut self) -> &mut Vec<Item> {
+        self.text_rev += 1;
+        self.items.edit(&mut self.rev)
+    }
+
+    /// The note's ink, ready for an edit that cannot change typed text.
+    /// Bumps only `rev`, so the lowered search text stays warm.
+    pub(crate) fn items_ink_mut(&mut self) -> &mut Vec<Item> {
         self.items.edit(&mut self.rev)
     }
 
@@ -919,7 +932,11 @@ impl Note {
             }
         }
         let (q, bottom) = (s.question, s.bounds.bottom());
+        let words = matches!(s.body, Body::Words { .. });
         self.items.edit(&mut self.rev).push(s);
+        if words {
+            self.text_rev += 1;
+        }
         if let Some(q) = q {
             if !self.pages.get(page_at(self.questions[q].frame.y)).is_some_and(|p| p.back.is_some()) {
                 self.make_room(q, bottom + ROOM);
@@ -1568,6 +1585,7 @@ impl Note {
     }
 
     fn toggle(&mut self, u: &mut Undo) {
+        self.text_rev += 1;
         match u {
             Undo::Flip(ids) => {
                 let items = self.items.edit(&mut self.rev);
@@ -1628,6 +1646,7 @@ impl Note {
     /// Rebuilds the note from a new order of its pages. None is a blank page,
     /// a page named twice is copied, and one left out is removed.
     pub fn arrange(&mut self, order: &[Option<usize>]) {
+        self.text_rev += 1;
         let old = self.keep();
         self.pages.clear();
         self.items.edit(&mut self.rev).clear();
@@ -1761,7 +1780,7 @@ impl Note {
         if self.locked {
             return false;
         }
-        if self.search.borrow().rev != Some(self.rev) {
+        if self.search.borrow().text_rev != Some(self.text_rev) {
             let texts = self
                 .live_items()
                 .filter_map(|i| match &i.body {
@@ -1771,7 +1790,7 @@ impl Note {
                 .collect();
             let mut cache = self.search.borrow_mut();
             cache.texts = texts;
-            cache.rev = Some(self.rev);
+            cache.text_rev = Some(self.text_rev);
             #[cfg(test)]
             {
                 cache.builds += 1;
@@ -1802,7 +1821,7 @@ mod tests {
     }
 
     #[test]
-    fn a_search_keeps_the_lowered_text_until_the_note_changes() {
+    fn a_search_keeps_the_lowered_text_until_the_text_changes() {
         let mut n = Note::blank(1, "cache", crate::theme::INK);
         n.items_mut().push(words("ZEBRA"));
         assert!(n.mentions("zebra"));
@@ -1812,18 +1831,40 @@ mod tests {
         n.name = "renamed".into();
         assert!(n.mentions("zebra"));
         assert_eq!(n.search.borrow().builds, 1, "a rename keeps the text");
-        n.items_mut().push(Item::ink(
+        // A drawn stroke is an ink edit: the text stays.
+        n.add(Item::ink(
             vec![Point { x: 1.0, y: 1.0, r: 1.0 }, Point { x: 9.0, y: 9.0, r: 1.0 }],
             Nib::Ball,
             crate::theme::INK,
         ));
         assert!(n.mentions("zebra"));
-        assert_eq!(n.search.borrow().builds, 2, "an ink edit rebuilds only this note");
+        assert_eq!(n.search.borrow().builds, 1, "a drawn stroke keeps the text");
         let Body::Words { text, .. } = &mut n.items_mut()[0].body else { unreachable!() };
         *text = "Quokka".into();
         assert!(!n.mentions("zebra"));
         assert!(n.mentions("QUOKKA"));
-        assert_eq!(n.search.borrow().builds, 3, "a text edit is seen");
+        assert_eq!(n.search.borrow().builds, 2, "a text edit is seen");
+        // A locked note keeps its text to itself, but its name still matches.
+        n.locked = true;
+        n.name = "locked".into();
+        assert!(n.mentions("locked"));
+        assert!(!n.mentions("quokka"));
+        n.locked = false;
+        assert!(n.mentions("quokka"));
+    }
+
+    #[test]
+    fn undo_and_redo_raise_the_text_revision() {
+        let mut n = Note::blank(2, "undo", crate::theme::INK);
+        n.add(words("zebra"));
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.search.borrow().builds, 1);
+        assert!(n.undo());
+        assert!(!n.mentions("zebra"));
+        assert_eq!(n.search.borrow().builds, 2, "undo sees the removed text");
+        assert!(n.redo());
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.search.borrow().builds, 3, "redo sees it again");
     }
 
     #[test]

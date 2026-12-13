@@ -3127,8 +3127,8 @@ fn a_search_follows_typed_text_and_ignores_handwriting() {
     assert!(!d.app.shown().contains(&i), "an edit drops the old cached text");
     d.app.search = "QUOKKA".into();
     assert!(d.app.shown().contains(&i), "the new text is found");
-    // A handwriting-only edit changes the revision but not one typed word.
-    d.app.notes[i].items_mut().push(Item::ink(
+    // A drawn stroke is an ink edit and changes no typed word.
+    d.app.notes[i].add(Item::ink(
         vec![Point { x: 20.0, y: 20.0, r: 1.0 }, Point { x: 90.0, y: 40.0, r: 1.0 }],
         Nib::Ball,
         smartnotes::theme::INK,

@@ -285,7 +285,7 @@ impl App {
                 if let Some(n) = self.note_mut() {
                     // The rows are grouped by revision, so a moved stroke
                     // must move its row too, or the marks lag the drag.
-                    let items = n.items_mut();
+                    let items = n.items_ink_mut();
                     moved.into_iter().for_each(|(i, item)| items[i] = item);
                     n.unsaved = true;
                 }
@@ -334,7 +334,7 @@ impl App {
             } else {
                 Vec::new()
             };
-            n.items_mut()[k].alive = false;
+            n.items_ink_mut()[k].alive = false;
             hit = true;
             match made.iter().position(|&m| m == k) {
                 Some(at) => {
@@ -344,7 +344,7 @@ impl App {
             }
             for piece in pieces {
                 made.push(n.items().len());
-                n.items_mut().push(piece);
+                n.items_ink_mut().push(piece);
             }
         }
         hit
@@ -373,7 +373,7 @@ impl App {
         self.live_ribbon = None;
         self.chrome_at = Some(self.now);
         if let Some(n) = self.note_mut() {
-            let items = n.items_mut();
+            let items = n.items_ink_mut();
             match live {
                 Live::Erase { gone, made, .. } => {
                     gone.iter().for_each(|&i| items[i].alive = true);
@@ -598,7 +598,7 @@ impl App {
         let ids = s.ids.clone();
         if let Some(n) = self.note_mut() {
             let before = ids.iter().map(|&i| (i, n.items()[i].clone())).collect();
-            let items = n.items_mut();
+            let items = n.items_ink_mut();
             ids.iter().for_each(|&i| items[i].recolor(c));
             n.record(Undo::Swap(before));
         }
@@ -622,7 +622,7 @@ impl App {
         }
         let n = &mut self.notes[i];
         let before = moves.iter().map(|(k, _)| (*k, n.items()[*k].clone())).collect();
-        let items = n.items_mut();
+        let items = n.items_ink_mut();
         for (k, points) in moves {
             items[k].retrace(points);
         }
@@ -739,7 +739,7 @@ impl App {
         });
         let Some((k, line)) = found else { return false };
         let was = n.items()[k].clone();
-        if let Body::Words { ticks, .. } = &mut n.items_mut()[k].body {
+        if let Body::Words { ticks, .. } = &mut n.items_ink_mut()[k].body {
             *ticks ^= 1 << line;
         }
         n.record(Undo::Swap(vec![(k, was)]));
