@@ -158,7 +158,7 @@ fn constant_shape(expr: &Expr) -> bool {
     match expr {
         Expr::Number(_) | Expr::Pi | Expr::E => true,
         Expr::X => false,
-        Expr::Neg(a) | Expr::Sqrt(a) | Expr::Pow(a, _) => constant_shape(a),
+        Expr::Neg(a) | Expr::Sqrt(a) | Expr::Abs(a) | Expr::Pow(a, _) => constant_shape(a),
         Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
             constant_shape(a) && constant_shape(b)
         }

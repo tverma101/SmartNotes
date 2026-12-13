@@ -1071,23 +1071,51 @@ fn normalized_log_argument(
     Ok((content, Some(LogAtom::Variable { num, den })))
 }
 
+fn log_of_rational(function: &RationalFunction) -> Result<Symbolic, StepError> {
+    let (constant, key) = normalized_log_argument(function)?;
+    let mut out = constant_log_symbolic(constant)?;
+    if let Some(key) = key {
+        out.push(Term {
+            coeff: RationalFunction::constant(Rational::ONE),
+            exp: None,
+            logs: vec![(key, 1)],
+        })?;
+    }
+    Ok(out)
+}
+
 fn natural_log(argument: &Expr) -> Result<Symbolic, StepError> {
     match argument {
         Expr::E => Ok(Symbolic::one()),
         Expr::Number(value) => constant_log_symbolic(*value),
+        Expr::Abs(inner) => {
+            // `ln|f|` has the canonical form of `ln f` up to the sign of
+            // `f`: the absolute value only widens the domain, so flip the
+            // rational function to its positive-leading-coefficient form.
+            let mut function = RationalFunction::from_expr(inner)
+                .map_err(|_| StepError::UnsupportedDerivative)?;
+            if function.denominator.leading().numer() < 0 {
+                function.numerator = function
+                    .numerator
+                    .neg()
+                    .map_err(|_| StepError::UnsupportedDerivative)?;
+                function.denominator = function
+                    .denominator
+                    .neg()
+                    .map_err(|_| StepError::UnsupportedDerivative)?;
+            }
+            if function.numerator.leading().numer() < 0 {
+                function.numerator = function
+                    .numerator
+                    .neg()
+                    .map_err(|_| StepError::UnsupportedDerivative)?;
+            }
+            log_of_rational(&function)
+        }
         _ => {
             let function = RationalFunction::from_expr(argument)
                 .map_err(|_| StepError::UnsupportedDerivative)?;
-            let (constant, key) = normalized_log_argument(&function)?;
-            let mut out = constant_log_symbolic(constant)?;
-            if let Some(key) = key {
-                out.push(Term {
-                    coeff: RationalFunction::constant(Rational::ONE),
-                    exp: None,
-                    logs: vec![(key, 1)],
-                })?;
-            }
-            Ok(out)
+            log_of_rational(&function)
         }
     }
 }
@@ -1194,7 +1222,7 @@ fn linear_scalar(expr: &Expr) -> Option<(LogScalar, LogScalar)> {
             }
             _ => None,
         },
-        Expr::E | Expr::Exp(_, _) | Expr::Sqrt(_) | Expr::Pi | Expr::Angle(_, _) => None,
+        Expr::E | Expr::Exp(_, _) | Expr::Sqrt(_) | Expr::Abs(_) | Expr::Pi | Expr::Angle(_, _) => None,
         Expr::Sin(_) | Expr::Cos(_) | Expr::Tan(_) | Expr::Sec(_) | Expr::Csc(_) | Expr::Cot(_)
         | Expr::Asin(_) | Expr::Acos(_) | Expr::Atan(_) => {
             None
@@ -1319,7 +1347,7 @@ fn symbolic_from_expr(expr: &Expr) -> Result<Symbolic, StepError> {
         Expr::Pow(base, by) => symbolic_from_expr(base)?.pow(*by),
         Expr::Exp(base, exponent) => exp_from_expression(base, exponent),
         Expr::Log { base, arg } => log_from_expression(base, arg),
-        Expr::Sqrt(_) | Expr::Pi | Expr::Angle(_, _) => Err(StepError::UnsupportedDerivative),
+        Expr::Sqrt(_) | Expr::Abs(_) | Expr::Pi | Expr::Angle(_, _) => Err(StepError::UnsupportedDerivative),
         Expr::Sin(_) | Expr::Cos(_) | Expr::Tan(_) | Expr::Sec(_) | Expr::Csc(_) | Expr::Cot(_)
         | Expr::Asin(_) | Expr::Acos(_) | Expr::Atan(_) => {
             Err(StepError::UnsupportedDerivative)
@@ -1588,6 +1616,9 @@ fn domain_spec(expr: &Expr) -> Result<DomainSpec, StepError> {
     let mut out = DomainSpec::default();
     match expr {
         Expr::Number(_) | Expr::X | Expr::E => {}
+        Expr::Abs(inner) => {
+            out.merge(&domain_spec(inner)?)?;
+        }
         Expr::Neg(inner) | Expr::Sqrt(inner) => {
             if matches!(expr, Expr::Sqrt(_)) {
                 return Err(StepError::UnsupportedDerivative);
@@ -1646,6 +1677,14 @@ fn domain_spec(expr: &Expr) -> Result<DomainSpec, StepError> {
                     if value.numer() <= 0 {
                         return Err(StepError::Undefined);
                     }
+                }
+                Expr::Abs(inner) => {
+                    // `ln|f|` is defined exactly where `f` is defined and
+                    // nonzero, so record exclusions, not a positivity demand.
+                    let function = RationalFunction::from_expr(inner)
+                        .map_err(|_| StepError::UnsupportedDerivative)?;
+                    out.add_division(&function.numerator)?;
+                    out.add_division(&function.denominator)?;
                 }
                 _ => {
                     let function = RationalFunction::from_expr(arg)

@@ -340,7 +340,7 @@ fn check_inner_with_deps(
         // A unit claim is a self-contained exercise. It is judged on its own
         // and neither supplies nor breaks algebra context. It also ends a
         // pending bounded trig equation: the solution must follow it directly.
-        if is_unit_claim(line) {
+        if is_unit_claim(line) && !is_limit(line) {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match unit_claim(line) {
@@ -1508,9 +1508,11 @@ mod tests {
             check(&["lim_{x->0} (e^x-1-x)/x^2 = 1"]).lines.as_slice(),
             [LineState::Wrong { .. }]
         ));
+        // `sqrt(x^2+1)` is continuous at 1 with exact value `sqrt(2)`,
+        // so the claim `= 1` is wrong, not merely unproven.
         assert!(matches!(
             check(&["lim_{x->1} sqrt(x^2+1) = 1"]).lines.as_slice(),
-            [LineState::Unsupported(_)]
+            [LineState::Wrong { .. }]
         ));
     }
 

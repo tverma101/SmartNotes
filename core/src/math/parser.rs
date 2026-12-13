@@ -78,6 +78,7 @@ pub(super) fn depth_over(root: &Expr, limit: usize) -> bool {
         }
         match node {
             Expr::Neg(a)
+            | Expr::Abs(a)
             | Expr::Sqrt(a)
             | Expr::Sin(a)
             | Expr::Cos(a)
@@ -110,12 +111,21 @@ pub(super) fn depth_over(root: &Expr, limit: usize) -> bool {
 
 /// Parses one-variable expressions in `x`, using exact rationals throughout.
 pub fn parse(input: &str) -> Result<Expr, ParseError> {
+    parse_var(input, 'x')
+}
+
+/// Parses with `var` as the variable letter, still producing `Expr::X`.
+/// The fundamental-theorem lane reads an integrand over its dummy letter
+/// through this so no second variable node is needed.
+pub(super) fn parse_var(input: &str, var: char) -> Result<Expr, ParseError> {
     let mut p = Parser {
         s: input.chars().collect(),
         at: 0,
         deep: 0,
         nodes: 0,
         saw_x: false,
+        var,
+        abs_depth: 0,
     };
     p.space();
     if p.peek().is_none() {
@@ -146,6 +156,14 @@ pub(super) struct Parser {
     pub(super) deep: u8,
     pub(super) nodes: usize,
     pub(super) saw_x: bool,
+    /// The letter read as the variable. `x` everywhere except a lexed
+    /// dummy integration variable, which the fundamental-theorem lane
+    /// reads as `x` in the integrand.
+    pub(super) var: char,
+    /// Bars open inside bars: a closing bar must not be read as the
+    /// opening of an implicit factor, so this counts the enclosing
+    /// absolute values the inner expression is parsed under.
+    pub(super) abs_depth: u8,
 }
 
 impl Parser {
@@ -157,6 +175,11 @@ impl Parser {
         while self.peek().is_some_and(|c| c.is_whitespace()) {
             self.at += 1;
         }
+    }
+
+    pub(super) fn eat_var(&mut self) -> Option<char> {
+        let v = self.var;
+        self.eat(&v.to_string())
     }
 
     pub(super) fn eat(&mut self, any: &str) -> Option<char> {
@@ -297,7 +320,7 @@ impl Parser {
                 self.at = start;
                 self.space();
                 let exponent = match self.peek() {
-                    Some('x' | '(') => self.primary()?,
+                    _ if self.peek() == Some(self.var) || self.peek() == Some('(') => self.primary()?,
                     _ => return Err(ParseError::NonIntegerPower),
                 };
                 self.bump()?;
@@ -310,6 +333,9 @@ impl Parser {
                         .and_then(|known| rational_power(known, value))
                     {
                         Some(exact) => Ok(Expr::Number(exact)),
+                        None if base.constant().is_none() => {
+                            Ok(Expr::Exp(Box::new(base), Box::new(Expr::Number(value))))
+                        }
                         None => Err(ParseError::NonIntegerPower),
                     },
                     None => Ok(Expr::Exp(Box::new(base), Box::new(exponent))),
@@ -333,6 +359,21 @@ impl Parser {
             }
             return Ok(out);
         }
+        if self.eat("|").is_some() {
+            self.abs_depth = self.abs_depth.saturating_add(1);
+            let inner = self.expr();
+            self.abs_depth = self.abs_depth.saturating_sub(1);
+            let out = inner?;
+            self.space();
+            if self.eat("|").is_none() {
+                return Err(match self.peek() {
+                    Some(c) => ParseError::Unexpected(c),
+                    None => ParseError::UnexpectedEnd,
+                });
+            }
+            self.bump()?;
+            return Ok(Expr::Abs(Box::new(out)));
+        }
         if self.keyword("sqrt") {
             return Ok(Expr::Sqrt(Box::new(self.call_arg()?)));
         }
@@ -353,49 +394,61 @@ impl Parser {
             });
         }
         if self.keyword("arcsin") {
-            return Ok(Expr::Asin(Box::new(self.call_arg()?)));
+            return Ok(Expr::Asin(Box::new(self.inverse_arg()?)));
         }
         if self.keyword("arccos") {
-            return Ok(Expr::Acos(Box::new(self.call_arg()?)));
+            return Ok(Expr::Acos(Box::new(self.inverse_arg()?)));
         }
         if self.keyword("arctan") {
-            return Ok(Expr::Atan(Box::new(self.call_arg()?)));
+            return Ok(Expr::Atan(Box::new(self.inverse_arg()?)));
         }
         if self.keyword("asin") {
-            return Ok(Expr::Asin(Box::new(self.call_arg()?)));
+            return Ok(Expr::Asin(Box::new(self.inverse_arg()?)));
         }
         if self.keyword("acos") {
-            return Ok(Expr::Acos(Box::new(self.call_arg()?)));
+            return Ok(Expr::Acos(Box::new(self.inverse_arg()?)));
         }
         if self.keyword("atan") {
-            return Ok(Expr::Atan(Box::new(self.call_arg()?)));
+            return Ok(Expr::Atan(Box::new(self.inverse_arg()?)));
         }
         if self.keyword("sin") {
             if self.inverse_marker() {
-                return Ok(Expr::Asin(Box::new(self.call_arg()?)));
+                return Ok(Expr::Asin(Box::new(self.inverse_arg()?)));
             }
-            return Ok(Expr::Sin(Box::new(self.trig_arg()?)));
+            let by = self.trig_power_marker()?;
+            let node = Expr::Sin(Box::new(self.trig_arg()?));
+            return self.trig_pow(node, by);
         }
         if self.keyword("cos") {
             if self.inverse_marker() {
-                return Ok(Expr::Acos(Box::new(self.call_arg()?)));
+                return Ok(Expr::Acos(Box::new(self.inverse_arg()?)));
             }
-            return Ok(Expr::Cos(Box::new(self.trig_arg()?)));
+            let by = self.trig_power_marker()?;
+            let node = Expr::Cos(Box::new(self.trig_arg()?));
+            return self.trig_pow(node, by);
         }
         if self.keyword("tan") {
             if self.inverse_marker() {
-                return Ok(Expr::Atan(Box::new(self.call_arg()?)));
+                return Ok(Expr::Atan(Box::new(self.inverse_arg()?)));
             }
-            return Ok(Expr::Tan(Box::new(self.trig_arg()?)));
+            let by = self.trig_power_marker()?;
+            let node = Expr::Tan(Box::new(self.trig_arg()?));
+            return self.trig_pow(node, by);
         }
         if self.keyword("sec") {
-            return Ok(Expr::Sec(Box::new(self.trig_arg()?)));
+            let by = self.trig_power_marker()?;
+            let node = Expr::Sec(Box::new(self.trig_arg()?));
+            return self.trig_pow(node, by);
         }
         if self.keyword("csc") {
-            return Ok(Expr::Csc(Box::new(self.trig_arg()?)));
+            let by = self.trig_power_marker()?;
+            let node = Expr::Csc(Box::new(self.trig_arg()?));
+            return self.trig_pow(node, by);
         }
         if self.keyword("cot") {
-            return Ok(Expr::Cot(Box::new(self.trig_arg()?)));
+            let by = self.trig_power_marker()?;
+            let node = Expr::Cot(Box::new(self.trig_arg()?));
+            return self.trig_pow(node, by);
         }
         if self.keyword("pi") {
             return Ok(Expr::Pi);
@@ -412,7 +465,7 @@ impl Parser {
             }
             return Err(ParseError::Unexpected('\\'));
         }
-        if self.eat("x").is_some() {
+        if self.eat_var().is_some() {
             self.saw_x = true;
             return Ok(Expr::X);
         }
@@ -512,7 +565,9 @@ impl Parser {
     }
 
     pub(super) fn at_implicit_factor(&self) -> bool {
-        self.peek().is_some_and(|c| c == 'x' || c == '(')
+        self.peek().is_some_and(|c| {
+            c == self.var || c == '(' || (c == '|' && self.abs_depth == 0)
+        })
             || self.at_pi()
             || self.at_trig_name()
             || self.at_log_name()
@@ -526,12 +581,10 @@ impl Parser {
 
     pub(super) fn trig_arg(&mut self) -> Result<Expr, ParseError> {
         self.space();
-        if self.eat("(").is_none() {
-            return Err(match self.peek() {
-                Some(c) => ParseError::Unexpected(c),
-                None => ParseError::UnexpectedEnd,
-            });
+        if self.peek() != Some('(') {
+            return self.bare_arg(true);
         }
+        let _ = self.eat("(");
         let value = self.expr()?;
         self.space();
         let unit = if self.eat("°").is_some()
@@ -564,12 +617,10 @@ impl Parser {
 
     pub(super) fn call_arg(&mut self) -> Result<Expr, ParseError> {
         self.space();
-        if self.eat("(").is_none() {
-            return Err(match self.peek() {
-                Some(c) => ParseError::Unexpected(c),
-                None => ParseError::UnexpectedEnd,
-            });
+        if self.peek() != Some('(') {
+            return self.bare_arg(false);
         }
+        let _ = self.eat("(");
         let out = self.expr()?;
         self.space();
         if self.eat(")").is_none() {
@@ -579,6 +630,138 @@ impl Parser {
             });
         }
         Ok(out)
+    }
+
+    /// An inverse trigonometric argument: parenthesized as usual, or the
+    /// bare form `asin 2x`, which reads only the coefficient and variable.
+    pub(super) fn inverse_arg(&mut self) -> Result<Expr, ParseError> {
+        self.space();
+        if self.peek() == Some('(') {
+            self.call_arg()
+        } else {
+            self.bare_arg(true)
+        }
+    }
+
+    /// The optional power written on a trigonometric name, as in
+    /// `sin^2(x)` or `sin\u{00b2}x`. It counts only directly after the
+    /// name, before the argument, so `sin(x)^2` keeps its usual reading
+    /// in `power` and `sin^-1` keeps the inverse marker handled first.
+    pub(super) fn trig_power_marker(&mut self) -> Result<Option<i32>, ParseError> {
+        self.space();
+        if self.peek() == Some('^') {
+            self.at += 1;
+            self.space();
+            let paren = self.eat("(").is_some();
+            self.space();
+            let negative = self.eat("-").is_some();
+            self.space();
+            let start = self.at;
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.at += 1;
+            }
+            if start == self.at {
+                return Err(ParseError::NonIntegerPower);
+            }
+            let text: String = self.s[start..self.at].iter().collect();
+            let magnitude: i32 = text.parse().map_err(|_| ParseError::Overflow)?;
+            if paren {
+                self.space();
+                if self.eat(")").is_none() {
+                    return Err(ParseError::NonIntegerPower);
+                }
+            }
+            return Ok(Some(if negative { -magnitude } else { magnitude }));
+        }
+        if self.peek().is_some_and(is_superscript) {
+            return Ok(Some(self.superscript()?));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn trig_pow(&mut self, node: Expr, by: Option<i32>) -> Result<Expr, ParseError> {
+        match by {
+            None => Ok(node),
+            Some(by) => {
+                self.bump()?;
+                Ok(Expr::Pow(Box::new(node), by))
+            }
+        }
+    }
+
+    /// A bracketless argument that is unambiguous: one variable, one
+    /// number, `pi` or `e`, or, when `coeff` holds, a number times the
+    /// variable as in `sin 2x`. A following power, slash or `pi` is
+    /// refused rather than guessed, because `sin x^2`, `sin x/2` and
+    /// `ln 2x` each carry a second usual reading. `ln` and `sqrt` pass
+    /// no coefficient, so `ln 2x` stays refused as before.
+    pub(super) fn bare_arg(&mut self, coeff: bool) -> Result<Expr, ParseError> {
+        self.space();
+        let out = match self.peek() {
+            Some(c) if c.is_ascii_digit() || c == '.' => {
+                let n = self.number()?;
+                self.space();
+                if self.peek() == Some(self.var) {
+                    if !coeff {
+                        return Err(ParseError::Unexpected(self.var));
+                    }
+                    self.at += 1;
+                    self.saw_x = true;
+                    Expr::Mul(Box::new(n), Box::new(Expr::X))
+                } else if self.at_pi() {
+                    return Err(ParseError::Unexpected('\u{03c0}'));
+                } else {
+                    n
+                }
+            }
+            Some(c) if c == self.var => {
+                self.at += 1;
+                self.saw_x = true;
+                Expr::X
+            }
+            Some('|') => {
+                // `ln|x|`: an absolute value is one whole argument, never
+                // a piece of a larger unread argument.
+                self.primary()?
+            }
+            _ if self.at_pi() => {
+                if self.keyword("pi") || self.eat("\u{03c0}").is_some() {
+                    Expr::Pi
+                } else {
+                    let _ = self.eat("\\");
+                    if self.keyword("pi") {
+                        Expr::Pi
+                    } else {
+                        return Err(ParseError::Unexpected('\\'));
+                    }
+                }
+            }
+            _ if self.word_at("e") => {
+                self.keyword("e");
+                Expr::E
+            }
+            Some(c) => {
+                return Err(match c {
+                    c if c.is_alphabetic() => {
+                        if self.saw_x {
+                            ParseError::MultipleVariables
+                        } else {
+                            ParseError::UnsupportedVariable(c)
+                        }
+                    }
+                    c => ParseError::Unexpected(c),
+                });
+            }
+            None => return Err(ParseError::UnexpectedEnd),
+        };
+        self.space();
+        match self.peek() {
+            Some('^') => Err(ParseError::Unexpected('^')),
+            Some('/') | Some('\u{00f7}') if !matches!(out, Expr::Abs(_)) => {
+                Err(ParseError::Unexpected('/'))
+            }
+            _ => Ok(out),
+        }
     }
 
     pub(super) fn number(&mut self) -> Result<Expr, ParseError> {

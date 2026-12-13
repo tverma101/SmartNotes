@@ -1903,7 +1903,7 @@ fn eval_canon_zero(canon: &MixedCanon) -> ZeroEval {
     }
 }
 
-fn mixed_value_witness(
+pub(super) fn mixed_value_witness(
     derivative: &MixedCanon,
     claimed: &MixedCanon,
 ) -> Option<DerivativeEvidence> {

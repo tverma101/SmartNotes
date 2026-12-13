@@ -5160,6 +5160,8 @@ impl App {
         };
         let limit = |value: LimitValue| match value {
             LimitValue::Finite(value) => number(value),
+            LimitValue::Constant(value) => value.text(),
+            LimitValue::Symbolic(value) => value.as_str().to_string(),
             LimitValue::PositiveInfinity => "+∞".to_string(),
             LimitValue::NegativeInfinity => "-∞".to_string(),
             LimitValue::DoesNotExist => "DNE".to_string(),
@@ -5426,6 +5428,9 @@ impl App {
                     },
                     crate::math::IntegralEvidence::Value { actual, claimed } => {
                         format!("the integral is {}, not {}", number(*actual), number(*claimed))
+                    }
+                    crate::math::IntegralEvidence::ValueConst { actual, claimed } => {
+                        format!("the integral is {actual}, not {claimed}")
                     }
                     crate::math::IntegralEvidence::Area { actual, claimed } => {
                         format!("the area is {}, not {}", number(*actual), number(*claimed))
@@ -6024,6 +6029,12 @@ impl App {
                     match limit {
                         LimitValue::Finite(value) => {
                             format!("The sequence converges to {}.", number(*value))
+                        }
+                        LimitValue::Constant(value) => {
+                            format!("The sequence converges to {}.", value.text())
+                        }
+                        LimitValue::Symbolic(value) => {
+                            format!("The sequence converges to {}.", value.as_str())
                         }
                         LimitValue::PositiveInfinity => "The sequence diverges to +∞.".into(),
                         LimitValue::NegativeInfinity => "The sequence diverges to −∞.".into(),

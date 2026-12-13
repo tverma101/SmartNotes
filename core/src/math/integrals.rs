@@ -7,6 +7,10 @@ pub fn is_integral_claim(input: &str) -> bool {
     let text = input.trim_start();
     text.starts_with('∫')
         || text.starts_with("area under ")
+        || input
+            .split('=')
+            .next()
+            .is_some_and(|left| average_left(left).is_some())
         || text.strip_prefix("int").is_some_and(|rest| {
             rest.is_empty()
                 || rest.starts_with(char::is_whitespace)
@@ -335,6 +339,1243 @@ fn strip_family(input: &str) -> (String, bool) {
     (text.to_string(), false)
 }
 
+fn expr_number(value: Rational) -> Expr {
+    Expr::Number(value)
+}
+
+fn expr_mul_const(coeff: Rational, expr: Expr) -> Expr {
+    if coeff == Rational::ONE {
+        expr
+    } else if coeff == Rational::new(-1, 1).unwrap_or(Rational::ONE) {
+        Expr::Neg(Box::new(expr))
+    } else {
+        Expr::Mul(Box::new(expr_number(coeff)), Box::new(expr))
+    }
+}
+
+/// A polynomial as an expression: a sum of coefficient times power terms.
+fn poly_to_expr(poly: &Polynomial) -> Expr {
+    let degree = poly.degree().unwrap_or(0);
+    let mut out: Option<Expr> = None;
+    for power in 0..=degree {
+        let coeff = poly.coeff(power);
+        if coeff.is_zero() {
+            continue;
+        }
+        let magnitude = coeff.abs_value().unwrap_or(coeff);
+        let term = if power == 0 {
+            expr_number(magnitude)
+        } else if power == 1 {
+            if magnitude == Rational::ONE {
+                Expr::X
+            } else {
+                Expr::Mul(Box::new(expr_number(magnitude)), Box::new(Expr::X))
+            }
+        } else if magnitude == Rational::ONE {
+            Expr::Pow(Box::new(Expr::X), i32::try_from(power).unwrap_or(i32::MAX))
+        } else {
+            Expr::Mul(
+                Box::new(expr_number(magnitude)),
+                Box::new(Expr::Pow(
+                    Box::new(Expr::X),
+                    i32::try_from(power).unwrap_or(i32::MAX),
+                )),
+            )
+        };
+        out = Some(match out {
+            None => {
+                if coeff.numer() < 0 {
+                    Expr::Neg(Box::new(term))
+                } else {
+                    term
+                }
+            }
+            Some(acc) => {
+                if coeff.numer() < 0 {
+                    Expr::Sub(Box::new(acc), Box::new(term))
+                } else {
+                    Expr::Add(Box::new(acc), Box::new(term))
+                }
+            }
+        });
+    }
+    out.unwrap_or_else(|| expr_number(Rational::ZERO))
+}
+
+/// `(slope, intercept)` of a degree-at-most-one polynomial expression.
+fn affine_rational(expr: &Expr) -> Option<(Rational, Rational)> {
+    let poly = Polynomial::from_expr(expr).ok()?;
+    if poly.degree().unwrap_or(0) > 1 {
+        return None;
+    }
+    Some((poly.coeff(1), poly.coeff(0)))
+}
+
+/// A candidate antiderivative expression for an integrand, built by the
+/// bounded termwise rules of a first calculus course. Every caller proves
+/// the candidate by differentiating it with the derivative lane before it
+/// can support any verdict, so a wrong construction is only ever grey.
+pub(super) fn antiderivative_candidate(expr: &Expr) -> Option<Expr> {
+    match expr {
+        Expr::Add(a, b) => Some(Expr::Add(
+            Box::new(antiderivative_candidate(a)?),
+            Box::new(antiderivative_candidate(b)?),
+        )),
+        Expr::Sub(a, b) => Some(Expr::Sub(
+            Box::new(antiderivative_candidate(a)?),
+            Box::new(antiderivative_candidate(b)?),
+        )),
+        Expr::Neg(inner) => Some(Expr::Neg(Box::new(antiderivative_candidate(inner)?))),
+        _ => candidate_term(expr),
+    }
+}
+
+fn candidate_term(expr: &Expr) -> Option<Expr> {
+    let mut factors = Vec::new();
+    flatten_mul(expr, &mut factors);
+    let mut coeff = Rational::ONE;
+    let mut rest: Vec<Expr> = Vec::new();
+    for factor in factors {
+        if let Some(value) = factor.constant() {
+            coeff = coeff.times(value)?;
+        } else {
+            rest.push((*factor).clone());
+        }
+    }
+    let inner = candidate_core(&rebuild_mul(&rest))?;
+    Some(expr_mul_const(coeff, inner))
+}
+
+/// The quotient `rest / g'` when it is one constant rational `c`, as in
+/// the chain pattern `c * g' * F(g)`.
+fn chain_constant(rest: &Expr, g_prime: &Polynomial) -> Option<Rational> {
+    let rest_poly = Polynomial::from_expr(rest).ok()?;
+    if g_prime.is_zero() {
+        return None;
+    }
+    let (quotient, remainder) = rest_poly.div_rem(g_prime).ok()?;
+    if !remainder.is_zero() || quotient.degree().unwrap_or(0) > 0 {
+        return None;
+    }
+    Some(quotient.coeff(0))
+}
+
+fn candidate_core(expr: &Expr) -> Option<Expr> {
+    // A single logarithm of an affine argument: x*ln(x) - x generalized.
+    if let Expr::Log { base, arg } = expr {
+        if matches!(base.as_ref(), Expr::E) {
+            let (slope, _) = affine_rational(arg)?;
+            if slope.is_zero() {
+                return None;
+            }
+            let log = Expr::Log {
+                base: Box::new(Expr::E),
+                arg: arg.clone(),
+            };
+            let product = Expr::Mul(Box::new((**arg).clone()), Box::new(log));
+            let difference = Expr::Sub(Box::new(product), arg.clone());
+            return Some(Expr::Div(
+                Box::new(difference),
+                Box::new(expr_number(slope)),
+            ));
+        }
+        return None;
+    }
+    // One square root of an affine argument.
+    if let Expr::Sqrt(arg) = expr {
+        let (slope, _) = affine_rational(arg)?;
+        if slope.is_zero() {
+            return None;
+        }
+        let coeff = Rational::new(2, 3)?.over(slope)?;
+        let power = Expr::Mul(Box::new((**arg).clone()), Box::new(expr.clone()));
+        return Some(expr_mul_const(coeff, power));
+    }
+    // `1/sqrt(1 - u^2)` and `1/(1 + u^2)` for an affine `u`.
+    if let Expr::Div(numerator, denominator) = expr {
+        if numerator.constant() == Some(Rational::ONE) {
+            if let Expr::Sqrt(radicand) = denominator.as_ref() {
+                if let Ok(q) = Polynomial::from_expr(radicand) {
+                    if let Some(out) = asin_candidate(&q) {
+                        return Some(out);
+                    }
+                }
+            }
+            if let Ok(q) = Polynomial::from_expr(denominator) {
+                if let Some(out) = atan_candidate(&q) {
+                    return Some(out);
+                }
+            }
+        }
+    }
+
+    let mut factors = Vec::new();
+    flatten_mul(expr, &mut factors);
+
+    // Fractional powers of x times a polynomial: sum of monomials.
+    if let Some(out) = frac_power_candidate(&factors) {
+        return Some(out);
+    }
+    // Trigonometric chain patterns over one polynomial argument.
+    if let Some(out) = trig_chain_candidate(&factors) {
+        return Some(out);
+    }
+    // Exponential patterns.
+    if let Some(out) = exp_candidate(&factors, expr) {
+        return Some(out);
+    }
+    // A rational function with a monomial denominator, logarithms included.
+    if let Ok(function) = RationalFunction::from_expr(expr) {
+        if let Some(out) = monomial_denominator_candidate(&function) {
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// `Asin(u)/a` when the quadratic is exactly `1 - (a x + b)^2`.
+fn asin_candidate(q: &Polynomial) -> Option<Expr> {
+    if q.degree().unwrap_or(0) != 2 {
+        return None;
+    }
+    let a = q.coeff(2).negated()?.exact_sqrt()?;
+    if a.is_zero() || a.numer() < 0 {
+        return None;
+    }
+    let b = q.coeff(1).over(a.times(Rational::from_int(-2))?)?;
+    let constant = Rational::ONE.minus(b.times(b)?)?;
+    if constant != q.coeff(0) {
+        return None;
+    }
+    let u = affine_poly_expr(a, b);
+    Some(Expr::Div(
+        Box::new(Expr::Asin(Box::new(u))),
+        Box::new(expr_number(a)),
+    ))
+}
+
+/// `Atan(u)/a` when the quadratic is exactly `1 + (a x + b)^2`.
+fn atan_candidate(q: &Polynomial) -> Option<Expr> {
+    if q.degree().unwrap_or(0) != 2 {
+        return None;
+    }
+    let a = q.coeff(2).exact_sqrt()?;
+    if a.is_zero() || a.numer() < 0 {
+        return None;
+    }
+    let b = q.coeff(1).over(a.times(Rational::from_int(2))?)?;
+    let constant = Rational::ONE.plus(b.times(b)?)?;
+    if constant != q.coeff(0) {
+        return None;
+    }
+    let u = affine_poly_expr(a, b);
+    Some(Expr::Div(
+        Box::new(Expr::Atan(Box::new(u))),
+        Box::new(expr_number(a)),
+    ))
+}
+
+fn affine_poly_expr(slope: Rational, intercept: Rational) -> Expr {
+    if slope.is_zero() {
+        return Expr::Number(intercept);
+    }
+    if intercept.is_zero() {
+        return Expr::Mul(Box::new(Expr::Number(slope)), Box::new(Expr::X));
+    }
+    Expr::Add(
+        Box::new(Expr::Number(intercept)),
+        Box::new(Expr::Mul(Box::new(Expr::Number(slope)), Box::new(Expr::X))),
+    )
+}
+
+/// The denominator `c * x^m` of a rational function, when it is a monomial.
+fn monomial_denominator(function: &RationalFunction) -> Option<(Rational, usize)> {
+    let degree = function.denominator.degree().unwrap_or(0);
+    let lead = function.denominator.coeff(degree);
+    if lead.is_zero() {
+        return None;
+    }
+    for power in 0..degree {
+        if !function.denominator.coeff(power).is_zero() {
+            return None;
+        }
+    }
+    Some((lead, degree))
+}
+
+fn monomial_denominator_candidate(function: &RationalFunction) -> Option<Expr> {
+    let (lead, m) = monomial_denominator(function)?;
+    let degree = function.numerator.degree().unwrap_or(0);
+    let mut out: Option<Expr> = None;
+    for power in 0..=degree {
+        let coeff = function.numerator.coeff(power).over(lead)?;
+        if coeff.is_zero() {
+            continue;
+        }
+        let exponent = i64::try_from(power).ok()?.checked_sub(i64::try_from(m).ok()?)?;
+        let term = if exponent == -1 {
+            let log = Expr::Log {
+                base: Box::new(Expr::E),
+                arg: Box::new(Expr::Abs(Box::new(Expr::X))),
+            };
+            expr_mul_const(coeff, log)
+        } else {
+            let scaled = coeff.over(Rational::from_int((exponent + 1) as i128))?;
+            let power_expr = if exponent + 1 == 0 {
+                Expr::X
+            } else {
+                Expr::Pow(
+                    Box::new(Expr::X),
+                    i32::try_from(exponent + 1).ok()?,
+                )
+            };
+            expr_mul_const(scaled, power_expr)
+        };
+        out = Some(match out {
+            None => term,
+            Some(acc) => Expr::Add(Box::new(acc), Box::new(term)),
+        });
+    }
+    Some(out.unwrap_or_else(|| expr_number(Rational::ZERO)))
+}
+
+/// `P(x) * x^r` integrated termwise, for a fractional `r`.
+fn frac_power_candidate(factors: &[&Expr]) -> Option<Expr> {
+    let mut power: Option<Rational> = None;
+    let mut rest: Vec<Expr> = Vec::new();
+    for factor in factors {
+        match factor {
+            Expr::Exp(base, exponent)
+                if matches!(base.as_ref(), Expr::X) && exponent.constant().is_some() =>
+            {
+                let value = exponent.constant()?;
+                if value.denom() == 1 {
+                    return None;
+                }
+                if power.is_some() {
+                    return None;
+                }
+                power = Some(value);
+            }
+            _ => rest.push((*factor).clone()),
+        }
+    }
+    let power = power?;
+    let poly = Polynomial::from_expr(&rebuild_mul(&rest)).ok()?;
+    let degree = poly.degree().unwrap_or(0);
+    let mut out: Option<Expr> = None;
+    for index in 0..=degree {
+        let coeff = poly.coeff(index);
+        if coeff.is_zero() {
+            continue;
+        }
+        let exponent = power.plus(Rational::from_int(i128::try_from(index).ok()?))?;
+        if exponent == Rational::new(-1, 1)? {
+            return None;
+        }
+        let scaled = coeff.over(exponent.plus(Rational::ONE)?)?;
+        let power_expr = Expr::Exp(
+            Box::new(Expr::X),
+            Box::new(expr_number(exponent.plus(Rational::ONE)?)),
+        );
+        let term = expr_mul_const(scaled, power_expr);
+        out = Some(match out {
+            None => term,
+            Some(acc) => Expr::Add(Box::new(acc), Box::new(term)),
+        });
+    }
+    Some(out.unwrap_or_else(|| expr_number(Rational::ZERO)))
+}
+
+/// Chain patterns `c*g' * F(g)` for one trigonometric factor (or the
+/// secant and cosecant pairs) over a polynomial `g`.
+fn trig_chain_candidate(factors: &[&Expr]) -> Option<Expr> {
+    // Locate the trigonometric factor and the polynomial argument.
+    let shape = |factor: &Expr| -> Option<(u8, Expr)> {
+        match factor {
+            Expr::Sin(arg) => Some((0, (**arg).clone())),
+            Expr::Cos(arg) => Some((1, (**arg).clone())),
+            Expr::Tan(arg) => Some((2, (**arg).clone())),
+            Expr::Cot(arg) => Some((3, (**arg).clone())),
+            Expr::Pow(inner, 2) => match inner.as_ref() {
+                Expr::Sec(arg) => Some((4, (**arg).clone())),
+                Expr::Csc(arg) => Some((5, (**arg).clone())),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let mut found: Option<(usize, u8, Expr)> = None;
+    for (index, factor) in factors.iter().enumerate() {
+        if let Some((kind, arg)) = shape(factor) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((index, kind, arg));
+        }
+    }
+    // Secant/cosecant pair patterns: Sec(g)*Tan(g) and Csc(g)*Cot(g).
+    if found.is_none() {
+        return trig_pair_candidate(factors);
+    }
+    let (at, kind, arg) = found?;
+    let g = Polynomial::from_expr(&arg).ok()?;
+    let g_prime = g.derivative().ok()?;
+    let rest: Vec<Expr> = factors
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != at)
+        .map(|(_, factor)| (*factor).clone())
+        .collect();
+    let c = chain_constant(&rebuild_mul(&rest), &g_prime)?;
+    if c.is_zero() {
+        return None;
+    }
+    let out = match kind {
+        0 => expr_mul_const(c.negated()?, Expr::Cos(Box::new(arg))),
+        1 => expr_mul_const(c, Expr::Sin(Box::new(arg))),
+        2 => {
+            let log = Expr::Log {
+                base: Box::new(Expr::E),
+                arg: Box::new(Expr::Abs(Box::new(Expr::Cos(Box::new(arg))))),
+            };
+            expr_mul_const(c.negated()?, log)
+        }
+        3 => {
+            let log = Expr::Log {
+                base: Box::new(Expr::E),
+                arg: Box::new(Expr::Abs(Box::new(Expr::Sin(Box::new(arg))))),
+            };
+            expr_mul_const(c, log)
+        }
+        4 => expr_mul_const(c, Expr::Tan(Box::new(arg))),
+        _ => expr_mul_const(c.negated()?, Expr::Cot(Box::new(arg))),
+    };
+    Some(out)
+}
+
+fn trig_pair_candidate(factors: &[&Expr]) -> Option<Expr> {
+    let atom = |factor: &Expr| -> Option<(u8, Expr)> {
+        match factor {
+            Expr::Sec(arg) => Some((0, (**arg).clone())),
+            Expr::Tan(arg) => Some((1, (**arg).clone())),
+            Expr::Csc(arg) => Some((2, (**arg).clone())),
+            Expr::Cot(arg) => Some((3, (**arg).clone())),
+            _ => None,
+        }
+    };
+    let mut pair: Vec<(usize, u8, Expr)> = Vec::new();
+    for (index, factor) in factors.iter().enumerate() {
+        if let Some((kind, arg)) = atom(factor) {
+            pair.push((index, kind, arg));
+        }
+    }
+    if pair.len() != 2 {
+        return None;
+    }
+    let (kind_a, arg_a) = (pair[0].1, pair[0].2.clone());
+    let (kind_b, arg_b) = (pair[1].1, pair[1].2.clone());
+    if arg_a != arg_b {
+        return None;
+    }
+    let secant_pair = (kind_a == 0 && kind_b == 1) || (kind_a == 1 && kind_b == 0);
+    let cosecant_pair = (kind_a == 2 && kind_b == 3) || (kind_a == 3 && kind_b == 2);
+    if !secant_pair && !cosecant_pair {
+        return None;
+    }
+    let g = Polynomial::from_expr(&arg_a).ok()?;
+    let g_prime = g.derivative().ok()?;
+    let rest: Vec<Expr> = factors
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != pair[0].0 && *index != pair[1].0)
+        .map(|(_, factor)| (*factor).clone())
+        .collect();
+    let c = chain_constant(&rebuild_mul(&rest), &g_prime)?;
+    if c.is_zero() {
+        return None;
+    }
+    if secant_pair {
+        Some(expr_mul_const(c, Expr::Sec(Box::new(arg_a))))
+    } else {
+        Some(expr_mul_const(c.negated()?, Expr::Csc(Box::new(arg_a))))
+    }
+}
+
+/// `P(x) * e^(a x + b)` by the repeated-derivative formula, and the plain
+/// `c^(a x + b)` pattern.
+fn exp_candidate(factors: &[&Expr], whole: &Expr) -> Option<Expr> {
+    let mut found: Option<usize> = None;
+    for (index, factor) in factors.iter().enumerate() {
+        if let Expr::Exp(base, exponent) = factor {
+            let is_e = matches!(base.as_ref(), Expr::E);
+            let is_number = base.constant().is_some_and(|value| value.numer() > 0 && value != Rational::ONE);
+            if (is_e || is_number) && affine_rational(exponent).is_some() {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(index);
+            }
+        }
+    }
+    let at = found?;
+    let factor = factors[at];
+    let Expr::Exp(base, exponent) = factor else {
+        return None;
+    };
+    let (slope, _) = affine_rational(exponent)?;
+    if slope.is_zero() {
+        return None;
+    }
+    let rest: Vec<Expr> = factors
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != at)
+        .map(|(_, factor)| (*factor).clone())
+        .collect();
+    if matches!(base.as_ref(), Expr::E) {
+        let poly = Polynomial::from_expr(&rebuild_mul(&rest)).ok()?;
+        let quotient = exp_quotient(&poly, slope)?;
+        let exponential = (*factor).clone();
+        return Some(Expr::Mul(
+            Box::new(exponential),
+            Box::new(poly_to_expr(&quotient)),
+        ));
+    }
+    // A rational base: only the bare exponential, since the quotient
+    // would carry a factor of ln(base).
+    if !rest.is_empty() && rebuild_mul(&rest) != Expr::Number(Rational::ONE) {
+        return None;
+    }
+    let _ = whole;
+    let slope_expr = Expr::Mul(
+        Box::new(expr_number(slope)),
+        Box::new(Expr::Log {
+            base: Box::new(Expr::E),
+            arg: base.clone(),
+        }),
+    );
+    Some(Expr::Div(Box::new((*factor).clone()), Box::new(slope_expr)))
+}
+
+/// `Q` with `(e^(a x) * Q)' = e^(a x) * P`: the finite sum of signed
+/// derivatives of `P` over powers of `a`.
+fn exp_quotient(poly: &Polynomial, slope: Rational) -> Option<Polynomial> {
+    let mut total = Polynomial::constant(Rational::ZERO);
+    let mut term = poly.clone();
+    let mut sign = Rational::ONE;
+    let mut power = Rational::ONE;
+    loop {
+        let scale = sign.over(power)?;
+        let scaled = term.mul(&Polynomial::constant(scale)).ok()?;
+        total = total.add(&scaled).ok()?;
+        if term.degree().unwrap_or(0) == 0 {
+            break;
+        }
+        term = term.derivative().ok()?;
+        sign = sign.negated()?;
+        power = power.times(slope)?;
+    }
+    Some(total)
+}
+
+/// The pieces of a fundamental-theorem body `int_a^b f d<dummy>` or the
+/// `∫` spelling, for the derivative lane. Bounds may mention `x`; the
+/// integrand is returned without its trailing differential.
+pub(super) fn ftc_text_parts(body: &str) -> Option<(&str, &str, &str, char)> {
+    let trimmed = body.trim_start();
+    let rest = trimmed
+        .strip_prefix("int_")
+        .or_else(|| trimmed.strip_prefix("∫_"))?;
+    let (bounds, rest) = rest.split_once(char::is_whitespace)?;
+    let (lo, hi) = bounds.split_once('^')?;
+    let text = rest.trim_end();
+    let mut chars = text.chars().rev();
+    let dummy = chars.next()?;
+    if !dummy.is_ascii_alphabetic() {
+        return None;
+    }
+    if chars.next()? != 'd' {
+        return None;
+    }
+    let integrand = text[..text.len() - 1 - dummy.len_utf8()].trim_end();
+    if integrand.is_empty() || lo.trim().is_empty() || hi.trim().is_empty() {
+        return None;
+    }
+    Some((lo.trim(), hi.trim(), integrand, dummy))
+}
+
+/// The exact value of a constant expression, when every step is exact:
+/// the shared `ExactConst` reading first, then trigonometric values at
+/// whole and half turns of pi and inverse values at the endpoints, which
+/// that reading does not cover.
+pub(super) fn const_value(expr: &Expr) -> Option<ExactConst> {
+    if let Some(value) = ExactConst::from_expr(expr) {
+        return Some(value);
+    }
+    match expr {
+        Expr::Neg(inner) => const_value(inner)?.neg(),
+        Expr::Add(a, b) => const_value(a)?.add(&const_value(b)?),
+        Expr::Sub(a, b) => const_value(a)?.sub(&const_value(b)?),
+        Expr::Mul(a, b) => const_value(a)?.mul(&const_value(b)?),
+        Expr::Div(a, b) => const_value(a)?.div(&const_value(b)?),
+        Expr::Pow(base, by) => const_value(base)?.pow_int(*by),
+        Expr::Abs(inner) => {
+            let value = const_value(inner)?;
+            match value.sign() {
+                Some(1) | Some(0) => Some(value),
+                Some(-1) => value.neg(),
+                _ => None,
+            }
+        }
+        Expr::Sqrt(inner) => {
+            let value = const_value(inner)?;
+            let rational = value.as_rational()?;
+            if rational.numer() < 0 {
+                return None;
+            }
+            ExactConst::pow_of(rational, Rational::new(1, 2)?)
+        }
+        Expr::Exp(base, by) => {
+            let power = const_value(by)?.as_rational()?;
+            match base.as_ref() {
+                Expr::E => ExactConst::euler_pow(power),
+                _ => {
+                    let base_value = const_value(base)?.as_rational()?;
+                    if base_value.numer() <= 0 {
+                        return None;
+                    }
+                    ExactConst::pow_of(base_value, power)
+                }
+            }
+        }
+        Expr::Log { base, arg } if matches!(base.as_ref(), Expr::E) => {
+            let value = const_value(arg)?;
+            if let Some(rational) = value.as_rational() {
+                if rational.numer() <= 0 {
+                    return None;
+                }
+                let num = ExactConst::ln_of_int(rational.numer())?;
+                let den = ExactConst::ln_of_int(rational.denom())?;
+                return num.sub(&den);
+            }
+            match value.as_monomial() {
+                Some((ExactAtom::Euler(r), coeff)) if coeff == Rational::ONE => {
+                    Some(ExactConst::rational(r))
+                }
+                _ => None,
+            }
+        }
+        Expr::Sin(arg) => trig_turn_value(arg, TrigKind::Sin),
+        Expr::Cos(arg) => trig_turn_value(arg, TrigKind::Cos),
+        Expr::Tan(arg) => trig_turn_value(arg, TrigKind::Tan),
+        Expr::Sec(arg) => trig_turn_value(arg, TrigKind::Sec),
+        Expr::Csc(arg) => trig_turn_value(arg, TrigKind::Csc),
+        Expr::Cot(arg) => trig_turn_value(arg, TrigKind::Cot),
+        Expr::Asin(arg) => {
+            let value = const_value(arg)?.as_rational()?;
+            let half_pi = ExactConst::pi().scale(Rational::new(1, 2)?)?;
+            if value.is_zero() {
+                Some(ExactConst::zero())
+            } else if value == Rational::ONE {
+                Some(half_pi)
+            } else if value == Rational::new(-1, 1).unwrap_or(Rational::ONE) {
+                half_pi.neg()
+            } else {
+                None
+            }
+        }
+        Expr::Acos(arg) => {
+            let value = const_value(arg)?.as_rational()?;
+            if value == Rational::ONE {
+                Some(ExactConst::zero())
+            } else if value == Rational::new(-1, 1).unwrap_or(Rational::ONE) {
+                Some(ExactConst::pi())
+            } else if value.is_zero() {
+                ExactConst::pi().scale(Rational::new(1, 2)?)
+            } else {
+                None
+            }
+        }
+        Expr::Atan(arg) => {
+            let value = const_value(arg)?.as_rational()?;
+            if value.is_zero() {
+                Some(ExactConst::zero())
+            } else if value == Rational::ONE {
+                ExactConst::pi().scale(Rational::new(1, 4)?)
+            } else if value == Rational::new(-1, 1).unwrap_or(Rational::ONE) {
+                ExactConst::pi().scale(Rational::new(-1, 4)?)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TrigKind {
+    Sin,
+    Cos,
+    Tan,
+    Sec,
+    Csc,
+    Cot,
+}
+
+/// The exact value of a trigonometric function at a whole or half turn:
+/// an argument that is an integer or odd-half multiple of pi, read as one
+/// pi monomial.
+fn trig_turn_value(arg: &Expr, kind: TrigKind) -> Option<ExactConst> {
+    let value = const_value(arg)?;
+    if value.is_zero() {
+        return Some(match kind {
+            TrigKind::Sin | TrigKind::Tan | TrigKind::Cot => ExactConst::zero(),
+            TrigKind::Cos | TrigKind::Sec => ExactConst::rational(Rational::ONE),
+            TrigKind::Csc => return None,
+        });
+    }
+    let (atom, coeff) = value.as_monomial()?;
+    let ExactAtom::Pi(1) = atom else {
+        return None;
+    };
+    // The turn count in halves: an even count is a whole turn, an odd one
+    // the half-turn points.
+    let halves = coeff.times(Rational::from_int(2))?;
+    let half_num = halves.numer();
+    if halves.denom() != 1 {
+        return None;
+    }
+    let full = half_num.rem_euclid(4);
+    let sin: Option<Rational> = match full {
+        0 => Some(Rational::ZERO),
+        2 => Some(Rational::ZERO),
+        1 => Some(Rational::ONE),
+        3 => Some(Rational::new(-1, 1)?),
+        _ => None,
+    };
+    let cos: Option<Rational> = match full {
+        0 => Some(Rational::ONE),
+        2 => Some(Rational::new(-1, 1)?),
+        _ => Some(Rational::ZERO),
+    };
+    let rational = |v: Rational| Some(ExactConst::rational(v));
+    match kind {
+        TrigKind::Sin => sin.and_then(rational),
+        TrigKind::Cos => cos.and_then(rational),
+        TrigKind::Tan => {
+            let (s, c) = (sin?, cos?);
+            if c.is_zero() {
+                None
+            } else {
+                s.over(c).map(ExactConst::rational)
+            }
+        }
+        TrigKind::Sec => {
+            let c = cos?;
+            if c.is_zero() {
+                None
+            } else {
+                rational(Rational::ONE.over(c)?)
+            }
+        }
+        TrigKind::Csc => {
+            let s = sin?;
+            if s.is_zero() {
+                None
+            } else {
+                rational(Rational::ONE.over(s)?)
+            }
+        }
+        TrigKind::Cot => {
+            let (s, c) = (sin?, cos?);
+            if s.is_zero() {
+                None
+            } else {
+                rational(c.over(s)?)
+            }
+        }
+    }
+}
+
+/// A bound or claimed value written as text, read as an exact constant.
+fn const_text_value(text: &str) -> Option<ExactConst> {
+    const_value(&parse(text.trim()).ok()?)
+}
+
+/// A candidate antiderivative evaluated at one written bound.
+fn eval_candidate_at(candidate: &Expr, bound: &Expr) -> Option<ExactConst> {
+    const_value(&subst_x(candidate, bound))
+}
+
+/// Every real pole of a rational function: the real roots of its
+/// denominator and of each written exclusion. The shared root helper
+/// refuses unless every real root is rational, so a returned list is the
+/// whole pole set, proved.
+fn pole_points(function: &RationalFunction) -> Result<Vec<Rational>, StepError> {
+    let mut roots = Vec::new();
+    let mut restrictions: Vec<&Polynomial> = Vec::new();
+    if function.denominator.degree().unwrap_or(0) > 0 {
+        restrictions.push(&function.denominator);
+    }
+    for exclusion in &function.exclusions {
+        if exclusion.degree().unwrap_or(0) > 0 {
+            restrictions.push(exclusion);
+        }
+    }
+    for restriction in restrictions {
+        roots.extend(rational_real_roots(restriction)?);
+    }
+    sort_rationals(&mut roots)?;
+    roots.dedup();
+    Ok(roots)
+}
+
+/// Whether no pole lies in the closed interval between two exact bounds.
+fn interval_clear_of_poles(
+    poles: &[Rational],
+    lo: &ExactConst,
+    hi: &ExactConst,
+) -> bool {
+    let span = match hi.sub(lo) {
+        Some(diff) => diff,
+        None => return false,
+    };
+    let (low, high) = match span.sign() {
+        Some(-1) => (hi, lo),
+        Some(_) => (lo, hi),
+        None => return false,
+    };
+    for pole in poles {
+        let at = ExactConst::rational(*pole);
+        let Some(from_low) = at.sub(low).and_then(|diff| diff.sign()) else {
+            return false;
+        };
+        let Some(to_high) = high.sub(&at).and_then(|diff| diff.sign()) else {
+            return false;
+        };
+        if from_low >= 0 && to_high >= 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The exact value of a definite integral, proved by a candidate
+/// antiderivative whose differentiation is verified and whose integrand
+/// is continuous on the whole closed interval. A rational monomial value
+/// is used first when the bounds are rational. `None` is grey: no proved
+/// antiderivative, an unproved continuity, or an endpoint evaluation
+/// outside the exact constants.
+fn definite_value(body: &str, lo_text: &str, hi_text: &str) -> Option<ExactConst> {
+    let lo = rational_value(lo_text).ok();
+    let hi = rational_value(hi_text).ok();
+    if let (Some(lo), Some(hi)) = (lo, hi) {
+        if let Ok(function) = rational_integrand(body) {
+            let (low, high) = if compare(lo, hi).is_ok_and(|o| o == Ordering::Greater) {
+                (hi, lo)
+            } else {
+                (lo, hi)
+            };
+            if defined_on_interval(&function, low, high).is_ok() {
+                if lo == hi {
+                    return Some(ExactConst::zero());
+                }
+                if let Ok(primitive) = monomial_primitive(&function) {
+                    if let Ok(value) = primitive.difference(lo, hi) {
+                        return Some(ExactConst::rational(value));
+                    }
+                }
+            }
+        }
+    }
+    let lo_expr = parse(lo_text.trim()).ok()?;
+    let hi_expr = parse(hi_text.trim()).ok()?;
+    let lo_const = const_value(&lo_expr)?;
+    let hi_const = const_value(&hi_expr)?;
+    let integrand = parse(body.trim()).ok()?;
+    let candidate = antiderivative_candidate(&integrand)?;
+    // Continuity across the interval: a rational integrand is cleared by
+    // its proved pole set, and an everywhere-defined integrand by its
+    // shape. Anything else stays grey.
+    if let Ok(function) = RationalFunction::from_expr(&integrand) {
+        let poles = pole_points(&function).ok()?;
+        if !interval_clear_of_poles(&poles, &lo_const, &hi_const) {
+            return None;
+        }
+    } else if !entire_everywhere(&integrand) {
+        return None;
+    }
+    match derivative_claim_exprs(&candidate, &integrand) {
+        Ok(DerivativeCheck::Right { .. }) => {}
+        _ => return None,
+    }
+    let at_hi = eval_candidate_at(&candidate, &hi_expr)?;
+    let at_lo = eval_candidate_at(&candidate, &lo_expr)?;
+    at_hi.sub(&at_lo)
+}
+
+/// Whether two rational functions are the same function, exclusions aside.
+fn rational_functions_equal(left: &RationalFunction, right: &RationalFunction) -> bool {
+    match (
+        left.numerator.mul(&right.denominator),
+        right.numerator.mul(&left.denominator),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Whether a plain product of factors is the same written product up to
+/// factor order, folded numeric factors and `f^1` factors. Every rewrite
+/// is an exact identity wherever both sides are defined, and the factor
+/// sets match, so the domains match too.
+fn product_shape_equal(left: &Expr, right: &Expr) -> bool {
+    fn shape(expr: &Expr) -> Option<(Rational, Vec<String>)> {
+        let mut factors: Vec<&Expr> = Vec::new();
+        flatten_mul(expr, &mut factors);
+        let mut scale = Rational::ONE;
+        let mut names: Vec<String> = Vec::new();
+        for factor in factors {
+            match factor {
+                Expr::Number(value) => {
+                    scale = scale.times(*value)?;
+                }
+                Expr::Neg(inner) => {
+                    scale = scale.times(Rational::new(-1, 1)?)?;
+                    names.push(format!("{inner:?}"));
+                }
+                Expr::Pow(base, 1) => names.push(format!("{base:?}")),
+                other => names.push(format!("{other:?}")),
+            }
+        }
+        names.sort();
+        Some((scale, names))
+    }
+    shape(left).is_some_and(|a| shape(right).is_some_and(|b| a == b))
+}
+
+/// Whether a claimed primitive and a generated candidate are provably the
+/// same expression.
+fn primitive_matches_candidate(claimed: &Expr, candidate: &Expr) -> bool {
+    if claimed == candidate {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (
+        RationalFunction::from_expr(claimed),
+        RationalFunction::from_expr(candidate),
+    ) {
+        if rational_functions_equal(&a, &b) {
+            return true;
+        }
+    }
+    product_shape_equal(claimed, candidate)
+}
+
+fn unnegated(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Neg(inner) => inner,
+        other => other,
+    }
+}
+
+/// Whether a primitive proven correct by differentiation is defined at
+/// every point where the integrand is, for the specific shapes where the
+/// two domains can be read off exactly. This is the condition for an
+/// explicit `+ C` family claim to be green: `ln(x) + C` for `1/x` still
+/// fails it, because no shape below covers a bare logarithm primitive
+/// over a wider integrand domain.
+fn family_domain_covers(integrand: &Expr, primitive: &Expr) -> bool {
+    if entire_everywhere(integrand) && entire_everywhere(primitive) {
+        return true;
+    }
+    if let (Ok(integrand_rf), Ok(primitive_rf)) = (
+        RationalFunction::from_expr(integrand),
+        RationalFunction::from_expr(primitive),
+    ) {
+        if let (Ok(a), Ok(b)) = (pole_points(&integrand_rf), pole_points(&primitive_rf)) {
+            if a == b {
+                return true;
+            }
+        }
+    }
+    let primitive_negated = matches!(primitive, Expr::Neg(_));
+    let primitive = unnegated(primitive);
+    let integrand = unnegated(integrand);
+    // `ln|g|` against `c/g`, and the logarithm-of-trigonometric pairs.
+    if let Expr::Log { base, arg } = primitive {
+        if matches!(base.as_ref(), Expr::E) {
+            if let Expr::Abs(inner) = arg.as_ref() {
+                if let Expr::Div(num, den) = integrand {
+                    if matches!(num.as_ref(), Expr::Number(_)) && **den == **inner {
+                        return true;
+                    }
+                }
+                if let Some((head, trig_arg)) = log_abs_trig_head(inner) {
+                    if let Some((other_head, other_arg)) = direct_trig_head(integrand) {
+                        if other_arg == trig_arg {
+                            let sign = if primitive_negated { -1 } else { 1 };
+                            let ok = matches!(
+                                (head, sign, other_head),
+                                (TrigHeadName::Cos, -1, TrigHeadName::Tan)
+                                    | (TrigHeadName::Sec, 1, TrigHeadName::Tan)
+                                    | (TrigHeadName::Sin, 1, TrigHeadName::Cot)
+                                    | (TrigHeadName::Csc, -1, TrigHeadName::Cot)
+                            );
+                            if ok {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // `tan(g)` against a `cos(g)^-2` integrand in its written shapes:
+    // `sec(g)^2`, `1/cos(g)^2`, or `(1/cos(g))^2`.
+    if let Expr::Tan(arg) = primitive {
+        let sec_sq = match integrand {
+            Expr::Pow(base, 2) => match base.as_ref() {
+                Expr::Sec(sec_arg) if sec_arg == arg => true,
+                Expr::Div(num, den) => {
+                    matches!(num.as_ref(), Expr::Number(_))
+                        && matches!(den.as_ref(), Expr::Cos(cos_arg) if cos_arg == arg)
+                }
+                _ => false,
+            },
+            Expr::Div(num, den) => {
+                matches!(num.as_ref(), Expr::Number(_))
+                    && match den.as_ref() {
+                        Expr::Pow(base, 2) => {
+                            matches!(base.as_ref(), Expr::Cos(cos_arg) if cos_arg == arg)
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
+        };
+        if sec_sq {
+            return true;
+        }
+    }
+    // `asin(g)` or `acos(g)` against `1/sqrt(1 - g^2)`.
+    let inverse_arg = match primitive {
+        Expr::Asin(arg) | Expr::Acos(arg) => Some(arg.as_ref()),
+        _ => None,
+    };
+    if let Some(arg) = inverse_arg {
+        if let Expr::Div(num, den) = integrand {
+            if matches!(num.as_ref(), Expr::Number(_)) {
+                if let Expr::Sqrt(radicand) = den.as_ref() {
+                    if let Expr::Sub(one, square) = radicand.as_ref() {
+                        if matches!(one.as_ref(), Expr::Number(v) if *v == Rational::ONE) {
+                            if let Expr::Pow(base, 2) = square.as_ref() {
+                                if base.as_ref() == arg {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A square-root integrand and a primitive built from the same root:
+    // both live exactly where the radicand is nonnegative.
+    let root_arg = match integrand {
+        Expr::Sqrt(arg) => Some(arg.as_ref()),
+        Expr::Div(_, den) => match den.as_ref() {
+            Expr::Sqrt(arg) => Some(arg.as_ref()),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(arg) = root_arg {
+        let mut factors: Vec<&Expr> = Vec::new();
+        flatten_mul(primitive, &mut factors);
+        let has_root = factors
+            .iter()
+            .any(|f| matches!(f, Expr::Sqrt(inner) if inner.as_ref() == arg));
+        let rest_polynomial = factors.iter().all(|f| {
+            matches!(f, Expr::Sqrt(inner) if inner.as_ref() == arg)
+                || RationalFunction::from_expr(f).is_ok()
+        });
+        if has_root && rest_polynomial && !factors.is_empty() {
+            return true;
+        }
+    }
+    // A logarithm integrand and a primitive whose every part is defined
+    // exactly where the logarithm is.
+    if let Expr::Log { base, arg } = integrand {
+        if matches!(base.as_ref(), Expr::E) && primitive_covers_log(primitive, arg) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrigHeadName {
+    Sin,
+    Cos,
+    Tan,
+    Sec,
+    Csc,
+    Cot,
+}
+
+fn log_abs_trig_head(expr: &Expr) -> Option<(TrigHeadName, &Expr)> {
+    direct_trig_head(expr)
+}
+
+fn direct_trig_head(expr: &Expr) -> Option<(TrigHeadName, &Expr)> {
+    match expr {
+        Expr::Sin(arg) => Some((TrigHeadName::Sin, arg)),
+        Expr::Cos(arg) => Some((TrigHeadName::Cos, arg)),
+        Expr::Tan(arg) => Some((TrigHeadName::Tan, arg)),
+        Expr::Sec(arg) => Some((TrigHeadName::Sec, arg)),
+        Expr::Csc(arg) => Some((TrigHeadName::Csc, arg)),
+        Expr::Cot(arg) => Some((TrigHeadName::Cot, arg)),
+        _ => None,
+    }
+}
+
+/// Whether every part of a primitive is a polynomial part or the same
+/// logarithm, so the primitive is defined exactly where that logarithm is.
+fn primitive_covers_log(primitive: &Expr, arg: &Expr) -> bool {
+    match primitive {
+        Expr::Log { base, arg: found } => {
+            matches!(base.as_ref(), Expr::E) && found.as_ref() == arg
+        }
+        Expr::Neg(inner) => primitive_covers_log(inner, arg),
+        Expr::Add(a, b) | Expr::Sub(a, b) => {
+            (primitive_covers_log(a, arg) || polynomial_part(a))
+                && (primitive_covers_log(b, arg) || polynomial_part(b))
+        }
+        Expr::Mul(..) => {
+            let mut factors: Vec<&Expr> = Vec::new();
+            flatten_mul(primitive, &mut factors);
+            factors.iter().all(|f| primitive_covers_log(f, arg) || polynomial_part(f))
+        }
+        _ => polynomial_part(primitive),
+    }
+}
+
+fn polynomial_part(expr: &Expr) -> bool {
+    RationalFunction::from_expr(expr).is_ok_and(|f| {
+        f.denominator.degree().unwrap_or(0) == 0 && f.exclusions.is_empty()
+    })
+}
+
+/// The candidate-antiderivative theorem for an indefinite claim whose
+/// claimed primitive the textual differentiator refused: the generated
+/// candidate must match the claim and be proved by differentiation.
+fn candidate_antideriv_check(
+    body: &str,
+    primitive: &str,
+    family: bool,
+) -> Result<IntegralCheck, StepError> {
+    let integrand = parse(body.trim()).map_err(|_| StepError::UnsupportedIntegral)?;
+    let claimed = parse(primitive).map_err(|_| StepError::UnsupportedIntegral)?;
+    let candidate =
+        antiderivative_candidate(&integrand).ok_or(StepError::UnsupportedIntegral)?;
+    if !primitive_matches_candidate(&claimed, &candidate) {
+        return Err(StepError::UnsupportedIntegral);
+    }
+    match derivative_claim_exprs(&candidate, &integrand) {
+        Ok(DerivativeCheck::Right { domain }) => {
+            if family
+                && domain != DerivativeDomain::AllReals
+                && !family_domain_covers(&integrand, &claimed)
+            {
+                return Err(StepError::UnsupportedIntegral);
+            }
+            Ok(IntegralCheck::Antiderivative { family, domain })
+        }
+        _ => Err(StepError::UnsupportedIntegral),
+    }
+}
+
+/// An average-value claim: a constant factor times a definite integral,
+/// as in `1/(2-0) int_0^2 x^2 dx`. Returns the factor text and the
+/// definite pieces when the left side has that shape.
+fn average_left(side: &str) -> Option<(String, String, String, String)> {
+    let mut search_from = 0;
+    while let Some(at) = side[search_from..].find("int") {
+        let start = search_from + at;
+        let before = &side[..start];
+        let boundary = before.is_empty()
+            || before.ends_with(char::is_whitespace)
+            || before.ends_with(')')
+            || before.ends_with('(');
+        if boundary {
+            if let Some((lo, hi, body)) = definite_left(&side[start..]) {
+                let factor = before.trim();
+                if !factor.is_empty() {
+                    return Some((
+                        factor.to_string(),
+                        lo.to_string(),
+                        hi.to_string(),
+                        body.to_string(),
+                    ));
+                }
+            }
+        }
+        search_from = start + 3;
+    }
+    None
+}
+
+fn check_average(
+    factor_text: &str,
+    body: &str,
+    lo: &str,
+    hi: &str,
+    claimed: &str,
+) -> Result<IntegralCheck, StepError> {
+    let factor = const_text_value(factor_text).ok_or(StepError::UnsupportedIntegral)?;
+    let value = definite_value(body, lo, hi).ok_or(StepError::UnsupportedIntegral)?;
+    let actual = factor.mul(&value).ok_or(StepError::UnsupportedIntegral)?;
+    let claimed_value =
+        const_text_value(claimed).ok_or(StepError::UnsupportedIntegral)?;
+    if actual == claimed_value {
+        Ok(IntegralCheck::Definite)
+    } else if actual.proved_ne(&claimed_value) {
+        Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::ValueConst {
+                actual: actual.text(),
+                claimed: claimed_value.text(),
+            },
+        })
+    } else {
+        Err(StepError::UnsupportedIntegral)
+    }
+}
+
+fn check_definite_candidate(
+    body: &str,
+    lo: &str,
+    hi: &str,
+    claimed: &str,
+) -> Result<IntegralCheck, StepError> {
+    let actual = definite_value(body, lo, hi).ok_or(StepError::UnsupportedIntegral)?;
+    let claimed_value =
+        const_text_value(claimed).ok_or(StepError::UnsupportedIntegral)?;
+    if actual == claimed_value {
+        Ok(IntegralCheck::Definite)
+    } else if actual.proved_ne(&claimed_value) {
+        Ok(IntegralCheck::Wrong {
+            evidence: IntegralEvidence::ValueConst {
+                actual: actual.text(),
+                claimed: claimed_value.text(),
+            },
+        })
+    } else {
+        Err(StepError::UnsupportedIntegral)
+    }
+}
+
+
 fn check_antiderivative(body: &str, claimed: &str) -> Result<IntegralCheck, StepError> {
     let integrand = body.trim();
     if integrand.is_empty() {
@@ -356,7 +1597,15 @@ fn check_antiderivative(body: &str, claimed: &str) -> Result<IntegralCheck, Step
             // established. The same primitive without `+ C` stays green on
             // its written domain; the overbroad family claim stays grey.
             if family && domain != DerivativeDomain::AllReals {
-                return Err(StepError::UnsupportedIntegral);
+                let covered = match (parse(integrand), parse(&primitive)) {
+                    (Ok(integrand_expr), Ok(primitive_expr)) => {
+                        family_domain_covers(&integrand_expr, &primitive_expr)
+                    }
+                    _ => false,
+                };
+                if !covered {
+                    return Err(StepError::UnsupportedIntegral);
+                }
             }
             Ok(IntegralCheck::Antiderivative { family, domain })
         }
@@ -370,11 +1619,24 @@ fn check_antiderivative(body: &str, claimed: &str) -> Result<IntegralCheck, Step
                 evidence: IntegralEvidence::Antiderivative(evidence),
             }),
         },
-        Err(_) => Err(StepError::UnsupportedIntegral),
+        Err(_) => candidate_antideriv_check(body, &primitive, family),
     }
 }
 
 fn check_definite(
+    body: &str,
+    lo: &str,
+    hi: &str,
+    claimed: &str,
+) -> Result<IntegralCheck, StepError> {
+    match definite_rational(body, lo, hi, claimed) {
+        Ok(value) => Ok(value),
+        Err(StepError::UnsupportedIntegral) => check_definite_candidate(body, lo, hi, claimed),
+        Err(other) => Err(other),
+    }
+}
+
+fn definite_rational(
     body: &str,
     lo: &str,
     hi: &str,
@@ -447,6 +1709,9 @@ pub fn integral_claim(input: &str) -> Result<IntegralCheck, StepError> {
     let (left, right) = split_exact_equality(input).ok_or(StepError::IntegralForm)?;
     if let Some((body, lo, hi)) = area_left(left) {
         return check_area(body, lo, hi, right);
+    }
+    if let Some((factor, lo, hi, body)) = average_left(left) {
+        return check_average(&factor, &body, &lo, &hi, right);
     }
     if let Some((lo, hi, body)) = definite_left(left) {
         return check_definite(body, lo, hi, right);

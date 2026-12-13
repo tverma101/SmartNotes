@@ -330,6 +330,7 @@ fn expr_at(e: &Expr, min_prec: u8) -> String {
         }
         Expr::Exp(a, b) => format!("{}^({})", expr_at(a, 4), expr_at(b, 0)),
         Expr::Sqrt(a) => format!("sqrt({})", expr_at(a, 0)),
+        Expr::Abs(a) => format!("|{}|", expr_at(a, 0)),
         Expr::Log { base, arg } => {
             format!("log_{}({})", expr_at(base, 4), expr_at(arg, 0))
         }
@@ -641,7 +642,7 @@ fn has_x(e: &Expr) -> bool {
     match e {
         Expr::X => true,
         Expr::Number(_) | Expr::Pi | Expr::E => false,
-        Expr::Neg(a) | Expr::Sqrt(a) | Expr::Sin(a) | Expr::Cos(a) | Expr::Tan(a)
+        Expr::Neg(a) | Expr::Abs(a) | Expr::Sqrt(a) | Expr::Sin(a) | Expr::Cos(a) | Expr::Tan(a)
         | Expr::Sec(a) | Expr::Csc(a) | Expr::Cot(a) | Expr::Asin(a) | Expr::Acos(a)
         | Expr::Atan(a) | Expr::Angle(a, _) => has_x(a),
         Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b)

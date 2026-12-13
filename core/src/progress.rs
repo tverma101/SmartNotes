@@ -262,7 +262,7 @@ fn has_trig(e: &Expr) -> bool {
         | Expr::Acos(_)
         | Expr::Atan(_) => true,
         Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
-        Expr::Neg(a) | Expr::Pow(a, _) | Expr::Sqrt(a) | Expr::Angle(a, _) => has_trig(a),
+        Expr::Neg(a) | Expr::Pow(a, _) | Expr::Sqrt(a) | Expr::Abs(a) | Expr::Angle(a, _) => has_trig(a),
         Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Exp(a, b) => {
             has_trig(a) || has_trig(b)
         }
@@ -277,6 +277,7 @@ fn has_log(e: &Expr) -> bool {
         Expr::Neg(a)
         | Expr::Pow(a, _)
         | Expr::Sqrt(a)
+        | Expr::Abs(a)
         | Expr::Angle(a, _)
         | Expr::Sin(a)
         | Expr::Cos(a)
@@ -304,6 +305,7 @@ fn has_exp(e: &Expr) -> bool {
         Expr::Neg(a)
         | Expr::Pow(a, _)
         | Expr::Sqrt(a)
+        | Expr::Abs(a)
         | Expr::Angle(a, _)
         | Expr::Sin(a)
         | Expr::Cos(a)
@@ -325,6 +327,7 @@ fn has_sqrt(e: &Expr) -> bool {
         Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
         Expr::Neg(a)
         | Expr::Pow(a, _)
+        | Expr::Abs(a)
         | Expr::Angle(a, _)
         | Expr::Sin(a)
         | Expr::Cos(a)
@@ -349,6 +352,7 @@ fn names_x(e: &Expr) -> bool {
         Expr::Neg(a)
         | Expr::Pow(a, _)
         | Expr::Sqrt(a)
+        | Expr::Abs(a)
         | Expr::Angle(a, _)
         | Expr::Sin(a)
         | Expr::Cos(a)

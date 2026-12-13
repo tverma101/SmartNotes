@@ -86,6 +86,7 @@ impl Polynomial {
             }
             Expr::Exp(_, _)
             | Expr::Sqrt(_)
+            | Expr::Abs(_)
             | Expr::Log { .. }
             | Expr::Sin(_)
             | Expr::Cos(_)
@@ -480,6 +481,7 @@ impl RationalFunction {
             Expr::Pow(base, by) => Self::from_expr(base)?.pow(*by)?,
             Expr::Exp(_, _)
             | Expr::Sqrt(_)
+            | Expr::Abs(_)
             | Expr::Log { .. }
             | Expr::Sin(_)
             | Expr::Cos(_)
