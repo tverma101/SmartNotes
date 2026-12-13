@@ -541,10 +541,12 @@ fn exact_quadratic_roots_compare_and_order_written_forms() {
         };
         assert_eq!(values, Some((left.to_string(), right.to_string())), "{line}");
     }
-    // Two different radicands cannot be ordered by this slice.
+    // Two different radicands cannot be ordered by this slice, but
+    // the exact-value lane decides the equality by bounds:
+    // `sqrt(2)+sqrt(3) > 3 > sqrt(5)`, so the claim is wrong.
     assert!(matches!(
         check_step("sqrt(2)+sqrt(3) = sqrt(5)", "sqrt(2)+sqrt(3) = sqrt(5)"),
-        Step::Unsupported(_)
+        Step::Wrong { .. }
     ));
 }
 
@@ -731,10 +733,12 @@ fn pi_polynomial_claims_compare_coefficients_exactly() {
         check_step("pi > 3", "pi > 3"),
         Step::Unsupported(StepError::UnsupportedConstant)
     );
-    // `e` has no exact decimal stand-in either.
+    // `e` has no exact decimal stand-in: the exact-value lane proves
+    // `e` lies strictly above the written decimal, so the claim that
+    // it equals the decimal is wrong, not merely unproved.
     assert_eq!(
-        check_step("e = 2.718", "e = 2.718"),
-        Step::Unsupported(StepError::UnsupportedConstant)
+        constant_values(&check_step("e = 2.718", "e = 2.718")),
+        Some(("e".to_string(), "1359/500".to_string()))
     );
 }
 
@@ -1028,16 +1032,24 @@ fn quadratic_lane_refuses_mixed_kinds_and_unformable_points() {
     // A written radical this slice cannot read must not fall through to a
     // lane that compares empty solution sets and calls the step right.
     for line in [
-        "sqrt(1000003) = 1",
         "sqrt(2) = 1.414 or sqrt(2) = 1.42",
         "sqrt(2) = 1.414 = 1.414",
-        "sqrt(2) + sqrt(3) = sqrt(5)",
     ] {
         assert!(
             matches!(check_step(line, line), Step::Unsupported(_)),
             "{line} must stay grey"
         );
     }
+    // Oversized for this slice, but the exact-value lane proves the
+    // root exceeds 1000, so claiming 1 is wrong there.
+    assert!(matches!(
+        check_step("sqrt(1000003) = 1", "sqrt(1000003) = 1"),
+        Step::Wrong { .. }
+    ));
+    assert!(matches!(
+        check_step("sqrt(2) + sqrt(3) = sqrt(5)", "sqrt(2) + sqrt(3) = sqrt(5)"),
+        Step::Wrong { .. }
+    ));
 }
 
 #[test]

@@ -532,3 +532,79 @@ fn a_function_call_can_be_an_exponent_without_brackets() {
     assert!(is_wrong("d/dx e^sin(x) = e^sin(x) sin(x)"));
     assert!(is_wrong("d/dx 3^sqrt(x) = 3^sqrt(x)/(2 sqrt(x))"));
 }
+
+#[test]
+fn second_derivative_operator_forms_are_read() {
+    for line in [
+        "d^2/dx^2 (x^4) = 12x^2",
+        "(d^2)/(dx^2) (x^4) = 12x^2",
+        "d^2/dx^2 sin(x) = -sin(x)",
+        "d^2 sin(x)/dx^2 = -sin(x)",
+        "d^2/dx^2 e^x = e^x",
+        "d^2/dx^2 ln(x) = -1/x^2",
+    ] {
+        assert!(is_green(line), "{line}: {:?}", state(line));
+    }
+    for line in [
+        "d^2/dx^2 (x^4) = 12x",
+        "d^2/dx^2 (x^4) = 4x^3",
+        "d^2/dx^2 sin(x) = sin(x)",
+        "d^2/dx^2 e^x = 2e^x",
+        "d^2/dx^2 ln(x) = 1/x^2",
+    ] {
+        assert!(is_wrong(line), "{line}: {:?}", state(line));
+    }
+    // With a named function on the page, the prime and `d^2y/dx^2`
+    // spellings judge the same way.
+    let page = ["y = x^4", "y'' = 12x^2"];
+    assert!(matches!(states(&page)[1], LineState::Derivative { .. }));
+    let page = ["y = x^4", "d^2y/dx^2 = 12x"];
+    assert!(matches!(states(&page)[1], LineState::Wrong { .. }));
+    let page = ["f(x) = x^4", "f''(x) = 12x^2"];
+    assert!(matches!(states(&page)[1], LineState::Derivative { .. }));
+}
+
+#[test]
+fn partial_fraction_steps_are_judged_as_steps() {
+    let page = ["1/(x^2-1)", "= (1/2)/(x-1) - (1/2)/(x+1)"];
+    assert!(matches!(states(&page)[1], LineState::Proven));
+    // The second sign flipped: the step does not hold.
+    let page = ["1/(x^2-1)", "= (1/2)/(x-1) + (1/2)/(x+1)"];
+    assert!(matches!(states(&page)[1], LineState::Wrong { .. }));
+    // A repeated root, split and recombined.
+    let page = ["1/x^2 + 1/x", "= (x+1)/x^2"];
+    assert!(matches!(states(&page)[1], LineState::Proven));
+    let page = ["1/x^2 + 1/x", "= (x+2)/x^2"];
+    assert!(matches!(states(&page)[1], LineState::Wrong { .. }));
+}
+
+#[test]
+fn exact_constant_claims_compare_canonical_values() {
+    for line in [
+        "2^(4/3) = 2*2^(1/3)",
+        "sqrt(2)sqrt(3) = sqrt(6)",
+        "e^(ln(3)) = 3",
+        "e^(ln(8)) = 8",
+        "ln(8)/ln(2) = 3",
+        "pi/2 - pi/3 = pi/6",
+        "ln(2) + ln(3) = ln(6)",
+        "2^(1/2) = sqrt(2)",
+    ] {
+        assert!(is_green(line), "{line}: {:?}", state(line));
+    }
+    for line in [
+        "2^(4/3) = 2^(5/3)",
+        "sqrt(2)sqrt(3) = sqrt(5)",
+        "e^(ln(3)) = 4",
+        "ln(8)/ln(2) = 2",
+        "pi/2 - pi/3 = pi/5",
+        "ln(2) + ln(3) = ln(5)",
+    ] {
+        assert!(is_wrong(line), "{line}: {:?}", state(line));
+    }
+    // A value past exact bounds stays grey in neither direction:
+    // `e` against a decimal proved by bounds is decided, but an
+    // ordering (`pi > 3`) needs a bound this slice does not prove.
+    assert!(is_grey("pi > 3"));
+    assert!(is_wrong("e = 2.718"));
+}

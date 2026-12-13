@@ -1036,17 +1036,25 @@ pub(crate) fn const_value(expr: &Expr) -> Option<ExactConst> {
             ExactConst::pow_of(rational, Rational::new(1, 2)?)
         }
         Expr::Exp(base, by) => {
-            let power = const_value(by)?.as_rational()?;
-            match base.as_ref() {
-                Expr::E => ExactConst::euler_pow(power),
-                _ => {
-                    let base_value = const_value(base)?.as_rational()?;
-                    if base_value.numer() <= 0 {
-                        return None;
-                    }
-                    ExactConst::pow_of(base_value, power)
+            if matches!(base.as_ref(), Expr::E) {
+                let power = const_value(by)?;
+                if let Some(power) = power.as_rational() {
+                    return ExactConst::euler_pow(power);
                 }
+                // `e^(ln A)` is `A`: a lone logarithm atom with a
+                // rational coefficient is a rational power of its
+                // argument, as in `e^(ln(8)) = 8`.
+                if let Some((ExactAtom::Ln(p), coeff)) = power.as_monomial() {
+                    return ExactConst::pow_of(Rational::from_int(p), coeff);
+                }
+                return None;
             }
+            let power = const_value(by)?.as_rational()?;
+            let base_value = const_value(base)?.as_rational()?;
+            if base_value.numer() <= 0 {
+                return None;
+            }
+            ExactConst::pow_of(base_value, power)
         }
         Expr::Log { base, arg } if matches!(base.as_ref(), Expr::E) => {
             let value = const_value(arg)?;
