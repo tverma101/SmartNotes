@@ -60,6 +60,23 @@ struct DerivStmt {
     at: usize,
 }
 
+/// How one limit body stands against a claimed value or a previous body:
+/// proved equal in a punctured neighbourhood, proved different at a
+/// named point, or not decided by the exact checks we allow here.
+#[derive(Clone, Debug)]
+enum LimitStep {
+    Equal,
+    Differ(Counterexample),
+    Grey,
+}
+
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+enum LimitCont {
+    Verdict(FunctionVerdict),
+    Grey,
+}
+
 #[derive(Clone, Debug)]
 struct PointDeriv {
     name: char,
@@ -67,6 +84,10 @@ struct PointDeriv {
     point: Rational,
     rhs: String,
     at: usize,
+    // True when the point was written as a derivative token (`f'(3)`,
+    // `dy/dx|_{x=1}`); a point only said in words (`at x = 1, dy/dx = ...`)
+    // is false, until the page itself says tangent or normal.
+    explicit: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +134,37 @@ enum LineShape {
         lhs: DerivLhs,
         rhs: String,
     },
+    // `f'(x) = 3x^2 - 3 = 0`: a derivative claim chained to a value.
+    DerivChain {
+        lhs: DerivLhs,
+        mid: String,
+        tail: String,
+    },
+    // `v(t) = s'(t)`, `a(t) = v'(t) = 6t - 12`, `v = dh/dt = 40 - 10t`: a
+    // new name for a named function's derivative, with an optional value
+    // chained after it.
+    AliasDeriv {
+        name: char,
+        param: Option<char>,
+        source_name: char,
+        source_order: u8,
+        source_var: Option<char>,
+        expr: Option<String>,
+    },
+    // `y = u^3, u = 2x + 1`: two plain definitions on one line.
+    CommaDefs {
+        parts: Vec<(String, String)>,
+    },
+    // `f''(1) = 6 > 0`: a derivative value at a point, compared.
+    DerivCompare {
+        name: char,
+        order: u8,
+        point: Rational,
+        middle: Option<String>,
+        op: &'static str,
+        threshold: String,
+        flipped: bool,
+    },
     Other,
 }
 
@@ -133,8 +185,19 @@ pub struct FunctionScope {
     conflicted: HashSet<char>,
     tangent_fix: Option<(char, Rational, usize)>,
     linearisation_ats: HashSet<usize>,
+    // Linearisation lines whose point is read from their own body
+    // (`L(x) = f(2) + f'(2)(x - 2)`), with the stored body rewritten to
+    // the values it stands for.
+    linearisation_points: HashMap<usize, (char, Rational)>,
     chain_line: Vec<bool>,
     has_function: bool,
+    // The page says tangent or normal somewhere in words.
+    tangent_word: bool,
+    // Names defined as another function's derivative (`v(t) = s'(t)`).
+    alias_names: HashSet<char>,
+    // Limit-definition pages (`f'(x) = lim ...` then `= lim ...` lines):
+    // each continuation line's verdict.
+    limit_conts: HashMap<usize, LimitCont>,
 }
 
 fn valid_name(c: char) -> bool {
@@ -249,7 +312,49 @@ fn parse_leibniz(chars: &[char]) -> Option<DerivLhs> {
     })
 }
 
+/// A derivative token read at a point said after it (`dy/dx|_{x=1}`,
+/// `f'(x)|_(2)`): the bar and its brace hold one letter and one number.
 fn parse_deriv_lhs(lhs: &str) -> Option<DerivLhs> {
+    let mut depth = 0i32;
+    let mut bar = None;
+    for (at, c) in lhs.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '|' if depth == 0 => {
+                bar = Some(at);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(bar) = bar else {
+        return parse_deriv_lhs_main(lhs);
+    };
+    let suffix = lhs[bar + 1..].trim();
+    let suffix = suffix.strip_prefix('_').unwrap_or(suffix);
+    let suffix = suffix
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .or_else(|| suffix.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
+        .unwrap_or(suffix);
+    let (var_text, value_text) = suffix.split_once('=')?;
+    let var_chars = compact(var_text);
+    if var_chars.len() != 1 || !var_chars[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let var = var_chars[0].to_ascii_lowercase();
+    let value = rational_value(value_text)?;
+    let mut main = parse_deriv_lhs_main(&lhs[..bar])?;
+    match main.arg {
+        DerivArg::Symbolic(written) if written == var => main.arg = DerivArg::Point(value),
+        DerivArg::Bare => main.arg = DerivArg::Point(value),
+        _ => return None,
+    }
+    Some(main)
+}
+
+fn parse_deriv_lhs_main(lhs: &str) -> Option<DerivLhs> {
     let chars = compact(lhs);
     if chars.first() == Some(&'d') {
         // `d/dx` alone is the operator lane's, never a named derivative.
@@ -568,9 +673,307 @@ fn render_rational(function: &RationalFunction) -> Option<String> {
     }
 }
 
+/// Splits on the equals signs at the top level, for lines written as one
+/// chain (`a = b = c`). A comparison, comma or colon at the top level, or
+/// an unbalanced bracket, refuses the split.
+fn split_top_equals(text: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            '=' if depth == 0 => {
+                parts.push(text[start..at].trim().to_string());
+                start = at + c.len_utf8();
+            }
+            '<' | '>' | '\u{2264}' | '\u{2265}' | ',' | ':' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    parts.push(text[start..].trim().to_string());
+    if parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    Some(parts)
+}
+
+/// Splits on the commas at the top level, for `y = u^3, u = 2x + 1`.
+fn split_top_commas(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(text[start..at].trim().to_string());
+                start = at + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(text[start..].trim().to_string());
+    parts
+}
+
+fn alias_source(rhs: &str) -> Option<(char, u8, Option<char>)> {
+    let lhs = parse_deriv_lhs(rhs)?;
+    match lhs.arg {
+        DerivArg::Symbolic(var) => Some((lhs.name, lhs.order, Some(var))),
+        DerivArg::Bare => Some((lhs.name, lhs.order, None)),
+        DerivArg::Point(_) => None,
+    }
+}
+
+fn alias_shape(
+    name: char,
+    param: Option<char>,
+    source: (char, u8, Option<char>),
+    expr: Option<String>,
+) -> Option<LineShape> {
+    let (source_name, source_order, source_var) = source;
+    if source_name == name || source_order == 0 {
+        return None;
+    }
+    if let (Some(written), Some(read)) = (param, source_var) {
+        if written != read {
+            return None;
+        }
+    }
+    Some(LineShape::AliasDeriv {
+        name,
+        param,
+        source_name,
+        source_order,
+        source_var,
+        expr,
+    })
+}
+
+/// `f''(1) = 6 > 0`, `f''(1) > 0`, `0 < f''(1)`: one comparison whose one
+/// side is a derivative (or value) at a written point.
+fn parse_deriv_compare(text: &str) -> Option<LineShape> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut depth = 0i32;
+    let mut found: Option<(usize, usize, &'static str)> = None;
+    let mut at = 0;
+    while at < chars.len() {
+        let (byte_at, c) = chars[at];
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '<' | '>' | '\u{2264}' | '\u{2265}' if depth == 0 => {
+                if found.is_some() {
+                    return None;
+                }
+                let (op, width): (&'static str, usize) = match c {
+                    '<' if chars.get(at + 1).is_some_and(|&(_, n)| n == '=') => ("<=", 2),
+                    '>' if chars.get(at + 1).is_some_and(|&(_, n)| n == '=') => (">=", 2),
+                    '<' => ("<", 1),
+                    '>' => (">", 1),
+                    '\u{2264}' => ("<=", 1),
+                    _ => (">=", 1),
+                };
+                found = Some((byte_at, byte_at + width, op));
+                at += width;
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    let (op_start, op_end, op) = found?;
+    let left = text[..op_start].trim();
+    let right = text[op_end..].trim();
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    // (name, order, point) for one side, with any value chained to it.
+    let point_side = |side: &str| -> Option<(char, u8, Rational, Option<String>)> {
+        if let Some((token, middle)) = split_exact_equality(side) {
+            if let Some(lhs) = parse_deriv_lhs(token) {
+                if let DerivArg::Point(point) = lhs.arg {
+                    return Some((lhs.name, lhs.order, point, Some(middle.trim().to_string())));
+                }
+            }
+            if let Some((name, point)) = parse_point_call_lhs(token) {
+                return Some((name, 0, point, Some(middle.trim().to_string())));
+            }
+            return None;
+        }
+        if let Some(lhs) = parse_deriv_lhs(side) {
+            if let DerivArg::Point(point) = lhs.arg {
+                return Some((lhs.name, lhs.order, point, None));
+            }
+        }
+        if let Some((name, point)) = parse_point_call_lhs(side) {
+            return Some((name, 0, point, None));
+        }
+        None
+    };
+    if let Some((name, order, point, middle)) = point_side(left) {
+        if split_top_equals(right).is_some_and(|parts| parts.len() > 1) {
+            return None;
+        }
+        return Some(LineShape::DerivCompare {
+            name,
+            order,
+            point,
+            middle,
+            op,
+            threshold: right.to_string(),
+            flipped: false,
+        });
+    }
+    if let Some((name, order, point, middle)) = point_side(right) {
+        if split_top_equals(left).is_some_and(|parts| parts.len() > 1) {
+            return None;
+        }
+        return Some(LineShape::DerivCompare {
+            name,
+            order,
+            point,
+            middle,
+            op,
+            threshold: left.to_string(),
+            flipped: true,
+        });
+    }
+    None
+}
+
+/// `at x = 1, dy/dx = -1`: the rest of the line read as its own line, with
+/// the point said before the comma carried onto the derivative.
+fn classify_at_prefix(text: &str) -> Option<LineShape> {
+    let trimmed = text.trim_start();
+    let rest = trimmed.strip_prefix("at")?;
+    if !rest.chars().next().is_some_and(|c| c.is_whitespace()) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let var = rest.chars().next()?;
+    if !var.is_ascii_alphabetic() {
+        return None;
+    }
+    let after = rest[var.len_utf8()..].trim_start();
+    let after = after.strip_prefix('=')?.trim_start();
+    // The point ends at the first top-level comma.
+    let mut depth = 0i32;
+    let mut comma = None;
+    for (at, c) in after.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                comma = Some(at);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let comma = comma?;
+    let point = rational_value(&after[..comma])?;
+    let inner = classify_line(after[comma + 1..].trim());
+    match inner {
+        LineShape::Deriv { lhs, rhs }
+            if matches!(lhs.arg, DerivArg::Symbolic(w) if w == var.to_ascii_lowercase()) =>
+        {
+            Some(LineShape::Deriv {
+                lhs: DerivLhs {
+                    arg: DerivArg::Point(point),
+                    ..lhs
+                },
+                rhs,
+            })
+        }
+        LineShape::Deriv { .. } => Some(LineShape::Other),
+        _ => None,
+    }
+}
+
 fn classify_line(text: &str) -> LineShape {
     if text.len() > MAX_FUNCTION_LINE || text.starts_with("given") {
         return LineShape::Other;
+    }
+    if let Some(shape) = classify_at_prefix(text) {
+        return shape;
+    }
+    if let Some(shape) = parse_deriv_compare(text) {
+        return shape;
+    }
+    // Two plain definitions on one line.
+    if text.contains(',') {
+        let parts = split_top_commas(text);
+        if parts.len() > 1 {
+            let mut defs = Vec::new();
+            let mut all = true;
+            for part in &parts {
+                match split_exact_equality(part)
+                    .filter(|(left, right)| {
+                        !right.trim_start().starts_with('{')
+                            && (parse_call_lhs(left).is_some() || parse_bare_lhs(left).is_some())
+                    }) {
+                    Some((left, right)) => {
+                        defs.push((left.trim().to_string(), right.trim().to_string()))
+                    }
+                    None => {
+                        all = false;
+                        break;
+                    }
+                }
+            }
+            if all {
+                return LineShape::CommaDefs { parts: defs };
+            }
+        }
+    }
+    // A claim chained through two equals signs.
+    if let Some(parts) = split_top_equals(text) {
+        if parts.len() == 3 {
+            let [left, mid, tail] = parts.as_slice() else {
+                return LineShape::Other;
+            };
+            if !mid.starts_with('{') {
+                // A plain name before a derivative token (`a(t) = v'(t) = ...`,
+                // `v = dh/dt = ...`) is an alias for that derivative; a
+                // derivative token before an expression (`f'(x) = ... = 0`)
+                // is a chained claim.
+                let named = parse_call_lhs(left)
+                    .map(|(name, param)| (name, Some(param)))
+                    .or_else(|| parse_bare_lhs(left).map(|name| (name, None)));
+                if let Some((name, param)) = named {
+                    if let Some(source) = alias_source(mid) {
+                        if let Some(shape) =
+                            alias_shape(name, param, source, Some(tail.clone()))
+                        {
+                            return shape;
+                        }
+                    }
+                }
+                if let Some(lhs) = parse_deriv_lhs(left) {
+                    return LineShape::DerivChain {
+                        lhs,
+                        mid: mid.clone(),
+                        tail: tail.clone(),
+                    };
+                }
+            }
+            return LineShape::Other;
+        }
+        if parts.len() > 3 {
+            return LineShape::Other;
+        }
     }
     let Some((left, right)) = split_exact_equality(text) else {
         return LineShape::Other;
@@ -578,6 +981,11 @@ fn classify_line(text: &str) -> LineShape {
     if let Some((name, param)) = parse_call_lhs(left) {
         if right.trim_start().starts_with('{') {
             return LineShape::Other;
+        }
+        if let Some(source) = alias_source(right) {
+            if let Some(shape) = alias_shape(name, Some(param), source, None) {
+                return shape;
+            }
         }
         return LineShape::CallDef {
             name,
@@ -602,6 +1010,11 @@ fn classify_line(text: &str) -> LineShape {
         if right.trim_start().starts_with('{') {
             return LineShape::Other;
         }
+        if let Some(source) = alias_source(right) {
+            if let Some(shape) = alias_shape(name, None, source, None) {
+                return shape;
+            }
+        }
         return LineShape::BareDef {
             name,
             body: right.to_string(),
@@ -613,18 +1026,86 @@ fn classify_line(text: &str) -> LineShape {
 /// The derivative variables a box writes for one name, from Leibniz lines.
 fn deriv_vars_for(shapes: &[LineShape], name: char) -> Vec<char> {
     let mut out = Vec::new();
+    let mut push = |var: char| {
+        if !out.contains(&var) {
+            out.push(var);
+        }
+    };
     for shape in shapes {
-        if let LineShape::Deriv { lhs, .. } = shape {
-            if lhs.name == name {
-                if let DerivArg::Symbolic(var) = lhs.arg {
-                    if !out.contains(&var) {
-                        out.push(var);
+        match shape {
+            LineShape::Deriv { lhs, .. } | LineShape::DerivChain { lhs, .. } => {
+                if lhs.name == name {
+                    if let DerivArg::Symbolic(var) = lhs.arg {
+                        push(var);
                     }
                 }
             }
+            LineShape::AliasDeriv {
+                source_name,
+                source_var: Some(var),
+                ..
+            } if *source_name == name => {
+                push(*var);
+            }
+            _ => {}
         }
     }
     out
+}
+
+/// The body a derivative alias stands for: the source body expanded,
+/// differentiated the written number of times, and read in the alias's
+/// own parameter letter. Only rational bodies qualify; anything else
+/// stays unregistered and grey.
+fn alias_deriv_body(
+    defs: &HashMap<char, FuncDef>,
+    source: char,
+    order: u8,
+    target: char,
+) -> Option<String> {
+    let source_def = defs.get(&source)?;
+    if source_def.integral.is_some() || order == 0 || order > 4 {
+        return None;
+    }
+    let mut definitions = HashMap::new();
+    let mut params = HashMap::new();
+    for (name, def) in defs {
+        definitions.insert(*name, def.body.clone());
+        params.insert(*name, def.param);
+    }
+    let expanded = super::givens::expand_calls(
+        &source_def.body,
+        &definitions,
+        &params,
+        &HashSet::new(),
+    )
+    .ok()?;
+    let mut expanded_x = expanded;
+    let mut seen: Vec<char> = Vec::new();
+    for def in defs.values() {
+        if def.param != 'x' && !seen.contains(&def.param) {
+            seen.push(def.param);
+            expanded_x = super::givens::rewrite_param_word(&expanded_x, def.param);
+        }
+    }
+    let expr = parse(&expanded_x).ok()?;
+    if expr.has_special() || expr.contains_trig() || expr.has_exp_log() {
+        return None;
+    }
+    let mut current = RationalFunction::from_expr(&expr).ok()?;
+    for _ in 0..order {
+        current = current.derivative().ok()?;
+    }
+    let rendered = render_rational(&current)?;
+    if target == 'x' {
+        Some(rendered)
+    } else {
+        Some(super::givens::replace_param_word(
+            &rendered,
+            'x',
+            &target.to_string(),
+        ))
+    }
 }
 
 fn infer_bare_param(body: &str, name: char, shapes: &[LineShape]) -> char {
@@ -687,6 +1168,12 @@ impl FunctionScope {
     /// Whether the line only picks the point that a later bare value of the
     /// function or its derivative is read at. Once an equation has been
     /// solved above it, `x = 2` is an answer and stays with the algebra.
+    fn has_explicit_point_deriv(&self) -> bool {
+        self.point_derivs
+            .iter()
+            .any(|pd| pd.order == 1 && pd.explicit && self.defs.contains_key(&pd.name))
+    }
+
     fn picks_point(&self, at: usize) -> bool {
         self.defs.values().any(|def| {
             def.at < at
@@ -785,10 +1272,45 @@ impl FunctionScope {
                 LineShape::BareDef { name, .. } => {
                     bare_first.entry(*name).or_insert(at);
                 }
-                LineShape::Deriv { lhs, .. } => {
+                LineShape::Deriv { lhs, .. } | LineShape::DerivChain { lhs, .. } => {
                     deriv_token_names.insert(lhs.name);
                 }
+                LineShape::AliasDeriv {
+                    name,
+                    param,
+                    source_name,
+                    ..
+                } => {
+                    deriv_token_names.insert(*source_name);
+                    if param.is_some() {
+                        call_first.entry(*name).or_insert(at);
+                    } else {
+                        bare_first.entry(*name).or_insert(at);
+                    }
+                }
+                LineShape::CommaDefs { parts } => {
+                    for (left, _) in parts {
+                        if let Some((name, _)) = parse_call_lhs(left) {
+                            call_first.entry(name).or_insert(at);
+                        } else if let Some(name) = parse_bare_lhs(left) {
+                            bare_first.entry(name).or_insert(at);
+                        }
+                    }
+                }
                 _ => {}
+            }
+        }
+        // A bare name the page differentiates only by naming its tangent
+        // or normal (`y = x^2` then `tangent at x = 3: y = 6x - 9`) is a
+        // definition here too.
+        for line in &owned {
+            if let Some((_, rest, _)) = parse_tangent_prefix(line) {
+                let letters = standalone_letters(&rest);
+                for name in bare_first.keys() {
+                    if letters.contains(name) {
+                        deriv_token_names.insert(*name);
+                    }
+                }
             }
         }
 
@@ -846,6 +1368,23 @@ impl FunctionScope {
                     },
                 );
             }
+            if let LineShape::CommaDefs { parts } = &shapes[*at] {
+                for (left, body) in parts {
+                    if let Some((part_name, param)) = parse_call_lhs(left) {
+                        if part_name == *name && !defs.contains_key(name) {
+                            defs.insert(
+                                *name,
+                                FuncDef {
+                                    param,
+                                    body: body.clone(),
+                                    at: *at,
+                                    integral: parse_integral_body(body, param),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
         }
         for (name, at) in &bare_first {
             if call_first.contains_key(name)
@@ -867,6 +1406,77 @@ impl FunctionScope {
                     },
                 );
             }
+            if let LineShape::CommaDefs { parts } = &shapes[*at] {
+                for (left, body) in parts {
+                    if let Some(part_name) = parse_bare_lhs(left) {
+                        if part_name == *name && !defs.contains_key(name) {
+                            let param = infer_bare_param(body, *name, &shapes);
+                            defs.insert(
+                                *name,
+                                FuncDef {
+                                    param,
+                                    body: body.clone(),
+                                    at: *at,
+                                    integral: None,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // A name defined as another function's derivative takes that
+        // derivative's body, read in the new name's own parameter.
+        // Sources may themselves be such names, so pass a few times.
+        let mut alias_names: HashSet<char> = HashSet::new();
+        for _pass in 0..4 {
+            let mut changed = false;
+            for (at, shape) in shapes.iter().enumerate() {
+                let LineShape::AliasDeriv {
+                    name,
+                    param,
+                    source_name,
+                    source_order,
+                    source_var,
+                    ..
+                } = shape
+                else {
+                    continue;
+                };
+                if defs.contains_key(name)
+                    || given_names.contains(name)
+                    || ivp_names.contains(name)
+                {
+                    continue;
+                }
+                let Some(source) = defs.get(source_name) else {
+                    continue;
+                };
+                if let Some(written) = source_var {
+                    if *written != source.param {
+                        continue;
+                    }
+                }
+                let target = param.or(*source_var).unwrap_or(source.param);
+                if let Some(body) = alias_deriv_body(&defs, *source_name, *source_order, target)
+                {
+                    defs.insert(
+                        *name,
+                        FuncDef {
+                            param: target,
+                            body,
+                            at,
+                            integral: None,
+                        },
+                    );
+                    alias_names.insert(*name);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
         }
 
         let conflicted: HashSet<char> = defs
@@ -879,8 +1489,10 @@ impl FunctionScope {
         let mut point_derivs: Vec<PointDeriv> = Vec::new();
         let mut ivp_derivs: HashMap<char, (String, usize, char)> = HashMap::new();
         for (at, shape) in shapes.iter().enumerate() {
-            let LineShape::Deriv { lhs, rhs } = shape else {
-                continue;
+            let (lhs, rhs) = match shape {
+                LineShape::Deriv { lhs, rhs } => (lhs, rhs),
+                LineShape::DerivChain { lhs, mid, .. } => (lhs, mid),
+                _ => continue,
             };
             match lhs.arg {
                 DerivArg::Point(point) => {
@@ -890,6 +1502,7 @@ impl FunctionScope {
                         point,
                         rhs: rhs.clone(),
                         at,
+                        explicit: !owned[at].trim_start().starts_with("at "),
                     });
                 }
                 DerivArg::Symbolic(_) | DerivArg::Bare => {
@@ -957,6 +1570,10 @@ impl FunctionScope {
             }
         }
 
+        let tangent_word = owned.iter().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("tangent") || lower.contains("normal")
+        });
         let mut scope = FunctionScope {
             lines: owned,
             shapes,
@@ -969,13 +1586,18 @@ impl FunctionScope {
             conflicted,
             tangent_fix: None,
             linearisation_ats: HashSet::new(),
+            linearisation_points: HashMap::new(),
             chain_line: Vec::new(),
             has_function: false,
+            tangent_word,
+            alias_names,
+            limit_conts: HashMap::new(),
         };
-        scope.validate_definitions();
         scope.tangent_fix = scope.compute_tangent_fix();
         scope.linearisation_ats = scope.compute_linearisations();
+        scope.validate_definitions();
         scope.chain_line = scope.compute_chain_lines();
+        scope.compute_limit_pages();
         scope.has_function = !scope.defs.is_empty() || !scope.ivps.is_empty();
         scope
     }
@@ -1261,9 +1883,22 @@ impl FunctionScope {
     }
 
     fn compute_tangent_fix(&self) -> Option<(char, Rational, usize)> {
+        // A point written as a derivative token fixes the tangent on its
+        // own. A point only said in words (`at x = 1, dy/dx = -1`) fixes
+        // it only when the page says tangent or normal somewhere.
+        let any_explicit = self
+            .point_derivs
+            .iter()
+            .any(|pd| pd.order == 1 && pd.explicit && self.defs.contains_key(&pd.name));
         let mut found: Option<(char, Rational, usize)> = None;
         for pd in &self.point_derivs {
             if pd.order != 1 || !self.defs.contains_key(&pd.name) {
+                continue;
+            }
+            if any_explicit && !pd.explicit {
+                continue;
+            }
+            if !any_explicit && !pd.explicit && !self.tangent_word {
                 continue;
             }
             match found {
@@ -1278,43 +1913,88 @@ impl FunctionScope {
         found
     }
 
-    fn compute_linearisations(&self) -> HashSet<usize> {
+    fn compute_linearisations(&mut self) -> HashSet<usize> {
         let mut out = HashSet::new();
-        let Some((fname, _, _)) = self.tangent_fix else {
-            return out;
-        };
+        if let Some((fname, _, _)) = self.tangent_fix {
+            for (at, shape) in self.shapes.iter().enumerate() {
+                let LineShape::CallDef { name, body, .. } = shape else {
+                    continue;
+                };
+                if *name == fname {
+                    continue;
+                }
+                let Some(def) = self.defs.get(name) else {
+                    continue;
+                };
+                if def.at != at {
+                    continue;
+                }
+                let Ok(expanded) = self.expand_text(body) else {
+                    continue;
+                };
+                let Some(function) = self.rational_of(&expanded) else {
+                    continue;
+                };
+                if function.numerator.degree().unwrap_or(0) <= 1
+                    && function.denominator.degree().unwrap_or(0) == 0
+                    && function.exclusions.is_empty()
+                {
+                    out.insert(at);
+                }
+            }
+        }
+        // The formula written out (`L(x) = f(2) + f'(2)(x - 2)`) needs no
+        // separate point line: its own body fixes the point. The stored
+        // body is then rewritten to the values it stands for, so later
+        // statements about the new name read the same values.
+        let mut rewrites: Vec<(usize, char, String)> = Vec::new();
         for (at, shape) in self.shapes.iter().enumerate() {
-            let LineShape::CallDef { name, body, .. } = shape else {
+            let LineShape::CallDef { name, body, param } = shape else {
                 continue;
             };
-            if *name == fname {
+            if self.defs.get(name).is_none_or(|def| def.at != at) {
                 continue;
             }
-            let Some(def) = self.defs.get(name) else {
+            let Some((fname, point)) = parse_linearisation_body(body) else {
                 continue;
             };
-            if def.at != at {
+            if fname == *name || !self.defs.contains_key(&fname) {
                 continue;
             }
-            let Ok(expanded) = self.expand_text(body) else {
+            let (Some(value), Some(slope)) = (
+                self.eval_def_at(fname, point),
+                self.true_deriv_value(fname, point),
+            ) else {
                 continue;
             };
-            let Some(function) = self.rational_of(&expanded) else {
-                continue;
-            };
-            if function.numerator.degree().unwrap_or(0) <= 1
-                && function.denominator.degree().unwrap_or(0) == 0
-                && function.exclusions.is_empty()
-            {
-                out.insert(at);
+            rewrites.push((
+                at,
+                *name,
+                format!(
+                    "({})+({})*(({param})-({}))",
+                    format_rational(value),
+                    format_rational(slope),
+                    format_rational(point)
+                ),
+            ));
+            self.linearisation_points.insert(at, (fname, point));
+            out.insert(at);
+        }
+        for (at, name, body) in rewrites {
+            if let Some(def) = self.defs.get_mut(&name) {
+                if def.at == at {
+                    def.body = body;
+                }
             }
         }
         out
     }
 
     fn deriv_eq_info(&self, at: usize) -> Option<(char, u8)> {
-        let LineShape::Deriv { lhs, rhs } = self.shapes.get(at)? else {
-            return None;
+        let (lhs, rhs) = match self.shapes.get(at)? {
+            LineShape::Deriv { lhs, rhs } => (lhs, rhs),
+            LineShape::DerivChain { lhs, tail, .. } => (lhs, tail),
+            _ => return None,
         };
         if !self.defs.contains_key(&lhs.name) {
             return None;
@@ -1336,6 +2016,26 @@ impl FunctionScope {
     fn slope_asked(&self, at: usize) -> Option<&str> {
         match self.shapes.get(at)? {
             LineShape::Deriv { rhs, .. } if is_number(rhs) => Some(rhs.trim()),
+            LineShape::DerivChain { tail, .. } if is_number(tail) => Some(tail.trim()),
+            _ => None,
+        }
+    }
+
+    /// `v(t) = 0` under a name defined as a derivative: it asks where
+    /// that derivative is the written number, exactly as `dy/dx = 0`
+    /// asks where the slope is nought.
+    fn alias_eq_info(&self, at: usize) -> Option<(char, &str)> {
+        match self.shapes.get(at)? {
+            LineShape::CallDef { name, body, .. } | LineShape::BareDef { name, body } => {
+                if self.alias_names.contains(name)
+                    && rational_value(body).is_some()
+                    && self.defs.contains_key(name)
+                {
+                    Some((*name, body.trim()))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -1401,6 +2101,7 @@ impl FunctionScope {
         let mut out = vec![false; self.lines.len()];
         for at in 0..self.lines.len() {
             if self.deriv_eq_info(at).is_some()
+                || self.alias_eq_info(at).is_some()
                 || (self.is_plain_equation_at(at)
                     && (self.is_starter_at(at) || (at > 0 && out[at - 1])))
             {
@@ -1419,6 +2120,10 @@ impl FunctionScope {
             let body = self.deriv_body_text(name, order, BodyMode::True)?;
             return Some(format!("{body} = {}", self.slope_asked(at).unwrap_or("0")));
         }
+        if let Some((name, tail)) = self.alias_eq_info(at) {
+            let body = self.deriv_body_text(name, 0, BodyMode::True)?;
+            return Some(format!("{body} = {tail}"));
+        }
         self.expand_text(self.lines.get(at)?).ok()
     }
 
@@ -1429,7 +2134,7 @@ impl FunctionScope {
         if self.is_chain_eq(at) {
             return true;
         }
-        if parse_tangent_words(line.trim()).is_some() {
+        if parse_tangent_prefix(line.trim()).is_some() {
             return !self.defs.is_empty();
         }
         standalone_y_count(line) == 1
@@ -1488,10 +2193,15 @@ impl FunctionScope {
         if text.starts_with("given") {
             return false;
         }
-        if let Some((_, rest)) = parse_tangent_words(text) {
-            return !self.defs.is_empty() && split_exact_equality(&rest).is_some();
+        if let Some((point, rest, _)) = parse_tangent_prefix(text) {
+            return !self.defs.is_empty()
+                && split_exact_equality(&rest).is_some()
+                && (point.is_some() || self.tangent_fix.is_some());
         }
         if self.linearisation_ats.contains(&at) || self.picks_point(at) {
+            return true;
+        }
+        if self.limit_conts.contains_key(&at) || self.alias_eq_info(at).is_some() {
             return true;
         }
         match &self.shapes[at] {
@@ -1505,6 +2215,9 @@ impl FunctionScope {
                 at != def.at && self.rhs_names_param(body, def.param)
             }
             LineShape::BareDef { name, body } => {
+                if self.chain_line.get(at).copied().unwrap_or(false) {
+                    return true;
+                }
                 let Some(def) = self.defs.get(name) else {
                     return false;
                 };
@@ -1512,6 +2225,20 @@ impl FunctionScope {
                     && (self.rhs_names_param(body, def.param)
                         || (is_number(body) && self.standing_point(at, *name).is_some()))
             }
+            LineShape::DerivChain { lhs, mid, .. } => {
+                !mid.trim_start().starts_with('{')
+                    && !has_other_deriv_token(mid, lhs.name)
+                    && self.defs.contains_key(&lhs.name)
+                    && (!matches!(lhs.arg, DerivArg::Point(_)) || rational_value(mid).is_some())
+            }
+            LineShape::AliasDeriv { name, expr, .. } => {
+                let Some(def) = self.defs.get(name) else {
+                    return false;
+                };
+                expr.is_some() || at != def.at
+            }
+            LineShape::DerivCompare { name, .. } => self.defs.contains_key(name),
+            LineShape::CommaDefs { .. } => false,
             LineShape::Deriv { lhs, rhs } => {
                 if rhs.trim_start().starts_with('{') {
                     return false;
@@ -1562,6 +2289,7 @@ impl FunctionScope {
                 }
                 if standalone_y_count(text) == 1
                     && self.tangent_fix.is_some()
+                    && (self.tangent_word || self.has_explicit_point_deriv())
                     && split_exact_equality(text).is_some()
                 {
                     return true;
@@ -1569,6 +2297,25 @@ impl FunctionScope {
                 contains_defined_call(text, &self.defs) && self.identity_claimable(text)
             }
         }
+    }
+
+    /// A line written as one chain through two equals signs that this
+    /// scope claims (`f'(x) = 3x^2 - 3 = 0`, `a(t) = v'(t) = 6t - 12`):
+    /// the chain lane must not take it first.
+    pub fn claims_chain_line(&self, at: usize, line: &str) -> bool {
+        if !self.claims_at(at, line) {
+            return false;
+        }
+        matches!(
+            self.shapes.get(at),
+            Some(LineShape::DerivChain { .. })
+                | Some(LineShape::AliasDeriv { expr: Some(_), .. })
+        )
+    }
+
+    /// A continuation line of a limit-definition page (`= lim ...`).
+    pub fn claims_limit_continuation(&self, at: usize) -> bool {
+        self.limit_conts.contains_key(&at)
     }
 }
 
@@ -1588,17 +2335,770 @@ enum StmtStatus {
     Unsupported,
 }
 
-fn parse_tangent_words(text: &str) -> Option<(Rational, String)> {
+/// `tangent at x = 3: <line>`, `normal at x = 3: <line>`, or either word
+/// alone before a colon (`tangent: <line>`): the point said in words if
+/// any, the rest of the line, and whether it asks for the normal.
+fn parse_tangent_prefix(text: &str) -> Option<(Option<Rational>, String, bool)> {
     let lower = text.to_ascii_lowercase();
-    if !lower.starts_with("tangent at") {
+    let (word, normal) = if lower.starts_with("tangent") {
+        ("tangent", false)
+    } else if lower.starts_with("normal") {
+        ("normal", true)
+    } else {
+        return None;
+    };
+    let after = &text[word.len()..];
+    match after.chars().next() {
+        Some(c) if c.is_whitespace() || c == ':' => {}
+        _ => return None,
+    }
+    let after = after.trim_start();
+    if let Some(rest) = after.strip_prefix(':') {
+        return Some((None, rest.trim().to_string(), normal));
+    }
+    let after_at = after.strip_prefix("at")?;
+    if !after_at.chars().next().is_some_and(|c| c.is_whitespace()) {
         return None;
     }
-    let colon = text.find(':')?;
-    let prefix = &lower[..colon];
-    let after = prefix.strip_prefix("tangent at")?;
-    let (_, value) = after.split_once('=')?;
+    let after_at = after_at.trim_start();
+    let colon = after_at.find(':')?;
+    let (_, value) = after_at[..colon].split_once('=')?;
     let point = rational_value(value)?;
-    Some((point, text[colon + 1..].trim().to_string()))
+    Some((
+        Some(point),
+        after_at[colon + 1..].trim().to_string(),
+        normal,
+    ))
+}
+
+/// `f(2) + f'(2)(x - 2)` in either order: the function and the point its
+/// linearisation stands at. The slope factor must be the written point
+/// read back, or this is not the formula.
+/// The body as written with this function's calls at exact points
+/// replaced by the values they stand for (`f(2)` by `f(2)`'s value,
+/// `f'(2)` by the true slope there). Anything else is left as written.
+fn substitute_point_calls(body: &str, fname: char, scope: &FunctionScope) -> String {
+    let chars: Vec<(usize, char)> = body.char_indices().collect();
+    let mut out = String::new();
+    let mut at = 0usize;
+    let mut copied = 0usize;
+    while at < chars.len() {
+        let (byte_at, c) = chars[at];
+        if c != fname {
+            at += 1;
+            continue;
+        }
+        let mut next = at + 1;
+        let mut primes = 0u8;
+        while chars.get(next).is_some_and(|&(_, p)| p == '\'' || p == '\u{2032}') {
+            primes += 1;
+            next += 1;
+        }
+        if chars.get(next).is_none_or(|&(_, p)| p != '(') {
+            at = next;
+            continue;
+        }
+        let open_byte = chars[next].0;
+        let Some(close_byte) = body[open_byte..].find(')') else {
+            at = next;
+            continue;
+        };
+        let close_byte = open_byte + close_byte;
+        let inner = &body[open_byte + 1..close_byte];
+        let Some(point) = rational_value(inner.trim()) else {
+            at = next;
+            continue;
+        };
+        let replacement = match primes {
+            0 => scope.eval_def_at(fname, point),
+            1 => scope.true_deriv_value(fname, point),
+            _ => None,
+        };
+        let Some(value) = replacement else {
+            at = next;
+            continue;
+        };
+        out.push_str(&body[copied..byte_at]);
+        out.push_str(&format_rational(value));
+        copied = close_byte + 1;
+        at = next;
+        while at < chars.len() && chars[at].0 < copied {
+            at += 1;
+        }
+    }
+    out.push_str(&body[copied..]);
+    out
+}
+
+fn parse_linearisation_body(body: &str) -> Option<(char, Rational)> {
+    let mut summands: Vec<String> = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (at, c) in body.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '+' if depth == 0 => {
+                summands.push(body[start..at].trim().to_string());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    summands.push(body[start..].trim().to_string());
+    if summands.len() != 2 || summands.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    for (value_at, slope_at) in [(0, 1), (1, 0)] {
+        let Some((fname, point)) = parse_point_call_lhs(&summands[value_at]) else {
+            continue;
+        };
+        let slope_text = summands[slope_at].trim();
+        // The slope summand ends in one `(letter - point)` factor. What
+        // stands before it is the slope: this function's first
+        // derivative at a point, or a written number. Either way the
+        // line has the linearisation shape and is judged as one, so a
+        // wrong slope or a wrong shift point is red, not grey.
+        if !slope_text.ends_with(')') {
+            continue;
+        }
+        let mut open = None;
+        let mut depth = 0i32;
+        for (at, c) in slope_text.char_indices() {
+            match c {
+                '(' => {
+                    if depth == 0 {
+                        open = Some(at);
+                    }
+                    depth += 1;
+                }
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        let Some(open) = open else { continue };
+        let inner = slope_text[open + 1..slope_text.len() - 1].trim();
+        let Some((var_text, value_text)) = inner.split_once('-') else {
+            continue;
+        };
+        let var_chars = compact(var_text);
+        if var_chars.len() != 1 || !var_chars[0].is_ascii_alphabetic() {
+            continue;
+        }
+        if rational_value(value_text).is_none() {
+            continue;
+        }
+        let coeff = slope_text[..open].trim().trim_end_matches('*').trim();
+        let primes = coeff
+            .strip_prefix(fname)
+            .map_or(0, |r| r.chars().take_while(|c| *c == '\'' || *c == '\u{2032}').count());
+        if primes == 1 || rational_value(coeff).is_some() {
+            return Some((fname, point));
+        }
+    }
+    None
+}
+
+/// A polynomial in the free letter and the approach letter, for limit
+/// bodies (`(2xh + h^2)/h`). Keys are (free power, approach power).
+/// Degrees and term counts are capped like the two-variable lane's.
+#[derive(Clone, Debug, PartialEq)]
+struct Poly2 {
+    terms: std::collections::BTreeMap<(u32, u32), Rational>,
+}
+
+const MAX_POLY2_DEGREE: u32 = 12;
+const MAX_POLY2_TERMS: usize = 128;
+
+impl Poly2 {
+    fn zero() -> Self {
+        Poly2 {
+            terms: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn constant(value: Rational) -> Self {
+        let mut poly = Poly2::zero();
+        if !value.is_zero() {
+            poly.terms.insert((0, 0), value);
+        }
+        poly
+    }
+
+    fn is_zero(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    fn negated(&self) -> Option<Self> {
+        let mut terms = std::collections::BTreeMap::new();
+        for (key, coeff) in &self.terms {
+            terms.insert(*key, coeff.negated()?);
+        }
+        Some(Poly2 { terms })
+    }
+
+    fn add(&self, other: &Poly2) -> Option<Self> {
+        let mut terms = self.terms.clone();
+        for (key, coeff) in &other.terms {
+            let next = match terms.get(key) {
+                Some(existing) => existing.plus(*coeff)?,
+                None => *coeff,
+            };
+            if next.is_zero() {
+                terms.remove(key);
+            } else {
+                terms.insert(*key, next);
+            }
+        }
+        if terms.len() > MAX_POLY2_TERMS {
+            return None;
+        }
+        Some(Poly2 { terms })
+    }
+
+    fn sub(&self, other: &Poly2) -> Option<Self> {
+        self.add(&other.negated()?)
+    }
+
+    fn mul(&self, other: &Poly2) -> Option<Self> {
+        let mut terms: std::collections::BTreeMap<(u32, u32), Rational> =
+            std::collections::BTreeMap::new();
+        for ((f1, a1), c1) in &self.terms {
+            for ((f2, a2), c2) in &other.terms {
+                let key = (f1.checked_add(*f2)?, a1.checked_add(*a2)?);
+                if key.0 > MAX_POLY2_DEGREE || key.1 > MAX_POLY2_DEGREE {
+                    return None;
+                }
+                let product = c1.times(*c2)?;
+                let next = match terms.get(&key) {
+                    Some(existing) => existing.plus(product)?,
+                    None => product,
+                };
+                if next.is_zero() {
+                    terms.remove(&key);
+                } else {
+                    terms.insert(key, next);
+                    if terms.len() > MAX_POLY2_TERMS {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(Poly2 { terms })
+    }
+
+    fn pow(&self, exponent: u32) -> Option<Self> {
+        let mut out = Poly2::constant(Rational::ONE);
+        for _ in 0..exponent {
+            out = out.mul(self)?;
+        }
+        Some(out)
+    }
+
+    fn eval(&self, free: Rational, approach: Rational) -> Option<Rational> {
+        let mut total = Rational::ZERO;
+        for ((f_pow, a_pow), coeff) in &self.terms {
+            let term = coeff
+                .times(free.pow(*f_pow as i32)?)?
+                .times(approach.pow(*a_pow as i32)?)?;
+            total = total.plus(term)?;
+        }
+        Some(total)
+    }
+
+    /// The polynomial with the approach letter shifted by `point`, so
+    /// the approach power reads the order of vanishing at the point.
+    fn shifted(&self, point: Rational) -> Option<Self> {
+        let base = Poly2 {
+            terms: [(0, 0), (0, 1)]
+                .into_iter()
+                .map(|key| (key, if key.1 == 0 { point } else { Rational::ONE }))
+                .filter(|(_, coeff)| !coeff.is_zero())
+                .collect(),
+        };
+        let mut total = Poly2::zero();
+        let mut powers: Vec<Poly2> = vec![Poly2::constant(Rational::ONE)];
+        for (_, a_pow) in self.terms.keys() {
+            while powers.len() <= *a_pow as usize {
+                let next = powers.last()?.mul(&base)?;
+                powers.push(next);
+            }
+        }
+        for ((f_pow, a_pow), coeff) in &self.terms {
+            let term = powers[*a_pow as usize]
+                .mul(&Poly2 {
+                    terms: [((*f_pow, 0), *coeff)].into_iter().collect(),
+                })?;
+            total = total.add(&term)?;
+        }
+        Some(total)
+    }
+
+    /// The lowest approach power left after shifting (the order of
+    /// vanishing at the point); `None` for the zero polynomial.
+    fn order_at(&self, point: Rational) -> Option<u32> {
+        if self.is_zero() {
+            return None;
+        }
+        self.shifted(point)?
+            .terms
+            .keys()
+            .map(|key| key.1)
+            .min()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Rat2 {
+    num: Poly2,
+    den: Poly2,
+}
+
+fn rat2_divide(top: &Rat2, bottom: &Rat2) -> Option<Rat2> {
+    if bottom.num.is_zero() {
+        return None;
+    }
+    Some(Rat2 {
+        num: top.num.mul(&bottom.den)?,
+        den: top.den.mul(&bottom.num)?,
+    })
+}
+
+/// Reads a limit body in the free and approach letters only. Numbers,
+/// the two letters, `+ - * / ^` and brackets; juxtaposition multiplies.
+/// Anything else (another letter, a named constant, a negative power)
+/// refuses, and the line stays grey.
+fn parse_rat2(text: &str, free: char, approach: char) -> Option<Rat2> {
+    struct Reader {
+        chars: Vec<char>,
+        at: usize,
+        free: char,
+        approach: char,
+    }
+    impl Reader {
+        fn peek(&mut self) -> Option<char> {
+            while self.chars.get(self.at).is_some_and(|c| *c == ' ' || *c == '\t') {
+                self.at += 1;
+            }
+            self.chars.get(self.at).copied()
+        }
+        fn expr(&mut self, depth: u32) -> Option<Rat2> {
+            if depth > 40 {
+                return None;
+            }
+            let mut current = self.term(depth)?;
+            loop {
+                match self.peek() {
+                    Some('+') => {
+                        self.at += 1;
+                        let next = self.term(depth)?;
+                        let num = current.num.add(&next.num.mul(&current.den)?)?;
+                        let den = current.den.mul(&next.den)?;
+                        current = Rat2 { num, den };
+                    }
+                    Some('-') => {
+                        self.at += 1;
+                        let next = self.term(depth)?;
+                        let neg_num = next.num.negated()?;
+                        let num = current.num.add(&neg_num.mul(&current.den)?)?;
+                        let den = current.den.mul(&next.den)?;
+                        current = Rat2 { num, den };
+                    }
+                    _ => return Some(current),
+                }
+            }
+        }
+        fn term(&mut self, depth: u32) -> Option<Rat2> {
+            let mut current = self.factor(depth)?;
+            loop {
+                match self.peek() {
+                    Some('*') => {
+                        self.at += 1;
+                        let next = self.factor(depth)?;
+                        current = multiply_rat2(&current, &next)?;
+                    }
+                    Some('/') => {
+                        self.at += 1;
+                        let next = self.factor(depth)?;
+                        current = rat2_divide(&current, &next)?;
+                    }
+                    Some(c) if c.is_ascii_digit() || c.is_ascii_alphabetic() || c == '(' => {
+                        let next = self.factor(depth)?;
+                        current = multiply_rat2(&current, &next)?;
+                    }
+                    _ => return Some(current),
+                }
+            }
+        }
+        fn factor(&mut self, depth: u32) -> Option<Rat2> {
+            let mut base = if self.peek() == Some('-') {
+                self.at += 1;
+                let inner = self.factor(depth + 1)?;
+                Rat2 {
+                    num: inner.num.negated()?,
+                    den: inner.den,
+                }
+            } else {
+                self.atom(depth)?
+            };
+            if self.peek() == Some('^') {
+                self.at += 1;
+                let exponent = self.exponent()?;
+                base = Rat2 {
+                    num: base.num.pow(exponent)?,
+                    den: base.den.pow(exponent)?,
+                };
+            }
+            Some(base)
+        }
+        fn exponent(&mut self) -> Option<u32> {
+            let mut digits = String::new();
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                digits.push(self.chars[self.at]);
+                self.at += 1;
+            }
+            let value: u32 = digits.parse().ok()?;
+            if value > MAX_POLY2_DEGREE {
+                return None;
+            }
+            Some(value)
+        }
+        fn atom(&mut self, depth: u32) -> Option<Rat2> {
+            match self.peek()? {
+                '(' => {
+                    self.at += 1;
+                    let inner = self.expr(depth + 1)?;
+                    if self.peek() != Some(')') {
+                        return None;
+                    }
+                    self.at += 1;
+                    Some(inner)
+                }
+                c if c.is_ascii_digit() || c == '.' => {
+                    let start = self.at;
+                    while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.') {
+                        self.at += 1;
+                    }
+                    if self.peek() == Some('/') {
+                        self.at += 1;
+                        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                            self.at += 1;
+                        }
+                    }
+                    let token: String = self.chars[start..self.at].iter().collect();
+                    Some(Rat2 {
+                        num: Poly2::constant(rational_value(&token)?),
+                        den: Poly2::constant(Rational::ONE),
+                    })
+                }
+                c if c.is_ascii_alphabetic() => {
+                    self.at += 1;
+                    let poly = if c == self.free {
+                        Poly2 {
+                            terms: [((1, 0), Rational::ONE)].into_iter().collect(),
+                        }
+                    } else if c == self.approach {
+                        Poly2 {
+                            terms: [((0, 1), Rational::ONE)].into_iter().collect(),
+                        }
+                    } else {
+                        return None;
+                    };
+                    Some(Rat2 {
+                        num: poly,
+                        den: Poly2::constant(Rational::ONE),
+                    })
+                }
+                _ => None,
+            }
+        }
+    }
+    if text.chars().count() > 1024 {
+        return None;
+    }
+    let mut reader = Reader {
+        chars: text.chars().collect(),
+        at: 0,
+        free,
+        approach,
+    };
+    let out = reader.expr(0)?;
+    if reader.at != reader.chars.len() {
+        return None;
+    }
+    Some(out)
+}
+
+fn multiply_rat2(left: &Rat2, right: &Rat2) -> Option<Rat2> {
+    Some(Rat2 {
+        num: left.num.mul(&right.num)?,
+        den: left.den.mul(&right.den)?,
+    })
+}
+
+fn rat2_eval(value: &Rat2, free: Rational, approach: Rational) -> Option<Rational> {
+    let den = value.den.eval(free, approach)?;
+    if den.is_zero() {
+        return None;
+    }
+    value.num.eval(free, approach)?.over(den)
+}
+
+fn limit_grid_points(point: Rational) -> Vec<Rational> {
+    [1, -1, 2, -2, 3, -3, 4, -4]
+        .into_iter()
+        .filter_map(|delta| point.plus(Rational::from_int(delta)))
+        .collect()
+}
+
+/// Two limit bodies are the same step when they agree wherever both are
+/// defined near the point, with neither denominator vanishing to a
+/// higher order there than its own removed factor accounts for.
+fn limit_bodies_equal(
+    first: &str,
+    second: &str,
+    approach: char,
+    point: Rational,
+) -> LimitStep {
+    let (Some(one), Some(two)) = (parse_rat2(first, 'x', approach), parse_rat2(second, 'x', approach)) else {
+        return LimitStep::Grey;
+    };
+    if one.den.is_zero() || two.den.is_zero() {
+        return LimitStep::Grey;
+    }
+    let Some(cross) = one
+        .num
+        .mul(&two.den)
+        .and_then(|left| two.num.mul(&one.den).and_then(|right| left.sub(&right)))
+    else {
+        return LimitStep::Grey;
+    };
+    // Denominators must not vanish at the point beyond a factor of the
+    // approach distance itself, which the punctured limit ignores.
+    let clean = |den: &Poly2| -> bool {
+        den.order_at(point).is_some_and(|order| {
+            den.shifted(point).is_some_and(|shifted| {
+                shifted
+                    .terms
+                    .iter()
+                    .filter(|(key, _)| key.1 == order)
+                    .any(|(_, coeff)| !coeff.is_zero())
+            })
+        })
+    };
+    if cross.is_zero() && clean(&one.den) && clean(&two.den) {
+        return LimitStep::Equal;
+    }
+    for free in [0, 1, -1, 2, -2, 3, -3, 4] {
+        for near in limit_grid_points(point) {
+            if let (Some(a), Some(b)) = (
+                rat2_eval(&one, Rational::from_int(free), near),
+                rat2_eval(&two, Rational::from_int(free), near),
+            ) {
+                if a != b {
+                    return LimitStep::Differ(Counterexample::numbers(a, b));
+                }
+            }
+        }
+    }
+    LimitStep::Grey
+}
+
+/// The limit of a body at a fixed free value, read exactly from the
+/// orders of numerator and denominator at the point.
+fn limit_at_free(
+    body: &Rat2,
+    free: Rational,
+    point: Rational,
+) -> Option<Option<Rational>> {
+    let fold = |poly: &Poly2| -> Option<Poly2> {
+        let mut terms = std::collections::BTreeMap::new();
+        for ((f_pow, a_pow), coeff) in &poly.terms {
+            let scaled = coeff.times(free.pow(*f_pow as i32)?)?;
+            if !scaled.is_zero() {
+                terms.insert((0, *a_pow), scaled);
+            }
+        }
+        Some(Poly2 { terms })
+    };
+    let num = fold(&body.num)?;
+    let den = fold(&body.den)?;
+    if den.is_zero() {
+        return Some(None);
+    }
+    let ord_num = num.order_at(point);
+    let ord_den = den.order_at(point)?;
+    let ord_num = ord_num.unwrap_or(u32::MAX);
+    if ord_num > ord_den {
+        return Some(Some(Rational::ZERO));
+    }
+    if ord_num < ord_den {
+        return Some(None);
+    }
+    let num_const = num
+        .shifted(point)?
+        .terms
+        .get(&(0, ord_num))
+        .copied()
+        .unwrap_or(Rational::ZERO);
+    let den_const = den
+        .shifted(point)?
+        .terms
+        .get(&(0, ord_den))
+        .copied()
+        .unwrap_or(Rational::ZERO);
+    Some(num_const.over(den_const))
+}
+
+/// The limit of `body` is the claimed `rest` (an approach-free value):
+/// the difference numerator must vanish to a higher order at the point
+/// than the denominator does.
+fn limit_body_equals(
+    body: &str,
+    approach: char,
+    point: Rational,
+    rest: &str,
+) -> LimitStep {
+    let (Some(body_rat), Some(rest_rat)) = (
+        parse_rat2(body, 'x', approach),
+        parse_rat2(rest, 'x', approach),
+    ) else {
+        return LimitStep::Grey;
+    };
+    if body_rat.den.is_zero()
+        || rest_rat.den.is_zero()
+        || rest_rat
+            .num
+            .terms
+            .keys()
+            .any(|key| key.1 != 0)
+        || rest_rat
+            .den
+            .terms
+            .keys()
+            .any(|key| key.1 != 0)
+    {
+        return LimitStep::Grey;
+    }
+    let Some(gap) = body_rat
+        .num
+        .mul(&rest_rat.den)
+        .and_then(|left| rest_rat.num.mul(&body_rat.den).and_then(|right| left.sub(&right)))
+    else {
+        return LimitStep::Grey;
+    };
+    let ord_den = body_rat.den.order_at(point);
+    let Some(ord_den) = ord_den else {
+        return LimitStep::Grey;
+    };
+    if gap.is_zero() || gap.order_at(point).is_some_and(|order| order > ord_den) {
+        return LimitStep::Equal;
+    }
+    for free in [0, 1, -1, 2, -2, 3] {
+        let free_r = Rational::from_int(free);
+        let Some(claimed) = rat2_eval(&rest_rat, free_r, point) else {
+            continue;
+        };
+        if let Some(Some(actual)) = limit_at_free(&body_rat, free_r, point) {
+            if actual != claimed {
+                return LimitStep::Differ(Counterexample::numbers(actual, claimed));
+            }
+        }
+    }
+    LimitStep::Grey
+}
+
+/// `(f(b) - f(a))/(b - a)` as written: the two ends, in the order the
+/// numerator writes them.
+fn parse_mvt_rhs(rhs: &str, name: char) -> Option<(Rational, Rational)> {
+    let chars: Vec<char> = rhs.chars().collect();
+    let read_group = |chars: &[char], start: usize| -> Option<(String, usize)> {
+        if chars.get(start) != Some(&'(') {
+            return None;
+        }
+        let mut depth = 0i32;
+        let mut at = start;
+        while at < chars.len() {
+            match chars[at] {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let inner: String = chars[start + 1..at].iter().collect();
+                        return Some((inner, at + 1));
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        None
+    };
+    let mut pos = 0usize;
+    while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+        pos += 1;
+    }
+    let (numerator, next) = read_group(&chars, pos)?;
+    pos = next;
+    while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+        pos += 1;
+    }
+    if chars.get(pos) != Some(&'/') {
+        return None;
+    }
+    pos += 1;
+    while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+        pos += 1;
+    }
+    let (denominator, next) = read_group(&chars, pos)?;
+    if chars[next..].iter().any(|c| !c.is_whitespace()) {
+        return None;
+    }
+    // One top-level minus inside the numerator group.
+    let inner: Vec<char> = numerator.chars().collect();
+    let mut depth = 0i32;
+    let mut minus = None;
+    for (at, c) in inner.iter().enumerate() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '-' if depth == 0 => {
+                if minus.is_some() {
+                    return None;
+                }
+                minus = Some(at);
+            }
+            _ => {}
+        }
+    }
+    let minus = minus?;
+    let first: String = inner[..minus].iter().collect();
+    let second: String = inner[minus + 1..].iter().collect();
+    let (first_name, high) = parse_point_call_lhs(&first)?;
+    let (second_name, low) = parse_point_call_lhs(&second)?;
+    if first_name != name || second_name != name {
+        return None;
+    }
+    // The denominator is the same two ends subtracted, in some split.
+    let denom_chars: Vec<char> = denominator.chars().collect();
+    for (at, c) in denom_chars.iter().enumerate() {
+        if *c != '-' {
+            continue;
+        }
+        let left: String = denom_chars[..at].iter().collect();
+        let right: String = denom_chars[at + 1..].iter().collect();
+        if let (Some(left_value), Some(right_value)) =
+            (rational_value(&left), rational_value(&right))
+        {
+            if left_value == high && right_value == low {
+                return Some((low, high));
+            }
+            if left_value == low && right_value == high {
+                return Some((low, high));
+            }
+        }
+    }
+    None
 }
 
 fn dedup_used(used: &mut Vec<usize>, at: usize) {
@@ -1720,18 +3220,34 @@ impl FunctionScope {
         name: char,
         point: Rational,
         point_at: Option<usize>,
+        normal: bool,
     ) -> Result<FunctionVerdict, StepError> {
         self.check_conflict(name)?;
         let def = self.defs.get(&name).ok_or(StepError::UnknownGiven)?;
         let value = self
             .eval_def_at(name, point)
             .ok_or(StepError::UnsupportedGiven)?;
-        let true_slope = self.true_deriv_value(name, point);
+        // The normal's slope is the tangent slope turned over and negated;
+        // a flat tangent has no normal slope to write.
+        let turned = |slope: Rational| -> Option<Rational> {
+            if normal {
+                if slope.is_zero() {
+                    None
+                } else {
+                    Rational::ONE.over(slope).and_then(|inv| inv.negated())
+                }
+            } else {
+                Some(slope)
+            }
+        };
+        let true_slope = self.true_deriv_value(name, point).and_then(turned);
         let stated = self
             .point_derivs
             .iter()
             .find(|pd| pd.name == name && pd.order == 1 && pd.point == point);
-        let stated_slope = stated.and_then(|pd| rational_value(&pd.rhs));
+        let stated_slope = stated
+            .and_then(|pd| rational_value(&pd.rhs))
+            .and_then(turned);
         let slope = true_slope
             .or(stated_slope)
             .ok_or(StepError::UnsupportedGiven)?;
@@ -1791,7 +3307,14 @@ impl FunctionScope {
         let LineShape::CallDef { name, body, .. } = &self.shapes[at] else {
             return Err(StepError::UnsupportedGiven);
         };
-        let (fname, point, point_at) = self.tangent_fix.ok_or(StepError::UnsupportedGiven)?;
+        let (fname, point, point_at) = match self.linearisation_points.get(&at) {
+            Some((fname, point)) => (*fname, *point, None),
+            None => {
+                let (fname, point, point_at) =
+                    self.tangent_fix.ok_or(StepError::UnsupportedGiven)?;
+                (fname, point, Some(point_at))
+            }
+        };
         self.check_conflict(fname)?;
         let value = self
             .eval_def_at(fname, point)
@@ -1805,10 +3328,19 @@ impl FunctionScope {
         let slope = true_slope
             .or(stated_slope)
             .ok_or(StepError::UnsupportedGiven)?;
-        let rhs_expanded = self.expand_text(body)?;
+        // Judge the body as written, not the stored body: the stored
+        // body already stands for the true values, so a written wrong
+        // slope or shift would be judged against itself. Expansion does
+        // not resolve a derivative-at-a-point token, so put the values
+        // it stands for in its place first.
+        let rhs_text = substitute_point_calls(body, fname, self);
+        let rhs_expanded = self.expand_text(&rhs_text)?;
         let rhs_expr = parse(&rhs_expanded).map_err(StepError::Parse)?;
         let fdef_at = self.defs.get(&fname).map_or(at, |def| def.at);
-        let mut used = vec![fdef_at, point_at];
+        let mut used = vec![fdef_at];
+        if let Some(point_at) = point_at {
+            dedup_used(&mut used, point_at);
+        }
         let judge = |expected_slope: Rational| -> Result<Step, StepError> {
             let expected_text = {
                 let var = self.defs.get(name).map_or('x', |def| def.param);
@@ -1937,6 +3469,242 @@ impl FunctionScope {
         }
     }
 
+    /// `f'(x) = 3x^2 - 3 = 0`: the middle claim is judged as a derivative,
+    /// and a proved middle chained to a number asks where the derivative
+    /// is that number, so the lines after it may solve the equation.
+    fn check_deriv_chain(
+        &self,
+        lhs: &DerivLhs,
+        mid: &str,
+        tail: &str,
+    ) -> Result<FunctionVerdict, StepError> {
+        let Some(tail_value) = rational_value(tail) else {
+            return Err(StepError::UnsupportedGiven);
+        };
+        match self.check_deriv_token(lhs, mid)? {
+            FunctionVerdict::Derivative { used, .. } => {
+                let body = self
+                    .deriv_body_text(lhs.name, lhs.order, BodyMode::True)
+                    .ok_or(StepError::UnsupportedGiven)?;
+                let flat = parse(&body).ok().and_then(|expr| expr.constant());
+                Ok(if flat == Some(tail_value) {
+                    FunctionVerdict::Right { used }
+                } else {
+                    FunctionVerdict::Context
+                })
+            }
+            // A proved middle chained to a number also claims that
+            // number: for a mean-value form it is the average slope, for
+            // a point derivative the value there. Check it, never assume.
+            FunctionVerdict::Right { used } => {
+                let named = match lhs.arg {
+                    DerivArg::Point(point) => self
+                        .deriv_body_text(lhs.name, lhs.order, BodyMode::True)
+                        .and_then(|body| self.eval_text_at(&body, point)),
+                    DerivArg::Symbolic(_) => {
+                        if let Some((low, high)) = parse_mvt_rhs(mid, lhs.name) {
+                            match (
+                                self.eval_def_at(lhs.name, low),
+                                self.eval_def_at(lhs.name, high),
+                            ) {
+                                (Some(fa), Some(fb)) => high
+                                    .minus(low)
+                                    .and_then(|span| fb.minus(fa).and_then(|d| d.over(span))),
+                                _ => None,
+                            }
+                        } else {
+                            parse(mid).ok().and_then(|expr| expr.constant())
+                        }
+                    }
+                    DerivArg::Bare => parse(mid).ok().and_then(|expr| expr.constant()),
+                };
+                match named {
+                    Some(actual) if actual == tail_value => Ok(FunctionVerdict::Right { used }),
+                    Some(actual) => Ok(FunctionVerdict::Wrong {
+                        counterexample: Counterexample::numbers(actual, tail_value),
+                        used,
+                    }),
+                    None => Ok(FunctionVerdict::Context),
+                }
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// `v(t) = s'(t)`, with or without a chained value: the new name's
+    /// body already stands for the source derivative, so a chained value
+    /// is judged against the source derivative directly, and a bare
+    /// restatement against the name's own body.
+    fn check_alias(
+        &self,
+        name: char,
+        source_name: char,
+        source_order: u8,
+        expr: Option<&str>,
+    ) -> Result<FunctionVerdict, StepError> {
+        self.check_conflict(source_name)?;
+        let source_def = self
+            .defs
+            .get(&source_name)
+            .ok_or(StepError::UnknownGiven)?;
+        let used = vec![source_def.at];
+        let true_body = self
+            .deriv_body_text(source_name, source_order, BodyMode::True)
+            .ok_or(StepError::UnsupportedGiven)?;
+        let Some(expr) = expr else {
+            self.check_conflict(name)?;
+            let def = self.defs.get(&name).ok_or(StepError::UnknownGiven)?;
+            let mut used = vec![def.at];
+            dedup_used(&mut used, source_def.at);
+            let left = self.expand_text(&def.body)?;
+            let left_expr = parse(&left).map_err(StepError::Parse)?;
+            let right_expr = parse(&true_body).map_err(StepError::Parse)?;
+            if left_expr == right_expr {
+                return Ok(FunctionVerdict::Right { used });
+            }
+            return match check_function_expressions(&left_expr, &right_expr)? {
+                Step::Right => Ok(FunctionVerdict::Right { used }),
+                Step::Wrong { counterexample } => Ok(FunctionVerdict::Wrong {
+                    counterexample,
+                    used,
+                }),
+                Step::Unsupported(error) => Err(error),
+            };
+        };
+        let rhs_expanded = self.expand_text(expr)?;
+        // The chained value is the derivative of the source body one
+        // order down, read in the source's own letter.
+        let base = self
+            .deriv_body_text(
+                source_name,
+                source_order.saturating_sub(1),
+                BodyMode::True,
+            )
+            .ok_or(StepError::UnsupportedGiven)?;
+        match self.judge_derivative(&base, &rhs_expanded)? {
+            DerivativeCheck::Right { domain } => Ok(FunctionVerdict::Derivative {
+                domain,
+                used,
+            }),
+            DerivativeCheck::Wrong { evidence } => Ok(FunctionVerdict::Wrong {
+                counterexample: Counterexample::derivative(evidence),
+                used,
+            }),
+        }
+    }
+
+    /// `v(t) = 0` under a derivative alias asks where that derivative is
+    /// the written number, as `f'(x) = 0` does for a derivative token.
+    fn check_alias_eq(&self, name: char, tail: &str) -> Result<FunctionVerdict, StepError> {
+        self.check_conflict(name)?;
+        let def = self.defs.get(&name).ok_or(StepError::UnknownGiven)?;
+        let wanted = rational_value(tail).ok_or(StepError::UnsupportedGiven)?;
+        let body = self
+            .deriv_body_text(name, 0, BodyMode::True)
+            .ok_or(StepError::UnsupportedGiven)?;
+        let flat = parse(&body).ok().and_then(|expr| expr.constant());
+        Ok(if flat == Some(wanted) {
+            FunctionVerdict::Right {
+                used: vec![def.at],
+            }
+        } else {
+            FunctionVerdict::Context
+        })
+    }
+
+    /// `f''(1) = 6 > 0`: the value at the point, and any value written
+    /// after it, against the comparison written. A value following a
+    /// wrong stated derivative is carried from that line.
+    #[allow(clippy::too_many_arguments)]
+    fn check_deriv_compare(
+        &self,
+        name: char,
+        order: u8,
+        point: Rational,
+        middle: Option<&str>,
+        op: &str,
+        threshold: &str,
+        flipped: bool,
+    ) -> Result<FunctionVerdict, StepError> {
+        self.check_conflict(name)?;
+        let def = self.defs.get(&name).ok_or(StepError::UnknownGiven)?;
+        let value = match order {
+            0 => self.eval_def_at(name, point),
+            1 => self.true_deriv_value(name, point),
+            _ => self
+                .deriv_body_text(name, order, BodyMode::True)
+                .and_then(|body| self.eval_text_at(&body, point)),
+        }
+        .ok_or(StepError::UnsupportedGiven)?;
+        let bound = rational_value(threshold).ok_or(StepError::UnsupportedGiven)?;
+        let holds = |candidate: Rational| {
+            let ordering = if flipped {
+                compare(bound, candidate).ok()
+            } else {
+                compare(candidate, bound).ok()
+            };
+            matches!(
+                (op, ordering),
+                ("<", Some(std::cmp::Ordering::Less))
+                    | ("<=", Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal))
+                    | (">", Some(std::cmp::Ordering::Greater))
+                    | (">=", Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal))
+            )
+        };
+        let mut used = vec![def.at];
+        let stmt = self.deriv_stmts.get(&(name, order));
+        if let Some(stmt) = stmt {
+            dedup_used(&mut used, stmt.at);
+        }
+        let stated_value = self
+            .deriv_body_text(name, order, BodyMode::Stated)
+            .and_then(|body| self.eval_text_at(&body, point));
+        let carried = |counterexample: Counterexample,
+                       used: &Vec<usize>|
+         -> Option<FunctionVerdict> {
+            let stmt = stmt?;
+            if !matches!(self.stmt_status(name, order), StmtStatus::Wrong { .. }) {
+                return None;
+            }
+            Some(FunctionVerdict::Carried {
+                root: stmt.at,
+                counterexample,
+                used: used.clone(),
+            })
+        };
+        if let Some(middle) = middle {
+            let middle_value =
+                rational_value(middle).ok_or(StepError::UnsupportedGiven)?;
+            if middle_value != value {
+                let make_counterexample = || Counterexample::numbers(value, middle_value);
+                if stated_value == Some(middle_value) {
+                    if let Some(verdict) = carried(make_counterexample(), &used) {
+                        return Ok(verdict);
+                    }
+                }
+                return Ok(FunctionVerdict::Wrong {
+                    counterexample: make_counterexample(),
+                    used,
+                });
+            }
+        }
+        if holds(value) {
+            return Ok(FunctionVerdict::Right { used });
+        }
+        let make_counterexample = || {
+            Counterexample::numbers(value, middle.and_then(rational_value).unwrap_or(bound))
+        };
+        if stated_value.is_some_and(holds) {
+            if let Some(verdict) = carried(make_counterexample(), &used) {
+                return Ok(verdict);
+            }
+        }
+        Ok(FunctionVerdict::Wrong {
+            counterexample: make_counterexample(),
+            used,
+        })
+    }
+
     /// `f'(x) = 0` asks where the slope is nought. It claims nothing, so it
     /// is context for the lines that solve it, unless the slope really is
     /// nought everywhere.
@@ -1965,7 +3733,7 @@ impl FunctionScope {
             }
             i -= 1;
             match &self.shapes[i] {
-                LineShape::Deriv { lhs, rhs } => {
+                LineShape::Deriv { lhs, rhs } | LineShape::DerivChain { lhs, mid: rhs, .. } => {
                     if !self.defs.contains_key(&lhs.name)
                         || !matches!(lhs.arg, DerivArg::Symbolic(_) | DerivArg::Bare)
                     {
@@ -1976,6 +3744,15 @@ impl FunctionScope {
                         return Some((lhs.name, lhs.order, stated));
                     }
                     return Some((lhs.name, lhs.order, i));
+                }
+                LineShape::CallDef { .. } | LineShape::BareDef { .. } => {
+                    if let Some((name, _)) = self.alias_eq_info(i) {
+                        let stated = self.defs.get(&name).map_or(i, |def| def.at);
+                        return Some((name, 0, stated));
+                    }
+                    if !self.is_plain_equation_at(i) {
+                        return None;
+                    }
                 }
                 LineShape::Other => {
                     if !self.is_plain_equation_at(i) {
@@ -2061,6 +3838,507 @@ impl FunctionScope {
         }
     }
 
+    /// `f'(c) = (f(b) - f(a))/(b - a)`: some point strictly between the
+    /// two ends has that slope. Proved by an exact rational point with
+    /// that slope, or by a sign change of a polynomial derivative across
+    /// the interval; refused only when the slope never changes and
+    /// differs from the average. Anything else stays grey.
+    fn check_mvt(
+        &self,
+        lhs: &DerivLhs,
+        rhs: &str,
+    ) -> Option<Result<FunctionVerdict, StepError>> {
+        let (low, high) = parse_mvt_rhs(rhs, lhs.name)?;
+        let def = self.defs.get(&lhs.name)?;
+        let used = vec![def.at];
+        let grey = Some(Err(StepError::UnsupportedGiven));
+        if low == high {
+            return grey;
+        }
+        let (Some(fa), Some(fb)) = (
+            self.eval_def_at(lhs.name, low),
+            self.eval_def_at(lhs.name, high),
+        ) else {
+            return grey;
+        };
+        let Some(span) = high.minus(low) else {
+            return grey;
+        };
+        let Some(average) = fb.minus(fa).and_then(|diff| diff.over(span)) else {
+            return grey;
+        };
+        let Some(body) = self.deriv_body_text(lhs.name, 1, BodyMode::True) else {
+            return grey;
+        };
+        let Some(function) = self.rational_of(&body) else {
+            return grey;
+        };
+        let (lo, hi) = if compare(low, high).ok() == Some(std::cmp::Ordering::Less) {
+            (low, high)
+        } else {
+            (high, low)
+        };
+        // An exact point inside with that slope settles it outright.
+        if let Ok(constant) = Polynomial::constant(average)
+            .mul(&function.denominator)
+            .and_then(|scaled| function.numerator.sub(&scaled))
+        {
+            if let Ok(roots) = rational_roots(&constant) {
+                for root in roots {
+                    let inside = compare(lo, root).ok() == Some(std::cmp::Ordering::Less)
+                        && compare(root, hi).ok() == Some(std::cmp::Ordering::Less);
+                    if inside
+                        && self.eval_text_at(&body, root) == Some(average)
+                    {
+                        return Some(Ok(FunctionVerdict::Right { used }));
+                    }
+                }
+            }
+        }
+        let at_lo = self.eval_text_at(&body, lo);
+        let at_hi = self.eval_text_at(&body, hi);
+        // A polynomial slope changing sign across the interval crosses.
+        let polynomial = function.denominator.degree() == Some(0);
+        if polynomial {
+            if let (Some(lo_value), Some(hi_value)) = (at_lo, at_hi) {
+                let lo_sign = compare(lo_value, average).ok();
+                let hi_sign = compare(hi_value, average).ok();
+                let crossed = matches!(
+                    (lo_sign, hi_sign),
+                    (
+                        Some(std::cmp::Ordering::Less),
+                        Some(std::cmp::Ordering::Greater)
+                    ) | (
+                        Some(std::cmp::Ordering::Greater),
+                        Some(std::cmp::Ordering::Less)
+                    )
+                );
+                if crossed {
+                    return Some(Ok(FunctionVerdict::Right { used }));
+                }
+                // A slope that never changes and differs is wrong here.
+                if function.numerator.degree() == Some(0)
+                    && function.denominator.degree() == Some(0)
+                    && lo_value != average
+                {
+                    return Some(Ok(FunctionVerdict::Wrong {
+                        counterexample: Counterexample::numbers(lo_value, average),
+                        used,
+                    }));
+                }
+            }
+        }
+        grey
+    }
+
+    /// The text with named calls expanded and every other defined letter
+    /// replaced by that definition's body read in `var`, for chain-rule
+    /// lines through a named inside function (`y = u^3, u = 2x + 1`).
+    fn text_in_var(&self, text: &str, var: char) -> Option<String> {
+        let (definitions, params) = self.definitions_map();
+        let mut out =
+            super::givens::expand_calls(text, &definitions, &params, &self.conflicted).ok()?;
+        for _ in 0..8 {
+            let letters: Vec<char> = standalone_letters(&out)
+                .into_iter()
+                .filter(|letter| *letter != var && self.defs.contains_key(letter))
+                .collect();
+            if letters.is_empty() {
+                break;
+            }
+            for letter in letters {
+                let body = self.body_in_var_text(letter, var, &mut Vec::new())?;
+                out = super::givens::replace_param_word(&out, letter, &body);
+                if out.len() > MAX_FUNCTION_LINE {
+                    return None;
+                }
+            }
+        }
+        if standalone_letters(&out)
+            .iter()
+            .any(|letter| *letter != var && self.defs.contains_key(letter))
+        {
+            return None;
+        }
+        Some(out)
+    }
+
+    fn body_in_var_text(
+        &self,
+        name: char,
+        var: char,
+        seen: &mut Vec<char>,
+    ) -> Option<String> {
+        if seen.contains(&name) || seen.len() > 4 {
+            return None;
+        }
+        let def = self.defs.get(&name)?;
+        seen.push(name);
+        let result = self.text_in_var(&def.body.clone(), var);
+        seen.pop();
+        result
+    }
+
+    /// `dy/dx = 3u^2 * 2` under `y = u^3, u = 2x + 1`: the inside letter
+    /// is a defined function of the written variable, so both sides are
+    /// read in that variable and judged there. A line following a wrong
+    /// stated inside or outside derivative is carried from it.
+    fn check_deriv_via_intermediate(
+        &self,
+        lhs: &DerivLhs,
+        rhs: &str,
+        var: char,
+    ) -> Result<FunctionVerdict, StepError> {
+        let def = self.defs.get(&lhs.name).ok_or(StepError::UnknownGiven)?;
+        let intermediate = def.param;
+        let Some(inside) = self.defs.get(&intermediate) else {
+            return Err(StepError::UnsupportedGiven);
+        };
+        if inside.param != var {
+            return Err(StepError::UnsupportedGiven);
+        }
+        let body = self
+            .body_in_var_text(lhs.name, var, &mut Vec::new())
+            .ok_or(StepError::UnsupportedGiven)?;
+        let rhs_in_var = self
+            .text_in_var(rhs, var)
+            .ok_or(StepError::UnsupportedGiven)?;
+        let mut used = vec![def.at];
+        dedup_used(&mut used, inside.at);
+        let wrong_stmt = |name: char| -> Option<usize> {
+            match self.stmt_status(name, 1) {
+                StmtStatus::Wrong { at, .. } => Some(at),
+                _ => None,
+            }
+        };
+        match self.judge_derivative(&body, &rhs_in_var)? {
+            DerivativeCheck::Right { domain } => {
+                if lhs.order == 1 {
+                    let wrong = wrong_stmt(lhs.name).or_else(|| wrong_stmt(intermediate));
+                    if let Some(stmt_at) = wrong {
+                        dedup_used(&mut used, stmt_at);
+                        return Ok(FunctionVerdict::Recovered { used });
+                    }
+                }
+                Ok(FunctionVerdict::Derivative { domain, used })
+            }
+            DerivativeCheck::Wrong { evidence } => {
+                let counterexample = Counterexample::derivative(evidence);
+                if lhs.order == 1 {
+                    if let (Some(outer), Some(inner)) = (
+                        self.deriv_stmts.get(&(lhs.name, 1)),
+                        self.deriv_stmts.get(&(intermediate, 1)),
+                    ) {
+                        if let (Some(outer_v), Some(inner_v)) = (
+                            self.text_in_var(&outer.body.clone(), var),
+                            self.text_in_var(&inner.body.clone(), var),
+                        ) {
+                            let product = format!("({outer_v})*({inner_v})");
+                            let follows_stated = match (parse(&rhs_in_var), parse(&product)) {
+                                (Ok(written), Ok(stated)) => {
+                                    written == stated
+                                        || matches!(
+                                            check_function_expressions(&written, &stated),
+                                            Ok(Step::Right)
+                                        )
+                                }
+                                _ => false,
+                            };
+                            if follows_stated {
+                                if let Some(root) =
+                                    wrong_stmt(lhs.name).or_else(|| wrong_stmt(intermediate))
+                                {
+                                    if let Some(stmt) = self.deriv_stmts.get(&(lhs.name, 1)) {
+                                        dedup_used(&mut used, stmt.at);
+                                    }
+                                    if let Some(stmt) =
+                                        self.deriv_stmts.get(&(intermediate, 1))
+                                    {
+                                        dedup_used(&mut used, stmt.at);
+                                    }
+                                    return Ok(FunctionVerdict::Carried {
+                                        root,
+                                        counterexample,
+                                        used,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(FunctionVerdict::Wrong {
+                    counterexample,
+                    used,
+                })
+            }
+        }
+    }
+
+    /// Limit-definition pages: a derivative line whose body is a limit,
+    /// then `= lim ...` lines, then a closing `= value` line. Each
+    /// continuation is proved against the last proved body; a body
+    /// following a wrong body is carried from that line, and a body
+    /// returning to the proved line recovers.
+    fn compute_limit_pages(&mut self) {
+        let mut conts: std::collections::HashMap<usize, LimitCont> =
+            std::collections::HashMap::new();
+        for start in 0..self.lines.len() {
+            let (name, rhs) = match &self.shapes[start] {
+                LineShape::Deriv { lhs, rhs } if lhs.order == 1 => (lhs.name, rhs.clone()),
+                _ => continue,
+            };
+            if !self.defs.contains_key(&name) || self.conflicted.contains(&name) {
+                continue;
+            }
+            let Ok(rhs_expanded) = self.expand_text(&rhs) else {
+                continue;
+            };
+            if !is_limit(&rhs_expanded) {
+                continue;
+            }
+            let Some((target, rest)) = limit_parts(&rhs_expanded) else {
+                continue;
+            };
+            let Ok((approach, point, side)) = parse_limit_target(&target) else {
+                continue;
+            };
+            if side != LimitSide::Both || approach == 'x' {
+                continue;
+            }
+            let LimitPoint::Finite(point_value) = point else {
+                continue;
+            };
+            let body0 = match split_exact_equality(rest.trim()) {
+                Some((body, _)) => body.trim().to_string(),
+                None => rest.trim().to_string(),
+            };
+            let Some(true_body) = self.deriv_body_text(name, 1, BodyMode::True) else {
+                continue;
+            };
+            let def_at = self.defs.get(&name).map_or(start, |def| def.at);
+            let step0 = limit_body_equals(&body0, approach, point_value, &true_body);
+            let mut last_body: Option<String> = None;
+            let mut last_at = start;
+            let mut root: Option<usize> = None;
+            let mut root_counterexample: Option<Counterexample> = None;
+            let mut prev_body = body0.clone();
+            match &step0 {
+                LimitStep::Equal => last_body = Some(body0.clone()),
+                LimitStep::Differ(counterexample) => {
+                    root = Some(start);
+                    root_counterexample = Some(counterexample.clone());
+                }
+                LimitStep::Grey => continue,
+            }
+            let target_key = (approach, point_value);
+            for i in (start + 1)..self.lines.len() {
+                let line = self.lines[i].clone();
+                let trimmed = line.trim_start();
+                if !trimmed.starts_with('=') {
+                    break;
+                }
+                let rest_line = trimmed[1..].trim().to_string();
+                let mut used = vec![def_at];
+                dedup_used(&mut used, start);
+                if last_body.is_some() {
+                    dedup_used(&mut used, last_at);
+                }
+                if rest_line.is_empty() {
+                    conts.insert(i, LimitCont::Grey);
+                    break;
+                }
+                if is_limit(&rest_line) {
+                    let Ok(expanded_rest) = self.expand_text(&rest_line) else {
+                        conts.insert(i, LimitCont::Grey);
+                        break;
+                    };
+                    let Some((target2, rest2)) = limit_parts(&expanded_rest) else {
+                        conts.insert(i, LimitCont::Grey);
+                        break;
+                    };
+                    let parsed2 = parse_limit_target(&target2).ok();
+                    let body_i = match split_exact_equality(rest2.trim()) {
+                        Some((body, _)) => body.trim().to_string(),
+                        None => rest2.trim().to_string(),
+                    };
+                    let same_target = matches!(
+                        parsed2,
+                        Some((a2, LimitPoint::Finite(p2), LimitSide::Both))
+                            if (a2, p2) == target_key
+                    );
+                    if !same_target {
+                        conts.insert(i, LimitCont::Grey);
+                        break;
+                    }
+                    let mut done = false;
+                    if let Some(last) = &last_body {
+                        if matches!(
+                            limit_bodies_equal(last, &body_i, approach, point_value),
+                            LimitStep::Equal
+                        ) {
+                            let verdict = if root.is_some() {
+                                FunctionVerdict::Recovered { used: used.clone() }
+                            } else {
+                                FunctionVerdict::Right { used: used.clone() }
+                            };
+                            conts.insert(i, LimitCont::Verdict(verdict));
+                            last_body = Some(body_i.clone());
+                            last_at = i;
+                            root = None;
+                            root_counterexample = None;
+                            prev_body = body_i.clone();
+                            done = true;
+                        }
+                    }
+                    if done {
+                        continue;
+                    }
+                    if root.is_some()
+                        && matches!(
+                            limit_bodies_equal(&prev_body, &body_i, approach, point_value),
+                            LimitStep::Equal
+                        )
+                    {
+                        let counterexample = root_counterexample
+                            .clone()
+                            .unwrap_or_else(|| Counterexample::numbers(Rational::ZERO, Rational::ONE));
+                        conts.insert(
+                            i,
+                            LimitCont::Verdict(FunctionVerdict::Carried {
+                                root: root.unwrap_or(start),
+                                counterexample,
+                                used,
+                            }),
+                        );
+                        prev_body = body_i;
+                        continue;
+                    }
+                    if last_body.is_none()
+                        && matches!(
+                            limit_body_equals(&body_i, approach, point_value, &true_body),
+                            LimitStep::Equal
+                        )
+                    {
+                        conts.insert(
+                            i,
+                            LimitCont::Verdict(FunctionVerdict::Recovered { used }),
+                        );
+                        last_body = Some(body_i.clone());
+                        last_at = i;
+                        root = None;
+                        root_counterexample = None;
+                        prev_body = body_i;
+                        continue;
+                    }
+                    match last_body
+                        .as_deref()
+                        .map_or(LimitStep::Grey, |last| {
+                            limit_bodies_equal(last, &body_i, approach, point_value)
+                        })
+                    {
+                        LimitStep::Differ(counterexample) => {
+                            conts.insert(
+                                i,
+                                LimitCont::Verdict(FunctionVerdict::Wrong {
+                                    counterexample,
+                                    used,
+                                }),
+                            );
+                            root = Some(i);
+                            root_counterexample = None;
+                            prev_body = body_i.clone();
+                        }
+                        _ => {
+                            conts.insert(i, LimitCont::Grey);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                // A closing value line.
+                let Some(last) = &last_body else {
+                    conts.insert(i, LimitCont::Grey);
+                    break;
+                };
+                let Ok(rest_norm) = self.expand_text(&rest_line) else {
+                    conts.insert(i, LimitCont::Grey);
+                    break;
+                };
+                match limit_body_equals(last, approach, point_value, &rest_norm) {
+                    LimitStep::Equal => {
+                        let verdict = if root.is_some() {
+                            FunctionVerdict::Recovered { used }
+                        } else {
+                            FunctionVerdict::Right { used }
+                        };
+                        conts.insert(i, LimitCont::Verdict(verdict));
+                    }
+                    LimitStep::Differ(counterexample) => {
+                        conts.insert(
+                            i,
+                            LimitCont::Verdict(FunctionVerdict::Wrong {
+                                counterexample,
+                                used,
+                            }),
+                        );
+                    }
+                    LimitStep::Grey => {
+                        conts.insert(i, LimitCont::Grey);
+                    }
+                }
+                break;
+            }
+        }
+        self.limit_conts = conts;
+    }
+
+    /// `f'(x) = lim_{h->0} (f(x+h) - f(x))/h` with the calls expanded:
+    /// proved when that limit, read in the two letters, is the true
+    /// derivative body.
+    fn check_limit_definition(
+        &self,
+        lhs: &DerivLhs,
+        rhs_expanded: &str,
+    ) -> Option<Result<FunctionVerdict, StepError>> {
+        let (target, rest) = limit_parts(rhs_expanded)?;
+        let (approach, point, side) = parse_limit_target(&target).ok()?;
+        if side != LimitSide::Both || approach == 'x' {
+            return None;
+        }
+        let point_value = match point {
+            LimitPoint::Finite(value) => value,
+            _ => return None,
+        };
+        let body = match split_exact_equality(rest.trim()) {
+            Some((body, _)) => body.trim(),
+            None => rest.trim(),
+        };
+        let def = self.defs.get(&lhs.name)?;
+        let used = vec![def.at];
+        let true_body = match self.deriv_body_text(lhs.name, 1, BodyMode::True) {
+            Some(body) => body,
+            None => return Some(Err(StepError::UnsupportedGiven)),
+        };
+        match limit_body_equals(body, approach, point_value, &true_body) {
+            LimitStep::Equal => {
+                let domain = self
+                    .expand_text(&def.body)
+                    .ok()
+                    .and_then(|parent| self.judge_derivative(&parent, &true_body).ok())
+                    .map_or(DerivativeDomain::Unlisted, |check| match check {
+                        DerivativeCheck::Right { domain } => domain,
+                        DerivativeCheck::Wrong { .. } => DerivativeDomain::Unlisted,
+                    });
+                Some(Ok(FunctionVerdict::Derivative { domain, used }))
+            }
+            LimitStep::Differ(counterexample) => Some(Ok(FunctionVerdict::Wrong {
+                counterexample,
+                used,
+            })),
+            LimitStep::Grey => None,
+        }
+    }
+
     fn check_deriv_token(&self, lhs: &DerivLhs, rhs: &str) -> Result<FunctionVerdict, StepError> {
         self.check_conflict(lhs.name)?;
         let def = self.defs.get(&lhs.name).ok_or(StepError::UnknownGiven)?;
@@ -2085,10 +4363,23 @@ impl FunctionScope {
         }
         if let DerivArg::Symbolic(var) = lhs.arg {
             if var != def.param {
-                return Err(StepError::UnsupportedGiven);
+                // `f'(c) = (f(3) - f(1))/(3 - 1)` is the mean value form;
+                // `dy/dx = 3u^2 * 2` under `y = u^3, u = 2x + 1` is the
+                // chain rule through the named inside function.
+                if lhs.order == 1 {
+                    if let Some(verdict) = self.check_mvt(lhs, rhs) {
+                        return verdict;
+                    }
+                }
+                return self.check_deriv_via_intermediate(lhs, rhs, var);
             }
         }
         let rhs_expanded = self.expand_text(rhs)?;
+        if lhs.order == 1 && is_limit(&rhs_expanded) {
+            if let Some(verdict) = self.check_limit_definition(lhs, &rhs_expanded) {
+                return verdict;
+            }
+        }
         if lhs.order == 1 {
             if def.integral.is_some() {
                 let expected = self
@@ -2310,21 +4601,37 @@ impl FunctionScope {
         if at >= self.lines.len() {
             return Err(StepError::GivenForm);
         }
-        if let Some((point, rest)) = parse_tangent_words(text) {
+        if let Some((point, rest, normal)) = parse_tangent_prefix(text) {
             if self.defs.len() != 1 {
                 return Err(StepError::UnsupportedGiven);
             }
             let name = *self.defs.keys().next().unwrap();
-            return self.check_tangent_eq(&rest, name, point, None);
+            let (point, point_at) = match point {
+                Some(point) => (point, None),
+                None => match self.tangent_fix {
+                    Some((_, fix_point, fix_at)) => (fix_point, Some(fix_at)),
+                    None => return Err(StepError::UnsupportedGiven),
+                },
+            };
+            return self.check_tangent_eq(&rest, name, point, point_at, normal);
         }
         if self.linearisation_ats.contains(&at) {
             return self.check_linearisation(at);
+        }
+        if let Some(cont) = self.limit_conts.get(&at) {
+            return match cont {
+                LimitCont::Verdict(verdict) => Ok(verdict.clone()),
+                LimitCont::Grey => Err(StepError::UnsupportedGiven),
+            };
         }
         if self.picks_point(at) {
             return Ok(FunctionVerdict::Context);
         }
         match &self.shapes[at] {
             LineShape::CallDef { name, body, .. } => {
+                if let Some((alias_name, tail)) = self.alias_eq_info(at) {
+                    return self.check_alias_eq(alias_name, tail);
+                }
                 if let Some(ivp) = self.ivps.get(name) {
                     if ivp.final_at == Some(at) {
                         return self.check_ivp_final(*name, at);
@@ -2351,11 +4658,43 @@ impl FunctionScope {
                 }
                 self.second_statement_or_equation(at, *name, body)
             }
+            LineShape::BareDef { .. } if self.chain_line.get(at).copied().unwrap_or(false) => {
+                self.check_chain_eq(at, chain_prev)
+            }
+            LineShape::BareDef { name, body } if self.alias_eq_info(at).is_some() => {
+                self.check_alias_eq(*name, body)
+            }
             LineShape::BareDef { name, body } if is_number(body) => match self.standing_point(at, *name) {
                 Some((point, point_at)) => self.check_standing_value(*name, 0, &point, point_at, body),
                 None => Err(StepError::UnsupportedGiven),
             },
             LineShape::BareDef { name, body } => self.second_statement_or_equation(at, *name, body),
+            LineShape::DerivChain { lhs, mid, tail } => self.check_deriv_chain(lhs, mid, tail),
+            LineShape::AliasDeriv {
+                name,
+                source_name,
+                source_order,
+                expr,
+                ..
+            } => self.check_alias(*name, *source_name, *source_order, expr.as_deref()),
+            LineShape::DerivCompare {
+                name,
+                order,
+                point,
+                middle,
+                op,
+                threshold,
+                flipped,
+            } => self.check_deriv_compare(
+                *name,
+                *order,
+                *point,
+                middle.as_deref(),
+                op,
+                threshold,
+                *flipped,
+            ),
+            LineShape::CommaDefs { .. } => Err(StepError::UnsupportedGiven),
             LineShape::Deriv { lhs, rhs } => {
                 if self.ivps.contains_key(&lhs.name) && !self.defs.contains_key(&lhs.name) {
                     return self.check_ivp_deriv_line(lhs, rhs);
@@ -2405,9 +4744,11 @@ impl FunctionScope {
                 if is_derivative(text) {
                     return self.check_deriv_op(text);
                 }
-                if standalone_y_count(text) == 1 {
+                if standalone_y_count(text) == 1
+                    && (self.tangent_word || self.has_explicit_point_deriv())
+                {
                     if let Some((name, point, point_at)) = self.tangent_fix {
-                        return self.check_tangent_eq(text, name, point, Some(point_at));
+                        return self.check_tangent_eq(text, name, point, Some(point_at), false);
                     }
                 }
                 self.check_value_or_identity(text)

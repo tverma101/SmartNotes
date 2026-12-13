@@ -9,7 +9,8 @@ pub fn is_derivative(input: &str) -> bool {
 
 /// The derivative operator and the variable it differentiates with respect to.
 /// Only the first derivative is admitted. `d/dx`, `(d/dx)`, `\frac{d}{dx}` and
-/// the reader's `((d)/(dx))` form are the written spellings.
+/// the reader's `((d)/(dx))` form are the written spellings; the letter may
+/// be any one letter, and the body is then read in that letter alone.
 pub(super) fn derivative_parts(input: &str) -> Option<(char, &str)> {
     let text = input.trim_start();
     for prefix in [
@@ -21,6 +22,25 @@ pub(super) fn derivative_parts(input: &str) -> Option<(char, &str)> {
     ] {
         if let Some(rest) = text.strip_prefix(prefix) {
             return derivative_boundary(rest).then(|| ('x', rest.trim_start()));
+        }
+    }
+    // The same bracketed spellings in any other single letter.
+    for (open, close) in [
+        ("((d)/(d", "))"),
+        ("((d)/(d ", "))"),
+        ("\\frac{d}{d", "}"),
+        ("\\frac{d}{d ", "}"),
+        ("(d/d", ")"),
+    ] {
+        if let Some(after) = text.strip_prefix(open) {
+            let variable = after.chars().next()?;
+            if !variable.is_ascii_alphabetic() {
+                return None;
+            }
+            if let Some(rest) = after[variable.len_utf8()..].strip_prefix(close) {
+                return derivative_boundary(rest).then(|| (variable, rest.trim_start()));
+            }
+            return None;
         }
     }
     let rest = text.strip_prefix("d/d")?;
@@ -62,17 +82,25 @@ pub(super) fn derivative_canon_error(error: CanonError) -> StepError {
 pub fn derivative_claim(input: &str) -> Result<DerivativeCheck, StepError> {
     let (left, right) = split_exact_equality(input).ok_or(StepError::DerivativeForm)?;
     let (variable, body) = derivative_parts(left).ok_or(StepError::DerivativeForm)?;
-    if variable != 'x' {
+    // `e` already names Euler's number in the one grammar, so a body read
+    // in `e` would not be read in the written letter at all: stay grey.
+    if variable == 'e' {
         return Err(StepError::DerivativeVariable);
     }
     if body.is_empty() {
         return Err(StepError::DerivativeForm);
     }
-    if let Some(result) = ftc_derivative_claim(body, right) {
-        return result;
+    // The fundamental-theorem shortcut reads its body in `x`; only take it
+    // when the written letter is `x`.
+    if variable == 'x' {
+        if let Some(result) = ftc_derivative_claim(body, right) {
+            return result;
+        }
     }
-    let expression = parse(body).map_err(derivative_parse_error)?;
-    let written = parse(right).map_err(derivative_parse_error)?;
+    // Both sides are read in the written letter alone: any other letter
+    // is refused grey by the parser, and `pi` stays a constant.
+    let expression = parse_var(body, variable).map_err(derivative_parse_error)?;
+    let written = parse_var(right, variable).map_err(derivative_parse_error)?;
     derivative_claim_exprs(&expression, &written)
 }
 

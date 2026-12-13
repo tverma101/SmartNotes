@@ -510,7 +510,10 @@ lanes.
 
 Exact derivative checking covers one first-derivative claim written as
 `d/dx body = expression`, with `(d/dx)`, `\frac{d}{dx}` and the reader's
-`((d)/(dx))` form also accepted. The body and the claimed side may be
+`((d)/(dx))` form also accepted. The letter may be any single letter
+(`d/dt (t^2+3t) = 2t+3`, `d/dr (pi r^2) = 2 pi r`): the body and the
+claimed side are read in that letter, `pi` is a constant, and a body
+written in another letter stays grey. The body and the claimed side may be
 polynomial or rational expressions in `x`, trigonometric expressions built
 from `sin`, `cos`, `tan`, `sec`, `csc` and `cot` with the arguments documented
 below, or a mixed rational-and-trigonometric form from the bounded lane
@@ -708,6 +711,20 @@ linear. The derivative is taken symbolically and evaluated exactly at `a`; a
 wrong line is red with the exact slope and intercept. A point where the
 function or its derivative is undefined, including a written hole or pole, is
 grey rather than a zero slope.
+
+Whole pages of working are followed line by line. A derivative chained
+to a value (`f'(x) = 3x^2-3 = 0`) is judged as a derivative, then asks
+where it is that value, so the critical points under it are proved or
+red; a name for a derivative (`v(t) = s'(t)`, `a(t) = v'(t) = 6t-12`,
+`v = dh/dt = 40-10t`) is read as that derivative throughout the page.
+A comparison at a point (`f''(1) = 6 > 0`) is judged against the exact
+value there. The limit definition page (`f'(x) = lim_{h->0} ...` with
+`= lim ...` continuations) is judged step by step exactly for rational
+bodies. Two statements on one line (`y = u^3, u = 2x+1`) both stand,
+so the chain rule through the named inside function is followed. The
+mean value form `f'(c) = (f(b)-f(a))/(b-a)`, chained to its average
+slope or not, and the linearisation formula `L(x) = f(a)+f'(a)(x-a)`
+at a written point are judged as written.
 
 A monotonicity claim is written `<f> increases on <inequality>` or
 `decreases on <inequality>`, with the interval as exact rational inequalities
