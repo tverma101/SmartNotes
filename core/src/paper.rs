@@ -1,10 +1,10 @@
 //! Draws a note's pages: paper, pictures, words, question frames and ink.
-use crate::app::{App, CachedInk, ExplainUi, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
+use crate::app::{state_live_mark, App, CachedInk, ExplainUi, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
 use crate::draw::{rect, Camera, Face, Layer, Pattern, Rect, Shape as Mark, Text};
 use crate::graph::Drawn;
 use crate::check::LineState;
 use crate::icons::{icon, CHECK, CLOSE, DIAMOND, LOCK};
-use crate::model::{page_at, page_rect, Body, Item, Look, Nib, Point, State, Template, PAGE_GAP, PAGE_H, PAGE_W};
+use crate::model::{page_at, page_rect, Body, Item, Look, Nib, Note, Point, State, Template, PAGE_GAP, PAGE_H, PAGE_W};
 use crate::shapes;
 use crate::theme::*;
 use crate::tools::{Gap, Live};
@@ -38,6 +38,8 @@ fn typeset_place(b: Rect, lay: &crate::mathtext::Layout) -> (f32, f32, f32) {
 
 const NOTCH: f32 = 13.0;
 pub(crate) const RULE: f32 = 36.0;
+/// The space each step shown between two lines takes.
+pub(crate) const GAP_ROW: f32 = 40.0;
 
 /// Finished-stroke cache bounds: at most this many strokes, and at most
 /// this many retained bytes (points plus tessellated shapes) between them.
@@ -144,7 +146,7 @@ pub(crate) fn ruling(t: Template) -> Vec<([f32; 2], [f32; 2], bool)> {
 /// Sets a text box on the page from its laid-out runs. Returns where the
 /// last line ends.
 #[allow(clippy::too_many_arguments)]
-fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, look: &Look, c: Rgba, paper: Rgba, muted: &[usize]) -> (f32, f32) {
+fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, look: &Look, c: Rgba, paper: Rgba, muted: &[usize], (right, wrong, domain): (Rgba, Rgba, Rgba)) -> (f32, f32) {
     let face = words::face(look);
     let mut end = (b.x, b.y);
     let mut ticked = false;
@@ -185,7 +187,7 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
             l.fill(rect(x, y + size * 0.66, r.w, thin), c);
         }
         if let Some(s) = &r.sum {
-            l.text(t, Face::SemiBold, size, x + r.w + size * 0.3, y + size, mix(OK, paper, 0.1), s);
+            l.text(t, Face::SemiBold, size, x + r.w + size * 0.3, y + size, right, s);
         }
         if let Some(state) = r.state.as_ref().filter(|_| !muted.contains(&r.para)) {
             let (cx, cy) = (x + r.w + size * 0.55, y + size * 0.55);
@@ -207,9 +209,9 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
                 | LineState::Given
                 | LineState::Probability
                 | LineState::Stats
-                | LineState::LongDivision => icon(l, CHECK, cx, cy, size * 0.04, mix(OK, paper, 0.1)),
-                LineState::Wrong { .. } | LineState::Carried { .. } => icon(l, CLOSE, cx, cy, size * 0.035, mix(BAD, paper, 0.1)),
-                LineState::TrigDomainOnly { .. } => icon(l, DIAMOND, cx, cy, size * 0.035, mix(YELLOW, paper, 0.1)),
+                | LineState::LongDivision => icon(l, CHECK, cx, cy, size * 0.04, right),
+                LineState::Wrong { .. } | LineState::Carried { .. } => icon(l, CLOSE, cx, cy, size * 0.035, wrong),
+                LineState::TrigDomainOnly { .. } => icon(l, DIAMOND, cx, cy, size * 0.035, domain),
                 LineState::Unsupported(_) => {
                     let w = size * 0.36;
                     l.fill(rect(cx - w / 2.0, cy - size * 0.03, w, (size * 0.06).max(1.2)), mix(IDLE, paper, 0.1));
@@ -219,6 +221,46 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
         end = (wide, y);
     }
     end
+}
+
+/// Of the strokes `ids` of the line an open tip is about, the ones that drew
+/// the part that slipped, or all of them when that is not certain.
+fn slipped(n: &Note, tip: &crate::app::LiveTip, texts: Option<&Vec<String>>, ids: &[usize]) -> std::collections::HashSet<usize> {
+    let part = || {
+        let loc = tip.located.as_ref()?;
+        let bounds: Vec<Rect> = ids.iter().map(|&k| n.items()[k].bounds).collect();
+        crate::glyphs::strokes_of(texts?.get(tip.line)?, loc.start..loc.end, &bounds)
+    };
+    match part() {
+        Some(some) => some.into_iter().map(|k| ids[k]).collect(),
+        None => ids.iter().copied().collect(),
+    }
+}
+
+/// The space each wrapped row gives the bytes `span` of paragraph `para`.
+/// An empty span is a place something is missing, and gets a small mark.
+#[allow(clippy::too_many_arguments)]
+fn slip_rects(t: &Text, text: &str, runs: &[words::Run], para: usize, span: std::ops::Range<usize>, b: Rect, size: f32, look: &Look) -> Vec<Rect> {
+    let face = words::face(look);
+    let raw = text.split('\n').nth(para).unwrap_or("");
+    let lead = raw.len() - raw.trim_start().len();
+    let (lo, hi) = (lead + span.start, lead + span.end);
+    let (mut out, mut from) = (Vec::new(), 0);
+    for (n, r) in runs.iter().enumerate().filter(|(_, r)| r.para == para) {
+        // Rows are the paragraph's own words in order, so each is found
+        // after the one before it.
+        let Some(at) = raw.get(from..).and_then(|rest| rest.find(r.text.trim_end())).map(|k| from + k) else { break };
+        let end = at + r.text.trim_end().len();
+        from = end;
+        let (a, z) = (lo.clamp(at, end), hi.clamp(at, end));
+        if a == z && !(lo == hi && (at..=end).contains(&lo) && out.is_empty()) {
+            continue;
+        }
+        let (Some(before), Some(part)) = (raw.get(at..a), raw.get(a..z)) else { continue };
+        let x = b.x + r.x + t.width(face, size, before);
+        out.push(rect(x, b.y + n as f32 * size * LEAD, t.width(face, size, part).max(size * 0.4), size * LEAD));
+    }
+    out
 }
 
 impl App {
@@ -295,15 +337,19 @@ impl App {
             if !f.overlaps(&wide) && !tail.is_some_and(|e| e.overlaps(&wide)) {
                 continue;
             }
-            self.draw_question(id, q, &gap, chrome, paper, number);
+            let under = self.notes[id].paper_at(self.notes[id].questions[q].frame.y);
+            self.draw_question(id, q, &gap, chrome, under, number);
         }
-        let word_hint_anchor = self.draw_placed(id, &gap, paper);
+        self.draw_auto_marks(id);
+        let word_hint_anchor = self.draw_placed(id, &gap);
         let full_ink = self.ink_stale
             || self.hint.is_some()
+            || self.opened_gap.is_some()
+            || self.ink_pointed != self.pointed_strokes(id)
             || self.focus_fade.moving(self.now)
             || self.ink_view.is_none_or(|(n, _)| n != self.notes[id].id);
         if full_ink {
-            self.draw_ink(id, &gap, paper);
+            self.draw_ink(id, &gap);
         } else if let Some((_, built)) = self.ink_view {
             // The built layers hold exactly the strokes of the one view
             // they were built for, so only an unchanged view can reuse
@@ -313,16 +359,17 @@ impl App {
             // they rebuild even when the view stood still.
             let morphing = (0..self.notes[id].items().len()).any(|i| self.aid.morphing(i, self.now).is_some());
             if morphing || built != wide {
-                self.draw_ink(id, &gap, paper);
+                self.draw_ink(id, &gap);
             }
         }
-        self.draw_live(paper);
+        self.draw_live(id);
         if self.hint.is_some() {
             self.draw_hint(id, &gap);
         }
         if let Some(anchor) = word_hint_anchor {
             self.draw_word_hint(anchor);
         }
+        self.draw_opened_gap(id);
         self.draw_live_tip();
         self.draw_premise_pick();
         self.draw_aid(id, chrome);
@@ -334,7 +381,7 @@ impl App {
     }
 
     /// Pictures and text boxes.
-    fn draw_placed(&mut self, id: usize, gap: &Gap, paper: Rgba) -> Option<Rect> {
+    fn draw_placed(&mut self, id: usize, gap: &Gap) -> Option<Rect> {
         let editing = match &self.typing {
             Some(t) => match t.field {
                 Field::Words(k, _) => Some(k),
@@ -356,6 +403,7 @@ impl App {
             if !matches!(i.body, Body::Ink { .. } | Body::Link { .. } | Body::Words { .. }) && !b.overlaps(&view) {
                 continue;
             }
+            let paper = self.notes[id].paper_at(i.bounds.y);
             match &i.body {
                 Body::Picture(p) => self.scene.pictures.push((*p, b, [0.0, 0.0, 1.0, 1.0])),
                 Body::Words { text, size, color, look, ticks } => {
@@ -373,6 +421,7 @@ impl App {
                         let bottom = b.y + runs.len() as f32 * size * LEAD;
                         hint_anchor = Some(rect(b.x, bottom, b.w, 0.0));
                     }
+                    let verdicts = (self.mark_on(State::Right, paper), self.mark_on(State::Wrong, paper), self.mark_on(State::DomainOnly, paper));
                     let l = &mut self.scene.mid;
                     if editing == Some(k) {
                         l.frame(b.grow(10.0), 1.5, alpha(COBALT, 0.05), COBALT);
@@ -385,7 +434,16 @@ impl App {
                         None => 0,
                     };
                     let spot = (editing == Some(k)).then(|| words::caret_spot(&self.scene.text, text, *size, look, &b, caret));
-                    set(l, &mut self.scene.text, b, &runs, *size, look, c, paper, &muted);
+                    set(l, &mut self.scene.text, b, &runs, *size, look, c, paper, &muted, verdicts);
+                    // While its hint is open, the part that slipped is laid
+                    // over with the help colour: not a verdict, not a guess.
+                    if let Some((para, loc)) = self.word_hint.as_ref().filter(|h| h.item == k).and_then(|h| Some((h.para, h.located.as_ref()?))) {
+                        let (help, kk) = (stand_out(PLUM, &[paper], READABLE), self.hint_open.now(self.now));
+                        for r in slip_rects(&self.scene.text, text, &runs, para, loc.start..loc.end, b, *size, look) {
+                            l.round(rect(r.x - 2.0, r.y + size * 0.08, r.w + 4.0, size * 1.15), 4.0, 0.0, alpha(help, 0.16 * kk), alpha(help, 0.16 * kk));
+                            l.fill(rect(r.x, r.y + size * 1.28, r.w, 2.0), alpha(help, kk));
+                        }
+                    }
                     if let Some((x, y)) = spot {
                         l.fill(rect(x + 1.0, y, 2.0, *size * 1.05), COBALT);
                     }
@@ -430,38 +488,78 @@ impl App {
         hint_anchor
     }
 
-    /// The card under a wrong typed paragraph. Only ever shows a proven
-    /// repair or the checker's exact evidence for that line.
+    /// The card under a wrong typed paragraph. Level one is the
+    /// located hint (or the answer, when the writer asked for
+    /// answers); deeper levels are the evidence, then the online
+    /// consent card — nothing sent without tapping Send.
     fn draw_word_hint(&mut self, anchor: Rect) {
         let Some(h) = self.word_hint.clone() else { return };
         let k = self.hint_open.now(self.now);
         if k <= 0.0 {
             return;
         }
-        let text = if self.shelf.prefs.answers { h.answer.as_deref().unwrap_or(&h.message) } else { h.message.as_str() };
+        let text = self.word_words(&h).to_string();
         let y = anchor.y + 6.0;
+        let inks @ [paper, plum, _, soft, rule] = self.help_inks(anchor.y);
         let w = anchor.w.clamp(180.0, 520.0);
         let x = anchor.x.clamp(20.0, PAGE_W - w - 20.0);
         let t = &mut self.scene.text;
-        let rows = t.wrap(Face::Regular, 21.0, text, w);
-        let l = &mut self.scene.over;
-        l.fill(rect(x, y + 4.0, w, 1.0), alpha(LINE, k));
+        let rows = t.wrap(Face::Regular, 21.0, &text, w);
+        let foot = y + 40.0 + rows.len() as f32 * 27.0;
+        // Whatever is written below must not show through the words.
+        self.help_paper(rect(x - 8.0, y + 4.0, w + 16.0, foot + 14.0 - y), alpha(paper, k));
+        let (t, l) = (&mut self.scene.text, &mut self.scene.over);
+        l.fill(rect(x, y + 4.0, w, 1.0), alpha(rule, k));
         for (i, row) in rows.iter().enumerate() {
-            l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(PLUM, k), row.trim_end());
+            l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(plum, k), row.trim_end());
         }
-        let baseline = y + 40.0 + rows.len() as f32 * 27.0;
-        let e = l.text(t, Face::Regular, 18.0, x, baseline, alpha(SOFT, k), "Ignore");
-        l.fill(rect(x, baseline + 4.0, e - x, 1.0), alpha(SOFT, k));
-        let r = rect(x - 8.0, baseline - 20.0, e - x + 16.0, 40.0);
-        let r = self.camera.to_screen(r);
+        if let Some(explain) = &h.explain {
+            self.draw_explain(explain, [x, foot, w], k, inks, [Hit::WordExplainSend, Hit::WordExplainCancel]);
+            return;
+        }
+        let mut baseline = foot;
+        if self.word_explain_eligible(h.item, h.para) {
+            self.scene.over.fill(rect(x - 8.0, foot + 13.0, w + 16.0, 41.0), alpha(paper, k));
+            self.help_button(x, foot, "Explain online", k, inks, Hit::WordExplainOnline);
+            baseline += 40.0;
+        }
+        let t = &mut self.scene.text;
+        let l = &mut self.scene.over;
+        let e = l.text(t, Face::Regular, 18.0, x, baseline, alpha(soft, k), "Ignore");
+        l.fill(rect(x, baseline + 4.0, e - x, 1.0), alpha(soft, k));
+        let r = self.camera.to_screen(rect(x - 8.0, baseline - 20.0, e - x + 16.0, 40.0));
         self.hit(r, Hit::Ignore);
+    }
+
+    /// The proved steps between two right lines, set in the space the page
+    /// opens for them. Drawn only: never saved, never exported.
+    fn draw_opened_gap(&mut self, id: usize) {
+        let Some(g) = self.opened_gap.clone() else { return };
+        let k = self.hint_open.now(self.now);
+        let lines = self.notes[id].lines(g.q);
+        let (Some(prev), Some(next)) = (lines.get(g.line - 1), lines.get(g.line)) else { return };
+        if k <= 0.0 {
+            return;
+        }
+        // The page parts half way between the two lines.
+        let top = (prev.bottom + next.top) / 2.0 + 10.0;
+        let x = prev.left.min(next.left);
+        let [_, _, _, soft, _] = self.help_inks(prev.bottom);
+        for (i, line) in g.lines.iter().enumerate() {
+            let y = top + (i as f32 * GAP_ROW + 26.0) * k;
+            let t = &mut self.scene.text;
+            match crate::mathtext::layout(line, t) {
+                Some(lay) => crate::mathtext::draw(&mut self.scene.over, t, &lay, 26.0, x, y, alpha(soft, k)),
+                None => _ = self.scene.over.text(t, Face::Regular, 24.0, x, y, alpha(soft, k), line),
+            }
+        }
     }
 
     /// Rebuilds the finished-ink layers for the current view: both layers
     /// are cleared and every stroke in view is stamped in item order,
     /// reusing the tessellation cache. The layers therefore hold exactly
     /// the visible strokes, whatever the camera did to get here.
-    fn draw_ink(&mut self, id: usize, gap: &Gap, paper: Rgba) {
+    fn draw_ink(&mut self, id: usize, gap: &Gap) {
         let s = &mut self.scene;
         let scale = s.camera.zoom * s.density;
         let (mut ink, mut marker) = (std::mem::take(&mut s.ink), std::mem::take(&mut s.marker));
@@ -473,13 +571,18 @@ impl App {
         let heard = self.playing.and_then(|(k, since)| Some((self.notes[id].clips.get(k)?.id, self.now - since)));
         // Lines shown typeset: their ink stays in the note but is not drawn.
         // A line mid-replay or mid-tidy keeps its ribbons until it settles.
-        let done = self.typeset_lines(id, heard, paper);
+        let pointed_at = self.pointed_strokes(id);
+        // One colour for all of it, so a line half under highlighter doesn't
+        // come out in two.
+        let pointed_box = pointed_at.iter().map(|&i| self.notes[id].items()[i].bounds).reduce(|a, b| a.union(&b)).unwrap_or_default();
+        let done = self.typeset_lines(id, heard);
         let skip: std::collections::HashSet<usize> = done.iter().flat_map(|d| d.pieces.iter().copied()).collect();
         let note_id = self.notes[id].id;
         for (i, s) in self.notes[id].items().iter().enumerate().filter(|(_, s)| s.alive) {
             let Body::Ink { points, nib, color } = &s.body else { continue };
             let [x, y] = s.middle();
             let dy = gap.shift(s.question, x, y);
+            let paper = self.notes[id].paper_at(y);
             // While a recording plays, what hasn't been written yet is faint.
             let later = heard.is_some_and(|(cid, at)| s.heard.is_some_and(|h| h.0 == cid && h.1 as f64 > at));
             let fade = self.fade(s.question).max(if later { 0.85 } else { 0.0 });
@@ -501,8 +604,7 @@ impl App {
             } else if skip.contains(&i) {
                 continue;
             } else {
-                let hinted = gap.q == s.question && s.reading.is_some_and(|r| r.wrong) && self.hint.is_some();
-                let c = if hinted { PLUM } else { seen(*color, paper) };
+                let c = if pointed_at.contains(&i) { self.pointed_ink(id, *color, pointed_box) } else { seen(*color, paper) };
                 (&mut ink, mix(c, paper, fade))
             };
             // Finished strokes tessellate once; a hit reuses those shapes
@@ -541,21 +643,103 @@ impl App {
             }
         }
         for d in &done {
-            let c = mix(d.color, paper, self.fade(Some(d.q)));
+            let c = mix(d.color, self.notes[id].paper_at(d.baseline), self.fade(Some(d.q)));
             let dy = gap.shift(Some(d.q), d.x, d.baseline);
             crate::mathtext::draw(&mut ink, &mut self.scene.text, &d.lay, d.em, d.x, d.baseline + dy, c);
         }
         self.ink_view = Some((note_id, view));
+        self.ink_pointed = pointed_at;
         self.scene.ink = ink;
         self.scene.marker = marker;
         self.scene.ink_rev += 1;
         self.ink_stale = false;
     }
 
+    /// Whether the line help is open on is one the checker itself proved
+    /// wrong, in a box or loose on the page.
+    fn tip_is_wrong(&self, tip: &crate::app::LiveTip) -> bool {
+        let Some(n) = self.note() else { return false };
+        let states = match tip.auto {
+            Some(key) => n.auto_states.get(&key),
+            None => n.line_states().get(&tip.q),
+        };
+        matches!(states.and_then(|s| s.get(tip.line)), Some(LineState::Wrong { .. }))
+    }
+
+    /// The strokes the open help is about, drawn in a colour of their own
+    /// until it closes: the very characters that slipped when their strokes
+    /// are certain, or else the whole line the checker proved wrong.
+    fn pointed_strokes(&self, id: usize) -> std::collections::HashSet<usize> {
+        let n = &self.notes[id];
+        if let Some((q, _)) = self.hint {
+            return (0..n.items().len()).filter(|&k| n.items()[k].question == Some(q) && n.items()[k].reading.is_some_and(|r| r.wrong)).collect();
+        }
+        let Some(tip) = self.live_tip.as_ref().filter(|_| self.hint_open.to > 0.0) else { return Default::default() };
+        // Only the step that went wrong, not the ones it carried along.
+        if !self.tip_is_wrong(tip) {
+            return Default::default();
+        }
+        if let Some(key) = tip.auto {
+            let Some((_, _, specs)) = self.auto_now.as_ref().filter(|(id, ..)| *id == n.id) else { return Default::default() };
+            let Some(line) = crate::auto::at(n, specs, key).and_then(|s| s.lines.get(tip.line)) else { return Default::default() };
+            return slipped(n, tip, n.auto_texts.get(&key), &line.strokes);
+        }
+        let rows = n.rows(tip.q);
+        let Some(group) = rows.groups.get(tip.line) else { return Default::default() };
+        let ids: Vec<usize> = group.strokes.iter().map(|&k| rows.ids[k]).collect();
+        slipped(n, tip, n.line_texts.get(&tip.q), &ids)
+    }
+
+    /// What help written at `y` on the open note is drawn with: the page's
+    /// own colour, to lay it on, then help, plain, quiet and rule.
+    fn help_inks(&self, y: f32) -> [Rgba; 5] {
+        let paper = self.note().map_or(PAPER, |n| n.paper_at(y));
+        let text = seen(TEXT, paper);
+        [paper, stand_out(PLUM, &[paper], READABLE), text, stand_out(SOFT, &[paper], READABLE), mix(paper, text, 0.15)]
+    }
+
+    /// Paper for a help card over `r`, stretched so that a line of work it
+    /// would cut through is covered whole, never left showing in slivers.
+    fn help_paper(&mut self, r: Rect, paper: Rgba) {
+        let Some(n) = self.note() else { return };
+        let boxed = n.alive().flat_map(|q| n.lines(q)).map(|l| (l.left, l.top, l.right, l.bottom));
+        let loose = self.auto_now.iter().filter(|(id, _, _)| *id == n.id).flat_map(|(_, _, specs)| specs);
+        let loose = loose.flat_map(|s| &s.lines).map(|l| (l.left, l.top, l.right, l.bottom));
+        let (mut right, mut bottom) = (r.right(), r.bottom());
+        for (x0, y0, x1, y1) in boxed.chain(loose) {
+            if x0 < r.right() && x1 > r.x && y0 < r.bottom() && y1 > r.y {
+                // Past the line's mark, and the pen's own width.
+                right = right.max(x1 + 30.0);
+                bottom = bottom.max(y1 + 6.0);
+            }
+        }
+        self.scene.over.fill(rect(r.x, r.y, right - r.x, bottom - r.y), paper);
+    }
+
+    /// The pointing colour for ink at `b`, against the paper and any
+    /// highlighter over it.
+    fn pointed_ink(&self, id: usize, pen: Rgba, b: Rect) -> Rgba {
+        let mut on = self.highlights(id, b);
+        let paper = self.notes[id].paper_at(b.y + b.h / 2.0);
+        on.push(paper);
+        pointed(seen(pen, paper), &on)
+    }
+
+    /// The colours highlighter leaves on the page across `b`.
+    fn highlights(&self, id: usize, b: Rect) -> Vec<Rgba> {
+        let paper = self.notes[id].paper_at(b.y + b.h / 2.0);
+        let over = self.notes[id].live_items().filter(|s| s.bounds.overlaps(&b));
+        over.filter_map(|s| match s.body {
+            Body::Ink { nib: Nib::Marker, color, .. } => Some(highlighted(color, paper)),
+            _ => None,
+        })
+        .collect()
+    }
+
     /// The fully written lines of formatted questions, placed on their ink
     /// and sized to its height. Pieces still missing from a replay, or
     /// mid-tidy, keep their ribbons instead.
-    fn typeset_lines(&mut self, id: usize, heard: Option<(crate::model::Id, f64)>, paper: Rgba) -> Vec<DoneLine> {
+    fn typeset_lines(&mut self, id: usize, heard: Option<(crate::model::Id, f64)>) -> Vec<DoneLine> {
         let mut done = Vec::new();
         let questions: Vec<usize> = self.notes[id].alive().filter(|&q| self.notes[id].formatted(q)).collect();
         for q in questions {
@@ -583,10 +767,11 @@ impl App {
                     continue;
                 }
                 let color = match &n.items()[pieces[0]].body {
-                    Body::Ink { color, .. } => seen(*color, paper),
+                    Body::Ink { color, .. } => seen(*color, n.paper_at(line.y + line.h / 2.0)),
                     _ => continue,
                 };
-                let color = if self.hint == Some((q, l)) { PLUM } else { color };
+                let tip = self.live_tip.as_ref().is_some_and(|t| (t.auto, t.q, t.line) == (None, q, l)) && n.lines(q).get(l).is_some_and(|l| l.state == State::Wrong);
+                let color = if self.hint == Some((q, l)) || tip { self.pointed_ink(id, color, *line) } else { color };
                 let (em, x, baseline) = typeset_place(*line, lay);
                 done.push(DoneLine { lay: std::rc::Rc::clone(lay), q, em, x, baseline, color, pieces: pieces.clone() });
             }
@@ -594,7 +779,7 @@ impl App {
         done
     }
 
-    fn draw_live(&mut self, paper: Rgba) {
+    fn draw_live(&mut self, id: usize) {
         let z = self.camera.zoom;
         let kit = self.shelf.kit;
         // Room being opened under a box, worked out before the scene is borrowed.
@@ -609,6 +794,11 @@ impl App {
                 let f = qq.frame;
                 (rect(f.x, f.y, f.w, f.h + extra), rect(f.x, f.bottom(), f.w, extra))
             })),
+        };
+        let paper = match self.live.as_ref().map(|l| &l.1) {
+            Some(Live::Draw { start, .. }) => self.notes[id].paper_at(start[1]),
+            Some(Live::Shape { from, .. } | Live::Frame { from, .. }) => self.notes[id].paper_at(from[1]),
+            _ => PAPER,
         };
         let s = &mut self.scene;
         match self.live.as_ref().map(|l| &l.1) {
@@ -722,13 +912,22 @@ impl App {
         } else {
             Vec::new()
         };
-        let black = seen(INK, paper);
-        let edge = if printed { mix(black, PAPER, 0.62) } else { black };
+        // A box carried from a white worksheet onto dark paper, or back,
+        // is drawn to show on both.
+        let end = self.notes[id].paper_at(self.notes[id].questions[q].frame.bottom());
+        let black = if dark(end) == dark(paper) { seen(INK, paper) } else { stand_out(IDLE, &[paper, end], 3.0) };
+        let edge = if printed && dark(end) == dark(paper) { mix(black, PAPER, 0.62) } else { black };
         let tone = |c: Rgba| mix(c, paper, fade);
-        let moved = |i: usize| match self.hint {
-            Some((hq, hl)) if hinted && hq == q && i > hl => gap.by,
-            _ => f.y - n.questions[q].frame.y,
-        };
+        // Marks and the result bar follow their line when the page parts.
+        let down = f.y - n.questions[q].frame.y;
+        let moved: Vec<f32> = lines
+            .iter()
+            .map(|line| match hinted {
+                true if line.bottom > gap.cut => gap.by,
+                true => 0.0,
+                false => down,
+            })
+            .collect();
         let t = self.solved.get(&q).map(|s| self.now - s);
         let ease = |from: f64, len: f64| {
             let k = t.map_or(0.0, |t| ((t - from) / len).clamp(0.0, 1.0)) as f32;
@@ -736,14 +935,8 @@ impl App {
         };
         let (close, pop) = (ease(0.1, 0.6), if self.shelf.prefs.party { ease(0.6, 0.4) } else { 0.0 });
         let bar = bar_width(self.shelf.prefs.bar);
-        let good = self.mark(State::Right);
-        let marks = (
-            good,
-            self.mark(State::Wrong),
-            self.mark(State::Reading),
-            self.mark(State::Unread),
-            self.mark(State::DomainOnly),
-        );
+        let good = self.mark_on(State::Right, paper);
+        let marks = (good, self.mark_on(State::Wrong, paper), self.mark_on(State::Reading, paper), self.mark(State::Unread), self.mark_on(State::DomainOnly, paper));
 
         let l = &mut self.scene.mid;
         let (x, y, r, b) = (f.x, f.y, f.right(), f.bottom());
@@ -764,8 +957,8 @@ impl App {
         let mut at = y;
         let mut targets = Vec::new();
         for (i, line) in lines.iter().enumerate() {
-            let top = if i == 0 { y } else { (lines[i - 1].bottom + line.top) / 2.0 + moved(i) };
-            let end = lines.get(i + 1).map_or(line.bottom + 16.0, |m| (line.bottom + m.top) / 2.0) + moved(i);
+            let top = if i == 0 { y } else { (lines[i - 1].bottom + line.top) / 2.0 + moved[i] };
+            let end = lines.get(i + 1).map_or(line.bottom + 16.0, |m| (line.bottom + m.top) / 2.0) + moved[i];
             let end = end.min(b);
             if top > at {
                 l.fill(rect(x, at, side, top - at), tone(edge));
@@ -881,10 +1074,19 @@ impl App {
                     },
                     None => Some(if self.reader_seen { LiveMark::Pending } else { LiveMark::Unavailable }),
                 };
-                let Some(mark) = mark else { continue };
-                let c = tone(self.mark(line.state));
                 let right = wide.get(i).copied().unwrap_or(line.right);
-                self.live_marker(mark, right + 18.0, (line.top + line.bottom) / 2.0, c);
+                let (top, bottom) = (line.top + moved[i], line.bottom + moved[i]);
+                let Some(mark) = mark else {
+                    if self.shelf.prefs.live_sums {
+                        if let Some(answer) = self.notes[id].line_answers.get(&q).and_then(|a| a.get(i)).cloned().flatten() {
+                            self.live_answer_at(id, right, top, bottom, &answer);
+                        }
+                    }
+                    continue;
+                };
+                // Judged where the ink is kept, drawn where it shows now.
+                let c = tone(self.line_mark(id, line.state, right, line.top, line.bottom));
+                self.live_marker(mark, right + 18.0, (top + bottom) / 2.0, c);
             }
         }
 
@@ -903,7 +1105,7 @@ impl App {
                 // Feedback stays reachable after the tools tuck away.
                 for (i, line) in lines.iter().enumerate() {
                     let right = wide.get(i).copied().unwrap_or(line.right);
-                    let r = rect(line.left - 16.0, line.top - 4.0, (right - line.left) + 48.0, (line.bottom - line.top) + 8.0);
+                    let r = rect(line.left - 16.0, line.top + moved[i] - 4.0, (right - line.left) + 48.0, (line.bottom - line.top) + 8.0);
                     self.hit(c.to_screen(r), Hit::LiveStep(q, i));
                 }
             }
@@ -915,6 +1117,84 @@ impl App {
                 self.hit(c.to_screen(abs.grow(6.0)), Hit::PrintLine(q, *si));
             }
         }
+    }
+
+    /// The colour of the mark beside a line whose ink ends at `right`: it
+    /// reads on the page, and on any highlighter swiped past the line.
+    fn line_mark(&self, id: usize, state: State, right: f32, top: f32, bottom: f32) -> Rgba {
+        let c = self.mark_on(state, self.notes[id].paper_at(bottom));
+        let lit = self.highlights(id, rect(right + 11.0, (top + bottom) / 2.0 - 7.0, 14.0, 14.0));
+        if state == State::Unread || lit.is_empty() { c } else { stand_out(c, &lit, 3.0) }
+    }
+
+    /// The marks of loose handwriting grouped without a box. Nothing is
+    /// drawn for an automatic question until the checker decided a line:
+    /// no box, bar, chip or grey stretch, and no room is reserved. A
+    /// decided line takes the same mark beside its ink as a boxed one,
+    /// and the same tap feedback. A live answer may show on an undecided
+    /// line ending in a bare '='.
+    fn draw_auto_marks(&mut self, id: usize) {
+        let Some((nid, _, specs)) = self.auto_now.clone() else { return };
+        if nid != self.notes[id].id {
+            return;
+        }
+        let cam: Camera = self.camera;
+        for spec in &specs {
+            if self.notes[id].auto_stamps.get(&spec.key) != Some(&spec.stamp) {
+                continue;
+            }
+            let Some(states) = self.notes[id].auto_states.get(&spec.key).cloned() else { continue };
+            if states.len() != spec.lines.len() {
+                continue;
+            }
+            for (i, line) in spec.lines.iter().enumerate() {
+                let state = &states[i];
+                match state_live_mark(state) {
+                    Some(mark) => {
+                        // Work that only follows from a wrong line is not right.
+                        let s = match state {
+                            LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
+                            LineState::TrigDomainOnly { .. } => State::DomainOnly,
+                            _ => State::Right,
+                        };
+                        let c = self.line_mark(id, s, line.right, line.top, line.bottom);
+                        self.live_marker(mark, line.right + 18.0, (line.top + line.bottom) / 2.0, c);
+                        if !self.reading {
+                            let r = rect(line.left - 16.0, line.top - 4.0, (line.right - line.left) + 48.0, (line.bottom - line.top) + 8.0);
+                            self.hit(cam.to_screen(r), Hit::LiveStepAuto(spec.key, i));
+                        }
+                    }
+                    None => {
+                        if self.shelf.prefs.live_sums {
+                            if let Some(answer) = self.notes[id].auto_answers.get(&spec.key).and_then(|a| a.get(i)).cloned().flatten() {
+                                self.live_answer_at(id, line.right, line.top, line.bottom, &answer);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A live answer after a bare '=': soft grey typeset text just past
+    /// the ink, never green or red, never saved. Shown only with room
+    /// beside the line: if any ink stands where the words would go, the
+    /// answer is not drawn.
+    fn live_answer_at(&mut self, id: usize, right: f32, top: f32, bottom: f32, answer: &str) {
+        if self.reading {
+            return;
+        }
+        let size = ((bottom - top) * 0.75).clamp(9.0, 30.0);
+        let x = right + 12.0;
+        let w = self.scene.text.width(Face::Regular, size, answer);
+        let zone = rect(x - 4.0, top, w + 8.0, (bottom - top).max(1.0));
+        let page = page_at(top + (bottom - top) / 2.0);
+        let blocked = self.notes[id].live_items().any(|it| page_at(it.bounds.y + it.bounds.h / 2.0) == page && it.bounds.overlaps(&zone));
+        if blocked {
+            return;
+        }
+        let c = if self.scene.night { dim(SOFT) } else { SOFT };
+        self.scene.live.text(&mut self.scene.text, Face::Regular, size, x, bottom - size * 0.18, c, answer);
     }
 
     /// The accepted printed premise stays outlined so its binding is
@@ -973,8 +1253,9 @@ impl App {
             self.dirty = true;
             return;
         };
+        let [_, plum, plain, soft, _] = self.help_inks(abs.y);
         let l = &mut self.scene.over;
-        l.round(abs.grow(3.0), 5.0, 2.5, alpha(PAPER, 0.0), alpha(PLUM, 1.0));
+        l.round(abs.grow(3.0), 5.0, 2.5, alpha(PAPER, 0.0), plum);
         let (label, hit) = if is_premise {
             ("Remove premise", Hit::DropPremise(q))
         } else {
@@ -983,9 +1264,9 @@ impl App {
         let baseline = abs.bottom() + 30.0;
         let end = {
             let t = &mut self.scene.text;
-            l.text(t, Face::SemiBold, 19.0, abs.x, baseline, TEXT, label)
+            l.text(t, Face::SemiBold, 19.0, abs.x, baseline, plain, label)
         };
-        l.fill(rect(abs.x, baseline + 5.0, end - abs.x, 1.5), SOFT);
+        l.fill(rect(abs.x, baseline + 5.0, end - abs.x, 1.5), soft);
         let r = cam.to_screen(rect(abs.x - 8.0, baseline - 20.0, end - abs.x + 16.0, 32.0));
         self.hit(r, hit);
     }
@@ -997,120 +1278,129 @@ impl App {
         if k <= 0.0 {
             return;
         }
-        let text = match (&h.answer, self.shelf.prefs.answers) {
-            (Some(answer), true) => format!("{} Try {}.", h.message, answer),
-            _ => h.message.clone(),
+        let text = match &h.answer {
+            Some(answer) if self.shelf.prefs.answers => format!("{} Try {}.", h.message, answer),
+            _ => self.tip_words(&h).to_string(),
         };
         let x = h.x;
         let y = h.bottom + 6.0;
         let w = h.w.clamp(180.0, 620.0);
+        let inks @ [paper, plum, _, _, rule] = self.help_inks(h.bottom);
         // Only a step the checker proved wrong itself may be explained
         // online; carried and grey lines point at their root instead.
-        let (can_explain, paper) = match self.screen {
-            Screen::Note(i) => (
-                matches!(
-                    self.notes[i].line_states().get(&h.q).and_then(|s| s.get(h.line)),
-                    Some(LineState::Wrong { .. })
-                ),
-                TINTS[self.notes[i].tint as usize % TINTS.len()],
-            ),
-            _ => (false, PAPER),
-        };
+        let can_explain = self.tip_is_wrong(&h);
         let t = &mut self.scene.text;
         let lines = t.wrap(Face::Regular, 21.0, &text, w);
-        let l = &mut self.scene.over;
-        l.fill(rect(x, y + 4.0, w, 1.0), alpha(LINE, k));
+        // Work written below must not show through the words. The consent
+        // card and the answer lay down their own paper further on.
+        let rest = match &h.explain {
+            _ if !can_explain => 0.0,
+            None => 34.0,
+            Some(ExplainUi::Waiting { .. } | ExplainUi::Failed(_)) => 48.0,
+            Some(_) => 10.0,
+        };
+        let foot = y + 40.0 + lines.len() as f32 * 27.0 + rest;
+        self.help_paper(rect(x - 8.0, y + 4.0, w + 16.0, foot - y - 4.0), alpha(paper, k));
+        let (t, l) = (&mut self.scene.text, &mut self.scene.over);
+        l.fill(rect(x, y + 4.0, w, 1.0), alpha(rule, k));
         for (i, line) in lines.iter().enumerate() {
-            l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(PLUM, k), line.trim_end());
+            l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(plum, k), line.trim_end());
         }
-        let mut yy = y + 40.0 + lines.len() as f32 * 27.0;
-        if can_explain {
-            // An underlined text button, like Ignore on a typed hint.
-            let button = |app: &mut App, bx: f32, baseline: f32, label: &str, bold: bool, hit: Hit| {
-                let t = &mut app.scene.text;
-                let l = &mut app.scene.over;
-                let face = if bold { Face::SemiBold } else { Face::Regular };
-                let end = l.text(t, face, 18.0, bx, baseline, alpha(TEXT, k), label);
-                l.fill(rect(bx, baseline + 4.0, end - bx, 1.0), alpha(SOFT, k));
-                let r = app.camera.to_screen(rect(bx - 6.0, baseline - 17.0, end - bx + 12.0, 26.0));
-                app.hit(r, hit);
-                end
-            };
-            match &h.explain {
-                None => {
-                    yy += 4.0;
-                    button(self, x, yy + 18.0, "Explain online", false, Hit::ExplainOnline);
+        let foot = y + 40.0 + lines.len() as f32 * 27.0;
+        match &h.explain {
+            _ if !can_explain => {}
+            None => _ = self.help_button(x, foot + 22.0, "Explain online", k, inks, Hit::ExplainOnline),
+            Some(explain) => self.draw_explain(explain, [x, foot, w], k, inks, [Hit::ExplainSend, Hit::ExplainCancel]),
+        }
+    }
+
+    /// An underlined text button on a help card, returning where it ends.
+    fn help_button(&mut self, x: f32, baseline: f32, label: &str, k: f32, [_, _, plain, soft, _]: [Rgba; 5], hit: Hit) -> f32 {
+        let face = if matches!(hit, Hit::ExplainSend | Hit::WordExplainSend) { Face::SemiBold } else { Face::Regular };
+        let l = &mut self.scene.over;
+        let end = l.text(&mut self.scene.text, face, 18.0, x, baseline, alpha(plain, k), label);
+        l.fill(rect(x, baseline + 4.0, end - x, 1.0), alpha(soft, k));
+        let r = self.camera.to_screen(rect(x - 6.0, baseline - 17.0, end - x + 12.0, 26.0));
+        self.hit(r, hit);
+        end
+    }
+
+    /// The online part of a help card, `at` its left, the foot of the
+    /// checker's words and its width: what would be sent and where, then
+    /// the answer, labelled as the model's own.
+    fn draw_explain(&mut self, explain: &ExplainUi, [x, foot, w]: [f32; 3], k: f32, inks: [Rgba; 5], [send, cancel]: [Hit; 2]) {
+        let [paper, _, plain, soft, _] = inks;
+        let mut yy = foot;
+        match explain {
+            ExplainUi::Consent { host, model, preview, .. } => {
+                let t = &mut self.scene.text;
+                let rows: Vec<String> =
+                    preview.split('\n').flat_map(|part| t.wrap(Face::Regular, 16.0, part, w)).collect();
+                // The full destination (scheme, host, port and path),
+                // wrapped like the payload, so the card names exactly
+                // where Send will post.
+                let dest = t.wrap(Face::SemiBold, 18.0, &format!("Send this to {host}?"), w);
+                // The model line wraps too, so a long model name stays
+                // on the card instead of running off it.
+                let model_rows = t.wrap(Face::Regular, 16.0, &format!("Model: {model}"), w);
+                // The preview can run past the lines below; clear the
+                // ink under it so what will be sent stays readable.
+                let bottom = yy
+                    + 14.0
+                    + 21.0 * dest.len() as f32
+                    + 21.0 * model_rows.len() as f32
+                    + 21.0 * rows.len() as f32
+                    + 24.0
+                    + 30.0
+                    + 8.0;
+                self.help_paper(rect(x - 8.0, yy + 10.0, w + 16.0, bottom - yy - 10.0), alpha(paper, k));
+                let (t, l) = (&mut self.scene.text, &mut self.scene.over);
+                yy += 14.0;
+                for line in &dest {
+                    yy += 21.0;
+                    l.text(t, Face::SemiBold, 18.0, x, yy, alpha(plain, k), line.trim_end());
                 }
-                Some(ExplainUi::Consent { host, model, preview, .. }) => {
-                    let t = &mut self.scene.text;
-                    let l = &mut self.scene.over;
-                    let rows: Vec<String> =
-                        preview.split('\n').flat_map(|part| t.wrap(Face::Regular, 16.0, part, w)).collect();
-                    // The full destination (scheme, host, port and path),
-                    // wrapped like the payload, so the card names exactly
-                    // where Send will post.
-                    let dest = t.wrap(Face::SemiBold, 18.0, &format!("Send this to {host}?"), w);
-                    // The model line wraps too, so a long model name stays
-                    // on the card instead of running off it.
-                    let model_rows = t.wrap(Face::Regular, 16.0, &format!("Model: {model}"), w);
-                    // The preview can run past the lines below; clear the
-                    // ink under it so what will be sent stays readable.
-                    let bottom = yy
-                        + 14.0
-                        + 21.0 * dest.len() as f32
-                        + 21.0 * model_rows.len() as f32
-                        + 21.0 * rows.len() as f32
-                        + 16.0
-                        + 30.0
-                        + 8.0;
-                    l.fill(rect(x - 8.0, yy + 10.0, w + 16.0, bottom - yy - 10.0), alpha(paper, k));
-                    yy += 14.0;
-                    for line in &dest {
-                        yy += 21.0;
-                        l.text(t, Face::SemiBold, 18.0, x, yy, alpha(TEXT, k), line.trim_end());
-                    }
-                    for line in &model_rows {
-                        yy += 21.0;
-                        l.text(t, Face::Regular, 16.0, x, yy, alpha(TEXT, k), line.trim_end());
-                    }
-                    for line in &rows {
-                        yy += 21.0;
-                        l.text(t, Face::Regular, 16.0, x, yy, alpha(TEXT, k), line.trim_end());
-                    }
-                    yy += 16.0;
-                    l.text(t, Face::Regular, 15.0, x, yy, alpha(SOFT, k), "Only the step above is sent.");
-                    yy += 30.0;
-                    let end = button(self, x, yy, "Send", true, Hit::ExplainSend);
-                    button(self, end + 40.0, yy, "Cancel", false, Hit::ExplainCancel);
+                for line in &model_rows {
+                    yy += 21.0;
+                    l.text(t, Face::Regular, 16.0, x, yy, alpha(plain, k), line.trim_end());
                 }
-                Some(ExplainUi::Waiting { host, .. }) => {
-                    yy += 18.0;
-                    let l = &mut self.scene.over;
-                    let t = &mut self.scene.text;
-                    l.text(t, Face::Regular, 18.0, x, yy + 22.0, alpha(SOFT, k), &format!("Asking {host}…"));
+                for line in &rows {
+                    yy += 21.0;
+                    l.text(t, Face::Regular, 16.0, x, yy, alpha(plain, k), line.trim_end());
                 }
-                Some(ExplainUi::Done(text)) => {
-                    let t = &mut self.scene.text;
-                    let l = &mut self.scene.over;
-                    let rows = t.wrap(Face::Regular, 18.0, text, w);
-                    let bottom = yy + 16.0 + 28.0 + 24.0 * rows.len() as f32 + 8.0;
-                    l.fill(rect(x - 8.0, yy + 12.0, w + 16.0, bottom - yy - 12.0), alpha(paper, k));
-                    yy += 16.0;
-                    // The model's words, labelled as its own and kept apart
-                    // from the checker's witness above.
-                    l.text(t, Face::SemiBold, 17.0, x, yy + 22.0, alpha(TEXT, k), "From the explainer - may be wrong:");
-                    yy += 28.0;
-                    for line in &rows {
-                        yy += 24.0;
-                        l.text(t, Face::Regular, 18.0, x, yy, alpha(TEXT, k), line.trim_end());
-                    }
+                yy += 24.0;
+                l.text(t, Face::Regular, 15.0, x, yy, alpha(soft, k), "Only the step above is sent.");
+                yy += 30.0;
+                let end = self.help_button(x, yy, "Send", k, inks, send);
+                self.help_button(end + 40.0, yy, "Cancel", k, inks, cancel);
+            }
+            ExplainUi::Waiting { host, .. } => {
+                yy += 18.0;
+                let l = &mut self.scene.over;
+                let t = &mut self.scene.text;
+                l.text(t, Face::Regular, 18.0, x, yy + 22.0, alpha(soft, k), &format!("Asking {host}…"));
+            }
+            ExplainUi::Done(text) => {
+                let t = &mut self.scene.text;
+                let rows = t.wrap(Face::Regular, 18.0, text, w);
+                let bottom = yy + 16.0 + 28.0 + 24.0 * rows.len() as f32 + 8.0;
+                self.help_paper(rect(x - 8.0, yy + 12.0, w + 16.0, bottom - yy - 12.0), alpha(paper, k));
+                let (t, l) = (&mut self.scene.text, &mut self.scene.over);
+                yy += 16.0;
+                // The model's words, labelled as its own and kept apart
+                // from the checker's witness above.
+                l.text(t, Face::SemiBold, 17.0, x, yy + 22.0, alpha(plain, k), "From the explainer - may be wrong:");
+                yy += 28.0;
+                for line in &rows {
+                    yy += 24.0;
+                    l.text(t, Face::Regular, 18.0, x, yy, alpha(plain, k), line.trim_end());
                 }
-                Some(ExplainUi::Failed(error)) => {
-                    yy += 18.0;
-                    let l = &mut self.scene.over;
-                    let t = &mut self.scene.text;
-                    l.text(t, Face::Regular, 17.0, x, yy + 22.0, alpha(SOFT, k), &error.message());
-                }
+            }
+            ExplainUi::Failed(error) => {
+                yy += 18.0;
+                let l = &mut self.scene.over;
+                let t = &mut self.scene.text;
+                l.text(t, Face::Regular, 17.0, x, yy + 22.0, alpha(soft, k), &error.message());
             }
         }
     }
@@ -1156,15 +1446,16 @@ impl App {
             return;
         }
         let (x, y) = (f.x + 84.0, gap.cut);
+        let [_, plum, _, soft, rule] = self.help_inks(y);
         let t = &mut self.scene.text;
         let l = &mut self.scene.over;
         let w = f.right() - x - 24.0;
-        l.fill(rect(x, y + 4.0, w, 1.0), alpha(LINE, k));
-        l.fill(rect(x, y + gap.by - 8.0, w, 1.0), alpha(LINE, k));
-        let end = l.text(t, Face::Regular, 22.0, x, y + 53.0, alpha(PLUM, k), hint);
+        l.fill(rect(x, y + 4.0, w, 1.0), alpha(rule, k));
+        l.fill(rect(x, y + gap.by - 8.0, w, 1.0), alpha(rule, k));
+        let end = l.text(t, Face::Regular, 22.0, x, y + 53.0, alpha(plum, k), hint);
         let ix = end + 28.0;
-        let e = l.text(t, Face::Regular, 18.0, ix, y + 53.0, alpha(SOFT, k), "Ignore");
-        l.fill(rect(ix, y + 57.0, e - ix, 1.0), alpha(SOFT, k));
+        let e = l.text(t, Face::Regular, 18.0, ix, y + 53.0, alpha(soft, k), "Ignore");
+        l.fill(rect(ix, y + 57.0, e - ix, 1.0), alpha(soft, k));
         let r = rect(ix - 16.0, y + 24.0, e - ix + 32.0, 48.0);
         let r = self.camera.to_screen(r);
         self.hit(r, Hit::Ignore);
@@ -1181,7 +1472,7 @@ impl App {
         if self.minis.get(&key).is_none_or(|m| (m.rev, m.width, m.tint, m.states) != stamp) {
             let k = w / PAGE_W;
             let top = page_rect(page).y;
-            let paper = TINTS[n.tint as usize % TINTS.len()];
+            let paper = n.paper_at(top);
             let mut l = Layer::default();
             l.clear(1.0, false);
             let pt = |x: f32, y: f32| [x * k, (y - top) * k];
@@ -1354,7 +1645,7 @@ mod tests {
         let before = app.mini_ink(i, 0, 200.0).to_vec();
         assert!(!before.iter().any(|m| m.fill == OK || m.edge == OK), "nothing is solved yet");
         let note = &app.notes[i];
-        let job = crate::read::Job { note: note.id, question: 0, top: 0.0, bottom: 0.0, left: 0.0, right: 0.0, fingerprint: 0, stamp: crate::read::stamp(note, 0) };
+        let job = crate::read::Job { note: note.id, question: 0, top: 0.0, bottom: 0.0, left: 0.0, right: 0.0, fingerprint: 0, stamp: crate::read::stamp(note, 0), auto: None };
         assert!(app.apply_read(&job, vec![crate::check::LineState::Proven]));
         let after = app.mini_ink(i, 0, 200.0).to_vec();
         assert!(after.iter().any(|m| m.fill == OK || m.edge == OK), "the cached page copy repaints the solved corner");

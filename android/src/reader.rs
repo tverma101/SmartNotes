@@ -68,7 +68,7 @@ impl Reader {
         if !on {
             self.cancel.store(true, Ordering::Relaxed);
         }
-        let _ = self.jobs.try_send(Batch { id: u64::MAX, lines: Vec::new(), premise: None, scaffold: None });
+        let _ = self.jobs.try_send(Batch { id: u64::MAX, lines: Vec::new(), premise: None, scaffold: None, auto: false });
     }
 
     #[cfg(feature = "reader-fixture")]

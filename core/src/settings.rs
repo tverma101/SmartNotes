@@ -81,11 +81,25 @@ pub struct Prefs {
     pub sums: bool,
     /// A new worksheet gets its questions boxed.
     pub find: bool,
+    /// Keep a private history of checked lines, on this tablet only.
+    /// On unless turned off; an old shelf without the field means on.
+    #[serde(default = "progress_default")]
+    pub progress: bool,
     /// Each boxed question gets working room under its print.
     pub room: bool,
+    /// Loose handwriting is grouped and checked without a box.
+    pub auto_check: bool,
+    /// A handwritten sum ending in a bare '=' shows its answer.
+    pub live_sums: bool,
     pub pens: Vec<Saved>,
     /// Colours mixed lately.
     pub inks: Vec<Rgba>,
+    /// A finished handwritten line straightens itself.
+    pub tidy_lines: bool,
+}
+
+fn progress_default() -> bool {
+    true
 }
 
 impl Default for Prefs {
@@ -113,9 +127,13 @@ impl Default for Prefs {
             party: true,
             sums: true,
             find: true,
+            progress: true,
             room: true,
+            auto_check: true,
+            live_sums: false,
             pens: Vec::new(),
             inks: Vec::new(),
+            tidy_lines: false,
         }
     }
 }
@@ -129,6 +147,7 @@ pub enum Set {
     Dated(bool),
     Button(Button),
     Tidy,
+    TidyLines,
     Graphs,
     Hide,
     Steady(u8),
@@ -142,11 +161,14 @@ pub enum Set {
     Safe,
     Party,
     Sums,
+    LiveSums,
     Find,
     Room,
+    AutoCheck,
     Finger,
     /// Sort the other way round.
     Flipped,
+    Progress,
     Sort(store::Sort),
 }
 
@@ -224,6 +246,7 @@ impl App {
         let p = &self.shelf.prefs;
         match s {
             Set::Tidy => p.tidy,
+            Set::TidyLines => p.tidy_lines,
             Set::Graphs => p.graphs,
             Set::Hide => p.hide,
             Set::Still => p.still,
@@ -232,8 +255,11 @@ impl App {
             Set::Safe => p.safe,
             Set::Party => p.party,
             Set::Sums => p.sums,
+            Set::LiveSums => p.live_sums,
             Set::Find => p.find,
             Set::Room => p.room,
+            Set::AutoCheck => p.auto_check,
+            Set::Progress => p.progress,
             Set::Finger => self.shelf.kit.finger,
             Set::Flipped => self.shelf.flipped,
             _ => false,
@@ -255,6 +281,7 @@ impl App {
             Set::Answers(a) => p.answers = a,
             Set::Bar(k) => p.bar = k,
             Set::Tidy => p.tidy ^= true,
+            Set::TidyLines => p.tidy_lines ^= true,
             Set::Graphs => p.graphs ^= true,
             Set::Hide => p.hide ^= true,
             Set::Still => p.still ^= true,
@@ -263,8 +290,11 @@ impl App {
             Set::Safe => p.safe ^= true,
             Set::Party => p.party ^= true,
             Set::Sums => p.sums ^= true,
+            Set::LiveSums => p.live_sums ^= true,
             Set::Find => p.find ^= true,
             Set::Room => p.room ^= true,
+            Set::AutoCheck => p.auto_check ^= true,
+            Set::Progress => p.progress ^= true,
             Set::Finger => self.shelf.kit.finger ^= true,
             Set::Flipped => self.shelf.flipped ^= true,
             Set::Sort(s) => self.shelf.sort = s,
@@ -273,6 +303,11 @@ impl App {
             let mut e = Ease::at(was as u8 as f32);
             e.go(!was as u8 as f32, self.now, 0.16);
             self.flip = Some((s, e));
+        }
+        if matches!(s, Set::AutoCheck) {
+            // The loose groups are derived afresh under the new setting.
+            self.auto_now = None;
+            self.dirty = true;
         }
         self.shelf_changed();
     }
@@ -562,6 +597,7 @@ impl App {
                 line("Pen button", "While you hold it down", End::Pick(vec![b(Button::Erase, "Erase"), b(Button::Select, "Select"), b(Button::Highlight, "Highlight"), b(Button::Nothing, "Nothing")])),
                 line("Steady my lines", "Smooths out a shaky hand", End::Pick(vec![s(0, "Off"), s(1, "Some"), s(2, "A lot")])),
                 line("Tidy shapes", "Hold the pen still at the end of a line or shape", End::Switch(Set::Tidy)),
+                line("Tidy lines as I write", "A checked line in a question straightens itself", End::Switch(Set::TidyLines)),
                 line("Tidy graphs", "Rough axes and curves straighten themselves out", End::Switch(Set::Graphs)),
                 line("Draw with a finger", "Two fingers still scroll", End::Switch(Set::Finger)),
             ],

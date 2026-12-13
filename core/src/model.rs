@@ -1,7 +1,7 @@
 //! A note and everything on its pages. Nothing here draws.
 use crate::check::LineState;
 use crate::draw::{rect, Rect};
-use crate::theme::Rgba;
+use crate::theme::{Rgba, PAPER, TINTS};
 use serde::{Deserialize, Serialize};
 use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
@@ -507,6 +507,9 @@ pub enum Undo {
     Swap(Vec<(usize, Item)>),
     /// A drawn stroke and the worksheet frame it grew, kept only in memory.
     WorksheetInk { item: usize, question: usize, frame: Rect },
+    /// A stroke, the boxes its question's growth changed, and the things
+    /// that growth pushed down, each as they were. Kept only in memory.
+    Grown { item: usize, frames: Vec<(usize, Rect)>, items: Vec<(usize, Item)> },
     Frame(usize),
     /// The writer's completion mark on one question.
     Completed(usize),
@@ -559,6 +562,22 @@ pub struct Note {
     /// matches, so editing one question never drops an unchanged sibling.
     #[serde(skip)]
     pub line_sigs: HashMap<usize, crate::read::Sig>,
+    /// Live answers for boxed lines, aligned with `line_states`. Never saved.
+    #[serde(skip)]
+    pub line_answers: HashMap<usize, Vec<Option<String>>>,
+    /// Reader results for loose handwriting, per automatic question key.
+    /// Never saved, and the keys are derived from the ink each session.
+    #[serde(skip)]
+    pub auto_states: HashMap<u64, Vec<LineState>>,
+    /// Confident transcript lines behind the automatic results. Never saved.
+    #[serde(skip)]
+    pub auto_texts: HashMap<u64, Vec<String>>,
+    /// Live answers for loose lines, aligned with `auto_states`. Never saved.
+    #[serde(skip)]
+    pub auto_answers: HashMap<u64, Vec<Option<String>>>,
+    /// The stamp each automatic verdict was made for, per question key.
+    #[serde(skip)]
+    pub auto_stamps: HashMap<u64, u64>,
     /// Goes up when reader verdicts change, so page copies redraw.
     #[serde(skip)]
     states: u32,
@@ -617,6 +636,14 @@ fn verdict(state: &LineState) -> State {
 impl Note {
     pub fn blank(id: Id, name: &str, color: Rgba) -> Self {
         Note { id, name: name.into(), color, pages: vec![Page::default()], ..Default::default() }
+    }
+    /// The colour of the page under `y`. A worksheet's page is white
+    /// whatever paper the rest of the note is on.
+    pub fn paper_at(&self, y: f32) -> Rgba {
+        match self.pages.get(page_at(y)) {
+            Some(p) if p.back.is_some() => PAPER,
+            _ => TINTS[self.tint as usize % TINTS.len()],
+        }
     }
     pub fn bottom(&self) -> f32 {
         self.pages.len() as f32 * STRIDE - PAGE_GAP
@@ -747,6 +774,7 @@ impl Note {
         let had: Vec<usize> = self.line_sigs.keys().copied().collect();
         self.line_states.retain(|q, _| keep.contains(q));
         self.line_texts.retain(|q, _| keep.contains(q));
+        self.line_answers.retain(|q, _| keep.contains(q));
         self.line_sigs.retain(|q, _| keep.contains(q));
         self.states_changed();
         had.into_iter().filter(|q| !keep.contains(q)).collect()
@@ -757,7 +785,16 @@ impl Note {
         self.line_states.clear();
         self.line_texts.clear();
         self.line_sigs.clear();
+        self.line_answers.clear();
         self.states_changed();
+    }
+
+    /// Drops what the reader made of loose handwriting.
+    pub(crate) fn forget_loose(&mut self) {
+        self.auto_states.clear();
+        self.auto_texts.clear();
+        self.auto_answers.clear();
+        self.auto_stamps.clear();
     }
 
     /// The note's ink, ready to change. Bumps `rev` in the same call, so
@@ -853,7 +890,13 @@ impl Note {
     }
 
     /// Puts an item on the page without an undo step.
-    pub fn place(&mut self, mut s: Item) -> usize {
+    pub fn place(&mut self, s: Item) -> usize {
+        self.place_pushing(s).0
+    }
+
+    /// Places an item, and returns with it everything that its question's
+    /// growth pushed down, as it was.
+    fn place_pushing(&mut self, mut s: Item) -> (usize, Vec<(usize, Item)>) {
         let [x, y] = s.middle();
         s.question = if s.is_writing() { self.at(x, y) } else { None };
         if s.is_writing() {
@@ -866,7 +909,9 @@ impl Note {
                         page_at(f.y) == page && contains_ink(f, [first.x, first.y], s.bounds)
                     });
                 } else if s.question.is_some_and(|q| {
-                    self.pages.get(page_at(self.questions[q].frame.y)).is_some_and(|p| p.back.is_some())
+                    // A printed page's box reaches a blank page only when it
+                    // was carried onto it: then it takes ink wholly inside.
+                    self.printed(q) && !contains_ink(self.questions[q].frame, [first.x, first.y], s.bounds)
                 }) {
                     s.question = None;
                 }
@@ -874,19 +919,27 @@ impl Note {
         }
         let (q, bottom) = (s.question, s.bounds.bottom());
         self.items.edit(&mut self.rev).push(s);
-        if let Some(q) = q {
-            if !self.pages.get(page_at(self.questions[q].frame.y)).is_some_and(|p| p.back.is_some()) {
-                self.make_room(q, bottom + ROOM);
-            }
-        }
+        let id = self.items.len() - 1;
+        let pushed = match q.filter(|&q| !self.printed(q)) {
+            Some(q) => self.make_room(q, bottom + ROOM, id),
+            None => Vec::new(),
+        };
         self.cover();
-        self.items.len() - 1
+        (id, pushed)
+    }
+
+    /// Whether a question sits on a printed page.
+    pub(crate) fn printed(&self, q: usize) -> bool {
+        self.questions.get(q).and_then(|q| self.pages.get(page_at(q.frame.y))).is_some_and(|p| p.back.is_some())
     }
 
     pub fn add(&mut self, s: Item) -> usize {
-        let id = self.place(s);
-        self.record(Undo::Flip(vec![id]));
-        id
+        let frames: Vec<Rect> = self.questions.iter().map(|q| q.frame).collect();
+        let (item, items) = self.place_pushing(s);
+        let frames: Vec<(usize, Rect)> = frames.into_iter().enumerate().filter(|(q, f)| self.questions[*q].frame != *f).collect();
+        // Taking the stroke back also takes back the room it made.
+        self.record(if frames.is_empty() && items.is_empty() { Undo::Flip(vec![item]) } else { Undo::Grown { item, frames, items } });
+        item
     }
 
     /// A stroke drawn by hand, starting at `start` in note coordinates.
@@ -895,13 +948,10 @@ impl Note {
     /// Returns the item and whether such a stroke could not fit safely.
     pub(crate) fn add_drawn_ink(&mut self, mut s: Item, start: [f32; 2]) -> (usize, bool) {
         let page = page_at(start[1]);
-        if !s.is_writing() || !self.pages.get(page).is_some_and(|p| p.back.is_some()) {
+        let question = self.worksheet_question(start);
+        if !s.is_writing() || question.is_none() && !self.pages.get(page).is_some_and(|p| p.back.is_some()) {
             return (self.add(s), false);
         }
-        let inside = self.at(start[0], start[1]).filter(|&q| page_at(self.questions[q].frame.y) == page);
-        // Writing that starts just below a box, in its blank space, belongs
-        // to that question: the box grows below to take it in.
-        let question = inside.or_else(|| self.below_question(start));
         let resized = question.and_then(|q| self.worksheet_room(q, s.bounds));
         s.question = question.filter(|_| resized.is_some());
         let item = self.items.len();
@@ -920,6 +970,16 @@ impl Note {
         (item, question.is_some() && resized.is_none())
     }
 
+    /// The printed question a pen stroke starting at `start` answers: the
+    /// box it starts in, or the one it starts just below, in its blank
+    /// space. A box carried onto the next page still counts there.
+    pub(crate) fn worksheet_question(&self, start: [f32; 2]) -> Option<usize> {
+        match self.at(start[0], start[1]) {
+            Some(q) => self.printed(q).then_some(q),
+            None => self.below_question(start).filter(|&q| self.printed(q)),
+        }
+    }
+
     /// The question whose box `start` sits just below, on the same page and
     /// within the box's width: the nearest box above it, within a few lines.
     fn below_question(&self, start: [f32; 2]) -> Option<usize> {
@@ -931,7 +991,7 @@ impl Note {
                 continue;
             }
             let f = q.frame;
-            if page_at(f.y) != page || f.bottom() > start[1] || start[0] < f.x || start[0] > f.right() || start[1] - f.bottom() > BELOW {
+            if page_at(f.bottom()) != page || f.bottom() > start[1] || start[0] < f.x || start[0] > f.right() || start[1] - f.bottom() > BELOW {
                 continue;
             }
             if best.is_none_or(|(b, _)| f.bottom() > b) {
@@ -941,12 +1001,25 @@ impl Note {
         best.map(|(_, i)| i)
     }
 
+    /// How far down question `q`'s box could reach to take in ink at `b`
+    /// before another box or the end of the page.
+    pub(crate) fn room_end(&self, q: usize, b: Rect) -> f32 {
+        let f = self.questions[q].frame;
+        let (left, right) = (f.x.min(b.x - 12.0), f.right().max(b.right() + 12.0));
+        self.alive()
+            .filter(|&o| o != q)
+            .map(|o| self.questions[o].frame)
+            .filter(|g| g.y >= f.bottom() && g.x < right && left < g.right())
+            .map(|g| g.y - 8.0)
+            .fold(page_rect(page_at(f.bottom())).bottom(), f32::min)
+    }
+
     /// The frame a worksheet card would need for a stroke inside it, or
     /// None when the stroke cannot fit without covering print or a neighbour.
     /// The top stays put: the printed prompt is the anchor.
-    fn worksheet_room(&self, q: usize, b: Rect) -> Option<Rect> {
+    pub(crate) fn worksheet_room(&self, q: usize, b: Rect) -> Option<Rect> {
         let f = self.questions[q].frame;
-        let page = page_rect(page_at(f.y));
+        let page = page_rect(page_at(f.bottom()));
         if b.y < f.y {
             return None;
         }
@@ -1145,6 +1218,67 @@ impl Note {
         Some((0..inserted).map(|j| page + 1 + j).collect())
     }
 
+    /// Carries a printed question's box onto a blank page of its own, when
+    /// its page has no more room: the page after it when that is still
+    /// empty, or a fresh one put there. The print stays where it is and
+    /// every later page keeps its own things on it.
+    pub(crate) fn carry_over(&mut self, q: usize, room: f32) {
+        let f = self.questions[q].frame;
+        let page = page_at(f.bottom());
+        let next = page + 1;
+        let empty = self.pages.get(next).is_some_and(|p| p.back.is_none())
+            && !self.alive().any(|o| page_at(self.questions[o].frame.y) == next)
+            && !self.live_items().any(|s| s.question != Some(q) && (page_at(s.bounds.y) == next || page_at(s.bounds.bottom()) == next));
+        if !empty {
+            self.pages.insert(next.min(self.pages.len()), Page::default());
+            let moves: Vec<bool> = self.questions.iter().map(|o| page_at(o.frame.y) > page).collect();
+            for (o, moves) in self.questions.iter_mut().zip(&moves) {
+                if *moves {
+                    o.frame.y += STRIDE;
+                }
+            }
+            for s in self.items.edit(&mut self.rev) {
+                let moves = match s.question {
+                    Some(o) => moves[o],
+                    None => page_at(s.middle()[1]) > page,
+                };
+                if moves {
+                    s.shift(0.0, STRIDE);
+                }
+            }
+        }
+        self.questions[q].frame.h = page_rect(next).y + room.min(PAGE_H - 8.0) - f.y;
+    }
+
+    /// Binds accepted premises again after an operation moved whole rows of
+    /// print and their questions together. `before` holds each question's
+    /// valid premise and its box's top beforehand. A premise is kept only
+    /// when the very same row, in the same place in its box, is on the
+    /// page now; otherwise it stays stale and unused.
+    pub(crate) fn rebind_premises(&mut self, before: &[Option<(Premise, f32)>]) {
+        for (q, old) in before.iter().enumerate() {
+            let (Some((p, top)), Some(question)) = (old, self.questions.get(q)) else { continue };
+            let page = page_at(question.frame.y);
+            let (Some(back), Some(layer)) = (self.pages.get(page).and_then(|p| p.back), self.pages.get(page).and_then(|p| p.text.as_ref())) else { continue };
+            let want = rect(p.region.x, p.region.y + question.frame.y - top, p.region.w, p.region.h);
+            let pr = page_rect(page);
+            let same = |s: &&SpanText| {
+                let r = s.region;
+                s.text == p.text && (r.x + pr.x - want.x).abs() < 0.5 && (r.y + pr.y - want.y).abs() < 0.5 && (r.w - want.w).abs() < 0.5 && (r.h - want.h).abs() < 0.5
+            };
+            let Some(row) = layer.spans.iter().find(same) else { continue };
+            let region = rect(pr.x + row.region.x, pr.y + row.region.y, row.region.w, row.region.h);
+            let (layer, text) = (layer.fingerprint, p.text.clone());
+            let fingerprint = premise_hash(page, back, layer, region, &text);
+            self.questions[q].premise = Some(Premise { page, back, layer, region, text, fingerprint });
+        }
+    }
+
+    /// Each question's valid premise and box top, for `rebind_premises`.
+    pub(crate) fn bound_premises(&self) -> Vec<Option<(Premise, f32)>> {
+        (0..self.questions.len()).map(|q| Some((self.valid_premise(q)?.clone(), self.questions[q].frame.y))).collect()
+    }
+
     /// Enough pages for everything on them.
     fn cover(&mut self) {
         let items = self.live_items().map(|i| i.middle()[1]);
@@ -1154,37 +1288,75 @@ impl Note {
         }
     }
 
-    /// Frames grow as you write towards the bottom, and push what is below.
-    /// On a printed page the print can't move, so a frame only grows into
-    /// free space and pushes nothing.
-    fn make_room(&mut self, q: usize, bottom: f32) {
+    /// Frames on a plain page grow as you write towards the bottom. What is
+    /// in the way below moves down as one piece, boxes with everything in
+    /// them and loose ink, words and pictures alike, until a blank stretch
+    /// takes up the move. `new` is the stroke being written, which stays.
+    /// Returns every item that moved, as it was.
+    fn make_room(&mut self, q: usize, bottom: f32, new: usize) -> Vec<(usize, Item)> {
         let f = self.questions[q].frame;
         if f.bottom() >= bottom {
-            return;
+            return Vec::new();
         }
-        let page = page_at(f.y);
-        if self.pages.get(page).is_some_and(|p| p.back.is_some()) {
-            let wide = |g: &Rect| g.x < f.right() && f.x < g.right();
-            let next = self.alive().map(|o| self.questions[o].frame).filter(|g| g.y >= f.bottom() && wide(g)).map(|g| g.y - 8.0);
-            let end = next.fold(page_rect(page).bottom() - 12.0, f32::min);
-            self.questions[q].frame.h = (bottom.min(end) - f.y).max(f.h);
-            return;
-        }
-        let f = &mut self.questions[q].frame;
-        f.h = bottom - f.y;
-        let f = *f;
-        let below: Vec<usize> = self.alive().filter(|&o| o != q && self.questions[o].frame.y > f.y).collect();
-        for o in below {
-            let g = self.questions[o].frame;
-            let dy = f.bottom() + GAP - g.y;
-            if dy > 0.0 && g.x < f.right() && f.x < g.right() {
-                self.questions[o].frame.y += dy;
-                self.items.edit(&mut self.rev).iter_mut().filter(|s| s.question == Some(o)).for_each(|s| s.shift(0.0, dy));
-                let end = self.questions[o].frame.bottom();
-                self.questions[o].frame.h -= 1.0;
-                self.make_room(o, end);
+        self.questions[q].frame.h = bottom - f.y;
+        // A box and what is in it move together, or the words and graphs in
+        // a pushed question would be left behind.
+        let box_of = |s: &Item| {
+            let [x, y] = s.middle();
+            s.question.or_else(|| self.alive().find(|&o| self.questions[o].frame.has(x, y)))
+        };
+        let boxed: Vec<Option<usize>> = self.items.iter().map(box_of).collect();
+        let mut below: Vec<(Rect, Option<usize>, usize)> = self
+            .alive()
+            .filter(|&o| o != q && self.questions[o].frame.y > f.y)
+            .map(|o| (self.questions[o].frame, Some(o), 0))
+            .chain(
+                self.items
+                    .iter()
+                    .enumerate()
+                    .filter(|&(k, s)| k != new && s.alive && boxed[k].is_none() && s.bounds.y >= f.bottom())
+                    .map(|(k, s)| (s.bounds, None, k)),
+            )
+            .collect();
+        below.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+        let wide = |g: &Rect| g.x < f.right() && f.x < g.right();
+        let Some(dy) = below.iter().filter(|b| wide(&b.0)).map(|b| bottom + GAP - b.0.y).reduce(f32::max).filter(|dy| *dy > 0.0) else {
+            return Vec::new();
+        };
+        let mut shift = vec![false; self.questions.len()];
+        let mut kept = Vec::new();
+        // Something not itself in the way only moves when what moved before
+        // it would land on it, or is loose ink close beside it: the rest of
+        // the same word.
+        let mut moved: Vec<(Rect, bool)> = Vec::new();
+        for (r, o, k) in below {
+            let hit = wide(&r) && r.y < bottom + GAP
+                || moved.iter().any(|(m, loose)| {
+                    let beside = if *loose && o.is_none() { 40.0 } else { 0.0 };
+                    m.x - beside < r.right() && r.x < m.right() + beside && r.y < m.bottom() + dy + GAP / 2.0
+                });
+            if !hit {
+                continue;
+            }
+            moved.push((r, o.is_none()));
+            match o {
+                Some(o) => {
+                    shift[o] = true;
+                    self.questions[o].frame.y += dy;
+                }
+                None => {
+                    kept.push((k, self.items[k].clone()));
+                    self.items.edit(&mut self.rev)[k].shift(0.0, dy);
+                }
             }
         }
+        for (k, o) in boxed.iter().enumerate() {
+            if k != new && o.is_some_and(|o| shift[o]) {
+                kept.push((k, self.items[k].clone()));
+                self.items.edit(&mut self.rev)[k].shift(0.0, dy);
+            }
+        }
+        kept
     }
 
     /// Frames a question. Returns None if it would cover another one.
@@ -1244,6 +1416,12 @@ impl Note {
     /// Everything on the pages, to hand back to `changed_since` as one undo step.
     pub fn keep(&self) -> Content {
         Content { pages: self.pages.clone(), items: self.items.to_vec(), questions: self.questions.clone() }
+    }
+
+    /// Puts everything back as `keep` found it, with no undo step.
+    pub(crate) fn put_back(&mut self, old: Content) {
+        *self.items.edit(&mut self.rev) = old.items;
+        (self.pages, self.questions) = (old.pages, old.questions);
     }
 
     pub fn changed_since(&mut self, old: Content) {
@@ -1501,7 +1679,8 @@ impl Note {
                     .find(|(_, f)| {
                         f.has(x, y)
                             && !(has_first && !first_on_printed
-                                && pages.get(page_at(f.y)).is_some_and(|pg| pg.back.is_some()))
+                                && pages.get(page_at(f.y)).is_some_and(|pg| pg.back.is_some())
+                                && !s.points().first().is_some_and(|p| contains_ink(*f, [p.x, p.y], s.bounds)))
                     })
                     .map(|f| f.0)
             };
@@ -1536,6 +1715,12 @@ impl Note {
                 items[*item].alive ^= true;
                 std::mem::swap(&mut self.questions[*question].frame, frame);
                 items[*item].question = items[*item].alive.then_some(*question);
+            }
+            Undo::Grown { item, frames, items } => {
+                let ink = self.items.edit(&mut self.rev);
+                ink[*item].alive ^= true;
+                items.iter_mut().for_each(|(i, o)| std::mem::swap(&mut ink[*i], o));
+                frames.iter_mut().for_each(|(q, f)| std::mem::swap(&mut self.questions[*q].frame, f));
             }
             Undo::Frame(q) => {
                 self.questions[*q].alive ^= true;
@@ -1592,6 +1777,13 @@ impl Note {
             let mut moved = vec![None; old.questions.len()];
             for (k, q) in old.questions.iter().enumerate().filter(|(_, q)| q.alive && page_at(q.frame.y) == from) {
                 let mut q = q.clone();
+                // A box carried onto the next page ends at its own page when
+                // that page no longer follows it.
+                let end = page_at(q.frame.bottom());
+                let follows = (from..=end).enumerate().take_while(|&(k, p)| order.get(to + k) == Some(&Some(p))).count();
+                if from + follows <= end && old.pages[from].back.is_some() {
+                    q.frame.h = page_rect(from + follows - 1).bottom() - 8.0 - q.frame.y;
+                }
                 q.frame.y += dy;
                 // A premise follows its page and print: it stays bound
                 // only to the page it was read from, shifted with the
@@ -1624,6 +1816,7 @@ impl Note {
         let mut n = self.clone();
         n.items.edit(&mut n.rev).retain(|i| i.alive);
         n.forget_verdicts();
+        n.forget_loose();
         n
     }
 
@@ -1640,6 +1833,7 @@ impl Note {
         let mut used = vec![false; after.len()];
         let mut states: HashMap<usize, Vec<LineState>> = HashMap::new();
         let mut texts: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut answers: HashMap<usize, Vec<Option<String>>> = HashMap::new();
         let mut sigs: HashMap<usize, crate::read::Sig> = HashMap::new();
         for (old_q, sig) in std::mem::take(&mut self.line_sigs) {
             if !before.get(old_q).is_some_and(|b| b.as_ref() == Some(&sig)) {
@@ -1655,10 +1849,14 @@ impl Note {
             if let Some(t) = self.line_texts.remove(&old_q) {
                 texts.insert(new_q, t);
             }
+            if let Some(a) = self.line_answers.remove(&old_q) {
+                answers.insert(new_q, a);
+            }
             sigs.insert(new_q, sig);
         }
         self.line_states = states;
         self.line_texts = texts;
+        self.line_answers = answers;
         self.line_sigs = sigs;
         self.states_changed();
     }

@@ -231,10 +231,14 @@ pub struct Stats {
 
 /// The checker states and the confident transcript lines they came from.
 /// Transcripts stay with the open note for feedback and are never saved.
+/// `answers` is aligned with `texts`: the exact value a line ending in a
+/// bare '=' comes to when every reading agrees on it, else None. An
+/// answer is a hint for drawing, never a verdict.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
     pub states: Vec<LineState>,
     pub texts: Vec<String>,
+    pub answers: Vec<Option<String>>,
 }
 
 /// One settled question handed to a reader outside core. A missing input is
@@ -251,6 +255,10 @@ pub struct Batch {
     /// cells rather than grouped lines (CHK-10): the layout, the
     /// grouped line each cell touches, and whether the cell holds ink.
     pub scaffold: Option<ScaffoldBatch>,
+    /// The lines are loose handwriting grouped without a box. A written
+    /// question number at a line's head is set aside there, and a numbered
+    /// line starts a fresh derivation within the batch.
+    pub auto: bool,
 }
 
 /// How a scaffold batch's cell reads assemble into line states. Cell
@@ -336,10 +344,18 @@ pub trait BatchSink {
 /// Bounded in-memory results. Keys cover the exact ink, question, reader and
 /// checker versions, so a changed line can never reuse an old mark.
 pub struct Cache {
-    entries: HashMap<(Id, usize), Entry>,
-    order: VecDeque<(Id, usize)>,
+    entries: HashMap<CacheKey, Entry>,
+    order: VecDeque<CacheKey>,
     capacity: usize,
     stats: Stats,
+}
+
+/// One cache entry's question: a boxed question by index, or an automatic
+/// question by its derived key. Both read and prove through the same code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CacheKey {
+    Boxed(Id, usize),
+    Auto(Id, u64),
 }
 
 /// A full proof-cache key: the reader and format that produced the texts,
@@ -425,7 +441,7 @@ impl Cache {
             let format = reader.format();
             let mut reads = 0;
             let cell_reads: Vec<Read> = {
-                let entry = self.entry((note.id, q));
+                let entry = self.entry(CacheKey::Boxed(note.id, q));
                 entry.ready(version, format);
                 cell_inputs
                     .iter()
@@ -438,13 +454,39 @@ impl Cache {
             self.stats.reads += reads;
             return scaffold_outcome(&cell_reads, format, &scaffold);
         }
+        let premise = note.premise_text(q).map(str::to_owned);
+        self.read_group(CacheKey::Boxed(note.id, q), &strokes, &groups, premise.as_deref(), false, reader)
+    }
+
+    /// Reads and proves one automatic question: loose handwriting grouped
+    /// without a box, through exactly the boxed path above. There is no
+    /// printed premise and no scaffold; a written question number at a
+    /// line's head is set aside rather than fed to the checker as math.
+    pub fn read_auto_with_text(&mut self, note: &Note, spec: &crate::auto::AutoSpec, reader: &mut dyn LineReader) -> Outcome {
+        let strokes: Vec<&Item> = spec.strokes().iter().map(|&k| &note.items()[k]).collect();
+        let groups = spec.groups();
+        if groups.is_empty() {
+            return Outcome::default();
+        }
+        self.read_group(CacheKey::Auto(note.id, spec.key), &strokes, &groups, None, true, reader)
+    }
+
+    fn read_group(
+        &mut self,
+        cache_key: CacheKey,
+        strokes: &[&Item],
+        groups: &[Group],
+        premise_text: Option<&str>,
+        auto: bool,
+        reader: &mut dyn LineReader,
+    ) -> Outcome {
         let inputs: Vec<Result<Input, crate::line_input::Error>> =
-            groups.iter().map(|g| build(&strokes, g)).collect();
+            groups.iter().map(|g| build(strokes, g)).collect();
         let version = reader.version();
         let format = reader.format();
         let (mut reads, mut proofs) = (0, 0);
-        let (states, texts) = {
-            let entry = self.entry((note.id, q));
+        let (states, texts, answers) = {
+            let entry = self.entry(cache_key);
             entry.ready(version, format);
             let mut texts = Vec::new();
             let mut raw_alternatives: Vec<Vec<String>> = Vec::new();
@@ -464,7 +506,7 @@ impl Cache {
             // its own state is stripped before the outcome is returned:
             // the premise is print, not student work. Untranslatable
             // print simply never becomes context, so the ink stays grey.
-            let premise = note.premise_text(q).and_then(|t| canonical(format, t));
+            let premise = premise_text.and_then(|t| canonical(format, t));
             let (full_texts, full_alts, full_probs, count) = match &premise {
                 Some(p) if !texts.is_empty() => {
                     let mut ft = vec![p.clone()];
@@ -510,27 +552,46 @@ impl Cache {
                 states.clone()
             } else {
                 proofs += 1;
-                let states = states_for_texts(
-                    &full_texts,
-                    &full_alts,
-                    &full_probs,
-                    count,
-                    &mut entry.steps,
-                );
+                let states = if auto {
+                    derive_auto(&full_texts, &full_alts, &full_probs, count, &mut entry.steps)
+                } else {
+                    states_for_texts(
+                        &full_texts,
+                        &full_alts,
+                        &full_probs,
+                        count,
+                        &mut entry.steps,
+                    )
+                };
                 entry.remember(key, &states);
                 states
             };
+            // Live answers are recomputed from the readings either way:
+            // they cost one exact evaluation per line and depend on the
+            // alternatives, which the proof cache does not need to keep.
+            let strip_flags = auto_flags(&full_texts, count, auto);
+            let mut answers = crate::live::answers(&full_texts, &full_alts, &strip_flags);
             match premise {
-                Some(_) if !texts.is_empty() => (strip_premise(states), texts),
-                _ => (states, texts),
+                Some(_) if !texts.is_empty() => {
+                    answers.drain(..1);
+                    (strip_premise(states), texts, answers)
+                }
+                _ => {
+                    let mut texts = texts;
+                    if auto {
+                        let segments = auto_segments(&texts, count);
+                        strip_segment_heads(&mut texts, &segments);
+                    }
+                    (states, texts, answers)
+                }
             }
         };
         self.stats.reads += reads;
         self.stats.proofs += proofs;
-        Outcome { states, texts }
+        Outcome { states, texts, answers }
     }
 
-    fn entry(&mut self, key: (Id, usize)) -> &mut Entry {
+    fn entry(&mut self, key: CacheKey) -> &mut Entry {
         if !self.entries.contains_key(&key) {
             while self.entries.len() >= self.capacity {
                 let Some(old) = self.order.pop_front() else { break };
@@ -708,6 +769,104 @@ fn states_for_texts(
     states
 }
 
+/// The line ranges of one automatic question's derivations. A written
+/// question number at a line's head ("1. 2x+6=14", "2) x=4") is not
+/// mathematics: when it appears on a later line whose rest holds an '=',
+/// that line starts a fresh derivation, so two numbered questions written
+/// at ordinary spacing are never judged against each other. A line with
+/// no confident transcript cannot start one; it stays grey in place.
+fn auto_segments(texts: &[String], count: usize) -> Vec<(usize, usize)> {
+    let mut starts = vec![0];
+    for i in 1..count {
+        if let Some(text) = texts.get(i) {
+            if let Some(at) = crate::auto::number_prefix(text) {
+                if text[at..].contains('=') {
+                    starts.push(i);
+                }
+            }
+        }
+    }
+    let mut ranges = Vec::new();
+    for (k, &a) in starts.iter().enumerate() {
+        let b = starts.get(k + 1).copied().unwrap_or(count);
+        if a < b {
+            ranges.push((a, b));
+        }
+    }
+    ranges
+}
+
+/// Whether each line's written question number may be set aside for a
+/// live answer: the first line of each automatic derivation only.
+fn auto_flags(texts: &[String], count: usize, auto: bool) -> Vec<bool> {
+    let mut flags = vec![false; texts.len()];
+    if auto {
+        for (a, _) in auto_segments(texts, count) {
+            if a < flags.len() {
+                flags[a] = true;
+            }
+        }
+    }
+    flags
+}
+
+/// Sets aside a written question number at each segment head, in place.
+/// What the checker saw is what feedback later shows.
+fn strip_segment_heads(texts: &mut [String], segments: &[(usize, usize)]) {
+    for &(a, _) in segments {
+        if let Some(text) = texts.get_mut(a) {
+            if let Some(at) = crate::auto::number_prefix(text) {
+                text.drain(..at);
+            }
+        }
+    }
+}
+
+/// [`states_for_texts`] for loose handwriting: the same derivation, the
+/// same confidence and ambiguity gates, run per numbered segment with
+/// each segment's written question number set aside first. A number that
+/// cannot be separated reliably (no blank after it, or a later line whose
+/// rest holds no '=') is left in place, where the checker simply cannot
+/// use the line and it stays grey.
+fn derive_auto(
+    texts: &[String],
+    alternatives: &[Vec<Option<String>>],
+    min_probs: &[Option<f64>],
+    count: usize,
+    cache: &mut CheckCache,
+) -> Vec<LineState> {
+    let mut out = Vec::new();
+    for (a, b) in auto_segments(texts, count) {
+        let end = b.min(texts.len());
+        let mut seg_texts: Vec<String> = if a < end { texts[a..end].to_vec() } else { Vec::new() };
+        if let Some(first) = seg_texts.first_mut() {
+            if let Some(at) = crate::auto::number_prefix(first) {
+                first.drain(..at);
+            }
+        }
+        let seg_alts: Vec<Vec<Option<String>>> = (a..a + seg_texts.len())
+            .map(|i| {
+                let alts = alternatives.get(i).cloned().unwrap_or_default();
+                if i == a {
+                    alts.into_iter()
+                        .map(|alt| {
+                            alt.map(|t| match crate::auto::number_prefix(&t) {
+                                Some(at) => t[at..].to_string(),
+                                None => t,
+                            })
+                        })
+                        .collect()
+                } else {
+                    alts
+                }
+            })
+            .collect();
+        let seg_probs: Vec<Option<f64>> = (a..a + seg_texts.len()).map(|i| min_probs.get(i).copied().flatten()).collect();
+        out.extend(states_for_texts(&seg_texts, &seg_alts, &seg_probs, b - a, cache));
+    }
+    out
+}
+
 /// Whether the read at `at` supports a red line: it declared a minimum
 /// token probability and that probability clears [`RED_MIN_PROB`]. An
 /// undeclared, non-finite or out-of-range probability never does.
@@ -863,6 +1022,17 @@ pub fn outcome_from_reads_cached(
     outcome_with_premise_cached(reads, format, cache, None)
 }
 
+/// [`outcome_from_reads_cached`] for loose handwriting grouped without a
+/// box: the same derivation, per numbered segment, with written question
+/// numbers set aside rather than fed to the checker as math.
+pub fn outcome_auto_from_reads_cached(
+    reads: &[Read],
+    format: TextFormat,
+    cache: &mut CheckCache,
+) -> Outcome {
+    outcome_inner_auto(reads, format, cache, true)
+}
+
 /// [`outcome_from_reads_cached`] with the question's accepted printed
 /// premise as the previous line. The premise is exact text-layer text:
 /// it is translated in the reader's format like any other line, carries
@@ -905,13 +1075,22 @@ pub fn outcome_with_premise_cached(
     }
     let ink_texts: Vec<String> = texts[1..].to_vec();
     let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len() + 1, cache);
+    let mut answers = crate::live::answers(&texts, &alternatives, &vec![false; texts.len()]);
+    answers.drain(..1);
     Outcome {
         states: strip_premise(states),
         texts: ink_texts,
+        answers,
     }
 }
 
 fn outcome_inner(reads: &[Read], format: TextFormat, cache: &mut CheckCache) -> Outcome {
+    outcome_inner_auto(reads, format, cache, false)
+}
+
+/// [`outcome_inner`] for loose handwriting: the same confident prefix,
+/// derived per numbered segment through [`derive_auto`].
+fn outcome_inner_auto(reads: &[Read], format: TextFormat, cache: &mut CheckCache, auto: bool) -> Outcome {
     let mut texts = Vec::new();
     let mut alternatives: Vec<Vec<Option<String>>> = Vec::new();
     let mut min_probs: Vec<Option<f64>> = Vec::new();
@@ -922,8 +1101,18 @@ fn outcome_inner(reads: &[Read], format: TextFormat, cache: &mut CheckCache) -> 
         texts.push(text);
         min_probs.push(read.min_prob);
     }
-    let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len(), cache);
-    Outcome { states, texts }
+    let states = if auto {
+        derive_auto(&texts, &alternatives, &min_probs, reads.len(), cache)
+    } else {
+        states_for_texts(&texts, &alternatives, &min_probs, reads.len(), cache)
+    };
+    let flags = auto_flags(&texts, reads.len(), auto);
+    let answers = crate::live::answers(&texts, &alternatives, &flags);
+    if auto {
+        let segments = auto_segments(&texts, reads.len());
+        strip_segment_heads(&mut texts, &segments);
+    }
+    Outcome { states, texts, answers }
 }
 
 /// Drops the premise's own state (index 0) from a derivation made with
@@ -965,6 +1154,16 @@ pub(crate) fn inputs(note: &Note, q: usize, limit: usize) -> Option<Vec<Option<I
     if groups.is_empty() || groups.len() > limit {
         return None;
     }
+    Some(groups.iter().map(|g| build(&strokes, g).ok()).collect())
+}
+
+/// The reader inputs for one automatic question, one per grouped line.
+pub(crate) fn auto_inputs(note: &Note, spec: &crate::auto::AutoSpec, limit: usize) -> Option<Vec<Option<Input>>> {
+    let groups = spec.groups();
+    if groups.is_empty() || groups.len() > limit {
+        return None;
+    }
+    let strokes: Vec<&Item> = spec.strokes().iter().map(|&k| &note.items()[k]).collect();
     Some(groups.iter().map(|g| build(&strokes, g).ok()).collect())
 }
 
@@ -1130,7 +1329,8 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
             *state = LineState::LongDivision;
         }
     }
-    Outcome { states, texts }
+    let answers = vec![None; states.len()];
+    Outcome { states, texts, answers }
 }
 
 /// The checked outcome for one shell batch: a scaffold batch assembles
@@ -1145,6 +1345,7 @@ pub fn outcome_from_batch_cached(
 ) -> Outcome {
     match &batch.scaffold {
         Some(scaffold) => scaffold_outcome(reads, format, scaffold),
+        None if batch.auto => outcome_inner_auto(reads, format, cache, true),
         None => outcome_with_premise_cached(reads, format, cache, batch.premise.as_deref()),
     }
 }

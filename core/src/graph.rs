@@ -91,6 +91,12 @@ impl Aid {
         self.offer.is_some()
     }
     /// How this stroke was, and how far it has come, if it's being tidied.
+    /// Sets the strokes being tidied, as they were, from outside the
+    /// graph sketches (the lines-as-I-write tidy in app.rs).
+    pub(crate) fn morph_from(&mut self, at: f64, from: Vec<(usize, Vec<Point>)>) {
+        self.morph = Some((at, from));
+    }
+
     pub fn morphing(&self, i: usize, now: f64) -> Option<(&[Point], f32)> {
         let (start, all) = self.morph.as_ref()?;
         let (_, from) = all.iter().find(|m| m.0 == i)?;
@@ -930,8 +936,8 @@ impl App {
             Some((_, Hit::Peek(k), ..)) => Some(k),
             _ => None,
         };
-        let bad = self.mark(State::Wrong);
         for (k, c) in self.aid.checks.clone() {
+            let bad = self.mark_on(State::Wrong, self.notes[id].paper_at(c.area.y));
             let l = &mut self.scene.over;
             for p in &c.wrong {
                 l.path(p, (4.5 / z).max(4.0), bad);

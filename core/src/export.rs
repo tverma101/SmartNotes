@@ -209,9 +209,11 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
     p.offsets.push(0);
     p.add("<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>", None);
     p.add("<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold/Encoding/WinAnsiEncoding>>", None);
-    p.add(if dark(TINTS[n.tint as usize % TINTS.len()]) { "<</BM/Lighten/CA 0.4>>" } else { "<</BM/Multiply>>" }, None);
+    p.add("<</BM/Multiply>>", None);
     // F3 carries radical, comparison and Greek glyphs that WinAnsi lacks.
     p.add("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", None);
+    // Highlighter on dark paper. A worksheet's page is light in any note.
+    let glow = p.add("<</BM/Lighten/CA 0.4>>", None);
 
     let mut images: Vec<(Id, usize)> = Vec::new();
     let mut image = |p: &mut Pdf, id: Id| -> io::Result<usize> {
@@ -225,10 +227,10 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
         Ok(obj)
     };
 
-    let paper = TINTS[n.tint as usize % TINTS.len()];
     let mut pages = Vec::new();
     for (i, page) in n.pages.iter().enumerate() {
         let top = page_rect(i).y;
+        let paper = n.paper_at(top);
         let here = |b: &Rect| b.bottom() > top && b.y < top + PAGE_H;
         let mut out = format!("q {K:.5} 0 0 -{K:.5} 0 {:.3} cm 1 J 1 j\n", PAGE_H * K);
         let mut used = Vec::new();
@@ -341,13 +343,14 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
         }
         out.push_str("Q\n");
         let content = p.add("", Some(out.as_bytes()));
+        let marker = if dark(paper) { glow } else { 5 };
         let mut x = String::new();
         for o in used {
             let _ = write!(x, "/I{o} {o} 0 R");
         }
         pages.push(p.add(
             &format!(
-                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 {:.2}]/Contents {content} 0 R/Resources<</Font<</F1 3 0 R/F2 4 0 R/F3 6 0 R>>/ExtGState<</M 5 0 R>>/XObject<<{x}>>>>>>",
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 {:.2}]/Contents {content} 0 R/Resources<</Font<</F1 3 0 R/F2 4 0 R/F3 6 0 R>>/ExtGState<</M {marker} 0 R>>/XObject<<{x}>>>>>>",
                 PAGE_H * K
             ),
             None,

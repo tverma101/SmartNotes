@@ -179,6 +179,7 @@ pub enum Sure {
     ResetSettings,
     DropPin,
     DeleteReader,
+    ClearProgress,
 }
 
 /// Where the opt-in handwriting reader download has got to. The bundle
@@ -208,6 +209,12 @@ pub enum ReaderDownload {
 /// changes it closes the card instead of leaving it stale.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WordHint {
+    pub level: u8,
+    pub hint_text: Option<String>,
+    pub located: Option<crate::insight::Located>,
+    /// The checker's exact words for the line, behind a located hint.
+    pub witness: Option<String>,
+    pub explain: Option<ExplainUi>,
     pub item: usize,
     pub para: usize,
     pub source: String,
@@ -250,7 +257,13 @@ struct Scan {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LiveTip {
     pub q: usize,
+    /// The automatic question's key when the tip is on loose handwriting.
+    pub auto: Option<u64>,
     pub line: usize,
+    pub level: u8,
+    pub hint_text: Option<String>,
+    /// The characters that slipped, when the one change is proved.
+    pub located: Option<crate::insight::Located>,
     pub bottom: f32,
     pub x: f32,
     pub w: f32,
@@ -258,6 +271,17 @@ pub(crate) struct LiveTip {
     pub answer: Option<String>,
     /// The optional online explanation under the checker's own words.
     pub explain: Option<ExplainUi>,
+}
+
+/// The proved steps shown between two right lines, drawn in the gap
+/// the spread opened. Display only: never ink, never saved.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OpenedGap {
+    pub q: usize,
+    pub line: usize,
+    pub lines: Vec<String>,
+    pub before: String,
+    pub after: String,
 }
 
 /// Where the online explanation of a wrong step has got to. None of this is
@@ -294,8 +318,10 @@ pub(crate) struct ExplainFlight {
     id: u64,
     note: Id,
     q: usize,
+    auto: Option<u64>,
     line: usize,
     fingerprint: u64,
+    word: Option<(usize, usize)>,
     cache_key: u64,
     generation: u64,
     /// App-clock time by which the shell must have answered: the request
@@ -471,6 +497,9 @@ pub enum Hit {
     Line(usize, usize),
     /// A live handwritten line: `.0` is the question, `.1` its row.
     LiveStep(usize, usize),
+    /// A live handwritten line on loose handwriting grouped without a
+    /// box: `.0` is the automatic question's key, `.1` its row.
+    LiveStepAuto(u64, usize),
     /// A printed row on the question's page: `.0` the question, `.1` the
     /// row's index in the page's proven text layer.
     PrintLine(usize, usize),
@@ -484,6 +513,10 @@ pub enum Hit {
     ExplainOnline,
     /// Consent given: send exactly the shown step to the shown host.
     ExplainSend,
+    WordExplainSend,
+    WordExplainCancel,
+    /// Offer the online explanation for the open typed hint.
+    WordExplainOnline,
     /// Consent refused: nothing is sent.
     ExplainCancel,
     /// Edit the explainer provider address.
@@ -562,6 +595,8 @@ pub enum Hit {
     // Anywhere
     Menu(Menu),
     Sure(Sure),
+    Progress,
+    ClearProgress,
     Save,
     Dismiss,
     /// Covers the page, does nothing.
@@ -590,6 +625,7 @@ impl Area {
 pub enum Screen {
     Library,
     Settings,
+    Progress,
     Note(usize),
 }
 
@@ -814,6 +850,8 @@ const MAX_TYPESET: usize = 512;
 enum PinchKind {
     Room,
     Step,
+    Gap,
+    Word,
 }
 
 /// One level move of a checked step's tip, taken when the gesture that
@@ -822,16 +860,23 @@ enum PinchKind {
 #[derive(Clone, Copy, PartialEq)]
 enum StepArm {
     OpenTip,
+    OpenEvidence,
     OpenExplain,
     CloseExplain,
+    CloseEvidence,
     CloseTip,
+    OpenGap,
+    CloseGap,
 }
 
 /// One checked step two fingers landed astride, with the level each
 /// direction would move to and the world y the fingers straddle.
 #[derive(Clone, Copy)]
 struct StepTarget {
+    kind: PinchKind,
+    item: usize,
     q: usize,
+    auto: Option<u64>,
     line: usize,
     anchor: f32,
     open: Option<StepArm>,
@@ -854,11 +899,15 @@ struct PinchRoom {
     kind: PinchKind,
     /// The step row for `PinchKind::Step`; unused for `PinchKind::Room`.
     line: usize,
+    /// The automatic question's key for a step on loose handwriting.
+    auto: Option<u64>,
     /// The level a spread reaches, for `PinchKind::Step`.
     step_open: Option<StepArm>,
     /// The level a closing reaches, for `PinchKind::Step`.
     step_close: Option<StepArm>,
     q: usize,
+    /// The text box for `PinchKind::Word`; `q` carries it too.
+    item: usize,
     ids: [i32; 2],
     start_span_x: f32,
     start_span_y: f32,
@@ -909,9 +958,15 @@ pub struct App {
     /// Which page of the settings, and how far down it.
     pub topic: Topic,
     pub(crate) topic_y: f32,
+    pub progress: crate::progress::History,
+    pub(crate) progress_dirty: bool,
+    pub(crate) progress_attempts: std::collections::HashSet<u64>,
+    pub(crate) progress_help: std::collections::HashSet<u64>,
+    pub(crate) progress_y: f32,
+    pub(crate) progress_tall: f32,
     pub(crate) topic_tall: f32,
     /// The note settings were opened from.
-    came: Option<usize>,
+    pub(crate) came: Option<usize>,
     /// The last switch flipped, on its way over.
     pub(crate) flip: Option<(Set, Ease)>,
     pub(crate) side_y: f32,
@@ -974,9 +1029,26 @@ pub struct App {
     pub(crate) word_hint: Option<WordHint>,
     /// The read-only explanation shown for a live handwritten line.
     pub(crate) live_tip: Option<LiveTip>,
+    pub(crate) opened_gap: Option<OpenedGap>,
+    /// Last pen or hover moment, for the lines-as-I-write tidy pause.
+    pub(crate) last_activity: f64,
+    /// The note and question last written in, for that same tidy.
+    pub(crate) write_seen: Option<(Id, usize)>,
+    /// What the last idle tidy looked at: the note, its revision and how
+    /// many of the question's lines had answers. The same again is not
+    /// looked at twice.
+    tidy_seen: Option<(Id, u32, usize)>,
+    /// (before, after) point fingerprints of lines auto-tidied here.
+    pub(crate) tidy_done: Vec<(u64, u64)>,
+    /// Before-fingerprints whose tidy the writer undid: leave alone
+    /// until the line's points change again.
+    pub(crate) tidy_suppressed: std::collections::HashSet<u64>,
     /// A printed row the writer tapped, awaiting "use as premise": the
     /// question and the row's index in its page's text layer.
     pub(crate) premise_pick: Option<(usize, usize)>,
+    /// The note, question, box and page picture that last had no way to
+    /// open more room, so the same page isn't searched on every stroke.
+    pub(crate) no_room: Option<(Id, usize, Rect, Option<Id>)>,
     /// Whether this session has a reader at all; without one, live lines stay grey.
     pub(crate) reader_seen: bool,
     /// Shell-reported reader state for the AI page, such as a missing bundle.
@@ -1009,6 +1081,8 @@ pub struct App {
     /// move that changes the view rebuilds them from the tessellation
     /// cache instead of trusting a bounding box of past views.
     pub(crate) ink_view: Option<(Id, Rect)>,
+    /// The strokes the built ink shows in the pointing colour.
+    pub(crate) ink_pointed: std::collections::HashSet<usize>,
     /// Each note's name, lowered, kept per name. `Sort::Name` orders by
     /// it, and a library of 2000 notes must not lower every name again on
     /// every frame.
@@ -1024,7 +1098,7 @@ pub struct App {
     pub(crate) last_pen: f64,
     player: Option<Player>,
     store: Option<PathBuf>,
-    save_at: Option<f64>,
+    pub(crate) save_at: Option<f64>,
     shelf_unsaved: bool,
     pub(crate) dirty: bool,
     pub(crate) ink_stale: bool,
@@ -1043,6 +1117,9 @@ pub struct App {
     reader_queue: VecDeque<crate::read::Job>,
     reader_flight: Option<ReaderFlight>,
     reader_serial: u64,
+    /// The open note's derived automatic questions and the revision they
+    /// were derived at. Derived, never saved; recomputed when ink settles.
+    pub(crate) auto_now: Option<(crate::model::Id, u32, Vec<crate::auto::AutoSpec>)>,
     /// Online explaining: provider address, model and whether a key is
     /// stored. The key itself lives only in the shell's secure store.
     pub(crate) explainer: ExplainerSettings,
@@ -1194,6 +1271,47 @@ pub(crate) fn check_state(note: &Note, q: usize, rows: Option<&crate::model::Row
     }
 }
 
+/// Where wrong line `l` slips from the last checked line before it, when
+/// the checker proves one single change that repairs it.
+fn slip(states: Option<&Vec<LineState>>, texts: Option<&Vec<String>>, l: usize) -> Option<crate::insight::Located> {
+    let (states, texts) = (states?, texts?);
+    if !matches!(states.get(l)?, LineState::Wrong { .. }) {
+        return None;
+    }
+    let line = texts.get(l)?;
+    // A derivative claim stands on its own; a step needs the one before it.
+    let before = states[..l].iter().rposition(|s| matches!(s, LineState::Premise | LineState::Proven | LineState::Recovered)).and_then(|k| texts.get(k));
+    crate::insight::locate(before.or(crate::math::is_derivative(line).then_some(line))?, line)
+}
+
+/// The shape a decided line state carries beside its ink, without
+/// colour. Premise and unsupported lines take no mark.
+pub(crate) fn state_live_mark(state: &LineState) -> Option<LiveMark> {
+    match state {
+        LineState::Proven
+        | LineState::Recovered
+        | LineState::Limit { .. }
+        | LineState::Derivative { .. }
+        | LineState::Trig { .. }
+        | LineState::Unit
+        | LineState::Application
+        | LineState::Integral { .. }
+        | LineState::Definite
+        | LineState::Improper { .. }
+        | LineState::Area
+        | LineState::Series { .. }
+        | LineState::Discrete
+        | LineState::Given
+        | LineState::Probability
+        | LineState::Stats
+        | LineState::LongDivision => Some(LiveMark::Check),
+        LineState::TrigDomainOnly { .. } => Some(LiveMark::Diamond),
+        LineState::Wrong { .. } => Some(LiveMark::Cross),
+        LineState::Carried { .. } => Some(LiveMark::Link),
+        LineState::Unsupported(_) | LineState::Premise => None,
+    }
+}
+
 /// Drops verdicts whose ink is no longer exactly as it was when they were
 /// made. An unchanged sibling keeps its marks; the edited question waits
 /// for the scheduler to read its live ink again.
@@ -1219,7 +1337,7 @@ fn prune_verdicts(n: &mut Note) -> Vec<usize> {
 /// left for the stamp checks to drop.
 fn retarget_jobs(queue: &mut std::collections::VecDeque<crate::read::Job>, flight: &mut Option<ReaderFlight>, note: &Note) {
     let retarget = |job: &mut crate::read::Job| {
-        if note.id != job.note {
+        if note.id != job.note || job.auto.is_some() {
             return;
         }
         for q in note.alive() {
@@ -1268,6 +1386,12 @@ impl App {
             can: Can::default(),
             topic: Topic::Ai,
             topic_y: 0.0,
+            progress: crate::progress::History::default(),
+            progress_dirty: false,
+            progress_attempts: Default::default(),
+            progress_help: Default::default(),
+            progress_y: 0.0,
+            progress_tall: 0.0,
             topic_tall: 0.0,
             came: None,
             flip: None,
@@ -1315,7 +1439,14 @@ impl App {
             hint: None,
             word_hint: None,
             live_tip: None,
+            opened_gap: None,
+            last_activity: 0.0,
+            write_seen: None,
+            tidy_seen: None,
+            tidy_done: Vec::new(),
+            tidy_suppressed: std::collections::HashSet::new(),
             premise_pick: None,
+            no_room: None,
             reader_seen: false,
             reader_note: None,
             reader_download: ReaderDownload::Off,
@@ -1332,6 +1463,7 @@ impl App {
             ink_cache: HashMap::new(),
             ink_cache_bytes: 0,
             ink_view: None,
+            ink_pointed: Default::default(),
             names: Default::default(),
             pressed: None,
             pressed_path: Vec::new(),
@@ -1356,6 +1488,7 @@ impl App {
             reader_queue: VecDeque::new(),
             reader_flight: None,
             reader_serial: 0,
+            auto_now: None,
             explainer: ExplainerSettings::default(),
             explain_endpoint: None,
             explain_model: None,
@@ -1393,6 +1526,7 @@ impl App {
                 return app;
             }
         }
+        app.progress = crate::progress::load(dir);
         app.store = Some(dir.into());
         app.scene.assets = Some(dir.into());
         app.sweep();
@@ -1471,12 +1605,12 @@ impl App {
         self.save();
     }
 
-    fn fade_in(&mut self) {
+    pub(crate) fn fade_in(&mut self) {
         self.enter = Ease::at(0.0);
         self.enter.go(1.0, self.now, 0.22);
     }
 
-    fn leave(&mut self) {
+    pub(crate) fn leave(&mut self) {
         if let Screen::Note(i) = self.screen {
             self.notes[i].forget_verdicts();
         }
@@ -1538,6 +1672,10 @@ impl App {
             self.shelf_unsaved = store::save_shelf(&dir, &self.shelf).is_err();
             failed |= self.shelf_unsaved;
         }
+        if self.progress_dirty {
+            self.progress_dirty = crate::progress::save(&dir, &mut self.progress).is_err();
+            failed |= self.progress_dirty;
+        }
         if failed {
             self.say("Couldn't save. Is the tablet full?");
             self.save_at = Some(self.now + 10.0);
@@ -1565,10 +1703,123 @@ impl App {
 
     // ---- time ----
 
+    /// Whether loose handwriting on this note may be grouped and checked:
+    /// the setting is on, a line reader is available, and the note is a
+    /// plain writable one (never the scripted demo, a locked or trashed
+    /// note). It does nothing without a reader.
+    fn auto_enabled(&self, note: &Note) -> bool {
+        self.shelf.prefs.auto_check && self.reader_active() && !note.demo && !note.locked && note.trashed.is_none()
+    }
+
+    /// The open note's automatic questions as last derived, when the ink
+    /// behind them is still the ink on screen.
+    pub fn auto_specs(&self) -> Vec<crate::auto::AutoSpec> {
+        let Some((id, rev, specs)) = &self.auto_now else { return Vec::new() };
+        let Some(note) = self.note() else { return Vec::new() };
+        if note.id != *id || note.rev() != *rev {
+            return Vec::new();
+        }
+        specs.clone()
+    }
+
+    /// Recomputes the open note's automatic questions once its ink has
+    /// settled (never per point or per frame while writing). Verdicts and
+    /// live answers whose question's stamp moved are dropped here, and
+    /// the scheduler forgets those questions' seen lines so the settled
+    /// pause re-reads exactly the changed groups. Writing below leaves
+    /// the questions above untouched: their stamps still match.
+    fn refresh_auto(&mut self, now: f64) {
+        let Screen::Note(i) = self.screen else { return };
+        let id = self.notes[i].id;
+        if !self.auto_enabled(&self.notes[i]) {
+            if self.auto_now.as_ref().is_some_and(|(x, _, _)| *x == id) {
+                self.auto_now = None;
+                self.read.set_auto_specs(id, Vec::new());
+                let note = &mut self.notes[i];
+                note.auto_states.clear();
+                note.auto_texts.clear();
+                note.auto_answers.clear();
+                note.auto_stamps.clear();
+                self.dirty = true;
+            }
+            return;
+        }
+        let rev = self.notes[i].rev();
+        if self.auto_now.as_ref().is_some_and(|(x, r, _)| *x == id && *r == rev) {
+            return;
+        }
+        if self.read.due().is_some_and(|due| now < due) {
+            return;
+        }
+        // The first derivation since this note opened reads its ink
+        // like boxed ink on open: a question with no stamp stored yet
+        // is stale below and its lines are scheduled, never primed as
+        // already seen. A stamp left over from an earlier open that
+        // still matches keeps its verdicts without a fresh read.
+        let specs = crate::auto::find(&self.notes[i]);
+        let mut changed: Vec<u64> = Vec::new();
+        {
+            let note = &mut self.notes[i];
+            let stamps: std::collections::HashMap<u64, u64> = specs.iter().map(|s| (s.key, s.stamp)).collect();
+            let mut dropped = false;
+            let before = note.auto_states.len();
+            note.auto_states.retain(|key, _| stamps.get(key) == note.auto_stamps.get(key));
+            dropped |= note.auto_states.len() != before;
+            let before = note.auto_texts.len();
+            note.auto_texts.retain(|key, _| stamps.contains_key(key) && note.auto_stamps.get(key) == stamps.get(key));
+            dropped |= note.auto_texts.len() != before;
+            let before = note.auto_answers.len();
+            note.auto_answers.retain(|key, _| stamps.get(key) == note.auto_stamps.get(key));
+            dropped |= note.auto_answers.len() != before;
+            for (key, stamp) in &stamps {
+                let stored = note.auto_stamps.get(key);
+                let stale = stored != Some(stamp);
+                if stale {
+                    changed.push(*key);
+                }
+            }
+            note.auto_stamps.retain(|key, _| stamps.contains_key(key));
+            if dropped {
+                self.dirty = true;
+            }
+        }
+        self.auto_now = Some((id, rev, specs.clone()));
+        self.read.set_auto_specs(id, specs);
+        for key in changed {
+            self.read.invalidate_auto(id, key);
+        }
+    }
+
+    /// Drops automatic verdicts and live answers whose ink just stopped
+    /// deriving the spec they were read from (erased, moved, boxed over),
+    /// so a stale mark never stands a frame longer than the edit. The
+    /// settled recompute in [`App::refresh_auto`] handles the rest.
+    fn prune_auto(&mut self) {
+        let Screen::Note(i) = self.screen else { return };
+        let Some((id, _, specs)) = self.auto_now.clone() else { return };
+        if self.notes[i].id != id {
+            return;
+        }
+        let mut dropped = false;
+        for spec in &specs {
+            if !crate::auto::valid(&self.notes[i], spec) {
+                let note = &mut self.notes[i];
+                dropped |= note.auto_states.remove(&spec.key).is_some();
+                note.auto_texts.remove(&spec.key);
+                note.auto_answers.remove(&spec.key);
+                note.auto_stamps.remove(&spec.key);
+            }
+        }
+        if dropped {
+            self.dirty = true;
+        }
+    }
+
     /// Advances animations and lays out the next frame.
     pub fn frame(&mut self, now: f64) -> &mut Scene {
         self.now = now;
         self.expire_explain_flight();
+        self.refresh_auto(now);
         let note = match self.screen {
             Screen::Note(i) => Some(&self.notes[i]),
             _ => None,
@@ -1609,6 +1860,17 @@ impl App {
         if self.live_tip.is_some() && self.hint_open.to == 0.0 && !self.hint_open.moving(now) {
             self.live_tip = None;
         }
+        if self.opened_gap.is_some() && self.hint_open.to == 0.0 && !self.hint_open.moving(now) {
+            self.opened_gap = None;
+        }
+        if let Some(g) = self.opened_gap.clone() {
+            let still = matches!(self.screen, Screen::Note(i) if self.gap_still(i, &g));
+            if !still {
+                self.opened_gap = None;
+                self.hint_open.go(0.0, now, 0.25);
+            }
+        }
+        self.auto_tidy_idle();
         self.refresh_word_hint();
         if let Some((from, to, start)) = self.travel {
             let k = ((now - start) / 0.38).clamp(0.0, 1.0) as f32;
@@ -1659,25 +1921,51 @@ impl App {
         let jobs = self.read.take();
         let Screen::Note(i) = self.screen else { return false };
         let id = self.notes[i].id;
-        let mut questions = Vec::new();
+        let mut due: Vec<crate::read::Job> = Vec::new();
         for job in jobs.iter().filter(|j| j.note == id) {
-            if !questions.contains(&job.question) {
-                questions.push(job.question);
+            if due.iter().any(|j| j.auto == job.auto && j.question == job.question) {
+                continue;
+            }
+            if let Some(key) = job.auto {
+                if self.auto_now.as_ref().is_some_and(|(x, _, specs)| *x == id && specs.iter().any(|s| s.key == key && s.stamp == job.stamp && crate::auto::valid(&self.notes[i], s))) {
+                    due.push(job.clone());
+                }
+            } else if self.notes[i].questions.get(job.question).is_some_and(|q| q.alive && q.script.is_none())
+                && job.stamp == crate::read::stamp(&self.notes[i], job.question)
+            {
+                due.push(job.clone());
             }
         }
         let mut read = false;
-        for q in questions {
+        for job in due {
+            if let Some(key) = job.auto {
+                let Some(spec) = self.auto_now.as_ref().and_then(|(x, _, specs)| (*x == id).then(|| specs.iter().find(|s| s.key == key).cloned()).flatten()) else { continue };
+                let note = &self.notes[i];
+                if !crate::auto::valid(note, &spec) || spec.stamp != job.stamp {
+                    continue;
+                }
+                let outcome = self.read_cache.read_auto_with_text(note, &spec, reader);
+                let crate::reader::Outcome { states, texts, answers } = outcome;
+                if self.apply_read_full(&job, states, texts, answers) {
+                    read = true;
+                }
+                continue;
+            }
+            let q = job.question;
             let note = &self.notes[i];
             let Some(question) = note.questions.get(q) else { continue };
             if !question.alive || question.script.is_some() {
                 continue;
             }
-            let stamp = crate::read::stamp(note, q);
-            let Some(job) = jobs.iter().find(|j| j.note == id && j.question == q && j.stamp == stamp).cloned() else { continue };
+            if crate::read::stamp(note, q) != job.stamp {
+                continue;
+            }
             let outcome = self.read_cache.read_question_with_text(note, q, reader);
-            let crate::reader::Outcome { states, texts } = outcome;
-            if self.apply_read(&job, states) {
+            let crate::reader::Outcome { states, texts, answers } = outcome;
+            if self.apply_read_full(&job, states, texts.clone(), answers.clone()) {
+                self.record_handwritten(i, q, &texts);
                 self.notes[i].line_texts.insert(q, texts);
+                self.notes[i].line_answers.insert(q, answers);
                 read = true;
             }
         }
@@ -1688,7 +1976,50 @@ impl App {
     /// screen now. A late reply for another note or an older derivation is
     /// dropped rather than drawn.
     pub fn apply_read(&mut self, job: &crate::read::Job, states: Vec<LineState>) -> bool {
+        self.apply_read_full(job, states, Vec::new(), Vec::new())
+    }
+
+    /// [`App::apply_read`] with the outcome's texts and live answers, for
+    /// both boxed and automatic questions. A reply lands only for exactly
+    /// the ink it was made for: the boxed stamp, or the automatic spec's
+    /// stamp recomputed against the ink now on screen.
+    pub(crate) fn apply_read_full(
+        &mut self,
+        job: &crate::read::Job,
+        states: Vec<LineState>,
+        texts: Vec<String>,
+        answers: Vec<Option<String>>,
+    ) -> bool {
         let Screen::Note(i) = self.screen else { return false };
+        if let Some(key) = job.auto {
+            let note = &self.notes[i];
+            if note.id != job.note || note.demo || note.locked || note.trashed.is_some() {
+                return false;
+            }
+            let Some(spec) = self.auto_now.as_ref().and_then(|(x, _, specs)| (*x == job.note).then(|| specs.iter().find(|s| s.key == key)).flatten()) else { return false };
+            if spec.stamp != job.stamp || spec.lines.len() != states.len() || !crate::auto::valid(note, spec) {
+                return false;
+            }
+            let stamp = spec.stamp;
+            self.record_loose(i, &states, &texts);
+            let note = &mut self.notes[i];
+            note.auto_states.insert(key, states);
+            note.auto_stamps.insert(key, stamp);
+            if texts.is_empty() {
+                note.auto_texts.remove(&key);
+            } else {
+                note.auto_texts.insert(key, texts);
+            }
+            if answers.is_empty() {
+                note.auto_answers.remove(&key);
+            } else {
+                note.auto_answers.insert(key, answers);
+            }
+            self.live_tip = None;
+            self.ink_stale = true;
+            self.dirty = true;
+            return true;
+        }
         let note = &self.notes[i];
         if note.id != job.note {
             return false;
@@ -1699,7 +2030,11 @@ impl App {
         }
         let sig = crate::read::signature(note, job.question);
         self.notes[i].line_sigs.insert(job.question, sig);
+        // As with [`App::apply_read`]: the caller that holds the full
+        // outcome stores its texts and answers right after a success
+        // here, so a bare states-only apply leaves neither behind.
         self.notes[i].line_texts.remove(&job.question);
+        self.notes[i].line_answers.remove(&job.question);
         self.notes[i].set_line_states(job.question, states);
         self.live_tip = None;
         self.ink_stale = true;
@@ -1722,17 +2057,22 @@ impl App {
             }
             return;
         }
-        let redo: Vec<(crate::model::Id, usize)> = {
+        let redo: Vec<crate::read::Job> = {
             let current = self.note();
             let mut redo = Vec::new();
-            let consider = |job: &crate::read::Job, redo: &mut Vec<(crate::model::Id, usize)>| {
+            let consider = |job: &crate::read::Job, redo: &mut Vec<crate::read::Job>| {
                 let stale = current.is_none_or(|n| {
-                    n.id != job.note
-                        || !n.questions.get(job.question).is_some_and(|q| q.alive && q.script.is_none())
-                        || crate::read::stamp(n, job.question) != job.stamp
+                    if let Some(key) = job.auto {
+                        n.id != job.note
+                            || !self.read.auto_specs(job.note).iter().any(|s| s.key == key && s.stamp == job.stamp && crate::auto::stamp_of(n, s) == job.stamp)
+                    } else {
+                        n.id != job.note
+                            || !n.questions.get(job.question).is_some_and(|q| q.alive && q.script.is_none())
+                            || crate::read::stamp(n, job.question) != job.stamp
+                    }
                 });
                 if stale {
-                    redo.push((job.note, job.question));
+                    redo.push(job.clone());
                 }
             };
             for job in &self.reader_queue {
@@ -1743,10 +2083,11 @@ impl App {
             }
             redo
         };
+        let redo_for = |job: &crate::read::Job| redo.iter().any(|r| r.note == job.note && r.auto == job.auto && r.question == job.question);
         let mut at = 0;
         while at < self.reader_queue.len() {
             let job = &self.reader_queue[at];
-            if redo.contains(&(job.note, job.question)) {
+            if redo_for(job) {
                 let job = self.reader_queue.remove(at).expect("queued job");
                 self.read.retry_question(&job);
             } else {
@@ -1754,7 +2095,7 @@ impl App {
             }
         }
         if let Some(flight) = &mut self.reader_flight {
-            if flight.job.as_ref().is_some_and(|job| redo.contains(&(job.note, job.question))) {
+            if flight.job.as_ref().is_some_and(redo_for) {
                 let job = flight.job.take().expect("the batch in flight");
                 self.read.retry_question(&job);
             }
@@ -1785,6 +2126,9 @@ impl App {
         if self.reader_download == ReaderDownload::Off {
             self.reader_download = ReaderDownload::Ready;
         }
+        // A reader arriving makes loose handwriting checkable; derive its
+        // questions again under the same open-prime rule as boxed ink.
+        self.auto_now = None;
     }
 
     /// Whether handwritten lines may be handed to a reader now. On a
@@ -1805,7 +2149,9 @@ impl App {
     fn reader_cleared(&mut self) {
         for n in &mut self.notes {
             n.forget_verdicts();
+            n.forget_loose();
         }
+        self.auto_now = None;
         self.read_cache = crate::reader::Cache::new();
         self.invalidate_reader(false);
         self.live_tip = None;
@@ -2021,7 +2367,7 @@ impl App {
             if let Some(at) = self
                 .reader_queue
                 .iter()
-                .position(|j| j.note == job.note && j.question == job.question)
+                .position(|j| j.note == job.note && j.auto == job.auto && j.question == job.question)
             {
                 self.reader_queue.remove(at);
             }
@@ -2039,6 +2385,25 @@ impl App {
             let note = &self.notes[i];
             if note.id != job.note {
                 continue;
+            }
+            if let Some(key) = job.auto {
+                let Some(spec) = self.auto_now.as_ref().and_then(|(x, _, specs)| (*x == job.note).then(|| specs.iter().find(|s| s.key == key)).flatten()) else { continue };
+                if spec.stamp != job.stamp || !crate::auto::valid(note, spec) {
+                    self.requeue_reader_job(&job);
+                    continue;
+                }
+                let Some(lines) = crate::reader::auto_inputs(note, spec, 64) else { continue };
+                let missing: Vec<bool> = lines.iter().map(|l| l.is_none()).collect();
+                self.reader_serial = self.reader_serial.wrapping_add(1);
+                let id = self.reader_serial;
+                self.reader_flight = Some(ReaderFlight {
+                    id,
+                    job: Some(job.clone()),
+                    missing,
+                    format,
+                    premise: None,
+                });
+                return Some(crate::reader::Batch { id, lines, premise: None, scaffold: None, auto: true });
             }
             let Some(question) = note.questions.get(job.question) else { continue };
             if !question.alive || question.script.is_some() {
@@ -2070,7 +2435,7 @@ impl App {
                 format,
                 premise: premise.clone(),
             });
-            return Some(crate::reader::Batch { id, lines, premise, scaffold });
+            return Some(crate::reader::Batch { id, lines, premise, scaffold, auto: false });
         }
     }
 
@@ -2115,14 +2480,17 @@ impl App {
         }
         // A scaffold question is judged cell by cell (CHK-10); every other
         // question goes through the derivation, with its accepted premise.
-        let scaffold = self
-            .reader_flight
+        let flight_job = self.reader_flight.as_ref().and_then(|flight| flight.job.clone());
+        let scaffold = flight_job
             .as_ref()
-            .and_then(|flight| flight.job.as_ref())
+            .filter(|job| job.auto.is_none())
             .and_then(|job| self.note().and_then(|note| crate::reader::scaffold_batch(note, job.question)))
             .map(|(_, scaffold)| scaffold);
         let outcome = match scaffold {
             Some(scaffold) => crate::reader::scaffold_outcome(&reads, format, &scaffold),
+            None if flight_job.as_ref().is_some_and(|job| job.auto.is_some()) => {
+                crate::reader::outcome_auto_from_reads_cached(&reads, format, &mut crate::check::CheckCache::new())
+            }
             None => crate::reader::outcome_with_premise_cached(
                 &reads,
                 format,
@@ -2156,10 +2524,17 @@ impl App {
         }
         let ReaderFlight { job, .. } = self.reader_flight.take().expect("the batch in flight");
         let Some(job) = job else { return false };
-        let crate::reader::Outcome { states, texts } = outcome;
-        if self.apply_read(&job, states) {
-            if let Screen::Note(i) = self.screen {
-                self.notes[i].line_texts.insert(job.question, texts);
+        let crate::reader::Outcome { states, texts, answers } = outcome;
+        if self.apply_read_full(&job, states, texts.clone(), answers.clone()) {
+            // A boxed question's texts and answers are stored here, as
+            // they were when apply only took states; an automatic
+            // question's were stored by the apply itself.
+            if job.auto.is_none() {
+                if let Screen::Note(i) = self.screen {
+                    self.record_handwritten(i, job.question, &texts);
+                    self.notes[i].line_texts.insert(job.question, texts);
+                    self.notes[i].line_answers.insert(job.question, answers);
+                }
             }
             true
         } else {
@@ -2174,7 +2549,14 @@ impl App {
     fn requeue_reader_job(&mut self, job: &crate::read::Job) {
         let Screen::Note(i) = self.screen else { return };
         let note = &self.notes[i];
-        if note.id != job.note || !note.questions.get(job.question).is_some_and(|q| q.alive && q.script.is_none()) {
+        if note.id != job.note {
+            return;
+        }
+        if let Some(key) = job.auto {
+            if !self.read.auto_specs(job.note).iter().any(|s| s.key == key) {
+                return;
+            }
+        } else if !note.questions.get(job.question).is_some_and(|q| q.alive && q.script.is_none()) {
             return;
         }
         self.read.retry_question(job);
@@ -2228,6 +2610,11 @@ impl App {
             // A flight the shell never answers ends at its deadline, so the
             // app wakes for it even though nothing moves meanwhile.
             self.explain_flight.as_ref().map(|f| f.deadline),
+            // The lines-as-I-write tidy waits out its idle pause, then
+            // the app settles again: no deadline once it has run.
+            (self.shelf.prefs.tidy_lines && self.live.is_none() && self.write_seen.is_some())
+                .then_some(self.last_activity + 5.0)
+                .filter(|s| *s > t && s.is_finite()),
         ]
         .into_iter()
         .flatten()
@@ -2243,6 +2630,7 @@ impl App {
         match self.screen {
             Screen::Library => self.draw_library(),
             Screen::Settings => self.draw_settings(),
+            Screen::Progress => self.draw_progress(),
             Screen::Note(_) => self.draw_note(),
         }
         self.draw_menu();
@@ -2327,6 +2715,9 @@ impl App {
 
     pub fn pointer(&mut self, p: &Pointer) {
         self.now = self.now.max(p.time);
+        if p.kind != Kind::Finger && p.phase != Phase::Cancel {
+            self.last_activity = self.now;
+        }
         let finger = p.kind == Kind::Finger;
         if finger && p.phase != Phase::Cancel && self.pinch.is_some_and(|pinch| pinch.drained) {
             // Consume the rest of this contact sequence, including any
@@ -2374,7 +2765,8 @@ impl App {
                     (Kind::Button, Button::Select | Button::Highlight) => false,
                     _ => self.tool == Tool::Eraser,
                 };
-                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(q, l), _, _)) if id == p.id && (erasing || !self.line_judged(q, l)));
+                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(q, l), _, _)) if id == p.id && (erasing || !self.line_judged(q, l)))
+                    || matches!(self.pressed, Some((id, Hit::LiveStepAuto(key, l), _, _)) if id == p.id && (erasing || !self.line_judged_auto(key, l)));
                 let on_print =
                     matches!(self.pressed, Some((id, Hit::PrintLine(..), _, _)) if id == p.id);
                 let write = ink
@@ -2421,7 +2813,7 @@ impl App {
                     self.touch_up(p);
                 } else if let Some((_, h, ..)) = self.pressed.filter(|h| h.0 == p.id) {
                     self.pressed = None;
-                    if finger && self.touches.most > 1 && matches!(h, Hit::ExplainSend | Hit::ExplainCancel) {
+                    if finger && self.touches.most > 1 && matches!(h, Hit::ExplainSend | Hit::ExplainCancel | Hit::WordExplainSend | Hit::WordExplainCancel | Hit::WordExplainOnline) {
                         // Consent controls require a single-finger tap.
                         self.touches.tapped = true;
                         self.touch_up(p);
@@ -2576,6 +2968,7 @@ impl App {
         }
         self.tap_library(h);
         self.tap_settings(h);
+        self.tap_progress(h);
         self.tap_note(h, menu);
     }
 
@@ -2853,10 +3246,17 @@ impl App {
                 }
             }
             Hit::LiveStep(q, l) => {
-                if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l) && self.hint_open.to == 1.0 {
+                if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.auto.is_none() && t.line == l) && self.hint_open.to == 1.0 {
                     self.hint_open.go(0.0, self.now, 0.25);
                 } else {
                     self.open_live_tip(q, l);
+                }
+            }
+            Hit::LiveStepAuto(key, l) => {
+                if self.live_tip.as_ref().is_some_and(|t| t.auto == Some(key) && t.line == l) && self.hint_open.to == 1.0 {
+                    self.hint_open.go(0.0, self.now, 0.25);
+                } else {
+                    self.open_live_tip_auto(key, l);
                 }
             }
             Hit::Word(k, para) => {
@@ -2894,6 +3294,14 @@ impl App {
                 }
             }
             Hit::ExplainOnline => self.open_explain_consent(),
+            Hit::WordExplainOnline => {
+                if let Some(h) = &self.word_hint {
+                    let (item, para) = (h.item, h.para);
+                    self.fill_word_consent(item, para);
+                }
+            }
+            Hit::WordExplainSend => self.send_word_explanation(),
+            Hit::WordExplainCancel => self.cancel_word_explanation(),
             Hit::ExplainSend => self.send_explanation(),
             Hit::ExplainCancel => self.cancel_explanation(),
             Hit::ReadMode => {
@@ -3419,6 +3827,15 @@ impl App {
             Field::Words(k, was) => {
                 let equation = std::mem::take(&mut self.aid.equation);
                 self.finish_words(k, was, text.is_empty() || equation && text == "y =");
+                if keep {
+                    if let Screen::Note(i) = self.screen {
+                        if let Some(text) = crate::progress::words_text(&self.notes[i], k).map(str::to_string) {
+                            if self.notes[i].items().get(k).is_some_and(|it| it.alive) {
+                                self.record_typed(i, k, &text);
+                            }
+                        }
+                    }
+                }
                 if equation && keep {
                     self.graph_it(k);
                 }
@@ -3746,9 +4163,14 @@ impl App {
     pub fn restored(&mut self) {
         let Some(dir) = self.store.clone() else { return };
         let from = dir.join("restore");
+        // The history is merged on disk, so what is only in memory goes first.
+        self.save();
         match store::restore(&dir, &from, &mut self.shelf, &self.notes) {
             Ok(v) => {
                 let n = v.len();
+                // Anything the save above could not write is still in memory.
+                let held = std::mem::replace(&mut self.progress, crate::progress::load(&dir));
+                self.progress_dirty = self.progress.absorb(held) > 0;
                 self.notes.extend(v);
                 self.shelf_changed();
                 self.save();
@@ -3898,6 +4320,7 @@ impl App {
                 self.read.invalidate_question(self.notes[i].id, q);
             }
         }
+        self.prune_auto();
         self.live_tip = None;
         self.invalidate_reader(true);
         let Screen::Note(i) = self.screen else {
@@ -3942,19 +4365,107 @@ impl App {
 
     fn open_live_tip(&mut self, q: usize, l: usize) {
         let Screen::Note(i) = self.screen else { return };
-        if self.notes[i].questions.get(q).is_none_or(|q| !q.alive || q.script.is_some()) {
+        let n = &self.notes[i];
+        if n.questions.get(q).is_none_or(|q| !q.alive || q.script.is_some()) {
             return;
         }
-        let Some(line) = self.notes[i].lines(q).get(l).copied() else { return };
-        let frame = self.notes[i].questions[q].frame;
-        let (message, answer) = self.live_message(i, q, l);
+        let Some(line) = n.lines(q).get(l).copied() else { return };
+        let frame = n.questions[q].frame;
+        let located = slip(n.line_states().get(&q), n.line_texts.get(&q), l);
+        let words = self.live_message(i, q, l);
         let x = line.left.max(frame.x + 16.0);
         let w = (frame.right() - x - 24.0).max(180.0);
+        self.note_help_handwritten(i, q, l);
+        self.show_live_tip(q, None, l, [x, line.bottom, w], words, located);
+    }
+
+    /// The same tap feedback on a decided line of loose handwriting: the
+    /// checker's own words for that line, in a tip anchored to the line.
+    fn open_live_tip_auto(&mut self, key: u64, l: usize) {
+        let Screen::Note(i) = self.screen else { return };
+        let Some(spec) = self.auto_now.as_ref().and_then(|(x, _, specs)| (*x == self.notes[i].id).then(|| specs.iter().find(|s| s.key == key)).flatten()).cloned() else { return };
+        if !crate::auto::valid(&self.notes[i], &spec) {
+            return;
+        }
+        let Some(line) = spec.lines.get(l) else { return };
+        if self.live_mark_auto(key, l).is_none() {
+            return;
+        }
+        let n = &self.notes[i];
+        let located = slip(n.auto_states.get(&key), n.auto_texts.get(&key), l);
+        let words = self.live_message_auto(i, key, l);
+        let x = line.left.min(PAGE_W - 204.0);
+        // With no box to stay in, the words may run to the page's edge.
+        let w = (PAGE_W - x - 24.0).clamp(180.0, 620.0);
+        self.note_help_loose(i, key, l);
+        self.show_live_tip(0, Some(key), l, [x, line.bottom, w], words, located);
+    }
+
+    /// Opens a step's tip at its first level, `at` its left, the line's
+    /// bottom and its width: where a slip is, without the correction, when
+    /// one change is proved, or else the checker's evidence. A spread goes
+    /// on to the evidence, then to the online consent card.
+    fn show_live_tip(&mut self, q: usize, auto: Option<u64>, line: usize, at: [f32; 3], (message, answer): (String, Option<String>), located: Option<crate::insight::Located>) {
+        let hint_text = located.as_ref().map(crate::insight::located_hint);
         self.hint = None;
         self.word_hint = None;
-        self.live_tip = Some(LiveTip { q, line: l, bottom: line.bottom, x, w, message, answer, explain: None });
+        self.opened_gap = None;
+        self.live_tip = Some(LiveTip {
+            q,
+            auto,
+            line,
+            level: self.first_level(hint_text.is_some()),
+            hint_text,
+            located,
+            bottom: at[1],
+            x: at[0],
+            w: at[2],
+            message,
+            answer,
+            explain: None,
+        });
         self.hint_open = Ease::at(0.0);
         self.hint_open.go(1.0, self.now, 0.32);
+    }
+
+    /// The level of the checker's evidence: after the located hint, or
+    /// first when the writer asked for answers.
+    fn evidence_level(&self) -> u8 {
+        if self.shelf.prefs.answers { 1 } else { 2 }
+    }
+
+    /// The level help opens at, with or without a located hint to give.
+    fn first_level(&self, located: bool) -> u8 {
+        if located { 1 } else { self.evidence_level() }
+    }
+
+    /// The level on show: the online card sits past the evidence.
+    fn level_now(&self, level: u8, explain: bool) -> u8 {
+        let evidence = self.evidence_level();
+        if explain { evidence + 1 } else { level.min(evidence) }
+    }
+
+    /// The levels a spread and a pinch would move open help to.
+    fn level_arms(&self, level: u8, located: bool, explain: Option<&ExplainUi>, can_explain: impl Fn() -> bool) -> (Option<StepArm>, Option<StepArm>) {
+        let evidence = self.evidence_level();
+        match explain {
+            Some(ExplainUi::Waiting { .. }) => (None, None),
+            Some(_) => (None, Some(StepArm::CloseExplain)),
+            None if level.min(evidence) < evidence => (Some(StepArm::OpenEvidence), Some(StepArm::CloseTip)),
+            None => {
+                let back = if located && evidence > 1 { StepArm::CloseEvidence } else { StepArm::CloseTip };
+                (can_explain().then_some(StepArm::OpenExplain), Some(back))
+            }
+        }
+    }
+
+    /// What a spread and a pinch across this step would do.
+    fn step_arms(&self, i: usize, q: usize, l: usize, auto: Option<u64>) -> (Option<StepArm>, Option<StepArm>) {
+        let open = self.live_tip.as_ref().filter(|t| self.hint_open.to == 1.0 && (t.auto, t.q, t.line) == (auto, q, l));
+        match open {
+            None => (Some(StepArm::OpenTip), None),
+            Some(t) => self.level_arms(t.level, t.hint_text.is_some(), t.explain.as_ref(), || self.step_explain_eligible(i, q, l, auto)),
+        }
     }
 
     // ---- online explanations of a proven-wrong step ----
@@ -4000,6 +4511,9 @@ impl App {
         self.explain_request = None;
         if let Some(tip) = &mut self.live_tip {
             tip.explain = None;
+        }
+        if let Some(h) = &mut self.word_hint {
+            h.explain = None;
         }
     }
 
@@ -4171,12 +4685,20 @@ impl App {
 
     /// The sendable context for one line: only a step the checker proved
     /// wrong, with the last checked step before it and the exact witness.
-    fn explain_context_for(&self, i: usize, q: usize, l: usize) -> Option<ExplainContext> {
+    fn explain_context_for(&self, i: usize, q: usize, l: usize, auto: Option<u64>) -> Option<ExplainContext> {
         let n = &self.notes[i];
-        let state = n.line_states().get(&q)?.get(l)?;
+        let (state, texts, states) = match auto {
+            Some(key) => {
+                let states = n.auto_states.get(&key)?;
+                (states.get(l)?, n.auto_texts.get(&key)?, states)
+            }
+            None => {
+                let states = n.line_states().get(&q)?;
+                (states.get(l)?, n.line_texts.get(&q)?, states)
+            }
+        };
         let LineState::Wrong { counterexample } = state else { return None };
         let lane = explainer::lane_of(counterexample);
-        let texts = n.line_texts.get(&q)?;
         let current = texts.get(l)?.clone();
         if current.trim().is_empty() {
             return None;
@@ -4184,7 +4706,7 @@ impl App {
         let mut previous = None;
         for j in (0..l).rev() {
             let checked = matches!(
-                n.line_states().get(&q).and_then(|s| s.get(j)),
+                states.get(j),
                 Some(
                     LineState::Premise
                         | LineState::Proven
@@ -4210,7 +4732,10 @@ impl App {
                 break;
             }
         }
-        let witness = self.live_message(i, q, l).0;
+        let witness = match auto {
+            Some(key) => self.live_message_auto(i, key, l).0,
+            None => self.live_message(i, q, l).0,
+        };
         Some(ExplainContext {
             previous,
             current,
@@ -4224,8 +4749,8 @@ impl App {
     fn open_explain_consent(&mut self) {
         let Screen::Note(i) = self.screen else { return };
         let Some(tip) = &self.live_tip else { return };
-        let (q, l) = (tip.q, tip.line);
-        let Some(ctx) = self.explain_context_for(i, q, l) else { return };
+        let (q, l, auto) = (tip.q, tip.line, tip.auto);
+        let Some(ctx) = self.explain_context_for(i, q, l, auto) else { return };
         let fingerprint = explainer::fingerprint(&self.explainer, &ctx);
         // A cache hit needs a key still present. The cache key binds the
         // full destination, model, checker version and context, so a hit
@@ -4235,13 +4760,16 @@ impl App {
         if self.explainer.has_key() {
             if let Some(text) = self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)) {
                 let text = text.to_string();
+                let level = self.evidence_level();
                 if let Some(tip) = &mut self.live_tip {
                     tip.explain = Some(ExplainUi::Done(text));
+                    tip.level = level;
                 }
                 self.dirty = true;
                 return;
             }
         }
+        let level = self.evidence_level();
         let explain = match explainer::build(&self.explainer, &ctx) {
             Ok(built) => ExplainUi::Consent {
                 host: built.url.clone(),
@@ -4254,6 +4782,7 @@ impl App {
         };
         if let Some(tip) = &mut self.live_tip {
             tip.explain = Some(explain);
+            tip.level = level;
         }
         self.dirty = true;
     }
@@ -4275,7 +4804,7 @@ impl App {
         else {
             return;
         };
-        let (q, l) = (self.live_tip.as_ref().unwrap().q, self.live_tip.as_ref().unwrap().line);
+        let (q, l, auto) = (self.live_tip.as_ref().unwrap().q, self.live_tip.as_ref().unwrap().line, self.live_tip.as_ref().unwrap().auto);
         let refuse = |app: &mut App, explain: Option<ExplainUi>| {
             if let Some(tip) = &mut app.live_tip {
                 tip.explain = explain;
@@ -4292,7 +4821,7 @@ impl App {
         if !self.explainer.has_key() {
             return refuse(self, Some(ExplainUi::Failed(ExplainerError::NoKey)));
         }
-        let Some(now) = self.explain_context_for(i, q, l) else {
+        let Some(now) = self.explain_context_for(i, q, l, auto) else {
             return refuse(self, None);
         };
         if explainer::fingerprint(&self.explainer, &now) != fingerprint {
@@ -4314,8 +4843,10 @@ impl App {
             id,
             note,
             q,
+            auto,
             line: l,
             fingerprint,
+            word: None,
             cache_key,
             generation: self.explainer_gen,
             deadline: self.now + explainer::TIMEOUT_SECS as f64 + explainer::EXPIRY_SLACK_SECS,
@@ -4356,12 +4887,22 @@ impl App {
         }
         let waiting = matches!(
             &self.live_tip,
-            Some(tip) if tip.q == flight.q && tip.line == flight.line
+            Some(tip) if flight.word.is_none() && tip.q == flight.q && tip.auto == flight.auto && tip.line == flight.line
                 && matches!(&tip.explain, Some(ExplainUi::Waiting { fingerprint, .. }) if *fingerprint == flight.fingerprint)
         );
         if waiting {
             if let Some(tip) = &mut self.live_tip {
                 tip.explain = Some(ExplainUi::Failed(ExplainerError::Timeout));
+            }
+        }
+        let word_waiting = matches!(
+            (&self.word_hint, flight.word),
+            (Some(h), Some((item, para))) if h.item == item && h.para == para
+                && matches!(&h.explain, Some(ExplainUi::Waiting { fingerprint, .. }) if *fingerprint == flight.fingerprint)
+        );
+        if word_waiting {
+            if let Some(h) = &mut self.word_hint {
+                h.explain = Some(ExplainUi::Failed(ExplainerError::Timeout));
             }
         }
         self.dirty = true;
@@ -4391,12 +4932,19 @@ impl App {
             if let Some(tip) = &mut app.live_tip {
                 tip.explain = None;
             }
+            if let Some(h) = &mut app.word_hint {
+                h.explain = None;
+            }
             app.dirty = true;
         };
         let waiting = matches!(
             &self.live_tip,
-            Some(tip) if tip.q == flight.q && tip.line == flight.line
+            Some(tip) if flight.word.is_none() && tip.q == flight.q && tip.auto == flight.auto && tip.line == flight.line
                 && matches!(&tip.explain, Some(ExplainUi::Waiting { fingerprint, .. }) if *fingerprint == flight.fingerprint)
+        ) || matches!(
+            (&self.word_hint, flight.word),
+            (Some(h), Some((item, para))) if h.item == item && h.para == para
+                && matches!(&h.explain, Some(ExplainUi::Waiting { fingerprint, .. }) if *fingerprint == flight.fingerprint)
         );
         if !waiting {
             // The tip has moved on (or a newer one is up): this reply is
@@ -4411,7 +4959,11 @@ impl App {
             clear(self);
             return false;
         };
-        let Some(ctx) = self.explain_context_for(i, flight.q, flight.line) else {
+        let ctx = match flight.word {
+            Some((item, para)) => self.word_explain_ctx(item, para),
+            None => self.explain_context_for(i, flight.q, flight.line, flight.auto),
+        };
+        let Some(ctx) = ctx else {
             clear(self);
             return false;
         };
@@ -4432,8 +4984,17 @@ impl App {
             }
             Err(error) => ExplainUi::Failed(error),
         };
-        if let Some(tip) = &mut self.live_tip {
-            tip.explain = Some(explain);
+        match flight.word {
+            Some(_) => {
+                if let Some(h) = &mut self.word_hint {
+                    h.explain = Some(explain);
+                }
+            }
+            None => {
+                if let Some(tip) = &mut self.live_tip {
+                    tip.explain = Some(explain);
+                }
+            }
         }
         self.dirty = true;
         true
@@ -4452,7 +5013,10 @@ impl App {
     pub fn explain_consent(&self) -> Option<(&str, &str)> {
         match self.live_tip.as_ref().and_then(|t| t.explain.as_ref()) {
             Some(ExplainUi::Consent { host, preview, .. }) => Some((host, preview)),
-            _ => None,
+            _ => match self.word_hint.as_ref().and_then(|h| h.explain.as_ref()) {
+                Some(ExplainUi::Consent { host, preview, .. }) => Some((host, preview)),
+                _ => None,
+            },
         }
     }
 
@@ -4504,6 +5068,34 @@ impl App {
         let (mut message, answer) = self.state_message(&state, previous, current);
         // A red handwritten line names what was read, so a misread can be
         // spotted at once: the red came from this transcript, not the ink.
+        if matches!(state, LineState::Wrong { .. } | LineState::Carried { .. }) {
+            if let Some(current) = current {
+                message.push_str(&format!(" Read as {current}."));
+            }
+        }
+        (message, answer)
+    }
+
+    /// [`App::live_message`] for a line of loose handwriting, reading the
+    /// automatic question's own states and texts.
+    fn live_message_auto(&self, i: usize, key: u64, l: usize) -> (String, Option<String>) {
+        let n = &self.notes[i];
+        let Some(state) = n.auto_states.get(&key).and_then(|s| s.get(l)).cloned() else {
+            return ("This line has not been checked yet.".into(), None);
+        };
+        let texts = n.auto_texts.get(&key);
+        let previous = (0..l)
+            .rev()
+            .find(|&k| {
+                matches!(
+                    n.auto_states.get(&key).and_then(|s| s.get(k)),
+                    Some(LineState::Premise | LineState::Proven | LineState::Recovered)
+                )
+            })
+            .and_then(|k| texts.and_then(|t| t.get(k)))
+            .map(String::as_str);
+        let current = texts.and_then(|t| t.get(l)).map(String::as_str);
+        let (mut message, answer) = self.state_message(&state, previous, current);
         if matches!(state, LineState::Wrong { .. } | LineState::Carried { .. }) {
             if let Some(current) = current {
                 message.push_str(&format!(" Read as {current}."));
@@ -5633,6 +6225,142 @@ impl App {
         }
     }
 
+    /// Whether the opens-by-writing tidy may run at all right now:
+    /// the setting is on, a handwritten note is showing, no selection
+    /// is active, nothing is being played, drawn or held, no hint is
+    /// open, and the pointer is not mid-gesture. Printed pages and
+    /// graph sketches are excluded line by line below.
+    fn tidy_eligible_now(&self) -> bool {
+        self.shelf.prefs.tidy_lines
+            && matches!(self.screen, Screen::Note(_))
+            && self.selection.is_none()
+            && self.player.is_none()
+            && self.live.is_none()
+            && self.live_tip.is_none()
+            && self.word_hint.is_none()
+            && self.opened_gap.is_none()
+            && self.pinch.is_none()
+            && self.menu.is_none()
+            && self.sure.is_none()
+            && self.focus.is_none()
+            && self.typing.is_none()
+    }
+
+    /// Fingerprints of every grouped handwritten line in note `i`,
+    /// for telling a tidied line from one whose tidy was undone.
+    fn note_line_fps(&self, i: usize) -> Vec<u64> {
+        let n = &self.notes[i];
+        n.alive().flat_map(|q| n.rows(q).groups.iter().map(|g| g.fingerprint).collect::<Vec<_>>()).collect()
+    }
+
+    /// Tidies the finished handwritten lines of question `q` that are
+    /// clearly above `above_y` (the start of a new line), or every
+    /// eligible line when `above_y` is None (the idle pause). Only
+    /// proven lines move: an unsure or unread line stays exactly as
+    /// written. One pass is one undo step, points only, slid by
+    /// the usual morph. Verdicts are restored by line position so a
+    /// tidy never flashes a mark while the reader catches up.
+    pub(crate) fn auto_tidy_question(&mut self, i: usize, q: usize, above_y: Option<f32>) {
+        if !self.tidy_eligible_now() {
+            return;
+        }
+        let fps = self.note_line_fps(i);
+        self.tidy_done.retain(|(b, a)| fps.contains(b) || fps.contains(a));
+        for (b, a) in self.tidy_done.clone() {
+            if fps.contains(&b) && !fps.contains(&a) {
+                self.tidy_suppressed.insert(b);
+            }
+        }
+        let (question, graph_bounds): (bool, Vec<Rect>) = {
+            let n = &self.notes[i];
+            (
+                n.questions.get(q).is_some_and(|qq| qq.alive && qq.script.is_none()),
+                n.live_items().filter(|it| matches!(it.body, Body::Graph(_))).map(|it| it.bounds).collect(),
+            )
+        };
+        if !question {
+            return;
+        }
+        let (rows, states) = {
+            let n = &self.notes[i];
+            (n.rows(q), n.lines(q))
+        };
+        let mut undo: Vec<(usize, Item)> = Vec::new();
+        let mut moved: Vec<(u64, Vec<usize>)> = Vec::new();
+        let before_states = self.notes[i].line_states().get(&q).cloned();
+        for (li, g) in rows.groups.iter().enumerate() {
+            if above_y.is_some_and(|y| g.bottom >= y - 6.0) {
+                continue;
+            }
+            if self.tidy_suppressed.contains(&g.fingerprint)
+                || self.tidy_done.iter().any(|(b, a)| *b == g.fingerprint || *a == g.fingerprint)
+            {
+                continue;
+            }
+            if !states.get(li).is_some_and(|l| matches!(l.state, State::Right | State::Wrong | State::DomainOnly)) {
+                continue;
+            }
+            let ids: Vec<usize> = g.strokes.iter().map(|&si| rows.ids[si]).collect();
+            if ids.iter().any(|&k| graph_bounds.iter().any(|b| b.overlaps(&self.notes[i].items()[k].bounds))) {
+                continue;
+            }
+            let items: Vec<(usize, &Item)> = ids.iter().map(|&k| (k, &self.notes[i].items()[k])).collect();
+            let mut moves = crate::clean::tidy(&items);
+            if moves.len() != ids.len() {
+                moves = crate::clean::level(&items);
+            }
+            if moves.is_empty() {
+                continue;
+            }
+            for (k, pts) in moves {
+                undo.push((k, self.notes[i].items()[k].clone()));
+                self.notes[i].items_mut()[k].retrace(pts);
+            }
+            moved.push((g.fingerprint, ids));
+        }
+        if undo.is_empty() {
+            return;
+        }
+        let morph = undo.iter().map(|(k, old)| (*k, old.points().to_vec())).collect();
+        self.notes[i].record(Undo::Swap(undo));
+        let after = self.notes[i].rows(q);
+        // Keep the verdicts where they were by position: the same
+        // lines in the same order show the same marks while any
+        // re-read settles, instead of flashing grey.
+        if let Some(st) = before_states.filter(|_| after.groups.len() == rows.groups.len()) {
+            self.notes[i].set_line_states(q, st);
+        }
+        for (before, ids) in moved {
+            let same = |g: &&crate::lines::Group| g.strokes.iter().map(|&si| after.ids[si]).eq(ids.iter().copied());
+            if let Some(g) = after.groups.iter().find(same) {
+                self.tidy_done.push((before, g.fingerprint));
+            }
+        }
+        self.aid.morph_from(self.now, morph);
+        self.ink_stale = true;
+        self.notes[i].edited = store::now();
+        self.touch(i);
+    }
+
+    /// The idle tick: about five seconds after the last pen or hover
+    /// moment, the last written question's finished lines tidy.
+    fn auto_tidy_idle(&mut self) {
+        if !self.tidy_eligible_now() {
+            return;
+        }
+        if self.last_activity <= 0.0 || self.now - self.last_activity < 5.0 {
+            return;
+        }
+        let Screen::Note(i) = self.screen else { return };
+        let Some((id, q)) = self.write_seen.filter(|(id, _)| *id == self.notes[i].id) else { return };
+        let n = &self.notes[i];
+        let seen = (id, n.rev(), n.line_states().get(&q).map_or(0, Vec::len));
+        if self.tidy_seen != Some(seen) {
+            self.auto_tidy_question(i, q, None);
+            self.tidy_seen = Some(seen);
+        }
+    }
+
     /// Closes a typed hint once its line is fixed, gone, or no longer proven wrong.
     fn refresh_word_hint(&mut self) {
         let Screen::Note(i) = self.screen else { return };
@@ -5755,15 +6483,29 @@ impl App {
     /// Opens a checker-backed hint on a typed paragraph.
     fn open_word_hint(&mut self, k: usize, para: usize) {
         let Screen::Note(i) = self.screen else { return };
-        let card = {
-            let item = &self.notes[i].items()[k];
-            let Body::Words { text, .. } = &item.body else { return };
-            let Some(card) = self.word_hint_content(text, para) else { return };
-            card
+        let Body::Words { text, .. } = &self.notes[i].items()[k].body else { return };
+        let Some(card) = self.word_hint_content(text, para) else { return };
+        let state = words::checks(text).get(para).cloned().flatten();
+        let wrong = state.filter(|s| matches!(s, LineState::Wrong { .. }));
+        // A derivative claim stands on its own; a step needs the one before.
+        let (previous, current) = match words::context(text, para) {
+            Some((previous, current)) => (Some(previous), current),
+            None => (None, card.source.as_str()),
         };
+        let from = previous.or(crate::math::is_derivative(current).then_some(current));
+        let located = wrong.as_ref().and(from).and_then(|from| crate::insight::locate(from, current));
+        let witness = located.as_ref().and(wrong).map(|state| self.state_message(&state, previous, Some(current)).0);
+        let hint_text = located.as_ref().map(crate::insight::located_hint);
+        self.note_help_typed(i, k, para);
         self.hint = None;
         self.live_tip = None;
+        self.opened_gap = None;
         self.word_hint = Some(WordHint {
+            level: self.first_level(hint_text.is_some()),
+            hint_text,
+            located,
+            witness,
+            explain: None,
             item: k,
             para,
             source: card.source,
@@ -5780,15 +6522,45 @@ impl App {
     /// The visible hint text, for tests and accessibility.
     pub fn shown_hint(&self) -> Option<&str> {
         if let Some(h) = &self.word_hint {
-            let shown = if self.shelf.prefs.answers { h.answer.as_deref().unwrap_or(&h.message) } else { h.message.as_str() };
-            return Some(shown);
+            return Some(self.word_words(h));
         }
         self.hint.filter(|_| self.hint_open.to > 0.0).map(|_| "hint")
     }
 
+    /// What a typed card says at its level.
+    pub(crate) fn word_words<'a>(&self, h: &'a WordHint) -> &'a str {
+        if self.shelf.prefs.answers {
+            return h.answer.as_deref().unwrap_or(&h.message);
+        }
+        let deeper = h.level > 1 || h.explain.is_some();
+        let first = if deeper { &h.witness } else { &h.hint_text };
+        first.as_deref().unwrap_or(&h.message)
+    }
+
+    /// What a handwritten step's tip says at its level.
+    pub(crate) fn tip_words<'a>(&self, t: &'a LiveTip) -> &'a str {
+        let first = t.level == 1 && t.explain.is_none() && !self.shelf.prefs.answers;
+        t.hint_text.as_deref().filter(|_| first).unwrap_or(&t.message)
+    }
+
+    /// The hint level the open typed card sits at, for tests and the shell.
+    pub fn word_hint_level(&self) -> Option<u8> {
+        self.word_hint.as_ref().map(|h| self.level_now(h.level, h.explain.is_some()))
+    }
+
     /// The visible live feedback, for tests and accessibility.
     pub fn shown_live_tip(&self) -> Option<&str> {
-        self.live_tip.as_ref().map(|t| t.message.as_str())
+        self.live_tip.as_ref().map(|t| self.tip_words(t))
+    }
+
+    /// The hint level the open tip sits at, for tests and the shell.
+    pub fn live_tip_level(&self) -> Option<u8> {
+        self.live_tip.as_ref().map(|t| self.level_now(t.level, t.explain.is_some()))
+    }
+
+    /// The between-lines steps on show, for tests and the shell.
+    pub fn shown_between(&self) -> Option<&[String]> {
+        self.opened_gap.as_ref().map(|g| g.lines.as_slice())
     }
 
     /// The short notice the app is showing, for tests and accessibility.
@@ -5838,6 +6610,11 @@ impl App {
     fn line_judged(&self, q: usize, l: usize) -> bool {
         let Screen::Note(i) = self.screen else { return false };
         self.notes[i].line_states().get(&q).and_then(|s| s.get(l)).is_some()
+    }
+
+    fn line_judged_auto(&self, key: u64, l: usize) -> bool {
+        let Screen::Note(i) = self.screen else { return false };
+        self.notes[i].auto_states.get(&key).and_then(|s| s.get(l)).is_some()
     }
 
     /// The confident transcript of one handwritten line, if it has been read.
@@ -6047,31 +6824,18 @@ impl App {
             return None;
         }
         if let Some(state) = note.line_states().get(&q).and_then(|s| s.get(l)) {
-            return match state {
-                LineState::Proven
-                | LineState::Recovered
-                | LineState::Limit { .. }
-                | LineState::Derivative { .. }
-                | LineState::Trig { .. }
-                | LineState::Unit
-                | LineState::Application
-                | LineState::Integral { .. }
-                | LineState::Definite
-                | LineState::Improper { .. }
-                | LineState::Area
-                | LineState::Series { .. }
-                | LineState::Discrete
-                | LineState::Given
-                | LineState::Probability
-                | LineState::Stats
-                | LineState::LongDivision => Some(LiveMark::Check),
-                LineState::TrigDomainOnly { .. } => Some(LiveMark::Diamond),
-                LineState::Wrong { .. } => Some(LiveMark::Cross),
-                LineState::Carried { .. } => Some(LiveMark::Link),
-                LineState::Unsupported(_) | LineState::Premise => None,
-            };
+            return state_live_mark(state);
         }
         Some(if self.reader_seen { LiveMark::Pending } else { LiveMark::Unavailable })
+    }
+
+    /// The mark a decided loose line carries, if any. Unlike a boxed
+    /// question, an automatic one shows nothing at all until the checker
+    /// has decided the line: no pending or unavailable shape, no grey.
+    pub fn live_mark_auto(&self, key: u64, l: usize) -> Option<LiveMark> {
+        let Screen::Note(i) = self.screen else { return None };
+        let note = &self.notes[i];
+        note.auto_states.get(&key).and_then(|s| s.get(l)).and_then(state_live_mark)
     }
 
     /// A typed paragraph's verdict, with ignored ones greyed.
@@ -6120,6 +6884,8 @@ impl App {
         self.dirty = true;
         if self.screen == Screen::Settings {
             self.topic_y = (self.topic_y - dy).clamp(0.0, (self.topic_tall - self.h).max(0.0));
+        } else if self.screen == Screen::Progress {
+            self.progress_y = (self.progress_y - dy).clamp(0.0, (self.progress_tall - self.h).max(0.0));
         } else if self.screen == Screen::Library && self.touches.down.first().is_some_and(|t| t.2 < self.side_w) {
             self.side_y = (self.side_y - dy).clamp(0.0, self.side_tall.max(0.0));
         } else if self.screen == Screen::Library {
@@ -6217,30 +6983,30 @@ impl App {
         let (a, b) = ([down[0].2, down[0].3], [down[1].2, down[1].3]);
         let room_q = self.pinch_target(a, b);
         let step = self.step_pinch_target(a, b);
-        let (kind, q, line, step_open, step_close) = match (room_q, step) {
-            (Some(q), Some(st)) => {
-                let cam = self.camera;
-                let (wa, wb) = (cam.to_world(a[0], a[1]), cam.to_world(b[0], b[1]));
-                let mid_y = (wa[1] + wb[1]) / 2.0;
-                let room_anchor = self.note().map_or(f32::INFINITY, |n| n.questions[q].frame.bottom());
-                if (mid_y - st.anchor).abs() <= (mid_y - room_anchor).abs() {
-                    (PinchKind::Step, st.q, st.line, st.open, st.close)
-                } else {
-                    (PinchKind::Room, q, 0, None, None)
-                }
-            }
-            (Some(q), None) => (PinchKind::Room, q, 0, None, None),
-            (None, Some(st)) => (PinchKind::Step, st.q, st.line, st.open, st.close),
-            (None, None) => return,
-        };
+        let word = self.word_pinch_target(a, b);
+        let mid_y = (self.camera.to_world(a[0], a[1])[1] + self.camera.to_world(b[0], b[1])[1]) / 2.0;
+        let room = room_q.and_then(|q| {
+            let anchor = self.note()?.questions[q].frame.bottom();
+            Some(StepTarget { kind: PinchKind::Room, item: 0, q, auto: None, line: 0, anchor, open: None, close: None })
+        });
+        let far = |t: &StepTarget| (t.anchor - mid_y).abs();
+        // Equal distances go to the step, as the smaller target.
+        let Some(target) = step.into_iter().chain(word).chain(room).min_by(|a, b| far(a).total_cmp(&far(b))) else { return };
+        let StepTarget { kind, item, q, auto, line, open: step_open, close: step_close, .. } = target;
         let Some(n) = self.note() else { return };
-        let max_extra = crate::room::ROOM_MAX.min(crate::room::room_left(n.questions[q].frame));
+        let max_extra = if kind == PinchKind::Word || auto.is_some() {
+            0.0
+        } else {
+            crate::room::ROOM_MAX.min(crate::room::room_left(n.questions[q].frame))
+        };
         self.pinch = Some(PinchRoom {
             kind,
             line,
+            auto,
             step_open,
             step_close,
             q,
+            item,
             ids: [down[0].0, down[1].0],
             start_span_x: (b[0] - a[0]).abs(),
             start_span_y: (b[1] - a[1]).abs(),
@@ -6267,12 +7033,21 @@ impl App {
             && n.lines(q).get(l).is_some_and(|line| matches!(line.state, State::Right | State::Wrong | State::DomainOnly))
     }
 
+    /// [`App::step_tip_eligible`] for a line of loose handwriting.
+    fn step_tip_eligible_auto(&self, i: usize, key: u64, l: usize) -> bool {
+        let Some(spec) = self.auto_now.as_ref().and_then(|(x, _, specs)| (*x == self.notes[i].id).then(|| specs.iter().find(|s| s.key == key)).flatten()) else { return false };
+        if !crate::auto::valid(&self.notes[i], spec) || spec.lines.get(l).is_none() {
+            return false;
+        }
+        matches!(self.live_mark_auto(key, l), Some(LiveMark::Check | LiveMark::Cross | LiveMark::Diamond))
+    }
+
     /// Whether a spread on the open local tip may reveal the online
     /// layer: exactly what opening consent by tap can show (a cached
     /// answer, or the consent card), never a failed setup. Revealing
     /// it sends nothing; only the card's own Send does.
-    fn step_explain_eligible(&self, i: usize, q: usize, l: usize) -> bool {
-        let Some(ctx) = self.explain_context_for(i, q, l) else { return false };
+    fn step_explain_eligible(&self, i: usize, q: usize, l: usize, auto: Option<u64>) -> bool {
+        let Some(ctx) = self.explain_context_for(i, q, l, auto) else { return false };
         if self.explainer.has_key() && self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)).is_some() {
             return true;
         }
@@ -6283,24 +7058,38 @@ impl App {
     /// release: ink, proof and camera are never touched here, and no
     /// request is queued. Closing the consent layer only hides it, so
     /// a spread can reveal the same card again.
-    fn apply_step_arm(&mut self, q: usize, l: usize, arm: StepArm) {
+    fn apply_step_arm(&mut self, q: usize, l: usize, auto: Option<u64>, arm: StepArm) {
         let Screen::Note(i) = self.screen else { return };
+        let same = |t: &LiveTip| t.q == q && t.auto == auto && t.line == l;
         match arm {
-            StepArm::OpenTip => {
-                if self.step_tip_eligible(i, q, l) {
-                    self.open_live_tip(q, l);
+            StepArm::OpenTip => match auto {
+                Some(key) => {
+                    if self.step_tip_eligible_auto(i, key, l) {
+                        self.open_live_tip_auto(key, l);
+                    }
+                }
+                None => {
+                    if self.step_tip_eligible(i, q, l) {
+                        self.open_live_tip(q, l);
+                    }
+                }
+            },
+            StepArm::OpenEvidence | StepArm::CloseEvidence => {
+                if let Some(tip) = self.live_tip.as_mut().filter(|t| same(t)) {
+                    tip.level = if arm == StepArm::OpenEvidence { 2 } else { 1 };
+                    tip.explain = None;
+                    self.dirty = true;
                 }
             }
             StepArm::OpenExplain => {
-                let open = self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l && t.explain.is_none());
-                if open && self.step_explain_eligible(i, q, l) {
+                let open = self.live_tip.as_ref().is_some_and(|t| same(t) && t.explain.is_none());
+                if open && self.step_explain_eligible(i, q, l, auto) {
                     self.open_explain_consent();
                 }
             }
             StepArm::CloseExplain => {
                 if let Some(tip) = &mut self.live_tip {
-                    if tip.q == q
-                        && tip.line == l
+                    if same(tip)
                         && matches!(tip.explain, Some(ExplainUi::Consent { .. } | ExplainUi::Done(_) | ExplainUi::Failed(_)))
                     {
                         tip.explain = None;
@@ -6308,8 +7097,16 @@ impl App {
                     }
                 }
             }
+            StepArm::OpenGap => {
+                self.open_gap(q, l);
+            }
+            StepArm::CloseGap => {
+                if self.opened_gap.as_ref().is_some_and(|g| g.q == q && g.line == l) {
+                    self.close_gap();
+                }
+            }
             StepArm::CloseTip => {
-                if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l) {
+                if self.live_tip.as_ref().is_some_and(same) {
                     self.hint_open.go(0.0, self.now, 0.25);
                     self.dirty = true;
                 }
@@ -6317,14 +7114,237 @@ impl App {
         }
     }
 
+    /// Opens the proved steps between lines `l - 1` and `l` in the
+    /// space between them. Display only: the lines are typeset soft
+    /// ink, never saved, and fold away on pinch-in, pen down or edit.
+    fn open_gap(&mut self, q: usize, l: usize) {
+        let Screen::Note(i) = self.screen else { return };
+        let Some((before, after, lines)) = self.steps_between(i, q, l) else { return };
+        self.hint = None;
+        self.live_tip = None;
+        self.word_hint = None;
+        self.opened_gap = Some(OpenedGap {
+            q,
+            line: l,
+            lines,
+            before,
+            after,
+        });
+        self.hint_open = Ease::at(0.0);
+        self.hint_open.go(1.0, self.now, 0.32);
+        self.dirty = true;
+    }
+
+    fn close_gap(&mut self) {
+        if self.opened_gap.is_some() {
+            self.hint_open.go(0.0, self.now, 0.25);
+            self.dirty = true;
+        }
+    }
+
+    /// The work skipped between line `l` of question `q` and the one
+    /// before it, with both lines' words. None unless both are proved, or
+    /// the first is the given, and something was skipped.
+    fn steps_between(&self, i: usize, q: usize, l: usize) -> Option<(String, String, Vec<String>)> {
+        let (before, after) = self.proved_pair(i, q, l)?;
+        let lines = crate::insight::between(before, after);
+        (!lines.is_empty()).then(|| (before.to_string(), after.to_string(), lines))
+    }
+
+    /// What lines `l - 1` and `l` say, when both are proved.
+    fn proved_pair(&self, i: usize, q: usize, l: usize) -> Option<(&str, &str)> {
+        let n = &self.notes[i];
+        let above = l.checked_sub(1)?;
+        let (states, texts, lines) = (n.line_states().get(&q)?, n.line_texts.get(&q)?, n.lines(q));
+        let right = |k: usize| lines.get(k).is_some_and(|line| line.state == State::Right);
+        let given = above == 0 && matches!(states.first(), Some(LineState::Given | LineState::Premise));
+        if !n.questions.get(q)?.alive || !right(l) || !(right(above) || given) {
+            return None;
+        }
+        Some((texts.get(above)?, texts.get(l)?))
+    }
+
+    /// Whether the opened steps still belong between the same two lines.
+    fn gap_still(&self, i: usize, g: &OpenedGap) -> bool {
+        self.proved_pair(i, g.q, g.line) == Some((&g.before, &g.after))
+    }
+
+    /// The level move a settled typed-box gesture takes.
+    fn apply_word_arm(&mut self, item: usize, para: usize, arm: StepArm) {
+        if arm == StepArm::OpenTip {
+            return self.open_word_hint(item, para);
+        }
+        if self.word_hint.as_ref().is_none_or(|h| (h.item, h.para) != (item, para)) {
+            return;
+        }
+        match arm {
+            StepArm::OpenExplain if self.word_explain_eligible(item, para) => self.fill_word_consent(item, para),
+            StepArm::CloseTip => self.hint_open.go(0.0, self.now, 0.25),
+            StepArm::OpenEvidence | StepArm::CloseEvidence | StepArm::CloseExplain => {
+                if let Some(h) = &mut self.word_hint {
+                    h.explain = None;
+                    match arm {
+                        StepArm::OpenEvidence => h.level = 2,
+                        StepArm::CloseEvidence => h.level = 1,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn word_explain_ctx(&self, item: usize, para: usize) -> Option<explainer::ExplainContext> {
+        let Screen::Note(i) = self.screen else { return None };
+        let text = match &self.notes[i].items().get(item)?.body {
+            Body::Words { text, .. } => text.clone(),
+            _ => return None,
+        };
+        let source = words::paragraph(&text, para)?.trim().to_string();
+        let state = words::checks(&text).get(para).cloned().flatten()?;
+        let LineState::Wrong { counterexample } = &state else { return None };
+        let previous = words::context(&text, para).map(|(p, _)| p.to_string());
+        let current = source.clone();
+        let (witness, _) = self.state_message(&state, previous.as_deref(), Some(&current));
+        Some(explainer::ExplainContext {
+            previous,
+            current,
+            witness,
+            lane: explainer::lane_of(counterexample),
+        })
+    }
+
+    pub(crate) fn word_explain_eligible(&self, item: usize, para: usize) -> bool {
+        let Some(ctx) = self.word_explain_ctx(item, para) else { return false };
+        if self.explainer.has_key() && self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)).is_some() {
+            return true;
+        }
+        explainer::build(&self.explainer, &ctx).is_ok()
+    }
+
+    /// What a spread and a pinch across this typed line would do.
+    fn word_arms(&self, item: usize, para: usize) -> (Option<StepArm>, Option<StepArm>) {
+        match self.word_hint.as_ref().filter(|h| self.hint_open.to == 1.0 && (h.item, h.para) == (item, para)) {
+            None => (Some(StepArm::OpenTip), None),
+            Some(h) => self.level_arms(h.level, h.hint_text.is_some(), h.explain.as_ref(), || self.word_explain_eligible(item, para)),
+        }
+    }
+
+    /// Fills a typed paragraph's consent card the way a handwritten
+    /// step's is filled: a cache hit shows the words, else the card.
+    /// Nothing is sent here; only Send does that.
+    fn fill_word_consent(&mut self, item: usize, para: usize) {
+        let Some(ctx) = self.word_explain_ctx(item, para) else { return };
+        let fingerprint = explainer::fingerprint(&self.explainer, &ctx);
+        let level = self.evidence_level();
+        if self.explainer.has_key() {
+            if let Some(text) = self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)) {
+                let text = text.to_string();
+                if let Some(h) = &mut self.word_hint {
+                    h.explain = Some(ExplainUi::Done(text));
+                    h.level = level;
+                }
+                self.dirty = true;
+                return;
+            }
+        }
+        let explain = match explainer::build(&self.explainer, &ctx) {
+            Ok(built) => ExplainUi::Consent {
+                host: built.url.clone(),
+                model: self.explainer.model.trim().to_string(),
+                ctx,
+                preview: built.preview,
+                fingerprint,
+            },
+            Err(_) => ExplainUi::Failed(ExplainerError::NotSetUp),
+        };
+        if let Some(h) = &mut self.word_hint {
+            h.explain = Some(explain);
+            h.level = level;
+        }
+        self.dirty = true;
+    }
+
+    fn send_word_explanation(&mut self) {
+        let Screen::Note(i) = self.screen else { return };
+        let Some((item, para)) = self.word_hint.as_ref().map(|h| (h.item, h.para)) else { return };
+        let consent = self.word_hint.as_ref().and_then(|h| h.explain.clone());
+        let Some(ExplainUi::Consent { ctx, host, fingerprint, .. }) = consent else { return };
+        let refuse = |app: &mut App, explain: Option<ExplainUi>| {
+            if let Some(h) = &mut app.word_hint {
+                h.explain = explain;
+            }
+            app.dirty = true;
+        };
+        if self.explainer_pending.is_some() {
+            self.say("Wait for the explainer settings to save");
+            return refuse(self, None);
+        }
+        if !self.explainer.has_key() {
+            return refuse(self, Some(ExplainUi::Failed(ExplainerError::NoKey)));
+        }
+        let Some(now) = self.word_explain_ctx(item, para) else { return refuse(self, None) };
+        if explainer::fingerprint(&self.explainer, &now) != fingerprint {
+            return refuse(self, None);
+        }
+        let built = match explainer::build(&self.explainer, &ctx) {
+            Ok(built) => built,
+            Err(_) => return refuse(self, Some(ExplainUi::Failed(ExplainerError::NotSetUp))),
+        };
+        let cache_key = explainer::cache_key(&self.explainer, &ctx);
+        if let Some(text) = self.explain_cache.get(cache_key) {
+            let text = text.to_string();
+            return refuse(self, Some(ExplainUi::Done(text)));
+        }
+        let note = self.notes[i].id;
+        self.explain_serial += 1;
+        let id = self.explain_serial;
+        self.explain_flight = Some(ExplainFlight {
+            id,
+            note,
+            q: 0,
+            auto: None,
+            line: para,
+            fingerprint,
+            word: Some((item, para)),
+            cache_key,
+            generation: self.explainer_gen,
+            deadline: self.now + explainer::TIMEOUT_SECS as f64 + explainer::EXPIRY_SLACK_SECS,
+        });
+        self.explain_request = Some(ExplainerRequest {
+            id,
+            url: built.url,
+            body: built.body,
+            timeout_secs: explainer::TIMEOUT_SECS,
+        });
+        refuse(self, Some(ExplainUi::Waiting { host, fingerprint }));
+    }
+
+    fn cancel_word_explanation(&mut self) {
+        let had_consent = matches!(
+            self.word_hint.as_ref().and_then(|h| h.explain.as_ref()),
+            Some(ExplainUi::Consent { .. })
+        );
+        if had_consent {
+            self.revoke_explainer_cache();
+        }
+        if let Some(h) = &mut self.word_hint {
+            h.explain = None;
+        }
+        self.dirty = true;
+    }
+
     /// The checked step two fingers at screen `a` and `b` can move a
-    /// level on, or None for ordinary zoom: the step must be a live
-    /// handwritten line the checker decided, both fingers inside its
-    /// one question and astride the line's bottom edge, no graph under
-    /// either finger, and no overlay, modal control, pen stroke, text
-    /// box or open graph claiming the fingers first. Scripted lines
-    /// keep their tap hint; gesture levels for them would need a model
-    /// of their own. The line nearest the midpoint wins.
+    /// level on, or open the steps between two right lines, or None
+    /// for ordinary zoom. A wrong handwritten step must be a line the
+    /// checker decided, both fingers inside its one question and
+    /// astride the line's bottom edge; a right step opens its gap when
+    /// the fingers straddle its top edge and the checker proves steps
+    /// between it and the line before. No graph under either finger,
+    /// and no overlay, modal control, pen stroke, text box being
+    /// edited or open graph claiming the fingers first. Scripted
+    /// lines keep their tap hint. The edge nearest the midpoint wins.
     fn step_pinch_target(&self, a: [f32; 2], b: [f32; 2]) -> Option<StepTarget> {
         if self.reading
             || self.focus.is_some()
@@ -6343,9 +7363,10 @@ impl App {
         // gesture: claiming it below lifts that press, so its release
         // settles the gesture instead of tapping the tip. Any other
         // press — a button, a card, consent's Send — guards the gesture.
-        let pressed_live = match self.pressed {
-            None => None,
-            Some((_, Hit::LiveStep(q, l), _, _)) => Some((q, l)),
+        let (pressed_boxed, pressed_auto) = match self.pressed {
+            None => (None, None),
+            Some((_, Hit::LiveStep(q, l), _, _)) => (Some((q, l)), None),
+            Some((_, Hit::LiveStepAuto(key, l), _, _)) => (None, Some((key, l))),
             Some(_) => return None,
         };
         let Screen::Note(i) = self.screen else { return None };
@@ -6358,11 +7379,8 @@ impl App {
         let margin = 24.0 / cam.zoom.max(0.05);
         let (lo, hi) = (wa[1].min(wb[1]), wa[1].max(wb[1]));
         let mid_y = (wa[1] + wb[1]) / 2.0;
-        let open_tip = self
-            .live_tip
-            .as_ref()
-            .filter(|_| self.hint_open.to == 1.0)
-            .map(|t| (t.q, t.line));
+        let open_tip = self.live_tip.as_ref().filter(|_| self.hint_open.to == 1.0).map(|t| (t.auto, t.q, t.line));
+        let gap_open = self.opened_gap.as_ref().filter(|_| self.hint_open.to == 1.0).map(|g| (g.q, g.line));
         let mut best: Option<(f32, StepTarget)> = None;
         for q in n.alive() {
             let frame = n.questions[q].frame;
@@ -6376,27 +7394,34 @@ impl App {
             if n.alive().any(|o| o != q && (n.questions[o].frame.has(wa[0], wa[1]) || n.questions[o].frame.has(wb[0], wb[1]))) {
                 continue;
             }
-            for (l, line) in n.lines(q).iter().enumerate() {
-                if !matches!(line.state, State::Right | State::Wrong) || pressed_live.is_some_and(|p| p != (q, l)) {
+            let lines = n.lines(q);
+            for (l, line) in lines.iter().enumerate() {
+                // A press on either line beside a gap may lift into it.
+                let pressed = |k: usize| pressed_auto.is_none() && pressed_boxed.is_none_or(|p| p == (q, k));
+                if l > 0 && lo < line.top && line.top <= hi && (pressed(l) || pressed(l - 1)) {
+                    let prev = &lines[l - 1];
+                    let is_open = gap_open == Some((q, l));
+                    let (lx, lx1) = (prev.left.min(line.left) - 16.0 - margin, prev.right.max(line.right) + 32.0 + margin);
+                    let astride = lo >= prev.top - margin && hi <= frame.bottom() + margin && mid_y <= line.bottom + margin && [wa[0], wb[0]].iter().all(|x| (lx..=lx1).contains(x));
+                    let fits = if is_open { hi <= line.bottom + 340.0 } else { astride && self.steps_between(i, q, l).is_some() };
+                    if fits {
+                        // Anywhere in the space between is on the mark, and
+                        // beats the tip of the line whose edge it starts at.
+                        let anchor = mid_y.max(prev.bottom.min(line.top)).min(line.top.max(prev.bottom));
+                        let d = (mid_y - anchor).abs() - 0.01;
+                        let (open, close) = if is_open { (None, Some(StepArm::CloseGap)) } else { (Some(StepArm::OpenGap), None) };
+                        if best.is_none_or(|(bd, _)| d < bd) {
+                            best = Some((d, StepTarget { kind: PinchKind::Gap, item: 0, q, auto: None, line: l, anchor, open, close }));
+                        }
+                    }
+                }
+                if !matches!(line.state, State::Right | State::Wrong | State::DomainOnly) || !pressed(l) {
                     continue;
                 }
                 if !(lo < line.bottom && hi >= line.bottom) {
                     continue;
                 }
-                let is_open = open_tip == Some((q, l));
-                let (open, close) = if is_open {
-                    match &self.live_tip.as_ref().unwrap().explain {
-                        None => (
-                            self.step_explain_eligible(i, q, l).then_some(StepArm::OpenExplain),
-                            Some(StepArm::CloseTip),
-                        ),
-                        Some(ExplainUi::Waiting { .. }) => continue,
-                        Some(_) => (None, Some(StepArm::CloseExplain)),
-                    }
-                } else {
-                    (Some(StepArm::OpenTip), None)
-                };
-                if is_open {
+                if open_tip == Some((None, q, l)) {
                     // The lower finger may rest on the open tip below
                     // the line, even past the box's bottom edge, but
                     // never into another question (checked above).
@@ -6409,9 +7434,130 @@ impl App {
                         continue;
                     }
                 }
+                let (open, close) = self.step_arms(i, q, l, None);
                 let d = (mid_y - line.bottom).abs();
+                if (open.is_some() || close.is_some()) && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, StepTarget { kind: PinchKind::Step, item: 0, q, auto: None, line: l, anchor: line.bottom, open, close }));
+                }
+            }
+        }
+        // The same gesture on a decided line of loose handwriting, with
+        // the question's ink bounds standing in for a box frame.
+        for spec in self.auto_specs() {
+            if !crate::auto::valid(n, &spec) {
+                continue;
+            }
+            let frame = spec.bounds();
+            let inside_x = |x: f32| x >= frame.x - margin && x <= frame.right() + margin;
+            if !inside_x(wa[0]) || !inside_x(wb[0]) || lo < frame.y - margin {
+                continue;
+            }
+            if n.alive().any(|o| n.questions[o].frame.has(wa[0], wa[1]) || n.questions[o].frame.has(wb[0], wb[1])) {
+                continue;
+            }
+            for (l, line) in spec.lines.iter().enumerate() {
+                if !matches!(self.live_mark_auto(spec.key, l), Some(LiveMark::Check | LiveMark::Cross | LiveMark::Diamond)) || pressed_auto.is_some_and(|p| p != (spec.key, l)) || pressed_boxed.is_some() {
+                    continue;
+                }
+                if !(lo < line.bottom && hi >= line.bottom) {
+                    continue;
+                }
+                // Ink bounds end at the last line, so a finger below it
+                // has further to reach than in a drawn box.
+                if open_tip != Some((Some(spec.key), 0, l)) {
+                    let (lx, lx1) = (line.left - 16.0 - margin, line.right + 32.0 + margin);
+                    if !(lx <= wa[0] && wa[0] <= lx1 && lx <= wb[0] && wb[0] <= lx1) || hi > frame.bottom() + 4.0 * margin {
+                        continue;
+                    }
+                }
+                let (open, close) = self.step_arms(i, 0, l, Some(spec.key));
+                let d = (mid_y - line.bottom).abs();
+                if (open.is_some() || close.is_some()) && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, StepTarget { kind: PinchKind::Step, item: 0, q: 0, auto: Some(spec.key), line: l, anchor: line.bottom, open, close }));
+                }
+            }
+        }
+        best.map(|(_, st)| st)
+    }
+
+    /// The typed paragraph row two fingers astride can move a hint
+    /// level on, or None for ordinary zoom. Same guards as a
+    /// handwritten step; the row must be a paragraph the checker
+    /// proved wrong that the writer has not ignored.
+    fn word_pinch_target(&self, a: [f32; 2], b: [f32; 2]) -> Option<StepTarget> {
+        if self.reading
+            || self.focus.is_some()
+            || self.typing.is_some()
+            || self.live.is_some()
+            || self.menu.is_some()
+            || self.sure.is_some()
+            || self.pad.is_some()
+            || self.aid.holding()
+            || self.aid.lifting()
+            || self.aid.plot_open()
+        {
+            return None;
+        }
+        let pressed_word = match self.pressed {
+            None => None,
+            Some((_, Hit::Word(k, p), _, _)) => Some((k, p)),
+            Some(_) => return None,
+        };
+        let Screen::Note(i) = self.screen else { return None };
+        let n = &self.notes[i];
+        let cam = self.camera;
+        let (wa, wb) = (cam.to_world(a[0], a[1]), cam.to_world(b[0], b[1]));
+        if n.live_items().any(|it| matches!(it.body, Body::Graph(_)) && (it.bounds.has(wa[0], wa[1]) || it.bounds.has(wb[0], wb[1]))) {
+            return None;
+        }
+        let margin = 24.0 / cam.zoom.max(0.05);
+        let (lo, hi) = (wa[1].min(wb[1]), wa[1].max(wb[1]));
+        let mid_y = (wa[1] + wb[1]) / 2.0;
+        let gap = self.gap();
+        let mut best: Option<(f32, StepTarget)> = None;
+        for (k, item) in n.items().iter().enumerate() {
+            if !item.alive {
+                continue;
+            }
+            let Body::Words { text, size, look, ticks, .. } = &item.body else { continue };
+            let [mx, my] = item.middle();
+            let mut b = item.bounds;
+            b.y += gap.shift(item.question, mx, my);
+            let runs = words::runs(&self.scene.text, text, *size, look, *ticks, b.w, self.shelf.prefs.sums);
+            for (row, run) in runs.iter().enumerate() {
+                let para = run.para;
+                if pressed_word.is_some_and(|p| p != (k, para)) {
+                    continue;
+                }
+                if !matches!(run.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. })) {
+                    continue;
+                }
+                if self.ignored(k, para) {
+                    continue;
+                }
+                let top = b.y + row as f32 * size * words::LEAD;
+                let bottom = top + size * words::LEAD;
+                if !(lo < bottom && hi >= bottom) {
+                    continue;
+                }
+                let (lx, lx1) = (b.x - margin, b.x + b.w + margin);
+                if !(lx <= wa[0] && wa[0] <= lx1 && lx <= wb[0] && wb[0] <= lx1) {
+                    continue;
+                }
+                if !(top - margin <= mid_y && mid_y <= bottom + margin) {
+                    continue;
+                }
+                // A line with nothing to say keeps ordinary zoom.
+                if self.word_hint_content(text, para).is_none() {
+                    continue;
+                }
+                let (open, close) = self.word_arms(k, para);
+                if open.is_none() && close.is_none() {
+                    continue;
+                }
+                let d = (mid_y - bottom).abs();
                 if best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, StepTarget { q, line: l, anchor: line.bottom, open, close }));
+                    best = Some((d, StepTarget { kind: PinchKind::Word, item: k, q: k, auto: None, line: para, anchor: bottom, open, close }));
                 }
             }
         }
@@ -6497,7 +7643,7 @@ impl App {
                         let extra = ((span_y - pr.start_span_y) / zoom.max(0.05)).clamp(0.0, pr.max_extra);
                         let decide = match pr.kind {
                             PinchKind::Room => crate::room::pinch_decide(span_x - pr.start_span_x, span_y - pr.start_span_y),
-                            PinchKind::Step => crate::room::pinch_decide_two_way(
+                            PinchKind::Step | PinchKind::Gap | PinchKind::Word => crate::room::pinch_decide_two_way(
                                 span_x - pr.start_span_x,
                                 span_y - pr.start_span_y,
                                 pr.step_open.is_some(),
@@ -6516,8 +7662,17 @@ impl App {
                                 // Claiming lifts a press on this very step,
                                 // so the release settles this gesture
                                 // instead of tapping the tip.
-                                if pr.kind == PinchKind::Step
-                                    && self.pressed.is_some_and(|(_, h, ..)| h == Hit::LiveStep(pr.q, pr.line))
+                                let lifts = |h: Hit| match pr.auto {
+                                    Some(key) => h == Hit::LiveStepAuto(key, pr.line),
+                                    None => h == Hit::LiveStep(pr.q, pr.line) || pr.kind == PinchKind::Gap && pr.line > 0 && h == Hit::LiveStep(pr.q, pr.line - 1),
+                                };
+                                if matches!(pr.kind, PinchKind::Step | PinchKind::Gap)
+                                    && self.pressed.is_some_and(|(_, h, ..)| lifts(h))
+                                {
+                                    self.pressed = None;
+                                }
+                                if pr.kind == PinchKind::Word
+                                    && self.pressed.is_some_and(|(_, h, ..)| h == Hit::Word(pr.item, pr.line))
                                 {
                                     self.pressed = None;
                                 }
@@ -6575,10 +7730,16 @@ impl App {
                         self.add_room(pr.q, pr.extra);
                     }
                 }
-                PinchKind::Step => {
+                PinchKind::Step | PinchKind::Gap => {
                     let arm = if span_change > 0.0 { pr.step_open } else { pr.step_close };
                     if let Some(arm) = arm.filter(|_| crate::room::pinch_settles_step(span_change, pr.velocity)) {
-                        self.apply_step_arm(pr.q, pr.line, arm);
+                        self.apply_step_arm(pr.q, pr.line, pr.auto, arm);
+                    }
+                }
+                PinchKind::Word => {
+                    let arm = if span_change > 0.0 { pr.step_open } else { pr.step_close };
+                    if let Some(arm) = arm.filter(|_| crate::room::pinch_settles_step(span_change, pr.velocity)) {
+                        self.apply_word_arm(pr.item, pr.line, arm);
                     }
                 }
             }
@@ -6684,6 +7845,13 @@ impl App {
     }
 
     pub(crate) fn gap(&self) -> Gap {
+        if let Some(g) = &self.opened_gap {
+            if let Some(n) = self.note() {
+                let by = (g.lines.len() as f32 * crate::paper::GAP_ROW + 20.0) * self.hint_open.now(self.now);
+                return Gap::open(n, g.q, g.line - 1, by);
+            }
+            return Gap::default();
+        }
         let (Some((q, l)), Some(n)) = (self.hint, self.note()) else { return Gap::default() };
         Gap::open(n, q, l, HINT * self.hint_open.now(self.now))
     }

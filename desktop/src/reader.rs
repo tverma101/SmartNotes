@@ -790,7 +790,7 @@ mod tests {
             strokes: Vec::new(),
             fingerprint: 1,
         };
-        let batch = Batch { id: 7, lines: vec![Some(input), None], premise: None, scaffold: None };
+        let batch = Batch { id: 7, lines: vec![Some(input), None], premise: None, scaffold: None, auto: false };
         let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         let reads = worker.read_batch(&batch, &AtomicBool::new(false)).unwrap();
         assert_eq!(reads.len(), 2);
@@ -838,7 +838,7 @@ mod tests {
             strokes: Vec::new(),
             fingerprint: 1,
         };
-        let batch = Batch { id: 7, lines: vec![Some(input)], premise: None, scaffold: None };
+        let batch = Batch { id: 7, lines: vec![Some(input)], premise: None, scaffold: None, auto: false };
         let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         assert_eq!(worker.read_batch(&batch, &AtomicBool::new(false)), Err(()));
     }

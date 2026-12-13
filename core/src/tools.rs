@@ -164,6 +164,22 @@ impl App {
             },
         };
         let Some(live) = live else { return };
+        if matches!(live, Live::Draw { .. }) {
+            self.last_activity = self.now;
+            if self.opened_gap.is_some() {
+                self.opened_gap = None;
+                self.hint_open.go(0.0, self.now, 0.25);
+            }
+            if let Screen::Note(i) = self.screen {
+                let q_at = self.notes[i]
+                    .alive()
+                    .find(|&q| self.notes[i].questions[q].frame.has(x, y));
+                if let Some(q) = q_at {
+                    self.write_seen = Some((self.notes[i].id, q));
+                    self.auto_tidy_question(i, q, Some(y));
+                }
+            }
+        }
         self.aid.starting();
         let grab = matches!(live, Live::Grab { .. } | Live::Words { .. } | Live::Grow { .. });
         self.live = Some((p.id, live));
@@ -410,7 +426,8 @@ impl App {
                 }
                 let mut s = Item { heard, ..Item::ink(points, nib, color) };
                 s.shift(0.0, -dy);
-                let (id, cramped) = n.add_drawn_ink(s, start);
+                let Screen::Note(i) = self.screen else { return };
+                let (id, cramped) = self.add_pen_ink(i, s, start);
                 self.ink_changed();
                 if cramped {
                     self.say("No room in this question. Undo or move your ink.");
