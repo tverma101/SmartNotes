@@ -1219,9 +1219,26 @@ pub(super) fn rounds_to(actual: &str, claimed: &str) -> bool {
         return false;
     }
     let nowhere = Span::at(0.0);
-    let read = |text: &str| span(&parse(text).ok()?, nowhere).map(Span::middle);
+    let read = |text: &str| span(&parse(&plain_roots(text)).ok()?, nowhere).map(Span::middle);
     let (Some(actual), Some(claimed)) = (read(actual), read(claimed)) else {
         return false;
     };
     (actual - claimed).abs() <= 0.5 * 10f64.powi(-(places.len() as i32)) * (1.0 + 1e-6)
+}
+
+/// `3√2/2` as the parser reads it, `3sqrt(2)/2`.
+fn plain_roots(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut parts = text.split('√');
+    out.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        let digits = part.len() - part.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let (inside, after) = part.split_at(digits);
+        if digits == 0 {
+            out.push_str(&format!("sqrt{part}"));
+        } else {
+            out.push_str(&format!("sqrt({inside}){after}"));
+        }
+    }
+    out
 }

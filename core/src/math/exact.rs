@@ -1752,68 +1752,34 @@ fn exact_rat_text(value: Rational) -> String {
     }
 }
 
+/// One term as it would be written by hand: `pi/4`, `3√2/2`, `2*2^(1/3)`.
 fn exact_piece_text(atom: ExactAtom, coeff: Rational) -> String {
-    let one = coeff == Rational::ONE;
-    match atom {
+    let body = match atom {
+        ExactAtom::Pi(1) => "pi".to_string(),
+        ExactAtom::Pi(k) if k > 1 => format!("pi^{k}"),
         ExactAtom::Pi(k) => {
-            if k == 1 {
-                if one {
-                    "pi".to_string()
-                } else {
-                    format!("{}pi", exact_rat_text(coeff))
-                }
-            } else if k > 1 {
-                if one {
-                    format!("pi^{k}")
-                } else {
-                    format!("{}pi^{k}", exact_rat_text(coeff))
-                }
-            } else if one {
-                format!("1/pi^{}", -k)
-            } else {
-                format!("{}/pi^{}", exact_rat_text(coeff), -k)
-            }
-        }
-        ExactAtom::Euler(r) => {
-            let body = if r == Rational::ONE {
-                "e".to_string()
-            } else if r.denom() == 1 {
-                format!("e^{}", r.numer())
-            } else {
-                format!("e^({})", exact_rat_text(r))
+            let below = if k == -1 { "pi".to_string() } else { format!("pi^{}", -k) };
+            return match coeff.denom() {
+                1 => format!("{}/{below}", coeff.numer()),
+                d => format!("{}/({d}{below})", coeff.numer()),
             };
-            if one {
-                body
-            } else {
-                format!("{}{body}", exact_rat_text(coeff))
-            }
         }
-        ExactAtom::PowOf(base, exp) => {
-            let body = if exp.denom() == 1 {
-                format!("{}^{}", exact_rat_text(base), exp.numer())
-            } else {
-                format!("{}^({})", exact_rat_text(base), exact_rat_text(exp))
-            };
-            if one {
-                body
-            } else {
-                format!("{}{body}", exact_rat_text(coeff))
-            }
-        }
-        ExactAtom::Root(d) => {
-            if one {
-                format!("\u{221a}{d}")
-            } else {
-                format!("{}\u{221a}{d}", exact_rat_text(coeff))
-            }
-        }
-        ExactAtom::Ln(n) => {
-            if one {
-                format!("ln({n})")
-            } else {
-                format!("{}ln({n})", exact_rat_text(coeff))
-            }
-        }
+        ExactAtom::Euler(r) if r == Rational::ONE => "e".to_string(),
+        ExactAtom::Euler(r) if r.denom() == 1 => format!("e^{}", r.numer()),
+        ExactAtom::Euler(r) => format!("e^({})", exact_rat_text(r)),
+        ExactAtom::PowOf(base, exp) => format!("{}^({})", exact_rat_text(base), exact_rat_text(exp)),
+        ExactAtom::Root(d) => format!("√{d}"),
+        ExactAtom::Ln(n) => format!("ln({n})"),
+    };
+    // `22^(1/3)` would be read as one number.
+    let times = if matches!(atom, ExactAtom::PowOf(..)) { "*" } else { "" };
+    let above = match coeff.numer() {
+        1 => body,
+        n => format!("{n}{times}{body}"),
+    };
+    match coeff.denom() {
+        1 => above,
+        d => format!("{above}/{d}"),
     }
 }
 

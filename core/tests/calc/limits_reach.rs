@@ -151,3 +151,13 @@ fn one_root_written_two_ways_is_one_number() {
     }
     assert!(is_wrong("lim_{x->2} x^(4/3) = 2^(5/3)"));
 }
+
+#[test]
+fn a_rounded_limit_is_not_called_wrong() {
+    for line in ["lim_{x->inf} (1+1/x)^x = 2.718", "lim_{x->2} sqrt(x)/2 = 0.707", "lim_{x->1/3} x = 0.333"] {
+        assert!(!is_green(line) && !is_wrong(line), "{line}: {:?}", state(line));
+    }
+    for line in ["lim_{x->inf} (1+1/x)^x = 2.719", "lim_{x->2} x = 2.1"] {
+        assert!(is_wrong(line), "{line}: {:?}", state(line));
+    }
+}

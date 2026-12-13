@@ -56,6 +56,13 @@ pub fn limit_claim(input: &str) -> Result<LimitClaim, StepError> {
     };
     match (constant(claim.actual), constant(claim.claimed)) {
         (Some(actual), Some(claimed)) if !actual.proved_ne(&claimed) => Err(StepError::UnsupportedLimit),
+        // The value rounded is not equal to it, but it is no mistake either.
+        (Some(actual), Some(_))
+            if split_exact_equality(input)
+                .is_some_and(|(_, written)| super::definite::rounds_to(&actual.text(), written)) =>
+        {
+            Err(StepError::UnsupportedLimit)
+        }
         _ => Ok(claim),
     }
 }
