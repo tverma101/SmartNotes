@@ -882,6 +882,27 @@ pub fn chain_continues_after(lines: &[&str], index: usize, ctx: &ChainContext) -
         .is_some_and(|next| is_chain_continuation(lines[next]))
 }
 
+/// The right side of a plain one-equals line, as the value a following
+/// `= ...` line goes on from: `f'(x) = 2x + 2` then `= 2(x + 1)`.
+pub fn carried_value(text: &str) -> Option<ChainValue> {
+    let parts = split_top_equals(text.trim())?;
+    let [left, right] = parts.as_slice() else {
+        return None;
+    };
+    if left.is_empty() {
+        return None;
+    }
+    parse_value(right, 0).filter(|value| matches!(value, ChainValue::Expr(_)))
+}
+
+/// Whether a continuation speaks of the same letters as the value it goes
+/// on from. `y = 2x + 1` then `= 7` is `x` filled in, not a false step.
+pub fn same_letters(from: &ChainValue, rest: &str) -> bool {
+    let letters = |text: &str| -> Vec<char> { ('a'..='z').filter(|v| *v != 'e' && names_var(text, *v)).collect() };
+    let of = letters(&norm_text(from));
+    split_top_equals(rest.trim()).is_some_and(|parts| parts.iter().all(|part| letters(part) == of))
+}
+
 /// Whether a line carries several equals signs, or an operator on both
 /// sides of one, in the chain reading. Plain multi-equals lines keep the
 /// equation lanes' reading.

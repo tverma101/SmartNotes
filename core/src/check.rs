@@ -16,13 +16,13 @@ use crate::math::{
     MethodCheck,
     is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
     is_sequence_claim, limit_claim, series_claim, DiscreteScope, SequenceScope, SequenceVerdict,
-    SignChartScope, StatsScope, TriangleScope,
+    FunctionScope, FunctionVerdict, SignChartScope, StatsScope, TriangleScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
     StepError, TrigCheck, TrigProof, UnitCheck, MAX_LINE_BYTES,
-    chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step,
-    is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation, value_of,
+    carried_value, chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step,
+    is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation, same_letters, value_of,
     ChainContext,
     ChainValue, ChainVerdict,
 };
@@ -293,6 +293,9 @@ fn check_inner_with_deps(
     let mut chain_last: Option<ChainValue> = None;
     let mut chain_root: Option<usize> = None;
     let mut chain_tail = 0usize;
+    // Bare function statements scope every claim that names them in this
+    // box, exactly as a `given` does in a typed box.
+    let function_scope = FunctionScope::new(lines);
     for (i, line) in lines.iter().enumerate() {
         // Past the per-line input budget a line is grey, never parsed, so no
         // single line can force unbounded checker work. Context lines are
@@ -368,13 +371,29 @@ fn check_inner_with_deps(
                     || (discrete_scope.is_definition(between)
                         && discrete_scope.definition_error(between).is_none())
             });
-            let active = chain_question.is_some() && spliced;
-            if !active {
+            let rest = line.trim().strip_prefix('=').unwrap_or("");
+            // With no run going, the right side of the line above starts one:
+            // its own verdict stands, and this line says that side again.
+            if !(chain_question.is_some() && spliced) {
+                chain_question = None;
+                let above = (0..i).rev().find(|&at| !chain_ctx.is_context_line(lines[at]));
+                let holds = |at: usize| {
+                    !matches!(states[at], LineState::Wrong { .. } | LineState::Carried { .. } | LineState::Unsupported(_))
+                };
+                if let Some((at, value)) = above.filter(|&at| holds(at)).and_then(|at| Some((at, carried_value(lines[at])?))) {
+                    if same_letters(&value, rest) {
+                        chain_question = Some(at);
+                        chain_value = Some(value.clone());
+                        chain_last = Some(value);
+                        chain_root = None;
+                    }
+                }
+            }
+            if chain_question.is_none() {
                 chain_question = None;
                 states.push(LineState::Unsupported(StepError::NoContext));
                 continue;
             }
-            let rest = line.trim().strip_prefix('=').unwrap_or("");
             let (verdict, used, last_elem) = continuation_claim(
                 chain_value.as_ref().unwrap(),
                 chain_last.as_ref().unwrap(),
@@ -534,6 +553,88 @@ fn check_inner_with_deps(
                 deps[i] = Some(Vec::new());
             }
             states.push(state);
+            continue;
+        }
+        // A named-function statement is context for this box, never
+        // marked right; a claim naming a defined function is judged
+        // against that definition and is never cached without it. Lines
+        // no definition claims keep their existing lanes below.
+        if function_scope.claims_at(i, line) {
+            bounded = None;
+            bounded_root = None;
+            let chain_prev =
+                last_proven.filter(|&known| function_scope.is_chain_eq(known));
+            let supplies = function_scope.supplies_context(i, line);
+            match function_scope.check_at(i, line, chain_prev) {
+                Ok(FunctionVerdict::Right { .. }) => {
+                    states.push(LineState::Proven);
+                    if supplies {
+                        last_proven = Some(i);
+                        root = None;
+                        system_premises.clear();
+                    }
+                }
+                Ok(FunctionVerdict::Recovered { .. }) => {
+                    states.push(LineState::Recovered);
+                    if supplies {
+                        last_proven = Some(i);
+                        root = None;
+                        system_premises.clear();
+                    }
+                }
+                Ok(FunctionVerdict::Derivative { domain, .. }) => {
+                    states.push(LineState::Derivative { domain });
+                }
+                Ok(FunctionVerdict::Limit { claim, .. }) => {
+                    states.push(LineState::Limit {
+                        value: claim.actual,
+                        continuity: claim.continuity,
+                    });
+                }
+                Ok(FunctionVerdict::Wrong {
+                    counterexample,
+                    used,
+                }) => {
+                    deps[i] = Some(used);
+                    states.push(LineState::Wrong { counterexample });
+                    if supplies {
+                        root = Some(i);
+                    }
+                }
+                Ok(FunctionVerdict::Carried {
+                    root: carried_root,
+                    counterexample,
+                    used,
+                }) => {
+                    deps[i] = Some(used);
+                    states.push(LineState::Carried {
+                        root: carried_root,
+                        counterexample,
+                    });
+                    if supplies && root.is_none() {
+                        root = Some(i);
+                    }
+                }
+                Ok(FunctionVerdict::Context) => states.push(LineState::Premise),
+                Err(error) => {
+                    states.push(LineState::Unsupported(error));
+                    if supplies && error != StepError::IncompleteSolutions {
+                        last_proven = None;
+                        root = None;
+                        broken = true;
+                        system_premises.clear();
+                    }
+                }
+            }
+            continue;
+        }
+        if function_scope.is_definition(i) {
+            bounded = None;
+            bounded_root = None;
+            states.push(match function_scope.definition_error(i) {
+                Some(error) => LineState::Unsupported(error),
+                None => LineState::Premise,
+            });
             continue;
         }
         // A limit claim is an exercise in itself, not a step from the line

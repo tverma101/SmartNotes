@@ -352,3 +352,30 @@ fn the_right_number_from_the_wrong_antiderivative_is_not_proven() {
     assert_eq!(marks(&["int_0^1 x dx = [x/2]_0^1"]), "?");
     assert_eq!(marks(&["int_0^2 x^2 dx = [x^2/2]_0^2"]), "x");
 }
+
+#[test]
+fn an_equals_line_goes_on_from_any_line_that_holds() {
+    for (lines, want) in [
+        (&["f(x) = x^2", "f'(x) = 2x", "= 3x"][..], "?+x"),
+        (&["f(x) = (x+1)^2", "= x^2 + 2x + 1"], "?+"),
+        (&["f(x) = (x+1)^2", "= x^2 + 1"], "?x"),
+        (&["2x = 10", "x = 10/2", "= 5"], "?++"),
+        (&["2x = 10", "x = 10/2", "= 4"], "?+x"),
+        (&["d/dx (x^2 + 1)^3 = 3(x^2+1)^2 (2x)", "= 6x(x^2+1)^2"], "++"),
+        // A number put in for x is not a false step.
+        (&["y = 2x + 1", "= 7"], "??"),
+        (&["2x = 4", "= x = 2"], "??"),
+        // Nothing goes on from a line that is wrong.
+        (&["f(x) = x^2", "f'(x) = 3x", "= 3x"], "?x?"),
+    ] {
+        let got: String = states(lines)
+            .iter()
+            .map(|s| match s {
+                LineState::Wrong { .. } => 'x',
+                LineState::Unsupported(_) | LineState::Premise => '?',
+                _ => '+',
+            })
+            .collect();
+        assert_eq!(got, want, "{lines:?}");
+    }
+}

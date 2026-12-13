@@ -18,6 +18,7 @@ pub fn is_relation(input: &str) -> bool {
         || is_sequence_claim(input)
         || is_taylor_claim(input)
         || is_stats_claim(input)
+        || functions::is_claim_shape(input)
     {
         return true;
     }
@@ -351,6 +352,30 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             Ok(SequenceVerdict::Context) => Step::Unsupported(StepError::UnsupportedSeries),
             Err(error) => Step::Unsupported(error),
         };
+    }
+    // A named-function claim against the definition beside it is judged
+    // by expansion into the existing lanes. Lines with no definition in
+    // the pair fall through to their own lanes unchanged.
+    {
+        let scope = functions::FunctionScope::new(&[previous, current]);
+        if scope.claims_at(1, current) {
+            return match scope.check_at(1, current, None) {
+                Ok(
+                    FunctionVerdict::Right { .. }
+                    | FunctionVerdict::Recovered { .. }
+                    | FunctionVerdict::Derivative { .. }
+                    | FunctionVerdict::Limit { .. }
+                    | FunctionVerdict::Context,
+                ) => Step::Right,
+                Ok(FunctionVerdict::Wrong { counterexample, .. }) => {
+                    Step::Wrong { counterexample }
+                }
+                Ok(FunctionVerdict::Carried {
+                    counterexample, ..
+                }) => Step::Wrong { counterexample },
+                Err(error) => Step::Unsupported(error),
+            };
+        }
     }
     // A unit claim is self-contained too. The previous line only refuses a
     // line that mixes units with another lane, so no line is judged twice.

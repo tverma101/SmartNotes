@@ -31,6 +31,7 @@ mod division;
 mod evidence;
 mod exact;
 mod exp_log;
+mod functions;
 mod givens;
 mod improper;
 mod inequality;
@@ -102,9 +103,9 @@ pub use self::check::{
     is_relation, is_trig_claim, MAX_LINE_BYTES,
 };
 pub use self::chains::{
-    chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step,
+    carried_value, chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step,
     is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation,
-    is_substitution_line, value_of, ChainContext, ChainValue, ChainVerdict,
+    is_substitution_line, same_letters, value_of, ChainContext, ChainValue, ChainVerdict,
 };
 pub use self::relation::{is_constant_claim, is_radical_claim};
 pub use self::derivative::{derivative_claim, is_derivative};
@@ -145,6 +146,7 @@ pub use self::evidence::{
 pub use self::stats::{is_stats_claim, is_stats_declaration, stats_claim, StatsScope};
 pub use self::long_division::{check_bracket, check_partial, parse_cell, CellVerdict, DivKind};
 pub use self::exact::{Algebraic, AngleUnit, Expr, Rational, TrigAngle};
+pub use self::functions::{FunctionScope, FunctionVerdict};
 pub use self::givens::{is_claim as is_given_claim, is_definition_line, GivenScope};
 pub(in crate::math) use self::givens::one_var_definition;
 pub use self::probability::{
