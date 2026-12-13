@@ -34,6 +34,7 @@ mod evidence;
 mod exact;
 mod exp_log;
 mod exp_solve;
+mod same;
 mod functions;
 mod givens;
 mod improper;

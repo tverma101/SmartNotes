@@ -390,7 +390,7 @@ fn area_sign(
 /// A `+ C` suffix is an explicit family claim; it is stripped only after being
 /// recorded. A `C` that is not a trailing additive term is left in place, so
 /// the derivative lane refuses it instead of silently ignoring it.
-fn strip_family(input: &str) -> (String, bool) {
+pub(super) fn strip_family(input: &str) -> (String, bool) {
     let text = input.trim();
     let Some(rest) = text.strip_suffix('C').or_else(|| text.strip_suffix('c')) else {
         return (text.to_string(), false);

@@ -14,6 +14,7 @@
 
 use super::*;
 use super::derivative::derivative_parts;
+use super::integrals::strip_family;
 use super::limit::{limit_rest, parse_limit_target, parse_limit_value, LimitPoint};
 use super::trig::has_trig_word;
 use super::whole::whole_between;
@@ -148,7 +149,7 @@ impl ChainContext {
                     def.du_line = Some(index);
                     def.du_coeff = Some(coeff);
                 }
-                Some(written) if written == coeff => {}
+                Some(written) if written == coeff || matches!(same::functions(written, &coeff), same::Same::Yes) => {}
                 Some(_) => {
                     if !ctx.blocked.contains(&var) {
                         ctx.blocked.push(var);
@@ -175,6 +176,24 @@ impl ChainContext {
         substitution_shape(line).is_some_and(|(var, _, _)| self.used.contains(&var))
     }
 
+    /// The letter of a `du = ... dx` line, however it is turned round.
+    pub fn differential_letter(line: &str) -> Option<char> {
+        substitution_shape(line).and_then(|(var, is_du, _)| is_du.then_some(var))
+    }
+
+    /// Written text with each substitution letter read through its
+    /// definition, recording the lines used.
+    fn unfolded(&self, text: &str, used: &mut Vec<usize>) -> String {
+        let mut text = spaced_parts(text);
+        for def in &self.defs {
+            if names_var(&text, def.var) && self.substitution(def.var).is_some() {
+                record_def(self, def.var, used);
+                text = substitute_var(&text, def.var, &format!("({})", def.body));
+            }
+        }
+        text
+    }
+
     /// The line index of the definition of `var`, when one stands.
     pub fn definition_line(&self, var: char) -> Option<usize> {
         self.substitution(var).map(|def| def.line)
@@ -198,19 +217,57 @@ fn substitution_shape(line: &str) -> Option<(char, bool, String)> {
         }
         return None;
     }
-    let mut chars = lhs.chars();
-    if chars.next() != Some('d') {
+    differential_shape(lhs, rhs).or_else(|| differential_shape(rhs, lhs))
+}
+
+/// A differential line solved for `du`: `du = 2x dx`, and the same said as
+/// `dx = du/(2x)` or `x dx = 1/2 du`. `with_u` is the side holding `du`.
+fn differential_shape(with_u: &str, with_x: &str) -> Option<(char, bool, String)> {
+    let (var, by, over) = differential(with_u)?;
+    let ('x', by_x, over_x) = differential(with_x)? else {
+        return None;
+    };
+    if var == 'x' {
         return None;
     }
-    let var = chars.next()?;
-    if chars.next().is_some() || !var.is_ascii_alphabetic() || var == 'x' {
-        return None;
+    let mut coeff = by_x;
+    if let Some(part) = over {
+        coeff = if coeff == "1" { part } else { format!("({coeff})*({part})") };
     }
-    let coeff = rhs.strip_suffix("dx")?.trim_end();
-    if coeff.is_empty() || parse(coeff).is_err() {
-        return None;
+    for part in over_x.into_iter().chain(Some(by).filter(|by| by != "1")) {
+        coeff = format!("({coeff})/({part})");
     }
-    Some((var, true, coeff.to_string()))
+    parse(&coeff).ok()?;
+    Some((var, true, coeff))
+}
+
+/// The letter, the factor in front and what stands under `2x dx`, `-du/2`,
+/// `du` or `3 dx`.
+fn differential(side: &str) -> Option<(char, String, Option<String>)> {
+    let chars: Vec<char> = side.trim().chars().collect();
+    let joined = |at: usize| chars.get(at).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_');
+    let letter = |at: usize| chars[at].is_ascii_alphabetic();
+    let at = (0..chars.len().saturating_sub(1)).find(|&at| {
+        chars[at] == 'd'
+            && chars[at + 1].is_ascii_alphabetic()
+            && !joined(at + 2)
+            && (at == 0 || !letter(at - 1) || at == 1 || !letter(at - 2))
+    })?;
+    let text = |from: &[char]| from.iter().collect::<String>().trim().to_string();
+    let front = text(&chars[..at]);
+    let front = match front.trim_end_matches('*').trim_end() {
+        "" => "1".to_string(),
+        "-" => "-1".to_string(),
+        front => front.to_string(),
+    };
+    let under = text(&chars[at + 2..]);
+    let under = match under.strip_prefix('/') {
+        Some(under) => Some(under.trim().to_string()),
+        None if under.is_empty() => None,
+        None => return None,
+    };
+    let reads = |text: &String| parse(text).is_ok();
+    (reads(&front) && under.iter().all(reads)).then_some((chars[at + 1], front, under))
 }
 
 /// Whether a line has the shape of a substitution line (`u = ...` or
@@ -236,7 +293,7 @@ fn differential_letters(line: &str) -> Vec<char> {
         if !var.is_ascii_alphabetic() || var == 'x' {
             continue;
         }
-        if index > 0 && (chars[index - 1].is_ascii_alphanumeric() || chars[index - 1] == '_') {
+        if index > 0 && (chars[index - 1].is_ascii_alphabetic() || chars[index - 1] == '_') {
             continue;
         }
         if chars
@@ -297,6 +354,7 @@ fn split_additive(text: &str) -> Vec<(bool, String)> {
     let chars: Vec<char> = text.chars().collect();
     let mut terms: Vec<(bool, String)> = Vec::new();
     let mut depth = 0i32;
+    let mut barred = false;
     let mut negated = false;
     let mut start = 0usize;
     let mut at = 0usize;
@@ -313,7 +371,8 @@ fn split_additive(text: &str) -> Vec<(bool, String)> {
         match c {
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
-            '+' | '-' if depth == 0 => {
+            '|' if depth == 0 => barred = !barred,
+            '+' | '-' if depth == 0 && !barred => {
                 let before = chars[start..at]
                     .iter()
                     .rev()
@@ -321,7 +380,7 @@ fn split_additive(text: &str) -> Vec<(bool, String)> {
                     .copied();
                 let binary = before.is_some_and(|ch| {
                     ch.is_ascii_alphanumeric()
-                        || matches!(ch, ')' | ']' | '}' | '%' | '!' | '\'')
+                        || matches!(ch, ')' | ']' | '}' | '|' | '%' | '!' | '\'')
                 });
                 if binary && before.is_some() {
                     let term: String = chars[start..at].iter().collect();
@@ -572,6 +631,27 @@ fn strip_differential(source: &str) -> Option<(String, char)> {
     Some((source.to_string(), 'x'))
 }
 
+/// `uv` and `vu` as the product they are.
+fn spaced_parts(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let word = |at: usize| chars.get(at).is_some_and(|c| c.is_ascii_alphabetic());
+    let mut out = String::new();
+    for (at, c) in chars.iter().enumerate() {
+        out.push(*c);
+        let pair = matches!((c, chars.get(at + 1)), ('u', Some('v')) | ('v', Some('u')));
+        if pair && (at == 0 || !word(at - 1)) && !word(at + 2) {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+/// The letters of integration by parts, both read as `x`: good enough to see
+/// that `u v` is an expression.
+fn parts_in_x(text: &str) -> String {
+    substitute_var(&substitute_var(&spaced_parts(text), 'u', "x"), 'v', "x")
+}
+
 /// Whether an integrand reads in its own differential variable, by
 /// reading it in `x` after the one-letter renaming.
 fn integrand_reads(integrand: &str, var: char) -> bool {
@@ -579,6 +659,7 @@ fn integrand_reads(integrand: &str, var: char) -> bool {
         parse(integrand).is_ok()
     } else {
         parse(&substitute_var(integrand, var, "x")).is_ok()
+            || matches!(var, 'u' | 'v') && parse(&parts_in_x(integrand)).is_ok()
     }
 }
 
@@ -667,7 +748,7 @@ fn operator_start(text: &str) -> bool {
 /// Whether an expression reads as written, or with one substituted
 /// letter (such as `u^4/4 + C` in a substitution) renamed to `x`.
 fn expr_reads(text: &str) -> bool {
-    if parse(text).is_ok() {
+    if parse(text).is_ok() || parse(&parts_in_x(text)).is_ok() {
         return true;
     }
     ('a'..='z').any(|var| {
@@ -758,6 +839,11 @@ fn parse_value(text: &str, depth: usize) -> Option<ChainValue> {
                 return Some(ChainValue::Sum(parsed));
             }
         }
+        // Integration by parts: `x e^x - int e^x dx`, plain terms beside
+        // integrals, perhaps with a `+ C`.
+        if let Some(parsed) = parts_terms(&terms, depth) {
+            return Some(ChainValue::Sum(parsed));
+        }
         // A leading derivative over a sum is one derivative only when its
         // body is parenthesized as written; `d/dx (x^2) + 3x` mixes an
         // operator term with a plain term and stays grey.
@@ -798,6 +884,29 @@ fn parse_value(text: &str, depth: usize) -> Option<ChainValue> {
         return Some(integral);
     }
     parse_expr_value(trimmed)
+}
+
+/// The terms of a sum that mixes plain terms with integrals.
+fn parts_terms(terms: &[(bool, String)], depth: usize) -> Option<Vec<(bool, ChainValue)>> {
+    fn integral(value: &ChainValue) -> bool {
+        match value {
+            ChainValue::Integral { .. } => true,
+            ChainValue::Scaled(_, inner) => integral(inner),
+            _ => false,
+        }
+    }
+    let read: Option<Vec<(bool, ChainValue)>> = terms
+        .iter()
+        .map(|(negated, term)| {
+            let value = match term.as_str() {
+                "C" | "c" => ChainValue::Expr(term.clone()),
+                term => parse_value(term, depth + 1)?,
+            };
+            let plain = matches!(value, ChainValue::Expr(_) | ChainValue::Eval { .. });
+            (plain || integral(&value)).then_some((*negated, value))
+        })
+        .collect();
+    read.filter(|read| read.iter().any(|(_, value)| integral(value)))
 }
 
 /// Whether a value carries a calculus operator (possibly scaled or summed).
@@ -1581,13 +1690,19 @@ fn record_def(ctx: &ChainContext, var: char, used: &mut Vec<usize>) {
 }
 
 /// The written `g'(x)` text for a substitution: the exact rendered
-/// derivative when the rational lane decides it, else the written `du`
-/// coefficient of the working, once the derivative lane has proven it.
+/// derivative when the rational lane decides it, else the `du` the working
+/// wrote, once the derivative lane has proven it. With no `du` written, or
+/// one the lane cannot judge, the derivative is worked out here. A wrong
+/// `du` proves nothing after it.
 fn gprime_text(def: &SubstDef) -> Option<String> {
-    rendered_derivative(&def.body).or_else(|| {
-        let coeff = def.du_coeff.clone()?;
-        matches!(derivative_link('x', &def.body, &coeff), Link::Right).then_some(coeff)
-    })
+    if let Some(rendered) = rendered_derivative(&def.body) {
+        return Some(rendered);
+    }
+    match def.du_coeff.as_deref().map(|coeff| (coeff, derivative_link('x', &def.body, coeff))) {
+        Some((coeff, Link::Right)) => Some(coeff.to_string()),
+        Some((_, Link::Wrong(_) | Link::DomainOnly(_))) => None,
+        Some((_, Link::Grey)) | None => same::slope(&def.body),
+    }
 }
 
 /// One bound of `g` evaluated exactly at a written bound.
@@ -1692,12 +1807,14 @@ fn bounds_match(
     };
     record_def(ctx, u_var, used);
     let def = ctx.substitution(u_var)?;
-    let mapped = (
-        mapped_bound(&def.body, &x_bounds.0)?,
-        mapped_bound(&def.body, &x_bounds.1)?,
-    );
-    let written = bounds_rational(u_bounds)?;
-    Some(mapped == written)
+    let ends = [
+        same::bound_maps(&def.body, &x_bounds.0, &u_bounds.0),
+        same::bound_maps(&def.body, &x_bounds.1, &u_bounds.1),
+    ];
+    if ends.contains(&Some(false)) {
+        return Some(false);
+    }
+    (ends == [Some(true); 2]).then_some(true)
 }
 
 /// Mapped bound pairs for a `MethodBounds` counterexample, when exact.
@@ -1906,7 +2023,10 @@ fn prove_integrals(
     ) else {
         return Link::Grey;
     };
-    let same = identity_link(&folded_integrand(&a), &folded_integrand(&b), true);
+    let same = match identity_link(&folded_integrand(&a), &folded_integrand(&b), true) {
+        Link::Grey => function_link(&folded_integrand(&a), &folded_integrand(&b)),
+        judged => judged,
+    };
     let (ab, bb) = match (&a.bounds, &b.bounds) {
         (None, None) => return same,
         (Some(ab), Some(bb)) => (ab, bb),
@@ -1941,7 +2061,20 @@ fn unbroken(a: &XIntegral, b: &XIntegral) -> bool {
     let parts: Vec<&str> = std::iter::once(x.integrand.as_str())
         .chain(u.parts.iter().map(String::as_str))
         .collect();
-    x.var_was == 'x' && whole_between(&parts, lo, hi)
+    x.var_was == 'x' && (whole_between(&parts, lo, hi) || same::unbroken(&parts, lo, hi))
+}
+
+/// Two written functions of `x` past the rational and trig lanes.
+fn function_link(left: &str, right: &str) -> Link {
+    same_link(same::functions(left, right))
+}
+
+fn same_link(judged: same::Same) -> Link {
+    match judged {
+        same::Same::Yes => Link::Right,
+        same::Same::No(evidence) => Link::Wrong(Counterexample::integral(evidence)),
+        same::Same::Unknown => Link::Grey,
+    }
 }
 
 /// A definite integral against an evaluation bracket: the bracket's
@@ -1995,7 +2128,7 @@ fn prove_integral_eval(
             let inner = in_x(eval_inner, letter);
             let mut parts = vec![norm.integrand.as_str(), inner.as_str()];
             parts.extend(norm.parts.iter().map(String::as_str));
-            if whole_between(&parts, lo, hi) {
+            if whole_between(&parts, lo, hi) || same::unbroken(&parts, lo, hi) {
                 Link::Right
             } else {
                 Link::Grey
@@ -2221,13 +2354,99 @@ fn compare_known(left: &Known, right: &Known) -> Link {
 
 /// The last resort of a link: both sides exactly known and compared.
 fn known_finish(left: &ChainValue, right: &ChainValue) -> Link {
-    let (Some(a), Some(b)) = (
-        known_value(left, 0),
-        known_value(right, 0),
-    ) else {
+    if let (Some(a), Some(b)) = (known_value(left, 0), known_value(right, 0)) {
+        return compare_known(&a, &b);
+    }
+    let (Some(a), Some(b)) = (number(left, 0), number(right, 0)) else {
         return Link::Grey;
     };
-    compare_known(&a, &b)
+    let written = match right {
+        ChainValue::Expr(text) => Some(text.as_str()),
+        _ => None,
+    };
+    same_link(same::numbers(&a, &b, written))
+}
+
+/// The last resort of a link with a sum in it. Indefinite integrals are the
+/// same when their slopes are: that is what `+ C` leaves free.
+fn sum_finish(left: &ChainValue, right: &ChainValue, ctx: &ChainContext, used: &mut Vec<usize>) -> Link {
+    if !(indefinite(left) || indefinite(right)) {
+        return known_finish(left, right);
+    }
+    let (Some(a), Some(b)) = (slope(left, ctx, used, 0), slope(right, ctx, used, 0)) else {
+        return Link::Grey;
+    };
+    match same::functions(&b, &a) {
+        same::Same::Yes => Link::Right,
+        same::Same::No(IntegralEvidence::MethodSymbolic { expected, claimed }) => {
+            let evidence = DerivativeEvidence::Symbolic { expected, claimed };
+            Link::Wrong(Counterexample::integral(IntegralEvidence::Antiderivative(evidence)))
+        }
+        _ => Link::Grey,
+    }
+}
+
+fn indefinite(value: &ChainValue) -> bool {
+    match value {
+        ChainValue::Integral { bounds, .. } => bounds.is_none(),
+        ChainValue::Scaled(_, inner) => indefinite(inner),
+        ChainValue::Sum(terms) => terms.iter().any(|(_, term)| indefinite(term)),
+        _ => false,
+    }
+}
+
+/// The derivative in `x` of a side that is settled up to a constant.
+fn slope(value: &ChainValue, ctx: &ChainContext, used: &mut Vec<usize>, depth: usize) -> Option<String> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match value {
+        ChainValue::Expr(text) if matches!(text.trim(), "C" | "c") => Some("0".to_string()),
+        ChainValue::Expr(text) => same::slope(&ctx.unfolded(&strip_family(text).0, used)),
+        ChainValue::Integral { bounds: None, .. } => {
+            let read = normalize_integral(value, ctx, used)?;
+            Some(ctx.unfolded(&folded_integrand(&read), used))
+        }
+        ChainValue::Scaled(k, inner) => Some(format!("({k})*({})", slope(inner, ctx, used, depth + 1)?)),
+        ChainValue::Sum(terms) => {
+            let mut sum = String::from("0");
+            for (negated, term) in terms {
+                let sign = if *negated { '-' } else { '+' };
+                sum.push_str(&format!("{sign}({})", slope(term, ctx, used, depth + 1)?));
+            }
+            Some(sum)
+        }
+        _ => None,
+    }
+}
+
+/// The exact number a side comes to, as an expression: `e^4/2 - 1/2`.
+fn number(value: &ChainValue, depth: usize) -> Option<Expr> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match value {
+        ChainValue::Expr(text) => parse(text).ok().filter(|e| !e.names_x()),
+        ChainValue::Eval { inner, lo, hi, .. } => {
+            same::bracket_value(&normalize_var(inner, eval_letter(inner)?), lo, hi)
+        }
+        ChainValue::Integral { bounds: Some((lo, hi)), integrand, var } => {
+            same::integral_value(&normalize_var(integrand, *var), lo, hi)
+        }
+        ChainValue::Scaled(k, inner) => {
+            let k = parse(k).ok().filter(|k| !k.names_x())?;
+            Some(Expr::Mul(Box::new(k), Box::new(number(inner, depth + 1)?)))
+        }
+        ChainValue::Sum(terms) => {
+            let mut sum = Expr::Number(Rational::ZERO);
+            for (negated, term) in terms {
+                let (sum_so_far, term) = (Box::new(sum), Box::new(number(term, depth + 1)?));
+                sum = if *negated { Expr::Sub(sum_so_far, term) } else { Expr::Add(sum_so_far, term) };
+            }
+            Some(sum)
+        }
+        _ => None,
+    }
 }
 
 /// Joins one signed summand text with its constant coefficient.
@@ -2357,7 +2576,7 @@ fn prove_equal(
     let right_sum = matches!(right_inner, ChainValue::Sum(_));
     if left_sum || right_sum {
         if left_coeff != Some(Rational::ONE) || right_coeff != Some(Rational::ONE) {
-            return known_finish(left, right);
+            return sum_finish(left, right, ctx, used);
         }
         let joined_left = match left_inner {
             ChainValue::Sum(terms) => joined_derivative(terms),
@@ -2374,7 +2593,7 @@ fn prove_equal(
             if !matches!(link, Link::Grey) {
                 return link;
             }
-            return known_finish(left, right);
+            return sum_finish(left, right, ctx, used);
         }
         let joined_left = match left_inner {
             ChainValue::Sum(terms) => joined_integral(terms),
@@ -2391,7 +2610,7 @@ fn prove_equal(
             if !matches!(link, Link::Grey) {
                 return link;
             }
-            return known_finish(left, right);
+            return sum_finish(left, right, ctx, used);
         }
         if let (ChainValue::Sum(a), ChainValue::Sum(b)) = (left_inner, right_inner) {
             if a.len() == b.len()
@@ -2404,13 +2623,13 @@ fn prove_equal(
                     match prove_equal(av, bv, ctx, used, depth + 1) {
                         Link::Right => {}
                         Link::DomainOnly(ev) => domain = domain.or(Some(ev)),
-                        _ => return known_finish(left, right),
+                        _ => return sum_finish(left, right, ctx, used),
                     }
                 }
                 return domain.map_or(Link::Right, Link::DomainOnly);
             }
         }
-        return known_finish(left, right);
+        return sum_finish(left, right, ctx, used);
     }
     let (Some(left_coeff), Some(right_coeff)) = (left_coeff, right_coeff) else {
         return known_finish(left, right);

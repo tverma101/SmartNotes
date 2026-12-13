@@ -446,9 +446,7 @@ fn check_exact_with_deps(
         if !solving && chain_ctx.is_context_line(line) && !function_scope.claims_at(i, line) {
             bounded = None;
             bounded_root = None;
-            let lhs = line.split('=').next().unwrap_or("").trim();
-            if lhs.len() == 2 && lhs.starts_with('d') {
-                let var = lhs.chars().nth(1).unwrap_or('u');
+            if let Some(var) = ChainContext::differential_letter(line) {
                 match du_step(line, &chain_ctx) {
                     ChainVerdict::Right => states.push(LineState::Proven),
                     ChainVerdict::DomainOnly(evidence) => {

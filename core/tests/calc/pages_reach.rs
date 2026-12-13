@@ -941,3 +941,52 @@ fn a_trig_equation_to_solve_is_not_a_false_identity() {
         assert!(matches!(page.last(), Some(LineState::Wrong { .. })), "{wrong:?}: {page:?}");
     }
 }
+
+#[test]
+fn substitution_pages_past_rational_functions() {
+    for page in [
+        &["int 2x cos(x^2) dx", "u = x^2", "du = 2x dx", "= int cos(u) du", "= sin(u) + C", "= sin(x^2) + C"][..],
+        &["int x e^(x^2) dx", "u = x^2", "du = 2x dx", "= 1/2 int e^u du", "= 1/2 e^u + C", "= 1/2 e^(x^2) + C"],
+        &["int x sqrt(x+1) dx", "u = x+1", "du = dx", "= int (u-1)sqrt(u) du", "= 2/5 u^(5/2) - 2/3 u^(3/2) + C"],
+        &["int ln(x)/x dx", "u = ln(x)", "du = 1/x dx", "= int u du", "= u^2/2 + C", "= ln(x)^2/2 + C"],
+        &["int tan(x) dx", "u = cos(x)", "du = -sin(x) dx", "= -int 1/u du", "= -ln|u| + C", "= -ln|cos(x)| + C"],
+        &["int_1^e ln(x)/x dx", "u = ln(x)", "du = 1/x dx", "= int_0^1 u du", "= 1/2"],
+        &["int_0^2 x e^(x^2) dx", "u = x^2", "du = 2x dx", "= 1/2 int_0^4 e^u du", "= 1/2(e^4-1)"],
+        &["int_0^1 x sqrt(1-x^2) dx", "u = 1-x^2", "du = -2x dx", "= -1/2 int_1^0 sqrt(u) du", "= 1/3"],
+    ] {
+        assert_page(page, None);
+    }
+}
+
+#[test]
+fn a_differential_may_be_turned_round() {
+    for line in ["du = 2xdx", "dx = du/(2x)", "x dx = du/2", "x dx = 1/2 du", "1/2 du = x dx"] {
+        assert_page(&["int x e^(x^2) dx", "u = x^2", line, "= 1/2 int e^u du"], None);
+    }
+    assert_page(&["int x e^(x^2) dx", "u = x^2", "x dx = 2du"], Some(2));
+    assert_page(&["int x e^(x^2) dx", "u = x^2", "x dx = du/2", "= int e^u du"], Some(3));
+}
+
+#[test]
+fn slips_in_a_substitution_are_red() {
+    assert_page(&["int x sqrt(x+1) dx", "u = x+1", "du = dx", "= int (u+1)sqrt(u) du"], Some(3));
+    assert_page(&["int_1^e ln(x)/x dx", "u = ln(x)", "du = 1/x dx", "= int_1^e u du"], Some(3));
+    assert_page(&["int_0^2 x e^(x^2) dx", "u = x^2", "du = 2x dx", "= 1/2 int_0^2 e^u du"], Some(3));
+    // Rounded is not wrong.
+    let page = states(&["int_0^2 x e^(x^2) dx", "= 26.799"]);
+    assert!(is_grey(&page[1]), "{page:?}");
+}
+
+#[test]
+fn integration_by_parts_pages() {
+    for page in [
+        &["int x e^x dx", "u = x", "dv = e^x dx", "du = dx", "v = e^x", "= uv - int v du", "= x e^x - int e^x dx", "= x e^x - e^x + C"][..],
+        &["int x ln(x) dx", "u = ln(x)", "dv = x dx", "du = 1/x dx", "v = x^2/2", "= x^2/2 ln(x) - int x/2 dx", "= x^2/2 ln(x) - x^2/4 + C"],
+        &["int_0^1 x e^x dx", "= [x e^x]_0^1 - int_0^1 e^x dx", "= e - (e-1)", "= 1"],
+        &["int x^2 e^x dx", "= x^2 e^x - 2 int x e^x dx", "= x^2 e^x - 2(x e^x - e^x) + C"],
+    ] {
+        assert_page(page, None);
+    }
+    assert_page(&["int x e^x dx", "= x e^x + int e^x dx"], Some(1));
+    assert_page(&["int x sin(x) dx", "= -x cos(x) - int cos(x) dx"], Some(1));
+}

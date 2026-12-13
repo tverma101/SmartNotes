@@ -834,6 +834,17 @@ fn holds_up_to(restriction: &Restrict, end: &Expr) -> bool {
     }
 }
 
+/// Whether two numbers certainly differ.
+pub(super) fn certainly_apart(a: &Expr, b: &Expr) -> bool {
+    let at = Span::at(0.0);
+    matches!((span(a, at), span(b, at)), (Some(a), Some(b)) if a.apart(b))
+}
+
+/// The same, for bounds that may not be numbers.
+pub(super) fn unbroken_between(f: &Expr, lo: &Expr, hi: &Expr) -> bool {
+    !lo.names_x() && !hi.names_x() && continuous(f, lo, hi)
+}
+
 /// Whether `f` is continuous on the closed interval between two numbers.
 fn continuous(f: &Expr, lo: &Expr, hi: &Expr) -> bool {
     let Some(restrictions) = expr_restrictions(f) else {
@@ -1037,7 +1048,7 @@ fn judged(value: &Expr, target: &Expr, written: &str, right: IntegralCheck) -> O
 }
 
 /// A number the way it would be written down: `2sqrt(3)/5 - ln(2)`.
-fn said(value: &Expr) -> Option<String> {
+pub(super) fn said(value: &Expr) -> Option<String> {
     Some(text(&calc_tidy(value)?))
 }
 
