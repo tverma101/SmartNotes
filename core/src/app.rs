@@ -957,6 +957,13 @@ pub(crate) struct Mini {
     pub(crate) ink: Vec<Mark>,
 }
 
+impl Mini {
+    /// Bytes this copy retains, for the cache's byte budget.
+    pub(crate) fn bytes(&self) -> usize {
+        self.ink.capacity() * std::mem::size_of::<Mark>() + std::mem::size_of::<Mini>()
+    }
+}
+
 pub struct App {
     pub w: f32,
     pub h: f32,
@@ -1100,6 +1107,8 @@ pub struct App {
     /// Which recording is playing, and since when.
     pub(crate) playing: Option<(usize, f64)>,
     pub(crate) minis: HashMap<(Id, usize), Mini>,
+    /// Bytes the page-copy cache retains; bounded in `mini_ink`.
+    pub(crate) minis_bytes: usize,
     /// Finished strokes' shapes by (note, item), rebuilt only on a miss.
     pub(crate) ink_cache: HashMap<(Id, usize), CachedInk>,
     /// Bytes the ink cache retains; bounded in `draw_ink`, not just entries.
@@ -1525,6 +1534,7 @@ impl App {
             recording: None,
             playing: None,
             minis: HashMap::new(),
+            minis_bytes: 0,
             ink_cache: HashMap::new(),
             ink_cache_bytes: 0,
             ink_view: None,
@@ -1605,6 +1615,7 @@ impl App {
         (self.w, self.h, self.scene.density) = (w, h, density);
         self.travel = None;
         self.minis.clear();
+        self.minis_bytes = 0;
         self.camera = self.rest();
         self.dirty = true;
         self.ink_stale = true;

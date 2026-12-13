@@ -218,10 +218,45 @@ fn answer_baselines(rows: &[AnswerRow], em: f32, top: f32) -> (Vec<f32>, f32) {
     (baselines, y)
 }
 
-/// Finished-stroke cache bounds: at most this many strokes, and at most
-/// this many retained bytes (points plus tessellated shapes) between them.
-const MAX_INK_ENTRIES: usize = 16384;
-const MAX_INK_BYTES: usize = 32 * 1024 * 1024;
+/// Entry and byte bounds for one drawing cache.
+#[derive(Clone, Copy)]
+struct CacheLimit {
+    entries: usize,
+    bytes: usize,
+}
+
+/// Finished-stroke cache bounds: a stroke keeps its points and tessellated
+/// shapes; page copies keep their thumbnail shapes.
+const INK_LIMIT: CacheLimit = CacheLimit { entries: 16384, bytes: 32 * 1024 * 1024 };
+const MINI_LIMIT: CacheLimit = CacheLimit { entries: 4096, bytes: 16 * 1024 * 1024 };
+
+/// Puts `value` in a drawing cache, dropping entries until both bounds
+/// hold. `bytes` is what the value retains; a value larger than the whole
+/// byte budget is not kept.
+#[inline]
+fn cache_put<K: Eq + std::hash::Hash + Copy, V>(
+    cache: &mut std::collections::HashMap<K, V>,
+    held: &mut usize,
+    key: K,
+    value: V,
+    bytes: usize,
+    size: impl Fn(&V) -> usize,
+    limit: CacheLimit,
+) {
+    debug_assert_eq!(bytes, size(&value), "the cache byte count must match the value");
+    if let Some(old) = cache.remove(&key) {
+        *held -= size(&old);
+    }
+    if bytes > limit.bytes {
+        return;
+    }
+    while !cache.is_empty() && (cache.len() >= limit.entries || *held + bytes > limit.bytes) {
+        let victim = *cache.keys().next().expect("checked non-empty");
+        *held -= size(&cache.remove(&victim).expect("victim was there"));
+    }
+    *held += bytes;
+    cache.insert(key, value);
+}
 
 /// A smooth ribbon through the pen's points.
 pub(crate) fn ribbon(l: &mut Layer, pts: &[Point], nib: Nib, dy: f32, c: Rgba) {
@@ -864,29 +899,20 @@ impl App {
             let mut fresh = Layer::default();
             ribbon(&mut fresh, &owned, *nib, dy, c);
             layer.shapes.extend_from_slice(&fresh.shapes);
-            // The cache is bounded by entries and by bytes: one long stroke
-            // can hold megabytes of shapes, so a count alone would pin them.
-            // A stroke bigger than the whole budget is drawn uncached.
             // Charge capacity, not length: the retained Vecs hold their
             // spare room too, and the budget is for what is kept.
             let bytes = owned.capacity() * std::mem::size_of::<Point>()
                 + fresh.shapes.capacity() * std::mem::size_of::<Mark>()
                 + std::mem::size_of::<CachedInk>();
-            // A replaced entry's old bytes leave the counter before the
-            // new ones are charged, or it drifts up on every edit.
-            if let Some(old) = self.ink_cache.remove(&key) {
-                self.ink_cache_bytes -= old.bytes;
-            }
-            if bytes <= MAX_INK_BYTES {
-                while !self.ink_cache.is_empty()
-                    && (self.ink_cache.len() >= MAX_INK_ENTRIES || self.ink_cache_bytes + bytes > MAX_INK_BYTES)
-                {
-                    let victim = *self.ink_cache.keys().next().expect("checked non-empty");
-                    self.ink_cache_bytes -= self.ink_cache.remove(&victim).expect("victim was there").bytes;
-                }
-                self.ink_cache_bytes += bytes;
-                self.ink_cache.insert(key, CachedInk { points: owned, nib: *nib, color: c, dy, shapes: fresh.shapes, bytes });
-            }
+            cache_put(
+                &mut self.ink_cache,
+                &mut self.ink_cache_bytes,
+                key,
+                CachedInk { points: owned, nib: *nib, color: c, dy, shapes: fresh.shapes, bytes },
+                bytes,
+                |c| c.bytes,
+                INK_LIMIT,
+            );
         }
         for d in &done {
             let paper = self.notes[id].paper_at(d.baseline);
@@ -1949,8 +1975,9 @@ impl App {
     // ---- small copies of pages ----
 
     /// A page's ink, shrunk to `w` wide. Kept until the ink, the tint or
-    /// the reader's verdicts change.
-    fn mini_ink(&mut self, i: usize, page: usize, w: f32) -> &[Mark] {
+    /// the reader's verdicts change. A copy too big for the cache is drawn
+    /// for this frame only, so a dense page never panics or lifts the cap.
+    fn mini_ink(&mut self, i: usize, page: usize, w: f32) -> std::borrow::Cow<'_, [Mark]> {
         let n = &self.notes[i];
         let key = (n.id, page);
         let stamp = (n.rev(), w as u32, n.tint, n.states_rev());
@@ -2023,9 +2050,15 @@ impl App {
                     Body::Picture(_) | Body::Link { .. } => {}
                 }
             }
-            self.minis.insert(key, crate::app::Mini { rev: stamp.0, width: stamp.1, tint: stamp.2, states: stamp.3, ink: l.shapes });
+            let mini = crate::app::Mini { rev: stamp.0, width: stamp.1, tint: stamp.2, states: stamp.3, ink: l.shapes };
+            let bytes = mini.bytes();
+            if bytes <= MINI_LIMIT.bytes {
+                cache_put(&mut self.minis, &mut self.minis_bytes, key, mini, bytes, |m| m.bytes(), MINI_LIMIT);
+                return std::borrow::Cow::Borrowed(&self.minis[&key].ink);
+            }
+            return std::borrow::Cow::Owned(mini.ink);
         }
-        &self.minis[&key].ink
+        std::borrow::Cow::Borrowed(&self.minis[&key].ink)
     }
 
     /// Draws page `page` of note `i` in `r`, which shows its top part.
@@ -2085,9 +2118,9 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer_em, answer_layouts, AnswerRow, Text, MAX_INK_BYTES, MAX_INK_ENTRIES};
+    use super::{answer_em, answer_layouts, AnswerRow, Text, INK_LIMIT, MINI_LIMIT};
     use crate::app::App;
-    use crate::model::{Body, Item, Nib, Note, Point, Question};
+    use crate::model::{Body, Item, Nib, Note, Page, Point, Question, PAGE_H};
     use crate::theme::{INK, OK};
 
     #[test]
@@ -2177,8 +2210,8 @@ mod tests {
         app.frame(1.0);
         assert!(!app.scene.ink.shapes.is_empty(), "ink was stamped");
         assert!(!app.ink_cache.is_empty(), "strokes were cached");
-        assert!(app.ink_cache.len() <= MAX_INK_ENTRIES, "entries {}", app.ink_cache.len());
-        assert!(app.ink_cache_bytes <= MAX_INK_BYTES, "cache holds {} bytes", app.ink_cache_bytes);
+        assert!(app.ink_cache.len() <= INK_LIMIT.entries, "entries {}", app.ink_cache.len());
+        assert!(app.ink_cache_bytes <= INK_LIMIT.bytes, "cache holds {} bytes", app.ink_cache_bytes);
         let counted: usize = app.ink_cache.values().map(|c| c.bytes).sum();
         assert_eq!(counted, app.ink_cache_bytes, "the byte counter matches the entries");
     }
@@ -2200,7 +2233,7 @@ mod tests {
         let check = |app: &App| {
             let counted: usize = app.ink_cache.values().map(|c| c.bytes).sum();
             assert_eq!(counted, app.ink_cache_bytes, "the byte counter matches the live entries");
-            assert!(app.ink_cache_bytes <= MAX_INK_BYTES, "cache holds {} bytes", app.ink_cache_bytes);
+            assert!(app.ink_cache_bytes <= INK_LIMIT.bytes, "cache holds {} bytes", app.ink_cache_bytes);
         };
         let edit_first = |app: &mut App, t: &mut f64| {
             if let Body::Ink { points, .. } = &mut app.notes[i].items_mut()[0].body {
@@ -2282,5 +2315,61 @@ mod tests {
         use super::gap_row_for;
         assert!(gap_row_for(80.0) > gap_row_for(40.0), "taller writing takes taller rows");
         assert!((gap_row_for(40.0) - 48.0).abs() < 0.5, "four fifths of 40, plus air");
+    }
+
+    #[test]
+    fn page_copies_stay_within_their_entry_and_byte_budgets() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.notes.clear();
+        // 5000 tiny copies fit the byte budget but not the entry budget.
+        for k in 0..5000u64 {
+            let mut n = Note::blank(20_000 + k, "small copy", INK);
+            n.items_mut().push(Item::ink(vec![Point { x: 100.0, y: 100.0, r: 2.0 }, Point { x: 300.0, y: 110.0, r: 2.0 }], Nib::Ball, INK));
+            app.notes.push(n);
+        }
+        for k in 0..5000 {
+            app.mini_ink(k, 0, 200.0);
+        }
+        assert_eq!(app.minis.len(), MINI_LIMIT.entries, "the entry cap evicts");
+        assert!(app.minis_bytes <= MINI_LIMIT.bytes, "cache holds {} bytes", app.minis_bytes);
+        assert_eq!(app.minis.values().map(|m| m.bytes()).sum::<usize>(), app.minis_bytes, "the byte counter matches the entries");
+        app.mini_ink(0, 0, 300.0);
+        assert_eq!(app.minis.len(), MINI_LIMIT.entries, "a width change replaces one entry");
+        assert_eq!(app.minis.values().map(|m| m.bytes()).sum::<usize>(), app.minis_bytes, "the replacement keeps the counter exact");
+
+        // Two pages each fit the byte budget, but together pass it.
+        app.minis.clear();
+        app.minis_bytes = 0;
+        let mut n = Note::blank(99_999, "large copies", INK);
+        n.pages = vec![Page::default(); 2];
+        for p in 0..2 {
+            let points = (0..200_000).map(|j| Point { x: 40.0 + j as f32 * 10.0, y: p as f32 * PAGE_H + 100.0 + (j % 5) as f32, r: 2.0 }).collect();
+            n.items_mut().push(Item::ink(points, Nib::Ball, INK));
+        }
+        app.notes.push(n);
+        let i = app.notes.len() - 1;
+        for page in 0..2 {
+            app.mini_ink(i, page, 200.0);
+        }
+        assert_eq!(app.minis.len(), 1, "the byte cap evicts the old copy");
+        assert!(app.minis.contains_key(&(app.notes[i].id, 1)), "the newest copy stays");
+        assert!(app.minis_bytes <= MINI_LIMIT.bytes, "cache holds {} bytes", app.minis_bytes);
+        assert_eq!(app.minis.values().map(|m| m.bytes()).sum::<usize>(), app.minis_bytes, "the byte counter matches the entries");
+
+        // A copy bigger than the whole byte budget is drawn for this frame,
+        // not cached, and must not be indexed as if it were.
+        let (entries, bytes) = (app.minis.len(), app.minis_bytes);
+        let points = (0..400_000).map(|j| Point { x: 40.0 + j as f32 * 10.0, y: 100.0 + (j % 5) as f32, r: 2.0 }).collect();
+        let mut big = Note::blank(88_888, "oversized copy", INK);
+        big.items_mut().push(Item::ink(points, Nib::Ball, INK));
+        app.notes.push(big);
+        let j = app.notes.len() - 1;
+        let ink = app.mini_ink(j, 0, 200.0);
+        assert!(!ink.is_empty(), "the oversized copy is still drawn");
+        assert_eq!((app.minis.len(), app.minis_bytes), (entries, bytes), "and is not cached");
+
+        app.resize(1000.0, 700.0, 2.0);
+        assert!(app.minis.is_empty(), "a resize clears the page copies");
+        assert_eq!(app.minis_bytes, 0, "and their byte count");
     }
 }
