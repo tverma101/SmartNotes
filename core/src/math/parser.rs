@@ -322,6 +322,29 @@ impl Parser {
             Err(ParseError::NonIntegerPower) => {
                 self.at = start;
                 self.space();
+                // An unbracketed signed variable exponent (`e^-x`) reads as
+                // the exponential of the negated variable. Only the bare
+                // variable may follow the sign: a digit, bracket or further
+                // power would extend the exponent ambiguously, so those stay
+                // refused. The signed-integer path above is untouched, so
+                // `2^-1` still parses as the exact rational one half.
+                if matches!(self.peek(), Some('-' | '−')) {
+                    let signed_at = self.at;
+                    self.at += 1;
+                    self.space();
+                    if self.peek() == Some(self.var)
+                        && !self.s.get(self.at + 1).is_some_and(|c| {
+                            c.is_ascii_alphanumeric() || *c == '^' || *c == '(' || *c == '\'' || *c == '′'
+                        })
+                    {
+                        self.at += 1;
+                        return Ok(Expr::Exp(
+                            Box::new(base),
+                            Box::new(Expr::Neg(Box::new(Expr::X))),
+                        ));
+                    }
+                    self.at = signed_at;
+                }
                 // A function call may be the whole exponent with no
                 // brackets (`2^sin(x)`, `3^sqrt(x)`); another letter or
                 // digit would leave the rest of the line unread.
