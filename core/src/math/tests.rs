@@ -3037,8 +3037,12 @@ fn negated_exponential_and_logarithmic_limits_keep_their_sign() {
 #[test]
 fn unproven_lhopital_limits_stay_grey() {
     let grey = StepError::UnsupportedLimit;
-    // Not a 0/0 quotient: the numerator does not vanish at the point.
-    assert_eq!(limit_claim("lim_{x->0} (e^x+1)/x = 0"), Err(grey));
+    // Not a 0/0 quotient: the numerator tends to 2 while the
+    // denominator changes sign, so the limit does not exist and a
+    // finite claim is wrong.
+    let claim = actual("lim_{x->0} (e^x+1)/x = 0");
+    assert!(!claim.holds());
+    assert_eq!(claim.actual, LimitValue::DoesNotExist);
     // The denominator does not vanish at the point, so the body is
     // continuous there and exact substitution decides it.
     let claim = actual("lim_{x->0} (e^x-1)/(x+1) = 0");
