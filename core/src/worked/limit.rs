@@ -7,8 +7,9 @@
 use super::Step;
 use crate::insight::rat_text;
 use crate::math::{
-    const_value, limit_claim, parse_limit_target, parse_var, subst_x, AngleUnit, Expr,
-    LimitPoint, LimitSide, LimitValue, Polynomial, Rational, RationalFunction,
+    const_value, limit_claim, names_var, parse, parse_limit_target, parse_var, subst_x,
+    substitute_var, AngleUnit, Expr, LimitPoint, LimitSide, LimitValue, Polynomial, Rational,
+    RationalFunction,
 };
 
 /// Splits `text` at top-level `=` signs, honouring bracket depth.
@@ -53,10 +54,18 @@ pub(super) struct LimInfo {
     pub(super) point: LimitPoint,
     pub(super) side: LimitSide,
     pub(super) body: String,
+    // A point like `pi/2`, kept as written: `point` then holds a
+    // placeholder that is never read, because `point_text` and the
+    // irrational-point path in `plan` go first.
+    pub(super) point_expr: Option<Expr>,
+    pub(super) point_written: String,
 }
 
 impl LimInfo {
     fn point_text(&self) -> String {
+        if self.point_expr.is_some() {
+            return self.point_written.clone();
+        }
         match self.point {
             LimitPoint::Finite(at) => rat_text(at),
             LimitPoint::PositiveInfinity => "inf".to_string(),
@@ -129,13 +138,52 @@ pub(super) fn parse_lim(text: &str) -> Option<LimInfo> {
     if body.is_empty() {
         return None;
     }
-    let (var, point, side) = parse_limit_target(target).ok()?;
-    Some(LimInfo {
-        var,
-        point,
-        side,
-        body: body.to_string(),
-    })
+    match parse_limit_target(target) {
+        Ok((var, point, side)) => Some(LimInfo {
+            var,
+            point,
+            side,
+            body: body.to_string(),
+            point_expr: None,
+            point_written: String::new(),
+        }),
+        Err(_) => {
+            let (var, side, point_written, expr) = parse_written_target(target)?;
+            Some(LimInfo {
+                var,
+                point: LimitPoint::Finite(Rational::ZERO),
+                side,
+                body: body.to_string(),
+                point_expr: Some(expr),
+                point_written,
+            })
+        }
+    }
+}
+
+/// A limit target the checker cannot place on the rationals, with
+/// the point kept as written: `x->pi/2`, `t->e+`.
+fn parse_written_target(target: &str) -> Option<(char, LimitSide, String, Expr)> {
+    let (var_part, rest) = target.split_once("->")?;
+    let var_part = var_part.trim();
+    if var_part.chars().count() != 1 {
+        return None;
+    }
+    let var = var_part.chars().next().filter(|c| c.is_ascii_alphabetic())?;
+    let rest = rest.trim();
+    let (point_text, side) = if let Some(p) = rest.strip_suffix('+') {
+        (p.trim(), LimitSide::Right)
+    } else if let Some(p) = rest.strip_suffix('-') {
+        (p.trim(), LimitSide::Left)
+    } else {
+        (rest, LimitSide::Both)
+    };
+    if point_text.is_empty() {
+        return None;
+    }
+    let expr = parse(point_text).ok()?;
+    const_value(&expr)?;
+    Some((var, side, point_text.to_string(), expr))
 }
 
 /// An exact constant the way it is written: `pi/2` for `(1/2)pi`.
@@ -149,11 +197,66 @@ pub(super) fn limit_value_text(value: &LimitValue) -> String {
     match value {
         LimitValue::Finite(at) => rat_text(*at),
         LimitValue::Constant(c) => const_text(c),
-        LimitValue::Symbolic(s) => s.as_str().to_string(),
+        LimitValue::Symbolic(s) => tidy_symbolic(s.as_str()),
         LimitValue::PositiveInfinity => "inf".to_string(),
         LimitValue::NegativeInfinity => "-inf".to_string(),
         LimitValue::DoesNotExist => "DNE".to_string(),
     }
+}
+
+/// Evaluator text reads `2*x` and `-1*sin(x)` and `1/2/(sqrt(x))`;
+/// a textbook writes `2x`, `-sin(x)` and `1/(2 sqrt(x))`.
+fn tidy_symbolic(text: &str) -> String {
+    let text = text.replace("-1*", "-");
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (at, c) in chars.iter().enumerate() {
+        if *c == '*'
+            && at > 0
+            && chars[at - 1].is_ascii_digit()
+            && chars.get(at + 1).is_some_and(|n| n.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        out.push(*c);
+    }
+    // One power needs no brackets under a line: `-1/(x^2)`.
+    if let Some((top, foot)) = out.split_once("/(") {
+        if let Some(power) = foot.strip_suffix(')').filter(|f| f.chars().all(|c| c.is_ascii_alphanumeric() || c == '^')) {
+            return format!("{top}/{power}");
+        }
+    }
+    // Untangle a chain of number divisions over one factor.
+    let parts = split_top_slashes(&out);
+    if parts.len() > 2 && parts[..parts.len() - 1].iter().all(|p| p.trim().chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | '.' | '+'))) {
+        let head = parts[0].trim();
+        let tail: Vec<String> = parts[1..]
+            .iter()
+            .map(|p| strip_outer_parens(p.trim()).to_string())
+            .collect();
+        return format!("{head}/({})", tail.join(" "));
+    }
+    out
+}
+
+/// Split on slashes that sit outside any brackets.
+fn split_top_slashes(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '/' if depth == 0 => {
+                parts.push(text[start..at].to_string());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(text[start..].to_string());
+    parts
 }
 
 /// How many nodes an expression has, stopping early past `cap`.
@@ -1068,6 +1171,57 @@ fn peel_coeff_div(expr: &Expr) -> Option<(Rational, Expr, Expr)> {
 }
 
 /// One L'Hopital step: differentiate top and bottom, when both go to 0.
+/// `(a/b)/(c/d)` flattened to `(a d)/(b c)`, so the next step can
+/// read the top and bottom apart.
+fn simp_div(e: &Expr) -> Expr {
+    fn gather(e: &Expr, top: bool, num: &mut Vec<Expr>, den: &mut Vec<Expr>) {
+        match e {
+            Expr::Div(a, b) => {
+                gather(a, top, num, den);
+                gather(b, !top, num, den);
+            }
+            Expr::Mul(a, b) => {
+                gather(a, top, num, den);
+                gather(b, top, num, den);
+            }
+            other => {
+                if top {
+                    num.push(other.clone());
+                } else {
+                    den.push(other.clone());
+                }
+            }
+        }
+    }
+    let mut nums: Vec<Expr> = Vec::new();
+    let mut dens: Vec<Expr> = Vec::new();
+    gather(e, true, &mut nums, &mut dens);
+    let fold = |fs: Vec<Expr>| {
+        fs.into_iter()
+            .reduce(mk_mul)
+            .unwrap_or_else(|| num(Rational::ONE))
+    };
+    mk_div(fold(nums), fold(dens))
+}
+
+/// `1/x - 1/sin(x)` over one denominator: `(sin(x) - x)/(x sin(x))`.
+fn common_denominator(e: &Expr) -> Option<Expr> {
+    fn as_div(e: &Expr) -> (Expr, Expr) {
+        match e {
+            Expr::Div(a, b) => ((**a).clone(), (**b).clone()),
+            other => (other.clone(), num(Rational::ONE)),
+        }
+    }
+    let Expr::Sub(a, b) = e else { return None };
+    let (n1, d1) = as_div(a);
+    let (n2, d2) = as_div(b);
+    if d1 == d2 {
+        return None;
+    }
+    let top = mk_sub(mk_mul(n1, d2.clone()), mk_mul(n2, d1.clone()));
+    Some(simp_div(&mk_div(top, mk_mul(d1, d2))))
+}
+
 fn lhopital_next(expr: &Expr, at: Rational) -> Option<Expr> {
     let (coeff, top, bottom) = peel_coeff_div(expr)?;
     if !const_is_zero(&top, at) || !const_is_zero(&bottom, at) {
@@ -1078,7 +1232,7 @@ fn lhopital_next(expr: &Expr, at: Rational) -> Option<Expr> {
     if bottom_d == num(Rational::ZERO) {
         return None;
     }
-    Some(mk_mul(num(coeff), mk_div(top_d, bottom_d)))
+    Some(mk_mul(num(coeff), simp_div(&mk_div(top_d, bottom_d))))
 }
 
 /// `x^k ln(x)` at 0 as `ln(x)/(1/x^k)`, with `k`.
@@ -1176,7 +1330,9 @@ fn squeeze_why(expr: &Expr, info: &LimInfo) -> Option<String> {
         }
         let rest = render_expr(&crate::math::rebuild_mul(&rest))?;
         if decided_text(info, &rest).is_some_and(|value| value == "0") {
-            return Some(format!("{} stays between -1 and 1, and {rest} goes to 0.", render_expr(wave)?));
+            let rest = retell_body(&rest, info);
+            let wave = retell_body(&render_expr(wave)?, info);
+            return Some(format!("{wave} stays between -1 and 1, and {rest} goes to 0."));
         }
     }
     None
@@ -1184,7 +1340,7 @@ fn squeeze_why(expr: &Expr, info: &LimInfo) -> Option<String> {
 
 /// The decided value of one limit text, as plain text.
 fn decided_text(info: &LimInfo, body: &str) -> Option<String> {
-    let claim = format!("{} = 0", lim_text(info, body));
+    let claim = format!("{} = 0", lim_text(info, &retell_body(body, info)));
     let decided = limit_claim(&claim).ok()?;
     Some(limit_value_text(&decided.actual))
 }
@@ -1488,8 +1644,35 @@ fn eval_matches(expr: &Expr, at: Rational, actual: &LimitValue) -> bool {
     }
 }
 
-fn put_in_why(at: Rational) -> String {
-    format!("Put in x = {}.", rat_text(at))
+fn put_in_why(at: Rational, var: char) -> String {
+    format!("Put in {} = {}.", var, rat_text(at))
+}
+
+/// A body worked in `x`, written back in the writer's letter.
+fn retell_body(text: &str, info: &LimInfo) -> String {
+    if info.var == 'x' {
+        text.to_string()
+    } else {
+        substitute_var(text, 'x', &info.var.to_string())
+    }
+}
+
+/// The lone `x` in a step's words takes the writer's letter,
+/// including the `x` of `du/dx`.
+fn retell_words(text: &str, var: char) -> String {
+    if var == 'x' {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, &c) in chars.iter().enumerate() {
+        let after_dx = i > 1 && chars[i - 1] == 'd' && chars[i - 2] == '/';
+        let lone = c == 'x'
+            && !chars.get(i + 1).is_some_and(|n| n.is_alphabetic())
+            && (!(i > 0 && chars[i - 1].is_alphabetic()) || after_dx);
+        out.push(if lone { var } else { c });
+    }
+    out
 }
 
 fn cont_step(body: &str, why: &str) -> Step {
@@ -1513,10 +1696,11 @@ fn bare_sum(text: &str) -> bool {
 }
 
 fn cont_lim_step(info: &LimInfo, body: &str, why: &str) -> Step {
-    let body = if bare_sum(body) { format!("({body})") } else { body.to_string() };
+    let body = retell_body(body, info);
+    let body = if bare_sum(&body) { format!("({body})") } else { body };
     Step {
         line: format!("= {}", lim_text(info, &body)),
-        why: why.to_string(),
+        why: retell_words(why, info.var),
     }
 }
 
@@ -1579,7 +1763,7 @@ fn log_pole_step(first: &LimInfo, info: &LimInfo, expr: &Expr, at: Rational, act
     if !ok {
         return None;
     }
-    let arg_text = render_expr(&arg)?;
+    let arg_text = retell_body(&render_expr(&arg)?, info);
     let why = match info.side {
         LimitSide::Both => format!("ln({arg_text}) goes to -inf on both sides."),
         LimitSide::Right => format!("ln({arg_text}) goes to -inf from the right."),
@@ -1680,26 +1864,279 @@ fn reconstruct(page: &[&str]) -> Option<(LimInfo, LimInfo, bool)> {
     None
 }
 
-/// Removes the multiplication sign before the variable, as a textbook
-/// answer does: `2*x` becomes `2x`.
-fn tidy_symbolic(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    for (index, c) in chars.iter().enumerate() {
-        if *c == '*'
-            && chars.get(index + 1) == Some(&'x')
-            && index > 0
-            && (chars[index - 1].is_ascii_digit() || chars[index - 1] == ')' || chars[index - 1] == '.')
-        {
-            continue;
-        }
-        out.push(*c);
+/// A limit at a point like `pi/2`, kept as written: put the point
+/// in, or take a L'Hôpital step, as the body needs.
+fn irrational_steps(page: &[&str], first: &LimInfo, cur: &LimInfo) -> Option<Vec<Step>> {
+    if cur.var != 'x' && names_var(&cur.body, 'x') {
+        return None;
     }
-    // One power needs no brackets under a line: `-1/(x^2)`.
-    if let Some((top, foot)) = out.split_once("/(") {
-        if let Some(power) = foot.strip_suffix(')').filter(|f| f.chars().all(|c| c.is_ascii_alphanumeric() || c == '^')) {
-            return format!("{top}/{power}");
+    let body_x = if cur.var == 'x' {
+        cur.body.clone()
+    } else {
+        substitute_var(&cur.body, cur.var, "x")
+    };
+    let mut expr = parse_var(&body_x, 'x').ok()?;
+    let point = cur.point_expr.clone()?;
+    let mut steps: Vec<Step> = Vec::new();
+    let mut finished = false;
+    for _ in 0..4 {
+        if let Some(value) = const_value(&subst_x(&expr, &point)) {
+            let why = format!("Put in {} = {}.", cur.var, cur.point_written);
+            steps.push(cont_step(&value.text(), &why));
+            finished = true;
+            break;
         }
+        let Expr::Div(top, bottom) = &expr else { return None };
+        let top = (**top).clone();
+        let bottom = (**bottom).clone();
+        if const_value(&subst_x(&top, &point))?.text() != "0"
+            || const_value(&subst_x(&bottom, &point))?.text() != "0"
+        {
+            return None;
+        }
+        let next = simp_div(&mk_div(diff_expr(&top, 0)?, diff_expr(&bottom, 0)?));
+        let next_text = render_expr(&next)?;
+        steps.push(cont_lim_step(cur, &next_text, "L'Hôpital's rule."));
+        expr = next;
+    }
+    if !finished || steps.is_empty() {
+        return None;
+    }
+    if page.len() > 1 {
+        if let Some(first_step) = steps.first_mut() {
+            if let Some(rest) = first_step.line.strip_prefix("= ") {
+                first_step.line = format!("{} = {}", lim_text(first, &first.body), rest);
+            }
+        }
+    }
+    Some(steps)
+}
+
+/// The inside of a text wrapped in one pair of brackets, or the
+/// text itself when it is not.
+fn strip_outer_parens(text: &str) -> &str {
+    let inner = match text.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        Some(inner) => inner,
+        None => return text,
+    };
+    let mut depth = 0i32;
+    for (i, c) in inner.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => {
+                depth -= 1;
+                if depth < 0 {
+                    let _ = i;
+                    return text;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 { inner } else { text }
+}
+
+/// `(f(step) - f0)/step` split at its top-level minus.
+fn split_top_minus(text: &str) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '-' if depth == 0 && i > 0 => return Some((&text[..i], &text[i + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A difference quotient worked out loud: expand the top, cancel
+/// the step, then put the step to zero. The expanded lines stand
+/// only when the checker proves each one; the one-line answer
+/// stands behind them either way.
+fn difference_quotient_steps(
+    page: &[&str],
+    first: &LimInfo,
+    cur: &LimInfo,
+    actual: &LimitValue,
+) -> Option<Vec<Step>> {
+    if cur.var == 'x' {
+        return None;
+    }
+    if !matches!(cur.point, LimitPoint::Finite(at) if at.is_zero()) {
+        return None;
+    }
+    let step = cur.var;
+    let compact: String = cur.body.chars().filter(|c| !c.is_whitespace()).collect();
+    let inner = compact.strip_suffix(&format!("/{step}"))?;
+    let inner = strip_outer_parens(inner);
+    let (f_step, f0) = split_top_minus(inner)?;
+    let single = match actual {
+        LimitValue::Constant(_) => None,
+        _ => Some(full_final_step(
+            first,
+            &limit_value_text(actual),
+            &difference_quotient_why(cur),
+        )),
+    };
+    let multi = polynomial_dq_steps(cur, f_step, f0, step)
+        .or_else(|| conjugate_dq_steps(cur, step));
+    if let Some(multi) = &multi {
+        if super::holds(page, multi) {
+            return Some(multi.clone());
+        }
+    }
+    match single {
+        Some(single) => Some(vec![single]),
+        None => multi,
+    }
+}
+
+/// The expanded, cancelled and put-in lines for a polynomial
+/// difference quotient, over a number or over `x`.
+fn polynomial_dq_steps(cur: &LimInfo, f_step: &str, f0: &str, step: char) -> Option<Vec<Step>> {
+    let dq_lim = |body: &str, why: &str| Step {
+        line: format!("= {}", lim_text(cur, body)),
+        why: retell_words(why, step),
+    };
+    let dq_end = |body: &str, why: &str| Step {
+        line: format!("= {body}"),
+        why: retell_words(why, step),
+    };
+    // Over a number: `((2+h)^2 - 4)/h`.
+    if let Some(c) = parse_var(f0, 'x').ok().and_then(|e| e.constant()) {
+        if !(step != 'x' && names_var(f_step, 'x')) {
+            let f_step_x = substitute_var(f_step, step, "x");
+            let poly_step = parse_var(&f_step_x, 'x').ok().and_then(|e| Polynomial::from_expr(&e).ok());
+            if let Some(poly_step) = poly_step {
+                if poly_step.evaluate(Rational::ZERO) == Some(c) {
+                    let expanded = poly_step.sub(&Polynomial::constant(c)).ok()?;
+                    if !expanded.is_zero() {
+                        let linear =
+                            Polynomial::trimmed(vec![Rational::ZERO, Rational::ONE]);
+                        let (quotient, rem) = expanded.div_rem(&linear).ok()?;
+                        if rem.is_zero() {
+                            let back = |text: String| substitute_var(&text, 'x', &step.to_string());
+                            let expanded_text = back(render_poly_of(&expanded));
+                            let cancelled_text = back(render_poly_of(&quotient));
+                            let value = quotient.coeff(0);
+                            return Some(vec![
+                                dq_lim(
+                                    &format!("({expanded_text})/{step}"),
+                                    "Expand.",
+                                ),
+                                dq_lim(&cancelled_text, &cancel_why(Rational::ZERO, 1)),
+                                dq_end(&rat_text(value), &put_in_why(Rational::ZERO, step)),
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Over `x`: `(f(x+h) - f(x))/h`, expanded by the binomial sums.
+    let f0_poly = Polynomial::from_expr(&parse_var(f0, 'x').ok()?).ok()?;
+    let expected = substitute_var(f0, 'x', &format!("(x+{step})"));
+    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    if squash(&expected) != squash(f_step) {
+        return None;
+    }
+    let degree = f0_poly.degree()?;
+    if degree == 0 || degree > 8 {
+        return None;
+    }
+    let x_poly = Polynomial::trimmed(vec![Rational::ZERO, Rational::ONE]);
+    let mut coeffs: Vec<Polynomial> = Vec::new();
+    for i in 1..=degree {
+        let mut sum = Polynomial::constant(Rational::ZERO);
+        for k in i..=degree {
+            let fk = f0_poly.coeff(k);
+            if fk.is_zero() {
+                continue;
+            }
+            let binom = Rational::from_int(binomial(k, i));
+            let scaled = fk.times(binom).unwrap_or(Rational::ZERO);
+            let term = x_poly
+                .pow((k - i) as u32)
+                .ok()?
+                .mul(&Polynomial::constant(scaled))
+                .ok()?;
+            sum = sum.add(&term).ok()?;
+        }
+        coeffs.push(sum);
+    }
+    fn dq_terms(coeffs: &[Polynomial], step: char, cancelled: bool) -> String {
+        let mut out = String::new();
+        for (idx, coeff) in coeffs.iter().enumerate() {
+            let power = idx + 1 - usize::from(cancelled);
+            let base = render_poly_of(coeff);
+            let part = if power == 0 {
+                base
+            } else if base == "1" {
+                if power == 1 {
+                    step.to_string()
+                } else {
+                    format!("{step}^{power}")
+                }
+            } else if power == 1 {
+                format!("{base} {step}")
+            } else {
+                format!("{base} {step}^{power}")
+            };
+            if out.is_empty() {
+                out = part;
+            } else if let Some(rest) = part.strip_prefix('-') {
+                out = format!("{out} - {rest}");
+            } else {
+                out = format!("{out} + {part}");
+            }
+        }
+        out
+    }
+    let value_text = render_poly_of(&coeffs[0]);
+    Some(vec![
+        dq_lim(
+            &format!("({})/{step}", dq_terms(&coeffs, step, false)),
+            "Expand.",
+        ),
+        dq_lim(&dq_terms(&coeffs, step, true), &cancel_why(Rational::ZERO, 1)),
+        dq_end(&value_text, &put_in_why(Rational::ZERO, step)),
+    ])
+}
+
+/// A numeric root difference quotient through its conjugate line.
+fn conjugate_dq_steps(cur: &LimInfo, step: char) -> Option<Vec<Step>> {
+    if names_var(&cur.body, 'x') || !cur.body.contains("sqrt") {
+        return None;
+    }
+    let body_x = substitute_var(&cur.body, step, "x");
+    let expr = parse_var(&body_x, 'x').ok()?;
+    let (multiplied, simplified, why2) = conjugate_transform(&expr, Rational::ZERO)?;
+    let back = |text: &str| substitute_var(text, 'x', &step.to_string());
+    let text = back(&simplified);
+    let simplified_expr = parse_var(&simplified, 'x').ok()?;
+    let value = rat_at(&simplified_expr, Rational::ZERO)?;
+    let mut steps = vec![Step {
+        line: format!("= {}", lim_text(cur, &back(&multiplied))),
+        why: "Multiply top and bottom by the conjugate.".to_string(),
+    }];
+    if text != back(&multiplied) {
+        steps.push(Step {
+            line: format!("= {}", lim_text(cur, &text)),
+            why: retell_words(&why2, step),
+        });
+    }
+    steps.push(Step {
+        line: format!("= {}", rat_text(value)),
+        why: put_in_why(Rational::ZERO, step),
+    });
+    Some(steps)
+}
+
+fn binomial(n: usize, k: usize) -> i128 {
+    let mut out: i128 = 1;
+    for i in 0..k {
+        out = out * (n - i) as i128 / (i as i128 + 1);
     }
     out
 }
@@ -1719,6 +2156,10 @@ fn difference_quotient_why(info: &LimInfo) -> String {
         format!("Multiply by the conjugate, cancel {v}, then put {v} = 0.")
     } else if has(&format!("1/(x+{v})-1/x")) {
         format!("Put over a common denominator, cancel {v}, then put {v} = 0.")
+    } else if has(&format!("e^(x+{v})-e^x")) {
+        format!("Use e^(x+{v}) = e^x e^{v}.")
+    } else if has(&format!("ln(x+{v})-ln(x)")) {
+        format!("Use ln(x+{v}) - ln(x) = ln((x+{v})/x).")
     } else if has(&format!("(x+{v})^")) {
         format!("Expand, cancel {v}, then put {v} = 0.")
     } else if info.body.contains("sqrt") {
@@ -1779,6 +2220,9 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
     if cur.body.len() > 160 || first.body.len() > 160 {
         return None;
     }
+    if cur.point_expr.is_some() {
+        return irrational_steps(page, &first, &cur);
+    }
     let claim = format!("{} = 0", lim_text(&cur, &cur.body));
     // Reading the decided value through a `= 0` claim fails for some
     // difference quotients (cosine among them) even though the checker
@@ -1793,6 +2237,12 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
             limit_claim(&retry).ok()?.actual
         }
     };
+    // A difference quotient that can be worked out loud, line by
+    // line, when the checker proves each line; otherwise the
+    // one-line answer below stands.
+    if let Some(steps) = difference_quotient_steps(page, &first, &cur, &actual) {
+        return Some(steps);
+    }
     // A difference quotient: the checker decides it only as a whole
     // claim, so the finished line is the one step. The words say the
     // move that is actually true for this body: no intermediate line
@@ -1804,7 +2254,9 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
         let line = format!("{} = {}", lim_text(&first, &first.body), answer);
         return Some(vec![Step { line, why }]);
     }
-    if cur.var != 'x' {
+    if cur.var != 'x' && names_var(&cur.body, 'x') {
+        // Two letters move at once here, and renaming the limit
+        // letter to `x` would fold them into one.
         return None;
     }
     let body_x = crate::math::substitute_var(&cur.body, cur.var, "x");
@@ -1823,7 +2275,7 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
         match cur.point {
             LimitPoint::Finite(at) => {
                 if eval_matches(&expr, at, &actual) {
-                    steps.push(cont_step(&final_text, &put_in_why(at)));
+                    steps.push(cont_step(&final_text, &put_in_why(at, cur.var)));
                     finished = true;
                     break;
                 }
@@ -1847,7 +2299,10 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
                     && matches!(&expr, Expr::Exp(a, b) if **a == Expr::X && **b == Expr::X)
                     && matches!(actual, LimitValue::Finite(_))
                 {
-                    steps.push(cont_step(&final_text, "Take logs: x ln(x) goes to 0."));
+                    steps.push(cont_step(
+                        &final_text,
+                        &retell_words("Take logs: x ln(x) goes to 0.", cur.var),
+                    ));
                     finished = true;
                     break;
                 }
@@ -1857,7 +2312,7 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
                     if let Some(body) = middle {
                         steps.push(cont_lim_step(&cur, &body, &why_first));
                     }
-                    steps.push(cont_step(&final_text, &why_final));
+                    steps.push(cont_step(&final_text, &retell_words(&why_final, cur.var)));
                     finished = true;
                     break;
                 }
@@ -1975,6 +2430,17 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
                     finished = true;
                     break;
                 }
+                if let Some(combined) = common_denominator(&expr) {
+                    let combined_text = render_expr(&combined)?;
+                    steps.push(cont_lim_step(
+                        &cur,
+                        &combined_text,
+                        "Put over a common denominator.",
+                    ));
+                    expr = combined;
+                    body_text = combined_text;
+                    continue;
+                }
                 if let Some(next) = lhopital_next(&expr, at) {
                     let next_text = render_expr(&next)?;
                     steps.push(cont_lim_step(&cur, &next_text, "L'Hôpital's rule."));
@@ -2085,7 +2551,7 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
                                     let power = render_expr(&mk_pow(Expr::X, (degree / 2) as i32))
                                         .unwrap_or_else(|| "x".to_string());
                                     let why = format!("Multiply by the conjugate, then divide by {power}.");
-                                    steps.push(cont_step(&final_text, &why));
+                                    steps.push(cont_step(&final_text, &retell_words(&why, cur.var)));
                                     finished = true;
                                     break;
                                 }
@@ -2129,7 +2595,7 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
                         if top_inf && bottom_inf {
                             let next = mk_mul(
                                 num(coeff),
-                                mk_div(diff_expr(&top, 0)?, diff_expr(&bottom, 0)?),
+                                simp_div(&mk_div(diff_expr(&top, 0)?, diff_expr(&bottom, 0)?)),
                             );
                             let next_text = render_expr(&next)?;
                             steps.push(cont_lim_step(&cur, &next_text, "L'Hôpital's rule."));
@@ -2304,7 +2770,7 @@ fn infinity_pattern_step(
                         } else {
                             format!("{whole} goes to 0 as x goes to -inf.")
                         };
-                        return Some(cont_step("0", &why));
+                        return Some(cont_step("0", &retell_words(&why, info.var)));
                     }
                 }
             }
@@ -2329,7 +2795,7 @@ fn infinity_pattern_step(
                     let end = if to_pos { "pi/2" } else { "-pi/2" };
                     let way = if positive_end { "x grows" } else { "x goes to -inf" };
                     let why = format!("arctan({inner_text}) goes to {end} as {way}.");
-                    return Some(cont_step(&limit_value_text(actual), &why));
+                    return Some(cont_step(&limit_value_text(actual), &retell_words(&why, info.var)));
                 }
             }
             Some(Expr::Sin(arg)) | Some(Expr::Cos(arg)) => {
@@ -2339,7 +2805,7 @@ fn infinity_pattern_step(
                             && matches!(actual, LimitValue::Finite(r) if *r == Rational::ZERO)
                         {
                             let inner_text = render_expr(arg)?;
-                            return Some(cont_step("0", &format!("{inner_text} goes to 0.")));
+                            return Some(cont_step("0", &retell_words(&format!("{inner_text} goes to 0."), info.var)));
                         }
                     }
                 }
