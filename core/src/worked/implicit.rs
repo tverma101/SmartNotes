@@ -14,14 +14,26 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The steps from the last line of `page` to the answer.
 pub(super) fn plan(page: &[&str], wrong: Option<&str>) -> Option<Vec<Step>> {
+    // A tangent ask on an implicit relation is left to the explicit lane.
+    let tangent = |text: &str| text.to_ascii_lowercase().contains("tangent");
+    if page.last().is_some_and(|line| tangent(line)) || wrong.is_some_and(tangent) {
+        return None;
+    }
     // Nothing to gather without a rate anywhere: the relation alone
-    // asks nothing.
+    // asks nothing, unless it is a constraint with a product to maximise.
     let any_rate = page.iter().any(|line| rate_token(line).is_some() || operator_line(line))
         || wrong.is_some_and(|line| rate_token(line).is_some());
     if !any_rate {
-        return rate_forgotten(page, wrong?);
+        if let Some(w) = wrong {
+            if let Some(steps) = rate_forgotten(page, w) {
+                return Some(steps);
+            }
+        }
+        return optimisation_steps(page);
     }
-    let ctx = Context::build(page, wrong)?;
+    let Some(ctx) = Context::build(page, wrong) else {
+        return optimisation_steps(page);
+    };
     match ctx.mode {
         Mode::Implicit => implicit_steps(page, &ctx),
         Mode::Related => related_steps(page, &ctx, wrong),
@@ -40,6 +52,144 @@ fn rate_forgotten(page: &[&str], wrong: &str) -> Option<Vec<Step>> {
     let side = |e: &A| Some(nice(&subst(&diff_total(e, 'x', &rates)?, &BTreeMap::new(), &one)));
     let without = eq_line(&side(&ctx.left)?, &side(&ctx.right)?);
     (canonical_line(wrong, &ctx) == canonical_line(&without, &ctx)).then(|| implicit_steps(page, &ctx))?
+}
+
+/// Optimisation by substitution: a linear constraint in two letters
+/// and a product of them (`x + y = 20`, `A = x y`). Solve the
+/// constraint for one letter, put it in the product, and finish as a
+/// derivative-zero question in the other letter.
+fn optimisation_steps(page: &[&str]) -> Option<Vec<Step>> {
+    let mut target: Option<(usize, char, char, char, A)> = None;
+    for (i, line) in page.iter().enumerate() {
+        let Some((lhs, rhs)) = split_eq_top(line) else { continue };
+        let lhs = lhs.trim();
+        let mut ch = lhs.chars();
+        let (Some(name), None) = (ch.next(), ch.next()) else { continue };
+        if !name.is_ascii_alphabetic() {
+            continue;
+        }
+        let Some(A::Mul(a, b)) = parse_ast(rhs.trim()) else { continue };
+        let (A::Var(u), A::Var(v)) = (*a, *b) else { continue };
+        if u == v || name == u || name == v {
+            continue;
+        }
+        target = Some((i, name, u, v, A::Mul(Box::new(A::Var(u)), Box::new(A::Var(v)))));
+    }
+    let (at, name, u, v, rhs) = target?;
+    // The constraint before the product: `cu*u + cv*v + k = 0` over the
+    // two letters alone, with a number on the other side.
+    let mut constraint: Option<(Rational, Rational, Rational)> = None;
+    for line in page.iter().take(at) {
+        let Some((lhs, rhs_line)) = split_eq_top(line) else { continue };
+        let (Some(el), Some(er)) = (parse_ast(lhs.trim()), parse_ast(rhs_line.trim())) else { continue };
+        let diff = nice(&A::Sub(Box::new(el), Box::new(er)));
+        let mut terms = Vec::new();
+        sum_terms(&diff, false, &mut terms);
+        let (mut cu, mut cv, mut k) = (Rational::ZERO, Rational::ZERO, Rational::ZERO);
+        let (mut ok, mut seen) = (true, false);
+        for (neg, term) in &terms {
+            let (coeff, var) = match term {
+                A::Num(r) => (*r, None),
+                A::Var(w) => (Rational::ONE, Some(*w)),
+                A::Mul(a, b) => match (&**a, &**b) {
+                    (A::Num(r), A::Var(w)) => (*r, Some(*w)),
+                    (A::Var(w), A::Num(r)) => (*r, Some(*w)),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                },
+                _ => {
+                    ok = false;
+                    break;
+                }
+            };
+            let coeff = if *neg { coeff.negated()? } else { coeff };
+            match var {
+                None => k = k.plus(coeff)?,
+                Some(w) if w == u => {
+                    cu = cu.plus(coeff)?;
+                    seen = true;
+                }
+                Some(w) if w == v => {
+                    cv = cv.plus(coeff)?;
+                    seen = true;
+                }
+                Some(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && seen && !cv.is_zero() {
+            constraint = Some((cu, cv, k));
+        }
+    }
+    let (cu, cv, k) = constraint?;
+    let solved = nice(&A::Div(
+        Box::new(nice(&A::Sub(Box::new(A::Num(k.negated()?)), Box::new(A::Mul(Box::new(A::Num(cu)), Box::new(A::Var(u))))))),
+        Box::new(A::Num(cv)),
+    ));
+    let target_sub = nice(&subst(&rhs, &BTreeMap::from([(v, solved.clone())]), &BTreeMap::new()));
+    let derived = nice(&diff_total(&target_sub, u, &BTreeMap::new())?);
+    let at_value = |value: i128| -> Option<Rational> {
+        let put = subst(&derived, &BTreeMap::from([(u, A::Num(Rational::from_int(value)))]), &BTreeMap::new());
+        const_rational(&nice(&put))
+    };
+    let c0 = at_value(0)?;
+    let coeff = at_value(1)?.minus(c0)?;
+    if coeff.is_zero() {
+        return None;
+    }
+    let root = c0.negated()?.over(coeff)?;
+    if root.denom() > 1_000_000 || root.numer().abs() > 1_000_000 {
+        return None;
+    }
+    let solve_v = Step::new(format!("{v} = {}", render(&solved)), format!("Solve for {v}."));
+    let subst_target = Step::new(
+        format!("{name} = {}", render(&target_sub)),
+        format!("Substitute for {v}."),
+    );
+    let deriv = Step::new(
+        format!("d{name}/d{u} = {}", render(&derived)),
+        format!("Differentiate {name}({u})."),
+    );
+    let zero = Step::new(format!("{} = 0", render(&derived)), "Set the derivative to zero.");
+    let root_line = Step::new(format!("{u} = {}", rat_text(root)), format!("Solve for {u}."));
+    let value = const_rational(&nice(&subst(&target_sub, &BTreeMap::from([(u, A::Num(root))]), &BTreeMap::new())))
+        .map(|val| Step::new(format!("{name}({}) = {}", rat_text(root), rat_text(val)), format!("Put in {u} = {}.", rat_text(root))));
+    let mut variants: Vec<Vec<Step>> = Vec::new();
+    if let Some(value) = &value {
+        variants.push(vec![solve_v.clone(), subst_target.clone(), deriv.clone(), zero.clone(), root_line.clone(), value.clone()]);
+        variants.push(vec![solve_v.clone(), subst_target.clone(), deriv.clone(), root_line.clone(), value.clone()]);
+    }
+    variants.push(vec![solve_v.clone(), subst_target.clone(), deriv.clone(), zero.clone(), root_line]);
+    // Other letters: the checker reads the `... = 0` and root lines as
+    // premises there, never plainly right, so the proved part stops here.
+    variants.push(vec![solve_v, subst_target, deriv]);
+    opt_pick(page, variants)
+}
+
+fn opt_pick(page: &[&str], variants: Vec<Vec<Step>>) -> Option<Vec<Step>> {
+    let last = page.last().copied().unwrap_or_default().trim();
+    for variant in variants {
+        if variant.is_empty() || variant.len() > MAX_STEPS {
+            continue;
+        }
+        if norm(&variant[0].line) == norm(last) {
+            continue;
+        }
+        let mut whole: Vec<&str> = page.to_vec();
+        whole.extend(variant.iter().map(|s| s.line.as_str()));
+        let states = check(&whole).lines;
+        let proved = variant.iter().enumerate().all(|(i, step)| {
+            states.get(page.len() + i).is_some_and(|state| allowed(state, step))
+        });
+        if proved {
+            return Some(variant);
+        }
+    }
+    None
 }
 
 /// Everything read off the page for one relation.
@@ -2056,6 +2206,29 @@ fn related_steps(page: &[&str], ctx: &Context, wrong: Option<&str>) -> Option<Ve
         }
         return None;
     }
+    // The asked rate is the defined side (dV/dt under V = ...): show the
+    // differentiation, with any known values put in, as the finish. Not
+    // when that rate already has a value given: then the unknown rate is
+    // the one to solve for below.
+    if let Some(asked) = defined_rate(ctx, &ctx.rate).filter(|rate| !ctx.rate_givens.contains_key(rate.as_str())) {
+        {
+            let other = match (&d_left, &d_right) {
+                (A::Rate(rate), other) if *rate == asked => Some(other.clone()),
+                (other, A::Rate(rate)) if *rate == asked => Some(other.clone()),
+                _ => None,
+            };
+            if let Some(other) = other {
+                let subbed = Step::new(
+                    format!("{asked} = {}", render(&nice(&subst(&other, &ctx.var_givens, &ctx.rate_givens)))),
+                    "Substitute the known values.",
+                );
+                if norm(&subbed.line) == norm(&diff_line.line) {
+                    return pick(page, vec![vec![diff_line]], ctx);
+                }
+                return pick(page, vec![vec![diff_line.clone(), subbed.clone()], vec![subbed], vec![diff_line]], ctx);
+            }
+        }
+    }
     if unknowns.len() != 1 {
         if diff_attempt {
             return pick(page, vec![vec![diff_line]], ctx);
@@ -2127,7 +2300,13 @@ fn related_steps(page: &[&str], ctx: &Context, wrong: Option<&str>) -> Option<Ve
 /// `dA/dt =` under `A = pi r^2` with nothing known yet: differentiating is
 /// all there is to do.
 fn asks_to_differentiate(page: &[&str], ctx: &Context) -> bool {
-    let Some((lhs, rhs)) = page.last().and_then(|last| split_eq_top(last)) else { return false };
+    let last = page.last().copied().unwrap_or_default();
+    let Some((lhs, rhs)) = split_eq_top(last) else {
+        return ctx.stage == Stage::AtRelation
+            && ctx.var_givens.is_empty()
+            && ctx.rate_givens.is_empty()
+            && rate_token(last.trim()).is_some_and(|(_, _, written, _)| defined_rate(ctx, &written).is_some());
+    };
     rhs.trim().is_empty()
         && ctx.stage == Stage::AtRelation
         && ctx.var_givens.is_empty()
