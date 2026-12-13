@@ -1996,7 +1996,7 @@ fn typed_quadratic_roots_and_bounds_are_checked_exactly() {
     // The hint names the exact false value in a form the writer can
     // type back.
     d.app.tap(Hit::Word(0, 2));
-    let hint = d.app.shown_hint().unwrap_or_default().to_string();
+    let hint = d.app.shown_hint().expect("the hint is showing").to_string();
     assert!(
         hint.contains("x = 707/500 does not solve the line above"),
         "{hint}"
@@ -2021,7 +2021,7 @@ fn a_typed_constant_radical_claim_names_both_exact_values() {
         "the rounded claim must be red: {state:?}"
     );
     d.app.tap(Hit::Word(0, 1));
-    let hint = d.app.shown_hint().unwrap_or_default().to_string();
+    let hint = d.app.shown_hint().expect("the hint is showing").to_string();
     assert!(hint.contains("sqrt(2) is not 707/500"), "{hint}");
     d.app.tap(Hit::Ignore);
     d.wait(2.0);
@@ -4424,16 +4424,19 @@ fn a_grip_never_touches_another_box() {
     let dir = folder("grip-clear");
     let app = App::load(1200.0, 750.0, 2.0, &dir);
     let mut grips = 0;
+    let mut checked = 0;
     for n in &app.notes {
         for q in n.alive() {
             if let Some(grip) = smartnotes::room::grow_handle(n, q) {
                 grips += 1;
                 for o in n.alive().filter(|&o| o != q) {
+                    checked += 1;
                     assert!(!n.questions[o].frame.overlaps(&grip), "grip of {q} over box {o}");
                 }
             }
         }
     }
+    assert!(grips > 0 && checked > 0, "the sample notes show grips over other boxes: {grips} grips, {checked} pairs");
     std::fs::remove_dir_all(&dir).unwrap();
     // A generously spaced sheet still shows its grips.
     let dir = folder("grip-clear-sheet");
@@ -8882,15 +8885,20 @@ fn a_typeset_page_idles_without_waking() {
 /// must not panic: the toggle is simply skipped.
 #[test]
 fn undo_of_a_missing_question_is_a_noop() {
-    use smartnotes::model::Undo;
+    use smartnotes::model::{Question, Undo};
     use smartnotes::theme::INK;
     let mut n = smartnotes::model::Note::blank(7, "undo test", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(0.0, 0.0, 100.0, 100.0), alive: true, script: None, completed: false, formatted: true, premise: None, division: None });
     n.done.push(Undo::Formatted(3));
     n.done.push(Undo::Completed(3));
     assert!(n.undo(), "the formatted undo is consumed");
     assert!(n.undo(), "the completed undo is consumed");
+    assert!(n.questions[0].formatted && !n.questions[0].completed, "undoing the missing entries touched no question");
+    assert!(!n.undo(), "the done stack is drained");
     assert!(n.redo(), "redo of a missing question is consumed too");
     assert!(n.redo());
+    assert!(!n.redo(), "the undone stack is drained");
+    assert!(n.questions[0].formatted && !n.questions[0].completed, "the missing entries touched no question");
 }
 
 // ---- online explanations of a proven-wrong step ----
@@ -13391,7 +13399,7 @@ fn a_fraction_answer_typesets_as_a_stacked_fraction() {
     spread_on_step(&mut d, 2);
     spread_on_step(&mut d, 2);
     d.wait(0.6);
-    let shown = d.app.live_tip_correction().unwrap_or_default().replace(' ', "");
+    let shown = d.app.live_tip_correction().expect("the correction is showing").replace(' ', "");
     assert_eq!(shown, "x=1/2");
 }
 
