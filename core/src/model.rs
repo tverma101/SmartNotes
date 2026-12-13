@@ -571,6 +571,7 @@ pub struct Note {
     /// Never saved. An ink edit bumps `rev`, so a stale row can never be seen.
     #[serde(skip)]
     pub rows: RefCell<RowCache>,
+    /// The lowered typed text a search scans, for the revision it was built.
     #[serde(skip)]
     search: RefCell<SearchCache>,
     /// The sum of live ink points plus a share per stroke, with the ink
@@ -588,10 +589,16 @@ pub struct RowCache {
     rows: Vec<Arc<Rows>>,
 }
 
+/// The lowered text of a note's live typed boxes, built for one revision.
+/// A search reads it instead of walking the note's ink. Only an item edit
+/// raises the revision, so a rename keeps it and an ink edit rebuilds only
+/// the note that was edited.
 #[derive(Clone, Debug, Default)]
 struct SearchCache {
     rev: Option<u32>,
     texts: Vec<Box<str>>,
+    #[cfg(test)]
+    builds: usize,
 }
 pub fn page_at(y: f32) -> usize {
     ((y + PAGE_GAP / 2.0) / STRIDE).max(0.0) as usize
@@ -1755,7 +1762,7 @@ impl Note {
             return false;
         }
         if self.search.borrow().rev != Some(self.rev) {
-            let text = self
+            let texts = self
                 .live_items()
                 .filter_map(|i| match &i.body {
                     Body::Words { text, .. } => Some(text.to_lowercase().into_boxed_str()),
@@ -1763,8 +1770,12 @@ impl Note {
                 })
                 .collect();
             let mut cache = self.search.borrow_mut();
-            cache.texts = text;
+            cache.texts = texts;
             cache.rev = Some(self.rev);
+            #[cfg(test)]
+            {
+                cache.builds += 1;
+            }
         }
         self.search.borrow().texts.iter().any(|text| text.contains(word.as_ref()))
     }
@@ -1782,6 +1793,38 @@ fn contains(s: &str, word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn words(text: &str) -> Item {
+        Item::new(
+            Body::Words { text: text.into(), size: 24.0, color: crate::theme::INK, look: Look::default(), ticks: 0 },
+            crate::draw::rect(40.0, 40.0, 400.0, 40.0),
+        )
+    }
+
+    #[test]
+    fn a_search_keeps_the_lowered_text_until_the_note_changes() {
+        let mut n = Note::blank(1, "cache", crate::theme::INK);
+        n.items_mut().push(words("ZEBRA"));
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.search.borrow().builds, 1);
+        assert!(n.mentions("ZEBRA"));
+        assert_eq!(n.search.borrow().builds, 1, "a second search reads the kept text");
+        n.name = "renamed".into();
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.search.borrow().builds, 1, "a rename keeps the text");
+        n.items_mut().push(Item::ink(
+            vec![Point { x: 1.0, y: 1.0, r: 1.0 }, Point { x: 9.0, y: 9.0, r: 1.0 }],
+            Nib::Ball,
+            crate::theme::INK,
+        ));
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.search.borrow().builds, 2, "an ink edit rebuilds only this note");
+        let Body::Words { text, .. } = &mut n.items_mut()[0].body else { unreachable!() };
+        *text = "Quokka".into();
+        assert!(!n.mentions("zebra"));
+        assert!(n.mentions("QUOKKA"));
+        assert_eq!(n.search.borrow().builds, 3, "a text edit is seen");
+    }
 
     #[test]
     fn a_damaged_coordinate_does_not_grow_a_note_forever() {
