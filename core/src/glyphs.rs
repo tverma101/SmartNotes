@@ -2286,4 +2286,3 @@ mod tests {
         assert!(tinted >= 60, "generated ink slips should mostly tint, got {tinted}/{total}");
     }
 }
-

@@ -10286,4 +10286,3 @@ fn sign_chart_randomised_cross_check() {
         );
     }
 }
-

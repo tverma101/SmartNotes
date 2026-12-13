@@ -2878,10 +2878,3 @@ mod tests {
         assert!(!is_arithmetic_value("x = 3"));
     }
 }
-
-
-
-
-
-
-
