@@ -13558,10 +13558,16 @@ fn typed_rows_unfold_and_pull_like_handwritten_ones() {
 /// A typed desk whose third paragraph is a proved wrong step, with the
 /// screen point of its row's bottom edge.
 fn typed_wrong_desk() -> (Desk, [f32; 2]) {
+    typed_desk("2x+6=14\n2x=8\nx=5", 2)
+}
+
+/// A desk with `text` typed on it, and the screen point of the bottom edge
+/// of paragraph `para`.
+fn typed_desk(text: &str, para: usize) -> (Desk, [f32; 2]) {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
     d.tap(300.0, 240.0);
-    d.write("2x+6=14\n2x=8\nx=5");
+    d.write(text);
     d.app.tap(Hit::Tool(Tool::Pen));
     d.wait(1.0);
     let c = {
@@ -13569,7 +13575,7 @@ fn typed_wrong_desk() -> (Desk, [f32; 2]) {
         let k = (0..n.items().len()).find(|&i| n.items()[i].alive && matches!(n.items()[i].body, Body::Words { .. })).unwrap();
         let Body::Words { text, size, look, ticks, .. } = &n.items()[k].body else { unreachable!() };
         let runs = smartnotes::words::runs(&d.app.scene.text, text, *size, look, *ticks, n.items()[k].bounds.w, false);
-        let n0 = runs.iter().position(|r| r.para == 2).unwrap();
+        let n0 = runs.iter().position(|r| r.para == para).unwrap();
         let r = &runs[n0];
         let b = n.items()[k].bounds;
         screen(&d, b.x + r.x + r.w / 2.0, b.y + (n0 as f32 + 1.0) * size * smartnotes::words::LEAD)
@@ -13589,6 +13595,32 @@ fn pull_typed_row(d: &mut Desk) {
     d.wait(1.0);
     drag_slowly(d, at, 120.0);
     d.wait(0.6);
+}
+
+#[test]
+fn a_typed_question_unfolds_its_working() {
+    let page = "d/dx (x^2 sin(x)) =\n\nint_0^2 (3x^2-2x+1) dx =";
+    for (para, last) in [(0, "x^2 cos(x)"), (2, "= 6")] {
+        let (mut d, c) = typed_desk(page, para);
+        let zoom = d.app.scene.camera.zoom;
+        spread_typed_row(&mut d, c, true);
+        let steps = d.app.shown_steps().unwrap_or_else(|| panic!("paragraph {para} unfolds"));
+        assert!(steps.last().unwrap().contains(last), "{steps:?}");
+        assert_eq!(d.app.scene.camera.zoom, zoom);
+        assert_eq!(d.app.wake(), None);
+    }
+    // It works straight from typing, and typing on folds it away.
+    let (mut d, c) = typed_desk("d/dx (x^2 sin(x)) =", 0);
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    assert!(d.app.is_typing());
+    spread_typed_row(&mut d, c, true);
+    assert!(d.app.shown_steps().is_some());
+    assert!(!d.app.is_typing(), "the first finger put the box down");
+    d.tap(300.0, 240.0);
+    d.write("7");
+    d.wait(0.6);
+    assert_eq!(d.app.shown_steps(), None, "the line they went under has changed");
 }
 
 #[test]

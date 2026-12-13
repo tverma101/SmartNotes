@@ -824,6 +824,8 @@ struct Player {
 struct Touches {
     /// This tap has already done something.
     tapped: bool,
+    /// What it did was put down the text box being typed in.
+    wrote: bool,
     /// A finger came down on the open question panel: its drags and
     /// its release belong to the panel, never to the page.
     panel: bool,
@@ -3135,7 +3137,7 @@ impl App {
         if wrote && self.tool == Tool::Words {
             if finger {
                 self.touch_down(p);
-                self.touches.tapped = true;
+                (self.touches.tapped, self.touches.wrote) = (true, true);
             }
             return;
         }
@@ -7365,7 +7367,9 @@ impl App {
     /// Nothing is shown yet: the gesture is held undecided against zoom
     /// until the fingers part mostly vertically, or a breath passes.
     fn arm_pinch(&mut self) {
-        if self.pinch.is_some() || self.touches.tapped {
+        // A finger that has just put a text box down will not tap, but with
+        // a second one it can still spread on what was typed.
+        if self.pinch.is_some() || self.touches.tapped && !self.touches.wrote {
             return;
         }
         let down = self.touches.down.clone();
