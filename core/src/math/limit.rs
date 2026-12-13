@@ -1168,9 +1168,20 @@ fn provably_equal_exprs(left: &Expr, right: &Expr) -> bool {
             }
         }
     }
+    // A sign-keeping flattening: the shared `flatten_mul` unwraps
+    // `Neg` factors and would judge `-cos(x)` equal to `cos(x)`.
+    fn flatten_signed<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+        match expr {
+            Expr::Mul(left, right) => {
+                flatten_signed(left, out);
+                flatten_signed(right, out);
+            }
+            _ => out.push(expr),
+        }
+    }
     let shape = |expr: &Expr| -> Option<(Rational, Vec<String>)> {
         let mut factors: Vec<&Expr> = Vec::new();
-        flatten_mul(expr, &mut factors);
+        flatten_signed(expr, &mut factors);
         let mut scale = Rational::ONE;
         let mut names: Vec<String> = Vec::new();
         for factor in factors {

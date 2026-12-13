@@ -3350,10 +3350,76 @@ fn restriction_holds_at(restriction: &Restrict, at: Rational) -> Option<bool> {
 /// differentiable (exact restriction coverage); red needs an exact
 /// rational witness, a special-angle witness, or unequal canons in
 /// the faithful fragment. Anything else is grey.
+/// Whether a restriction sitting on a constant expression already
+/// fails there (`acos(2)` needs `|2| <= 1`): the domain is empty,
+/// so no derivative identity is judged on it.
+fn constant_domain_empty(expr: &Expr) -> bool {
+    // Nested constant arguments that already violate their own
+    // domain (`acos(2)`, `ln(-1)`, `sqrt(-4)`).
+    fn arg_violates(expr: &Expr) -> bool {
+        let rational_arg = |arg: &Expr| {
+            arg.constant()
+                .or_else(|| const_value(arg).and_then(|value| value.as_rational()))
+        };
+        let violated = match expr {
+            Expr::Asin(arg) | Expr::Acos(arg) => rational_arg(arg)
+                .is_some_and(|value| value.numer().abs() > value.denom()),
+            Expr::Log { arg, .. } => {
+                rational_arg(arg).is_some_and(|value| value.numer() <= 0)
+            }
+            Expr::Sqrt(arg) => rational_arg(arg).is_some_and(|value| value.numer() < 0),
+            Expr::Div(_, denominator) => {
+                rational_arg(denominator).is_some_and(|value| value.is_zero())
+            }
+            _ => false,
+        };
+        if violated {
+            return true;
+        }
+        let children: Vec<&Expr> = match expr {
+            Expr::Neg(inner) | Expr::Sqrt(inner) | Expr::Abs(inner) | Expr::Sin(inner)
+            | Expr::Cos(inner) | Expr::Tan(inner) | Expr::Sec(inner) | Expr::Csc(inner)
+            | Expr::Cot(inner) | Expr::Asin(inner) | Expr::Acos(inner) | Expr::Atan(inner) => {
+                vec![inner.as_ref()]
+            }
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b)
+            | Expr::Exp(a, b) => vec![a.as_ref(), b.as_ref()],
+            Expr::Pow(base, _) => vec![base.as_ref()],
+            Expr::Log { base, arg } => vec![base.as_ref(), arg.as_ref()],
+            Expr::Angle(inner, _) => vec![inner.as_ref()],
+            Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => Vec::new(),
+        };
+        children.into_iter().any(arg_violates)
+    }
+    if arg_violates(expr) {
+        return true;
+    }
+    let mut restrictions = Vec::new();
+    collect_diff_restrictions(expr, &mut restrictions);
+    restrictions.iter().any(|restriction| {
+        let inner = restriction.expr();
+        if inner.names_x() {
+            return false;
+        }
+        let Some(value) = const_value(inner).and_then(|value| value.as_rational()) else {
+            return false;
+        };
+        match restriction {
+            Restrict::Ne(_) => value.is_zero(),
+            Restrict::Pos(_) => value.numer() <= 0,
+            Restrict::NonNeg(_) => value.numer() < 0,
+            Restrict::AbsLe(_) => value.numer().abs() > value.denom(),
+        }
+    })
+}
+
 fn calc_derivative_claim(
     expression: &Expr,
     written: &Expr,
 ) -> Option<Result<DerivativeCheck, StepError>> {
+    if constant_domain_empty(expression) || constant_domain_empty(written) {
+        return None;
+    }
     let expected = diff_expr(expression)?;
     if expr_node_count(&expected) > 4096 {
         return None;

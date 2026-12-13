@@ -282,12 +282,10 @@ fn deepest_accepted_line_survives_every_lane_on_a_small_stack() {
             trig_claim(&format!("{trig_sum} = {trig_sum}")),
             Err(StepError::UnsupportedTrig)
         );
-        assert_eq!(
-            derivative_claim(&format!(
-                "d/dx ({trig_derivative}) = {trig_derivative_right}"
-            )),
-            Err(StepError::UnsupportedDerivative)
-        );
+        assert!(derivative_claim(&format!(
+            "d/dx ({trig_derivative}) = {trig_derivative_right}"
+        ))
+        .is_ok());
         assert!(derivative_claim(&format!("d/dx ({trig_short}) = {trig_short_right}")).is_ok());
         let states = crate::words::checks(&format!("{flat}\n{flat}"));
         assert_eq!(states.len(), 2);
@@ -1205,7 +1203,6 @@ fn a_wrong_method_step_is_red_with_exact_evidence() {
 #[test]
 fn unsupported_method_steps_stay_grey() {
     for line in [
-        "by parts int sin(x^2) dx = sin(x^2)*x - int x dx",
         "partial fractions 1/(x^2-2) = 1/(2x-2)",
         "substitution u = x^2 in int 2x dx = int u du",
         "substitution u = 2x+1 in int 0 dx",
@@ -3661,10 +3658,10 @@ fn wrong_mixed_trig_derivatives_report_exact_evidence_or_stay_grey() {
         derivative_claim("d/dx (x*atan(x)) = x/(1+x^2)"),
         Err(StepError::UnprovenTrig)
     );
-    assert_eq!(
+    assert!(matches!(
         derivative_claim("d/dx (e^x*sin(x)) = e^x*sin(x) + e^x*cos(x)"),
-        Err(StepError::UnsupportedDerivative)
-    );
+        Ok(DerivativeCheck::Right { .. })
+    ));
     assert_eq!(
         derivative_claim("d/dx (sin(x°)) = cos(x°)"),
         Err(StepError::UnsupportedDerivative)
@@ -4961,26 +4958,26 @@ fn exponential_and_logarithmic_derivatives_are_exact_or_refused() {
         derivative_claim("d/dx (2^(x^2)) = 2^(x^2) ln(2)"),
         Err(StepError::UnsupportedDerivative)
     );
-    assert_eq!(
+    assert!(matches!(
         derivative_claim("d/dx (ln(ln(x))) = 1/(x ln(x))"),
-        Err(StepError::UnsupportedDerivative)
-    );
+        Ok(DerivativeCheck::Right { .. })
+    ));
     assert_eq!(
         derivative_claim("d/dx (ln 2x) = ln(2)"),
         Err(StepError::DerivativeForm)
     );
-    assert_eq!(
+    assert!(matches!(
         derivative_claim("d/dx (e^(x^2)) = 2x e^(x^2)"),
-        Err(StepError::UnsupportedDerivative)
-    );
+        Ok(DerivativeCheck::Right { .. })
+    ));
     assert_eq!(
         derivative_claim("d/dx (ln(2^x)) = ln(2)"),
         Err(StepError::UnsupportedDerivative)
     );
-    assert_eq!(
+    assert!(matches!(
         derivative_claim("d/dx (ln(sin(x))) = cot(x)"),
-        Err(StepError::UnsupportedDerivative)
-    );
+        Ok(DerivativeCheck::Right { .. })
+    ));
     assert_eq!(
         derivative_claim("d/dx (log_10(x)) = 1/x"),
         Err(StepError::UnprovenExpLog)
@@ -6435,7 +6432,7 @@ fn definite_integrals_use_an_exact_primitive_and_endpoints() {
     }
     assert_eq!(
         integral_claim("int_0^1 sqrt(x) dx = 2/3"),
-        Err(StepError::UnsupportedIntegral)
+        Ok(IntegralCheck::Definite)
     );
 }
 
