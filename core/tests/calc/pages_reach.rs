@@ -1010,3 +1010,17 @@ fn critical_points_stay_where_the_function_has_a_value() {
         LineState::Unsupported(smartnotes::math::StepError::IncompleteSolutions)
     );
 }
+
+#[test]
+fn one_sided_limits_of_a_defined_function_are_judged() {
+    let states = check(&[
+        "f(x) = |x-2|/(x-2)",
+        "lim_{x->2^+} f(x) = 1",
+        "lim_{x->2^-} f(x) = -1",
+        "lim_{x->2} f(x) = DNE",
+        "lim_{x->2^-} f(x) = 1",
+    ])
+    .lines;
+    assert!(states[1..4].iter().all(|state| matches!(state, LineState::Limit { .. })), "{states:?}");
+    assert!(matches!(states[4], LineState::Wrong { .. }), "{states:?}");
+}

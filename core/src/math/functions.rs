@@ -4870,8 +4870,8 @@ impl FunctionScope {
             super::limit::LimitPoint::NegativeInfinity => "-inf".to_string(),
         };
         let suffix = match side {
-            super::limit::LimitSide::Right => "^{+}",
-            super::limit::LimitSide::Left => "^{-}",
+            super::limit::LimitSide::Right => "^+",
+            super::limit::LimitSide::Left => "^-",
             super::limit::LimitSide::Both => "",
         };
         let claim = format!("lim_{{x->{point_text}{suffix}}} {expanded_body} = {written_expanded}");

@@ -2321,6 +2321,16 @@ fn squaring_and_the_like_may_add_a_root_but_an_answer_may_not() {
 }
 
 #[test]
+fn a_limit_of_an_unknown_function_is_never_judged() {
+    for line in ["lim_{x->3} f(x) = 1", "lim_{x->1^-} g(x) = 2", "lim_{x->2} f(x) = f(2)", "lim_{x->3} (f(x) + 1) = 4", "lim_{x->3} p(x) = 3p"] {
+        assert!(limit_claim(line).is_err(), "{line}");
+    }
+    for line in ["lim_{h->0} h(x+1) = 0", "lim_{x->3} a(x+1) = 4a"] {
+        assert!(limit_claim(line).is_ok_and(|claim| claim.holds()), "{line}");
+    }
+}
+
+#[test]
 fn equations_with_a_root_below_the_line_are_solved_by_sign_and_domain() {
     for (line, answer) in [
         ("1 - 1/sqrt(x) = 0", "x=1"),

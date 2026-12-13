@@ -93,6 +93,9 @@ fn read_limit_claim(input: &str) -> Result<LimitClaim, StepError> {
     };
     let target_result = parse_limit_target(target);
     let claim = tail.trim();
+    if calls_unknown(claim, target_result.as_ref().map_or('x', |(variable, ..)| *variable)) {
+        return Err(StepError::UnsupportedLimit);
+    }
     if claim.is_empty() {
         return Err(StepError::LimitForm);
     }
@@ -2032,6 +2035,25 @@ pub(crate) struct LimitPageStep {
 }
 
 /// Split a limit line into its target as written, variable, and body.
+/// Whether the text uses a function nobody has defined: `f(x)`, `g(2)`,
+/// `f(x+h)`. Its definition would have been put in by now, and read as a letter
+/// times a bracket it would be judged as something nobody wrote. `a(x+1)` is
+/// still a product, and so is the letter of the limit: `h(2x+h)`.
+fn calls_unknown(text: &str, variable: char) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    (0..chars.len()).any(|i| {
+        let after = chars[i + 1..].iter().position(|c| !matches!(c, '\'' | '\u{2032}' | ' ')).map(|k| i + 1 + k);
+        let Some(open) = after.filter(|k| chars[*k] == '(') else { return false };
+        if !chars[i].is_ascii_alphabetic() || chars[i] == variable || i > 0 && (chars[i - 1].is_alphabetic() || chars[i - 1] == '_') {
+            return false;
+        }
+        let Some(len) = chars[open..].iter().position(|c| *c == ')') else { return false };
+        let inside: String = chars[open + 1..open + len].iter().filter(|c| !c.is_whitespace()).collect();
+        let alone = inside.len() == 1 || !inside.is_empty() && inside.chars().all(|c| c.is_ascii_digit());
+        matches!(chars[i], 'f' | 'g' | 'h' | 'F' | 'G' | 'H') || alone && chars[i] != 'x' && chars[i] != 'e'
+    })
+}
+
 fn split_limit_line(text: &str) -> Option<(String, char, String, Option<String>)> {
     let rest = limit_rest(text.trim())?;
     let mut rest = rest.trim_start();
@@ -2075,6 +2097,9 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
     // A continuation line still wears its leading `=`.
     let previous = previous.trim().strip_prefix('=').unwrap_or(previous);
     let (prev_target, variable, prev_body, _) = split_limit_line(previous)?;
+    if calls_unknown(previous, variable) || calls_unknown(rest, variable) {
+        return None;
+    }
     let (_, prev_point, prev_side) = parse_limit_target(&prev_target).ok()?;
     let rest = rest.trim();
     if limit_rest(rest).is_some() {
