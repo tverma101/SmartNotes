@@ -53,136 +53,142 @@ pub(crate) fn gap_row_for(line_h: f32) -> f32 {
 /// but never shouting over the writer's own line.
 const ANSWER_MIN_EM: f32 = 18.0;
 const ANSWER_MAX_EM: f32 = 52.0;
+/// A line that has to break is set no larger than this, to break less.
+const ANSWER_WRAP_EM: f32 = 26.0;
 /// The air between two wrapped rows of a typeset answer.
 const ANSWER_ROW_GAP: f32 = 10.0;
 
-/// The size at which a corrected line is set under a line of this height:
-/// about four fifths of the writer's own line, clamped to a readable range.
-fn answer_em(line_h: f32, total: f32) -> f32 {
-    if total <= 0.0 || !total.is_finite() {
-        return ANSWER_MIN_EM;
-    }
+/// The size at which a corrected line is set: four fifths of the size that
+/// matches the writer's own line, `wrote`, at its height of `line_h`. Sized
+/// by what was written, so a plain answer under a tall fraction stays small.
+fn answer_em(wrote: &str, fonts: &Text, line_h: f32) -> f32 {
+    let total = crate::mathtext::layout(wrote, fonts).map_or(0.75, |l| (l.ascent + l.descent).max(0.4));
     (0.8 * line_h / total).clamp(ANSWER_MIN_EM, ANSWER_MAX_EM)
 }
 
-/// One row of a typeset answer: its layout, size, offset from the
-/// tip's left edge, and the character range it covers in the whole line.
+/// One row of a typeset answer, and how far it starts from the left edge.
+/// Its glyphs keep their place in the whole line's text.
 struct AnswerRow {
     lay: crate::mathtext::Layout,
-    em: f32,
     x_off: f32,
-    chars: std::ops::Range<usize>,
 }
 
 /// A typeset answer laid out ready to draw: the maths rows, the quiet
 /// words under them, and where those words start and end.
 struct AnswerPrep {
     rows: Vec<AnswerRow>,
+    em: f32,
     quiet: Vec<String>,
     baselines: Vec<f32>,
     first: f32,
     foot: f32,
 }
 
-/// The character index a byte offset falls at, rounding down to a whole
-/// character.
-fn char_of(s: &str, byte: usize) -> usize {
-    let mut b = byte.min(s.len());
-    while b > 0 && !s.is_char_boundary(b) {
-        b -= 1;
-    }
-    s[..b].chars().count()
+/// The character offsets of a byte range.
+fn chars_of(s: &str, bytes: &std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let count = |to: usize| s.char_indices().take_while(|(i, _)| *i < to).count();
+    count(bytes.start)..count(bytes.end)
 }
 
-/// The character positions of relation signs at the top level of a line:
-/// where a long answer may wrap, the next row aligned under the sign.
-fn relation_chars(text: &str) -> Vec<usize> {
-    let mut depth: i32 = 0;
-    let mut out = Vec::new();
-    for (i, c) in text.chars().enumerate() {
+/// Where a long line may be broken, as em offsets in its layout, and
+/// whether each is a relation. Only signs outside every bracket count, and
+/// a sign starts its new row, the way long working is written.
+fn breaks(text: &str, lay: &crate::mathtext::Layout) -> Vec<(f32, bool)> {
+    let chars: Vec<char> = text.chars().collect();
+    let (mut depth, mut out) = (0i32, Vec::new());
+    for (i, &c) in chars.iter().enumerate() {
         match c {
             '{' | '(' | '[' => depth += 1,
             '}' | ')' | ']' => depth -= 1,
-            '=' | '<' | '>' | '≤' | '≥' | '≠' | '≈' if depth == 0 => out.push(i),
             _ => {}
+        }
+        let relation = matches!(c, '=' | '<' | '>' | '≤' | '≥' | '≠' | '≈');
+        // A sign of its own, as in `x^-2` or `= -3`, stays with its number.
+        let after = chars[..i].iter().rev().find(|c| !c.is_whitespace());
+        let joins = matches!(c, '+' | '-' | '−') && after.is_some_and(|c| c.is_alphanumeric() || matches!(c, ')' | ']' | '}' | '!' | '%' | '°' | '\'' | '′'));
+        if depth != 0 || !(relation || joins) {
+            continue;
+        }
+        if let Some(g) = lay.glyphs.iter().find(|g| g.src == Some(i) && g.y == 0.0 && g.scale == 1.0 && g.x > 0.0) {
+            out.push((g.x, relation));
         }
     }
     out
 }
 
-/// Fits a corrected line into `avail` points: at its answer size, scaled
-/// down to the readable minimum, then wrapped at a relation sign. None
-/// when the line cannot be typeset at all.
-fn answer_layouts(text: &str, fonts: &Text, line_h: f32, avail: f32) -> Option<Vec<AnswerRow>> {
+/// The part of a layout between two em offsets, moved to start at zero.
+fn slice(lay: &crate::mathtext::Layout, fonts: &Text, from: f32, to: f32) -> crate::mathtext::Layout {
+    // A glyph or bar starting on the cut belongs to the row it starts.
+    let here = |x: f32| x >= from - 1e-4 && x < to - 1e-4;
+    let mut out = crate::mathtext::Layout {
+        glyphs: lay.glyphs.iter().filter(|g| here(g.x)).cloned().collect(),
+        rules: lay.rules.iter().filter(|r| here(r.x1)).cloned().collect(),
+        width: to - from,
+        ..Default::default()
+    };
+    for g in &mut out.glyphs {
+        g.x -= from;
+        if let Some((_, up, down)) = fonts.glyph_em(g.face, g.ch) {
+            out.ascent = out.ascent.max(up * g.scale - g.y);
+            out.descent = out.descent.max(down * g.scale + g.y);
+        }
+    }
+    for r in &mut out.rules {
+        r.x1 -= from;
+        r.x2 -= from;
+        out.ascent = out.ascent.max(r.thick / 2.0 - r.y1.min(r.y2));
+    }
+    out
+}
+
+/// Fits a corrected line into `avail` points: at the size `want`, scaled
+/// down to the readable minimum, then over several rows, each starting at a
+/// sign. Gives the rows and their size, or None when the line cannot be
+/// typeset at all.
+fn answer_layouts(text: &str, fonts: &Text, want: f32, avail: f32) -> Option<(Vec<AnswerRow>, f32)> {
     let lay = crate::mathtext::layout(text, fonts)?;
-    let total_chars = text.chars().count();
-    let desired = answer_em(line_h, lay.ascent + lay.descent);
-    let width = lay.width * desired;
-    if width <= avail {
-        return Some(vec![AnswerRow { lay, em: desired, x_off: 0.0, chars: 0..total_chars }]);
+    let fitted = want.min(avail / lay.width);
+    let breaks = breaks(text, &lay);
+    if fitted >= ANSWER_MIN_EM.min(want) || breaks.is_empty() {
+        return Some((vec![AnswerRow { lay, x_off: 0.0 }], fitted));
     }
-    let fitted = desired * avail / width.max(1.0);
-    if fitted >= ANSWER_MIN_EM {
-        return Some(vec![AnswerRow { lay, em: fitted, x_off: 0.0, chars: 0..total_chars }]);
-    }
-    // Wrapped at a relation sign, aligned under it. The sign usually
-    // ends the first row; when that will not typeset, it starts the next.
-    let chars: Vec<char> = text.chars().collect();
-    let at = |range: std::ops::Range<usize>| -> String { chars[range].iter().collect() };
-    let mut best: Option<(f32, crate::mathtext::Layout, crate::mathtext::Layout, usize, bool)> = None;
-    for k in relation_chars(text) {
-        if k == 0 || k + 1 >= total_chars {
-            continue;
-        }
-        for sign_first in [false, true] {
-            let (lrange, rrange) = if sign_first { (0..k, k..total_chars) } else { (0..k + 1, k + 1..total_chars) };
-            let (Some(left), Some(right)) = (crate::mathtext::layout(&at(lrange), fonts), crate::mathtext::layout(&at(rrange), fonts)) else { continue };
-            let score = left.width.max(right.width);
-            if best.as_ref().is_none_or(|(s, _, _, _, _)| score < *s) {
-                best = Some((score, left, right, k, sign_first));
-            }
-        }
-    }
-    if let Some((_, left, right, k, sign_first)) = best {
-        let em_for = |lay: &crate::mathtext::Layout| -> f32 {
-            let want = answer_em(line_h, lay.ascent + lay.descent).min(desired);
-            let want = want.max(ANSWER_MIN_EM).min(desired.max(ANSWER_MIN_EM));
-            if lay.width * want <= avail { want } else if lay.width * ANSWER_MIN_EM <= avail { ANSWER_MIN_EM } else { ANSWER_MIN_EM * avail / (lay.width * ANSWER_MIN_EM).max(1.0) }
-        };
-        let (em_l, mut em_r) = (em_for(&left), em_for(&right));
-        let x_off = if sign_first {
-            let sign_x = right.glyphs.iter().find(|g| g.src == Some(0)).map_or(0.0, |g| g.x * em_r);
-            (left.width * em_l - sign_x).max(0.0)
+    let em = want.min(ANSWER_WRAP_EM);
+    let (mut rows, mut from) = (Vec::new(), 0.0);
+    while from < lay.width {
+        let x_off = if from > 0.0 { em } else { 0.0 };
+        let room = (avail - x_off) / em;
+        let ahead = || breaks.iter().filter(|(x, _)| *x > from + 1e-4);
+        let to = if lay.width - from <= room {
+            lay.width
         } else {
-            left.glyphs.iter().find(|g| g.src == Some(k)).map_or(left.width * em_l * 0.9, |g| g.x * em_l)
+            // The last relation that fits, else the last sign that fits,
+            // else the first one past the room.
+            let fits = |relation: bool| ahead().filter(|(x, r)| x - from <= room && (*r || !relation)).map(|(x, _)| *x).next_back();
+            fits(true).or_else(|| fits(false)).or_else(|| ahead().next().map(|(x, _)| *x)).unwrap_or(lay.width)
         };
-        // The continuation stays on the page under the sign.
-        if x_off + right.width * em_r > avail && right.width > 0.0 && avail > x_off {
-            em_r = ((avail - x_off) / right.width).min(em_r);
-        }
-        let (lchars, rchars) = if sign_first { (0..k, k..total_chars) } else { (0..k + 1, k + 1..total_chars) };
-        return Some(vec![
-            AnswerRow { lay: left, em: em_l, x_off: 0.0, chars: lchars },
-            AnswerRow { lay: right, em: em_r, x_off, chars: rchars },
-        ]);
+        rows.push(AnswerRow { lay: slice(&lay, fonts, from, to), x_off });
+        from = to;
     }
-    // No relation to wrap at: fit the page even under the minimum.
-    Some(vec![AnswerRow { lay, em: fitted, x_off: 0.0, chars: 0..total_chars }])
+    // A stretch with nowhere to break still stays on the page.
+    let k = rows.iter().map(|r| avail / (r.x_off + r.lay.width * em)).fold(1.0f32, f32::min);
+    for r in &mut rows {
+        r.x_off *= k;
+    }
+    Some((rows, em * k))
 }
 
 /// The baselines of answer rows stacked from `top`, and the bottom of the
 /// last one.
-fn answer_baselines(rows: &[AnswerRow], top: f32) -> (Vec<f32>, f32) {
-    let mut baselines = Vec::with_capacity(rows.len());
-    let mut y = top;
-    for (i, row) in rows.iter().enumerate() {
-        y += row.lay.ascent * row.em;
-        baselines.push(y);
-        y += row.lay.descent * row.em;
-        if i + 1 < rows.len() {
-            y += ANSWER_ROW_GAP;
-        }
-    }
+fn answer_baselines(rows: &[AnswerRow], em: f32, top: f32) -> (Vec<f32>, f32) {
+    let mut y = top - ANSWER_ROW_GAP;
+    let baselines = rows
+        .iter()
+        .map(|row| {
+            let at = y + ANSWER_ROW_GAP + row.lay.ascent * em;
+            y = at + row.lay.descent * em;
+            at
+        })
+        .collect();
     (baselines, y)
 }
 
@@ -648,19 +654,17 @@ impl App {
         let inks @ [paper, plum, _, soft, rule] = self.help_inks(anchor.y);
         let w = anchor.w.clamp(180.0, 520.0);
         let x = anchor.x.clamp(20.0, PAGE_W - w - 20.0);
-        let line_h = match self.screen {
-            Screen::Note(i) => match self.notes[i].items().get(h.item).map(|it| &it.body) {
-                Some(Body::Words { size, .. }) => *size * LEAD,
-                _ => 36.0,
-            },
-            _ => 36.0,
+        // Set like the typed line it corrects.
+        let em = match self.note().and_then(|n| n.items().get(h.item)).map(|it| &it.body) {
+            Some(Body::Words { size, .. }) => size.clamp(ANSWER_MIN_EM, ANSWER_MAX_EM),
+            _ => 28.0,
         };
         let eligible = self.word_explain_eligible(h.item, h.para);
         let at_answer = h.correction.is_some() && self.shows_answer(h.level, h.explain.is_some());
         let prep = if at_answer {
             let corr = h.correction.as_ref().unwrap();
             let quiet = crate::app::quiet_words(h.witness.as_deref().unwrap_or(&h.message), &corr.line, h.answer.as_deref());
-            self.answer_prep(corr, &quiet, x, y, w, line_h)
+            self.answer_prep(corr, &quiet, [x, y, w], em)
         } else {
             None
         };
@@ -748,10 +752,10 @@ impl App {
         let mut top_edge = f32::MAX;
         let mut bottom_edge = f32::MIN;
         for (i, line) in g.lines.iter().enumerate() {
-            let y = top + (i as f32 * row_h + 26.0) * k;
+            let y = top + (i as f32 + 0.6) * row_h * k;
             match crate::mathtext::layout(line, &self.scene.text) {
                 Some(lay) => {
-                    let em = answer_em(line_h, lay.ascent + lay.descent);
+                    let em = (0.8 * line_h / (lay.ascent + lay.descent)).clamp(ANSWER_MIN_EM, ANSWER_MAX_EM);
                     width = width.max(lay.width * em);
                     top_edge = top_edge.min(y - lay.ascent * em);
                     bottom_edge = bottom_edge.max(y + lay.descent * em);
@@ -770,7 +774,7 @@ impl App {
             self.help_paper(rect(x - 8.0, top_edge - 6.0, width + 16.0, bottom_edge - top_edge + 12.0), alpha(paper, k));
         }
         for (i, (line, prep)) in g.lines.iter().zip(&prepared).enumerate() {
-            let y = top + (i as f32 * row_h + 26.0) * k;
+            let y = top + (i as f32 + 0.6) * row_h * k;
             let t = &mut self.scene.text;
             match prep {
                 Prepared::Maths(lay, em) => crate::mathtext::draw(&mut self.scene.over, t, lay, *em, x, y, alpha(soft, k)),
@@ -1495,48 +1499,41 @@ impl App {
         self.hit(r, hit);
     }
 
-    /// The writer's own line height for a tip's line, in points: the
-    /// answer is set at four fifths of it.
-    fn tip_line_h(&self, h: &crate::app::LiveTip) -> f32 {
-        let Screen::Note(i) = self.screen else { return 48.0 };
-        match h.auto {
-            Some(key) => self
-                .auto_now
-                .as_ref()
-                .and_then(|(x, _, specs)| (*x == self.notes[i].id).then(|| specs.iter().find(|s| s.key == key)).flatten())
-                .and_then(|s| s.lines.get(h.line))
-                .map_or(48.0, |l| l.bottom - l.top),
-            None => self.notes[i].lines(h.q).get(h.line).map_or(48.0, |l| l.bottom - l.top),
-        }
+    /// The size a tip's typeset answer is set at, from the writer's line.
+    fn tip_em(&self, h: &crate::app::LiveTip) -> f32 {
+        let Screen::Note(i) = self.screen else { return ANSWER_MIN_EM };
+        let n = &self.notes[i];
+        let (tall, texts) = match h.auto {
+            Some(key) => {
+                let spec = self.auto_now.as_ref().filter(|(x, ..)| *x == n.id).and_then(|(_, _, specs)| specs.iter().find(|s| s.key == key));
+                (spec.and_then(|s| s.lines.get(h.line)).map(|l| l.bottom - l.top), n.auto_texts.get(&key))
+            }
+            None => (n.lines(h.q).get(h.line).map(|l| l.bottom - l.top), n.line_texts.get(&h.q)),
+        };
+        let wrote = texts.and_then(|t| t.get(h.line)).map_or("", String::as_str);
+        answer_em(wrote, &self.scene.text, tall.unwrap_or(48.0))
     }
 
     /// Lays out a typeset answer and its quiet words before any paper is
     /// put down, so the paper can cover the whole card. None when the
     /// corrected line will not typeset and the words must say it instead.
-    fn answer_prep(&self, corr: &crate::insight::Correction, quiet: &str, x: f32, y: f32, w: f32, line_h: f32) -> Option<AnswerPrep> {
+    fn answer_prep(&self, corr: &crate::insight::Correction, quiet: &str, [x, y, w]: [f32; 3], want: f32) -> Option<AnswerPrep> {
         let avail = w.min(PAGE_W - x - 20.0).max(80.0);
-        let rows = answer_layouts(&corr.line, &self.scene.text, line_h, avail)?;
-        let (baselines, bottom) = answer_baselines(&rows, y + 14.0);
+        let (rows, em) = answer_layouts(&corr.line, &self.scene.text, want, avail)?;
+        let (baselines, bottom) = answer_baselines(&rows, em, y + 14.0);
         let quiet = self.scene.text.wrap(Face::Regular, 18.0, quiet, w);
         let first = bottom + 26.0;
         let foot = first + quiet.len() as f32 * 23.0;
-        Some(AnswerPrep { rows, quiet, baselines, first, foot })
+        Some(AnswerPrep { rows, em, quiet, baselines, first, foot })
     }
 
     /// Draws laid-out answer rows: the changed stretch in the right
     /// green, the rest in the help ink, over the card's paper.
     fn draw_answer_rows(&mut self, corr: &crate::insight::Correction, prep: &AnswerPrep, x: f32, k: f32, plum: Rgba, good: Rgba) {
-        let right = char_of(&corr.line, corr.right.start)..char_of(&corr.line, corr.right.end);
+        let marks = [crate::mathtext::Mark { chars: chars_of(&corr.line, &corr.right), color: alpha(good, k) }];
         let t = &mut self.scene.text;
         for (row, baseline) in prep.rows.iter().zip(&prep.baselines) {
-            let lo = right.start.max(row.chars.start);
-            let hi = right.end.min(row.chars.end);
-            let marks: Vec<crate::mathtext::Mark> = if lo < hi {
-                vec![crate::mathtext::Mark { chars: (lo - row.chars.start)..(hi - row.chars.start), color: alpha(good, k) }]
-            } else {
-                Vec::new()
-            };
-            crate::mathtext::draw_marked(&mut self.scene.over, t, &row.lay, row.em, x + row.x_off, *baseline, alpha(plum, k), &marks);
+            crate::mathtext::draw_marked(&mut self.scene.over, t, &row.lay, prep.em, x + row.x_off, *baseline, alpha(plum, k), &marks);
         }
     }
 
@@ -1560,36 +1557,22 @@ impl App {
         let prep = if at_answer {
             let corr = h.correction.as_ref().unwrap();
             let quiet = crate::app::quiet_words(&h.message, &corr.line, h.answer.as_deref());
-            let line_h = self.tip_line_h(&h);
-            self.answer_prep(corr, &quiet, x, y, w, line_h)
+            self.answer_prep(corr, &quiet, [x, y, w], self.tip_em(&h))
         } else {
             None
         };
-        let answer_foot = prep.as_ref().map(|p| p.foot);
-        let (text, foot0) = match (at_answer, &answer_foot) {
-            (true, Some(foot)) => (None, *foot),
-            (true, None) => {
-                let target = h.answer.as_deref().or_else(|| h.correction.as_deref().map(|c| c.line.as_str())).unwrap_or("");
-                (Some(format!("{} Try {}.", h.message, target)), 0.0)
+        let text = match (&prep, &h.answer) {
+            (Some(_), _) => None,
+            // The corrected line will not typeset: say it in words.
+            (None, answer) if at_answer => {
+                let target = answer.as_deref().or(h.correction.as_deref().map(|c| c.line.as_str())).unwrap_or_default();
+                Some(format!("{} Try {target}.", h.message))
             }
-            _ => {
-                let text = match &h.answer {
-                    Some(answer) if self.shelf.prefs.answers => format!("{} Try {}.", h.message, answer),
-                    _ => self.tip_words(&h).to_string(),
-                };
-                (Some(text), 0.0)
-            }
+            (None, Some(answer)) if self.shelf.prefs.answers => Some(format!("{} Try {answer}.", h.message)),
+            _ => Some(self.tip_words(&h).to_string()),
         };
-        let _ = foot0;
-        let lines: Vec<String> = match &text {
-            Some(text) => self.scene.text.wrap(Face::Regular, 21.0, text, w),
-            None => Vec::new(),
-        };
-        let content_foot = if at_answer && text.is_none() {
-            answer_foot.unwrap_or(y + 40.0)
-        } else {
-            y + 40.0 + lines.len() as f32 * 27.0
-        };
+        let lines = text.map_or_else(Vec::new, |text| self.scene.text.wrap(Face::Regular, 21.0, &text, w));
+        let content_foot = prep.as_ref().map_or(y + 40.0 + lines.len() as f32 * 27.0, |p| p.foot);
         // Work written below must not show through the words. The consent
         // card and the answer lay down their own paper further on.
         let rest = match &h.explain {
@@ -1600,14 +1583,12 @@ impl App {
         };
         self.help_paper(rect(x - 8.0, y + 4.0, w + 16.0, content_foot + rest - y - 4.0), alpha(paper, k));
         self.scene.over.fill(rect(x, y + 4.0, w, 1.0), alpha(rule, k));
-        if at_answer && text.is_none() {
-            if let Some(p) = &prep {
-                let (good, soft) = (self.mark_on(State::Right, paper), inks[3]);
-                self.draw_answer_rows(h.correction.as_ref().unwrap(), p, x, k, plum, good);
-                let (t, l) = (&mut self.scene.text, &mut self.scene.over);
-                for (i, row) in p.quiet.iter().enumerate() {
-                    l.text(t, Face::Regular, 18.0, x, p.first + i as f32 * 23.0, alpha(soft, k), row.trim_end());
-                }
+        if let (Some(p), Some(corr)) = (&prep, &h.correction) {
+            let (good, soft) = (self.mark_on(State::Right, paper), inks[3]);
+            self.draw_answer_rows(corr, p, x, k, plum, good);
+            let (t, l) = (&mut self.scene.text, &mut self.scene.over);
+            for (i, row) in p.quiet.iter().enumerate() {
+                l.text(t, Face::Regular, 18.0, x, p.first + i as f32 * 23.0, alpha(soft, k), row.trim_end());
             }
         } else {
             let (t, l) = (&mut self.scene.text, &mut self.scene.over);
@@ -1900,7 +1881,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_INK_BYTES, MAX_INK_ENTRIES};
+    use super::{answer_em, answer_layouts, AnswerRow, Text, MAX_INK_BYTES, MAX_INK_ENTRIES};
     use crate::app::App;
     use crate::model::{Body, Item, Nib, Note, Point, Question};
     use crate::theme::{INK, OK};
@@ -2049,37 +2030,45 @@ mod tests {
 
     #[test]
     fn an_answer_fits_at_its_size_then_scales_down() {
-        use super::answer_layouts;
-        use crate::draw::Text;
         let t = Text::default();
-        let roomy = answer_layouts("x = 4", &t, 60.0, 500.0).unwrap();
-        assert_eq!(roomy.len(), 1);
-        assert!(roomy[0].lay.width * roomy[0].em <= 500.0);
-        assert!((18.0..=52.0).contains(&roomy[0].em), "the size stays readable: {}", roomy[0].em);
-        let tight = answer_layouts("x = 4", &t, 60.0, 60.0).unwrap();
+        let of = |want, avail| answer_layouts("x = 4", &t, want, avail).unwrap();
+        let (roomy, em) = of(40.0, 500.0);
+        assert_eq!((roomy.len(), em), (1, 40.0));
+        let (tight, em) = of(40.0, 60.0);
         assert_eq!(tight.len(), 1, "a short line scales down on one row");
-        assert!(tight[0].lay.width * tight[0].em <= 60.5, "and fits the room");
-        assert!(tight[0].em < roomy[0].em, "smaller than at its own size");
+        assert!((18.0..40.0).contains(&em) && tight[0].lay.width * em <= 60.5, "and fits the room");
     }
 
     #[test]
-    fn a_long_answer_wraps_at_the_relation_sign() {
-        use super::answer_layouts;
-        use crate::draw::Text;
+    fn an_answer_is_sized_by_what_was_written() {
         let t = Text::default();
-        let text = "123x + 456789 = 987654321";
-        let rows = answer_layouts(text, &t, 24.0, 90.0).unwrap();
-        assert_eq!(rows.len(), 2, "too wide at the readable minimum wraps");
-        assert_eq!(rows[0].chars.end, rows[1].chars.start, "no character is lost or doubled");
-        assert_eq!(rows[1].chars.end, text.chars().count());
-        assert!(rows[1].x_off > 0.0, "the continuation sits under the sign");
-        for row in &rows {
-            assert!(row.x_off + row.lay.width * row.em <= 90.5, "row stays in the room");
+        assert!(answer_em("x = 8/3", &t, 60.0) < answer_em("x = 4", &t, 60.0), "a tall fraction at one height is smaller writing");
+    }
+
+    #[test]
+    fn a_long_answer_breaks_at_its_signs() {
+        let t = Text::default();
+        for (text, avail, least) in [
+            ("123x + 456789 = 987654321", 140.0, 2),
+            ("123456789 + 987654321 + 5x + 77777 = 3(x + 123456) + 88888", 160.0, 4),
+            ("(x + 1)/(x - 22222) = 1/2 + 33333x", 110.0, 2),
+        ] {
+            let (whole, _) = answer_layouts(text, &t, 24.0, 5000.0).unwrap();
+            let (rows, em) = answer_layouts(text, &t, 24.0, avail).unwrap();
+            assert!(rows.len() >= least, "{text}: {} rows", rows.len());
+            assert!(em >= 17.9, "{text} stays readable: {em}");
+            // Nothing is lost, doubled or out of order.
+            let all = |rows: &[AnswerRow]| rows.iter().flat_map(|r| r.lay.glyphs.iter().map(|g| (g.ch, g.src))).collect::<Vec<_>>();
+            assert_eq!(all(&rows).len(), all(&whole).len());
+            assert_eq!(rows.iter().map(|r| r.lay.rules.len()).sum::<usize>(), whole[0].lay.rules.len());
+            for (n, r) in rows.iter().enumerate() {
+                assert!(r.x_off + r.lay.width * em <= avail + 0.5, "{text}: row {n} stays in the room");
+                assert!(n == 0 || matches!(r.lay.glyphs[0].ch, '=' | '+' | '−'), "{text}: row {n} starts at a sign");
+            }
         }
-        // No relation to wrap at: the line fits the page on one row.
-        let plain = answer_layouts("123456789 + 987654321", &t, 24.0, 90.0).unwrap();
-        assert_eq!(plain.len(), 1);
-        assert!(plain[0].lay.width * plain[0].em <= 90.5);
+        // Nowhere to break: the line still fits the page on one row.
+        let (plain, em) = answer_layouts("123456789987654321", &t, 24.0, 90.0).unwrap();
+        assert!(plain.len() == 1 && plain[0].lay.width * em <= 90.5);
         // What will not typeset at all refuses, for the words fallback.
         assert!(answer_layouts("x₁₂", &t, 48.0, 500.0).is_none());
     }

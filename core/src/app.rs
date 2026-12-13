@@ -4463,9 +4463,9 @@ impl App {
         explain || self.shelf.prefs.answers || level >= self.answer_level()
     }
 
-    /// Eases the open help in again, for a level change under it.
+    /// Eases the open help on to its next level, without it going away first.
     fn reopen_help(&mut self) {
-        self.hint_open = Ease::at(0.0);
+        self.hint_open = Ease::at(0.5);
         self.hint_open.go(1.0, self.now, 0.32);
     }
 
