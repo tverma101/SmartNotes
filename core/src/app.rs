@@ -1094,7 +1094,7 @@ fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<Chec
             State::Unread => CheckState::Pending,
         });
     }
-    if let Some(state) = note.line_states.get(&q).and_then(|s| s.get(l)) {
+    if let Some(state) = note.line_states().get(&q).and_then(|s| s.get(l)) {
         return Some(match state {
             LineState::Proven
             | LineState::Recovered
@@ -1124,7 +1124,7 @@ fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<Chec
 
 /// Whether a script or a saved verdict can make question `q` right or wrong.
 pub(crate) fn checkable(note: &Note, q: usize) -> bool {
-    note.questions.get(q).is_some_and(|q| q.script.is_some()) || note.line_states.contains_key(&q)
+    note.questions.get(q).is_some_and(|q| q.script.is_some()) || note.line_states().contains_key(&q)
 }
 
 /// What is known about one box. `rows` may be the caller's cached grouping
@@ -1164,7 +1164,7 @@ pub(crate) fn check_state(note: &Note, q: usize, rows: Option<&crate::model::Row
             State::Unread => CheckState::Pending,
         };
     }
-    let Some(states) = note.line_states.get(&q) else {
+    let Some(states) = note.line_states().get(&q) else {
         return if reader_seen { CheckState::Pending } else { CheckState::Unavailable };
     };
     let mut proven = 0;
@@ -1202,7 +1202,6 @@ fn prune_verdicts(n: &mut Note) -> Vec<usize> {
         n.forget_verdicts();
         return Vec::new();
     }
-    let had: Vec<usize> = n.line_sigs.keys().copied().collect();
     let keep: Vec<usize> = n
         .line_sigs
         .iter()
@@ -1211,11 +1210,7 @@ fn prune_verdicts(n: &mut Note) -> Vec<usize> {
         })
         .map(|(&q, _)| q)
         .collect();
-    n.line_states.retain(|q, _| keep.contains(q));
-    n.line_texts.retain(|q, _| keep.contains(q));
-    n.line_sigs.retain(|q, _| keep.contains(q));
-    n.states_changed();
-    had.into_iter().filter(|q| !keep.contains(q)).collect()
+    n.retain_verdicts(&keep)
 }
 
 /// Points queued and in-flight reader jobs at the box now holding the ink
@@ -1703,10 +1698,9 @@ impl App {
             return false;
         }
         let sig = crate::read::signature(note, job.question);
-        self.notes[i].line_states.insert(job.question, states);
         self.notes[i].line_sigs.insert(job.question, sig);
         self.notes[i].line_texts.remove(&job.question);
-        self.notes[i].states_changed();
+        self.notes[i].set_line_states(job.question, states);
         self.live_tip = None;
         self.ink_stale = true;
         self.dirty = true;
@@ -4179,7 +4173,7 @@ impl App {
     /// wrong, with the last checked step before it and the exact witness.
     fn explain_context_for(&self, i: usize, q: usize, l: usize) -> Option<ExplainContext> {
         let n = &self.notes[i];
-        let state = n.line_states.get(&q)?.get(l)?;
+        let state = n.line_states().get(&q)?.get(l)?;
         let LineState::Wrong { counterexample } = state else { return None };
         let lane = explainer::lane_of(counterexample);
         let texts = n.line_texts.get(&q)?;
@@ -4190,7 +4184,7 @@ impl App {
         let mut previous = None;
         for j in (0..l).rev() {
             let checked = matches!(
-                n.line_states.get(&q).and_then(|s| s.get(j)),
+                n.line_states().get(&q).and_then(|s| s.get(j)),
                 Some(
                     LineState::Premise
                         | LineState::Proven
@@ -4487,7 +4481,7 @@ impl App {
     /// from the checker; the correction comes from the proven hint generator.
     fn live_message(&self, i: usize, q: usize, l: usize) -> (String, Option<String>) {
         let n = &self.notes[i];
-        let Some(state) = n.line_states.get(&q).and_then(|s| s.get(l)).cloned() else {
+        let Some(state) = n.line_states().get(&q).and_then(|s| s.get(l)).cloned() else {
             let text = if self.reader_seen {
                 "This line has not been checked yet."
             } else {
@@ -4500,7 +4494,7 @@ impl App {
             .rev()
             .find(|&k| {
                 matches!(
-                    n.line_states.get(&q).and_then(|s| s.get(k)),
+                    n.line_states().get(&q).and_then(|s| s.get(k)),
                     Some(LineState::Premise | LineState::Proven | LineState::Recovered)
                 )
             })
@@ -5843,7 +5837,7 @@ impl App {
     /// Whether the checker has left a verdict on this line of work.
     fn line_judged(&self, q: usize, l: usize) -> bool {
         let Screen::Note(i) = self.screen else { return false };
-        self.notes[i].line_states.get(&q).and_then(|s| s.get(l)).is_some()
+        self.notes[i].line_states().get(&q).and_then(|s| s.get(l)).is_some()
     }
 
     /// The confident transcript of one handwritten line, if it has been read.
@@ -6052,7 +6046,7 @@ impl App {
         if l >= note.lines(q).len() {
             return None;
         }
-        if let Some(state) = note.line_states.get(&q).and_then(|s| s.get(l)) {
+        if let Some(state) = note.line_states().get(&q).and_then(|s| s.get(l)) {
             return match state {
                 LineState::Proven
                 | LineState::Recovered

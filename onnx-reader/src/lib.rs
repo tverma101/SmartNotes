@@ -767,10 +767,10 @@ mod tests {
         app.frame(1.0);
         assert!(app.read_due(&mut reader));
         let note = app.note().unwrap();
-        eprintln!("transcripts: {:?}; states: {:?}", note.line_texts.get(&0), note.line_states.get(&0));
+        eprintln!("transcripts: {:?}; states: {:?}", note.line_texts.get(&0), note.line_states().get(&0));
         let states: Vec<_> = note.lines(0).iter().map(|l| l.state).collect();
         assert_eq!(states, [State::Unread, State::Right, State::Right, State::Wrong]);
-        assert!(matches!(note.line_states[&0][3], LineState::Wrong { ref counterexample } if counterexample.values() == [('x', smartnotes::math::Rational::from_int(4))]));
+        assert!(matches!(note.line_states()[&0][3], LineState::Wrong { ref counterexample } if counterexample.values() == [('x', smartnotes::math::Rational::from_int(4))]));
         app.frame(3.0);
         assert!(app.wake().is_none(), "wake after settling: {:?}", app.wake());
 
