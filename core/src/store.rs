@@ -94,6 +94,9 @@ fn note_file(dir: &Path, id: Id) -> PathBuf {
     dir.join(format!("note-{id}.bin"))
 }
 
+pub fn id_taken(dir: &Path, id: Id) -> bool {
+    note_file(dir, id).exists() || asset(dir, id).exists() || clip(dir, id).exists()
+}
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let fresh = path.with_extension("new");
     fs::write(&fresh, bytes)?;
@@ -138,40 +141,48 @@ fn read_note(path: &Path) -> Option<Note> {
             item.question = None;
         }
     }
+    // A damaged or hand-made file can have no pages. Give it a blank one,
+    // so the note opens and can be exported instead of crashing.
+    if note.pages.is_empty() {
+        note.pages.push(Default::default());
+    }
     Some(note)
 }
 
-fn read_shelf(dir: &Path) -> io::Result<Option<Shelf>> {
+fn read_shelf(dir: &Path) -> (Option<Shelf>, bool) {
     let bytes = match fs::read(dir.join(SHELF)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let bytes = match fs::read(dir.join("shelf.bin")) {
                 Ok(bytes) => bytes,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return (None, true),
+                Err(_) => return (None, false),
             };
             let shelf = match bytes.split_first() {
                 Some((1, rest)) => postcard::from_bytes::<old::Shelf>(rest).ok().map(Shelf::from),
                 _ => None,
             };
-            return Ok(shelf);
+            return (shelf, true);
         }
-        Err(e) => return Err(e),
+        Err(_) => return (None, false),
     };
     let shelf = serde_json::from_slice(&bytes).ok();
-    if shelf.is_none() {
-        // As with notes, keep what can't be read. If it cannot be moved
-        // aside, opening must fail rather than let a later save replace it.
-        set_aside(&dir.join(SHELF))?;
+    if shelf.is_none() && set_aside(&dir.join(SHELF)).is_err() {
+        return (None, false);
     }
-    Ok(shelf)
+    (shelf, true)
 }
 
-pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>)>> {
+pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>, bool)>> {
     fs::create_dir_all(dir)?;
-    let shelf = read_shelf(dir)?;
+    let (shelf, mut complete) = read_shelf(dir);
     let mut notes = Vec::new();
-    for e in fs::read_dir(dir)?.flatten() {
+    let mut highest = 0;
+    for e in fs::read_dir(dir)? {
+        let Ok(e) = e else {
+            complete = false;
+            continue;
+        };
         let path = e.path();
         let file_name = e.file_name();
         // A name that is not valid UTF-8 still gets the lossy test main
@@ -180,12 +191,19 @@ pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>)>> {
             Some(s) => std::borrow::Cow::Borrowed(s),
             None => file_name.to_string_lossy(),
         };
+        let id = name
+            .strip_prefix("note-")
+            .and_then(|s| s.strip_suffix(".bin"))
+            .or_else(|| name.strip_prefix("asset-").and_then(|s| s.strip_suffix(".png")))
+            .or_else(|| name.strip_prefix("clip-").and_then(|s| s.strip_suffix(".m4a")))
+            .and_then(|s| s.parse::<Id>().ok());
+        highest = highest.max(id.unwrap_or(0));
         if name.starts_with("note-") && name.ends_with(".bin") {
             match read_note(&path) {
                 Some(n) => notes.push(n),
-                // Keep what we can't read, out of the way.
                 None => {
-                    set_aside(&path)?;
+                    complete = false;
+                    let _ = set_aside(&path);
                 }
             }
         }
@@ -195,8 +213,9 @@ pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>)>> {
     }
     notes.sort_by_key(|n| n.id);
     let mut shelf = shelf.unwrap_or_default();
-    shelf.next = shelf.next.max(notes.last().map_or(0, |n| n.id) + 1);
-    Ok(Some((shelf, notes)))
+    highest = highest.max(notes.last().map_or(0, |n| n.id));
+    shelf.next = shelf.next.max(highest + 1);
+    Ok(Some((shelf, notes, complete)))
 }
 
 pub fn save_shelf(dir: &Path, s: &Shelf) -> io::Result<()> {
@@ -274,18 +293,24 @@ fn pictures(n: &Note) -> Vec<Id> {
 /// pictures it names. While any note sits set aside nothing is collected,
 /// so it can still be recovered whole.
 pub fn collect_orphans(dir: &Path, notes: &[Note]) {
-    use crate::model::Body;
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    let entries: Vec<_> = entries.flatten().collect();
+    let Ok(dir_entries) = fs::read_dir(dir) else { return };
+    let mut entries = Vec::new();
+    for e in dir_entries {
+        let Ok(e) = e else { return };
+        entries.push(e);
+    }
     if entries.iter().any(|e| e.file_name().to_string_lossy().ends_with(".unreadable")) {
         return;
     }
-    let kept: HashSet<Id> = notes
-        .iter()
-        .flat_map(|n| {
-            n.pages.iter().filter_map(|p| p.back).chain(n.items().iter().filter_map(|i| if let Body::Picture(id) = i.body { Some(id) } else { None }))
-        })
-        .collect();
+    let loaded: HashSet<Id> = notes.iter().map(|n| n.id).collect();
+    if entries.iter().any(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let id = name.strip_prefix("note-").and_then(|s| s.strip_suffix(".bin")).and_then(|s| s.parse::<Id>().ok());
+        id.is_some_and(|id| !loaded.contains(&id))
+    }) {
+        return;
+    }
+    let kept: HashSet<Id> = notes.iter().flat_map(pictures).collect();
     for e in entries {
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(id) = name.strip_prefix("asset-").and_then(|s| s.strip_suffix(".png")).and_then(|s| s.parse::<Id>().ok()) else { continue };
@@ -300,15 +325,20 @@ fn clip(dir: &Path, id: Id) -> PathBuf {
 }
 
 /// Deletes a note and its pictures and recordings, keeping any another note uses.
-pub fn remove(dir: &Path, n: &Note, others: &[Note]) {
+pub fn remove(dir: &Path, n: &Note, others: &[Note]) -> bool {
     let kept: HashSet<Id> = others.iter().flat_map(pictures).chain(others.iter().flat_map(|o| o.clips.iter().map(|c| c.id))).collect();
-    let _ = fs::remove_file(note_file(dir, n.id));
+    match fs::remove_file(note_file(dir, n.id)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
     for id in pictures(n).into_iter().filter(|i| !kept.contains(i)) {
         let _ = fs::remove_file(asset(dir, id));
     }
     for c in n.clips.iter().filter(|c| !kept.contains(&c.id)) {
         let _ = fs::remove_file(clip(dir, c.id));
     }
+    true
 }
 
 /// Every picture the note names, in the order it first names one.
@@ -411,7 +441,7 @@ fn content(dir: &Path, n: &Note) -> Option<(u64, Vec<u8>)> {
 /// already there. Returns the ones that are new.
 pub fn restore(dir: &Path, from: &Path, shelf: &mut Shelf, have: &[Note]) -> io::Result<Vec<Note>> {
     use crate::model::Body;
-    let (theirs, notes) = load(from)?.ok_or_else(|| io::Error::other("not a backup"))?;
+    let (theirs, notes, _) = load(from)?.ok_or_else(|| io::Error::other("not a backup"))?;
     // Compare content, not file numbers: a note restored once has new
     // picture and recording numbers, so a second restore of the same
     // backup must still see it as the note it already has. Each note here
@@ -1173,6 +1203,29 @@ mod tests {
     }
 
     #[test]
+    fn a_note_that_cannot_be_deleted_keeps_its_pictures() {
+        let dir = temp_folder("delete-locked");
+        let mut n = Note::blank(1, "kept", crate::theme::INK);
+        n.pages[0].back = Some(50);
+        fs::create_dir_all(note_file(&dir, 1)).unwrap();
+        fs::write(asset(&dir, 50), b"picture").unwrap();
+        assert!(!remove(&dir, &n, &[]), "the failed delete is reported");
+        assert!(asset(&dir, 50).exists(), "the note may reopen, so its page stays");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_stale_library_counter_never_reuses_a_picture_or_clip_id() {
+        let dir = temp_folder("stale-next");
+        save_shelf(&dir, &Shelf { next: 1, ..Default::default() }).unwrap();
+        save_note(&dir, &Note::blank(2, "kept", crate::theme::INK)).unwrap();
+        fs::write(asset(&dir, 50), b"picture").unwrap();
+        fs::write(clip(&dir, 60), b"sound").unwrap();
+        let (shelf, notes, _) = load(&dir).unwrap().expect("the note opens");
+        assert_eq!(notes[0].id, 2);
+        assert_eq!(shelf.next, 61, "the next id clears every file on disk");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn a_version_4_note_opens_without_premises() {
         let dir = temp_folder("v4-file");
         let old = v4::Note {
@@ -1335,11 +1388,38 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
-    fn an_unreadable_library_is_not_a_missing_one() {
+    fn an_unopenable_note_that_cannot_be_set_aside_leaves_the_others_and_its_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_folder("partial-load-store");
+        let n = Note::blank(1, "readable", crate::theme::INK);
+        save_note(&dir, &n).unwrap();
+        fs::write(note_file(&dir, 999), b"\x01nonsense").unwrap();
+        fs::write(asset(&dir, 999), b"picture").unwrap();
+        fs::write(clip(&dir, 999), b"sound").unwrap();
+        let mut mode = fs::metadata(&dir).unwrap().permissions();
+        mode.set_mode(0o555);
+        fs::set_permissions(&dir, mode).unwrap();
+        let got = load(&dir);
+        let mut mode = fs::metadata(&dir).unwrap().permissions();
+        mode.set_mode(0o755);
+        fs::set_permissions(&dir, mode).unwrap();
+        let (_, notes, complete) = got.unwrap().expect("readable notes still open");
+        assert_eq!(notes.len(), 1);
+        assert!(!complete, "the failed note is reported as incomplete");
+        assert!(asset(&dir, 999).exists(), "the unread note's picture is kept");
+        assert!(clip(&dir, 999).exists(), "the unread note's recording is kept");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn an_unreadable_library_does_not_hide_the_notes() {
         let dir = temp_folder("shelf-read-error");
+        save_note(&dir, &Note::blank(1, "kept", crate::theme::INK)).unwrap();
         fs::create_dir_all(dir.join(SHELF)).unwrap();
-        assert!(load(&dir).is_err(), "a library that cannot be read must stop the load");
+        let (_, notes, complete) = load(&dir).unwrap().expect("the notes still open");
+        assert_eq!(notes.len(), 1);
+        assert!(!complete, "the shelf was not read, so cleanup stays off");
         fs::remove_dir_all(dir).unwrap();
     }
 

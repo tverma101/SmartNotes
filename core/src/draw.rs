@@ -176,6 +176,9 @@ impl Layer {
     /// `y` is the baseline. Returns the x where the text ends.
     #[allow(clippy::too_many_arguments)]
     pub fn text(&mut self, t: &mut Text, face: Face, size: f32, x: f32, y: f32, c: Rgba, s: &str) -> f32 {
+        if t.record {
+            t.drawn.push(s.to_string());
+        }
         let px = (size * self.scale).round().clamp(6.0, 200.0);
         let k = size / px;
         let (mut pen, base) = (x, self.px(y));
@@ -256,6 +259,10 @@ pub struct Text {
     pub changed: bool,
     /// The atlas filled up and was cleared, so this frame's text must be redrawn.
     pub spilled: bool,
+    /// The strings drawn since recording started, for tests.
+    drawn: Vec<String>,
+    /// Whether to keep the strings drawn.
+    record: bool,
     x: u32,
     y: u32,
     row: u32,
@@ -275,6 +282,8 @@ impl Default for Text {
             pixels: vec![0; (ATLAS * ATLAS) as usize],
             changed: true,
             spilled: false,
+            drawn: Vec::new(),
+            record: false,
             x: 0,
             y: 0,
             row: 0,
@@ -320,6 +329,15 @@ impl Text {
         }
         cache.insert(key, v);
         v
+    }
+    /// Keep the strings drawn from now on, for tests.
+    pub fn record_text(&mut self, on: bool) {
+        self.record = on;
+        self.drawn.clear();
+    }
+    /// The strings drawn since recording started.
+    pub fn drawn_text(&self) -> &[String] {
+        &self.drawn
     }
     pub fn width(&self, face: Face, size: f32, s: &str) -> f32 {
         let mut prev = None;

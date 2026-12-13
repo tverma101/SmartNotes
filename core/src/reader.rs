@@ -3,7 +3,6 @@
 //! A reader returns a transcript and confidence, never a verdict. Only a
 //! confident transcript, translated from its declared format, reaches
 //! `check::check`; anything else is grey and breaks the derivation. A sure
-//! read may also carry a small bounded set of plausible alternative
 //! transcripts (see [`Read::alternatives`]): a line is shown right or wrong
 //! only when the main read and every alternative get the same verdict from
 //! the checker, otherwise it stays grey. Red is stricter than green: a line
@@ -19,7 +18,7 @@ use crate::lines::{group, Group};
 use crate::math::{check_bracket, check_partial, parse_cell, CellVerdict, DivKind, StepError};
 use crate::model::{Id, Item, Note};
 use crate::transcript::{canonical, VERSION as TRANSCRIPT_VERSION};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub use crate::transcript::TextFormat;
 
@@ -28,17 +27,6 @@ pub(crate) const CHECKER_VERSION: u64 = 31;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
-/// The most plausible alternative transcripts one line may carry into the
-/// agreement check. Readers bound themselves to this; core also caps any
-/// reader that does not, so checking cost stays bounded.
-pub const MAX_ALTERNATIVES_PER_LINE: usize = 4;
-/// Cap on the extra checker derivations one question may spend comparing
-/// alternative readings: every single-line substitution plus every
-/// adjacent pair. It covers a full reader batch (64 lines with
-/// [`MAX_ALTERNATIVES_PER_LINE`] each: 64 * 4 + 63 * 16 = 1264). A
-/// question that would need more is not partly checked: every line in it
-/// is grey, so no unchecked reading can leave a line green or red.
-const MAX_VARIANT_DERIVATIONS: usize = 1280;
 /// The minimum token probability a read must reach before a line it
 /// proves wrong may show red, and before every line that red verdict
 /// depended on may support a red either. Green has no such bar beyond
@@ -79,9 +67,6 @@ pub struct Read {
     /// [`RED_MIN_PROB`]).
     pub min_prob: Option<f64>,
     /// Plausible alternative transcripts for this line, in the same
-    /// declared notation as [`Read::text`], most plausible first. Bounded
-    /// to [`MAX_ALTERNATIVES_PER_LINE`], never repeating the main text.
-    /// Empty for readers that offer none. Alternatives only matter on a
     /// sure read: the line is shown right or wrong only when the main
     /// read and every alternative agree in the checker (see the module
     /// docs); an alternative the declared format cannot translate counts
@@ -106,7 +91,6 @@ impl Read {
 
     /// A confident line with plausible alternative transcripts, in the
     /// same notation. Duplicates of the main text and of each other are
-    /// dropped and the set is capped at [`MAX_ALTERNATIVES_PER_LINE`].
     pub fn sure_with_alternatives(text: impl Into<String>, alternatives: Vec<String>) -> Self {
         let text = text.into();
         Read {
@@ -123,21 +107,12 @@ impl Read {
     }
 }
 
-/// The alternatives worth keeping: at most the cap, in the reader's
-/// order, with the main text and later duplicates removed. Texts are
-/// kept exactly as supplied; translation and its refusals happen in
-/// core when the alternatives are aligned with the main transcripts.
 fn sanitized_alternatives(main: &str, alternatives: Vec<String>) -> Vec<String> {
-    let mut kept: Vec<String> = Vec::new();
-    for alt in alternatives {
-        if kept.len() >= MAX_ALTERNATIVES_PER_LINE {
-            break;
-        }
-        if alt != main && !kept.contains(&alt) {
-            kept.push(alt);
-        }
-    }
-    kept
+    let mut seen = HashSet::new();
+    alternatives
+        .into_iter()
+        .filter(|alt| alt != main && seen.insert(alt.clone()))
+        .collect()
 }
 
 /// A reader sees one bounded line and returns text it believes it saw.
@@ -454,7 +429,7 @@ impl Cache {
                 let read = entry.read(input, reader, &mut reads);
                 let Some(text) = transcript(&read, format) else { break };
                 texts.push(text);
-                raw_alternatives.push(read.alternatives.iter().take(MAX_ALTERNATIVES_PER_LINE).cloned().collect());
+                raw_alternatives.push(read.alternatives.clone());
                 min_probs.push(read.min_prob);
             }
             // An accepted printed premise is the previous line the ink is
@@ -603,14 +578,35 @@ pub fn read_question(note: &Note, q: usize, reader: &mut dyn LineReader) -> Vec<
 /// a reading with no verdict). A line keeps the main verdict only when
 /// every checked alternative reading gives it the same verdict; a line
 /// whose readings disagree is grey (`AmbiguousReading`) instead of green, yellow or red.
-/// Premise is its own verdict here: a premise that another reading would
-/// leave unsupported is grey, and a later line judged differently under
-/// an earlier line's alternative is grey too. `min_probs` is aligned with
+/// Premise and every right proof share one verdict: a reading that would
+/// leave the line unsupported is grey, and a later line judged differently
+/// under an earlier line's alternative is grey too. `min_probs` is aligned with
 /// `texts` as well: after the agreement check, [`apply_red_restrictions`]
 /// greys every red whose own read, or the read of any line its verdict
 /// depended on in the main derivation, does not clear [`RED_MIN_PROB`],
 /// and every wrong line the next line recovers from. Green and yellow are
 /// never restricted this way.
+fn check_variant(
+    texts: &[String],
+    changes: &[(usize, &str)],
+    main: &[Verdict],
+    states: &mut [LineState],
+    greyed: &mut [bool],
+    cache: &mut CheckCache,
+) {
+    let mut variant: Vec<&str> = texts.iter().map(String::as_str).collect();
+    for &(at, text) in changes {
+        variant[at] = text;
+    }
+    for (line, state) in check_with_cache(&variant, cache).lines.iter().enumerate() {
+        if verdict_of(state) != main[line] {
+            greyed[line] = true;
+        } else if matches!(state, LineState::Premise) {
+            states[line] = state.clone();
+        }
+    }
+}
+
 fn states_for_texts(
     texts: &[String],
     alternatives: &[Vec<Option<String>>],
@@ -641,39 +637,16 @@ fn states_for_texts(
     }
     let main: Vec<Verdict> = states[..texts.len()].iter().map(verdict_of).collect();
     let mut greyed = vec![false; texts.len()];
-    // Count the whole comparison first. Checking only part of it would
-    // let a line past the cut keep a verdict that an unchecked reading
-    // contradicts, so a question that does not fit is grey throughout.
-    let alts = |at: usize| alternatives.get(at).map_or(0, Vec::len);
-    let needed: usize = (0..texts.len()).map(alts).sum::<usize>()
-        + (1..texts.len()).map(|at| alts(at - 1) * alts(at)).sum::<usize>();
-    if needed > MAX_VARIANT_DERIVATIONS {
-        greyed.fill(true);
-    }
-    // One substituted line at a time, in line order. Each variant is a
-    // whole derivation, so an alternative for an early line is judged
-    // with the chain, scopes and context it would actually supply to
-    // the lines after it, not only against its own line.
     let mut at = 0usize;
     while at < texts.len() && !greyed.iter().all(|g| *g) {
         for alt in alternatives.get(at).map(Vec::as_slice).unwrap_or(&[]) {
             if greyed.iter().all(|g| *g) {
                 break;
             }
-            let mut variant: Vec<&str> = texts.iter().map(String::as_str).collect();
-            variant[at] = alt.as_deref().unwrap_or("");
-            let variant_states = check_with_cache(&variant, cache).lines;
-            for (line, state) in variant_states.iter().enumerate() {
-                if verdict_of(state) != main[line] {
-                    greyed[line] = true;
-                }
-            }
+            check_variant(texts, &[(at, alt.as_deref().unwrap_or(""))], &main, &mut states, &mut greyed, cache);
         }
         at += 1;
     }
-    // Adjacent pairs together: a step is judged against the previous
-    // line, so both readings of a step and its context can matter at
-    // once even when neither alone changes the verdict.
     let mut at = 0usize;
     while at + 1 < texts.len() && !greyed.iter().all(|g| *g) {
         let here = alternatives.get(at).map(Vec::as_slice).unwrap_or(&[]);
@@ -686,15 +659,11 @@ fn states_for_texts(
                 if greyed.iter().all(|g| *g) {
                     break;
                 }
-                let mut variant: Vec<&str> = texts.iter().map(String::as_str).collect();
-                variant[at] = first.as_deref().unwrap_or("");
-                variant[at + 1] = second.as_deref().unwrap_or("");
-                let variant_states = check_with_cache(&variant, cache).lines;
-                for (line, state) in variant_states.iter().enumerate() {
-                    if verdict_of(state) != main[line] {
-                        greyed[line] = true;
-                    }
-                }
+                let changes = [
+                    (at, first.as_deref().unwrap_or("")),
+                    (at + 1, second.as_deref().unwrap_or("")),
+                ];
+                check_variant(texts, &changes, &main, &mut states, &mut greyed, cache);
             }
         }
         at += 1;
@@ -782,18 +751,11 @@ fn apply_red_restrictions(
     }
 }
 
-/// How a line may be shown, grouped for the agreement check. Every
-/// right-proof variant is one verdict (green), `Wrong` and `Carried` are
-/// red, a domain-only trig identity is yellow on its own, a premise is
-/// context, and every unsupported line is grey. Two readings agree only
-/// when they land in the same group, so a right reading never agrees with
-/// an unsupported one, and a yellow reading never agrees with a green one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
     Right,
     Wrong,
     DomainOnly,
-    Premise,
     Grey,
 }
 
@@ -815,10 +777,10 @@ fn verdict_of(state: &LineState) -> Verdict {
         | LineState::Discrete
         | LineState::Probability
         | LineState::Stats
-        | LineState::LongDivision => Verdict::Right,
+        | LineState::LongDivision
+        | LineState::Premise => Verdict::Right,
         LineState::Wrong { .. } | LineState::Carried { .. } => Verdict::Wrong,
         LineState::TrigDomainOnly { .. } => Verdict::DomainOnly,
-        LineState::Premise => Verdict::Premise,
         LineState::Unsupported(_) => Verdict::Grey,
     }
 }
@@ -827,16 +789,12 @@ fn verdict_of(state: &LineState) -> Verdict {
 /// aligned with its main transcript. An alternative that translates to
 /// the main text is formatting-only and drops out; duplicates drop out;
 /// one that cannot be translated stays as `None`, a plausible reading
-/// the checker cannot judge at all. At most
-/// [`MAX_ALTERNATIVES_PER_LINE`] entries survive, in reader order.
 fn translated_alternatives(raw: &[String], format: TextFormat, main: &str) -> Vec<Option<String>> {
-    let mut kept: Vec<Option<String>> = Vec::new();
-    for alt in raw.iter().take(MAX_ALTERNATIVES_PER_LINE) {
+    let mut kept = Vec::new();
+    let mut seen = HashSet::new();
+    for alt in raw {
         let translated = canonical(format, alt);
-        if translated.as_deref() == Some(main) {
-            continue;
-        }
-        if !kept.contains(&translated) {
+        if translated.as_deref() != Some(main) && seen.insert(translated.clone()) {
             kept.push(translated);
         }
     }
@@ -893,12 +851,7 @@ pub fn outcome_with_premise_cached(
         let Some(text) = transcript(read, format) else {
             break;
         };
-        let raw: Vec<String> = read
-            .alternatives
-            .iter()
-            .take(MAX_ALTERNATIVES_PER_LINE)
-            .cloned()
-            .collect();
+        let raw: Vec<String> = read.alternatives.clone();
         alternatives.push(translated_alternatives(&raw, format, &text));
         texts.push(text);
         min_probs.push(read.min_prob);
@@ -917,7 +870,7 @@ fn outcome_inner(reads: &[Read], format: TextFormat, cache: &mut CheckCache) -> 
     let mut min_probs: Vec<Option<f64>> = Vec::new();
     for read in reads {
         let Some(text) = transcript(read, format) else { break };
-        let raw: Vec<String> = read.alternatives.iter().take(MAX_ALTERNATIVES_PER_LINE).cloned().collect();
+        let raw: Vec<String> = read.alternatives.clone();
         alternatives.push(translated_alternatives(&raw, format, &text));
         texts.push(text);
         min_probs.push(read.min_prob);
@@ -955,14 +908,12 @@ pub(crate) fn outcome_from_reads(reads: &[Read], format: TextFormat) -> Outcome 
 }
 
 /// The reader inputs for one question, one per grouped line. A question
-/// with no lines, or more than `limit` lines, has none: the cap is checked
-/// before any line is rasterized.
-pub(crate) fn inputs(note: &Note, q: usize, limit: usize) -> Option<Vec<Option<Input>>> {
+pub(crate) fn inputs(note: &Note, q: usize) -> Option<Vec<Option<Input>>> {
     if let Some((cell_inputs, _)) = scaffold_batch(note, q) {
         return Some(cell_inputs);
     }
     let (strokes, groups) = question_lines(note, q);
-    if groups.is_empty() || groups.len() > limit {
+    if groups.is_empty() {
         return None;
     }
     Some(groups.iter().map(|g| build(&strokes, g).ok()).collect())
@@ -1061,10 +1012,6 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
     let mut ambiguous = vec![false; reads.len()];
     for (i, read) in reads.iter().enumerate() {
         if read.alternatives.is_empty() {
-            continue;
-        }
-        if read.alternatives.len() > 16 {
-            ambiguous[i] = true;
             continue;
         }
         for alt in &read.alternatives {
@@ -1537,12 +1484,23 @@ mod tests {
     }
 
     #[test]
-    fn alternatives_are_sanitized_to_the_bound() {
+    fn many_true_alternatives_are_checked_without_a_fixed_count() {
+        let main = "(1+i)+(1-i)=2+0i";
+        let alternatives = (0..4101)
+            .map(|n| format!("({n}+i)+(0-i)={n}+0i"))
+            .filter(|text| text != main)
+            .collect();
+        let reads = [Read::sure_with_alternatives(main, alternatives), Read::sure("2x=8")];
+        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
+        assert_eq!(outcome.states, [LineState::Proven, LineState::Unsupported(StepError::NoContext)]);
+    }
+    #[test]
+    fn alternatives_drop_duplicates_without_a_cap() {
         let read = Read::sure_with_alternatives(
             "x=4",
             vec!["x=4".into(), "x=5".into(), "x=5".into(), "x=6".into(), "x=7".into(), "x=8".into(), "x=9".into()],
         );
-        assert_eq!(read.alternatives, ["x=5", "x=6", "x=7", "x=8"]);
+        assert_eq!(read.alternatives, ["x=5", "x=6", "x=7", "x=8", "x=9"]);
         assert_eq!(Read::sure("x=4").alternatives, Vec::<String>::new());
         assert_eq!(Read::unsure().alternatives, Vec::<String>::new());
     }
@@ -1876,26 +1834,6 @@ mod tests {
         let outcome = outcome_from_reads(&reads, TextFormat::Exact);
         assert_eq!(outcome.states.len(), 40);
         assert_eq!(outcome.states[39], LineState::Unsupported(StepError::AmbiguousReading), "{:?}", &outcome.states[37..]);
-    }
-
-    #[test]
-    fn a_question_too_big_to_compare_is_grey_not_partly_checked() {
-        // 120 lines with four readings each need more comparisons than
-        // the cap allows, so no line may keep a green or red.
-        let mut reads = vec![Read::sure("2x+6=14")];
-        for _ in 1..120 {
-            reads.push(Read::sure_with_alternatives(
-                "2x=8",
-                vec!["8=2x".into(), "2x-8=0".into(), "x+x=8".into(), "8=x+x".into()],
-            ));
-        }
-        let outcome = outcome_from_reads(&reads, TextFormat::Exact);
-        assert_eq!(outcome.states.len(), 120);
-        assert!(
-            outcome.states.iter().all(|s| matches!(s, LineState::Unsupported(_))),
-            "{:?}",
-            &outcome.states[..4]
-        );
     }
 
     #[test]

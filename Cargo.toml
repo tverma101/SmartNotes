@@ -9,17 +9,13 @@ edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/tverma101/SmartNotes"
 
+# See docs/build.md for the profile timings and reproduction commands.
 [profile.dev]
-# Keep file:line backtraces while cutting debuginfo size and compile/link cost.
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = 0
 
-# Proc-macros and build scripts cannot be cached by sccache; setting opt-level
-# on package."*" overrides build-override and forces every fresh worktree to
-# optimize them from scratch. Keep build-override unoptimized and optimize only
-# the hot runtime dependencies (text, image/deflate, GPU).
 [profile.dev.build-override]
 opt-level = 0
 debug = 0
@@ -51,16 +47,15 @@ opt-level = 2
 [profile.dev.package.naga]
 opt-level = 2
 
-# Fast optimized profile for local verification (`snapshot`, desktop, benches)
-# and CI. Keeping LTO off lets incremental release rebuilds run in ~1-2s;
-# shipping Play bundles use `[profile.dist]`.
+# Fast local rebuilds. Shipping uses dist.
 [profile.release]
 opt-level = 2
 lto = false
+incremental = true
 panic = "abort"
 strip = true
 
-# Full single-unit fat LTO for shipping releases (Play bundle / distribution).
+# Fat LTO for the Play bundle and distribution.
 [profile.dist]
 inherits = "release"
 opt-level = 3

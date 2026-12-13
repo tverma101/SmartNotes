@@ -116,12 +116,12 @@ pub struct Derivation {
 /// module and givens and probability in `words` already work this way).
 /// Only line-pure lanes, whose verdict is fixed by the line (and previous
 /// line) alone, may cache. Routing splits by scope dependence, not by lane
-/// name, so one lane may cache its pure subcases and stay fresh for its
-/// scoped ones.
+/// name, so one lane may cache its pure subcases and stay fresh for its scoped ones.
 #[derive(Default)]
 pub struct CheckCache {
     steps: HashMap<u64, (String, String, Step)>,
     claims: HashMap<u64, (String, LineState)>,
+    flags: HashMap<String, u32>,
     hits: usize,
     misses: usize,
 }
@@ -145,6 +145,82 @@ impl CheckCache {
     }
 }
 
+const UNIT: u32 = 1 << 0;
+const LIMIT: u32 = 1 << 1;
+const DERIVATIVE: u32 = 1 << 2;
+const IMPROPER: u32 = 1 << 3;
+const INTEGRAL: u32 = 1 << 4;
+const METHOD: u32 = 1 << 5;
+const MATRIX: u32 = 1 << 6;
+const VECTOR: u32 = 1 << 7;
+const MULTIVAR: u32 = 1 << 8;
+const COORD: u32 = 1 << 9;
+const DIVISION: u32 = 1 << 10;
+const TAYLOR: u32 = 1 << 11;
+const SERIES: u32 = 1 << 12;
+const SEQUENCE_LIST: u32 = 1 << 13;
+const SEQUENCE_CLAIM: u32 = 1 << 14;
+const STATS_DATA: u32 = 1 << 15;
+const STATS_CLAIM: u32 = 1 << 16;
+const APPLICATION: u32 = 1 << 17;
+const DISCRETE_DEFINITION: u32 = 1 << 18;
+const DISCRETE_SET: u32 = 1 << 19;
+const DISCRETE_CLAIM: u32 = 1 << 20;
+const BOUNDED: u32 = 1 << 21;
+const TRIG: u32 = 1 << 22;
+const COMPLEX: u32 = 1 << 23;
+const RADICAL: u32 = 1 << 24;
+const CONSTANT: u32 = 1 << 25;
+fn line_flags(line: &str) -> u32 {
+    let stats = StatsScope::new(&[line]);
+    let discrete = DiscreteScope::new(&[line]);
+    let sequence = SequenceScope::new(&[line]);
+    let mut flags = 0;
+    for (bit, found) in [
+        (UNIT, is_unit_claim(line)),
+        (LIMIT, is_limit(line)),
+        (DERIVATIVE, is_derivative(line)),
+        (IMPROPER, is_improper_claim(line)),
+        (INTEGRAL, is_integral_claim(line)),
+        (METHOD, is_method_claim(line)),
+        (MATRIX, is_matrix_claim(line)),
+        (VECTOR, is_vector_claim(line)),
+        (MULTIVAR, is_multivar_claim(line)),
+        (COORD, is_coord_value_claim(line)),
+        (DIVISION, is_division_claim(line)),
+        (TAYLOR, is_taylor_claim(line)),
+        (SERIES, is_series_claim(line)),
+        (SEQUENCE_LIST, sequence.is_list(0)),
+        (SEQUENCE_CLAIM, is_sequence_claim(line)),
+        (STATS_DATA, stats.is_declaration(0)),
+        (STATS_CLAIM, is_stats_claim(line)),
+        (APPLICATION, is_application_claim(line)),
+        (DISCRETE_DEFINITION, discrete.is_definition(0)),
+        (DISCRETE_SET, is_discrete_set_claim(line)),
+        (DISCRETE_CLAIM, is_discrete_claim(line)),
+        (BOUNDED, is_bounded_trig_equation(line)),
+        (TRIG, is_trig_claim(line)),
+        (COMPLEX, is_complex_claim(line)),
+        (RADICAL, is_radical_claim(line)),
+        (CONSTANT, is_constant_claim(line)),
+    ] {
+        if found {
+            flags |= bit;
+        }
+    }
+    flags
+}
+fn cached_flags(cache: &mut Option<&mut CheckCache>, line: &str) -> u32 {
+    let Some(cache) = cache.as_deref_mut() else {
+        return line_flags(line);
+    };
+    if let Some(flags) = cache.flags.get(line) {
+        return *flags;
+    }
+    let flags = line_flags(line);
+    cache.flags.insert(line.to_string(), flags);
+    flags
+}
 fn cache_key(previous: &str, current: &str) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64
         ^ crate::reader::CHECKER_VERSION.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -158,6 +234,7 @@ fn cache_key(previous: &str, current: &str) -> u64 {
     }
     h
 }
+
 
 fn cached_step(cache: &mut Option<&mut CheckCache>, previous: &str, current: &str) -> Step {
     let Some(cache) = cache.as_deref_mut() else {
@@ -302,10 +379,11 @@ fn check_inner_with_deps(
             }
             continue;
         }
+        let flags = cached_flags(&mut cache, line);
         // A unit claim is a self-contained exercise. It is judged on its own
         // and neither supplies nor breaks algebra context. It also ends a
         // pending bounded trig equation: the solution must follow it directly.
-        if is_unit_claim(line) {
+        if flags & UNIT != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match unit_claim(line) {
@@ -324,7 +402,7 @@ fn check_inner_with_deps(
         // A limit claim is an exercise in itself, not a step from the line
         // above. It is judged even when it is the first line, and it neither
         // supplies nor breaks context for an algebra derivation.
-        if is_limit(line) {
+        if flags & LIMIT != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match limit_claim(line) {
@@ -349,7 +427,7 @@ fn check_inner_with_deps(
         }
         // A derivative claim is also an exercise in itself. It is checked on
         // its own, and it neither supplies nor breaks algebra context.
-        if is_derivative(line) {
+        if flags & DERIVATIVE != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match derivative_claim(line) {
@@ -367,7 +445,7 @@ fn check_inner_with_deps(
         }
         // An improper integral is checked before the proper integral lane,
         // whose notation it shares. Each piece is measured by its own limit.
-        if is_improper_claim(line) {
+        if flags & IMPROPER != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match improper_claim(line) {
@@ -386,7 +464,7 @@ fn check_inner_with_deps(
         // An integration claim is self-contained too: an antiderivative is
         // proven by differentiating it, and a definite integral has its own
         // exact value. It neither supplies nor breaks algebra context.
-        if is_integral_claim(line) {
+        if flags & INTEGRAL != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match integral_claim(line) {
@@ -408,7 +486,7 @@ fn check_inner_with_deps(
         }
         // An integration-method step states its own whole result, so it is
         // judged on its own and neither supplies nor breaks algebra context.
-        if is_method_claim(line) {
+        if flags & METHOD != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match method_claim(line) {
@@ -428,7 +506,7 @@ fn check_inner_with_deps(
         // on its own and neither supplies nor breaks algebra context. It
         // is checked before the vector lane, whose detector also matches
         // a nested bracket.
-        if is_matrix_claim(line) {
+        if flags & MATRIX != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match matrix_claim(line) {
@@ -446,7 +524,7 @@ fn check_inner_with_deps(
         }
         // A bracket-vector claim states its whole result, so it is judged on
         // its own and neither supplies nor breaks algebra context.
-        if is_vector_claim(line) {
+        if flags & VECTOR != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match vector_claim(line) {
@@ -464,7 +542,7 @@ fn check_inner_with_deps(
         }
         // A two-variable claim states its whole result, so it is judged on
         // its own and neither supplies nor breaks algebra context.
-        if is_multivar_claim(line) {
+        if flags & MULTIVAR != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match multivar_claim(line) {
@@ -482,7 +560,7 @@ fn check_inner_with_deps(
         }
         // A coordinate-geometry value claim states its whole result, so it
         // is judged on its own and neither supplies nor breaks context.
-        if is_coord_value_claim(line) {
+        if flags & COORD != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match coord_claim(line) {
@@ -501,7 +579,7 @@ fn check_inner_with_deps(
         // A quotient-and-remainder claim is self-contained too. It states the
         // whole division result, so it neither supplies nor breaks algebra
         // context.
-        if is_division_claim(line) {
+        if flags & DIVISION != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match division_claim(line) {
@@ -520,7 +598,7 @@ fn check_inner_with_deps(
         // A Taylor or power-series claim is self-contained too. Its proof is
         // coefficient-by-coefficient, and an approximation is never treated as
         // equality with the original function.
-        if is_taylor_claim(line) {
+        if flags & TAYLOR != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match taylor_claim(line) {
@@ -538,7 +616,7 @@ fn check_inner_with_deps(
         }
         // A sequence, finite-sum or series claim is self-contained too. Its
         // proof never treats a partial sum or a plausible answer as evidence.
-        if is_series_claim(line) {
+        if flags & SERIES != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match series_claim(line) {
@@ -557,7 +635,7 @@ fn check_inner_with_deps(
         // A listed sequence start is context for this box or question, not a
         // graded claim. A conflicting second list is grey where written.
         // Either way it leaves the algebra chain untouched.
-        if sequence_scope.is_list(i) {
+        if flags & SEQUENCE_LIST != 0 {
             bounded = None;
             bounded_root = None;
             states.push(match sequence_scope.list_error(i) {
@@ -569,7 +647,7 @@ fn check_inner_with_deps(
         // An nth-term claim is judged against this box's stated sequence,
         // fresh and uncached because its verdict depends on that scope. A
         // stated term or parameter line no other line decides is context.
-        if is_sequence_claim(line) {
+        if flags & SEQUENCE_CLAIM != 0 {
             bounded = None;
             bounded_root = None;
             match sequence_scope.check_at(i, line) {
@@ -593,7 +671,7 @@ fn check_inner_with_deps(
         // graded claim. A valid one is premise-shaped context; a malformed
         // or conflicting one is grey where written. Either way it leaves
         // the algebra chain untouched.
-        if stats_scope.is_declaration(i) {
+        if flags & STATS_DATA != 0 {
             bounded = None;
             bounded_root = None;
             states.push(match stats_scope.declaration_error(i) {
@@ -605,7 +683,7 @@ fn check_inner_with_deps(
         // A descriptive-statistics claim is self-contained too. An inline
         // claim carries its own list; a scoped claim reads this box's one
         // list from the scope above.
-        if is_stats_claim(line) {
+        if flags & STATS_CLAIM != 0 {
             bounded = None;
             bounded_root = None;
             match stats_scope.check(line) {
@@ -622,7 +700,7 @@ fn check_inner_with_deps(
         }
         // A tangent, monotonic or extremum claim is also self-contained. It is
         // judged on its own and neither supplies nor breaks algebra context.
-        if is_application_claim(line) {
+        if flags & APPLICATION != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match application_claim(line) {
@@ -642,7 +720,7 @@ fn check_inner_with_deps(
         // as in a typed box. A valid definition neither supplies nor breaks
         // algebra context; a malformed or conflicting one stays grey in
         // place and breaks the chain, as a broken group does in `words`.
-        if discrete_scope.is_definition(i) {
+        if flags & DISCRETE_DEFINITION != 0 {
             bounded = None;
             bounded_root = None;
             match discrete_scope.definition_error(i) {
@@ -657,7 +735,7 @@ fn check_inner_with_deps(
         }
         // A finite-set claim is judged with this box's definitions and
         // universe, exactly as in a typed box.
-        if is_discrete_set_claim(line) {
+        if flags & DISCRETE_SET != 0 {
             bounded = None;
             bounded_root = None;
             match discrete_scope.check(line) {
@@ -675,7 +753,7 @@ fn check_inner_with_deps(
         // A logic, congruence, counting or Big-O claim is self-contained
         // too. It is judged on its own finite witness space and neither
         // supplies nor breaks algebra context.
-        if is_discrete_claim(line) {
+        if flags & DISCRETE_CLAIM != 0 {
             bounded = None;
             bounded_root = None;
             match discrete_claim(line) {
@@ -693,7 +771,7 @@ fn check_inner_with_deps(
         // A bounded trig equation is a self-contained exercise too. It is the
         // premise of its own solution set and neither supplies nor breaks
         // algebra context.
-        if is_bounded_trig_equation(line) {
+        if flags & BOUNDED != 0 {
             match cached_step(&mut cache, line, line) {
                 Step::Right => {
                     states.push(LineState::Premise);
@@ -759,7 +837,7 @@ fn check_inner_with_deps(
         }
         // A trig value or identity is also a self-contained exercise. It is
         // judged on its own and neither supplies nor breaks algebra context.
-        if is_trig_claim(line) {
+        if flags & TRIG != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match trig_claim(line) {
@@ -780,7 +858,7 @@ fn check_inner_with_deps(
         }
         // An exact complex-arithmetic claim states both exact sides, so it
         // is judged on its own and neither supplies nor breaks context.
-        if is_complex_claim(line) {
+        if flags & COMPLEX != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match complex_claim(line) {
@@ -798,7 +876,7 @@ fn check_inner_with_deps(
         // `sqrt(2) = 1.414`, `ln(2) + ln(3) = ln(6)` or `pi*3^2 = 9pi`, is a
         // self-contained exercise too: it names no variable, so it is judged
         // on its own and neither supplies nor breaks algebra context.
-        if is_radical_claim(line) || is_constant_claim(line) {
+        if flags & (RADICAL | CONSTANT) != 0 {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match check_step(line, line) {

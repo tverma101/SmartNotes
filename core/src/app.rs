@@ -136,8 +136,8 @@ pub enum Section {
     All,
     Starred,
     Folder(Id),
-    /// One of `App::tags`.
-    Tag(usize),
+    /// The tag named by `App::tag`.
+    Tag,
     Trash,
 }
 
@@ -174,8 +174,10 @@ pub enum Menu {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sure {
     EmptyTrash,
+    DestroyPicked,
     Destroy(usize),
     DropFolder(usize),
+    DropClip(usize, usize),
     ResetSettings,
     DropPin,
     DeleteReader,
@@ -377,6 +379,8 @@ pub enum Hit {
     // Library
     Drawer,
     Section(Section),
+    /// A tag row in the drawer, by its place in the current tag list.
+    Tag(usize),
     NewFolder,
     SubFolder(usize),
     FolderColor(usize, u8),
@@ -394,6 +398,7 @@ pub enum Hit {
     StarPicked,
     MovePicked,
     TrashPicked,
+    DestroyPicked,
     EmptyTrash,
     OpenNote(usize),
     Rename(usize),
@@ -531,6 +536,8 @@ pub enum Hit {
     StopRecording,
     Clip(usize),
     DropClip(usize),
+    /// The confirmed delete of a recording, after the question.
+    DropClipSure(usize, usize),
     // Graphs
     /// Open this one, to move around in it.
     Plot(usize),
@@ -569,7 +576,7 @@ pub enum Hit {
 }
 
 #[derive(Clone, Copy)]
-enum Area {
+pub(crate) enum Area {
     Box(Rect),
     Hex([[f32; 2]; 6]),
 }
@@ -904,6 +911,8 @@ pub struct App {
     pub notes: Vec<Note>,
     pub shelf: Shelf,
     pub section: Section,
+    /// The tag a `Section::Tag` view names.
+    pub tag: Option<String>,
     pub search: String,
     pub tool: Tool,
     /// The long-division layout the Question tool's scaffold drag will
@@ -961,7 +970,7 @@ pub struct App {
     imports: Vec<Import>,
     /// Each export gets its own file so overlapping saves cannot mix notes.
     exports: u64,
-    hits: Vec<(Area, Hit)>,
+    pub(crate) hits: Vec<(Area, Hit)>,
     pub(crate) now: f64,
     pub(crate) camera: Camera,
     pub(crate) scroll_y: f32,
@@ -1268,6 +1277,7 @@ impl App {
             notes: Vec::new(),
             shelf: Shelf::default(),
             section: Section::All,
+            tag: None,
             search: String::new(),
             tool: Tool::Pen,
             div_kind: crate::math::DivKind::Bracket,
@@ -1385,12 +1395,13 @@ impl App {
     pub fn load(w: f32, h: f32, density: f32, dir: &Path) -> Self {
         let mut app = App::blank(w, h, density);
         match store::load(dir) {
-            Ok(Some((shelf, notes))) => {
+            Ok(Some((shelf, notes, complete))) => {
                 (app.shelf, app.notes) = (shelf, notes);
                 // Opening is the one safe moment to collect orphaned
                 // picture files: no undo history survives it, so the
-                // saved pages are every reference there is.
-                store::collect_orphans(dir, &app.notes);
+                if complete {
+                    store::collect_orphans(dir, &app.notes);
+                }
             }
             Ok(None) => {
                 (app.shelf, app.notes) = demo::samples();
@@ -1569,7 +1580,13 @@ impl App {
     }
 
     pub(crate) fn new_id(&mut self) -> Id {
-        self.shelf.next += 1;
+        let dir = self.store.clone();
+        loop {
+            self.shelf.next += 1;
+            if dir.as_ref().is_none_or(|dir| !store::id_taken(dir, self.shelf.next)) {
+                break;
+            }
+        }
         self.shelf_changed();
         self.shelf.next
     }
@@ -2037,9 +2054,6 @@ impl App {
                 self.reader_queue.remove(at);
             }
             self.reader_queue.push_back(job);
-            while self.reader_queue.len() > 64 {
-                self.reader_queue.pop_front();
-            }
         }
         if self.reader_flight.is_some() {
             return None;
@@ -2066,7 +2080,7 @@ impl App {
             let (lines, scaffold) = match crate::reader::scaffold_batch(note, job.question) {
                 Some((cell_inputs, scaffold)) => (cell_inputs, Some(scaffold)),
                 None => {
-                    let Some(lines) = crate::reader::inputs(note, job.question, 64) else { continue };
+                    let Some(lines) = crate::reader::inputs(note, job.question) else { continue };
                     (lines, None)
                 }
             };
@@ -2578,7 +2592,7 @@ impl App {
         }
         let setting = matches!(
             h,
-            Hit::Nib(_) | Hit::Size(_) | Hit::Color(_) | Hit::Marker(_) | Hit::MarkerSize(_) | Hit::Straight(_) | Hit::Rub(_) | Hit::RubSize(_) | Hit::LassoBox(_) | Hit::Words(_) | Hit::Bold | Hit::Shape(_) | Hit::Template(_) | Hit::Tint(_) | Hit::Clip(_) | Hit::DropClip(_) | Hit::Chrome | Hit::Finger
+            Hit::Nib(_) | Hit::Size(_) | Hit::Color(_) | Hit::Marker(_) | Hit::MarkerSize(_) | Hit::Straight(_) | Hit::Rub(_) | Hit::RubSize(_) | Hit::LassoBox(_) | Hit::Words(_) | Hit::Bold | Hit::Shape(_) | Hit::Template(_) | Hit::Tint(_) | Hit::Clip(_) | Hit::Chrome | Hit::Finger
                 | Hit::RubMarker | Hit::Set(_) | Hit::Style(_) | Hit::Ink(_) | Hit::UsePen(_) | Hit::SavePen | Hit::FolderColor(..)
         );
         let menu = if setting { self.menu } else { self.menu.take() };
@@ -2588,6 +2602,16 @@ impl App {
         self.tap_library(h);
         self.tap_settings(h);
         self.tap_note(h, menu);
+        // "Select notes" starts an empty selection on purpose.
+        if h != Hit::SelectNone {
+            self.keep_picked_visible();
+        }
+    }
+    fn keep_picked_visible(&mut self) {
+        let Some(mut picked) = self.picked.take() else { return };
+        let needle = (!self.search.trim().is_empty()).then(|| self.search.trim().to_lowercase());
+        picked.retain(|&i| self.matches_view(i, needle.as_deref()));
+        self.picked = (!picked.is_empty()).then_some(picked);
     }
 
     fn tap_library(&mut self, h: Hit) {
@@ -2598,6 +2622,12 @@ impl App {
                     self.slide_drawer(false);
                 }
                 (self.section, self.scroll_y, self.picked) = (s, 0.0, None);
+                self.tag = None;
+            }
+            Hit::Tag(i) => {
+                if self.w < ROOMY { self.slide_drawer(false); }
+                self.tag = self.tags().get(i).cloned();
+                (self.section, self.scroll_y, self.picked) = (Section::Tag, 0.0, None);
             }
             Hit::NewFolder => self.type_into(Field::NewFolder(None), String::new()),
             Hit::SubFolder(i) => self.type_into(Field::NewFolder(Some(self.shelf.folders[i].id)), String::new()),
@@ -2615,7 +2645,7 @@ impl App {
                         self.touch(k);
                     }
                 }
-                self.section = Section::All;
+                (self.section, self.tag) = (Section::All, None);
                 self.shelf_changed();
                 self.say("Folder removed. Its notes are in All notes.");
             }
@@ -2665,13 +2695,21 @@ impl App {
             }
             Hit::MovePicked => self.menu = Some(Menu::Move),
             Hit::TrashPicked => {
-                for i in self.picked.take().unwrap_or_default() {
-                    self.trash(i);
+                if self.section == Section::Trash {
+                    self.sure = Some(Sure::DestroyPicked);
+                } else {
+                    for i in self.picked.take().unwrap_or_default() {
+                        self.trash(i);
+                    }
                 }
             }
+            Hit::DestroyPicked => {
+                let picked = self.picked.take().unwrap_or_default();
+                self.destroy_all(picked);
+            }
             Hit::EmptyTrash => {
-                let gone: Vec<usize> = (0..self.notes.len()).rev().filter(|&i| self.notes[i].trashed.is_some()).collect();
-                gone.into_iter().for_each(|i| self.destroy(i));
+                let gone: Vec<usize> = (0..self.notes.len()).filter(|&i| self.notes[i].trashed.is_some()).collect();
+                self.destroy_all(gone);
             }
             Hit::OpenNote(i) => self.visit(i),
             Hit::Rename(i) => self.type_into(Field::NoteName(i), self.notes[i].name.clone()),
@@ -2984,10 +3022,13 @@ impl App {
                     self.asks.push(Ask::Play(self.notes[i].clips[k].id));
                 }
             }
-            Hit::DropClip(k) => {
+            Hit::DropClip(k) => self.sure = Some(Sure::DropClip(i, k)),
+            Hit::DropClipSure(i, k) => {
                 self.stop_playing();
-                let c = self.notes[i].clips.remove(k);
-                self.notes[i].items_mut().iter_mut().filter(|i| i.heard.is_some_and(|h| h.0 == c.id)).for_each(|i| i.heard = None);
+                let Some(c) = self.notes.get(i).and_then(|n| n.clips.get(k)).copied() else { return };
+                let n = &mut self.notes[i];
+                n.clips.remove(k);
+                n.items_mut().iter_mut().filter(|i| i.heard.is_some_and(|h| h.0 == c.id)).for_each(|i| i.heard = None);
                 if let Some(dir) = &self.store {
                     let _ = std::fs::remove_file(dir.join(format!("clip-{}.m4a", c.id)));
                 }
@@ -3055,12 +3096,8 @@ impl App {
         if let Section::Folder(f) = self.section {
             note.folder = Some(f);
         }
-        if let Section::Tag(t) = self.section {
-            note.tags = self.tags().get(t).cloned().into_iter().collect();
-        }
-        if self.section == Section::Trash {
-            self.section = Section::All;
-        }
+        if self.section == Section::Tag { note.tags = self.tag.clone().into_iter().collect(); }
+        if self.section == Section::Trash { (self.section, self.tag) = (Section::All, None); }
         (note.template, note.tint) = (template, tint);
         (note.edited, note.made) = (store::now(), store::now());
         self.notes.push(note);
@@ -3076,36 +3113,30 @@ impl App {
 
     fn destroy(&mut self, i: usize) {
         let n = self.notes.remove(i);
+        if let Some(dir) = &self.store {
+            if !store::remove(dir, &n, &self.notes) {
+                self.notes.insert(i, n);
+                return self.say("Couldn't delete that note.");
+            }
+        }
         if self.shelf.ignored.remove(&n.id).is_some() {
             self.shelf_changed();
-        }
-        if let Some(dir) = &self.store {
-            store::remove(dir, &n, &self.notes);
         }
         self.picked = None;
     }
 
+    /// Destroys notes from the highest index down, so each removal keeps the rest valid.
+    fn destroy_all(&mut self, mut ids: Vec<usize>) {
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        ids.into_iter().for_each(|i| self.destroy(i));
+    }
+
     /// The notes on screen, in order.
     pub fn shown(&self) -> Vec<usize> {
-        // The tag list is only needed to filter a tag section, and an empty
-        // search matches every note, so neither is built on a plain frame.
-        let tags = matches!(self.section, Section::Tag(_)).then(|| self.tags());
         let searching = !self.search.trim().is_empty();
         // The needle is lowered once for the whole scan, not once per note.
         let needle = searching.then(|| self.search.trim().to_lowercase());
-        let mut v: Vec<usize> = (0..self.notes.len())
-            .filter(|&i| {
-                let n = &self.notes[i];
-                let here = match self.section {
-                    Section::All => n.trashed.is_none(),
-                    Section::Starred => n.trashed.is_none() && n.starred,
-                    Section::Folder(f) => n.trashed.is_none() && n.folder.is_some_and(|o| self.inside(o, f)),
-                    Section::Tag(t) => n.trashed.is_none() && tags.as_ref().is_some_and(|tags| tags.get(t).is_some_and(|t| n.tags.contains(t))),
-                    Section::Trash => n.trashed.is_some(),
-                };
-                here && needle.as_ref().is_none_or(|w| n.mentions(w))
-            })
-            .collect();
+        let mut v: Vec<usize> = (0..self.notes.len()).filter(|&i| self.matches_view(i, needle.as_deref())).collect();
         match self.shelf.sort {
             Sort::Name => v.sort_by_cached_key(|&i| self.sort_name(i)),
             Sort::Edited => v.sort_by_key(|&i| std::cmp::Reverse((self.notes[i].edited, self.notes[i].id))),
@@ -3118,6 +3149,18 @@ impl App {
             v.sort_by_key(|&i| !self.notes[i].starred);
         }
         v
+    }
+
+    fn matches_view(&self, i: usize, needle: Option<&str>) -> bool {
+        let n = &self.notes[i];
+        let here = match self.section {
+            Section::All => n.trashed.is_none(),
+            Section::Starred => n.trashed.is_none() && n.starred,
+            Section::Folder(f) => n.trashed.is_none() && n.folder.is_some_and(|o| self.inside(o, f)),
+            Section::Tag => n.trashed.is_none() && self.tag.as_ref().is_some_and(|t| n.tags.contains(t)),
+            Section::Trash => n.trashed.is_some(),
+        };
+        here && needle.is_none_or(|w| n.mentions(w))
     }
 
     /// The lowered name `Sort::Name` orders by. It is computed once per
@@ -3387,6 +3430,7 @@ impl App {
     pub fn keyboard_gone(&mut self) {
         if matches!(&self.typing, Some(t) if matches!(t.field, Field::Search | Field::Words(..))) {
             self.stop_typing(true);
+            self.keep_picked_visible();
         }
     }
 
@@ -3412,9 +3456,7 @@ impl App {
                     }
                 }
                 // The drawer's list of tags is about to change under it.
-                if matches!(self.section, Section::Tag(_)) {
-                    self.section = Section::All;
-                }
+                if self.section == Section::Tag { (self.section, self.tag) = (Section::All, None); }
                 self.notes[i].tags = tags;
                 self.touch(i);
             }
@@ -3447,6 +3489,7 @@ impl App {
         self.notes[i].arrange(&order);
         self.aid = Aid::default();
         self.selection = None;
+        self.premise_pick = None;
         self.ink_changed();
     }
 
@@ -3504,9 +3547,14 @@ impl App {
             Screen::Note(i) => Some(self.notes[i].id),
             _ => None,
         };
-        let first = self.new_id();
         // Room for one picture per page. The shell answers `Ask::Pdf` with this
-        // id, so a reply carries both its request and its first asset.
+        let first = loop {
+            let first = self.new_id();
+            let Some(dir) = &self.store else { break first };
+            if (0..MAX_IMPORT_PAGES).all(|k| !store::id_taken(dir, first + k)) {
+                break first;
+            }
+        };
         self.shelf.next += MAX_IMPORT_PAGES;
         self.imports.push(Import { first, note });
         self.asks.push(Ask::Pdf(first));
@@ -3629,6 +3677,16 @@ impl App {
         let fresh = { let n = &self.notes[i].name; n.starts_with("Untitled") || n.starts_with(&store::date(self.notes[i].made)) };
         let blank = { let n = &self.notes[i]; n.live_items().next().is_none() && n.alive().next().is_none() && n.pages.iter().all(|p| p.back.is_none()) };
         let order: Vec<Option<usize>> = (0..self.notes[i].pages.len()).map(Some).chain(vec![None; count as usize]).collect();
+        if self.screen == Screen::Note(i) {
+            self.stop_typing(true);
+            self.cancel();
+            self.selection = None;
+            self.hint = None;
+            self.word_hint = None;
+            self.focus = None;
+            self.hint_open = Ease::at(0.0);
+            self.premise_pick = None;
+        }
         self.aid = Aid::default();
         let n = &mut self.notes[i];
         n.arrange(&order[if blank { n.pages.len() } else { 0 }..]);
@@ -3715,7 +3773,7 @@ impl App {
             if self.shelf.prefs.room {
                 // One pass over the print serves both the room layout
                 // and, if no safe layout opens, the plain boxes.
-                let (found, occ) = crate::find::survey(&b, k == from);
+                let (found, occ) = crate::find::survey(&b, k == 0);
                 match self.lay_out_room(i, k, &b, &found, &occ) {
                     Some(laid) => {
                         made += laid.boxes;
@@ -3729,7 +3787,7 @@ impl App {
                     }
                 }
             } else {
-                let found = crate::find::questions(&b, k == from);
+                let found = crate::find::questions(&b, k == 0);
                 made += self.notes[i].box_found(k, &found);
                 k += 1;
             }
@@ -3885,7 +3943,7 @@ impl App {
         } else if self.drawer && self.drawer_over() {
             self.slide_drawer(false);
         } else if self.section != Section::All {
-            self.section = Section::All;
+            (self.section, self.tag) = (Section::All, None);
         } else {
             return false;
         }

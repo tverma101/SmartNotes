@@ -74,8 +74,11 @@ rustup target add aarch64-linux-android
 On a computer:
 
 ```sh
-cargo run --release --bin desktop
+./scripts/cargo-fast run --release --bin desktop
 ```
+
+Build profiles, warm timings and the optional `sccache` wrapper are in
+[the build notes](docs/build.md).
 
 Desktop PDF open and save need a native file dialog; opening also needs
 Poppler's `pdfinfo` and `pdftoppm` on `PATH`. See [the backend notes](docs/backend.md).
@@ -98,9 +101,9 @@ box, letter and pen stroke. Nothing redraws unless something changes.
 | `desktop/` | A desktop window, for working on the app |
 
 ```sh
-cargo test                        # behaviour
-cargo run --release -- out/       # pictures of each screen, no window
-cargo run --release --example load  # speed on a very full page
+./scripts/cargo-fast test                        # behaviour
+./scripts/cargo-fast run --release -- out/       # pictures of each screen, no window
+./scripts/cargo-fast run --release --example load  # speed on a very full page
 ```
 
 Copyright 2026 tverma101. Licensed under the [Apache License, Version 2.0](LICENSE).

@@ -1,7 +1,7 @@
 //! The library: a drawer of folders on the left, notes on the right.
 use crate::app::*;
 use crate::chrome::on_pick;
-use crate::draw::{rect, Camera, Face, Rect, EDGE};
+use crate::draw::{rect, Camera, Face, Rect, Scene, EDGE};
 use crate::icons::*;
 use crate::settings::Topic;
 use crate::store::{self, View};
@@ -35,6 +35,13 @@ impl App {
 
     pub(crate) fn draw_library(&mut self) {
         self.bare();
+        // A tag section lives by its name: when no live note wears it, the
+        // view goes back to All notes instead of showing nothing.
+        if self.section == Section::Tag
+            && !self.notes.iter().any(|n| n.trashed.is_none() && self.tag.as_ref().is_some_and(|t| n.tags.contains(t)))
+        {
+            (self.section, self.tag) = (Section::All, None);
+        }
         let shown = self.shown();
         let over = self.drawer_over();
         let wide = self.shut() + (OPEN - self.shut()) * self.drawn.now(self.now);
@@ -95,6 +102,11 @@ impl App {
         const H: f32 = 52.0;
         let h = self.h;
         self.side_w = w;
+        let low = h - 2.0 * H - 24.0;
+        self.hit(rect(0.0, 0.0, w, h), Hit::Chrome);
+        self.hit(rect(0.0, 0.0, w, HEAD), Hit::Chrome);
+        self.hit(rect(0.0, low, w, h - low), Hit::Chrome);
+        self.hit(rect(12.0, 8.0, 48.0, 48.0), Hit::Drawer);
         let (all, starred, trashed, per_folder, per_tag) = side_counts(&self.notes);
         let mut rows = vec![
             (NOTE, TEXT, "All notes".to_string(), all, Hit::Section(Section::All), 0),
@@ -111,20 +123,17 @@ impl App {
         if !per_tag.is_empty() {
             breaks.push(rows.len());
         }
-        for (i, (t, count)) in per_tag.iter().enumerate() {
-            rows.push((TAG, TEXT, t.to_string(), *count, Hit::Section(Section::Tag(i)), 0));
-        }
+        let tag_start = rows.len();
+        let selected = self.tag.as_deref().and_then(|t| per_tag.keys().position(|k| *k == t));
         let over = self.drawer_over() && w > SHUT;
         let names = w > OPEN * 0.8;
-        let low = h - 2.0 * H - 24.0;
         let l = &mut self.scene.ui;
         if over {
             l.shadow(rect(0.0, 0.0, w, h), 0.0, 24.0, alpha(INK, 0.2));
         }
         l.fill(rect(0.0, 0.0, w, h), BASE);
-        self.hit(rect(0.0, 0.0, w, h), Hit::Chrome);
         let top = HEAD + 8.0;
-        let long = rows.len() as f32 * H + breaks.len() as f32 * 17.0;
+        let long = (rows.len() + per_tag.len()) as f32 * H + breaks.len() as f32 * 17.0;
         self.side_tall = long - (low - top);
         self.side_y = self.side_y.clamp(0.0, self.side_tall.max(0.0));
         let mut y = top - self.side_y;
@@ -137,7 +146,18 @@ impl App {
                 let set_in = if names { deep as f32 * 18.0 } else { 0.0 };
                 let on = matches!(hit, Hit::Section(s) if s == self.section);
                 let count = matches!(hit, Hit::Section(_)).then_some(n);
-                self.side_row(y, w, names, set_in, (glyph, color, &name), count, on, hit);
+                Self::side_row(&mut self.scene, &mut self.hits, y, w, names, set_in, (glyph, color, &name), count, on, hit);
+            }
+            y += H;
+        }
+        for (i, (t, count)) in per_tag.iter().enumerate() {
+            if i == 0 && breaks.contains(&tag_start) {
+                self.scene.ui.fill(rect(24.0, y + 8.0, w - 48.0, 1.0), LINE);
+                y += 17.0;
+            }
+            if y < low && y + H > HEAD {
+                let on = self.section == Section::Tag && selected == Some(i);
+                Self::side_row(&mut self.scene, &mut self.hits, y, w, names, 0.0, (TAG, TEXT, *t), Some(*count), on, Hit::Tag(i));
             }
             y += H;
         }
@@ -148,25 +168,22 @@ impl App {
         l.fill(rect(24.0, low + 4.0, w - 48.0, 1.0), LINE);
         l.fill(rect(w - EDGE, 0.0, EDGE, h), TEXT);
         icon(l, LIST, 36.0, HEAD / 2.0, 1.0, TEXT);
-        self.hit(rect(0.0, 0.0, w, HEAD), Hit::Chrome);
-        self.hit(rect(0.0, low, w, h - low), Hit::Chrome);
-        self.hit(rect(12.0, 8.0, 48.0, 48.0), Hit::Drawer);
-        self.side_row(low + 12.0, w, names, 0.0, (SPARK, TEXT, "SmartNotes AI"), None, false, Hit::Settings(Topic::Ai));
-        self.side_row(low + 12.0 + H, w, names, 0.0, (GEAR, TEXT, "Settings"), None, false, Hit::Settings(Topic::Look));
+        Self::side_row(&mut self.scene, &mut self.hits, low + 12.0, w, names, 0.0, (SPARK, TEXT, "SmartNotes AI"), None, false, Hit::Settings(Topic::Ai));
+        Self::side_row(&mut self.scene, &mut self.hits, low + 12.0 + H, w, names, 0.0, (GEAR, TEXT, "Settings"), None, false, Hit::Settings(Topic::Look));
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn side_row(&mut self, y: f32, w: f32, names: bool, set_in: f32, (glyph, color, name): (Icon, Rgba, &str), n: Option<usize>, on: bool, hit: Hit) {
+    fn side_row(scene: &mut Scene, hits: &mut Vec<(Area, Hit)>, y: f32, w: f32, names: bool, set_in: f32, (glyph, color, name): (Icon, Rgba, &str), n: Option<usize>, on: bool, hit: Hit) {
         const H: f32 = 52.0;
         let c = rect(10.0, y + 2.0, w - 20.0, H - 4.0);
-        let l = &mut self.scene.ui;
+        let l = &mut scene.ui;
         if on {
             l.chosen(c, 14.0);
         }
         let color = if color == TEXT { on_pick(on) } else { color };
         icon(l, glyph, 36.0 + set_in, y + H / 2.0, 0.95, color);
         if names {
-            let t = &mut self.scene.text;
+            let t = &mut scene.text;
             let face = if on { Face::SemiBold } else { Face::Regular };
             let x = 68.0 + set_in;
             let name = t.fit(face, 17.0, name, w - 62.0 - x);
@@ -177,7 +194,7 @@ impl App {
                 l.text(t, face, 15.0, w - 30.0 - nw, y + 31.0, if on { CARD } else { SOFT }, &n);
             }
         }
-        self.hit(c, hit);
+        hits.push((Area::Box(c), hit));
     }
 
     /// The bar at the top, and the big title that scrolls away under it.
@@ -191,7 +208,7 @@ impl App {
             (_, Section::All) => ("All notes".into(), Some(count)),
             (_, Section::Starred) => ("Favorites".into(), Some(count)),
             (_, Section::Trash) => ("Trash".into(), Some(count)),
-            (_, Section::Tag(t)) => (self.tags().get(t).map_or(String::new(), |t| format!("#{t}")), Some(count)),
+            (_, Section::Tag) => (self.tag.as_ref().map_or(String::new(), |t| format!("#{t}")), Some(count)),
             (_, Section::Folder(f)) => (self.shelf.folders.iter().find(|o| o.id == f).map_or(String::new(), |f| f.name.clone()), Some(count)),
         };
         let switches = self.switches();
@@ -267,16 +284,21 @@ impl App {
 
     /// What can be done with the picked notes.
     fn draw_actions(&mut self, left: f32) {
-        let wide = 400f32.min(self.w - left - 16.0);
+        let wide = 480f32.min(self.w - left - 16.0);
         let bar = rect(left + (self.w - left - wide) / 2.0, self.h - 92.0, wide, 72.0);
         self.scene.ui.raised(bar, 18.0, CARD);
         self.hit(bar, Hit::Chrome);
-        let all = [(ALL, "Select all", Hit::PickAll), (STAR, "Favorite", Hit::StarPicked), (FOLDER, "Move", Hit::MovePicked), (TRASH, "Delete", Hit::TrashPicked)];
+        let delete = if self.section == Section::Trash { "Delete forever" } else { "Delete" };
+        let star = if self.picked.as_ref().is_some_and(|p| p.iter().all(|&i| self.notes[i].starred)) { "Unfavorite" } else { "Favorite" };
+        let all = [(ALL, "Select all", Hit::PickAll), (STAR, star, Hit::StarPicked), (FOLDER, "Move", Hit::MovePicked), (TRASH, delete, Hit::TrashPicked)];
+        let empty = self.picked.as_ref().is_some_and(|p| p.is_empty());
         for (i, (glyph, name, hit)) in all.into_iter().enumerate() {
+            if empty && i > 0 { continue; }
             let c = rect(bar.x + i as f32 * wide / 4.0, bar.y, wide / 4.0, 72.0);
             let l = &mut self.scene.ui;
             icon(l, glyph, c.x + c.w / 2.0, c.y + 28.0, 0.95, TEXT);
-            l.text_mid(&mut self.scene.text, Face::Regular, 14.0, c.x + c.w / 2.0, c.y + 59.0, TEXT, name);
+            let name = self.scene.text.fit(Face::Regular, 14.0, name, c.w - 8.0);
+            l.text_mid(&mut self.scene.text, Face::Regular, 14.0, c.x + c.w / 2.0, c.y + 59.0, TEXT, &name);
             self.hit(c.grow(-4.0), hit);
         }
     }

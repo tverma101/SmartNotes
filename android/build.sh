@@ -201,8 +201,9 @@ else
 fi
 
 # shellcheck disable=SC2086
-cargo build $CARGO_PROFILE_ARGS --locked --target aarch64-linux-android -p smartnotes-android $FEATURES
-cp "../target/aarch64-linux-android/$CARGO_PROFILE_DIR/libsmartnotes.so" "$OUT/apk/lib/arm64-v8a/"
+TARGET_DIR=$(../scripts/cargo-fast --print-target)
+../scripts/cargo-fast build $CARGO_PROFILE_ARGS --locked --target aarch64-linux-android -p smartnotes-android $FEATURES
+cp "$TARGET_DIR/aarch64-linux-android/$CARGO_PROFILE_DIR/libsmartnotes.so" "$OUT/apk/lib/arm64-v8a/"
 
 READER_URL="${SMARTNOTES_READER_URL:-}"
 case "$READER_URL" in
