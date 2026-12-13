@@ -6063,6 +6063,16 @@ impl App {
                         "x = {} is outside the stated interval",
                         number(*at)
                     ),
+                    ApplicationEvidence::Continuity { at, continuous } => format!(
+                        "the function is{} continuous at x = {}",
+                        if *continuous { "" } else { " not" },
+                        number(*at)
+                    ),
+                    ApplicationEvidence::Differentiability { at, differentiable } => format!(
+                        "the function is{} differentiable at x = {}",
+                        if *differentiable { "" } else { " not" },
+                        number(*at)
+                    ),
                 };
             }
             if let Some(evidence) = c.derivative_evidence() {

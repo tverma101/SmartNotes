@@ -331,6 +331,12 @@ pub enum ApplicationEvidence {
     ExtremumPoint { at: Rational, value: Rational },
     /// The claimed absolute extremum point is outside the stated interval.
     ExtremumOutside { at: Rational },
+    /// The function actually is (or is not) continuous at `at`, against a
+    /// worded continuity claim at that exact point.
+    Continuity { at: Rational, continuous: bool },
+    /// The function actually is (or is not) differentiable at `at`,
+    /// against a worded differentiability claim at that exact point.
+    Differentiability { at: Rational, differentiable: bool },
 }
 
 /// The exact verdict for one tangent, monotonic or extremum claim.
