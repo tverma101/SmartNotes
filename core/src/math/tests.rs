@@ -6,7 +6,7 @@ fn algebraic_witness(step: &Step) -> Option<(String, bool)> {
     match step {
         Step::Wrong { counterexample } => match counterexample.algebraic()? {
             AlgebraicEvidence::Point { at, missing } => Some((at.text(), *missing)),
-            AlgebraicEvidence::Values { .. } | AlgebraicEvidence::ConstantValues { .. } => None,
+            AlgebraicEvidence::Values { .. } | AlgebraicEvidence::ConstantValues { .. } | AlgebraicEvidence::Root { .. } => None,
         },
         _ => None,
     }
@@ -2292,6 +2292,27 @@ fn radical_equations_filter_extraneous_roots() {
 }
 
 #[test]
+fn squaring_and_the_like_may_add_a_root_but_an_answer_may_not() {
+    for (before, after) in [
+        ("sqrt(x+2) = x", "x+2 = x^2"),
+        ("log_2(x) + log_2(x-1) = 1", "x(x-1) = 2"),
+        ("ln(x) + ln(x-1) = ln(2)", "x(x-1) = 2"),
+        ("x^2/(x-1) = 1/(x-1)", "x^2 = 1"),
+    ] {
+        assert_eq!(check_step(before, after), Step::Unsupported(StepError::ExtraSolutions), "{before}");
+    }
+    for (before, after) in [
+        ("sqrt(x+2) = x", "x = -1"),
+        ("sqrt(x+2) = x", "x = 2 or x = -1"),
+        ("sqrt(x+2) = x", "x+2 = x"),
+        ("sqrt(x+2) = x", "x^2 = 4x"),
+        ("x^2 = 4", "x^3 = 4x"),
+    ] {
+        assert!(matches!(check_step(before, after), Step::Wrong { .. }), "{before}");
+    }
+}
+
+#[test]
 fn radical_domains_and_unsupported_roots_stay_grey() {
     assert!(matches!(
         check_step("sqrt(x)=x-1", "x=3"),
@@ -2365,11 +2386,9 @@ fn isolation_edge_shapes_keep_their_domains() {
     ));
     // A chain whose first link has a hole at zero is not all of the reals.
     assert!(matches!(check_step("x/x=1=1", "x=x"), Step::Wrong { .. }));
-    // A division by a power term is a hidden domain, so it stays grey.
-    assert!(matches!(
-        check_step("8/2^x=2", "x=2"),
-        Step::Unsupported(_)
-    ));
+    // A power of two is never zero, so dividing by one hides nothing.
+    assert_eq!(check_step("8/2^x=2", "x=2"), Step::Right);
+    assert!(matches!(check_step("8/2^x=2", "x=3"), Step::Wrong { .. }));
     // Up to six logarithm terms in all are solved; past that stays grey.
     assert_eq!(
         check_step("log_2(x)+log_2(x)+log_2(x)+log_2(x)+log_2(x)=5", "x=2"),
@@ -2436,7 +2455,7 @@ fn exponential_equations_are_exact_and_bounded() {
             counterexample: Counterexample::x(Rational::from_int(4))
         }
     );
-    assert!(matches!(check_step("2^x=3", "x=2"), Step::Unsupported(_)));
+    assert!(matches!(check_step("2^x=3", "x=2"), Step::Wrong { .. }));
     assert!(matches!(check_step("1^x=1", "x=0"), Step::Unsupported(_)));
     assert!(matches!(
         check_step("(-2)^x=4", "x=2"),
@@ -2454,11 +2473,8 @@ fn exponential_equations_are_exact_and_bounded() {
 
 #[test]
 fn exponential_syntax_does_not_pull_outer_terms_into_the_exponent() {
-    assert!(matches!(check_step("2^x+1=8", "x=2"), Step::Unsupported(_)));
-    assert!(matches!(
-        check_step("2^(x+1)+1=8", "x=3/2"),
-        Step::Unsupported(_)
-    ));
+    assert!(matches!(check_step("2^x+1=8", "x=2"), Step::Wrong { .. }));
+    assert!(matches!(check_step("2^(x+1)+1=8", "x=3/2"), Step::Wrong { .. }));
     assert_eq!(check_step("2^x-1=3", "x=2"), Step::Right);
     assert_eq!(check_step("2^x/2=2", "x=2"), Step::Right);
     assert_eq!(check_step("2^(x+1)=8", "x=2"), Step::Right);

@@ -6,6 +6,7 @@
 //! false intermediate line is red and true lines below it recover.
 
 use smartnotes::check::{check, LineState};
+use smartnotes::math::StepError;
 
 fn states(lines: &[&str]) -> Vec<LineState> {
     check(lines).lines
@@ -889,5 +890,54 @@ fn an_equation_after_a_finished_claim_starts_its_own_work() {
         let page = states(&page);
         assert!(is_green(&page[0]));
         assert!(is_grey(&page[1]) && is_grey(&page[2]), "{page:?}");
+    }
+}
+
+#[test]
+fn critical_points_of_exponentials_and_logarithms() {
+    let page = states(&["f(x) = x e^(-x)", "f'(x) = (1-x)e^(-x)", "(1-x)e^(-x) = 0", "x = 1", "f(1) = 1/e"]);
+    assert!(page[1..].iter().all(is_green), "{page:?}");
+    let twin = states(&["f(x) = x e^(-x)", "f'(x) = (1-x)e^(-x)", "(1-x)e^(-x) = 0", "x = -1"]);
+    assert!(is_wrong(&twin[3]));
+
+    let page = states(&["ln(x) + 1 = 0", "ln(x) = -1", "x = e^(-1)"]);
+    assert!(page[1..].iter().all(is_green), "{page:?}");
+    let twin = states(&["ln(x) + 1 = 0", "ln(x) = -1", "x = e"]);
+    assert!(is_wrong(&twin[2]));
+}
+
+#[test]
+fn a_squared_equation_may_have_an_extra_answer_until_it_is_tried() {
+    let extra = LineState::Unsupported(smartnotes::math::StepError::ExtraSolutions);
+    let page = states(&["sqrt(x) = x-2", "x = (x-2)^2", "x^2-5x+4 = 0", "x = 1 or x = 4", "x = 4"]);
+    assert_eq!(page[1..4], [extra.clone(), extra.clone(), extra.clone()]);
+    assert!(is_green(&page[4]));
+    let twin = states(&["sqrt(x) = x-2", "x = (x-2)^2", "x^2-5x+4 = 0", "x = 1"]);
+    assert!(is_wrong(&twin[3]));
+}
+
+#[test]
+fn a_trig_equation_to_solve_is_not_a_false_identity() {
+    let grey = |state: &LineState| matches!(state, LineState::Unsupported(StepError::TrigEquation));
+    let page = states(&[
+        "f(x) = sin(x)+cos(x)",
+        "f'(x) = cos(x)-sin(x)",
+        "cos(x)-sin(x) = 0",
+        "cos(x) = sin(x)",
+    ]);
+    assert!(grey(&page[2]) && grey(&page[3]), "{page:?}");
+    assert!(grey(&states(&["f(x) = sin(x)+cos(x)", "f'(x) = cos(x)-sin(x)", "sin(x) = cos(x)"])[2]));
+    // A lone claim and a slip are still wrong.
+    for wrong in [
+        &["sin(x)^2+cos(x)^2 = 0"][..],
+        &["sin(x)+cos(x) = 1"],
+        &["sin(x)^2+cos(x)^2 = 2"],
+        &["sin(x)+cos(x) = 2"],
+        &["sin(x) = cos(x)"],
+        &["cos(x)-sin(x) = 0", "cos(x) = 2sin(x)"],
+        &["sin(2x) = 2sin(x)"],
+    ] {
+        let page = states(wrong);
+        assert!(matches!(page.last(), Some(LineState::Wrong { .. })), "{wrong:?}: {page:?}");
     }
 }

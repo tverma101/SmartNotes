@@ -33,6 +33,7 @@ mod division;
 mod evidence;
 mod exact;
 mod exp_log;
+mod exp_solve;
 mod functions;
 mod givens;
 mod improper;
@@ -77,6 +78,7 @@ pub(in crate::math) use self::derivative::{
     expr_restrictions, exact_value, poly_term_expr, restrictions_all_covered, Restrict,
 };
 pub(crate) use self::definite::rounds_to;
+pub(crate) use self::exp_solve::{solves, solves_alone};
 pub(crate) use self::subscripts::is_subscript_name;
 pub(crate) use self::derivative::{flatten_mul, rebuild_mul, subst_x};
 pub(in crate::math) use self::integrals::{ftc_text_parts, plain_bounds};
@@ -181,4 +183,5 @@ pub use self::implicit::{
     ImplicitVerdict, ImplicitVerdictKind,
 };
 pub use self::trig::trig_claim;
+pub(crate) use self::trig::same_trig_equation;
 pub use self::units::{is_unit_claim, unit_claim};

@@ -588,6 +588,12 @@ impl Algebraic {
         }
     }
 
+    /// The nearest float, for guesses only. No verdict rests on it.
+    pub(super) fn roughly(self) -> f64 {
+        let part = |at: usize| self.c[at].n as f64 / self.c[at].d as f64;
+        part(0) + part(1) * 2f64.sqrt() + part(2) * 3f64.sqrt() + part(3) * 6f64.sqrt()
+    }
+
     pub(super) fn rational(self) -> Option<Rational> {
         (self.c[1..].iter().all(|value| value.is_zero())).then_some(self.c[0])
     }

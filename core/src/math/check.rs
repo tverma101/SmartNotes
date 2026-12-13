@@ -189,8 +189,46 @@ fn answers_listed(line: &str) -> Option<String> {
 /// `previous` is context, not proof that it is correct; a Right result says
 /// nothing about the first line of a derivation on its own.
 pub fn check_step(previous: &str, current: &str) -> Step {
+    match solve_step(previous, current) {
+        Step::Wrong { .. } if only_adds(previous, current) => Step::Unsupported(StepError::ExtraSolutions),
+        step => step,
+    }
+}
+
+/// Whether `current` follows from `previous` by squaring, clearing a fraction
+/// or joining logarithms, and only adds roots `previous` cannot take. A
+/// written answer is never excused: `x = 1` claims that 1 works.
+fn only_adds(previous: &str, current: &str) -> bool {
+    let answer = |line: &str| {
+        line.split(" or ").any(|piece| {
+            split_exact_equality(piece).is_none_or(|(l, r)| {
+                let alone = |side: &str| side.trim().chars().count() == 1;
+                let closed = |side: &str| parse(side).is_ok_and(|e| !e.names_x());
+                alone(l) && closed(r) || alone(r) && closed(l)
+            })
+        })
+    };
+    let guarded = |line: &str| {
+        split_exact_equality(line).is_some_and(|(l, r)| {
+            [l, r].iter().any(|side| parse(side).is_ok_and(|e| e.contains_sqrt() || e.contains_log() || e.has_hidden_domain()))
+        })
+    };
+    let narrows = |line: &str| parse_relation_line(line).is_ok() && split_exact_equality(line).is_some_and(|(l, r)| {
+        matches!((parse(l), parse(r)), (Ok(l), Ok(r)) if (l.names_x() || r.names_x()) && l != r)
+    });
+    guarded(previous)
+        && !guarded(current)
+        && narrows(current)
+        && !answer(current)
+        && exp_solve::check(current, previous).unwrap_or_else(|| solve_step(current, previous)) == Step::Unsupported(StepError::IncompleteSolutions)
+}
+
+fn solve_step(previous: &str, current: &str) -> Step {
     let step = check_step_as_written(previous, current);
     if !matches!(step, Step::Unsupported(_)) || previous.len().max(current.len()) > MAX_LINE_BYTES {
+        return step;
+    }
+    if let Some(step) = exp_solve::check(previous, current) {
         return step;
     }
     // The same algebra in another letter, or with its answers listed the
@@ -204,7 +242,12 @@ pub fn check_step(previous: &str, current: &str) -> Step {
         let line = listed.unwrap_or_else(|| line.to_string());
         letter.map_or(line.clone(), |letter| chains::substitute_var(&line, letter, "x"))
     };
-    match check_step_as_written(&plain(previous, before), &plain(current, after)) {
+    let (previous, current) = (plain(previous, before), plain(current, after));
+    let plain = match check_step_as_written(&previous, &current) {
+        Step::Unsupported(_) => exp_solve::check(&previous, &current).unwrap_or(Step::Unsupported(StepError::NoContext)),
+        step => step,
+    };
+    match plain {
         Step::Wrong { counterexample } => Step::Wrong {
             counterexample: match letter {
                 Some(letter) => counterexample.named(letter),
@@ -216,7 +259,7 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     }
 }
 
-fn check_step_as_written(previous: &str, current: &str) -> Step {
+pub(super) fn check_step_as_written(previous: &str, current: &str) -> Step {
     if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
     }

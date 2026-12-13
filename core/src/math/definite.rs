@@ -542,7 +542,7 @@ pub(crate) struct Span {
 }
 
 impl Span {
-    fn at(value: f64) -> Self {
+    pub(super) fn at(value: f64) -> Self {
         Span { lo: value, hi: value }
     }
 
@@ -781,6 +781,15 @@ pub(super) fn apart_somewhere(body: &Expr, a: &Expr, b: &Expr) -> bool {
             span(body, at).is_some()
                 && matches!((span(a, at), span(b, at)), (Some(a), Some(b)) if a.apart(b))
         })
+}
+
+/// Whether a value certainly is not a root of the polynomial.
+pub(super) fn misses(poly: &Polynomial, at: Span) -> bool {
+    let mut sum = num(Rational::ZERO);
+    for power in (0..=poly.degree().unwrap_or(0)).rev() {
+        sum = Expr::Add(Box::new(Expr::Mul(Box::new(sum), Box::new(Expr::X))), Box::new(num(poly.coeff(power))));
+    }
+    span(&sum, at).is_some_and(|v| v.apart(Span::at(0.0)))
 }
 
 /// Whether a condition holds at every point of `over`, found by halving the

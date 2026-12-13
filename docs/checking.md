@@ -1224,13 +1224,12 @@ through the principal square root, so `x^(1/2) = 2` compares as `x = 4` and
 `x^(3/2) = 8` as `x = 4`, with the square root's domain kept; an exponent
 that reduces to an integer stays an integer power. A bare decimal exponent
 such as `x^0.5` and every other denominator stay grey. Written exponents must have a positive constant base other than 1 and
-a linear exponent; `2^x = 8` and `4^x = 8` are exact, while `2^x = 3` stays
-grey. One power term may also carry a constant coefficient and offset, so
+a linear exponent; `2^x = 8` and `4^x = 8` are exact. One power term may also carry a constant coefficient and offset, so
 `2^x + 1 = 9` compares as `x = 3` and `2^x - 1 = 7` as `x = 3`; same-base
 powers whose exponents differ by a constant fold exactly, as in
 `2^x + 2^(x+1) = 12`. The offset must cancel to a constant and that constant
-over the coefficient must be an exact rational power of the base, so
-`2^x + 1 = 8` stays grey because 7 is not a power of 2. A compound exponent is written in parentheses, as in `2^(x+1)`;
+over the coefficient must be an exact rational power of the base here; the
+solver below takes the rest. A compound exponent is written in parentheses, as in `2^(x+1)`;
 arithmetic outside the parentheses is not parsed as part of the exponent,
 and layouts outside the bounded solver stay grey. A logarithm must have a
 positive constant base other than 1 and a linear or quadratic argument; its
@@ -1244,6 +1243,23 @@ arithmetic radicals, variable bases, and any other shape are refused rather
 than approximated. Because the exact value at
 a candidate may be irrational, only equations whose candidates are rational
 and whose domains are decidable by rational arithmetic are proven.
+
+An equation these lanes leave is solved by factoring when it has an
+exponential or a logarithm. A power of `e` is never zero, so
+`(1-x)e^(-x) = 0` gives `x = 1`. Terms with one shared polynomial factor
+split, so `2x ln(x) + x = 0` gives `x = e^(-1/2)` and not `x = 0`, where the
+logarithm has no value. `e^x = 5` gives `x = ln(5)`, and a quadratic in `e^x`
+or `ln(x)` is solved when its roots are rational. Each root is exact, as a
+polynomial's root or a closed value. Two closed values are equal only when
+they have one symbolic form, and a written root is red only when interval
+arithmetic proves it is none of the true ones. A decimal that rounds to a
+root is grey as rounded.
+
+Squaring both sides, clearing a fraction or joining logarithms can let in a
+root the equation above does not have, as `x + 2 = x^2` does under
+`sqrt(x + 2) = x`. That step is grey and says to try each answer. So is the
+full list of answers to the squared equation. A lone answer that fails the
+first equation is red.
 
 Exact inequality checking covers one variable with rational interval
 boundaries: linear inequalities, chained comparisons such as `1 < x <= 3`,

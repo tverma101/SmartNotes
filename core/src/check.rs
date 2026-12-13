@@ -14,13 +14,13 @@ use crate::math::{
     is_vector_claim, is_matrix_claim, coord_claim, is_coord_value_claim, complex_claim,
     conic_property, is_circle_equation, is_conic_equation, is_conic_property, is_complex_claim, method_claim, multivar_claim, vector_claim, matrix_claim, DivisionCheck,
     MethodCheck,
-    is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
+    is_limit, is_series_claim, is_stats_claim, same_trig_equation, is_taylor_claim, is_trig_claim, is_unit_claim,
     is_sequence_claim, limit_claim, series_claim, DiscreteScope, SequenceScope, SequenceVerdict,
     FunctionScope, FunctionVerdict, SignChartScope, StatsScope, TriangleScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
-    StepError, TrigCheck, TrigProof, UnitCheck, MAX_LINE_BYTES,
+    StepError, TrigCheck, TrigEvidence, TrigProof, UnitCheck, MAX_LINE_BYTES,
     carried_value, chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step,
     is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation, same_letters, value_of,
     ChainContext,
@@ -340,6 +340,8 @@ fn check_exact_with_deps(
     // Sequence values given above are grey like context, but the lines after
     // them are read as after any other claim.
     let mut claimed = false;
+    // The last equation that squaring or the like gave extra roots.
+    let mut squared: Option<usize> = None;
     // A bounded trig equation is the premise for its own solution set. The
     // exercise is self-contained, so it keeps its own root and leaves the
     // algebra context untouched.
@@ -417,7 +419,10 @@ fn check_exact_with_deps(
         // Substitution context lines: `u = ...` is context, never marked,
         // and `du = ... dx` is judged against its definition. Neither
         // supplies nor breaks algebra context, exactly as a declaration.
-        if implicit_scope.owns(i) {
+        // An equation with a logarithm is this page's algebra when it has only
+        // the one unknown, and so is the answer it solves to.
+        let solving = crate::math::solves_alone(line) || last_proven.is_some_and(|last| !broken && crate::math::solves(lines[last], line));
+        if !solving && implicit_scope.owns(i) {
             if implicit_scope.starts(i) {
                 implicit = ImplicitRun::default();
             }
@@ -438,7 +443,7 @@ fn check_exact_with_deps(
                 continue;
             }
         }
-        if chain_ctx.is_context_line(line) && !function_scope.claims_at(i, line) {
+        if !solving && chain_ctx.is_context_line(line) && !function_scope.claims_at(i, line) {
             bounded = None;
             bounded_root = None;
             let lhs = line.split('=').next().unwrap_or("").trim();
@@ -1395,6 +1400,19 @@ fn check_exact_with_deps(
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            // `cos(x) = sin(x)` alone reads as an identity, and a false one.
+            // Under `f'(x) = cos(x) - sin(x)` it is the equation to solve.
+            let state = match state {
+                LineState::Wrong { ref counterexample }
+                    if i > 0
+                        && matches!(counterexample.trig_evidence(), Some(TrigEvidence::Identity { .. }))
+                        && !matches!(states[i - 1], LineState::Wrong { .. } | LineState::Carried { .. })
+                        && same_trig_equation(lines[i - 1], line) =>
+                {
+                    LineState::Unsupported(StepError::TrigEquation)
+                }
+                state => state,
+            };
             if matches!(state, LineState::Wrong { .. }) {
                 deps[i] = Some(Vec::new());
             }
@@ -1635,6 +1653,10 @@ fn check_exact_with_deps(
                 last_proven = Some(i);
                 root = None;
             }
+            // The answers of a squared equation, before they are tried.
+            Step::Wrong { .. } if squared.is_some_and(|from| matches!(cached_step(&mut cache, lines[from], line), Step::Right)) => {
+                states.push(LineState::Unsupported(StepError::ExtraSolutions));
+            }
             Step::Wrong { counterexample } => {
                 if let Some(root) = root {
                     deps[i] = Some(vec![last, root]);
@@ -1663,7 +1685,9 @@ fn check_exact_with_deps(
                 // chain: later lines are still judged against the last
                 // proven line. It is not an error, so a later false line
                 // is never blamed on it.
-                if e != StepError::IncompleteSolutions {
+                if e == StepError::ExtraSolutions {
+                    squared = Some(i);
+                } else if e != StepError::IncompleteSolutions {
                     last_proven = None;
                     root = None;
                     broken = true;

@@ -95,6 +95,9 @@ pub enum AlgebraicEvidence {
     /// One exact point where the two solution sets differ, and whether the
     /// proven line has it while the written one does not.
     Point { at: Surd, missing: bool },
+    /// A written root, in exact text such as `e^(1/2)`, that the line above
+    /// does not have.
+    Root { at: String },
 }
 
 /// The written domain on which a derivative claim was proven. `Excludes` is
@@ -1564,6 +1567,10 @@ pub enum StepError {
     /// missing. Nothing written is false, so the line is grey, never red;
     /// only the complete set is green.
     IncompleteSolutions,
+    /// The line keeps every solution of the one above and adds some that only
+    /// squaring, clearing a fraction or joining logarithms lets in. The step
+    /// is the usual one, so it is grey: its answers still need trying.
+    ExtraSolutions,
     /// A claim about a function is true as far as it goes, but the same is
     /// true at `at`, which it leaves out. Grey: nothing written is false.
     LeavesOut { at: Rational },

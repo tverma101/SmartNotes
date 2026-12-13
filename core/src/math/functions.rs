@@ -1152,6 +1152,23 @@ fn is_number(text: &str) -> bool {
             .all(|word| matches!(word, "pi" | "π" | "e" | "sqrt" | "ln" | "sin" | "cos" | "tan" | "sec" | "csc" | "cot"))
 }
 
+/// `f(e) = e^2` or `f''(pi/2) = -1`: the function, how often it is
+/// differentiated, the closed point and the closed value.
+fn exact_call(text: &str) -> Option<(char, u8, &str, &str)> {
+    let (call, claimed) = split_exact_equality(text)?;
+    let call = call.trim();
+    let name = call.chars().next().filter(char::is_ascii_alphabetic)?;
+    let rest = call[1..].trim_start_matches('\'');
+    let order = u8::try_from(call.len() - 1 - rest.len()).ok()?;
+    let point = rest.strip_prefix('(')?.strip_suffix(')')?;
+    let mut depth = 0i32;
+    let one_pair = point.chars().all(|c| {
+        depth += i32::from(c == '(') - i32::from(c == ')');
+        depth >= 0
+    });
+    (one_pair && is_number(point) && is_number(claimed)).then_some((name, order, point, claimed.trim()))
+}
+
 impl FunctionScope {
     /// The value a letter is given on its own line, `x = 2`.
     fn stated_value(&self, at: usize, letter: char) -> Option<&str> {
@@ -1224,8 +1241,20 @@ impl FunctionScope {
                 });
             }
         }
-        // Angles and roots: put the point in and let the exact constant
-        // lanes compare the two numbers.
+        self.check_exact_value(name, order, point, claimed, used)
+    }
+
+    /// Puts the point into the function (`order` 0) or its derivative and
+    /// lets the exact constant lanes compare the two numbers: angles, roots,
+    /// `f(1) = 1/e`.
+    fn check_exact_value(&self, name: char, order: u8, point: &str, claimed: &str, used: Vec<usize>) -> Result<FunctionVerdict, StepError> {
+        self.check_conflict(name)?;
+        let def = self.defs.get(&name).ok_or(StepError::UnknownGiven)?;
+        // The integral may break before this point, which its integrand at
+        // the point does not say.
+        if def.integral.is_some() {
+            return Err(StepError::UnsupportedGiven);
+        }
         let body = match order {
             0 => self.expand_text(&def.body).ok(),
             _ => self.deriv_body_text(name, order, BodyMode::True),
@@ -1843,7 +1872,18 @@ impl FunctionScope {
             return render_rational(&derivative);
         }
         let expanded = self.expand_text(&def.body).ok()?;
-        let mut function = self.rational_of(&expanded)?;
+        let Some(mut function) = self.rational_of(&expanded) else {
+            // Differentiated by rule, each step proved by the derivative lane.
+            let mut body = expanded;
+            for _ in 0..order {
+                let next = crate::insight::render_nice(&super::derivative::diff_expr(&parse(&body).ok()?)?)?;
+                if !matches!(self.judge_derivative(&body, &next), Ok(DerivativeCheck::Right { .. })) {
+                    return None;
+                }
+                body = next;
+            }
+            return Some(body);
+        };
         for _ in 0..order {
             function = function.derivative().ok()?;
         }
@@ -2058,7 +2098,8 @@ impl FunctionScope {
         if split_exact_equality(text).is_none() && !text.contains(" or ") {
             return false;
         }
-        matches!(parse_relation_line(&self.rewrite_params(text)), Ok(LineSet::Equation(_)))
+        let text = self.rewrite_params(text);
+        matches!(parse_relation_line(&text), Ok(LineSet::Equation(_))) || solves_alone(&text)
     }
 
     fn is_starter_at(&self, at: usize) -> bool {
@@ -2346,7 +2387,7 @@ impl FunctionScope {
                     return false;
                 }
                 if matches!(lhs.arg, DerivArg::Point(_)) {
-                    return rational_value(rhs).is_some();
+                    return is_number(rhs);
                 }
                 true
             }
@@ -2354,8 +2395,8 @@ impl FunctionScope {
                 if self.ivp_premise_ats.contains(&at) {
                     return false;
                 }
-                (self.defs.contains_key(name) || self.ivps.contains_key(name))
-                    && rational_value(rhs).is_some()
+                self.defs.contains_key(name) && is_number(rhs)
+                    || (self.defs.contains_key(name) || self.ivps.contains_key(name)) && rational_value(rhs).is_some()
             }
             LineShape::Other => {
                 if self.chain_line.get(at).copied().unwrap_or(false) {
@@ -2387,7 +2428,8 @@ impl FunctionScope {
                 {
                     return true;
                 }
-                contains_defined_call(text, &self.defs) && self.identity_claimable(text)
+                exact_call(text).is_some_and(|(name, ..)| self.defs.contains_key(&name))
+                    || contains_defined_call(text, &self.defs) && self.identity_claimable(text)
             }
         }
     }
@@ -4440,14 +4482,15 @@ impl FunctionScope {
         let def = self.defs.get(&lhs.name).ok_or(StepError::UnknownGiven)?;
         let used = vec![def.at];
         if let DerivArg::Point(point) = lhs.arg {
-            let claimed = rational_value(rhs).ok_or(StepError::UnsupportedGiven)?;
             let actual = if lhs.order == 1 {
                 self.true_deriv_value(lhs.name, point)
             } else {
                 self.deriv_body_text(lhs.name, lhs.order, BodyMode::True)
                     .and_then(|body| self.eval_text_at(&body, point))
-            }
-            .ok_or(StepError::UnsupportedGiven)?;
+            };
+            let (Some(claimed), Some(actual)) = (rational_value(rhs), actual) else {
+                return self.check_exact_value(lhs.name, lhs.order, &format_rational(point), rhs, used);
+            };
             return Ok(if actual == claimed {
                 FunctionVerdict::Right { used }
             } else {
@@ -4810,12 +4853,11 @@ impl FunctionScope {
             }
             LineShape::PointCall { name, point, rhs } => {
                 self.check_conflict(*name)?;
-                let claimed = rational_value(rhs).ok_or(StepError::UnsupportedGiven)?;
                 let def = self.defs.get(name).ok_or(StepError::UnknownGiven)?;
-                let actual = self
-                    .eval_def_at(*name, *point)
-                    .ok_or(StepError::UnsupportedGiven)?;
                 let used = vec![def.at];
+                let (Some(claimed), Some(actual)) = (rational_value(rhs), self.eval_def_at(*name, *point)) else {
+                    return self.check_exact_value(*name, 0, &format_rational(*point), rhs, used);
+                };
                 Ok(if actual == claimed {
                     FunctionVerdict::Right { used }
                 } else {
@@ -4842,6 +4884,11 @@ impl FunctionScope {
                 }
                 if is_derivative(text) {
                     return self.check_deriv_op(text);
+                }
+                if let Some((name, order, point, claimed)) = exact_call(text) {
+                    if let Some(def) = self.defs.get(&name) {
+                        return self.check_exact_value(name, order, point, claimed, vec![def.at]);
+                    }
                 }
                 if standalone_y_count(text) == 1
                     && (self.tangent_word || self.has_explicit_point_deriv())

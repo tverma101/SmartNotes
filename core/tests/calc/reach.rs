@@ -783,19 +783,12 @@ fn mean_value_solve_lines_refuse_endpoints() {
         "c = 3",
     ]);
     assert!(matches!(page[2], LineState::Wrong { .. }), "{:?}", page[2]);
-    // With a non-rational body the ratio line itself is grey, and the
-    // solve line inherits that honesty: never green, never red.
-    let page = states(&[
-        "f(x) = sqrt(x)",
-        "f'(c) = (f(4)-f(1))/(4-1)",
-        "c = 9/4",
-    ]);
-    assert!(!green_state(&page[2]), "sqrt solve line must not be green: {:?}", page[2]);
-    assert!(
-        !matches!(page[2], LineState::Wrong { .. }),
-        "sqrt solve line must not be red either: {:?}",
-        page[2]
-    );
+    // A square root is solved the same way, and a wrong point is still red.
+    for (answer, right) in [("c = 9/4", true), ("c = 4/9", false)] {
+        let page = states(&["f(x) = sqrt(x)", "f'(c) = (f(4)-f(1))/(4-1)", answer]);
+        assert_eq!(green_state(&page[2]), right, "{answer}: {:?}", page[2]);
+        assert_eq!(matches!(page[2], LineState::Wrong { .. }), !right, "{answer}: {:?}", page[2]);
+    }
 }
 
 #[test]

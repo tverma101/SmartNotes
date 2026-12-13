@@ -8,13 +8,13 @@ use super::*;
 /// forms such as `log_6(x)`. The two spellings are related, so a structural
 /// mismatch involving an opaque key is grey, never red.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ConstantLog {
+pub(super) enum ConstantLog {
     Prime(i128),
     Composite(Rational),
 }
 
 impl ConstantLog {
-    fn value(&self) -> Rational {
+    pub(super) fn value(&self) -> Rational {
         match self {
             ConstantLog::Prime(p) => Rational::from_int(*p),
             ConstantLog::Composite(value) => *value,
@@ -41,9 +41,9 @@ impl ConstantLog {
 /// `ln(2)ln(3)` are not needed by the bounded derivative rules and are not
 /// proven independent here.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct LogScalar {
-    rational: Rational,
-    logs: Vec<(ConstantLog, Rational)>,
+pub(super) struct LogScalar {
+    pub(super) rational: Rational,
+    pub(super) logs: Vec<(ConstantLog, Rational)>,
 }
 
 impl LogScalar {
@@ -234,9 +234,9 @@ impl LogScalar {
 /// constant integer multiple of a constant logarithm is pulled out into the
 /// ordinary rational coefficient: `2^(x+1) = 2·2^x`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ExpAtom {
-    slope: LogScalar,
-    constant: LogScalar,
+pub(super) struct ExpAtom {
+    pub(super) slope: LogScalar,
+    pub(super) constant: LogScalar,
 }
 
 impl ExpAtom {
@@ -311,7 +311,7 @@ impl ExpAtom {
 /// constant parts. The key does not claim that its argument is positive: that
 /// is a written-domain fact, checked separately.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum LogAtom {
+pub(super) enum LogAtom {
     Constant(ConstantLog),
     Variable { num: Polynomial, den: Polynomial },
 }
@@ -339,10 +339,10 @@ impl LogAtom {
 /// One summand: a rational function coefficient times one exponential factor
 /// and any number of logarithmic factors.
 #[derive(Clone, Debug)]
-struct Term {
-    coeff: RationalFunction,
-    exp: Option<ExpAtom>,
-    logs: Vec<(LogAtom, i32)>,
+pub(super) struct Term {
+    pub(super) coeff: RationalFunction,
+    pub(super) exp: Option<ExpAtom>,
+    pub(super) logs: Vec<(LogAtom, i32)>,
 }
 
 impl Term {
@@ -555,7 +555,7 @@ impl Term {
 /// A sum of exact terms and the only symbolic object the lane compares.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Symbolic {
-    terms: Vec<Term>,
+    pub(super) terms: Vec<Term>,
 }
 
 impl Symbolic {
@@ -866,7 +866,7 @@ const MAX_TERMS: usize = 96;
 const MAX_SYMBOLIC_POWER: u32 = 16;
 const MAX_BASE: u128 = 1_000_000;
 
-fn polynomial_text(poly: &Polynomial) -> String {
+pub(super) fn polynomial_text(poly: &Polynomial) -> String {
     if poly.is_zero() {
         return "0".to_string();
     }
@@ -1404,6 +1404,14 @@ pub(super) fn symbolic_as_rational(form: &Symbolic) -> Option<RationalFunction> 
 /// derivative lane audits, read at one exact point.
 pub(super) fn exp_written_defined_at(expr: &Expr, at: Rational) -> bool {
     domain_spec(expr).is_ok_and(|spec| spec.defined_at(at))
+}
+
+/// Whether the written expression has a value at every real number, or None
+/// when its domain cannot be read.
+pub(super) fn exp_written_everywhere(expr: &Expr) -> Option<bool> {
+    let spec = domain_spec(expr).ok()?;
+    let holes = spec.divisions.iter().chain(&spec.implied_nonzero).any(|p| p.real_roots().is_ok_and(|n| n > 0));
+    Some(spec.positive.is_empty() && spec.nonzero.is_empty() && !holes)
 }
 
 /// The written domain constraints: polynomial denominators that must be
