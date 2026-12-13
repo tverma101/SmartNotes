@@ -83,6 +83,26 @@ pub(super) fn derivative_claim_exprs(
     expression: &Expr,
     written: &Expr,
 ) -> Result<DerivativeCheck, StepError> {
+    let primary = derivative_claim_exprs_inner(expression, written);
+    // Only the plain refusals are intercepted: an exp-log lane
+    // refusal (for example a form carrying pi) must keep falling
+    // through to the substitution and givens lanes above this one,
+    // whose verdicts a red here would block.
+    match &primary {
+        Err(StepError::UnsupportedDerivative) | Err(StepError::UnsupportedTrig) => {
+            match calc_derivative_claim(expression, written) {
+                Some(result) => result,
+                None => primary,
+            }
+        }
+        _ => primary,
+    }
+}
+
+fn derivative_claim_exprs_inner(
+    expression: &Expr,
+    written: &Expr,
+) -> Result<DerivativeCheck, StepError> {
     if let Some(result) = fractional_power_derivative(expression, written) {
         return result;
     }
@@ -1112,10 +1132,39 @@ fn eval_const(expr: &Expr) -> ConstEval {
             ConstEval::Value(_) => ConstEval::Unsupported,
             other => other,
         },
-        Expr::X | Expr::E | Expr::Pi | Expr::Exp(..) | Expr::Log { .. }
-        | Expr::Asin(_) | Expr::Acos(_) | Expr::Atan(_) | Expr::Angle(_, _) => {
-            ConstEval::Unsupported
+        Expr::Exp(base, by) => {
+            if matches!(base.as_ref(), Expr::E) {
+                match eval_const(by) {
+                    ConstEval::Value(value) if value.is_zero() => ConstEval::Value(Rational::ONE),
+                    ConstEval::Undefined => ConstEval::Undefined,
+                    _ => ConstEval::Unsupported,
+                }
+            } else {
+                match eval_const(by) {
+                    ConstEval::Undefined => ConstEval::Undefined,
+                    _ => ConstEval::Unsupported,
+                }
+            }
         }
+        Expr::Log { base, arg } => {
+            if matches!(base.as_ref(), Expr::E) {
+                match eval_const(arg) {
+                    ConstEval::Value(value) if value == Rational::ONE => {
+                        ConstEval::Value(Rational::ZERO)
+                    }
+                    ConstEval::Value(value) if value.numer() <= 0 => ConstEval::Undefined,
+                    ConstEval::Undefined => ConstEval::Undefined,
+                    _ => ConstEval::Unsupported,
+                }
+            } else {
+                match eval_const(arg) {
+                    ConstEval::Undefined => ConstEval::Undefined,
+                    _ => ConstEval::Unsupported,
+                }
+            }
+        }
+        Expr::X | Expr::E | Expr::Pi | Expr::Asin(_) | Expr::Acos(_) | Expr::Atan(_)
+        | Expr::Angle(_, _) => ConstEval::Unsupported,
     }
 }
 
@@ -1467,14 +1516,14 @@ pub(super) fn entire_everywhere(expr: &Expr) -> bool {
         Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
             entire_everywhere(a) && entire_everywhere(b)
         }
+        Expr::Div(a, b) => entire_everywhere(a) && entire_everywhere(b) && always_nonzero(b),
         Expr::Pow(base, by) => *by >= 0 && entire_everywhere(base),
         Expr::Sin(arg) | Expr::Cos(arg) => entire_everywhere(arg),
         Expr::Exp(base, by) => {
             matches!(base.as_ref(), Expr::E) && entire_everywhere(by)
         }
         Expr::Abs(inner) => entire_everywhere(inner),
-        Expr::Div(..)
-        | Expr::Log { .. }
+        Expr::Log { .. }
         | Expr::Tan(_)
         | Expr::Sec(_)
         | Expr::Csc(_)
@@ -1506,6 +1555,43 @@ fn expr_uses_x(expr: &Expr) -> bool {
     }
 }
 
+/// Continuity on each connected piece of the domain, for the
+/// elementary heads: every form except degree angles is continuous
+/// wherever it is written.
+fn continuous_where_defined(expr: &Expr) -> bool {
+    match expr {
+        Expr::Angle(..) => false,
+        Expr::Number(_) | Expr::X | Expr::E | Expr::Pi => true,
+        Expr::Neg(inner)
+        | Expr::Sqrt(inner)
+        | Expr::Abs(inner)
+        | Expr::Sin(inner)
+        | Expr::Cos(inner)
+        | Expr::Tan(inner)
+        | Expr::Sec(inner)
+        | Expr::Csc(inner)
+        | Expr::Cot(inner)
+        | Expr::Asin(inner)
+        | Expr::Acos(inner)
+        | Expr::Atan(inner) => continuous_where_defined(inner),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Exp(a, b) => {
+            continuous_where_defined(a) && continuous_where_defined(b)
+        }
+        Expr::Pow(base, _) => continuous_where_defined(base),
+        Expr::Log { base, arg } => continuous_where_defined(base) && continuous_where_defined(arg),
+    }
+}
+
+/// Whether the integrand, evaluated at a bound, is not identically
+/// undefined there: `int_0^x 1/t dt` fails at its lower bound, while
+/// `int_1^x 1/t dt` and `int_x^1 1/t dt` pass.
+fn bound_defined(integrand: &Expr, bound: &Expr) -> bool {
+    match expr_restrictions(&subst_x(integrand, bound)) {
+        Some(restrictions) => restrictions.iter().all(|r| !r.always_false()),
+        None => false,
+    }
+}
+
 fn ftc_derivative_claim(
     body: &str,
     right: &str,
@@ -1524,15 +1610,26 @@ fn ftc_derivative_claim(
         return None;
     }
     let integrand = parse_var(integrand_text, dummy).ok()?;
-    if !entire_everywhere(&integrand) {
+    // Two exact routes to the fundamental theorem: an integrand
+    // continuous on the whole line needs no antiderivative at all
+    // (`int_0^x e^(t^2) dt` differentiates to `e^(x^2)`), while an
+    // integrand continuous only where defined needs a proved
+    // antiderivative and definedness of the integrand at both
+    // moving bounds, so `int_0^x 1/t dt` (never defined) stays grey
+    // while `int_1^x 1/t dt` proves on its positive component.
+    let candidate_proven = antiderivative_candidate(&integrand).is_some_and(|candidate| {
+        matches!(
+            derivative_claim_exprs(&candidate, &integrand),
+            Ok(DerivativeCheck::Right { .. })
+        )
+    });
+    if !entire_everywhere(&integrand)
+        && !(continuous_where_defined(&integrand)
+            && candidate_proven
+            && bound_defined(&integrand, &lo)
+            && bound_defined(&integrand, &hi))
+    {
         return None;
-    }
-    // The candidate antiderivative must be proved by differentiation, so
-    // the equality below is the fundamental theorem and nothing else.
-    let candidate = antiderivative_candidate(&integrand)?;
-    match derivative_claim_exprs(&candidate, &integrand) {
-        Ok(DerivativeCheck::Right { .. }) => {}
-        _ => return None,
     }
     let written = parse(right).ok()?;
     let hi_rational = RationalFunction::from_expr(&hi).ok()?;
@@ -1574,11 +1671,1616 @@ fn ftc_derivative_claim(
             domain: DerivativeDomain::Unlisted,
         }));
     }
+    if calc_exprs_equal(&expected, &written) {
+        let mut assumptions: Vec<Restrict> = Vec::new();
+        if let Some(restrictions) = expr_restrictions(&lo) {
+            assumptions.extend(restrictions);
+        }
+        if let Some(restrictions) = expr_restrictions(&hi) {
+            assumptions.extend(restrictions);
+        }
+        if let Some(restrictions) = expr_restrictions(&subst_x(&integrand, &lo)) {
+            assumptions.extend(restrictions);
+        }
+        if let Some(restrictions) = expr_restrictions(&subst_x(&integrand, &hi)) {
+            assumptions.extend(restrictions);
+        }
+        let covered = match expr_restrictions(&written) {
+            Some(targets) => restrictions_all_covered(&assumptions, &targets),
+            None => false,
+        };
+        if covered {
+            return Some(Ok(DerivativeCheck::Right {
+                domain: DerivativeDomain::Unlisted,
+            }));
+        }
+    }
     let hi_poly = hi_rational.numerator.clone();
     let lo_poly = lo_rational.numerator.clone();
     let points = witness_points(&[&hi_poly, &lo_poly]);
     if let Some(wrong) = witness_between(&expected, &written, &points) {
         return Some(Ok(wrong));
+    }
+    None
+}
+
+// ---------------------------------------------------------------------
+// General symbolic differentiation over expression trees, with a
+// canonical form for the mixed exp/log/trig/rational fragment. Every
+// rule is the textbook derivative rule applied where the written body
+// is differentiable; equality of the result with the written side is
+// proved only through the canonical identities in `calc_canon` (ring
+// arithmetic, `e^a * e^b = e^(a+b)`, `sin^2 + cos^2 = 1` per argument,
+// `sqrt(u)^2 = u` and `|u|^2 = u^2` where defined), never by sampling.
+
+fn calc_zero() -> Expr {
+    Expr::Number(Rational::ZERO)
+}
+
+fn calc_one() -> Expr {
+    Expr::Number(Rational::ONE)
+}
+
+fn is_number(expr: &Expr, value: Rational) -> bool {
+    matches!(expr, Expr::Number(found) if *found == value)
+}
+
+fn mk_neg(expr: Expr) -> Expr {
+    match expr {
+        Expr::Neg(inner) => *inner,
+        Expr::Number(value) => value
+            .negated()
+            .map_or_else(|| Expr::Neg(Box::new(Expr::Number(value))), Expr::Number),
+        other => Expr::Neg(Box::new(other)),
+    }
+}
+
+fn mk_add(a: Expr, b: Expr) -> Expr {
+    if is_number(&a, Rational::ZERO) {
+        return b;
+    }
+    if is_number(&b, Rational::ZERO) {
+        return a;
+    }
+    Expr::Add(Box::new(a), Box::new(b))
+}
+
+fn mk_sub(a: Expr, b: Expr) -> Expr {
+    if is_number(&b, Rational::ZERO) {
+        return a;
+    }
+    if is_number(&a, Rational::ZERO) {
+        return mk_neg(b);
+    }
+    Expr::Sub(Box::new(a), Box::new(b))
+}
+
+fn mk_mul(a: Expr, b: Expr) -> Expr {
+    if is_number(&a, Rational::ZERO) || is_number(&b, Rational::ZERO) {
+        return calc_zero();
+    }
+    if is_number(&a, Rational::ONE) {
+        return b;
+    }
+    if is_number(&b, Rational::ONE) {
+        return a;
+    }
+    Expr::Mul(Box::new(a), Box::new(b))
+}
+
+fn mk_div(a: Expr, b: Expr) -> Expr {
+    if is_number(&a, Rational::ZERO) {
+        return calc_zero();
+    }
+    if is_number(&b, Rational::ONE) {
+        return a;
+    }
+    Expr::Div(Box::new(a), Box::new(b))
+}
+
+/// The symbolic derivative of `expr` with respect to `x`, or `None` on
+/// any form outside the exact rules (degree angles, variable bases).
+/// The result holds wherever the original is differentiable.
+pub(super) fn diff_expr(expr: &Expr) -> Option<Expr> {
+    match expr {
+        Expr::Number(_) | Expr::E | Expr::Pi => Some(calc_zero()),
+        Expr::X => Some(calc_one()),
+        Expr::Neg(inner) => diff_expr(inner).map(mk_neg),
+        Expr::Add(a, b) => Some(mk_add(diff_expr(a)?, diff_expr(b)?)),
+        Expr::Sub(a, b) => Some(mk_sub(diff_expr(a)?, diff_expr(b)?)),
+        Expr::Mul(a, b) => {
+            let da = diff_expr(a)?;
+            let db = diff_expr(b)?;
+            Some(mk_add(mk_mul(da, (**b).clone()), mk_mul((**a).clone(), db)))
+        }
+        Expr::Div(a, b) => {
+            let da = diff_expr(a)?;
+            let db = diff_expr(b)?;
+            let numerator = mk_sub(mk_mul(da, (**b).clone()), mk_mul((**a).clone(), db));
+            Some(mk_div(numerator, Expr::Pow(b.clone(), 2)))
+        }
+        Expr::Pow(base, by) => {
+            let by = *by;
+            if by == 0 {
+                return Some(calc_zero());
+            }
+            let dbase = diff_expr(base)?;
+            let coeff = Expr::Number(Rational::from_int(i128::from(by)));
+            let base_part = if by == 1 {
+                (**base).clone()
+            } else {
+                Expr::Pow(base.clone(), by - 1)
+            };
+            Some(mk_mul(mk_mul(coeff, base_part), dbase))
+        }
+        Expr::Exp(base, by) => diff_exp(base, by),
+        Expr::Log { base, arg } => diff_log(base, arg),
+        Expr::Sqrt(inner) => {
+            let din = diff_expr(inner)?;
+            Some(mk_div(
+                din,
+                mk_mul(
+                    Expr::Number(Rational::from_int(2)),
+                    Expr::Sqrt(inner.clone()),
+                ),
+            ))
+        }
+        Expr::Abs(inner) => {
+            let din = diff_expr(inner)?;
+            Some(mk_mul(
+                din,
+                mk_div((**inner).clone(), Expr::Abs(inner.clone())),
+            ))
+        }
+        Expr::Sin(arg) => diff_expr(arg).map(|d| mk_mul(Expr::Cos(arg.clone()), d)),
+        Expr::Cos(arg) => diff_expr(arg).map(|d| mk_neg(mk_mul(Expr::Sin(arg.clone()), d))),
+        Expr::Tan(arg) => diff_expr(arg)
+            .map(|d| mk_div(d, Expr::Pow(Box::new(Expr::Cos(arg.clone())), 2))),
+        Expr::Sec(arg) => {
+            let d = diff_expr(arg)?;
+            Some(mk_mul(
+                mk_mul(Expr::Sec(arg.clone()), Expr::Tan(arg.clone())),
+                d,
+            ))
+        }
+        Expr::Csc(arg) => {
+            let d = diff_expr(arg)?;
+            Some(mk_neg(mk_mul(
+                mk_mul(Expr::Csc(arg.clone()), Expr::Cot(arg.clone())),
+                d,
+            )))
+        }
+        Expr::Cot(arg) => diff_expr(arg)
+            .map(|d| mk_neg(mk_div(d, Expr::Pow(Box::new(Expr::Sin(arg.clone())), 2)))),
+        Expr::Asin(arg) => {
+            let d = diff_expr(arg)?;
+            let radicand = mk_sub(calc_one(), Expr::Pow(arg.clone(), 2));
+            Some(mk_div(d, Expr::Sqrt(Box::new(radicand))))
+        }
+        Expr::Acos(arg) => {
+            let d = diff_expr(arg)?;
+            let radicand = mk_sub(calc_one(), Expr::Pow(arg.clone(), 2));
+            Some(mk_neg(mk_div(d, Expr::Sqrt(Box::new(radicand)))))
+        }
+        Expr::Atan(arg) => {
+            let d = diff_expr(arg)?;
+            let denom = mk_add(calc_one(), Expr::Pow(arg.clone(), 2));
+            Some(mk_div(d, denom))
+        }
+        Expr::Angle(..) => None,
+    }
+}
+
+fn diff_exp(base: &Expr, by: &Expr) -> Option<Expr> {
+    let dby = diff_expr(by)?;
+    if matches!(base, Expr::E) {
+        return Some(mk_mul(
+            Expr::Exp(Box::new(Expr::E), Box::new(by.clone())),
+            dby,
+        ));
+    }
+    if matches!(base, Expr::X) {
+        return None;
+    }
+    let value = base.constant()?;
+    if value.numer() <= 0 {
+        return None;
+    }
+    if value == Rational::ONE {
+        return Some(calc_zero());
+    }
+    let log_factor = Expr::Log {
+        base: Box::new(Expr::E),
+        arg: Box::new(base.clone()),
+    };
+    Some(mk_mul(
+        mk_mul(
+            Expr::Exp(Box::new(base.clone()), Box::new(by.clone())),
+            log_factor,
+        ),
+        dby,
+    ))
+}
+
+fn diff_log(base: &Expr, arg: &Expr) -> Option<Expr> {
+    let darg = diff_expr(arg)?;
+    if matches!(base, Expr::E) {
+        return Some(mk_div(darg, arg.clone()));
+    }
+    if matches!(base, Expr::X) {
+        return None;
+    }
+    let value = base.constant()?;
+    if value.numer() <= 0 || value == Rational::ONE {
+        return None;
+    }
+    let log_factor = Expr::Log {
+        base: Box::new(Expr::E),
+        arg: Box::new(base.clone()),
+    };
+    Some(mk_div(darg, mk_mul(arg.clone(), log_factor)))
+}
+
+/// A node count with an early stop, so a hostile constructed derivative
+/// is refused by size instead of by running out of stack or time.
+pub(super) fn expr_node_count(expr: &Expr) -> usize {
+    fn go(expr: &Expr, budget: &mut usize) -> usize {
+        if *budget == 0 {
+            return 1;
+        }
+        *budget -= 1;
+        let mut total = 1usize;
+        match expr {
+            Expr::Neg(inner)
+            | Expr::Sqrt(inner)
+            | Expr::Abs(inner)
+            | Expr::Sin(inner)
+            | Expr::Cos(inner)
+            | Expr::Tan(inner)
+            | Expr::Sec(inner)
+            | Expr::Csc(inner)
+            | Expr::Cot(inner)
+            | Expr::Asin(inner)
+            | Expr::Acos(inner)
+            | Expr::Atan(inner)
+            | Expr::Angle(inner, _) => total += go(inner, budget),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Exp(a, b) => {
+                total += go(a, budget);
+                total += go(b, budget);
+            }
+            Expr::Pow(base, _) => total += go(base, budget),
+            Expr::Log { base, arg } => {
+                total += go(base, budget);
+                total += go(arg, budget);
+            }
+            Expr::Number(_) | Expr::X | Expr::E | Expr::Pi => {}
+        }
+        total
+    }
+    go(expr, &mut 8192usize)
+}
+
+/// One exact definedness restriction on a written expression: a
+/// denominator or pole factor that must be nonzero, a logarithm
+/// argument that must be positive, a radicand that must be
+/// nonnegative, or an inverse-trig argument that must lie in
+/// `[-1, 1]`. Coverage between restrictions is decided exactly, so a
+/// written side proved defined wherever the body is can be green
+/// while an over-wide written domain stays grey or red by witness.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Restrict {
+    Ne(Expr),
+    Pos(Expr),
+    NonNeg(Expr),
+    AbsLe(Expr),
+}
+
+impl Restrict {
+    pub(super) fn expr(&self) -> &Expr {
+        match self {
+            Restrict::Ne(e) | Restrict::Pos(e) | Restrict::NonNeg(e) | Restrict::AbsLe(e) => e,
+        }
+    }
+
+    fn always_false(&self) -> bool {
+        let Some(value) = self.expr().constant() else {
+            return false;
+        };
+        match self {
+            Restrict::Ne(_) => value.is_zero(),
+            Restrict::Pos(_) => value.numer() <= 0,
+            Restrict::NonNeg(_) => value.numer() < 0,
+            Restrict::AbsLe(_) => value
+                .abs_value()
+                .is_some_and(|magnitude| magnitude.numer() > magnitude.denom()),
+        }
+    }
+}
+
+/// The definedness restrictions of a written expression, or `None` on
+/// a form whose definedness this lane does not read exactly.
+pub(super) fn expr_restrictions(expr: &Expr) -> Option<Vec<Restrict>> {
+    let mut out = Vec::new();
+    collect_restrictions(expr, &mut out)?;
+    Some(out)
+}
+
+/// A product or quotient is nonzero exactly where every factor is,
+/// so its restriction splits into the factors' restrictions.
+fn push_ne(out: &mut Vec<Restrict>, denominator: &Expr) {
+    match denominator {
+        Expr::Abs(inner) => out.push(Restrict::Ne((**inner).clone())),
+        Expr::Mul(a, b) | Expr::Div(a, b) => {
+            push_ne(out, a);
+            push_ne(out, b);
+        }
+        Expr::Neg(inner) => push_ne(out, inner),
+        other => out.push(Restrict::Ne(other.clone())),
+    }
+}
+
+fn collect_restrictions(expr: &Expr, out: &mut Vec<Restrict>) -> Option<()> {
+    match expr {
+        Expr::Number(_) | Expr::X | Expr::E | Expr::Pi => Some(()),
+        Expr::Neg(inner) => collect_restrictions(inner, out),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
+            collect_restrictions(a, out)?;
+            collect_restrictions(b, out)
+        }
+        Expr::Div(a, b) => {
+            collect_restrictions(a, out)?;
+            collect_restrictions(b, out)?;
+            push_ne(out, b);
+            Some(())
+        }
+        Expr::Pow(base, by) => {
+            collect_restrictions(base, out)?;
+            if *by < 0 {
+                push_ne(out, base);
+            }
+            Some(())
+        }
+        Expr::Exp(base, by) => {
+            collect_restrictions(by, out)?;
+            if matches!(base.as_ref(), Expr::E) {
+                return Some(());
+            }
+            let value = base.constant()?;
+            if value.numer() <= 0 {
+                return None;
+            }
+            collect_restrictions(base, out)
+        }
+        Expr::Log { base, arg } => {
+            collect_restrictions(arg, out)?;
+            out.push(Restrict::Pos((**arg).clone()));
+            if matches!(base.as_ref(), Expr::E) {
+                return Some(());
+            }
+            let value = base.constant()?;
+            if value.numer() <= 0 || value == Rational::ONE {
+                return None;
+            }
+            collect_restrictions(base, out)
+        }
+        Expr::Sqrt(inner) => {
+            collect_restrictions(inner, out)?;
+            out.push(Restrict::NonNeg((**inner).clone()));
+            Some(())
+        }
+        Expr::Abs(inner) => collect_restrictions(inner, out),
+        Expr::Sin(arg) | Expr::Cos(arg) | Expr::Atan(arg) => collect_restrictions(arg, out),
+        Expr::Tan(arg) | Expr::Sec(arg) => {
+            collect_restrictions(arg, out)?;
+            out.push(Restrict::Ne(Expr::Cos(arg.clone())));
+            Some(())
+        }
+        Expr::Csc(arg) | Expr::Cot(arg) => {
+            collect_restrictions(arg, out)?;
+            out.push(Restrict::Ne(Expr::Sin(arg.clone())));
+            Some(())
+        }
+        Expr::Asin(arg) | Expr::Acos(arg) => {
+            collect_restrictions(arg, out)?;
+            out.push(Restrict::AbsLe((**arg).clone()));
+            Some(())
+        }
+        Expr::Angle(..) => None,
+    }
+}
+
+/// Differentiability restrictions beyond definedness: absolute values
+/// are not differentiable where the inside vanishes, and square roots
+/// and inverse trig functions only inside their open domains.
+fn collect_diff_restrictions(expr: &Expr, out: &mut Vec<Restrict>) {
+    match expr {
+        Expr::Abs(inner) => {
+            out.push(Restrict::Ne((**inner).clone()));
+            collect_diff_restrictions(inner, out);
+        }
+        Expr::Sqrt(inner) => {
+            out.push(Restrict::Pos((**inner).clone()));
+            collect_diff_restrictions(inner, out);
+        }
+        Expr::Asin(arg) | Expr::Acos(arg) => {
+            out.push(Restrict::Ne(Expr::Sub(
+                Box::new(calc_one()),
+                Box::new(Expr::Pow(arg.clone(), 2)),
+            )));
+            collect_diff_restrictions(arg, out);
+        }
+        Expr::Neg(inner)
+        | Expr::Sin(inner)
+        | Expr::Cos(inner)
+        | Expr::Tan(inner)
+        | Expr::Sec(inner)
+        | Expr::Csc(inner)
+        | Expr::Cot(inner)
+        | Expr::Atan(inner) => collect_diff_restrictions(inner, out),
+        Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::Div(a, b)
+        | Expr::Exp(a, b) => {
+            collect_diff_restrictions(a, out);
+            collect_diff_restrictions(b, out);
+        }
+        Expr::Pow(base, _) => collect_diff_restrictions(base, out),
+        Expr::Log { base, arg } => {
+            collect_diff_restrictions(base, out);
+            collect_diff_restrictions(arg, out);
+        }
+        Expr::Angle(inner, _) => collect_diff_restrictions(inner, out),
+        Expr::Number(_) | Expr::X | Expr::E | Expr::Pi => {}
+    }
+}
+
+fn unwrap_abs(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Abs(inner) => inner,
+        other => other,
+    }
+}
+
+/// Whether two expressions vanish at exactly the same rational points:
+/// equal up to an absolute value, syntactically equal, or rational
+/// functions whose cross products are proportional polynomials.
+/// The zero-pattern of a trig head: which heads vanish exactly
+/// where the sine of the argument vanishes, and which where its
+/// cosine does. `tan` shares the sine zeros (where it is defined)
+/// and `cot` shares the cosine zeros.
+fn trig_zero_kind(expr: &Expr) -> Option<(bool, &Expr)> {
+    match expr {
+        Expr::Sin(arg) | Expr::Tan(arg) => Some((true, arg)),
+        Expr::Cos(arg) | Expr::Sec(arg) => Some((false, arg)),
+        Expr::Csc(arg) => Some((true, arg)),
+        Expr::Cot(arg) => Some((false, arg)),
+        _ => None,
+    }
+}
+
+fn same_zero(a: &Expr, b: &Expr) -> bool {
+    let (a, b) = (unwrap_abs(a), unwrap_abs(b));
+    if let (Some((sine_a, arg_a)), Some((sine_b, arg_b))) = (trig_zero_kind(a), trig_zero_kind(b)) {
+        if sine_a == sine_b && arg_a == arg_b {
+            return true;
+        }
+    }
+    if a == b {
+        return true;
+    }
+    if let (Ok(left), Ok(right)) = (RationalFunction::from_expr(a), RationalFunction::from_expr(b)) {
+        if let (Ok(p), Ok(q)) = (
+            left.numerator.mul(&right.denominator),
+            right.numerator.mul(&left.denominator),
+        ) {
+            return proportional(&p, &q).unwrap_or(false);
+        }
+    }
+    false
+}
+
+/// Whether `a` is a positive rational multiple of `b` as rational
+/// functions, so positivity of `a` and positivity of `b` coincide.
+fn positive_multiple(a: &Expr, b: &Expr) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Ok(left), Ok(right)) = (RationalFunction::from_expr(a), RationalFunction::from_expr(b))
+    else {
+        return false;
+    };
+    let (Ok(p), Ok(q)) = (
+        left.numerator.mul(&right.denominator),
+        right.numerator.mul(&left.denominator),
+    ) else {
+        return false;
+    };
+    if !proportional(&p, &q).unwrap_or(false) || p.is_zero() {
+        return false;
+    }
+    // `p = c * q` with `c` the value ratio `a / b`; the leading
+    // coefficients carry its sign.
+    let (lp, lq) = (p.leading(), q.leading());
+    (lp.numer() > 0) == (lq.numer() > 0)
+}
+
+fn poly_sign_everywhere(poly: &Polynomial) -> Option<i32> {
+    if poly.is_zero() {
+        return None;
+    }
+    let degree = poly.degree().unwrap_or(0);
+    let lead = poly.leading();
+    let sign = if lead.numer() > 0 { 1 } else { -1 };
+    if degree == 0 {
+        return Some(sign);
+    }
+    if degree % 2 == 1 {
+        return None;
+    }
+    match poly.real_roots() {
+        Ok(0) => Some(sign),
+        _ => None,
+    }
+}
+
+fn always_positive_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(value) => value.numer() > 0,
+        Expr::E => true,
+        Expr::Exp(base, by) => matches!(base.as_ref(), Expr::E) && entire_everywhere(by),
+        Expr::Neg(inner) => always_negative_expr(inner),
+        Expr::Add(a, b) => {
+            (always_positive_expr(a) && always_nonneg(b))
+                || (always_positive_expr(b) && always_nonneg(a))
+        }
+        Expr::Sub(a, b) => always_positive_expr(a) && always_negative_expr(b),
+        Expr::Mul(a, b) | Expr::Div(a, b) => {
+            (always_positive_expr(a) && always_positive_expr(b))
+                || (always_negative_expr(a) && always_negative_expr(b))
+        }
+        Expr::Pow(base, by) => *by % 2 == 0 && *by != 0 && always_nonzero(base),
+        Expr::Abs(inner) => always_nonzero(inner),
+        _ => match RationalFunction::from_expr(expr) {
+            Ok(function) => {
+                let num_sign = poly_sign_everywhere(&function.numerator);
+                let den_sign = poly_sign_everywhere(&function.denominator);
+                num_sign.is_some() && num_sign == den_sign
+            }
+            Err(_) => false,
+        },
+    }
+}
+
+/// Whether every target restriction is implied by the assumptions.
+/// Implication is exact: same zero sets for nonzero conditions,
+/// positive multiples for positivity, and the elementary facts that
+/// an exponential is positive, a square is nonnegative, and
+/// `|u| <= 1` gives `1 - u^2 >= 0`.
+pub(super) fn restrictions_all_covered(
+    assumptions: &[Restrict],
+    targets: &[Restrict],
+) -> bool {
+    targets.iter().all(|target| {
+        target_elementary(assumptions, target)
+            || assumptions.iter().any(|a| covers_one(assumptions, a, target))
+    })
+}
+
+fn covers_one(assumptions: &[Restrict], assumption: &Restrict, target: &Restrict) -> bool {
+    match (assumption, target) {
+        (Restrict::Ne(v), Restrict::Ne(u)) => same_zero(v, u),
+        (Restrict::Pos(v), Restrict::Ne(u)) => same_zero(v, u),
+        (Restrict::Pos(v), Restrict::Pos(u)) => positive_multiple(v, u),
+        (Restrict::Pos(v), Restrict::NonNeg(u)) => positive_multiple(v, u),
+        (Restrict::NonNeg(v), Restrict::Pos(u)) => {
+            positive_multiple(v, u)
+                && assumptions
+                    .iter()
+                    .any(|a| matches!(a, Restrict::Ne(w) if same_zero(w, u)))
+        }
+        (Restrict::NonNeg(v), Restrict::NonNeg(u)) => positive_multiple(v, u),
+        (Restrict::AbsLe(_), Restrict::NonNeg(u)) => match u {
+            Expr::Sub(one, square)
+                if matches!(one.as_ref(), Expr::Number(v) if *v == Rational::ONE) =>
+            {
+                match square.as_ref() {
+                    Expr::Pow(base, 2) => assumptions.iter().any(
+                        |a| matches!(a, Restrict::AbsLe(w) if w == base.as_ref() || exprs_neg_equal(w, base)),
+                    ),
+                    _ => false,
+                }
+            }
+            Expr::Pow(base, 2) => {
+                matches!(assumption, Restrict::AbsLe(w) if w == base.as_ref())
+            }
+            _ => false,
+        },
+        (Restrict::AbsLe(v), Restrict::AbsLe(u)) => exprs_eq_or_neg(v, u),
+        _ => false,
+    }
+}
+
+/// Target-side elementary facts: a positive exponential, a nonzero
+/// square, an absolute value or root, and always-signed rational
+/// functions satisfy their own restrictions wherever they are
+/// defined, with no assumption needed.
+fn target_elementary(assumptions: &[Restrict], target: &Restrict) -> bool {
+    match target {
+        Restrict::Pos(u) => match u {
+            Expr::Abs(inner) => assumptions
+                .iter()
+                .any(|a| matches!(a, Restrict::Ne(w) if same_zero(w, inner))),
+            Expr::Pow(base, by) if *by % 2 == 0 && *by != 0 => assumptions
+                .iter()
+                .any(|a| matches!(a, Restrict::Ne(w) if same_zero(w, base))),
+            Expr::Exp(base, by) => matches!(base.as_ref(), Expr::E) && entire_everywhere(by),
+            _ => always_positive_expr(u),
+        },
+        Restrict::NonNeg(u) => match u {
+            Expr::Abs(_) | Expr::Sqrt(_) => true,
+            Expr::Pow(_, by) if *by % 2 == 0 => true,
+            Expr::Sub(one, square)
+                if matches!(one.as_ref(), Expr::Number(v) if *v == Rational::ONE) =>
+            {
+                match square.as_ref() {
+                    Expr::Pow(base, 2) => assumptions.iter().any(
+                        |a| matches!(a, Restrict::AbsLe(w) if exprs_eq_or_neg(w, base)),
+                    ),
+                    _ => false,
+                }
+            }
+            _ => always_positive_expr(u),
+        },
+        Restrict::Ne(u) => always_positive_expr(u) || always_negative_expr(u),
+        Restrict::AbsLe(_) => false,
+    }
+}
+
+fn exprs_eq_or_neg(a: &Expr, b: &Expr) -> bool {
+    a == b || matches!((a, b), (Expr::Neg(inner), other) | (other, Expr::Neg(inner)) if inner.as_ref() == other)
+}
+
+fn exprs_neg_equal(a: &Expr, b: &Expr) -> bool {
+    exprs_eq_or_neg(a, b)
+}
+
+fn always_negative_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(value) => value.numer() < 0,
+        Expr::Neg(inner) => always_positive_expr(inner),
+        _ => match RationalFunction::from_expr(expr) {
+            Ok(function) => {
+                if function.numerator.is_zero() {
+                    return false;
+                }
+                let num_sign = poly_sign_everywhere(&function.numerator);
+                let den_sign = poly_sign_everywhere(&function.denominator);
+                num_sign.is_some()
+                    && den_sign.is_some()
+                    && num_sign != den_sign
+            }
+            Err(_) => false,
+        },
+    }
+}
+
+fn always_nonzero(expr: &Expr) -> bool {
+    always_positive_expr(expr)
+        || always_negative_expr(expr)
+        || match expr {
+            Expr::Abs(inner) => always_nonzero(inner),
+            Expr::Mul(a, b) | Expr::Div(a, b) => always_nonzero(a) && always_nonzero(b),
+            Expr::Pow(base, _) => always_nonzero(base),
+            _ => false,
+        }
+}
+
+fn always_nonneg(expr: &Expr) -> bool {
+    always_positive_expr(expr)
+        || match expr {
+            Expr::Number(value) => value.is_zero(),
+            Expr::Abs(_) => true,
+            Expr::Sqrt(inner) => entire_everywhere(inner),
+            Expr::Pow(base, by) => *by % 2 == 0 && entire_everywhere(base),
+            Expr::Mul(a, b) => {
+                (always_nonneg(a) && always_nonneg(b))
+                    || (always_negative_expr(a) && always_negative_expr(b))
+            }
+            Expr::Add(a, b) => always_nonneg(a) && always_nonneg(b),
+            Expr::Neg(inner) => always_negative_expr(inner),
+            _ => false,
+        }
+}
+
+// ---------------------------------------------------------------------
+// The canonical form. A sum of terms, each a rational-function
+// coefficient times one exponential `e^(exponent canon)` times
+// integer powers of atoms keyed by length-prefixed renderings of
+// their argument canons. Normalization folds exponentials by adding
+// exponents, reduces `cos^2` through `sin^2 + cos^2 = 1` per
+// argument, folds even powers of square roots and absolute values
+// of rational arguments, and merges like terms. Two expressions
+// with equal canons are equal wherever both are defined; unequal
+// canons are only used for a red verdict inside the fragment where
+// the form is faithful (see `calc_symbolic_safe`).
+
+#[derive(Clone)]
+struct CalcTerm {
+    coeff: RationalFunction,
+    exp: Option<Box<CalcCanon>>,
+    atoms: std::collections::BTreeMap<String, i64>,
+    args: std::collections::BTreeMap<String, CalcCanon>,
+}
+
+#[derive(Clone)]
+struct CalcCanon {
+    terms: Vec<CalcTerm>,
+}
+
+const CALC_MAX_TERMS: usize = 128;
+const CALC_MAX_ATOMS: usize = 24;
+
+fn poly_key(poly: &Polynomial) -> String {
+    if poly.is_zero() {
+        return "Z".to_string();
+    }
+    let degree = poly.degree().unwrap_or(0);
+    let mut out = format!("d{degree}");
+    for power in 0..=degree {
+        let coeff = poly.coeff(power);
+        out.push_str(&format!(";{}/{}", coeff.numer(), coeff.denom()));
+    }
+    out
+}
+
+fn rf_key(function: &RationalFunction) -> String {
+    let mut out = poly_key(&function.numerator);
+    out.push('|');
+    out.push_str(&poly_key(&function.denominator));
+    for exclusion in &function.exclusions {
+        out.push('|');
+        out.push_str(&poly_key(exclusion));
+    }
+    out
+}
+
+fn push_lp(out: &mut String, part: &str) {
+    out.push_str(&part.len().to_string());
+    out.push(':');
+    out.push_str(part);
+    out.push(';');
+}
+
+fn render_calc(canon: &CalcCanon) -> String {
+    let mut out = format!("C{}", canon.terms.len());
+    for term in &canon.terms {
+        out.push(';');
+        push_lp(&mut out, &rf_key(&term.coeff));
+        match &term.exp {
+            None => push_lp(&mut out, ""),
+            Some(exponent) => push_lp(&mut out, &render_calc(exponent)),
+        }
+        out.push_str(&term.atoms.len().to_string());
+        out.push(';');
+        for (key, power) in &term.atoms {
+            push_lp(&mut out, key);
+            out.push_str(&power.to_string());
+            out.push(';');
+        }
+    }
+    out
+}
+
+fn atom_key(tag: &str, arg: &CalcCanon) -> String {
+    let mut key = String::from(tag);
+    key.push('(');
+    key.push_str(&render_calc(arg));
+    key.push(')');
+    key
+}
+
+fn calc_is_zero(canon: &CalcCanon) -> bool {
+    canon.terms.is_empty()
+}
+
+fn calc_zero_canon() -> CalcCanon {
+    CalcCanon { terms: Vec::new() }
+}
+
+fn calc_const_canon(coeff: RationalFunction) -> CalcCanon {
+    if coeff.numerator.is_zero() {
+        return calc_zero_canon();
+    }
+    CalcCanon {
+        terms: vec![CalcTerm {
+            coeff,
+            exp: None,
+            atoms: std::collections::BTreeMap::new(),
+            args: std::collections::BTreeMap::new(),
+        }],
+    }
+}
+
+fn calc_rational_canon(canon: &CalcCanon) -> Option<&RationalFunction> {
+    if canon.terms.len() != 1 {
+        return None;
+    }
+    let term = &canon.terms[0];
+    if term.exp.is_none() && term.atoms.is_empty() {
+        Some(&term.coeff)
+    } else {
+        None
+    }
+}
+
+fn term_sort_key(term: &CalcTerm) -> String {
+    let mut out = String::new();
+    match &term.exp {
+        None => push_lp(&mut out, ""),
+        Some(exponent) => push_lp(&mut out, &render_calc(exponent)),
+    }
+    out.push_str(&term.atoms.len().to_string());
+    out.push(';');
+    for (key, power) in &term.atoms {
+        push_lp(&mut out, key);
+        out.push_str(&power.to_string());
+        out.push(';');
+    }
+    out
+}
+
+fn calc_terms_equal(a: &CalcTerm, b: &CalcTerm) -> bool {
+    if a.atoms != b.atoms || !ratfunc_eq(&a.coeff, &b.coeff) {
+        return false;
+    }
+    match (&a.exp, &b.exp) {
+        (None, None) => true,
+        (Some(x), Some(y)) => calc_canon_eq(x, y),
+        _ => false,
+    }
+}
+
+fn calc_canon_eq(a: &CalcCanon, b: &CalcCanon) -> bool {
+    a.terms.len() == b.terms.len()
+        && a.terms
+            .iter()
+            .zip(b.terms.iter())
+            .all(|(x, y)| calc_terms_equal(x, y))
+}
+
+fn calc_neg(canon: &CalcCanon) -> Option<CalcCanon> {
+    let minus_one = RationalFunction::constant(Rational::new(-1, 1)?);
+    let mut out = canon.clone();
+    for term in &mut out.terms {
+        term.coeff = term.coeff.mul(&minus_one).ok()?;
+    }
+    Some(out)
+}
+
+fn calc_add(a: &CalcCanon, b: &CalcCanon, subtract: bool) -> Option<CalcCanon> {
+    if a.terms.len() + b.terms.len() > CALC_MAX_TERMS {
+        return None;
+    }
+    let mut terms = a.terms.clone();
+    if subtract {
+        terms.extend(calc_neg(b)?.terms);
+    } else {
+        terms.extend(b.terms.iter().cloned());
+    }
+    calc_normalize(terms, true)
+}
+
+fn calc_mul(a: &CalcCanon, b: &CalcCanon) -> Option<CalcCanon> {
+    if a.terms.len().checked_mul(b.terms.len()).is_none_or(|n| n > CALC_MAX_TERMS) {
+        return None;
+    }
+    let mut terms = Vec::with_capacity(a.terms.len() * b.terms.len());
+    for left in &a.terms {
+        for right in &b.terms {
+            terms.push(calc_term_mul(left, right)?);
+        }
+    }
+    calc_normalize(terms, true)
+}
+
+fn calc_term_pow(term: &CalcTerm, by: i32) -> Option<CalcTerm> {
+    let coeff = term.coeff.pow(by).ok()?;
+    let exp = match &term.exp {
+        None => None,
+        Some(exponent) => {
+            let factor =
+                calc_const_canon(RationalFunction::constant(Rational::from_int(i128::from(by))));
+            let scaled = calc_mul(exponent, &factor)?;
+            if calc_is_zero(&scaled) {
+                None
+            } else {
+                Some(Box::new(scaled))
+            }
+        }
+    };
+    let mut atoms: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for (key, power) in &term.atoms {
+        let scaled = power.checked_mul(i64::from(by))?;
+        if scaled != 0 {
+            atoms.insert(key.clone(), scaled);
+        }
+    }
+    Some(CalcTerm {
+        coeff,
+        exp,
+        atoms,
+        args: term.args.clone(),
+    })
+}
+
+fn calc_term_mul(a: &CalcTerm, b: &CalcTerm) -> Option<CalcTerm> {
+    let coeff = a.coeff.mul(&b.coeff).ok()?;
+    let exp = match (&a.exp, &b.exp) {
+        (None, None) => None,
+        (Some(e), None) => Some(e.clone()),
+        (None, Some(e)) => Some(e.clone()),
+        (Some(x), Some(y)) => Some(Box::new(calc_add(x, y, false)?)),
+    };
+    let mut atoms = a.atoms.clone();
+    let mut args = a.args.clone();
+    for (key, power) in &b.atoms {
+        let total = atoms.get(key).copied().unwrap_or(0).checked_add(*power)?;
+        if total == 0 {
+            atoms.remove(key);
+            args.remove(key);
+        } else {
+            atoms.insert(key.clone(), total);
+            if let Some(arg) = b.args.get(key) {
+                args.insert(key.clone(), arg.clone());
+            }
+        }
+    }
+    if atoms.len() > CALC_MAX_ATOMS {
+        return None;
+    }
+    Some(CalcTerm {
+        coeff,
+        exp,
+        atoms,
+        args,
+    })
+}
+
+fn calc_term_inverse(term: &CalcTerm) -> Option<CalcTerm> {
+    let coeff = RationalFunction::constant(Rational::ONE)
+        .div(&term.coeff)
+        .ok()?;
+    let exp = match &term.exp {
+        None => None,
+        Some(e) => Some(Box::new(calc_neg(e)?)),
+    };
+    let mut atoms: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for (key, power) in &term.atoms {
+        atoms.insert(key.clone(), power.checked_neg()?);
+    }
+    Some(CalcTerm {
+        coeff,
+        exp,
+        atoms,
+        args: term.args.clone(),
+    })
+}
+
+fn calc_div(a: &CalcCanon, b: &CalcCanon) -> Option<CalcCanon> {
+    if b.terms.len() != 1 {
+        return None;
+    }
+    let divisor = CalcCanon {
+        terms: vec![calc_term_inverse(&b.terms[0])?],
+    };
+    calc_mul(a, &divisor)
+}
+
+fn calc_pow(base: &CalcCanon, by: i32) -> Option<CalcCanon> {
+    if by == 0 {
+        return Some(calc_const_canon(RationalFunction::constant(Rational::ONE)));
+    }
+    if by < 0 {
+        if base.terms.len() != 1 {
+            return None;
+        }
+        let inverse = CalcCanon {
+            terms: vec![calc_term_inverse(&base.terms[0])?],
+        };
+        return calc_pow(&inverse, by.checked_neg()?);
+    }
+    if by > 16 {
+        return None;
+    }
+    let mut out = calc_const_canon(RationalFunction::constant(Rational::ONE));
+    for _ in 0..by {
+        out = calc_mul(&out, base)?;
+    }
+    Some(out)
+}
+
+fn calc_normalize(mut terms: Vec<CalcTerm>, reduce_trig: bool) -> Option<CalcCanon> {
+    // Per-term folding: zero powers out, a zero exponent out, even
+    // powers of rational roots and absolute values folded into the
+    // coefficient, and `cos^2` reduced through `sin^2 + cos^2 = 1`.
+    let mut splits = 0usize;
+    let mut index = 0usize;
+    while index < terms.len() {
+        if terms.len() > CALC_MAX_TERMS {
+            return None;
+        }
+        let term = &mut terms[index];
+        term.atoms.retain(|_, power| *power != 0);
+        if term
+            .exp
+            .as_ref()
+            .is_some_and(|exponent| calc_is_zero(exponent))
+        {
+            term.exp = None;
+        }
+        // Even root and absolute powers of rational arguments.
+        let keys: Vec<String> = term.atoms.keys().cloned().collect();
+        for key in keys {
+            let foldable = key.starts_with("q(") || key.starts_with("a(");
+            if !foldable {
+                continue;
+            }
+            let Some(arg) = term.args.get(&key).cloned() else {
+                continue;
+            };
+            let Some(rational) = calc_rational_canon(&arg).cloned() else {
+                continue;
+            };
+            let power = term.atoms.get(&key).copied().unwrap_or(0);
+            let quotient = power.div_euclid(2);
+            let remainder = power.rem_euclid(2);
+            if quotient != 0 {
+                if quotient.abs() > 8 {
+                    return None;
+                }
+                let factor = rational.pow(i32::try_from(quotient).ok()?);
+                let scaled = match factor {
+                    Ok(factor) => term.coeff.mul(&factor).ok()?,
+                    Err(_) => return None,
+                };
+                term.coeff = scaled;
+            }
+            if remainder == 0 {
+                term.atoms.remove(&key);
+                term.args.remove(&key);
+            } else {
+                term.atoms.insert(key, remainder);
+            }
+        }
+        // One `cos^2` reduction splits this term in two.
+        let cos_key = if reduce_trig {
+            terms[index]
+                .atoms
+                .iter()
+                .find(|(key, power)| key.starts_with("c(") && **power >= 2)
+                .map(|(key, _)| key.clone())
+        } else {
+            None
+        };
+        if let Some(cos_key) = cos_key {
+            splits += 1;
+            if splits > 64 {
+                return None;
+            }
+            let mut reduced = terms[index].clone();
+            let sin_key = format!("s{}", &cos_key[1..]);
+            let Some(arg) = terms[index].args.get(&cos_key).cloned() else {
+                return None;
+            };
+            // First copy: `cos^(p-2)` with the original coefficient.
+            *terms[index].atoms.get_mut(&cos_key).unwrap() -= 2;
+            if terms[index].atoms[&cos_key] == 0 {
+                terms[index].atoms.remove(&cos_key);
+                terms[index].args.remove(&cos_key);
+            }
+            // Second copy: `- sin^(q+2) * cos^(p-2)`.
+            let sin_power = reduced.atoms.get(&sin_key).copied().unwrap_or(0);
+            *reduced.atoms.get_mut(&cos_key).unwrap() -= 2;
+            if reduced.atoms[&cos_key] == 0 {
+                reduced.atoms.remove(&cos_key);
+                reduced.args.remove(&cos_key);
+            }
+            reduced
+                .atoms
+                .insert(sin_key.clone(), sin_power.checked_add(2)?);
+            reduced.args.insert(sin_key, arg);
+            let minus_one = RationalFunction::constant(Rational::new(-1, 1)?);
+            reduced.coeff = reduced.coeff.mul(&minus_one).ok()?;
+            terms.insert(index + 1, reduced);
+        }
+        index += 1;
+    }
+    terms.retain(|term| !term.coeff.numerator.is_zero());
+    terms.sort_by_key(term_sort_key);
+    // Merge adjacent terms with the same atoms and an equal exponent.
+    let mut merged: Vec<CalcTerm> = Vec::with_capacity(terms.len());
+    for term in terms {
+        if let Some(last) = merged.last_mut() {
+            if calc_terms_equal(&last, &term) {
+                last.coeff = last.coeff.add(&term.coeff, false).ok()?;
+                continue;
+            }
+        }
+        merged.push(term);
+    }
+    merged.retain(|term| !term.coeff.numerator.is_zero());
+    if merged.len() > CALC_MAX_TERMS {
+        return None;
+    }
+    Some(CalcCanon { terms: merged })
+}
+
+fn calc_atom_term(tag: &str, arg: &CalcCanon, power: i64) -> CalcTerm {
+    let key = atom_key(tag, arg);
+    let mut atoms = std::collections::BTreeMap::new();
+    let mut args = std::collections::BTreeMap::new();
+    if power != 0 {
+        atoms.insert(key.clone(), power);
+        args.insert(key, arg.clone());
+    }
+    CalcTerm {
+        coeff: RationalFunction::constant(Rational::ONE),
+        exp: None,
+        atoms,
+        args,
+    }
+}
+
+fn calc_canon_top(expr: &Expr) -> Option<CalcCanon> {
+    calc_canon(expr, 4)
+}
+
+/// The canonical form of a written expression, bounded in nesting
+/// depth and term count; `None` is grey, never a guess.
+pub(super) fn calc_exprs_equal(a: &Expr, b: &Expr) -> bool {
+    match (calc_canon_top(a), calc_canon_top(b)) {
+        (Some(left), Some(right)) => calc_canon_eq(&left, &right),
+        _ => false,
+    }
+}
+
+fn calc_canon(expr: &Expr, depth: u32) -> Option<CalcCanon> {
+    match expr {
+        Expr::Number(value) => Some(calc_const_canon(RationalFunction::constant(*value))),
+        Expr::X => {
+            let function = RationalFunction::from_expr(expr).ok()?;
+            Some(calc_const_canon(function))
+        }
+        Expr::E => {
+            if depth == 0 {
+                return None;
+            }
+            let mut term = calc_atom_term("p", &calc_zero_canon(), 0);
+            term.exp = Some(Box::new(calc_const_canon(RationalFunction::constant(
+                Rational::ONE,
+            ))));
+            Some(CalcCanon { terms: vec![term] })
+        }
+        Expr::Pi => {
+            let mut atoms = std::collections::BTreeMap::new();
+            atoms.insert("p".to_string(), 1i64);
+            Some(CalcCanon {
+                terms: vec![CalcTerm {
+                    coeff: RationalFunction::constant(Rational::ONE),
+                    exp: None,
+                    atoms,
+                    args: std::collections::BTreeMap::new(),
+                }],
+            })
+        }
+        Expr::Neg(inner) => calc_neg(&calc_canon(inner, depth)?),
+        Expr::Add(a, b) => calc_add(&calc_canon(a, depth)?, &calc_canon(b, depth)?, false),
+        Expr::Sub(a, b) => calc_add(&calc_canon(a, depth)?, &calc_canon(b, depth)?, true),
+        Expr::Mul(a, b) => calc_mul(&calc_canon(a, depth)?, &calc_canon(b, depth)?),
+        Expr::Div(a, b) => calc_div(&calc_canon(a, depth)?, &calc_canon(b, depth)?),
+        Expr::Pow(base, by) => {
+            let base_canon = calc_canon(base, depth)?;
+            if base_canon.terms.len() == 1 {
+                // A monomial power stays a monomial (`1/cos^2` must
+                // not reduce through `sin^2 + cos^2 = 1` here, or a
+                // later division by it has no single term to invert).
+                let term = calc_term_pow(&base_canon.terms[0], *by)?;
+                return calc_normalize(vec![term], false);
+            }
+            calc_pow(&base_canon, *by)
+        }
+        Expr::Exp(base, by) => calc_exp_canon(base, by, depth),
+        Expr::Log { base, arg } => calc_log_canon(base, arg, depth),
+        Expr::Sqrt(inner) => {
+            if depth == 0 {
+                return None;
+            }
+            let arg = calc_canon(inner, depth - 1)?;
+            let term = calc_atom_term("q", &arg, 1);
+            calc_normalize(vec![term], true)
+        }
+        Expr::Abs(inner) => {
+            if depth == 0 {
+                return None;
+            }
+            let arg = calc_canon(inner, depth - 1)?;
+            let term = calc_atom_term("a", &arg, 1);
+            calc_normalize(vec![term], true)
+        }
+        Expr::Sin(arg) => calc_trig_canon("s", arg, depth),
+        Expr::Cos(arg) => calc_trig_canon("c", arg, depth),
+        Expr::Tan(arg) => calc_trig_pair_canon(arg, depth, 1, -1),
+        Expr::Sec(arg) => calc_trig_pair_canon(arg, depth, 0, -1),
+        Expr::Csc(arg) => calc_trig_pair_canon(arg, depth, -1, 0),
+        Expr::Cot(arg) => calc_trig_pair_canon(arg, depth, -1, 1),
+        Expr::Asin(arg) => calc_named_atom_canon("as", arg, depth),
+        Expr::Acos(arg) => calc_named_atom_canon("ac", arg, depth),
+        Expr::Atan(arg) => calc_named_atom_canon("at", arg, depth),
+        Expr::Angle(..) => None,
+    }
+}
+
+fn calc_exp_canon(base: &Expr, by: &Expr, depth: u32) -> Option<CalcCanon> {
+    if depth == 0 {
+        return None;
+    }
+    if matches!(base, Expr::E) {
+        let exponent = calc_canon(by, depth - 1)?;
+        let mut term = calc_atom_term("p", &calc_zero_canon(), 0);
+        term.exp = Some(Box::new(exponent));
+        return calc_normalize(vec![term], true);
+    }
+    if matches!(base, Expr::X) {
+        return None;
+    }
+    let value = base.constant()?;
+    if value.numer() <= 0 {
+        return None;
+    }
+    if value == Rational::ONE {
+        return Some(calc_const_canon(RationalFunction::constant(Rational::ONE)));
+    }
+    // `a^u = e^(u * ln a)` with `ln a` an atom over the constant canon.
+    let base_canon = calc_const_canon(RationalFunction::constant(value));
+    let ln_atom = calc_atom_term("l", &base_canon, 1);
+    let ln_canon = calc_normalize(vec![ln_atom], true)?;
+    let exponent_term = calc_canon(by, depth - 1)?;
+    let exponent = calc_mul(&exponent_term, &ln_canon)?;
+    let mut term = calc_atom_term("p", &calc_zero_canon(), 0);
+    term.exp = Some(Box::new(exponent));
+    calc_normalize(vec![term], true)
+}
+
+fn calc_log_canon(base: &Expr, arg: &Expr, depth: u32) -> Option<CalcCanon> {
+    if depth == 0 {
+        return None;
+    }
+    let arg_canon = calc_canon(arg, depth - 1)?;
+    if matches!(base, Expr::E) {
+        let term = calc_atom_term("l", &arg_canon, 1);
+        return calc_normalize(vec![term], true);
+    }
+    if matches!(base, Expr::X) {
+        return None;
+    }
+    let value = base.constant()?;
+    if value.numer() <= 0 || value == Rational::ONE {
+        return None;
+    }
+    // `log_a(u) = ln(u) / ln(a)`, an atom ratio.
+    let base_canon = calc_const_canon(RationalFunction::constant(value));
+    let ln_base = calc_atom_term("l", &base_canon, -1);
+    let ln_arg = calc_atom_term("l", &arg_canon, 1);
+    calc_mul(&calc_normalize(vec![ln_arg], true)?, &calc_normalize(vec![ln_base], true)?)
+}
+
+fn calc_trig_canon(tag: &str, arg: &Expr, depth: u32) -> Option<CalcCanon> {
+    if depth == 0 {
+        return None;
+    }
+    let arg_canon = calc_canon(arg, depth - 1)?;
+    let term = calc_atom_term(tag, &arg_canon, 1);
+    calc_normalize(vec![term], true)
+}
+
+fn calc_trig_pair_canon(
+    arg: &Expr,
+    depth: u32,
+    sin_power: i64,
+    cos_power: i64,
+) -> Option<CalcCanon> {
+    if depth == 0 {
+        return None;
+    }
+    let arg_canon = calc_canon(arg, depth - 1)?;
+    let mut term = calc_atom_term("p", &calc_zero_canon(), 0);
+    if sin_power != 0 {
+        let key = atom_key("s", &arg_canon);
+        term.atoms.insert(key.clone(), sin_power);
+        term.args.insert(key, arg_canon.clone());
+    }
+    if cos_power != 0 {
+        let key = atom_key("c", &arg_canon);
+        term.atoms.insert(key, cos_power);
+        term.args.insert(atom_key("c", &arg_canon), arg_canon);
+    }
+    calc_normalize(vec![term], true)
+}
+
+fn calc_named_atom_canon(tag: &str, arg: &Expr, depth: u32) -> Option<CalcCanon> {
+    if depth == 0 {
+        return None;
+    }
+    let arg_canon = calc_canon(arg, depth - 1)?;
+    let term = calc_atom_term(tag, &arg_canon, 1);
+    calc_normalize(vec![term], true)
+}
+
+struct CalcFlags {
+    has_ln: bool,
+    has_inv_trig: bool,
+    trig_args: Vec<String>,
+    has_neg_trig_pow: bool,
+    has_opaque_root: bool,
+    has_unreduced_cos_sq: bool,
+    has_pi: bool,
+}
+
+fn calc_collect_flags(canon: &CalcCanon, flags: &mut CalcFlags) {
+    for term in &canon.terms {
+        if let Some(exponent) = &term.exp {
+            calc_collect_flags(exponent, flags);
+        }
+        for (key, power) in &term.atoms {
+            if key == "p" {
+                flags.has_pi = true;
+            }
+            if key.starts_with("l(") {
+                flags.has_ln = true;
+            } else if key.starts_with("as(") || key.starts_with("ac(") || key.starts_with("at(") {
+                flags.has_inv_trig = true;
+            } else if key.starts_with("s(") || key.starts_with("c(") {
+                let arg_render = key[2..key.len() - 1].to_string();
+                if !flags.trig_args.contains(&arg_render) {
+                    flags.trig_args.push(arg_render);
+                }
+                if *power < 0 {
+                    flags.has_neg_trig_pow = true;
+                }
+                if key.starts_with("c(") && *power >= 2 {
+                    flags.has_unreduced_cos_sq = true;
+                }
+            } else if key.starts_with("q(") || key.starts_with("a(") {
+                let rational_arg = term
+                    .args
+                    .get(key)
+                    .is_some_and(|arg| calc_rational_canon(arg).is_some());
+                if !rational_arg {
+                    flags.has_opaque_root = true;
+                }
+            }
+            if let Some(arg) = term.args.get(key) {
+                calc_collect_flags(arg, flags);
+            }
+        }
+    }
+}
+
+/// Whether unequal canons are certainly unequal functions: one
+/// trigonometric argument, no logarithms or inverse trig atoms, no
+/// negative trig powers, and rational root or absolute arguments.
+/// Outside this fragment unequal canons may still be equal functions
+/// (for example `sec^2` against `1 + tan^2`), so they stay grey.
+fn calc_symbolic_safe(canon: &CalcCanon) -> bool {
+    let mut flags = CalcFlags {
+        has_ln: false,
+        has_inv_trig: false,
+        trig_args: Vec::new(),
+        has_neg_trig_pow: false,
+        has_opaque_root: false,
+        has_unreduced_cos_sq: false,
+        has_pi: false,
+    };
+    calc_collect_flags(canon, &mut flags);
+    !flags.has_ln
+        && !flags.has_inv_trig
+        && flags.trig_args.len() <= 1
+        && !flags.has_neg_trig_pow
+        && !flags.has_opaque_root
+        && !flags.has_unreduced_cos_sq
+        // Pi-bearing forms belong to the substitution and givens
+        // lanes above: a symbolic red here would block their green.
+        && !flags.has_pi
+}
+
+/// Exact definedness of a closed (variable-free) expression, when
+/// rational evaluation decides it. Unknown transcendental values
+/// return `None`, never a guess.
+fn defined_closed(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Number(_) | Expr::E | Expr::Pi => Some(true),
+        Expr::X => None,
+        Expr::Neg(inner) => defined_closed(inner),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
+            match (defined_closed(a), defined_closed(b)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            }
+        }
+        Expr::Div(a, b) => match (defined_closed(a), defined_closed(b), eval_const(b)) {
+            (_, Some(false), _) | (Some(false), _, _) => Some(false),
+            (Some(true), Some(true), ConstEval::Value(v)) => Some(!v.is_zero()),
+            (Some(true), Some(true), ConstEval::Undefined) => Some(false),
+            _ => None,
+        },
+        Expr::Pow(base, by) => {
+            if *by >= 0 {
+                defined_closed(base)
+            } else {
+                match eval_const(base) {
+                    ConstEval::Value(v) => Some(!v.is_zero()),
+                    ConstEval::Undefined => Some(false),
+                    ConstEval::Unsupported => {
+                        if defined_closed(base) == Some(false) {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Exp(base, by) => {
+            if matches!(base.as_ref(), Expr::E) {
+                defined_closed(by)
+            } else {
+                match eval_const(base) {
+                    ConstEval::Value(v) if v.numer() > 0 => defined_closed(by),
+                    ConstEval::Value(_) => {
+                        if defined_closed(by) == Some(true) {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                    ConstEval::Undefined => Some(false),
+                    ConstEval::Unsupported => None,
+                }
+            }
+        }
+        Expr::Log { base, arg } => {
+            let base_ok = matches!(base.as_ref(), Expr::E)
+                || eval_const(base).is_value_positive_ne_one();
+            if !base_ok {
+                return None;
+            }
+            match (defined_closed(arg), eval_const(arg)) {
+                (Some(true), ConstEval::Value(v)) => Some(v.numer() > 0),
+                (Some(false), _) => Some(false),
+                _ => None,
+            }
+        }
+        Expr::Sqrt(inner) => match (defined_closed(inner), eval_const(inner)) {
+            (Some(true), ConstEval::Value(v)) => Some(v.numer() >= 0),
+            (Some(false), _) => Some(false),
+            _ => None,
+        },
+        Expr::Abs(inner) => defined_closed(inner),
+        Expr::Sin(arg) | Expr::Cos(arg) | Expr::Atan(arg) => defined_closed(arg),
+        Expr::Tan(arg) | Expr::Sec(arg) => match defined_closed(arg) {
+            Some(false) => Some(false),
+            Some(true) => match eval_const(arg) {
+                ConstEval::Value(v) if v.is_zero() => Some(true),
+                _ => None,
+            },
+            None => None,
+        },
+        Expr::Csc(arg) | Expr::Cot(arg) => match defined_closed(arg) {
+            Some(false) => Some(false),
+            Some(true) => match eval_const(arg) {
+                ConstEval::Value(v) if v.is_zero() => Some(false),
+                _ => None,
+            },
+            None => None,
+        },
+        Expr::Asin(arg) | Expr::Acos(arg) => match (defined_closed(arg), eval_const(arg)) {
+            (Some(true), ConstEval::Value(v)) => {
+                Some(v.abs_value().is_some_and(|m| m.numer() <= m.denom()))
+            }
+            (Some(false), _) => Some(false),
+            _ => None,
+        },
+        Expr::Angle(..) => None,
+    }
+}
+
+impl ConstEval {
+    fn is_value_positive_ne_one(self) -> bool {
+        matches!(self, ConstEval::Value(v) if v.numer() > 0 && v != Rational::ONE)
+    }
+}
+
+fn expr_defined_at(expr: &Expr, at: Rational) -> Option<bool> {
+    defined_closed(&subst_x(expr, &Expr::Number(at)))
+}
+
+fn restriction_holds_at(restriction: &Restrict, at: Rational) -> Option<bool> {
+    let substituted = subst_x(restriction.expr(), &Expr::Number(at));
+    match eval_const(&substituted) {
+        ConstEval::Value(value) => Some(match restriction {
+            Restrict::Ne(_) => !value.is_zero(),
+            Restrict::Pos(_) => value.numer() > 0,
+            Restrict::NonNeg(_) => value.numer() >= 0,
+            Restrict::AbsLe(_) => value
+                .abs_value()
+                .is_some_and(|m| m.numer() <= m.denom()),
+        }),
+        ConstEval::Undefined => Some(false),
+        ConstEval::Unsupported => None,
+    }
+}
+
+/// The general derivative lane: differentiate the body symbolically,
+/// then prove equality with the written side through `calc_canon`.
+/// Green needs the written side defined wherever the body is
+/// differentiable (exact restriction coverage); red needs an exact
+/// rational witness, a special-angle witness, or unequal canons in
+/// the faithful fragment. Anything else is grey.
+fn calc_derivative_claim(
+    expression: &Expr,
+    written: &Expr,
+) -> Option<Result<DerivativeCheck, StepError>> {
+    let expected = diff_expr(expression)?;
+    if expr_node_count(&expected) > 4096 {
+        return None;
+    }
+    let exp_canon = calc_canon_top(&expected)?;
+    let writ_canon = calc_canon_top(written)?;
+    if calc_canon_eq(&exp_canon, &writ_canon) {
+        let mut assumptions = expr_restrictions(expression)?;
+        collect_diff_restrictions(expression, &mut assumptions);
+        let targets = expr_restrictions(written)?;
+        if restrictions_all_covered(&assumptions, &targets) {
+            return Some(Ok(DerivativeCheck::Right {
+                domain: DerivativeDomain::Unlisted,
+            }));
+        }
+        for at in witness_points(&[]) {
+            let body_ok = assumptions
+                .iter()
+                .all(|r| restriction_holds_at(r, at) == Some(true));
+            if body_ok && expr_defined_at(written, at) == Some(false) {
+                return Some(Ok(DerivativeCheck::Wrong {
+                    evidence: DerivativeEvidence::Domain { at },
+                }));
+            }
+        }
+        return None;
+    }
+    let points = witness_points(&[]);
+    if let Some(wrong) = witness_between(&expected, written, &points) {
+        return Some(Ok(wrong));
+    }
+    if let (Ok(expected_canon), Ok(written_canon)) =
+        (mixed_form_canon(&expected), mixed_form_canon(written))
+    {
+        if let Some(evidence) = mixed_value_witness(&expected_canon, &written_canon) {
+            return Some(Ok(DerivativeCheck::Wrong { evidence }));
+        }
+    }
+    if calc_symbolic_safe(&exp_canon) && calc_symbolic_safe(&writ_canon) {
+        return Some(Ok(DerivativeCheck::Wrong {
+            evidence: DerivativeEvidence::Symbolic {
+                expected: render_calc(&exp_canon),
+                claimed: render_calc(&writ_canon),
+            },
+        }));
     }
     None
 }
