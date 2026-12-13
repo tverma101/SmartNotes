@@ -501,7 +501,7 @@ fn formatted_note() -> smartnotes::model::Note {
         "lim_(x->0) sin(x)/x=1".into(),
         "int_0^1 x^2 dx=1/3".into(),
     ]);
-    n.line_states.insert(0, vec![
+    n.set_line_states(0, vec![
         LineState::Premise,
         LineState::Wrong { counterexample: Counterexample::x(Rational::from_int(1)) },
         LineState::Unsupported(StepError::NoEquals),

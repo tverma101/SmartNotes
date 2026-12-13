@@ -398,7 +398,7 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
     use crate::model::page_at;
     let frame = n.questions.get(q)?.frame;
     let texts = n.line_texts.get(&q)?;
-    let states = n.line_states.get(&q);
+    let states = n.line_states().get(&q);
     let mut rows: Vec<(crate::mathtext::Layout, Option<CleanMark>)> = Vec::new();
     for (l, t) in texts.iter().enumerate() {
         let Some(lay) = crate::mathtext::layout(t, text) else { continue };
@@ -645,7 +645,7 @@ mod tests {
                 "x=2".into(),
             ],
         );
-        n.line_states.insert(
+        n.set_line_states(
             0,
             vec![
                 LineState::Premise,
@@ -733,7 +733,7 @@ mod tests {
         let dir = folder("clean-copy-long");
         let mut n = clean_note();
         n.line_texts.insert(0, vec![format!("{}=110", vec!["1"; 110].join("+"))]);
-        n.line_states.insert(0, vec![LineState::Premise]);
+        n.set_line_states(0, vec![LineState::Premise]);
         let bytes = clean_copy_question(&n, 0, &Text::default(), &dir).expect("a clean copy");
         let content = text(&bytes);
         let xs: Vec<f32> = content

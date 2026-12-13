@@ -546,9 +546,11 @@ pub struct Note {
     rev: u32,
     #[serde(skip)]
     pub unsaved: bool,
-    /// Reader results for the open note, per question. Never saved.
+    /// Reader results for the open note, per question. Never saved. Read it
+    /// through `line_states()`; every change goes through a method that
+    /// bumps the page-copy generation.
     #[serde(skip)]
-    pub line_states: HashMap<usize, Vec<LineState>>,
+    line_states: HashMap<usize, Vec<LineState>>,
     /// Confident transcript lines behind the reader results. Never saved.
     #[serde(skip)]
     pub line_texts: HashMap<usize, Vec<String>>,
@@ -713,8 +715,41 @@ impl Note {
     }
 
     /// Notes that reader verdicts changed, so solved corners redraw.
-    pub(crate) fn states_changed(&mut self) {
+    fn states_changed(&mut self) {
         self.states += 1;
+    }
+
+    /// Reader results for the open note, per question. Read-only: every
+    /// live change goes through a method that bumps the generation.
+    pub fn line_states(&self) -> &HashMap<usize, Vec<LineState>> {
+        &self.line_states
+    }
+
+    /// Stores one question's reader verdicts and bumps the page-copy
+    /// generation, so cached thumbnails repaint. A count that matches
+    /// neither the question's rows nor its transcript is refused, so a
+    /// short answer cannot mark a box green.
+    #[doc(hidden)]
+    pub fn set_line_states(&mut self, q: usize, states: Vec<LineState>) -> bool {
+        let rows = self.lines(q).len();
+        let text_rows = self.line_texts.get(&q).map_or(0, Vec::len);
+        if states.len() != rows && states.len() != text_rows {
+            return false;
+        }
+        self.line_states.insert(q, states);
+        self.states_changed();
+        true
+    }
+
+    /// Keeps only the verdicts named in `keep`, and bumps the generation.
+    /// Returns the questions that lost their verdicts.
+    pub(crate) fn retain_verdicts(&mut self, keep: &[usize]) -> Vec<usize> {
+        let had: Vec<usize> = self.line_sigs.keys().copied().collect();
+        self.line_states.retain(|q, _| keep.contains(q));
+        self.line_texts.retain(|q, _| keep.contains(q));
+        self.line_sigs.retain(|q, _| keep.contains(q));
+        self.states_changed();
+        had.into_iter().filter(|q| !keep.contains(q)).collect()
     }
 
     /// Drops every reader verdict and the generation with it.
@@ -778,9 +813,11 @@ impl Note {
 
     /// Whether the reader proved every line of an unscripted question.
     fn seen_solved(&self, q: usize) -> bool {
-        self.line_states
-            .get(&q)
-            .is_some_and(|states| !states.is_empty() && states.iter().all(|state| verdict(state) == State::Right))
+        self.line_states.get(&q).is_some_and(|states| {
+            !states.is_empty()
+                && states.len() == self.lines(q).len()
+                && states.iter().all(|state| verdict(state) == State::Right)
+        })
     }
 
     pub fn solved(&self, q: usize) -> bool {
@@ -1586,9 +1623,7 @@ impl Note {
     pub fn tidy(&self) -> Note {
         let mut n = self.clone();
         n.items.edit(&mut n.rev).retain(|i| i.alive);
-        n.line_states.clear();
-        n.line_texts.clear();
-        n.line_sigs.clear();
+        n.forget_verdicts();
         n
     }
 
@@ -1662,6 +1697,39 @@ fn contains(s: &str, word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_verdicts_bumps_the_page_copy_generation() {
+        let mut n = Note::blank(1, "verdicts", crate::theme::INK);
+        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        let mut item = Item::ink(vec![Point { x: 40.0, y: 80.0, r: 2.0 }, Point { x: 140.0, y: 80.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
+        item.question = Some(0);
+        n.items_mut().push(item);
+        let before = n.states_rev();
+        assert!(n.set_line_states(0, vec![LineState::Proven]));
+        assert_eq!(n.line_states()[&0], [LineState::Proven]);
+        assert_eq!(n.states_rev(), before + 1, "a new verdict moves the page-copy stamp");
+        n.retain_verdicts(&[]);
+        assert!(n.line_states().is_empty());
+        assert_eq!(n.states_rev(), before + 2, "dropping verdicts moves it again");
+        n.forget_verdicts();
+        assert_eq!(n.states_rev(), before + 3, "clearing verdicts moves it too");
+    }
+
+    #[test]
+    fn a_short_verdict_does_not_mark_a_box_green() {
+        let mut n = Note::blank(2, "short verdict", crate::theme::INK);
+        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        for y in [80.0, 180.0] {
+            let mut item = Item::ink(vec![Point { x: 40.0, y, r: 2.0 }, Point { x: 140.0, y, r: 2.0 }], Nib::Ball, crate::theme::INK);
+            item.question = Some(0);
+            n.items_mut().push(item);
+        }
+        assert_eq!(n.lines(0).len(), 2);
+        assert!(!n.set_line_states(0, vec![LineState::Proven]), "a short answer is refused");
+        assert!(n.line_states().is_empty());
+        assert!(!n.solved(0), "the box stays grey");
+    }
 
     #[test]
     fn a_questions_rows_name_the_strokes_it_holds() {

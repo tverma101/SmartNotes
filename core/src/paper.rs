@@ -855,7 +855,7 @@ impl App {
             for (i, line) in lines.iter().enumerate() {
                 // The same verdict `App::live_mark` reports, read from the
                 // states already fetched instead of regrouping per line.
-                let mark = match self.notes[id].line_states.get(&q).and_then(|s| s.get(i)) {
+                let mark = match self.notes[id].line_states().get(&q).and_then(|s| s.get(i)) {
                     Some(state) => match state {
                         LineState::Proven
                         | LineState::Recovered
@@ -1009,7 +1009,7 @@ impl App {
         let (can_explain, paper) = match self.screen {
             Screen::Note(i) => (
                 matches!(
-                    self.notes[i].line_states.get(&h.q).and_then(|s| s.get(h.line)),
+                    self.notes[i].line_states().get(&h.q).and_then(|s| s.get(h.line)),
                     Some(LineState::Wrong { .. })
                 ),
                 TINTS[self.notes[i].tint as usize % TINTS.len()],

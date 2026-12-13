@@ -2939,7 +2939,7 @@ fn finding_questions_checks_the_ink_they_adopt() {
     assert!(batches >= 1, "adopted ink is checked, not primed as seen");
     let n = d.app.note().unwrap();
     for q in adopted {
-        assert!(n.line_states.contains_key(&q), "the adopted question {q} was checked");
+        assert!(n.line_states().contains_key(&q), "the adopted question {q} was checked");
     }
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
@@ -2977,7 +2977,7 @@ fn boxing_around_a_checked_question_keeps_its_marks_on_its_ink() {
     let n = d.app.note().unwrap();
     let moved = n.items()[stroke_item].question.expect("the stroke stays boxed");
     assert_eq!(n.lines(moved)[1].state, State::Right, "marks follow the ink");
-    assert!(n.line_states.contains_key(&moved), "verdicts survive the reorder");
+    assert!(n.line_states().contains_key(&moved), "verdicts survive the reorder");
     assert!(d.app.take_reader_batch().is_none(), "unchanged ink is not reread");
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
@@ -6167,7 +6167,7 @@ fn a_proven_question_is_not_completed_by_its_proof() {
     let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")]);
     assert!(d.app.read_due(&mut reader));
     let n = d.app.note().unwrap();
-    assert!(matches!(n.line_states[&0][2], LineState::Proven));
+    assert!(matches!(n.line_states()[&0][2], LineState::Proven));
     assert_eq!(d.app.question_check(0), CheckState::Proven);
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
     assert!(!n.completed(0));
@@ -6712,7 +6712,7 @@ fn the_pens_eraser_rubs_out_a_checked_line_starting_on_its_ink() {
     for kind in [Kind::Eraser, Kind::Button] {
         let mut d = checked_four_line_desk(&[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4"), strong_read("x=4")]);
         let n = d.app.note().unwrap().clone();
-        assert!(n.line_states[&0].get(1).is_some(), "line 2 has a verdict");
+        assert!(n.line_states()[&0].get(1).is_some(), "line 2 has a verdict");
         let line = n.lines(0)[1];
         let (top, bottom) = (line.top + 4.0, line.bottom - 4.0);
         let steps = 10;
@@ -6726,7 +6726,7 @@ fn the_pens_eraser_rubs_out_a_checked_line_starting_on_its_ink() {
         d.path(kind, &rub);
         assert!(d.ink() < before, "{kind:?} rubbed out nothing on a checked line");
         let n = d.app.note().unwrap().clone();
-        assert!(n.line_states.is_empty(), "marks wait for the recheck: {:?}", n.line_states);
+        assert!(n.line_states().is_empty(), "marks wait for the recheck: {:?}", n.line_states());
     }
 }
 
@@ -6781,8 +6781,8 @@ fn a_pen_pause_checks_a_wrong_live_step() {
     assert_eq!(lines[2].state, State::Wrong);
     assert_eq!(lines[3].state, State::Wrong, "carried work keeps the wrong mark");
     assert_eq!(d.app.live_mark(0, 3), Some(LiveMark::Link));
-    assert!(matches!(n.line_states[&0][2], LineState::Wrong { .. }), "the exact witness stays with the line");
-    assert!(matches!(n.line_states[&0][3], LineState::Carried { .. }));
+    assert!(matches!(n.line_states()[&0][2], LineState::Wrong { .. }), "the exact witness stays with the line");
+    assert!(matches!(n.line_states()[&0][3], LineState::Carried { .. }));
     assert_eq!(n.state(0), State::Wrong);
     assert!(!n.solved(0), "a live transcript does not solve the question");
     assert!(!serde_json::to_string(&n).unwrap().contains("line_states"), "live verdicts are not saved");
@@ -6792,10 +6792,10 @@ fn a_pen_pause_checks_a_wrong_live_step() {
     // An edit removes marks until the new ink has been read.
     d.app.undo();
     assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
-    assert!(d.app.note().unwrap().line_states.is_empty());
+    assert!(d.app.note().unwrap().line_states().is_empty());
     d.app.redo();
     assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
-    assert!(d.app.note().unwrap().line_states.is_empty());
+    assert!(d.app.note().unwrap().line_states().is_empty());
 }
 
 #[test]
@@ -6809,7 +6809,7 @@ fn a_weak_wrong_read_is_grey_and_its_tip_says_why() {
         Read::sure("x=5").with_min_prob(0.92),
     ]);
     let n = d.app.note().unwrap().clone();
-    assert_eq!(n.line_states[&0][2], LineState::Unsupported(smartnotes::math::StepError::WeakReading));
+    assert_eq!(n.line_states()[&0][2], LineState::Unsupported(smartnotes::math::StepError::WeakReading));
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Uncertain));
     assert_eq!(n.lines(0)[2].state, State::Unread);
     tap_live_line(&mut d, 0, 2);
@@ -6842,8 +6842,8 @@ fn a_weak_previous_line_greys_a_strong_wrong_read() {
         strong_read("x=5"),
     ]);
     let n = d.app.note().unwrap().clone();
-    assert_eq!(n.line_states[&0][1], LineState::Proven, "the weak line itself is still green");
-    assert_eq!(n.line_states[&0][2], LineState::Unsupported(smartnotes::math::StepError::WeakReading));
+    assert_eq!(n.line_states()[&0][1], LineState::Proven, "the weak line itself is still green");
+    assert_eq!(n.line_states()[&0][2], LineState::Unsupported(smartnotes::math::StepError::WeakReading));
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Uncertain));
 }
 
@@ -6856,8 +6856,8 @@ fn green_lines_are_unaffected_by_read_strength() {
         Read::sure("x=4").with_min_prob(0.91),
     ]);
     let n = d.app.note().unwrap().clone();
-    assert_eq!(n.line_states[&0][1], LineState::Proven);
-    assert_eq!(n.line_states[&0][2], LineState::Proven);
+    assert_eq!(n.line_states()[&0][1], LineState::Proven);
+    assert_eq!(n.line_states()[&0][2], LineState::Proven);
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
     assert_eq!(n.lines(0)[2].state, State::Right);
 }
@@ -6873,8 +6873,8 @@ fn an_isolated_wrong_line_is_grey_and_the_recovery_stays_green() {
         strong_read("x=4"),
     ]);
     let n = d.app.note().unwrap().clone();
-    assert_eq!(n.line_states[&0][2], LineState::Unsupported(smartnotes::math::StepError::IsolatedWrong));
-    assert_eq!(n.line_states[&0][3], LineState::Recovered);
+    assert_eq!(n.line_states()[&0][2], LineState::Unsupported(smartnotes::math::StepError::IsolatedWrong));
+    assert_eq!(n.line_states()[&0][3], LineState::Recovered);
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Uncertain));
     assert_eq!(n.lines(0)[2].state, State::Unread);
     assert_eq!(n.lines(0)[3].state, State::Right);
@@ -6896,8 +6896,8 @@ fn deleting_the_recovery_restores_red_only_after_rechecking() {
         strong_read("x=4"),
     ]);
     let n = d.app.note().unwrap().clone();
-    assert_eq!(n.line_states[&0][2], LineState::Unsupported(smartnotes::math::StepError::IsolatedWrong));
-    assert_eq!(n.line_states[&0][3], LineState::Recovered);
+    assert_eq!(n.line_states()[&0][2], LineState::Unsupported(smartnotes::math::StepError::IsolatedWrong));
+    assert_eq!(n.line_states()[&0][3], LineState::Recovered);
     // Delete the recovery line's ink. The edit clears every mark at once:
     // the red is not restored from the stale verdict, only by rechecking
     // the edited question.
@@ -6908,7 +6908,7 @@ fn deleting_the_recovery_restores_red_only_after_rechecking() {
     d.drag(Kind::Eraser, a, b);
     let n = d.app.note().unwrap().clone();
     assert_eq!(n.lines(0).len(), 3, "the recovery line is gone: {:?}", n.lines(0));
-    assert!(n.line_states.is_empty(), "marks wait for the recheck: {:?}", n.line_states);
+    assert!(n.line_states().is_empty(), "marks wait for the recheck: {:?}", n.line_states());
     assert!(n.lines(0).iter().all(|l| l.state == State::Unread), "no stale mark shows");
     d.wait(0.5);
     let batch = d.app.take_reader_batch().expect("the edited question is read again");
@@ -6918,7 +6918,7 @@ fn deleting_the_recovery_restores_red_only_after_rechecking() {
         vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")],
     ));
     let n = d.app.note().unwrap().clone();
-    assert!(matches!(n.line_states[&0][2], LineState::Wrong { .. }), "{:?}", n.line_states[&0]);
+    assert!(matches!(n.line_states()[&0][2], LineState::Wrong { .. }), "{:?}", n.line_states()[&0]);
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
     assert_eq!(n.lines(0)[2].state, State::Wrong);
 }
@@ -6932,8 +6932,8 @@ fn a_wrong_line_followed_by_carried_work_stays_red() {
         strong_read("x=6"),
     ]);
     let n = d.app.note().unwrap().clone();
-    assert!(matches!(n.line_states[&0][2], LineState::Wrong { .. }), "{:?}", n.line_states[&0]);
-    assert!(matches!(n.line_states[&0][3], LineState::Carried { .. }), "{:?}", n.line_states[&0]);
+    assert!(matches!(n.line_states()[&0][2], LineState::Wrong { .. }), "{:?}", n.line_states()[&0]);
+    assert!(matches!(n.line_states()[&0][3], LineState::Carried { .. }), "{:?}", n.line_states()[&0]);
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
     assert_eq!(n.lines(0)[2].state, State::Wrong);
 }
@@ -6948,12 +6948,12 @@ fn redoing_a_checked_stroke_checks_it_again() {
         batch.id,
         vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")],
     ));
-    assert!(matches!(d.app.note().unwrap().line_states[&0][2], LineState::Wrong { .. }));
+    assert!(matches!(d.app.note().unwrap().line_states()[&0][2], LineState::Wrong { .. }));
 
     d.app.undo();
-    assert!(d.app.note().unwrap().line_states.is_empty());
+    assert!(d.app.note().unwrap().line_states().is_empty());
     d.app.redo();
-    assert!(d.app.note().unwrap().line_states.is_empty(), "marks wait for the recheck");
+    assert!(d.app.note().unwrap().line_states().is_empty(), "marks wait for the recheck");
 
     // The redone stroke is the same ink it was, but its marks were cleared
     // with the undo, so the pause must schedule it again.
@@ -6964,7 +6964,7 @@ fn redoing_a_checked_stroke_checks_it_again() {
         batch.id,
         vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")],
     ));
-    assert!(matches!(d.app.note().unwrap().line_states[&0][2], LineState::Wrong { .. }));
+    assert!(matches!(d.app.note().unwrap().line_states()[&0][2], LineState::Wrong { .. }));
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
 }
@@ -6981,7 +6981,7 @@ fn leaving_a_live_note_clears_its_marks() {
     let index = d.app.notes.len() - 1;
     d.app.go_home();
     d.app.open(index);
-    assert!(d.app.note().unwrap().line_states.is_empty());
+    assert!(d.app.note().unwrap().line_states().is_empty());
     assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
 }
 
@@ -6994,7 +6994,7 @@ fn a_live_uncertain_step_breaks_the_chain_in_grey() {
     let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), Read::unsure(), strong_read("x=5")]);
     assert!(d.app.read_due(&mut reader));
     let n = d.app.note().unwrap().clone();
-    assert!(n.line_states[&0].iter().all(|s| matches!(s, LineState::Premise | LineState::Unsupported(_))));
+    assert!(n.line_states()[&0].iter().all(|s| matches!(s, LineState::Premise | LineState::Unsupported(_))));
     assert!(n.lines(0).iter().all(|l| l.state == State::Unread), "uncertain ink is grey, never red or green");
 }
 
@@ -7039,7 +7039,7 @@ fn an_agreeing_alternative_keeps_a_correct_step_green() {
     );
     assert!(d.app.read_due(&mut reader));
     let n = d.app.note().unwrap().clone();
-    assert_eq!(n.line_states[&0], [LineState::Premise, LineState::Proven, LineState::Proven]);
+    assert_eq!(n.line_states()[&0], [LineState::Premise, LineState::Proven, LineState::Proven]);
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Check));
     d.wait(2.0);
@@ -7066,9 +7066,9 @@ fn a_misread_correct_step_with_the_true_alternative_stays_grey() {
     );
     assert!(d.app.read_due(&mut reader));
     let n = d.app.note().unwrap().clone();
-    assert_eq!(n.line_states[&0][0], LineState::Premise);
-    assert_eq!(n.line_states[&0][1], LineState::Proven);
-    assert_eq!(n.line_states[&0][2], LineState::Unsupported(StepError::AmbiguousReading));
+    assert_eq!(n.line_states()[&0][0], LineState::Premise);
+    assert_eq!(n.line_states()[&0][1], LineState::Proven);
+    assert_eq!(n.line_states()[&0][2], LineState::Unsupported(StepError::AmbiguousReading));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
     assert_eq!(d.app.live_mark(0, 2), None, "a contested reading is grey, never red");
     assert_eq!(n.lines(0)[2].state, State::Unread);
@@ -7096,7 +7096,7 @@ fn a_wrong_step_with_only_wrong_alternatives_stays_red() {
     );
     assert!(d.app.read_due(&mut reader));
     let n = d.app.note().unwrap().clone();
-    assert!(matches!(n.line_states[&0][2], LineState::Wrong { .. }), "the exact witness stays: {:?}", n.line_states[&0]);
+    assert!(matches!(n.line_states()[&0][2], LineState::Wrong { .. }), "the exact witness stays: {:?}", n.line_states()[&0]);
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
     assert_eq!(n.lines(0)[2].state, State::Wrong);
     assert_eq!(n.state(0), State::Wrong);
@@ -7125,9 +7125,9 @@ fn an_alternative_premise_greys_the_steps_judged_against_it() {
     );
     assert!(d.app.read_due(&mut reader));
     let n = d.app.note().unwrap().clone();
-    assert_eq!(n.line_states[&0][0], LineState::Premise);
-    assert_eq!(n.line_states[&0][1], LineState::Unsupported(StepError::AmbiguousReading));
-    assert_eq!(n.line_states[&0][2], LineState::Unsupported(StepError::AmbiguousReading));
+    assert_eq!(n.line_states()[&0][0], LineState::Premise);
+    assert_eq!(n.line_states()[&0][1], LineState::Unsupported(StepError::AmbiguousReading));
+    assert_eq!(n.line_states()[&0][2], LineState::Unsupported(StepError::AmbiguousReading));
     assert_eq!(d.app.live_mark(0, 1), None);
     assert_eq!(d.app.live_mark(0, 2), None);
     assert!(n.lines(0).iter().all(|l| l.state == State::Unread));
@@ -7365,7 +7365,7 @@ fn a_carried_live_step_points_back_to_its_root() {
     let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5"), strong_read("2x=10")]);
     assert!(d.app.read_due(&mut reader));
     let n = d.app.note().unwrap().clone();
-    assert!(matches!(n.line_states[&0][3], LineState::Carried { root: 2, .. }));
+    assert!(matches!(n.line_states()[&0][3], LineState::Carried { root: 2, .. }));
     assert_eq!(d.app.live_mark(0, 3), Some(LiveMark::Link));
     tap_live_line(&mut d, 0, 3);
     assert!(d.app.shown_live_tip().unwrap().contains("step 3"), "the root mistake is named");
@@ -7416,7 +7416,7 @@ fn a_live_line_without_a_reader_stays_grey_and_says_so() {
     tap_live_line(&mut d, 0, 2);
     assert!(d.app.shown_live_tip().unwrap().contains("unavailable"));
     assert_eq!(d.app.note().unwrap().lines(0)[2].state, State::Unread);
-    assert_eq!(d.app.note().unwrap().line_states.get(&0), None);
+    assert_eq!(d.app.note().unwrap().line_states().get(&0), None);
 }
 
 #[test]
@@ -7464,7 +7464,7 @@ fn a_late_live_read_cannot_mark_revised_ink() {
     }
     item.bounds.x += 5.0;
     assert!(!d.app.apply_read(&job, states), "a reply for the old ink is ignored");
-    assert!(d.app.note().unwrap().line_states.is_empty());
+    assert!(d.app.note().unwrap().line_states().is_empty());
     assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
 }
 
@@ -7525,7 +7525,7 @@ fn live_reader_batch_waits_for_pause_and_drops_stale_replies() {
 
     d.app.undo();
     assert!(!d.app.finish_reader_batch(batch.id, good.clone()), "a reply for undone ink is dropped");
-    assert!(d.app.note().unwrap().line_states.is_empty());
+    assert!(d.app.note().unwrap().line_states().is_empty());
     assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
 
     d.wait(0.3);
@@ -7540,7 +7540,7 @@ fn live_reader_batch_waits_for_pause_and_drops_stale_replies() {
     let n = d.app.note().unwrap().clone();
     assert_eq!(n.lines(0)[1].state, State::Right);
     assert_eq!(n.lines(0)[2].state, State::Unread, "unsure ink stays grey");
-    assert!(matches!(n.line_states[&0][2], LineState::Unsupported(_)));
+    assert!(matches!(n.line_states()[&0][2], LineState::Unsupported(_)));
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
 }
@@ -7609,7 +7609,7 @@ fn a_shell_transport_gets_one_batch_and_a_refusal_is_retired() {
     d.app.open(index);
     let states: Vec<_> = d.app.note().unwrap().lines(0).iter().map(|l| l.state).collect();
     assert!(states.iter().all(|s| *s == State::Unread), "{states:?}");
-    assert!(d.app.note().unwrap().line_states.is_empty());
+    assert!(d.app.note().unwrap().line_states().is_empty());
 
     let mut d = live_desk();
     draw_line(&mut d, 280.0);
@@ -7694,7 +7694,7 @@ fn a_checked_batch_applied_off_thread_matches_sync_checking() {
     assert_eq!(batch.lines.len(), 3);
     assert!(sync.app.finish_reader_batch(batch.id, reads.clone()));
     let sync_note = sync.app.note().unwrap().clone();
-    assert_eq!(sync_note.line_states[&0], [LineState::Premise, LineState::Proven, LineState::Proven]);
+    assert_eq!(sync_note.line_states()[&0], [LineState::Premise, LineState::Proven, LineState::Proven]);
 
     let mut d = hand_desk();
     let batch = d.app.take_reader_batch().expect("one settled question");
@@ -7712,7 +7712,7 @@ fn a_checked_batch_applied_off_thread_matches_sync_checking() {
     .expect("checked on the worker");
     assert!(d.app.apply_checked_batch(batch.id, outcome));
     let n = d.app.note().unwrap();
-    assert_eq!(n.line_states, sync_note.line_states, "off-thread states equal sync states");
+    assert_eq!(n.line_states(), sync_note.line_states(), "off-thread states equal sync states");
     assert_eq!(n.line_texts, sync_note.line_texts);
     let states: Vec<_> = n.lines(0).iter().map(|l| l.state).collect();
     let sync_states: Vec<_> = sync_note.lines(0).iter().map(|l| l.state).collect();
@@ -7736,7 +7736,7 @@ fn an_edit_while_checking_drops_the_stale_checked_batch_and_rechecks() {
     draw_line(&mut d, 380.0);
     let outcome = checking.join().expect("checked on the worker");
     assert!(!d.app.apply_checked_batch(batch.id, outcome), "a reply for edited ink is dropped");
-    assert!(d.app.note().unwrap().line_states.is_empty(), "old ink is never coloured with the stale answer");
+    assert!(d.app.note().unwrap().line_states().is_empty(), "old ink is never coloured with the stale answer");
     assert!(d.app.note().unwrap().lines(0).iter().all(|l| l.state == State::Unread));
 
     // The question is read again, and the fresh checked reply lands.
@@ -7755,7 +7755,7 @@ fn an_edit_while_checking_drops_the_stale_checked_batch_and_rechecks() {
     assert_eq!(n.lines(0)[1].state, State::Right);
     assert_eq!(n.lines(0)[2].state, State::Right);
     assert_eq!(n.lines(0)[3].state, State::Unread, "unsure ink stays grey");
-    assert!(matches!(n.line_states[&0][3], LineState::Unsupported(_)));
+    assert!(matches!(n.line_states()[&0][3], LineState::Unsupported(_)));
     d.wait(2.0);
     assert_eq!(d.app.wake(), None, "settled checking keeps the idle app still");
 }
@@ -7859,7 +7859,7 @@ fn a_translated_line_marks_the_live_note_through_read_due() {
     assert!(d.app.read_due(&mut reader));
     let n = d.app.note().unwrap();
     assert_eq!(n.line_texts[&0], ["2*x+6=14", "2*x=8", "x=4"]);
-    assert!(matches!(n.line_states[&0][2], LineState::Proven));
+    assert!(matches!(n.line_states()[&0][2], LineState::Proven));
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
 }
 
@@ -7877,17 +7877,17 @@ fn ambiguous_unbraced_exponents_mark_nothing_on_the_live_note() {
         assert!(d.app.read_due(&mut reader));
         let n = d.app.note().unwrap();
         assert_eq!(
-            n.line_states[&0][0],
+            n.line_states()[&0][0],
             LineState::Unsupported(smartnotes::math::StepError::Unreadable),
             "{lines:?}"
         );
         assert_eq!(
-            n.line_states[&0][1],
+            n.line_states()[&0][1],
             LineState::Unsupported(smartnotes::math::StepError::NoContext),
             "{lines:?}"
         );
         assert!(
-            n.line_states[&0].iter().all(|s| !matches!(s, LineState::Wrong { .. } | LineState::Proven)),
+            n.line_states()[&0].iter().all(|s| !matches!(s, LineState::Wrong { .. } | LineState::Proven)),
             "{lines:?}"
         );
         assert!(n.line_texts[&0].is_empty(), "{lines:?}");
@@ -7941,9 +7941,9 @@ fn a_transport_declares_one_format_for_its_whole_batch() {
     assert!(d.app.finish_reader_batch(batch.id, reads));
     let n = d.app.note().unwrap();
     assert_eq!(n.line_texts[&0][0], "(1)/(2)+(1)/(4)=(3)/(4)");
-    assert_eq!(n.line_states[&0][0], LineState::Premise);
-    assert_eq!(n.line_states[&0][1], LineState::Proven);
-    assert_eq!(n.line_states[&0][2], LineState::Proven);
+    assert_eq!(n.line_states()[&0][0], LineState::Premise);
+    assert_eq!(n.line_states()[&0][1], LineState::Proven);
+    assert_eq!(n.line_states()[&0][2], LineState::Proven);
 }
 
 #[test]
@@ -7968,7 +7968,7 @@ fn a_transport_without_a_declaration_stays_exact() {
     assert!(d.app.finish_reader_batch(batch.id, reads));
     let n = d.app.note().unwrap();
     assert_eq!(
-        n.line_states[&0][0],
+        n.line_states()[&0][0],
         LineState::Unsupported(smartnotes::math::StepError::Unreadable)
     );
     assert!(n.line_texts[&0].is_empty());
@@ -8027,8 +8027,8 @@ fn worksheet_questions_keep_their_own_scopes_through_batches() {
         ],
     ));
     let n = d.app.note().unwrap();
-    assert_eq!(n.line_states[&0][1], LineState::Stats);
-    assert_eq!(n.line_states[&0][2], LineState::Stats);
+    assert_eq!(n.line_states()[&0][1], LineState::Stats);
+    assert_eq!(n.line_states()[&0][2], LineState::Stats);
     assert_eq!(d.app.question_check(0), CheckState::Proven);
     assert_eq!(d.app.line_check(0, 1), Some(CheckState::Proven));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
@@ -8044,14 +8044,14 @@ fn worksheet_questions_keep_their_own_scopes_through_batches() {
     ));
     let n = d.app.note().unwrap();
     assert_eq!(
-        n.line_states[&1][0],
+        n.line_states()[&1][0],
         LineState::Unsupported(smartnotes::math::StepError::StatsContext)
     );
-    assert!(!n.line_states[&1].iter().any(|s| matches!(s, LineState::Stats | LineState::Wrong { .. } | LineState::Proven)));
+    assert!(!n.line_states()[&1].iter().any(|s| matches!(s, LineState::Stats | LineState::Wrong { .. } | LineState::Proven)));
     assert_eq!(d.app.question_check(1), CheckState::Uncertain);
     assert_eq!(d.app.live_mark(1, 0), None);
     assert_eq!(d.app.question_check(0), CheckState::Proven, "the first question is untouched");
-    assert_eq!(n.line_states[&0][1], LineState::Stats);
+    assert_eq!(n.line_states()[&0][1], LineState::Stats);
     assert!(!n.completed(1));
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
@@ -8070,15 +8070,15 @@ fn editing_one_question_keeps_an_unchanged_siblings_marks() {
             vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
         ));
     }
-    let sibling = d.app.note().unwrap().line_states[&1].clone();
+    let sibling = d.app.note().unwrap().line_states()[&1].clone();
     assert_eq!(sibling[2], LineState::Proven);
 
     // A new line in the first question clears only its own marks.
     draw_line(&mut d, 232.0);
     let n = d.app.note().unwrap();
-    assert_eq!(n.line_states.get(&1), Some(&sibling), "the unchanged sibling keeps its verdicts");
+    assert_eq!(n.line_states().get(&1), Some(&sibling), "the unchanged sibling keeps its verdicts");
     assert_eq!(d.app.question_check(1), CheckState::Proven);
-    assert_eq!(n.line_states.get(&0), None, "the edited question waits to be read again");
+    assert_eq!(n.line_states().get(&0), None, "the edited question waits to be read again");
 
     let batch = d.app.take_reader_batch().expect("the edited question is read again");
     assert_eq!(batch.lines.len(), 4);
@@ -8087,9 +8087,9 @@ fn editing_one_question_keeps_an_unchanged_siblings_marks() {
         vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5"), strong_read("x=6")],
     ));
     let n = d.app.note().unwrap();
-    assert!(matches!(n.line_states[&0][2], LineState::Wrong { .. }));
-    assert!(matches!(n.line_states[&0][3], LineState::Carried { .. }));
-    assert_eq!(n.line_states.get(&1), Some(&sibling), "the sibling was never disturbed");
+    assert!(matches!(n.line_states()[&0][2], LineState::Wrong { .. }));
+    assert!(matches!(n.line_states()[&0][3], LineState::Carried { .. }));
+    assert_eq!(n.line_states().get(&1), Some(&sibling), "the sibling was never disturbed");
     assert!(d.app.take_reader_batch().is_none(), "the settled sibling is not reread");
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
@@ -8116,13 +8116,13 @@ fn a_partly_unreadable_batch_row_stays_grey_and_breaks_the_chain() {
         vec![strong_read("2x+6=14"), partly, strong_read("x=4")],
     ));
     let n = d.app.note().unwrap();
-    assert_eq!(n.line_states[&0][0], LineState::Premise);
+    assert_eq!(n.line_states()[&0][0], LineState::Premise);
     assert_eq!(
-        n.line_states[&0][1],
+        n.line_states()[&0][1],
         LineState::Unsupported(smartnotes::math::StepError::Unreadable)
     );
     assert_eq!(
-        n.line_states[&0][2],
+        n.line_states()[&0][2],
         LineState::Unsupported(smartnotes::math::StepError::NoContext)
     );
     assert_eq!(n.line_texts[&0], ["2x+6=14"], "only the confident prefix is kept");
@@ -8157,14 +8157,14 @@ fn wrong_length_and_malformed_batch_rows_stay_grey() {
         assert!(d.app.finish_reader_batch(batch.id, reads));
         let n = d.app.note().unwrap();
         assert_eq!(
-            n.line_states[&0][0],
+            n.line_states()[&0][0],
             LineState::Unsupported(smartnotes::math::StepError::Unreadable)
         );
         assert_eq!(
-            n.line_states[&0][1],
+            n.line_states()[&0][1],
             LineState::Unsupported(smartnotes::math::StepError::NoContext)
         );
-        assert!(!n.line_states[&0].iter().any(|s| matches!(s, LineState::Wrong { .. } | LineState::Proven)));
+        assert!(!n.line_states()[&0].iter().any(|s| matches!(s, LineState::Wrong { .. } | LineState::Proven)));
         assert!(n.line_texts[&0].is_empty());
         assert_eq!(d.app.question_check(0), CheckState::Uncertain);
     }
@@ -8179,13 +8179,13 @@ fn wrong_length_and_malformed_batch_rows_stay_grey() {
         vec![strong_read("2x+6=14"), strong_read("2x=8\nx=4"), strong_read("x=4")],
     ));
     let n = d.app.note().unwrap();
-    assert_eq!(n.line_states[&0][0], LineState::Premise);
+    assert_eq!(n.line_states()[&0][0], LineState::Premise);
     assert_eq!(
-        n.line_states[&0][1],
+        n.line_states()[&0][1],
         LineState::Unsupported(smartnotes::math::StepError::Unreadable)
     );
     assert_eq!(
-        n.line_states[&0][2],
+        n.line_states()[&0][2],
         LineState::Unsupported(smartnotes::math::StepError::NoContext)
     );
     assert_eq!(n.line_texts[&0], ["2x+6=14"]);
@@ -8227,7 +8227,7 @@ fn a_batch_out_over_a_worksheet_move_is_dropped_and_the_new_ink_is_read() {
         vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
     ), "a reply for the ink before the move is dropped");
     let n = d.app.note().unwrap();
-    assert!(n.line_states.is_empty());
+    assert!(n.line_states().is_empty());
     assert!(n.lines(1).iter().all(|l| l.state == State::Unread));
     assert_eq!(d.app.question_check(0), CheckState::Pending, "its seeded ink simply waits");
 
@@ -8239,12 +8239,12 @@ fn a_batch_out_over_a_worksheet_move_is_dropped_and_the_new_ink_is_read() {
         vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
     ));
     let n = d.app.note().unwrap();
-    assert_eq!(n.line_states[&1][0], LineState::Premise);
-    assert_eq!(n.line_states[&1][1], LineState::Proven);
-    assert_eq!(n.line_states[&1][2], LineState::Proven);
+    assert_eq!(n.line_states()[&1][0], LineState::Premise);
+    assert_eq!(n.line_states()[&1][1], LineState::Proven);
+    assert_eq!(n.line_states()[&1][2], LineState::Proven);
     assert_eq!(d.app.question_check(1), CheckState::Proven);
     assert_eq!(d.app.question_check(0), CheckState::Pending);
-    assert_eq!(n.line_states.get(&0), None);
+    assert_eq!(n.line_states().get(&0), None);
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
 }
@@ -8294,9 +8294,9 @@ fn a_stroke_growing_its_worksheet_card_is_read_as_that_questions_ink() {
         vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
     ));
     let n = d.app.note().unwrap();
-    assert_eq!(n.line_states[&0][2], LineState::Proven, "the growing stroke is the third line");
+    assert_eq!(n.line_states()[&0][2], LineState::Proven, "the growing stroke is the third line");
     assert_eq!(d.app.question_check(0), CheckState::Proven);
-    assert_eq!(n.line_states.get(&1), None, "the neighbour was never read");
+    assert_eq!(n.line_states().get(&1), None, "the neighbour was never read");
     assert_eq!(d.app.live_mark(1, 0), Some(LiveMark::Pending));
     assert_eq!(d.app.question_check(1), CheckState::Pending);
     d.wait(2.0);
@@ -8316,8 +8316,8 @@ fn read_due_checks_each_settled_question_on_its_own() {
     }
     assert!(d.app.read_due(&mut reader), "both settled questions were due");
     let n = d.app.note().unwrap();
-    assert_eq!(n.line_states[&0][2], LineState::Proven);
-    assert!(matches!(n.line_states[&1][2], LineState::Wrong { .. }));
+    assert_eq!(n.line_states()[&0][2], LineState::Proven);
+    assert!(matches!(n.line_states()[&1][2], LineState::Wrong { .. }));
     assert_eq!(d.app.question_check(0), CheckState::Proven);
     assert_eq!(d.app.question_check(1), CheckState::Wrong);
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Check));
@@ -8352,8 +8352,8 @@ fn a_refused_batch_retires_grey_and_the_next_question_still_pumps() {
     assert_eq!(sink.sends.get(), 2, "the refusal moved straight to the next question");
     // The refused first question is retired grey, never left pending or red.
     let n = d.app.note().unwrap();
-    assert_eq!(n.line_states[&0].len(), 3);
-    assert!(n.line_states[&0].iter().all(|s| matches!(s, LineState::Unsupported(_))));
+    assert_eq!(n.line_states()[&0].len(), 3);
+    assert!(n.line_states()[&0].iter().all(|s| matches!(s, LineState::Unsupported(_))));
     assert_eq!(d.app.question_check(0), CheckState::Uncertain);
     assert_eq!(d.app.live_mark(0, 1), None);
 
@@ -8363,7 +8363,7 @@ fn a_refused_batch_retires_grey_and_the_next_question_still_pumps() {
         vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
     ));
     let n = d.app.note().unwrap();
-    assert_eq!(n.line_states[&1][2], LineState::Proven);
+    assert_eq!(n.line_states()[&1][2], LineState::Proven);
     assert_eq!(d.app.question_check(1), CheckState::Proven);
     assert_eq!(d.app.question_check(0), CheckState::Uncertain, "the refusal did not move");
     d.wait(2.0);
@@ -8583,7 +8583,7 @@ fn format_typesets_read_lines_and_keeps_the_ink() {
     assert_eq!(n.line_texts[&0][0], "1/2+x^2=3");
     assert_eq!(n.line_texts[&0].len(), 3, "the shaky read ends the confident run");
     let bodies: Vec<String> = n.items().iter().map(|i| format!("{:?}", i.body)).collect();
-    let states = n.line_states[&0].clone();
+    let states = n.line_states()[&0].clone();
     let (paths_before, glyphs_before) = ink_kinds(&d);
     assert_eq!(glyphs_before, 0, "handwriting has no typeset glyphs");
 
@@ -8591,7 +8591,7 @@ fn format_typesets_read_lines_and_keeps_the_ink() {
     d.wait(0.3);
     let n = d.app.note().unwrap();
     assert!(n.formatted(0));
-    assert_eq!(n.line_states[&0], states, "formatting never changes a verdict");
+    assert_eq!(n.line_states()[&0], states, "formatting never changes a verdict");
     assert_eq!(n.items().iter().map(|i| format!("{:?}", i.body)).collect::<Vec<_>>(), bodies, "the ink is kept");
     let (paths_after, glyphs_after) = ink_kinds(&d);
     assert!(glyphs_after > 0, "read lines show as typeset glyphs");
@@ -10367,7 +10367,7 @@ fn a_question_grabbed_away_and_back_while_queued_is_still_checked() {
     assert!(d.app.finish_reader_batch(again.id, vec![strong_read("x=4"); again.lines.len()]));
     let n = d.app.note().unwrap();
     let question = n.items()[q].question.expect("the line stays boxed");
-    assert!(n.line_states.contains_key(&question), "the grabbed question is checked");
+    assert!(n.line_states().contains_key(&question), "the grabbed question is checked");
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
 }
@@ -10403,7 +10403,7 @@ fn a_reply_that_lands_mid_grab_is_dropped_and_the_question_is_read_again() {
     d.send(1, Kind::Pen, Phase::Up, grab[0], grab[1]);
     d.app.frame(d.t);
     assert_eq!(d.app.note().unwrap().items()[q].bounds, before.items()[q].bounds);
-    assert!(d.app.note().unwrap().line_states.is_empty(), "nothing is marked from the dropped reply");
+    assert!(d.app.note().unwrap().line_states().is_empty(), "nothing is marked from the dropped reply");
 
     d.wait(2.0);
     let again = d.app.take_reader_batch().expect("the question is read again once it rests");
@@ -10528,9 +10528,9 @@ fn a_bracket_scaffold_proves_correct_long_division() {
     let n = d.app.note().unwrap();
     assert_eq!(n.lines(0).len(), 9, "header, quotient and three work steps: {:?}", n.lines(0));
     assert!(
-        n.line_states[&0].iter().all(|s| *s == LineState::LongDivision),
+        n.line_states()[&0].iter().all(|s| *s == LineState::LongDivision),
         "{:?}",
-        n.line_states[&0]
+        n.line_states()[&0]
     );
     assert!(n.lines(0).iter().all(|l| l.state == State::Right));
     assert_eq!(d.app.wake(), None, "settled idle");
@@ -10545,7 +10545,7 @@ fn a_bracket_scaffold_marks_a_wrong_product_red_at_its_row() {
     let n = d.app.note().unwrap().clone();
     assert_eq!(n.lines(0).len(), 9);
     assert_eq!(
-        n.line_states[&0][7],
+        n.line_states()[&0][7],
         LineState::Wrong {
             counterexample: smartnotes::math::Counterexample::long_division(
                 LongDivisionEvidence::Product { step: 2, expected: 35, claimed: 34 }
@@ -10553,7 +10553,7 @@ fn a_bracket_scaffold_marks_a_wrong_product_red_at_its_row() {
         },
         "the exact witness stays with the product row"
     );
-    assert!(n.line_states[&0].iter().enumerate().all(|(i, s)| i == 7 || *s == LineState::LongDivision));
+    assert!(n.line_states()[&0].iter().enumerate().all(|(i, s)| i == 7 || *s == LineState::LongDivision));
     assert_eq!(n.lines(0)[7].state, State::Wrong);
     tap_live_line(&mut d, 0, 7);
     let tip = d.app.shown_live_tip().expect("the red tip opens");
@@ -10574,9 +10574,9 @@ fn a_bracket_scaffold_with_skipped_work_stays_grey() {
     let n = d.app.note().unwrap();
     assert_eq!(n.lines(0).len(), 7, "{:?}", n.lines(0));
     assert!(
-        n.line_states[&0].iter().all(|s| matches!(s, LineState::Unsupported(_))),
+        n.line_states()[&0].iter().all(|s| matches!(s, LineState::Unsupported(_))),
         "skipped work is incomplete, so grey and never red: {:?}",
-        n.line_states[&0]
+        n.line_states()[&0]
     );
     assert!(n.lines(0).iter().all(|l| l.state == State::Unread));
 }
@@ -10590,14 +10590,14 @@ fn a_bracket_scaffold_division_by_zero_is_red() {
     let n = d.app.note().unwrap();
     assert_eq!(n.lines(0).len(), 3, "{:?}", n.lines(0));
     assert_eq!(
-        n.line_states[&0][cell_line(n, Divisor)],
+        n.line_states()[&0][cell_line(n, Divisor)],
         LineState::Wrong {
             counterexample: smartnotes::math::Counterexample::long_division(
                 LongDivisionEvidence::DivisorZero { dividend: 735 }
             )
         }
     );
-    assert!(matches!(n.line_states[&0][cell_line(n, Dividend)], LineState::Unsupported(_)));
+    assert!(matches!(n.line_states()[&0][cell_line(n, Dividend)], LineState::Unsupported(_)));
 }
 
 #[test]
@@ -10618,9 +10618,9 @@ fn a_partial_scaffold_proves_partial_quotients() {
     let n = d.app.note().unwrap();
     assert_eq!(n.lines(0).len(), 8, "{:?}", n.lines(0));
     assert!(
-        n.line_states[&0].iter().all(|s| *s == LineState::LongDivision),
+        n.line_states()[&0].iter().all(|s| *s == LineState::LongDivision),
         "{:?}",
-        n.line_states[&0]
+        n.line_states()[&0]
     );
 }
 
@@ -10642,7 +10642,7 @@ fn a_partial_scaffold_marks_wrong_chunks_sums_and_final_remainders() {
     ];
     let d = division_desk(DivKind::Partial, &cells);
     let note = d.app.note().unwrap().clone();
-    let states = note.line_states[&0].clone();
+    let states = note.line_states()[&0].clone();
     assert_eq!(states.len(), 8, "{states:?}");
     assert_eq!(
         states[cell_line(&note, Chunk(0))],
@@ -10670,7 +10670,7 @@ fn a_partial_scaffold_marks_wrong_chunks_sums_and_final_remainders() {
     ];
     let d = division_desk(DivKind::Partial, &cells);
     let note = d.app.note().unwrap().clone();
-    let states = note.line_states[&0].clone();
+    let states = note.line_states()[&0].clone();
     assert_eq!(
         states[cell_line(&note, Quotient)],
         LineState::Wrong {
@@ -10697,7 +10697,7 @@ fn a_partial_scaffold_marks_wrong_chunks_sums_and_final_remainders() {
     let n = d.app.note().unwrap();
     assert_eq!(n.lines(0).len(), 6, "{:?}", n.lines(0));
     assert_eq!(
-        n.line_states[&0][cell_line(n, FinalRemainder)],
+        n.line_states()[&0][cell_line(n, FinalRemainder)],
         LineState::Wrong {
             counterexample: smartnotes::math::Counterexample::long_division(
                 LongDivisionEvidence::RemainderTooLarge { claimed: 35, divisor: 7 }
@@ -10705,7 +10705,7 @@ fn a_partial_scaffold_marks_wrong_chunks_sums_and_final_remainders() {
         }
     );
     assert!(
-        n.line_states[&0]
+        n.line_states()[&0]
             .iter()
             .enumerate()
             .all(|(i, s)| i == cell_line(n, FinalRemainder) || matches!(s, LineState::Unsupported(_)))
@@ -10742,13 +10742,13 @@ fn a_scaffold_cell_read_two_ways_stays_grey() {
     d.wait(0.8);
     let n = d.app.note().unwrap();
     assert_eq!(
-        n.line_states[&0][cell_line(n, smartnotes::scaffold::DivCell::Quotient)],
+        n.line_states()[&0][cell_line(n, smartnotes::scaffold::DivCell::Quotient)],
         LineState::Unsupported(StepError::AmbiguousReading),
         "{:?}",
-        n.line_states[&0]
+        n.line_states()[&0]
     );
     assert_eq!(
-        n.line_states[&0][cell_line(n, smartnotes::scaffold::DivCell::Product(2))],
+        n.line_states()[&0][cell_line(n, smartnotes::scaffold::DivCell::Product(2))],
         LineState::LongDivision,
         "unaffected cells keep their verdict"
     );
@@ -10783,9 +10783,9 @@ fn a_scaffold_batch_answers_through_the_shell_seam() {
     d.wait(0.8);
     let n = d.app.note().unwrap();
     assert!(
-        n.line_states[&0].iter().all(|s| *s == LineState::LongDivision),
+        n.line_states()[&0].iter().all(|s| *s == LineState::LongDivision),
         "{:?}",
-        n.line_states[&0]
+        n.line_states()[&0]
     );
 }
 
@@ -10794,7 +10794,7 @@ fn editing_scaffold_ink_clears_marks_and_undo_redo_rejudge() {
     use smartnotes::math::DivKind;
     let cells = bracket_cells();
     let mut d = division_desk(DivKind::Bracket, &cells);
-    assert!(d.app.note().unwrap().line_states[&0].iter().all(|s| *s == LineState::LongDivision));
+    assert!(d.app.note().unwrap().line_states()[&0].iter().all(|s| *s == LineState::LongDivision));
     let mut reader = division_fixture(&d.app.note().unwrap().clone(), &cells);
 
     // Rub out the last product row's digits: the record is incomplete
@@ -10816,32 +10816,32 @@ fn editing_scaffold_ink_clears_marks_and_undo_redo_rejudge() {
     let b = screen(&d, rect.x + 18.0, rect.y + 38.0);
     d.drag(Kind::Eraser, a, b);
     d.wait(1.0);
-    assert!(d.app.note().unwrap().line_states.is_empty(), "marks wait for the recheck");
+    assert!(d.app.note().unwrap().line_states().is_empty(), "marks wait for the recheck");
     assert!(d.app.read_due(&mut reader));
     d.wait(0.5);
-    let states = d.app.note().unwrap().line_states[&0].clone();
+    let states = d.app.note().unwrap().line_states()[&0].clone();
     assert!(
         states.iter().all(|s| matches!(s, LineState::Unsupported(_))),
         "incomplete after the edit: {states:?}"
     );
 
     d.app.undo();
-    assert!(d.app.note().unwrap().line_states.is_empty());
+    assert!(d.app.note().unwrap().line_states().is_empty());
     d.wait(1.0);
     assert!(d.app.read_due(&mut reader));
     d.wait(0.5);
     assert!(
-        d.app.note().unwrap().line_states[&0].iter().all(|s| *s == LineState::LongDivision),
+        d.app.note().unwrap().line_states()[&0].iter().all(|s| *s == LineState::LongDivision),
         "undo restores the ink and the green"
     );
 
     d.app.redo();
-    assert!(d.app.note().unwrap().line_states.is_empty());
+    assert!(d.app.note().unwrap().line_states().is_empty());
     d.wait(1.0);
     assert!(d.app.read_due(&mut reader));
     d.wait(0.5);
     assert!(
-        d.app.note().unwrap().line_states[&0].iter().all(|s| matches!(s, LineState::Unsupported(_))),
+        d.app.note().unwrap().line_states()[&0].iter().all(|s| matches!(s, LineState::Unsupported(_))),
         "redo reapplies the erasure"
     );
 }
@@ -10869,7 +10869,7 @@ fn a_scaffold_survives_saving_and_reopening() {
     assert!(d.app.read_due(&mut reader));
     d.wait(0.8);
     assert!(
-        d.app.note().unwrap().line_states[&0].iter().all(|s| *s == LineState::LongDivision),
+        d.app.note().unwrap().line_states()[&0].iter().all(|s| *s == LineState::LongDivision),
         "reopened ink is judged again"
     );
 }
@@ -11103,7 +11103,7 @@ fn a_proven_printed_premise_makes_the_next_line_green() {
         ["x = 2"],
         "the premise is print, not a student line"
     );
-    assert_eq!(n.line_states[&q], [LineState::Proven]);
+    assert_eq!(n.line_states()[&q], [LineState::Proven]);
     d.wait(2.0);
     assert_eq!(d.app.wake(), None, "settled, premises included");
     std::fs::remove_dir_all(dir).unwrap();
@@ -11115,7 +11115,7 @@ fn a_wrong_line_after_a_printed_premise_is_red_with_a_witness() {
     let q = premise_accept(&mut d, "2x = 4");
     premise_draw(&mut d, q, 110.0);
     premise_read(&mut d, q, &["x = 3"]);
-    let states = d.app.note().unwrap().line_states[&q].clone();
+    let states = d.app.note().unwrap().line_states()[&q].clone();
     // The witness is the false value as written, x=3, which does not
     // solve the premise 2x=4.
     assert_eq!(
@@ -11134,7 +11134,7 @@ fn without_the_tap_the_same_ink_is_only_context() {
     premise_draw(&mut d, q, 110.0);
     premise_read(&mut d, q, &["x = 2"]);
     assert_eq!(
-        d.app.note().unwrap().line_states[&q],
+        d.app.note().unwrap().line_states()[&q],
         [LineState::Premise],
         "no explicit act, no premise: the line only sets context"
     );
@@ -11156,7 +11156,7 @@ fn a_premise_travels_with_the_reader_batch() {
     assert!(d
         .app
         .finish_reader_batch(batch.id, vec![strong_read("x = 2")]));
-    assert_eq!(d.app.note().unwrap().line_states[&q], [LineState::Proven]);
+    assert_eq!(d.app.note().unwrap().line_states()[&q], [LineState::Proven]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -11227,7 +11227,7 @@ fn prose_print_can_be_accepted_but_never_proves_anything() {
     let q = premise_accept(&mut d, "Solve for x:");
     premise_draw(&mut d, q, 110.0);
     premise_read(&mut d, q, &["x = 2"]);
-    let state = &d.app.note().unwrap().line_states[&q][0];
+    let state = &d.app.note().unwrap().line_states()[&q][0];
     assert!(
         !matches!(state, LineState::Proven | LineState::Wrong { .. }),
         "unsupported print greys, never judges: {state:?}"
@@ -11293,7 +11293,7 @@ fn changing_the_source_or_the_role_drops_the_premise() {
     let q = premise_accept(&mut d, "2x = 4");
     premise_draw(&mut d, q, 110.0);
     premise_read(&mut d, q, &["x = 2"]);
-    assert_eq!(d.app.note().unwrap().line_states[&q], [LineState::Proven]);
+    assert_eq!(d.app.note().unwrap().line_states()[&q], [LineState::Proven]);
     let i = d
         .app
         .notes
@@ -11319,7 +11319,7 @@ fn changing_the_source_or_the_role_drops_the_premise() {
     premise_draw(&mut d, q, 190.0);
     premise_read(&mut d, q, &["x = 2", "x = 2"]);
     assert_eq!(
-        d.app.note().unwrap().line_states[&q][0],
+        d.app.note().unwrap().line_states()[&q][0],
         LineState::Premise,
         "grey again: the first line is context only"
     );

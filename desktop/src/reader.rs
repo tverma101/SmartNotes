@@ -886,13 +886,13 @@ mod tests {
         assert!(seen[3].as_deref().is_none_or(|s| s == "4"));
         assert!(app.finish_reader_batch(pending.id, reads));
         let note = app.note().unwrap();
-        eprintln!("generated reads: {seen:?}; exact states: {:?}", note.line_states[&0]);
+        eprintln!("generated reads: {seen:?}; exact states: {:?}", note.line_states()[&0]);
         let states: Vec<_> = note.lines(0).iter().map(|l| l.state).collect();
-        assert_eq!(states, [State::Unread, State::Right, State::Wrong, State::Unread], "transcripts: {:?}; proof: {:?}", note.line_texts.get(&0), note.line_states.get(&0));
+        assert_eq!(states, [State::Unread, State::Right, State::Wrong, State::Unread], "transcripts: {:?}; proof: {:?}", note.line_texts.get(&0), note.line_states().get(&0));
         assert_eq!(app.live_mark(0, 0), None);
         assert_eq!(app.live_mark(0, 1), Some(LiveMark::Check));
         assert_eq!(app.live_mark(0, 2), Some(LiveMark::Cross));
         assert_eq!(app.live_mark(0, 3), None);
-        assert!(matches!(note.line_states[&0][2], LineState::Wrong { ref counterexample } if counterexample.values() == [('x', smartnotes::math::Rational::from_int(4))]));
+        assert!(matches!(note.line_states()[&0][2], LineState::Wrong { ref counterexample } if counterexample.values() == [('x', smartnotes::math::Rational::from_int(4))]));
     }
 }
