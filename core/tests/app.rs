@@ -2867,6 +2867,7 @@ fn blocks_view_builds_only_the_blocks_that_can_show() {
             a.notes.push(n);
         }
     });
+    assert!(d.app.place(Hit::Card(1)).is_some(), "a visible card keeps its tap target");
     // The grid overflows this short window. Nothing may be built far
     // below it, where no pixel can reach.
     let low = d.app.scene.mid.shapes.iter().map(|s| s.a[1]).fold(f32::MIN, f32::max);

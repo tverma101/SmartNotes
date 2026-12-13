@@ -447,10 +447,13 @@ impl App {
         // A block is at its highest while it rises, so cull with that
         // height: one that is below the screen now may still come up.
         let (vw, vh) = (self.w, self.h);
+        // A label is at most 2u wide, and its tap box grows 6 more; a line
+        // is 2 wide. Keep both when deciding what is off screen.
+        let (over, edge) = (u + 24.0, 6.0);
         let visible = |n: usize| {
             let (i, j) = spot(n);
-            let (x0, x1) = (ox + (i - j - 1.0) * u - 30.0, ox + (i - j + 1.0) * u + 30.0);
-            let (y0, y1) = (oy + (i + j) * v - top - 6.0, oy + (i + j + 2.0) * v + 6.0);
+            let (x0, x1) = (ox + (i - j - 1.0) * u - over, ox + (i - j + 1.0) * u + over);
+            let (y0, y1) = (oy + (i + j) * v - top - edge, oy + (i + j + 2.0) * v + edge);
             x1 >= 0.0 && x0 <= vw && y1 >= 0.0 && y0 <= vh
         };
         for &n in order.iter().filter(|&&n| visible(n)) {

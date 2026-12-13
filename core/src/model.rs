@@ -1811,6 +1811,8 @@ mod tests {
             crate::theme::INK,
         ));
         assert_eq!(n.ink_mass(), 62.0);
+        *n.mass.borrow_mut() = Some((n.rev, 999.0));
+        assert_eq!(n.ink_mass(), 999.0, "a warm cache is read, not recounted");
         n.items_mut()[0].alive = false;
         assert_eq!(n.ink_mass(), 0.0, "hiding a stroke changes the mass");
         n.items_mut()[0].alive = true;
