@@ -94,9 +94,9 @@ fn answer_em(wrote: &str, fonts: &Text, line_h: f32) -> f32 {
 
 /// One row of a typeset answer, and how far it starts from the left edge.
 /// Its glyphs keep their place in the whole line's text.
-struct AnswerRow {
-    lay: crate::mathtext::Layout,
-    x_off: f32,
+pub(crate) struct AnswerRow {
+    pub(crate) lay: crate::mathtext::Layout,
+    pub(crate) x_off: f32,
 }
 
 /// A typeset answer laid out ready to draw: the maths rows, the quiet
@@ -171,7 +171,7 @@ fn slice(lay: &crate::mathtext::Layout, fonts: &Text, from: f32, to: f32) -> cra
 /// down to the readable minimum, then over several rows, each starting at a
 /// sign. Gives the rows and their size, or None when the line cannot be
 /// typeset at all.
-fn answer_layouts(text: &str, fonts: &Text, want: f32, avail: f32) -> Option<(Vec<AnswerRow>, f32)> {
+pub(crate) fn answer_layouts(text: &str, fonts: &Text, want: f32, avail: f32) -> Option<(Vec<AnswerRow>, f32)> {
     let lay = crate::mathtext::layout(text, fonts)?;
     let fitted = want.min(avail / lay.width);
     let breaks = breaks(text, &lay);

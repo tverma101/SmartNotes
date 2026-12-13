@@ -27,6 +27,7 @@ pub mod live;
 pub mod lines;
 pub mod progress;
 mod progress_view;
+mod question_panel;
 mod lock;
 pub mod math;
 mod mathtext;

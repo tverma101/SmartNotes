@@ -25,6 +25,9 @@ impl App {
             self.draw_dock(id, chrome);
             self.draw_stepper(id, chrome);
         }
+        // The question panel is not part of the fading chrome: it stays
+        // while the writer writes beside it.
+        self.draw_question_panel(id);
         if !on && self.recording.is_some() {
             self.scene.ui.round(rect(self.w - 34.0, 20.0, 14.0, 14.0), 7.0, 0.0, BAD, BAD);
         }
@@ -171,40 +174,52 @@ impl App {
             CheckState::DomainOnly => self.mark(State::DomainOnly),
             _ => IDLE,
         };
-        let width = (if real { 766.0f32 } else { 480.0 }).min(self.w - 24.0);
-        let b = rect((self.w - width) / 2.0, self.floor() - 76.0 * chrome, width, 60.0);
+        // Beside a docked question panel the bar narrows into the space
+        // left; above a bottom one it rides on the panel instead.
+        let free = self.w - self.question_panel_takes().0;
+        let width = (if real { 766.0f32 } else { 480.0 }).min((free - 24.0).max(200.0));
+        let mut by = self.floor() - 76.0 * chrome;
+        if self.qpanel.is_some() && self.qpanel_bottom() && self.qpanel_tall > 0.0 {
+            by = self.floor() - self.qpanel_tall - 12.0 - 60.0 + (1.0 - chrome) * 16.0;
+        }
+        let b = rect((free - width) / 2.0, by, width, 60.0);
         self.hit(b, Hit::Chrome);
         let l = &mut self.scene.ui;
         l.raised(b, 16.0, CARD);
-        l.round(rect(b.x + 20.0, b.y + 30.0, 11.0, 11.0), 3.0, 0.0, c, c);
-        l.text(&mut self.scene.text, Face::SemiBold, 16.0, b.x + 40.0, b.y + 24.0, TEXT, &format!("Question {} of {}", k + 1, all.len()));
-        l.text(&mut self.scene.text, Face::Regular, 13.5, b.x + 40.0, b.y + 45.0, SOFT, check.words());
+        // On a phone the buttons need the room the words would take.
+        let told = !real || width >= 560.0;
+        let dot = if told { [20.0, 30.0] } else { [5.0, 24.5] };
+        l.round(rect(b.x + dot[0], b.y + dot[1], 11.0, 11.0), 3.0, 0.0, c, c);
+        if told {
+            l.text(&mut self.scene.text, Face::SemiBold, 16.0, b.x + 40.0, b.y + 24.0, TEXT, &format!("Question {} of {}", k + 1, all.len()));
+            l.text(&mut self.scene.text, Face::Regular, 13.5, b.x + 40.0, b.y + 45.0, SOFT, check.words());
+        }
         let step = |d: usize| all.get(k.wrapping_add(d)).copied();
         let (prev, next) = (step(usize::MAX), step(1));
         if real {
             // Wide enough that the label clears the icon.
             let room = rect(b.right() - 356.0, b.y + 11.0, 98.0, 38.0);
-            l.frame(room, 1.5, LINE, SOFT);
+            l.round(room, 10.0, 0.0, LINE, LINE);
             icon(l, MOVE, room.x + 16.0, room.y + 19.0, 0.55, SOFT);
-            l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, room.x + 58.0, room.y + 20.0, TEXT, "Add room");
+            l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, room.x + 58.0, room.y + 24.0, TEXT, "Add room");
             let mark = rect(b.right() - 250.0, b.y + 11.0, 96.0, 38.0);
-            l.round(mark, 10.0, 0.0, if done { PICK } else { SOFT }, if done { PICK } else { SOFT });
+            l.round(mark, 10.0, 0.0, if done { PICK } else { LINE }, if done { PICK } else { LINE });
             if done {
                 icon(l, CHECK, mark.x + 18.0, mark.y + 19.0, 0.52, CARD);
             }
-            l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, mark.x + if done { 56.0 } else { 48.0 }, mark.y + 20.0, if done { CARD } else { TEXT }, if done { "Done" } else { "Mark done" });
+            l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, mark.x + if done { 56.0 } else { 48.0 }, mark.y + 24.0, if done { CARD } else { TEXT }, if done { "Done" } else { "Mark done" });
             l.fill(rect(b.right() - 144.0, b.y + 16.0, 1.0, 28.0), LINE);
             // Typeset instead of ink, and a clean copy of this question,
             // left of the room button. Narrow bars leave them to the menu.
             let format = (width >= 762.0).then(|| rect(b.right() - 574.0, b.y + 11.0, 88.0, 38.0));
             let copy = format.filter(|_| self.can.export).map(|_| rect(b.right() - 478.0, b.y + 11.0, 112.0, 38.0));
             if let Some(format) = format {
-                l.round(format, 10.0, 0.0, if shown_typeset { PICK } else { SOFT }, if shown_typeset { PICK } else { SOFT });
-                l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, format.x + 44.0, format.y + 20.0, if shown_typeset { CARD } else { TEXT }, "Format");
+                l.round(format, 10.0, 0.0, if shown_typeset { PICK } else { LINE }, if shown_typeset { PICK } else { LINE });
+                l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, format.x + 44.0, format.y + 24.0, if shown_typeset { CARD } else { TEXT }, "Format");
             }
             if let Some(copy) = copy {
-                l.round(copy, 10.0, 0.0, SOFT, SOFT);
-                l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, copy.x + 56.0, copy.y + 20.0, TEXT, "Clean copy");
+                l.round(copy, 10.0, 0.0, LINE, LINE);
+                l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, copy.x + 56.0, copy.y + 24.0, TEXT, "Clean copy");
             }
             self.hit(room, Hit::QuestionRoom(q));
             self.hit(mark, Hit::QuestionDone(q));
@@ -215,11 +230,11 @@ impl App {
                 self.hit(copy, Hit::CleanCopy(q));
             }
         }
-        for (x, glyph, to) in [(b.right() - 140.0, PREV, prev), (b.right() - 92.0, NEXT, next), (b.right() - 44.0, CLOSE, Some(q))] {
+        for (x, glyph, to) in [(b.right() - 140.0, PREV, prev.map(Some)), (b.right() - 92.0, NEXT, next.map(Some)), (b.right() - 44.0, CLOSE, Some(None))] {
             let c = rect(x, b.y + 4.0, 44.0, 52.0);
             icon(&mut self.scene.ui, glyph, c.x + 22.0, c.y + 26.0, 0.85, if to.is_some() { TEXT } else { IDLE });
             if let Some(to) = to {
-                self.hit(c, Hit::Question(to));
+                self.hit(c, Hit::Focus(to));
             }
         }
     }

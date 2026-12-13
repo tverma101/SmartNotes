@@ -589,6 +589,16 @@ pub enum Hit {
     Dismiss,
     /// Covers the page, does nothing.
     Chrome,
+    /// The bar below's arrows and its close: the question to move to. An
+    /// open panel follows; a closed one stays closed.
+    Focus(Option<usize>),
+    /// Close the question panel. Focus on its question stays.
+    QuestionPanelClose,
+    /// The question panel's previous and next controls.
+    QuestionPanelPrev,
+    QuestionPanelNext,
+    /// Reveal the corrected step in the panel, past the hint.
+    QuestionPanelShow,
 }
 
 #[derive(Clone, Copy)]
@@ -798,6 +808,9 @@ struct Player {
 struct Touches {
     /// This tap has already done something.
     tapped: bool,
+    /// A finger came down on the open question panel: its drags and
+    /// its release belong to the panel, never to the page.
+    panel: bool,
     down: Vec<(i32, Kind, f32, f32)>,
     most: usize,
     moved: f32,
@@ -1066,6 +1079,16 @@ pub struct App {
     /// started, so cancelling or failing it falls back to that bundle.
     reader_was_installed: bool,
     pub(crate) hint_open: Ease,
+    /// The open question panel: which question, whether its answer was
+    /// revealed past the hint, its scroll, and which side it docks on.
+    pub(crate) qpanel: Option<crate::question_panel::QPanel>,
+    /// The panel's slide in and out.
+    pub(crate) qpanel_open: Ease,
+    /// The settled panel rect and its visible height, from the last draw,
+    /// so the stepper and touch scrolling can stay out of its way.
+    pub(crate) qpanel_rect: Rect,
+    pub(crate) qpanel_max: f32,
+    pub(crate) qpanel_tall: f32,
     /// When each question was solved, for its closing animation.
     pub(crate) solved: HashMap<usize, f64>,
     pub(crate) live: Option<(i32, Live)>,
@@ -1489,6 +1512,11 @@ impl App {
             reader_download: ReaderDownload::Off,
             reader_was_installed: false,
             hint_open: Ease::at(0.0),
+            qpanel: None,
+            qpanel_open: Ease::at(0.0),
+            qpanel_rect: rect(0.0, 0.0, 0.0, 0.0),
+            qpanel_max: 0.0,
+            qpanel_tall: 0.0,
             solved: HashMap::new(),
             live: None,
             selection: None,
@@ -1658,6 +1686,9 @@ impl App {
         self.word_hint = None;
         self.live_tip = None;
         self.hint_open = Ease::at(0.0);
+        self.qpanel = None;
+        self.qpanel_open = Ease::at(0.0);
+        self.qpanel_tall = 0.0;
         self.player = None;
         self.live = None;
         self.selection = None;
@@ -1897,6 +1928,17 @@ impl App {
         }
         if self.opened_gap.is_some() && self.hint_open.to == 0.0 && !self.hint_open.moving(now) {
             self.opened_gap = None;
+        }
+        if self.qpanel.is_some() && self.qpanel_open.to == 0.0 && !self.qpanel_open.moving(now) {
+            self.qpanel = None;
+            self.qpanel_tall = 0.0;
+        }
+        // A box can go away without ink_changed (undo of its frame goes
+        // through it, but a direct unframe does not); never show its panel.
+        if self.qpanel.as_ref().is_some_and(|p| self.note().is_none_or(|n| n.questions.get(p.q).is_none_or(|q| !q.alive))) {
+            self.qpanel = None;
+            self.qpanel_open = Ease::at(0.0);
+            self.qpanel_tall = 0.0;
         }
         if let Some(g) = self.opened_gap.clone() {
             let still = matches!(self.screen, Screen::Note(i) if self.gap_still(i, &g));
@@ -2618,6 +2660,7 @@ impl App {
             || self.flip.is_some_and(|f| f.1.moving(t))
             || self.focus_fade.moving(t)
             || self.hint_open.moving(t)
+            || self.qpanel_open.moving(t)
             || ((self.hint.is_some() || self.live_tip.is_some() || self.word_hint.is_some() || self.opened_gap.is_some()) && self.hint_open.to == 0.0)
             || self.aid.moving()
             || self.travel.is_some()
@@ -3255,7 +3298,35 @@ impl App {
                 self.notes[i].unframe(q);
                 self.ink_changed();
             }
-            Hit::Question(q) => self.look_at(if self.focus == Some(q) { None } else { Some(q) }),
+            // The number tab focuses its question and shows its panel;
+            // tapping it again while both are up takes both away, as the
+            // tab toggled focus alone before the panel existed.
+            Hit::Question(q) => {
+                let panel_here = self.qpanel.as_ref().is_some_and(|p| p.q == q && self.qpanel_open.to == 1.0);
+                if self.focus == Some(q) && panel_here {
+                    self.close_question_panel();
+                    self.look_at(None);
+                } else {
+                    self.open_question_panel(q);
+                    self.look_at(Some(q));
+                }
+            }
+            Hit::Focus(to) => {
+                match to {
+                    Some(q) if self.qpanel.is_some() && self.qpanel_open.to == 1.0 => self.open_question_panel(q),
+                    _ => self.close_question_panel(),
+                }
+                self.look_at(to);
+            }
+            Hit::QuestionPanelClose => self.close_question_panel(),
+            Hit::QuestionPanelPrev => self.question_panel_step(false),
+            Hit::QuestionPanelNext => self.question_panel_step(true),
+            Hit::QuestionPanelShow => {
+                if let Some(p) = &mut self.qpanel {
+                    p.shown = true;
+                }
+                self.dirty = true;
+            }
             Hit::QuestionRoom(q) => {
                 self.add_room(q, crate::room::ROOM_STEP);
             }
@@ -3349,6 +3420,7 @@ impl App {
                 if self.reading {
                     // Reading is for looking. A hint card left open would keep
                     // an Ignore action that changes the note.
+                    self.close_question_panel();
                     self.hint = None;
                     self.word_hint = None;
                     self.live_tip = None;
@@ -3358,6 +3430,10 @@ impl App {
             Hit::Panel => {
                 self.panel ^= true;
                 self.panel_y = 0.0;
+                if self.panel {
+                    // They share the same side of the window.
+                    self.close_question_panel();
+                }
             }
             Hit::GoPage(p) => self.go_page(p),
             Hit::AddPage => {
@@ -3769,6 +3845,12 @@ impl App {
     pub fn key(&mut self, c: char) {
         if self.pad.is_some() {
             return self.pad_key(c);
+        }
+        // Escape puts the question panel away before anything else goes.
+        if c == '\u{1b}' && self.typing.is_none() && self.qpanel.is_some() {
+            self.close_question_panel();
+            self.dirty = true;
+            return;
         }
         let Some(t) = &mut self.typing else { return };
         self.dirty = true;
@@ -4323,6 +4405,9 @@ impl App {
         } else if self.menu.take().is_some() || self.selection.take().is_some() || self.picked.take().is_some() {
         } else if self.reading || self.panel {
             (self.reading, self.panel) = (false, false);
+        } else if self.qpanel.is_some() {
+            // Back takes the panel first; focus is the next layer down.
+            self.close_question_panel();
         } else if self.focus.is_some() {
             self.look_at(None);
         } else if self.screen != Screen::Library {
@@ -4380,8 +4465,12 @@ impl App {
             Some((q, l)) if n.lines(q).get(l).is_none_or(|l| l.state != State::Wrong) => self.hint_open.go(0.0, now, 0.3),
             _ => {}
         }
+        let panel_gone = self.qpanel.as_ref().is_some_and(|p| n.questions.get(p.q).is_none_or(|q| !q.alive));
         if self.focus.is_some_and(gone) {
             self.look_at(None);
+        }
+        if panel_gone {
+            self.close_question_panel();
         }
         self.refresh_word_hint();
     }
@@ -4948,7 +5037,7 @@ impl App {
 
     /// What the writer should learn from one live line. The exact witness comes
     /// from the checker; the correction comes from the proven hint generator.
-    fn live_message(&self, i: usize, q: usize, l: usize) -> (String, Option<String>) {
+    pub(crate) fn live_message(&self, i: usize, q: usize, l: usize) -> (String, Option<String>) {
         let n = &self.notes[i];
         let Some(state) = n.line_states().get(&q).and_then(|s| s.get(l)).cloned() else {
             let text = if self.reader_seen {
@@ -6649,6 +6738,15 @@ impl App {
         found
     }
 
+    /// The located hint for one confidently read line, when the one
+    /// change that slipped is proved. The panel shows this before any
+    /// corrected step.
+    pub(crate) fn located_hint_text(&self, i: usize, q: usize, l: usize) -> Option<String> {
+        let n = self.notes.get(i)?;
+        let located = slip(n.line_states().get(&q), n.line_texts.get(&q), l)?;
+        Some(crate::insight::located_hint(&located))
+    }
+
     /// The typeset layout of one line's transcript, laid out once per
     /// transcript and kept. None when the line was never confidently read
     /// or its transcript cannot be laid out.
@@ -6917,6 +7015,11 @@ impl App {
             self.side_y = (self.side_y - dy).clamp(0.0, self.side_tall.max(0.0));
         } else if self.screen == Screen::Library {
             self.scroll_y = (self.scroll_y - dy).clamp(0.0, (self.tall - self.h).max(0.0));
+        } else if self.qpanel.is_some() && self.touches.down.first().is_some_and(|t| self.qpanel_rect.has(t.2, t.3)) {
+            if let Some(p) = &mut self.qpanel {
+                p.y = (p.y - dy).clamp(0.0, self.qpanel_max);
+            }
+            self.dirty = true;
         } else if self.panel && self.touches.down.first().is_some_and(|t| t.2 > self.w - PANEL) {
             self.panel_y = (self.panel_y - dy).clamp(0.0, (self.panel_tall - self.h).max(0.0));
         } else {
@@ -6976,6 +7079,9 @@ impl App {
                 *t = Touches { start: now, last: now, ..Default::default() };
             }
             t.down.retain(|d| d.0 != p.id);
+            if self.qpanel.is_some() && self.qpanel_rect.has(p.x, p.y) {
+                t.panel = true;
+            }
             t.down.push((p.id, p.kind, p.x, p.y));
             t.most = t.most.max(t.down.len());
             t.speed = [0.0; 2];
@@ -7750,11 +7856,11 @@ impl App {
             let other_y = if a.0 == p.id { b.3 } else { a.3 };
             Some((pr, (p.y - other_y).abs() - pr.start_span_y))
         });
-        let (most, moved, start, last, done, empty, speed) = {
+        let (most, moved, start, last, done, empty, speed, on_panel) = {
             let t = &mut self.touches;
             let Some(i) = t.down.iter().position(|d| d.0 == p.id) else { return };
             t.down.remove(i);
-            (t.most, t.moved, t.start, t.last, t.tapped, t.down.is_empty(), t.speed)
+            (t.most, t.moved, t.start, t.last, t.tapped, t.down.is_empty(), t.speed, t.panel)
         };
         if let Some((pr, span_change)) = settling {
             // The release settles the gesture: a room opening that earns
@@ -7814,7 +7920,7 @@ impl App {
                     _ => {}
                 }
             }
-            1 if now - last < 0.06 => self.fling = Some((speed, now)),
+            1 if now - last < 0.06 && !on_panel => self.fling = Some((speed, now)),
             _ => {}
         }
     }
@@ -7856,12 +7962,14 @@ impl App {
         let to = match q.or(was) {
             Some(k) if q.is_some() && k < n.questions.len() => {
                 let f = n.questions[k].frame;
-                // The stepper and the tools sit below it.
-                let (head, foot) = (self.head(), self.foot() + 76.0);
-                let (w, h) = (self.w - 112.0, self.h - head - foot - 32.0);
+                // The stepper and the tools sit below it. An open
+                // question panel is kept out of the framing too.
+                let (side, below) = self.question_panel_takes();
+                let (head, foot) = (self.head(), self.foot() + 76.0 + below);
+                let (w, h) = ((self.w - side - 112.0).max(120.0), (self.h - head - foot - 32.0).max(80.0));
                 let zoom = (w / f.w).min(h / f.h).min(self.fit() * 2.2);
                 Camera {
-                    x: (self.w - f.w * zoom) / 2.0 - f.x * zoom,
+                    x: (self.w - side - f.w * zoom) / 2.0 - f.x * zoom,
                     y: head + (self.h - head - foot - f.h * zoom) / 2.0 - f.y * zoom,
                     zoom,
                 }
