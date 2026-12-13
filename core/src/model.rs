@@ -549,14 +549,15 @@ pub struct Note {
     /// leave it alone and keep their warm caches.
     #[serde(skip)]
     rev: u32,
+    #[serde(skip)]
+    pub unsaved: bool,
     /// Goes up when typed text may have changed. The wide `items_mut` door
     /// bumps it, as does an undo step that can touch a typed box. An edit
     /// that cannot touch typed text uses `items_ink_mut` and leaves it, so
-    /// a search keeps its lowered text.
+    /// a search keeps its lowered text. A `u64` cannot wrap in a note's
+    /// life; if it is forced to, `bump_text_rev` drops the cache key.
     #[serde(skip)]
-    text_rev: u32,
-    #[serde(skip)]
-    pub unsaved: bool,
+    text_rev: u64,
     /// Reader results for the open note, per question. Never saved. Read it
     /// through `line_states()`; every change goes through a method that
     /// bumps the page-copy generation.
@@ -578,8 +579,10 @@ pub struct Note {
     #[serde(skip)]
     pub rows: RefCell<RowCache>,
     /// The lowered typed text a search scans, for the revision it was built.
+    /// Boxed and built lazily, so a note no search has touched pays one
+    /// pointer, not the whole cache.
     #[serde(skip)]
-    search: RefCell<SearchCache>,
+    search: RefCell<Option<Box<SearchCache>>>,
     /// The sum of live ink points plus a share per stroke, with the ink
     /// revision it was counted for. The Blocks view reads it for every
     /// note on every frame; it changes only when the ink does.
@@ -600,7 +603,7 @@ pub struct RowCache {
 /// keeps it, and an ink-only edit does not raise the text revision.
 #[derive(Clone, Debug, Default)]
 struct SearchCache {
-    text_rev: Option<u32>,
+    text_rev: Option<u64>,
     texts: Vec<Box<str>>,
     #[cfg(test)]
     builds: usize,
@@ -813,8 +816,20 @@ impl Note {
     /// on `rev` or the text revision sees the edit. An edit that cannot
     /// touch typed text uses `items_ink_mut`.
     pub fn items_mut(&mut self) -> &mut Vec<Item> {
-        self.text_rev += 1;
+        self.bump_text_rev();
         self.items.edit(&mut self.rev)
+    }
+
+    /// Moves the text revision and never lets a wrapped value validate an
+    /// old cache: at the (practically unreachable) wrap, the key is dropped.
+    fn bump_text_rev(&mut self) {
+        self.text_rev = self.text_rev.wrapping_add(1);
+        if self.text_rev == 0 {
+            if let Some(cache) = self.search.borrow_mut().as_mut() {
+                cache.text_rev = None;
+                cache.texts.clear();
+            }
+        }
     }
 
     /// The note's ink, ready for an edit that cannot change typed text.
@@ -936,7 +951,7 @@ impl Note {
         let words = matches!(s.body, Body::Words { .. });
         self.items.edit(&mut self.rev).push(s);
         if words {
-            self.text_rev += 1;
+            self.bump_text_rev();
         }
         if let Some(q) = q {
             if !self.pages.get(page_at(self.questions[q].frame.y)).is_some_and(|p| p.back.is_some()) {
@@ -1594,7 +1609,7 @@ impl Note {
             _ => false,
         };
         if touches_text {
-            self.text_rev += 1;
+            self.bump_text_rev();
         }
         match u {
             Undo::Flip(ids) => {
@@ -1656,7 +1671,7 @@ impl Note {
     /// Rebuilds the note from a new order of its pages. None is a blank page,
     /// a page named twice is copied, and one left out is removed.
     pub fn arrange(&mut self, order: &[Option<usize>]) {
-        self.text_rev += 1;
+        self.bump_text_rev();
         let old = self.keep();
         self.pages.clear();
         self.items.edit(&mut self.rev).clear();
@@ -1770,6 +1785,11 @@ impl Note {
         self.states_changed();
     }
 
+    #[cfg(test)]
+    fn cache_builds(&self) -> usize {
+        self.search.borrow().as_ref().map_or(0, |c| c.builds)
+    }
+
     /// Whether a search finds it. A locked note keeps what's in it to itself.
     /// A caller that scans the library lowers the word once and passes it
     /// here; a raw word is lowered here, so both give the same answer.
@@ -1790,7 +1810,8 @@ impl Note {
         if self.locked {
             return false;
         }
-        if self.search.borrow().text_rev != Some(self.text_rev) {
+        let cached = self.search.borrow().as_ref().is_some_and(|c| c.text_rev == Some(self.text_rev));
+        if !cached {
             let texts = self
                 .live_items()
                 .filter_map(|i| match &i.body {
@@ -1798,7 +1819,8 @@ impl Note {
                     _ => None,
                 })
                 .collect();
-            let mut cache = self.search.borrow_mut();
+            let mut search = self.search.borrow_mut();
+            let cache = search.get_or_insert_with(|| Box::new(SearchCache::default()));
             cache.texts = texts;
             cache.text_rev = Some(self.text_rev);
             #[cfg(test)]
@@ -1806,7 +1828,7 @@ impl Note {
                 cache.builds += 1;
             }
         }
-        self.search.borrow().texts.iter().any(|text| text.contains(word.as_ref()))
+        self.search.borrow().as_ref().is_some_and(|c| c.texts.iter().any(|text| text.contains(word.as_ref())))
     }
 }
 
@@ -1835,12 +1857,12 @@ mod tests {
         let mut n = Note::blank(1, "cache", crate::theme::INK);
         n.items_mut().push(words("ZEBRA"));
         assert!(n.mentions("zebra"));
-        assert_eq!(n.search.borrow().builds, 1);
+        assert_eq!(n.cache_builds(), 1);
         assert!(n.mentions("ZEBRA"));
-        assert_eq!(n.search.borrow().builds, 1, "a second search reads the kept text");
+        assert_eq!(n.cache_builds(), 1, "a second search reads the kept text");
         n.name = "renamed".into();
         assert!(n.mentions("zebra"));
-        assert_eq!(n.search.borrow().builds, 1, "a rename keeps the text");
+        assert_eq!(n.cache_builds(), 1, "a rename keeps the text");
         // A drawn stroke is an ink edit: the text stays.
         n.add(Item::ink(
             vec![Point { x: 1.0, y: 1.0, r: 1.0 }, Point { x: 9.0, y: 9.0, r: 1.0 }],
@@ -1848,12 +1870,12 @@ mod tests {
             crate::theme::INK,
         ));
         assert!(n.mentions("zebra"));
-        assert_eq!(n.search.borrow().builds, 1, "a drawn stroke keeps the text");
+        assert_eq!(n.cache_builds(), 1, "a drawn stroke keeps the text");
         let Body::Words { text, .. } = &mut n.items_mut()[0].body else { unreachable!() };
         *text = "Quokka".into();
         assert!(!n.mentions("zebra"));
         assert!(n.mentions("QUOKKA"));
-        assert_eq!(n.search.borrow().builds, 2, "a text edit is seen");
+        assert_eq!(n.cache_builds(), 2, "a text edit is seen");
         // A locked note keeps its text to itself, but its name still matches.
         n.locked = true;
         n.name = "locked".into();
@@ -1864,17 +1886,35 @@ mod tests {
     }
 
     #[test]
+    fn a_forced_text_revision_wrap_drops_the_stale_cache() {
+        let mut n = Note::blank(5, "wrap", crate::theme::INK);
+        n.items_mut().push(words("ZEBRA"));
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 1);
+        // Force the one case a counter can reuse a key: an old cache key 0,
+        // then a wrap back to 0. The bump must drop the key.
+        n.text_rev = u64::MAX;
+        n.search.borrow_mut().as_mut().unwrap().text_rev = Some(0);
+        let Body::Words { text, .. } = &mut n.items_mut()[0].body else { unreachable!() };
+        *text = "WALRUS".into();
+        assert_eq!(n.search.borrow().as_ref().and_then(|c| c.text_rev), None, "a wrap drops the key");
+        assert!(!n.mentions("zebra"), "the old word must not match");
+        assert!(n.mentions("walrus"));
+        assert_eq!(n.cache_builds(), 2, "the wrapped note is rebuilt");
+    }
+
+    #[test]
     fn undo_and_redo_raise_the_text_revision() {
         let mut n = Note::blank(2, "undo", crate::theme::INK);
         n.add(words("zebra"));
         assert!(n.mentions("zebra"));
-        assert_eq!(n.search.borrow().builds, 1);
+        assert_eq!(n.cache_builds(), 1);
         assert!(n.undo());
         assert!(!n.mentions("zebra"));
-        assert_eq!(n.search.borrow().builds, 2, "undo sees the removed text");
+        assert_eq!(n.cache_builds(), 2, "undo sees the removed text");
         assert!(n.redo());
         assert!(n.mentions("zebra"));
-        assert_eq!(n.search.borrow().builds, 3, "redo sees it again");
+        assert_eq!(n.cache_builds(), 3, "redo sees it again");
     }
 
     #[test]
@@ -1924,7 +1964,7 @@ mod tests {
         let mut n = Note::blank(4, "ink undo", crate::theme::INK);
         n.items_mut().push(words("ZEBRA"));
         assert!(n.mentions("zebra"));
-        assert_eq!(n.search.borrow().builds, 1);
+        assert_eq!(n.cache_builds(), 1);
         n.add(Item::ink(
             vec![Point { x: 1.0, y: 1.0, r: 1.0 }, Point { x: 9.0, y: 9.0, r: 1.0 }],
             Nib::Ball,
@@ -1932,10 +1972,10 @@ mod tests {
         ));
         assert!(n.undo());
         assert!(n.mentions("zebra"));
-        assert_eq!(n.search.borrow().builds, 1, "undoing a stroke keeps the text");
+        assert_eq!(n.cache_builds(), 1, "undoing a stroke keeps the text");
         assert!(n.redo());
         assert!(n.mentions("zebra"));
-        assert_eq!(n.search.borrow().builds, 1, "redoing a stroke keeps the text");
+        assert_eq!(n.cache_builds(), 1, "redoing a stroke keeps the text");
     }
 
     #[test]
@@ -1946,7 +1986,7 @@ mod tests {
         // A typed box arrives through the note's own door, not items_mut.
         n.add(words("WALRUS"));
         assert!(n.mentions("walrus"));
-        assert_eq!(n.search.borrow().builds, 2, "a typed box added through the note is seen");
+        assert_eq!(n.cache_builds(), 2, "a typed box added through the note is seen");
         // An ink-only edit through the narrow door keeps the text.
         n.items_ink_mut().push(Item::ink(
             vec![Point { x: 1.0, y: 1.0, r: 1.0 }, Point { x: 9.0, y: 9.0, r: 1.0 }],
@@ -1954,11 +1994,11 @@ mod tests {
             crate::theme::INK,
         ));
         assert!(n.mentions("walrus"));
-        assert_eq!(n.search.borrow().builds, 2, "an ink-only edit keeps the text");
+        assert_eq!(n.cache_builds(), 2, "an ink-only edit keeps the text");
         // A page rearrange drops the page's typed box; the search must see it.
         n.arrange(&[None]);
         assert!(!n.mentions("walrus"));
-        assert_eq!(n.search.borrow().builds, 3, "a page rearrange sees the dropped text");
+        assert_eq!(n.cache_builds(), 3, "a page rearrange sees the dropped text");
     }
 
     #[test]
