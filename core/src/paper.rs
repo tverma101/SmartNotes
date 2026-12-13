@@ -1,5 +1,5 @@
 //! Draws a note's pages: paper, pictures, words, question frames and ink.
-use crate::app::{state_live_mark, App, CachedInk, ExplainUi, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
+use crate::app::{state_live_mark, App, CachedInk, ExplainUi, Field, Hit, InkCaret, LineTint, LiveMark, Screen, TintKind, Tool, HINT, RUB_SIZES, SIZES};
 use crate::draw::{rect, Camera, Face, Layer, Pattern, Rect, Shape as Mark, Text};
 use crate::graph::Drawn;
 use crate::check::LineState;
@@ -20,11 +20,14 @@ pub(crate) fn bar_width(size: u8) -> f32 {
 struct DoneLine {
     lay: std::rc::Rc<crate::mathtext::Layout>,
     q: usize,
+    line: usize,
     em: f32,
     x: f32,
     baseline: f32,
     color: Rgba,
     pieces: Vec<usize>,
+    marks: Vec<crate::mathtext::Mark>,
+    caret: Option<(f32, f32, f32, Rgba)>,
 }
 
 /// Size and baseline for a layout sitting in a line's ink bounds: the em is
@@ -34,6 +37,29 @@ fn typeset_place(b: Rect, lay: &crate::mathtext::Layout) -> (f32, f32, f32) {
     let em = if total > 0.0 { (b.h / total).clamp(10.0, 110.0) } else { 24.0 };
     let baseline = b.y + b.h / 2.0 + (lay.ascent - lay.descent) / 2.0 * em;
     (em, b.x, baseline)
+}
+
+/// Where, in em from the layout's left edge, character `ci` begins:
+/// before the glyph that starts there, after the last glyph before it,
+/// or between the two when both are known.
+fn typeset_caret(lay: &crate::mathtext::Layout, ci: usize) -> Option<f32> {
+    let mut prev: Option<(f32, f32)> = None;
+    let mut next: Option<f32> = None;
+    for g in &lay.glyphs {
+        let Some(src) = g.src else { continue };
+        if src < ci {
+            prev = Some((g.x, g.scale));
+        } else if src >= ci {
+            next = Some(g.x);
+            break;
+        }
+    }
+    match (prev, next) {
+        (Some((px, ps)), Some(nx)) => Some(((px + ps * 0.5) + nx) / 2.0),
+        (Some((px, ps)), None) => Some(px + ps * 0.5),
+        (None, Some(nx)) => Some(nx),
+        (None, None) => None,
+    }
 }
 
 const NOTCH: f32 = 13.0;
@@ -223,19 +249,6 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
     end
 }
 
-/// Of the strokes `ids` of the line an open tip is about, the ones that drew
-/// the part that slipped, or all of them when that is not certain.
-fn slipped(n: &Note, tip: &crate::app::LiveTip, texts: Option<&Vec<String>>, ids: &[usize]) -> std::collections::HashSet<usize> {
-    let part = || {
-        let loc = tip.located.as_ref()?;
-        let bounds: Vec<Rect> = ids.iter().map(|&k| n.items()[k].bounds).collect();
-        crate::glyphs::strokes_of(texts?.get(tip.line)?, loc.start..loc.end, &bounds)
-    };
-    match part() {
-        Some(some) => some.into_iter().map(|k| ids[k]).collect(),
-        None => ids.iter().copied().collect(),
-    }
-}
 
 /// The space each wrapped row gives the bytes `span` of paragraph `para`.
 /// An empty span is a place something is missing, and gets a small mark.
@@ -342,10 +355,12 @@ impl App {
         }
         self.draw_auto_marks(id);
         let word_hint_anchor = self.draw_placed(id, &gap);
+        let (tinted_now, carets_now) = self.tinted_strokes(id);
         let full_ink = self.ink_stale
             || self.hint.is_some()
             || self.opened_gap.is_some()
-            || self.ink_pointed != self.pointed_strokes(id)
+            || self.ink_tinted != tinted_now
+            || self.ink_carets != carets_now
             || self.focus_fade.moving(self.now)
             || self.ink_view.is_none_or(|(n, _)| n != self.notes[id].id);
         if full_ink {
@@ -571,10 +586,10 @@ impl App {
         let heard = self.playing.and_then(|(k, since)| Some((self.notes[id].clips.get(k)?.id, self.now - since)));
         // Lines shown typeset: their ink stays in the note but is not drawn.
         // A line mid-replay or mid-tidy keeps its ribbons until it settles.
-        let pointed_at = self.pointed_strokes(id);
+        let (tinted, carets) = self.tinted_strokes(id);
         // One colour for all of it, so a line half under highlighter doesn't
         // come out in two.
-        let pointed_box = pointed_at.iter().map(|&i| self.notes[id].items()[i].bounds).reduce(|a, b| a.union(&b)).unwrap_or_default();
+        let pointed_box = tinted.keys().map(|&i| self.notes[id].items()[i].bounds).reduce(|a, b| a.union(&b)).unwrap_or_default();
         let done = self.typeset_lines(id, heard);
         let skip: std::collections::HashSet<usize> = done.iter().flat_map(|d| d.pieces.iter().copied()).collect();
         let note_id = self.notes[id].id;
@@ -604,7 +619,11 @@ impl App {
             } else if skip.contains(&i) {
                 continue;
             } else {
-                let c = if pointed_at.contains(&i) { self.pointed_ink(id, *color, pointed_box) } else { seen(*color, paper) };
+                let c = match tinted.get(&i) {
+                    Some(TintKind::Help) if !matches!(*nib, Nib::Marker) => self.pointed_ink(id, *color, pointed_box),
+                    Some(TintKind::Wrong) if !matches!(*nib, Nib::Marker) => self.wrong_ink(id, *color, s.bounds),
+                    _ => seen(*color, paper),
+                };
                 (&mut ink, mix(c, paper, fade))
             };
             // Finished strokes tessellate once; a hit reuses those shapes
@@ -643,12 +662,29 @@ impl App {
             }
         }
         for d in &done {
-            let c = mix(d.color, self.notes[id].paper_at(d.baseline), self.fade(Some(d.q)));
+            let paper = self.notes[id].paper_at(d.baseline);
+            let c = mix(d.color, paper, self.fade(Some(d.q)));
             let dy = gap.shift(Some(d.q), d.x, d.baseline);
-            crate::mathtext::draw(&mut ink, &mut self.scene.text, &d.lay, d.em, d.x, d.baseline + dy, c);
+            crate::mathtext::draw_marked(&mut ink, &mut self.scene.text, &d.lay, d.em, d.x, d.baseline + dy, c, &d.marks);
+            if let Some((cx, base, em, cc)) = d.caret {
+                let w = (em * 0.07).clamp(1.5, 4.0);
+                ink.fill(rect(cx - w / 2.0, base - em * 0.72 + dy, w, em * 0.95), mix(cc, paper, self.fade(Some(d.q))));
+            }
+        }
+        // A caret in the gap where a missing wrong term belongs, on
+        // lines still shown as ink (typeset ones drew theirs above).
+        for (r, q, _, l) in &carets {
+            if done.iter().any(|d| Some(d.q) == *q && d.line == *l) {
+                continue;
+            }
+            let dy = gap.shift(*q, r.x, r.y);
+            let paper = self.notes[id].paper_at(r.y);
+            let c = wrong_ink(seen(INK, paper), &[paper], self.mark_on(State::Wrong, paper));
+            ink.fill(rect(r.x, r.y + dy, r.w.max(2.0), r.h), c);
         }
         self.ink_view = Some((note_id, view));
-        self.ink_pointed = pointed_at;
+        self.ink_tinted = tinted;
+        self.ink_carets = carets;
         self.scene.ink = ink;
         self.scene.marker = marker;
         self.scene.ink_rev += 1;
@@ -666,10 +702,69 @@ impl App {
         matches!(states.and_then(|s| s.get(tip.line)), Some(LineState::Wrong { .. }))
     }
 
+    /// The strokes of `ids` that drew `span` of `text`, worked out once
+    /// per note revision and line fingerprint and then kept: the match
+    /// is the expensive part, and an idle frame must not prove it again.
+    /// Highlighter and shape strokes are never in the answer.
+    fn line_match(&self, n: &Note, tag: &str, text: &str, span: std::ops::Range<usize>, ids: &[usize]) -> std::rc::Rc<LineTint> {
+        use std::hash::{Hash, Hasher};
+        let bounds: Vec<Rect> = ids.iter().map(|&k| n.items()[k].bounds).collect();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (k, b) in ids.iter().zip(&bounds) {
+            k.hash(&mut hasher);
+            b.x.to_bits().hash(&mut hasher);
+            b.y.to_bits().hash(&mut hasher);
+            b.w.to_bits().hash(&mut hasher);
+            b.h.to_bits().hash(&mut hasher);
+        }
+        let key = (n.id, n.rev(), format!("{tag}:{text}:{span:?}:{:x}", hasher.finish()));
+        if let Some(hit) = self.tint_cache.borrow().get(&key) {
+            return std::rc::Rc::clone(hit);
+        }
+        let local = crate::glyphs::strokes_of(text, span.clone(), &bounds);
+        let caret = if span.start == span.end { crate::glyphs::caret_of(text, span.start, &bounds) } else { None };
+        let strokes: Vec<usize> = local
+            .unwrap_or_default()
+            .into_iter()
+            .map(|k| ids[k])
+            .filter(|&k| matches!(n.items()[k].body, Body::Ink { nib, .. } if !matches!(nib, Nib::Marker)))
+            .collect();
+        let got = std::rc::Rc::new(LineTint { strokes, caret });
+        {
+            let mut cache = self.tint_cache.borrow_mut();
+            cache.retain(|k, _| k.0 == key.0 && k.1 == key.1);
+            cache.insert(key, std::rc::Rc::clone(&got));
+        }
+        got
+    }
+
+    /// Of the strokes `ids` of the line an open tip is about, the ones that drew
+    /// the part that slipped, or all of them when that is not certain.
+    fn slipped(&self, n: &Note, tip: &crate::app::LiveTip, texts: Option<&Vec<String>>, ids: &[usize]) -> std::collections::HashSet<usize> {
+        let fallback = || ids.iter().copied().collect();
+        let Some(loc) = tip.located.as_ref() else { return fallback() };
+        let Some(text) = texts.and_then(|t| t.get(tip.line)) else { return fallback() };
+        let got = self.line_match(n, "help", text, loc.start..loc.end, ids);
+        if got.strokes.is_empty() {
+            fallback()
+        } else {
+            got.strokes.iter().copied().collect()
+        }
+    }
+
+    /// The line help is open on, as (question, loose key, line).
+    fn help_line(&self) -> Option<(Option<usize>, Option<u64>, usize)> {
+        if let Some((q, line)) = self.hint {
+            return Some((Some(q), None, line));
+        }
+        let tip = self.live_tip.as_ref().filter(|_| self.hint_open.to > 0.0)?;
+        Some((Some(tip.q), tip.auto, tip.line))
+    }
+
     /// The strokes the open help is about, drawn in a colour of their own
     /// until it closes: the very characters that slipped when their strokes
     /// are certain, or else the whole line the checker proved wrong.
-    fn pointed_strokes(&self, id: usize) -> std::collections::HashSet<usize> {
+    fn help_strokes(&self, id: usize) -> std::collections::HashSet<usize> {
         let n = &self.notes[id];
         if let Some((q, _)) = self.hint {
             return (0..n.items().len()).filter(|&k| n.items()[k].question == Some(q) && n.items()[k].reading.is_some_and(|r| r.wrong)).collect();
@@ -682,12 +777,88 @@ impl App {
         if let Some(key) = tip.auto {
             let Some((_, _, specs)) = self.auto_now.as_ref().filter(|(id, ..)| *id == n.id) else { return Default::default() };
             let Some(line) = crate::auto::at(n, specs, key).and_then(|s| s.lines.get(tip.line)) else { return Default::default() };
-            return slipped(n, tip, n.auto_texts.get(&key), &line.strokes);
+            return self.slipped(n, tip, n.auto_texts.get(&key), &line.strokes);
         }
         let rows = n.rows(tip.q);
         let Some(group) = rows.groups.get(tip.line) else { return Default::default() };
         let ids: Vec<usize> = group.strokes.iter().map(|&k| rows.ids[k]).collect();
-        slipped(n, tip, n.line_texts.get(&tip.q), &ids)
+        self.slipped(n, tip, n.line_texts.get(&tip.q), &ids)
+    }
+
+    /// Every proved wrong handwritten term in this note, standing tinted
+    /// in the error colour with nothing open, and a caret where a
+    /// missing term belongs. Only a line the checker called wrong with a
+    /// correction it proved (and the writer has not ignored) counts, and
+    /// only when the strokes are told apart for certain.
+    fn standing_tints(&self, id: usize) -> (std::collections::HashMap<usize, TintKind>, Vec<InkCaret>) {
+        let mut tinted: std::collections::HashMap<usize, TintKind> = std::collections::HashMap::new();
+        let mut carets: Vec<InkCaret> = Vec::new();
+        let n = &self.notes[id];
+        for q in n.alive() {
+            if n.questions[q].script.as_ref().is_some_and(|s| s.ignored) {
+                continue;
+            }
+            let Some(states) = n.line_states().get(&q) else { continue };
+            let rows = n.rows(q);
+            for (l, state) in states.iter().enumerate() {
+                if !matches!(state, LineState::Wrong { .. }) {
+                    continue;
+                }
+                let (Some(group), Some(text)) = (rows.groups.get(l), n.line_texts[&q].get(l)) else { continue };
+                let ids: Vec<usize> = group.strokes.iter().map(|&k| rows.ids[k]).collect();
+                if ids.is_empty() {
+                    continue;
+                }
+                let Some(corr) = self.line_correction(id, q, None, l).filter(|c| c.sure) else { continue };
+                let got = self.line_match(n, &format!("wrong:{q}:{l}"), text, corr.wrong.clone(), &ids);
+                if corr.wrong.start == corr.wrong.end {
+                    if let Some(r) = got.caret {
+                        carets.push((r, Some(q), None, l));
+                    }
+                } else {
+                    for &k in &got.strokes {
+                        tinted.insert(k, TintKind::Wrong);
+                    }
+                }
+            }
+        }
+        if let Some((_, _, specs)) = self.auto_now.as_ref().filter(|(aid, ..)| *aid == n.id) {
+            for spec in specs {
+                let (Some(states), Some(texts)) = (n.auto_states.get(&spec.key), n.auto_texts.get(&spec.key)) else { continue };
+                for (l, state) in states.iter().enumerate() {
+                    if !matches!(state, LineState::Wrong { .. }) {
+                        continue;
+                    }
+                    let (Some(line), Some(text)) = (spec.lines.get(l), texts.get(l)) else { continue };
+                    let Some(corr) = self.line_correction(id, 0, Some(spec.key), l).filter(|c| c.sure) else { continue };
+                    let got = self.line_match(n, &format!("wrong:auto:{}", spec.key), text, corr.wrong.clone(), &line.strokes);
+                    if corr.wrong.start == corr.wrong.end {
+                        if let Some(r) = got.caret {
+                            carets.push((r, None, Some(spec.key), l));
+                        }
+                    } else {
+                        for &k in &got.strokes {
+                            tinted.insert(k, TintKind::Wrong);
+                        }
+                    }
+                }
+            }
+        }
+        (tinted, carets)
+    }
+
+    /// All tinted strokes on this note: standing wrong terms in the
+    /// error colour, with the open help's strokes over them in the help
+    /// colour. A caret on the line help is open on waits until it closes.
+    fn tinted_strokes(&self, id: usize) -> (std::collections::HashMap<usize, TintKind>, Vec<InkCaret>) {
+        let (mut tinted, mut carets) = self.standing_tints(id);
+        for k in self.help_strokes(id) {
+            tinted.insert(k, TintKind::Help);
+        }
+        if let Some((q, auto, l)) = self.help_line() {
+            carets.retain(|c| !(c.1 == q && c.2 == auto && c.3 == l));
+        }
+        (tinted, carets)
     }
 
     /// What help written at `y` on the open note is drawn with: the page's
@@ -714,6 +885,16 @@ impl App {
             }
         }
         self.scene.over.fill(rect(r.x, r.y, right - r.x, bottom - r.y), paper);
+    }
+
+    /// The standing error colour for a wrong term's ink at `b`: the
+    /// error colour made readable on the paper and any highlighter
+    /// over it, and told apart from the pen that wrote it.
+    fn wrong_ink(&self, id: usize, pen: Rgba, b: Rect) -> Rgba {
+        let mut on = self.highlights(id, b);
+        let paper = self.notes[id].paper_at(b.y + b.h / 2.0);
+        on.push(paper);
+        wrong_ink(seen(pen, paper), &on, self.mark_on(State::Wrong, paper))
     }
 
     /// The pointing colour for ink at `b`, against the paper and any
@@ -771,9 +952,33 @@ impl App {
                     _ => continue,
                 };
                 let tip = self.live_tip.as_ref().is_some_and(|t| (t.auto, t.q, t.line) == (None, q, l)) && n.lines(q).get(l).is_some_and(|l| l.state == State::Wrong);
-                let color = if self.hint == Some((q, l)) || tip { self.pointed_ink(id, color, *line) } else { color };
+                let help_open = self.hint == Some((q, l)) || tip;
+                let color = if help_open { self.pointed_ink(id, color, *line) } else { color };
                 let (em, x, baseline) = typeset_place(*line, lay);
-                done.push(DoneLine { lay: std::rc::Rc::clone(lay), q, em, x, baseline, color, pieces: pieces.clone() });
+                // Shown typeset, a proved wrong term takes the same
+                // standing error colour as ink would, by character.
+                let (mut marks, mut caret) = (Vec::new(), None);
+                let proven_wrong = matches!(n.line_states().get(&q).and_then(|s| s.get(l)), Some(LineState::Wrong { .. }));
+                if !help_open && proven_wrong {
+                    if let Some(corr) = self.line_correction(id, q, None, l).filter(|c| c.sure) {
+                        if let Some(text) = n.line_texts[&q].get(l) {
+                            let paper = n.paper_at(line.y + line.h / 2.0);
+                            let mut on = vec![paper];
+                            on.extend(self.highlights(id, *line));
+                            let wc = wrong_ink(seen(INK, paper), &on, self.mark_on(State::Wrong, paper));
+                            if corr.wrong.start == corr.wrong.end && text.is_char_boundary(corr.wrong.start) {
+                                let ci = text[..corr.wrong.start].chars().count();
+                                caret = typeset_caret(lay, ci).map(|gx| (x + gx * em, baseline, em, wc));
+                            } else if text.is_char_boundary(corr.wrong.start) && text.is_char_boundary(corr.wrong.end) {
+                                let (a, b) = (text[..corr.wrong.start].chars().count(), text[..corr.wrong.end].chars().count());
+                                if a < b {
+                                    marks.push(crate::mathtext::Mark { chars: a..b, color: wc });
+                                }
+                            }
+                        }
+                    }
+                }
+                done.push(DoneLine { lay: std::rc::Rc::clone(lay), q, line: l, em, x, baseline, color, pieces: pieces.clone(), marks, caret });
             }
         }
         done

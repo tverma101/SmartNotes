@@ -802,6 +802,26 @@ struct Touches {
     last: f64,
 }
 
+/// How a stroke's ink is tinted on screen: the standing error colour
+/// for a proved wrong term, or the help colour while help is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TintKind {
+    Wrong,
+    Help,
+}
+
+/// A caret in the gap where a missing wrong term belongs: its rect in
+/// the note, and the line it belongs to (boxed question or loose key).
+pub(crate) type InkCaret = (Rect, Option<usize>, Option<u64>, usize);
+
+/// One line's worked-out stroke match, tinted strokes included.
+pub(crate) struct LineTint {
+    pub(crate) strokes: Vec<usize>,
+    pub(crate) caret: Option<Rect>,
+}
+
+pub(crate) type TintKey = (Id, u32, String);
+
 /// One finished stroke's tessellation, reused while its ink and colour hold.
 pub(crate) struct CachedInk {
     pub(crate) points: Vec<crate::model::Point>,
@@ -1061,8 +1081,13 @@ pub struct App {
     /// move that changes the view rebuilds them from the tessellation
     /// cache instead of trusting a bounding box of past views.
     pub(crate) ink_view: Option<(Id, Rect)>,
-    /// The strokes the built ink shows in the pointing colour.
-    pub(crate) ink_pointed: std::collections::HashSet<usize>,
+    /// The strokes the built ink shows tinted, and how.
+    pub(crate) ink_tinted: std::collections::HashMap<usize, TintKind>,
+    /// The gap carets drawn with the built ink.
+    pub(crate) ink_carets: Vec<InkCaret>,
+    /// Stroke matches already worked out, by note revision and a
+    /// fingerprint of the line, so an idle frame never proves one again.
+    pub(crate) tint_cache: std::cell::RefCell<std::collections::HashMap<TintKey, std::rc::Rc<LineTint>>>,
     /// Each note's name, lowered, kept per name. `Sort::Name` orders by
     /// it, and a library of 2000 notes must not lower every name again on
     /// every frame.
@@ -1442,7 +1467,9 @@ impl App {
             ink_cache: HashMap::new(),
             ink_cache_bytes: 0,
             ink_view: None,
-            ink_pointed: Default::default(),
+            ink_tinted: Default::default(),
+            ink_carets: Vec::new(),
+            tint_cache: Default::default(),
             names: Default::default(),
             pressed: None,
             pressed_path: Vec::new(),

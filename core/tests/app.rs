@@ -11939,6 +11939,196 @@ fn a_wrong_steps_ink_stands_out_while_its_help_is_open() {
     }
 }
 
+/// A desk whose third line the checker calls wrong, written with the
+/// generated hand so its strokes can be told apart. Returns the desk
+/// and the bounds of the wrong term (`5`) and of the line's `=`.
+fn tint_desk() -> (Desk, smartnotes::draw::Rect, smartnotes::draw::Rect) {
+    use smartnotes::model::{Item, Nib, Note, Question};
+    use smartnotes::theme::INK;
+    let mut d = Desk::with(|a| {
+        a.set_read_pause(0.1);
+        a.reader_available();
+        let mut n = Note::blank(903, "tinted", INK);
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 900.0, 700.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        for (row, text) in ["2x+6=14", "2x=8", "x=5"].iter().enumerate() {
+            let y = 120.0 + row as f32 * 100.0;
+            let pieces = smartnotes::hand::write(text, 40.0, y, 48.0, 11 + row as u32);
+            for (_, strokes) in pieces.iter() {
+                for points in strokes.iter().filter(|p| !p.is_empty()) {
+                    let mut item = Item::ink(points.clone(), Nib::Ball, INK);
+                    item.question = Some(0);
+                    n.items_mut().push(item);
+                }
+            }
+        }
+        a.notes.push(n);
+        let last = a.notes.len() - 1;
+        a.open(last);
+    });
+    let n = d.app.note().unwrap().clone();
+    let reads = vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")];
+    let mut reader = smartnotes::reader::Fixture::for_lines(&n, 0, &reads);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(1.2);
+    // The hand is seeded, so the same pieces recount the items: the
+    // wrong term is the third line's last character, the `=` before it.
+    let items = d.app.note().unwrap().items();
+    let union = |from: usize, count: usize| {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for it in &items[from..from + count] {
+            x0 = x0.min(it.bounds.x);
+            y0 = y0.min(it.bounds.y);
+            x1 = x1.max(it.bounds.x + it.bounds.w);
+            y1 = y1.max(it.bounds.y + it.bounds.h);
+        }
+        smartnotes::draw::rect(x0, y0, x1 - x0, y1 - y0)
+    };
+    let (mut at, mut five, mut equals) = (0usize, None, None);
+    for (row, text) in ["2x+6=14", "2x=8", "x=5"].iter().enumerate() {
+        let y = 120.0 + row as f32 * 100.0;
+        for (ci, (_, strokes)) in smartnotes::hand::write(text, 40.0, y, 48.0, 11 + row as u32).iter().enumerate() {
+            let count = strokes.iter().filter(|p| !p.is_empty()).count();
+            if row == 2 && ci == 1 {
+                equals = Some(union(at, count));
+            }
+            if row == 2 && ci == 2 {
+                five = Some(union(at, count));
+            }
+            at += count;
+        }
+    }
+    (d, five.expect("the wrong term was written"), equals.expect("the equals sign was written"))
+}
+
+/// The error colour a line on white paper should stand in, for a pen
+/// of `pen` over plain paper.
+fn standing_error(pen: [u8; 4]) -> [u8; 4] {
+    use smartnotes::theme::{stand_out, wrong_ink, BAD, PAPER, READABLE};
+    let base = stand_out(BAD, &[PAPER], READABLE);
+    wrong_ink(pen, &[PAPER], base)
+}
+
+fn mid_in(s: &smartnotes::draw::Shape, r: smartnotes::draw::Rect, grow: f32) -> bool {
+    let (x, y) = ((s.a[0] + s.a[2]) / 2.0, (s.a[1] + s.a[3]) / 2.0);
+    x >= r.x - grow && x <= r.x + r.w + grow && y >= r.y - grow && y <= r.y + r.h + grow
+}
+
+#[test]
+fn a_wrong_term_stands_in_the_error_colour_without_opening_anything() {
+    use smartnotes::theme::{contrast, seen, INK, PAPER};
+    let (mut d, five, equals) = tint_desk();
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    let ink_before = d.app.note().unwrap().items().to_vec();
+    d.wait(0.5);
+    let pen = seen(INK, PAPER);
+    let err = standing_error(pen);
+    assert_ne!(err, pen, "the error colour differs from the pen");
+    assert!(contrast(err, PAPER) >= 3.0, "the error colour reads on the paper");
+    let colours = ink_colours(&d);
+    assert_eq!(colours.len(), 2, "only the pen and the error colour are drawn: {colours:?}");
+    assert!(colours.contains(&err), "the wrong term stands in the error colour");
+    let shapes = &d.app.scene.ink.shapes;
+    assert!(shapes.iter().filter(|s| s.fill == err).count() >= 2, "the wrong term's strokes are drawn");
+    assert!(shapes.iter().filter(|s| s.fill == err).all(|s| mid_in(s, five, 3.0)), "nothing outside the wrong term is tinted");
+    let eq_shapes: Vec<_> = shapes.iter().filter(|s| mid_in(s, equals, 2.0)).collect();
+    assert!(!eq_shapes.is_empty() && eq_shapes.iter().all(|s| s.fill == pen), "the rest of the line keeps the pen's colour");
+    assert_eq!(d.app.note().unwrap().items(), ink_before, "the tint changes the drawing only, never the ink or what is saved");
+    assert_eq!(d.app.wake(), None, "and it settles");
+}
+
+#[test]
+fn erasing_a_wrong_term_drops_its_tint_and_undo_and_a_new_verdict_restore_it() {
+    use smartnotes::theme::{seen, INK, PAPER};
+    let (mut d, five, _) = tint_desk();
+    let pen = seen(INK, PAPER);
+    let err = standing_error(pen);
+    assert!(ink_colours(&d).contains(&err));
+    let cx = five.x + five.w / 2.0;
+    d.drag(Kind::Eraser, screen(&d, cx, five.y - 6.0), screen(&d, cx, five.y + five.h + 6.0));
+    d.wait(1.0);
+    assert!(!ink_colours(&d).contains(&err), "editing the line drops the tint at once");
+    d.app.undo();
+    d.wait(0.5);
+    // The verdict comes back with the stroke, through the read cache.
+    let n = d.app.note().unwrap().clone();
+    let reads = vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")];
+    let mut reader = smartnotes::reader::Fixture::for_lines(&n, 0, &reads);
+    let _ = d.app.read_due(&mut reader);
+    d.wait(1.2);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    assert!(ink_colours(&d).contains(&err), "restored ink under a fresh verdict is tinted again");
+    assert_eq!(d.app.wake(), None, "and it settles");
+}
+
+#[test]
+fn open_help_takes_the_error_colour_over_and_closing_gives_it_back() {
+    use smartnotes::theme::{pointed, seen, INK, PAPER};
+    let (mut d, five, _) = tint_desk();
+    let pen = seen(INK, PAPER);
+    let err = standing_error(pen);
+    let help = pointed(pen, &[PAPER]);
+    assert_ne!(help, err);
+    tap_live_line(&mut d, 0, 2);
+    d.wait(1.0);
+    let colours = ink_colours(&d);
+    assert!(colours.contains(&help), "with help open the wrong term keeps the help tint: {colours:?}");
+    assert!(!colours.contains(&err), "and not the standing error colour");
+    assert!(d.app.scene.ink.shapes.iter().filter(|s| s.fill == help).all(|s| mid_in(s, five, 3.0)), "the help tint covers only the wrong term");
+    tap_live_line(&mut d, 0, 2);
+    d.wait(1.0);
+    let colours = ink_colours(&d);
+    assert!(colours.contains(&err), "closing help returns the error colour: {colours:?}");
+    assert!(!colours.contains(&help), "and drops the help tint");
+    assert_eq!(d.app.wake(), None, "and it settles");
+}
+
+/// A worksheet line marked wrong, written with the generated hand.
+fn script_desk(ignored: bool) -> Desk {
+    use smartnotes::model::{Item, Nib, Note, Question, Reading, Script};
+    use smartnotes::theme::INK;
+    Desk::with(|a| {
+        let mut n = Note::blank(904, "sheet", INK);
+        let pieces = smartnotes::hand::write("x=5", 40.0, 140.0, 48.0, 3);
+        let count = pieces.iter().map(|p| p.1.iter().filter(|s| !s.is_empty()).count()).sum();
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 900.0, 700.0), alive: true, script: Some(Script { lines: vec![count], hint: "check the sign".into(), answer: "x=5".into(), ignored }), completed: false, formatted: false, premise: None, division: None });
+        for (_, strokes) in &pieces {
+            for points in strokes.iter().filter(|p| !p.is_empty()) {
+                let mut item = Item::ink(points.clone(), Nib::Ball, INK);
+                item.question = Some(0);
+                item.reading = Some(Reading { line: 0, wrong: true });
+                n.items_mut().push(item);
+            }
+        }
+        a.notes.push(n);
+        let last = a.notes.len() - 1;
+        a.open(last);
+    })
+}
+
+#[test]
+fn an_ignored_line_gets_no_tint() {
+    use smartnotes::theme::{pointed, seen, INK, PAPER};
+    let pen = seen(INK, PAPER);
+    let help = pointed(pen, &[PAPER]);
+    // A worksheet line is tapped on its margin bar, not on the ink.
+    let tap_sheet_line = |d: &mut Desk| {
+        let line = d.app.note().unwrap().lines(0)[0];
+        let p = screen(d, 30.0, (line.top + line.bottom) / 2.0);
+        d.tap(p[0], p[1]);
+    };
+    let mut d = script_desk(true);
+    d.wait(0.5);
+    tap_sheet_line(&mut d);
+    d.wait(1.0);
+    assert_eq!(ink_colours(&d), std::collections::BTreeSet::from([pen]), "an ignored line is never tinted");
+    let mut d = script_desk(false);
+    d.wait(0.5);
+    tap_sheet_line(&mut d);
+    d.wait(1.0);
+    assert!(ink_colours(&d).contains(&help), "the same line unignored takes the help tint when its help opens: {:?}", ink_colours(&d));
+    assert_eq!(d.app.wake(), None, "and it settles");
+}
+
 /// The colours of the words drawn over the page inside `r`.
 fn words_over(d: &Desk, r: smartnotes::draw::Rect) -> Vec<[u8; 4]> {
     let mut found: Vec<[u8; 4]> =
@@ -12418,7 +12608,7 @@ fn help_on_loose_writing_points_at_that_line_alone() {
     // Neither the wrong line nor the one that follows from it is green.
     let colours: Vec<_> = d.app.scene.over.shapes.iter().map(|s| s.fill).collect();
     assert!(colours.contains(&BAD) && !colours.contains(&OK), "only red is shown: {colours:?}");
-    assert_eq!(ink_colours(&d).into_iter().collect::<Vec<_>>(), vec![INK]);
+    assert_eq!(ink_colours(&d).into_iter().collect::<Vec<_>>(), vec![INK, BAD], "the wrong term stands in the error colour already");
     d.app.tap(Hit::LiveStepAuto(key, 1));
     d.wait(1.0);
     assert_eq!(d.app.shown_live_tip(), Some("Check the arithmetic on the right side."), "where to look comes first");
@@ -12427,7 +12617,7 @@ fn help_on_loose_writing_points_at_that_line_alone() {
     // The line carried along from it is not the one that slipped.
     d.app.tap(Hit::LiveStepAuto(key, 2));
     d.wait(1.0);
-    assert_eq!(ink_colours(&d).into_iter().collect::<Vec<_>>(), vec![INK]);
+    assert_eq!(ink_colours(&d).into_iter().collect::<Vec<_>>(), vec![INK, BAD], "the carried line gets no tint of its own; the wrong line keeps its standing colour");
     assert!(d.app.place(Hit::ExplainOnline).is_none());
     assert_eq!(d.app.wake(), None);
 }
@@ -12502,12 +12692,13 @@ fn only_the_characters_that_slipped_change_colour() {
     d.wait(0.5);
     let spec = d.app.auto_specs()[0].clone();
     let changed = |d: &Desk| d.app.scene.ink.shapes.iter().filter(|s| s.fill != INK).map(|s| s.a[0].min(s.a[2])).fold(f32::MAX, f32::min);
-    assert_eq!(changed(&d), f32::MAX, "nothing is pointed at before help opens");
+    let equals = spec.lines[1].left + (spec.lines[1].right - spec.lines[1].left) * 0.5;
+    assert!(changed(&d) > equals, "the wrong term stands in the error colour before help opens: {} past {equals}", changed(&d));
+    assert!(ink_colours(&d).contains(&smartnotes::theme::BAD), "and it is the error colour");
     d.app.tap(Hit::LiveStepAuto(spec.key, 1));
     d.wait(1.0);
     assert!(strokes("2x=20") > strokes("20"));
     assert_eq!(ink_colours(&d).len(), 2);
-    let equals = spec.lines[1].left + (spec.lines[1].right - spec.lines[1].left) * 0.5;
     assert!(changed(&d) > equals, "only the 20 changes: {} past {equals}", changed(&d));
 }
 
