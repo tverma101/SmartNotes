@@ -323,6 +323,105 @@ fn wrong_exponent_scene(a: &mut App) {
     a.read_due(&mut reader);
 }
 
+/// One line, `d/dx (e^(2x)) = e^(2x)`: the chain rule factor is
+/// missing, so the answer side is the slip.
+fn wrong_chain_scene(a: &mut App) {
+    use smartnotes::model::{Item, Nib, Note, Question};
+    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(995, "wrong term", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 900.0, 700.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    let lay = |n: &mut Note, text: &str, x: f32, y: f32, size: f32, seed: u32| {
+        let pieces = smartnotes::hand::write(text, x, y, size, seed);
+        let right = written_right(&pieces);
+        for (_, strokes) in pieces {
+            for points in strokes.into_iter().filter(|p| !p.is_empty()) {
+                let mut item = Item::ink(points, Nib::Ball, INK);
+                item.question = Some(0);
+                n.items_mut().push(item);
+            }
+        }
+        right
+    };
+    let r = lay(&mut n, "d/dx (e", 40.0, 230.0, 48.0, 31);
+    let r = lay(&mut n, "(2x)", r + 2.0, 206.0, 30.0, 32);
+    let r = lay(&mut n, ") = e", r + 2.0, 230.0, 48.0, 33);
+    lay(&mut n, "(2x)", r + 2.0, 206.0, 30.0, 34);
+    a.set_read_pause(0.1);
+    a.reader_available();
+    a.notes.push(n);
+    a.open(a.notes.len() - 1);
+    let mut t = 0.0;
+    for _ in 0..60 {
+        a.frame(t);
+        t += 1.0 / 60.0;
+    }
+    let note = a.note().unwrap().clone();
+    let strong = |text: &str| Read::sure(text).with_min_prob(0.99);
+    let mut reader = Fixture::for_lines(&note, 0, &[strong("d/dx (e^(2x)) = e^(2x)")]);
+    a.read_due(&mut reader);
+}
+
+/// One line, `int x^2 dx = 2x + C`: differentiated instead of
+/// integrated, so the answer side is the slip.
+fn wrong_integral_scene(a: &mut App) {
+    use smartnotes::model::{Item, Nib, Note, Point, Question};
+    use smartnotes::reader::{Fixture, Read};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(995, "wrong term", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 900.0, 700.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    let lay = |n: &mut Note, text: &str, x: f32, y: f32, size: f32, seed: u32| {
+        let pieces = smartnotes::hand::write(text, x, y, size, seed);
+        let right = written_right(&pieces);
+        for (_, strokes) in pieces {
+            for points in strokes.into_iter().filter(|p| !p.is_empty()) {
+                let mut item = Item::ink(points, Nib::Ball, INK);
+                item.question = Some(0);
+                n.items_mut().push(item);
+            }
+        }
+        right
+    };
+    // The integral sign as one tall stroke.
+    let hook = |n: &mut Note, x: f32, top: f32, bot: f32| {
+        let points = vec![
+            Point { x: x + 10.0, y: top, r: 2.0 },
+            Point { x, y: (top + bot) / 2.0, r: 2.0 },
+            Point { x: x + 10.0, y: bot, r: 2.0 },
+        ];
+        let mut item = Item::ink(points, Nib::Ball, INK);
+        item.question = Some(0);
+        n.items_mut().push(item);
+    };
+    hook(&mut n, 40.0, 168.0, 284.0);
+    let r = lay(&mut n, "x", 64.0, 230.0, 48.0, 41);
+    let r = lay(&mut n, "2", r + 2.0, 206.0, 30.0, 42);
+    let r = lay(&mut n, " dx = 2x + ", r + 2.0, 230.0, 48.0, 43);
+    // A plain capital C arc (the demo hand has no C glyph).
+    let arc: Vec<Point> = (0..=10)
+        .map(|i| {
+            let a = -0.8 - 4.68 * i as f32 / 10.0;
+            Point { x: r + 20.0 + 14.0 * a.cos(), y: 212.0 + 20.0 * a.sin(), r: 2.0 }
+        })
+        .collect();
+    let mut item = Item::ink(arc, Nib::Ball, INK);
+    item.question = Some(0);
+    n.items_mut().push(item);
+    a.set_read_pause(0.1);
+    a.reader_available();
+    a.notes.push(n);
+    a.open(a.notes.len() - 1);
+    let mut t = 0.0;
+    for _ in 0..60 {
+        a.frame(t);
+        t += 1.0 / 60.0;
+    }
+    let note = a.note().unwrap().clone();
+    let strong = |text: &str| Read::sure(text).with_min_prob(0.99);
+    let mut reader = Fixture::for_lines(&note, 0, &[strong("int x^2 dx = 2x + C")]);
+    a.read_due(&mut reader);
+}
+
 /// Lines `x=2`, then a stacked fraction whose numerator slip the
 /// checker cannot prove unique: the line is marked, but no ink is
 /// tinted, because only a proved correction may be pointed at.
@@ -1968,6 +2067,38 @@ fn main() {
         ("wrong-exponent-tint", 2.0, |a| {
             wrong_exponent_scene(a);
             a.tap(Hit::Tint(3));
+        }),
+        ("wrong-chain", 4.0, |a| {
+            wrong_chain_scene(a);
+            run(a, 0.0, 1.8);
+            let line = a.note().unwrap().lines(0)[0];
+            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 2.8);
+        }),
+        ("wrong-chain-dark", 4.0, |a| {
+            a.can = ALL;
+            a.tap(Hit::Set(Set::Theme(Theme::Dark)));
+            wrong_chain_scene(a);
+            a.notes.last_mut().unwrap().tint = 4;
+            run(a, 0.0, 1.8);
+            let line = a.note().unwrap().lines(0)[0];
+            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 2.8);
+        }),
+        ("wrong-integral", 4.0, |a| {
+            wrong_integral_scene(a);
+            run(a, 0.0, 1.8);
+            let line = a.note().unwrap().lines(0)[0];
+            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
+        }),
+        ("wrong-integral-dark", 4.0, |a| {
+            a.can = ALL;
+            a.tap(Hit::Set(Set::Theme(Theme::Dark)));
+            wrong_integral_scene(a);
+            a.notes.last_mut().unwrap().tint = 4;
+            run(a, 0.0, 1.8);
+            let line = a.note().unwrap().lines(0)[0];
+            finger_spread_at(a, scr(a, line.left + 60.0, line.bottom), 1.9);
         }),
         ("wrong-numerator", 2.0, |a| wrong_fraction_scene(a)),
         ("wrong-numerator-dark", 2.0, |a| {

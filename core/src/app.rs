@@ -1313,9 +1313,12 @@ fn wrong_after<'a>(states: Option<&Vec<LineState>>, texts: Option<&'a Vec<String
         return None;
     }
     let line = texts.get(l)?;
-    // A derivative claim stands on its own; a step needs the one before it.
+    // A derivative claim stands on its own; a step needs the one before
+    // it. A claim the checker judged wrong on its own (an integral, a
+    // limit, a value) has no line before it either: its correction is
+    // proved against the empty previous line.
     let before = states[..l].iter().rposition(|s| matches!(s, LineState::Premise | LineState::Proven | LineState::Recovered)).and_then(|k| texts.get(k));
-    Some((before.or(crate::math::is_derivative(line).then_some(line))?, line))
+    Some((before.map(String::as_str).unwrap_or_else(|| if crate::math::is_derivative(line) { line.as_str() } else { "" }), line))
 }
 
 /// The checker's evidence under a typeset answer: its words, without
@@ -1350,6 +1353,12 @@ pub(crate) fn quiet_words(message: &str, correction_line: &str, answer: Option<&
 /// the checker proves one single change that repairs it.
 fn slip(states: Option<&Vec<LineState>>, texts: Option<&Vec<String>>, l: usize) -> Option<crate::insight::Located> {
     let (before, line) = wrong_after(states, texts, l)?;
+    // A claim with no line before it opens at the checker witness, not
+    // at a located hint; its correction is still proved (see
+    // `line_correction`). A derivative claim passes itself as before.
+    if before.is_empty() {
+        return None;
+    }
     crate::insight::locate(before, line)
 }
 
@@ -8103,6 +8112,27 @@ mod tests {
         assert_eq!(app.line_correction(i, 0, None, 1).unwrap().line.replace(' ', ""), "2x=8");
         assert!(app.line_correction(i, 0, None, 0).is_none());
         assert!(app.line_correction(i, 0, None, 2).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_lone_wrong_claim_has_a_correction() {
+        // A claim judged wrong on its own has no line before it; its
+        // correction is proved against the empty previous line.
+        let dir = folder("lone-claim");
+        let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+        let mut note = Note::blank(93, "lone claim", crate::theme::INK);
+        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        note.line_texts.insert(0, vec!["int x^2 dx = 2x + C".into()]);
+        let states = crate::check::check(&["int x^2 dx = 2x + C"]).lines;
+        assert!(matches!(states[0], LineState::Wrong { .. }), "{states:?}");
+        assert!(note.set_line_states(0, states));
+        app.notes.push(note);
+        let i = app.notes.len() - 1;
+        let c = app.line_correction(i, 0, None, 0).expect("a proved correction");
+        assert_eq!(c.line, "int x^2 dx = x^3/3 + C");
+        // No hint opens a lone claim; the answer level shows the witness.
+        assert!(app.located_hint_text(i, 0, 0).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
