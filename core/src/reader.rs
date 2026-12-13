@@ -976,7 +976,7 @@ fn verdict_of(state: &LineState) -> Verdict {
         | LineState::Stats
         | LineState::LongDivision => Verdict::Right,
         LineState::Wrong { .. } | LineState::Carried { .. } => Verdict::Wrong,
-        LineState::TrigDomainOnly { .. } => Verdict::DomainOnly,
+        LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => Verdict::DomainOnly,
         LineState::Premise => Verdict::Premise,
         LineState::Unsupported(_) => Verdict::Grey,
     }

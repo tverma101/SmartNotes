@@ -6,7 +6,8 @@
 //! `Latex` first joins digits a reader spaced apart, then walks the
 //! declared KaTeX-style vocabulary and rewrites each command to the typed
 //! spelling the matching checker lane accepts: `\frac{d}{dx}` to the
-//! derivative operator, `\lim_{x\to a}` to `lim_{x->a}` (a trailing `^+`
+//! derivative operator, `\frac{dy}{dx}` to `dy/dx`,
+//! `\lim_{x\to a}` to `lim_{x->a}` (a trailing `^+`
 //! or `^-` stays inside the braces, as the limit lane writes it),
 //! `\int_{a}^{b}` to `int_a^b`, `\sum_{n=a}^{b}` to `sum_{n=a}^{b}`,
 //! `\log_{b}` to `log_(b)`, a powered function such as `\sin^{2}x` to
@@ -51,7 +52,7 @@ pub enum TextFormat {
 
 /// Bumped when translation changes what a line means. Cached proofs include
 /// it, together with the reader and checker versions and the exact text.
-pub(crate) const VERSION: u64 = 4;
+pub(crate) const VERSION: u64 = 5;
 
 /// The longest declared-`Latex` line core will translate, in bytes.
 /// Longer lines refuse at once instead of being walked.
@@ -819,6 +820,23 @@ fn frac_command(chars: &[char], end: usize, depth: usize) -> Option<(String, usi
     if compact(&numerator) == "d" && compact(&denominator) == "dx" {
         return Some(("((d)/(dx)) ".to_string(), after));
     }
+    // A derivative `dy/dx` (or `dV/dt`) is one typed spelling too, not a
+    // quotient of letter pairs; spelled plain, with a space before it, so
+    // it sits as its own factor next to a coefficient (`2y dy/dx`). A
+    // postfix still groups the whole fraction through the plain spelling
+    // below, whose parenthesised form the checker reads as the operator.
+    let deriv_letter = |text: &str| -> Option<char> {
+        let cs: Vec<char> = compact(text).chars().collect();
+        match cs.as_slice() {
+            ['d', c] if c.is_ascii_alphabetic() => Some(*c),
+            _ => None,
+        }
+    };
+    if !fraction_postfixed(chars, after) {
+        if let (Some(dep), Some(ind)) = (deriv_letter(&numerator), deriv_letter(&denominator)) {
+            return Some((format!(" d{dep}/d{ind}"), after));
+        }
+    }
     // A script or tight postfix after `\frac` binds to the whole
     // fraction in LaTeX (`\frac{x}{2}^2` is `(x/2)^2`), while the plain
     // `(num)/(den)` spelling would hand the script to the denominator
@@ -1195,6 +1213,14 @@ mod tests {
         assert_eq!(canon("\\sqrt[2]{x}"), "sqrt(x)");
         assert_eq!(canon("\\sqrt[3]{x}"), "sqrt[3](x)");
         assert_eq!(canon("\\frac{d}{dx}(x^2)"), "((d)/(dx)) (x^2)");
+        // A derivative with a dependent letter is one typed spelling, not
+        // a quotient of letter pairs, and keeps its leading space so it
+        // sits as its own factor.
+        assert_eq!(canon("\\frac{dy}{dx}"), "dy/dx");
+        assert_eq!(canon("2y\\frac{dy}{dx}"), "2y dy/dx");
+        assert_eq!(canon("\\frac{dV}{dt}"), "dV/dt");
+        assert_eq!(canon("\\frac{dx}{dy}"), "dx/dy");
+        assert_eq!(canon("\\frac{dx}{dy}^2"), "((dx)/(dy))^2");
         for refused in [
             "\\frac12",
             "\\dfrac12",

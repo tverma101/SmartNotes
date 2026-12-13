@@ -278,6 +278,14 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     let stats = StatsScope::new(&paras);
     let triangles = TriangleScope::new(&paras);
     let signs = SignChartScope::new(&paras);
+    // A stated number inside an implicit-differentiation box (`r = 3`
+    // between a relation and its rate) is context for that derivation,
+    // even when another lane reads the same shape as its own parameter
+    // (`r` the common ratio): it rides inside the run below.
+    let implicit_scope = crate::math::ImplicitScope::new(&paras);
+    let implicit_assignment = |at: usize| {
+        implicit_scope.relation_index().is_some() && implicit_scope.is_assignment_at(at)
+    };
     let mut out = vec![None; paras.len()];
     // A finite-set definition is context for its own box, not a graded
     // claim; a malformed or conflicting declaration is grey in place. A
@@ -451,6 +459,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             && !is_series_claim(line)
             && !is_discrete_claim(line)
             && !is_polar_relation_line(line)
+            && !implicit_assignment(at)
         {
             out[at] = if over_budget(line) {
                 Some(LineState::Unsupported(StepError::Overflow))
@@ -501,7 +510,8 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                         || (is_sequence_claim(paras[i].trim())
                             && !is_series_claim(paras[i].trim())
                             && !is_discrete_claim(paras[i].trim())
-                            && !is_polar_relation_line(paras[i].trim())))            })
+                            && !is_polar_relation_line(paras[i].trim())
+                            && !implicit_assignment(i)))            })
             .unwrap_or(paras.len());
         let group: Vec<usize> = (at..end).filter(|&i| !transparent(i)).collect();
         // One equation is a premise, not a step; leave it and lone graph

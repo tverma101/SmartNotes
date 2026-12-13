@@ -431,7 +431,7 @@ fn excluded(line: &str) -> bool {
 /// matrix, complex, multivariable and improper-integral lines get none.
 pub fn topic(previous: Option<&str>, line: &str, state: &LineState) -> Option<Concept> {
     match state {
-        LineState::TrigDomainOnly { .. } | LineState::Premise | LineState::Carried { .. } | LineState::Unsupported(_) => return None,
+        LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } | LineState::Premise | LineState::Carried { .. } | LineState::Unsupported(_) => return None,
         LineState::Limit { .. } => return Some(Concept::Limits),
         LineState::Derivative { .. } => return Some(Concept::Derivatives),
         LineState::Trig { .. } => return Some(Concept::Trigonometry),
@@ -607,7 +607,7 @@ impl App {
             | LineState::Stats
             | LineState::LongDivision => true,
             LineState::Wrong { .. } => false,
-            LineState::TrigDomainOnly { .. } | LineState::Premise | LineState::Carried { .. } | LineState::Unsupported(_) => return,
+            LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } | LineState::Premise | LineState::Carried { .. } | LineState::Unsupported(_) => return,
         };
         let step = step_key(note, question, place);
         let Some(topic) = topic(previous, line, state) else {

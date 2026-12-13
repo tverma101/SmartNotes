@@ -20,7 +20,7 @@ walker instead walks its tree on a heap stack, so it takes the full parser
 depth on a 1 MiB thread in every profile. `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
-`rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `trig_two.rs`, `limit.rs`, `derivative.rs`,
+`rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `trig_two.rs`, `limit.rs`, `derivative.rs`, `implicit.rs`,
 `mixed_trig.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
 `taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs`, `stats.rs`, `coord.rs`,
@@ -623,6 +623,49 @@ written, non-differentiable pieces, radicals and trigonometric or exponential
 functions are outside this lane and stay grey. These claims are
 self-contained: they are checked even as the first line, they neither supply
 nor break algebra context, and no line is judged by two lanes.
+
+Implicit differentiation and related rates are checked as derivations. The
+first line is the relation and stays context; the lane starts only when a
+later line in the same box differentiates it, so a lone relation keeps its
+existing owner and verdict. Each derivative (`dy/dx`, `y'`, `dV/dt`, a
+differential `dx`) is its own unknown. The relation is differentiated
+exactly, letter by letter, into one linear form in those unknowns over
+exact polynomials and rational functions; a line is green exactly when it
+is a nonzero multiple of that form, modulo the relation itself, decided
+by exact polynomial division in one letter over rational functions.
+Scaling by a nonzero constant is fine, and a solved form such as
+`dy/dx = -x/y` is green when substituting it satisfies the differentiated
+relation, using the relation itself where needed (`-x/y` and `x/(-y)`
+agree; on `xy = 1`, `y' = -y/x` and `y' = -1/x^2` agree). The operator
+line `d/dx (x^2 + y^2) = d/dx (25)` is the relation written under the
+operator and is context the same way.
+
+Stated numbers are context, not claims: a point line `(3, 4)`, `x = 3` with
+`y = 4`, a trailing `at (3, 4)`, or rates such as `r = 3` and `dr/dt = 2`
+supply exact values, and a value line such as `dy/dx = -3/4` or
+`dV/dt = 72 pi` is green exactly when substituting the stated numbers
+into the differentiated relation gives that value. Only numbers stated
+before the line count. Differentials follow the same rule: `y = x^2` then
+`dy = 2x dx` is green.
+
+Where a line is undefined at a point on the relation where the previous
+line is defined (a solved form at `y = 0`, a logarithm step at a negative
+point), the line is yellow with that exact point, never green and never
+red. A wrong line is red only with an exact witness: a point on the
+relation where the two lines demand different derivative values, or the
+differing substituted values at a stated point. A line with every
+derivative factor dropped (`2x + 2y = 0` after the circle) is red the
+same way, with the differentiated terms as the witness. With no exact
+witness the line stays grey, and past the exact budget everything stays
+grey. Later lines are never proven from a wrong one: they are carried red
+or recovered only by a line that follows from the relation itself.
+
+Logarithmic differentiation is the same lane: from `y = x^x`, taking logs
+(`ln(y) = x ln(x)`) is green exactly where both sides are defined and
+yellow at an exact point outside that domain, then each following line is
+judged against the differentiated log relation (`y'/y = ln(x) + 1`, then
+`y' = x^x (ln(x) + 1)`). Only bounded exact expansions are attempted;
+anything wider stays grey.
 
 Exact integration checking covers three written claims. An antiderivative is
 `int f dx = F` or `∫ f dx = F`; it is proven by differentiating `F` exactly

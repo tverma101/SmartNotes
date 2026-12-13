@@ -628,7 +628,7 @@ fn verdict(state: &LineState) -> State {
         | LineState::LongDivision
         | LineState::Stats => State::Right,
         LineState::Wrong { .. } | LineState::Carried { .. } => State::Wrong,
-        LineState::TrigDomainOnly { .. } => State::DomainOnly,
+        LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => State::DomainOnly,
         LineState::Premise | LineState::Unsupported(_) => State::Unread,
     }
 }

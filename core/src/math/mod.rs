@@ -32,6 +32,7 @@ mod exact;
 mod exp_log;
 mod givens;
 mod improper;
+mod implicit;
 mod inequality;
 mod integrals;
 mod limit;
@@ -126,7 +127,7 @@ pub use self::evidence::{
     DerivativeCheck,
     DerivativeDomain, DerivativeEvidence, DiscreteCheck, DiscreteElement, DiscreteEvidence,
     DivisionEvidence,
-    ExtremumKind, ImproperCheck, ImproperClaim, ImproperEvidence, ImproperVerdict, IntegralCheck,
+    ExtremumKind, ImplicitEvidence, ImproperCheck, ImproperClaim, ImproperEvidence, ImproperVerdict, IntegralCheck,
     IntegralEvidence, LimitClaim, LimitValue, LongDivisionEvidence, PrecalcEvidence,
     ProbabilityCheck,
     ProbabilityEvidence, RadiusValue,
@@ -146,5 +147,10 @@ pub use self::probability::{
 pub use self::limit::{is_limit, limit_claim};
 pub use self::parser::{parse, ParseError};
 pub use self::quadratic::Surd;
+pub use self::implicit::{
+    derivation_step as implicit_derivation_step,
+    is_differentiated_line as is_implicit_differentiated_line, ImplicitScope, ImplicitVerdict,
+    ImplicitVerdictKind,
+};
 pub use self::trig::trig_claim;
 pub use self::units::{is_unit_claim, unit_claim};

@@ -347,6 +347,20 @@ pub enum IntegralEvidence {
     /// A precalculus claim (conic, polar, parametric, triangle or
     /// sign-chart lane) is false with exact evidence.
     Precalc(PrecalcEvidence),
+    /// An implicit differentiation or related-rates claim is false with
+    /// exact evidence: a point on the relation, or the differing terms.
+    Implicit(Box<ImplicitEvidence>),
+}
+
+/// Exact evidence for a false implicit differentiation or related-rates
+/// step. `at` is the exact point on the relation where the step fails (empty
+/// when the differing terms themselves are the witness); `expected` and
+/// `claimed` render the exact forms compared there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImplicitEvidence {
+    pub at: Vec<(char, Rational)>,
+    pub expected: String,
+    pub claimed: String,
 }
 
 /// What an improper-integral line claims. A value claim names one finite
@@ -1199,6 +1213,12 @@ impl Counterexample {
     }
 
     /// Exact evidence for a false antiderivative, definite integral or area.
+    pub(crate) fn implicit(evidence: ImplicitEvidence) -> Self {
+        let mut out = Self::integral(IntegralEvidence::Implicit(Box::new(evidence.clone())));
+        out.values = evidence.at;
+        out
+    }
+
     pub fn integral(evidence: IntegralEvidence) -> Self {
         Counterexample {
             values: Vec::new(),
@@ -1629,4 +1649,7 @@ pub enum StepError {
     /// A sign-chart or rational-function claim is malformed or outside the
     /// exact bounded forms.
     UnsupportedSignChart,
+    /// An implicit differentiation or related-rates step is malformed or
+    /// outside the exact bounded forms.
+    UnsupportedImplicit,
 }

@@ -53,6 +53,12 @@ pub enum LineState {
     /// Like the other identity claims it neither supplies nor breaks
     /// derivation context.
     TrigDomainOnly { evidence: Box<crate::math::TrigEvidence> },
+    /// An implicit differentiation step proven equal wherever both sides
+    /// are defined, whose domains differ at the exact point in the
+    /// evidence: yellow, never a guess and never red.
+    ImplicitDomainOnly {
+        evidence: Box<crate::math::ImplicitEvidence>,
+    },
     /// A self-contained unit conversion or dimensional arithmetic claim was
     /// proven in exact base units.
     Unit,
@@ -262,6 +268,12 @@ fn check_inner_with_deps(
     // algebra context untouched.
     let mut bounded: Option<usize> = None;
     let mut bounded_root: Option<usize> = None;
+    // Implicit differentiation and related rates: the relation line (the
+    // premise this lane takes, only when a later line differentiates it)
+    // and every stated number in the box. Steps are judged fresh against
+    // that scope, never through the pair cache.
+    let implicit_scope = crate::math::ImplicitScope::new(lines);
+    let mut implicit_relation: Option<usize> = None;
     // Premise lines of a consecutive-line system (CHK-51): linear equations
     // joined so far, judged as one context by the lines that follow them.
     let mut system_premises: Vec<usize> = Vec::new();
@@ -382,9 +394,116 @@ fn check_inner_with_deps(
             states.push(state);
             continue;
         }
+        // An implicit differentiation, related-rates, differential or
+        // logarithmic step is judged fresh against the relation premise
+        // and the box's stated numbers, before the self-contained
+        // derivative lane would claim a `d/dx (…)` operator line. It is
+        // never cached as a pair: its verdict depends on those lines.
+        if let Some(rel_idx) = implicit_relation {
+            // A stated number is data, not a claim: an assignment line is
+            // context unless the differentiated line and the stated
+            // numbers together prove it (a value at a point, a rate
+            // substituted). A wrong or undecided assignment stays
+            // context and is never red here.
+            let is_assign = implicit_scope.is_assignment_at(i);
+            let prev_is_implicit = last_proven.is_some_and(|p| {
+                p == rel_idx || crate::math::is_implicit_differentiated_line(lines[p])
+            });
+            if is_assign
+                || crate::math::is_implicit_differentiated_line(line)
+                || prev_is_implicit
+            {
+                let previous = last_proven.map(|p| lines[p]);
+                match crate::math::implicit_derivation_step(
+                    &implicit_scope,
+                    lines[rel_idx],
+                    previous,
+                    line,
+                    i,
+                ) {
+                    Some(Ok(verdict)) => {
+                        if is_assign
+                            && matches!(verdict.kind, crate::math::ImplicitVerdictKind::Wrong(_))
+                        {
+                            bounded = None;
+                            bounded_root = None;
+                            states.push(LineState::Premise);
+                            continue;
+                        }
+                        let mut used = verdict.used.clone();
+                        if !used.contains(&rel_idx) {
+                            used.push(rel_idx);
+                        }
+                        if let Some(p) = last_proven {
+                            if p != rel_idx && !used.contains(&p) {
+                                used.push(p);
+                            }
+                        }
+                        match verdict.kind {
+                            crate::math::ImplicitVerdictKind::Right => {
+                                states.push(if root.is_some() {
+                                    LineState::Recovered
+                                } else {
+                                    LineState::Proven
+                                });
+                                last_proven = Some(i);
+                                root = None;
+                            }
+                            crate::math::ImplicitVerdictKind::DomainOnly(evidence) => {
+                                states.push(LineState::ImplicitDomainOnly { evidence });
+                                last_proven = Some(i);
+                                root = None;
+                            }
+                            crate::math::ImplicitVerdictKind::Wrong(evidence) => {
+                                let counterexample =
+                                    crate::math::Counterexample::implicit(*evidence);
+                                if let Some(r) = root {
+                                    if !used.contains(&r) {
+                                        used.push(r);
+                                    }
+                                    states.push(LineState::Carried {
+                                        root: r,
+                                        counterexample,
+                                    });
+                                } else {
+                                    states.push(LineState::Wrong { counterexample });
+                                    root = Some(i);
+                                }
+                                deps[i] = Some(used);
+                            }
+                        }
+                        continue;
+                    }
+                    Some(Err(error)) => {
+                        if is_assign {
+                            bounded = None;
+                            bounded_root = None;
+                            states.push(LineState::Premise);
+                            continue;
+                        }
+                        states.push(LineState::Unsupported(error));
+                        last_proven = None;
+                        root = None;
+                        broken = true;
+                        implicit_relation = None;
+                        continue;
+                    }
+                    None => {
+                        if is_assign {
+                            bounded = None;
+                            bounded_root = None;
+                            states.push(LineState::Premise);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         // A derivative claim is also an exercise in itself. It is checked on
-        // its own, and it neither supplies nor breaks algebra context.
-        if is_derivative(line) {
+        // its own, and it neither supplies nor breaks algebra context. An
+        // operator-form relation line (`d/dx (x^2 + y^2) = d/dx (25)`) is
+        // this lane's premise instead, when a later line differentiates it.
+        if is_derivative(line) && implicit_scope.relation_index() != Some(i) {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match derivative_claim(line) {
@@ -890,6 +1009,26 @@ fn check_inner_with_deps(
             states.push(state);
             continue;
         }
+        // An implicit relation is the premise of its lane only when a
+        // later line in this box differentiates it (the scope's lookahead);
+        // alone it keeps its existing owner below.
+        if implicit_relation.is_none()
+            && last_proven.is_none()
+            && !broken
+            && !premise_taken
+            && implicit_scope.relation_index() == Some(i)
+            && states.iter().all(|s| {
+                matches!(
+                    s,
+                    LineState::Premise | LineState::Unsupported(StepError::Overflow)
+                )
+            })
+        {
+            states.push(LineState::Premise);
+            last_proven = Some(i);
+            implicit_relation = Some(i);
+            continue;
+        }
         // The first supported algebra line is the premise, wherever it
         // sits: valid definitions and data declarations before it are
         // context lines and do not take its place. A self-contained claim
@@ -911,6 +1050,9 @@ fn check_inner_with_deps(
                 Step::Right => {
                     states.push(LineState::Premise);
                     last_proven = Some(i);
+                    if implicit_scope.relation_index() == Some(i) {
+                        implicit_relation = Some(i);
+                    }
                     // A linear equation first line may be the first equation
                     // of a consecutive-line system; later lines decide.
                     if crate::system::context(&[line]).is_ok() {
@@ -938,6 +1080,7 @@ fn check_inner_with_deps(
             last_proven = Some(i);
             root = None;
             broken = false;
+            implicit_relation = (implicit_scope.relation_index() == Some(i)).then_some(i);
             system_premises.clear();
             continue;
         }
@@ -1074,6 +1217,7 @@ fn check_inner_with_deps(
                 states.push(LineState::Premise);
                 last_proven = Some(i);
                 root = None;
+                implicit_relation = None;
                 if crate::system::context(&[line]).is_ok() {
                     system_premises = vec![i];
                 }
@@ -1088,6 +1232,7 @@ fn check_inner_with_deps(
                     last_proven = None;
                     root = None;
                     broken = true;
+                    implicit_relation = None;
                 }
             }
         }

@@ -25,6 +25,9 @@ pub fn is_relation(input: &str) -> bool {
     {
         return true;
     }
+    if implicit::is_claim_line(input) || implicit::is_assignment_line(input) {
+        return true;
+    }
     if crate::system::shaped(input) {
         return crate::system::parses(input);
     }
@@ -58,6 +61,9 @@ pub fn is_identity(input: &str) -> bool {
 /// Whether a paragraph is one or more complete equations, with no inequality.
 /// This keeps equation-only hints away from inequality lines.
 pub fn is_equation(input: &str) -> bool {
+    if !is_derivative(input) && !is_limit(input) && implicit::is_differentiated_line(input) {
+        return true;
+    }
     if is_limit(input)
         || is_derivative(input)
         || is_application_claim(input)
@@ -376,6 +382,12 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             },
             Err(error) => Step::Unsupported(error),
         };
+    }
+    // An implicit differentiation or related-rates step is judged against
+    // the relation above it, before the self-contained derivative lane
+    // would claim a `d/dx (…)` operator line.
+    if let Some(step) = implicit::step_pair(previous, current) {
+        return step.unwrap_or_else(Step::Unsupported);
     }
     let prev_derivative = is_derivative(previous);
     let cur_derivative = is_derivative(current);
