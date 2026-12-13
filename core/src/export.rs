@@ -1,11 +1,12 @@
 //! Saves a note as a PDF. Ink stays sharp because it is drawn, not pictured.
-use crate::draw::{Rect, Text};
+use crate::draw::{face_bytes, Face, Rect, Text};
 use crate::graph::Drawn;
 use crate::model::{page_rect, Body, Id, Nib, Note, Point, Template, PAGE_H, PAGE_W};
 use crate::paper::{ruling, RULE};
 use crate::store;
 use crate::theme::*;
 use crate::words::{self as set, Mark, LEAD};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::io;
 use std::path::Path;
@@ -394,6 +395,183 @@ fn clean_mark(state: &crate::check::LineState) -> Option<CleanMark> {
     })
 }
 
+/// Big-endian reads from a font file, for the few tables a PDF font
+/// descriptor needs.
+fn be_u16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?]))
+}
+
+fn be_i16(b: &[u8], at: usize) -> Option<i16> {
+    be_u16(b, at).map(|v| v as i16)
+}
+
+/// Where a table starts in a font file.
+fn ttf_table(b: &[u8], tag: &[u8; 4]) -> Option<usize> {
+    let n = be_u16(b, 4)? as usize;
+    for i in 0..n {
+        let rec = 12 + i * 16;
+        if b.get(rec..rec + 4)? == tag {
+            return be_u16(b, rec + 8).map(|v| v as usize);
+        }
+    }
+    None
+}
+
+/// The PostScript name (nameID 6) a font calls itself, for its PDF
+/// BaseFont.
+fn ttf_postscript_name(b: &[u8]) -> Option<String> {
+    let off = ttf_table(b, b"name")?;
+    let count = be_u16(b, off + 2)? as usize;
+    let strings = off + be_u16(b, off + 4)? as usize;
+    let mut best: Option<(u8, String)> = None;
+    for i in 0..count {
+        let rec = off + 6 + i * 12;
+        let (Some(platform), Some(name_id), Some(len), Some(soff)) = (
+            be_u16(b, rec),
+            be_u16(b, rec + 6),
+            be_u16(b, rec + 8),
+            be_u16(b, rec + 10),
+        ) else {
+            continue;
+        };
+        if name_id != 6 {
+            continue;
+        }
+        let Some(slice) = b.get(strings + soff as usize..strings + soff as usize + len as usize) else {
+            continue;
+        };
+        let text = if platform == 3 {
+            let units: Vec<u16> = slice.chunks(2).filter_map(|c| <[u8; 2]>::try_from(c).ok()).map(u16::from_be_bytes).collect();
+            match String::from_utf16(&units) {
+                Ok(t) => t,
+                Err(_) => continue,
+            }
+        } else if platform == 1 {
+            slice.iter().map(|&c| c as char).collect()
+        } else {
+            continue;
+        };
+        let priority = if platform == 3 { 0 } else { 1 };
+        if best.as_ref().is_none_or(|(p, _)| priority < *p) {
+            best = Some((priority, text));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// Units per em, bounding box, ascent and descent, in font units.
+fn ttf_metrics(b: &[u8]) -> Option<(f32, i32, i32, i32, i32, i32, i32)> {
+    let head = ttf_table(b, b"head")?;
+    let hhea = ttf_table(b, b"hhea")?;
+    Some((
+        be_u16(b, head + 18)? as f32,
+        be_i16(b, head + 36)? as i32,
+        be_i16(b, head + 38)? as i32,
+        be_i16(b, head + 40)? as i32,
+        be_i16(b, head + 42)? as i32,
+        be_i16(b, hhea + 4)? as i32,
+        be_i16(b, hhea + 6)? as i32,
+    ))
+}
+
+/// The advance of one glyph, in font units.
+fn ttf_advance(b: &[u8], gid: u16) -> Option<u16> {
+    let hhea = ttf_table(b, b"hhea")?;
+    let hmtx = ttf_table(b, b"hmtx")?;
+    let n = be_u16(b, hhea + 34)? as usize;
+    if n == 0 {
+        return None;
+    }
+    be_u16(b, hmtx + (gid as usize).min(n - 1) * 4)
+}
+
+/// What a drawn glyph reads back as in extracted text: the dot
+/// operator stands for the middle dot it was drawn for, and the not
+/// overlay (a private-use glyph) reads as the combining slash that
+/// completes a `≠`.
+fn pdf_unicode(ch: char) -> u32 {
+    match ch {
+        '⋅' => 0xB7,
+        '\u{E020}' => 0x338,
+        _ => ch as u32,
+    }
+}
+
+fn utf16_hex(cp: u32) -> String {
+    if cp <= 0xFFFF {
+        format!("{cp:04X}")
+    } else {
+        let v = cp - 0x10000;
+        format!("{:04X}{:04X}", 0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF))
+    }
+}
+
+/// Embeds one face as a Type0 font keyed by glyph index (the codes in
+/// the content stream are glyph ids), with a ToUnicode map so the text
+/// stays selectable. Returns the font object and where each character
+/// lives: resource `name` and glyph code.
+/// Where each character of an embedded face lives in the PDF:
+/// resource name and glyph code.
+type FaceGlyphs = HashMap<(Face, char), (String, u16)>;
+
+fn embed_face(p: &mut Pdf, text: &Text, face: Face, name: &str, glyphs: &BTreeSet<char>) -> (usize, FaceGlyphs) {
+    let bytes = face_bytes(face);
+    let fallback = match face {
+        Face::Regular => "Geist-Regular",
+        Face::SemiBold => "Geist-SemiBold",
+        Face::Math => "KaTeX_Main-Regular",
+        Face::MathItalic => "KaTeX_Math-Italic",
+        Face::MathSize1 => "KaTeX_Size1-Regular",
+        Face::MathSize2 => "KaTeX_Size2-Regular",
+        Face::MathSize3 => "KaTeX_Size3-Regular",
+        Face::MathSize4 => "KaTeX_Size4-Regular",
+    };
+    let ps: String = ttf_postscript_name(bytes)
+        .unwrap_or_else(|| fallback.to_string())
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || "-_.+".contains(c) { c } else { '-' })
+        .collect();
+    let (upem, x0, y0, x1, y1, asc, desc) = ttf_metrics(bytes).unwrap_or((1000.0, 0, -200, 1000, 900, 800, -200));
+    let scaled = |v: i32| (v as f32 * 1000.0 / upem).round() as i32;
+    let file = p.add(&format!("/Length1 {}", bytes.len()), Some(bytes));
+    let desc_obj = p.add(
+        &format!(
+            "<</Type/FontDescriptor/FontName/{ps}/Flags 32/FontBBox[{},{},{},{}]/Ascent {}/Descent {}/CapHeight {}/StemV 80/FontFile2 {file} 0 R>>",
+            scaled(x0),
+            scaled(y0),
+            scaled(x1),
+            scaled(y1),
+            scaled(asc),
+            scaled(desc),
+            scaled(asc)
+        ),
+        None,
+    );
+    let mut ids: Vec<(u16, char)> = glyphs.iter().map(|&ch| (text.glyph_index(face, ch), ch)).filter(|(g, _)| *g != 0).collect();
+    ids.sort();
+    let mut widths = String::new();
+    for &(gid, _) in &ids {
+        let w = ttf_advance(bytes, gid).map(|a| scaled(a as i32)).unwrap_or(1000);
+        let _ = write!(widths, "{gid} [{w}] ");
+    }
+    let cid = p.add(
+        &format!("<</Type/Font/Subtype/CIDFontType2/BaseFont/{ps}/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor {desc_obj} 0 R/DW 1000/W[{widths}]>>"),
+        None,
+    );
+    let mut cmap = String::from("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
+    for chunk in ids.chunks(100) {
+        let _ = writeln!(cmap, "{} beginbfchar", chunk.len());
+        for &(gid, ch) in chunk {
+            let _ = writeln!(cmap, "<{gid:04X}> <{}>", utf16_hex(pdf_unicode(ch)));
+        }
+        cmap.push_str("endbfchar\n");
+    }
+    cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    let tu = p.add("", Some(cmap.as_bytes()));
+    let font = p.add(&format!("<</Type/Font/Subtype/Type0/BaseFont/{ps}/Encoding/Identity-H/DescendantFonts[{cid} 0 R]/ToUnicode {tu} 0 R>>"), None);
+    (font, ids.into_iter().map(|(gid, ch)| ((face, ch), (name.to_string(), gid))).collect())
+}
+
 /// One typeset question as a clean PDF: the worksheet crop first when the
 /// question sits on a printed page, then each readable line typeset as
 /// vector text with its verdict mark. None when no line can be typeset.
@@ -419,6 +597,26 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
     p.add("<</BM/Multiply>>", None);
     p.add("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", None);
 
+    // The faces these lines actually use, embedded whole, so the copy
+    // matches the screen glyph for glyph and its text stays selectable.
+    let mut used_faces: HashMap<Face, BTreeSet<char>> = HashMap::new();
+    for (lay, _) in &rows {
+        for g in &lay.glyphs {
+            used_faces.entry(g.face).or_default().insert(g.ch);
+        }
+    }
+    let mut glyph_fonts: HashMap<(Face, char), (String, u16)> = HashMap::new();
+    let mut font_res = String::from("/F1 3 0 R/F2 4 0 R");
+    let mut next_font = 4;
+    for face in [Face::Math, Face::MathItalic, Face::MathSize1, Face::MathSize2, Face::MathSize3, Face::MathSize4, Face::Regular, Face::SemiBold] {
+        let Some(chars) = used_faces.get(&face) else { continue };
+        let name = format!("F{next_font}");
+        next_font += 1;
+        let (obj, map) = embed_face(&mut p, text, face, &name, chars);
+        let _ = write!(font_res, "/{name} {obj} 0 R");
+        glyph_fonts.extend(map);
+    }
+
     const W: f32 = 612.0;
     const H: f32 = 792.0;
     const MARGIN: f32 = 40.0;
@@ -434,7 +632,7 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
             let _ = write!(x, "/I{o} {o} 0 R");
         }
         pages.push(p.add(
-            &format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 {W} {H}]/Contents {content} 0 R/Resources<</Font<</F1 3 0 R/F2 4 0 R/F3 6 0 R>>/ExtGState<</M 5 0 R>>/XObject<<{x}>>>>>>"),
+            &format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 {W} {H}]/Contents {content} 0 R/Resources<</Font<<{font_res}>>/ExtGState<</M 5 0 R>>/XObject<<{x}>>>>>>"),
             None,
         ));
     };
@@ -470,17 +668,10 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
             let _ = writeln!(out, "{} RG {:.2} w {:.2} {:.2} m {:.2} {:.2} l S", rgb_of(seen(INK, PAPER)), r.thick * em, MARGIN + r.x1 * em, baseline + r.y1 * em, MARGIN + r.x2 * em, baseline + r.y2 * em);
         }
         for g in &lay.glyphs {
-            let (font, shown) = match symbol_code(g.ch) {
-                Some(code) => ("F3", char::from(code).to_string()),
-                None => ("F1", if g.ch == '′' { "'".to_string() } else { g.ch.to_string() }),
-            };
-            let _ = write!(out, "{} rg BT 1 0 0 -1 {:.2} {:.2} Tm /{font} {:.2} Tf ", rgb_of(seen(INK, PAPER)), MARGIN + g.x * em, baseline + g.y * em, em * g.scale);
-            if font == "F3" {
-                symbols(&mut out, &shown);
-            } else {
-                words(&mut out, &shown);
-            }
-            out.push_str(" Tj ET\n");
+            // Each glyph's face was embedded above from these very
+            // rows, and the code shown is its glyph index in that face.
+            let Some((font, gid)) = glyph_fonts.get(&(g.face, g.ch)) else { continue };
+            let _ = writeln!(out, "{} rg BT 1 0 0 -1 {:.2} {:.2} Tm /{font} {:.2} Tf <{gid:04X}> Tj ET", rgb_of(seen(INK, PAPER)), MARGIN + g.x * em, baseline + g.y * em, em * g.scale);
         }
         if let Some(mark) = mark {
             let (mx, my) = (W - MARGIN - 16.0, baseline - (lay.ascent - lay.descent) / 2.0 * em);
@@ -666,8 +857,11 @@ mod tests {
         let bytes = clean_copy_question(&clean_note(), 0, &Text::default(), &dir).expect("a clean copy");
         assert!(bytes.starts_with(b"%PDF"), "not a PDF: {bytes:?}");
         let content = text(&bytes);
-        assert!(content.contains("/F3"), "the root uses the symbol font: {content}");
-        assert!(content.contains("\\326"), "the root glyph reached the PDF: {content}");
+        // The root is drawn from the embedded maths face, by glyph
+        // index, not through the PDF Symbol font.
+        let gid = Text::default().glyph_index(Face::Math, '√');
+        assert!(content.contains(&format!("<{gid:04X}>")), "the root glyph reached the PDF: {content}");
+        assert!(!content.contains("\\326"), "the Symbol-font root code is gone: {content}");
         assert!(content.contains(" l S"), "the fraction bar is a drawn rule: {content}");
         assert!(!content.contains("(?)"), "a glyph became a question mark: {content}");
         assert!(!content.contains("/I"), "no picture belongs in a plain clean copy: {content}");
@@ -749,6 +943,54 @@ mod tests {
             .collect();
         assert!(xs.len() > 100, "every glyph is placed: {}", xs.len());
         assert!(xs.iter().all(|&x| (40.0..612.0 - 40.0).contains(&x)), "a glyph left the page: {xs:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The clean copy embeds the maths faces its lines use (and no
+    /// others), and its text layer reads back what was typeset.
+    #[test]
+    fn clean_copy_embeds_the_maths_faces_and_text_reads_back() {
+        let dir = folder("clean-copy-embed");
+        let mut n = clean_note();
+        n.line_texts.insert(
+            0,
+            vec![
+                "sqrt(θ)=π".into(),
+                "∫_0^1 x^2 dx ≠ 0".into(),
+                "a·b ≤ 2".into(),
+            ],
+        );
+        use crate::check::LineState;
+        n.set_line_states(0, vec![LineState::Premise, LineState::Premise, LineState::Premise]);
+        let bytes = clean_copy_question(&n, 0, &Text::default(), &dir).expect("a clean copy");
+        let raw = String::from_utf8_lossy(&bytes);
+        assert!(raw.contains("/FontFile2"), "a font file is embedded: {raw:.200}");
+        assert!(raw.contains("/Subtype/Type0"), "a Type0 font: {raw:.200}");
+        assert!(raw.contains("/ToUnicode"), "a ToUnicode map: {raw:.200}");
+        // Math (digits, root), Math-Italic (θ, x) and Size2 (∫) are
+        // used here; the other faces stay out of the file.
+        assert_eq!(raw.matches("/FontFile2").count(), 3, "only the used faces are embedded");
+        // Every used glyph is shown by glyph index and reads back
+        // through its face's ToUnicode map. (The app's worksheet
+        // extractor refuses flipped text matrices outright; ordinary
+        // readers extract these lines through the map.)
+        let content = text(&bytes);
+        let t = Text::default();
+        let shown = |face: Face, ch: char, uni: u32| {
+            let gid = t.glyph_index(face, ch);
+            assert!(gid != 0, "{ch} has no glyph in {face:?}");
+            assert!(content.contains(&format!("<{gid:04X}> <{uni:04X}>")), "{ch} maps to U+{uni:04X} in ToUnicode: {content:.400}");
+            assert!(content.contains(&format!("<{gid:04X}> Tj")), "{ch} is shown by index: {content:.400}");
+        };
+        shown(Face::Math, '√', 0x221A);
+        shown(Face::MathItalic, 'θ', 0x3B8);
+        shown(Face::MathItalic, 'π', 0x3C0);
+        shown(Face::MathSize2, '∫', 0x222B);
+        // The dot operator reads back as the middle dot it stands
+        // for, and the not overlay as the combining slash completing ≠.
+        shown(Face::Math, '⋅', 0xB7);
+        shown(Face::Math, '=', 0x3D);
+        shown(Face::Math, '\u{E020}', 0x338);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

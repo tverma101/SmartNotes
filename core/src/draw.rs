@@ -232,6 +232,21 @@ struct Glyph {
     advance: f32,
 }
 
+/// The font file behind a face, so a PDF can embed the very face the
+/// screen drew with.
+pub(crate) fn face_bytes(face: Face) -> &'static [u8] {
+    match face {
+        Face::Regular => include_bytes!("../../assets/fonts/Geist-Regular.ttf"),
+        Face::SemiBold => include_bytes!("../../assets/fonts/Geist-SemiBold.ttf"),
+        Face::Math => include_bytes!("../../assets/fonts/KaTeX_Main-Regular.ttf"),
+        Face::MathItalic => include_bytes!("../../assets/fonts/KaTeX_Math-Italic.ttf"),
+        Face::MathSize1 => include_bytes!("../../assets/fonts/KaTeX_Size1-Regular.ttf"),
+        Face::MathSize2 => include_bytes!("../../assets/fonts/KaTeX_Size2-Regular.ttf"),
+        Face::MathSize3 => include_bytes!("../../assets/fonts/KaTeX_Size3-Regular.ttf"),
+        Face::MathSize4 => include_bytes!("../../assets/fonts/KaTeX_Size4-Regular.ttf"),
+    }
+}
+
 /// The bundled faces, parsed once per process instead of once per scene.
 /// Tests and the snapshot tool make a scene per screen; parsing the same
 /// font bytes every time was most of `App::new`. The maths faces are parsed
@@ -306,6 +321,12 @@ impl Text {
     /// Advance width, ink above the baseline and ink below it for one glyph,
     /// in em units (one unit is the font size). None when the font has no
     /// such glyph, so callers can refuse instead of drawing a stand-in.
+    /// The glyph index of a character in a face (0 when it has none),
+    /// for naming the glyph in a PDF that embeds the face.
+    pub(crate) fn glyph_index(&self, face: Face, ch: char) -> u16 {
+        font_of(face).lookup_glyph_index(ch)
+    }
+
     pub(crate) fn glyph_em(&self, face: Face, ch: char) -> Option<(f32, f32, f32)> {
         let f = font_of(face);
         if f.lookup_glyph_index(ch) == 0 {
