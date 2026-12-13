@@ -2833,6 +2833,63 @@ fn a_broken_file_never_loses_the_others() {
 }
 
 #[test]
+fn a_truncated_or_empty_note_file_is_set_aside_not_overwritten() {
+    // A save cut short, or a file emptied on disk: the bytes are set
+    // aside exactly as they were, and the other notes still open.
+    let dir = folder("truncated-note");
+    App::load(1200.0, 750.0, 2.0, &dir);
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "bin"))
+        .collect();
+    files.sort();
+    assert!(files.len() >= 3, "the samples saved their note files: {}", files.len());
+    let id_of = |p: &Path| p.file_stem().unwrap().to_string_lossy().strip_prefix("note-").unwrap().parse::<u64>().unwrap();
+    let (cut_path, empty_path) = (files[0].clone(), files[1].clone());
+    let kept_id = id_of(&files[2]);
+    let whole = std::fs::read(&cut_path).unwrap();
+    let truncated = whole[..whole.len() / 2].to_vec();
+    std::fs::write(&cut_path, &truncated).unwrap();
+    std::fs::write(&empty_path, b"").unwrap();
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert_eq!(std::fs::read(cut_path.with_extension("unreadable")).unwrap(), truncated, "the truncated bytes survive whole");
+    assert!(!cut_path.exists(), "and are out of the way, not read again next time");
+    assert_eq!(std::fs::read(empty_path.with_extension("unreadable")).unwrap(), b"", "the empty file is kept too");
+    assert!(!empty_path.exists());
+    assert!(app.notes.iter().any(|n| n.id == kept_id), "the other notes still open");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_failed_save_keeps_the_old_file_and_says_so() {
+    // The save writes a fresh file then renames it over the old one.
+    // Block the fresh file and the save must fail without touching
+    // the old one, stay unsaved, say so, and land on the retry.
+    let dir = folder("failed-save");
+    let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    let i = 0;
+    let id = app.notes[i].id;
+    let path = dir.join(format!("note-{id}.bin"));
+    let before = std::fs::read(&path).unwrap();
+    app.notes[i].name = "Changed offline".into();
+    app.notes[i].unsaved = true;
+    let blocked = path.with_extension("new");
+    std::fs::create_dir_all(&blocked).unwrap();
+    app.save();
+    assert_eq!(app.shown_toast(), Some("Couldn't save. Is the tablet full?"));
+    assert!(app.notes[i].unsaved, "still unsaved, so the next save retries it");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "the file on disk is untouched");
+    std::fs::remove_dir_all(&blocked).unwrap();
+    app.save();
+    assert!(!app.notes[i].unsaved, "the retry saves");
+    let again = App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(again.notes.iter().any(|n| n.id == id && n.name == "Changed offline"), "the retried save landed");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_second_unreadable_library_keeps_both_files() {
     let dir = folder("shelf-twice");
     App::load(1200.0, 750.0, 2.0, &dir);
