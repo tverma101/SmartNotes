@@ -1886,6 +1886,25 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_drawn_stroke_keeps_the_text_warm() {
+        let mut n = Note::blank(6, "hand", crate::theme::INK);
+        n.items_mut().push(words("ZEBRA"));
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 1);
+        let (_, crowded) = n.add_drawn_ink(
+            Item::ink(
+                vec![Point { x: 1.0, y: 1.0, r: 1.0 }, Point { x: 9.0, y: 9.0, r: 1.0 }],
+                Nib::Ball,
+                crate::theme::INK,
+            ),
+            [1.0, 1.0],
+        );
+        assert!(!crowded);
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 1, "a hand-drawn stroke keeps the text");
+    }
+
+    #[test]
     fn a_forced_text_revision_wrap_drops_the_stale_cache() {
         let mut n = Note::blank(5, "wrap", crate::theme::INK);
         n.items_mut().push(words("ZEBRA"));
