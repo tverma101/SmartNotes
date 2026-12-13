@@ -420,12 +420,15 @@ pub struct ImplicitEvidence {
 
 /// What an improper-integral line claims. A value claim names one finite
 /// number; `Converges` claims only that the limiting process has a finite
-/// value, and `Diverges` claims that it does not.
+/// value, and `Diverges` claims that it does not. The infinity claims name
+/// the signed direction the integral runs off to, as written `= inf`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImproperClaim {
     Value(Rational),
     Converges,
     Diverges,
+    PositiveInfinity,
+    NegativeInfinity,
 }
 
 /// The exact verdict for one improper integral. A convergent value is always

@@ -86,6 +86,26 @@ fn parse_bound(text: &str) -> Result<Bound, StepError> {
 
 fn parse_claim(text: &str) -> Result<ImproperClaim, StepError> {
     let word = text.trim().to_ascii_lowercase();
+    // A signed infinity written as the value (`= inf`, `= ∞`) claims the
+    // direction of divergence, judged against the primitive's dominant
+    // term in `improper_claim`, never as a finite number.
+    let infinity: String = word
+        .chars()
+        .map(|c| match c {
+            '∞' => "inf".to_string(),
+            '−' => "-".to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    match infinity.as_str().replace(' ', "") {
+        text if matches!(text.as_str(), "inf" | "+inf" | "infinity" | "+infinity") => {
+            return Ok(ImproperClaim::PositiveInfinity);
+        }
+        text if matches!(text.as_str(), "-inf" | "-infinity") => {
+            return Ok(ImproperClaim::NegativeInfinity);
+        }
+        _ => {}
+    }
     if matches!(word.as_str(), "diverges" | "divergent") {
         return Ok(ImproperClaim::Diverges);
     }
@@ -263,6 +283,85 @@ fn strictly_contains_zero(lo: Bound, hi: Bound) -> Result<bool, StepError> {
     Ok(compare_bounds(lo, zero)? == Ordering::Less && compare_bounds(zero, hi)? == Ordering::Less)
 }
 
+fn coefficient_sign(value: Rational) -> i32 {
+    match value.numer().cmp(&0) {
+        Ordering::Less => -1,
+        Ordering::Greater => 1,
+        Ordering::Equal => 0,
+    }
+}
+
+/// The sign of a primitive's infinite limit at one endpoint, when one
+/// exists. The dominant term decides exactly: the most singular power
+/// at a finite zero, the highest power at infinity, and a logarithm
+/// below every power but above every finite term. `None` inside means
+/// the limit there is finite. Approaching zero from below flips an odd
+/// power, as does running to negative infinity.
+fn end_infinite_sign(
+    primitive: &Primitive,
+    at: Bound,
+    from_below: bool,
+) -> Option<Option<i32>> {
+    fn consider(best: &mut Option<(i32, i32)>, rank: i32, value: i32) {
+        if best.is_none_or(|(held, _)| rank > held) {
+            *best = Some((rank, value));
+        }
+    }
+    let mut best: Option<(i32, i32)> = None;
+    for (power, coefficient) in &primitive.terms {
+        let sign = coefficient_sign(*coefficient);
+        if sign == 0 {
+            continue;
+        }
+        match at {
+            Bound::Finite(value) if value.is_zero() => {
+                if *power < 0 {
+                    let side = if from_below && power % 2 != 0 { -1 } else { 1 };
+                    consider(&mut best, -power, sign * side);
+                }
+            }
+            Bound::Finite(_) => {}
+            Bound::PositiveInfinity => {
+                if *power > 0 {
+                    consider(&mut best, *power, sign);
+                }
+            }
+            Bound::NegativeInfinity => {
+                if *power > 0 {
+                    let side = if power % 2 != 0 { -1 } else { 1 };
+                    consider(&mut best, *power, sign * side);
+                }
+            }
+        }
+    }
+    if let Some(coefficient) = primitive.log {
+        let sign = coefficient_sign(coefficient);
+        if sign != 0 {
+            match at {
+                Bound::Finite(value) if value.is_zero() => consider(&mut best, 0, -sign),
+                Bound::Finite(_) => {}
+                _ => consider(&mut best, 0, sign),
+            }
+        }
+    }
+    Some(best.map(|(_, value)| value))
+}
+
+/// The direction a divergent segment runs off to: the infinite end's
+/// sign, negated when the divergence is at the low end. Both ends
+/// infinite would need a comparison this lane does not make, so the
+/// direction stays undecided there.
+fn segment_divergence_sign(primitive: &Primitive, lo: Bound, hi: Bound) -> Option<i32> {
+    match (
+        end_infinite_sign(primitive, lo, false)?,
+        end_infinite_sign(primitive, hi, true)?,
+    ) {
+        (None, Some(high)) => Some(high),
+        (Some(low), None) => Some(-low),
+        _ => None,
+    }
+}
+
 fn segment_value(
     primitive: &Primitive,
     lo: Bound,
@@ -284,7 +383,7 @@ fn evaluate(
     function: &RationalFunction,
     lo: Bound,
     hi: Bound,
-) -> Result<ImproperVerdict, StepError> {
+) -> Result<(ImproperVerdict, Option<i32>), StepError> {
     let monomial = monomial(function)?;
     let (low, high, sign) = match compare_bounds(lo, hi)? {
         Ordering::Greater => (hi, lo, Rational::from_int(-1)),
@@ -314,11 +413,16 @@ fn evaluate(
             Some(value) => total = total.plus(value).ok_or(StepError::Overflow)?,
             // One divergent piece makes the whole improper integral divergent.
             // Two divergent pieces are never cancelled into a principal value.
-            None => return Ok(ImproperVerdict::Diverges),
+            None => {
+                let flip = if sign.numer() < 0 { -1 } else { 1 };
+                let direction = segment_divergence_sign(&primitive, pair[0], pair[1])
+                    .map(|value| value * flip);
+                return Ok((ImproperVerdict::Diverges, direction));
+            }
         }
     }
     total = total.times(sign).ok_or(StepError::Overflow)?;
-    Ok(ImproperVerdict::Converges { value: total })
+    Ok((ImproperVerdict::Converges { value: total }, None))
 }
 
 fn claim_holds(actual: ImproperVerdict, claimed: ImproperClaim) -> bool {
@@ -327,7 +431,11 @@ fn claim_holds(actual: ImproperVerdict, claimed: ImproperClaim) -> bool {
             matches!(actual, ImproperVerdict::Converges { value: actual } if actual == value)
         }
         ImproperClaim::Converges => matches!(actual, ImproperVerdict::Converges { .. }),
-        ImproperClaim::Diverges => matches!(actual, ImproperVerdict::Diverges),
+        ImproperClaim::Diverges
+        | ImproperClaim::PositiveInfinity
+        | ImproperClaim::NegativeInfinity => {
+            matches!(actual, ImproperVerdict::Diverges)
+        }
     }
 }
 
@@ -498,11 +606,36 @@ pub fn improper_claim(input: &str) -> Result<ImproperCheck, StepError> {
     let claimed = parse_claim(right)?;
     let lo = parse_bound(lo)?;
     let hi = parse_bound(hi)?;
-    let actual = match rational_integrand(body) {
+    let (actual, direction) = match rational_integrand(body) {
         Ok(function) => evaluate(&function, lo, hi)?,
-        Err(_) => transcendental_evaluate(body, lo, hi)
-            .ok_or(StepError::UnsupportedImproper)?,
+        Err(_) => (
+            transcendental_evaluate(body, lo, hi)
+                .ok_or(StepError::UnsupportedImproper)?,
+            None,
+        ),
     };
+    // A signed infinity claim needs the direction itself: a proved
+    // opposite direction is wrong, and an unproved direction (a
+    // transcendental primitive, or divergence at both ends) stays grey
+    // rather than borrowing the unsigned divergence verdict.
+    if matches!(claimed, ImproperClaim::PositiveInfinity | ImproperClaim::NegativeInfinity) {
+        let want = if claimed == ImproperClaim::PositiveInfinity {
+            1
+        } else {
+            -1
+        };
+        return match (actual, direction) {
+            (ImproperVerdict::Diverges, Some(found)) if found == want => {
+                Ok(ImproperCheck::Right(actual))
+            }
+            (ImproperVerdict::Diverges, Some(_)) | (ImproperVerdict::Converges { .. }, _) => {
+                Ok(ImproperCheck::Wrong {
+                    evidence: ImproperEvidence::Verdict { actual, claimed },
+                })
+            }
+            _ => Err(StepError::UnsupportedImproper),
+        };
+    }
     if claim_holds(actual, claimed) {
         Ok(ImproperCheck::Right(actual))
     } else {

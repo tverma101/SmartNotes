@@ -5832,6 +5832,8 @@ impl App {
                             }
                             crate::math::ImproperClaim::Converges => "converges".to_string(),
                             crate::math::ImproperClaim::Diverges => "diverges".to_string(),
+                            crate::math::ImproperClaim::PositiveInfinity => "+inf".to_string(),
+                            crate::math::ImproperClaim::NegativeInfinity => "-inf".to_string(),
                         };
                         format!("the improper integral {actual}, not {claimed}")
                     }
