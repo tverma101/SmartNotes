@@ -2991,16 +2991,40 @@ fn the_selection_bar_says_unfavorite_when_every_picked_note_is_starred() {
     d.wait(0.1);
     let drawn = d.app.scene.text.drawn_text();
     assert!(drawn.iter().any(|s| s == "Unfavorite"), "the bar names the action it will take: {drawn:?}");
+    d.app.tap(Hit::StarPicked);
+    assert!(!d.app.notes[2].starred, "the action clears the first star");
+    assert!(!d.app.notes[3].starred, "the action clears the second star");
 }
 #[test]
 fn an_empty_selection_bar_offers_only_select_all() {
-    let mut d = Desk::with(|a| a.section = Section::Trash);
+    let mut d = Desk::with(|a| {
+        a.notes[2].trashed = Some(1);
+        a.section = Section::Trash;
+    });
     d.app.tap(Hit::SelectNone);
     d.app.scene.text.record_text(true);
     d.wait(0.1);
     let drawn = d.app.scene.text.drawn_text();
     assert!(drawn.iter().any(|s| s == "Select all"), "select all is offered: {drawn:?}");
     assert!(!drawn.iter().any(|s| s == "Delete forever"), "nothing picked means no delete: {drawn:?}");
+    d.app.tap(Hit::PickAll);
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    let drawn = d.app.scene.text.drawn_text();
+    assert!(drawn.iter().any(|s| s == "Delete forever"), "select all brings the actions back: {drawn:?}");
+}
+#[test]
+fn select_all_with_no_results_keeps_the_bar_open() {
+    let mut d = Desk::with(|_| {});
+    d.app.tap(Hit::Search);
+    d.write("zzz");
+    d.app.tap(Hit::Save);
+    d.app.tap(Hit::SelectNone);
+    d.app.tap(Hit::PickAll);
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    let drawn = d.app.scene.text.drawn_text();
+    assert!(drawn.iter().any(|s| s == "0 selected"), "the bar stays open: {drawn:?}");
 }
 
 #[test]
