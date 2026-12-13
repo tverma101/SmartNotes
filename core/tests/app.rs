@@ -5023,6 +5023,21 @@ fn spreading_on_a_wrong_step_opens_its_tip_and_sends_nothing() {
     assert_eq!(d.app.wake(), None, "settled idle after opening");
 }
 
+/// Tapping a question's number puts it in focus and opens its panel, so
+/// help has to open there as well.
+#[test]
+fn spreading_on_a_step_opens_its_tip_while_its_question_is_in_focus() {
+    let texts = ["2x + 6 = 14", "2x = 8", "x = 5"];
+    let (mut d, _) = panel_desk(&texts, &panel_states(&texts), false);
+    open_panel(&mut d, 0);
+    let cam = d.app.scene.camera;
+    spread_on_step(&mut d, 2);
+    assert_eq!(d.app.shown_live_tip(), Some("Check the arithmetic on the right side."));
+    assert_eq!(d.app.scene.camera.zoom, cam.zoom, "the page stays put");
+    assert_eq!(d.app.focus, Some(0), "and the question stays in focus");
+    assert_eq!(d.app.shown_question_panel(), Some(0), "with its panel open");
+}
+
 #[test]
 fn spreading_thrice_reaches_consent_and_pinching_backs_out_one_level_at_a_time() {
     let mut d = wrong_step_desk();

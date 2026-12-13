@@ -7513,7 +7513,6 @@ impl App {
     /// lines keep their tap hint. The edge nearest the midpoint wins.
     fn step_pinch_target(&self, a: [f32; 2], b: [f32; 2]) -> Option<StepTarget> {
         if self.reading
-            || self.focus.is_some()
             || self.typing.is_some()
             || self.live.is_some()
             || self.menu.is_some()
@@ -7550,7 +7549,7 @@ impl App {
         let mut best: Option<(f32, StepTarget)> = None;
         for q in n.alive() {
             let frame = n.questions[q].frame;
-            if n.questions[q].script.is_some() {
+            if n.questions[q].script.is_some() || self.focus.is_some_and(|f| f != q) {
                 continue;
             }
             let inside_x = |x: f32| x >= frame.x - margin && x <= frame.right() + margin;
@@ -7652,7 +7651,6 @@ impl App {
     /// proved wrong that the writer has not ignored.
     fn word_pinch_target(&self, a: [f32; 2], b: [f32; 2]) -> Option<StepTarget> {
         if self.reading
-            || self.focus.is_some()
             || self.typing.is_some()
             || self.live.is_some()
             || self.menu.is_some()
@@ -7682,7 +7680,7 @@ impl App {
         let gap = self.gap();
         let mut best: Option<(f32, StepTarget)> = None;
         for (k, item) in n.items().iter().enumerate() {
-            if !item.alive {
+            if !item.alive || self.focus.is_some() && item.question != self.focus {
                 continue;
             }
             let Body::Words { text, size, look, ticks, .. } = &item.body else { continue };

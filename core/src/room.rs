@@ -649,10 +649,10 @@ impl App {
     /// or text box may be in progress, both fingers must sit within the
     /// box's span (a finger's width past either side), one above the
     /// edge and one at or below it, and the full opening must be safe to
-    /// make. The edge nearest the fingers' midpoint wins.
+    /// make. The edge nearest the fingers' midpoint wins. While a question
+    /// is in focus, only its own edge counts.
     pub(crate) fn pinch_target(&mut self, a: [f32; 2], b: [f32; 2]) -> Option<usize> {
         if self.reading
-            || self.focus.is_some()
             || self.typing.is_some()
             || self.live.is_some()
             || self.pressed.is_some()
@@ -670,6 +670,9 @@ impl App {
         let questions: Vec<usize> = self.notes[i].alive().collect();
         let mut best: Option<(f32, usize)> = None;
         for q in questions {
+            if self.focus.is_some_and(|f| f != q) {
+                continue;
+            }
             let f = self.notes[i].questions[q].frame;
             let page = page_at(f.y);
             if !self.notes[i].pages.get(page).is_some_and(|p| p.back.is_some()) {
