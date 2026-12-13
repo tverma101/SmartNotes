@@ -11,6 +11,7 @@ mod derivative;
 mod gather;
 mod implicit;
 mod integral;
+pub(crate) use self::integral::antiderivative;
 mod limit;
 
 use crate::check::{check, LineState};

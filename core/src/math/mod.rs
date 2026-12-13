@@ -15,6 +15,7 @@
 //! modules reach each other through this facade; only the public items below
 //! leave `math`.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 mod algebra;
@@ -25,6 +26,7 @@ mod complex;
 mod conics;
 mod constants;
 mod coord;
+mod definite;
 mod derivative;
 mod discrete;
 mod division;
@@ -76,6 +78,7 @@ pub(in crate::math) use self::derivative::{
 pub(crate) use self::derivative::{flatten_mul, rebuild_mul, subst_x};
 pub(in crate::math) use self::integrals::ftc_text_parts;
 pub(crate) use self::integrals::{antiderivative_candidate, const_value};
+pub(in crate::math) use self::integrals::poly_to_expr;
 pub(in crate::math) use self::exact::*;
 pub(in crate::math) use self::exp_log::{
     constant_log_equal, constant_log_text, exp_log_derivative_claim, exp_written_defined_at,

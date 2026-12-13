@@ -1615,12 +1615,12 @@ fn typed_integrals_are_checked_exactly() {
         )),
         "the tempting proper value is rejected by the divergent verdict: {states:?}"
     );
+    let Some(LineState::Wrong { counterexample }) = &states[4] else {
+        panic!("a pole at the end of the interval leaves no value: {states:?}");
+    };
     assert_eq!(
-        states[4],
-        Some(LineState::Unsupported(
-            smartnotes::math::StepError::ImproperIntegral
-        )),
-        "a non-monomial pole stays grey rather than being evaluated: {states:?}"
+        counterexample.integral_evidence(),
+        Some(&smartnotes::math::IntegralEvidence::Unbounded { at: "1".into() }),
     );
     assert_eq!(
         states[5],

@@ -5648,6 +5648,9 @@ impl App {
                     crate::math::IntegralEvidence::ValueConst { actual, claimed } => {
                         format!("the integral is {actual}, not {claimed}")
                     }
+                    crate::math::IntegralEvidence::Unbounded { at } => {
+                        format!("the function shoots off to infinity at x = {at}, so this integral has no value")
+                    }
                     crate::math::IntegralEvidence::Area { actual, claimed } => {
                         format!("the area is {}, not {}", number(*actual), number(*claimed))
                     }

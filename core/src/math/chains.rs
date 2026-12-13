@@ -1109,7 +1109,7 @@ fn same_value(left: &ChainValue, right: &ChainValue) -> bool {
 }
 
 /// Reads an integrand in its own variable as an `x` expression text.
-fn normalize_var(text: &str, var: char) -> String {
+pub(super) fn normalize_var(text: &str, var: char) -> String {
     if var == 'x' {
         text.to_string()
     } else {

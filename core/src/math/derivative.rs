@@ -89,7 +89,11 @@ pub(super) fn derivative_claim_exprs(
     // through to the substitution and givens lanes above this one,
     // whose verdicts a red here would block.
     match &primary {
-        Err(StepError::UnsupportedDerivative) | Err(StepError::UnsupportedTrig) => {
+        Err(
+            StepError::UnsupportedDerivative
+            | StepError::UnsupportedTrig
+            | StepError::Canon(CanonError::DegreeTooLarge | CanonError::PowerTooLarge),
+        ) => {
             match calc_derivative_claim(expression, written) {
                 Some(result) => result,
                 None => primary,
@@ -1942,6 +1946,10 @@ fn diff_exp(base: &Expr, by: &Expr) -> Option<Expr> {
 }
 
 fn diff_log(base: &Expr, arg: &Expr) -> Option<Expr> {
+    // `d/dx ln|u| = u'/u`, whichever side of zero `u` is on.
+    if let Expr::Abs(inside) = arg {
+        return diff_log(base, inside);
+    }
     let darg = diff_expr(arg)?;
     if matches!(base, Expr::E) {
         return Some(mk_div(darg, arg.clone()));
@@ -2156,7 +2164,7 @@ fn collect_restrictions(expr: &Expr, out: &mut Vec<Restrict>) -> Option<()> {
 /// Differentiability restrictions beyond definedness: absolute values
 /// are not differentiable where the inside vanishes, and square roots
 /// and inverse trig functions only inside their open domains.
-fn collect_diff_restrictions(expr: &Expr, out: &mut Vec<Restrict>) {
+pub(super) fn collect_diff_restrictions(expr: &Expr, out: &mut Vec<Restrict>) {
     match expr {
         Expr::Abs(inner) => {
             out.push(Restrict::Ne((**inner).clone()));
@@ -2491,8 +2499,8 @@ fn always_nonneg(expr: &Expr) -> bool {
 // argument, folds even powers of square roots and absolute values
 // of rational arguments, and merges like terms. Two expressions
 // with equal canons are equal wherever both are defined; unequal
-// canons are only used for a red verdict inside the fragment where
-// the form is faithful (see `calc_never_zero`).
+// canons settle nothing, and red needs a point where the values are
+// certainly different (see `apart_somewhere`).
 
 #[derive(Clone)]
 struct CalcTerm {
@@ -2702,7 +2710,15 @@ fn calc_mul(a: &CalcCanon, b: &CalcCanon) -> Option<CalcCanon> {
 }
 
 fn calc_term_pow(term: &CalcTerm, by: i32) -> Option<CalcTerm> {
-    let coeff = term.coeff.pow(by).ok()?;
+    let coeff = match term.coeff.pow(by) {
+        Ok(coeff) => coeff,
+        // A number may go past the power a polynomial may.
+        Err(_) => {
+            let number = calc_rational_canon(&calc_const_canon(term.coeff.clone()))?.numerator.coeff(0);
+            let below = term.coeff.denominator.coeff(0);
+            RationalFunction::constant(number.over(below)?.pow(by)?)
+        }
+    };
     let exp = match &term.exp {
         None => None,
         Some(exponent) => {
@@ -2794,6 +2810,46 @@ fn calc_div(a: &CalcCanon, b: &CalcCanon) -> Option<CalcCanon> {
     calc_mul(a, &divisor)
 }
 
+/// `(x^2 + 1)^10`, too long to multiply out, kept as a power of its base.
+fn tall_power(base: &CalcCanon, by: i32) -> Option<CalcCanon> {
+    let function = calc_function(base)?;
+    let degree = function.numerator.degree()?;
+    let whole = function.denominator.degree() == Some(0);
+    let tall = degree * usize::try_from(by).ok()? > MAX_DEGREE;
+    (whole && degree > 0 && tall)
+        .then(|| CalcCanon { terms: vec![calc_atom_term("w", base, i64::from(by))] })
+}
+
+/// The smallest of each tall power is taken out of every term, where it does
+/// not change whether the sum is zero, and what is left is multiplied out.
+fn lower_powers(canon: CalcCanon) -> Option<CalcCanon> {
+    let mut least: std::collections::BTreeMap<String, (i64, CalcCanon)> = Default::default();
+    for (key, arg) in canon.terms.iter().flat_map(|term| &term.args) {
+        if key.starts_with("w(") {
+            let of = |term: &CalcTerm| term.atoms.get(key).copied().unwrap_or(0);
+            let low = canon.terms.iter().map(of).min()?;
+            least.insert(key.clone(), (low, arg.clone()));
+        }
+    }
+    if least.is_empty() {
+        return Some(canon);
+    }
+    let mut terms = Vec::new();
+    for mut term in canon.terms {
+        for (key, (low, arg)) in &least {
+            let over = term.atoms.remove(key).unwrap_or(0).checked_sub(*low)?;
+            term.args.remove(key);
+            if calc_function(arg)?.numerator.degree()? * usize::try_from(over).ok()? > MAX_DEGREE {
+                return None;
+            }
+            let factor = calc_function(arg)?.pow(i32::try_from(over).ok()?).ok()?;
+            term.coeff = term.coeff.mul(&factor).ok()?;
+        }
+        terms.push(term);
+    }
+    calc_normalize(terms, true)
+}
+
 fn calc_pow(base: &CalcCanon, by: i32) -> Option<CalcCanon> {
     if by == 0 {
         return Some(calc_const_canon(RationalFunction::constant(Rational::ONE)));
@@ -2806,6 +2862,15 @@ fn calc_pow(base: &CalcCanon, by: i32) -> Option<CalcCanon> {
             terms: vec![calc_term_inverse(&base.terms[0])?],
         };
         return calc_pow(&inverse, by.checked_neg()?);
+    }
+    if calc_is_zero(base) {
+        return Some(calc_zero_canon());
+    }
+    if let Some(power) = tall_power(base, by) {
+        return Some(power);
+    }
+    if let [term] = base.terms.as_slice() {
+        return calc_normalize(vec![calc_term_pow(term, by)?], false);
     }
     if by > 16 {
         return None;
@@ -2836,6 +2901,7 @@ fn calc_normalize(mut terms: Vec<CalcTerm>, reduce_trig: bool) -> Option<CalcCan
         {
             term.exp = None;
         }
+        calc_open_logs(term)?;
         // Even root and absolute powers of rational arguments.
         let keys: Vec<String> = term.atoms.keys().cloned().collect();
         for key in keys {
@@ -2846,10 +2912,16 @@ fn calc_normalize(mut terms: Vec<CalcTerm>, reduce_trig: bool) -> Option<CalcCan
             let Some(arg) = term.args.get(&key).cloned() else {
                 continue;
             };
+            let power = term.atoms.get(&key).copied().unwrap_or(0);
             let Some(rational) = calc_function(&arg) else {
+                // `sqrt(pi)^3 = pi sqrt(pi)`
+                if !sized && matches!(arg.terms.as_slice(), [only] if only.atoms.contains_key("p")) {
+                    *term.atoms.entry("p".to_string()).or_insert(0) += power.div_euclid(whole);
+                    term.atoms.insert(key, power.rem_euclid(whole));
+                    term.atoms.retain(|_, power| *power != 0);
+                }
                 continue;
             };
-            let power = term.atoms.get(&key).copied().unwrap_or(0);
             if sized && calc_rational_canon(&arg).is_some() {
                 // `|c|^p` for a constant `c` is the plain power of
                 // `|c|`; the atom leaves the term entirely.
@@ -2949,6 +3021,25 @@ fn calc_normalize(mut terms: Vec<CalcTerm>, reduce_trig: bool) -> Option<CalcCan
             reduced.coeff = reduced.coeff.mul(&minus_one).ok()?;
             terms.insert(index + 1, reduced);
         }
+        // `sqrt(1 + pi)^2` is the sum it is the root of.
+        let rooted = terms[index].atoms.iter().find_map(|(key, power)| {
+            let arg = terms[index].args.get(key)?;
+            (reduce_trig && arg.terms.len() > 1 && *power >= root_index(key)?)
+                .then(|| (key.clone(), arg.clone()))
+        });
+        if let Some((key, sum)) = rooted {
+            splits += 1;
+            if splits > 64 {
+                return None;
+            }
+            let mut rest = terms.remove(index);
+            *rest.atoms.get_mut(&key)? -= root_index(&key)?;
+            for part in &sum.terms {
+                terms.insert(index, calc_term_mul(&rest, part)?);
+            }
+            // The parts are folded in their turn.
+            continue;
+        }
         index += 1;
     }
     terms.retain(|term| !term.coeff.numerator.is_zero());
@@ -2972,6 +3063,57 @@ fn calc_normalize(mut terms: Vec<CalcTerm>, reduce_trig: bool) -> Option<CalcCan
         term.coeff = rf_lowest(&term.coeff)?;
     }
     Some(CalcCanon { terms: merged })
+}
+
+/// Takes `e^(n ln u)` out of an exponent as `u^n`, and small fractional
+/// powers of a number as its root.
+fn calc_open_logs(term: &mut CalcTerm) -> Option<()> {
+    let Some(exponent) = term.exp.take() else {
+        return Some(());
+    };
+    let mut kept = exponent.terms;
+    let mut at = 0;
+    while at < kept.len() {
+        let part = &kept[at];
+        let under = part.args.values().next().and_then(calc_function);
+        let lone = part.exp.is_none()
+            && part.atoms.len() == 1
+            && part.atoms.iter().all(|(key, by)| key.starts_with("l(") && *by == 1);
+        // The part of the power that does not hang on `x`: 1 in `2^(x+1)`.
+        let fixed = (part.coeff.denominator.degree() == Some(0))
+            .then(|| part.coeff.numerator.coeff(0).over(part.coeff.denominator.coeff(0)))
+            .flatten();
+        let (Some(fixed), Some(under), true) = (fixed, under, lone) else {
+            at += 1;
+            continue;
+        };
+        let constant = calc_rational_canon(&calc_const_canon(under.clone())).is_some();
+        let whole = fixed.numer().div_euclid(fixed.denom());
+        let part_root = constant && (2..=6).contains(&fixed.denom());
+        if !(fixed.denom() == 1 || part_root) || whole.abs() > 64 {
+            at += 1;
+            continue;
+        }
+        term.coeff = term.coeff.mul(&under.pow(i32::try_from(whole).ok()?).ok()?).ok()?;
+        if part_root {
+            let arg = calc_const_canon(under);
+            let key = atom_key(root_tag(i64::try_from(fixed.denom()).ok()?)?, &arg);
+            let times = i64::try_from(fixed.numer().rem_euclid(fixed.denom())).ok()?;
+            *term.atoms.entry(key.clone()).or_insert(0) += times;
+            term.args.insert(key, arg);
+        }
+        let left = part.coeff.add(&RationalFunction::constant(fixed), true).ok()?;
+        if left.numerator.is_zero() {
+            kept.remove(at);
+        } else {
+            kept[at].coeff = left;
+            at += 1;
+        }
+    }
+    if !kept.is_empty() {
+        term.exp = Some(Box::new(CalcCanon { terms: kept }));
+    }
+    Some(())
 }
 
 fn calc_atom_term(tag: &str, arg: &CalcCanon, power: i64) -> CalcTerm {
@@ -3040,6 +3182,9 @@ fn calc_canon(expr: &Expr, depth: u32) -> Option<CalcCanon> {
                 // A monomial power stays a monomial (`1/cos^2` must
                 // not reduce through `sin^2 + cos^2 = 1` here, or a
                 // later division by it has no single term to invert).
+                if let Some(power) = tall_power(&base_canon, *by) {
+                    return Some(power);
+                }
                 let term = calc_term_pow(&base_canon.terms[0], *by)?;
                 return calc_normalize(vec![term], false);
             }
@@ -3056,6 +3201,13 @@ fn calc_canon(expr: &Expr, depth: u32) -> Option<CalcCanon> {
         Expr::Abs(inner) => {
             if depth == 0 {
                 return None;
+            }
+            if !inner.names_x() {
+                // A number's size is the number or its opposite.
+                if let Some(negative) = super::definite::is_negative(inner) {
+                    let inside = calc_canon(inner, depth)?;
+                    return if negative { calc_neg(&inside) } else { Some(inside) };
+                }
             }
             let arg = calc_canon(inner, depth - 1)?;
             let term = calc_atom_term("a", &arg, 1);
@@ -3126,68 +3278,102 @@ fn root_index(key: &str) -> Option<i64> {
     }
 }
 
-/// The exponent of a fractional power: a half power of anything, or another
-/// small fraction over a base in `x`.
+/// The exponent of a small fractional power.
 fn fraction_power(base: &Expr, by: &Expr) -> Option<Rational> {
     if matches!(base, Expr::E) {
         return None;
     }
     let power = by.constant()?;
-    match power.denom() {
-        2 => Some(power),
-        3..=6 if base.names_x() => Some(power),
-        _ => None,
+    (2..=6).contains(&power.denom()).then_some(power)
+}
+
+/// The `index`-th root of a canon. A number under it is split into primes and
+/// powers of `e` and `pi` come out, so `sqrt(8 x)` and `2 sqrt(2) sqrt(x)` are
+/// written alike.
+fn calc_root(arg: &CalcCanon, index: i64) -> Option<CalcCanon> {
+    let tag = root_tag(index)?;
+    if calc_is_zero(arg) {
+        return Some(calc_zero_canon());
+    }
+    let atom = |arg: &CalcCanon| calc_normalize(vec![calc_atom_term(tag, arg, 1)], true);
+    let [term] = arg.terms.as_slice() else {
+        return atom(arg);
+    };
+    // The number in front, which must be positive to come out of an even root.
+    let mut size = term.coeff.numerator.coeff(term.coeff.numerator.degree()?);
+    size = size.over(term.coeff.denominator.coeff(term.coeff.denominator.degree()?))?;
+    let number = calc_rational_canon(&calc_const_canon(term.coeff.clone())).is_some();
+    if size.numer() < 0 && index % 2 == 0 {
+        if number && term.atoms.is_empty() {
+            return None;
+        }
+        size = size.negated()?;
+    }
+    let Some(mut root) = number_root(size, index) else {
+        return atom(arg);
+    };
+    let mut left = term.clone();
+    let over = RationalFunction::constant(Rational::ONE.over(size)?);
+    left.coeff = left.coeff.mul(&over).ok()?;
+    if let Some(exponent) = left.exp.take() {
+        let share = calc_const_canon(RationalFunction::constant(Rational::new(
+            1,
+            i128::from(index),
+        )?));
+        let mut out = calc_atom_term("p", &calc_zero_canon(), 0);
+        out.exp = Some(Box::new(calc_mul(&exponent, &share)?));
+        root = calc_mul(&root, &calc_normalize(vec![out], true)?)?;
+    }
+    if let Some(power) = left.atoms.remove("p") {
+        let pi = calc_canon(&Expr::Pi, 0)?;
+        let mut out = calc_atom_term(tag, &pi, power.rem_euclid(index));
+        if power.div_euclid(index) != 0 {
+            out.atoms.insert("p".to_string(), power.div_euclid(index));
+        }
+        root = calc_mul(&root, &CalcCanon { terms: vec![out] })?;
+    }
+    let left = calc_normalize(vec![left], false)?;
+    match calc_rational_canon(&left) {
+        Some(one) if one.numerator.coeff(0) == one.denominator.coeff(0) => Some(root),
+        _ => calc_mul(&root, &atom(&left)?),
     }
 }
 
-/// The `index`-th root of a canon. Under a square root a whole or fractional
-/// number is split into primes, so `sqrt(8)` and `2 sqrt(2)` are written alike.
-fn calc_root(arg: &CalcCanon, index: i64) -> Option<CalcCanon> {
-    let tag = match index {
+fn root_tag(index: i64) -> Option<&'static str> {
+    Some(match index {
         2 => "q",
         3 => "r3",
         4 => "r4",
         5 => "r5",
         6 => "r6",
         _ => return None,
-    };
-    let Some(constant) = calc_rational_canon(arg) else {
-        return calc_normalize(vec![calc_atom_term(tag, arg, 1)], true);
-    };
-    if index != 2 {
-        return None;
-    }
-    let value = constant.numerator.coeff(0).over(constant.denominator.coeff(0))?;
-    if value.numer() <= 0 {
-        return None;
-    }
-    let mut left = value.numer().checked_mul(value.denom())?;
-    if left > 1_000_000 {
-        return None;
-    }
-    let mut outside = Rational::ONE.over(Rational::from_int(value.denom()))?;
-    let mut out = Vec::new();
-    let mut prime = 2;
-    while left > 1 {
-        if prime * prime > left {
-            prime = left;
+    })
+}
+
+/// The root of a number, its primes apart: `sqrt(n/d)` is `sqrt(n d)/d`. A
+/// negative number has only odd roots.
+fn number_root(value: Rational, index: i64) -> Option<CalcCanon> {
+    let mut root = calc_const_canon(RationalFunction::constant(Rational::ONE));
+    for (part, up) in [(value.numer().checked_abs()?, true), (value.denom(), false)] {
+        for (prime, times) in primes(part)? {
+            let times = i64::try_from(times).ok()? * if up { 1 } else { -1 };
+            let (whole, left) = (times.div_euclid(index), times.rem_euclid(index));
+            let number = RationalFunction::constant(Rational::from_int(prime));
+            let outside = number.pow(i32::try_from(whole).ok()?).ok()?;
+            root = calc_mul(&root, &calc_const_canon(outside))?;
+            if left != 0 {
+                let shared = gcd_small(left, index);
+                let under = calc_const_canon(number);
+                let atom = calc_atom_term(root_tag(index / shared)?, &under, left / shared);
+                root = calc_mul(&root, &CalcCanon { terms: vec![atom] })?;
+            }
         }
-        while left % (prime * prime) == 0 {
-            left /= prime * prime;
-            outside = outside.times(Rational::from_int(prime))?;
-        }
-        if left % prime == 0 {
-            left /= prime;
-            out.push(prime);
-        }
-        prime += 1;
     }
-    let mut root = calc_const_canon(RationalFunction::constant(outside));
-    for prime in out {
-        let under = calc_const_canon(RationalFunction::constant(Rational::from_int(prime)));
-        root = calc_mul(&root, &calc_normalize(vec![calc_atom_term("q", &under, 1)], true)?)?;
-    }
-    Some(root)
+    if value.numer() < 0 { calc_neg(&root) } else { Some(root) }
+}
+
+fn gcd_small(a: i64, b: i64) -> i64 {
+    if b == 0 { a } else { gcd_small(b, a % b) }
 }
 
 fn calc_log_canon(base: &Expr, arg: &Expr, depth: u32) -> Option<CalcCanon> {
@@ -3196,8 +3382,7 @@ fn calc_log_canon(base: &Expr, arg: &Expr, depth: u32) -> Option<CalcCanon> {
     }
     let arg_canon = calc_canon(arg, depth - 1)?;
     if matches!(base, Expr::E) {
-        let term = calc_atom_term("l", &arg_canon, 1);
-        return calc_normalize(vec![term], true);
+        return calc_ln(&arg_canon);
     }
     if matches!(base, Expr::X) {
         return None;
@@ -3207,40 +3392,187 @@ fn calc_log_canon(base: &Expr, arg: &Expr, depth: u32) -> Option<CalcCanon> {
         return None;
     }
     // `log_a(u) = ln(u) / ln(a)`, an atom ratio.
-    let base_canon = calc_const_canon(RationalFunction::constant(value));
-    let ln_base = calc_atom_term("l", &base_canon, -1);
-    let ln_arg = calc_atom_term("l", &arg_canon, 1);
-    calc_mul(&calc_normalize(vec![ln_arg], true)?, &calc_normalize(vec![ln_base], true)?)
+    let ln_base = calc_ln(&calc_const_canon(RationalFunction::constant(value)))?;
+    calc_div(&calc_ln(&arg_canon)?, &ln_base)
 }
 
-/// `sin(arg)^sin_power * cos(arg)^cos_power`. Sine is odd and cosine even, so
-/// the argument is written with its first coefficient positive.
-fn calc_trig_canon(arg: &Expr, depth: u32, sin_power: i64, cos_power: i64) -> Option<CalcCanon> {
-    let mut arg = calc_canon(arg, depth.checked_sub(1)?)?;
-    let one = RationalFunction::constant(Rational::ONE);
-    let Some(first) = arg.terms.first() else {
-        return match sin_power {
-            0 => Some(calc_const_canon(one)),
-            1.. => Some(calc_zero_canon()),
-            _ => None,
-        };
+/// The natural logarithm of a canon. A number is split into its primes, so
+/// `ln 4` is `2 ln 2`, and a power of e comes out whole.
+fn calc_ln(arg: &CalcCanon) -> Option<CalcCanon> {
+    let atom = |arg: &CalcCanon| calc_normalize(vec![calc_atom_term("l", arg, 1)], true);
+    let [term] = arg.terms.as_slice() else {
+        return if calc_is_zero(arg) { None } else { atom(arg) };
     };
-    let flip = first.coeff.numerator.leading().numer() < 0;
-    if flip {
-        arg = calc_neg(&arg)?;
+    let number = calc_const_canon(term.coeff.clone());
+    let Some(constant) = calc_rational_canon(&number) else {
+        return atom(arg);
+    };
+    let value = constant.numerator.coeff(0).over(constant.denominator.coeff(0))?;
+    if value.numer() <= 0 {
+        return None;
     }
-    let mut term = calc_atom_term("s", &arg, sin_power);
-    if cos_power != 0 {
-        let key = atom_key("c", &arg);
-        term.atoms.insert(key.clone(), cos_power);
-        term.args.insert(key, arg);
+    let mut out = term.exp.as_deref().cloned().unwrap_or_else(calc_zero_canon);
+    for (key, power) in &term.atoms {
+        // `pi` and the roots of positive numbers come apart as well.
+        let (inside, index) = match root_index(key) {
+            Some(index) if calc_rational_canon(term.args.get(key)?).is_some() => {
+                (term.args.get(key)?.clone(), index)
+            }
+            None if key == "p" => (calc_canon(&Expr::Pi, 0)?, 1),
+            _ => return atom(arg),
+        };
+        let share = Rational::new(i128::from(*power), i128::from(index))?;
+        let share = calc_const_canon(RationalFunction::constant(share));
+        out = calc_add(&out, &calc_mul(&atom(&inside)?, &share)?, false)?;
     }
-    let canon = calc_normalize(vec![term], true)?;
-    if flip && sin_power % 2 != 0 {
-        calc_neg(&canon)
+    for (part, minus) in [(value.numer(), false), (value.denom(), true)] {
+        for (prime, times) in primes(part)? {
+            let prime = calc_const_canon(RationalFunction::constant(Rational::from_int(prime)));
+            let times = calc_const_canon(RationalFunction::constant(Rational::from_int(times)));
+            out = calc_add(&out, &calc_mul(&atom(&prime)?, &times)?, minus)?;
+        }
+    }
+    Some(out)
+}
+
+/// The primes of a positive number, each with its power.
+fn primes(mut left: i128) -> Option<Vec<(i128, i128)>> {
+    if !(1..=1_000_000_000).contains(&left) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut prime = 2;
+    while left > 1 {
+        if prime * prime > left {
+            prime = left;
+        }
+        let mut times = 0;
+        while left % prime == 0 {
+            left /= prime;
+            times += 1;
+        }
+        if times > 0 {
+            out.push((prime, times));
+        }
+        prime += 1;
+    }
+    Some(out)
+}
+
+/// `sin(arg)^sin_power * cos(arg)^cos_power`.
+fn calc_trig_canon(arg: &Expr, depth: u32, sin_power: i64, cos_power: i64) -> Option<CalcCanon> {
+    let (sine, cosine) = calc_wave(&calc_canon(arg, depth.checked_sub(1)?)?)?;
+    let raise = |wave: &CalcCanon, power: i64| -> Option<CalcCanon> {
+        match (power, wave.terms.as_slice()) {
+            (0, _) => Some(calc_const_canon(RationalFunction::constant(Rational::ONE))),
+            (1.., _) => calc_pow(wave, i32::try_from(power).ok()?),
+            (_, [term]) => {
+                let raised = calc_term_pow(term, i32::try_from(power).ok()?)?;
+                calc_normalize(vec![raised], false)
+            }
+            // The wave is 0 there, or a sum with no single term to invert.
+            _ => None,
+        }
+    };
+    calc_mul(&raise(&sine, sin_power)?, &raise(&cosine, cos_power)?)
+}
+
+/// The sine and cosine of an argument. Quarter turns are taken out first, so
+/// `sin(x + pi/2)` is `cos x` and `cos(pi/3)` is `1/2`; then the first
+/// coefficient is made positive, sine being odd and cosine even.
+fn calc_wave(arg: &CalcCanon) -> Option<(CalcCanon, CalcCanon)> {
+    let one = calc_const_canon(RationalFunction::constant(Rational::ONE));
+    let mut arg = arg.clone();
+    let mut quarters = 0;
+    let mut special = None;
+    if let Some(at) = arg.terms.iter().position(|term| calc_turns(term).is_some()) {
+        let turns = calc_turns(&arg.terms[at])?;
+        let halves = turns.times(Rational::from_int(2))?;
+        let whole = halves.numer().div_euclid(halves.denom());
+        quarters = whole.rem_euclid(4);
+        let left = turns.minus(Rational::new(whole, 2)?)?;
+        if left.is_zero() {
+            arg.terms.remove(at);
+        } else {
+            arg.terms[at].coeff = RationalFunction::constant(left);
+            special = (arg.terms.len() == 1).then_some(left);
+        }
+    }
+    let root = |of: i128| calc_root(&calc_const_canon(RationalFunction::constant(Rational::from_int(of))), 2);
+    let half = |canon: CalcCanon| calc_mul(&canon, &calc_const_canon(RationalFunction::constant(Rational::new(1, 2)?)));
+    let known = match special.map(|turns| (turns.numer(), turns.denom())) {
+        Some((1, 6)) => Some((half(one.clone())?, half(root(3)?)?)),
+        Some((1, 4)) => Some((half(root(2)?)?, half(root(2)?)?)),
+        Some((1, 3)) => Some((half(root(3)?)?, half(one.clone())?)),
+        _ => None,
+    };
+    let (sine, cosine) = if let Some(known) = known {
+        known
+    } else if let Some(first) = arg.terms.first() {
+        let flip = first.coeff.numerator.leading().numer() < 0;
+        if flip {
+            arg = calc_neg(&arg)?;
+        }
+        let sine = calc_normalize(vec![calc_atom_term("s", &arg, 1)], true)?;
+        let cosine = calc_normalize(vec![calc_atom_term("c", &arg, 1)], true)?;
+        (if flip { calc_neg(&sine)? } else { sine }, cosine)
     } else {
-        Some(canon)
+        (calc_zero_canon(), one)
+    };
+    Some(match quarters {
+        0 => (sine, cosine),
+        1 => (cosine, calc_neg(&sine)?),
+        2 => (calc_neg(&sine)?, calc_neg(&cosine)?),
+        _ => (calc_neg(&cosine)?, sine),
+    })
+}
+
+/// The number of times pi a term is, when it is that and nothing else.
+fn calc_turns(term: &CalcTerm) -> Option<Rational> {
+    let coeff = calc_rational_canon(&calc_const_canon(term.coeff.clone()))?.clone();
+    let only_pi = term.exp.is_none() && term.atoms.len() == 1 && term.atoms.get("p") == Some(&1);
+    if !only_pi {
+        return None;
     }
+    coeff.numerator.coeff(0).over(coeff.denominator.coeff(0))
+}
+
+/// An inverse trigonometric value that is a simple part of pi.
+fn calc_known_angle(tag: &str, arg: &CalcCanon) -> Option<CalcCanon> {
+    let number = |n, d| Some(calc_const_canon(RationalFunction::constant(Rational::new(n, d)?)));
+    let mut pi = calc_atom_term("p", &calc_zero_canon(), 0);
+    pi.atoms.insert("p".to_string(), 1);
+    let pi = CalcCanon { terms: vec![pi] };
+    // Each turn with its sine, cosine and tangent.
+    for (n, d) in [(0, 1), (1, 6), (1, 4), (1, 3), (1, 2)] {
+        let angle = calc_mul(&pi, &number(n, d)?)?;
+        let (sine, cosine) = calc_wave(&angle)?;
+        let opposite = calc_neg(&angle)?;
+        match tag {
+            "as" | "at" => {
+                let value = match (tag, cosine.terms.as_slice()) {
+                    ("as", _) => sine,
+                    (_, [_]) => calc_div(&sine, &cosine)?,
+                    _ => continue,
+                };
+                if calc_canon_eq(&value, arg) {
+                    return Some(angle);
+                }
+                if calc_canon_eq(&calc_neg(&value)?, arg) {
+                    return Some(opposite);
+                }
+            }
+            _ => {
+                if calc_canon_eq(&cosine, arg) {
+                    return Some(angle);
+                }
+                if calc_canon_eq(&calc_neg(&cosine)?, arg) {
+                    return calc_add(&pi, &angle, true);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn calc_named_atom_canon(tag: &str, arg: &Expr, depth: u32) -> Option<CalcCanon> {
@@ -3248,135 +3580,87 @@ fn calc_named_atom_canon(tag: &str, arg: &Expr, depth: u32) -> Option<CalcCanon>
         return None;
     }
     let arg_canon = calc_canon(arg, depth - 1)?;
+    if let Some(angle) = calc_known_angle(tag, &arg_canon) {
+        return Some(angle);
+    }
+    // Arcsine and arctangent are odd.
+    let flip = tag != "ac"
+        && arg_canon.terms.first().is_some_and(|term| term.coeff.numerator.leading().numer() < 0);
+    if flip {
+        let term = calc_atom_term(tag, &calc_neg(&arg_canon)?, 1);
+        return calc_neg(&calc_normalize(vec![term], true)?);
+    }
     let term = calc_atom_term(tag, &arg_canon, 1);
     calc_normalize(vec![term], true)
 }
 
-/// What a canon is built from, for deciding whether it can be zero.
-#[derive(Default)]
-struct CalcParts {
-    /// Arguments of sines and cosines.
-    angles: Vec<(String, CalcCanon)>,
-    /// The single logarithm or inverse trigonometric value.
-    logs: Vec<String>,
-    /// The single root of something in `x`.
-    roots: Vec<String>,
-}
-
-/// Gathers the parts of `canon`; `false` as soon as one is outside what
-/// [`calc_never_zero`] can vouch for. `inside` is the argument of something
-/// else, where nothing has been cleared of denominators.
-fn calc_parts(canon: &CalcCanon, inside: bool, parts: &mut CalcParts) -> bool {
-    canon.terms.iter().all(|term| {
-        term.exp.as_ref().is_none_or(|by| calc_parts(by, true, parts))
-            && term.atoms.iter().all(|(key, power)| {
-                let Some(arg) = term.args.get(key) else {
-                    return false;
-                };
-                let found = match key.split('(').next().unwrap_or("") {
-                    "s" | "c" => {
-                        if *power < 0 || (key.starts_with('c') && *power > 1) {
-                            return false;
-                        }
-                        let angle = key[2..].to_string();
-                        if !parts.angles.iter().any(|(known, _)| *known == angle) {
-                            parts.angles.push((angle, arg.clone()));
-                        }
-                        return calc_parts(arg, true, parts);
-                    }
-                    "l" if !inside => {
-                        let arg = match arg.terms.as_slice() {
-                            [only] if only.exp.is_none() && only.atoms.len() == 1 => {
-                                let constant = only.coeff.numerator.degree() == Some(0)
-                                    && only.coeff.denominator.degree() == Some(0);
-                                let size = only.args.iter().next();
-                                match size.filter(|(key, _)| constant && key.starts_with("a(")) {
-                                    Some((_, within)) => within,
-                                    None => return false,
-                                }
-                            }
-                            _ => arg,
-                        };
-                        let Some(under) = calc_function(arg) else {
-                            return false;
-                        };
-                        let one = RationalFunction::constant(Rational::ONE);
-                        if ratfunc_eq(&under, &one) {
-                            return false;
-                        }
-                        &mut parts.logs
-                    }
-                    "as" | "ac" | "at" if !inside => {
-                        if calc_function(arg).is_none() || calc_rational_canon(arg).is_some() {
-                            return false;
-                        }
-                        &mut parts.logs
-                    }
-                    "q" | "r3" | "r4" | "r5" | "r6" => {
-                        if !root_index(key).is_some_and(|whole| (0..whole).contains(power)) {
-                            return false;
-                        }
-                        // Roots of primes are independent of each other.
-                        if calc_rational_canon(arg).is_some() {
-                            return true;
-                        }
-                        let simple = calc_function(arg).is_some_and(|under| {
-                            under.denominator.degree() == Some(0)
-                                && under.numerator.squarefree().is_ok_and(|part| {
-                                    part.degree() == under.numerator.degree()
-                                })
-                        });
-                        if !simple {
-                            return false;
-                        }
-                        &mut parts.roots
-                    }
-                    _ => return false,
-                };
-                if !found.contains(key) {
-                    found.push(key.clone());
-                }
-                true
-            })
-    })
-}
-
-/// Whether a canon cleared of denominators is certainly not zero everywhere.
-/// Its terms differ in their exponents, waves, root or logarithm, and these
-/// are independent of one another as long as no two wave arguments are a
-/// rational multiple apart (`sin 2x` is made of `sin x`), and there is at
-/// most one logarithm and one root. Anything else is left undecided.
-fn calc_never_zero(canon: &CalcCanon) -> bool {
-    if calc_is_zero(canon) {
-        return false;
+/// An expression with no `x`, gathered into its plainest sum of terms.
+pub(super) fn calc_tidy(expr: &Expr) -> Option<Expr> {
+    fn term_expr(term: &CalcTerm) -> Option<(bool, Expr)> {
+        let number = calc_rational_canon(&calc_const_canon(term.coeff.clone()))?.clone();
+        let number = number.numerator.coeff(0).over(number.denominator.coeff(0))?;
+        let mut over = Vec::new();
+        let mut under = Vec::new();
+        if number.numer().unsigned_abs() != 1 {
+            over.push(Expr::Number(Rational::from_int(number.numer().checked_abs()?)));
+        }
+        if number.denom() != 1 {
+            under.push(Expr::Number(Rational::from_int(number.denom())));
+        }
+        for (key, power) in &term.atoms {
+            let arg = match key.as_str() {
+                "p" => Box::new(Expr::Pi),
+                _ => Box::new(canon_expr(term.args.get(key)?)?),
+            };
+            if let Some(index) = root_index(key).filter(|index| *index > 2) {
+                let by = Rational::new(i128::from(*power), i128::from(index))?;
+                let by_size = Expr::Number(by.abs_value()?);
+                let part = Expr::Exp(arg, Box::new(by_size));
+                if *power > 0 { over.push(part) } else { under.push(part) }
+                continue;
+            }
+            let atom = match key.split('(').next()? {
+                "p" => Expr::Pi,
+                "s" => Expr::Sin(arg),
+                "c" => Expr::Cos(arg),
+                "l" => Expr::Log { base: Box::new(Expr::E), arg },
+                "q" => Expr::Sqrt(arg),
+                "as" => Expr::Asin(arg),
+                "ac" => Expr::Acos(arg),
+                "at" => Expr::Atan(arg),
+                _ => return None,
+            };
+            let size = i32::try_from(power.checked_abs()?).ok()?;
+            let part = if size == 1 { atom } else { Expr::Pow(Box::new(atom), size) };
+            if *power > 0 { over.push(part) } else { under.push(part) }
+        }
+        if let Some(by) = &term.exp {
+            let power = |by: &CalcCanon| Some(Expr::Exp(Box::new(Expr::E), Box::new(canon_expr(by)?)));
+            let below = by.terms.iter().all(|term| term.coeff.numerator.coeff(0).numer() < 0);
+            if below { under.push(power(&calc_neg(by)?)?) } else { over.push(power(by)?) }
+        }
+        let mut out = rebuild_mul(&over);
+        if !under.is_empty() {
+            out = Expr::Div(Box::new(out), Box::new(rebuild_mul(&under)));
+        }
+        Some((number.numer() < 0, out))
     }
-    let mut parts = CalcParts::default();
-    if !calc_parts(canon, false, &mut parts) || parts.logs.len() > 1 || parts.roots.len() > 1 {
-        return false;
+    fn canon_expr(canon: &CalcCanon) -> Option<Expr> {
+        let mut terms = canon.terms.iter().map(term_expr).collect::<Option<Vec<_>>>()?;
+        // A term to add goes first when there is one.
+        terms.sort_by_key(|(minus, _)| *minus);
+        let mut out: Option<Expr> = None;
+        for (minus, term) in terms {
+            out = Some(match out {
+                None if minus => Expr::Neg(Box::new(term)),
+                None => term,
+                Some(sum) if minus => Expr::Sub(Box::new(sum), Box::new(term)),
+                Some(sum) => Expr::Add(Box::new(sum), Box::new(term)),
+            });
+        }
+        Some(out.unwrap_or(Expr::Number(Rational::ZERO)))
     }
-    match parts.angles.as_slice() {
-        [] | [_] => true,
-        [(_, a), (_, b)] => match (calc_function(a), calc_function(b)) {
-            (Some(a), Some(b)) => match (a.derivative(), b.derivative()) {
-                (Ok(da), Ok(db)) => {
-                    let turn = |f: &RationalFunction| f.numerator.is_zero();
-                    if turn(&da) || turn(&db) {
-                        return turn(&da) != turn(&db);
-                    }
-                    let across = da.numerator.mul(&db.denominator);
-                    let down = db.numerator.mul(&da.denominator);
-                    match (across, down) {
-                        (Ok(x), Ok(y)) => proportional(&x, &y).is_ok_and(|same| !same),
-                        _ => false,
-                    }
-                }
-                _ => false,
-            },
-            (None, None) => false,
-            _ => true,
-        },
-        _ => false,
-    }
+    canon_expr(&calc_canon_top(expr)?)
 }
 
 /// The rational function a canon is, when it is nothing more.
@@ -3465,7 +3749,7 @@ fn calc_gap(a: &Expr, b: &Expr) -> Option<CalcCanon> {
         }
         gap = calc_normalize(terms, true)?;
     }
-    Some(gap)
+    lower_powers(gap)
 }
 
 /// Exact definedness of a closed (variable-free) expression, when
@@ -3676,8 +3960,7 @@ fn calc_derivative_claim(
     if expr_node_count(&expected) > 4096 {
         return None;
     }
-    let gap = calc_gap(&expected, written)?;
-    if calc_is_zero(&gap) {
+    if calc_exprs_equal(&expected, written) {
         let mut assumptions = expr_restrictions(expression)?;
         collect_diff_restrictions(expression, &mut assumptions);
         let targets = expr_restrictions(written)?;
@@ -3709,9 +3992,7 @@ fn calc_derivative_claim(
             return Some(Ok(DerivativeCheck::Wrong { evidence }));
         }
     }
-    // A body defined nowhere has no derivative to be wrong about.
-    let somewhere = points.iter().any(|at| expr_defined_at(expression, *at) != Some(false));
-    if somewhere && calc_never_zero(&gap) {
+    if super::definite::apart_somewhere(expression, &expected, written) {
         return Some(Ok(DerivativeCheck::Wrong {
             evidence: DerivativeEvidence::Symbolic {
                 expected: crate::insight::render_nice(&expected)?,

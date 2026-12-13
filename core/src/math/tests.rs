@@ -614,9 +614,10 @@ fn fractional_powers_land_on_exact_rationals() {
         counterexample.number_pair(),
         Some((Rational::from_int(2), Rational::from_int(3)))
     );
-    // An irrational constant power keeps its refusal; a variable base
-    // is a written exponent the derivative lane reads.
-    assert_eq!(parse("2^(1/3)"), Err(ParseError::NonIntegerPower));
+    // An irrational power of a positive number stays a power, like a variable
+    // base; a negative base keeps its refusal.
+    assert!(matches!(parse("2^(1/3)"), Ok(Expr::Exp(..))));
+    assert_eq!(parse("(-2)^(1/3)"), Err(ParseError::NonIntegerPower));
     assert!(matches!(parse("x^(1/3)"), Ok(Expr::Exp(..))));
 }
 
@@ -1103,7 +1104,7 @@ fn malformed_or_unsupported_division_claims_stay_grey() {
         "quotient of x^2 + 1 by x + 1 is x - 1 remainder 1 extra for x != -1",
         "quotient of x^2 by x - 1",
         "quotient of x^2 by x - sqrt(2) is x remainder 0",
-        "quotient of x^17 by x - 1 is x^16 remainder 1 for x != 1",
+        "quotient of x^25 by x - 1 is x^24 remainder 1 for x != 1",
         "quotient of x^32 by x^16 is x^16 remainder 0",
     ] {
         assert!(
@@ -2060,7 +2061,7 @@ fn unsupported_steps_stay_unsupported_and_rounded_roots_are_red() {
         Step::Unsupported(StepError::Parse(ParseError::NonIntegerPower))
     );
     assert_eq!(
-        check_step("x^17=0", "x=0"),
+        check_step("x^25=0", "x=0"),
         Step::Unsupported(StepError::Canon(CanonError::DegreeTooLarge))
     );
 }
@@ -3533,13 +3534,14 @@ fn mixed_trig_at_the_depth_cap_runs_on_a_1_mib_stack() {
             "{line}"
         );
     });
-    let line = format!("d/dx ({mixed_atoms}) = 0");
     on_small_stack(move || {
-        assert!(derivative_claim(&line).is_err(), "{line}");
+        let line = format!("d/dx ({mixed_atoms}) = 0");
+        assert!(matches!(derivative_claim(&line), Ok(DerivativeCheck::Wrong { .. })), "{line}");
     });
+    // Too long to settle, so it stays grey: what matters is that it answers.
     let line = format!("d/dx ({mixed_products}) = 0");
     on_small_stack(move || {
-        assert!(derivative_claim(&line).is_err(), "{line}");
+        assert_eq!(derivative_claim(&line), Err(StepError::UnprovenTrig), "{line}");
     });
 
     let line = format!("int {asin_sum} dx = 127*(x*asin(x)+sqrt(1-x^2))");
@@ -4954,10 +4956,10 @@ fn exponential_and_logarithmic_derivatives_are_exact_or_refused() {
         derivative_claim("d/dx (ln(x)) = 1/x + 0/(x^2-2)"),
         Err(StepError::UnprovenExpLogDomain)
     );
-    assert_eq!(
+    assert!(matches!(
         derivative_claim("d/dx (2^(x^2)) = 2^(x^2) ln(2)"),
-        Err(StepError::UnsupportedDerivative)
-    );
+        Ok(DerivativeCheck::Wrong { .. })
+    ));
     assert!(matches!(
         derivative_claim("d/dx (ln(ln(x))) = 1/(x ln(x))"),
         Ok(DerivativeCheck::Right { .. })
@@ -5117,7 +5119,7 @@ fn unsupported_polynomials_fail_closed() {
     );
     assert_eq!(canonical("x/(x-x)"), Err(CanonError::ZeroDivisor));
     assert_eq!(canonical("x^-1"), Err(CanonError::NegativePower));
-    assert_eq!(canonical("x^17"), Err(CanonError::DegreeTooLarge));
+    assert_eq!(canonical("x^25"), Err(CanonError::DegreeTooLarge));
     assert_eq!(canonical("x^65"), Err(CanonError::PowerTooLarge));
     assert_eq!(canonical("2^200"), Err(CanonError::Overflow));
     assert_eq!(canonical("0^-1"), Err(CanonError::ZeroDivisor));
@@ -5955,15 +5957,15 @@ fn probability_zero_trials_and_refused_forms_are_exact() {
         scope.check("P(X = 2) = C(n, 2)*p^2*(1-p)^(n-2)"),
         Err(StepError::UnsupportedProbability)
     );
-    // Symbolic mass beyond the degree-16 comparison cap stays grey; the
+    // Symbolic mass beyond the degree-24 comparison cap stays grey; the
     // numeric claim at the same `n` is still exact.
-    let wide = ProbabilityScope::new(&["X ~ Binomial(20, 1/2)"]);
+    let wide = ProbabilityScope::new(&["X ~ Binomial(30, 1/2)"]);
     assert_eq!(
         wide.check("P(X = 2) = binom(n, 2)*p^2*(1-p)^(n-2)"),
         Err(StepError::UnsupportedProbability)
     );
     assert_eq!(
-        wide.check("P(X = 2) = 95/524288"),
+        wide.check("P(X = 2) = 435/1073741824"),
         Ok(ProbabilityCheck::Right)
     );
 }
@@ -6392,14 +6394,18 @@ fn definite_integrals_use_an_exact_primitive_and_endpoints() {
             }
         })
     );
-    // A pole, a written hole, an irrational bound or an unsupported
-    // primitive makes the theorem inapplicable: grey, never evaluated.
-    for line in [
-        "int_0^1 1/x dx = 1",
-        "int_-1^1 1/x^2 dx = -2",
-        "int_0^2 (x^2-1)/(x-1) dx = 4",
-        "int_0^0 1/x dx = 0",
-    ] {
+    // Where the integrand has no bound there is no value to claim.
+    for line in ["int_0^1 1/x dx = 1", "int_-1^1 1/x^2 dx = -2", "int_2^5 1/(x-3) dx = ln(2)"] {
+        assert!(
+            matches!(
+                integral_claim(line),
+                Ok(IntegralCheck::Wrong { evidence: IntegralEvidence::Unbounded { .. } })
+            ),
+            "{line}"
+        );
+    }
+    // A written hole makes the theorem inapplicable: grey, never evaluated.
+    for line in ["int_0^2 (x^2-1)/(x-1) dx = 4"] {
         assert_eq!(
             integral_claim(line),
             Err(StepError::ImproperIntegral),
@@ -6413,7 +6419,7 @@ fn definite_integrals_use_an_exact_primitive_and_endpoints() {
     // `int_0^1 e^x dx` is `e - 1`, not `e`. The square-root integrand has
     // no proved continuity on the interval here, so it stays grey.
     for (line, actual) in [
-        ("int_0^pi x dx = 0", "1/2pi^2"),
+        ("int_0^pi x dx = 0", "pi^2/2"),
         ("int_0^1 e^x dx = e", "e - 1"),
     ] {
         assert_eq!(

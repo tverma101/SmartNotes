@@ -993,6 +993,11 @@ fn best_candidate(expr: &Expr) -> Option<Cand> {
     parts_candidate(expr)
 }
 
+/// The antiderivative this planner would show, for the checker to prove.
+pub(crate) fn antiderivative(expr: &Expr) -> Option<Expr> {
+    best_candidate(expr).map(|found| found.f)
+}
+
 /// Whether an expression carries a named function beyond powers.
 fn has_named_fn(expr: &Expr, depth: usize) -> bool {
     if depth > 90 {

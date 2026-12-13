@@ -29,7 +29,7 @@ pub enum CanonError {
     NotPolynomial,
 }
 
-pub(super) const MAX_DEGREE: usize = 16;
+pub(super) const MAX_DEGREE: usize = 24;
 pub(super) const MAX_POWER: u32 = 64;
 
 impl Polynomial {

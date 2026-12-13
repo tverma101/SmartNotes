@@ -339,6 +339,9 @@ pub enum IntegralEvidence {
     /// A signed definite integral has a different exact irrational value,
     /// rendered in canonical `ExactConst` text.
     ValueConst { actual: String, claimed: String },
+    /// The integrand blows up at this point of the interval, so there is no
+    /// value for the claim to be.
+    Unbounded { at: String },
     /// An area claim has a different exact positive area.
     Area { actual: Rational, claimed: Rational },
     /// An improper integral has a different exact convergence verdict.

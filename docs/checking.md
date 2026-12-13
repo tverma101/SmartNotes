@@ -779,26 +779,31 @@ constants in `e`, `pi`, `ln` and roots), or the same
 bounds written immediately attached with whitespace before the integrand,
 as in `∫0^1 f dx`: glued or otherwise ambiguous attached bounds stay grey
 rather than being read as an antiderivative integrand. A definite value is
-proven by an exact antiderivative found by differentiation and by the
-integrand's continuity across the interval; if either is unproven the claim
-stays grey. Continuity across the interval is also proven for a single
-square-root integrand whose radicand stays nonnegative there, and for a
-trigonometric integrand whose written exclusions avoid the whole
-interval, with the antiderivative checked the same way. So
-`int_0^(pi/4) sec(x)^2 dx = 1`, `int_0^4 sqrt(x) dx = 16/3` and
-`int_(-1)^2 |x| dx = 5/2` are green; the absolute value's kink inside the
-interval does not block the fundamental theorem. The checked value
-is `F(b) - F(a)`, so reversed bounds are signed and equal bounds are zero.
-An average value `1/(b-a) int_a^b f dx = value` is checked the same way. An
-area claim is `area under f from a to b = value`; it is the positive area,
-never the signed integral, and is checked only when the integrand has one exact
-sign on the interval. An even-multiplicity zero such as `x^2` at 0 only touches
-zero and keeps that sign; an odd-multiplicity zero inside the interval would
-need a split and stays grey. A pole, written hole or undefined point inside
-the interval makes the proper claim grey: the fundamental theorem is never
-applied to a proper integral, and cancellation never erases a singularity.
-Bounds or values that are not exact constants, partial fractions, and
-sign-changing area integrands stay grey. Integration claims are
+proven by an exact antiderivative and by the integrand's continuity across the
+interval; if either is unproven the claim stays grey. The antiderivative is
+searched for by the usual methods (the table, substitution, parts, powers of
+sine and cosine, a quadratic underneath, a half disc, growing waves), and
+whatever is found counts only once differentiating it gives the integrand back.
+Continuity is proven with interval arithmetic that rounds outwards, never by
+sampling points. An absolute value is split where its inside changes sign, so
+its kink does not block the fundamental theorem. So
+`int_0^(pi/4) sec(x)^2 dx = 1`, `int_0^4 sqrt(x) dx = 16/3`,
+`int_0^(pi/2) x cos(x) dx = pi/2 - 1` and `int_(-1)^2 |x| dx = 5/2` are green.
+The checked value is `F(b) - F(a)`, so reversed bounds are signed and equal
+bounds are zero. Bounds may also be written `\int_{a}^{b}`, and the variable may
+be any letter that matches its `d`. A decimal that is the exact value rounded
+stays grey: it is neither exact nor wrong.
+
+An average value `1/(b-a) int_a^b f dx = value`, or
+`average value of f on [a,b] = value`, is checked the same way. An area claim is
+`area under f from a to b = value`; it is the positive area, never the signed
+integral, and is checked only when the integrand has one proven sign on the
+interval. If the integrand is proven to grow without bound inside the interval,
+no value can be right, and the claim is wrong with that point named. Any other
+hole or undefined point makes the claim grey: the fundamental theorem is never
+applied across one, and cancellation never erases a singularity. Bounds or
+values that are not exact constants and sign-changing area integrands stay
+grey. Integration claims are
 self-contained and are never judged by another lane.
 
 One value may be carried down the page by equals signs. A bare question

@@ -594,7 +594,7 @@ pub(crate) fn render_expr(e: &Expr) -> String {
 fn expr_at(e: &Expr, min_prec: u8) -> String {
     match e {
         Expr::Number(r) => {
-            if r.numer() < 0 && min_prec > 1 {
+            if (r.numer() < 0 && min_prec > 1) || (r.denom() != 1 && min_prec > 3) {
                 format!("({})", rat_text(*r))
             } else {
                 rat_text(*r)
@@ -623,7 +623,7 @@ fn expr_at(e: &Expr, min_prec: u8) -> String {
         Expr::Div(a, b) => {
             let num = expr_at(a, 3);
             let den = match b.as_ref() {
-                Expr::Number(r) if r.numer() >= 0 => rat_text(*r),
+                Expr::Number(r) if r.numer() >= 0 => num_text(r),
                 Expr::X | Expr::Pow(..) | Expr::Sqrt(_) => expr_at(b, 0),
                 _ => format!("({})", expr_at(b, 0)),
             };
@@ -633,7 +633,7 @@ fn expr_at(e: &Expr, min_prec: u8) -> String {
         Expr::Pow(base, n) => {
             let b = match base.as_ref() {
                 Expr::X => expr_at(base, 0),
-                Expr::Number(r) if r.numer() >= 0 => expr_at(base, 0),
+                Expr::Number(r) if r.numer() >= 0 => num_text(r),
                 Expr::Sqrt(_) | Expr::Sin(_) | Expr::Cos(_) | Expr::Tan(_) | Expr::Sec(_) | Expr::Csc(_) | Expr::Cot(_) => expr_at(base, 0),
                 _ => format!("({})", expr_at(base, 0)),
             };
@@ -724,7 +724,8 @@ fn render_product(e: &Expr) -> String {
             }
             _ => expr_at(f, 3),
         };
-        if i == 0 || (i == 1 && matches!(factors[0], Expr::Number(_))) {
+        let digits = out.ends_with(|c: char| c.is_ascii_digit()) && body.starts_with(|c: char| c.is_ascii_digit());
+        if i == 0 || (i == 1 && matches!(factors[0], Expr::Number(_)) && !digits) {
             out.push_str(&body);
         } else {
             out.push('*');

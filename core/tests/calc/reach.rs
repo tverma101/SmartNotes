@@ -381,3 +381,86 @@ fn a_wrong_derivative_is_explained_in_maths_not_in_code() {
     assert!(said.contains("cos(x)"), "{said}");
     assert!(!said.contains("C1;"), "{said}");
 }
+
+#[test]
+fn a_definite_integral_is_worked_out_exactly() {
+    for line in [
+        "int_0^(pi/2) x cos(x) dx = pi/2 - 1",
+        "int_0^1 x e^x dx = 1",
+        "int_1^e ln(x) dx = 1",
+        "int_1^e x^2 ln(x) dx = (2e^3+1)/9",
+        "int_0^pi sin(x)^2 dx = pi/2",
+        "int_0^(pi/2) sin(x)^3 dx = 2/3",
+        "int_0^1 1/(1+x^2) dx = pi/4",
+        "int_0^1 x/(x^2+1) dx = ln(2)/2",
+        "int_0^3 |x-1| dx = 5/2",
+        "int_0^1 x(x^2+1)^20 dx = (2^21-1)/42",
+        "int_0^(pi/4) sec(x)tan(x) dx = sqrt(2) - 1",
+        // Any letter, and the ways a book or a keyboard writes the bounds.
+        "int_0^2 t^2 dt = 8/3",
+        r"\int_{0}^{1} x^2 dx = 1/3",
+        "int_1^0 x^2 dx = -1/3",
+    ] {
+        assert!(is_green(line), "{line}: {:?}", state(line));
+    }
+    for line in [
+        "int_0^(pi/2) x cos(x) dx = pi/2",
+        "int_0^1 x e^x dx = e",
+        "int_0^pi sin(x)^2 dx = pi",
+        "int_0^3 |x-1| dx = 3/2",
+        r"\int_{0}^{1} x^2 dx = 1/2",
+    ] {
+        assert!(is_wrong(line), "{line}: {:?}", state(line));
+    }
+}
+
+#[test]
+fn areas_and_averages_are_worked_out_too() {
+    let area = state("area under sin(x) from 0 to pi = 2");
+    assert!(matches!(area, Some(LineState::Area)), "{area:?}");
+    for line in [
+        "average value of x^2 on [0,3] = 3",
+        "average value of sin(x) from 0 to pi = 2/pi",
+    ] {
+        assert!(is_green(line), "{line}: {:?}", state(line));
+    }
+    for line in [
+        "average value of x^2 on [0,3] = 9",
+        "average value of sin(x) from 0 to pi = 1/2",
+    ] {
+        assert!(is_wrong(line), "{line}: {:?}", state(line));
+    }
+}
+
+#[test]
+fn a_rounded_value_is_not_called_wrong() {
+    // Close enough to be the same answer rounded, and not exact either.
+    assert!(is_grey("int_0^1 x e^(x^2) dx = 0.859"));
+    assert!(is_wrong("int_0^1 x e^(x^2) dx = 0.95"));
+}
+
+#[test]
+fn an_integral_across_a_pole_has_no_value() {
+    for line in ["int_(-1)^1 1/x^2 dx = -2", "int_0^2 1/(x-1)^2 dx = -2"] {
+        let Some(LineState::Wrong { counterexample }) = state(line) else {
+            panic!("{line}: {:?}", state(line));
+        };
+        let why = format!("{counterexample:?}");
+        assert!(why.contains("Unbounded") || why.contains("Diverges"), "{line}: {why}");
+    }
+    // The antiderivative jumps; using it blindly would give zero.
+    assert!(!is_green("int_0^pi sec(x)^2 dx = 0"));
+}
+
+#[test]
+fn a_power_stops_at_the_bracket_after_it() {
+    for line in [
+        "d/dx (x^2(x+1)) = 3x^2 + 2x",
+        "d/dx (x^2sin(x)) = 2x sin(x) + x^2cos(x)",
+        "d/dx ((2x+1)^100) = 200(2x+1)^99",
+        "d/dx (x^20) = 20x^19",
+    ] {
+        assert!(is_green(line), "{line}: {:?}", state(line));
+    }
+    assert!(is_wrong("d/dx ((2x+1)^100) = 100(2x+1)^99"));
+}

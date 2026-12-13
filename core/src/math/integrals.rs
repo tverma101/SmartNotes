@@ -4,6 +4,7 @@ use super::*;
 /// counts: it must be refused here rather than fall through to algebra and be
 /// judged differently.
 pub fn is_integral_claim(input: &str) -> bool {
+    let input = &*plain_bounds(input);
     let text = input.trim_start();
     text.starts_with('∫')
         || text.starts_with("area under ")
@@ -17,6 +18,71 @@ pub fn is_integral_claim(input: &str) -> bool {
                 || rest.starts_with('_')
                 || has_attached_bounds(rest)
         })
+}
+
+/// An integral with LaTeX's spelling of the sign and its bounds put plainly:
+/// `\int_{0}^{1} x dx` as `int_(0)^(1) x dx`.
+fn plain_bounds(input: &str) -> Cow<'_, str> {
+    if !input.contains("\\int") && !input.contains('{') {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(at) = [rest.find("int"), rest.find('∫')].into_iter().flatten().min() {
+        let (before, sign) = rest.split_at(at);
+        out.push_str(before.strip_suffix('\\').unwrap_or(before));
+        let width = if sign.starts_with('∫') { '∫'.len_utf8() } else { 3 };
+        out.push_str(&sign[..width]);
+        rest = &sign[width..];
+        for mark in ['_', '^'] {
+            let Some(bound) = rest.strip_prefix(mark) else {
+                break;
+            };
+            if let Some((inside, after)) = bound.strip_prefix('{').and_then(|b| b.split_once('}')) {
+                out.push_str(&format!("{mark}({inside})"));
+                rest = after;
+                // A bound closed with a brace needs no space after it.
+                if mark == '^' && !rest.starts_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+            } else if let Some(end) = bound.find('^').filter(|_| mark == '_') {
+                out.push(mark);
+                out.push_str(&bound[..end]);
+                rest = &bound[end..];
+            }
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// A definite integral in another letter, `int_0^1 t^2 dt`, put in `x`: the
+/// letter is only a place to stand. An antiderivative keeps its letter on both
+/// sides of the claim.
+fn in_x(input: &str) -> Cow<'_, str> {
+    let spelled = || -> Option<String> {
+        let (left, right) = split_exact_equality(input)?;
+        let side = left.trim_end();
+        let var = side.chars().next_back().filter(|c| c.is_ascii_lowercase() && !matches!(c, 'x' | 'e' | 'i'))?;
+        let body = side.strip_suffix(var)?.strip_suffix('d')?;
+        let at = body.find("int").map(|at| at + 3).or_else(|| body.find('∫').map(|at| at + '∫'.len_utf8()))?;
+        let (sign, body) = body.split_at(at);
+        // The bounds end at the first space after them.
+        let from = if body.starts_with('_') { body.find(char::is_whitespace)? } else { 0 };
+        let (bounds, body) = body.split_at(from);
+        let alone = |text: &str, letter: char| super::chains::normalize_var(text, letter) != text;
+        if super::chains::substitute_var(body, 'x', "0") != body || alone(bounds, var) {
+            return None;
+        }
+        let body = super::chains::normalize_var(body, var);
+        let right = if bounds.is_empty() {
+            super::chains::normalize_var(right, var)
+        } else {
+            right.to_string()
+        };
+        Some(format!("{sign}{bounds}{body}dx = {right}"))
+    };
+    if input.contains("dx") { Cow::Borrowed(input) } else { spelled().map_or(Cow::Borrowed(input), Cow::Owned) }
 }
 
 /// Characters that can appear in an immediately attached numeric bound, as
@@ -152,7 +218,7 @@ fn rational_integrand(text: &str) -> Result<RationalFunction, StepError> {
 
 /// Every real root, but only when all of them are rational. An irrational real
 /// root refuses the interval analysis rather than guessing a decimal.
-fn rational_real_roots(poly: &Polynomial) -> Result<Vec<Rational>, StepError> {
+pub(super) fn rational_real_roots(poly: &Polynomial) -> Result<Vec<Rational>, StepError> {
     if poly.is_zero() || poly.degree().unwrap_or(0) < 1 {
         return Ok(Vec::new());
     }
@@ -354,7 +420,7 @@ fn expr_mul_const(coeff: Rational, expr: Expr) -> Expr {
 }
 
 /// A polynomial as an expression: a sum of coefficient times power terms.
-fn poly_to_expr(poly: &Polynomial) -> Expr {
+pub(super) fn poly_to_expr(poly: &Polynomial) -> Expr {
     let degree = poly.degree().unwrap_or(0);
     let mut out: Option<Expr> = None;
     for power in 0..=degree {
@@ -1482,7 +1548,7 @@ fn nonnegative_on_interval(g: &Expr, lo: &ExactConst, hi: &ExactConst) -> bool {
 
 /// Whether every domain restriction an expression carries holds at
 /// every point of the closed interval, by the checks above.
-fn interval_satisfies(expr: &Expr, lo: &ExactConst, hi: &ExactConst) -> bool {
+pub(super) fn interval_satisfies(expr: &Expr, lo: &ExactConst, hi: &ExactConst) -> bool {
     let Some(restrictions) = expr_restrictions(expr) else {
         return false;
     };
@@ -1846,10 +1912,27 @@ fn candidate_antideriv_check(
     }
 }
 
+/// `average value of f on [a, b]`, or `from a to b`.
+fn average_words(side: &str) -> Option<(&str, &str, &str)> {
+    let rest = side.trim().strip_prefix("average value of ")?;
+    let (body, lo, hi) = if let Some((body, ends)) = rest.split_once(" on [") {
+        let (lo, hi) = ends.strip_suffix(']')?.split_once(',')?;
+        (body, lo, hi)
+    } else {
+        let (body, ends) = rest.split_once(" from ")?;
+        let (lo, hi) = ends.split_once(" to ")?;
+        (body, lo, hi)
+    };
+    Some((body.trim(), lo.trim(), hi.trim()))
+}
+
 /// An average-value claim: a constant factor times a definite integral,
 /// as in `1/(2-0) int_0^2 x^2 dx`. Returns the factor text and the
 /// definite pieces when the left side has that shape.
 fn average_left(side: &str) -> Option<(String, String, String, String)> {
+    if let Some((body, lo, hi)) = average_words(side) {
+        return Some((format!("1/(({hi})-({lo}))"), lo.into(), hi.into(), body.into()));
+    }
     let mut search_from = 0;
     while let Some(at) = side[search_from..].find("int") {
         let start = search_from + at;
@@ -1883,6 +1966,9 @@ fn check_average(
     hi: &str,
     claimed: &str,
 ) -> Result<IntegralCheck, StepError> {
+    if let Some(judged) = super::definite::definite_claim(factor_text, body, lo, hi, claimed) {
+        return Ok(judged);
+    }
     let factor = const_text_value(factor_text).ok_or(StepError::UnsupportedIntegral)?;
     let value = definite_value(body, lo, hi).ok_or(StepError::UnsupportedIntegral)?;
     let actual = factor.mul(&value).ok_or(StepError::UnsupportedIntegral)?;
@@ -1981,8 +2067,14 @@ fn check_definite(
 ) -> Result<IntegralCheck, StepError> {
     match definite_rational(body, lo, hi, claimed) {
         Ok(value) => Ok(value),
-        Err(StepError::UnsupportedIntegral) => check_definite_candidate(body, lo, hi, claimed),
-        Err(other) => Err(other),
+        Err(StepError::UnsupportedIntegral | StepError::IntegralForm) => {
+            match super::definite::definite_claim("1", body, lo, hi, claimed) {
+                Some(judged) => Ok(judged),
+                None => check_definite_candidate(body, lo, hi, claimed),
+            }
+        }
+        // A pole in the interval settles the claim when it is a true one.
+        Err(other) => super::definite::definite_claim("1", body, lo, hi, claimed).ok_or(other),
     }
 }
 
@@ -2056,15 +2148,33 @@ fn check_area(body: &str, lo: &str, hi: &str, claimed: &str) -> Result<IntegralC
 /// monomial primitive only when the integrand is defined on the whole closed
 /// interval. Every other form is refused, never approximated.
 pub fn integral_claim(input: &str) -> Result<IntegralCheck, StepError> {
+    let input = &*plain_bounds(input);
+    let input = &*in_x(input);
     let (left, right) = split_exact_equality(input).ok_or(StepError::IntegralForm)?;
     if let Some((body, lo, hi)) = area_left(left) {
-        return check_area(body, lo, hi, right);
+        return check_area(body, lo, hi, right).or_else(|error| match error {
+            StepError::UnsupportedIntegral | StepError::IntegralForm => {
+                super::definite::area_claim(body, lo, hi, right).ok_or(error)
+            }
+            _ => Err(error),
+        });
     }
     if let Some((factor, lo, hi, body)) = average_left(left) {
         return check_average(&factor, &body, &lo, &hi, right);
     }
     if let Some((lo, hi, body)) = definite_left(left) {
-        return check_definite(body, lo, hi, right);
+        return match check_definite(body, lo, hi, right) {
+            Ok(IntegralCheck::Wrong {
+                evidence:
+                    IntegralEvidence::ValueConst { ref actual, .. },
+            }) if super::definite::rounds_to(actual, right) => Err(StepError::UnsupportedIntegral),
+            Ok(IntegralCheck::Wrong { evidence: IntegralEvidence::Value { actual, .. } })
+                if super::definite::rounds_to(&format!("{}/{}", actual.numer(), actual.denom()), right) =>
+            {
+                Err(StepError::UnsupportedIntegral)
+            }
+            judged => judged,
+        };
     }
     if attached_bounds_malformed(left) {
         return Err(StepError::IntegralForm);

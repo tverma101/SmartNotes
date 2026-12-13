@@ -306,12 +306,15 @@ impl Parser {
     /// becomes `Exp`. A parenthesized constant exponent with denominator two
     /// desugars through the principal square root. A constant base with a
     /// constant fractional exponent whose exact value is rational, as in
-    /// `8^(1/3)`, folds to that rational; an irrational constant power keeps
-    /// being refused, as it was before radicals and logarithms were added.
+    /// `8^(1/3)`, folds to that rational, and one whose value is not, as in
+    /// `2^(1/3)`, stays a power. A negative base is refused there.
     pub(super) fn written_power(&mut self, base: Expr) -> Result<Expr, ParseError> {
         self.space();
         let start = self.at;
-        match self.exponent() {
+        // After a number or `e` the power may well be meant to run on, as in
+        // `e^2(x+1)`; after anything else it ends where its digits do.
+        let ends = !matches!(base, Expr::Number(_) | Expr::E | Expr::Pi);
+        match self.exponent(ends) {
             Ok(by) => {
                 self.bump()?;
                 Ok(Expr::Pow(Box::new(base), by))
@@ -333,7 +336,7 @@ impl Parser {
                         .and_then(|known| rational_power(known, value))
                     {
                         Some(exact) => Ok(Expr::Number(exact)),
-                        None if base.constant().is_none() => {
+                        None if base.constant().is_none_or(|known| known.numer() > 0) => {
                             Ok(Expr::Exp(Box::new(base), Box::new(Expr::Number(value))))
                         }
                         None => Err(ParseError::NonIntegerPower),
@@ -803,7 +806,9 @@ impl Parser {
             .ok_or(ParseError::Overflow)
     }
 
-    pub(super) fn exponent(&mut self) -> Result<i32, ParseError> {
+    /// A whole power. `ends` says that a bracket or a named function touching
+    /// its last digit starts a new factor, as in `x^2(x+1)` and `x^2sin(x)`.
+    pub(super) fn exponent(&mut self, ends: bool) -> Result<i32, ParseError> {
         self.space();
         let paren = self.eat("(").is_some();
         self.space();
@@ -842,10 +847,22 @@ impl Parser {
                 return Err(ParseError::NonIntegerPower);
             }
             self.at += 1;
-        } else if next.is_some_and(|c| c == '.' || c == '(' || c == '^' || c.is_alphabetic()) {
+        } else if !(ends && self.starts_factor())
+            && next.is_some_and(|c| c == '.' || c == '(' || c == '^' || c.is_alphabetic())
+        {
             return Err(ParseError::NonIntegerPower);
         }
         i32::try_from(sign * n).map_err(|_| ParseError::PowerTooLarge)
+    }
+
+    /// Whether a bracket, a power of `e` or the name of a function comes next.
+    fn starts_factor(&self) -> bool {
+        const NAMES: [&str; 13] = [
+            "sin", "cos", "tan", "sec", "csc", "cot", "asin", "acos", "atan", "arc", "ln", "log",
+            "sqrt",
+        ];
+        let rest: String = self.s[self.at..].iter().take(4).collect();
+        rest.starts_with('(') || rest.starts_with("e^") || NAMES.iter().any(|name| rest.starts_with(name))
     }
 
     pub(super) fn superscript(&mut self) -> Result<i32, ParseError> {
