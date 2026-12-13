@@ -1529,6 +1529,10 @@ impl Parser {
                 self.at += 1;
                 "≠"
             }
+            '≈' => {
+                self.at += 1;
+                "≈"
+            }
             '→' => {
                 self.at += 1;
                 "→"
@@ -3155,6 +3159,7 @@ mod tests {
         assert_eq!(glyph(&lay("pi"), 'π').face, Face::MathItalic);
         assert_eq!(glyph(&lay("α"), 'α').face, Face::MathItalic);
         assert_eq!(glyph(&lay("x≤3"), '≤').face, Face::Math);
+        assert_eq!(glyph(&lay("int_1^2 1/x dx ≈ 0.693"), '≈').face, Face::Math);
         assert_eq!(glyph(&lay("60 km"), 'k').face, Face::Math);
         assert_eq!(glyph(&lay("60 km/h"), 'h').face, Face::Math);
         // Letters side by side are variables; words stay upright.

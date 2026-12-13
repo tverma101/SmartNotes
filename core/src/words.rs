@@ -161,7 +161,11 @@ fn only_maths(line: &str) -> bool {
         "sin", "cos", "tan", "sec", "csc", "cot", "arcsin", "arccos", "arctan", "asin", "acos", "atan", "ln", "log", "exp", "sqrt", "abs", "lim", "int",
         "sum", "inf", "infinity", "pi", "theta", "alpha", "beta", "phi", "or", "xy", "yx", "ab", "ac", "bc", "DNE", "deg",
     ];
-    let mut says = line.contains(['=', '<', '>', '≤', '≥', '≠']);
+    // A date or a page number is written with a dash too, so a difference
+    // needs its x and a sum needs a letter.
+    let (letter, digit) = (line.contains(char::is_alphabetic), line.contains(|c: char| c.is_ascii_digit()));
+    let mut says = line.contains(['=', '<', '>', '≤', '≥', '≠', '≈', '^', '√', '∫'])
+        || digit && (line.contains('+') && letter || line.contains('-') && line.contains('x'));
     for word in line.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()) {
         let mut c = word.chars();
         let named = NAMES.contains(&word);
@@ -1614,10 +1618,10 @@ mod tests {
 
     #[test]
     fn only_lines_of_maths_are_set_as_maths() {
-        for maths in ["x=4", "lim_{x->0} sin(x)/x", "d/dx (x^2) =", "dy/dx = 2x", "x = 1 or x = 2", "3*4 =", "int x dx", "sqrt(9)"] {
+        for maths in ["x=4", "lim_{x->0} sin(x)/x", "d/dx (x^2) =", "dy/dx = 2x", "x = 1 or x = 2", "3*4 =", "int x dx", "sqrt(9)", "pi ≈ 3.14", "(x^2-1)/(x-1)", "x+1", "2x-4"] {
             assert!(only_maths(maths), "{maths}");
         }
-        for words in ["", "x", "a", "12/13/2026", "3-4", "see page 4", "speed = distance/time", "I do", "a/b", "then x = 4", "pi"] {
+        for words in ["", "x", "a", "12/13/2026", "3-4", "see page 4", "speed = distance/time", "I do", "a/b", "then x = 4", "pi", "grade B+", "2+2 people", "4-6 x week"] {
             assert!(!only_maths(words), "{words}");
         }
         let t = Text::default();

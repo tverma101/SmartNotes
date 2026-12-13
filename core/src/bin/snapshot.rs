@@ -1606,6 +1606,15 @@ fn main() {
             pen(a, &[[240.0, 240.0]], true);
             "2x+6=14\n2x=8\nx=5\nx^2=2".chars().for_each(|c| a.key(c));
         }),
+        ("typed-almost", 3.0, |a| {
+            a.new_note();
+            a.frame(0.5);
+            a.tool = Tool::Words;
+            pen(a, &[[240.0, 240.0]], true);
+            "d/dx (x^2) = 2x^2/x\nint_1^2 1/x dx = 0.693\nint_1^2 1/x dx ≈ 0.693\nx^3-3x is increasing on (1, inf)\n(x^2-1)/(x-1)\nx+1".chars().for_each(|c| a.key(c));
+            a.tap(Hit::Tool(Tool::Pen));
+            a.tap(Hit::Word(0, 0));
+        }),
         ("typednumbers", 2.0, |a| {
             a.new_note();
             a.frame(0.5);

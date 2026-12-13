@@ -247,7 +247,7 @@ fn tangent_and_normal_pages() {
         "y-1 = -1(x-1)",
     ]);
     assert!(!is_green(&unsaid[3]), "unsaid tangent must not be green");
-    assert!(is_grey(&unsaid[3]), "unsaid tangent stays grey");
+    assert!(matches!(unsaid[3], LineState::Premise), "an unsaid tangent starts its own work");
 }
 
 #[test]
@@ -870,4 +870,24 @@ fn related_rates_page() {
         ],
         Some(6),
     );
+}
+
+#[test]
+fn an_equation_after_a_finished_claim_starts_its_own_work() {
+    let page = states(&["d/dx (x^2-4x) = 2x-4", "2x-4 = 0", "x = 2"]);
+    assert!(is_green(&page[0]));
+    assert_eq!(page[1..], [LineState::Premise, LineState::Proven]);
+    let twin = states(&["d/dx (x^2-4x) = 2x-4", "2x-4 = 0", "x = -2"]);
+    assert!(is_wrong(&twin[2]));
+
+    // Values written one under another are a list, so none is wrong.
+    for page in [
+        ["d/dx (x^3-3x) = 3x^2-3", "x = 1", "x = -1"],
+        ["int_0^2 x dx = 2", "x = 0", "x = 2"],
+        ["int_0^2 x dx = 2", "4/2 = 2", "3/2 = 1.5"],
+    ] {
+        let page = states(&page);
+        assert!(is_green(&page[0]));
+        assert!(is_grey(&page[1]) && is_grey(&page[2]), "{page:?}");
+    }
 }

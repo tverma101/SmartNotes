@@ -187,9 +187,7 @@ the budget would leave the chain alone: past the budget it is not read
 closely enough to tell what it is. Context lines are the exception. A long
 `data` declaration, finite-set definition or set claim is grey where
 written, but it is context or a spliced claim rather than a step, so the
-algebra chain around it survives. In a derivation a long set claim before
-any algebra still leaves that algebra without a premise, exactly as within
-the budget. Grey context lines past the budget still supply their box
+algebra chain around it survives. Grey context lines past the budget still supply their box
 scope — a model, a declaration, a given definition or a finite-set
 definition — so claims reading them are still judged, and every proof stays
 exact. The budget is a cheap
@@ -1851,6 +1849,12 @@ supplies context; it does not earn a green mark by itself. A self-contained
 limit, derivative or trigonometric claim is the exception: it is a complete
 assertion with its own exact value, so it is checked even as a lone line and
 does not become context.
+
+After a self-contained claim, such as a derivative or a limit, the next
+equation in a variable starts its own derivation: `d/dx (x^2 - 4x) = 2x - 4`,
+then `2x - 4 = 0`, then `x = 2`. A bare value (`x = 1`) or a line of plain
+arithmetic there starts nothing and stays grey, because the values listed
+after it do not follow from it.
 
 Each following line is checked against the latest proven line. When a line is
 proven wrong, later lines are compared with that last proven line, not with the

@@ -304,6 +304,30 @@ fn check_inner_with_deps(
     (found, deps)
 }
 
+/// Whether a line written after a finished claim starts work of its own: an
+/// equation in a variable that is not already solved. `x = 1` and `3/2 = 1.5`
+/// start nothing, as the lines after them do not follow from them.
+fn opens_work(line: &str) -> bool {
+    let letters = |side: &str| {
+        let mut side = side.to_lowercase();
+        for word in ["sqrt", "log", "ln", "pi"] {
+            side = side.replace(word, " ");
+        }
+        side.chars().filter(|c| c.is_alphabetic() && !matches!(c, 'e' | 'π' | '√')).count()
+    };
+    let solved = |part: &str| {
+        let Some((left, right)) = part.split_once('=') else { return true };
+        let alone = |side: &str| side.trim().trim_start_matches(['±', '-']).chars().count() == 1;
+        match (letters(left), letters(right)) {
+            (0, 0) => true,
+            (1, 0) => alone(left),
+            (0, 1) => alone(right),
+            _ => false,
+        }
+    };
+    line.contains('=') && !line.split(" or ").flat_map(|part| part.split([',', ';'])).all(solved)
+}
+
 fn check_exact_with_deps(
     lines: &[&str],
     mut cache: Option<&mut CheckCache>,
@@ -313,10 +337,9 @@ fn check_exact_with_deps(
     let mut last_proven: Option<usize> = None;
     let mut root: Option<usize> = None;
     let mut broken = false;
-    // An over-budget set claim keeps the chain (it is spliced, not a step),
-    // but within budget its own verdict is never `Premise`, so it still
-    // takes the first line's place: algebra after it gets no premise.
-    let mut premise_taken = false;
+    // Sequence values given above are grey like context, but the lines after
+    // them are read as after any other claim.
+    let mut claimed = false;
     // A bounded trig equation is the premise for its own solution set. The
     // exercise is self-contained, so it keeps its own root and leaves the
     // algebra context untouched.
@@ -381,12 +404,9 @@ fn check_exact_with_deps(
             let context = stats_scope.is_declaration(i)
                 || (discrete_scope.is_definition(i)
                     && discrete_scope.definition_error(i).is_none());
-            if context {
-                // Within budget a context line is `Premise`: it neither
-                // supplies nor takes the first algebra line's place.
-            } else if is_discrete_set_claim(line) {
-                premise_taken = true;
-            } else {
+            // A context line or a set claim neither supplies nor breaks the
+            // algebra around it.
+            if !context && !is_discrete_set_claim(line) {
                 broken = true;
                 last_proven = None;
                 root = None;
@@ -455,7 +475,7 @@ fn check_exact_with_deps(
             match subscript_scope.check_at(i) {
                 Ok(crate::math::SubscriptVerdict::Context) => {
                     states.push(LineState::Premise);
-                    premise_taken = true;
+                    claimed = true;
                 }
                 Ok(crate::math::SubscriptVerdict::Right { .. }) => {
                     states.push(if root.is_some() {
@@ -1253,6 +1273,7 @@ fn check_exact_with_deps(
                     states.push(LineState::Unsupported(error));
                     last_proven = None;
                     root = None;
+                    broken = true;
                 }
             }
             continue;
@@ -1416,20 +1437,23 @@ fn check_exact_with_deps(
         }
         // The first supported algebra line is the premise, wherever it
         // sits: valid definitions and data declarations before it are
-        // context lines and do not take its place. A self-contained claim
-        // first still leaves following algebra without context, exactly as
-        // a limit first does on the main checker. Transparent over-budget
-        // context lines (grey Overflow above) count as context here too;
-        // an over-budget set claim does not, as within budget.
+        // context lines and do not take its place. After a self-contained
+        // claim, such as a derivative or a limit, an equation starts its own
+        // work (`d/dx (x^2 - 4x) = 2x - 4`, then `2x - 4 = 0`). A bare value
+        // or a line of arithmetic there starts nothing: `x = 1` and then
+        // `x = -1` are a list, and neither says the other is wrong.
+        // Transparent over-budget context lines (grey Overflow above) count
+        // as context.
         if last_proven.is_none()
             && !broken
-            && !premise_taken
-            && states.iter().all(|state| {
-                matches!(
-                    state,
-                    LineState::Premise | LineState::Unsupported(StepError::Overflow)
-                )
-            })
+            && (opens_work(line)
+                || !claimed
+                    && states.iter().all(|state| {
+                        matches!(
+                            state,
+                            LineState::Premise | LineState::Unsupported(StepError::Overflow)
+                        )
+                    }))
         {
             match cached_step(&mut cache, line, line) {
                 Step::Right => {
@@ -2034,12 +2058,9 @@ mod tests {
         assert_eq!(states[0], LineState::Premise);
         assert!(matches!(states[1], LineState::Unsupported(_)));
         assert_eq!(states[2], LineState::Unsupported(StepError::NoContext));
-        // A self-contained claim first still leaves following algebra
-        // without context, exactly as a limit first does.
+        // The equation after a self-contained claim starts its own work.
         let states = check(&["C(5,2) = 10", "2x+6=14", "2x=8"]).lines;
-        assert_eq!(states[0], LineState::Discrete);
-        assert_eq!(states[1], LineState::Unsupported(StepError::NoContext));
-        assert_eq!(states[2], LineState::Unsupported(StepError::NoContext));
+        assert_eq!(states, vec![LineState::Discrete, LineState::Premise, LineState::Proven]);
     }
 
     #[test]
@@ -2173,10 +2194,10 @@ mod tests {
         assert!(matches!(yellow[1], LineState::TrigDomainOnly { .. }));
         assert_eq!(yellow[0], LineState::Premise);
         assert_eq!(yellow[2], LineState::Proven);
-        // On its own it supplies no context to the line after it.
+        // On its own it is never what the next line is judged against.
         let first = check(&["tan(x)cos(x) = sin(x)", "2x=8"]).lines;
         assert!(matches!(first[0], LineState::TrigDomainOnly { .. }));
-        assert_eq!(first[1], LineState::Unsupported(StepError::NoContext));
+        assert_eq!(first[1], LineState::Premise);
         // A trig equation is grey, but as a self-contained claim it neither
         // breaks nor supplies the algebra chain around it.
         assert_eq!(
@@ -2504,10 +2525,9 @@ mod tests {
     }
 
     #[test]
-    fn an_over_budget_set_claim_still_takes_the_premise_place() {
-        // A set claim before any algebra leaves that algebra without a
-        // premise. Past the budget it is grey, and the algebra after it
-        // must be judged exactly as after its within-budget twin.
+    fn algebra_after_an_over_budget_set_claim_matches_its_short_twin() {
+        // Past the budget a set claim is grey, and the algebra after it is
+        // judged exactly as after its within-budget twin.
         let pad = " ".repeat(9000);
         let long = format!("{{1}}'{pad}= {{2,3}}");
         assert!(long.len() > MAX_LINE_BYTES);
