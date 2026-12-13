@@ -496,6 +496,11 @@ pub struct Content {
     pages: Vec<Page>,
     items: Vec<Item>,
     questions: Vec<Question>,
+    /// Reader verdicts and the ink they were made for, so undoing a page
+    /// move or a boxing restores the marks with the ink.
+    line_states: HashMap<usize, Vec<LineState>>,
+    line_texts: HashMap<usize, Vec<String>>,
+    line_sigs: HashMap<usize, crate::read::Sig>,
 }
 
 /// One undo step. Doing it twice puts things back, so redo is the same step.
@@ -1255,9 +1260,17 @@ impl Note {
         self.adopt();
     }
 
-    /// Everything on the pages, to hand back to `changed_since` as one undo step.
+    /// Everything on the pages, with the verdicts on them, to hand back to
+    /// `changed_since` as one undo step.
     pub fn keep(&self) -> Content {
-        Content { pages: self.pages.clone(), items: self.items.to_vec(), questions: self.questions.clone() }
+        Content {
+            pages: self.pages.clone(),
+            items: self.items.to_vec(),
+            questions: self.questions.clone(),
+            line_states: self.line_states.clone(),
+            line_texts: self.line_texts.clone(),
+            line_sigs: self.line_sigs.clone(),
+        }
     }
 
     pub fn changed_since(&mut self, old: Content) {
@@ -1457,11 +1470,7 @@ impl Note {
         };
         let text = row.text.clone();
         let fingerprint = premise_hash(page_no, back, fingerprint_layer, region, &text);
-        let before = Content {
-            pages: self.pages.clone(),
-            items: self.items.to_vec(),
-            questions: self.questions.clone(),
-        };
+        let before = self.keep();
         if let Some(question) = self.questions.get_mut(q) {
             question.premise = Some(Premise { page: page_no, back, layer: fingerprint_layer, region, text, fingerprint });
         }
@@ -1478,11 +1487,7 @@ impl Note {
         {
             return false;
         }
-        let before = Content {
-            pages: self.pages.clone(),
-            items: self.items.to_vec(),
-            questions: self.questions.clone(),
-        };
+        let before = self.keep();
         if let Some(question) = self.questions.get_mut(q) {
             question.premise = None;
         }
@@ -1571,6 +1576,10 @@ impl Note {
                 std::mem::swap(&mut self.pages, &mut c.pages);
                 std::mem::swap(&mut *self.items.edit(&mut self.rev), &mut c.items);
                 std::mem::swap(&mut self.questions, &mut c.questions);
+                std::mem::swap(&mut self.line_states, &mut c.line_states);
+                std::mem::swap(&mut self.line_texts, &mut c.line_texts);
+                std::mem::swap(&mut self.line_sigs, &mut c.line_sigs);
+                self.states_changed();
             }
         }
     }
@@ -1592,10 +1601,13 @@ impl Note {
     /// Rebuilds the note from a new order of its pages. None is a blank page,
     /// a page named twice is copied, and one left out is removed.
     pub fn arrange(&mut self, order: &[Option<usize>]) {
-        let old = Content { pages: self.pages.clone(), items: self.items.to_vec(), questions: self.questions.clone() };
+        let old = self.keep();
         self.pages.clear();
         self.items.edit(&mut self.rev).clear();
         self.questions.clear();
+        // The old question each new question was made from, in new order,
+        // so its verdicts can follow its ink.
+        let mut origin: Vec<usize> = Vec::new();
         for (to, from) in order.iter().enumerate() {
             let Some(from) = *from else {
                 self.pages.push(Page::default());
@@ -1621,6 +1633,7 @@ impl Note {
                     }
                 }
                 moved[k] = Some(self.questions.len());
+                origin.push(k);
                 self.questions.push(q);
             }
             for i in old.items.iter().filter(|i| i.alive && page_at(i.middle()[1]) == from) {
@@ -1629,6 +1642,30 @@ impl Note {
                 i.question = i.question.and_then(|q| moved[q]);
                 self.items.edit(&mut self.rev).push(i);
             }
+        }
+        // A verdict belongs to the ink it judged. Carry every map to the
+        // question now holding that ink, so a page move or copy keeps the
+        // marks. A copied page gets its own copy of them, and a question
+        // left out of the new order takes its verdicts with it.
+        let (states, texts, old_sigs) = (
+            std::mem::take(&mut self.line_states),
+            std::mem::take(&mut self.line_texts),
+            std::mem::take(&mut self.line_sigs),
+        );
+        for (new_q, &old_q) in origin.iter().enumerate() {
+            if let Some(state) = states.get(&old_q) {
+                self.line_states.insert(new_q, state.clone());
+            }
+            if let Some(text) = texts.get(&old_q) {
+                self.line_texts.insert(new_q, text.clone());
+            }
+            if old_sigs.contains_key(&old_q) {
+                let sig = crate::read::signature(self, new_q);
+                self.line_sigs.insert(new_q, sig);
+            }
+        }
+        if !states.is_empty() || !texts.is_empty() || !old_sigs.is_empty() {
+            self.states_changed();
         }
         self.record(Undo::All(Box::new(old)));
     }
