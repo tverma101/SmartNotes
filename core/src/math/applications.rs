@@ -58,6 +58,11 @@ pub fn is_application_claim(input: &str) -> bool {
         || concave_parts(text).is_some()
         || inflection_parts(text).is_some()
         || critical_parts(text).is_some()
+        // Worded and shorthand claims (`critical points at x = 1`,
+        // `f increasing on ...`, `absolute max = 2 at x = 2`) are judged
+        // by normalising them into the forms above; the shape check is
+        // strict enough that ordinary prose never enters this lane.
+        || super::worded::is_worded_claim(text)
 }
 
 fn local_parts(input: &str) -> Option<(&str, &str, ExtremumKind)> {

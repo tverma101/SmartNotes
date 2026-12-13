@@ -6,6 +6,7 @@ use crate::math::{
     is_derivative, is_discrete_claim,
     is_discrete_set_claim, is_division_claim, is_equation, is_given_claim, is_identity,
     is_integral_claim, is_method_claim, is_multivar_claim, is_sequence_claim,
+    is_worded_integral_claim,
     is_two_var_identity, is_vector_claim, is_matrix_claim,
     is_constant_claim, is_complex_claim, is_polar_relation_line, is_probability_claim,
     is_radical_claim, is_relation,
@@ -386,6 +387,9 @@ fn checks_exact(text: &str) -> Vec<Option<LineState>> {
     // as they do in the checker.
     let claims = |at: usize, line: &str| !implicit_scope.owns(at) && functions.claims_at(at, line);
     let defines = |at: usize| !implicit_scope.owns(at) && functions.is_definition(at);
+    // A lone `on [a, b]` line only states a definition's domain; it
+    // rides inside a run like a declaration and stays unmarked.
+    let domain_line = |at: usize| !implicit_scope.owns(at) && functions.is_domain_line(at);
     let mut out = vec![None; paras.len()];
     // A finite-set definition is context for its own box, not a graded
     // claim; a malformed or conflicting declaration is grey in place. A
@@ -602,7 +606,7 @@ fn checks_exact(text: &str) -> Vec<Option<LineState>> {
         let end = (at..paras.len())
             .find(|&i| {
                 !transparent(i)
-                    && ((!edge(i) && !stats.is_declaration(i))
+                    && ((!edge(i) && !stats.is_declaration(i) && !domain_line(i))
                         || givens.is_definition(i)
                         || triangles.is_given_line(i)
                         || triangles.claims_line(paras[i].trim())
@@ -640,6 +644,7 @@ fn checks_exact(text: &str) -> Vec<Option<LineState>> {
             || is_derivative(paras[group[0]])
             || is_application_claim(paras[group[0]])
             || is_integral_claim(paras[group[0]])
+            || is_worded_integral_claim(paras[group[0]])
             || is_method_claim(paras[group[0]])
             || is_multivar_claim(paras[group[0]])
             || is_vector_claim(paras[group[0]])
@@ -675,15 +680,21 @@ fn checks_exact(text: &str) -> Vec<Option<LineState>> {
                 );
             }
             // A bare-function claim reads its definition from the whole
-            // box, exactly like a statistics list above.
+            // box, exactly like a statistics list above, as does a
+            // worded application claim whose subject may be left out.
             if group.iter().any(|&i| {
-                claims(i, paras[i].trim()) || defines(i)
+                claims(i, paras[i].trim())
+                    || defines(i)
+                    || domain_line(i)
+                    || is_application_claim(paras[i].trim())
             }) {
                 lines.extend(
                     paras
                         .iter()
                         .enumerate()
-                        .filter(|(i, _)| defines(*i) && !over_budget(paras[*i]))
+                        .filter(|(i, _)| {
+                            (defines(*i) || domain_line(*i)) && !over_budget(paras[*i])
+                        })
                         .map(|(_, s)| s.trim()),
                 );
             }
@@ -702,6 +713,8 @@ fn checks_exact(text: &str) -> Vec<Option<LineState>> {
                     None
                 } else if stats.is_declaration(i) {
                     stats.declaration_error(i).map(LineState::Unsupported)
+                } else if domain_line(i) {
+                    None
                 } else {
                     Some(state)
                 };

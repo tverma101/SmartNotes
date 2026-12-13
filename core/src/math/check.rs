@@ -13,6 +13,7 @@ pub fn is_relation(input: &str) -> bool {
         || is_derivative(input)
         || is_application_claim(input)
         || is_integral_claim(input)
+        || is_worded_integral_claim(input)
         || is_multivar_claim(input)
         || is_series_claim(input)
         || is_sequence_claim(input)
@@ -75,6 +76,7 @@ pub fn is_equation(input: &str) -> bool {
         || is_derivative(input)
         || is_application_claim(input)
         || is_integral_claim(input)
+        || is_worded_integral_claim(input)
         || is_multivar_claim(input)
         || is_series_claim(input)
         || is_sequence_claim(input)
@@ -363,6 +365,25 @@ fn check_step_as_written(previous: &str, current: &str) -> Step {
             Ok(ImproperCheck::Right(_)) => Step::Right,
             Ok(ImproperCheck::Wrong { evidence }) => Step::Wrong {
                 counterexample: Counterexample::integral(IntegralEvidence::Improper(evidence)),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
+    // A worded integral line (`area = int ... = value`) is
+    // self-contained too: it spells out the integral it claims, so it
+    // is judged before the plain integral lane would refuse its shape.
+    let prev_worded_integral = is_worded_integral_claim(previous);
+    let cur_worded_integral = is_worded_integral_claim(current);
+    if prev_worded_integral || cur_worded_integral {
+        if !cur_worded_integral {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match worded_integral_claim(current) {
+            Ok(IntegralCheck::Antiderivative { .. })
+            | Ok(IntegralCheck::Definite)
+            | Ok(IntegralCheck::Area) => Step::Right,
+            Ok(IntegralCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
             },
             Err(error) => Step::Unsupported(error),
         };

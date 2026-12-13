@@ -57,6 +57,10 @@ struct FuncDef {
     body: String,
     at: usize,
     integral: Option<IntegralDef>,
+    // The closed interval the page defines this function on
+    // (`f(x) = ... on [0, 2]`, or a following `on [0, 2]` line), when
+    // exactly one is stated for it.
+    domain: Option<(Rational, Rational)>,
 }
 
 #[derive(Clone, Debug)]
@@ -194,6 +198,9 @@ pub struct FunctionScope {
     // (`L(x) = f(2) + f'(2)(x - 2)`), with the stored body rewritten to
     // the values it stands for.
     linearisation_points: HashMap<usize, (char, Rational)>,
+    // Numeric linearisation lines (`L(x) = 2 + (x - 4)/4 at x = 4`),
+    // judged against the page's one other definition.
+    numeric_linearisations: HashSet<usize>,
     chain_line: Vec<bool>,
     has_function: bool,
     // The page says tangent or normal somewhere in words.
@@ -1368,14 +1375,20 @@ impl FunctionScope {
                 continue;
             }
             if let LineShape::CallDef { param, body, .. } = &shapes[*at] {
-                let integral = parse_integral_body(body, *param);
+                // `f(x) = ... on [0, 2]` defines the function on that
+                // interval: the body is the part before it, and the
+                // interval is remembered for absolute-extremum claims.
+                let (stripped, domain) = super::worded::split_domain_suffix(body);
+                let stripped_body = stripped.to_string();
+                let integral = parse_integral_body(&stripped_body, *param);
                 defs.insert(
                     *name,
                     FuncDef {
                         param: *param,
-                        body: body.clone(),
+                        body: stripped_body,
                         at: *at,
                         integral,
+                        domain,
                     },
                 );
             }
@@ -1390,6 +1403,7 @@ impl FunctionScope {
                                     body: body.clone(),
                                     at: *at,
                                     integral: parse_integral_body(body, param),
+                                    domain: None,
                                 },
                             );
                         }
@@ -1414,6 +1428,7 @@ impl FunctionScope {
                         body: body.clone(),
                         at: *at,
                         integral: None,
+                        domain: None,
                     },
                 );
             }
@@ -1429,6 +1444,7 @@ impl FunctionScope {
                                     body: body.clone(),
                                     at: *at,
                                     integral: None,
+                                    domain: None,
                                 },
                             );
                         }
@@ -1479,6 +1495,7 @@ impl FunctionScope {
                             body,
                             at,
                             integral: None,
+                            domain: None,
                         },
                     );
                     alias_names.insert(*name);
@@ -1487,6 +1504,37 @@ impl FunctionScope {
             }
             if !changed {
                 break;
+            }
+        }
+
+        // A lone `on [a, b]` line after the definition states the same
+        // domain, but only when the page defines exactly one function;
+        // two different lone intervals, or one already stated on the
+        // definition line, leave the domain undecided and unjudged.
+        if defs.len() == 1 {
+            let mut stated: Option<(Rational, Rational)> = None;
+            let mut undecided = false;
+            for (at, shape) in shapes.iter().enumerate() {
+                if matches!(shape, LineShape::Other) {
+                    if let Some(interval) = super::worded::domain_line_value(&owned[at]) {
+                        match stated {
+                            None => stated = Some(interval),
+                            Some(held) if held == interval => {}
+                            Some(_) => undecided = true,
+                        }
+                    }
+                }
+            }
+            if !undecided {
+                if let Some(interval) = stated {
+                    if let Some(def) = defs.values_mut().next() {
+                        match def.domain {
+                            None => def.domain = Some(interval),
+                            Some(held) if held != interval => def.domain = None,
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
 
@@ -1598,6 +1646,7 @@ impl FunctionScope {
             tangent_fix: None,
             linearisation_ats: HashSet::new(),
             linearisation_points: HashMap::new(),
+            numeric_linearisations: HashSet::new(),
             chain_line: Vec::new(),
             has_function: false,
             tangent_word,
@@ -1606,6 +1655,7 @@ impl FunctionScope {
         };
         scope.tangent_fix = scope.compute_tangent_fix();
         scope.linearisation_ats = scope.compute_linearisations();
+        scope.numeric_linearisations = scope.compute_numeric_linearisations();
         scope.validate_definitions();
         scope.chain_line = scope.compute_chain_lines();
         scope.compute_limit_pages();
@@ -1924,6 +1974,20 @@ impl FunctionScope {
         found
     }
 
+    /// Lines that spell the linearisation out in numbers
+    /// (`L(x) = 2 + (x - 4)/4 at x = 4`), marked so the scope lane
+    /// judges them where they stand.
+    pub fn compute_numeric_linearisations(&self) -> HashSet<usize> {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                super::worded::parse_numeric_linearisation(line.trim()).is_some()
+            })
+            .map(|(at, _)| at)
+            .collect()
+    }
+
     fn compute_linearisations(&mut self) -> HashSet<usize> {
         let mut out = HashSet::new();
         if let Some((fname, _, _)) = self.tangent_fix {
@@ -2159,6 +2223,49 @@ impl FunctionScope {
         (expanded != line).then_some(expanded)
     }
 
+    /// The page's definitions as the worded judge reads them:
+    /// conflicted names and linearisation lines are not subjects a
+    /// worded claim can be about, so they are left out.
+    fn worded_defs(&self) -> Vec<super::worded::WordedDef> {
+        self.defs
+            .iter()
+            .filter(|(name, def)| {
+                !self.conflicted.contains(name)
+                    && !self.linearisation_ats.contains(&def.at)
+                    && super::worded::parse_numeric_linearisation(&self.lines[def.at]).is_none()
+            })
+            .map(|(name, def)| super::worded::WordedDef {
+                name: *name,
+                // The long forms the worded judge builds are read in
+                // `x`, so the body is rewritten to that variable here,
+                // as `application_line_text` already does.
+                body: super::givens::rewrite_param_word(&def.body, def.param),
+                var: 'x',
+                domain: def.domain,
+            })
+            .collect()
+    }
+
+    /// Judges a worded or shorthand application claim against this
+    /// page's definitions, normalising it into a long form the
+    /// application lane already reads. `None` when the line is not
+    /// such a claim or its subject cannot be resolved on this page.
+    pub fn worded_application(
+        &self,
+        line: &str,
+    ) -> Option<Result<super::ApplicationCheck, StepError>> {
+        let defs = self.worded_defs();
+        super::worded::worded_application(line, &defs)
+    }
+
+    /// Whether this line only states a definition's domain
+    /// (`on [0, 2]`), so typed-box grouping carries it with the claim
+    /// that needs it.
+    pub fn is_domain_line(&self, at: usize) -> bool {
+        matches!(self.shapes.get(at), Some(LineShape::Other))
+            && super::worded::domain_line_value(&self.lines[at]).is_some()
+    }
+
     /// A mean-value solve line (`c = 1`, `c = 1, c = -1`) following the
     /// ratio line `f'(c) = (f(b) - f(a))/(b - a)`. Each named point is
     /// judged on its own: strictly between the ends, with the exact
@@ -2290,6 +2397,9 @@ impl FunctionScope {
             return !self.defs.is_empty()
                 && split_exact_equality(&rest).is_some()
                 && (point.is_some() || self.tangent_fix.is_some());
+        }
+        if self.numeric_linearisations.contains(&at) {
+            return true;
         }
         if self.linearisation_ats.contains(&at) || self.picks_point(at) {
             return true;
@@ -2446,6 +2556,19 @@ fn parse_tangent_prefix(text: &str) -> Option<(Option<Rational>, String, bool)> 
         _ => return None,
     }
     let after = after.trim_start();
+    // `tangent line at x = ...:` names the same prefix with the noun
+    // students add; it changes nothing about the point or the line.
+    let after = match after.strip_prefix("line") {
+        Some(rest)
+            if rest
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || c == ':') =>
+        {
+            rest.trim_start()
+        }
+        _ => after,
+    };
     if let Some(rest) = after.strip_prefix(':') {
         return Some((None, rest.trim().to_string(), normal));
     }
@@ -3393,6 +3516,64 @@ impl FunctionScope {
                 })
             }
             Step::Unsupported(error) => Err(error),
+        }
+    }
+
+    /// A numeric linearisation (`L(x) = 2 + (x - 4)/4 at x = 4`)
+    /// judged against the page's one other definition: the constant
+    /// and the slope must be the value and derivative there, exactly.
+    fn check_worded_linearisation(
+        &self,
+        at: usize,
+    ) -> Result<FunctionVerdict, StepError> {
+        let shape = super::worded::parse_numeric_linearisation(
+            self.lines[at].trim(),
+        )
+        .ok_or(StepError::UnsupportedGiven)?;
+        let defs = self.worded_defs();
+        let Some(def) = defs.first() else {
+            return Err(StepError::UnsupportedGiven);
+        };
+        let judge = super::worded::judge_numeric_linearisation(&shape, &defs)
+            .ok_or(StepError::UnsupportedGiven)?;
+        let def_at = self
+            .defs
+            .get(&def.name)
+            .map_or(at, |found| found.at);
+        let used = vec![def_at, at];
+        match judge? {
+            super::ApplicationCheck::Right => Ok(FunctionVerdict::Right { used }),
+            super::ApplicationCheck::Wrong {
+                evidence: ApplicationEvidence::Tangent { at: point, slope, .. },
+            } => {
+                // Name the exact value or slope the line gets wrong.
+                let claimed_value = self.eval_text_at(&shape.body, shape.point);
+                let true_value = self.eval_def_at(def.name, point);
+                let counterexample = match (true_value, claimed_value) {
+                    (Some(true_value), Some(claimed))
+                        if true_value != claimed =>
+                    {
+                        Counterexample::numbers(true_value, claimed)
+                    }
+                    _ => {
+                        let claimed_slope = point
+                            .plus(Rational::from_int(1))
+                            .and_then(|next| self.eval_text_at(&shape.body, next))
+                            .and_then(|at_next| {
+                                claimed_value.and_then(|here| at_next.minus(here))
+                            })
+                            .unwrap_or(slope);
+                        Counterexample::numbers(slope, claimed_slope)
+                    }
+                };
+                Ok(FunctionVerdict::Wrong {
+                    counterexample,
+                    used,
+                })
+            }
+            super::ApplicationCheck::Wrong { .. } => {
+                Err(StepError::UnsupportedGiven)
+            }
         }
     }
 
@@ -4713,6 +4894,9 @@ impl FunctionScope {
                 },
             };
             return self.check_tangent_eq(&rest, name, point, point_at, normal);
+        }
+        if self.numeric_linearisations.contains(&at) {
+            return self.check_worded_linearisation(at);
         }
         if self.linearisation_ats.contains(&at) {
             return self.check_linearisation(at);
