@@ -771,6 +771,31 @@ fn check_inner_with_deps(
             });
             continue;
         }
+        // A mean-value solve line (`c = 1`) right after its ratio line is
+        // judged against that ratio, exactly, like the ratio itself.
+        if i > 0 {
+            if let Some(verdict) = function_scope.mvt_c_verdict(lines[i - 1], line) {
+                bounded = None;
+                bounded_root = None;
+                let state = match verdict {
+                    Ok(FunctionVerdict::Right { .. }) => LineState::Proven,
+                    Ok(FunctionVerdict::Wrong {
+                        counterexample,
+                        used,
+                    }) => {
+                        deps[i] = Some(used);
+                        LineState::Wrong { counterexample }
+                    }
+                    Ok(_) => LineState::Unsupported(StepError::UnsupportedGiven),
+                    Err(error) => LineState::Unsupported(error),
+                };
+                if matches!(state, LineState::Wrong { .. }) {
+                    root = Some(i);
+                }
+                states.push(state);
+                continue;
+            }
+        }
         // A limit claim is an exercise in itself, not a step from the line
         // above. It is judged even when it is the first line, and it neither
         // supplies nor breaks context for an algebra derivation.
@@ -1122,13 +1147,28 @@ fn check_inner_with_deps(
         if is_application_claim(line) {
             bounded = None;
             bounded_root = None;
-            let state = cached_line(&mut cache, line, |line| match application_claim(line) {
+            let mut state = cached_line(&mut cache, line, |line| match application_claim(line) {
                 Ok(ApplicationCheck::Right) => LineState::Application,
                 Ok(ApplicationCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::application(evidence),
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            // A page-style claim naming a defined function (`f is
+            // increasing on ...`) reads with the body's own words; only an
+            // undecided line is retried, and the retry must decide it.
+            if matches!(state, LineState::Unsupported(_)) {
+                if let Some(text) = function_scope.application_line_text(line) {
+                    if let Ok(check) = application_claim(&text) {
+                        state = match check {
+                            ApplicationCheck::Right => LineState::Application,
+                            ApplicationCheck::Wrong { evidence } => LineState::Wrong {
+                                counterexample: Counterexample::application(evidence),
+                            },
+                        };
+                    }
+                }
+            }
             if matches!(state, LineState::Wrong { .. }) {
                 deps[i] = Some(Vec::new());
             }

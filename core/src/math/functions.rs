@@ -2133,6 +2133,88 @@ impl FunctionScope {
         self.expand_text(self.lines.get(at)?).ok()
     }
 
+    /// The line with a defined function substituted for its name, for the
+    /// self-contained application lane: a bare leading name (`f is
+    /// increasing on ...`) becomes its parenthesised body, and calls
+    /// (`f(x) + 1 is ...`) expand. `None` when nothing changes, so the
+    /// caller keeps the original verdict.
+    pub fn application_line_text(&self, line: &str) -> Option<String> {
+        let trimmed = line.trim();
+        let first = trimmed.chars().next()?;
+        if valid_name(first) && !self.conflicted.contains(&first) {
+            if let Some(def) = self.defs.get(&first) {
+                let rest = &trimmed[first.len_utf8()..];
+                if rest.starts_with(" is ") || rest.starts_with(" has ") {
+                    let body = super::givens::rewrite_param_word(&def.body, def.param);
+                    return Some(format!("({body}){rest}"));
+                }
+            }
+        }
+        let expanded = self.expand_text(line).ok()?;
+        (expanded != line).then_some(expanded)
+    }
+
+    /// A mean-value solve line (`c = 1`, `c = 1, c = -1`) following the
+    /// ratio line `f'(c) = (f(b) - f(a))/(b - a)`. Each named point is
+    /// judged on its own: strictly between the ends, with the exact
+    /// derivative there equal to the average slope. One good point among
+    /// several is enough for green; a point outside the ends or with a
+    /// different exact slope is red. Anything unprovable stays `None`.
+    pub fn mvt_c_verdict(
+        &self,
+        previous: &str,
+        line: &str,
+    ) -> Option<Result<FunctionVerdict, StepError>> {
+        let (lhs, rhs) = previous.split_once('=')?;
+        if !lhs.contains("(c)") {
+            return None;
+        }
+        let name = lhs.chars().find(|c| c.is_ascii_alphabetic())?;
+        if !valid_name(name) || self.conflicted.contains(&name) {
+            return None;
+        }
+        let def = self.defs.get(&name)?;
+        let (low, high) = parse_mvt_rhs(rhs, name)?;
+        if low == high {
+            return None;
+        }
+        let fa = self.eval_def_at(name, low)?;
+        let fb = self.eval_def_at(name, high)?;
+        let span = high.minus(low)?;
+        let slope = fb.minus(fa)?.over(span)?;
+        let body = self.deriv_body_text(name, 1, BodyMode::True)?;
+        let (lo, hi) = if compare(low, high).ok() == Some(std::cmp::Ordering::Less) {
+            (low, high)
+        } else {
+            (high, low)
+        };
+        let joined = line.replace(" or ", ", ");
+        let mut values = Vec::new();
+        for segment in joined.split(',') {
+            let segment = segment.trim();
+            let segment = segment
+                .strip_prefix("c =")
+                .or_else(|| segment.strip_prefix("c="))?;
+            values.push(rational_value(segment.trim())?);
+        }
+        if values.is_empty() {
+            return None;
+        }
+        let used = vec![def.at];
+        for at in values {
+            let actual = self.eval_text_at(&body, at)?;
+            let inside = compare(lo, at).ok() == Some(std::cmp::Ordering::Less)
+                && compare(at, hi).ok() == Some(std::cmp::Ordering::Less);
+            if !inside || actual != slope {
+                return Some(Ok(FunctionVerdict::Wrong {
+                    counterexample: Counterexample::numbers(actual, slope),
+                    used,
+                }));
+            }
+        }
+        Some(Ok(FunctionVerdict::Right { used }))
+    }
+
     pub fn supplies_context(&self, at: usize, line: &str) -> bool {
         if !self.has_function {
             return false;
