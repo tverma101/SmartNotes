@@ -20,7 +20,7 @@
 
 use crate::draw::Rect;
 use crate::lines::{group, Group};
-use crate::model::{page_at, Body, Item, Note};
+use crate::model::{page_at, Body, Item, Note, Point};
 
 /// The largest number of automatic questions found on one page.
 pub const MAX_QUESTIONS_PER_PAGE: usize = 48;
@@ -133,7 +133,7 @@ pub fn find(note: &Note) -> Vec<AutoSpec> {
             lines.push(AutoLine { strokes: items, top: g.top, bottom: g.bottom, left: g.left, right: g.right, fingerprint: g.fingerprint, height });
         }
         lines.truncate(MAX_LINES_PER_PAGE);
-        out.extend(split_page(page, lines));
+        out.extend(split_page(note, page, lines));
     }
     out
 }
@@ -153,7 +153,7 @@ fn median_height(mut heights: Vec<f32>) -> f32 {
 /// the closest one above; otherwise it opens a new question. Only rows
 /// already placed can be joined, so a row written later never moves a row
 /// placed earlier.
-fn split_page(page: usize, lines: Vec<AutoLine>) -> Vec<AutoSpec> {
+fn split_page(note: &Note, page: usize, lines: Vec<AutoLine>) -> Vec<AutoSpec> {
     let mut specs: Vec<AutoSpec> = Vec::new();
     // (spec index, column left, column right, last row's bottom, scale)
     let mut open: Vec<(usize, f32, f32, f32, f32)> = Vec::new();
@@ -178,7 +178,7 @@ fn split_page(page: usize, lines: Vec<AutoLine>) -> Vec<AutoSpec> {
                 let (si, left, right, _, _) = open[slot];
                 let spec = &mut specs[si];
                 spec.lines.push(line.clone());
-                spec.stamp = stamp_lines(page, spec.key, &spec.lines);
+                spec.stamp = stamp_lines(note, page, spec.key, &spec.lines);
                 open[slot] = (si, left.min(line.left), right.max(line.right), line.bottom, (line.bottom - line.top).max(1.0));
             }
             None => {
@@ -186,7 +186,7 @@ fn split_page(page: usize, lines: Vec<AutoLine>) -> Vec<AutoSpec> {
                     continue;
                 }
                 let key = question_key(page, &line);
-                let stamp = stamp_lines(page, key, std::slice::from_ref(&line));
+                let stamp = stamp_lines(note, page, key, std::slice::from_ref(&line));
                 specs.push(AutoSpec { key, page, stamp, lines: vec![line.clone()] });
                 open.push((specs.len() - 1, line.left, line.right, line.bottom, (line.bottom - line.top).max(1.0)));
             }
@@ -204,12 +204,23 @@ fn question_key(page: usize, first: &AutoLine) -> u64 {
     h
 }
 
-fn stamp_lines(page: usize, key: u64, lines: &[AutoLine]) -> u64 {
+fn stamp_lines(note: &Note, page: usize, key: u64, lines: &[AutoLine]) -> u64 {
+    // The same mix [`stamp_of`] makes, so a spec derived here stays
+    // valid while the writer's statements about its lines stand.
     let mut h = FNV_OFFSET;
     put(&mut h, page as u64 + 1);
     put(&mut h, key);
+    let mut keys = Vec::new();
     for line in lines {
         put(&mut h, line.fingerprint);
+        if !note.corrections.is_empty() {
+            let strokes: Vec<&[crate::model::Point]> = line.strokes.iter().map(|&k| note.items()[k].points()).collect();
+            keys.push((crate::reading::key_of_points(&strokes), [line.left, line.top]));
+        }
+    }
+    if !keys.is_empty() {
+        h ^= note.corrections_stamp(&keys);
+        h = h.wrapping_mul(FNV_PRIME);
     }
     h
 }
@@ -223,8 +234,17 @@ pub fn stamp_of(note: &Note, spec: &AutoSpec) -> u64 {
     put(&mut h, spec.page as u64 + 1);
     put(&mut h, spec.key);
     let refs: Vec<&Item> = spec.strokes().iter().map(|&k| &note.items()[k]).collect();
+    let mut keys = Vec::new();
     for g in group(&refs) {
         put(&mut h, g.fingerprint);
+        if !note.corrections.is_empty() {
+            let strokes: Vec<&[Point]> = g.strokes.iter().map(|&k| match &refs[k].body { Body::Ink { points, .. } => points.as_slice(), _ => &[] }).collect();
+            keys.push((crate::reading::key_of_points(&strokes), [g.left, g.top]));
+        }
+    }
+    if !keys.is_empty() {
+        h ^= note.corrections_stamp(&keys);
+        h = h.wrapping_mul(FNV_PRIME);
     }
     h
 }

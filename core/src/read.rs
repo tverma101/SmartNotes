@@ -32,8 +32,22 @@ pub struct Job {
 pub fn stamp(note: &Note, q: usize) -> u64 {
     // The premise is part of the identity: changing it (or losing its
     // binding) changes the stamp, so reads taken under the old premise
-    // are dropped and the question is read again.
-    let h = stamp_of(&note.lines(q));
+    // are dropped and the question is read again. So is the writer's
+    // statement on a line: a reply made under the old reading must not
+    // land over it.
+    let mut h = stamp_of(&note.lines(q));
+    if !note.corrections.is_empty() {
+        let rows = note.rows(q);
+        let keys: Vec<(u64, [f32; 2])> = rows
+            .groups
+            .iter()
+            .map(|g| {
+                let ids: Vec<usize> = g.strokes.iter().map(|&k| rows.ids[k]).collect();
+                (crate::reading::key_of_items(note, &ids), [g.left, g.top])
+            })
+            .collect();
+        h ^= note.corrections_stamp(&keys);
+    }
     let fp = note.premise_fingerprint(q);
     if fp == 0 {
         h

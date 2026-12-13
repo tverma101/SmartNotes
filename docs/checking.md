@@ -1646,8 +1646,8 @@ note, are never saved, and an edit clears the edited question's. A sibling
 whose ink did not move keeps its marks; one that an edit shifted, for example
 by making room, is checked again. Leaving the note clears them all. Opening a note with a reader available schedules a fresh check of
 its handwritten questions. Undoing a worksheet's done mark keeps the marks.
-A reply for different ink is dropped, and that question is read again once its ink rests. No reader means no handwriting marks, and
-typed text, pictures and worksheet print never enter the reader. A live
+A reply for different ink is dropped, and that question is read again once its ink rests. No reader means no handwriting is read, and
+typed text, pictures and worksheet print never enter the reader; a line the writer types and confirms themselves (below) is still checked. A live
 transcript can mark lines but does not close a question as solved.
 
 Both shells drive the same core batch loop. `App::pump_reader` hands out one
@@ -1673,8 +1673,55 @@ pending and unavailable apart without relying on colour. Tapping a line opens a 
 line shows its exact counterexample and, when the checker proves one, the same
 bounded repair a typed hint would offer; a carried line names its root, and a
 grey line says whether the reader is missing, the ink unreadable or the math
-unsupported. The card never edits ink, changes a verdict or closes the box, and
-it closes when the line is checked again or the note is left.
+unsupported. The card never edits ink or closes the box, and
+it closes when the line is checked again or the note is left. Its reading row,
+below, is the one place the card offers a restatement of the line itself.
+
+### Saying what you wrote
+
+A misread line used to be a dead end: the card showed the reading and the
+writer could do nothing about it. Now the card of any handwritten line that
+was read — right, wrong, carried or grey — shows the reading as typeset maths
+(plain text when it will not set), labelled quietly, with a small pen control,
+“Fix reading”. The row stays under the hint and the answer and only ever
+repeats the writer’s own line, so it cannot leak the answer. “Fix reading”
+(or “Type this line” when the ink could not be read) opens one typed line
+right under the ink, prefilled with the reading and set as maths live as it
+is typed, through the same typing path as typed maths boxes. Done or Enter
+accepts; Escape, Back or tapping away cancels and changes nothing; an empty
+line takes an earlier statement back and the reader’s own reading returns.
+When the reader returned alternatives for the line, up to three of them sit
+above the typed line as one-tap chips.
+
+The typed line is reachable for unread ink too. In a question box, through
+the line’s grey mark and its card. For loose ink, which shows nothing when
+unread, a one-line lasso selection offers “Check this line”, and spreading
+two fingers astride the line’s bottom edge opens it too — the same spread
+that asks for help on a decided line, told apart from zooming because the
+fingers separate away from the edge, mostly vertically. No mark is added to
+unread loose ink: words, doodles and diagrams still show nothing.
+
+A confirmed line is the writer’s statement, not a guess. It goes through
+exactly the same checker path as a read line, at full certainty, and the
+lines after it are judged again in its light. It belongs to the strokes
+themselves — a hash of each point’s place relative to the line’s corner, in
+stroke order — not to a line number, so it survives moving the ink, making
+room, editing other lines, undo and redo, copying, page moves and saving and
+reopening. When that line’s strokes change — a stroke added, erased or split —
+the statement no longer resolves and the reader reads the line afresh. Two
+lines written stroke for stroke identical share a key; the statement binds
+to the nearest of them, and a statement exactly between two such lines binds
+to neither, so it never lands on the wrong line. The work lives in
+`core/src/reading.rs`. Statements also work with no reader at all: a typed
+line is checked on the spot, boxed or loose, on builds that have no reader.
+
+Statements are saved with the note, as length-prefixed records in a trailer
+after the note’s own bytes, outside the note payload. Old notes open
+unchanged; code that does not know the trailer reads the note exactly as
+before and cannot lose the ink over it; a damaged record drops alone and the
+note and its sound records stand. Because statements sit outside the
+payload, they are never in exported PDFs or other exports. Verdicts are
+still never saved. Making or taking back a statement is one undo step.
 
 ### Loose handwriting, without a box
 
@@ -1719,7 +1766,9 @@ Loose checking never runs on an imported PDF or photo page, on ink inside or
 overlapping a drawn box, on graph sketches, in the scripted demo, or in a
 locked or trashed note. Drawing a box over loose ink hands that ink to the box
 (box wins), in the same single undo step as drawing any box. With the setting
-off, or with no reader available, nothing is derived and nothing is read.
+off, nothing is derived and nothing is read. With no reader available, loose
+ink is not read on its own, but it is still grouped when the writer types a
+line themselves, so the statement above can be checked.
 
 With **Answer sums as I write** on (off by default, beside the typed “Work out
 sums” switch), a confident handwritten line that ends in a bare “=” after a

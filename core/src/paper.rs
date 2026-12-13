@@ -571,6 +571,7 @@ impl App {
         }
         self.draw_opened_gap(id);
         self.draw_live_tip();
+        self.draw_reading_panel();
         self.draw_premise_pick();
         self.draw_aid(id, chrome);
         self.draw_chrome(id, chrome);
@@ -1811,7 +1812,8 @@ impl App {
             Some(ExplainUi::Waiting { .. } | ExplainUi::Failed(_)) => 48.0,
             Some(_) => 10.0,
         };
-        self.help_paper(rect(x - 8.0, y + 4.0, w + 16.0, content_foot + rest - y - 4.0), alpha(paper, k));
+        let reading_h = self.reading_row_h(&h, w);
+        self.help_paper(rect(x - 8.0, y + 4.0, w + 16.0, content_foot + reading_h + rest - y - 4.0), alpha(paper, k));
         self.scene.over.fill(rect(x, y + 4.0, w, 1.0), alpha(rule, k));
         if let (Some(p), Some(corr)) = (&prep, &h.correction) {
             let (good, soft) = (self.mark_on(State::Right, paper), inks[3]);
@@ -1826,10 +1828,13 @@ impl App {
                 l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(plum, k), line.trim_end());
             }
         }
+        if reading_h > 0.0 {
+            self.draw_reading_row(&h, x, content_foot, w, k, inks);
+        }
         match &h.explain {
             _ if !can_explain => {}
-            None => _ = self.help_button(x, content_foot + 22.0, "Explain online", k, inks, Hit::ExplainOnline),
-            Some(explain) => self.draw_explain(explain, [x, content_foot, w], k, inks, [Hit::ExplainSend, Hit::ExplainCancel]),
+            None => _ = self.help_button(x, content_foot + reading_h + 22.0, "Explain online", k, inks, Hit::ExplainOnline),
+            Some(explain) => self.draw_explain(explain, [x, content_foot + reading_h, w], k, inks, [Hit::ExplainSend, Hit::ExplainCancel]),
         }
     }
 

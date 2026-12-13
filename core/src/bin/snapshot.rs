@@ -964,6 +964,56 @@ fn loose_words(a: &mut App) {
     read_loose(a, &[]);
 }
 
+/// The wrong line's card, carrying its reading and the way to fix it.
+fn fix_reading_row(a: &mut App) {
+    wrong_line(a);
+}
+
+/// The typed line under a wrong line, changed from the reading toward
+/// the truth and not yet handed in.
+fn fix_reading_typing(a: &mut App) {
+    wrong_line(a);
+    a.tap(Hit::LiveFix);
+    a.key('\u{8}');
+    a.key('4');
+}
+
+/// The typed line with the reader's other readings offered above it.
+fn fix_reading_alt(a: &mut App) {
+    wrong_line(a);
+    let i = a.notes.len() - 1;
+    a.notes[i].line_alternatives.insert(
+        0,
+        vec![
+            Vec::new(),
+            Vec::new(),
+            vec!["x = 4".to_string(), "x = 44".to_string(), "x = 54".to_string(), "x = 5.4".to_string()],
+            Vec::new(),
+        ],
+    );
+    a.tap(Hit::LiveFix);
+}
+
+/// An unread line in a box: grey, with only the way to type it.
+fn fix_reading_unread(a: &mut App) {
+    use smartnotes::model::{Item, Nib, Note, Question};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(904, "unread", INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(96.0, 64.0, 700.0, 520.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    for (i, text) in ["2x+6=14", "2x=8"].iter().enumerate() {
+        for (_, strokes) in smartnotes::hand::write(text, 140.0, 120.0 + i as f32 * 100.0, 34.0, 3) {
+            for points in strokes {
+                let mut item = Item::ink(points, Nib::Ball, INK);
+                item.question = Some(0);
+                n.items_mut().push(item);
+            }
+        }
+    }
+    a.notes.push(n);
+    a.open(a.notes.len() - 1);
+    a.tap(Hit::LiveStep(0, 1));
+}
+
 /// A handwritten sum ending in a bare '=' with its grey answer beside it.
 fn live_answer(a: &mut App) {
     a.shelf.prefs.live_sums = true;
@@ -1995,6 +2045,17 @@ fn main() {
         }),
         ("tidy-auto-before", 2.0, |a| tidy_auto(a, false)),
         ("tidy-auto-after", 8.0, |a| tidy_auto(a, true)),
+        ("fix-reading-row", 2.0, fix_reading_row),
+        ("fix-reading-typing", 2.0, fix_reading_typing),
+        ("fix-reading-alt", 2.0, fix_reading_alt),
+        ("fix-reading-unread", 2.0, fix_reading_unread),
+        ("fix-reading-dark", 2.0, |a| {
+            a.can = ALL;
+            a.tap(Hit::Set(Set::Theme(Theme::Dark)));
+            fix_reading_typing(a);
+            let i = a.notes.len() - 1;
+            a.notes[i].tint = 4;
+        }),
         ("wrong-explain", 2.0, |a| {
             wrong_line(a);
             a.tap(Hit::ExplainOnline);

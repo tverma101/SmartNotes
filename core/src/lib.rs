@@ -38,6 +38,7 @@ mod paper;
 pub mod pdftext;
 pub mod print;
 pub mod read;
+pub mod reading;
 pub mod reader;
 #[cfg(feature = "onnx-reader")]
 pub mod reader_onnx;
