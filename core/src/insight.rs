@@ -587,7 +587,7 @@ pub(crate) fn num_text(r: &Rational) -> String {
 
 /// An expression as checker text, with just enough parentheses for the
 /// parser to read it back as the same tree.
-fn render_expr(e: &Expr) -> String {
+pub(crate) fn render_expr(e: &Expr) -> String {
     expr_at(e, 0)
 }
 
@@ -975,7 +975,7 @@ fn has_x(e: &Expr) -> bool {
 /// The derivative kept in the shape the rule makes: a product stays a
 /// sum of two products, a power keeps its inner derivative visible.
 /// Only number folding and `*1`/`+0` are tidied away.
-fn diff(e: &Expr) -> Option<Expr> {
+pub(crate) fn diff(e: &Expr) -> Option<Expr> {
     match e {
         Expr::Number(_) => Some(num_expr(Rational::ZERO)),
         Expr::X => Some(num_expr(Rational::ONE)),
@@ -2006,7 +2006,7 @@ fn gcd_i128(a: i128, b: i128) -> i128 {
 /// The plainest written form of an exact expression: a polynomial
 /// expands, a rational function reduces, anything else keeps its
 /// factors with the coefficient first.
-fn render_nice(e: &Expr) -> Option<String> {
+pub(crate) fn render_nice(e: &Expr) -> Option<String> {
     let s = simp(e);
     if let Some(p) = poly_of(&s) {
         return Some(render_poly_nice(&p));
@@ -2100,7 +2100,7 @@ fn chain_inner(body: &Expr) -> Option<&Expr> {
 
 /// Fold numbers, carry coefficients first, combine like terms, and
 /// drop units: same value in plainer dress, for rendering only.
-fn simp(e: &Expr) -> Expr {
+pub(crate) fn simp(e: &Expr) -> Expr {
     match e {
         Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => e.clone(),
         Expr::Neg(a) => match simp(a) {
