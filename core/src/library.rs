@@ -476,7 +476,7 @@ impl App {
             let b = rect(p[0] - w / 2.0, p[1] - 15.0, w, 30.0);
             let l = &mut self.scene.mid;
             l.round(b, 8.0, EDGE, if picked { PICK } else { CARD }, TEXT);
-            l.text_mid(t, Face::SemiBold, 15.0, p[0], p[1] + 5.0, on_pick(picked), &name);
+            l.text_mid_at(t, Face::SemiBold, 15.0, p[0], p[1] + 5.0, on_pick(picked), &name, w - 24.0);
             self.hit(b.grow(6.0), Hit::Card(n));
         }
     }
