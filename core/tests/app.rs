@@ -13880,3 +13880,62 @@ fn the_panel_shows_the_accepted_printed_premise() {
     assert!(d.app.place(Hit::QuestionPanelShow).is_none(), "right work offers no correction");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn the_wheel_scrolls_what_the_pointer_is_over() {
+    let mut d = Desk::new();
+    {
+        let n = d.app.notes.iter_mut().find(|n| n.pages.len() > 1 || !n.pages.is_empty()).unwrap();
+        n.pages = vec![Default::default(); 12];
+    }
+    let i = d.app.notes.iter().position(|n| n.pages.len() == 12).unwrap();
+    d.app.open(i);
+    d.wait(0.8);
+    d.press(Hit::Panel);
+    d.wait(0.8);
+    let [x, y] = d.find(Hit::GoPage(0));
+    let page = d.page(100.0, 100.0);
+    d.app.scroll_at(x, y, 0.0, -90.0);
+    d.wait(0.4);
+    assert!((y - d.find(Hit::GoPage(0))[1] - 90.0).abs() < 1.0, "the pages moved");
+    assert_eq!(d.page(100.0, 100.0), page, "the note under them did not");
+    d.app.scroll_at(300.0, 400.0, 0.0, -90.0);
+    d.wait(0.4);
+    assert!((y - d.find(Hit::GoPage(0))[1] - 90.0).abs() < 1.0, "over the note, the pages stay");
+    assert!(d.page(100.0, 100.0)[1] > page[1], "and the note moves");
+    assert!(d.app.wake().is_none(), "nothing is left running");
+}
+
+#[test]
+fn the_wheel_scrolls_the_question_panel_under_it() {
+    let texts = ["2x + 6 = 14", "2x = 9"];
+    let (mut d, _) = panel_desk(&texts, &panel_states(&texts), false);
+    open_panel(&mut d, 0);
+    d.app.resize(1200.0, 230.0, 2.0);
+    d.wait(1.0);
+    let [x, y] = d.find(Hit::QuestionPanelClose);
+    let page = d.page(100.0, 100.0);
+    assert!(d.app.place(Hit::QuestionPanelShow).is_none(), "the hint's button is below the fold");
+    for _ in 0..6 {
+        d.app.scroll_at(x, y + 60.0, 0.0, -60.0);
+        d.wait(0.1);
+    }
+    d.wait(0.5);
+    assert!(d.app.place(Hit::QuestionPanelShow).is_some(), "the wheel brings it up");
+    assert_eq!(d.page(100.0, 100.0), page, "and the page stays");
+}
+
+#[test]
+fn the_wheel_scrolls_the_sidebar_or_the_notes() {
+    let mut d = Desk::new();
+    d.app.back();
+    d.app.resize(1200.0, 260.0, 2.0);
+    d.wait(1.0);
+    let before = d.find(Hit::Card(0));
+    d.app.scroll_at(40.0, 200.0, 0.0, -60.0);
+    d.wait(0.3);
+    assert_eq!(d.find(Hit::Card(0)), before, "over the sidebar, the notes stay");
+    d.app.scroll_at(900.0, 200.0, 0.0, -30.0);
+    d.wait(0.3);
+    assert!(d.app.place(Hit::Card(0)).is_none_or(|p| p[1] < before[1]), "over the notes, they move");
+}

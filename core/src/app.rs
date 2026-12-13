@@ -7010,28 +7010,40 @@ impl App {
 
     // ---- moving around ----
 
-    /// Scroll wheel and trackpad.
+    /// A finger dragging, or the page moved some other way: what moves is
+    /// whatever the first finger is on.
     pub fn scroll(&mut self, dx: f32, dy: f32) {
         self.stop_moving();
         self.slide(dx, dy);
     }
 
+    /// Scroll wheel and trackpad, with the pointer at `x`, `y`. Nothing is
+    /// held down, so what moves is whatever is under the pointer.
+    pub fn scroll_at(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        self.stop_moving();
+        self.slide_at(Some((x, y)), dx, dy);
+    }
+
     fn slide(&mut self, dx: f32, dy: f32) {
+        self.slide_at(self.touches.down.first().map(|t| (t.2, t.3)), dx, dy);
+    }
+
+    fn slide_at(&mut self, at: Option<(f32, f32)>, dx: f32, dy: f32) {
         self.dirty = true;
         if self.screen == Screen::Settings {
             self.topic_y = (self.topic_y - dy).clamp(0.0, (self.topic_tall - self.h).max(0.0));
         } else if self.screen == Screen::Progress {
             self.progress_y = (self.progress_y - dy).clamp(0.0, (self.progress_tall - self.h).max(0.0));
-        } else if self.screen == Screen::Library && self.touches.down.first().is_some_and(|t| t.2 < self.side_w) {
+        } else if self.screen == Screen::Library && at.is_some_and(|p| p.0 < self.side_w) {
             self.side_y = (self.side_y - dy).clamp(0.0, self.side_tall.max(0.0));
         } else if self.screen == Screen::Library {
             self.scroll_y = (self.scroll_y - dy).clamp(0.0, (self.tall - self.h).max(0.0));
-        } else if self.qpanel.is_some() && self.touches.down.first().is_some_and(|t| self.qpanel_rect.has(t.2, t.3)) {
+        } else if self.qpanel.is_some() && at.is_some_and(|p| self.qpanel_rect.has(p.0, p.1)) {
             if let Some(p) = &mut self.qpanel {
                 p.y = (p.y - dy).clamp(0.0, self.qpanel_max);
             }
             self.dirty = true;
-        } else if self.panel && self.touches.down.first().is_some_and(|t| t.2 > self.w - PANEL) {
+        } else if self.panel && at.is_some_and(|p| p.0 > self.w - PANEL) {
             self.panel_y = (self.panel_y - dy).clamp(0.0, (self.panel_tall - self.h).max(0.0));
         } else {
             self.camera.x += dx;
