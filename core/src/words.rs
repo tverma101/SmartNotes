@@ -12,7 +12,7 @@ use crate::math::{
     is_series_claim,
     is_stats_claim,
     is_trig_claim, is_unit_claim,
-    Counterexample, DiscreteCheck, DiscreteScope, GivenScope, ProbabilityCheck,
+    Counterexample, DiscreteCheck, DiscreteScope, FunctionScope, GivenScope, ProbabilityCheck,
     MethodCheck, ProbabilityScope, Rational, SequenceScope, SequenceVerdict, SeriesResult,
     SignChartScope, StatsScope, Step, TriangleScope,
     StepError, MAX_LINE_BYTES,
@@ -220,6 +220,7 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     let stats = StatsScope::new(&paras);
     let triangles = TriangleScope::new(&paras);
     let signs = SignChartScope::new(&paras);
+    let functions = FunctionScope::new(&paras);
     let transparent = |at: usize| -> bool {
         (discrete.is_definition(at) && discrete.definition_error(at).is_none())
             || (!discrete.is_definition(at) && is_discrete_claim(paras[at].trim()))
@@ -236,6 +237,8 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
             || triangles.is_given_line(at)
             || triangles.claims_line(paras[at].trim())
             || signs.claims_line(paras[at].trim())
+            || functions.is_definition(at)
+            || functions.claims_at(at, paras[at].trim())
     };
     let start = (0..para)
         .rev()
@@ -278,6 +281,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     let stats = StatsScope::new(&paras);
     let triangles = TriangleScope::new(&paras);
     let signs = SignChartScope::new(&paras);
+    let functions = FunctionScope::new(&paras);
     let mut out = vec![None; paras.len()];
     // A finite-set definition is context for its own box, not a graded
     // claim; a malformed or conflicting declaration is grey in place. A
@@ -419,7 +423,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
-        if is_given_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) && !is_polar_relation_line(line) {
+        if is_given_claim(line) && !functions.claims_at(at, line) && !functions.is_definition(at) && !is_series_claim(line) && !is_discrete_claim(line) && !is_polar_relation_line(line) {
             out[at] = Some(if over_budget(line) {
                 LineState::Unsupported(StepError::Overflow)
             } else {
@@ -473,7 +477,12 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             at += 1;
             continue;
         }
-        if !relation(paras[at]) {
+        let edge = |i: usize| {
+            relation(paras[i])
+                || functions.is_definition(i)
+                || functions.claims_at(i, paras[i].trim())
+        };
+        if !edge(at) {
             at += 1;
             continue;
         }
@@ -485,7 +494,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         let end = (at..paras.len())
             .find(|&i| {
                 !transparent(i)
-                    && ((!relation(paras[i]) && !stats.is_declaration(i))
+                    && ((!edge(i) && !stats.is_declaration(i))
                         || givens.is_definition(i)
                         || triangles.is_given_line(i)
                         || triangles.claims_line(paras[i].trim())
@@ -495,6 +504,8 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                         || sequences.is_list(i)
                         || is_probability_claim(paras[i].trim())
                         || (is_given_claim(paras[i].trim())
+                            && !functions.claims_at(i, paras[i].trim())
+                            && !functions.is_definition(i)
                             && !is_series_claim(paras[i].trim())
                             && !is_discrete_claim(paras[i].trim())
                             && !is_polar_relation_line(paras[i].trim()))
@@ -504,6 +515,10 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                             && !is_polar_relation_line(paras[i].trim())))            })
             .unwrap_or(paras.len());
         let group: Vec<usize> = (at..end).filter(|&i| !transparent(i)).collect();
+        if group.is_empty() {
+            at += 1;
+            continue;
+        }
         // One equation is a premise, not a step; leave it and lone graph
         // equations unmarked. A lone limit, derivative, application,
         // integral, division, trigonometric claim, bounded trigonometric
@@ -530,6 +545,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             || is_constant_claim(paras[group[0]])
             || is_complex_claim(paras[group[0]])
             || is_discrete_claim(paras[group[0]])
+            || functions.claims_at(group[0], paras[group[0]].trim())
             || over_budget(paras[group[0]])
         {
             let mut lines: Vec<&str> = group.iter().map(|&i| paras[i].trim()).collect();
@@ -547,6 +563,19 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                         .map(|(_, s)| s.trim()),
                 );
             }
+            // A bare-function claim reads its definition from the whole
+            // box, exactly like a statistics list above.
+            if group.iter().any(|&i| {
+                functions.claims_at(i, paras[i].trim()) || functions.is_definition(i)
+            }) {
+                lines.extend(
+                    paras
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| functions.is_definition(*i) && !over_budget(paras[*i]))
+                        .map(|(_, s)| s.trim()),
+                );
+            }
             let checked = CHECK_STEPS.with(|cache| check_with_cache(&lines, &mut cache.borrow_mut()));
             for (slot, state) in checked.lines.into_iter().enumerate() {
                 if slot >= segment_len {
@@ -558,6 +587,8 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                 // An over-budget line keeps its `Overflow` grey either way.
                 out[i] = if over_budget(paras[i]) {
                     Some(LineState::Unsupported(StepError::Overflow))
+                } else if functions.is_definition(i) && matches!(state, LineState::Premise) {
+                    None
                 } else if stats.is_declaration(i) {
                     stats.declaration_error(i).map(LineState::Unsupported)
                 } else {

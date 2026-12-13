@@ -20,7 +20,7 @@ walker instead walks its tree on a heap stack, so it takes the full parser
 depth on a 1 MiB thread in every profile. `algebra.rs` holds polynomials, rational functions, solution sets
 and identity/equation comparison; `givens.rs` holds question-scoped
 function definitions and their exact claims; `inequality.rs`,
-`rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `trig_two.rs`, `limit.rs`, `derivative.rs`,
+`rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `trig_two.rs`, `limit.rs`, `derivative.rs`, `functions.rs`,
 `mixed_trig.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
 `taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs`, `stats.rs`, `coord.rs`,
@@ -582,6 +582,44 @@ self-contained: it is checked even as the first line, it does not supply
 context to an algebra derivation, and it neither breaks nor carries an earlier
 algebra error. A line that mixes a derivative with algebra or a limit is grey
 rather than judged by two lanes.
+
+A named function stated bare in a box is context for the lines under it,
+exactly as a `given` is in a typed box. The first statement of a name
+(`f(x) = ...`, and a bare `y = ...` or `A = ...` once a later line
+differentiates it) is a premise, never marked right or wrong. Later lines
+are judged against that statement alone: a derivative line (`f'(x)`,
+`f''(x)`, `dy/dx`, `d^2y/dx^2`, `y'`, `A'`, `dA/dx`, with any parameter
+letter) is expanded and handed to the derivative lane, a value line
+(`f(2) = 5`, and composites such as an average rate
+`(f(3) - f(1))/(3 - 1)`) to exact evaluation, a limit naming the function
+to the limit lane, and an identity of two statements of one name to the
+identity lane. A second statement equal to the first is a proved
+rewriting; a provably different one that still names the parameter is
+red with the exact point, while one that does not (an equation to solve,
+such as `f(x) = 5`) stays grey. A derivative line after a function with
+no stated derivative is judged from the function itself, and a second
+derivative is never proved from a wrong first one: it is carried from
+the wrong line when it follows it, and recovered when it is right
+against the function. Setting a stated derivative to zero
+(`f'(x) = 0`, or the derivative written out) starts an ordinary
+equation derivation, so the work under it is judged step by step by the
+equation lane; jumping straight from `dA/dx = ...` to a solution skips
+that step and stays grey. A tangent or linearisation line is judged
+only when the box itself fixes the point, by an `f'(a)` line or by words
+such as `tangent at x = 3:`; it is compared with the exact tangent of
+the defined function at that point, carried from a wrong `f'(a)` value
+when it uses that value. An integral definition
+(`F(x) = int_0^x t^2 dt`) is context whose derivative is the integrand
+at the bound, by the fundamental theorem. An initial value problem
+(a stated `f'(x) = ...` and `f(a) = ...` with no function yet) judges
+its final statement by differentiating it and by the stated value; a
+wrong constant or a wrong derivative is red with the exact witness.
+Lines owned by other lanes keep their owners: a bare `y = ...` or
+`A = ...` with no differentiating line under it is still an equation, a
+conic, a set or a probability claim exactly as before, and a name a
+`given` line already defines stays with the givens lane, branch
+restrictions included. Every verdict here names the defining lines it
+used, and no function claim is ever cached without them.
 
 Bounded calculus applications are checked exactly on explicit functions and
 intervals. A tangent claim is written `tangent of f at x = a is y = mx + b`

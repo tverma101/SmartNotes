@@ -30,6 +30,7 @@ mod division;
 mod evidence;
 mod exact;
 mod exp_log;
+mod functions;
 mod givens;
 mod improper;
 mod inequality;
@@ -138,6 +139,7 @@ pub use self::evidence::{
 pub use self::stats::{is_stats_claim, is_stats_declaration, stats_claim, StatsScope};
 pub use self::long_division::{check_bracket, check_partial, parse_cell, CellVerdict, DivKind};
 pub use self::exact::{Algebraic, AngleUnit, Expr, Rational, TrigAngle};
+pub use self::functions::{FunctionScope, FunctionVerdict};
 pub use self::givens::{is_claim as is_given_claim, is_definition_line, GivenScope};
 pub(in crate::math) use self::givens::one_var_definition;
 pub use self::probability::{
