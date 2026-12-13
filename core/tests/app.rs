@@ -2640,6 +2640,26 @@ fn a_page_move_carries_its_check_marks() {
             premise: None,
             division: None,
         });
+        n.pages.push(Default::default());
+        n.questions.push(smartnotes::model::Question {
+            frame: smartnotes::draw::rect(20.0, smartnotes::model::STRIDE + 20.0, 700.0, 500.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+        });
+        let mut ink = smartnotes::model::Item::ink(
+            vec![
+                smartnotes::model::Point { x: 40.0, y: smartnotes::model::STRIDE + 80.0, r: 2.0 },
+                smartnotes::model::Point { x: 240.0, y: smartnotes::model::STRIDE + 83.0, r: 2.0 },
+            ],
+            Nib::Ball,
+            smartnotes::theme::INK,
+        );
+        ink.question = Some(1);
+        n.items_mut().push(ink);
         a.notes.push(n);
         a.open(a.notes.len() - 1);
     });
@@ -2655,31 +2675,10 @@ fn a_page_move_carries_its_check_marks() {
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.note().unwrap().line_states()[&0][1], LineState::Proven);
 
-    // A second page, with an unread question of its own.
-    let i = d.app.notes.len() - 1;
-    let n = &mut d.app.notes[i];
-    n.pages.push(Default::default());
-    n.questions.push(smartnotes::model::Question {
-        frame: smartnotes::draw::rect(20.0, smartnotes::model::STRIDE + 20.0, 700.0, 500.0),
-        alive: true,
-        script: None,
-        completed: false,
-        formatted: false,
-        premise: None,
-        division: None,
-    });
-    let mut ink = smartnotes::model::Item::ink(
-        vec![
-            smartnotes::model::Point { x: 40.0, y: smartnotes::model::STRIDE + 80.0, r: 2.0 },
-            smartnotes::model::Point { x: 240.0, y: smartnotes::model::STRIDE + 83.0, r: 2.0 },
-        ],
-        Nib::Ball,
-        smartnotes::theme::INK,
-    );
-    ink.question = Some(1);
-    n.items_mut().push(ink);
-
+    d.app.tap(Hit::Question(0));
+    assert_eq!(d.app.focus, Some(0));
     d.app.tap(Hit::PageDown(0));
+    assert_eq!(d.app.focus, None, "a page move closes the old question's panel");
     let n = d.app.note().unwrap();
     assert!(!n.line_states().contains_key(&0), "the unread box has no verdicts");
     assert_eq!(n.line_states()[&1], [LineState::Premise, LineState::Proven], "verdicts follow the ink");
@@ -2689,6 +2688,16 @@ fn a_page_move_carries_its_check_marks() {
     let n = d.app.note().unwrap();
     assert_eq!(n.line_states()[&0], [LineState::Premise, LineState::Proven], "undo puts the verdicts back");
     assert!(!n.line_states().contains_key(&1));
+
+    d.app.redo();
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states()[&1], [LineState::Premise, LineState::Proven], "redo moves them again");
+    assert!(!n.line_states().contains_key(&0));
+
+    d.app.tap(Hit::PageCopy(1));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.pages.len(), 3);
+    assert_eq!(n.line_states()[&2], [LineState::Premise, LineState::Proven], "the copy gets the marks");
 }
 
 #[test]
