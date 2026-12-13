@@ -1683,7 +1683,7 @@ fn cont_step(body: &str, why: &str) -> Step {
 }
 
 /// Whether text is a sum on the outside: `x + 2`, not `(x + 2)/x`.
-fn bare_sum(text: &str) -> bool {
+pub(super) fn bare_sum(text: &str) -> bool {
     let mut depth = 0i32;
     text.char_indices().any(|(i, c)| {
         match c {
@@ -1695,9 +1695,13 @@ fn bare_sum(text: &str) -> bool {
     })
 }
 
+/// A sum in brackets, so a limit in front is of all of it.
+fn bracketed(body: &str) -> String {
+    if bare_sum(body) { format!("({body})") } else { body.to_string() }
+}
+
 fn cont_lim_step(info: &LimInfo, body: &str, why: &str) -> Step {
-    let body = retell_body(body, info);
-    let body = if bare_sum(&body) { format!("({body})") } else { body };
+    let body = bracketed(&retell_body(body, info));
     Step {
         line: format!("= {}", lim_text(info, &body)),
         why: retell_words(why, info.var),
@@ -1996,7 +2000,7 @@ fn difference_quotient_steps(
 /// difference quotient, over a number or over `x`.
 fn polynomial_dq_steps(cur: &LimInfo, f_step: &str, f0: &str, step: char) -> Option<Vec<Step>> {
     let dq_lim = |body: &str, why: &str| Step {
-        line: format!("= {}", lim_text(cur, body)),
+        line: format!("= {}", lim_text(cur, &bracketed(body))),
         why: retell_words(why, step),
     };
     let dq_end = |body: &str, why: &str| Step {
@@ -2389,7 +2393,10 @@ pub(super) fn plan(page: &[&str], _wrong: Option<&str>) -> Option<Vec<Step>> {
                                 &factored_text(&bottom, at),
                             );
                             if factored != body_text {
-                                steps.push(cont_lim_step(&cur, &factored, "Factor."));
+                                // A fraction inside the top or bottom went when it was
+                                // read as one fraction.
+                                let nested = body_text.matches('/').count() > 1;
+                                steps.push(cont_lim_step(&cur, &factored, if nested { "Put over a common denominator." } else { "Factor." }));
                                 body_text = factored;
                             }
                         }

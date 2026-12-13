@@ -147,7 +147,7 @@ const LIM_CASES: &[Case] = &[
         ("= 8", "Put in x = 2."),
     ]),
     (&["lim_{x->1} (1/x-1)/(x-1)"], &[
-        ("= lim_{x->1} -(x - 1)/(x (x - 1))", "Factor."),
+        ("= lim_{x->1} -(x - 1)/(x (x - 1))", "Put over a common denominator."),
         ("= lim_{x->1} -1/x", "Cancel x - 1."),
         ("= -1", "Put in x = 1."),
     ]),
@@ -482,12 +482,12 @@ fn numeric_difference_quotients_expand_cancel_and_put_in() {
     let cases: &[Case] = &[
         (&["lim_{h->0} ((2+h)^2-4)/h"], &[
             ("= lim_{h->0} (h^2 + 4h)/h", "Expand."),
-            ("= lim_{h->0} h + 4", "Cancel h."),
+            ("= lim_{h->0} (h + 4)", "Cancel h."),
             ("= 4", "Put in h = 0."),
         ]),
         (&["lim_{h->0} ((2+h)^3-8)/h"], &[
             ("= lim_{h->0} (h^3 + 6h^2 + 12h)/h", "Expand."),
-            ("= lim_{h->0} h^2 + 6h + 12", "Cancel h."),
+            ("= lim_{h->0} (h^2 + 6h + 12)", "Cancel h."),
             ("= 12", "Put in h = 0."),
         ]),
     ];

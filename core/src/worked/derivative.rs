@@ -720,7 +720,8 @@ fn first_steps(page: &[&str], lhs: &str, expr: &Expr, letter: char, is_dx: bool,
             let first = named_step(lhs, &text, &after_rule_why(why_first), letter);
             let mut two = full.clone();
             two.push(first);
-            two.push(named_step(lhs, &final_text, why_second, letter));
+            let factored = why_second == PRODUCT_COLLECTED && !super::limit::bare_sum(&final_text);
+            two.push(named_step(lhs, &final_text, if factored { "Take out the common factor." } else { why_second }, letter));
             variants.push(two);
             let mut one = full.clone();
             one.push(named_step(lhs, &final_text, &after_rule_why(why_first), letter));
@@ -946,7 +947,14 @@ fn factored_candidate(derived: &Expr) -> Option<Expr> {
         rest = if *neg { mk_sub(rest, term) } else { mk_add(rest, term) };
     }
     let rest = gathered(&rest, super::gather::Roots::Signs).unwrap_or(rest);
-    let mut whole = common;
+    let mut whole: Vec<(Expr, i32)> = Vec::new();
+    for factor in common {
+        match whole.iter_mut().find(|(base, _)| *base == factor) {
+            Some((_, n)) => *n += 1,
+            None => whole.push((factor, 1)),
+        }
+    }
+    let mut whole: Vec<Expr> = whole.into_iter().map(|(base, n)| pow_factor(base, n)).collect();
     whole.push(rest);
     Some(rebuild_mul(&whole))
 }
@@ -1217,6 +1225,8 @@ fn quotient_second_why(expr: &Expr, numerator: &Expr, derived: Option<&Expr>) ->
     }
 }
 
+const PRODUCT_COLLECTED: &str = "Multiply out and collect.";
+
 /// The rule with its parts substituted, as one line, with the words
 /// for reaching it and for tidying it into the answer. None where the
 /// plain ruled line says as much.
@@ -1260,13 +1270,14 @@ fn substituted_rule_at(expr: &Expr, depth: usize, derived: Option<&Expr>) -> Opt
             Some((
                 text,
                 product_parts_why(expr)?,
-                "Multiply out and collect.".to_string(),
+                PRODUCT_COLLECTED.to_string(),
             ))
         }
         Expr::Div(top, bottom) if has_x(bottom) => {
             let numerator = mk_sub(
                 mk_mul(diff_of(top)?, (**bottom).clone()),
-                mk_mul((**top).clone(), diff_of(bottom)?),
+                // The plain factor first: `2x (x^2 + 1)`, not `(x^2 + 1)*2*x`.
+                mk_mul(diff_of(bottom)?, (**top).clone()),
             );
             let whole = Expr::Div(Box::new(numerator.clone()), Box::new(Expr::Pow(bottom.clone(), 2)));
             let why_second = quotient_second_why(expr, &numerator, derived);
