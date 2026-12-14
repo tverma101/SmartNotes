@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::units::{has_glued_unit, has_known_unit};
 use super::*;
 
 /// Largest expanded text one definition may produce.
@@ -108,11 +109,11 @@ impl QuantityScope {
         // scalar value, as in `r=3`, then `r=log(2)`.
         for (raw, entry) in lines.iter().zip(scanned.iter()) {
             let text = raw.trim();
-            if let Some((Some(name), _, _, _)) = entry {
-                if looks_like_unit(text) && is_unit_claim(text) {
+            if let Some((Some(name), _, right, _)) = entry {
+                if is_unit_claim(text) || unit_value(text, right) {
                     blocked.insert(*name);
                 }
-            } else if entry.is_none() && maybe_scalar(text) {
+            } else if entry.is_none() {
                 if let Some(name) = blocked_definition_name(text) {
                     blocked.insert(name);
                 }
@@ -147,7 +148,7 @@ impl QuantityScope {
                 && name.is_some_and(|name| referenced.contains(&name) || defs.contains_key(&name));
             // A unit is written with a space between the number and its
             // unit. Only those lines need the unit lane's exact predicate.
-            let unit = looks_like_unit(text) && is_unit_claim(text);
+            let unit = is_unit_claim(text) || unit_value(text, right);
             // A set complement is the one discrete shape that still fits the
             // scalar grammar; every other discrete shape has a rejected
             // bracket or symbol.
@@ -309,13 +310,21 @@ fn blocked_definition_name(text: &str) -> Option<char> {
         _ => return None,
     };
     let right = right.trim();
-    if right.starts_with('(') || right.starts_with('{') {
+    if (right.starts_with('(') && right.contains(',')) || right.starts_with('{') {
         return None;
     }
-    if looks_like_unit(text) && is_unit_claim(text) {
+    if is_unit_claim(text) || unit_value(text, right) {
         return None;
     }
     Some(name)
+}
+
+/// A definition whose value is written with a known unit, as in `r = 3 m` or
+/// `r = 3m`. A unit is not a scalar product, even when the unit letter also
+/// names a quantity. Explicit `*` keeps the scalar reading, so `A = 2*m`
+/// still works.
+fn unit_value(text: &str, right: &str) -> bool {
+    has_known_unit(right) && (looks_like_unit(text) || has_glued_unit(right))
 }
 
 /// One scalar equality, with the name when the left side is exactly one and
@@ -350,8 +359,8 @@ fn valid_name(name: char) -> bool {
     name.is_ascii_alphabetic()
         && !name.eq_ignore_ascii_case(&'x')
         && !name.eq_ignore_ascii_case(&'y')
-        && !name.eq_ignore_ascii_case(&'e')
-        && !name.eq_ignore_ascii_case(&'i')
+        && name != 'e'
+        && name != 'i'
 }
 
 /// Whether one side is plain exact arithmetic with quantity names, `pi` and a
@@ -713,6 +722,15 @@ mod tests {
 
         let s = scope(&["V=l*w*h", "l=2", "w=3", "h=4", "V=24"]);
         assert_eq!(s.line(4), Some(&QuantityLine::Right));
+
+        // Uppercase E and I are everyday physics names; lowercase e and i
+        // stay the exact constants.
+        let s = scope(&["E=m*c^2", "m=2", "c=3", "E=18"]);
+        assert_eq!(s.line(3), Some(&QuantityLine::Right));
+        let s = scope(&["I=V/R", "V=12", "R=4", "I=3"]);
+        assert_eq!(s.line(3), Some(&QuantityLine::Right));
+        let s = scope(&["e=2", "2*e=4"]);
+        assert_eq!(s.line(0), None);
     }
 
     #[test]
@@ -864,5 +882,34 @@ mod tests {
         let s = scope(&["C = (3, 4)", "C=2*pi*r", "r=3", "C=6*pi"]);
         assert_eq!(s.line(1), None);
         assert_eq!(s.line(3), None);
+    }
+
+    #[test]
+    fn an_algebra_body_blocks_a_later_scalar_formula() {
+        for lines in [
+            &["A=2x+1", "A=pi*r^2", "r=3", "A=9*pi"][..],
+            &["A=(x+1)^2", "A=pi*r^2", "r=3", "A=9*pi"][..],
+            &["A=exp(2)", "A=pi*r^2", "r=3", "A=9*pi"][..],
+        ] {
+            let s = scope(lines);
+            assert_eq!(s.line(1), None, "{lines:?}");
+            assert_eq!(s.line(3), None, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_unit_valued_definition_is_not_a_scalar_product() {
+        for lines in [
+            &["r=3 m", "m=2", "A=pi*r^2", "A=36*pi"][..],
+            &["r=3m", "m=2", "A=pi*r^2", "A=36*pi"][..],
+        ] {
+            let s = scope(lines);
+            assert_eq!(s.line(0), None, "{lines:?}");
+            assert_eq!(s.line(2), None, "{lines:?}");
+            assert_eq!(s.line(3), None, "{lines:?}");
+        }
+        // Explicit multiplication is still a scalar product.
+        let s = scope(&["r=3*m", "m=2", "A=pi*r^2", "A=36*pi"]);
+        assert_eq!(s.line(3), Some(&QuantityLine::Right));
     }
 }

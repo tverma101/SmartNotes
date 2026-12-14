@@ -397,7 +397,8 @@ Two or more names without a value stay grey, as does a name written with two
 different values, and a cycle. A call, a unit, a coordinate point, a system, a
 statistic, a discrete set or counting claim, a matrix, a division claim and
 calculus with a written differential keep their own lanes. A name is one
-letter other than `x`, `y`, `e` and `i`, in either case; `C` and `P` are
+letter other than `x` and `y` in either case, and lowercase `e` and `i`;
+uppercase `E` and `I` are ordinary physics names. `C` and `P` are
 quantity names when an earlier line gives them a value or formula, while
 `C(5,2)` and `P(A)` remain calls in their own lanes. `C` and `P` can be the
 single name without a value, but this lane never solves that name: a claim
