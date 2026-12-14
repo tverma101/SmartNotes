@@ -140,4 +140,4 @@ pub use self::parser::{parse, ParseError};
 pub use self::quadratic::Surd;
 pub use self::trig::trig_claim;
 pub use self::units::{is_unit_claim, unit_claim};
-pub(crate) use self::unknown::{one_unknown, rewrite};
+pub(crate) use self::unknown::{one_unknown, rewrite, Unknown};

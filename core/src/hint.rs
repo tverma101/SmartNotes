@@ -4,7 +4,7 @@
 //! become a specific hint. No repair is invented, and an unsolved case falls
 //! back to a generic "check this step".
 
-use crate::math::{check_step, is_discrete_claim, Step};
+use crate::math::{check_step, is_discrete_claim, one_unknown, rewrite, Step, Unknown};
 
 const MAX_EDITS: usize = 512;
 
@@ -68,6 +68,16 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
     if is_discrete_claim(previous) || is_discrete_claim(current) {
         return None;
     }
+    // A box that writes one Latin name under another name is proved as `x`.
+    // Normalize the pair here too, or a wrong `a` step gets no repair. Only
+    // a one-letter name is handled: its single character becomes `x`, so all
+    // repair offsets still address the student's original line.
+    let normalized = normalized_pair(previous, current);
+    let (previous, current) = normalized
+        .as_ref()
+        .map_or((previous, current), |(previous, current)| {
+            (previous.as_str(), current.as_str())
+        });
     if !matches!(check_step(previous, current), Step::Wrong { .. }) {
         return None;
     }
@@ -180,6 +190,14 @@ fn replace_digit(text: &str, at: usize, digit: u32) -> String {
     chars.into_iter().collect()
 }
 
+fn normalized_pair(previous: &str, current: &str) -> Option<(String, String)> {
+    let unknown = one_unknown(&[previous, current])?;
+    if !matches!(unknown, Unknown::Letter(_)) {
+        return None;
+    }
+    Some((rewrite(previous, unknown), rewrite(current, unknown)))
+}
+
 fn numbers(s: &str) -> Vec<i128> {
     let chars: Vec<char> = s.chars().collect();
     numbers_in(&chars)
@@ -229,6 +247,16 @@ mod tests {
         let r = repair("2(x+3)=14", "2x+3=14");
         assert_eq!(r.kind, Kind::Number);
         assert_eq!((r.from.as_str(), r.to.as_str()), ("3", "6"));
+    }
+
+    #[test]
+    fn a_written_letter_is_normalized_for_a_repair() {
+        let r = repair("2a+6=14", "2a-6=14");
+        assert_eq!(r.kind, Kind::Sign);
+        assert_eq!((r.from.as_str(), r.to.as_str()), ("-", "+"));
+        let r = repair("2n+3=11", "n=5");
+        assert_eq!(r.kind, Kind::Number);
+        assert_eq!((r.from.as_str(), r.to.as_str()), ("5", "4"));
     }
 
     #[test]

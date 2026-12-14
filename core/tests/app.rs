@@ -12312,3 +12312,67 @@ fn typed_unknown_under_another_letter_is_checked_as_the_unknown() {
         "a two-name geometry box keeps its written names: {states:?}"
     );
 }
+
+
+#[test]
+fn typed_wrong_named_roots_and_hints_name_the_written_letter() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "a^2 = 2\n\
+         a = sqrt(2) or a = -sqrt(2)\n\
+         a = sqrt(2) or a = 3/2\n\
+         Next\n\
+         sin(a) = 1/2 for 0 <= a <= 2pi\n\
+         a = pi/6 or a = 7pi/4\n\
+         Next\n\
+         2n + 3 = 11\n\
+         n = 4\n\
+         n = 5",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    let at = |needle: &str| text.lines().position(|line| line == needle).unwrap();
+    assert!(
+        matches!(states[at("a = sqrt(2) or a = 3/2")], Some(LineState::Wrong { .. })),
+        "the wrong named quadratic root is red: {states:?}"
+    );
+    assert!(
+        matches!(states[at("a = pi/6 or a = 7pi/4")], Some(LineState::Wrong { .. })),
+        "the wrong named trig solution is red: {states:?}"
+    );
+    assert!(
+        matches!(states[at("n = 5")], Some(LineState::Wrong { .. })),
+        "the wrong named linear value is red: {states:?}"
+    );
+
+    d.app.tap(Hit::Word(0, at("a = sqrt(2) or a = 3/2")));
+    d.wait(0.5);
+    let root = d.app.shown_hint().unwrap_or_default().to_string();
+    assert!(
+        root.contains("a = 3/2 does not solve the line above") && !root.contains("x ="),
+        "the quadratic card names a: {root}"
+    );
+
+    d.app.tap(Hit::Word(0, at("a = pi/6 or a = 7pi/4")));
+    d.wait(0.5);
+    let trig = d.app.shown_hint().unwrap_or_default().to_string();
+    assert!(
+        trig.contains("a = 7π/4 is not a solution") && !trig.contains("x ="),
+        "the trig card names a: {trig}"
+    );
+
+    d.app.tap(Hit::Word(0, at("n = 5")));
+    d.wait(0.5);
+    assert_eq!(d.app.shown_hint(), Some("Check this number."));
+    d.app.shelf.prefs.answers = true;
+    assert_eq!(
+        d.app.shown_hint(),
+        Some("n = 4"),
+        "the repair uses the written name and value"
+    );
+    d.app.shelf.prefs.answers = false;
+}
