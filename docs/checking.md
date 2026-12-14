@@ -414,7 +414,8 @@ quantity names when an earlier line gives them a value or formula, while
 single name without a value, but this lane never solves that name: a claim
 such as `A=C*r^2` with no earlier definition for `C` stays grey, and the
 one-free-unknown reservation from #272 is unchanged. A sequence box still reads its own context lines, and its nth-term verdict
-is unchanged. A single bare `r = 3` can be a ratio parameter; two different
+is unchanged. A single bare `r = 3` can be a ratio parameter; when a quantity
+formula uses `r`, the line is a quantity definition instead. Two different
 values for the same name are the grey conflict above. A box with definitions
 but no quantity claim keeps its old verdicts.
 

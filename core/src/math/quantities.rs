@@ -69,6 +69,12 @@ pub struct QuantityScope {
     judged_against: Option<Vec<Option<usize>>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static QUANTITY_SCOPE_BUILDS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 impl QuantityScope {
     pub fn new(lines: &[&str]) -> Self {
         Self::with_reserved(lines, &HashSet::new())
@@ -78,6 +84,8 @@ impl QuantityScope {
     /// A set, given function, model variable or coordinate point is not a
     /// scalar quantity, even when a later line gives it a scalar shape.
     pub fn with_reserved(lines: &[&str], reserved: &HashSet<char>) -> Self {
+        #[cfg(test)]
+        QUANTITY_SCOPE_BUILDS.with(|count| count.set(count.get() + 1));
         // A cheap filter keeps ordinary algebra boxes from allocating the
         // scan vectors. The full walk below still reads the box once.
         if !lines.iter().any(|raw| {
@@ -1588,6 +1596,13 @@ mod tests {
         let long = format!("sin(a)=3{}/5", " ".repeat(MAX_LINE_BYTES));
         let s = scope(&[long.as_str(), "cos(a)=4/5"]);
         assert_eq!(s.line(1), None);
+    }
+
+    #[test]
+    fn one_unknown_box_builds_one_quantity_scope() {
+        QUANTITY_SCOPE_BUILDS.with(|count| count.set(0));
+        let _ = crate::check::check(&["2x+6=14", "2x=8", "x=4"]);
+        assert_eq!(QUANTITY_SCOPE_BUILDS.with(std::cell::Cell::get), 1);
     }
 
 }

@@ -1266,6 +1266,98 @@ mod tests {
     }
 
     #[test]
+    fn reader_sequence_lists_and_claims_use_the_sequence_lane() {
+        let n = note();
+        // A list has no `=` and no unit token, so the quantity pre-filter
+        // skips it. The sequence lane must still read it as context.
+        let mut reader = fixture(&n, &[strong("2, 5, 8, 11")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise, "{states:?}");
+        // A sequence relation with no unit-ish token reaches its own lane.
+        let mut reader = fixture(&n, &[strong("2, 5, 8, 11"), strong("a_n = 3n - 1")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise, "{states:?}");
+        assert_eq!(
+            states[1],
+            LineState::Series {
+                result: crate::math::SeriesResult::NthTerm { name: 'a' }
+            },
+            "{states:?}"
+        );
+        // Sequence edges are context, and the claim is still proven.
+        let mut reader = fixture(
+            &n,
+            &[strong("a_1 = 2"), strong("d = 3"), strong("a_n = 3n - 1")],
+        );
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise, "{states:?}");
+        assert_eq!(states[1], LineState::Premise, "{states:?}");
+        assert_eq!(
+            states[2],
+            LineState::Series {
+                result: crate::math::SeriesResult::NthTerm { name: 'a' }
+            },
+            "{states:?}"
+        );
+    }
+
+    #[test]
+    fn reader_sequence_edges_and_quantity_tokens_coexist() {
+        let mut n = note();
+        add_line(&mut n, 0, 250.0);
+        add_line(&mut n, 0, 300.0);
+        let mut reader = fixture(
+            &n,
+            &[
+                strong("a_1 = 2"),
+                strong("d = 3"),
+                strong("a_n = 3n - 1"),
+                strong("r = 3 m"),
+                strong("A = pi*r^2"),
+            ],
+        );
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise, "{states:?}");
+        assert_eq!(states[1], LineState::Premise, "{states:?}");
+        assert_eq!(
+            states[2],
+            LineState::Series {
+                result: crate::math::SeriesResult::NthTerm { name: 'a' }
+            },
+            "{states:?}"
+        );
+        assert!(matches!(states[3], LineState::Unsupported(_)), "{states:?}");
+        assert!(matches!(states[4], LineState::Unsupported(_)), "{states:?}");
+    }
+
+    #[test]
+    fn reader_sequence_parameters_used_by_quantities_are_definitions() {
+        // A sequence parameter that a quantity formula uses is still a
+        // quantity definition: the sequence facts must not skip it.
+        let n = note();
+        let mut reader = fixture(
+            &n,
+            &[strong("r = 3"), strong("A = pi*r^2"), strong("A = 9*pi")],
+        );
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise, "{states:?}");
+        assert_eq!(states[1], LineState::Premise, "{states:?}");
+        assert_eq!(states[2], LineState::Proven, "{states:?}");
+        // A repeated sequence parameter is a quantity conflict, not context.
+        let n = note();
+        let mut reader = fixture(
+            &n,
+            &[strong("r = 3"), strong("r = 4"), strong("A = pi*r^2")],
+        );
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(
+            states[1],
+            LineState::Unsupported(StepError::ConflictingQuantity),
+            "{states:?}"
+        );
+    }
+
+    #[test]
     fn a_one_sided_unit_line_stays_grey_in_a_reader_box() {
         let n = note();
         let mut reader = fixture(&n, &[strong("m=2"), strong("2 m=10")]);
