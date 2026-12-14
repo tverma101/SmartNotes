@@ -27,7 +27,7 @@ pub(super) fn check(previous: &str, current: &str) -> Option<Step> {
 
 /// Judges one exact constant claim on its own two exact values. A claim
 /// outside the bounded slice is grey by name, never a guess.
-fn claim(line: &str) -> Step {
+pub(super) fn claim(line: &str) -> Step {
     let unsupported = || Step::Unsupported(StepError::UnsupportedConstant);
     let ops = relation_ops(line);
     if ops.len() != 1 {

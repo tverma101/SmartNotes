@@ -1259,6 +1259,13 @@ impl DiscreteScope {
         self.issues.get(at).copied().flatten()
     }
 
+    /// Every set name this scope defines or tried to define.
+    pub fn names(&self) -> HashSet<char> {
+        let mut out: HashSet<char> = self.names.iter().flatten().copied().collect();
+        out.extend(self.attempted.iter().flatten().copied());
+        out
+    }
+
     /// The definition lines a set claim's verdict used: the lines defining
     /// every name the claim references (before or after the claim), plus
     /// the universe definition when the claim takes a complement. A line

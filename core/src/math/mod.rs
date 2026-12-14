@@ -7,10 +7,12 @@
 //! `parser` the one grammar every lane shares, `algebra`, `inequality`,
 //! `rational_abs`, `quadratic`, `division`, `methods`, `trig`, `trig_solutions`, `trig_two`, `limit`, `derivative`, `exp_log`,
 //! `applications`, `integrals`, `improper`, `series`, `taylor`, `discrete`,
-//! `units`, `probability`, `stats`, `long_division`, `matrices`, `coord` and `complex` are the lane rules, `relation`
+//! `units`, `quantities`, `probability`, `stats`, `long_division`, `matrices`,
+//! `coord` and `complex` are the lane rules, `relation`
 //! equation/inequality parsing, `constants` exact constant claims
 //! (polynomials in `pi`, folded constant logarithms, written fractional
-//! powers), `evidence` the reported reasons, and `check` the lane
+//! powers), `quantities` named scalar values and formulas, `evidence` the
+//! reported reasons, and `check` the lane
 //! classification and dispatch that keeps a line in exactly one lane. Sibling
 //! modules reach each other through this facade; only the public items below
 //! leave `math`.
@@ -43,6 +45,7 @@ mod parser;
 mod percent;
 mod probability;
 mod proportion;
+mod quantities;
 mod quadratic;
 mod rational_abs;
 mod relation;
@@ -137,6 +140,7 @@ pub(in crate::math) use self::givens::one_var_definition;
 pub use self::probability::{
     is_claim as is_probability_claim, is_model_line as is_probability_model_line, ProbabilityScope,
 };
+pub use self::quantities::{QuantityLine, QuantityScope};
 pub use self::limit::{is_limit, limit_claim};
 pub use self::parser::{parse, ParseError};
 pub use self::percent::{is_percent_claim, percent_claim};
@@ -144,4 +148,5 @@ pub(in crate::math) use self::proportion::{is_proportion_claim, normalize_pair, 
 pub use self::quadratic::Surd;
 pub use self::trig::trig_claim;
 pub use self::units::{is_unit_claim, unit_claim};
+pub(crate) use self::units::is_one_sided_unit_line;
 pub(crate) use self::unknown::{one_unknown, rewrite, rewrite_with_map};

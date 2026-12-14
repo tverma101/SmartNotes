@@ -132,6 +132,14 @@ impl ProbabilityScope {
         self.issues.get(at).copied().flatten()
     }
 
+    /// Every random-variable name this scope models or refuses.
+    pub fn names(&self) -> std::collections::HashSet<char> {
+        let mut out: std::collections::HashSet<char> =
+            self.models.keys().copied().collect();
+        out.extend(self.bad.keys().copied());
+        out
+    }
+
     /// Whether this scope should claim this line at all. A claim for a
     /// variable with a model (or a refused model) is always claimed here.
     /// Without one, a bare `E(x)` or `P(x)` call is left to the givens lane,

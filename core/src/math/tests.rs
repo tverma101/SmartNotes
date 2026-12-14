@@ -9497,3 +9497,49 @@ fn percent_of_and_percent_change_are_exact_claims() {
         vec![LineState::Premise, LineState::Proven, LineState::Proven]
     );
 }
+
+#[test]
+fn named_quantities_are_checked_in_a_handwritten_derivation() {
+    let done = crate::check::check(&["A=pi*r^2", "r=3", "A=9*pi"]);
+    assert_eq!(done.lines[0], crate::check::LineState::Premise);
+    assert_eq!(done.lines[1], crate::check::LineState::Premise);
+    assert_eq!(done.lines[2], crate::check::LineState::Proven);
+
+    let wrong = crate::check::check(&["A=pi*r^2", "r=3", "A=18*pi"]);
+    assert!(matches!(
+        wrong.lines[2],
+        crate::check::LineState::Wrong { .. }
+    ));
+
+    let conflict = crate::check::check(&["r=3", "r=4", "A=pi*r^2", "A=9*pi"]);
+    assert_eq!(
+        conflict.lines[0],
+        crate::check::LineState::Unsupported(StepError::ConflictingQuantity)
+    );
+    assert_eq!(
+        conflict.lines[3],
+        crate::check::LineState::Unsupported(StepError::ConflictingQuantity)
+    );
+    // Quantity lines are transparent to a following algebra derivation.
+    let after = crate::check::check(&["A=pi*r^2", "r=3", "A=9*pi", "2x=8"]);
+    assert_eq!(after.lines[3], crate::check::LineState::Premise);
+
+    // A bounded trig premise keeps its solution across quantity lines.
+    let after = crate::check::check(&[
+        "sin(x) = 1/2 for 0 <= x <= 2pi",
+        "A=pi*r^2",
+        "r=3",
+        "A=9*pi",
+        "x=pi/6 or x=5pi/6",
+    ]);
+    assert_eq!(after.lines[4], crate::check::LineState::Proven);
+}
+
+#[test]
+fn given_and_model_names_are_not_scalar_quantities() {
+    let given = crate::check::check(&["given f(x) = x^2", "r=3", "f=pi*r^2", "f=9*pi"]);
+    assert!(!matches!(given.lines[3], crate::check::LineState::Proven));
+
+    let model = crate::check::check(&["B ~ Bernoulli(1/3)", "r=3", "B=pi*r^2", "B=9*pi"]);
+    assert!(!matches!(model.lines[3], crate::check::LineState::Proven));
+}

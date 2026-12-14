@@ -632,6 +632,44 @@ fn side_has_quantity(side: &str) -> bool {
     has_number(side) && side.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// Whether a number is followed by a unit with or without a space. An
+/// explicit `*` keeps the scalar reading, so `3*m` is not a unit shape.
+fn unit_follows_number(side: &str) -> bool {
+    let mut digit = false;
+    for c in side.chars() {
+        if c.is_ascii_digit() {
+            digit = true;
+        } else if digit && (c.is_ascii_alphabetic() || c == '°') {
+            return true;
+        } else if !(digit && c.is_whitespace()) {
+            digit = false;
+        }
+    }
+    false
+}
+
+/// A unit shape with a quantity on only one side, such as `2 m = 10` or
+/// `r = 3 m`. #273's unit lane only claims conversions with a quantity on
+/// both sides, so the integration keeps these lines out of algebra instead
+/// of letting a scalar reading turn them red.
+pub(crate) fn is_one_sided_unit_line(input: &str) -> bool {
+    let Some((left, right)) = split_exact_equality(input) else {
+        return false;
+    };
+    let (left_glued, left_known) = unit_flags(left);
+    let (right_glued, right_known) = unit_flags(right);
+    let shaped = left_glued
+        || right_glued
+        || (left_known && unit_follows_number(left))
+        || (right_known && unit_follows_number(right));
+    if !shaped {
+        return false;
+    }
+    let left_quantity = side_has_quantity(left);
+    let right_quantity = side_has_quantity(right);
+    left_quantity != right_quantity
+}
+
 fn has_number(side: &str) -> bool {
     side.chars().any(|c| c.is_ascii_digit())
 }
@@ -696,6 +734,16 @@ fn unit_flags(side: &str) -> (bool, bool) {
         previous = Some((word, is_glued));
     }
     (glued, known)
+}
+
+/// Whether one side names a known unit, for other exact lanes.
+pub(crate) fn has_known_unit(side: &str) -> bool {
+    unit_flags(side).1
+}
+
+/// Whether a known unit is glued to a digit, as in `2m`.
+pub(crate) fn has_glued_unit(side: &str) -> bool {
+    unit_flags(side).0
 }
 
 /// Whether one side names a temperature unit.
