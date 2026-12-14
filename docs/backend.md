@@ -125,13 +125,17 @@ Opt in with these environment variables:
   spelled as their bare contents (checker syntax inside a wrapper
   refuses), and `\begin{array}` rows with `&` as one space and `\\`
   spelled `;`. Commands with no checker lane yet (`\prod`, `\binom`,
-  `\pm`, `\partial`, `\iint`, `\sqrt[3]{}`, Greek variables) keep that
+  `\partial`, `\iint`, Greek variables) keep that
   honest spelling, which the checker refuses, so those lines stay grey.
-  Anything ambiguous refuses the whole line instead: a bare function
-  argument the next token would extend (`\sin x^2`, `\sin 2x`), digits run
-  together where LaTeX binds one token, an integer written against a
-  fraction in braces or after a slash (a mixed number cannot be told
-  from a product; a script after a fraction instead groups the whole
+  `\pm` becomes `±`, which the checker judges on both signed readings,
+  and `\sqrt[3]{8}` spells `sqrt[3](8)`, the exact cube root of a perfect
+  power (the same verdict as `8^(1/3)`). A plain mixed number such as
+  `2 1/2` keeps its spacing and reads as `5/2`; a letter before a
+  fraction is not a whole part. Anything ambiguous refuses the whole line
+  instead: a bare function argument the next token would extend
+  (`\sin x^2`, `\sin 2x`), digits run together where LaTeX binds one
+  token, an integer written against a braced `\frac` (that form cannot be
+  told from a product; a script after a fraction instead groups the whole
   fraction, and `\frac{\sin(x)}{x}` spells `sin(x)/x`), an unknown
   command, a stray or unbalanced brace, an unbalanced `array`
   environment, a third script after `\int`/`\sum` bounds, a wrapper

@@ -1756,9 +1756,11 @@ becomes `/`, `\le`/`\leq` and `\ge`/`\geq` become `<=`/`>=`,
 `\ne`/`\neq` become `≠` (judged as not-equal over the supported
 polynomial relations, grey where the boundary is not rational),
 `\approx` becomes `≈`, `\to` becomes `->`, `\infty` becomes `inf`, `\pi`
-becomes `pi`, other Greek letters and `\pm`, `\partial`, `\prod`,
-`\binom` and `\iint` keep spellings no lane judges yet, so they stay
-grey; `\left`/`\right` brackets keep their bracket (including `[...]` and
+becomes `pi`, `\pm` becomes `±` and is judged on both signed readings
+(both must hold for green); `\sqrt[3]{8}` becomes `sqrt[3](8)` and gets
+the same exact verdict as `8^(1/3)`; other Greek letters and `\partial`,
+`\prod`, `\binom` and `\iint` keep spellings no lane judges yet, so they
+stay grey; `\left`/`\right` brackets keep their bracket (including `[...]` and
 absolute-value bars, also `\lvert`/`\rvert`), `^\circ` and `\degree`
 become `°`, primes pass through, spacing commands become one space,
 and `\mathrm`/`\operatorname`/`\text` wrappers spell word-only
@@ -1767,23 +1769,25 @@ contents bare (letters, digits, spaces, and plain punctuation, with
 spacing between digits is only formatting and is joined, by plain
 spaces or a spacing command, so `1\,000` reads as `1 000`, except a
 spaced digit run ending at a fraction slash, which is a mixed number
-and refuses (`2 1/2` never reads as `21/2`); spacing
+and keeps its spacing (`2 1/2` reads as `5/2`, never `21/2`); spacing
 anywhere else is kept (inside a wrapper it is meaning), so separate
 tokens are never merged. An unknown command, a stray or unbalanced
 brace, an unbalanced `array` environment, a third script after
 `\int`/`\sum` bounds, a wrapper holding checker syntax, a line over
 4096 bytes, nesting over 64 groups deep, an argument that is not
 explicit, a bare argument the next token would extend (`\sin x^2`,
-`\sin 2x`), an integer written against a fraction in braces or after
-a slash, or a command where
+`\sin 2x`), an integer written against a braced `\frac`, or a command where
 a token boundary is not guaranteed refuses the whole line. Implicit
 multiplication before `\sqrt` (`3\sqrt{2}`) and a limit approaching through
 a variable other than `x` (`\lim_{y\to2}`) stay grey, as the typed spellings
 do. A sum over an index other than `n` (`\sum_{k=1}^{5}`) is translated and
 judged exactly as the typed spelling is.
 That line and every line after it in the chain stay grey, never
-guessed. The typed-input grammar is unchanged except that a unit
-exponent may be parenthesized (`m^(2)`), as transcripts spell it.
+guessed. The typed-input grammar also reads a plain mixed number
+(`2 1/2` is `5/2`), a square root written `sqrt(...)` or `√(...)`, and an
+indexed root (`sqrt[3](8)` or `√[3](8)` is the exact cube root of a
+perfect power), and a unit exponent may be parenthesized (`m^(2)`), as
+transcripts spell it.
 
 ## Long division (CHK-10)
 

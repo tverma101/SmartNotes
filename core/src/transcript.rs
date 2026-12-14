@@ -16,9 +16,12 @@
 //! checker already reads. Wrappers never carry checker syntax: a wrapper
 //! holding a relation, a script, a bracket, or a nested command refuses,
 //! so an annotation cannot be judged as a math assertion. A command
-//! with no checker spelling yet (`\prod`, `\binom`, `\pm`, `\alpha`,
-//! `\sqrt[3]{}`) becomes that honest spelling, which the checker refuses,
-//! so the line stays grey rather than landing on a guessed meaning.
+//! with no checker spelling yet (`\prod`, `\binom`, `\alpha`) becomes
+//! that honest spelling, which the checker refuses, so the line stays grey
+//! rather than landing on a guessed meaning. An indexed root
+//! (`\sqrt[3]{8}`) spells `sqrt[3](8)`, which the checker reads as the
+//! exact root when the radicand is a perfect power, and `\pm` spells `±`,
+//! which the checker judges on both signed readings.
 //!
 //! Translation is syntactic only and never computes a verdict. A script
 //! after a `\frac` groups the whole fraction (`\frac{x}{2}^2` reads
@@ -27,9 +30,10 @@
 //! the limit lane's one special case. Anything whose scope is not written
 //! down refuses the whole line: a function with a bare argument the next
 //! token would extend (`\sin x^2`, `\sin 2x`), digits run together where
-//! LaTeX binds one token, an integer written against a fraction in
-//! braces or after a slash (a mixed number is indistinguishable from
-//! multiplication), a command needing an explicit braced argument
+//! LaTeX binds one token, an integer written against a braced `\frac`
+//! (that form cannot be told from multiplication; the plain `2 1/2`
+//! spelling is kept and read as a mixed number), a command needing an
+//! explicit braced argument
 //! given none, a stray or unbalanced brace, an unbalanced `array`
 //! environment, a third script after `\int`/`\sum`/`\prod` bounds, a
 //! wrapper holding anything but words, a line over 4096 bytes, nesting
@@ -51,7 +55,7 @@ pub enum TextFormat {
 
 /// Bumped when translation changes what a line means. Cached proofs include
 /// it, together with the reader and checker versions and the exact text.
-pub(crate) const VERSION: u64 = 4;
+pub(crate) const VERSION: u64 = 5;
 
 /// The longest declared-`Latex` line core will translate, in bytes.
 /// Longer lines refuse at once instead of being walked.
@@ -95,10 +99,13 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
                 // A spacing command between two digits joins them, like
                 // plain spacing does (`1\,000` reads as `1 000`).
                 if spacing_joins_digits(chars, at, &out) {
-                    // A joined digit run ending at a fraction slash is a
-                    // mixed number, not one joined number over the slash.
+                    // A spaced digit run ending at a fraction slash is a
+                    // mixed number, not one joined number over the slash:
+                    // keep the spacing so the fraction stays a fraction.
                     if fraction_follows(chars, spaces(chars, at + 2)) {
-                        return None;
+                        out.push(' ');
+                        at = spaces(chars, at + 2);
+                        continue;
                     }
                     at = spaces(chars, at + 2);
                     continue;
@@ -1050,8 +1057,8 @@ fn wrapper_brace_at(chars: &[char], at: usize) -> Option<usize> {
 /// left alone. Spaces inside a wrapper group are meaning and are never
 /// joined. This runs before the `latex` walk so a spaced exponent still
 /// reads as written numbers. A spaced digit run ending at a fraction
-/// slash is a mixed number, not one joined number, so the whole line
-/// refuses there instead of joining (`2 1/2` must not become `21/2`).
+/// slash is a mixed number, so its spacing is kept instead of joining
+/// (`2 1/2` reads as a mixed number, never `21/2`).
 fn join_digit_gaps(text: &str) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -1083,7 +1090,14 @@ fn join_digit_gaps(text: &str) -> Option<String> {
         }
         let digit_gap = last.is_some_and(|prev| prev.is_ascii_digit()) && c.is_ascii_digit();
         if digit_gap && fraction_follows(&chars, at) {
-            return None;
+            // A spaced digit run ending at a fraction slash is a mixed
+            // number, so keep the spacing (`2 1/2`, never `21/2`).
+            out.push_str(&pending);
+            pending.clear();
+            out.push(c);
+            last = Some(c);
+            at += 1;
+            continue;
         }
         if !digit_gap {
             out.push_str(&pending);
@@ -1357,30 +1371,54 @@ mod tests {
     }
 
     /// F2 witness: a spaced digit run followed by a fraction slash is a
-    /// mixed number (`2 1/2` is two and a half), not the joined product
-    /// `21/2`. Digit-gap joining refuses the whole line there, so it
-    /// stays grey; plain spaced digits still join as written numbers.
+    /// mixed number (`2 1/2` is two and a half), never the joined product
+    /// `21/2`. The spacing is kept, so the checker reads the whole value.
+    /// A letter before a fraction is not a mixed number, and a braced
+    /// `\frac` stays ambiguous.
     #[test]
-    fn mixed_numbers_refuse_instead_of_joining_into_a_product() {
-        for refused in [
-            "x=2 1/2",
-            "x=2 12/5",
-            "x=2\\,1/2",
-            "x=2 1\\div 2",
-            "x=-2 1/2",
-        ] {
-            assert_eq!(line(refused), None, "{refused}");
-        }
+    fn mixed_numbers_keep_the_whole_and_the_fraction_apart() {
+        assert_eq!(canon("x=2 1/2"), "x=2 1/2");
+        assert_eq!(canon("x=2\\,1/2"), "x=2 1/2");
+        assert_eq!(canon("x=2 1\\div 2"), "x=2 1/2");
+        assert_eq!(canon("x=-2 1/2"), "x=-2 1/2");
         // Spaced digits with no following fraction still join.
         assert_eq!(canon("x=2 1"), "x=21");
         assert_eq!(canon("1 000=1000"), "1000=1000");
-        // The exact grammar is untouched, and the checker already refuses
-        // a number written after a number, so an exact mixed number is
-        // grey rather than `21/2`.
+        // The checker reads the mixed number as one value, never `21/2`.
+        verdict("x=2 1/2", "x=2 1/2", "x=5/2", "x=5/2", "right");
         assert!(matches!(
             check_step("x=2 1/2", "x=21/2"),
+            Step::Wrong { .. }
+        ));
+        // A letter before the fraction is not a whole part.
+        assert_eq!(crate::math::parse("x 1/2"), Err(crate::math::ParseError::Unexpected('1')));
+        // An integer against a braced fraction is still ambiguous.
+        assert_eq!(line("x=2\\frac{1}{2}"), None);
+        // Two separate answers on one line are never one mixed number.
+        assert!(matches!(
+            check_step("x=2 1/2", "x=2, 1/2"),
             Step::Unsupported(_)
         ));
+    }
+
+    #[test]
+    fn latex_root_index_and_plus_minus_reach_the_checker() {
+        assert_eq!(canon("\\sqrt[3]{8}"), "sqrt[3](8)");
+        assert_eq!(
+            canon("x=\\frac{5\\pm\\sqrt{1}}{2}"),
+            "x=(5±sqrt(1))/(2)"
+        );
+        assert_eq!(
+            check_step(&canon("\\sqrt[3]{8}=2"), "sqrt[3](8)=2"),
+            Step::Right
+        );
+        verdict(
+            "x^2-5x+6=0",
+            "x^2-5x+6=0",
+            "x=\\frac{5\\pm\\sqrt{1}}{2}",
+            "x=(5±sqrt(1))/(2)",
+            "right",
+        );
     }
 
     /// F3 witness: a fraction integrand written straight against `\int`
