@@ -7239,12 +7239,10 @@ fn typed_unknown_under_another_letter_is_checked_as_the_unknown() {
         Some(LineState::Proven),
         "an absolute equation in t is proven: {states:?}"
     );
-    assert!(
-        !matches!(
-            states[at("A = 9*pi")],
-            Some(LineState::Proven | LineState::Wrong { .. })
-        ),
-        "a two-name geometry box keeps its written names: {states:?}"
+    assert_eq!(
+        states[at("A = 9*pi")],
+        Some(LineState::Proven),
+        "the exact formula and radius prove the area: {states:?}"
     );
 }
 

@@ -9534,3 +9534,12 @@ fn named_quantities_are_checked_in_a_handwritten_derivation() {
     ]);
     assert_eq!(after.lines[4], crate::check::LineState::Proven);
 }
+
+#[test]
+fn given_and_model_names_are_not_scalar_quantities() {
+    let given = crate::check::check(&["given f(x) = x^2", "r=3", "f=pi*r^2", "f=9*pi"]);
+    assert!(!matches!(given.lines[3], crate::check::LineState::Proven));
+
+    let model = crate::check::check(&["B ~ Bernoulli(1/3)", "r=3", "B=pi*r^2", "B=9*pi"]);
+    assert!(!matches!(model.lines[3], crate::check::LineState::Proven));
+}

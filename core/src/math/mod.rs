@@ -148,4 +148,5 @@ pub(in crate::math) use self::proportion::{is_proportion_claim, normalize_pair, 
 pub use self::quadratic::Surd;
 pub use self::trig::trig_claim;
 pub use self::units::{is_unit_claim, unit_claim};
+pub(crate) use self::units::is_one_sided_unit_line;
 pub(crate) use self::unknown::{one_unknown, rewrite, rewrite_with_map};

@@ -11,7 +11,7 @@ use crate::math::{
     is_relation,
     is_series_claim,
     is_stats_claim,
-    is_trig_claim, is_unit_claim,
+    is_trig_claim, is_one_sided_unit_line, is_unit_claim,
     Counterexample, DiscreteCheck, DiscreteScope, GivenScope, ProbabilityCheck,
     ProbabilityScope, QuantityLine, QuantityScope, Rational, SequenceScope, SequenceVerdict,
     SeriesResult, StatsScope, Step, StepError, MAX_LINE_BYTES,
@@ -330,6 +330,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     // scoped set claim. A malformed definition still breaks the chain.
     let transparent = |at: usize| -> bool {
         quantities.owns(at)
+            || is_one_sided_unit_line(paras[at])
             || (discrete.is_definition(at) && discrete.definition_error(at).is_none())
             || (!discrete.is_definition(at) && is_discrete_set_claim(paras[at]))
     };
@@ -1497,6 +1498,15 @@ mod tests {
             states[1],
             Some(LineState::Unsupported(StepError::ConflictingQuantity))
         ));
+    }
+
+    #[test]
+    fn an_algebra_unknown_is_not_a_quantity() {
+        let states = checks("a^2 + 3^2 = 5^2\na = 4");
+        assert_eq!(
+            states[1],
+            Some(LineState::Unsupported(StepError::IncompleteSolutions))
+        );
     }
 
     #[test]

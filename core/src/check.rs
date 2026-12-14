@@ -14,10 +14,10 @@ use crate::math::{
     is_vector_claim, is_matrix_claim, coord_claim, is_coord_value_claim, complex_claim,
     is_complex_claim, method_claim, multivar_claim, vector_claim, matrix_claim, DivisionCheck,
     MethodCheck,
-    is_limit, is_percent_claim, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim,
-    is_unit_claim, percent_claim,
-    is_sequence_claim, limit_claim, series_claim, DiscreteScope, QuantityLine, QuantityScope,
-    SequenceScope, SequenceVerdict, StatsScope,
+    is_limit, is_one_sided_unit_line, is_percent_claim, is_series_claim, is_stats_claim,
+    is_taylor_claim, is_trig_claim, is_unit_claim, percent_claim,
+    is_sequence_claim, limit_claim, series_claim, DiscreteScope, GivenScope, ProbabilityScope,
+    QuantityLine, QuantityScope, SequenceScope, SequenceVerdict, StatsScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
@@ -380,7 +380,11 @@ fn check_named_with_deps(
     // typed box. Its lines are judged from the definitions, not from the
     // algebra chain, so they neither supply nor break a premise. Set names
     // are not scalar quantities.
-    let reserved = discrete_scope.names();
+    let givens = GivenScope::new(lines);
+    let probs = ProbabilityScope::new(lines);
+    let mut reserved = givens.names();
+    reserved.extend(discrete_scope.names());
+    reserved.extend(probs.names());
     let quantities = QuantityScope::with_reserved(lines, &reserved);
     for (i, line) in lines.iter().enumerate() {
         // Past the per-line input budget a line is grey, never parsed, so no
@@ -425,6 +429,14 @@ fn check_named_with_deps(
                 deps[i] = Some(Vec::new());
             }
             states.push(state);
+            continue;
+        }
+        // A unit shape with a number on only one side is not a conversion.
+        // It stays grey instead of reaching algebra as a scalar step.
+        if is_one_sided_unit_line(line) {
+            bounded = None;
+            bounded_root = None;
+            states.push(LineState::Unsupported(StepError::UnsupportedQuantity));
             continue;
         }
         let flags = cached_flags(&mut cache, line);

@@ -103,6 +103,32 @@ impl QuantityScope {
                 }
             })
             .collect();
+        // A relation whose left side is not one scalar name is an algebra
+        // equation, a call or another lane's shape. Its letters are not
+        // quantities, so `a^2 + 3^2 = 5^2` and `2n + 3 = 11` keep their
+        // written unknowns instead of turning `a = 4` or `n = 4` into a
+        // quantity conflict.
+        for (raw, entry) in lines.iter().zip(scanned.iter()) {
+            let text = raw.trim();
+            if text.is_empty() || text.len() > MAX_LINE_BYTES {
+                continue;
+            }
+            if entry.is_some_and(|(name, _, _, _)| name.is_some()) {
+                continue;
+            }
+            let Some((left, right)) = split_exact_equality(text) else {
+                continue;
+            };
+            // A single-name line that the scalar reader refused is a blocked
+            // definition, not an algebra variable; keep its grey state. A
+            // written solution set such as `a = 4 or a = -4` is algebra and
+            // owns its names.
+            if single_name(left).is_some() && !text.contains(" or ") {
+                continue;
+            }
+            reserved.extend(names(left));
+            reserved.extend(names(right));
+        }
         // A single-name definition this lane cannot read still gives the name
         // another meaning. Keep it out instead of falling back to an earlier
         // scalar value, as in `r=3`, then `r=log(2)`.
@@ -275,26 +301,18 @@ fn repeated_values(scanned: &[ScalarLine<'_>]) -> HashSet<char> {
     out
 }
 
-/// Names used by the scanned scalar lines. A formula line contributes its
-/// right side, and every side that is not its own single left name. A plain
-/// value line contributes nothing, so a sequence ratio is not mistaken for a
-/// quantity just because it is written `r = 3`.
+/// Names used by the scanned scalar lines. Only a right side can use a
+/// quantity name, because the left side of a scalar definition is the name it
+/// defines. A plain value line contributes nothing, so a sequence ratio is not
+/// mistaken for a quantity just because it is written `r = 3`, and an algebra
+/// unknown in `a^2 + 3^2 = 5^2` does not turn `a = 4` into a quantity.
 fn referenced_names(scanned: &[ScalarLine<'_>]) -> HashSet<char> {
     let mut out = HashSet::new();
-    for &(name, left, right, _) in scanned.iter().flatten() {
-        if left.contains("^c")
-            || left.contains("^C")
-            || right.contains("^c")
-            || right.contains("^C")
-        {
+    for &(_, _, right, _) in scanned.iter().flatten() {
+        if right.contains("^c") || right.contains("^C") {
             continue;
         }
         out.extend(names(right));
-        for used in names(left) {
-            if Some(used) != name {
-                out.insert(used);
-            }
-        }
     }
     out
 }
