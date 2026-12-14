@@ -3072,7 +3072,7 @@ fn deleting_all_picked_notes_in_the_trash_uses_their_indices_not_their_order() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |_| {});
     let n = d.app.notes.len();
-    for (i, note) in d.app.notes.iter_mut().enumerate() {
+    for (i, note) in d.app.notes.iter_mut().enumerate().take(n) {
         note.name = format!("note {}", n - i);
         note.trashed = Some(1);
     }
@@ -12490,4 +12490,43 @@ fn a_renamed_note_moves_in_the_name_order() {
     // A rename shows in the order without an ink edit.
     d.app.notes[2].name = "aaa".into();
     assert_eq!(d.app.shown(), [2, 0, 1], "the kept name follows the note");
+}
+
+#[test]
+fn live_stroke_redraw_cost_does_not_grow_with_length() {
+    fn redraw(n: usize) -> f64 {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        app.frame(0.0);
+        let mut t = 1.0;
+        let mut p = Pointer { id: 1, kind: Kind::Pen, phase: Phase::Down, x: 100.0, y: 300.0, pressure: 0.5, time: t };
+        app.pointer(&p);
+        for i in 1..n {
+            t += 0.002;
+            p.time = t;
+            p.phase = Phase::Move;
+            p.x = 100.0 + (i % 500) as f32 * 2.0;
+            p.y = 300.0 + (i / 500) as f32 * 16.0;
+            app.pointer(&p);
+        }
+        app.frame(t + 0.001);
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            app.frame(t + 0.002);
+            times.push(start.elapsed().as_secs_f64());
+        }
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    }
+    // The deterministic `built <= 2` unit test is the primary proof. This
+    // guards the frame path too, with a wide margin for a loaded CI host.
+    let small = redraw(200);
+    let large = redraw(50_000);
+    assert!(
+        large < small * 4.0 + 0.0005,
+        "a live redraw grew with the stroke: 200 points {:.3} ms, 50000 points {:.3} ms",
+        small * 1e3,
+        large * 1e3
+    );
 }

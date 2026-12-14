@@ -904,6 +904,22 @@ impl Mini {
     }
 }
 
+/// The finished part of a live stroke already in `scene.live`.
+///
+/// `stable` is the number of shapes that will not change. The shapes after
+/// it are the one moving tail; it is rebuilt when a point arrives. The key
+/// is copied from the draw so a cache from another stroke, camera, paper or
+/// pen can never be reused.
+pub(crate) struct LiveCache {
+    pub key: crate::paper::LiveKey,
+    pub points: usize,
+    pub stable: usize,
+    pub layer: usize,
+    pub last: [f32; 3],
+    /// Ribbon segments built on the last draw, for the regression test.
+    pub built: usize,
+}
+
 pub struct App {
     pub w: f32,
     pub h: f32,
@@ -1008,6 +1024,8 @@ pub struct App {
     /// When each question was solved, for its closing animation.
     pub(crate) solved: HashMap<usize, f64>,
     pub(crate) live: Option<(i32, Live)>,
+    /// The ribbon cache for the live pen stroke, reused by `draw_live`.
+    pub(crate) live_ribbon: Option<LiveCache>,
     pub(crate) selection: Option<Selection>,
     pub(crate) clipboard: Vec<Item>,
     /// Where to paste, in page units.
@@ -1342,6 +1360,7 @@ impl App {
             hint_open: Ease::at(0.0),
             solved: HashMap::new(),
             live: None,
+            live_ribbon: None,
             selection: None,
             clipboard: Vec::new(),
             paste_at: [0.0; 2],
@@ -1427,6 +1446,7 @@ impl App {
             self.drawn = Ease::at(self.drawer as u8 as f32);
         }
         (self.w, self.h, self.scene.density) = (w, h, density);
+        self.live_ribbon = None;
         self.travel = None;
         self.minis.clear();
         self.minis_bytes = 0;
@@ -1513,6 +1533,7 @@ impl App {
         self.hint_open = Ease::at(0.0);
         self.player = None;
         self.live = None;
+        self.live_ribbon = None;
         self.selection = None;
         self.fling = None;
         self.travel = None;
@@ -1574,6 +1595,7 @@ impl App {
     }
 
     pub(crate) fn shelf_changed(&mut self) {
+        self.live_ribbon = None;
         self.shelf_unsaved = true;
         self.save_at = Some(self.now + 0.8);
         self.dirty = true;
@@ -3889,10 +3911,12 @@ impl App {
     // ---- undo ----
 
     pub fn undo(&mut self) {
+        self.live_ribbon = None;
         self.step(false);
     }
 
     pub fn redo(&mut self) {
+        self.live_ribbon = None;
         self.step(true);
     }
 
@@ -6201,6 +6225,7 @@ impl App {
     }
 
     fn slide(&mut self, dx: f32, dy: f32) {
+        self.live_ribbon = None;
         self.dirty = true;
         if self.screen == Screen::Settings {
             self.topic_y = (self.topic_y - dy).clamp(0.0, (self.topic_tall - self.h).max(0.0));
@@ -6225,6 +6250,7 @@ impl App {
         if self.zoom_plot_at(x, y, by) {
             return;
         }
+        self.live_ribbon = None;
         self.stop_moving();
         let fit = self.fit();
         let c = self.camera;
@@ -6256,6 +6282,7 @@ impl App {
 
     /// Moves the page up or down, taking a moment over it.
     pub(crate) fn glide(&mut self, dy: f32) {
+        self.live_ribbon = None;
         self.travel = Some((self.camera, Camera { y: self.camera.y + dy, ..self.camera }, self.now));
     }
 
@@ -6727,6 +6754,7 @@ impl App {
     }
 
     pub(crate) fn go_page(&mut self, p: usize) {
+        self.live_ribbon = None;
         let z = self.fit();
         let to = Camera { y: self.head() + MARGIN - p as f32 * STRIDE * z, ..self.rest() };
         self.focus = None;
@@ -6789,11 +6817,13 @@ impl App {
             let k = ((now - start) / len).clamp(0.0, 1.0);
             let points = s.points();
             let shown = ((points.len() as f64 * k) as usize).max(1);
+            self.live_ribbon = None;
             self.live = Some((-1, Live::replay(points[..shown].to_vec())));
             self.chrome.go(0.0, now, 0.16);
             if k >= 1.0 {
                 let (s, ..) = p.writing.take().unwrap();
                 self.live = None;
+                self.live_ribbon = None;
                 self.chrome_at = Some(now + CHROME_BACK);
                 if let Some(n) = self.note_mut() {
                     n.add(s);
@@ -6803,6 +6833,7 @@ impl App {
             }
         } else {
             self.live = None;
+            self.live_ribbon = None;
         }
         while p.writing.is_none() && now >= p.at {
             match p.steps.next() {
@@ -6841,6 +6872,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn warm_live(app: &mut App, n: usize) -> f64 {
+        if app.live.is_some() {
+            app.end();
+        }
+        let mut t = app.now.max(1.0) + 0.1;
+        let mut p = Pointer { id: 1, kind: Kind::Pen, phase: Phase::Down, x: 600.0, y: 400.0, pressure: 0.5, time: t };
+        app.pointer(&p);
+        for i in 1..n {
+            t += 0.005;
+            p.time = t;
+            p.phase = Phase::Move;
+            p.x = 100.0 + (i % 500) as f32 * 2.0;
+            p.y = 300.0 + (i / 500) as f32 * 16.0;
+            app.pointer(&p);
+        }
+        app.frame(t + 0.001);
+        t
+    }
+
+    #[test]
+    fn a_live_stroke_reuses_its_prefix_and_forgets_it_on_reset() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        app.frame(0.0);
+
+        let t = warm_live(&mut app, 300);
+        let p = Pointer { id: 1, kind: Kind::Pen, phase: Phase::Move, x: 500.0, y: 420.0, pressure: 0.5, time: t + 0.005 };
+        app.pointer(&p);
+        app.frame(t + 0.006);
+        let cache = app.live_ribbon.as_ref().expect("a live ring is cached");
+        assert!(cache.built <= 2, "the last redraw built {} segments", cache.built);
+        assert_eq!(cache.layer, app.scene.live.shapes.len(), "the cached layer is the layer drawn");
+
+        // Every reset event drops the cache. A transform is covered by the
+        // key: the next draw must rebuild the whole known prefix.
+        app.zoom(600.0, 400.0, 1.1);
+        assert!(app.live_ribbon.is_none(), "zoom kept a stale cache");
+        warm_live(&mut app, 80);
+        app.resize(1200.0, 800.0, 2.0);
+        assert!(app.live_ribbon.is_none(), "resize kept a stale cache");
+        let _ = warm_live(&mut app, 80);
+        let nib = app.shelf.kit.nib as usize;
+        app.shelf.kit.sizes[nib] = (app.shelf.kit.sizes[nib] + 1) % 5;
+        app.shelf_changed();
+        assert!(app.live_ribbon.is_none(), "a pen change kept a stale cache");
+        let _ = warm_live(&mut app, 80);
+        app.undo();
+        assert!(app.live_ribbon.is_none(), "undo kept a stale cache");
+        let _ = warm_live(&mut app, 80);
+        app.redo();
+        assert!(app.live_ribbon.is_none(), "redo kept a stale cache");
+        let _ = warm_live(&mut app, 80);
+        app.open(0);
+        assert!(app.live_ribbon.is_none(), "a note change kept a stale cache");
+        let _ = warm_live(&mut app, 80);
+        app.go_page(1);
+        assert!(app.live_ribbon.is_none(), "a page change kept a stale cache");
+        let _ = warm_live(&mut app, 80);
+        let stale = app.live_ribbon.take();
+        app.end();
+        app.live_ribbon = stale;
+        let down = Pointer { id: 2, kind: Kind::Pen, phase: Phase::Down, x: 300.0, y: 300.0, pressure: 0.5, time: app.now + 0.1 };
+        app.pointer(&down);
+        assert!(app.live_ribbon.is_none(), "stroke start kept a stale cache");
+        app.end();
+        let _ = warm_live(&mut app, 80);
+        app.end();
+        assert!(app.live_ribbon.is_none(), "end kept a stale cache");
+        let _ = warm_live(&mut app, 80);
+        app.cancel();
+        assert!(app.live_ribbon.is_none(), "cancel kept a stale cache");
+
+        let t = warm_live(&mut app, 80);
+        app.camera.x += 10.0;
+        app.frame(t + 0.002);
+        let cache = app.live_ribbon.as_ref().expect("the transformed stroke is cached");
+        assert_eq!(cache.built, cache.points - 1, "a transform reused a stale prefix");
     }
 
     #[test]
