@@ -243,23 +243,6 @@ instead of becoming a false dimensional mismatch. A degree sign cannot start
 a variable, so `100°C` is read as one quantity. `m = 2` is likewise not
 classified as a unit claim.
 
-A proportion with exactly one unknown is solved as an exact equation:
-`2:3 = x:6` is read as `2/3 = x/6`, so `x = 4` is green and `x = 5` is
-red. The unknown may be in any one of the four slots, and each side may be
-a colon pair or a fraction, so `2:3 = x/6`, `x/6 = 2:3` and `2/3 = 4:x`
-all work. It may be any one free letter (`a:3 = 4:6` with `a = 2` is
-green), or `theta`/`θ`; reserved names such as `y`, `e`, `i`, `C` and `P`
-stay grey. Two names, or an unknown on both sides (`2:x = x:8`), stay grey.
-The same normalisation applies when a colon proportion sits beside a
-fraction line, such as `2:3 = x:6` then `2/3 = x/6`.
-
-Exact percent claims are self-contained and rational: `a% of b = c` is
-green when `a/100 * b` equals `c` and red with both exact values otherwise.
-Percent change is written `percent change from a to b = c%` (or
-`percentage change`), with a negative `c` for a decrease; a zero starting
-value stays grey. A bare `a% of b` has no claimed value and stays grey, as
-does `increase`/`decrease` wording, which this lane does not parse.
-
 Exact equation checking covers one variable. It compares capped real
 polynomial and rational solution sets, including written exclusions that
 survive cancellation and `or` unions of equations. An equality chain such as
@@ -1549,6 +1532,23 @@ malformed, conflicting or different-length weights list, an empty data
 list, a zero total weight and any exact overflow stay grey. Weights never
 change a statistic that does not use them. Inferential statistics and any
 data not written explicitly are outside this slice.
+
+A proportion with exactly one unknown is solved as an exact equation:
+`2:3 = x:6` is read as `2/3 = x/6`, so `x = 4` is green and `x = 5` is
+red. The unknown may be in any one of the four slots, and each side may be
+a colon pair or a fraction, so `2:3 = x/6`, `x/6 = 2:3` and `2/3 = 4:x`
+all work. It may be any one free letter (`a:3 = 4:6` with `a = 2` is
+green), or `theta`/`θ`; reserved names such as `y`, `e`, `i`, `C` and `P`
+stay grey. Two names, or an unknown on both sides (`2:x = x:8`), stay grey.
+The same normalisation applies when a colon proportion sits beside a
+fraction line, such as `2:3 = x:6` then `2/3 = x/6`.
+
+Exact percent claims are self-contained and rational: `a% of b = c` is
+green when `a/100 * b` equals `c` and red with both exact values otherwise.
+Percent change is written `percent change from a to b = c%` (or
+`percentage change`), with a negative `c` for a decrease; a zero starting
+value stays grey. A bare `a% of b` has no claimed value and stays grey, as
+does `increase`/`decrease` wording, which this lane does not parse.
 
 ## Context and corrections
 
