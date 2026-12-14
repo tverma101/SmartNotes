@@ -52,6 +52,10 @@ pub(crate) fn one_unknown(lines: &[&str]) -> Option<Unknown> {
     // the normalisation without building a name list; the slow path is
     // only for a box that may really write another letter.
     let mut found = None;
+    // Reuse both buffers across lines: the common box has several lines and
+    // must not allocate a name list for each one.
+    let mut chars = Vec::new();
+    let mut line_names = Vec::new();
     for line in lines {
         let (free_x, letters) = quick_scan(line);
         if free_x {
@@ -60,14 +64,14 @@ pub(crate) fn one_unknown(lines: &[&str]) -> Option<Unknown> {
         if !letters {
             continue;
         }
-        let line_names = names(line);
+        names_into(line, &mut line_names, &mut chars);
         if line_names.is_empty() {
             continue;
         }
         if structured(line) {
             return None;
         }
-        for (_, _, name) in line_names {
+        for &(_, _, name) in &line_names {
             match found {
                 None => found = Some(name),
                 Some(seen) if seen == name => {}
@@ -86,19 +90,43 @@ pub(crate) fn one_unknown(lines: &[&str]) -> Option<Unknown> {
 
 /// `line` with the free name spelled as the checker's `x`.
 pub(crate) fn rewrite(line: &str, unknown: Unknown) -> String {
+    rewrite_inner::<false>(line, unknown).0
+}
+
+/// `line` with the free name spelled as `x`, plus a map from each rewritten
+/// character to its character index in `line`. Hints use the map to splice a
+/// repair back into the student's original spelling.
+pub(crate) fn rewrite_with_map(line: &str, unknown: Unknown) -> (String, Vec<usize>) {
+    rewrite_inner::<true>(line, unknown)
+}
+
+fn rewrite_inner<const MAP: bool>(line: &str, unknown: Unknown) -> (String, Vec<usize>) {
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len());
+    let mut map = Vec::new();
+    if MAP {
+        map.reserve(chars.len());
+    }
     let mut at = 0;
     for (start, end, name) in names(line) {
         if name != unknown || start < at {
             continue;
         }
         out.extend(chars[at..start].iter().copied());
+        if MAP {
+            map.extend(at..start);
+        }
         out.push('x');
+        if MAP {
+            map.push(start);
+        }
         at = end;
     }
     out.extend(chars[at..].iter().copied());
-    out
+    if MAP {
+        map.extend(at..chars.len());
+    }
+    (out, map)
 }
 
 /// Find a free `x` and any letter in one pass. A box that already writes
@@ -174,12 +202,20 @@ fn structured(line: &str) -> bool {
 /// Every free name in `line`, with its character span. A word of two or
 /// more letters is never a name, except the word `theta`.
 fn names(line: &str) -> Vec<(usize, usize, Unknown)> {
-    let chars: Vec<char> = line.chars().collect();
     let mut out = Vec::new();
+    let mut chars = Vec::new();
+    names_into(line, &mut out, &mut chars);
+    out
+}
+
+fn names_into(line: &str, out: &mut Vec<(usize, usize, Unknown)>, chars: &mut Vec<char>) {
+    out.clear();
+    chars.clear();
+    chars.extend(line.chars());
     let mut at = 0;
     while at < chars.len() {
         if chars[at] == 'θ' {
-            if free(&chars, at, at + 1) {
+            if free(chars, at, at + 1) {
                 out.push((at, at + 1, Unknown::Theta));
             }
             at += 1;
@@ -190,17 +226,16 @@ fn names(line: &str) -> Vec<(usize, usize, Unknown)> {
             while at < chars.len() && chars[at].is_ascii_alphabetic() {
                 at += 1;
             }
-            let word: String = chars[start..at].iter().collect();
-            if word == "theta" && free(&chars, start, at) {
+            let is_theta = chars[start..at] == ['t', 'h', 'e', 't', 'a'];
+            if is_theta && free(chars, start, at) {
                 out.push((start, at, Unknown::Theta));
-            } else if at - start == 1 && free(&chars, start, at) {
+            } else if at - start == 1 && free(chars, start, at) {
                 out.push((start, at, Unknown::Letter(chars[start])));
             }
             continue;
         }
         at += 1;
     }
-    out
 }
 
 /// Whether a name at `start..end` is a free unknown: not a subscript, not
@@ -270,5 +305,12 @@ mod tests {
         assert_eq!(rewrite("theta = pi/6", Unknown::Theta), "x = pi/6");
         assert_eq!(rewrite("θ = pi/6", Unknown::Theta), "x = pi/6");
         assert_eq!(rewrite("tan(theta)", Unknown::Theta), "tan(x)");
+    }
+
+    #[test]
+    fn rewrite_with_map_keeps_written_offsets() {
+        let (line, map) = rewrite_with_map("theta = pi/6", Unknown::Theta);
+        assert_eq!(line, "x = pi/6");
+        assert_eq!((map[0], map[1], map[2]), (0, 5, 6));
     }
 }

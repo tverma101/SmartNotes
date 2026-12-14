@@ -4,7 +4,7 @@
 //! become a specific hint. No repair is invented, and an unsolved case falls
 //! back to a generic "check this step".
 
-use crate::math::{check_step, is_discrete_claim, one_unknown, rewrite, Step, Unknown};
+use crate::math::{check_step, is_discrete_claim, one_unknown, rewrite, rewrite_with_map, Step};
 
 const MAX_EDITS: usize = 512;
 
@@ -68,16 +68,19 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
     if is_discrete_claim(previous) || is_discrete_claim(current) {
         return None;
     }
-    // A box that writes one Latin name under another name is proved as `x`.
-    // Normalize the pair here too, or a wrong `a` step gets no repair. Only
-    // a one-letter name is handled: its single character becomes `x`, so all
-    // repair offsets still address the student's original line.
+    // A box that writes one name, a letter or theta, is proved as `x`.
+    // Normalize the pair here too, or a wrong written step gets no repair.
+    // The map puts a repair back into the student's original spelling.
+    let original_current = current;
     let normalized = normalized_pair(previous, current);
-    let (previous, current) = normalized
-        .as_ref()
-        .map_or((previous, current), |(previous, current)| {
-            (previous.as_str(), current.as_str())
-        });
+    let (previous, current, map) = match &normalized {
+        Some(pair) => (
+            pair.previous.as_str(),
+            pair.current.as_str(),
+            Some(pair.map.as_slice()),
+        ),
+        None => (previous, current, None),
+    };
     if !matches!(check_step(previous, current), Step::Wrong { .. }) {
         return None;
     }
@@ -104,7 +107,10 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
             best = Some((edit.rank, repair));
         }
     }
-    Some(best.map_or(Hint::Generic, |(_, repair)| Hint::Repair(repair)))
+    Some(best.map_or(Hint::Generic, |(_, repair)| match map {
+        Some(map) => written_repair(repair, original_current, map),
+        None => Hint::Repair(repair),
+    }))
 }
 
 struct Edit {
@@ -190,12 +196,35 @@ fn replace_digit(text: &str, at: usize, digit: u32) -> String {
     chars.into_iter().collect()
 }
 
-fn normalized_pair(previous: &str, current: &str) -> Option<(String, String)> {
+struct NormalizedPair {
+    previous: String,
+    current: String,
+    map: Vec<usize>,
+}
+
+fn normalized_pair(previous: &str, current: &str) -> Option<NormalizedPair> {
     let unknown = one_unknown(&[previous, current])?;
-    if !matches!(unknown, Unknown::Letter(_)) {
-        return None;
+    let previous = rewrite(previous, unknown);
+    let (current, map) = rewrite_with_map(current, unknown);
+    Some(NormalizedPair { previous, current, map })
+}
+
+/// Maps a repair found on the normalized line back to the written line.
+fn written_repair(repair: Repair, current: &str, map: &[usize]) -> Hint {
+    let chars: Vec<char> = current.chars().collect();
+    let Some(&start) = map.get(repair.start) else {
+        return Hint::Generic;
+    };
+    let end = map.get(repair.end).copied().unwrap_or(chars.len());
+    if start >= end || end > chars.len() {
+        return Hint::Generic;
     }
-    Some((rewrite(previous, unknown), rewrite(current, unknown)))
+    Hint::Repair(Repair {
+        start,
+        end,
+        from: chars[start..end].iter().collect(),
+        ..repair
+    })
 }
 
 fn numbers(s: &str) -> Vec<i128> {
@@ -257,6 +286,18 @@ mod tests {
         let r = repair("2n+3=11", "n=5");
         assert_eq!(r.kind, Kind::Number);
         assert_eq!((r.from.as_str(), r.to.as_str()), ("5", "4"));
+    }
+
+    #[test]
+    fn a_written_theta_is_normalized_for_a_repair() {
+        let r = repair("2theta+6=14", "2theta-6=14");
+        assert_eq!(r.kind, Kind::Sign);
+        assert_eq!((r.from.as_str(), r.to.as_str()), ("-", "+"));
+        let r = repair("2theta+3=11", "theta=5");
+        assert_eq!((r.from.as_str(), r.to.as_str()), ("5", "4"));
+        assert_eq!(r.apply("theta=5").as_deref(), Some("theta=4"));
+        let r = repair("2θ+3=11", "θ=5");
+        assert_eq!(r.apply("θ=5").as_deref(), Some("θ=4"));
     }
 
     #[test]

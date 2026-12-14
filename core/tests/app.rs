@@ -7093,6 +7093,187 @@ fn a_reader_transcript_reads_other_unknown_names() {
 }
 
 #[test]
+fn typed_unknown_under_another_letter_is_checked_as_the_unknown() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "Pythagoras:\n\
+         a^2 + 3^2 = 5^2\n\
+         a = 4\n\
+         a = 4 or a = -4\n\
+         a = 5 or a = -4\n\
+         Negative root:\n\
+         a^2 + 3^2 = 5^2\n\
+         a = -4\n\
+         Linear:\n\
+         2n + 3 = 11\n\
+         n = 4\n\
+         n = 5\n\
+         Trig:\n\
+         sin(theta) = 1/2 for 0 <= theta <= 2pi\n\
+         theta = pi/6 or theta = 5pi/6\n\
+         Trig incomplete:\n\
+         sin(theta) = 1/2 for 0 <= theta <= 2pi\n\
+         theta = pi/6\n\
+         Trig wrong:\n\
+         sin(theta) = 1/2 for 0 <= theta <= 2pi\n\
+         theta = pi/6 or theta = 7pi/6\n\
+         Absolute:\n\
+         |t - 2| = 5\n\
+         t = 7 or t = -3\n\
+         Geometry:\n\
+         A = pi*r^2\n\
+         r = 3\n\
+         A = 9*pi",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    let at = |needle: &str| text.lines().position(|line| line == needle).unwrap();
+    assert_eq!(
+        states[at("a^2 + 3^2 = 5^2")],
+        Some(LineState::Premise),
+        "the written a starts its own chain: {states:?}"
+    );
+    assert_eq!(
+        states[at("a = 4")],
+        Some(LineState::Unsupported(StepError::IncompleteSolutions)),
+        "the one positive root is still grey as incomplete: {states:?}"
+    );
+    assert_eq!(
+        states[at("a = 4 or a = -4")],
+        Some(LineState::Proven),
+        "the complete a solution set is proven: {states:?}"
+    );
+    assert_eq!(
+        states[at("a = -4")],
+        Some(LineState::Unsupported(StepError::IncompleteSolutions)),
+        "the negative root alone is still grey as incomplete: {states:?}"
+    );
+    match &states[at("a = 5 or a = -4")] {
+        Some(LineState::Wrong { counterexample }) => assert_eq!(
+            counterexample.values(),
+            &[('a', Rational::from_int(5))],
+            "the counterexample names the written a: {counterexample:?}"
+        ),
+        other => panic!("the wrong a solution set is red: {other:?}"),
+    }
+    assert_eq!(
+        states[at("n = 4")],
+        Some(LineState::Proven),
+        "a linear equation in n is proven: {states:?}"
+    );
+    match &states[at("n = 5")] {
+        Some(LineState::Wrong { counterexample }) => assert_eq!(
+            counterexample.values(),
+            &[('n', Rational::from_int(5))],
+            "the counterexample names the written n: {counterexample:?}"
+        ),
+        other => panic!("a wrong n value is red: {other:?}"),
+    }
+    assert_eq!(
+        states[at("sin(theta) = 1/2 for 0 <= theta <= 2pi")],
+        Some(LineState::Premise),
+        "the theta equation starts its own chain: {states:?}"
+    );
+    assert_eq!(
+        states[at("theta = pi/6")],
+        Some(LineState::Unsupported(StepError::IncompleteSolutions)),
+        "one theta angle is still grey as incomplete: {states:?}"
+    );
+    assert_eq!(
+        states[at("theta = pi/6 or theta = 5pi/6")],
+        Some(LineState::Proven),
+        "the complete theta solution set is proven: {states:?}"
+    );
+    assert!(
+        matches!(
+            states[at("theta = pi/6 or theta = 7pi/6")],
+            Some(LineState::Wrong { .. })
+        ),
+        "a wrong theta solution set is red: {states:?}"
+    );
+    assert_eq!(
+        states[at("t = 7 or t = -3")],
+        Some(LineState::Proven),
+        "an absolute equation in t is proven: {states:?}"
+    );
+    assert!(
+        !matches!(
+            states[at("A = 9*pi")],
+            Some(LineState::Proven | LineState::Wrong { .. })
+        ),
+        "a two-name geometry box keeps its written names: {states:?}"
+    );
+}
+
+
+#[test]
+fn typed_wrong_named_roots_and_hints_name_the_written_letter() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "a^2 = 2\n\
+         a = sqrt(2) or a = -sqrt(2)\n\
+         a = sqrt(2) or a = 3/2\n\
+         Next\n\
+         sin(a) = 1/2 for 0 <= a <= 2pi\n\
+         a = pi/6 or a = 7pi/4\n\
+         Next\n\
+         2n + 3 = 11\n\
+         n = 4\n\
+         n = 5",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    let at = |needle: &str| text.lines().position(|line| line == needle).unwrap();
+    assert!(
+        matches!(states[at("a = sqrt(2) or a = 3/2")], Some(LineState::Wrong { .. })),
+        "the wrong named quadratic root is red: {states:?}"
+    );
+    assert!(
+        matches!(states[at("a = pi/6 or a = 7pi/4")], Some(LineState::Wrong { .. })),
+        "the wrong named trig solution is red: {states:?}"
+    );
+    assert!(
+        matches!(states[at("n = 5")], Some(LineState::Wrong { .. })),
+        "the wrong named linear value is red: {states:?}"
+    );
+
+    d.app.tap(Hit::Word(0, at("a = sqrt(2) or a = 3/2")));
+    d.wait(0.5);
+    let root = d.app.shown_hint().unwrap_or_default().to_string();
+    assert!(
+        root.contains("a = 3/2 does not solve the line above") && !root.contains("x ="),
+        "the quadratic card names a: {root}"
+    );
+
+    d.app.tap(Hit::Word(0, at("a = pi/6 or a = 7pi/4")));
+    d.wait(0.5);
+    let trig = d.app.shown_hint().unwrap_or_default().to_string();
+    assert!(
+        trig.contains("a = 7π/4 is not a solution") && !trig.contains("x ="),
+        "the trig card names a: {trig}"
+    );
+
+    d.app.tap(Hit::Word(0, at("n = 5")));
+    d.wait(0.5);
+    assert_eq!(d.app.shown_hint(), Some("Check this number."));
+    d.app.shelf.prefs.answers = true;
+    assert_eq!(
+        d.app.shown_hint(),
+        Some("n = 4"),
+        "the repair uses the written name and value"
+    );
+    d.app.shelf.prefs.answers = false;
+}
+
+#[test]
 fn a_reader_cache_reuses_siblings_and_undo_states() {
     use smartnotes::model::{Body, Item, Note, Point, Question};
     use smartnotes::reader::{Cache, Fixture};
@@ -12194,185 +12375,4 @@ fn a_renamed_note_moves_in_the_name_order() {
     // A rename shows in the order without an ink edit.
     d.app.notes[2].name = "aaa".into();
     assert_eq!(d.app.shown(), [2, 0, 1], "the kept name follows the note");
-}
-
-#[test]
-fn typed_unknown_under_another_letter_is_checked_as_the_unknown() {
-    let mut d = Desk::new();
-    d.app.tool = Tool::Words;
-    d.tap(300.0, 240.0);
-    d.write(
-        "Pythagoras:\n\
-         a^2 + 3^2 = 5^2\n\
-         a = 4\n\
-         a = 4 or a = -4\n\
-         a = 5 or a = -4\n\
-         Negative root:\n\
-         a^2 + 3^2 = 5^2\n\
-         a = -4\n\
-         Linear:\n\
-         2n + 3 = 11\n\
-         n = 4\n\
-         n = 5\n\
-         Trig:\n\
-         sin(theta) = 1/2 for 0 <= theta <= 2pi\n\
-         theta = pi/6 or theta = 5pi/6\n\
-         Trig incomplete:\n\
-         sin(theta) = 1/2 for 0 <= theta <= 2pi\n\
-         theta = pi/6\n\
-         Trig wrong:\n\
-         sin(theta) = 1/2 for 0 <= theta <= 2pi\n\
-         theta = pi/6 or theta = 7pi/6\n\
-         Absolute:\n\
-         |t - 2| = 5\n\
-         t = 7 or t = -3\n\
-         Geometry:\n\
-         A = pi*r^2\n\
-         r = 3\n\
-         A = 9*pi",
-    );
-    d.app.tap(Hit::Tool(Tool::Pen));
-    d.wait(2.0);
-    let text = d.words().join("\n");
-    let states = smartnotes::words::checks(&text);
-    let at = |needle: &str| text.lines().position(|line| line == needle).unwrap();
-    assert_eq!(
-        states[at("a^2 + 3^2 = 5^2")],
-        Some(LineState::Premise),
-        "the written a starts its own chain: {states:?}"
-    );
-    assert_eq!(
-        states[at("a = 4")],
-        Some(LineState::Unsupported(StepError::IncompleteSolutions)),
-        "the one positive root is still grey as incomplete: {states:?}"
-    );
-    assert_eq!(
-        states[at("a = 4 or a = -4")],
-        Some(LineState::Proven),
-        "the complete a solution set is proven: {states:?}"
-    );
-    assert_eq!(
-        states[at("a = -4")],
-        Some(LineState::Unsupported(StepError::IncompleteSolutions)),
-        "the negative root alone is still grey as incomplete: {states:?}"
-    );
-    match &states[at("a = 5 or a = -4")] {
-        Some(LineState::Wrong { counterexample }) => assert_eq!(
-            counterexample.values(),
-            &[('a', Rational::from_int(5))],
-            "the counterexample names the written a: {counterexample:?}"
-        ),
-        other => panic!("the wrong a solution set is red: {other:?}"),
-    }
-    assert_eq!(
-        states[at("n = 4")],
-        Some(LineState::Proven),
-        "a linear equation in n is proven: {states:?}"
-    );
-    match &states[at("n = 5")] {
-        Some(LineState::Wrong { counterexample }) => assert_eq!(
-            counterexample.values(),
-            &[('n', Rational::from_int(5))],
-            "the counterexample names the written n: {counterexample:?}"
-        ),
-        other => panic!("a wrong n value is red: {other:?}"),
-    }
-    assert_eq!(
-        states[at("sin(theta) = 1/2 for 0 <= theta <= 2pi")],
-        Some(LineState::Premise),
-        "the theta equation starts its own chain: {states:?}"
-    );
-    assert_eq!(
-        states[at("theta = pi/6")],
-        Some(LineState::Unsupported(StepError::IncompleteSolutions)),
-        "one theta angle is still grey as incomplete: {states:?}"
-    );
-    assert_eq!(
-        states[at("theta = pi/6 or theta = 5pi/6")],
-        Some(LineState::Proven),
-        "the complete theta solution set is proven: {states:?}"
-    );
-    assert!(
-        matches!(
-            states[at("theta = pi/6 or theta = 7pi/6")],
-            Some(LineState::Wrong { .. })
-        ),
-        "a wrong theta solution set is red: {states:?}"
-    );
-    assert_eq!(
-        states[at("t = 7 or t = -3")],
-        Some(LineState::Proven),
-        "an absolute equation in t is proven: {states:?}"
-    );
-    assert!(
-        !matches!(
-            states[at("A = 9*pi")],
-            Some(LineState::Proven | LineState::Wrong { .. })
-        ),
-        "a two-name geometry box keeps its written names: {states:?}"
-    );
-}
-
-
-#[test]
-fn typed_wrong_named_roots_and_hints_name_the_written_letter() {
-    let mut d = Desk::new();
-    d.app.tool = Tool::Words;
-    d.tap(300.0, 240.0);
-    d.write(
-        "a^2 = 2\n\
-         a = sqrt(2) or a = -sqrt(2)\n\
-         a = sqrt(2) or a = 3/2\n\
-         Next\n\
-         sin(a) = 1/2 for 0 <= a <= 2pi\n\
-         a = pi/6 or a = 7pi/4\n\
-         Next\n\
-         2n + 3 = 11\n\
-         n = 4\n\
-         n = 5",
-    );
-    d.app.tap(Hit::Tool(Tool::Pen));
-    d.wait(2.0);
-    let text = d.words().join("\n");
-    let states = smartnotes::words::checks(&text);
-    let at = |needle: &str| text.lines().position(|line| line == needle).unwrap();
-    assert!(
-        matches!(states[at("a = sqrt(2) or a = 3/2")], Some(LineState::Wrong { .. })),
-        "the wrong named quadratic root is red: {states:?}"
-    );
-    assert!(
-        matches!(states[at("a = pi/6 or a = 7pi/4")], Some(LineState::Wrong { .. })),
-        "the wrong named trig solution is red: {states:?}"
-    );
-    assert!(
-        matches!(states[at("n = 5")], Some(LineState::Wrong { .. })),
-        "the wrong named linear value is red: {states:?}"
-    );
-
-    d.app.tap(Hit::Word(0, at("a = sqrt(2) or a = 3/2")));
-    d.wait(0.5);
-    let root = d.app.shown_hint().unwrap_or_default().to_string();
-    assert!(
-        root.contains("a = 3/2 does not solve the line above") && !root.contains("x ="),
-        "the quadratic card names a: {root}"
-    );
-
-    d.app.tap(Hit::Word(0, at("a = pi/6 or a = 7pi/4")));
-    d.wait(0.5);
-    let trig = d.app.shown_hint().unwrap_or_default().to_string();
-    assert!(
-        trig.contains("a = 7π/4 is not a solution") && !trig.contains("x ="),
-        "the trig card names a: {trig}"
-    );
-
-    d.app.tap(Hit::Word(0, at("n = 5")));
-    d.wait(0.5);
-    assert_eq!(d.app.shown_hint(), Some("Check this number."));
-    d.app.shelf.prefs.answers = true;
-    assert_eq!(
-        d.app.shown_hint(),
-        Some("n = 4"),
-        "the repair uses the written name and value"
-    );
-    d.app.shelf.prefs.answers = false;
 }
