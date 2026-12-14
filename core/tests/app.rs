@@ -12415,3 +12415,80 @@ fn a_renamed_note_moves_in_the_name_order() {
     d.app.notes[2].name = "aaa".into();
     assert_eq!(d.app.shown(), [2, 0, 1], "the kept name follows the note");
 }
+#[test]
+fn typed_proportions_and_percent_claims_get_verdicts() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "2:3 = x:6\nx = 4\nNext\n3:x = 4:8\nx = 6\nNext\na:3 = 4:6\na = 2\n25% of 80 = 20\n25% of 80 = 25\npercent change from 80 to 100 = 25%\npercent change from 80 to 100 = 20%",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    for (para, want) in [
+        (0, LineState::Premise),
+        (1, LineState::Proven),
+        (3, LineState::Premise),
+        (4, LineState::Proven),
+        (6, LineState::Premise),
+        (7, LineState::Proven),
+        (8, LineState::Proven),
+    ] {
+        assert_eq!(
+            d.app.paragraph_state(0, para),
+            Some(want),
+            "paragraph {para} is checked"
+        );
+    }
+    for para in [9, 11] {
+        assert!(
+            matches!(
+                d.app.paragraph_state(0, para),
+                Some(LineState::Wrong { .. })
+            ),
+            "paragraph {para} is wrong"
+        );
+    }
+    assert_eq!(
+        d.app.paragraph_state(0, 10),
+        Some(LineState::Proven),
+        "the true percent change is green"
+    );
+}
+
+
+#[test]
+fn typed_percent_claim_gets_a_verdict() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("25% of 80 = 20");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    assert_eq!(d.app.paragraph_state(0, 0), Some(LineState::Proven));
+}
+
+#[test]
+fn typed_mixed_colon_fraction_proportion_gets_a_verdict() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2:3 = x/6\nx = 4");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    assert_eq!(d.app.paragraph_state(0, 0), Some(LineState::Premise));
+    assert_eq!(d.app.paragraph_state(0, 1), Some(LineState::Proven));
+}
+
+#[test]
+fn typed_two_name_proportions_stay_grey() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2:x = x:8\nNext\na:3 = b:6");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    // A two-name proportion gets no mark at all, never green or red.
+    assert_eq!(d.app.paragraph_state(0, 0), None);
+    assert_eq!(d.app.paragraph_state(0, 2), None);
+}

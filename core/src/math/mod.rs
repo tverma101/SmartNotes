@@ -40,7 +40,9 @@ mod methods;
 mod mixed_trig;
 mod multivar;
 mod parser;
+mod percent;
 mod probability;
+mod proportion;
 mod quadratic;
 mod rational_abs;
 mod relation;
@@ -137,6 +139,8 @@ pub use self::probability::{
 };
 pub use self::limit::{is_limit, limit_claim};
 pub use self::parser::{parse, ParseError};
+pub use self::percent::{is_percent_claim, percent_claim};
+pub(in crate::math) use self::proportion::{is_proportion_claim, normalize_pair, restore};
 pub use self::quadratic::Surd;
 pub use self::trig::trig_claim;
 pub use self::units::{is_unit_claim, unit_claim};

@@ -14,7 +14,8 @@ use crate::math::{
     is_vector_claim, is_matrix_claim, coord_claim, is_coord_value_claim, complex_claim,
     is_complex_claim, method_claim, multivar_claim, vector_claim, matrix_claim, DivisionCheck,
     MethodCheck,
-    is_limit, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim, is_unit_claim,
+    is_limit, is_percent_claim, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim,
+    is_unit_claim, percent_claim,
     is_sequence_claim, limit_claim, series_claim, DiscreteScope, SequenceScope, SequenceVerdict,
     StatsScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
@@ -171,6 +172,7 @@ const TRIG: u32 = 1 << 22;
 const COMPLEX: u32 = 1 << 23;
 const RADICAL: u32 = 1 << 24;
 const CONSTANT: u32 = 1 << 25;
+const PERCENT: u32 = 1 << 26;
 fn line_flags(line: &str) -> u32 {
     let stats = StatsScope::new(&[line]);
     let discrete = DiscreteScope::new(&[line]);
@@ -203,6 +205,7 @@ fn line_flags(line: &str) -> u32 {
         (COMPLEX, is_complex_claim(line)),
         (RADICAL, is_radical_claim(line)),
         (CONSTANT, is_constant_claim(line)),
+        (PERCENT, is_percent_claim(line)),
     ] {
         if found {
             flags |= bit;
@@ -413,6 +416,23 @@ fn check_named_with_deps(
                 Ok(UnitCheck::Wrong { evidence }) => LineState::Wrong {
                     counterexample: Counterexample::unit(evidence),
                 },
+                Err(error) => LineState::Unsupported(error),
+            });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
+            states.push(state);
+            continue;
+        }
+        // A percent claim is self-contained: it names no variable, so it is
+        // judged on its own and neither supplies nor breaks algebra context.
+        if flags & PERCENT != 0 {
+            bounded = None;
+            bounded_root = None;
+            let state = cached_line(&mut cache, line, |line| match percent_claim(line) {
+                Ok(Step::Right) => LineState::Proven,
+                Ok(Step::Wrong { counterexample }) => LineState::Wrong { counterexample },
+                Ok(Step::Unsupported(error)) => LineState::Unsupported(error),
                 Err(error) => LineState::Unsupported(error),
             });
             if matches!(state, LineState::Wrong { .. }) {

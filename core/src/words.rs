@@ -7,7 +7,8 @@ use crate::math::{
     is_discrete_set_claim, is_division_claim, is_equation, is_given_claim, is_identity,
     is_integral_claim, is_method_claim, is_multivar_claim, is_sequence_claim,
     is_two_var_identity, is_vector_claim, is_matrix_claim,
-    is_constant_claim, is_complex_claim, is_probability_claim, is_radical_claim, is_relation,
+    is_constant_claim, is_complex_claim, is_percent_claim, is_probability_claim, is_radical_claim,
+    is_relation,
     is_series_claim,
     is_stats_claim,
     is_trig_claim, is_unit_claim,
@@ -463,6 +464,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             || is_series_claim(paras[group[0]])
             || is_stats_claim(paras[group[0]])
             || is_unit_claim(paras[group[0]])
+            || is_percent_claim(paras[group[0]])
             || is_trig_claim(paras[group[0]])
             || is_bounded_trig_equation(paras[group[0]])
             || is_radical_claim(paras[group[0]])
