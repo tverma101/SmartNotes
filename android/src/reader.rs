@@ -104,8 +104,12 @@ impl Reader {
 }
 
 /// App stderr never reaches logcat, so reader timing goes through liblog.
+/// These lines carry what the reader read, so only a test build writes them.
 #[cfg(all(any(feature = "reader-fixture", feature = "onnx-reader"), target_os = "android"))]
 fn log_line(message: &str) {
+    if !crate::chatty() {
+        return;
+    }
     let mut msg = message.as_bytes().to_vec();
     msg.push(0);
     unsafe {
@@ -170,14 +174,15 @@ fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Outcome)
                         Ok(mut r) => {
                             retry.succeeded();
                             r.set_cancel(cancel.clone());
-                            log_line(&format!("bundle loaded in {} ms", started.elapsed().as_millis()));
-                            note(format!("v2.1 line reader ready ({})", &r.bundle.digest[..16]));
+                            log_line(&format!("bundle {} loaded in {} ms", &r.bundle.digest[..16], started.elapsed().as_millis()));
+                            // Clears what an earlier failed load said.
+                            note(String::new());
                             reader = Some(r);
                         }
                         Err(e) => {
                             retry.failed(std::time::Instant::now());
                             log_line(&format!("bundle load failed in {} ms: {e}", started.elapsed().as_millis()));
-                            note(format!("Line reader unavailable: {e}"));
+                            note(format!("The reader couldn't start, so written lines stay grey: {e}"));
                         }
                     }
                 }

@@ -2500,6 +2500,62 @@ fn a_note_always_has_a_page() {
 }
 
 #[test]
+fn recording_time_starts_when_the_recorder_does() {
+    let mut d = Desk::new();
+    d.app.tap(Hit::Record);
+    let id = match d.app.asks.last() {
+        Some(Ask::Record(id)) => *id,
+        ask => panic!("expected a recording request, got {ask:?}"),
+    };
+    d.wait(5.0);
+    d.app.recording_started(id, d.t);
+    d.wait(2.0);
+    d.app.tap(Hit::StopRecording);
+    assert_eq!(d.app.note().unwrap().clips.last().unwrap().seconds, 2, "the permission or setup wait is not part of the clip");
+}
+
+#[test]
+fn stopping_before_the_recorder_starts_keeps_no_clip() {
+    let mut d = Desk::new();
+    d.app.tap(Hit::Record);
+    let id = match d.app.asks.last() {
+        Some(Ask::Record(id)) => *id,
+        ask => panic!("expected a recording request, got {ask:?}"),
+    };
+    d.wait(3.0);
+    d.app.tap(Hit::StopRecording);
+    assert!(d.app.note().unwrap().clips.is_empty(), "nothing was recorded, so nothing is kept");
+    d.app.recording_started(id, d.t);
+    assert!(d.app.note().unwrap().clips.is_empty(), "a late start answer cannot revive the cancelled recording");
+}
+
+#[test]
+fn a_late_refusal_leaves_the_recording_running_now_alone() {
+    let mut d = Desk::new();
+    let record = |d: &mut Desk| {
+        d.app.tap(Hit::Record);
+        match d.app.asks.last() {
+            Some(Ask::Record(id)) => *id,
+            ask => panic!("expected a recording request, got {ask:?}"),
+        }
+    };
+    let first = record(&mut d);
+    d.app.tap(Hit::StopRecording);
+    let second = record(&mut d);
+    d.app.recording_started(second, d.t);
+    d.app.recording_failed(first);
+    d.wait(3.0);
+    d.app.tap(Hit::StopRecording);
+    assert_eq!(d.app.note().unwrap().clips.last().map(|c| (c.id, c.seconds)), Some((second, 3)));
+
+    let third = record(&mut d);
+    d.app.recording_failed(third);
+    assert_eq!(d.app.note().unwrap().clips.len(), 1, "a refused recording leaves no clip");
+    d.wait(6.0);
+    assert_eq!(d.app.wake(), None, "and the app comes to rest");
+}
+
+#[test]
 fn dropping_a_recording_asks_first() {
     let mut d = Desk::new();
     let i = match d.app.screen {
@@ -12529,4 +12585,70 @@ fn live_stroke_redraw_cost_does_not_grow_with_length() {
         small * 1e3,
         large * 1e3
     );
+}
+
+// ---- a reader the copy came with, with nothing to download ----
+
+#[test]
+fn a_shell_without_downloads_can_still_turn_its_reader_off_and_on() {
+    use smartnotes::settings::Topic;
+    let good = || vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")];
+    let mut d = checked_step_desk(good());
+    d.app.set_reader_installed(true);
+    assert!(d.app.reader_active());
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.5);
+    let offered = |d: &Desk, hit: Hit| d.app.place(hit).is_some();
+    assert!(!offered(&d, Hit::ReaderDownload), "there is nothing to download from");
+    assert!(!offered(&d, Hit::Sure(Sure::DeleteReader)), "or to delete and fetch again");
+    let _ = std::mem::take(&mut d.app.asks);
+    d.press(Hit::ReaderDisable);
+    assert_eq!(d.app.asks, [Ask::ReaderEnabled(false)]);
+    assert!(!d.app.shelf.prefs.reader_on);
+
+    // Back on the note: grey, nothing sent, and the app comes to rest.
+    d.press(Hit::Home);
+    d.app.set_read_pause(0.1);
+    d.wait(3.0);
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Unavailable));
+    assert!(d.app.take_reader_batch().is_none(), "no batch leaves while reading is off");
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Unavailable), "asking did not turn it back on");
+    assert_eq!(d.app.wake(), None);
+
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.5);
+    d.press(Hit::ReaderEnable);
+    d.press(Hit::Home);
+    d.wait(1.5);
+    let batch = d.app.take_reader_batch().expect("the question is read again");
+    assert!(d.app.finish_reader_batch(batch.id, good()));
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+}
+
+#[test]
+fn a_reader_turned_off_stays_off_when_the_shell_reports_it_again() {
+    let mut d = Desk::new();
+    d.app.shelf.prefs.reader_on = false;
+    d.app.reader_available();
+    assert_eq!(d.app.reader_download, ReaderDownload::Disabled);
+    assert!(!d.app.reader_active());
+    d.app.enable_reader();
+    assert!(d.app.reader_active());
+}
+
+#[test]
+fn a_notice_to_an_app_at_rest_stays_long_enough_to_read() {
+    let mut d = Desk::new();
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None);
+    // A minute in the save picker, with no frames drawn.
+    d.t += 60.0;
+    d.app.export_saved();
+    d.wait(2.0);
+    assert_eq!(d.app.shown_toast(), Some("Saved"));
+    d.wait(1.0);
+    assert_eq!(d.app.shown_toast(), None);
+    assert_eq!(d.app.wake(), None);
 }

@@ -25,7 +25,7 @@ impl App {
             self.draw_dock(id, chrome);
             self.draw_stepper(id, chrome);
         }
-        if !on && self.recording.is_some() {
+        if !on && self.recording.is_some_and(|(_, since)| since.is_some()) {
             self.scene.ui.round(rect(self.w - 34.0, 20.0, 14.0, 14.0), 7.0, 0.0, BAD, BAD);
         }
         if !matches!(self.live, Some((_, Live::Loop(_)))) {
@@ -141,7 +141,7 @@ impl App {
                 self.hit(r, h);
             }
         }
-        if let Some((_, since)) = self.recording {
+        if let Some((_, Some(since))) = self.recording {
             let b = rect(w / 2.0 - 76.0, y + high + 12.0 + (self.dock_box().h + 12.0) * self.dock.up.to, 152.0, 48.0);
             let l = &mut self.scene.ui;
             l.raised(b, 14.0, CARD);

@@ -83,10 +83,16 @@ Build profiles, warm timings and the optional `sccache` wrapper are in
 Desktop PDF open and save need a native file dialog; opening also needs
 Poppler's `pdfinfo` and `pdftoppm` on `PATH`. See [the backend notes](docs/backend.md).
 
-Handwritten lines stay grey until a compatible reader is configured. On
-Android you can download the reader once from Settings → SmartNotes AI
-(then reading stays on the device), or follow the experimental setup for a
-local bundle and runtime.
+The APK above checks typed lines; handwritten ones stay grey, because it has
+no reader. If you have an exported reader bundle, pack it into a copy for
+your own tablet:
+
+```sh
+SMARTNOTES_READER_BUNDLE=/path/to/bundle ./android/build.sh
+```
+
+It reads handwriting as soon as it is installed, and nothing leaves the
+tablet. Other ways to set up a reader are experimental.
 [Offline reader setup](docs/backend.md#reader-wiring-experimental)
 
 ## How it's made

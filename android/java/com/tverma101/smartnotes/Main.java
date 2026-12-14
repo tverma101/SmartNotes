@@ -5,6 +5,7 @@ import android.app.KeyguardManager;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Insets;
@@ -61,6 +62,11 @@ public final class Main extends Activity {
             // files; sweep exactly those handoff names at startup.
             sweepExplainerHandoffs();
             Os.setenv("SMARTNOTES_DIR", getFilesDir().getPath(), true);
+            // Only a test build may log what the reader read: one that is
+            // debuggable, or that sits beside the app under its own id.
+            boolean test = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                    || !getPackageName().equals("com.tverma101.smartnotes");
+            Os.setenv("SMARTNOTES_CHATTY", test ? "1" : "0", true);
             int minutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000;
             Os.setenv("SMARTNOTES_TZ", Integer.toString(minutes), true);
             boolean camera = getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
@@ -122,8 +128,9 @@ public final class Main extends Activity {
 
     /**
      * If this build carries libonnxruntime.so, hand Rust the bundle in
-     * the app-specific external files dir (files/reader/) and the
-     * internal install dir, off the UI thread. Core stages the import,
+     * the app-specific external files dir (files/reader/), or else the
+     * one packed in this APK (PackedReader), and the internal install
+     * dir, off the UI thread. Core stages the import,
      * verifies it against the pinned manifest digests, and only then
      * swaps it in, so a partial or corrupt import keeps the last working
      * bundle; Java only passes the paths and the library. An absent
@@ -153,6 +160,10 @@ public final class Main extends Activity {
                 // 0 installed, 1 no import offered, 2 refused (the
                 // installed bundle stays), 3 failed, -1 no reader here.
                 int provisioned = Pad.provisionReader();
+                if (provisioned > 0 && PackedReader.unpack(this, dst)) {
+                    provisioned = Pad.provisionReader();
+                    PackedReader.sweep(this);
+                }
                 if (provisioned == 2) {
                     android.util.Log.w("SmartNotes", "reader bundle import refused; keeping the installed bundle");
                 } else if (provisioned < 0 || provisioned > 1) {
@@ -258,12 +269,12 @@ public final class Main extends Activity {
                 if (checkSelfPermission("android.permission.RECORD_AUDIO") == PackageManager.PERMISSION_GRANTED) {
                     Sound.record(this, id);
                 } else {
-                    // Say yes, then press record again.
+                    pendingRecord = id;
                     requestPermissions(new String[] {"android.permission.RECORD_AUDIO"}, what);
-                    Pad.done(Pad.RECORD, id, 0);
                 }
                 break;
             case Pad.STOP_RECORDING:
+                pendingRecord = -1;
                 Sound.stopRecording();
                 break;
             case Pad.PLAY:
@@ -348,7 +359,7 @@ public final class Main extends Activity {
                     toast("Couldn't share the PDF");
                     return;
                 }
-                Uri u = Out.uri(name);
+                Uri u = Out.uri(this, name);
                 Intent send = new Intent(Intent.ACTION_SEND).setType("application/pdf").putExtra(Intent.EXTRA_STREAM, u)
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 send.setClipData(ClipData.newRawUri(name, u));
@@ -393,7 +404,7 @@ public final class Main extends Activity {
     private void camera(long id) {
         File f = new File(Out.dir(this), "camera.jpg");
         f.delete();
-        Uri u = Out.uri(f.getName());
+        Uri u = Out.uri(this, f.getName());
         Intent i = new Intent(MediaStore.ACTION_IMAGE_CAPTURE).putExtra(MediaStore.EXTRA_OUTPUT, u)
                 .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
         i.setClipData(ClipData.newRawUri("", u));
@@ -431,10 +442,18 @@ public final class Main extends Activity {
     // ---- choosing files ----
 
     private long picking;
+    /** The recording waiting for a yes to the microphone. Static, so a new
+     * window still has it; gone with the process, as Rust's side of it is. */
+    private static long pendingRecord = -1;
 
     private void pick(int what, long id, Intent i) {
         picking = id;
-        startActivityForResult(i.addCategory(Intent.CATEGORY_OPENABLE), what);
+        try {
+            startActivityForResult(i.addCategory(Intent.CATEGORY_OPENABLE), what);
+        } catch (ActivityNotFoundException e) {
+            toast("There's no app to choose files with");
+            if (what == Pad.PDF) Pad.cancelled(what, id);
+        }
     }
 
     @Override
@@ -450,6 +469,20 @@ public final class Main extends Activity {
     }
 
     @Override
+    public void onRequestPermissionsResult(int what, String[] permissions, int[] grants) {
+        super.onRequestPermissionsResult(what, permissions, grants);
+        if (what != Pad.RECORD) return;
+        long id = pendingRecord;
+        pendingRecord = -1;
+        if (id < 0) return;
+        if (grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) {
+            Sound.record(this, id);
+        } else {
+            Pad.done(Pad.RECORD, id, 0);
+        }
+    }
+
+    @Override
     protected void onActivityResult(int what, int result, Intent data) {
         long id = picking;
         if (what == Pad.CAMERA) {
@@ -459,7 +492,7 @@ public final class Main extends Activity {
         }
         Uri from = data == null ? null : data.getData();
         if (result != RESULT_OK || from == null) {
-            if (what == Pad.PDF) Pad.cancelled(Pad.PDF, id);
+            if (what == Pad.PDF || what == Pad.EXPORT) Pad.cancelled(what, id);
             return;
         }
         new Thread(() -> {

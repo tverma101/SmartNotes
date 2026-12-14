@@ -12,6 +12,11 @@
 # into this build (a generated ReaderUrl class; nothing is committed).
 # The app downloads the bundle from there only when the writer opts in
 # from Settings, and verifies it against core's pins before installing.
+# SMARTNOTES_READER_BUNDLE=<folder> packs the exported reader bundle in
+# that folder into the APK (assets/reader/), so handwriting is read as
+# soon as the app is installed. It implies SMARTNOTES_ONNX_READER=1. For a
+# copy on your own tablet only: the weights stay out of the repo, and a
+# release bundle or a build with a download address refuses it.
 # SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP=1 additionally allows a plain
 # http://127.0.0.1 address, for lane builds against a local server only.
 # A release build must never set it: production downloads are https.
@@ -74,6 +79,27 @@ check_sha() {
         exit 1
     fi
 }
+
+# The packed reader bundle, checked before the long cargo build. Core
+# verifies every file against its pins again before installing it.
+READER_BUNDLE="${SMARTNOTES_READER_BUNDLE:-}"
+if [ -n "$READER_BUNDLE" ]; then
+    if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
+        echo "refusing SMARTNOTES_READER_BUNDLE in a release bundle: the weights are for your own tablet only" >&2
+        exit 1
+    fi
+    if [ -n "${SMARTNOTES_READER_URL:-}" ]; then
+        echo "SMARTNOTES_READER_BUNDLE and SMARTNOTES_READER_URL cannot both be set" >&2
+        exit 1
+    fi
+    for f in config.json encoder_int8.onnx decoder_step_int8.onnx tokenizer.json MANIFEST.json; do
+        if [ ! -f "$READER_BUNDLE/$f" ]; then
+            echo "SMARTNOTES_READER_BUNDLE has no $f: $READER_BUNDLE" >&2
+            exit 1
+        fi
+    done
+    SMARTNOTES_ONNX_READER=1
+fi
 
 # Every LOAD segment of every .so under $1 must be at least 16 KB
 # aligned (segment alignment >= 16384 and p_vaddr == p_offset modulo
@@ -308,6 +334,16 @@ if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
 else
     "$TOOLS/aapt2" link -I "$JAR" --manifest "$MANIFEST" --min-sdk-version "$MIN_SDK" --target-sdk-version "$TARGET_SDK" -o "$OUT/raw.apk" "$OUT/res.zip"
     (cd "$OUT/apk" && zip -q0 ../raw.apk classes.dex lib/arm64-v8a/libsmartnotes.so $ONNX_SO)
+    # Fresh every time, so no build ever packs an earlier one's weights.
+    rm -rf "$OUT/packed"
+    if [ -n "$READER_BUNDLE" ]; then
+        mkdir -p "$OUT/packed/assets/reader"
+        for f in config.json encoder_int8.onnx decoder_step_int8.onnx tokenizer.json MANIFEST.json tablet-reading-calibration.json; do
+            if [ -f "$READER_BUNDLE/$f" ]; then cp "$READER_BUNDLE/$f" "$OUT/packed/assets/reader/"; fi
+        done
+        (cd "$OUT/packed" && zip -q0r ../raw.apk assets)
+        rm -rf "$OUT/packed"
+    fi
     "$TOOLS/zipalign" -f -P 16 4 "$OUT/raw.apk" "$OUT/aligned.apk"
 
     if [ ! -f "$KEY" ]; then

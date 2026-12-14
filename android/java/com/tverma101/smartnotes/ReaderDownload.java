@@ -305,7 +305,7 @@ final class ReaderDownload {
     }
 
     /** Deletes one tree without following symlinks. */
-    private static void deleteTree(File file) {
+    static void deleteTree(File file) {
         if (file == null) return;
         try {
             if (java.nio.file.Files.isSymbolicLink(file.toPath()) || !file.isDirectory()) {

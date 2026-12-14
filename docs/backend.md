@@ -84,6 +84,19 @@ working bundle installed, an absent or refused import keeps every line
 grey and says so on the AI page. Sessions are created once and reused, inference runs off
 the UI thread, and an idle app still draws nothing.
 
+Android packed reader: `SMARTNOTES_READER_BUNDLE=<bundle-dir>
+./android/build.sh` does the same build with the bundle inside the APK
+(`assets/reader/`, about 28 MB more), so a fresh install reads handwriting
+with nothing to push. On launch the app unpacks it to a staging folder
+unless the installed bundle already has the same manifest, and core verifies
+and installs it like any other offer; a pushed bundle still comes first. It
+is for a copy on your own tablet: a Play bundle refuses the option, and so
+does a build with a download address. Where nothing can be downloaded,
+Settings → SmartNotes AI turns reading off and on and has no delete row.
+
+What the reader read is logged only by test builds: a debuggable one, or one
+with its own `SMARTNOTES_APP_ID`.
+
 Android opt-in download: a build with `SMARTNOTES_READER_URL=<base>` baked
 in (and the `onnx-reader` feature) offers **Download reader** in Settings →
 SmartNotes AI. Tapping it downloads the bundle files from `<base>` on a
@@ -146,7 +159,7 @@ Opt in with these environment variables:
   carries no notation of its own, so shells cannot read the same transcript
   differently. Any other value disables the reader.
 
-No weights are bundled. The reader is your own local program and model;
+No weights are in this repo. The reader is your own local program and model;
 this pilot only wires it to generated and handwritten lines so its output
 can be checked. Passing the smoke test is not a qualification of any model.
 
