@@ -287,7 +287,10 @@ fn cached_line(
 }
 
 /// Checks an ordered derivation. Every line after the first is compared with
-/// the latest proven line, not with the line immediately above it.
+/// the latest proven line, not with the line immediately above it. A box
+/// that names one free variable under another name reads that name as `x`
+/// for proof and keeps the written name in evidence; two names keep their
+/// written spelling exactly (see `math::unknown`).
 pub fn check(lines: &[&str]) -> Derivation {
     check_inner_with_deps(lines, None).0
 }
@@ -322,6 +325,25 @@ pub fn check_with_cache_and_deps(
 }
 
 fn check_inner_with_deps(
+    lines: &[&str],
+    cache: Option<&mut CheckCache>,
+) -> (Derivation, Vec<Option<Vec<usize>>>) {
+    let Some(unknown) = crate::math::one_unknown(lines) else {
+        return check_named_with_deps(lines, cache);
+    };
+    let written: Vec<String> = lines
+        .iter()
+        .map(|line| crate::math::rewrite(line, unknown))
+        .collect();
+    let named: Vec<&str> = written.iter().map(String::as_str).collect();
+    let (mut derivation, deps) = check_named_with_deps(&named, cache);
+    for state in &mut derivation.lines {
+        rename_evidence(state, unknown.written());
+    }
+    (derivation, deps)
+}
+
+fn check_named_with_deps(
     lines: &[&str],
     mut cache: Option<&mut CheckCache>,
 ) -> (Derivation, Vec<Option<Vec<usize>>>) {
@@ -1071,6 +1093,18 @@ fn check_inner_with_deps(
     }
     debug_assert_eq!(states.len(), deps.len(), "one dependency set per line");
     (Derivation { lines: states }, deps)
+}
+
+/// Puts the written unknown back into a counterexample that was proved
+/// with the checker's `x`. Other states carry no algebra variable.
+fn rename_evidence(state: &mut LineState, to: char) {
+    match state {
+        LineState::Wrong { counterexample }
+        | LineState::Carried {
+            counterexample, ..
+        } => counterexample.rename_unknown(to),
+        _ => {}
+    }
 }
 
 #[cfg(test)]

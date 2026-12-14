@@ -4667,28 +4667,28 @@ impl App {
                 " It holds on the claimed primitive's written domain.".to_string()
             }
         };
-        let trig_witness = |evidence: &TrigEvidence| match evidence {
+        let trig_witness = |evidence: &TrigEvidence, name: char| match evidence {
             TrigEvidence::Value { actual, claimed } => {
                 format!("the value is {}, not {}", actual.display(), claimed.display())
             }
             TrigEvidence::Identity { at, left, right } => format!(
-                "at x = {}, the sides are {} and {}",
+                "at {name} = {}, the sides are {} and {}",
                 at.display(),
                 left.display(),
                 right.display()
             ),
             TrigEvidence::Domain { at, left, right } => match (left, right) {
                 (None, Some(value)) => format!(
-                    "the left side is undefined at x = {}, where the right side is {}",
+                    "the left side is undefined at {name} = {}, where the right side is {}",
                     at.display(),
                     value.display()
                 ),
                 (Some(value), None) => format!(
-                    "the right side is undefined at x = {}, where the left side is {}",
+                    "the right side is undefined at {name} = {}, where the left side is {}",
                     at.display(),
                     value.display()
                 ),
-                _ => format!("the written domains differ at x = {}", at.display()),
+                _ => format!("the written domains differ at {name} = {}", at.display()),
             },
             TrigEvidence::IdentityPair(pair) => format!(
                 "at x = {}, y = {}, the sides are {} and {}",
@@ -4720,8 +4720,10 @@ impl App {
                 format!("the angle is {}, not {}", actual.display(), claimed.display())
             }
             TrigEvidence::Solutions { missing, extra } => match (missing, extra) {
-                (Some(at), _) => format!("x = {} is a solution, but it is missing", at.display()),
-                (None, Some(at)) => format!("x = {} is not a solution", at.display()),
+                (Some(at), _) => {
+                    format!("{name} = {} is a solution, but it is missing", at.display())
+                }
+                (None, Some(at)) => format!("{name} = {} is not a solution", at.display()),
                 _ => "the solution sets differ".to_string(),
             },
         };
@@ -4755,6 +4757,7 @@ impl App {
             _ => "True wherever both sides are defined.".to_string(),
         };
         let witness = |c: &crate::math::Counterexample| {
+            let name = c.written_name().unwrap_or('x');
             if let Some(evidence) = c.unit_evidence() {
                 return match evidence {
                     crate::math::UnitEvidence::Values { actual, claimed } => {
@@ -4769,7 +4772,7 @@ impl App {
                 };
             }
             if let Some(evidence) = c.trig_evidence() {
-                return trig_witness(evidence);
+                return trig_witness(evidence, name);
             }
             if let Some((actual, claimed)) = c.limit_pair() {
                 return match (actual, claimed) {
@@ -5335,18 +5338,18 @@ impl App {
                     crate::math::AlgebraicEvidence::Point {
                         at,
                         missing: true,
-                    } => format!("x = {} also solves the line above", at.written()),
+                    } => format!("{name} = {} also solves the line above", at.written()),
                     crate::math::AlgebraicEvidence::Point { at, missing: false } => {
-                        format!("x = {} does not solve the line above", at.written())
+                        format!("{name} = {} does not solve the line above", at.written())
                     }
                 };
             }
             if c.is_identity() {
                 if let Some(at) = c.domain_point() {
-                    return format!("one side is undefined at x = {}", number(at));
+                    return format!("one side is undefined at {name} = {}", number(at));
                 }
                 if let Some((_, value)) = c.values().first() {
-                    return format!("the sides differ at x = {}", number(*value));
+                    return format!("the sides differ at {name} = {}", number(*value));
                 }
                 return "the two sides are not the same".to_string();
             }
@@ -5750,30 +5753,36 @@ impl App {
     fn word_hint_content(&self, text: &str, para: usize) -> Option<WordCard> {
         let source = words::paragraph(text, para)?.to_string();
         let state = words::checks(text).get(para).cloned().flatten();
-        if let Some((previous, current)) = words::context(text, para) {
-            if let Some(found) = crate::hint::hint(previous, current) {
+        if matches!(state, Some(LineState::Wrong { .. })) {
+            if let Some((previous, current)) = words::context(text, para) {
+                if let Some(found) = crate::hint::hint(previous, current) {
                 let answer = match &found {
                     crate::hint::Hint::Repair(r) => r.apply(current),
                     crate::hint::Hint::Generic => None,
                 };
-                // A generic hint gives way to the exact algebraic witness,
-                // which names the value the line leaves out or adds.
-                let algebraic = matches!(found, crate::hint::Hint::Generic)
+                // A generic hint gives way to the exact algebraic or trig
+                // witness, which names the value the line leaves out or adds.
+                let exact = matches!(found, crate::hint::Hint::Generic)
                     && matches!(
                         &state,
                         Some(LineState::Wrong { counterexample })
                             if counterexample.algebraic().is_some()
+                                || counterexample.trig_evidence().is_some()
                     );
-                if algebraic {
+                if exact {
                     let state = state.as_ref()?;
                     let (message, answer) =
                         self.state_message(state, Some(previous), Some(current));
+                    let evidence = match state {
+                        LineState::Wrong { counterexample } => Some(counterexample.clone()),
+                        _ => None,
+                    };
                     return Some(WordCard {
                         message,
                         answer,
                         source,
-                        previous: None,
-                        evidence: None,
+                        previous: Some(previous.to_string()),
+                        evidence,
                         domain: None,
                     });
                 }
@@ -5785,6 +5794,7 @@ impl App {
                     evidence: None,
                     domain: None,
                 });
+            }
             }
         }
         let state = state?;

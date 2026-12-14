@@ -74,6 +74,8 @@ How to read a row:
 | 2x + 6 = 14 → 2x = 20 | red |
 | 2x + 6 = 14 → x = 4 | green |
 | 2x + 6 = 14 → x = 5 | red |
+| 2n + 3 = 11 → n = 4 | green |
+| 2n + 3 = 11 → n = 5 | red |
 
 ## Quadratic equations
 
@@ -254,6 +256,7 @@ no general term and stays grey. **Next step:** none.
 bounded equations with complete solution sets, and two-angle sum and
 difference identities written as one line
 ([#148](https://github.com/tverma101/SmartNotes/issues/148)) are covered.
+A bounded equation may name its angle with any one free letter or `theta`.
 Writing only an expansion under a bare `sin(x+y)` is not an identity claim
 and stays grey. One true angle alone is grey (incomplete), not red; see
 [Notable findings](#notable-findings). Domain-only rewrites such as
@@ -280,6 +283,9 @@ named in the tip; a false twin stays red.
 | sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 or x = 5pi/6 | green |
 | sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 | grey |
 | sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 or x = pi/2 | red |
+| sin(theta) = 1/2 for 0 <= theta <= 2pi → theta = pi/6 or theta = 5pi/6 | green |
+| sin(theta) = 1/2 for 0 <= theta <= 2pi → theta = pi/6 | grey |
+| sin(theta) = 1/2 for 0 <= theta <= 2pi → theta = pi/6 or theta = 7pi/6 | red |
 
 ## Coordinate geometry
 
@@ -315,17 +321,24 @@ points, conics that are not circles, and polar coordinates stay grey.
 
 ## Right triangles and Pythagoras
 
-**Summary:** partly covered. The unknown must be written as `x`: with `a`
-the same work is grey. The positive root alone is grey (incomplete), not
-red; see [Notable findings](#notable-findings). **Next step:** none.
+**Summary:** partly covered. Any one free letter that is not reserved,
+and `theta`, may name the unknown, so ordinary algebra in `a` is judged
+exactly as in `x`. A box with a given, unit, series, sequence, statistics,
+probability, discrete, matrix, vector, coordinate or written-differential
+claim keeps its written names. Either root alone is still grey
+(incomplete), not red; see [Notable findings](#notable-findings).
+**Next step:** none.
 
 | Step | Verdict today |
 | --- | --- |
 | 3^2 + 4^2 = 5^2 | green |
 | x^2 + 3^2 = 5^2 → x = 4 or x = -4 | green |
+| a^2 + 3^2 = 5^2 → a = 4 or a = -4 | green |
+| a^2 + 3^2 = 5^2 → a = 5 or a = -4 | red |
 | x^2 + 3^2 = 5^2 → x = 4 | grey |
 | x^2 + 3^2 = 5^2 → x = 6 or x = -6 | red |
 | a^2 + 3^2 = 5^2 → a = 4 | grey |
+| a^2 + 3^2 = 5^2 → a = -4 | grey |
 
 ## Area, perimeter and volume
 

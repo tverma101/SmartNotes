@@ -823,6 +823,8 @@ pub enum DiscreteCheck {
 /// names `x`; a linear system names every variable in sorted order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Counterexample {
+    /// The unknown the student wrote, when proof read it as `x`.
+    pub(super) written: Option<char>,
     pub(super) values: Vec<(char, Rational)>,
     /// Two exact numeric sides that differ, for arithmetic claims. Boxed so
     /// the shared counterexample stays pointer-sized enough for `Step`.
@@ -863,6 +865,7 @@ pub struct Counterexample {
 impl Counterexample {
     pub fn division(evidence: DivisionEvidence) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             division: Some(Box::new(evidence)),
             ..Counterexample::x(Rational::ZERO)
@@ -872,6 +875,7 @@ impl Counterexample {
     /// Exact evidence for one wrong cell of a structured long division.
     pub fn long_division(evidence: LongDivisionEvidence) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             long_division: Some(Box::new(evidence)),
             ..Counterexample::x(Rational::ZERO)
@@ -880,6 +884,7 @@ impl Counterexample {
 
     pub fn x(value: Rational) -> Self {
         Counterexample {
+            written: None,
             values: vec![('x', value)],
             sides: None,
             domain: None,
@@ -902,6 +907,7 @@ impl Counterexample {
 
     pub fn point(values: Vec<(char, Rational)>) -> Self {
         Counterexample {
+            written: None,
             values,
             sides: None,
             domain: None,
@@ -925,6 +931,7 @@ impl Counterexample {
     /// Exact evidence for a numeric claim that does not name a variable.
     pub fn numbers(left: Rational, right: Rational) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             sides: Some(Box::new((left, right))),
             domain: None,
@@ -948,6 +955,7 @@ impl Counterexample {
     /// A rational point where two rewritten expressions have different values.
     pub fn identity(value: Rational) -> Self {
         Counterexample {
+            written: None,
             values: vec![('x', value)],
             sides: None,
             domain: None,
@@ -971,6 +979,7 @@ impl Counterexample {
     /// A rational point that only one of two rewritten expressions can use.
     pub fn domain(value: Rational) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             sides: None,
             domain: Some(value),
@@ -994,6 +1003,7 @@ impl Counterexample {
     /// Exact evidence for a false quadratic-root or boundary claim.
     pub fn quadratic(evidence: AlgebraicEvidence) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             sides: None,
             domain: None,
@@ -1017,6 +1027,7 @@ impl Counterexample {
     /// Exact evidence for a false limit claim.
     pub fn limit(actual: LimitValue, claimed: LimitValue, continuity: Continuity) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             sides: None,
             domain: None,
@@ -1044,6 +1055,7 @@ impl Counterexample {
     /// Exact evidence for a false derivative claim.
     pub fn derivative(evidence: DerivativeEvidence) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             sides: None,
             domain: None,
@@ -1067,6 +1079,7 @@ impl Counterexample {
     /// Exact evidence for a false trig value or identity claim.
     pub fn trig(evidence: TrigEvidence) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             sides: None,
             domain: None,
@@ -1090,6 +1103,7 @@ impl Counterexample {
     /// Exact evidence for a false unit conversion or dimensional claim.
     pub fn unit(evidence: UnitEvidence) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             sides: None,
             domain: None,
@@ -1113,6 +1127,7 @@ impl Counterexample {
     /// Exact evidence for a false tangent, monotonic or extremum claim.
     pub fn application(evidence: ApplicationEvidence) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             sides: None,
             domain: None,
@@ -1136,6 +1151,7 @@ impl Counterexample {
     /// Exact evidence for a false antiderivative, definite integral or area.
     pub fn integral(evidence: IntegralEvidence) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             sides: None,
             domain: None,
@@ -1159,6 +1175,7 @@ impl Counterexample {
     /// Exact evidence for a false sequence, finite sum or series claim.
     pub fn series(evidence: SeriesEvidence) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             sides: None,
             domain: None,
@@ -1182,6 +1199,7 @@ impl Counterexample {
     /// Exact evidence for a false Bernoulli or binomial claim.
     pub fn probability(evidence: ProbabilityEvidence) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             sides: None,
             domain: None,
@@ -1206,6 +1224,7 @@ impl Counterexample {
     /// Big-O claim.
     pub fn discrete(evidence: DiscreteEvidence) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             sides: None,
             domain: None,
@@ -1229,6 +1248,7 @@ impl Counterexample {
     /// Exact evidence for a false descriptive-statistics claim.
     pub fn stats(evidence: StatsEvidence) -> Self {
         Counterexample {
+            written: None,
             values: Vec::new(),
             sides: None,
             domain: None,
@@ -1251,6 +1271,24 @@ impl Counterexample {
 
     pub fn values(&self) -> &[(char, Rational)] {
         &self.values
+    }
+
+    /// Blame the unknown the student wrote, not the checker's `x`.
+    pub(crate) fn rename_unknown(&mut self, to: char) {
+        if to == 'x' {
+            return;
+        }
+        self.written = Some(to);
+        for (name, _) in &mut self.values {
+            if *name == 'x' {
+                *name = to;
+            }
+        }
+    }
+
+    /// The written unknown for this evidence, when it was read as `x`.
+    pub fn written_name(&self) -> Option<char> {
+        self.written
     }
 
     pub fn number_pair(&self) -> Option<(Rational, Rational)> {
