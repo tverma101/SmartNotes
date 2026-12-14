@@ -490,6 +490,11 @@ fn check_step_plain(previous: &str, current: &str) -> Step {
 /// `x = (5 ± sqrt(1))/2` can prove the complete roots `2` and `3` that a
 /// single reading leaves incomplete.
 fn check_plus_minus(previous: &str, current: &str) -> Step {
+    // More than one ± on a line can mean independent signs. Two matching
+    // readings do not prove every combination, so such a line stays grey.
+    if previous.matches('±').count() > 1 || current.matches('±').count() > 1 {
+        return Step::Unsupported(StepError::MixedBranches);
+    }
     let plus = check_step_plain(
         &previous.replace('±', "+"),
         &current.replace('±', "+"),

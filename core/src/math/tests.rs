@@ -155,6 +155,15 @@ fn plus_minus_claims_need_both_branches() {
         check_step("2 + 3 = 5", "2 ± 3 = 5"),
         Step::Unsupported(StepError::MixedBranches)
     );
+    // Two independent ± signs can differ from the all-plus and all-minus
+    // readings, so a line with more than one stays grey.
+    assert_eq!(
+        check_step(
+            "(1 ± 1) + (1 ± 1) = 2 ± 2",
+            "(1 ± 1) + (1 ± 1) = 2 ± 2"
+        ),
+        Step::Unsupported(StepError::MixedBranches)
+    );
     assert_eq!(
         check_step("x^2 - 5x + 6 = 0", "x = (5 ± sqrt(1))/2"),
         Step::Right
