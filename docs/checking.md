@@ -433,15 +433,13 @@ The given value must be exact: a rational, or a rational times an exact
 square root. The lane proves the magnitudes of the other five functions
 exactly from `sin² + cos² = 1` and the reciprocal and quotient identities. A
 later claim of the right magnitude is green; a claim of a different magnitude
-is red with both exact values. The quadrant is not known from one magnitude,
-so a negative claim of the right magnitude whose sign depends on the
-quadrant is grey, never green: from `sin(a) = 3/5`, `cos(a) = 4/5` and
-`tan(a) = 3/4` are green, `cos(a) = 3/5` and `cos(a) = -3/5` are red, and
-`cos(a) = -4/5` is grey. A wrong magnitude stays red whatever its sign. The
-function the given fixes keeps its written sign, so `sin(a) = -3/5` is red
-after `sin(a) = 3/5`, and `csc(a) = -5/3` is red after `sin(a) = 3/5`. A
-positive claim of an undecided sign is the canonical nonnegative value; it is
-not a proof that the angle is in the first quadrant. Exact radical values are
+is red with both exact values. The quadrant is not known from one magnitude, so a claim of the right
+magnitude whose sign depends on the quadrant is grey, never green: from
+`sin(a) = 3/5`, `cos(a) = 4/5`, `cos(a) = -4/5`, `tan(a) = 3/4` and
+`tan(a) = -3/4` are grey; `cos(a) = 3/5` is red as a wrong magnitude. The
+function the given fixes keeps its written sign: `csc(a) = 5/3` is green
+after `sin(a) = 3/5`, while `csc(a) = -5/3` is red. A wrong magnitude stays
+red whatever its sign. Exact radical values are
 written `sqrt(...)`; `√3/2` is grey. A decimal
 claim against an irrational exact value stays grey as an approximation, and
 a function undefined at the angle (for example `tan` when `cos` is zero)

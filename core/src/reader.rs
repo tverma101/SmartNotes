@@ -1234,15 +1234,19 @@ mod tests {
     }
 
     #[test]
-    fn a_weak_trig_given_cannot_make_a_red_claim() {
+    fn reader_trig_given_lines_stay_grey() {
+        // Reader transcripts do not yet carry the typed trig-given lane, so
+        // neither a weak nor a strong transcript may guess a green or red
+        // verdict here.
         let n = note();
         let mut reader = fixture(&n, &[weak("sin(a)=3/5"), strong("cos(a)=3/5")]);
         let states = read_question(&n, 0, &mut reader);
-        assert_eq!(states[0], LineState::Premise);
-        assert_eq!(states[1], LineState::Unsupported(StepError::WeakReading));
+        for state in &states {
+            assert!(!matches!(state, LineState::Proven | LineState::Wrong { .. }));
+        }
         let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("cos(a)=3/5")]);
         let states = read_question(&n, 0, &mut reader);
-        assert!(matches!(states[1], LineState::Wrong { .. }));
+        assert!(!matches!(states[1], LineState::Proven | LineState::Wrong { .. }));
     }
 
     #[test]

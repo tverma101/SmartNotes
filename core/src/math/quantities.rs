@@ -838,7 +838,7 @@ fn trig_signs(given: TrigFn, value: Surd, sin_zero: bool, cos_zero: bool) -> [Op
 
 /// Judges one claim against the one definition above it. A wrong magnitude or
 /// a sign the definition fixes is red. A sign the quadrant decides is grey,
-/// never green and never red; a positive claim is the canonical value.
+/// never green and never red, for either sign.
 fn judge_trig(
     target: TrigFn,
     raw: &str,
@@ -897,8 +897,7 @@ fn judge_trig(
         return trig_wrong(magnitude, claimed_magnitude);
     }
     match sign_of(claim) {
-        Some(-1) => QuantityLine::Grey(StepError::UnresolvedQuantity),
-        Some(_) => QuantityLine::Right,
+        Some(_) => QuantityLine::Grey(StepError::UnresolvedQuantity),
         None => QuantityLine::Grey(StepError::UnsupportedQuantity),
     }
 }
@@ -1481,11 +1480,15 @@ mod tests {
     }
 
     #[test]
-    fn one_trig_given_proves_exact_values_and_refuses_quadrant_signs() {
+    fn one_trig_given_checks_magnitudes_and_refuses_quadrant_signs() {
         let s = scope(&["sin(a)=3/5", "cos(a)=4/5", "tan(a)=3/4", "cot(a)=4/3"]);
         assert_eq!(s.line(0), Some(&QuantityLine::Context));
         for at in 1..=3 {
-            assert_eq!(s.line(at), Some(&QuantityLine::Right), "{at}");
+            assert_eq!(
+                s.line(at),
+                Some(&QuantityLine::Grey(StepError::UnresolvedQuantity)),
+                "{at}"
+            );
         }
         // A wrong magnitude is red, not a definition conflict.
         let s = scope(&["sin(a)=3/5", "cos(a)=3/5"]);
@@ -1502,12 +1505,24 @@ mod tests {
         // Exact radicals, spelling, and a decimal that would be an
         // approximation of an irrational value.
         let s = scope(&["sin(a)=1/2", "cos(a)=sqrt(3)/2", "tan(a)=sqrt(3)/3"]);
-        assert_eq!(s.line(1), Some(&QuantityLine::Right));
-        assert_eq!(s.line(2), Some(&QuantityLine::Right));
+        assert_eq!(
+            s.line(1),
+            Some(&QuantityLine::Grey(StepError::UnresolvedQuantity))
+        );
+        assert_eq!(
+            s.line(2),
+            Some(&QuantityLine::Grey(StepError::UnresolvedQuantity))
+        );
         let s = scope(&["sin θ = 3/5", "cos(theta)=4/5"]);
-        assert_eq!(s.line(1), Some(&QuantityLine::Right));
+        assert_eq!(
+            s.line(1),
+            Some(&QuantityLine::Grey(StepError::UnresolvedQuantity))
+        );
         let s = scope(&["sin A = 3/5", "cos(a)=4/5"]);
-        assert_eq!(s.line(1), Some(&QuantityLine::Right));
+        assert_eq!(
+            s.line(1),
+            Some(&QuantityLine::Grey(StepError::UnresolvedQuantity))
+        );
         let s = scope(&["sin(a)=1/2", "cos(a)=0.866"]);
         assert_eq!(s.line(1), Some(&QuantityLine::Grey(StepError::UnsupportedQuantity)));
         // A different angle is not guessed at from this one.
@@ -1538,7 +1553,10 @@ mod tests {
         ]);
         assert_eq!(s.line(1), Some(&QuantityLine::Context));
         assert_eq!(s.line(3), Some(&QuantityLine::Right));
-        assert_eq!(s.line(4), Some(&QuantityLine::Right));
+        assert_eq!(
+            s.line(4),
+            Some(&QuantityLine::Grey(StepError::UnresolvedQuantity))
+        );
         // The same written letter is an ambiguity, not two meanings.
         for lines in [
             &["sin(a)=3/5", "a=sqrt(2)", "cos(a)=4/5"][..],
@@ -1552,10 +1570,15 @@ mod tests {
     }
 
     #[test]
-    fn sec_and_cot_refuse_a_negative_quadrant_but_prove_the_magnitude() {
+    fn sec_and_cot_refuse_a_quadrant_sign() {
         let s = scope(&["sin(a)=3/5", "sec(a)=5/4", "cot(a)=4/3"]);
-        assert_eq!(s.line(1), Some(&QuantityLine::Right));
-        assert_eq!(s.line(2), Some(&QuantityLine::Right));
+        for at in [1, 2] {
+            assert_eq!(
+                s.line(at),
+                Some(&QuantityLine::Grey(StepError::UnresolvedQuantity)),
+                "{at}"
+            );
+        }
         let s = scope(&["sin(a)=3/5", "sec(a)=-5/4", "cot(a)=-4/3"]);
         for at in [1, 2] {
             assert_eq!(
