@@ -11,7 +11,8 @@
 //! `coord` and `complex` are the lane rules, `relation`
 //! equation/inequality parsing, `constants` exact constant claims
 //! (polynomials in `pi`, folded constant logarithms, written fractional
-//! powers), `quantities` named scalar values and formulas, `evidence` the
+//! powers), `quantities` named scalar values, formulas and one-angle trig
+//! givens, `evidence` the
 //! reported reasons, and `check` the lane
 //! classification and dispatch that keeps a line in exactly one lane. Sibling
 //! modules reach each other through this facade; only the public items below

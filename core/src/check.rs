@@ -426,7 +426,7 @@ fn check_named_with_deps(
                 QuantityLine::Grey(error) => LineState::Unsupported(*error),
             };
             if matches!(state, LineState::Wrong { .. }) {
-                deps[i] = Some(Vec::new());
+                deps[i] = Some(quantities.judged_against(i).into_iter().collect());
             }
             states.push(state);
             continue;

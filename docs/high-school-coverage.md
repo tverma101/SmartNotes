@@ -281,8 +281,10 @@ no general term and stays grey. **Next step:** none.
 ## Trigonometry
 
 **Summary:** partly covered. Special-angle values (radians and degrees),
-bounded equations with complete solution sets, and two-angle sum and
-difference identities written as one line
+exact one-angle givens (one value for a named angle proves the magnitudes of
+the other five functions; a wrong magnitude is red and a quadrant-decided
+negative sign is grey), bounded equations with complete solution sets, and
+two-angle sum and difference identities written as one line
 ([#148](https://github.com/tverma101/SmartNotes/issues/148)) are covered.
 A bounded equation may name its angle with any one free letter or `theta`.
 Writing only an expansion under a bare `sin(x+y)` is not an identity claim
@@ -314,6 +316,16 @@ named in the tip; a false twin stays red.
 | sin(theta) = 1/2 for 0 <= theta <= 2pi → theta = pi/6 or theta = 5pi/6 | green |
 | sin(theta) = 1/2 for 0 <= theta <= 2pi → theta = pi/6 | grey |
 | sin(theta) = 1/2 for 0 <= theta <= 2pi → theta = pi/6 or theta = 7pi/6 | red |
+| sin(a)=3/5 → cos(a)=4/5 | green |
+| sin(a)=3/5 → cos(a)=3/5 | red |
+| sin(a)=3/5 → tan(a)=3/4 | green |
+| sin(a)=3/5 → cos(a)=-4/5 | grey |
+| sin(a)=3/5 → csc(a)=5/3 | green |
+| sin A = 3/5 → cos(a)=4/5 | green |
+| sin θ = 3/5 → cos(theta)=4/5 | green |
+| sin(a)=1/2 → cos(a)=sqrt(3)/2 | green |
+| sin(a)=1/2 → cos(a)=sqrt(3)/3 | red |
+| sin(a)=1/2 → cos(a)=0.866 | grey |
 
 ## Coordinate geometry
 

@@ -1,15 +1,19 @@
 //! Exact named quantities inside one box: value lines such as `r = 3`, formula
-//! lines such as `A = pi*r^2`, and later claims such as `A = 9*pi`.
+//! lines such as `A = pi*r^2`, later claims such as `A = 9*pi`, and one exact
+//! trigonometric given for a named angle such as `sin(a) = 3/5`.
 //!
 //! A name with a fully resolved earlier definition is replaced by its exact
 //! value. If one name is still unresolved, its earlier formula is substituted
 //! once. The resulting claim must be a plain constant equality, so nothing is
 //! sampled and no proposed answer becomes a given. Two or more unresolved
 //! names, two written values for one name, calls and the structured lanes
-//! above this one are refused, never guessed.
+//! above this one are refused, never guessed. A trig given fixes the exact
+//! magnitudes of the other five functions of its angle; a sign the quadrant
+//! decides stays grey, because one magnitude does not choose a quadrant.
 //!
 //! A box with no quantity claim is untouched; the scope never crosses a box.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use super::units::{has_glued_unit, has_known_unit};
@@ -58,6 +62,11 @@ pub enum QuantityLine {
 #[derive(Clone, Debug, Default)]
 pub struct QuantityScope {
     lines: Vec<Option<QuantityLine>>,
+    /// For a wrong trig claim, the one definition line it was judged
+    /// against. The reader applies its red bar to the given as well as to
+    /// the claim; scalar quantities keep their existing dependency
+    /// behaviour.
+    judged_against: Option<Vec<Option<usize>>>,
 }
 
 impl QuantityScope {
@@ -92,17 +101,31 @@ impl QuantityScope {
         // One cheap scalar scan serves both the reference set and the main
         // pass. A line that is not plain scalar arithmetic is refused before
         // any lane predicate runs, so ordinary algebra adds no checker work.
-        let scanned: Vec<ScalarLine<'_>> = lines
-            .iter()
-            .map(|raw| {
-                let text = raw.trim();
-                if text.is_empty() || text.len() > MAX_LINE_BYTES || !maybe_scalar(text) {
-                    None
-                } else {
-                    read_line(text)
+        // A trig line is another definition kind in this lane: it is read
+        // here, only when the scalar reader refuses a scalar-shaped line, and
+        // its structures are allocated only once such a line exists.
+        let mut scanned: Vec<ScalarLine<'_>> = Vec::with_capacity(count);
+        let mut trig: Vec<Option<TrigLine<'_>>> = Vec::new();
+        let mut any_trig = false;
+        for (at, raw) in lines.iter().enumerate() {
+            let text = raw.trim();
+            let entry = if text.is_empty() || text.len() > MAX_LINE_BYTES || !maybe_scalar(text) {
+                None
+            } else {
+                read_line(text)
+            };
+            if entry.is_none() && maybe_trig(text) {
+                if let Some(line) = trig_line(text) {
+                    if !any_trig {
+                        trig = vec![None; count];
+                        any_trig = true;
+                    }
+                    trig[at] = Some(line);
                 }
-            })
-            .collect();
+            }
+            scanned.push(entry);
+        }
+
         // A relation whose left side is not one scalar name is an algebra
         // equation, a call or another lane's shape. Its letters are not
         // quantities, so `a^2 + 3^2 = 5^2` and `2n + 3 = 11` keep their
@@ -129,6 +152,19 @@ impl QuantityScope {
             reserved.extend(names(left));
             reserved.extend(names(right));
         }
+        let mut trig = any_trig.then(|| TrigScope::new(trig));
+        let mut judged_against = any_trig.then(|| vec![None; count]);
+        let owned = trig.as_ref().map(|_| reserved.clone());
+        if let Some(scope) = &trig {
+            // A named angle is not a scalar quantity. Reserve the written
+            // case only: `sin(a)` must not take an unrelated `A`, while
+            // `sin(A)` does own the written `A`.
+            for line in scope.lines.iter().flatten() {
+                if let Some(name) = line.written {
+                    reserved.insert(name);
+                }
+            }
+        }
         // A single-name definition this lane cannot read still gives the name
         // another meaning. Keep it out instead of falling back to an earlier
         // scalar value, as in `r=3`, then `r=log(2)`.
@@ -145,6 +181,17 @@ impl QuantityScope {
                 }
             }
         }
+        // A scalar line that uses an angle letter, or a name another lane
+        // owns, gives that written name another meaning. The whole angle is
+        // refused rather than judging a claim from an ambiguous letter.
+        if let (Some(scope), Some(owned)) = (trig.as_mut(), owned) {
+            let mut used = HashSet::new();
+            for (_, left, right, _) in scanned.iter().flatten() {
+                used.extend(names(left));
+                used.extend(names(right));
+            }
+            scope.block_scalar_conflicts(&used, &blocked, &owned);
+        }
         // A plain value such as `r = 3` can also read as sequence context.
         // It belongs to the quantity lane only when another scalar line uses
         // the name, as in `A = pi*r^2`. Sequence context stays visible to its
@@ -152,6 +199,18 @@ impl QuantityScope {
         let referenced = referenced_names(&scanned);
         let repeated = repeated_values(&scanned);
         for (at, entry) in scanned.iter().enumerate() {
+            if let Some(scope) = trig.as_mut() {
+                if scope.lines.get(at).is_some_and(Option::is_some) {
+                    if let Some((quantity, used)) = scope.judge(at) {
+                        if let (Some(used), Some(judged)) = (used, judged_against.as_mut()) {
+                            judged[at] = Some(used);
+                        }
+                        out[at] = Some(quantity);
+                        active = true;
+                    }
+                    continue;
+                }
+            }
             let Some((name, left, right, given)) = *entry else {
                 continue;
             };
@@ -266,10 +325,19 @@ impl QuantityScope {
             out[at] = Some(check_claim(left, right, &defs, &conflicts));
         }
         if active {
-            Self { lines: out }
+            Self {
+                lines: out,
+                judged_against,
+            }
         } else {
             Self::default()
         }
+    }
+
+    /// The definition line a wrong trig claim was judged against, for the
+    /// reader's red bar. None for every other quantity line.
+    pub fn judged_against(&self, at: usize) -> Option<usize> {
+        self.judged_against.as_ref()?.get(at).copied().flatten()
     }
 
     /// Whether this paragraph belongs to the quantity lane.
@@ -384,6 +452,495 @@ fn read_line(text: &str) -> Option<(Option<char>, &str, &str, bool)> {
         return None;
     }
     Some((single_name(left), left, right, given))
+}
+
+/// One trigonometric function a given value can fix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrigFn {
+    Sin,
+    Cos,
+    Tan,
+    Sec,
+    Csc,
+    Cot,
+}
+
+impl TrigFn {
+    /// Reads a function name without allocating, so an ordinary line pays
+    /// only a few byte comparisons when this lane looks at it.
+    fn read(word: &str) -> Option<Self> {
+        if word.eq_ignore_ascii_case("sin") {
+            Some(Self::Sin)
+        } else if word.eq_ignore_ascii_case("cos") {
+            Some(Self::Cos)
+        } else if word.eq_ignore_ascii_case("tan") {
+            Some(Self::Tan)
+        } else if word.eq_ignore_ascii_case("sec") {
+            Some(Self::Sec)
+        } else if word.eq_ignore_ascii_case("csc") {
+            Some(Self::Csc)
+        } else if word.eq_ignore_ascii_case("cot") {
+            Some(Self::Cot)
+        } else {
+            None
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Sin => 0,
+            Self::Cos => 1,
+            Self::Tan => 2,
+            Self::Sec => 3,
+            Self::Csc => 4,
+            Self::Cot => 5,
+        }
+    }
+}
+
+/// One trig line this lane owns: a function of one named angle and its
+/// written value. It is read from the same equality as a scalar line, so a
+/// trig given is another definition kind, not a second lane.
+#[derive(Clone, Debug)]
+struct TrigLine<'a> {
+    function: TrigFn,
+    angle: String,
+    /// The angle letter as written, so reserving `a` does not take an
+    /// unrelated `A`. None for a word angle such as `theta`.
+    written: Option<char>,
+    value: &'a str,
+    exact: Option<Surd>,
+    given: bool,
+}
+
+/// The one definition of an angle and the verdicts for its later claims.
+/// A definition is read once, before any claim, because a second different
+/// definition invalidates the whole angle.
+struct TrigScope<'a> {
+    lines: Vec<Option<TrigLine<'a>>>,
+    first: HashMap<String, usize>,
+    claims: HashSet<String>,
+    blocked: HashMap<String, StepError>,
+    defs: HashMap<String, (TrigFn, Surd, usize)>,
+    /// Every written letter that refers to each angle, for conflicts with a
+    /// scalar name in the same box.
+    written: HashMap<String, HashSet<char>>,
+}
+
+/// The magnitudes of sine and cosine fixed by one definition, plus the signs
+/// that definition decides. A `None` sign is for the quadrant to decide.
+struct TrigParts {
+    sin: Surd,
+    cos: Surd,
+    signs: [Option<i8>; 6],
+}
+
+impl<'a> TrigScope<'a> {
+    fn new(lines: Vec<Option<TrigLine<'a>>>) -> Self {
+        let mut first = HashMap::new();
+        for (at, line) in lines.iter().enumerate() {
+            if let Some(line) = line {
+                first.entry(line.angle.clone()).or_insert(at);
+            }
+        }
+        let mut claims = HashSet::new();
+        let mut blocked = HashMap::new();
+        let mut written: HashMap<String, HashSet<char>> = HashMap::new();
+        for line in lines.iter().flatten() {
+            if let Some(name) = line.written {
+                written.entry(line.angle.clone()).or_default().insert(name);
+            }
+        }
+        let mut seen: HashMap<String, (TrigFn, Surd)> = HashMap::new();
+        for (at, line) in lines.iter().enumerate() {
+            let Some(line) = line else { continue };
+            if !line.given && first.get(line.angle.as_str()) != Some(&at) {
+                claims.insert(line.angle.clone());
+                continue;
+            }
+            let Some(value) = line.exact else {
+                blocked.entry(line.angle.clone()).or_insert(StepError::UnsupportedQuantity);
+                continue;
+            };
+            if !valid_trig_definition(line.function, value) {
+                blocked.entry(line.angle.clone()).or_insert(StepError::UnsupportedQuantity);
+                continue;
+            }
+            match seen.get(line.angle.as_str()) {
+                Some(&(function, old)) if function == line.function && old == value => {}
+                Some(_) => {
+                    blocked.entry(line.angle.clone()).or_insert(StepError::ConflictingQuantity);
+                }
+                None => {
+                    seen.insert(line.angle.clone(), (line.function, value));
+                }
+            }
+        }
+        Self {
+            lines,
+            first,
+            claims,
+            blocked,
+            defs: HashMap::new(),
+            written,
+        }
+    }
+
+    /// Refuses an angle whose written letter is also a scalar name or a name
+    /// another lane owns.
+    fn block_scalar_conflicts(
+        &mut self,
+        used: &HashSet<char>,
+        blocked: &HashSet<char>,
+        owned: &HashSet<char>,
+    ) {
+        for (angle, letters) in &self.written {
+            if letters
+                .iter()
+                .any(|name| used.contains(name) || blocked.contains(name) || owned.contains(name))
+            {
+                self.blocked
+                    .entry(angle.clone())
+                    .or_insert(StepError::ConflictingQuantity);
+            }
+        }
+    }
+
+    /// The lane's reading of one line, or None when a valid definition has no
+    /// claim to serve and must keep its old verdicts. A wrong claim also
+    /// returns the definition line it was judged against.
+    fn judge(&mut self, at: usize) -> Option<(QuantityLine, Option<usize>)> {
+        let line = self.lines.get(at)?.as_ref()?;
+        let angle = line.angle.as_str();
+        if let Some(error) = self.blocked.get(angle) {
+            return Some((QuantityLine::Grey(*error), None));
+        }
+        if line.given || self.first.get(angle) == Some(&at) {
+            if !self.claims.contains(angle) {
+                return None;
+            }
+            let value = line.exact?;
+            self.defs
+                .insert(line.angle.clone(), (line.function, value, at));
+            return Some((QuantityLine::Context, None));
+        }
+        let &(function, value, definition) = self.defs.get(angle)?;
+        let state = judge_trig(line.function, line.value, line.exact, function, value);
+        let used = matches!(state, QuantityLine::Wrong { .. }).then_some(definition);
+        Some((state, used))
+    }
+}
+
+/// Whether a line can possibly start with a trig function name. This is the
+/// whole pre-filter; a box with no trig line allocates nothing for this lane.
+fn maybe_trig(text: &str) -> bool {
+    if text.len() > MAX_LINE_BYTES {
+        return false;
+    }
+    let text = strip_given(text).unwrap_or(text).trim_start();
+    let bytes = text.as_bytes();
+    bytes.len() >= 3
+        && matches!(bytes[0].to_ascii_lowercase(), b's' | b'c' | b't')
+        && matches!(bytes[1].to_ascii_lowercase(), b'i' | b'o' | b'a' | b'e' | b's')
+        && matches!(bytes[2].to_ascii_lowercase(), b'n' | b's' | b'c' | b't')
+}
+
+/// One trig line: a function of one named angle on the left and an exact value
+/// on the right. The equality is the same split the scalar reader uses.
+fn trig_line(text: &str) -> Option<TrigLine<'_>> {
+    let (given, text) = match strip_given(text) {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (left, right) = split_exact_equality(text)?;
+    let (function, angle, written) = trig_side(left)?;
+    Some(TrigLine {
+        function,
+        angle,
+        written,
+        value: right,
+        exact: trig_value(right),
+        given,
+    })
+}
+
+/// The function and named angle of a trig left side: `sin(a)`, `sin A`,
+/// `sin theta` and `sin θ` all read. A product, power or sum is refused.
+fn trig_side(side: &str) -> Option<(TrigFn, String, Option<char>)> {
+    let side = side.trim();
+    let end = side.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(side.len());
+    let function = TrigFn::read(&side[..end])?;
+    let rest = side[end..].trim();
+    let inner = match rest.strip_prefix('(') {
+        Some(rest) => rest.strip_suffix(')')?.trim(),
+        None => rest,
+    };
+    let (angle, written) = angle_name(inner)?;
+    Some((function, angle, written))
+}
+
+/// One named angle: a single letter other than `x`, `y`, `e` or `i`, or
+/// `theta` in either script. Letters compare without case, and the angle is
+/// stored lowercase, so `sin A` and `cos a` are the same angle.
+fn angle_name(text: &str) -> Option<(String, Option<char>)> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("theta") || text == "θ" || text == "Θ" {
+        return Some(("θ".to_string(), None));
+    }
+    let mut chars = text.chars();
+    let name = chars.next()?;
+    if chars.next().is_some()
+        || !name.is_ascii_alphabetic()
+        || name.eq_ignore_ascii_case(&'x')
+        || name.eq_ignore_ascii_case(&'y')
+        || name.eq_ignore_ascii_case(&'e')
+        || name.eq_ignore_ascii_case(&'i')
+    {
+        return None;
+    }
+    Some((name.to_ascii_lowercase().to_string(), Some(name)))
+}
+
+/// The exact value one written side denotes in the bounded surd slice the
+/// quadratic lane already reads. A decimal is an exact rational here; a
+/// non-exact or non-constant side is None.
+fn trig_value(text: &str) -> Option<Surd> {
+    super::quadratic::from_expr(&parse(text).ok()?)
+}
+
+/// Whether one definition fixes a real angle in this slice: a sine or cosine
+/// in `[-1, 1]`, a secant or cosecant outside `(-1, 1)`, and any tangent or
+/// cotangent. The value must also be a single rational or rational square
+/// root, so every derived magnitude stays exact.
+fn valid_trig_definition(function: TrigFn, value: Surd) -> bool {
+    let Some(squared) = value.pow(2).and_then(|value| value.rational()) else {
+        return false;
+    };
+    let squared = Surd::of_rational(squared);
+    match function {
+        TrigFn::Sin | TrigFn::Cos => squared
+            .compare(Surd::ONE)
+            .is_some_and(|order| order != Ordering::Greater),
+        TrigFn::Sec | TrigFn::Csc => squared
+            .compare(Surd::ONE)
+            .is_some_and(|order| order != Ordering::Less),
+        TrigFn::Tan | TrigFn::Cot => true,
+    }
+}
+
+/// The exact magnitude of `target`, when the given fixes it. None means the
+/// function is undefined at this angle or the value is outside the slice.
+fn trig_magnitude(target: TrigFn, parts: &TrigParts) -> Option<Surd> {
+    match target {
+        TrigFn::Sin => Some(parts.sin),
+        TrigFn::Cos => Some(parts.cos),
+        TrigFn::Tan => ratio(parts.sin, parts.cos),
+        TrigFn::Cot => ratio(parts.cos, parts.sin),
+        TrigFn::Sec => ratio(Surd::ONE, parts.cos),
+        TrigFn::Csc => ratio(Surd::ONE, parts.sin),
+    }
+}
+
+/// Both magnitudes and the signs one definition decides. A sign whose value
+/// depends on the quadrant stays None; a zero magnitude always decides its
+/// own sign.
+fn trig_parts(given: TrigFn, value: Surd) -> Option<TrigParts> {
+    let squared = Surd::of_rational(value.pow(2)?.rational()?);
+    let one = Surd::ONE;
+    let (sin, cos) = match given {
+        TrigFn::Sin => (abs_surd(value)?, root(one.sub(squared)?)?),
+        TrigFn::Cos => (root(one.sub(squared)?)?, abs_surd(value)?),
+        TrigFn::Tan => {
+            let scale = root(one.add(squared)?)?;
+            (ratio(abs_surd(value)?, scale)?, ratio(one, scale)?)
+        }
+        TrigFn::Cot => {
+            let scale = root(one.add(squared)?)?;
+            (ratio(one, scale)?, ratio(abs_surd(value)?, scale)?)
+        }
+        TrigFn::Sec => {
+            let cos = ratio(one, abs_surd(value)?)?;
+            (root(one.sub(ratio(one, squared)?)?)?, cos)
+        }
+        TrigFn::Csc => {
+            let sin = ratio(one, abs_surd(value)?)?;
+            (sin, root(one.sub(ratio(one, squared)?)?)?)
+        }
+    };
+    Some(TrigParts {
+        signs: trig_signs(given, value, sin.is_zero(), cos.is_zero()),
+        sin,
+        cos,
+    })
+}
+
+/// Which signs the one definition decides. The six signs form a small
+/// closure: a known sine and cosine decide all four derived functions, and a
+/// zero magnitude decides its own sign even when the other is unknown.
+fn trig_signs(given: TrigFn, value: Surd, sin_zero: bool, cos_zero: bool) -> [Option<i8>; 6] {
+    let mut out = [None; 6];
+    let sign = sign_of(value);
+    if sin_zero {
+        out[TrigFn::Sin.index()] = Some(0);
+    }
+    if cos_zero {
+        out[TrigFn::Cos.index()] = Some(0);
+    }
+    out[given.index()] = sign;
+    match given {
+        TrigFn::Sin => {
+            out[TrigFn::Csc.index()] = sign;
+            if sin_zero {
+                out[TrigFn::Tan.index()] = Some(0);
+            }
+        }
+        TrigFn::Cos => {
+            out[TrigFn::Sec.index()] = sign;
+            if cos_zero {
+                out[TrigFn::Cot.index()] = Some(0);
+            }
+        }
+        TrigFn::Tan => {
+            out[TrigFn::Cot.index()] = sign;
+            if sign == Some(0) {
+                out[TrigFn::Sin.index()] = Some(0);
+            }
+        }
+        TrigFn::Cot => {
+            out[TrigFn::Tan.index()] = sign;
+            if sign == Some(0) {
+                out[TrigFn::Cos.index()] = Some(0);
+            }
+        }
+        TrigFn::Sec => {
+            out[TrigFn::Cos.index()] = sign;
+            if cos_zero {
+                out[TrigFn::Sin.index()] = Some(0);
+                out[TrigFn::Tan.index()] = Some(0);
+            }
+        }
+        TrigFn::Csc => {
+            out[TrigFn::Sin.index()] = sign;
+            if sin_zero {
+                out[TrigFn::Cos.index()] = Some(0);
+                out[TrigFn::Cot.index()] = Some(0);
+            }
+        }
+    }
+    if let (Some(sin), Some(cos)) = (out[TrigFn::Sin.index()], out[TrigFn::Cos.index()]) {
+        out[TrigFn::Tan.index()] = Some(sin * cos);
+        out[TrigFn::Cot.index()] = Some(sin * cos);
+        out[TrigFn::Sec.index()] = Some(cos);
+        out[TrigFn::Csc.index()] = Some(sin);
+    }
+    out
+}
+
+/// Judges one claim against the one definition above it. A wrong magnitude or
+/// a sign the definition fixes is red. A sign the quadrant decides is grey,
+/// never green and never red; a positive claim is the canonical value.
+fn judge_trig(
+    target: TrigFn,
+    raw: &str,
+    claimed: Option<Surd>,
+    given: TrigFn,
+    value: Surd,
+) -> QuantityLine {
+    let Some(claim) = claimed else {
+        return QuantityLine::Grey(StepError::UnsupportedQuantity);
+    };
+    // The given function's own value needs no identity, so an exact repeat
+    // stays green even when the derived radical would exceed the surd cap.
+    if target == given {
+        if !value.is_rational() && super::trig::has_decimal(raw) {
+            return QuantityLine::Grey(StepError::UnsupportedQuantity);
+        }
+        return if claim == value {
+            QuantityLine::Right
+        } else {
+            trig_wrong(value, claim)
+        };
+    }
+    let Some(parts) = trig_parts(given, value) else {
+        return QuantityLine::Grey(StepError::UnsupportedQuantity);
+    };
+    let Some(magnitude) = trig_magnitude(target, &parts) else {
+        return QuantityLine::Grey(StepError::UnsupportedQuantity);
+    };
+    if !magnitude.is_rational() && super::trig::has_decimal(raw) {
+        return QuantityLine::Grey(StepError::UnsupportedQuantity);
+    }
+    let sign = if magnitude.is_zero() {
+        Some(0)
+    } else {
+        parts.signs[target.index()]
+    };
+    if let Some(sign) = sign {
+        let expected = if sign < 0 {
+            match magnitude.neg() {
+                Some(value) => value,
+                None => return QuantityLine::Grey(StepError::UnsupportedQuantity),
+            }
+        } else {
+            magnitude
+        };
+        return if expected == claim {
+            QuantityLine::Right
+        } else {
+            trig_wrong(expected, claim)
+        };
+    }
+    let Some(claimed_magnitude) = abs_surd(claim) else {
+        return QuantityLine::Grey(StepError::UnsupportedQuantity);
+    };
+    if claimed_magnitude != magnitude {
+        return trig_wrong(magnitude, claimed_magnitude);
+    }
+    match sign_of(claim) {
+        Some(-1) => QuantityLine::Grey(StepError::UnresolvedQuantity),
+        Some(_) => QuantityLine::Right,
+        None => QuantityLine::Grey(StepError::UnsupportedQuantity),
+    }
+}
+
+/// The nonnegative exact value of a surd, or None on overflow.
+fn abs_surd(value: Surd) -> Option<Surd> {
+    match value.compare(Surd::ZERO)? {
+        Ordering::Less => value.neg(),
+        _ => Some(value),
+    }
+}
+
+fn sign_of(value: Surd) -> Option<i8> {
+    Some(match value.compare(Surd::ZERO)? {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    })
+}
+
+/// The nonnegative exact square root of a rational surd.
+fn root(value: Surd) -> Option<Surd> {
+    Surd::sqrt(value.rational()?)
+}
+
+/// The nonnegative ratio of two magnitudes. Squaring first keeps a quotient
+/// of two different radicals exact, which the surd slice cannot divide
+/// directly.
+fn ratio(left: Surd, right: Surd) -> Option<Surd> {
+    let squared = left.pow(2)?.div(right.pow(2)?)?;
+    Surd::sqrt(squared.rational()?)
+}
+
+/// A wrong trig claim, with both exact values kept. Rational pairs use the
+/// compact numeric evidence; any radical uses the quadratic form, never a
+/// decimal.
+fn trig_wrong(left: Surd, right: Surd) -> QuantityLine {
+    let counterexample = match (left.rational(), right.rational()) {
+        (Some(left), Some(right)) => Counterexample::numbers(left, right),
+        _ => Counterexample::quadratic(AlgebraicEvidence::Values { left, right }),
+    };
+    QuantityLine::Wrong { counterexample }
 }
 
 /// The body after an optional `given`, as in `given r = 3`.
@@ -921,6 +1478,116 @@ mod tests {
         let s = scope(&["A=pi*r^2", "r=3", "A=9*pi", "A=2x+1 m"]);
         assert!(matches!(s.line(0), Some(QuantityLine::Grey(_))));
         assert!(matches!(s.line(2), Some(QuantityLine::Grey(_))));
+    }
+
+    #[test]
+    fn one_trig_given_proves_exact_values_and_refuses_quadrant_signs() {
+        let s = scope(&["sin(a)=3/5", "cos(a)=4/5", "tan(a)=3/4", "cot(a)=4/3"]);
+        assert_eq!(s.line(0), Some(&QuantityLine::Context));
+        for at in 1..=3 {
+            assert_eq!(s.line(at), Some(&QuantityLine::Right), "{at}");
+        }
+        // A wrong magnitude is red, not a definition conflict.
+        let s = scope(&["sin(a)=3/5", "cos(a)=3/5"]);
+        assert!(matches!(s.line(1), Some(QuantityLine::Wrong { .. })));
+        // A negative sign the quadrant decides is grey, never red.
+        let s = scope(&["sin(a)=3/5", "cos(a)=-4/5", "tan(a)=-3/4"]);
+        assert_eq!(s.line(1), Some(&QuantityLine::Grey(StepError::UnresolvedQuantity)));
+        assert_eq!(s.line(2), Some(&QuantityLine::Grey(StepError::UnresolvedQuantity)));
+        // The reciprocal of the given fixes both sign and value.
+        let s = scope(&["sin(a)=3/5", "csc(a)=5/3"]);
+        assert_eq!(s.line(1), Some(&QuantityLine::Right));
+        let s = scope(&["sin(a)=3/5", "csc(a)=-5/3"]);
+        assert!(matches!(s.line(1), Some(QuantityLine::Wrong { .. })));
+        // Exact radicals, spelling, and a decimal that would be an
+        // approximation of an irrational value.
+        let s = scope(&["sin(a)=1/2", "cos(a)=sqrt(3)/2", "tan(a)=sqrt(3)/3"]);
+        assert_eq!(s.line(1), Some(&QuantityLine::Right));
+        assert_eq!(s.line(2), Some(&QuantityLine::Right));
+        let s = scope(&["sin θ = 3/5", "cos(theta)=4/5"]);
+        assert_eq!(s.line(1), Some(&QuantityLine::Right));
+        let s = scope(&["sin A = 3/5", "cos(a)=4/5"]);
+        assert_eq!(s.line(1), Some(&QuantityLine::Right));
+        let s = scope(&["sin(a)=1/2", "cos(a)=0.866"]);
+        assert_eq!(s.line(1), Some(&QuantityLine::Grey(StepError::UnsupportedQuantity)));
+        // A different angle is not guessed at from this one.
+        let s = scope(&["sin(a)=3/5", "cos(b)=4/5"]);
+        assert_eq!(s.line(1), None);
+        // A valid given alone keeps its old lane; a second different
+        // definition blocks the angle.
+        let s = scope(&["sin(a)=3/5"]);
+        assert_eq!(s.line(0), None);
+        let s = scope(&["sin(a)=3/5", "given cos(a)=3/5", "tan(a)=3/4"]);
+        for at in [0, 1, 2] {
+            assert!(matches!(s.line(at), Some(QuantityLine::Grey(_))), "{at}");
+        }
+        // `x` keeps the trig-equation lane.
+        let s = scope(&["sin(x)=3/5", "cos(x)=4/5"]);
+        assert_eq!(s.line(0), None);
+        assert_eq!(s.line(1), None);
+    }
+
+    #[test]
+    fn a_lowercase_angle_does_not_take_an_unrelated_uppercase_quantity() {
+        let s = scope(&[
+            "sin(a)=3/5",
+            "A=pi*r^2",
+            "r=3",
+            "A=9*pi",
+            "cos(a)=4/5",
+        ]);
+        assert_eq!(s.line(1), Some(&QuantityLine::Context));
+        assert_eq!(s.line(3), Some(&QuantityLine::Right));
+        assert_eq!(s.line(4), Some(&QuantityLine::Right));
+        // The same written letter is an ambiguity, not two meanings.
+        for lines in [
+            &["sin(a)=3/5", "a=sqrt(2)", "cos(a)=4/5"][..],
+            &["sin(a)=3/5", "a=3", "cos(a)=4/5"][..],
+            &["sin A=3/5", "A=3", "cos(a)=4/5"][..],
+        ] {
+            let s = scope(lines);
+            assert!(matches!(s.line(0), Some(QuantityLine::Grey(_))), "{lines:?}");
+            assert!(matches!(s.line(2), Some(QuantityLine::Grey(_))), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn sec_and_cot_refuse_a_negative_quadrant_but_prove_the_magnitude() {
+        let s = scope(&["sin(a)=3/5", "sec(a)=5/4", "cot(a)=4/3"]);
+        assert_eq!(s.line(1), Some(&QuantityLine::Right));
+        assert_eq!(s.line(2), Some(&QuantityLine::Right));
+        let s = scope(&["sin(a)=3/5", "sec(a)=-5/4", "cot(a)=-4/3"]);
+        for at in [1, 2] {
+            assert_eq!(
+                s.line(at),
+                Some(&QuantityLine::Grey(StepError::UnresolvedQuantity)),
+                "{at}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_large_given_function_compares_without_the_derived_radical() {
+        let s = scope(&["tan(a)=1000", "tan(a)=1000"]);
+        assert_eq!(s.line(1), Some(&QuantityLine::Right));
+        let s = scope(&["tan(a)=1000", "tan(a)=999"]);
+        assert!(matches!(s.line(1), Some(QuantityLine::Wrong { .. })));
+        // A decimal against an irrational given value is still grey.
+        let s = scope(&["sin(a)=sqrt(3)/2", "sin(a)=0.866"]);
+        assert_eq!(
+            s.line(1),
+            Some(&QuantityLine::Grey(StepError::UnsupportedQuantity))
+        );
+        let s = scope(&["sin(a)=sqrt(3)/2", "sin(a)=sqrt(3)/3"]);
+        assert!(matches!(s.line(1), Some(QuantityLine::Wrong { .. })));
+        assert_eq!(s.judged_against(1), Some(0));
+    }
+
+    #[test]
+    fn an_over_budget_trig_line_is_not_context() {
+        let long = format!("sin(a)=3{}/5", " ".repeat(MAX_LINE_BYTES));
+        let s = scope(&[long.as_str(), "cos(a)=4/5"]);
+        assert_eq!(s.line(1), None);
     }
 
 }
