@@ -48,6 +48,9 @@ pub enum ParseError {
     DivisionByZero,
     Overflow,
     TooDeep,
+    /// A bracketed root index, as in `sqrt[3](2)`, has no exact value for
+    /// that radicand in this checker, so it stays grey.
+    UnsupportedRoot,
 }
 
 pub(super) const DEEP: u8 = 64;
@@ -116,6 +119,7 @@ pub fn parse(input: &str) -> Result<Expr, ParseError> {
         deep: 0,
         nodes: 0,
         saw_x: false,
+        integer_end: None,
     };
     p.space();
     if p.peek().is_none() {
@@ -146,6 +150,10 @@ pub(super) struct Parser {
     pub(super) deep: u8,
     pub(super) nodes: usize,
     pub(super) saw_x: bool,
+    /// The end of the last bare integer literal this parser read, when the
+    /// primary it belongs to was that literal. A fraction directly after it
+    /// is a mixed number, never a separate product.
+    pub(super) integer_end: Option<usize>,
 }
 
 impl Parser {
@@ -258,8 +266,22 @@ impl Parser {
     }
 
     pub(super) fn power(&mut self) -> Result<Expr, ParseError> {
-        let base = self.primary()?;
+        let mut base = self.primary()?;
+        let written_end = self.at;
         self.space();
+        // An integer literal immediately followed by a fraction is a mixed
+        // number: `2 1/2` is two and a half, never `2 * (1/2)`. A letter or
+        // any other primary before the fraction keeps its usual meaning.
+        if self.integer_end == Some(written_end)
+            && self.peek().is_some_and(|c| c.is_ascii_digit())
+        {
+            if let Some(fraction) = self.mixed_fraction()? {
+                self.bump()?;
+                base = Expr::Add(Box::new(base), Box::new(fraction));
+                self.integer_end = None;
+                self.space();
+            }
+        }
         if self.eat("^").is_some() {
             return self.written_power(base);
         }
@@ -333,7 +355,19 @@ impl Parser {
             }
             return Ok(out);
         }
+        if self.peek() == Some('√') {
+            self.at += 1;
+            self.space();
+            if self.peek() == Some('[') {
+                return self.indexed_root();
+            }
+            return Ok(Expr::Sqrt(Box::new(self.primary()?)));
+        }
         if self.keyword("sqrt") {
+            self.space();
+            if self.peek() == Some('[') {
+                return self.indexed_root();
+            }
             return Ok(Expr::Sqrt(Box::new(self.call_arg()?)));
         }
         if self.keyword("ln") {
@@ -581,6 +615,91 @@ impl Parser {
         Ok(out)
     }
 
+    /// One bracketed root index and its parenthesized radicand, as in
+    /// `sqrt[3](8)`. Index two is the ordinary square root. Any other index
+    /// is read exactly only when the radicand is a perfect power of that
+    /// degree, so `sqrt[3](8)` folds to the same exact value as `8^(1/3)`;
+    /// an irrational root refuses instead of being approximated.
+    fn indexed_root(&mut self) -> Result<Expr, ParseError> {
+        self.at += 1;
+        self.space();
+        let start = self.at;
+        let mut index = 0u32;
+        while let Some(digit) = self.peek().and_then(|c| c.to_digit(10)) {
+            index = index
+                .checked_mul(10)
+                .and_then(|value| value.checked_add(digit))
+                .ok_or(ParseError::PowerTooLarge)?;
+            self.at += 1;
+        }
+        if self.at == start {
+            return Err(ParseError::UnsupportedRoot);
+        }
+        self.space();
+        if self.eat("]").is_none() {
+            return Err(ParseError::UnsupportedRoot);
+        }
+        let radicand = self.call_arg()?;
+        match index {
+            1 => Ok(radicand),
+            2 => Ok(Expr::Sqrt(Box::new(radicand))),
+            _ => match radicand.constant().and_then(|value| value.exact_root(index)) {
+                Some(value) => Ok(Expr::Number(value)),
+                None => Err(ParseError::UnsupportedRoot),
+            },
+        }
+    }
+
+    /// The fraction part of a mixed number at the current position, as
+    /// `numerator/denominator`. Returns `None` without moving when the text
+    /// is not a plain fraction, so `2 3` stays the invalid `2 3`.
+    fn mixed_fraction(&mut self) -> Result<Option<Expr>, ParseError> {
+        let start = self.at;
+        let mut at = start;
+        while self.s.get(at).is_some_and(|c| c.is_ascii_digit()) {
+            at += 1;
+        }
+        if at == start {
+            return Ok(None);
+        }
+        let slash = self.spaces_from(at);
+        if !matches!(self.s.get(slash), Some('/' | '÷')) {
+            return Ok(None);
+        }
+        if !self
+            .s
+            .get(self.spaces_from(slash + 1))
+            .is_some_and(|c| c.is_ascii_digit())
+        {
+            return Ok(None);
+        }
+        let numerator = match self.number()? {
+            Expr::Number(value) => value,
+            _ => unreachable!("number builds a number"),
+        };
+        self.space();
+        self.at += 1;
+        self.space();
+        let denominator = match self.number()? {
+            Expr::Number(value) => value,
+            _ => unreachable!("number builds a number"),
+        };
+        if denominator.is_zero() {
+            return Err(ParseError::DivisionByZero);
+        }
+        Ok(Some(Expr::Div(
+            Box::new(Expr::Number(numerator)),
+            Box::new(Expr::Number(denominator)),
+        )))
+    }
+
+    fn spaces_from(&self, mut at: usize) -> usize {
+        while self.s.get(at).is_some_and(|c| c.is_whitespace()) {
+            at += 1;
+        }
+        at
+    }
+
     pub(super) fn number(&mut self) -> Result<Expr, ParseError> {
         let (mut n, mut d) = (0i128, 1i128);
         let (mut digits, mut dot, mut places) = (0, false, 0);
@@ -611,9 +730,9 @@ impl Parser {
         if dot && places == 0 {
             return Err(ParseError::Unexpected('.'));
         }
-        Rational::new(n, d)
-            .map(Expr::Number)
-            .ok_or(ParseError::Overflow)
+        let value = Rational::new(n, d).ok_or(ParseError::Overflow)?;
+        self.integer_end = (!dot).then_some(self.at);
+        Ok(Expr::Number(value))
     }
 
     pub(super) fn exponent(&mut self) -> Result<i32, ParseError> {

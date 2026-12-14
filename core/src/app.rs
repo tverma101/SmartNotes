@@ -5498,6 +5498,7 @@ impl App {
                     crate::math::StepError::WeakReading => "Grey: this may be wrong, but the reading is not certain enough to mark it.",
                     crate::math::StepError::IsolatedWrong => "Grey: the next line recovers from the line before this one, so this may have been misread or already corrected.",
                     crate::math::StepError::IncompleteSolutions => "Grey: those solutions are correct, but the full set is not there yet.",
+                    crate::math::StepError::MixedBranches => "Grey: this ± claim does not hold on both the + and - readings, so it is not marked.",
                     crate::math::StepError::NoContext => "Grey: an earlier line was not proven.",
                     crate::math::StepError::UnclearPrecision => "Grey: write the rounded result as a decimal so its precision is clear.",
                     crate::math::StepError::ApproximateContext => "Grey: a rounded line cannot supply exact context.",

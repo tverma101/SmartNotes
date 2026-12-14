@@ -124,7 +124,20 @@ pub const MAX_LINE_BYTES: usize = 8192;
 /// Checks whether `current` has the same exact solution set as `previous`.
 /// `previous` is context, not proof that it is correct; a Right result says
 /// nothing about the first line of a derivation on its own.
+///
+/// A line with `±` is split into its `+` and `-` readings, never rewritten:
+/// both must hold for green, both must fail for red, and one alone stays
+/// grey (see [`check_plus_minus`]).
 pub fn check_step(previous: &str, current: &str) -> Step {
+    if previous.contains('±') || current.contains('±') {
+        return check_plus_minus(previous, current);
+    }
+    check_step_plain(previous, current)
+}
+
+/// The checker proper, on text with no `±` left. `check_step` is the only
+/// caller allowed to expand a written `±`; a lane never invents a sign.
+fn check_step_plain(previous: &str, current: &str) -> Step {
     if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
     }
@@ -465,6 +478,55 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     match check_relations(previous, current) {
         Ok(step) => step,
         Err(e) => Step::Unsupported(e),
+    }
+}
+
+/// Judges one written claim or step with `±` on both signed readings. The
+/// two readings are checked separately, so a stored line is never rewritten
+/// and no sign is ever invented. Both readings right is green; neither right
+/// but both proven wrong is red; anything else (one reading alone, or a
+/// reading the checker cannot decide) is grey. When the line names `x`, the
+/// union of the two readings is also judged as one solution set, so
+/// `x = (5 ± sqrt(1))/2` can prove the complete roots `2` and `3` that a
+/// single reading leaves incomplete.
+fn check_plus_minus(previous: &str, current: &str) -> Step {
+    // More than one ± on a line can mean independent signs. Two matching
+    // readings do not prove every combination, so such a line stays grey.
+    if previous.matches('±').count() > 1 || current.matches('±').count() > 1 {
+        return Step::Unsupported(StepError::MixedBranches);
+    }
+    let plus = check_step_plain(
+        &previous.replace('±', "+"),
+        &current.replace('±', "+"),
+    );
+    let minus = check_step_plain(
+        &previous.replace('±', "-"),
+        &current.replace('±', "-"),
+    );
+    match (&plus, &minus) {
+        (Step::Right, Step::Right) => return Step::Right,
+        (Step::Right, _) | (_, Step::Right) => {
+            return Step::Unsupported(StepError::MixedBranches)
+        }
+        _ => {}
+    }
+    if previous.contains('x') || current.contains('x') {
+        let branches = |line: &str| {
+            if line.contains('±') {
+                format!("{} or {}", line.replace('±', "+"), line.replace('±', "-"))
+            } else {
+                line.to_string()
+            }
+        };
+        match check_step_plain(&branches(previous), &branches(current)) {
+            Step::Right => return Step::Right,
+            Step::Wrong { counterexample } => return Step::Wrong { counterexample },
+            Step::Unsupported(_) => {}
+        }
+    }
+    match (plus, minus) {
+        (Step::Wrong { counterexample }, Step::Wrong { .. }) => Step::Wrong { counterexample },
+        _ => Step::Unsupported(StepError::MixedBranches),
     }
 }
 

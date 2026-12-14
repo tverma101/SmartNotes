@@ -107,6 +107,100 @@ fn parenthesized_half_powers_desugar_to_square_roots() {
 }
 
 #[test]
+fn mixed_numbers_read_as_one_value() {
+    use crate::check::{check, LineState};
+    assert_eq!(value("2 1/2"), Rational::new(5, 2).unwrap());
+    assert_eq!(value("2 1/2 + 1 3/4"), Rational::new(17, 4).unwrap());
+    assert_eq!(value("-2 1/2"), Rational::new(-5, 2).unwrap());
+    assert_eq!(value("2 12/5"), Rational::new(22, 5).unwrap());
+    assert_eq!(
+        check(&["x = 2 1/2 + 1 3/4", "x = 4 1/4"]).lines,
+        vec![LineState::Premise, LineState::Proven]
+    );
+    assert_eq!(
+        check_step("x=5/2", "x=2 1/2"),
+        Step::Right
+    );
+    assert_eq!(
+        check_step("2 1/2 + 1 3/4 = 4 1/4", "2 1/2 + 1 3/4 = 4 1/4"),
+        Step::Right
+    );
+    assert!(matches!(
+        check_step("2 1/2 + 1 3/4 = 4 1/4", "2 1/2 + 1 3/4 = 4 3/4"),
+        Step::Wrong { .. }
+    ));
+    // A letter before a fraction is not a whole part, and two answers on
+    // one line are never joined into a mixed number.
+    assert_eq!(parse("x 1/2"), Err(ParseError::Unexpected('1')));
+    assert!(parse("1 1/2, 3 1/2").is_err());
+}
+
+#[test]
+fn plus_minus_claims_need_both_branches() {
+    use crate::check::{check, LineState};
+    assert_eq!(
+        check(&["x^2 - 5x + 6 = 0", "x = (5 ± sqrt(1))/2"]).lines,
+        vec![LineState::Premise, LineState::Proven]
+    );
+    assert!(matches!(
+        check(&["x^2 - 5x + 6 = 0", "x = (5 ± sqrt(2))/2"]).lines[1],
+        LineState::Wrong { .. }
+    ));
+    // Only the + reading holds, so the claim is not green.
+    assert_eq!(
+        check(&["x = 3", "x = (5 ± sqrt(1))/2"]).lines[1],
+        LineState::Unsupported(StepError::MixedBranches)
+    );
+    assert_eq!(
+        check_step("2 + 3 = 5", "2 ± 3 = 5"),
+        Step::Unsupported(StepError::MixedBranches)
+    );
+    // Two independent ± signs can differ from the all-plus and all-minus
+    // readings, so a line with more than one stays grey.
+    assert_eq!(
+        check_step(
+            "(1 ± 1) + (1 ± 1) = 2 ± 2",
+            "(1 ± 1) + (1 ± 1) = 2 ± 2"
+        ),
+        Step::Unsupported(StepError::MixedBranches)
+    );
+    assert_eq!(
+        check_step("x^2 - 5x + 6 = 0", "x = (5 ± sqrt(1))/2"),
+        Step::Right
+    );
+    // The written Unicode radical is the same square root.
+    assert_eq!(value("√1"), Rational::ONE);
+    assert_eq!(value("√4"), Rational::from_int(2));
+    assert_eq!(
+        check_step("x^2 - 5x + 6 = 0", "x = (5 ± √1)/2"),
+        Step::Right
+    );
+}
+
+#[test]
+fn indexed_roots_read_like_fractional_powers() {
+    use crate::check::{check, LineState};
+    assert_eq!(parse("sqrt[3](8)"), parse("8^(1/3)"));
+    assert_eq!(value("sqrt[3](8)"), Rational::from_int(2));
+    assert_eq!(value("sqrt[3](8) + 1"), Rational::from_int(3));
+    assert_eq!(value("sqrt[3](-8)"), Rational::from_int(-2));
+    assert_eq!(value("√[3](8)"), Rational::from_int(2));
+    assert_eq!(parse("sqrt[2](9)"), Ok(Expr::Sqrt(Box::new(n(9, 1)))));
+    assert_eq!(check(&["sqrt[3](8) = 2"]).lines, vec![LineState::Proven]);
+    assert_eq!(
+        check(&["8^(1/3) = 2", "sqrt[3](8) = 2"]).lines,
+        vec![LineState::Proven, LineState::Proven]
+    );
+    assert!(matches!(
+        check(&["sqrt[3](8) = 3"]).lines[0],
+        LineState::Wrong { .. }
+    ));
+    // A non-perfect root has no exact value here and stays grey.
+    assert_eq!(parse("sqrt[3](2)"), Err(ParseError::UnsupportedRoot));
+    assert_eq!(parse("sqrt[3]"), Err(ParseError::UnexpectedEnd));
+}
+
+#[test]
 fn division_by_zero_fails_closed() {
     assert_eq!(parse("1/0"), Err(ParseError::DivisionByZero));
     assert_eq!(parse("x/(2-2)"), Err(ParseError::DivisionByZero));

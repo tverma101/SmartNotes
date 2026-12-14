@@ -204,7 +204,7 @@ pub fn is_constant_claim(input: &str) -> bool {
         if expr.names_x() || !constant_shape(&expr) {
             return false;
         }
-        special |= expr.has_special() || part.contains("^(");
+        special |= expr.has_special() || part.contains("^(") || part.contains("sqrt[");
     }
     special
 }

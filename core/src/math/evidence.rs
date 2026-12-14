@@ -1403,6 +1403,9 @@ pub enum StepError {
     /// missing. Nothing written is false, so the line is grey, never red;
     /// only the complete set is green.
     IncompleteSolutions,
+    /// A written `±` claim does not hold on both signed readings: one
+    /// reading alone was proven, so the line is ambiguous and stays grey.
+    MixedBranches,
     /// An equation and an inequality cannot be compared as one step.
     MixedRelations,
     /// A polynomial interval boundary is not rational, so no exact span exists.

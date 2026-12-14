@@ -3072,7 +3072,7 @@ fn deleting_all_picked_notes_in_the_trash_uses_their_indices_not_their_order() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |_| {});
     let n = d.app.notes.len();
-    for (i, note) in d.app.notes.iter_mut().enumerate().take(n) {
+    for (i, note) in d.app.notes.iter_mut().enumerate() {
         note.name = format!("note {}", n - i);
         note.trashed = Some(1);
     }
