@@ -78,6 +78,16 @@ impl QuantityScope {
     /// A set, given function, model variable or coordinate point is not a
     /// scalar quantity, even when a later line gives it a scalar shape.
     pub fn with_reserved(lines: &[&str], reserved: &HashSet<char>) -> Self {
+        // A cheap filter keeps ordinary algebra boxes from allocating the
+        // scan vectors. The full walk below still reads the box once.
+        if !lines.iter().any(|raw| {
+            let text = raw.trim();
+            !text.is_empty()
+                && text.len() <= MAX_LINE_BYTES
+                && (maybe_scalar(text) || maybe_trig(text))
+        }) {
+            return Self::default();
+        }
         let count = lines.len();
         let mut reserved = reserved.clone();
         let mut blocked: HashSet<char> = HashSet::new();
@@ -85,6 +95,9 @@ impl QuantityScope {
         let mut trig: Vec<Option<TrigLine<'_>>> = Vec::new();
         let mut trig_written: HashSet<char> = HashSet::new();
         let mut used = HashSet::new();
+        let mut referenced = HashSet::new();
+        let mut repeated = HashSet::new();
+        let mut seen: HashMap<char, &str> = HashMap::new();
         let mut any_trig = false;
         let mut candidate = false;
         // One walk reads every line for every decision this lane needs:
@@ -146,9 +159,21 @@ impl QuantityScope {
                     blocked.insert(name);
                 }
             }
-            if let Some((_, left, right, _)) = entry {
+            if let Some((name, left, right, _)) = entry {
                 used.extend(names(left));
                 used.extend(names(right));
+                if !right.contains("^c") && !right.contains("^C") {
+                    referenced.extend(names(right));
+                }
+                if let Some(name) = name {
+                    if names(right).is_empty()
+                        && seen
+                            .insert(name, right)
+                            .is_some_and(|old| same_exact(old, right) != Some(true))
+                    {
+                        repeated.insert(name);
+                    }
+                }
             }
             scanned.push(entry);
         }
@@ -177,7 +202,6 @@ impl QuantityScope {
         // It belongs to the quantity lane only when another scalar line uses
         // the name, as in `A = pi*r^2`. Sequence context stays visible to its
         // own scope either way.
-        let (referenced, repeated) = sequence_facts(&scanned);
         for (at, entry) in scanned.iter().enumerate() {
             if let Some(scope) = trig.as_mut() {
                 if scope.lines.get(at).is_some_and(Option::is_some) {
@@ -329,32 +353,6 @@ impl QuantityScope {
     pub fn line(&self, at: usize) -> Option<&QuantityLine> {
         self.lines.get(at).and_then(Option::as_ref)
     }
-}
-
-/// The two sequence facts the main pass needs, read in one scan: names used
-/// by a right side, and names with two different written values. A bare
-/// `r = 3` can be sequence context, but a second value for `r` is a quantity
-/// conflict. Only a right side can use a quantity name, because the left side
-/// of a scalar definition is the name it defines.
-fn sequence_facts(scanned: &[ScalarLine<'_>]) -> (HashSet<char>, HashSet<char>) {
-    let mut referenced = HashSet::new();
-    let mut seen: HashMap<char, &str> = HashMap::new();
-    let mut repeated = HashSet::new();
-    for &(name, _, right, _) in scanned.iter().flatten() {
-        if !right.contains("^c") && !right.contains("^C") {
-            referenced.extend(names(right));
-        }
-        if let Some(name) = name {
-            if names(right).is_empty()
-                && seen
-                    .insert(name, right)
-                    .is_some_and(|old| same_exact(old, right) != Some(true))
-            {
-                repeated.insert(name);
-            }
-        }
-    }
-    (referenced, repeated)
 }
 
 /// A cheap first filter before the scalar reader. The quantity lane never
@@ -1508,6 +1506,17 @@ mod tests {
         let s = scope(&["sin(x)=3/5", "cos(x)=4/5"]);
         assert_eq!(s.line(0), None);
         assert_eq!(s.line(1), None);
+    }
+
+    #[test]
+    fn uppercase_physics_names_are_angle_names() {
+        for angle in ["E", "I"] {
+            let s = scope(&[
+                &format!("sin({angle})=3/5"),
+                &format!("csc({angle})=5/3"),
+            ]);
+            assert_eq!(s.line(1), Some(&QuantityLine::Right), "{angle}");
+        }
     }
 
     #[test]

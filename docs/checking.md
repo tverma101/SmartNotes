@@ -450,7 +450,7 @@ stays grey. A given written alone keeps its old lane, and `sin(x) = ...`
 remains a trigonometric equation, not a named-angle given.
 
 Exact Bernoulli and binomial checking covers explicitly stated models in a
-typed box. A model line is `X ~ Bernoulli(p)` or `X ~ Binomial(n, p)`, where
+typed box or handwritten question. A model line is `X ~ Bernoulli(p)` or `X ~ Binomial(n, p)`, where
 `X` is one letter, `p` is an exact rational in `[0, 1]` (a fraction, an exact
 decimal or a percent), and `n` is an integer from 0 through 64. Like a
 `given`, a model applies only inside its own box, may be written before or

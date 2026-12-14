@@ -1252,6 +1252,13 @@ mod tests {
         let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("csc(a)=-5/3")]);
         let states = read_question(&n, 0, &mut reader);
         assert!(matches!(states[1], LineState::Wrong { .. }));
+        // The other undecided-sign forms stay grey too.
+        let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("cos(a)=-4/5")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert!(matches!(states[1], LineState::Unsupported(_)));
+        let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("tan(a)=3/4")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert!(matches!(states[1], LineState::Unsupported(_)));
         // A wrong magnitude is red with the exact values.
         let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("cos(a)=3/5")]);
         let states = read_question(&n, 0, &mut reader);

@@ -213,3 +213,17 @@ fn imaginary_and_euler_letters_are_not_mean_unknowns() {
         );
     }
 }
+
+#[test]
+fn uppercase_physics_names_are_real_mean_unknowns() {
+    for letter in ["E", "I"] {
+        assert_eq!(
+            check_step(
+                &format!("mean(3,5,7,{letter})=6"),
+                &format!("{letter}=9"),
+            ),
+            Step::Right,
+            "{letter} is an ordinary physics name"
+        );
+    }
+}

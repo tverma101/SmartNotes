@@ -345,7 +345,7 @@ fn check_inner_with_deps(
     cache: Option<&mut CheckCache>,
 ) -> (Derivation, Vec<Option<Vec<usize>>>) {
     let Some(unknown) = crate::math::one_unknown(lines) else {
-        return check_named_with_deps(lines, cache);
+        return check_named_with_deps(lines, cache, None);
     };
     let quantities = quantity_scope(lines);
     let written: Vec<String> = lines
@@ -363,7 +363,7 @@ fn check_inner_with_deps(
         })
         .collect();
     let named: Vec<&str> = written.iter().map(String::as_str).collect();
-    let (mut derivation, deps) = check_named_with_deps(&named, cache);
+    let (mut derivation, deps) = check_named_with_deps(&named, cache, Some(quantities));
     for state in &mut derivation.lines {
         rename_evidence(state, unknown.written());
     }
@@ -373,6 +373,7 @@ fn check_inner_with_deps(
 fn check_named_with_deps(
     lines: &[&str],
     mut cache: Option<&mut CheckCache>,
+    quantities: Option<QuantityScope>,
 ) -> (Derivation, Vec<Option<Vec<usize>>>) {
     let mut states = Vec::with_capacity(lines.len());
     let mut deps: Vec<Option<Vec<usize>>> = vec![None; lines.len()];
@@ -406,10 +407,15 @@ fn check_named_with_deps(
     // are not scalar quantities.
     let givens = GivenScope::new(lines);
     let probs = ProbabilityScope::new(lines);
-    let mut reserved = givens.names();
-    reserved.extend(discrete_scope.names());
-    reserved.extend(probs.names());
-    let quantities = QuantityScope::with_reserved(lines, &reserved);
+    let quantities = match quantities {
+        Some(quantities) => quantities,
+        None => {
+            let mut reserved = givens.names();
+            reserved.extend(discrete_scope.names());
+            reserved.extend(probs.names());
+            QuantityScope::with_reserved(lines, &reserved)
+        }
+    };
     for (i, line) in lines.iter().enumerate() {
         // Past the per-line input budget a line is grey, never parsed, so no
         // single line can force unbounded checker work. Context lines are
