@@ -9543,3 +9543,14 @@ fn given_and_model_names_are_not_scalar_quantities() {
     let model = crate::check::check(&["B ~ Bernoulli(1/3)", "r=3", "B=pi*r^2", "B=9*pi"]);
     assert!(!matches!(model.lines[3], crate::check::LineState::Proven));
 }
+
+#[test]
+fn one_sided_unit_lines_do_not_reach_algebra() {
+    for (previous, current) in [("m=2", "2 m=10"), ("2 m=10", "m=5")] {
+        assert_eq!(
+            check_step(previous, current),
+            Step::Unsupported(StepError::UnsupportedQuantity),
+            "{previous} then {current}"
+        );
+    }
+}

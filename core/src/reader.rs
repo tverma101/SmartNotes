@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
-pub(crate) const CHECKER_VERSION: u64 = 40;
+pub(crate) const CHECKER_VERSION: u64 = 41;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
@@ -1247,6 +1247,17 @@ mod tests {
         let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("cos(a)=3/5")]);
         let states = read_question(&n, 0, &mut reader);
         assert!(!matches!(states[1], LineState::Proven | LineState::Wrong { .. }));
+    }
+
+    #[test]
+    fn a_one_sided_unit_line_stays_grey_in_a_reader_box() {
+        let n = note();
+        let mut reader = fixture(&n, &[strong("m=2"), strong("2 m=10")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert!(
+            !matches!(states[1], LineState::Proven | LineState::Wrong { .. }),
+            "a one-sided unit line must not become a scalar verdict: {states:?}"
+        );
     }
 
     #[test]

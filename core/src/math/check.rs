@@ -151,6 +151,13 @@ fn check_step_plain(previous: &str, current: &str) -> Step {
     if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
     }
+    // A unit shape with a quantity on only one side is not an algebra step.
+    // The typed path keeps these lines out before it reaches here; the reader
+    // path does not, so refuse them here as well instead of turning `2 m=10`
+    // into a false red scalar equation.
+    if is_one_sided_unit_line(previous) || is_one_sided_unit_line(current) {
+        return Step::Unsupported(StepError::UnsupportedQuantity);
+    }
     if let Some((previous, current, name)) = normalize_pair(previous, current) {
         return restore(check_step(&previous, &current), name);
     }

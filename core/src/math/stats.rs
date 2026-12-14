@@ -471,7 +471,7 @@ fn split_paren_body(text: &str) -> Option<(&str, &str)> {
 }
 
 /// One free unknown written as a list slot: one ASCII letter other than
-/// Euler's `e`, or the word `theta` and the letter `θ`.
+/// Euler's `e` or the imaginary `i`, or the word `theta` and the letter `θ`.
 fn unknown_token(text: &str) -> Option<char> {
     let text = text.trim();
     if text.eq_ignore_ascii_case("theta") || text == "θ" {
@@ -482,6 +482,7 @@ fn unknown_token(text: &str) -> Option<char> {
     if chars.next().is_some()
         || !letter.is_ascii_alphabetic()
         || letter.eq_ignore_ascii_case(&'e')
+        || letter.eq_ignore_ascii_case(&'i')
     {
         return None;
     }

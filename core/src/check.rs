@@ -336,7 +336,16 @@ fn check_inner_with_deps(
     };
     let written: Vec<String> = lines
         .iter()
-        .map(|line| crate::math::rewrite(line, unknown))
+        .map(|line| {
+            // A one-sided unit line is not an algebra equation. Keep its
+            // written name so the unit guard below can refuse it instead of
+            // rewriting `2 m=10` into a scalar equation in `x`.
+            if is_one_sided_unit_line(line) {
+                line.to_string()
+            } else {
+                crate::math::rewrite(line, unknown)
+            }
+        })
         .collect();
     let named: Vec<&str> = written.iter().map(String::as_str).collect();
     let (mut derivation, deps) = check_named_with_deps(&named, cache);

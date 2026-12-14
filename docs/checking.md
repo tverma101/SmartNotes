@@ -1265,8 +1265,12 @@ of them, and these forms are read: `[1, 2] = [1, 2]`, `[1, 2] + [3, 4]`,
 `[1, 2, 3] x [4, 5, 6]` (also written with `×`) in three dimensions, and the magnitude `|[3, 4]|` or
 `|[3, 4]|^2`. Square brackets always mean a vector here and never a set; a
 set is written with braces. Spacing around an operator is free, so
-`[1,2]+[3,4]` reads the same as `[1, 2] + [3, 4]`. Subtraction is outside
-this slice, so `[1, 2] - [3, 4]` stays grey. A wrong component is red with
+`[1,2]+[3,4]` reads the same as `[1, 2] + [3, 4]`. A parenthesised
+coordinate vector is read too: `(1, 2) = (1, 2)`,
+`(3, 4) - (1, 1) = (2, 3)`, `(1, 2)*3 = (3, 6)` and
+`3*(1, 2) = (3, 6)`. Both sides of one claim must use the same spelling;
+bracket subtraction stays grey, as do mixed brackets and parentheses and
+named vectors such as `AB`. A wrong component is red with
 its 1-based index and both exact values, two vectors of different dimensions
 are red with both dimensions,
 and a dot product written as a componentwise product is red with the exact
@@ -1559,7 +1563,12 @@ rational values.
 Decimals are exact rationals (`0.1` is `1/10`), never floating-point
 measurements, so no tolerance is ever applied. A list may be written
 inline in the claim, `mean of [2, 3, 3, 7, 10] = (2+3+3+7+10)/5 = 5`, or
-declared once per typed box or handwritten question, `data = [2, 3, 3, 7,
+written `mean(2, 3, 3, 7, 10) = 3` and `median(2, 3, 3, 7, 10) = 3`; only
+mean and median use the parenthesised form. A mean list with one missing
+value, such as `mean(3, 5, 7, x) = 6`, is an equation for that value:
+`x = 9` is green, `x = 8` is red, and a different letter stays grey. A
+median list with a missing value stays grey. A list may also be declared
+once per typed box or handwritten question, `data = [2, 3, 3, 7,
 10]` followed by `mean = 5`; then the declaration may sit before or after
 its claims, and is itself unmarked context. Repeating the same exact
 list is one context, but a missing, malformed, conflicting, empty or

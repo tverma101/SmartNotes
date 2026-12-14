@@ -199,3 +199,17 @@ fn existing_bracket_and_scoped_claims_keep_their_verdicts() {
         ]
     );
 }
+
+#[test]
+fn imaginary_and_euler_letters_are_not_mean_unknowns() {
+    for letter in ["i", "I", "e", "E"] {
+        let step = check_step(
+            &format!("mean(3,5,7,{letter})=6"),
+            &format!("{letter}=9"),
+        );
+        assert!(
+            !matches!(step, Step::Right),
+            "{letter} is not a real unknown: {step:?}"
+        );
+    }
+}
