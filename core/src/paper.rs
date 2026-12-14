@@ -1,5 +1,5 @@
 //! Draws a note's pages: paper, pictures, words, question frames and ink.
-use crate::app::{App, CachedInk, ExplainUi, Field, Hit, LiveMark, Screen, Tool, HINT, RUB_SIZES, SIZES};
+use crate::app::{App, CachedInk, ExplainUi, Field, Hit, LiveCache, LiveMark, Screen, Tool, HINT, MARKER_SIZES, RUB_SIZES, SIZES};
 use crate::draw::{rect, Camera, Face, Layer, Pattern, Rect, Shape as Mark, Text};
 use crate::graph::Drawn;
 use crate::check::LineState;
@@ -79,37 +79,145 @@ fn cache_put<K: Eq + std::hash::Hash + Copy, V>(
     cache.insert(key, value);
 }
 
+/// Adds one capsule of a ribbon, or one grain mark for a pencil.
+fn put(l: &mut Layer, nib: Nib, a: (f32, f32, f32), b: (f32, f32, f32), c: Rgba) {
+    if nib == Nib::Pencil {
+        l.grain([a.0, a.1], [b.0, b.1], a.2, b.2, c);
+    } else {
+        l.capsule([a.0, a.1], [b.0, b.1], a.2, b.2, c);
+    }
+}
+
+/// Appends one curved segment of a ribbon, starting at `last`. The segment
+/// uses the next point only when there is one, so the last segment of a
+/// growing stroke is the only shape that changes when a point arrives.
+fn segment(l: &mut Layer, pts: &[Point], i: usize, last: (f32, f32, f32), nib: Nib, dy: f32, c: Rgba) -> (f32, f32, f32) {
+    let (a, b) = (pts[i - 1], pts[i]);
+    // Curve from midpoint to midpoint, bending at each sample.
+    let end = match pts.get(i + 1) {
+        Some(n) => ((b.x + n.x) / 2.0, (b.y + n.y) / 2.0 + dy, (b.r + n.r) / 2.0),
+        None => (b.x, b.y + dy, b.r),
+    };
+    let from = last;
+    let n = (((a.x - b.x).hypot(a.y - b.y) / 2.2).ceil() as usize).clamp(1, 12);
+    let mut last = last;
+    for k in 1..=n {
+        let t = k as f32 / n as f32;
+        let q = |s: f32, m: f32, e: f32| (1.0 - t) * (1.0 - t) * s + 2.0 * t * (1.0 - t) * m + t * t * e;
+        let to = (q(from.0, b.x, end.0), q(from.1, b.y + dy, end.1), q(from.2, b.r, end.2));
+        put(l, nib, last, to, c);
+        last = to;
+    }
+    last
+}
+
 /// A smooth ribbon through the pen's points.
 pub(crate) fn ribbon(l: &mut Layer, pts: &[Point], nib: Nib, dy: f32, c: Rgba) {
     let Some(first) = pts.first() else { return };
     let mut last = (first.x, first.y + dy, first.r);
-    let mut put = |a: (f32, f32, f32), b: (f32, f32, f32)| {
-        if nib == Nib::Pencil {
-            l.grain([a.0, a.1], [b.0, b.1], a.2, b.2, c);
-        } else {
-            l.capsule([a.0, a.1], [b.0, b.1], a.2, b.2, c);
-        }
-    };
     if pts.len() == 1 {
-        return put(last, (last.0 + 0.01, last.1, last.2));
+        put(l, nib, last, (last.0 + 0.01, last.1, last.2), c);
+        return;
     }
     for i in 1..pts.len() {
-        let (a, b) = (pts[i - 1], pts[i]);
-        // Curve from midpoint to midpoint, bending at each sample.
-        let end = match pts.get(i + 1) {
-            Some(n) => ((b.x + n.x) / 2.0, (b.y + n.y) / 2.0 + dy, (b.r + n.r) / 2.0),
-            None => (b.x, b.y + dy, b.r),
-        };
-        let from = last;
-        let n = (((a.x - b.x).hypot(a.y - b.y) / 2.2).ceil() as usize).clamp(1, 12);
-        for k in 1..=n {
-            let t = k as f32 / n as f32;
-            let q = |s: f32, m: f32, e: f32| (1.0 - t) * (1.0 - t) * s + 2.0 * t * (1.0 - t) * m + t * t * e;
-            let to = (q(from.0, b.x, end.0), q(from.1, b.y + dy, end.1), q(from.2, b.r, end.2));
-            put(last, to);
-            last = to;
-        }
+        last = segment(l, pts, i, last, nib, dy, c);
     }
+}
+
+/// The fields that make a cached live ribbon safe to reuse. A different
+/// note, pen, colour, paper, hint gap, camera or viewport cannot share it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct LiveKey {
+    note: crate::model::Id,
+    nib: Nib,
+    color: Rgba,
+    paper: Rgba,
+    dy: f32,
+    camera: [f32; 3],
+    density: f32,
+    w: f32,
+    h: f32,
+    pen: f32,
+}
+
+fn cache_matches(c: &LiveCache, key: &LiveKey) -> bool {
+    c.key == *key
+}
+
+fn live_cache(key: &LiveKey, points: usize, stable: usize, layer: usize, last: (f32, f32, f32), built: usize) -> LiveCache {
+    LiveCache {
+        key: *key,
+        points,
+        stable,
+        layer,
+        last: [last.0, last.1, last.2],
+        built,
+    }
+}
+
+/// Draws the live pen stroke by keeping the final shapes in `layer` and
+/// rebuilding only the moving tail. The stable prefix never depends on the
+/// newest point: a point changes only the segment before it and adds one.
+#[allow(clippy::too_many_arguments)]
+fn live_stroke(
+    layer: &mut Layer,
+    other: &mut Layer,
+    points: &[Point],
+    nib: Nib,
+    color: Rgba,
+    dy: f32,
+    cache: Option<LiveCache>,
+    key: &LiveKey,
+    scale: f32,
+) -> Option<LiveCache> {
+    // The inactive layer is always empty while one stroke is live.
+    other.clear(scale, false);
+    let n = points.len();
+    let usable = cache.filter(|c| c.points <= n && c.layer == layer.shapes.len() && cache_matches(c, key));
+    if usable.is_none() {
+        layer.clear(scale, false);
+    }
+    if n == 0 {
+        return None;
+    }
+    let first = points[0];
+    let start = (first.x, first.y + dy, first.r);
+    if n == 1 {
+        put(layer, nib, start, (start.0 + 0.01, start.1, start.2), color);
+        return Some(live_cache(key, 1, 0, layer.shapes.len(), start, 1));
+    }
+    if let Some(mut c) = usable {
+        if c.points == n {
+            c.built = 0;
+            return Some(c);
+        }
+        // Drop the old moving tail. The finished prefix stays in the layer.
+        layer.shapes.truncate(c.stable);
+        let mut last = (c.last[0], c.last[1], c.last[2]);
+        let mut built = 0;
+        let first_i = if c.points <= 1 { 1 } else { c.points - 1 };
+        for i in first_i..=n - 2 {
+            last = segment(layer, points, i, last, nib, dy, color);
+            built += 1;
+        }
+        let stable = layer.shapes.len();
+        let stable_last = last;
+        let _ = segment(layer, points, n - 1, last, nib, dy, color);
+        built += 1;
+        return Some(live_cache(key, n, stable, layer.shapes.len(), stable_last, built));
+    }
+    // A new stroke, or one whose key changed: build the stable prefix once.
+    let mut last = start;
+    let mut built = 0;
+    for i in 1..=n - 2 {
+        last = segment(layer, points, i, last, nib, dy, color);
+        built += 1;
+    }
+    let stable = layer.shapes.len();
+    let stable_last = last;
+    let _ = segment(layer, points, n - 1, last, nib, dy, color);
+    built += 1;
+    Some(live_cache(key, n, stable, layer.shapes.len(), stable_last, built))
 }
 
 /// Faint marks for a paper style.
@@ -264,7 +372,9 @@ impl App {
         let dim = self.dark();
         let s = &mut self.scene;
         s.camera = cam;
-        for l in [&mut s.under, &mut s.mid, &mut s.live, &mut s.live_marker, &mut s.over] {
+        // The live layers are cleared by `draw_live`: a live stroke keeps
+        // its finished ribbon there so a new point only builds its tail.
+        for l in [&mut s.under, &mut s.mid, &mut s.over] {
             l.clear(scale, false);
         }
         let note = &self.notes[id];
@@ -636,10 +746,48 @@ impl App {
                 (rect(f.x, f.y, f.w, f.h + extra), rect(f.x, f.bottom(), f.w, extra))
             })),
         };
+        let scale = self.camera.zoom * self.scene.density;
+        // A live pen stroke keeps its layer between redraws. A new point
+        // rebuilds only the moving last segment; the finished prefix stays.
+        if let Some((_, Live::Draw { points, nib, color, dy, .. })) = self.live.as_ref() {
+            let note = match self.screen {
+                Screen::Note(i) => self.notes.get(i).map_or(0, |n| n.id),
+                _ => 0,
+            };
+            let pen = match nib {
+                Nib::Marker => MARKER_SIZES[kit.marker_size as usize],
+                n => SIZES[kit.sizes[*n as usize % 4] as usize],
+            };
+            let key = LiveKey {
+                note,
+                nib: *nib,
+                color: *color,
+                paper,
+                dy: *dy,
+                camera: [self.camera.x, self.camera.y, self.camera.zoom],
+                density: self.scene.density,
+                w: self.w,
+                h: self.h,
+                pen,
+            };
+            let c = if *nib == Nib::Marker { *color } else { seen(*color, paper) };
+            let cache = self.live_ribbon.take();
+            let (layer, other) = if *nib == Nib::Marker {
+                (&mut self.scene.live_marker, &mut self.scene.live)
+            } else {
+                (&mut self.scene.live, &mut self.scene.live_marker)
+            };
+            // The live points already carry the page shift; the old draw
+            // passed no extra `dy`, so the cache does the same.
+            self.live_ribbon = live_stroke(layer, other, points, *nib, c, 0.0, cache, &key, scale);
+            return;
+        }
+        self.live_ribbon = None;
         let s = &mut self.scene;
+        s.live.clear(scale, false);
+        s.live_marker.clear(scale, false);
         match self.live.as_ref().map(|l| &l.1) {
-            Some(Live::Draw { points, nib: Nib::Marker, color, .. }) => ribbon(&mut s.live_marker, points, Nib::Marker, 0.0, *color),
-            Some(Live::Draw { points, nib, color, .. }) => ribbon(&mut s.live, points, *nib, 0.0, seen(*color, paper)),
+            Some(Live::Draw { .. }) => {}
             Some(Live::Shape { from, to }) => {
                 for p in shapes::stretch(kit.shape, *from, *to, SIZES[kit.sizes[kit.nib as usize % 4] as usize]) {
                     ribbon(&mut s.live, &p, Nib::Ball, 0.0, seen(kit.color, paper));
@@ -1342,10 +1490,73 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{INK_LIMIT, MINI_LIMIT};
+    use super::{live_stroke, ribbon, LiveKey, INK_LIMIT, MINI_LIMIT};
     use crate::app::App;
+    use crate::draw::Layer;
     use crate::model::{Body, Item, Nib, Note, Page, Point, Question, PAGE_H};
     use crate::theme::{INK, OK};
+
+    fn live_points(n: usize) -> Vec<Point> {
+        (0..n)
+            .map(|i| Point {
+                x: 100.0 + (i % 900) as f32,
+                y: 300.0 + (i / 900) as f32 * 24.0 + if i % 2 == 0 { 0.0 } else { 1.5 },
+                r: 1.3,
+            })
+            .collect()
+    }
+
+    fn same_shapes(a: &[crate::draw::Shape], b: &[crate::draw::Shape]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| a.a == b.a && a.b == b.b && a.fill == b.fill && a.edge == b.edge && a.kind == b.kind)
+    }
+
+    #[test]
+    fn a_live_redraw_builds_only_the_new_tail_and_matches_a_full_ribbon() {
+        let pts = live_points(2000);
+        let key = LiveKey {
+            note: 1,
+            nib: Nib::Ball,
+            color: INK,
+            paper: INK,
+            dy: 0.0,
+            camera: [0.0, 0.0, 1.0],
+            density: 2.0,
+            w: 1200.0,
+            h: 750.0,
+            pen: 1.3,
+        };
+        let mut layer = Layer::default();
+        let mut other = Layer::default();
+        let mut cache = None;
+        for nib in [Nib::Ball, Nib::Pencil, Nib::Marker] {
+            let mut key = key;
+            key.nib = nib;
+            cache = None;
+            let mut last_built = 0;
+            for n in 1..=pts.len() {
+                cache = live_stroke(&mut layer, &mut other, &pts[..n], nib, INK, 0.0, cache, &key, 2.0);
+                last_built = cache.as_ref().unwrap().built;
+            }
+            assert!(last_built <= 2, "the last {nib:?} redraw built {last_built} segments");
+            let mut full = Layer::default();
+            ribbon(&mut full, &pts, nib, 0.0, INK);
+            assert!(same_shapes(&layer.shapes, &full.shapes), "the cached {nib:?} ribbon differs from a full ribbon");
+        }
+
+        // Dropping the cache rebuilds the whole known prefix, and a changed
+        // pen key cannot reuse the old one.
+        let mut changed = key;
+        changed.pen += 0.5;
+        let rebuilt = live_stroke(&mut layer, &mut other, &pts, Nib::Ball, INK, 0.0, cache, &changed, 2.0);
+        assert_eq!(rebuilt.as_ref().unwrap().built, pts.len() - 1);
+        let mut full = Layer::default();
+        ribbon(&mut full, &pts, Nib::Ball, 0.0, INK);
+        assert!(same_shapes(&layer.shapes, &full.shapes));
+        let again = live_stroke(&mut layer, &mut other, &pts, Nib::Ball, INK, 0.0, None, &key, 2.0);
+        assert_eq!(again.as_ref().unwrap().built, pts.len() - 1);
+        assert!(same_shapes(&layer.shapes, &full.shapes));
+    }
 
     #[test]
     fn a_question_is_grouped_when_it_is_first_drawn() {

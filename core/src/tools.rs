@@ -166,6 +166,7 @@ impl App {
         let Some(live) = live else { return };
         self.aid.starting();
         let grab = matches!(live, Live::Grab { .. } | Live::Words { .. } | Live::Grow { .. });
+        self.live_ribbon = None;
         self.live = Some((p.id, live));
         if !grab && self.shelf.prefs.hide {
             self.chrome_at = None;
@@ -241,6 +242,7 @@ impl App {
                 let pressure = if p.kind == Kind::Mouse { 0.5 } else { p.pressure };
                 let r = width(*nib, size, pressure, d);
                 if *nib == Nib::Marker && kit.straight {
+                    self.live_ribbon = None;
                     points.truncate(1);
                     // Nearly level is level.
                     let y = if (y - points[0].y).abs() < (x - points[0].x).abs() * 0.12 { points[0].y } else { y };
@@ -356,6 +358,7 @@ impl App {
                 if let Some(s) = shapes::tidy(points) {
                     *points = s;
                     *held = true;
+                    self.live_ribbon = None;
                 } else {
                     still.2 = f64::INFINITY;
                 }
@@ -367,6 +370,7 @@ impl App {
     /// Drops whatever the pen was doing.
     pub(crate) fn cancel(&mut self) {
         let Some((_, live)) = self.live.take() else { return };
+        self.live_ribbon = None;
         self.chrome_at = Some(self.now);
         if let Some(n) = self.note_mut() {
             let items = n.items_mut();
@@ -385,6 +389,7 @@ impl App {
 
     pub(crate) fn end(&mut self) {
         let Some((_, live)) = self.live.take() else { return };
+        self.live_ribbon = None;
         self.chrome_at = Some(self.now + CHROME_BACK);
         let (kit, tool) = (self.shelf.kit, self.tool);
         let heard = self.recording.map(|(id, since)| (id, (self.now - since) as f32));
