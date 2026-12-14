@@ -1486,6 +1486,48 @@ mod tests {
             states[3],
             Some(LineState::Unsupported(StepError::ConflictingQuantity))
         );
+        // A bare `r = 3` can be sequence context, but a second value for `r`
+        // is a quantity conflict.
+        let states = checks("r=3\nr=4");
+        assert!(matches!(
+            states[0],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        ));
+        assert!(matches!(
+            states[1],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        ));
+    }
+
+    #[test]
+    fn named_quantities_refuse_other_meanings() {
+        // A unit, an algebra body or a function body gives the name another
+        // meaning, so no later formula claim can use an earlier scalar value.
+        for text in [
+            "r=3 m\nm=2\nA=pi*r^2\nA=36*pi",
+            "r=3m\nm=2\nA=pi*r^2\nA=36*pi",
+            "r=3 m/s\nm=2\nA=pi*r^2\nA=36*pi",
+            "A=2x+1\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=(x+1)^2\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=exp(2)\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=log(2)\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=sqrt(2)\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=2x+1 m\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=2 m x\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=2 m log(2)\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=1/0\nA=pi*r^2\nr=3\nA=9*pi",
+        ] {
+            let states = checks(text);
+            assert!(
+                states
+                    .iter()
+                    .all(|state| !matches!(state, Some(LineState::Proven | LineState::Wrong { .. }))),
+                "{text:?} => {states:?}"
+            );
+        }
+        // A unit-shaped line is not a red quantity claim.
+        let states = checks("m=2\n2 m=10");
+        assert!(!matches!(states[1], Some(LineState::Wrong { .. })));
     }
 
     #[test]

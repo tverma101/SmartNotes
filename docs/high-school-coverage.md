@@ -391,6 +391,10 @@ formula on its own is a definition and stays grey.
 | C = 2*pi*r → r = 3 → C = 6pi | green |
 | V = l*w*h → l = 2 → w = 3 → h = 4 → V = 24 | green |
 | V = l*w*h → l = 2 → V = 24 | grey |
+| r = 3 m → m = 2 → A = pi*r^2 → A = 36pi | grey |
+| A = 2x+1 → A = pi*r^2 → r = 3 → A = 9pi | grey |
+| A = sqrt(2) → A = pi*r^2 → r = 3 → A = 9pi | grey |
+| m = 2 → 2 m = 10 | grey |
 | 2*3 + 2*4 = 14 | green |
 
 ## Customary units and temperature

@@ -393,6 +393,15 @@ starts this lane. A second written value is a conflict even when this slice
 cannot read it exactly, so a name is never proved from one value while
 another meaning is on the page.
 
+A single-name definition with a unit (`r = 3 m`, `r = 3 m/s`), an algebra or
+function body (`A = 2x+1`, `A = (x+1)^2`, `A = exp(2)`, `A = log(2)`,
+`A = sqrt(2)`) or any other unreadable body blocks the name. Every later
+formula or claim that needs the name is grey, and the formula's own name is
+blocked too, so `A = 36*pi` cannot fall back to an earlier value. Explicit
+multiplication keeps the scalar reading: `r = 3*m` is a product, while
+`r = 3 m` and `2 m = 10` are left to the unit lane. A single unresolved name
+with no earlier formula also stays grey; this lane never solves an unknown.
+
 Two or more names without a value stay grey, as does a name written with two
 different values, and a cycle. A call, a unit, a coordinate point, a system, a
 statistic, a discrete set or counting claim, a matrix, a division claim and
@@ -403,10 +412,10 @@ quantity names when an earlier line gives them a value or formula, while
 `C(5,2)` and `P(A)` remain calls in their own lanes. `C` and `P` can be the
 single name without a value, but this lane never solves that name: a claim
 such as `A=C*r^2` with no earlier definition for `C` stays grey, and the
-one-free-unknown reservation from #272 is unchanged. In a sequence box,
-`r = 3` can also be sequence context; it is read as a quantity only when
-another scalar line uses `r`, and the sequence scope still sees the line. A
-box with definitions but no quantity claim keeps its old verdicts.
+one-free-unknown reservation from #272 is unchanged. A sequence box still reads its own context lines, and its nth-term verdict
+is unchanged. A single bare `r = 3` can be a ratio parameter; two different
+values for the same name are the grey conflict above. A box with definitions
+but no quantity claim keeps its old verdicts.
 
 Exact Bernoulli and binomial checking covers explicitly stated models in a
 typed box. A model line is `X ~ Bernoulli(p)` or `X ~ Binomial(n, p)`, where
@@ -1883,7 +1892,12 @@ division is the typed claim above).
 | `C = 2*pi*r`, then `r = 3`, then `C = 6*pi` | Green: `C` is a quantity here |
 | `V = l*w*h`, then `l = 2`, `w = 3`, `h = 4`, then `V = 24` | Green: exact volume |
 | `V = l*w*h`, then `l = 2`, then `V = 24` | Grey: two names have no value |
-| `r = 3`, then `r = 4` | Grey: two values for `r` disagree |
+| `r = 3`, then `r = 4` | Grey: the two values disagree |
+| `r = 3 m`, then `m = 2`, `A = pi*r^2`, then `A = 36*pi` | Grey: a unit body blocks `r` |
+| `A = 2x+1`, then `A = pi*r^2`, `r = 3`, then `A = 9*pi` | Grey: an algebra body blocks `A` |
+| `A = sqrt(2)`, then `A = pi*r^2`, `r = 3`, then `A = 9*pi` | Grey: a function body blocks `A` |
+| `m = 2`, then `2 m = 10` | Grey: a unit line, not a red quantity claim |
+| `A = pi*r^2`, `r = 3`, then `A = C*r^2` | Grey: one unknown and no earlier formula for `C` |
 | `given f(x) = x^2`, then `f(x) = x` | Grey: an equation, not an identity claim |
 | `f(2) = 5` in a box with no definition | Grey: no given in this box |
 | `given f(x) = x^2, x >= 0`, then `f^-1(9) = 3` | Green: the branch makes the inverse unique |

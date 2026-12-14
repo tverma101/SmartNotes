@@ -8,8 +8,7 @@
 //! names, two written values for one name, calls and the structured lanes
 //! above this one are refused, never guessed.
 //!
-//! A box with no quantity claim is left untouched, so a lone formula or value
-//! keeps its old verdict. The scope never crosses a box.
+//! A box with no quantity claim is untouched; the scope never crosses a box.
 
 use std::collections::{HashMap, HashSet};
 
@@ -109,8 +108,9 @@ impl QuantityScope {
         // scalar value, as in `r=3`, then `r=log(2)`.
         for (raw, entry) in lines.iter().zip(scanned.iter()) {
             let text = raw.trim();
-            if let Some((Some(name), _, right, _)) = entry {
-                if is_unit_claim(text) || unit_value(text, right) {
+            if let Some((Some(name), left, right, _)) = entry {
+                let unreadable = names(right).is_empty() && same_exact(right, right) != Some(true);
+                if is_unit_claim(text) || unit_value(text, left, right) || right.contains('√') || unreadable {
                     blocked.insert(*name);
                 }
             } else if entry.is_none() {
@@ -124,6 +124,7 @@ impl QuantityScope {
         // the name, as in `A = pi*r^2`. Sequence context stays visible to its
         // own scope either way.
         let referenced = referenced_names(&scanned);
+        let repeated = repeated_values(&scanned);
         for (at, entry) in scanned.iter().enumerate() {
             let Some((name, left, right, given)) = *entry else {
                 continue;
@@ -132,10 +133,9 @@ impl QuantityScope {
             let right_names = names(right);
             let mut used = names(left);
             used.extend(right_names.iter().copied());
-            if name.is_some_and(|n| reserved.contains(&n) || blocked.contains(&n))
-                || used
-                    .iter()
-                    .any(|n| reserved.contains(n) || blocked.contains(n))
+            // A name owned by another lane is left to that lane, not marked.
+            if name.is_some_and(|n| reserved.contains(&n))
+                || used.iter().any(|n| reserved.contains(n))
             {
                 continue;
             }
@@ -146,14 +146,24 @@ impl QuantityScope {
             let sequence = plain && is_sequence_claim(text);
             let used_by_formula = sequence
                 && name.is_some_and(|name| referenced.contains(&name) || defs.contains_key(&name));
-            // A unit is written with a space between the number and its
-            // unit. Only those lines need the unit lane's exact predicate.
-            let unit = is_unit_claim(text) || unit_value(text, right);
+            let sequence_conflict = name.is_some_and(|name| repeated.contains(&name));
+            // Only a unit-shaped line needs the unit lane's exact predicate.
+            let unit = is_unit_claim(text) || unit_value(text, left, right);
             // A set complement is the one discrete shape that still fits the
             // scalar grammar; every other discrete shape has a rejected
             // bracket or symbol.
             let complement = text.contains("^c") || text.contains("^C");
-            if unit || complement || (sequence && !used_by_formula) {
+            if unit || complement || (sequence && !used_by_formula && !sequence_conflict) {
+                continue;
+            }
+            // Another meaning blocks formulas and claims, including the
+            // formula's own name, so `A=36*pi` is grey.
+            if name.is_some_and(|n| blocked.contains(&n))
+                || used.iter().any(|n| blocked.contains(n))
+            {
+                blocked.extend(name);
+                out[at] = Some(QuantityLine::Grey(StepError::UnsupportedQuantity));
+                active = true;
                 continue;
             }
             if let Some(name) = name {
@@ -247,6 +257,24 @@ impl QuantityScope {
     }
 }
 
+/// Names with two different written values. A bare `r = 3` can be sequence
+/// context, but a second value for `r` is a quantity conflict.
+fn repeated_values(scanned: &[ScalarLine<'_>]) -> HashSet<char> {
+    let mut seen: HashMap<char, &str> = HashMap::new();
+    let mut out = HashSet::new();
+    for &(name, _, right, _) in scanned.iter().flatten() {
+        let Some(name) = name else { continue };
+        if names(right).is_empty()
+            && seen
+                .insert(name, right)
+                .is_some_and(|old| same_exact(old, right) != Some(true))
+        {
+            out.insert(name);
+        }
+    }
+    out
+}
+
 /// Names used by the scanned scalar lines. A formula line contributes its
 /// right side, and every side that is not its own single left name. A plain
 /// value line contributes nothing, so a sequence ratio is not mistaken for a
@@ -281,6 +309,15 @@ fn maybe_scalar(text: &str) -> bool {
         && text.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// The one valid quantity name on a left side, or None.
+fn single_name(left: &str) -> Option<char> {
+    let mut chars = left.chars().filter(|c| !c.is_whitespace());
+    match (chars.next(), chars.next()) {
+        (Some(name), None) if valid_name(name) => Some(name),
+        _ => None,
+    }
+}
+
 /// The name of a parenthesised pair definition such as `A = (3, 4)`. That is
 /// a coordinate point, so the name is not a scalar quantity.
 fn coordinate_name(text: &str) -> Option<char> {
@@ -291,11 +328,7 @@ fn coordinate_name(text: &str) -> Option<char> {
     if !right.trim_start().starts_with('(') {
         return None;
     }
-    let mut chars = left.chars().filter(|c| !c.is_whitespace());
-    match (chars.next(), chars.next()) {
-        (Some(name), None) if valid_name(name) => Some(name),
-        _ => None,
-    }
+    single_name(left)
 }
 
 /// A single-name definition this lane cannot read. Its body is another lane's
@@ -304,27 +337,21 @@ fn coordinate_name(text: &str) -> Option<char> {
 fn blocked_definition_name(text: &str) -> Option<char> {
     let text = strip_given(text).unwrap_or(text);
     let (left, right) = split_exact_equality(text)?;
-    let mut chars = left.chars().filter(|c| !c.is_whitespace());
-    let name = match (chars.next(), chars.next()) {
-        (Some(name), None) if valid_name(name) => name,
-        _ => return None,
-    };
+    let name = single_name(left)?;
     let right = right.trim();
     if (right.starts_with('(') && right.contains(',')) || right.starts_with('{') {
-        return None;
-    }
-    if is_unit_claim(text) || unit_value(text, right) {
         return None;
     }
     Some(name)
 }
 
-/// A definition whose value is written with a known unit, as in `r = 3 m` or
-/// `r = 3m`. A unit is not a scalar product, even when the unit letter also
-/// names a quantity. Explicit `*` keeps the scalar reading, so `A = 2*m`
-/// still works.
-fn unit_value(text: &str, right: &str) -> bool {
-    has_known_unit(right) && (looks_like_unit(text) || has_glued_unit(right))
+/// A unit is written with a space or glued to the number (`r = 3 m`,
+/// `r = 3m`, `2 m = 10`). The unit lane owns those shapes on either side;
+/// a unit letter that also names a quantity is not a scalar product there.
+/// Explicit `*` keeps the scalar reading: `A = 2*m` still works.
+fn unit_value(text: &str, left: &str, right: &str) -> bool {
+    (has_known_unit(left) || has_known_unit(right))
+        && (looks_like_unit(text) || has_glued_unit(left) || has_glued_unit(right))
 }
 
 /// One scalar equality, with the name when the left side is exactly one and
@@ -338,12 +365,7 @@ fn read_line(text: &str) -> Option<(Option<char>, &str, &str, bool)> {
     if !valid_side(left) || !valid_side(right) {
         return None;
     }
-    let mut left_chars = left.chars().filter(|c| !c.is_whitespace());
-    let name = match (left_chars.next(), left_chars.next()) {
-        (Some(name), None) => Some(name),
-        _ => None,
-    };
-    Some((name, left, right, given))
+    Some((single_name(left), left, right, given))
 }
 
 /// The body after an optional `given`, as in `given r = 3`.
@@ -363,81 +385,81 @@ fn valid_name(name: char) -> bool {
         && name != 'i'
 }
 
-/// Whether one side is plain exact arithmetic with quantity names, `pi` and a
-/// square root. Calls, tuples, sets, units, subscripts and relation signs are
-/// other lanes' shapes.
-fn valid_side(side: &str) -> bool {
-    let mut chars = side.chars().peekable();
-    while let Some(c) = chars.next() {
+/// One piece of a scalar side. A single letter is a name unless it is a call;
+/// `pi` and punctuation stay raw text.
+#[derive(Clone, Copy)]
+enum Token<'a> {
+    Name(char, &'a str),
+    Raw(&'a str),
+}
+
+/// The one token scanner for scalar sides. It refuses a single-letter call and
+/// every word except `pi`; a byte walk keeps ordinary algebra allocation-free.
+fn walk<'a>(
+    text: &'a str,
+    mut on: impl FnMut(Token<'a>) -> Result<(), StepError>,
+) -> Result<(), StepError> {
+    let mut at = 0;
+    while at < text.len() {
+        let start = at;
+        let c = text[at..].chars().next().unwrap();
         if c.is_ascii_alphabetic() {
-            let first = c;
-            let mut word = [first; 4];
-            let mut len = 1;
-            while let Some(&next) = chars.peek() {
-                if !next.is_ascii_alphabetic() {
-                    break;
-                }
-                chars.next();
-                if len < word.len() {
-                    word[len] = next;
-                }
-                len += 1;
+            while let Some(c) = text[at..].chars().next().filter(|c| c.is_ascii_alphabetic()) {
+                at += c.len_utf8();
             }
-            if len == 1 {
-                if first.eq_ignore_ascii_case(&'x') || first.eq_ignore_ascii_case(&'y') {
-                    return false;
+            let word = &text[start..at];
+            match word {
+                "pi" => on(Token::Raw(word))?,
+                _ if word.len() > 1 => return Err(StepError::UnsupportedQuantity),
+                _ if text[at..].trim_start().starts_with('(') => {
+                    return Err(StepError::UnsupportedQuantity)
                 }
-                while chars.peek().is_some_and(|next| next.is_whitespace()) {
-                    chars.next();
-                }
-                if chars.peek() == Some(&'(') {
-                    return false;
-                }
-            } else if !(len == 2 && word[0] == 'p' && word[1] == 'i')
-                && !(len == 4 && word == ['s', 'q', 'r', 't'])
-            {
-                return false;
+                _ => on(Token::Name(word.chars().next().unwrap(), word))?,
             }
             continue;
         }
-        if c.is_ascii_digit() || c.is_whitespace() || "+-−–*×·/÷^().π√²³".contains(c) {
-            continue;
+        while let Some(c) = text[at..].chars().next().filter(|c| !c.is_ascii_alphabetic()) {
+            if !(c.is_ascii_digit() || c.is_whitespace() || "+-−–*×·/÷^().π√²³".contains(c)) {
+                return Err(StepError::UnsupportedQuantity);
+            }
+            at += c.len_utf8();
         }
-        return false;
+        on(Token::Raw(&text[start..at]))?;
     }
-    true
+    Ok(())
+}
+
+/// Whether one side is plain exact arithmetic with quantity names and `pi`.
+/// Calls, tuples, sets, units, subscripts, relation signs and function words
+/// such as `sqrt`, `log` and `exp` are other lanes' shapes.
+fn valid_side(side: &str) -> bool {
+    walk(side, |token| match token {
+        Token::Name(name, _)
+            if name.eq_ignore_ascii_case(&'x') || name.eq_ignore_ascii_case(&'y') =>
+        {
+            Err(StepError::UnsupportedQuantity)
+        }
+        _ => Ok(()),
+    })
+    .is_ok()
 }
 
 /// The quantity names in one side, in written order and without repeats.
 fn names(side: &str) -> Vec<char> {
     let mut out = Vec::new();
-    let mut chars = side.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c.is_ascii_alphabetic() {
-            let name = c;
-            let mut len = 1;
-            while let Some(&next) = chars.peek() {
-                if !next.is_ascii_alphabetic() {
-                    break;
-                }
-                chars.next();
-                len += 1;
-            }
-            if len == 1 && valid_name(name) {
-                while chars.peek().is_some_and(|next| next.is_whitespace()) {
-                    chars.next();
-                }
-                if chars.peek() != Some(&'(') && !out.contains(&name) {
-                    out.push(name);
-                }
+    let _ = walk(side, |token| {
+        if let Token::Name(name, _) = token {
+            if valid_name(name) && !out.contains(&name) {
+                out.push(name);
             }
         }
-    }
+        Ok(())
+    });
     out
 }
 
-/// Whether a number is followed by a space and a letter, the only spelling
-/// this app treats as a unit. A unit line is left to the unit lane.
+/// Whether a number is followed by a space and a letter, the spelling this
+/// app treats as a unit. A unit line is left to the unit lane.
 fn looks_like_unit(text: &str) -> bool {
     let mut digit = false;
     let mut space = false;
@@ -445,14 +467,10 @@ fn looks_like_unit(text: &str) -> bool {
         if c.is_ascii_digit() {
             digit = true;
             space = false;
-        } else if c.is_whitespace() && digit {
+        } else if digit && c.is_whitespace() {
             space = true;
-        } else if c.is_ascii_alphabetic() {
-            if digit && space {
-                return true;
-            }
-            digit = false;
-            space = false;
+        } else if digit && space && c.is_ascii_alphabetic() {
+            return true;
         } else {
             digit = false;
             space = false;
@@ -481,21 +499,7 @@ fn known_value(
 /// Whether two fully resolved bodies are the same exact value. None means the
 /// pair is outside the exact slice, so the caller refuses rather than guesses.
 fn same_exact(left: &str, right: &str) -> Option<bool> {
-    let (Ok(left_expr), Ok(right_expr)) = (parse(left), parse(right)) else {
-        return None;
-    };
-    if let (Some(left), Some(right)) = (left_expr.constant(), right_expr.constant()) {
-        return Some(left == right);
-    }
-    let claim = format!("{left} = {right}");
-    if !is_constant_claim(&claim) {
-        return None;
-    }
-    match constants::claim(&claim) {
-        Step::Right => Some(true),
-        Step::Wrong { .. } => Some(false),
-        Step::Unsupported(_) => None,
-    }
+    Some(resolved_difference(left, right).ok()?.is_none())
 }
 
 fn check_claim(
@@ -558,55 +562,55 @@ fn check_claim(
     judge(&left, &right)
 }
 
-/// Judges a claim with no quantity names left: a rational equality, or an
-/// exact constant claim such as a polynomial in `pi`. Anything else is grey.
-fn judge(left: &str, right: &str) -> QuantityLine {
+/// Judges two resolved sides once. `Ok(None)` means equal, `Ok(Some)` carries
+/// the exact counterexample, and an error is refused.
+fn resolved_difference(
+    left: &str,
+    right: &str,
+) -> Result<Option<Counterexample>, StepError> {
     let (Ok(left_expr), Ok(right_expr)) = (parse(left), parse(right)) else {
-        return QuantityLine::Grey(StepError::UnsupportedQuantity);
+        return Err(StepError::UnsupportedQuantity);
     };
-    if let (Some(left), Some(right)) = (left_expr.constant(), right_expr.constant()) {
-        return if left == right {
-            QuantityLine::Right
-        } else {
-            QuantityLine::Wrong {
-                counterexample: Counterexample::numbers(left, right),
-            }
-        };
+    if let (Some(left_value), Some(right_value)) =
+        (left_expr.constant(), right_expr.constant())
+    {
+        return Ok((left_value != right_value)
+            .then(|| Counterexample::numbers(left_value, right_value)));
     }
     let claim = format!("{left} = {right}");
     if !is_constant_claim(&claim) {
-        return QuantityLine::Grey(StepError::UnsupportedQuantity);
+        return Err(StepError::UnsupportedQuantity);
     }
     match constants::claim(&claim) {
-        Step::Right => QuantityLine::Right,
-        Step::Wrong { counterexample } => QuantityLine::Wrong { counterexample },
-        Step::Unsupported(error) => QuantityLine::Grey(error),
+        Step::Right => Ok(None),
+        Step::Wrong { counterexample } => Ok(Some(counterexample)),
+        Step::Unsupported(error) => Err(error),
+    }
+}
+
+/// Judges a claim with no quantity names left.
+fn judge(left: &str, right: &str) -> QuantityLine {
+    match resolved_difference(left, right) {
+        Ok(None) => QuantityLine::Right,
+        Ok(Some(counterexample)) => QuantityLine::Wrong { counterexample },
+        Err(error) => QuantityLine::Grey(error),
     }
 }
 
 fn replace_name(text: &str, name: char, replacement: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
-    let mut at = 0;
-    while at < chars.len() {
-        if chars[at].is_ascii_alphabetic() {
-            let start = at;
-            while at < chars.len() && chars[at].is_ascii_alphabetic() {
-                at += 1;
-            }
-            if at - start == 1 && chars[start] == name {
+    let result = walk(text, |token| {
+        match token {
+            Token::Name(found, _) if found == name => {
                 out.push('(');
                 out.push_str(replacement);
                 out.push(')');
-            } else {
-                out.extend(&chars[start..at]);
             }
-            continue;
+            Token::Name(_, raw) | Token::Raw(raw) => out.push_str(raw),
         }
-        out.push(chars[at]);
-        at += 1;
-    }
-    out
+        Ok(())
+    });
+    if result.is_err() { text.to_string() } else { out }
 }
 
 /// Expands definitions with a memo and a cycle check. An unresolved name is
@@ -655,50 +659,31 @@ impl<'a> Resolver<'a> {
     }
 
     fn expand(&mut self, text: &str) -> Result<String, StepError> {
-        let chars: Vec<char> = text.chars().collect();
         let mut out = String::new();
-        let mut at = 0;
-        while at < chars.len() {
-            if chars[at].is_ascii_alphabetic() {
-                let start = at;
-                while at < chars.len() && chars[at].is_ascii_alphabetic() {
-                    at += 1;
-                }
-                if at - start == 1 {
-                    let name = chars[start];
+        walk(text, |token| {
+            match token {
+                Token::Name(name, raw) => {
                     if valid_name(name) {
-                        let mut next = at;
-                        while next < chars.len() && chars[next].is_whitespace() {
-                            next += 1;
-                        }
-                        if chars.get(next) == Some(&'(') {
-                            return Err(StepError::UnsupportedQuantity);
-                        }
                         if let Some(value) = self.value(name)? {
                             out.push('(');
                             out.push_str(&value);
                             out.push(')');
-                            if out.len() > MAX_EXPANDED {
-                                return Err(StepError::UnsupportedQuantity);
-                            }
-                            continue;
+                        } else {
+                            out.push_str(raw);
                         }
+                    } else {
+                        out.push_str(raw);
                     }
                 }
-                if out.len() + at - start > MAX_EXPANDED {
-                    return Err(StepError::UnsupportedQuantity);
-                }
-                out.extend(&chars[start..at]);
-                continue;
+                Token::Raw(raw) => out.push_str(raw),
             }
-            out.push(chars[at]);
-            at += 1;
-        }
-        if out.len() > MAX_EXPANDED {
-            Err(StepError::UnsupportedQuantity)
-        } else {
-            Ok(out)
-        }
+            if out.len() > MAX_EXPANDED {
+                Err(StepError::UnsupportedQuantity)
+            } else {
+                Ok(())
+            }
+        })?;
+        Ok(out)
     }
 }
 
@@ -837,27 +822,15 @@ mod tests {
             &["r=3", "r=2^(1/2)", "A=pi*r^2", "A=9*pi"][..],
         ] {
             let s = scope(lines);
-            assert_eq!(
-                s.line(0),
-                Some(&QuantityLine::Grey(StepError::ConflictingQuantity)),
-                "{lines:?}"
-            );
-            assert_eq!(
-                s.line(1),
-                Some(&QuantityLine::Grey(StepError::ConflictingQuantity)),
-                "{lines:?}"
-            );
-            assert_eq!(
-                s.line(3),
-                Some(&QuantityLine::Grey(StepError::ConflictingQuantity)),
-                "{lines:?}"
-            );
+            assert!(matches!(s.line(0), Some(QuantityLine::Grey(_))), "{lines:?}");
+            assert!(matches!(s.line(1), Some(QuantityLine::Grey(_))), "{lines:?}");
+            assert!(matches!(s.line(3), Some(QuantityLine::Grey(_))), "{lines:?}");
         }
         let s = scope(&["r=3", "r=log(2)", "A=pi*r^2", "A=9*pi"]);
-        assert_eq!(s.line(0), None);
+        assert!(matches!(s.line(0), Some(QuantityLine::Grey(_))));
         assert_eq!(s.line(1), None);
-        assert_eq!(s.line(2), None);
-        assert_eq!(s.line(3), None);
+        assert!(matches!(s.line(2), Some(QuantityLine::Grey(_))));
+        assert!(matches!(s.line(3), Some(QuantityLine::Grey(_))));
     }
 
     #[test]
@@ -890,10 +863,20 @@ mod tests {
             &["A=2x+1", "A=pi*r^2", "r=3", "A=9*pi"][..],
             &["A=(x+1)^2", "A=pi*r^2", "r=3", "A=9*pi"][..],
             &["A=exp(2)", "A=pi*r^2", "r=3", "A=9*pi"][..],
+            &["A=log(2)", "A=pi*r^2", "r=3", "A=9*pi"][..],
+            &["A=sqrt(2)", "A=pi*r^2", "r=3", "A=9*pi"][..],
+            &["A=2x+1 m", "A=pi*r^2", "r=3", "A=9*pi"][..],
+            &["A=2 m x", "A=pi*r^2", "r=3", "A=9*pi"][..],
+            &["A=2 m log(2)", "A=pi*r^2", "r=3", "A=9*pi"][..],
         ] {
             let s = scope(lines);
-            assert_eq!(s.line(1), None, "{lines:?}");
-            assert_eq!(s.line(3), None, "{lines:?}");
+            assert_eq!(s.line(0), None, "{lines:?}");
+            assert!(matches!(s.line(1), Some(QuantityLine::Grey(_))), "{lines:?}");
+            assert!(matches!(s.line(3), Some(QuantityLine::Grey(_))), "{lines:?}");
+        }
+        let s = scope(&["A=√(4)", "A=pi*r^2", "r=3", "A=9*pi"]);
+        for at in [0, 1, 3] {
+            assert!(matches!(s.line(at), Some(QuantityLine::Grey(_))));
         }
     }
 
@@ -902,14 +885,24 @@ mod tests {
         for lines in [
             &["r=3 m", "m=2", "A=pi*r^2", "A=36*pi"][..],
             &["r=3m", "m=2", "A=pi*r^2", "A=36*pi"][..],
+            &["r=3 m/s", "m=2", "A=pi*r^2", "A=36*pi"][..],
         ] {
             let s = scope(lines);
             assert_eq!(s.line(0), None, "{lines:?}");
-            assert_eq!(s.line(2), None, "{lines:?}");
-            assert_eq!(s.line(3), None, "{lines:?}");
+            assert!(matches!(s.line(2), Some(QuantityLine::Grey(_))), "{lines:?}");
+            assert!(matches!(s.line(3), Some(QuantityLine::Grey(_))), "{lines:?}");
         }
         // Explicit multiplication is still a scalar product.
         let s = scope(&["r=3*m", "m=2", "A=pi*r^2", "A=36*pi"]);
         assert_eq!(s.line(3), Some(&QuantityLine::Right));
+        // A unit-shaped line with no single name on the left is not a red
+        // quantity claim: the unit lane owns it.
+        let s = scope(&["m=2", "2 m=10"]);
+        assert_eq!(s.line(1), None);
+        // A mixed unit/algebra line written after a claim still blocks it.
+        let s = scope(&["A=pi*r^2", "r=3", "A=9*pi", "A=2x+1 m"]);
+        assert!(matches!(s.line(0), Some(QuantityLine::Grey(_))));
+        assert!(matches!(s.line(2), Some(QuantityLine::Grey(_))));
     }
+
 }
