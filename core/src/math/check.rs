@@ -17,6 +17,8 @@ pub fn is_relation(input: &str) -> bool {
     }
     if is_trig_claim(input)
         || is_unit_claim(input)
+        || is_percent_claim(input)
+        || is_proportion_claim(input)
         || is_discrete_claim(input)
         || is_coord_claim(input)
         || is_complex_claim(input)
@@ -66,6 +68,8 @@ pub fn is_equation(input: &str) -> bool {
         || is_taylor_claim(input)
         || is_trig_claim(input)
         || is_unit_claim(input)
+        || is_percent_claim(input)
+        || is_proportion_claim(input)
         || is_discrete_claim(input)
         || is_stats_claim(input)
         || is_coord_claim(input)
@@ -123,6 +127,9 @@ pub const MAX_LINE_BYTES: usize = 8192;
 pub fn check_step(previous: &str, current: &str) -> Step {
     if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
+    }
+    if let Some((previous, current, name)) = normalize_pair(previous, current) {
+        return restore(check_step(&previous, &current), name);
     }
     // A bracket-matrix claim states its whole result, so it is judged on
     // its own and is never compared with another lane's line. It is routed
@@ -307,6 +314,14 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             Ok(SequenceVerdict::Context) => Step::Unsupported(StepError::UnsupportedSeries),
             Err(error) => Step::Unsupported(error),
         };
+    }
+    // A percent claim is self-contained and exact. It names no variable, so
+    // it neither supplies nor breaks algebra context.
+    if is_percent_claim(previous) || is_percent_claim(current) {
+        if !is_percent_claim(current) {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return percent_claim(current).unwrap_or_else(Step::Unsupported);
     }
     // A unit claim is self-contained too. The previous line only refuses a
     // line that mixes units with another lane, so no line is judged twice.

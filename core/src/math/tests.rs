@@ -9287,3 +9287,119 @@ fn discrete_lines_never_steal_algebra_lines() {
     );
     assert_eq!(check_step("2x+6=14", "2x=8"), Step::Right);
 }
+#[test]
+fn one_unknown_colon_proportions_are_solved_exactly() {
+    use crate::check::{check, LineState};
+
+    for (previous, current) in [
+        ("2:3 = x:6", "x = 4"),
+        ("3:x = 4:8", "x = 6"),
+        ("x:3 = 4:6", "x = 2"),
+        ("2:3 = 4:x", "x = 6"),
+        ("a:3 = 4:6", "a = 2"),
+        ("2/3 = x/6", "x = 4"),
+        ("2:3 = x/6", "x = 4"),
+        ("x/6 = 2:3", "x = 4"),
+        ("2/3 = 4:x", "x = 6"),
+        ("theta:3 = 4:6", "theta = 2"),
+        ("θ:3 = 4:6", "θ = 2"),
+    ] {
+        assert_eq!(
+            check_step(previous, current),
+            Step::Right,
+            "{previous} -> {current}"
+        );
+    }
+    assert!(matches!(
+        check_step("2:3 = x/6", "x = 5"),
+        Step::Wrong { .. }
+    ));
+    assert_eq!(check_step("2:3 = x:6", "2/3 = x/6"), Step::Right);
+    let Step::Wrong { counterexample } = check_step("a:3 = 4:6", "a = 3") else {
+        panic!("a wrong written name is red");
+    };
+    assert_eq!(counterexample.values, vec![('a', Rational::from_int(3))]);
+
+    // Two unknown slots, two names, or a second name in the pair stay grey.
+    assert!(matches!(
+        check_step("2:x = x:8", "x = 4"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("a:3 = b:6", "a = 2"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("2:3 = x:6", "x = y"),
+        Step::Unsupported(_)
+    ));
+    assert!(matches!(
+        check_step("y:3 = 4:6", "y = 2"),
+        Step::Unsupported(_)
+    ));
+
+    assert_eq!(
+        check(&["2:3 = x:6", "x = 4"]).lines,
+        vec![LineState::Premise, LineState::Proven]
+    );
+    assert!(matches!(
+        check(&["2:3 = x:6", "x = 5"]).lines[1],
+        LineState::Wrong { .. }
+    ));
+    assert_eq!(
+        check(&["a:3 = 4:6", "a = 2"]).lines,
+        vec![LineState::Premise, LineState::Proven]
+    );
+}
+
+#[test]
+fn percent_of_and_percent_change_are_exact_claims() {
+    use crate::check::{check, LineState};
+
+    assert!(is_percent_claim("25% of 80 = 20"));
+    assert!(is_percent_claim("percent change from 80 to 100 = 25%"));
+    assert!(is_percent_claim("percentage change from 100 to 80 = -20%"));
+    assert!(!is_percent_claim("50% = 1/2"));
+    assert!(!is_percent_claim("increase 80 by 25% = 100"));
+
+    assert_eq!(percent_claim("25% of 80 = 20"), Ok(Step::Right));
+    assert_eq!(percent_claim("12.5% of 64 = 8"), Ok(Step::Right));
+    assert_eq!(
+        percent_claim("percent change from 80 to 100 = 25%"),
+        Ok(Step::Right)
+    );
+    assert_eq!(
+        percent_claim("percent change from 100 to 80 = -20%"),
+        Ok(Step::Right)
+    );
+    let Step::Wrong { counterexample } = percent_claim("25% of 80 = 25").unwrap() else {
+        panic!("a wrong percent claim is red");
+    };
+    assert_eq!(
+        counterexample.sides,
+        Some(Box::new((Rational::from_int(20), Rational::from_int(25))))
+    );
+    assert!(matches!(
+        percent_claim("percent change from 80 to 100 = 20%"),
+        Ok(Step::Wrong { .. })
+    ));
+    assert_eq!(
+        percent_claim("percent change from 0 to 5 = 10%"),
+        Err(StepError::Undefined)
+    );
+    assert_eq!(percent_claim("25% of 80"), Err(StepError::NumericForm));
+
+    assert_eq!(check(&["25% of 80 = 20"]).lines, vec![LineState::Proven]);
+    assert!(matches!(
+        check(&["25% of 80 = 25"]).lines[0],
+        LineState::Wrong { .. }
+    ));
+    assert!(matches!(
+        check(&["increase 80 by 25% = 100"]).lines[0],
+        LineState::Unsupported(_)
+    ));
+    assert_eq!(
+        check(&["x = 1", "25% of 80 = 20", "2x = 2"]).lines,
+        vec![LineState::Premise, LineState::Proven, LineState::Proven]
+    );
+}

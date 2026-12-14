@@ -125,6 +125,34 @@ negative and compound inequalities. **Next step:** none.
 | 1 < x + 2 < 4 → -1 < x < 6 | red |
 | \|x\| < 3 → -3 < x < 3 | green |
 
+## Proportions and percent
+
+**Summary:** covered for one unknown in a colon proportion, in any slot,
+and for exact `a% of b` and percent-change claims. Two names or an unknown
+on both sides stay grey. **Next step:** "increase"/"decrease" percent
+wording is not parsed yet, and a bare `a% of b` has nothing to judge.
+
+| Step | Verdict today |
+| --- | --- |
+| 2:3 = x:6, then x = 4 | green |
+| 2:3 = x:6, then x = 5 | red |
+| 3:x = 4:8, then x = 6 | green |
+| x:3 = 4:6, then x = 2 | green |
+| 2:3 = x/6, then x = 4 | green |
+| x/6 = 2:3, then x = 4 | green |
+| 2/3 = 4:x, then x = 6 | green |
+| a:3 = 4:6, then a = 2 | green |
+| theta:3 = 4:6, then theta = 2 | green |
+| 2:x = x:8, then x = 4 | grey |
+| a:3 = b:6, then a = 2 | grey |
+| y:3 = 4:6, then y = 2 | grey |
+| 25% of 80 = 20 | green |
+| 25% of 80 = 25 | red |
+| percent change from 80 to 100 = 25% | green |
+| percent change from 100 to 80 = -20% | green |
+| percent change from 80 to 100 = 20% | red |
+| increase 80 by 25% = 100 | grey |
+
 ## Polynomials and rational expressions
 
 **Summary:** covered. An identity rewrite that drops a written exclusion
