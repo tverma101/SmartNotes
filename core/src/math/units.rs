@@ -3,9 +3,9 @@ use super::*;
 /// Parenthesis nesting past this refuses the claim, as in the shared parser.
 const MAX_DEPTH: u8 = 64;
 
-/// Exact metric quantities. A unit is a rational scale against the base units
-/// metre, kilogram and second; no value is ever a float. The allowlist is
-/// deliberately small, and every other unit is refused rather than guessed.
+/// Exact quantities. A unit is a rational scale against the base units metre,
+/// kilogram and second; no value is ever a float. The allowlist is deliberately
+/// small, and every other unit is refused rather than guessed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Dimensions {
     length: i32,
@@ -133,8 +133,16 @@ struct Unit {
     dimensions: Dimensions,
 }
 
-/// Exact metric units only. Prefixes are explicit names, not a general prefix
-/// parser, because `ms` and `MPa` would otherwise be ambiguous or unsupported.
+/// Exact metric and US-customary units. Prefixes are explicit names, not a
+/// general prefix parser, because `ms` and `MPa` would otherwise be ambiguous
+/// or unsupported.
+///
+/// Customary factors are exact rationals from their definitions:
+/// 1 in = 2.54 cm, 1 ft = 12 in, 1 yd = 3 ft, 1 mi = 5280 ft,
+/// 1 lb = 0.45359237 kg, 1 oz = 1/16 lb, 1 gal = 231 in^3,
+/// 1 qt = 1/4 gal, 1 pt = 1/8 gal, 1 cup = 1/16 gal and
+/// 1 fl oz = 1/128 gal = 29.5735295625 mL. Sources: NIST Handbook 44
+/// Appendix C (US customary tables) and the 1959 yard and pound agreement.
 fn unit(name: &str) -> Option<Unit> {
     let one = Rational::ONE;
     let (scale, dimensions) = match name {
@@ -142,16 +150,57 @@ fn unit(name: &str) -> Option<Unit> {
         "cm" => (Rational::new(1, 100)?, Dimensions::length(1)),
         "mm" => (Rational::new(1, 1_000)?, Dimensions::length(1)),
         "km" => (Rational::from_int(1_000), Dimensions::length(1)),
+        "in" | "inch" | "inches" => (Rational::new(127, 5_000)?, Dimensions::length(1)),
+        "ft" | "foot" | "feet" => (Rational::new(381, 1_250)?, Dimensions::length(1)),
+        "yd" | "yard" | "yards" => (Rational::new(1_143, 1_250)?, Dimensions::length(1)),
+        "mi" | "mile" | "miles" => (Rational::new(201_168, 125)?, Dimensions::length(1)),
         "s" => (one, Dimensions::time(1)),
         "min" => (Rational::from_int(60), Dimensions::time(1)),
         "h" => (Rational::from_int(3_600), Dimensions::time(1)),
         "g" => (Rational::new(1, 1_000)?, Dimensions::mass(1)),
         "kg" => (one, Dimensions::mass(1)),
+        "lb" | "lbs" | "pound" | "pounds" => {
+            (Rational::new(45_359_237, 100_000_000)?, Dimensions::mass(1))
+        }
+        "oz" | "ounce" | "ounces" => (
+            Rational::new(45_359_237, 1_600_000_000)?,
+            Dimensions::mass(1),
+        ),
         "L" => (Rational::new(1, 1_000)?, Dimensions::length(3)),
         "mL" => (Rational::new(1, 1_000_000)?, Dimensions::length(3)),
+        "gal" | "gallon" | "gallons" => (
+            Rational::new(473_176_473, 125_000_000_000)?,
+            Dimensions::length(3),
+        ),
+        "qt" | "quart" | "quarts" => (
+            Rational::new(473_176_473, 500_000_000_000)?,
+            Dimensions::length(3),
+        ),
+        "pt" | "pint" | "pints" => (
+            Rational::new(473_176_473, 1_000_000_000_000)?,
+            Dimensions::length(3),
+        ),
+        "cup" | "cups" => (
+            Rational::new(473_176_473, 2_000_000_000_000)?,
+            Dimensions::length(3),
+        ),
+        "fl oz" | "floz" | "fluid ounce" | "fluid ounces" => (
+            Rational::new(473_176_473, 16_000_000_000_000)?,
+            Dimensions::length(3),
+        ),
         _ => return None,
     };
     Some(Unit { scale, dimensions })
+}
+
+/// Temperature units are affine, not scale-only, so they are checked by
+/// `temperature_claim` instead of the dimensional arithmetic above.
+fn is_temperature(name: &str) -> bool {
+    matches!(name, "°C" | "°F" | "K")
+}
+
+fn known_unit(name: &str) -> bool {
+    unit(name).is_some() || is_temperature(name)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,12 +275,29 @@ fn lex(text: &str) -> Result<Vec<Token>, Fault> {
             out.push(Token::Number(parse_decimal(&number)?));
             continue;
         }
-        if c.is_ascii_alphabetic() {
+        if c.is_ascii_alphabetic() || c == '°' {
             let start = at;
+            if c == '°' {
+                at += 1;
+                if at >= chars.len() || !chars[at].is_ascii_alphabetic() {
+                    return Err(form());
+                }
+            }
             while at < chars.len() && chars[at].is_ascii_alphabetic() {
                 at += 1;
             }
-            out.push(Token::Word(chars[start..at].iter().collect()));
+            let word: String = chars[start..at].iter().collect();
+            // `fl oz` and `fluid ounce(s)` are one unit, not two factors.
+            if let Some(Token::Word(previous)) = out.last_mut() {
+                if matches!(
+                    (previous.as_str(), word.as_str()),
+                    ("fl", "oz") | ("fluid", "ounce" | "ounces")
+                ) {
+                    *previous = "fl oz".to_string();
+                    continue;
+                }
+            }
+            out.push(Token::Word(word));
             continue;
         }
         let token = match c {
@@ -553,9 +619,11 @@ pub fn is_unit_claim(input: &str) -> bool {
     let Some((left, right)) = split_exact_equality(input) else {
         return false;
     };
-    !has_glued_unit(left)
-        && !has_glued_unit(right)
-        && (has_known_unit(left) || has_known_unit(right))
+    let (left_glued, left_known) = unit_flags(left);
+    let (right_glued, right_known) = unit_flags(right);
+    !left_glued
+        && !right_glued
+        && (left_known || right_known)
         && side_has_quantity(left)
         && side_has_quantity(right)
 }
@@ -568,57 +636,194 @@ fn has_number(side: &str) -> bool {
     side.chars().any(|c| c.is_ascii_digit())
 }
 
-/// Whether a known unit follows a digit with no space, as in `2m` or `100cm`.
-/// That form is ambiguous with a variable named after the unit.
-fn has_glued_unit(side: &str) -> bool {
-    let chars: Vec<char> = side.chars().collect();
+/// Each unit-shaped word on one side, with whether it follows a digit.
+/// Degree signs stay attached, and slices keep unit detection allocation-free.
+fn unit_words(side: &str) -> Vec<(&str, bool)> {
+    let mut out = Vec::new();
     let mut at = 0;
-    while at < chars.len() {
-        if chars[at].is_ascii_alphabetic() {
+    while at < side.len() {
+        let c = side[at..].chars().next().unwrap();
+        if c == '°' {
+            let after = at + c.len_utf8();
+            if after < side.len() && side.as_bytes()[after].is_ascii_alphabetic() {
+                let start = at;
+                at = after;
+                while at < side.len() && side.as_bytes()[at].is_ascii_alphabetic() {
+                    at += 1;
+                }
+                out.push((&side[start..at], false));
+            } else {
+                at = after;
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() {
             let start = at;
-            while at < chars.len() && chars[at].is_ascii_alphabetic() {
+            while at < side.len() && side.as_bytes()[at].is_ascii_alphabetic() {
                 at += 1;
             }
-            let word: String = chars[start..at].iter().collect();
-            if unit(&word).is_some() && start > 0 && chars[start - 1].is_ascii_digit() {
-                return true;
-            }
-        } else {
-            at += 1;
+            let glued = start > 0 && side.as_bytes()[start - 1].is_ascii_digit();
+            out.push((&side[start..at], glued));
+            continue;
         }
+        at += c.len_utf8();
     }
-    false
+    out
 }
 
-fn has_known_unit(side: &str) -> bool {
-    let chars: Vec<char> = side.chars().collect();
-    let mut at = 0;
-    while at < chars.len() {
-        if chars[at].is_ascii_alphabetic() {
-            let start = at;
-            while at < chars.len() && chars[at].is_ascii_alphabetic() {
-                at += 1;
+/// Whether one side has a known unit, and whether one is glued to a digit.
+/// A glued unit is ambiguous with a variable named after it, so `2m` and
+/// `100cm` stay grey; a degree sign cannot start a variable, so `100°C` is
+/// read as one quantity. The two-word fluid-ounce names take their glue from
+/// their first word.
+fn unit_flags(side: &str) -> (bool, bool) {
+    let mut glued = false;
+    let mut known = false;
+    let mut previous: Option<(&str, bool)> = None;
+    for (word, after_digit) in unit_words(side) {
+        let mut is_glued = after_digit;
+        if matches!(word, "oz" | "ounce" | "ounces") {
+            if let Some((word, before)) = previous {
+                if matches!(word, "fl" | "fluid") {
+                    is_glued |= before;
+                }
             }
-            let word: String = chars[start..at].iter().collect();
-            if unit(&word).is_some() {
-                return true;
-            }
-        } else {
-            at += 1;
         }
+        if known_unit(word) {
+            known = true;
+            glued |= is_glued;
+        }
+        previous = Some((word, is_glued));
     }
-    false
+    (glued, known)
+}
+
+/// Whether one side names a temperature unit.
+fn has_temperature(side: &str) -> bool {
+    unit_words(side)
+        .iter()
+        .any(|(word, _)| is_temperature(word))
+}
+
+/// One side of an affine temperature claim: a signed number and one
+/// temperature unit, with nothing else. `None` when the side has no
+/// temperature unit; a temperature form that is not that simple is grey.
+fn temperature_side(text: &str) -> Result<Option<Rational>, StepError> {
+    let Ok(tokens) = lex(text) else {
+        return if has_temperature(text) {
+            Err(StepError::UnitForm)
+        } else {
+            Ok(None)
+        };
+    };
+    if !tokens
+        .iter()
+        .any(|token| matches!(token, Token::Word(name) if is_temperature(name)))
+    {
+        return Ok(None);
+    }
+    let mut at = 0;
+    let sign = match tokens.get(at) {
+        Some(Token::Plus) => {
+            at += 1;
+            1
+        }
+        Some(Token::Minus) => {
+            at += 1;
+            -1
+        }
+        _ => 1,
+    };
+    let Some(Token::Number(value)) = tokens.get(at) else {
+        return Err(StepError::UnitForm);
+    };
+    at += 1;
+    let Some(Token::Word(name)) = tokens.get(at) else {
+        return Err(StepError::UnitForm);
+    };
+    at += 1;
+    if at != tokens.len() || !is_temperature(name) {
+        return Err(StepError::UnitForm);
+    }
+    let value = if sign < 0 {
+        value.negated().ok_or(StepError::Overflow)?
+    } else {
+        *value
+    };
+    to_kelvin(value, name).map(Some).ok_or(StepError::Overflow)
+}
+
+/// Kelvin for one value. The offset is separate from the scale: K has no
+/// offset, °C adds 273.15, and °F is (F + 459.67) * 5/9. All exact.
+fn to_kelvin(value: Rational, name: &str) -> Option<Rational> {
+    let zero_celsius = Rational::new(5_463, 20)?;
+    match name {
+        "K" => Some(value),
+        "°C" => value.plus(zero_celsius),
+        "°F" => value
+            .plus(Rational::new(45_967, 100)?)?
+            .times(Rational::new(5, 9)?),
+        _ => None,
+    }
+}
+
+fn kelvin_text(value: Rational) -> String {
+    format!("{} K", rational_text(value))
+}
+
+fn temperature_claim(left_text: &str, right_text: &str) -> Result<UnitCheck, StepError> {
+    let left = temperature_side(left_text)?;
+    let right = temperature_side(right_text)?;
+    match (left, right) {
+        (Some(left), Some(right)) if left == right => Ok(UnitCheck::Right),
+        (Some(left), Some(right)) => Ok(UnitCheck::Wrong {
+            evidence: UnitEvidence::Values {
+                actual: kelvin_text(left),
+                claimed: kelvin_text(right),
+            },
+        }),
+        (Some(actual), None) => {
+            let claimed = eval(right_text).map_err(temperature_fault)?;
+            Ok(UnitCheck::Wrong {
+                evidence: UnitEvidence::Dimensions {
+                    actual: kelvin_text(actual),
+                    claimed: claimed.display(),
+                },
+            })
+        }
+        (None, Some(claimed)) => {
+            let actual = eval(left_text).map_err(temperature_fault)?;
+            Ok(UnitCheck::Wrong {
+                evidence: UnitEvidence::Dimensions {
+                    actual: actual.display(),
+                    claimed: kelvin_text(claimed),
+                },
+            })
+        }
+        (None, None) => Err(StepError::UnitForm),
+    }
+}
+
+fn temperature_fault(fault: Fault) -> StepError {
+    match fault {
+        Fault::Step(error) => error,
+        Fault::Mismatch(_, _) => StepError::UnitForm,
+    }
 }
 
 /// Checks one exact unit claim, including dimensional arithmetic. Both sides
-/// are evaluated to base units with rational coefficients. Unknown units,
-/// non-integer unit powers and non-affine conversions are refused; a mismatch
-/// between understood quantities is red with both exact sides.
+/// are evaluated to base units with rational coefficients. Temperatures use a
+/// separate affine path. Unknown units, non-integer unit powers and a
+/// mass-to-volume conversion are refused; a mismatch between understood
+/// quantities is red with both exact sides.
 pub fn unit_claim(input: &str) -> Result<UnitCheck, StepError> {
     if !is_unit_claim(input) {
         return Err(StepError::UnitForm);
     }
     let (left_text, right_text) = split_exact_equality(input).ok_or(StepError::UnitForm)?;
+    if has_temperature(left_text) || has_temperature(right_text) {
+        return temperature_claim(left_text, right_text);
+    }
     let left = match eval(left_text) {
         Ok(value) => value,
         Err(Fault::Mismatch(left, right)) => {
@@ -644,6 +849,15 @@ pub fn unit_claim(input: &str) -> Result<UnitCheck, StepError> {
         Err(Fault::Step(error)) => return Err(error),
     };
     if left.dimensions != right.dimensions {
+        // Mass and volume differ by a density, which this claim does not
+        // state: refuse the conversion rather than guess or call it false.
+        let mass_volume = (left.dimensions == Dimensions::mass(1)
+            && right.dimensions == Dimensions::length(3))
+            || (left.dimensions == Dimensions::length(3)
+                && right.dimensions == Dimensions::mass(1));
+        if mass_volume {
+            return Err(StepError::UnsupportedUnit);
+        }
         return Ok(UnitCheck::Wrong {
             evidence: UnitEvidence::Dimensions {
                 actual: left.display(),

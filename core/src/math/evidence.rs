@@ -1493,7 +1493,8 @@ pub enum StepError {
     UnprovenExpLogDomain,
     /// Unit notation is incomplete or has an unsupported power or operation.
     UnitForm,
-    /// A unit symbol is unknown, ambiguous or outside the metric allowlist.
+    /// A unit symbol is unknown or ambiguous, or the conversion needs
+    /// information this checker does not have, such as a density.
     UnsupportedUnit,
     /// A `given` declaration is malformed.
     GivenForm,
