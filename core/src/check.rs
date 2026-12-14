@@ -327,6 +327,19 @@ pub fn check_with_cache_and_deps(
     check_inner_with_deps(lines, Some(cache))
 }
 
+/// The quantity and trig scope for a box, with names owned by the other
+/// scoped lanes kept out. The reader and the typed path both use this one
+/// scope before algebra.
+fn quantity_scope(lines: &[&str]) -> QuantityScope {
+    let givens = GivenScope::new(lines);
+    let discrete = DiscreteScope::new(lines);
+    let probs = ProbabilityScope::new(lines);
+    let mut reserved = givens.names();
+    reserved.extend(discrete.names());
+    reserved.extend(probs.names());
+    QuantityScope::with_reserved(lines, &reserved)
+}
+
 fn check_inner_with_deps(
     lines: &[&str],
     cache: Option<&mut CheckCache>,
@@ -334,13 +347,15 @@ fn check_inner_with_deps(
     let Some(unknown) = crate::math::one_unknown(lines) else {
         return check_named_with_deps(lines, cache);
     };
+    let quantities = quantity_scope(lines);
     let written: Vec<String> = lines
         .iter()
-        .map(|line| {
-            // A one-sided unit line is not an algebra equation. Keep its
-            // written name so the unit guard below can refuse it instead of
-            // rewriting `2 m=10` into a scalar equation in `x`.
-            if is_one_sided_unit_line(line) {
+        .enumerate()
+        .map(|(at, line)| {
+            // A one-sided unit line is not an algebra equation. A quantity
+            // or trig line is judged by its own lane. Keep both written so
+            // the lane sees the student's name instead of a rewritten `x`.
+            if is_one_sided_unit_line(line) || quantities.owns(at) {
                 line.to_string()
             } else {
                 crate::math::rewrite(line, unknown)

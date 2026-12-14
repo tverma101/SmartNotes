@@ -371,7 +371,8 @@ as a definition; only a line beginning with `given` declares one. Claims are
 checked on the fully expanded text, so an expansion past the parser's node
 or depth caps stays grey even when each written line is short.
 
-Exact named-quantity checking covers scalar definitions in one typed box. A
+Exact named-quantity checking covers scalar definitions in one typed box or
+handwritten question. A
 line `name = expression` with one letter on the left defines a quantity. A body
 with no other quantity name is a written value, as in `r = 3`; a body with
 another name states a formula, as in `A = pi*r^2`. A value written
@@ -417,11 +418,13 @@ is unchanged. A single bare `r = 3` can be a ratio parameter; two different
 values for the same name are the grey conflict above. A box with definitions
 but no quantity claim keeps its old verdicts.
 
-A trigonometric line is another definition kind in the same box scope. The
-left side is one function of one named angle: `sin`, `cos`, `tan`, `sec`,
-`csc` or `cot`, with the angle in parentheses or not. The angle is one
-letter other than `x`, `y`, `e` and `i` in either case, or `theta`/`θ`; case
-does not matter, so `sin A = 3/5` and `cos(a) = 4/5` describe the same angle.
+A trigonometric line is another definition kind in the same box or
+handwritten question scope. The left side is one function of one named
+angle: `sin`, `cos`, `tan`, `sec`, `csc` or `cot`, with the angle in
+parentheses or not. The angle is one letter other than `x` and `y` in either
+case, and lowercase `e` and `i`, or `theta`/`θ`; uppercase `E` and `I` are
+ordinary names. Other letters compare without case, so `sin A = 3/5` and
+`cos(a) = 4/5` describe the same angle.
 The written case is reserved from scalar quantities, so `sin(a)` does not
 take an unrelated `A = pi*r^2`; a scalar `a = 3` or an unreadable
 `a = sqrt(2)` in the same box does block the angle. The first trig line for

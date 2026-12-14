@@ -1,4 +1,5 @@
 use super::*;
+use super::check::check_step;
 
 /// How many values one explicit data list may hold. The bound keeps every
 /// exact sum and sort inside small, predictable work.
@@ -445,6 +446,44 @@ pub(super) fn mean_equation(line: &str) -> Option<(char, Rational)> {
     Some((unknown, total.minus(sum)?))
 }
 
+/// Judges a pair where one side solves a mean list for its one missing
+/// value. Both lines are rewritten to the parser's `x` and compared as
+/// ordinary equations; the written unknown is put back in the evidence.
+pub(super) fn mean_equation_step(previous: &str, current: &str) -> Option<Step> {
+    let previous_mean = mean_equation(previous);
+    let current_mean = mean_equation(current);
+    if previous_mean.is_none() && current_mean.is_none() {
+        return None;
+    }
+    let letter = match (previous_mean, current_mean) {
+        (Some((before, _)), Some((after, _))) if !before.eq_ignore_ascii_case(&after) => {
+            return Some(Step::Unsupported(StepError::MixedForms));
+        }
+        (Some((letter, _)), _) => letter,
+        (None, Some((letter, _))) => letter,
+        (None, None) => return None,
+    };
+    let previous = match previous_mean {
+        Some((_, value)) => solved_equation(value),
+        None => {
+            if !uses_unknown(previous, letter) {
+                return Some(Step::Unsupported(StepError::MixedForms));
+            }
+            rewrite_unknown(previous, letter)
+        }
+    };
+    let current = match current_mean {
+        Some((_, value)) => solved_equation(value),
+        None => {
+            if !uses_unknown(current, letter) {
+                return Some(Step::Unsupported(StepError::MixedForms));
+            }
+            rewrite_unknown(current, letter)
+        }
+    };
+    Some(named_step(check_step(&previous, &current), letter))
+}
+
 /// Splits `text` after its opening `(` at the matching `)`. `text` starts
 /// with `(`. Returns the inner list and the rest after the closing `)`.
 fn split_paren_body(text: &str) -> Option<(&str, &str)> {
@@ -479,11 +518,7 @@ fn unknown_token(text: &str) -> Option<char> {
     }
     let mut chars = text.chars();
     let letter = chars.next()?;
-    if chars.next().is_some()
-        || !letter.is_ascii_alphabetic()
-        || letter.eq_ignore_ascii_case(&'e')
-        || letter.eq_ignore_ascii_case(&'i')
-    {
+    if chars.next().is_some() || !is_unknown_letter(letter) {
         return None;
     }
     Some(letter)

@@ -20,6 +20,13 @@
 
 use std::cmp::Ordering;
 
+/// A single letter that can name a real unknown. Lowercase `e` and `i` are
+/// Euler's number and the imaginary unit; uppercase `E` and `I` stay valid
+/// physics quantity names. Every lane uses this one rule.
+pub(crate) fn is_unknown_letter(c: char) -> bool {
+    c.is_ascii_alphabetic() && !matches!(c, 'e' | 'i')
+}
+
 mod algebra;
 mod applications;
 mod check;

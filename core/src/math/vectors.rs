@@ -163,30 +163,6 @@ pub(super) fn vector(text: &str) -> Result<Vector, StepError> {
     Ok(Vector { parts, paren })
 }
 
-/// Whether the line starts with one exact scalar factor, such as `3`, `-3`
-/// or `1/2`, followed by `*`. It stops at the first other byte, so an
-/// algebra line does not pay a full scan just because it starts with a digit.
-fn scalar_prefix(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut at = 0;
-    if matches!(bytes.first(), Some(b'+' | b'-')) {
-        at = 1;
-    }
-    let mut digits = 0;
-    while let Some(&byte) = bytes.get(at) {
-        match byte {
-            b'0'..=b'9' => {
-                digits += 1;
-                at += 1;
-            }
-            b'/' | b' ' | b'\t' => at += 1,
-            b'*' => return digits > 0,
-            _ => return false,
-        }
-    }
-    false
-}
-
 /// Whether a paragraph is a bracket-vector claim, valid or not. A malformed
 /// one is still claimed here, so it cannot fall through and be guessed at.
 /// The line must begin with the vector itself, a magnitude bar or one exact
@@ -197,10 +173,9 @@ pub fn is_claim(input: &str) -> bool {
     if !text.contains(']') {
         // A parenthesised vector starts with `(`, a magnitude bar, or one
         // scalar factor. Most lines start with a letter and leave after the
-        // branch; a digit may pay the extra scans only when it also has `(`
-        // and `=`.
+        // branch; the prefix check below does the one exact-factor parse.
         let first = text.as_bytes().first().copied();
-        let may = matches!(first, Some(b'(' | b'|')) || scalar_prefix(text);
+        let may = matches!(first, Some(b'(' | b'|' | b'+' | b'-' | b'0'..=b'9'));
         if !may || !text.contains('(') || !text.contains('=') {
             return false;
         }
@@ -267,6 +242,11 @@ fn wrong_component(index: usize, actual: Rational, claimed: Rational) -> MethodC
 
 /// Compares two vectors: a different dimension, then the first different
 /// component.
+fn check_vector_claim(actual: &Vector, claimed: &Vector) -> Result<MethodCheck, StepError> {
+    same_shape(actual, claimed)?;
+    Ok(check_vectors(actual, claimed))
+}
+
 fn check_vectors(actual: &Vector, claimed: &Vector) -> MethodCheck {
     if actual.parts.len() != claimed.parts.len() {
         return MethodCheck::Wrong {
@@ -360,8 +340,7 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
                 Result_::Vector(written) => written,
                 Result_::Value(_) => return Err(StepError::UnsupportedVector),
             };
-            same_shape(&first, &written)?;
-            Ok(check_vectors(&first, &written))
+            check_vector_claim(&first, &written)
         }
         Some('+') => {
             let rest = second.ok_or(StepError::UnsupportedVector)?;
@@ -378,8 +357,7 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
                 return Err(StepError::UnsupportedVector);
             };
             let sum = first.add(&other)?;
-            same_shape(&sum, &written)?;
-            Ok(check_vectors(&sum, &written))
+            check_vector_claim(&sum, &written)
         }
         Some('-' | '−' | '–') => {
             // The student's coordinate spelling. A bracket subtraction stays
@@ -399,8 +377,7 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
                 return Err(StepError::UnsupportedVector);
             };
             let difference = first.sub(&other)?;
-            same_shape(&difference, &written)?;
-            Ok(check_vectors(&difference, &written))
+            check_vector_claim(&difference, &written)
         }
         Some('*') => {
             let rest = second.ok_or(StepError::UnsupportedVector)?;
@@ -412,8 +389,7 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
                 return Err(StepError::UnsupportedVector);
             };
             let scaled = first.scale(factor)?;
-            same_shape(&scaled, &written)?;
-            Ok(check_vectors(&scaled, &written))
+            check_vector_claim(&scaled, &written)
         }
         Some('.') => {
             let rest = second.ok_or(StepError::UnsupportedVector)?;
@@ -454,8 +430,7 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
                 return Err(StepError::UnsupportedVector);
             };
             let crossed = first.cross(&other)?;
-            same_shape(&crossed, &written)?;
-            Ok(check_vectors(&crossed, &written))
+            check_vector_claim(&crossed, &written)
         }
         // Any other operator is outside this slice.
         Some(_) => Err(StepError::UnsupportedVector),

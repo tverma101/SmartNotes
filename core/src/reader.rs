@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
-pub(crate) const CHECKER_VERSION: u64 = 41;
+pub(crate) const CHECKER_VERSION: u64 = 42;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
@@ -1234,19 +1234,28 @@ mod tests {
     }
 
     #[test]
-    fn reader_trig_given_lines_stay_grey() {
-        // Reader transcripts do not yet carry the typed trig-given lane, so
-        // neither a weak nor a strong transcript may guess a green or red
-        // verdict here.
+    fn reader_trig_given_lines_use_the_quantity_lane() {
         let n = note();
-        let mut reader = fixture(&n, &[weak("sin(a)=3/5"), strong("cos(a)=3/5")]);
+        // One exact value leaves the quadrant undecided, so the right
+        // magnitude with either sign stays grey.
+        let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("cos(a)=4/5")]);
         let states = read_question(&n, 0, &mut reader);
-        for state in &states {
-            assert!(!matches!(state, LineState::Proven | LineState::Wrong { .. }));
-        }
+        assert_eq!(states[0], LineState::Premise);
+        assert!(
+            matches!(states[1], LineState::Unsupported(_)),
+            "an undecided sign stays grey: {states:?}"
+        );
+        // The given's own reciprocal keeps its exact sign.
+        let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("csc(a)=5/3")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[1], LineState::Proven);
+        let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("csc(a)=-5/3")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert!(matches!(states[1], LineState::Wrong { .. }));
+        // A wrong magnitude is red with the exact values.
         let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("cos(a)=3/5")]);
         let states = read_question(&n, 0, &mut reader);
-        assert!(!matches!(states[1], LineState::Proven | LineState::Wrong { .. }));
+        assert!(matches!(states[1], LineState::Wrong { .. }));
     }
 
     #[test]

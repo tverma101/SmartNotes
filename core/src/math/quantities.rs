@@ -78,126 +78,106 @@ impl QuantityScope {
     /// A set, given function, model variable or coordinate point is not a
     /// scalar quantity, even when a later line gives it a scalar shape.
     pub fn with_reserved(lines: &[&str], reserved: &HashSet<char>) -> Self {
-        // Ordinary algebra boxes have no scalar line. Exit before any
-        // allocation so they pay only this cheap scan.
-        if !lines.iter().any(|raw| {
-            let text = raw.trim();
-            !text.is_empty() && text.len() <= MAX_LINE_BYTES && maybe_scalar(text)
-        }) {
-            return Self::default();
-        }
+        let count = lines.len();
         let mut reserved = reserved.clone();
         let mut blocked: HashSet<char> = HashSet::new();
-        for raw in lines {
-            if let Some(name) = coordinate_name(raw.trim()) {
-                reserved.insert(name);
-            }
-        }
-        let count = lines.len();
-        let mut out = vec![None; count];
-        let mut defs: HashMap<char, Definition> = HashMap::new();
-        let mut conflicts: HashSet<char> = HashSet::new();
-        let mut active = false;
-        // One cheap scalar scan serves both the reference set and the main
-        // pass. A line that is not plain scalar arithmetic is refused before
-        // any lane predicate runs, so ordinary algebra adds no checker work.
-        // A trig line is another definition kind in this lane: it is read
-        // here, only when the scalar reader refuses a scalar-shaped line, and
-        // its structures are allocated only once such a line exists.
         let mut scanned: Vec<ScalarLine<'_>> = Vec::with_capacity(count);
         let mut trig: Vec<Option<TrigLine<'_>>> = Vec::new();
+        let mut trig_written: HashSet<char> = HashSet::new();
+        let mut used = HashSet::new();
         let mut any_trig = false;
+        let mut candidate = false;
+        // One walk reads every line for every decision this lane needs:
+        // coordinate names, scalar and trig shapes, names owned by algebra,
+        // blocked definitions and angle conflicts. The main pass below then
+        // judges the scanned lines in order.
         for (at, raw) in lines.iter().enumerate() {
             let text = raw.trim();
+            if let Some(name) = coordinate_name(text) {
+                reserved.insert(name);
+            }
             let entry = if text.is_empty() || text.len() > MAX_LINE_BYTES || !maybe_scalar(text) {
                 None
             } else {
                 read_line(text)
             };
+            if entry.is_some() {
+                candidate = true;
+            }
             if entry.is_none() && maybe_trig(text) {
                 if let Some(line) = trig_line(text) {
+                    candidate = true;
                     if !any_trig {
                         trig = vec![None; count];
                         any_trig = true;
                     }
+                    if let Some(name) = line.written {
+                        trig_written.insert(name);
+                    }
                     trig[at] = Some(line);
                 }
             }
-            scanned.push(entry);
-        }
-
-        // A relation whose left side is not one scalar name is an algebra
-        // equation, a call or another lane's shape. Its letters are not
-        // quantities, so `a^2 + 3^2 = 5^2` and `2n + 3 = 11` keep their
-        // written unknowns instead of turning `a = 4` or `n = 4` into a
-        // quantity conflict.
-        for (raw, entry) in lines.iter().zip(scanned.iter()) {
-            let text = raw.trim();
-            if text.is_empty() || text.len() > MAX_LINE_BYTES {
-                continue;
-            }
-            if entry.is_some_and(|(name, _, _, _)| name.is_some()) {
-                continue;
-            }
-            let Some((left, right)) = split_exact_equality(text) else {
-                continue;
-            };
-            // A single-name line that the scalar reader refused is a blocked
-            // definition, not an algebra variable; keep its grey state. A
-            // written solution set such as `a = 4 or a = -4` is algebra and
-            // owns its names.
-            if single_name(left).is_some() && !text.contains(" or ") {
-                continue;
-            }
-            reserved.extend(names(left));
-            reserved.extend(names(right));
-        }
-        let mut trig = any_trig.then(|| TrigScope::new(trig));
-        let mut judged_against = any_trig.then(|| vec![None; count]);
-        let owned = trig.as_ref().map(|_| reserved.clone());
-        if let Some(scope) = &trig {
-            // A named angle is not a scalar quantity. Reserve the written
-            // case only: `sin(a)` must not take an unrelated `A`, while
-            // `sin(A)` does own the written `A`.
-            for line in scope.lines.iter().flatten() {
-                if let Some(name) = line.written {
-                    reserved.insert(name);
+            // A relation whose left side is not one scalar name is an
+            // algebra equation, a call or another lane's shape. Its letters
+            // are not quantities, so `a^2 + 3^2 = 5^2` and `2n + 3 = 11`
+            // keep their written unknowns instead of turning `a = 4` or
+            // `n = 4` into a quantity conflict.
+            if !text.is_empty()
+                && text.len() <= MAX_LINE_BYTES
+                && !entry.is_some_and(|(name, ..)| name.is_some())
+            {
+                if let Some((left, right)) = split_exact_equality(text) {
+                    if !(single_name(left).is_some() && !text.contains(" or ")) {
+                        reserved.extend(names(left));
+                        reserved.extend(names(right));
+                    }
                 }
             }
-        }
-        // A single-name definition this lane cannot read still gives the name
-        // another meaning. Keep it out instead of falling back to an earlier
-        // scalar value, as in `r=3`, then `r=log(2)`.
-        for (raw, entry) in lines.iter().zip(scanned.iter()) {
-            let text = raw.trim();
+            // A single-name definition this lane cannot read still gives the
+            // name another meaning. Keep it out instead of falling back to an
+            // earlier scalar value, as in `r=3`, then `r=log(2)`.
             if let Some((Some(name), left, right, _)) = entry {
                 let unreadable = names(right).is_empty() && same_exact(right, right) != Some(true);
                 if is_unit_claim(text) || unit_value(text, left, right) || right.contains('√') || unreadable {
-                    blocked.insert(*name);
+                    blocked.insert(name);
                 }
             } else if entry.is_none() {
                 if let Some(name) = blocked_definition_name(text) {
                     blocked.insert(name);
                 }
             }
+            if let Some((_, left, right, _)) = entry {
+                used.extend(names(left));
+                used.extend(names(right));
+            }
+            scanned.push(entry);
         }
+        if !candidate {
+            return Self::default();
+        }
+        let mut out = vec![None; count];
+        let mut defs: HashMap<char, Definition> = HashMap::new();
+        let mut conflicts: HashSet<char> = HashSet::new();
+        let mut active = false;
+
+        let mut trig = any_trig.then(|| TrigScope::new(trig));
+        let mut judged_against = any_trig.then(|| vec![None; count]);
+        // The names owned by other lanes, before the trig angles add their
+        // own written names. A scalar line that uses one of these is left
+        // to that lane.
+        let owned = trig.as_ref().map(|_| reserved.clone());
+        reserved.extend(trig_written);
         // A scalar line that uses an angle letter, or a name another lane
         // owns, gives that written name another meaning. The whole angle is
         // refused rather than judging a claim from an ambiguous letter.
         if let (Some(scope), Some(owned)) = (trig.as_mut(), owned) {
-            let mut used = HashSet::new();
-            for (_, left, right, _) in scanned.iter().flatten() {
-                used.extend(names(left));
-                used.extend(names(right));
-            }
             scope.block_scalar_conflicts(&used, &blocked, &owned);
         }
         // A plain value such as `r = 3` can also read as sequence context.
         // It belongs to the quantity lane only when another scalar line uses
         // the name, as in `A = pi*r^2`. Sequence context stays visible to its
         // own scope either way.
-        let referenced = referenced_names(&scanned);
-        let repeated = repeated_values(&scanned);
+        let (referenced, repeated) = sequence_facts(&scanned);
         for (at, entry) in scanned.iter().enumerate() {
             if let Some(scope) = trig.as_mut() {
                 if scope.lines.get(at).is_some_and(Option::is_some) {
@@ -351,38 +331,30 @@ impl QuantityScope {
     }
 }
 
-/// Names with two different written values. A bare `r = 3` can be sequence
-/// context, but a second value for `r` is a quantity conflict.
-fn repeated_values(scanned: &[ScalarLine<'_>]) -> HashSet<char> {
+/// The two sequence facts the main pass needs, read in one scan: names used
+/// by a right side, and names with two different written values. A bare
+/// `r = 3` can be sequence context, but a second value for `r` is a quantity
+/// conflict. Only a right side can use a quantity name, because the left side
+/// of a scalar definition is the name it defines.
+fn sequence_facts(scanned: &[ScalarLine<'_>]) -> (HashSet<char>, HashSet<char>) {
+    let mut referenced = HashSet::new();
     let mut seen: HashMap<char, &str> = HashMap::new();
-    let mut out = HashSet::new();
+    let mut repeated = HashSet::new();
     for &(name, _, right, _) in scanned.iter().flatten() {
-        let Some(name) = name else { continue };
-        if names(right).is_empty()
-            && seen
-                .insert(name, right)
-                .is_some_and(|old| same_exact(old, right) != Some(true))
-        {
-            out.insert(name);
+        if !right.contains("^c") && !right.contains("^C") {
+            referenced.extend(names(right));
+        }
+        if let Some(name) = name {
+            if names(right).is_empty()
+                && seen
+                    .insert(name, right)
+                    .is_some_and(|old| same_exact(old, right) != Some(true))
+            {
+                repeated.insert(name);
+            }
         }
     }
-    out
-}
-
-/// Names used by the scanned scalar lines. Only a right side can use a
-/// quantity name, because the left side of a scalar definition is the name it
-/// defines. A plain value line contributes nothing, so a sequence ratio is not
-/// mistaken for a quantity just because it is written `r = 3`, and an algebra
-/// unknown in `a^2 + 3^2 = 5^2` does not turn `a = 4` into a quantity.
-fn referenced_names(scanned: &[ScalarLine<'_>]) -> HashSet<char> {
-    let mut out = HashSet::new();
-    for &(_, _, right, _) in scanned.iter().flatten() {
-        if right.contains("^c") || right.contains("^C") {
-            continue;
-        }
-        out.extend(names(right));
-    }
-    out
+    (referenced, repeated)
 }
 
 /// A cheap first filter before the scalar reader. The quantity lane never
@@ -690,11 +662,9 @@ fn angle_name(text: &str) -> Option<(String, Option<char>)> {
     let mut chars = text.chars();
     let name = chars.next()?;
     if chars.next().is_some()
-        || !name.is_ascii_alphabetic()
+        || !is_unknown_letter(name)
         || name.eq_ignore_ascii_case(&'x')
         || name.eq_ignore_ascii_case(&'y')
-        || name.eq_ignore_ascii_case(&'e')
-        || name.eq_ignore_ascii_case(&'i')
     {
         return None;
     }
@@ -952,11 +922,9 @@ fn strip_given(text: &str) -> Option<&str> {
 /// A quantity name: one letter that is not the algebra variable, a coordinate
 /// variable, Euler's number or the imaginary unit.
 fn valid_name(name: char) -> bool {
-    name.is_ascii_alphabetic()
+    is_unknown_letter(name)
         && !name.eq_ignore_ascii_case(&'x')
         && !name.eq_ignore_ascii_case(&'y')
-        && name != 'e'
-        && name != 'i'
 }
 
 /// One piece of a scalar side. A single letter is a name unless it is a call;
