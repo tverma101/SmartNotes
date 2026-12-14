@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
-pub(crate) const CHECKER_VERSION: u64 = 36;
+pub(crate) const CHECKER_VERSION: u64 = 37;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
@@ -1231,6 +1231,22 @@ mod tests {
         );
         let mut reader = fixture(&n, &[strong("2x+6=14"), strong("2x=8"), strong("x=5")]);
         assert!(matches!(read_question(&n, 0, &mut reader)[2], LineState::Wrong { .. }));
+    }
+
+    #[test]
+    fn reader_trig_given_lines_stay_grey() {
+        // Reader transcripts do not yet carry the typed trig-given lane, so
+        // neither a weak nor a strong transcript may guess a green or red
+        // verdict here.
+        let n = note();
+        let mut reader = fixture(&n, &[weak("sin(a)=3/5"), strong("cos(a)=3/5")]);
+        let states = read_question(&n, 0, &mut reader);
+        for state in &states {
+            assert!(!matches!(state, LineState::Proven | LineState::Wrong { .. }));
+        }
+        let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("cos(a)=3/5")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert!(!matches!(states[1], LineState::Proven | LineState::Wrong { .. }));
     }
 
     #[test]

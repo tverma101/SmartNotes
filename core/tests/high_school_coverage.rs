@@ -646,6 +646,19 @@ fn cases() -> Vec<Case> {
             "theta = pi/6 or theta = 7pi/6",
             Red,
         ),
+        // One exact given value for one named angle proves the other
+        // functions of that angle by exact identities. A wrong magnitude is
+        // red; a sign the quadrant decides is grey, never green or red.
+        two("Trigonometry", "sin(a)=3/5", "cos(a)=4/5", Grey),
+        two("Trigonometry", "sin(a)=3/5", "cos(a)=3/5", Red),
+        two("Trigonometry", "sin(a)=3/5", "tan(a)=3/4", Grey),
+        two("Trigonometry", "sin(a)=3/5", "cos(a)=-4/5", Grey),
+        two("Trigonometry", "sin(a)=3/5", "csc(a)=5/3", Green),
+        two("Trigonometry", "sin A = 3/5", "cos(a)=4/5", Grey),
+        two("Trigonometry", "sin θ = 3/5", "cos(theta)=4/5", Grey),
+        two("Trigonometry", "sin(a)=1/2", "cos(a)=sqrt(3)/2", Grey),
+        two("Trigonometry", "sin(a)=1/2", "cos(a)=sqrt(3)/3", Red),
+        two("Trigonometry", "sin(a)=1/2", "cos(a)=0.866", Grey),
         // Coordinate geometry.
         twice("Coordinate geometry", "sqrt((4-1)^2 + (6-2)^2) = 5", Green),
         twice("Coordinate geometry", "sqrt((4-1)^2 + (6-2)^2) = 6", Red),

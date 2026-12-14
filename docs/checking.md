@@ -417,6 +417,35 @@ is unchanged. A single bare `r = 3` can be a ratio parameter; two different
 values for the same name are the grey conflict above. A box with definitions
 but no quantity claim keeps its old verdicts.
 
+A trigonometric line is another definition kind in the same box scope. The
+left side is one function of one named angle: `sin`, `cos`, `tan`, `sec`,
+`csc` or `cot`, with the angle in parentheses or not. The angle is one
+letter other than `x`, `y`, `e` and `i` in either case, or `theta`/`θ`; case
+does not matter, so `sin A = 3/5` and `cos(a) = 4/5` describe the same angle.
+The written case is reserved from scalar quantities, so `sin(a)` does not
+take an unrelated `A = pi*r^2`; a scalar `a = 3` or an unreadable
+`a = sqrt(2)` in the same box does block the angle. The first trig line for
+an angle is its given, and a line beginning with `given` is always a
+definition. A second, different definition for the same angle blocks the
+whole angle, so no claim is guessed from one of two meanings.
+
+The given value must be exact: a rational, or a rational times an exact
+square root. The lane proves the magnitudes of the other five functions
+exactly from `sin² + cos² = 1` and the reciprocal and quotient identities. A
+later claim of the right magnitude is green; a claim of a different magnitude
+is red with both exact values. The quadrant is not known from one magnitude, so a claim of the right
+magnitude whose sign depends on the quadrant is grey, never green: from
+`sin(a) = 3/5`, `cos(a) = 4/5`, `cos(a) = -4/5`, `tan(a) = 3/4` and
+`tan(a) = -3/4` are grey; `cos(a) = 3/5` is red as a wrong magnitude. The
+function the given fixes keeps its written sign: `csc(a) = 5/3` is green
+after `sin(a) = 3/5`, while `csc(a) = -5/3` is red. A wrong magnitude stays
+red whatever its sign. Exact radical values are
+written `sqrt(...)`; `√3/2` is grey. A decimal
+claim against an irrational exact value stays grey as an approximation, and
+a function undefined at the angle (for example `tan` when `cos` is zero)
+stays grey. A given written alone keeps its old lane, and `sin(x) = ...`
+remains a trigonometric equation, not a named-angle given.
+
 Exact Bernoulli and binomial checking covers explicitly stated models in a
 typed box. A model line is `X ~ Bernoulli(p)` or `X ~ Binomial(n, p)`, where
 `X` is one letter, `p` is an exact rational in `[0, 1]` (a fraction, an exact
