@@ -1253,6 +1253,18 @@ impl Counterexample {
         &self.values
     }
 
+    /// Blame the unknown the student wrote, not the checker's `x`.
+    pub(crate) fn rename_unknown(&mut self, to: char) {
+        if to == 'x' {
+            return;
+        }
+        for (name, _) in &mut self.values {
+            if *name == 'x' {
+                *name = to;
+            }
+        }
+    }
+
     pub fn number_pair(&self) -> Option<(Rational, Rational)> {
         self.sides.as_deref().copied()
     }

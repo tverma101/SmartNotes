@@ -146,6 +146,8 @@ fn cases() -> Vec<Case> {
         two("Linear equations", "2x + 6 = 14", "2x = 20", Red),
         two("Linear equations", "2x + 6 = 14", "x = 4", Green),
         two("Linear equations", "2x + 6 = 14", "x = 5", Red),
+        two("Linear equations", "2n + 3 = 11", "n = 4", Green),
+        two("Linear equations", "2n + 3 = 11", "n = 5", Red),
         // Quadratic equations.
         two(
             "Quadratic equations",
@@ -626,6 +628,24 @@ fn cases() -> Vec<Case> {
             "x = pi/6 or x = pi/2",
             Red,
         ),
+        two(
+            "Trigonometry",
+            "sin(theta) = 1/2 for 0 <= theta <= 2pi",
+            "theta = pi/6 or theta = 5pi/6",
+            Green,
+        ),
+        two(
+            "Trigonometry",
+            "sin(theta) = 1/2 for 0 <= theta <= 2pi",
+            "theta = pi/6",
+            Grey,
+        ),
+        two(
+            "Trigonometry",
+            "sin(theta) = 1/2 for 0 <= theta <= 2pi",
+            "theta = pi/6 or theta = 7pi/6",
+            Red,
+        ),
         // Coordinate geometry.
         twice("Coordinate geometry", "sqrt((4-1)^2 + (6-2)^2) = 5", Green),
         twice("Coordinate geometry", "sqrt((4-1)^2 + (6-2)^2) = 6", Red),
@@ -698,6 +718,18 @@ fn cases() -> Vec<Case> {
         ),
         two(
             "Right triangles and Pythagoras",
+            "a^2 + 3^2 = 5^2",
+            "a = 4 or a = -4",
+            Green,
+        ),
+        two(
+            "Right triangles and Pythagoras",
+            "a^2 + 3^2 = 5^2",
+            "a = 5 or a = -4",
+            Red,
+        ),
+        two(
+            "Right triangles and Pythagoras",
             "x^2 + 3^2 = 5^2",
             "x = 4",
             Grey,
@@ -712,6 +744,12 @@ fn cases() -> Vec<Case> {
             "Right triangles and Pythagoras",
             "a^2 + 3^2 = 5^2",
             "a = 4",
+            Grey,
+        ),
+        two(
+            "Right triangles and Pythagoras",
+            "a^2 + 3^2 = 5^2",
+            "a = -4",
             Grey,
         ),
         // Area, perimeter and volume.

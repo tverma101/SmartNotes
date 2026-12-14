@@ -3033,9 +3033,9 @@ fn deleting_all_picked_notes_in_the_trash_uses_their_indices_not_their_order() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |_| {});
     let n = d.app.notes.len();
-    for i in 0..n {
-        d.app.notes[i].name = format!("note {}", n - i);
-        d.app.notes[i].trashed = Some(1);
+    for (i, note) in d.app.notes.iter_mut().enumerate().take(n) {
+        note.name = format!("note {}", n - i);
+        note.trashed = Some(1);
     }
     d.app.shelf.sort = smartnotes::store::Sort::Name;
     d.app.shelf.flipped = false;
@@ -5394,6 +5394,26 @@ fn strong_read(text: impl Into<String>) -> smartnotes::reader::Read {
     smartnotes::reader::Read::sure(text).with_min_prob(0.99)
 }
 
+/// A note with one question and three inked lines, for reader tests.
+fn reader_note_with_three_lines(id: u64, name: &str) -> smartnotes::model::Note {
+    use smartnotes::model::{Item, Note, Point, Question};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(id, name, INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    for i in 0..3 {
+        let y = 40.0 + i as f32 * 90.0;
+        let points = vec![
+            Point { x: 40.0, y, r: 2.0 },
+            Point { x: 140.0, y: y - 4.0, r: 2.0 },
+            Point { x: 240.0, y: y + 3.0, r: 2.0 },
+        ];
+        let mut item = Item::ink(points, Nib::Ball, INK);
+        item.question = Some(0);
+        n.items_mut().push(item);
+    }
+    n
+}
+
 fn wrong_step_desk() -> Desk {
     checked_step_desk(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")])
 }
@@ -7015,31 +7035,61 @@ fn graphs_are_kept_and_go_in_the_pdf() {
 #[test]
 fn a_reader_transcript_is_proven_but_never_marks_itself() {
     use smartnotes::line_input::Input;
-    use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::reader::{read_question, LineReader, Read};
-    use smartnotes::theme::INK;
 
     struct Script(std::vec::IntoIter<Read>);
     impl LineReader for Script { fn read(&mut self, _: &Input) -> Read { self.0.next().expect("one read per line") }
     }
 
-    let mut n = Note::blank(9, "reader", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
-    for i in 0..3 {
-        let y = 40.0 + i as f32 * 90.0;
-        let points = vec![
-            Point { x: 40.0, y, r: 2.0 },
-            Point { x: 140.0, y: y - 4.0, r: 2.0 },
-            Point { x: 240.0, y: y + 3.0, r: 2.0 },
-        ];
-        let mut item = Item::ink(points, Nib::Ball, INK);
-        item.question = Some(0);
-        n.items_mut().push(item);
-    }
+    let n = reader_note_with_three_lines(9, "reader");
     let mut reader = Script(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")].into_iter());
     assert!(matches!(read_question(&n, 0, &mut reader)[2], LineState::Wrong { .. }));
     let mut reader = Script(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")].into_iter());
     assert_eq!(read_question(&n, 0, &mut reader), [LineState::Premise, LineState::Proven, LineState::Proven]);
+}
+
+#[test]
+fn a_reader_transcript_reads_other_unknown_names() {
+    use smartnotes::line_input::Input;
+    use smartnotes::reader::{read_question, LineReader, Read};
+
+    struct Script(std::vec::IntoIter<Read>);
+    impl LineReader for Script { fn read(&mut self, _: &Input) -> Read { self.0.next().expect("one read per line") }
+    }
+
+    let n = reader_note_with_three_lines(10, "reader-unknown");
+    let mut reader = Script(
+        vec![
+            strong_read("a^2+3^2=5^2"),
+            strong_read("a=4"),
+            strong_read("a=4 or a=-4"),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(
+        read_question(&n, 0, &mut reader),
+        [
+            LineState::Premise,
+            LineState::Unsupported(StepError::IncompleteSolutions),
+            LineState::Proven,
+        ]
+    );
+    let mut reader = Script(
+        vec![
+            strong_read("sin(theta)=1/2 for 0 <= theta <= 2pi"),
+            strong_read("theta=pi/6"),
+            strong_read("theta=pi/6 or theta=5pi/6"),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(
+        read_question(&n, 0, &mut reader),
+        [
+            LineState::Premise,
+            LineState::Unsupported(StepError::IncompleteSolutions),
+            LineState::Proven,
+        ]
+    );
 }
 
 #[test]
@@ -12144,4 +12194,121 @@ fn a_renamed_note_moves_in_the_name_order() {
     // A rename shows in the order without an ink edit.
     d.app.notes[2].name = "aaa".into();
     assert_eq!(d.app.shown(), [2, 0, 1], "the kept name follows the note");
+}
+
+#[test]
+fn typed_unknown_under_another_letter_is_checked_as_the_unknown() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "Pythagoras:\n\
+         a^2 + 3^2 = 5^2\n\
+         a = 4\n\
+         a = 4 or a = -4\n\
+         a = 5 or a = -4\n\
+         Negative root:\n\
+         a^2 + 3^2 = 5^2\n\
+         a = -4\n\
+         Linear:\n\
+         2n + 3 = 11\n\
+         n = 4\n\
+         n = 5\n\
+         Trig:\n\
+         sin(theta) = 1/2 for 0 <= theta <= 2pi\n\
+         theta = pi/6 or theta = 5pi/6\n\
+         Trig incomplete:\n\
+         sin(theta) = 1/2 for 0 <= theta <= 2pi\n\
+         theta = pi/6\n\
+         Trig wrong:\n\
+         sin(theta) = 1/2 for 0 <= theta <= 2pi\n\
+         theta = pi/6 or theta = 7pi/6\n\
+         Absolute:\n\
+         |t - 2| = 5\n\
+         t = 7 or t = -3\n\
+         Geometry:\n\
+         A = pi*r^2\n\
+         r = 3\n\
+         A = 9*pi",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    let at = |needle: &str| text.lines().position(|line| line == needle).unwrap();
+    assert_eq!(
+        states[at("a^2 + 3^2 = 5^2")],
+        Some(LineState::Premise),
+        "the written a starts its own chain: {states:?}"
+    );
+    assert_eq!(
+        states[at("a = 4")],
+        Some(LineState::Unsupported(StepError::IncompleteSolutions)),
+        "the one positive root is still grey as incomplete: {states:?}"
+    );
+    assert_eq!(
+        states[at("a = 4 or a = -4")],
+        Some(LineState::Proven),
+        "the complete a solution set is proven: {states:?}"
+    );
+    assert_eq!(
+        states[at("a = -4")],
+        Some(LineState::Unsupported(StepError::IncompleteSolutions)),
+        "the negative root alone is still grey as incomplete: {states:?}"
+    );
+    match &states[at("a = 5 or a = -4")] {
+        Some(LineState::Wrong { counterexample }) => assert_eq!(
+            counterexample.values(),
+            &[('a', Rational::from_int(5))],
+            "the counterexample names the written a: {counterexample:?}"
+        ),
+        other => panic!("the wrong a solution set is red: {other:?}"),
+    }
+    assert_eq!(
+        states[at("n = 4")],
+        Some(LineState::Proven),
+        "a linear equation in n is proven: {states:?}"
+    );
+    match &states[at("n = 5")] {
+        Some(LineState::Wrong { counterexample }) => assert_eq!(
+            counterexample.values(),
+            &[('n', Rational::from_int(5))],
+            "the counterexample names the written n: {counterexample:?}"
+        ),
+        other => panic!("a wrong n value is red: {other:?}"),
+    }
+    assert_eq!(
+        states[at("sin(theta) = 1/2 for 0 <= theta <= 2pi")],
+        Some(LineState::Premise),
+        "the theta equation starts its own chain: {states:?}"
+    );
+    assert_eq!(
+        states[at("theta = pi/6")],
+        Some(LineState::Unsupported(StepError::IncompleteSolutions)),
+        "one theta angle is still grey as incomplete: {states:?}"
+    );
+    assert_eq!(
+        states[at("theta = pi/6 or theta = 5pi/6")],
+        Some(LineState::Proven),
+        "the complete theta solution set is proven: {states:?}"
+    );
+    assert!(
+        matches!(
+            states[at("theta = pi/6 or theta = 7pi/6")],
+            Some(LineState::Wrong { .. })
+        ),
+        "a wrong theta solution set is red: {states:?}"
+    );
+    assert_eq!(
+        states[at("t = 7 or t = -3")],
+        Some(LineState::Proven),
+        "an absolute equation in t is proven: {states:?}"
+    );
+    assert!(
+        !matches!(
+            states[at("A = 9*pi")],
+            Some(LineState::Proven | LineState::Wrong { .. })
+        ),
+        "a two-name geometry box keeps its written names: {states:?}"
+    );
 }

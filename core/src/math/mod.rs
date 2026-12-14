@@ -52,6 +52,7 @@ mod trig;
 mod trig_solutions;
 mod trig_two;
 mod units;
+mod unknown;
 mod vectors;
 
 #[cfg(test)]
@@ -139,3 +140,4 @@ pub use self::parser::{parse, ParseError};
 pub use self::quadratic::Surd;
 pub use self::trig::trig_claim;
 pub use self::units::{is_unit_claim, unit_claim};
+pub(crate) use self::unknown::{one_unknown, rewrite};

@@ -208,9 +208,10 @@ claim is self-contained, like a limit or trig claim: it neither supplies nor
 breaks algebra context. Unknown or ambiguous units, non-integer unit powers,
 affine conversions such as `°C`/`°F`, named givens, drawings and bare unit
 expressions stay grey. Write a space between a number and its unit: `2m = 10`
-is ambiguous with `2*m = 10`, and `1 m = 1` could be a variable equation, so
-both stay grey instead of becoming a false dimensional mismatch. `m = 2` is
-likewise not classified as a unit claim.
+is ambiguous with `2*m = 10`, so it stays grey instead of becoming a false
+dimensional mismatch. `1 m = 1` could also be a variable equation, and
+`m = 2` is likewise not classified as a unit claim; under the one-letter
+rule below, a box whose only free name is `m` reads it as the unknown.
 
 Exact equation checking covers one variable. It compares capped real
 polynomial and rational solution sets, including written exclusions that
@@ -221,6 +222,18 @@ exact rational witness can be found, the line stays grey. A step that
 keeps only some of the proven solutions and adds no false one is grey as
 incomplete, as described under States. Wider families are
 not supported here.
+
+A box may write its unknown with any one free letter, or `theta`, instead
+of `x`: when every line in the box names exactly one free name and that
+name is not reserved (`x`, `y`, `e`, `i`, `C`, `P` or their uppercase
+forms), the checker reads it
+as `x` for proof and reports a counterexample under the written name. Two
+or more free names keep the existing rules; so do structured claims such
+as givens, units, series, sequences, statistics, probability, discrete
+sets, coordinates and calculus with a written differential. The stored
+and rendered line is never renamed. `theta` and `θ` are the same unknown,
+and the one-root or one-angle rules do not change: a single root or angle
+is still incomplete (grey), exactly as in `x`.
 
 Exact identity checking covers written expression rewrites: two or more
 consecutive paragraphs with no relation, such as `(x+1)(x-1)` then `x^2-1`.
