@@ -189,16 +189,23 @@ pub fn is_stats_claim(line: &str) -> bool {
     if is_stats_declaration(line) {
         return false;
     }
-    let Some((_, rest)) = claim_head(line) else {
+    let Some((statistic, rest)) = claim_head(line) else {
         return false;
     };
     let rest = rest.trim_start();
     if rest.starts_with('=') {
         return true;
     }
-    // The inline form: `<statistic> of [<data>] = <chain>`. The list bracket
-    // is required, so prose such as `range of motion = 5` stays with the
-    // other lanes.
+    // The parenthesised inline form: `mean(3, 5, 7) = 5`. Only mean and
+    // median are named this way. A list with an unknown value is not a
+    // self-contained claim: it is a mean equation for an algebra step.
+    if rest.starts_with('(') {
+        return matches!(statistic, StatKind::Mean | StatKind::Median)
+            && parse_claim(line).is_ok();
+    }
+    // The bracket inline form: `<statistic> of [<data>] = <chain>`. The list
+    // bracket is required, so prose such as `range of motion = 5` stays with
+    // the other lanes.
     let mut chars = rest.chars();
     chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&'o'))
         && chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&'f'))
@@ -231,7 +238,7 @@ fn claim_head(line: &str) -> Option<(StatKind, &str)> {
         }
         let rest: String = flat[phrase_chars.len()..].iter().collect();
         let boundary = rest.is_empty()
-            || rest.starts_with(|c: char| c.is_whitespace() || c == '=');
+            || rest.starts_with(|c: char| c.is_whitespace() || c == '=' || c == '(');
         if !boundary {
             continue;
         }
@@ -263,6 +270,11 @@ fn parse_claim(line: &str) -> Result<Claim, StepError> {
     let first = pieces[0].trim();
     let (inline, chain) = if first.is_empty() {
         (None, &pieces[1..])
+    } else if let Some(inner) = paren_list(first) {
+        if !matches!(statistic, StatKind::Mean | StatKind::Median) {
+            return Err(StepError::StatsForm);
+        }
+        (Some(parse_data(inner)?), &pieces[1..])
     } else if is_of_word(first) {
         let list = first[2..].trim();
         let inner = list
@@ -288,6 +300,26 @@ fn is_of_word(text: &str) -> bool {
     chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&'o'))
         && chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&'f'))
         && chars.next().is_none_or(|c| c.is_whitespace() || c == '[')
+}
+
+/// The inside of one outer pair of parentheses, when the whole text is
+/// exactly one balanced parenthesised list. Brackets may nest.
+fn paren_list(text: &str) -> Option<&str> {
+    let inner = text.strip_prefix('(')?.strip_suffix(')')?;
+    let mut depth = 0i32;
+    for c in inner.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(inner)
 }
 
 /// Splits at top-level `=` signs. Brackets nest; any other relation at the
@@ -364,6 +396,179 @@ fn parse_data(inner: &str) -> Result<Vec<Rational>, StepError> {
         return Err(StepError::StatsForm);
     }
     Ok(data)
+}
+
+/// The one free unknown in a parenthesised mean list, and the exact value
+/// that makes the mean equal the written constant. Only one missing slot is
+/// solved; a second unknown, a coefficient or a nonconstant right side
+/// refuses the line.
+pub(super) fn mean_equation(line: &str) -> Option<(char, Rational)> {
+    let text = line.trim_start();
+    let head = text.get(..4)?;
+    if !head.eq_ignore_ascii_case("mean") {
+        return None;
+    }
+    let rest = text[4..].trim_start();
+    let (inner, after) = split_paren_body(rest)?;
+    let rhs = after.trim_start().strip_prefix('=')?.trim();
+    if rhs.is_empty() {
+        return None;
+    }
+    let target = parse(rhs).ok()?;
+    if has_zero_pow_zero(&target) {
+        return None;
+    }
+    let target = rational_constant(&target)?;
+    let mut unknown = None;
+    let mut sum = Rational::ZERO;
+    let mut count = 0i128;
+    for part in inner.split(',') {
+        let part = part.trim();
+        if part.is_empty() || count >= MAX_DATA as i128 {
+            return None;
+        }
+        count += 1;
+        if let Some(letter) = unknown_token(part) {
+            if unknown.replace(letter).is_some() {
+                return None;
+            }
+            continue;
+        }
+        let expression = parse(part).ok()?;
+        if has_zero_pow_zero(&expression) {
+            return None;
+        }
+        sum = sum.plus(rational_constant(&expression)?)?;
+    }
+    let unknown = unknown?;
+    let total = target.times(Rational::from_int(count))?;
+    Some((unknown, total.minus(sum)?))
+}
+
+/// Splits `text` after its opening `(` at the matching `)`. `text` starts
+/// with `(`. Returns the inner list and the rest after the closing `)`.
+fn split_paren_body(text: &str) -> Option<(&str, &str)> {
+    if !text.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&text[1..at], &text[at + 1..]));
+                }
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// One free unknown written as a list slot: one ASCII letter other than
+/// Euler's `e`, or the word `theta` and the letter `θ`.
+fn unknown_token(text: &str) -> Option<char> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("theta") || text == "θ" {
+        return Some('θ');
+    }
+    let mut chars = text.chars();
+    let letter = chars.next()?;
+    if chars.next().is_some()
+        || !letter.is_ascii_alphabetic()
+        || letter.eq_ignore_ascii_case(&'e')
+    {
+        return None;
+    }
+    Some(letter)
+}
+
+/// Rewrites the one written unknown to the parser's `x`, so an answer line
+/// spells the same value however the student named it.
+pub(super) fn rewrite_unknown(line: &str, letter: char) -> String {
+    if letter == 'x' {
+        return line.to_string();
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0;
+    while at < chars.len() {
+        if letter == 'θ' {
+            if chars[at] == 'θ' {
+                out.push('x');
+                at += 1;
+                continue;
+            }
+            if chars[at..].len() >= 5
+                && chars[at..at + 5]
+                    .iter()
+                    .zip("theta".chars())
+                    .all(|(left, right)| left.eq_ignore_ascii_case(&right))
+                && (at == 0 || !chars[at - 1].is_ascii_alphabetic())
+                && (at + 5 == chars.len() || !chars[at + 5].is_ascii_alphabetic())
+            {
+                out.push('x');
+                at += 5;
+                continue;
+            }
+        } else if chars[at].eq_ignore_ascii_case(&letter)
+            && (at == 0 || !chars[at - 1].is_ascii_alphabetic())
+            && (at + 1 == chars.len() || !chars[at + 1].is_ascii_alphabetic())
+        {
+            out.push('x');
+            at += 1;
+            continue;
+        }
+        out.push(chars[at]);
+        at += 1;
+    }
+    out
+}
+
+/// Whether an answer line names the written unknown. A different letter is
+/// a different variable, never an answer in the checker's internal `x`.
+pub(super) fn uses_unknown(line: &str, letter: char) -> bool {
+    if letter.eq_ignore_ascii_case(&'x') {
+        return has_free_letter(line, 'x') || has_free_letter(line, 'X');
+    }
+    // The parser reads one variable, `x`. A line with both the written
+    // letter and `x` is a two-variable relation, so it must stay grey.
+    !has_free_letter(line, 'x') && rewrite_unknown(line, letter) != line
+}
+
+fn has_free_letter(line: &str, letter: char) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    chars.iter().enumerate().any(|(at, c)| {
+        c.eq_ignore_ascii_case(&letter)
+            && (at == 0 || !chars[at - 1].is_ascii_alphabetic())
+            && (at + 1 == chars.len() || !chars[at + 1].is_ascii_alphabetic())
+    })
+}
+
+/// The solved mean equation, in the parser's one-variable form.
+pub(super) fn solved_equation(value: Rational) -> String {
+    format!("x = ({}/{})", value.numer(), value.denom())
+}
+
+/// Keeps the student's written unknown in the counterexample a wrong
+/// answer earns. A solved mean equation has exactly one variable.
+pub(super) fn named_step(step: Step, letter: char) -> Step {
+    let Step::Wrong { counterexample } = step else {
+        return step;
+    };
+    let values = counterexample.values();
+    if letter == 'x' || values.len() != 1 {
+        return Step::Wrong { counterexample };
+    }
+    let value = values[0].1;
+    Step::Wrong {
+        counterexample: Counterexample::point(vec![(letter, value)]),
+    }
 }
 
 /// Whether an expression writes `0^0` anywhere inside it. That power has
