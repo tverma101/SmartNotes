@@ -760,6 +760,41 @@ fn cases() -> Vec<Case> {
         twice("Area, perimeter and volume", "pi*2^2*5 = 20pi", Green),
         twice("Area, perimeter and volume", "pi*2^2*5 = 21pi", Red),
         twice("Area, perimeter and volume", "A = pi*r^2", Grey),
+        at(
+            "Area, perimeter and volume",
+            "A = pi*r^2 → r = 3 → A = 9pi",
+            "A = pi*r^2\nr = 3\nA = 9pi",
+            2,
+            Green,
+        ),
+        at(
+            "Area, perimeter and volume",
+            "A = pi*r^2 → r = 3 → A = 18pi",
+            "A = pi*r^2\nr = 3\nA = 18pi",
+            2,
+            Red,
+        ),
+        at(
+            "Area, perimeter and volume",
+            "C = 2*pi*r → r = 3 → C = 6pi",
+            "C = 2*pi*r\nr = 3\nC = 6pi",
+            2,
+            Green,
+        ),
+        at(
+            "Area, perimeter and volume",
+            "V = l*w*h → l = 2 → w = 3 → h = 4 → V = 24",
+            "V = l*w*h\nl = 2\nw = 3\nh = 4\nV = 24",
+            4,
+            Green,
+        ),
+        at(
+            "Area, perimeter and volume",
+            "V = l*w*h → l = 2 → V = 24",
+            "V = l*w*h\nl = 2\nV = 24",
+            2,
+            Grey,
+        ),
         twice("Area, perimeter and volume", "2*3 + 2*4 = 14", Green),
         // Complex numbers: exact rational arithmetic in Q(i), with the
         // imaginary unit only in a coefficient, power, product or division

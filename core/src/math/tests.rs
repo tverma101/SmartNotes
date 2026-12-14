@@ -9497,3 +9497,27 @@ fn percent_of_and_percent_change_are_exact_claims() {
         vec![LineState::Premise, LineState::Proven, LineState::Proven]
     );
 }
+
+#[test]
+fn named_quantities_are_checked_in_a_handwritten_derivation() {
+    let done = crate::check::check(&["A=pi*r^2", "r=3", "A=9*pi"]);
+    assert_eq!(done.lines[0], crate::check::LineState::Premise);
+    assert_eq!(done.lines[1], crate::check::LineState::Premise);
+    assert_eq!(done.lines[2], crate::check::LineState::Proven);
+
+    let wrong = crate::check::check(&["A=pi*r^2", "r=3", "A=18*pi"]);
+    assert!(matches!(
+        wrong.lines[2],
+        crate::check::LineState::Wrong { .. }
+    ));
+
+    let conflict = crate::check::check(&["r=3", "r=4", "A=pi*r^2", "A=9*pi"]);
+    assert_eq!(
+        conflict.lines[0],
+        crate::check::LineState::Unsupported(StepError::ConflictingQuantity)
+    );
+    assert_eq!(
+        conflict.lines[3],
+        crate::check::LineState::Unsupported(StepError::ConflictingQuantity)
+    );
+}

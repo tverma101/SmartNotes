@@ -1587,4 +1587,12 @@ pub enum StepError {
     DiscreteRange,
     /// Two finite-set definitions for one name in this box disagree.
     ConflictingDiscreteSet,
+    /// Two written values for one scalar quantity disagree.
+    ConflictingQuantity,
+    /// Quantity definitions depend on each other, so no value can be read.
+    CircularQuantity,
+    /// A formula claim still has two or more names without a value.
+    UnresolvedQuantity,
+    /// A quantity claim is outside exact arithmetic with values and one formula.
+    UnsupportedQuantity,
 }

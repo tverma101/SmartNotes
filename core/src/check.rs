@@ -16,8 +16,8 @@ use crate::math::{
     MethodCheck,
     is_limit, is_percent_claim, is_series_claim, is_stats_claim, is_taylor_claim, is_trig_claim,
     is_unit_claim, percent_claim,
-    is_sequence_claim, limit_claim, series_claim, DiscreteScope, SequenceScope, SequenceVerdict,
-    StatsScope,
+    is_sequence_claim, limit_claim, series_claim, DiscreteScope, QuantityLine, QuantityScope,
+    SequenceScope, SequenceVerdict, StatsScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
@@ -376,6 +376,10 @@ fn check_named_with_deps(
     // Listed starts and stated sequence terms scope every nth-term claim in
     // this box or question, exactly as in a typed box.
     let sequence_scope = SequenceScope::new(lines);
+    // A scalar quantity scope is context for its own box, exactly as in a
+    // typed box. Its lines are judged from the definitions, not from the
+    // algebra chain, so they neither supply nor break a premise.
+    let quantities = QuantityScope::new(lines);
     for (i, line) in lines.iter().enumerate() {
         // Past the per-line input budget a line is grey, never parsed, so no
         // single line can force unbounded checker work. Context lines are
@@ -402,6 +406,23 @@ fn check_named_with_deps(
                 last_proven = None;
                 root = None;
             }
+            continue;
+        }
+        if let Some(quantity) = quantities.line(i) {
+            bounded = None;
+            bounded_root = None;
+            let state = match quantity {
+                QuantityLine::Context => LineState::Premise,
+                QuantityLine::Right => LineState::Proven,
+                QuantityLine::Wrong { counterexample } => LineState::Wrong {
+                    counterexample: counterexample.clone(),
+                },
+                QuantityLine::Grey(error) => LineState::Unsupported(*error),
+            };
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
+            states.push(state);
             continue;
         }
         let flags = cached_flags(&mut cache, line);

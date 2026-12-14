@@ -698,6 +698,16 @@ fn unit_flags(side: &str) -> (bool, bool) {
     (glued, known)
 }
 
+/// Whether one side names a known unit, for other exact lanes.
+pub(crate) fn has_known_unit(side: &str) -> bool {
+    unit_flags(side).1
+}
+
+/// Whether a known unit is glued to a digit, as in `2m`.
+pub(crate) fn has_glued_unit(side: &str) -> bool {
+    unit_flags(side).0
+}
+
 /// Whether one side names a temperature unit.
 fn has_temperature(side: &str) -> bool {
     unit_words(side)

@@ -13,8 +13,8 @@ use crate::math::{
     is_stats_claim,
     is_trig_claim, is_unit_claim,
     Counterexample, DiscreteCheck, DiscreteScope, GivenScope, ProbabilityCheck,
-    ProbabilityScope, Rational, SequenceScope, SequenceVerdict, SeriesResult, StatsScope, Step,
-    StepError, MAX_LINE_BYTES,
+    ProbabilityScope, QuantityLine, QuantityScope, Rational, SequenceScope, SequenceVerdict,
+    SeriesResult, StatsScope, Step, StepError, MAX_LINE_BYTES,
 };
 use std::cell::RefCell;
 use crate::model::{List, Look, Side};
@@ -208,6 +208,12 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     if !matches!(states.get(para), Some(Some(LineState::Wrong { .. } | LineState::Carried { .. }))) {
         return None;
     }
+    // A quantity claim is judged against the box's definitions, not against
+    // the line above it, so it never supplies a derivation hint.
+    let quantities = QuantityScope::new(&paras);
+    if quantities.owns(para) {
+        return None;
+    }
     // Transparent lines carry no algebra context but do not break it: the
     // same set definitions and claims, discrete claims, givens and data
     // declarations that `checks` splices around the derivation. The scan
@@ -218,7 +224,8 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     let sequences = SequenceScope::new(&paras);
     let stats = StatsScope::new(&paras);
     let transparent = |at: usize| -> bool {
-        (discrete.is_definition(at) && discrete.definition_error(at).is_none())
+        quantities.owns(at)
+            || (discrete.is_definition(at) && discrete.definition_error(at).is_none())
             || (!discrete.is_definition(at) && is_discrete_claim(paras[at].trim()))
             || givens.is_definition(at)
             || (is_given_claim(paras[at].trim())
@@ -269,7 +276,22 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     let probs = ProbabilityScope::new(&paras);
     let sequences = SequenceScope::new(&paras);
     let stats = StatsScope::new(&paras);
+    let quantities = QuantityScope::new(&paras);
     let mut out = vec![None; paras.len()];
+    // A quantity definition is context and a quantity claim is judged
+    // against it. Both stay out of the algebra chain below, exactly like a
+    // given, so neither breaks a surrounding derivation.
+    for (at, slot) in out.iter_mut().enumerate() {
+        *slot = match quantities.line(at) {
+            Some(QuantityLine::Context) => None,
+            Some(QuantityLine::Right) => Some(LineState::Proven),
+            Some(QuantityLine::Wrong { counterexample }) => Some(LineState::Wrong {
+                counterexample: counterexample.clone(),
+            }),
+            Some(QuantityLine::Grey(error)) => Some(LineState::Unsupported(*error)),
+            None => continue,
+        };
+    }
     // A finite-set definition is context for its own box, not a graded
     // claim; a malformed or conflicting declaration is grey in place. A
     // set claim is judged with this box's definitions and universe. Both
@@ -299,11 +321,18 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     // Lines left out of the derivation group: a valid set definition and a
     // scoped set claim. A malformed definition still breaks the chain.
     let transparent = |at: usize| -> bool {
-        (discrete.is_definition(at) && discrete.definition_error(at).is_none())
+        quantities.owns(at)
+            || (discrete.is_definition(at) && discrete.definition_error(at).is_none())
             || (!discrete.is_definition(at) && is_discrete_set_claim(paras[at]))
     };
     let mut at = 0;
     while at < paras.len() {
+        // Quantity lines are self-contained: definitions are context and
+        // claims were judged above, so no other lane sees them.
+        if quantities.owns(at) {
+            at += 1;
+            continue;
+        }
         // A probability model is context for its own box, not a graded
         // claim. A malformed, out-of-range or conflicting model is grey
         // where it is written.
@@ -753,7 +782,7 @@ mod tests {
     use crate::draw::Text;
     use crate::model::Look;
     use crate::check::LineState;
-    use crate::math::{is_equation, Rational, SeriesResult, SeriesVerdict};
+    use crate::math::{is_equation, Rational, SeriesResult, SeriesVerdict, StepError};
 
     #[test]
     fn consecutive_equations_get_per_line_states() {
@@ -1400,6 +1429,92 @@ mod tests {
         assert_eq!(answer("--1=").as_deref(), Some("1"));
         assert_eq!(answer("-2^2=").as_deref(), Some("−4"));
         assert_eq!(answer("2^3^2=").as_deref(), Some("512"));
+    }
+
+    #[test]
+    fn named_quantities_take_exact_values_from_earlier_lines() {
+        let states = checks("A=pi*r^2\nr=3\nA=9*pi");
+        assert_eq!(states[0], None);
+        assert_eq!(states[1], None);
+        assert_eq!(states[2], Some(LineState::Proven));
+
+        let states = checks("A=pi*r^2\nr=3\nA=18*pi");
+        assert!(matches!(states[2], Some(LineState::Wrong { .. })));
+
+        // `C` is a quantity name here, not a counting call.
+        let states = checks("C=2*pi*r\nr=3\nC=6*pi");
+        assert_eq!(states[2], Some(LineState::Proven));
+        let states = checks("P=2*pi*r\nr=3\nP=6*pi");
+        assert_eq!(states[2], Some(LineState::Proven));
+
+        let states = checks("V=l*w*h\nl=2\nw=3\nh=4\nV=24");
+        assert_eq!(states[4], Some(LineState::Proven));
+        let states = checks("V=l*w*h\nl=2\nw=3\nh=4\nV=25");
+        assert!(matches!(states[4], Some(LineState::Wrong { .. })));
+    }
+
+    #[test]
+    fn named_quantities_refuse_two_unknowns_and_conflicting_values() {
+        let states = checks("V=l*w*h\nl=2\nV=24");
+        assert_eq!(
+            states[2],
+            Some(LineState::Unsupported(StepError::UnresolvedQuantity))
+        );
+
+        let states = checks("r=3\nr=4\nA=pi*r^2\nA=9*pi");
+        assert_eq!(
+            states[0],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+        assert_eq!(
+            states[1],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+        assert_eq!(
+            states[3],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+    }
+
+    #[test]
+    fn named_quantities_leave_structured_lanes_alone() {
+        // A counting call with C keeps the discrete lane.
+        let states = checks("C(5,2) = 10");
+        assert_eq!(states[0], Some(LineState::Discrete));
+        // A coordinate point with A keeps the coordinate lane.
+        let states = checks("A = (1, 2)");
+        assert_eq!(states[0], None);
+        // A system in x and y is unchanged.
+        let states = checks("x+y=3 and x-y=1\nx=2 and y=1");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Proven));
+        // A coordinate value claim is still proven on its own.
+        let states = checks("r=3\ndistance((1, 2), (4, 6)) = 5");
+        assert_eq!(states[1], Some(LineState::Proven));
+        // Structured lines keep their lanes even when a quantity box is
+        // active and its value line exists.
+        let states = checks("A=pi*r^2\nr=3\nA=9*pi\n1 m = 1 m");
+        assert_eq!(states[3], Some(LineState::Unit));
+        let states = checks("A=pi*r^2\nr=3\nA=9*pi\nC(5,2) = 10");
+        assert_eq!(states[3], Some(LineState::Discrete));
+        let states = checks("A=pi*r^2\nr=3\nA=9*pi\ndistance((1, 2), (4, 6)) = 5");
+        assert_eq!(states[3], Some(LineState::Proven));
+        let states = checks(
+            "A=pi*r^2\nr=3\nA=9*pi\nx+y=3 and x-y=1\nx=2 and y=1",
+        );
+        assert_eq!(states[3], Some(LineState::Premise));
+        assert_eq!(states[4], Some(LineState::Proven));
+        // A C/P system is unchanged: this lane reads neither line.
+        let states = checks("C+P=5 and C-P=1\nC=3 and P=2");
+        assert_eq!(states[0], None);
+        assert_eq!(states[1], None);
+    }
+
+    #[test]
+    fn a_given_scalar_value_supplies_quantity_context() {
+        let states = checks("given r = 3\nA=pi*r^2\nA=9*pi");
+        assert_eq!(states[0], None);
+        assert_eq!(states[2], Some(LineState::Proven));
     }
 
     #[test]

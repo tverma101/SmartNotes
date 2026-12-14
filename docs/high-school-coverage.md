@@ -373,8 +373,9 @@ claim keeps its written names. Either root alone is still grey
 **Summary:** partly covered. Unit arithmetic is covered (including a lone
 unit claim, fixed in the audit PR). Claims whose value is a polynomial in
 `pi` with exact rational coefficients are green or red by their
-coefficients, with `pi` never replaced by a decimal; generic formula
-claims with a named radius stay grey.
+coefficients, with `pi` never replaced by a decimal. A named formula is
+checked when the names it uses have exact values from earlier lines; a
+formula on its own is a definition and stays grey.
 
 | Step | Verdict today |
 | --- | --- |
@@ -385,6 +386,11 @@ claims with a named radius stay grey.
 | pi*2^2*5 = 20pi | green |
 | pi*2^2*5 = 21pi | red |
 | A = pi*r^2 | grey |
+| A = pi*r^2 → r = 3 → A = 9pi | green |
+| A = pi*r^2 → r = 3 → A = 18pi | red |
+| C = 2*pi*r → r = 3 → C = 6pi | green |
+| V = l*w*h → l = 2 → w = 3 → h = 4 → V = 24 | green |
+| V = l*w*h → l = 2 → V = 24 | grey |
 | 2*3 + 2*4 = 14 | green |
 
 ## Customary units and temperature

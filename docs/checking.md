@@ -23,9 +23,9 @@ function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `trig_two.rs`, `limit.rs`, `derivative.rs`,
 `mixed_trig.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
-`taylor.rs`, `discrete.rs`, `units.rs`, `proportion.rs`, `percent.rs`, `probability.rs`,
-`stats.rs`, `coord.rs`
-and `complex.rs` are the lane rules; `relation.rs` parses a written
+`taylor.rs`, `discrete.rs`, `units.rs`, `quantities.rs`, `proportion.rs`, `percent.rs`,
+`probability.rs`, `stats.rs`, `coord.rs` and `complex.rs` are the lane rules;
+`relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -370,6 +370,36 @@ polynomial or rational forms. A proposed answer is never treated
 as a definition; only a line beginning with `given` declares one. Claims are
 checked on the fully expanded text, so an expansion past the parser's node
 or depth caps stays grey even when each written line is short.
+
+Exact named-quantity checking covers scalar definitions in one typed box. A
+line `name = expression` with one letter on the left defines a quantity. A body
+with no other quantity name states an exact value, as in `r = 3`; a body with
+another name states a formula, as in `A = pi*r^2`. A value written
+`given r = 3` counts the same way. Earlier lines only: a definition written
+below a claim is not used by it.
+
+A name that is fully resolved from earlier lines is replaced by its exact
+value. A later claim is green only when at most one name remains without a
+value. If one remains, its earlier formula is substituted once, and the result
+must be a plain constant equality, including an exact polynomial in `pi`. For
+example, `A = pi*r^2`, then `r = 3`, then `A = 9*pi` is green, while
+`A = 18*pi` is red with both exact values. `C = 2*pi*r`, `V = l*w*h`,
+`P = 2*pi*r` and a scalar `given` value follow the same rule. A claim must
+use at least one name from an earlier line; a constant claim on its own never
+starts this lane.
+
+Two or more names without a value stay grey, as does a name written with two
+different values, and a cycle. A call, a unit, a coordinate point, a system, a
+statistic, a discrete set or counting claim, a matrix, a division claim and
+calculus with a written differential keep their own lanes. A name is one
+letter other than `x`, `y`, `e` and `i`; `C` and `P` are quantity names when
+an earlier line gives them a value or formula, while `C(5,2)` and `P(A)`
+remain calls in their own lanes. A reserved `C` or `P` is never this lane's
+single unresolved name: a claim that needs one without an earlier definition
+stays grey, so the one-free-unknown reservation from #272 is unchanged. In a
+sequence box, `r = 3` can also be sequence context; it is read as a quantity
+only when another scalar line uses `r`, and the sequence scope still sees the
+line. A box with definitions but no quantity claim keeps its old verdicts.
 
 Exact Bernoulli and binomial checking covers explicitly stated models in a
 typed box. A model line is `X ~ Bernoulli(p)` or `X ~ Binomial(n, p)`, where
@@ -1841,6 +1871,12 @@ division is the typed claim above).
 | `sin(x) = cos(x)` | Red at `x = 0`, an exact differing angle |
 | `sin(x) = 1/2` | Grey: an equation, not an identity claim |
 | `given f(x) = x^2 + 1`, then `f(2) = 5` | Green: exact function value |
+| `A = pi*r^2`, then `r = 3`, then `A = 9*pi` | Green: exact substitution |
+| `A = pi*r^2`, then `r = 3`, then `A = 18*pi` | Red: `9pi`, not `18pi` |
+| `C = 2*pi*r`, then `r = 3`, then `C = 6*pi` | Green: `C` is a quantity here |
+| `V = l*w*h`, then `l = 2`, `w = 3`, `h = 4`, then `V = 24` | Green: exact volume |
+| `V = l*w*h`, then `l = 2`, then `V = 24` | Grey: two names have no value |
+| `r = 3`, then `r = 4` | Grey: two values for `r` disagree |
 | `given f(x) = x^2`, then `f(x) = x` | Grey: an equation, not an identity claim |
 | `f(2) = 5` in a box with no definition | Grey: no given in this box |
 | `given f(x) = x^2, x >= 0`, then `f^-1(9) = 3` | Green: the branch makes the inverse unique |
