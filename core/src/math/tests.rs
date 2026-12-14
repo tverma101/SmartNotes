@@ -5073,10 +5073,7 @@ fn exact_unit_conversions_are_checked_and_unsupported_units_stay_grey() {
         unit_claim("1 m^2.5 = 1 m^2"),
         Err(StepError::UnitForm)
     );
-    assert_eq!(
-        unit_claim("0 °C = 32 °F"),
-        Err(StepError::UnitForm)
-    );
+    assert_eq!(unit_claim("0 °C = 32 °F"), Ok(UnitCheck::Right));
     // Parenthesis nesting far past any written quantity stays grey.
     let deep = format!("{}1 m{} = 100 cm", "(".repeat(5_000), ")".repeat(5_000));
     assert_eq!(unit_claim(&deep), Err(StepError::UnitForm));
@@ -5088,6 +5085,72 @@ fn exact_unit_conversions_are_checked_and_unsupported_units_stay_grey() {
     assert!(!is_unit_claim("1m = 1s"));
     assert!(!is_unit_claim("2x = 10"));
     assert!(!is_unit_claim("2^x = 8"));
+}
+
+#[test]
+fn customary_units_and_temperatures_are_checked_exactly() {
+    let right = |line: &str| {
+        assert_eq!(unit_claim(line), Ok(UnitCheck::Right), "{line}");
+    };
+    // Length: 1 in = 2.54 cm, 1 ft = 12 in, 1 yd = 3 ft, 1 mi = 5280 ft.
+    right("5 ft = 60 in");
+    right("1 yd = 3 ft");
+    right("1 mi = 5280 ft");
+    right("1 in = 2.54 cm");
+    right("1 mi = 1.609344 km");
+    right("3 feet = 36 inches");
+    // Mass: 1 lb = 0.45359237 kg and 1 oz = 1/16 lb.
+    right("1 lb = 16 oz");
+    right("1 lb = 0.45359237 kg");
+    right("2 pounds = 32 ounces");
+    // US liquid volume: 1 gal = 4 qt = 8 pt = 16 cup = 128 fl oz, and
+    // 1 fl oz = 29.5735295625 mL.
+    right("1 gal = 4 qt");
+    right("1 gal = 8 pt");
+    right("1 gal = 16 cup");
+    right("1 gal = 128 fl oz");
+    right("1 cup = 8 fl oz");
+    right("1 fl oz = 29.5735295625 mL");
+    right("1 fluid ounce = 29.5735295625 mL");
+
+    assert!(matches!(
+        unit_claim("5 ft = 50 in"),
+        Ok(UnitCheck::Wrong { .. })
+    ));
+    assert!(matches!(
+        unit_claim("1 lb = 15 oz"),
+        Ok(UnitCheck::Wrong { .. })
+    ));
+    // A metric-customary mix has equal dimensions, so a wrong value is red.
+    assert!(matches!(
+        unit_claim("5 ft = 2 m"),
+        Ok(UnitCheck::Wrong { .. })
+    ));
+    // Mass and volume need a density the claim does not give.
+    assert_eq!(unit_claim("1 kg = 1 L"), Err(StepError::UnsupportedUnit));
+    assert_eq!(unit_claim("1 lb = 1 gal"), Err(StepError::UnsupportedUnit));
+
+    // Temperature offsets are separate from the scale: K = C + 273.15 and
+    // K = (F + 459.67) * 5/9, all exact.
+    right("100 °C = 212 °F");
+    right("100°C = 212°F");
+    right("32 °F = 0 °C");
+    right("0 °C = 273.15 K");
+    right("212 °F = 373.15 K");
+    right("-40 °C = -40 °F");
+    assert!(matches!(
+        unit_claim("100 °C = 32 °F"),
+        Ok(UnitCheck::Wrong { .. })
+    ));
+    assert!(matches!(
+        unit_claim("32 °F = 100 °C"),
+        Ok(UnitCheck::Wrong { .. })
+    ));
+    // Affine quantities do not multiply; that form stays grey.
+    assert_eq!(unit_claim("2 °C * 3 = 6 °C"), Err(StepError::UnitForm));
+    // A two-word fluid ounce needs its space; `1fl` is still a glued unit.
+    assert!(is_unit_claim("1 fl oz = 5 mL"));
+    assert!(!is_unit_claim("1fl oz = 5 mL"));
 }
 
 #[test]

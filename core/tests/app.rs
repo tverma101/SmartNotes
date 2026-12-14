@@ -12376,3 +12376,42 @@ fn a_renamed_note_moves_in_the_name_order() {
     d.app.notes[2].name = "aaa".into();
     assert_eq!(d.app.shown(), [2, 0, 1], "the kept name follows the note");
 }
+
+#[test]
+fn typed_customary_units_and_temperatures_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "5 ft = 60 in\n\
+         1 lb = 16 oz\n\
+         1 gal = 128 fl oz\n\
+         5 ft = 2 m\n\
+         1 kg = 1 L\n\
+         100 °C = 212 °F\n\
+         32 °F = 0 °C\n\
+         100 °C = 32 °F\n\
+         1 fl oz = 29.5735295625 mL",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let states = smartnotes::words::checks(&d.words().join("\n"));
+    assert_eq!(states.len(), 9, "one verdict per typed line: {states:?}");
+    for at in [0, 1, 2, 5, 6, 8] {
+        assert_eq!(states[at], Some(LineState::Unit), "line {at}: {states:?}");
+    }
+    assert!(
+        matches!(states[3], Some(LineState::Wrong { .. })),
+        "the metric-customary mix has equal dimensions: {states:?}"
+    );
+    assert_eq!(
+        states[4],
+        Some(LineState::Unsupported(StepError::UnsupportedUnit)),
+        "mass to volume needs a density: {states:?}"
+    );
+    assert!(
+        matches!(states[7], Some(LineState::Wrong { .. })),
+        "the wrong temperature conversion is red: {states:?}"
+    );
+    assert_eq!(d.app.wake(), None);
+}

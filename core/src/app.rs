@@ -5520,7 +5520,7 @@ impl App {
                     crate::math::StepError::UnprovenExpLog => "Grey: this exponential or logarithmic derivative has no exact witness.",
                     crate::math::StepError::UnprovenExpLogDomain => "Grey: the claimed side's written domain cannot be proven to cover the original function.",
                     crate::math::StepError::UnitForm => "Grey: the unit notation is incomplete or uses an unsupported power.",
-                    crate::math::StepError::UnsupportedUnit => "Grey: that unit is outside the exact metric allowlist.",
+                    crate::math::StepError::UnsupportedUnit => "Grey: that unit is unknown, or the conversion needs more information.",
                     crate::math::StepError::GivenForm => "Grey: write a given as `given f(x) = ...`.",
                     crate::math::StepError::UnknownGiven => "Grey: this function has no given definition in this box.",
                     crate::math::StepError::ConflictingGiven => "Grey: two definitions for this function disagree.",

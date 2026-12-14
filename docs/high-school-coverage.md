@@ -359,6 +359,24 @@ claims with a named radius stay grey.
 | A = pi*r^2 | grey |
 | 2*3 + 2*4 = 14 | green |
 
+## Customary units and temperature
+
+**Summary:** covered exactly. US-customary length, mass and liquid volume
+convert with exact rational factors, and °C, °F and K convert as affine
+temperatures. A wrong value is red; a mass-to-volume conversion stays grey
+because the claim states no density. **Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| 5 ft = 60 in | green |
+| 1 lb = 16 oz | green |
+| 1 gal = 128 fl oz | green |
+| 1 fl oz = 29.5735295625 mL | green |
+| 100 °C = 212 °F | green |
+| 32 °F = 0 °C | green |
+| 5 ft = 2 m | red |
+| 1 kg = 1 L | grey |
+
 ## Complex numbers
 
 **Summary:** covered for exact arithmetic over the rationals, including

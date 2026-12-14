@@ -204,25 +204,43 @@ budget; only a line past it can lose a verdict, and it loses it toward grey,
 never toward green or red without proof. A hint over a line past the budget
 stays silent for the same reason.
 
-Exact unit checking covers a small metric allowlist: `m`, `cm`, `mm`, `km`,
-`s`, `min`, `h`, `g`, `kg`, `L` and `mL`. Unit powers and compound units are
-written with `^`, `*` and `/`, so `m^2`, `cm^3`, `km/h`, `m/s` and `kg/m^3` are
-read as exact products of the allowlisted units. Every quantity is reduced to
-exact base units (`m`, `kg`, `s`) with a rational coefficient; no unit value is
-a float. `100 cm = 1 m`, `1 m^2 = 10000 cm^2`, `1 L = 1000 cm^3`,
-`36 km/h = 10 m/s`, `2 m * 3 m = 6 m^2` and `10 m / 2 s = 5 m/s` are green.
-Exact decimals are rationals (`3.6 = 18/5`), never rounded measurements.
+Exact unit checking covers a small unit allowlist: `m`, `cm`, `mm`, `km`,
+`s`, `min`, `h`, `g`, `kg`, `L` and `mL`, and US-customary length, mass and
+liquid volume: `in`, `ft`, `yd`, `mi`, `lb`, `oz`, `gal`, `qt`, `pt`, `cup`
+and `fl oz`, with the usual spellings (`inches`, `feet`, `miles`, `pounds`,
+`ounces`, `gallons`, `quarts`, `pints`, `cups`, `fluid ounces`). Customary
+factors are exact rationals from their definitions: 1 in = 2.54 cm,
+1 ft = 12 in, 1 yd = 3 ft, 1 mi = 5280 ft, 1 lb = 0.45359237 kg,
+1 oz = 1/16 lb, 1 gal = 231 in^3, 1 qt = 1/4 gal, 1 pt = 1/8 gal,
+1 cup = 1/16 gal and 1 fl oz = 1/128 gal = 29.5735295625 mL. Unit powers and
+compound units are written with `^`, `*` and `/`, so `m^2`, `cm^3`, `km/h`,
+`m/s` and `kg/m^3` are read as exact products of the allowlisted units. Every
+quantity is reduced to exact base units (`m`, `kg`, `s`) with a rational
+coefficient; no unit value is a float. `100 cm = 1 m`, `1 m^2 = 10000 cm^2`,
+`1 L = 1000 cm^3`, `36 km/h = 10 m/s`, `2 m * 3 m = 6 m^2`,
+`10 m / 2 s = 5 m/s`, `5 ft = 60 in`, `1 lb = 16 oz`,
+`1 gal = 128 fl oz` and `1 fl oz = 29.5735295625 mL` are green. Exact
+decimals are rationals (`3.6 = 18/5`), never rounded measurements.
+
+Temperatures are affine, so `°C`, `°F` and `K` are a separate exact case,
+not a scale factor: K = °C + 273.15 and K = (°F + 459.67) × 5/9. Each side
+must be one number and one temperature unit. `100 °C = 212 °F`,
+`100°C = 212°F`, `32 °F = 0 °C`, `0 °C = 273.15 K` and
+`-40 °C = -40 °F` are green, and a wrong conversion is red. A product such
+as `2 °C * 3 = 6 °C` stays grey.
 
 Addition and subtraction require equal dimensions. A mismatch between
 understood quantities is red with both exact sides, as in `1 m = 1 s` or
 `1 m + 1 s = 2 m`; a wrong coefficient in a conversion is also red. A unit
 claim is self-contained, like a limit or trig claim: it neither supplies nor
 breaks algebra context. Unknown or ambiguous units, non-integer unit powers,
-affine conversions such as `°C`/`°F`, named givens, drawings and bare unit
-expressions stay grey. Write a space between a number and its unit: `2m = 10`
-is ambiguous with `2*m = 10`, and `1 m = 1` could be a variable equation, so
-both stay grey instead of becoming a false dimensional mismatch. `m = 2` is
-likewise not classified as a unit claim.
+named givens, drawings, bare unit expressions and a mass-to-volume conversion
+stay grey: mass and volume differ by a density that the claim does not state.
+Write a space between a number and its unit: `2m = 10` is ambiguous with
+`2*m = 10`, and `1 m = 1` could be a variable equation, so both stay grey
+instead of becoming a false dimensional mismatch. A degree sign cannot start
+a variable, so `100°C` is read as one quantity. `m = 2` is likewise not
+classified as a unit claim.
 
 Exact equation checking covers one variable. It compares capped real
 polynomial and rational solution sets, including written exclusions that
