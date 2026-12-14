@@ -3,6 +3,11 @@ use super::*;
 /// Whether a typed paragraph is a complete relation that belongs in a
 /// derivation chain. A sum such as `12 × 4 =` has an empty side and is not.
 pub fn is_relation(input: &str) -> bool {
+    // A mean equation with one missing list value is an ordinary
+    // one-variable equation for that value.
+    if super::stats::mean_equation(input).is_some() {
+        return true;
+    }
     if is_limit(input)
         || is_derivative(input)
         || is_application_claim(input)
@@ -58,6 +63,11 @@ pub fn is_identity(input: &str) -> bool {
 /// Whether a paragraph is one or more complete equations, with no inequality.
 /// This keeps equation-only hints away from inequality lines.
 pub fn is_equation(input: &str) -> bool {
+    // A mean equation with one missing list value is a complete equation,
+    // so a wrong answer line can still find it as context for a hint.
+    if super::stats::mean_equation(input).is_some() {
+        return true;
+    }
     if is_limit(input)
         || is_derivative(input)
         || is_application_claim(input)
@@ -436,6 +446,12 @@ fn check_step_plain(previous: &str, current: &str) -> Step {
             Err(error) => Step::Unsupported(error),
         };
     }
+    // A mean equation with one missing list value is solved for that value
+    // and compared as an ordinary one-variable equation. The written letter
+    // is kept in the evidence.
+    if let Some(step) = mean_equation_step(previous, current) {
+        return step;
+    }
     // A bounded trig equation and its claimed finite solution set are one
     // lane. They are recognized before the trig value/identity lane so the
     // same line is never judged twice.
@@ -608,6 +624,47 @@ fn check_relations(previous: &str, current: &str) -> Result<Step, StepError> {
         }
         _ => Err(StepError::MixedRelations),
     }
+}
+
+/// Judges a pair where one side solves a mean list for its one missing
+/// value. Both lines are rewritten to the parser's `x` and compared as
+/// ordinary equations; the written unknown is put back in the evidence.
+fn mean_equation_step(previous: &str, current: &str) -> Option<Step> {
+    let previous_mean = super::stats::mean_equation(previous);
+    let current_mean = super::stats::mean_equation(current);
+    if previous_mean.is_none() && current_mean.is_none() {
+        return None;
+    }
+    let letter = match (previous_mean, current_mean) {
+        (Some((before, _)), Some((after, _))) if !before.eq_ignore_ascii_case(&after) => {
+            return Some(Step::Unsupported(StepError::MixedForms));
+        }
+        (Some((letter, _)), _) => letter,
+        (None, Some((letter, _))) => letter,
+        (None, None) => return None,
+    };
+    let previous = match previous_mean {
+        Some((_, value)) => super::stats::solved_equation(value),
+        None => {
+            if !super::stats::uses_unknown(previous, letter) {
+                return Some(Step::Unsupported(StepError::MixedForms));
+            }
+            super::stats::rewrite_unknown(previous, letter)
+        }
+    };
+    let current = match current_mean {
+        Some((_, value)) => super::stats::solved_equation(value),
+        None => {
+            if !super::stats::uses_unknown(current, letter) {
+                return Some(Step::Unsupported(StepError::MixedForms));
+            }
+            super::stats::rewrite_unknown(current, letter)
+        }
+    };
+    Some(super::stats::named_step(
+        check_step(&previous, &current),
+        letter,
+    ))
 }
 
 fn constant_special_equality(input: &str) -> bool {
