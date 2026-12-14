@@ -9520,4 +9520,17 @@ fn named_quantities_are_checked_in_a_handwritten_derivation() {
         conflict.lines[3],
         crate::check::LineState::Unsupported(StepError::ConflictingQuantity)
     );
+    // Quantity lines are transparent to a following algebra derivation.
+    let after = crate::check::check(&["A=pi*r^2", "r=3", "A=9*pi", "2x=8"]);
+    assert_eq!(after.lines[3], crate::check::LineState::Premise);
+
+    // A bounded trig premise keeps its solution across quantity lines.
+    let after = crate::check::check(&[
+        "sin(x) = 1/2 for 0 <= x <= 2pi",
+        "A=pi*r^2",
+        "r=3",
+        "A=9*pi",
+        "x=pi/6 or x=5pi/6",
+    ]);
+    assert_eq!(after.lines[4], crate::check::LineState::Proven);
 }

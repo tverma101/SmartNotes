@@ -210,7 +210,13 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     }
     // A quantity claim is judged against the box's definitions, not against
     // the line above it, so it never supplies a derivation hint.
-    let quantities = QuantityScope::new(&paras);
+    let givens = GivenScope::new(&paras);
+    let discrete = DiscreteScope::new(&paras);
+    let probs = ProbabilityScope::new(&paras);
+    let mut reserved = givens.names();
+    reserved.extend(discrete.names());
+    reserved.extend(probs.names());
+    let quantities = QuantityScope::with_reserved(&paras, &reserved);
     if quantities.owns(para) {
         return None;
     }
@@ -219,8 +225,6 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     // declarations that `checks` splices around the derivation. The scan
     // skips them instead of stopping, so a wrong line after one still
     // finds its proven predecessor.
-    let givens = GivenScope::new(&paras);
-    let discrete = DiscreteScope::new(&paras);
     let sequences = SequenceScope::new(&paras);
     let stats = StatsScope::new(&paras);
     let transparent = |at: usize| -> bool {
@@ -242,7 +246,8 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
         .find(|&i| !equation(paras[i]) && !transparent(i))
         .map_or(0, |i| i + 1);
     let previous = (start..para).rev().find(|&i| {
-        equation(paras[i])
+        !transparent(i)
+            && equation(paras[i])
             && matches!(states.get(i), Some(Some(LineState::Premise | LineState::Proven | LineState::Recovered)))
     })?;
     Some((paras[previous].trim(), current))
@@ -276,7 +281,10 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     let probs = ProbabilityScope::new(&paras);
     let sequences = SequenceScope::new(&paras);
     let stats = StatsScope::new(&paras);
-    let quantities = QuantityScope::new(&paras);
+    let mut reserved = givens.names();
+    reserved.extend(discrete.names());
+    reserved.extend(probs.names());
+    let quantities = QuantityScope::with_reserved(&paras, &reserved);
     let mut out = vec![None; paras.len()];
     // A quantity definition is context and a quantity claim is judged
     // against it. Both stay out of the algebra chain below, exactly like a
@@ -397,7 +405,11 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         // such as `n(n+1)`, which are not function calls, and a discrete
         // claim keeps its lane first, so a counting call such as `C(5,2)`
         // is never read as a given-function call.
-        if is_given_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) {
+        if is_given_claim(line)
+            && !quantities.owns(at)
+            && !is_series_claim(line)
+            && !is_discrete_claim(line)
+        {
             out[at] = Some(if over_budget(line) {
                 LineState::Unsupported(StepError::Overflow)
             } else {
@@ -1515,6 +1527,57 @@ mod tests {
         let states = checks("given r = 3\nA=pi*r^2\nA=9*pi");
         assert_eq!(states[0], None);
         assert_eq!(states[2], Some(LineState::Proven));
+    }
+
+    #[test]
+    fn a_quantity_claim_never_supplies_an_algebra_hint() {
+        let text = "2x=4\nA=pi*r^2\nr=3\nA=9*pi\n2x=5";
+        assert_eq!(context(text, 4), Some(("2x=4", "2x=5")));
+    }
+
+    #[test]
+    fn a_given_after_a_formula_is_a_definition_conflict() {
+        let states = checks("A=pi*r^2\nr=3\ngiven A=18*pi\nA=9*pi");
+        assert_eq!(
+            states[2],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+        assert_eq!(
+            states[3],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+        let states = checks("r=3\ngiven r=4\nA=pi*r^2\nA=9*pi");
+        assert_eq!(
+            states[0],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+        assert_eq!(
+            states[1],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+        assert_eq!(
+            states[3],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+    }
+
+    #[test]
+    fn a_structured_name_is_not_a_scalar_quantity() {
+        for text in [
+            "U={1,2,3}\nr=3\nU=pi*r^2\nU=9*pi",
+            "given A(x)=x^2\nr=3\nA=pi*r^2\nA=9*pi",
+            "B ~ Bernoulli(1/3)\nr=3\nB=pi*r^2\nB=9*pi",
+        ] {
+            let states = checks(text);
+            assert!(
+                !matches!(states[2], Some(LineState::Proven | LineState::Wrong { .. })),
+                "{text:?}"
+            );
+            assert!(
+                !matches!(states[3], Some(LineState::Proven | LineState::Wrong { .. })),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]

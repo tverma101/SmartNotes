@@ -373,10 +373,13 @@ or depth caps stays grey even when each written line is short.
 
 Exact named-quantity checking covers scalar definitions in one typed box. A
 line `name = expression` with one letter on the left defines a quantity. A body
-with no other quantity name states an exact value, as in `r = 3`; a body with
+with no other quantity name is a written value, as in `r = 3`; a body with
 another name states a formula, as in `A = pi*r^2`. A value written
-`given r = 3` counts the same way. Earlier lines only: a definition written
-below a claim is not used by it.
+`given r = 3` counts the same way. A `given` is always a definition, never a
+proposed answer; a second, different definition for one name is a conflict,
+not a red claim. Earlier lines only: a definition written below a claim is
+not used by it. A name owned by another lane (a given function, a set, a
+probability variable or a coordinate point) is not a quantity here.
 
 A name that is fully resolved from earlier lines is replaced by its exact
 value. A later claim is green only when at most one name remains without a
@@ -386,20 +389,23 @@ example, `A = pi*r^2`, then `r = 3`, then `A = 9*pi` is green, while
 `A = 18*pi` is red with both exact values. `C = 2*pi*r`, `V = l*w*h`,
 `P = 2*pi*r` and a scalar `given` value follow the same rule. A claim must
 use at least one name from an earlier line; a constant claim on its own never
-starts this lane.
+starts this lane. A second written value is a conflict even when this slice
+cannot read it exactly, so a name is never proved from one value while
+another meaning is on the page.
 
 Two or more names without a value stay grey, as does a name written with two
 different values, and a cycle. A call, a unit, a coordinate point, a system, a
 statistic, a discrete set or counting claim, a matrix, a division claim and
 calculus with a written differential keep their own lanes. A name is one
-letter other than `x`, `y`, `e` and `i`; `C` and `P` are quantity names when
-an earlier line gives them a value or formula, while `C(5,2)` and `P(A)`
-remain calls in their own lanes. A reserved `C` or `P` is never this lane's
-single unresolved name: a claim that needs one without an earlier definition
-stays grey, so the one-free-unknown reservation from #272 is unchanged. In a
-sequence box, `r = 3` can also be sequence context; it is read as a quantity
-only when another scalar line uses `r`, and the sequence scope still sees the
-line. A box with definitions but no quantity claim keeps its old verdicts.
+letter other than `x`, `y`, `e` and `i`, in either case; `C` and `P` are
+quantity names when an earlier line gives them a value or formula, while
+`C(5,2)` and `P(A)` remain calls in their own lanes. `C` and `P` can be the
+single name without a value, but this lane never solves that name: a claim
+such as `A=C*r^2` with no earlier definition for `C` stays grey, and the
+one-free-unknown reservation from #272 is unchanged. In a sequence box,
+`r = 3` can also be sequence context; it is read as a quantity only when
+another scalar line uses `r`, and the sequence scope still sees the line. A
+box with definitions but no quantity claim keeps its old verdicts.
 
 Exact Bernoulli and binomial checking covers explicitly stated models in a
 typed box. A model line is `X ~ Bernoulli(p)` or `X ~ Binomial(n, p)`, where

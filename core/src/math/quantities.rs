@@ -28,6 +28,10 @@ enum Kind {
     Formula,
 }
 
+/// One scanned scalar equality: its left name, both sides, and whether the
+/// line began with `given`.
+type ScalarLine<'a> = Option<(Option<char>, &'a str, &'a str, bool)>;
+
 #[derive(Clone, Debug)]
 struct Definition {
     body: String,
@@ -58,6 +62,28 @@ pub struct QuantityScope {
 
 impl QuantityScope {
     pub fn new(lines: &[&str]) -> Self {
+        Self::with_reserved(lines, &HashSet::new())
+    }
+
+    /// Reads the box with names owned by other lanes kept out of this one.
+    /// A set, given function, model variable or coordinate point is not a
+    /// scalar quantity, even when a later line gives it a scalar shape.
+    pub fn with_reserved(lines: &[&str], reserved: &HashSet<char>) -> Self {
+        // Ordinary algebra boxes have no scalar line. Exit before any
+        // allocation so they pay only this cheap scan.
+        if !lines.iter().any(|raw| {
+            let text = raw.trim();
+            !text.is_empty() && text.len() <= MAX_LINE_BYTES && maybe_scalar(text)
+        }) {
+            return Self::default();
+        }
+        let mut reserved = reserved.clone();
+        let mut blocked: HashSet<char> = HashSet::new();
+        for raw in lines {
+            if let Some(name) = coordinate_name(raw.trim()) {
+                reserved.insert(name);
+            }
+        }
         let count = lines.len();
         let mut out = vec![None; count];
         let mut defs: HashMap<char, Definition> = HashMap::new();
@@ -66,7 +92,7 @@ impl QuantityScope {
         // One cheap scalar scan serves both the reference set and the main
         // pass. A line that is not plain scalar arithmetic is refused before
         // any lane predicate runs, so ordinary algebra adds no checker work.
-        let scanned: Vec<Option<(Option<char>, &str, &str)>> = lines
+        let scanned: Vec<ScalarLine<'_>> = lines
             .iter()
             .map(|raw| {
                 let text = raw.trim();
@@ -77,17 +103,44 @@ impl QuantityScope {
                 }
             })
             .collect();
+        // A single-name definition this lane cannot read still gives the name
+        // another meaning. Keep it out instead of falling back to an earlier
+        // scalar value, as in `r=3`, then `r=log(2)`.
+        for (raw, entry) in lines.iter().zip(scanned.iter()) {
+            let text = raw.trim();
+            if let Some((Some(name), _, _, _)) = entry {
+                if looks_like_unit(text) && is_unit_claim(text) {
+                    blocked.insert(*name);
+                }
+            } else if entry.is_none() && maybe_scalar(text) {
+                if let Some(name) = blocked_definition_name(text) {
+                    blocked.insert(name);
+                }
+            }
+        }
         // A plain value such as `r = 3` can also read as sequence context.
         // It belongs to the quantity lane only when another scalar line uses
         // the name, as in `A = pi*r^2`. Sequence context stays visible to its
         // own scope either way.
         let referenced = referenced_names(&scanned);
         for (at, entry) in scanned.iter().enumerate() {
-            let Some((name, left, right)) = *entry else {
+            let Some((name, left, right, given)) = *entry else {
                 continue;
             };
             let text = lines[at].trim();
             let right_names = names(right);
+            let mut used = names(left);
+            used.extend(right_names.iter().copied());
+            if name.is_some_and(|n| reserved.contains(&n) || blocked.contains(&n))
+                || used
+                    .iter()
+                    .any(|n| reserved.contains(n) || blocked.contains(n))
+            {
+                continue;
+            }
+            if given && name.is_none() {
+                continue;
+            }
             let plain = name.is_some_and(valid_name) && right_names.is_empty();
             let sequence = plain && is_sequence_claim(text);
             let used_by_formula = sequence
@@ -106,30 +159,48 @@ impl QuantityScope {
                 if !valid_name(name) {
                     continue;
                 }
+                if given && conflicts.contains(&name) {
+                    out[at] = Some(QuantityLine::Grey(StepError::ConflictingQuantity));
+                    active = true;
+                    continue;
+                }
                 if let Some(old) = defs.get(&name) {
-                    // A second written value for a name that already states
-                    // one is a conflict, not a false claim.
-                    if old.kind == Kind::Value && !conflicts.contains(&name) {
-                        if let Some(value) = known_value(right, &defs, &conflicts) {
-                            match same_exact(&old.body, &value) {
-                                Some(true) => {}
-                                Some(false) => {
-                                    conflicts.insert(name);
-                                    out[old.line] =
-                                        Some(QuantityLine::Grey(StepError::ConflictingQuantity));
-                                    out[at] =
-                                        Some(QuantityLine::Grey(StepError::ConflictingQuantity));
-                                    active = true;
-                                    continue;
-                                }
-                                None => {
-                                    out[at] =
-                                        Some(QuantityLine::Grey(StepError::UnsupportedQuantity));
-                                    active = true;
-                                    continue;
-                                }
-                            }
+                    if given {
+                        // A given is a definition, never a proposed answer.
+                        // An identical repeat is context; a different one is
+                        // a definition conflict, even when it agrees for the
+                        // values written so far.
+                        let same = old.body.trim() == right.trim()
+                            || (old.kind == Kind::Value
+                                && same_exact(&old.body, right) == Some(true));
+                        if same {
+                            out[at] = Some(QuantityLine::Context);
+                            continue;
                         }
+                        conflicts.insert(name);
+                        out[old.line] = Some(QuantityLine::Grey(StepError::ConflictingQuantity));
+                        out[at] = Some(QuantityLine::Grey(StepError::ConflictingQuantity));
+                        active = true;
+                        continue;
+                    }
+                    // A second written value for a name that already states
+                    // one is a conflict, not a false claim. An unresolvable
+                    // second value is a conflict too: no earlier value may be
+                    // used once another meaning is written.
+                    if old.kind == Kind::Value && !conflicts.contains(&name) {
+                        let same = old.body.trim() == right.trim()
+                            || known_value(right, &defs, &conflicts)
+                                .and_then(|value| same_exact(&old.body, &value))
+                                == Some(true);
+                        if !same {
+                            conflicts.insert(name);
+                            out[old.line] =
+                                Some(QuantityLine::Grey(StepError::ConflictingQuantity));
+                            out[at] = Some(QuantityLine::Grey(StepError::ConflictingQuantity));
+                            active = true;
+                            continue;
+                        }
+                        // A repeated value falls through as a true claim.
                     }
                 } else if !conflicts.contains(&name) {
                     let kind = if right_names.is_empty() {
@@ -179,9 +250,9 @@ impl QuantityScope {
 /// right side, and every side that is not its own single left name. A plain
 /// value line contributes nothing, so a sequence ratio is not mistaken for a
 /// quantity just because it is written `r = 3`.
-fn referenced_names(scanned: &[Option<(Option<char>, &str, &str)>]) -> HashSet<char> {
+fn referenced_names(scanned: &[ScalarLine<'_>]) -> HashSet<char> {
     let mut out = HashSet::new();
-    for &(name, left, right) in scanned.iter().flatten() {
+    for &(name, left, right, _) in scanned.iter().flatten() {
         if left.contains("^c")
             || left.contains("^C")
             || right.contains("^c")
@@ -209,11 +280,50 @@ fn maybe_scalar(text: &str) -> bool {
         && text.chars().any(|c| c.is_ascii_alphabetic())
 }
 
-/// One scalar equality, with the name when the left side is exactly one.
-fn read_line(text: &str) -> Option<(Option<char>, &str, &str)> {
-    let text = match strip_given(text) {
-        Some(rest) => rest,
-        None => text,
+/// The name of a parenthesised pair definition such as `A = (3, 4)`. That is
+/// a coordinate point, so the name is not a scalar quantity.
+fn coordinate_name(text: &str) -> Option<char> {
+    if !text.contains('(') || !text.contains(',') {
+        return None;
+    }
+    let (left, right) = split_exact_equality(text)?;
+    if !right.trim_start().starts_with('(') {
+        return None;
+    }
+    let mut chars = left.chars().filter(|c| !c.is_whitespace());
+    match (chars.next(), chars.next()) {
+        (Some(name), None) if valid_name(name) => Some(name),
+        _ => None,
+    }
+}
+
+/// A single-name definition this lane cannot read. Its body is another lane's
+/// shape (a call, a matrix, a counting claim, a differential), so the name
+/// must not fall back to an earlier scalar value.
+fn blocked_definition_name(text: &str) -> Option<char> {
+    let text = strip_given(text).unwrap_or(text);
+    let (left, right) = split_exact_equality(text)?;
+    let mut chars = left.chars().filter(|c| !c.is_whitespace());
+    let name = match (chars.next(), chars.next()) {
+        (Some(name), None) if valid_name(name) => name,
+        _ => return None,
+    };
+    let right = right.trim();
+    if right.starts_with('(') || right.starts_with('{') {
+        return None;
+    }
+    if looks_like_unit(text) && is_unit_claim(text) {
+        return None;
+    }
+    Some(name)
+}
+
+/// One scalar equality, with the name when the left side is exactly one and
+/// whether it was written as a `given`.
+fn read_line(text: &str) -> Option<(Option<char>, &str, &str, bool)> {
+    let (given, text) = match strip_given(text) {
+        Some(rest) => (true, rest),
+        None => (false, text),
     };
     let (left, right) = split_exact_equality(text)?;
     if !valid_side(left) || !valid_side(right) {
@@ -224,7 +334,7 @@ fn read_line(text: &str) -> Option<(Option<char>, &str, &str)> {
         (Some(name), None) => Some(name),
         _ => None,
     };
-    Some((name, left, right))
+    Some((name, left, right, given))
 }
 
 /// The body after an optional `given`, as in `given r = 3`.
@@ -678,5 +788,81 @@ mod tests {
         assert_eq!(s.line(0), None);
         assert_eq!(s.line(1), None);
         assert!(!s.owns(0));
+    }
+
+    #[test]
+    fn a_given_is_a_definition_even_after_a_formula() {
+        let s = scope(&["A=pi*r^2", "r=3", "A=9*pi", "given A=18*pi"]);
+        assert_eq!(s.line(2), Some(&QuantityLine::Right));
+        assert_eq!(
+            s.line(3),
+            Some(&QuantityLine::Grey(StepError::ConflictingQuantity))
+        );
+        let s = scope(&["A=pi*r^2", "r=3", "given A=18*pi", "A=9*pi"]);
+        assert_eq!(
+            s.line(2),
+            Some(&QuantityLine::Grey(StepError::ConflictingQuantity))
+        );
+        assert_eq!(
+            s.line(3),
+            Some(&QuantityLine::Grey(StepError::ConflictingQuantity))
+        );
+        let s = scope(&["A=pi*r^2", "r=3", "given A=pi*r^2", "A=9*pi"]);
+        assert_eq!(s.line(2), Some(&QuantityLine::Context));
+        assert_eq!(s.line(3), Some(&QuantityLine::Right));
+    }
+
+    #[test]
+    fn an_unreadable_second_value_blocks_the_earlier_value() {
+        for lines in [
+            &["r=3", "r=e", "A=pi*r^2", "A=9*pi"][..],
+            &["r=3", "r=2^(1/2)", "A=pi*r^2", "A=9*pi"][..],
+        ] {
+            let s = scope(lines);
+            assert_eq!(
+                s.line(0),
+                Some(&QuantityLine::Grey(StepError::ConflictingQuantity)),
+                "{lines:?}"
+            );
+            assert_eq!(
+                s.line(1),
+                Some(&QuantityLine::Grey(StepError::ConflictingQuantity)),
+                "{lines:?}"
+            );
+            assert_eq!(
+                s.line(3),
+                Some(&QuantityLine::Grey(StepError::ConflictingQuantity)),
+                "{lines:?}"
+            );
+        }
+        let s = scope(&["r=3", "r=log(2)", "A=pi*r^2", "A=9*pi"]);
+        assert_eq!(s.line(0), None);
+        assert_eq!(s.line(1), None);
+        assert_eq!(s.line(2), None);
+        assert_eq!(s.line(3), None);
+    }
+
+    #[test]
+    fn names_owned_by_other_lanes_are_not_quantities() {
+        let mut reserved = HashSet::new();
+        reserved.insert('U');
+        reserved.insert('A');
+        reserved.insert('B');
+        for lines in [
+            &["U={1,2,3}", "r=3", "U=pi*r^2", "U=9*pi"][..],
+            &["given A(x)=x^2", "r=3", "A=pi*r^2", "A=9*pi"][..],
+            &["B ~ Bernoulli(1/3)", "r=3", "B=pi*r^2", "B=9*pi"][..],
+        ] {
+            let s = QuantityScope::with_reserved(lines, &reserved);
+            assert_eq!(s.line(2), None, "{lines:?}");
+            assert_eq!(s.line(3), None, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_coordinate_point_name_is_not_a_quantity() {
+        let s = scope(&["C = (3, 4)", "C=2*pi*r", "r=3", "C=6*pi"]);
+        assert_eq!(s.line(1), None);
+        assert_eq!(s.line(3), None);
     }
 }

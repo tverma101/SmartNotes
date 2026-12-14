@@ -207,6 +207,13 @@ impl GivenScope {
         self.issues.get(at).copied().flatten()
     }
 
+    /// Every function name this scope defines, including two-argument names.
+    pub fn names(&self) -> HashSet<char> {
+        let mut out: HashSet<char> = self.names.iter().flatten().copied().collect();
+        out.extend(self.two_var.keys().copied());
+        out
+    }
+
     /// Checks one claim that uses a function from this scope. The expression
     /// is fully expanded before it is judged, so definitions cannot smuggle a
     /// proposed answer into the checker as if it were a fresh fact.

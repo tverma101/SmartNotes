@@ -378,8 +378,10 @@ fn check_named_with_deps(
     let sequence_scope = SequenceScope::new(lines);
     // A scalar quantity scope is context for its own box, exactly as in a
     // typed box. Its lines are judged from the definitions, not from the
-    // algebra chain, so they neither supply nor break a premise.
-    let quantities = QuantityScope::new(lines);
+    // algebra chain, so they neither supply nor break a premise. Set names
+    // are not scalar quantities.
+    let reserved = discrete_scope.names();
+    let quantities = QuantityScope::with_reserved(lines, &reserved);
     for (i, line) in lines.iter().enumerate() {
         // Past the per-line input budget a line is grey, never parsed, so no
         // single line can force unbounded checker work. Context lines are
@@ -409,8 +411,8 @@ fn check_named_with_deps(
             continue;
         }
         if let Some(quantity) = quantities.line(i) {
-            bounded = None;
-            bounded_root = None;
+            // Quantity lines are transparent: a bounded equation keeps its
+            // pending solution context across them.
             let state = match quantity {
                 QuantityLine::Context => LineState::Premise,
                 QuantityLine::Right => LineState::Proven,
@@ -963,11 +965,12 @@ fn check_named_with_deps(
         if last_proven.is_none()
             && !broken
             && !premise_taken
-            && states.iter().all(|state| {
-                matches!(
-                    state,
-                    LineState::Premise | LineState::Unsupported(StepError::Overflow)
-                )
+            && states.iter().enumerate().all(|(j, state)| {
+                quantities.owns(j)
+                    || matches!(
+                        state,
+                        LineState::Premise | LineState::Unsupported(StepError::Overflow)
+                    )
             })
         {
             match cached_step(&mut cache, line, line) {
