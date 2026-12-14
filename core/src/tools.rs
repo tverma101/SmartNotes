@@ -392,7 +392,7 @@ impl App {
         self.live_ribbon = None;
         self.chrome_at = Some(self.now + CHROME_BACK);
         let (kit, tool) = (self.shelf.kit, self.tool);
-        let heard = self.recording.map(|(id, since)| (id, (self.now - since) as f32));
+        let heard = self.recording.and_then(|(id, since)| since.map(|since| (id, (self.now - since) as f32)));
         if let Live::Grow { q, from, to } = &live {
             let extra = (to[1] - from[1]).clamp(0.0, crate::room::ROOM_MAX);
             if extra >= 8.0 {

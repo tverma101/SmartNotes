@@ -46,7 +46,8 @@ Set `SMARTNOTES_READER_URL=https://...` to the address where the reader
 bundle is hosted. Without it, the Play build offers no reader download, and
 handwritten lines stay grey while typed lines are still checked. A bundle
 build refuses a URL that is not https and refuses
-`SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP=1`, which is for lane builds only.
+`SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP=1`, which is for lane builds only,
+and `SMARTNOTES_READER_BUNDLE`, which packs the weights into a private APK.
 
 Environment for a bundle build:
 

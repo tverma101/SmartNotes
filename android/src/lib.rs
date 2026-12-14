@@ -87,6 +87,7 @@ enum Msg {
     ReaderNote(String),
     /// A verified reader bundle is installed (or is not), as reported on
     /// launch and after provisioning.
+    #[cfg_attr(not(feature = "onnx-reader"), allow(dead_code))]
     ReaderInstalled(bool),
     /// The reader download reached this whole percent.
     ReaderProgress(u8),
@@ -366,6 +367,15 @@ fn send(m: Msg) {
     let _ = tx.send(m);
 }
 
+/// Whether this is a test build, which may log frames and what the reader
+/// read. What someone writes never reaches the log of an ordinary build.
+/// Main.java sets it before the library starts.
+#[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
+pub(crate) fn chatty() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SMARTNOTES_CHATTY").is_ok_and(|v| v == "1"))
+}
+
 fn log(s: &str) {
     if let Ok(s) = CString::new(s) {
         unsafe { __android_log_write(6, c"SmartNotes".as_ptr(), s.as_ptr()) };
@@ -400,6 +410,8 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
     let mut due: Option<f64> = None;
     let mut night = false;
     let mut waiting = false;
+    // The reader's report can beat the first surface, so it is kept.
+    let mut installed: Option<bool> = None;
     #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
     let mut frames_drawn: u64 = 0;
     loop {
@@ -475,6 +487,12 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                             if std::mem::take(&mut waiting) {
                                 a.worksheet_in();
                             }
+                            if let Some(installed) = installed {
+                                a.set_reader_installed(installed);
+                                if let Some(r) = &reader {
+                                    r.set_enabled(a.reader_active());
+                                }
+                            }
                             app = Some(a);
                         }
                     }
@@ -522,7 +540,14 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                             a.pdf_ready(id, count, count, &name);
                         }
                         EXPLAIN_SAVE => a.explainer_saved(count != 0),
-                        RECORD => a.recording_failed(),
+                        RECORD => {
+                            if count == 0 {
+                                a.recording_failed(id);
+                            } else {
+                                let at = now();
+                                a.recording_started(id, at);
+                            }
+                        }
                         PLAY => a.played(),
                         _ => {}
                     }
@@ -544,6 +569,8 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     if let Some(a) = &mut app {
                         if what as i64 == PDF {
                             a.pdf_cancelled(id);
+                        } else if what as i64 == EXPORT {
+                            a.export_cancelled();
                         }
                     }
                 }
@@ -570,21 +597,26 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                 Msg::InkChecked(id, outcome) => {
                     if let Some(a) = &mut app {
                         #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
-                        log(&format!("apply batch {id} texts={:?} states={:?}", outcome.texts, outcome.states));
-                        let applied = a.apply_checked_batch(id, outcome);
+                        if chatty() {
+                            log(&format!("apply batch {id} texts={:?} states={:?}", outcome.texts, outcome.states));
+                        }
+                        let _applied = a.apply_checked_batch(id, outcome);
                         #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
-                        log(&format!("apply batch {id} applied={applied}"));
+                        if chatty() {
+                            log(&format!("apply batch {id} applied={_applied}"));
+                        }
                         send_reads(a, reader.as_ref());
                     }
                 }
                 Msg::ReaderNote(note) => {
                     if let Some(a) = &mut app {
-                        a.set_reader_note(Some(note));
+                        a.set_reader_note(Some(note).filter(|n| !n.is_empty()));
                     }
                 }
-                Msg::ReaderInstalled(installed) => {
+                Msg::ReaderInstalled(yes) => {
+                    installed = Some(yes);
                     if let Some(a) = &mut app {
-                        a.set_reader_installed(installed);
+                        a.set_reader_installed(yes);
                         if let Some(r) = &reader {
                             r.set_enabled(a.reader_active());
                         }
@@ -626,7 +658,7 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
         if a.wake().is_some_and(|w| w <= t) {
             screen.draw(a.frame(t));
             #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
-            {
+            if chatty() {
                 frames_drawn += 1;
                 log(&format!("frame {frames_drawn} t={t:.3} wake={:?}", a.wake()));
             }
@@ -816,7 +848,7 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_hover(_: *mut c_void, _
 /// SMARTNOTES_READER_DIR and SMARTNOTES_READER_LIB environment variables,
 /// set by Java on its provisioning thread. Nothing is opened here: the
 /// reader worker loads the bundle lazily on its first read, so startup
-/// stays fast. The worker replaces this note once loading finishes.
+/// stays fast. The worker says so on the AI page if loading fails.
 #[no_mangle]
 pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(
     _: *mut c_void,
@@ -831,19 +863,9 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(
                     .is_file()
             })
             .unwrap_or(false);
-        let note = if found {
-            "v2.1 line reader bundle found; loads on first read".to_string()
-        } else {
-            "Line reader bundle not found; lines stay grey".to_string()
-        };
+        // The page already says whether reading is on; only a load that
+        // fails later has more to say.
         send(Msg::ReaderInstalled(found));
-        send(Msg::ReaderNote(note));
-    }
-    #[cfg(not(all(feature = "onnx-reader", not(feature = "reader-fixture"))))]
-    {
-        send(Msg::ReaderNote(
-            "Line reader unavailable in this build".to_string(),
-        ));
     }
 }
 

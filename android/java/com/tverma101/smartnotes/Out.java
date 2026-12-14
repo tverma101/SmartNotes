@@ -16,16 +16,14 @@ import java.io.FileNotFoundException;
  * or somewhere for the camera to put a picture. Nothing else is reachable.
  */
 public final class Out extends ContentProvider {
-    private static final String WHERE = "com.tverma101.smartnotes.out";
-
     static File dir(Context c) {
         File d = new File(c.getCacheDir(), "out");
         d.mkdirs();
         return d;
     }
 
-    static Uri uri(String name) {
-        return new Uri.Builder().scheme("content").authority(WHERE).appendPath(name).build();
+    static Uri uri(Context c, String name) {
+        return new Uri.Builder().scheme("content").authority(c.getPackageName() + ".out").appendPath(name).build();
     }
 
     private File file(Uri u) throws FileNotFoundException {

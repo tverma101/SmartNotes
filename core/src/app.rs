@@ -979,7 +979,7 @@ pub struct App {
     /// Where menus open: the last tap.
     pub menu_at: [f32; 2],
     pub(crate) typing: Option<Typing>,
-    pub(crate) toast: Option<(String, f64)>,
+    pub(crate) toast: Option<(String, Option<f64>)>,
     /// The photo being taken of a worksheet page.
     scanning: Option<Scan>,
     /// PDF requests the shell is fetching, bound to their destination.
@@ -1030,7 +1030,7 @@ pub struct App {
     pub(crate) clipboard: Vec<Item>,
     /// Where to paste, in page units.
     pub(crate) paste_at: [f32; 2],
-    pub(crate) recording: Option<(Id, f64)>,
+    pub(crate) recording: Option<(Id, Option<f64>)>,
     /// Which recording is playing, and since when.
     pub(crate) playing: Option<(usize, f64)>,
     pub(crate) minis: HashMap<(Id, usize), Mini>,
@@ -1561,8 +1561,10 @@ impl App {
         self.read.ink_changed(None, self.now);
     }
 
+    /// Shows a short notice. Its time starts with the first frame that has
+    /// it: the shell often speaks to an app whose last frame was long ago.
     pub(crate) fn say(&mut self, s: &str) {
-        self.toast = Some((s.into(), self.now + 2.4));
+        self.toast = Some((s.into(), None));
         self.dirty = true;
     }
 
@@ -1631,8 +1633,10 @@ impl App {
         if self.save_at.is_some_and(|t| now >= t) {
             self.save();
         }
-        if self.toast.as_ref().is_some_and(|t| now >= t.1) {
-            self.toast = None;
+        if let Some((_, until)) = &mut self.toast {
+            if now >= *until.get_or_insert(now + 2.4) {
+                self.toast = None;
+            }
         }
         let want = (self.dark(), self.shelf.prefs.awake && self.note().is_some());
         if want.0 != self.told.0 {
@@ -1830,11 +1834,18 @@ impl App {
     /// shell with a locally configured reader (desktop, the test fixture)
     /// is ready from here; the download offer decides for itself from
     /// `set_reader_installed` instead.
+    /// A writer who turned reading off finds it still off.
     pub fn reader_available(&mut self) {
-        self.reader_seen = true;
         if self.reader_download == ReaderDownload::Off {
-            self.reader_download = ReaderDownload::Ready;
+            self.reader_download = if self.shelf.prefs.reader_on { ReaderDownload::Ready } else { ReaderDownload::Disabled };
         }
+        self.reader_seen = self.reader_download != ReaderDownload::Disabled;
+    }
+
+    /// Whether no batch may leave: the writer turned reading off, or a
+    /// download-capable shell has no installed bundle yet.
+    fn reader_off(&self) -> bool {
+        self.reader_download == ReaderDownload::Disabled || (self.can.reader_download && !self.reader_active())
     }
 
     /// Whether handwritten lines may be handed to a reader now. On a
@@ -2052,9 +2063,10 @@ impl App {
     }
 
     fn take_reader_batch_in(&mut self, format: crate::reader::TextFormat) -> Option<crate::reader::Batch> {
-        // On a download-capable shell no batch leaves until an installed
-        // bundle says so; due jobs stay queued for the ready moment.
-        if self.can.reader_download && !self.reader_active() {
+        // Nothing leaves while reading is off, or on a download-capable
+        // shell until an installed bundle says so; due jobs stay queued
+        // for the ready moment.
+        if self.reader_off() {
             return None;
         }
         if !self.can.reader_download {
@@ -2197,7 +2209,7 @@ impl App {
         }
         // A reply landing after the reader was turned off or deleted
         // marks nothing; its flight still ends here.
-        if self.can.reader_download && !self.reader_active() {
+        if self.reader_off() {
             self.reader_flight = None;
             return false;
         }
@@ -2264,12 +2276,12 @@ impl App {
             self.player.as_ref().map(|p| p.at),
             self.held.map(|h| h.3 + HOLD),
             still.filter(|s| *s > t && s.is_finite()),
-            self.toast.as_ref().map(|t| t.1),
+            self.toast.as_ref().and_then(|t| t.1),
             self.save_at,
             self.aid.wake(),
             // The clock on a recording ticks, and ink comes back as one plays.
             (self.exports_pending > 0).then_some(t + 0.05),
-            self.recording.map(|(_, s)| s + (t - s).floor() + 1.0),
+            self.recording.and_then(|(_, s)| s.map(|s| s + (t - s).floor() + 1.0)),
             self.playing.map(|(_, s)| s + ((t - s) * 4.0).floor() / 4.0 + 0.25),
             self.read.due(),
             // A flight the shell never answers ends at its deadline, so the
@@ -3032,7 +3044,7 @@ impl App {
             Hit::Record => {
                 self.stop_playing();
                 let id = self.new_id();
-                self.recording = Some((id, self.now));
+                self.recording = Some((id, None));
                 self.asks.push(Ask::Record(id));
             }
             Hit::StopRecording => self.stop_recording(),
@@ -3882,14 +3894,26 @@ impl App {
     fn stop_recording(&mut self) {
         let Some((id, since)) = self.recording.take() else { return };
         self.asks.push(Ask::StopRecording);
-        if let Screen::Note(i) = self.screen {
+        if let (Screen::Note(i), Some(since)) = (self.screen, since) {
             self.notes[i].clips.push(Clip { id, seconds: (self.now - since).round() as u32 });
             self.touch(i);
         }
     }
 
-    /// The microphone isn't available.
-    pub fn recording_failed(&mut self) {
+    /// The recorder really started, after any permission or setup wait.
+    pub fn recording_started(&mut self, id: Id, at: f64) {
+        if self.recording.is_some_and(|(r, _)| r == id) {
+            self.recording = Some((id, Some(at)));
+            self.dirty = true;
+        }
+    }
+
+    /// The microphone isn't available. A late answer about an earlier
+    /// recording says nothing about the one running now.
+    pub fn recording_failed(&mut self, id: Id) {
+        if self.recording.is_none_or(|(r, _)| r != id) {
+            return;
+        }
         self.recording = None;
         self.say("SmartNotes needs the microphone to record");
     }
@@ -4577,6 +4601,8 @@ impl App {
         let Some(state) = n.line_states().get(&q).and_then(|s| s.get(l)).cloned() else {
             let text = if self.reader_seen {
                 "This line has not been checked yet."
+            } else if self.reader_download == ReaderDownload::Disabled {
+                "Reading handwriting is off. Turn it on in Settings."
             } else {
                 "Handwriting checking is unavailable on this device."
             };

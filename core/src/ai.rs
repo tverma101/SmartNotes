@@ -41,6 +41,7 @@ impl App {
 
     pub(crate) fn draw_ai(&mut self, c: &mut Column) {
         self.draw_hero(c);
+        self.draw_reader(c);
         let p = &self.shelf.prefs;
         let (answers, bar) = (p.answers, p.bar);
         let a = |on: bool, name: &'static str| (name, Hit::Set(Set::Answers(on)), answers == on);
@@ -62,11 +63,6 @@ impl App {
         ]);
         self.group(c, "Typing", vec![line("Work out sums", "Type 12 × 4 = in a text box", End::Switch(Set::Sums))]);
         self.draw_questions(c);
-        if self.can.reader_download {
-            self.draw_reader_download(c);
-        } else if let Some(note) = self.reader_note.clone() {
-            self.group(c, "Line reader", vec![line("Status", "", End::Word(note))]);
-        }
         // Online explaining is opt-in and bring-your-own-key: core holds the
         // address and model here, the shell holds the key in its secure
         // store. Nothing is sent until the writer taps Explain on a step the
@@ -108,6 +104,32 @@ impl App {
             vec![line("Search handwriting", "Find a word you wrote by hand", End::Soon)],
         );
         self.note_under(c, "A line the checker can't decide stays grey.");
+    }
+
+    /// Whether handwriting gets read here, and the switch for it. A shell
+    /// that can't download a reader offers no download or delete row: what
+    /// it came with is all there is.
+    fn draw_reader(&mut self, c: &mut Column) {
+        if self.can.reader_download {
+            return self.draw_reader_download(c);
+        }
+        const NAME: &str = "Read my handwriting";
+        const WARN: &str = "Stays on this device. It can misread a line.";
+        let rows = match self.reader_download {
+            ReaderDownload::Ready => vec![
+                line(NAME, WARN, End::Word("On".into())),
+                line("Turn off reading", "Written lines stay grey. Typed lines are still checked.", End::Go(Hit::ReaderDisable)),
+            ],
+            ReaderDownload::Disabled => vec![
+                line(NAME, "Written lines stay grey. Typed lines are still checked.", End::Word("Off".into())),
+                line("Turn on reading", WARN, End::Go(Hit::ReaderEnable)),
+            ],
+            _ => vec![line(NAME, "This copy has no reader. Written lines stay grey; typed lines are still checked.", End::Word("Not included".into()))],
+        };
+        self.group(c, "Handwriting reading", rows);
+        if let Some(note) = self.reader_note.clone() {
+            self.note_under(c, &note);
+        }
     }
 
     /// The opt-in handwriting reader: off until downloaded, then ready,
@@ -158,12 +180,17 @@ impl App {
         let two = c.w >= 560.0;
         let h = 356.0;
         let r = rect(c.x, c.y, c.w, h);
+        let how = match self.reader_download {
+            _ if self.reader_active() => "Box a question, then write or type your steps in it.",
+            ReaderDownload::Disabled => "Box a question and type your steps. Reading handwriting is off.",
+            _ => "Box a question and type your steps in it.",
+        };
         let l = &mut self.scene.ui;
         l.block(r, 20.0);
         l.card(r, 20.0);
         let t = &mut self.scene.text;
         l.text(t, Face::SemiBold, 24.0, r.x + 24.0, r.y + 46.0, TEXT, "Checks your math as you write");
-        l.text(t, Face::Regular, 16.0, r.x + 24.0, r.y + 72.0, SOFT, "Box your work and use a compatible offline reader.");
+        l.text(t, Face::Regular, 16.0, r.x + 24.0, r.y + 72.0, SOFT, how);
 
         // A strip of page with a question or two on it.
         let page = rect(r.x + EDGE, r.y + 94.0, r.w - 2.0 * EDGE, 186.0);
@@ -177,7 +204,7 @@ impl App {
         if two {
             self.draw_sample(rect(page.x + 52.0 + half, page.y + 20.0, half.min(300.0), 138.0), "2", &[("x+5=9", State::Right), ("x=4", State::Right)], "");
         }
-        let b = rect(r.x + 20.0, r.bottom() - 62.0, 176.0, 48.0);
+        let b = rect(r.x + 20.0, r.bottom() - 62.0, 192.0, 48.0);
         let l = &mut self.scene.ui;
         l.chosen(b, 14.0);
         icon(l, PLAY, b.x + 28.0, b.y + 24.0, 0.8, CARD);

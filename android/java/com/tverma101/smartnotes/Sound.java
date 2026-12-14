@@ -29,6 +29,7 @@ final class Sound {
             r.prepare();
             r.start();
             recorder = r;
+            Pad.done(Pad.RECORD, id, 1);
         } catch (IOException | RuntimeException e) {
             r.release();
             Pad.done(Pad.RECORD, id, 0);
