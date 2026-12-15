@@ -8917,6 +8917,35 @@ fn ambiguous_unbraced_exponents_mark_nothing_on_the_live_note() {
 }
 
 #[test]
+fn a_read_joining_word_and_raised_prime_reach_the_checker_as_meant() {
+    use smartnotes::reader::{Cache, TextFormat};
+
+    // A reader has no space token: `\text{or}` between two answers is the
+    // joining word, so the second answer is judged instead of refused.
+    let n = three_line_note();
+    let mut reader = format_reader(TextFormat::Latex, &["x^{2}=4", "x=2\\text{or}x=-2", "x=3"]);
+    let outcome = Cache::new().read_question_with_text(&n, 0, &mut reader);
+    assert_eq!(outcome.texts, ["x^(2)=4", "x=2 or x=-2", "x=3"]);
+    assert_eq!(outcome.states[0], LineState::Premise);
+    assert_eq!(outcome.states[1], LineState::Proven);
+
+    let mut reader = format_reader(TextFormat::Latex, &["x^{2}=4", "x=2\\text{or}x=-3", "x=3"]);
+    let outcome = Cache::new().read_question_with_text(&n, 0, &mut reader);
+    assert!(matches!(outcome.states[1], LineState::Wrong { .. }), "{:?}", outcome.states[1]);
+
+    // A raised prime is the derivative mark. No lane checks these lines,
+    // so they stay grey.
+    let mut reader = format_reader(TextFormat::Latex, &["f(x)=x^{2}", "f^{\\prime}(x)=2x", "f^{\\prime\\prime}(x)=2"]);
+    let outcome = Cache::new().read_question_with_text(&n, 0, &mut reader);
+    assert_eq!(outcome.texts, ["f(x)=x^(2)", "f'(x)=2x", "f''(x)=2"]);
+    assert!(
+        outcome.states.iter().all(|s| !matches!(s, LineState::Wrong { .. } | LineState::Proven)),
+        "{:?}",
+        outcome.states
+    );
+}
+
+#[test]
 fn a_single_token_unbraced_exponent_still_reaches_the_checker() {
     use smartnotes::reader::{Cache, TextFormat};
 

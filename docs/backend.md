@@ -133,9 +133,11 @@ Opt in with these environment variables:
   (`\cdot`/`\times`, `\div`, `\le`/`\leq`, `\ge`/`\geq`, `\ne`/`\neq`,
   `\approx`, `\to`), `\left`/`\right` brackets including `[...]`,
   absolute value bars and `\lvert`/`\rvert`, degree signs (`^\circ`,
-  `\degree`), primes (`'`, `\prime`), spacing (`\,`, `\;`, `\!`, `\quad`)
-  as one space, word-only `\mathrm`/`\operatorname`/`\text` wrappers
-  spelled as their bare contents (checker syntax inside a wrapper
+  `\degree`), primes (`'`, `\prime`, and raised `^{\prime}` as `'`),
+  spacing (`\,`, `\;`, `\!`, `\quad`) as one space, word-only
+  `\mathrm`/`\operatorname`/`\text` wrappers spelled as their bare
+  contents (a wrapper holding only `or` or `and` gets spaces around it,
+  since a reader cannot write them; checker syntax inside a wrapper
   refuses), and `\begin{array}` rows with `&` as one space and `\\`
   spelled `;`. Commands with no checker lane yet (`\prod`, `\binom`,
   `\partial`, `\iint`, Greek variables) keep that

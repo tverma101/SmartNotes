@@ -21,7 +21,11 @@
 //! rather than landing on a guessed meaning. An indexed root
 //! (`\sqrt[3]{8}`) spells `sqrt[3](8)`, which the checker reads as the
 //! exact root when the radicand is a perfect power, and `\pm` spells `±`,
-//! which the checker judges on both signed readings.
+//! which the checker judges on both signed readings. Readers have no space
+//! token, so their spellings are read as they mean: a raised prime
+//! (`f^{\prime}`, `f^{\prime\prime}`) is the derivative mark `f'`, never a
+//! power, and a wrapper holding only `or` or `and` is that joining word
+//! with spaces around it.
 //!
 //! Translation is syntactic only and never computes a verdict. A script
 //! after a `\frac` groups the whole fraction (`\frac{x}{2}^2` reads
@@ -55,7 +59,7 @@ pub enum TextFormat {
 
 /// Bumped when translation changes what a line means. Cached proofs include
 /// it, together with the reader and checker versions and the exact text.
-pub(crate) const VERSION: u64 = 5;
+pub(crate) const VERSION: u64 = 6;
 
 /// The longest declared-`Latex` line core will translate, in bytes.
 /// Longer lines refuse at once instead of being walked.
@@ -152,20 +156,18 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
                     if exponent.trim().is_empty() {
                         return None;
                     }
-                    // A superscript circle is the degree sign, never a power.
-                    if matches!(raw_text.trim(), "\\circ" | "\\degree") || exponent.trim() == "°" {
-                        out.push('°');
-                    } else {
-                        out.push_str(&format!("^({exponent})"));
-                    }
+                    out.push_str(&raised(&raw_text, &exponent));
                     at = after;
                 } else if chars.get(at + 1) == Some(&'\\') {
                     // A command after `^` binds as the whole exponent only
                     // when it names a value. `\circ` and `\degree` are the
-                    // degree sign, not a power.
+                    // degree sign and `\prime` a derivative mark, not a
+                    // power.
                     let (name, after) = command_token(chars, at + 1)?;
                     if matches!(name.as_str(), "circ" | "degree") {
                         out.push('°');
+                    } else if name == "prime" {
+                        out.push('\'');
                     } else {
                         let value = value_command(&name)?;
                         out.push('^');
@@ -379,6 +381,22 @@ fn value_command(name: &str) -> Option<String> {
         _ if GREEK.contains(&name) => Some(name.to_string()),
         _ => None,
     }
+}
+
+/// The spelling of a braced superscript, from its `raw` contents and their
+/// translated `exponent`. A raised circle is the degree sign and raised
+/// primes (`f^{\prime\prime}`) are derivative marks, never a power; any
+/// other exponent is the power `^(...)`. Its own function so the
+/// recursive [`scan`] keeps a small stack frame.
+fn raised(raw: &str, exponent: &str) -> String {
+    if matches!(raw.trim(), "\\circ" | "\\degree") || exponent.trim() == "°" {
+        return "°".to_string();
+    }
+    let marks: String = exponent.chars().filter(|c| !c.is_whitespace()).collect();
+    if !marks.is_empty() && marks.chars().all(|c| c == '\'') {
+        return marks;
+    }
+    format!("^({exponent})")
 }
 
 /// One script at the `_` or `^` in `chars[marker]`: a braced group
@@ -1033,7 +1051,13 @@ fn wrapper_words(name: &str, raw: &[char]) -> Option<String> {
             return None;
         }
     }
-    Some(raw.iter().collect())
+    let text: String = raw.iter().collect();
+    // A reader has no token for a space, so `x=2\text{or}x=3` is the
+    // joining word, not letters glued to both equations.
+    Some(match text.trim() {
+        word @ ("or" | "and") => format!(" {word} "),
+        _ => text,
+    })
 }
 
 /// The index of the `{` opening a wrapper group whose command starts at
@@ -1191,6 +1215,11 @@ mod tests {
         assert_eq!(canon("90\\degree"), "90°");
         assert_eq!(canon("f'(x)"), "f'(x)");
         assert_eq!(canon("f\\prime(x)"), "f'(x)");
+        assert_eq!(canon("f^{\\prime}(x)"), "f'(x)");
+        assert_eq!(canon("f^\\prime(x)"), "f'(x)");
+        assert_eq!(canon("f^{\\prime\\prime}(x)"), "f''(x)");
+        assert_eq!(canon("f^{\\prime \\prime \\prime}(x)"), "f'''(x)");
+        assert_eq!(canon("f^{\\prime2}"), "f^('2)");
         assert_eq!(canon("\\left|x-1\\right|"), "|x-1|");
         assert_eq!(canon("\\lvert x\\rvert"), "| x|");
         assert_eq!(canon("\\left[0,3\\right]"), "[0,3]");
@@ -1198,6 +1227,7 @@ mod tests {
         assert_eq!(canon("\\mathrm{cm}"), "cm");
         assert_eq!(canon("\\operatorname{sin}(x)"), "sin(x)");
         assert_eq!(canon("x_{1}"), "x_1");
+        assert_eq!(canon("x=3\\text{and}y=2"), "x=3 and y=2");
     }
 
     #[test]
@@ -1548,6 +1578,9 @@ mod tests {
             "wrong",
         );
         verdict("\\lvert x\\rvert=2", "| x|=2", "x=2\\text{ or }x=-2", "x=2 or x=-2", "right");
+        // The reader's own spelling: it cannot write the spaces.
+        verdict("\\lvert x\\rvert=2", "| x|=2", "x=2\\text{or}x=-2", "x=2 or x=-2", "right");
+        verdict("\\lvert x\\rvert=2", "| x|=2", "x=2\\text{or}x=-3", "x=2 or x=-3", "wrong");
         verdict("\\lvert x\\rvert=2", "| x|=2", "x=2", "x=2", "incomplete");
     }
 
