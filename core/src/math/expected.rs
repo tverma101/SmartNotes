@@ -14,8 +14,26 @@ pub fn proved_correction(current: &str) -> Option<String> {
     if !matches!(check_step(current, current), Step::Wrong { .. }) {
         return None;
     }
+    expected_line(current, false)
+}
+
+/// The next proved equal rewrite of a correct calculus line: its canonical
+/// right side, or a written antiderivative's family constant. None when the
+/// line is already as simple as the generator can prove. This is one step of
+/// the plan behind the steps-left cue, never a verdict.
+pub fn next_calculus_form(current: &str) -> Option<String> {
+    if !matches!(check_step(current, current), Step::Right) {
+        return None;
+    }
+    let next = expected_line(current, true)?;
+    let squash = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+    (squash(&next) != squash(current)).then_some(next)
+}
+
+/// The line with its expected right side, proved before it is returned.
+fn expected_line(current: &str, complete_family: bool) -> Option<String> {
     let (left, right) = split_exact_equality(current.trim())?;
-    let sides = candidates(left, right)?;
+    let sides = candidates(left, right, complete_family)?;
     let at = current.rfind('=')? + 1;
     let prefix = current[..at].trim_end();
     sides.into_iter().find_map(|side| {
@@ -25,7 +43,7 @@ pub fn proved_correction(current: &str) -> Option<String> {
 }
 
 /// Candidate right sides, prettiest first. The caller proves each one.
-fn candidates(left: &str, right: &str) -> Option<Vec<String>> {
+fn candidates(left: &str, right: &str, complete_family: bool) -> Option<Vec<String>> {
     if let Some((variable, body)) = super::derivative::derivative_parts(left) {
         if variable != 'x' {
             return None;
@@ -44,6 +62,8 @@ fn candidates(left: &str, right: &str) -> Option<Vec<String>> {
             Some(rest) => format!("{base} - {rest}"),
             None => format!("{base} + {tail}"),
         });
+    } else if complete_family {
+        sides.push(format!("{base} + C"));
     }
     sides.push(base);
     Some(sides)
@@ -54,14 +74,20 @@ fn candidates(left: &str, right: &str) -> Option<Vec<String>> {
 fn constant_tail(right: &str) -> Option<String> {
     let (base, family) = super::integrals::strip_family(right);
     if family {
-        return Some("C".to_string());
+        // Keep the student's own letter for the family (`C` or `c`).
+        return Some(match right.trim_end().chars().last() {
+            Some(c @ ('C' | 'c')) => c.to_string(),
+            _ => "C".to_string(),
+        });
     }
-    let Expr::Add(a, b) = parse(base.trim()).ok()? else {
-        return None;
+    let (head, tail) = match parse(base.trim()).ok()? {
+        Expr::Add(a, b) => (*a, *b),
+        Expr::Sub(a, b) => (*a, Expr::Neg(b)),
+        _ => return None,
     };
-    let tail = match (a.names_x(), b.names_x()) {
-        (true, false) => *b,
-        (false, true) => *a,
+    let tail = match (head.names_x(), tail.names_x()) {
+        (true, false) => tail,
+        (false, true) => head,
         _ => return None,
     };
     Some(print(&simplify(tail), true))

@@ -2,11 +2,12 @@
 //! quiet dot cue.
 //!
 //! A plan is a short canonical chain from the last proved line to the answer,
-//! for the shapes the checker already solves exactly: linear equations and
-//! factorable quadratics. Every step of the chain is run through
-//! [`crate::math::check_step`] before it is offered, so a cue is shown only
-//! when the checker proves the whole plan. No plan means no cue, never a
-//! guess, and this module never decides that a question is solved.
+//! for the shapes the checker already solves exactly: linear equations,
+//! factorable quadratics, and the simplification of calculus claims. Every
+//! step of the chain is run through [`crate::math::check_step`] before it is
+//! offered, so a cue is shown only when the checker proves the whole plan. No
+//! plan means no cue, never a guess, and this module never decides that a
+//! question is solved.
 
 use crate::math::{check_step, parse, Polynomial, Rational, Step};
 
@@ -25,7 +26,7 @@ pub fn steps_left(lines: &[&str]) -> Option<usize> {
     };
     let lines: Vec<&str> = written.iter().map(String::as_str).collect();
     let start = lines.last()?.trim();
-    let plan = plan_from(start)?;
+    let plan = plan_from(start).or_else(|| calculus_plan(start))?;
     let mut previous = start.to_string();
     for next in &plan {
         if !matches!(check_step(&previous, next), Step::Right) {
@@ -57,6 +58,28 @@ fn plan_from(line: &str) -> Option<Vec<String>> {
     } else {
         Some(tidy)
     }
+}
+
+/// A chain of proved equal rewrites of a calculus line: its canonical right
+/// side and, for an antiderivative, the family constant. Empty or None means
+/// there is no proved simplification left.
+fn calculus_plan(line: &str) -> Option<Vec<String>> {
+    if !crate::math::is_derivative(line) && !crate::math::is_integral_claim(line) {
+        return None;
+    }
+    let mut plan = Vec::new();
+    let mut current = line.to_string();
+    while let Some(next) = crate::math::next_calculus_form(&current) {
+        if same(&next, &current) {
+            break;
+        }
+        plan.push(next.clone());
+        current = next;
+        if plan.len() == 4 {
+            break;
+        }
+    }
+    (!plan.is_empty()).then_some(plan)
 }
 
 /// Splits `left = right` at its one top-level equals. A disjunction
@@ -310,6 +333,48 @@ mod tests {
         assert_eq!(steps_left(&["x = 2 or x = 3"]), None);
     }
 
+    /// A plan is exact lines, not just a count.
+    #[test]
+    fn a_calculus_plan_names_its_lines() {
+        assert_eq!(
+            calculus_plan("d/dx (sin(2x)) = cos(2x)*2"),
+            Some(vec!["d/dx (sin(2x)) = 2cos(2x)".to_string()])
+        );
+        assert_eq!(
+            calculus_plan("int (x) dx = x^2/2"),
+            Some(vec!["int (x) dx = x^2/2 + C".to_string()])
+        );
+    }
+
+    /// The reader writes no spaces, and a broken right side is no claim.
+    #[test]
+    fn reader_spelling_and_malformed_sides_are_handled() {
+        assert_eq!(steps_left(&["d/dx(sin(2x))=cos(2x)*2"]), Some(1));
+        assert_eq!(steps_left(&["d/dx(sin(2x))=2cos(2x)"]), None);
+        assert_eq!(steps_left(&["d/dx (sin(2x)) = 2cos(2x"]), None, "not a claim");
+    }
+
+    /// A written constant, positive or negative, is already an answer, and
+    /// the student's own family letter is kept.
+    #[test]
+    fn a_written_constant_is_already_an_answer() {
+        assert_eq!(steps_left(&["int x dx = x^2/2 + 5"]), None);
+        assert_eq!(steps_left(&["int x dx = x^2/2 - 5"]), None);
+        assert_eq!(steps_left(&["int x dx = x^2/2 + c"]), None);
+        assert_eq!(steps_left(&["int x dx = x^2/2 + C"]), None);
+    }
+
+    /// A calculus line plans the equal rewrites the checker still proves.
+    #[test]
+    fn a_calculus_line_plans_its_simplification() {
+        assert_eq!(steps_left(&["d/dx (sin(2x)) = cos(2x)*2"]), Some(1));
+        assert_eq!(steps_left(&["d/dx (sin(2x)) = 2cos(2x)"]), None, "already simplest");
+        assert_eq!(steps_left(&["int x dx = x^2/2"]), Some(1), "the family constant is left");
+        assert_eq!(steps_left(&["int x dx = x^2/2 + C"]), None);
+        assert_eq!(steps_left(&["int_0^1 x^2 dx = 1/3"]), None, "a definite value is answered");
+        assert_eq!(steps_left(&["d/dx (e^(2x)) = e^(2x)"]), None, "a wrong line plans nothing");
+    }
+
     #[test]
     fn no_proved_plan_means_no_cue() {
         assert_eq!(steps_left(&["x^2 - 2 = 0"]), None, "the roots are not rational");
@@ -356,15 +421,28 @@ mod tests {
 
     #[test]
     fn every_planned_step_is_proved() {
-        for line in ["2x + 6 = 14", "x^2 - 5x + 6 = 0", "3x - 6 = 0", "(x-1)^2 = 0", "x^2 + x = 2"] {
-            let plan = plan_from(line).unwrap_or_else(|| panic!("{line} should have a plan"));
+        for line in [
+            "2x + 6 = 14",
+            "x^2 - 5x + 6 = 0",
+            "3x - 6 = 0",
+            "(x-1)^2 = 0",
+            "x^2 + x = 2",
+            "d/dx (sin(2x)) = cos(2x)*2",
+            "int x dx = x^2/2",
+        ] {
+            let plan = plan_from(line)
+                .or_else(|| calculus_plan(line))
+                .unwrap_or_else(|| panic!("{line} should have a plan"));
             assert!(!plan.is_empty(), "{line} plans nothing");
             let mut previous = line.to_string();
             for next in &plan {
                 assert!(matches!(check_step(&previous, next), Step::Right), "{previous} -> {next}");
                 previous = next.clone();
             }
-            assert!(plan_from(&previous).is_none(), "{line} ends on its answer, not more work");
+            assert!(
+                plan_from(&previous).or_else(|| calculus_plan(&previous)).is_none(),
+                "{line} ends on its answer, not more work"
+            );
         }
     }
 }
