@@ -143,14 +143,11 @@ fn recover_new(dir: &Path) {
         } else {
             dir.join(stem)
         };
-        if old.exists() {
-            // The rename never happened, so the old file is the one that
-            // counts: the `.new` is an uncommitted write (a crash, or a full
-            // disk), not a newer version to keep. Left behind it would be
-            // renamed into place the day the note is deleted, bringing a
-            // deleted note back.
-            let _ = fs::remove_file(e.path());
-        } else {
+        // Only a `.new` with no committed file is renamed into place. Beside
+        // a live file it is an uncommitted write (a crash, or a full disk)
+        // that the file's reader decides on: it is dropped once the file
+        // opens, and kept as the last good copy while the file does not.
+        if !old.exists() {
             let _ = fs::rename(e.path(), old);
         }
     }
@@ -219,8 +216,21 @@ fn read_shelf(dir: &Path) -> (Option<Shelf>, bool) {
         }
         Err(_) => return (None, false),
     };
-    let shelf = serde_json::from_slice(&bytes).ok();
-    if shelf.is_none() && set_aside(&dir.join(SHELF)).is_err() {
+    let path = dir.join(SHELF);
+    let mut shelf = serde_json::from_slice(&bytes).ok();
+    if shelf.is_some() {
+        // The committed shelf opened, so a `.new` beside it is an
+        // uncommitted write: dropping it cannot lose anything.
+        let _ = fs::remove_file(fresh(&path));
+    } else if let Ok(bytes) = fs::read(fresh(&path)) {
+        // The committed shelf is the corrupt one, and a complete
+        // uncommitted save may be the only copy that opens.
+        shelf = serde_json::from_slice(&bytes).ok();
+        if shelf.is_some() {
+            let _ = fs::rename(fresh(&path), &path);
+        }
+    }
+    if shelf.is_none() && set_aside(&path).is_err() {
         return (None, false);
     }
     (shelf, true)
@@ -253,8 +263,20 @@ pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>, bool)>> {
             .and_then(|s| s.parse::<Id>().ok());
         highest = highest.max(id.unwrap_or(0));
         if name.starts_with("note-") && name.ends_with(".bin") {
-            match read_note(&path) {
+            // A complete uncommitted save may be the only copy that opens:
+            // the committed file can be the corrupt one. It is preferred
+            // over setting the note aside, and dropped only once a copy of
+            // the note has opened - never before, or the good copy could
+            // go with the bad one.
+            let pending = fresh(&path);
+            let read = read_note(&path).or_else(|| {
+                let n = read_note(&pending)?;
+                let _ = fs::rename(&pending, &path);
+                Some(n)
+            });
+            match read {
                 Some(mut n) => {
+                    let _ = fs::remove_file(&pending);
                     // The file name is where the note lives, so it is the
                     // note's number: a copied file must not save over the
                     // note it was copied from.
@@ -398,21 +420,31 @@ pub fn remove(dir: &Path, n: &Note, others: &[Note]) -> bool {
     // numbered 7 never keeps a picture numbered 7.
     let kept_pictures: HashSet<Id> = others.iter().flat_map(pictures).collect();
     let kept_clips: HashSet<Id> = others.iter().flat_map(|o| o.clips.iter().map(|c| c.id)).collect();
-    match fs::remove_file(note_file(dir, n.id)) {
+    let file = note_file(dir, n.id);
+    // An uncommitted save of this note goes first. If it cannot be removed
+    // the note stays (a delete that would come back is worse than none),
+    // and if the process dies right after, the note is still there to be
+    // deleted again. The other order would leave the leftover to rename
+    // itself into place and bring the deleted note back. Both the current
+    // name and the old writer's replaced-extension name.
+    for leftover in [fresh(&file), file.with_extension("new")] {
+        match fs::remove_file(&leftover) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    match fs::remove_file(&file) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return false,
     }
-    // An uncommitted save of this note must go with it, or the next start
-    // would rename it into place and bring the deleted note back. Both the
-    // current name and the old writer's replaced-extension name.
-    let file = note_file(dir, n.id);
-    let _ = fs::remove_file(fresh(&file));
-    let _ = fs::remove_file(file.with_extension("new"));
     for id in pictures(n).into_iter().filter(|i| !kept_pictures.contains(i)) {
+        let _ = fs::remove_file(fresh(&asset(dir, id)));
         let _ = fs::remove_file(asset(dir, id));
     }
     for c in n.clips.iter().filter(|c| !kept_clips.contains(&c.id)) {
+        let _ = fs::remove_file(fresh(&clip(dir, c.id)));
         let _ = fs::remove_file(clip(dir, c.id));
     }
     true
@@ -1120,6 +1152,7 @@ pub fn picture(dir: &Path, id: Id) -> Option<Bitmap> {
 
 /// Removes a staged picture that never became part of a note.
 pub fn discard_picture(dir: &Path, id: Id) {
+    let _ = fs::remove_file(fresh(&asset(dir, id)));
     let _ = fs::remove_file(asset(dir, id));
 }
 
@@ -1276,6 +1309,40 @@ mod tests {
         assert_eq!(notes.len(), 1, "the committed note is the one that counts");
         assert_eq!(notes[0].name, "one", "the committed note was not replaced");
         assert!(!dir.join("note-5.bin.new").exists(), "the uncommitted copy is dropped, not kept");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_note_is_recovered_from_its_uncommitted_save() {
+        let dir = temp_folder("store-corrupt-new");
+        save_note(&dir, &Note::blank(5, "one", crate::theme::INK)).unwrap();
+        save_shelf(&dir, &Shelf::default()).unwrap();
+        // The committed file is corrupt, and the only copy that opens is
+        // the complete uncommitted one beside it.
+        let good = fs::read(dir.join("note-5.bin")).unwrap();
+        fs::write(dir.join("note-5.bin.new"), &good).unwrap();
+        fs::write(dir.join("note-5.bin"), b"not a note").unwrap();
+        let (_, notes, _) = load(&dir).unwrap().unwrap();
+        assert_eq!(notes.len(), 1, "the uncommitted save is the only copy that opens");
+        assert_eq!(notes[0].name, "one");
+        // It was promoted into place, not just read once.
+        assert_eq!(fs::read(dir.join("note-5.bin")).unwrap(), good);
+        assert!(!dir.join("note-5.bin.new").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_shelf_is_recovered_from_its_uncommitted_save() {
+        let dir = temp_folder("store-shelf-new");
+        let shelf = Shelf { sort: Sort::Name, ..Shelf::default() };
+        save_shelf(&dir, &shelf).unwrap();
+        let good = fs::read(dir.join(SHELF)).unwrap();
+        fs::write(fresh(&dir.join(SHELF)), &good).unwrap();
+        fs::write(dir.join(SHELF), b"not json").unwrap();
+        let (loaded, complete) = read_shelf(&dir);
+        assert!(complete);
+        assert_eq!(loaded.map(|s| s.sort), Some(Sort::Name), "the uncommitted shelf is the one that opens");
+        assert!(!fresh(&dir.join(SHELF)).exists(), "it was promoted, not left behind");
         fs::remove_dir_all(dir).unwrap();
     }
 
