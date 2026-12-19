@@ -289,14 +289,14 @@ fn run_onnx(
                     }
                 }
             }
-            let is_scaffold = batch.scaffold.is_some();
+            let read_all_lines = batch.scaffold.is_some() || batch.freeform;
             let mut reads = vec![Read::unsure(); batch.lines.len()];
             for (idx, line) in batch.lines.iter().enumerate() {
                 if cancel.load(Ordering::Acquire) {
                     break;
                 }
                 let Some(input) = line else {
-                    if !is_scaffold {
+                    if !read_all_lines {
                         break;
                     }
                     continue;
@@ -326,7 +326,7 @@ fn run_onnx(
                 } else {
                     Read::unsure()
                 };
-                let stop_here = !is_scaffold && transcript(&read, TextFormat::Latex).is_none();
+                let stop_here = !read_all_lines && transcript(&read, TextFormat::Latex).is_none();
                 reads[idx] = read;
                 if stop_here {
                     break;
@@ -514,7 +514,7 @@ pub(crate) fn fixture_note() -> app::model::Note {
     use app::theme::INK;
 
     let mut note = app::model::Note::blank(9, "reader", INK);
-    note.questions.push(Question { frame: rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    note.questions.push(Question { frame: rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
     let expected = ["2x+6=14", "2x=8", "x=4"];
     for (row, text) in expected.iter().enumerate() {
         let y = 100.0 + row as f32 * 100.0;

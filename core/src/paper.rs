@@ -427,7 +427,9 @@ impl App {
             if !self.notes[id].questions[q].alive {
                 continue;
             }
-            number += 1;
+            if !self.notes[id].questions[q].auto {
+                number += 1;
+            }
             let mut f = self.notes[id].questions[q].frame;
             let dy = gap.shift(Some(q), f.x, f.y);
             f.y += dy;
@@ -956,6 +958,119 @@ impl App {
             self.mark(State::Unread),
             self.mark(State::DomainOnly),
         );
+
+        let auto = n.questions[q].auto;
+        if auto {
+            if !scripted {
+                let marks: Option<Vec<Option<Option<LiveMark>>>> = self.notes[id].line_states().get(&q).map(|states| {
+                    let has_math = states.iter().any(|s| !matches!(s, LineState::Unsupported(_)));
+                    let texts = self.notes[id].line_texts.get(&q);
+                    lines
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| {
+                            let state = states.get(i)?;
+                            let draw = match state {
+                                LineState::Proven
+                                | LineState::Recovered
+                                | LineState::Limit { .. }
+                                | LineState::Derivative { .. }
+                                | LineState::Trig { .. }
+                                | LineState::Unit
+                                | LineState::Application
+                                | LineState::Integral { .. }
+                                | LineState::Definite
+                                | LineState::Improper { .. }
+                                | LineState::Area
+                                | LineState::Series { .. }
+                                | LineState::Given
+                                | LineState::Probability
+                                | LineState::Stats
+                                | LineState::Discrete
+                                | LineState::LongDivision => Some(LiveMark::Check),
+                                LineState::TrigDomainOnly { .. } => Some(LiveMark::Diamond),
+                                LineState::Wrong { .. } => Some(LiveMark::Cross),
+                                LineState::Carried { .. } => Some(LiveMark::Link),
+                                LineState::Premise => None,
+                                LineState::Unsupported(err) => {
+                                    let reader_unsure = matches!(
+                                        err,
+                                        crate::math::StepError::Unreadable
+                                            | crate::math::StepError::AmbiguousReading
+                                            | crate::math::StepError::WeakReading
+                                            | crate::math::StepError::IsolatedWrong
+                                    );
+                                    let has_text = texts
+                                        .and_then(|t| t.get(i))
+                                        .is_some_and(|s| !s.trim().is_empty());
+                                    if has_math || reader_unsure || has_text {
+                                        None
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                            };
+                            Some(draw)
+                        })
+                        .collect()
+                });
+                match marks {
+                    Some(line_marks) => {
+                        for (i, (line, mark)) in lines.iter().zip(line_marks).enumerate() {
+                            let Some(draw) = mark else { continue };
+                            let right = wide.get(i).copied().unwrap_or(line.right);
+                            let dy = moved(i);
+                            let (mx, my) = (right + 18.0, (line.top + line.bottom) / 2.0 + dy);
+                            let c = tone(self.mark(line.state));
+                            if draw == Some(LiveMark::Cross) {
+                                if let Some((cur, span)) = self.cached_wrong_span(id, q, i) {
+                                    if let Some(mut wr) = ink_wrong_rect(&self.notes[id], q, i, &cur, span) {
+                                        wr.y += dy;
+                                        let pad_x = 4.0;
+                                        let pad_y = 3.0;
+                                        let hl = rect(wr.x - pad_x, wr.y - pad_y, wr.w + pad_x * 2.0, wr.h + pad_y * 2.0);
+                                        self.scene.over.round(hl, 5.0, 0.0, alpha(c, 0.14), alpha(c, 0.0));
+                                        self.scene.over.fill(rect(wr.x - 2.0, wr.bottom() + 2.5, wr.w + 4.0, 2.2), alpha(c, 0.85));
+                                    }
+                                }
+                            }
+                            match draw {
+                                Some(m) => self.live_marker(m, mx, my, c),
+                                None => self.scene.over.fill(rect(mx - 5.0, my - 1.0, 10.0, 2.0), c),
+                            }
+                        }
+                        if !self.reading {
+                            let c: Camera = self.camera;
+                            for (i, line) in lines.iter().enumerate() {
+                                let right = wide.get(i).copied().unwrap_or(line.right);
+                                let my = moved(i);
+                                let r = rect(line.left - 16.0, line.top + my - 4.0, (right - line.left) + 48.0, (line.bottom - line.top) + 8.0);
+                                self.hit(c.to_screen(r), Hit::LiveStep(q, i));
+                            }
+                        }
+                    }
+                    None if self.reader_seen => {
+                        for (i, line) in lines.iter().enumerate() {
+                            let c = tone(self.mark(line.state));
+                            let right = wide.get(i).copied().unwrap_or(line.right);
+                            let dy = moved(i);
+                            self.live_marker(LiveMark::Pending, right + 18.0, (line.top + line.bottom) / 2.0 + dy, c);
+                        }
+                        if !self.reading {
+                            let c: Camera = self.camera;
+                            for (i, line) in lines.iter().enumerate() {
+                                let right = wide.get(i).copied().unwrap_or(line.right);
+                                let my = moved(i);
+                                let r = rect(line.left - 16.0, line.top + my - 4.0, (right - line.left) + 48.0, (line.bottom - line.top) + 8.0);
+                                self.hit(c.to_screen(r), Hit::LiveStep(q, i));
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            return;
+        }
 
         let l = &mut self.scene.mid;
         let (x, y, r, b) = (f.x, f.y, f.right(), f.bottom());
@@ -1931,7 +2046,7 @@ mod tests {
         // Forty boxes, one per screen-height, so only the first is drawn.
         for k in 0..40 {
             let y = 60.0 + k as f32 * 3000.0;
-            n.questions.push(Question { frame: crate::draw::rect(60.0, y, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+            n.questions.push(Question { frame: crate::draw::rect(60.0, y, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
             let mut item = Item::ink(vec![Point { x: 100.0, y: y + 60.0, r: 2.0 }, Point { x: 300.0, y: y + 70.0, r: 2.0 }], Nib::Ball, INK);
             item.question = Some(k);
             n.items_mut().push(item);
@@ -1954,7 +2069,7 @@ mod tests {
     #[test]
     fn a_solved_verdict_rebuilds_the_page_copy() {
         let mut n = Note::blank(984, "solved copy", INK);
-        n.questions.push(Question { frame: crate::draw::rect(60.0, 60.0, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: crate::draw::rect(60.0, 60.0, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let mut item = Item::ink(vec![Point { x: 100.0, y: 100.0, r: 2.0 }, Point { x: 300.0, y: 110.0, r: 2.0 }], Nib::Ball, INK);
         item.question = Some(0);
         n.items_mut().push(item);
@@ -1974,7 +2089,7 @@ mod tests {
     #[test]
     fn a_tint_change_rebuilds_the_page_copy() {
         let mut n = Note::blank(985, "tint copy", INK);
-        n.questions.push(Question { frame: crate::draw::rect(60.0, 60.0, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: crate::draw::rect(60.0, 60.0, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let mut item = Item::ink(vec![Point { x: 100.0, y: 100.0, r: 2.0 }, Point { x: 300.0, y: 110.0, r: 2.0 }], Nib::Ball, INK);
         item.question = Some(0);
         n.items_mut().push(item);

@@ -10,12 +10,22 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 /// Bumped when grouping or the fingerprint changes meaning.
-const VERSION: u64 = 3;
+const VERSION: u64 = 4;
 
 /// Second-pass tolerances, in units of a pair of parts' typical stroke
 /// height. The closest pair joins first, so a dot claimed by the line
 /// below cannot then bridge the two lines together.
 const ROW_GAP: f32 = 3.5;
+const FREEFORM_ROW_GAP: f32 = 1.0;
+const FREEFORM_TOGETHER_GAP: f32 = 0.85;
+const FREEFORM_DIAG: f32 = 1.0;
+const FREEFORM_FLAT: f32 = 1.5;
+/// Spatial separation thresholds for independent problems on a blank freeform
+/// page, in units of typical line height (floored so synthetic thin-stroke
+/// lines at ordinary row spacing stay one block).
+const BLOCK_V_GAP: f32 = 2.0;
+const BLOCK_H_GAP: f32 = 0.5;
+const BLOCK_SCALE_FLOOR: f32 = 40.0;
 const STACK_GY: f32 = 0.65;
 const STACK_OX: f32 = 0.75;
 const DIAG: f32 = 2.5;
@@ -55,6 +65,57 @@ impl Group {
 /// A fraction part, a limit's subscript or a script set wide of its base
 /// can fail the first pass yet sit well within the second.
 pub fn group(strokes: &[&Item]) -> Vec<Group> {
+    group_with_gaps(strokes, ROW_GAP, 1.5, DIAG, 3.0, false)
+}
+
+/// Groups strokes on a blank freeform page with tighter horizontal spacing so
+/// separate equations written side by side (`6+2=6` next to `3+2=6`) stay
+/// separate lines instead of merging into one wide transcript, while keeping
+/// slanted `+`, `-`, and `=` strokes attached to their own equation.
+pub fn group_freeform(strokes: &[&Item]) -> Vec<Group> {
+    group_with_gaps(strokes, FREEFORM_ROW_GAP, FREEFORM_TOGETHER_GAP, FREEFORM_DIAG, FREEFORM_FLAT, true)
+}
+
+/// Clusters freeform lines on a blank page into independent spatial problem
+/// blocks (vertical problems separated by a clear blank gap, or side-by-side
+/// columns without horizontal overlap). Returns one deterministic block id per
+/// input group in `groups` order, numbered from 0 in first-seen order.
+pub fn freeform_blocks(groups: &[Group]) -> Vec<usize> {
+    let n = groups.len();
+    if n <= 1 {
+        return vec![0; n];
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    for (i, a) in groups.iter().enumerate() {
+        for (j, b) in groups.iter().enumerate().skip(i + 1) {
+            let s = a.height().max(b.height()).max(BLOCK_SCALE_FLOOR);
+            let gap_y = (a.top.max(b.top) - a.bottom.min(b.bottom)).max(0.0);
+            let gap_x = (a.left.max(b.left) - a.right.min(b.right)).max(0.0);
+            if gap_y <= BLOCK_V_GAP * s && gap_x <= BLOCK_H_GAP * s {
+                join(&mut parent, i, j);
+            }
+        }
+    }
+    let mut root_to_id: Vec<Option<usize>> = vec![None; n];
+    let mut next_id = 0usize;
+    let mut ids = Vec::with_capacity(n);
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        let id = match root_to_id[r] {
+            Some(id) => id,
+            None => {
+                let id = next_id;
+                next_id += 1;
+                root_to_id[r] = Some(id);
+                id
+            }
+        };
+        ids.push(id);
+    }
+    ids
+}
+
+fn group_with_gaps(strokes: &[&Item], row_gap: f32, together_gap: f32, diag: f32, flat_ratio: f32, freeform: bool) -> Vec<Group> {
     let n = strokes.len();
     if n == 0 {
         return Vec::new();
@@ -76,7 +137,7 @@ pub fn group(strokes: &[&Item]) -> Vec<Group> {
             if b.y - a.bottom() > 0.5 * a.h.max(tallest_from[pi + 1]).max(8.0) {
                 break;
             }
-            if together(a, b) {
+            if together(a, b, together_gap, flat_ratio) {
                 join(&mut parent, i, j);
             }
         }
@@ -94,7 +155,7 @@ pub fn group(strokes: &[&Item]) -> Vec<Group> {
         parts.push(Part::new(strokes, members));
         at = end;
     }
-    settle(strokes, &mut parts);
+    settle(strokes, &mut parts, row_gap, diag, freeform);
     let mut out: Vec<Group> = Vec::new();
     for part in parts {
         let fingerprint = fingerprint(strokes, &part.members);
@@ -139,9 +200,35 @@ impl Part {
     }
 
     /// The typical stroke height of both parts together.
-    fn scale_with(&self, other: &Part) -> f32 {
+    fn scale_with(&self, other: &Part, freeform: bool) -> f32 {
+        let median = self.blended_median(other);
+        let s = if freeform {
+            // Slanted `+`, `-`, and `=` strokes pull the median down sharply;
+            // keep freeform spacing scaled to the digits of the equation.
+            median.max(0.75 * self.tallest.max(other.tallest))
+        } else {
+            median
+        };
+        s.max(SCALE_FLOOR)
+    }
+
+    /// The scale for stacking one part above or below another. It is the
+    /// spacing scale, except that on a freeform page a single tall stroke (an
+    /// integral sign, a big radical or bracket) may not stretch the reach far
+    /// past the line's ordinary text height: the next handwritten line often
+    /// starts barely below such a stroke, and must stay its own line.
+    fn stack_scale_with(&self, other: &Part, freeform: bool) -> f32 {
+        let s = self.scale_with(other, freeform);
+        if freeform {
+            s.min(1.5 * self.blended_median(other))
+        } else {
+            s
+        }
+    }
+
+    fn blended_median(&self, other: &Part) -> f32 {
         let n = (self.members.len() + other.members.len()) as f32;
-        ((self.median * self.members.len() as f32 + other.median * other.members.len() as f32) / n).max(SCALE_FLOOR)
+        (self.median * self.members.len() as f32 + other.median * other.members.len() as f32) / n
     }
 }
 
@@ -199,16 +286,17 @@ fn f32_ord_key(v: f32) -> u32 {
     }
 }
 
-fn pair_cost(strokes: &[&Item], pa: &Part, pb: &Part) -> Option<f32> {
-    let s = pa.scale_with(pb);
+fn pair_cost(strokes: &[&Item], pa: &Part, pb: &Part, row_gap: f32, diag: f32, freeform: bool) -> Option<f32> {
+    let s = pa.scale_with(pb, freeform);
+    let v = pa.stack_scale_with(pb, freeform);
     // Monotonic bounding-box pre-filter: every stroke pair has at least the
     // parts' bounding-box gap, so if the part bboxes cannot qualify, no
     // stroke pair inside them can either.
-    beside(pa.bounds(), pb.bounds(), s)?;
+    beside(pa.bounds(), pb.bounds(), s, v, row_gap, diag)?;
     let mut cost: Option<f32> = None;
     for &a in &pa.members {
         for &b in &pb.members {
-            if let Some(c) = beside(strokes[a].bounds, strokes[b].bounds, s) {
+            if let Some(c) = beside(strokes[a].bounds, strokes[b].bounds, s, v, row_gap, diag) {
                 if cost.is_none_or(|p| c < p) {
                     cost = Some(c);
                     if c == 0.0 {
@@ -221,10 +309,18 @@ fn pair_cost(strokes: &[&Item], pa: &Part, pb: &Part) -> Option<f32> {
     cost
 }
 
-fn make_cand(strokes: &[&Item], parts: &[Option<Part>], i: usize, j: usize) -> Option<PairCand> {
+fn make_cand(
+    strokes: &[&Item],
+    parts: &[Option<Part>],
+    i: usize,
+    j: usize,
+    row_gap: f32,
+    diag: f32,
+    freeform: bool,
+) -> Option<PairCand> {
     let pa = parts[i].as_ref()?;
     let pb = parts[j].as_ref()?;
-    let cost = pair_cost(strokes, pa, pb)?;
+    let cost = pair_cost(strokes, pa, pb, row_gap, diag, freeform)?;
     let (first, second) = match pa.top.total_cmp(&pb.top).then(pa.left.total_cmp(&pb.left)) {
         Ordering::Greater => (j, i),
         _ => (i, j),
@@ -243,7 +339,7 @@ fn make_cand(strokes: &[&Item], parts: &[Option<Part>], i: usize, j: usize) -> O
 /// Maintains a min-heap of qualifying pairs and only recomputes pairs
 /// touching a newly merged part, avoiding O(N^3) rescans while preserving
 /// exact closest-pair merge order.
-fn settle(strokes: &[&Item], parts: &mut Vec<Part>) {
+fn settle(strokes: &[&Item], parts: &mut Vec<Part>, row_gap: f32, diag: f32, freeform: bool) {
     if parts.len() < 2 {
         return;
     }
@@ -260,7 +356,7 @@ fn settle(strokes: &[&Item], parts: &mut Vec<Part>) {
             if pj.top - pi.bottom > STACK_GY * bound {
                 continue;
             }
-            if let Some(cand) = make_cand(strokes, &slots, i, j) {
+            if let Some(cand) = make_cand(strokes, &slots, i, j, row_gap, diag, freeform) {
                 heap.push(cand);
             }
         }
@@ -276,7 +372,7 @@ fn settle(strokes: &[&Item], parts: &mut Vec<Part>) {
         slots.push(Some(merged));
         live.retain(|&id| id != cand.a && id != cand.b);
         for &k in &live {
-            if let Some(next) = make_cand(strokes, &slots, new_id, k) {
+            if let Some(next) = make_cand(strokes, &slots, new_id, k, row_gap, diag, freeform) {
                 heap.push(next);
             }
         }
@@ -290,22 +386,23 @@ fn settle(strokes: &[&Item], parts: &mut Vec<Part>) {
 }
 
 /// Whether two strokes of different parts sit close at scale `s`, and how
-/// close, in units of `s`. The vertical tolerances stay under one typical
-/// stroke height, so normally spaced lines, whose ink gap is taller than
-/// that, cannot join this way.
-fn beside(a: Rect, b: Rect, s: f32) -> Option<f32> {
+/// close, in units of `s`. `v` is the (never larger) scale for stacking
+/// vertically. The vertical tolerances stay under one typical stroke height,
+/// so normally spaced lines, whose ink gap is taller than that, cannot join
+/// this way.
+fn beside(a: Rect, b: Rect, s: f32, v: f32, row_gap: f32, diag: f32) -> Option<f32> {
     let ox = a.right().min(b.right()) - a.x.max(b.x);
     let oy = a.bottom().min(b.bottom()) - a.y.max(b.y);
     let gx = (a.x.max(b.x) - a.right().min(b.right())).max(0.0);
     let gy = (a.y.max(b.y) - a.bottom().min(b.bottom())).max(0.0);
-    if oy >= 0.0 && gx <= ROW_GAP * s {
+    if oy >= 0.0 && gx <= row_gap * s {
         return Some(gx / s);
     }
-    if gy <= STACK_GY * s && ox >= -STACK_OX * s {
+    if gy <= STACK_GY * v && ox >= -STACK_OX * s {
         return Some(gy / s);
     }
     let d = gx.hypot(gy);
-    if gy <= STACK_GY * s && d <= DIAG * s {
+    if gy <= STACK_GY * v && d <= diag * s {
         return Some(d / s);
     }
     None
@@ -314,19 +411,19 @@ fn beside(a: Rect, b: Rect, s: f32) -> Option<f32> {
 /// Whether two strokes are part of the same line. A line is a run of strokes
 /// that overlap vertically and sit close horizontally; a script or a fraction
 /// may instead stack just above or below the stroke it belongs to.
-fn together(a: Rect, b: Rect) -> bool {
+fn together(a: Rect, b: Rect, row_gap: f32, flat_ratio: f32) -> bool {
     // A flat bar keeps the height of the taller stroke, so it can still join
     // the letters on its row. Otherwise thin strokes must not collapse the
     // proximity threshold. Require positive width so a zero-size tap dot
     // (`w == 0, h == 0`) is never misclassified as a flat fraction bar.
-    let flat = (a.w > 0.0 && a.w >= 3.0 * a.h) || (b.w > 0.0 && b.w >= 3.0 * b.h);
+    let flat = (a.w > 0.0 && a.w >= flat_ratio * a.h) || (b.w > 0.0 && b.w >= flat_ratio * b.h);
     let h = if flat { a.h.max(b.h).max(8.0) } else { a.h.min(b.h).max(8.0) };
     let ox = a.right().min(b.right()) - a.x.max(b.x);
     let oy = a.bottom().min(b.bottom()) - a.y.max(b.y);
     let gx = (a.x.max(b.x) - a.right().min(b.right())).max(0.0);
     let gy = (a.y.max(b.y) - a.bottom().min(b.bottom())).max(0.0);
     // Same row: any vertical overlap, and no wide column gap.
-    if oy >= 0.0 && gx <= 1.5 * h {
+    if oy >= 0.0 && gx <= row_gap * h {
         return true;
     }
     // A dot or prime stacked on a taller stem it overlaps in x: an i/j dot
@@ -597,8 +694,10 @@ mod tests {
         let top_line = stroke(20.0, 10.0, 40.0, 40.0); // bottom = 50
         let tap_dot = stroke(36.0, 69.0, 0.0, 0.0);    // 19px below top, 19px above bottom
         let bot_line = stroke(20.0, 88.0, 40.0, 40.0); // top = 88
-        assert!(!together(top_line.bounds, tap_dot.bounds), "tap dot is not a flat bar");
-        assert!(!together(tap_dot.bounds, bot_line.bounds), "tap dot is not a flat bar");
+        assert!(!together(top_line.bounds, tap_dot.bounds, 1.5, 3.0), "tap dot is not a flat bar");
+        assert!(!together(tap_dot.bounds, bot_line.bounds, 1.5, 3.0), "tap dot is not a flat bar");
+        assert!(!together(top_line.bounds, tap_dot.bounds, FREEFORM_TOGETHER_GAP, FREEFORM_FLAT), "tap dot is not a flat bar in freeform");
+        assert!(!together(tap_dot.bounds, bot_line.bounds, FREEFORM_TOGETHER_GAP, FREEFORM_FLAT), "tap dot is not a flat bar in freeform");
         let groups = grouped(&[top_line, tap_dot, bot_line]);
         let line_of = |idx: usize| groups.iter().position(|g| g.strokes.contains(&idx)).unwrap();
         assert_ne!(
@@ -623,5 +722,147 @@ mod tests {
         for (row, g) in groups.iter().enumerate() {
             assert_eq!(g.strokes.len(), 10, "row {row} has all 10 strokes");
         }
+    }
+
+    fn freeform(items: &[Item]) -> Vec<Group> {
+        let refs: Vec<&Item> = items.iter().collect();
+        group_freeform(&refs)
+    }
+
+    /// Every stroke of one handwritten calculus line groups together.
+    fn assert_one_line(items: &[Item]) {
+        let groups = freeform(items);
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert_eq!(groups[0].strokes.len(), items.len(), "{groups:?}");
+    }
+
+    #[test]
+    fn freeform_calc_layouts_stay_one_line() {
+        // Stacked fraction with = and answer.
+        assert_one_line(&[
+            stroke(100.0, 100.0, 60.0, 20.0),
+            stroke(95.0, 125.0, 70.0, 4.0),
+            stroke(100.0, 132.0, 60.0, 20.0),
+            stroke(180.0, 120.0, 24.0, 3.0),
+            stroke(180.0, 132.0, 24.0, 3.0),
+            stroke(220.0, 112.0, 25.0, 25.0),
+        ]);
+        // Limit with a subscript.
+        assert_one_line(&[
+            stroke(100.0, 100.0, 6.0, 26.0),
+            stroke(110.0, 104.0, 4.0, 22.0),
+            stroke(118.0, 100.0, 8.0, 26.0),
+            stroke(130.0, 100.0, 20.0, 26.0),
+            stroke(112.0, 134.0, 50.0, 12.0),
+            stroke(175.0, 96.0, 6.0, 30.0),
+            stroke(184.0, 104.0, 18.0, 22.0),
+            stroke(208.0, 108.0, 4.0, 4.0),
+            stroke(216.0, 104.0, 18.0, 22.0),
+            stroke(240.0, 96.0, 6.0, 30.0),
+            stroke(255.0, 120.0, 24.0, 3.0),
+            stroke(255.0, 132.0, 24.0, 3.0),
+            stroke(295.0, 108.0, 25.0, 25.0),
+        ]);
+        // Integral with bounds.
+        assert_one_line(&[
+            stroke(100.0, 70.0, 10.0, 80.0),
+            stroke(114.0, 62.0, 16.0, 12.0),
+            stroke(114.0, 146.0, 16.0, 12.0),
+            stroke(140.0, 104.0, 18.0, 24.0),
+            stroke(162.0, 96.0, 6.0, 32.0),
+            stroke(172.0, 104.0, 18.0, 24.0),
+            stroke(200.0, 104.0, 18.0, 24.0),
+            stroke(224.0, 104.0, 18.0, 24.0),
+            stroke(250.0, 120.0, 24.0, 3.0),
+            stroke(250.0, 132.0, 24.0, 3.0),
+            stroke(290.0, 108.0, 25.0, 25.0),
+        ]);
+        // d/dx fraction before the expression.
+        assert_one_line(&[
+            stroke(100.0, 100.0, 16.0, 24.0),
+            stroke(95.0, 128.0, 34.0, 3.0),
+            stroke(100.0, 136.0, 12.0, 22.0),
+            stroke(116.0, 136.0, 12.0, 22.0),
+            stroke(140.0, 100.0, 6.0, 30.0),
+            stroke(150.0, 104.0, 18.0, 24.0),
+            stroke(174.0, 88.0, 12.0, 12.0),
+            stroke(190.0, 104.0, 22.0, 24.0),
+            stroke(216.0, 120.0, 24.0, 3.0),
+            stroke(216.0, 132.0, 24.0, 3.0),
+            stroke(250.0, 104.0, 18.0, 24.0),
+            stroke(272.0, 104.0, 18.0, 24.0),
+        ]);
+    }
+
+    #[test]
+    fn freeform_two_lines_at_ordinary_spacing_stay_two_lines() {
+        let items = [
+            stroke(100.0, 100.0, 80.0, 24.0),
+            stroke(190.0, 100.0, 60.0, 24.0),
+            stroke(100.0, 190.0, 80.0, 24.0),
+            stroke(190.0, 190.0, 60.0, 24.0),
+        ];
+        let groups = freeform(&items);
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert_eq!(groups[0].strokes, [0, 1]);
+        assert_eq!(groups[1].strokes, [2, 3]);
+    }
+
+    #[test]
+    fn freeform_side_by_side_equations_stay_apart() {
+        let items = [
+            stroke(100.0, 100.0, 22.0, 24.0),
+            stroke(128.0, 100.0, 22.0, 24.0),
+            stroke(156.0, 100.0, 22.0, 24.0),
+            stroke(210.0, 100.0, 22.0, 24.0),
+            stroke(238.0, 100.0, 22.0, 24.0),
+            stroke(266.0, 100.0, 22.0, 24.0),
+        ];
+        let groups = freeform(&items);
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert_eq!(groups[0].strokes, [0, 1, 2]);
+        assert_eq!(groups[1].strokes, [3, 4, 5]);
+    }
+
+    #[test]
+    fn freeform_next_line_stays_apart_under_a_tall_integral() {
+        // The integral sign is 80 tall while the ordinary strokes are 24.
+        // A line written just below it must not be pulled up into it.
+        let items = [
+            stroke(100.0, 70.0, 10.0, 80.0),
+            stroke(114.0, 62.0, 16.0, 12.0),
+            stroke(114.0, 146.0, 16.0, 12.0),
+            stroke(140.0, 104.0, 18.0, 24.0),
+            stroke(162.0, 96.0, 6.0, 32.0),
+            stroke(172.0, 104.0, 18.0, 24.0),
+            stroke(200.0, 104.0, 18.0, 24.0),
+            stroke(100.0, 190.0, 22.0, 24.0),
+            stroke(128.0, 190.0, 22.0, 24.0),
+            stroke(156.0, 190.0, 22.0, 24.0),
+        ];
+        let groups = freeform(&items);
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert_eq!(groups[0].strokes, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(groups[1].strokes, [7, 8, 9]);
+    }
+
+    #[test]
+    fn freeform_next_line_stays_apart_under_a_limit_subscript() {
+        let items = [
+            stroke(100.0, 100.0, 6.0, 26.0),
+            stroke(110.0, 104.0, 4.0, 22.0),
+            stroke(118.0, 100.0, 8.0, 26.0),
+            stroke(130.0, 100.0, 20.0, 26.0),
+            stroke(112.0, 134.0, 50.0, 12.0),
+            stroke(175.0, 96.0, 6.0, 30.0),
+            stroke(184.0, 104.0, 18.0, 22.0),
+            stroke(100.0, 172.0, 22.0, 24.0),
+            stroke(128.0, 172.0, 22.0, 24.0),
+            stroke(156.0, 172.0, 22.0, 24.0),
+        ];
+        let groups = freeform(&items);
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert_eq!(groups[0].strokes, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(groups[1].strokes, [7, 8, 9]);
     }
 }

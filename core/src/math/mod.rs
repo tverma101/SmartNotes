@@ -109,7 +109,9 @@ pub use self::check::{
     check_step, is_bounded_trig_equation, is_bounded_trig_solution, is_equation, is_identity,
     is_relation, is_self_contained, is_trig_claim, MAX_LINE_BYTES,
 };
-pub use self::relation::{is_constant_claim, is_radical_claim};
+pub use self::relation::{
+    is_constant_claim, is_radical_claim, plain_arithmetic_claim, plain_polynomial_claim,
+};
 pub use self::derivative::{derivative_claim, is_derivative};
 pub use self::expected::proved_correction;
 pub(crate) use self::expected::next_calculus_form;

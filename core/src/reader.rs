@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
-pub(crate) const CHECKER_VERSION: u64 = 42;
+pub(crate) const CHECKER_VERSION: u64 = 45;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
@@ -226,6 +226,14 @@ pub struct Batch {
     /// cells rather than grouped lines (CHK-10): the layout, the
     /// grouped line each cell touches, and whether the cell holds ink.
     pub scaffold: Option<ScaffoldBatch>,
+    /// True for an invisible freeform region on a blank page, where
+    /// standalone closed arithmetic relations and single-variable polynomial
+    /// claims are checked independently as true/false claims.
+    pub freeform: bool,
+    /// Optional spatial block id per grouped line for freeform blank pages,
+    /// computed from page-space line geometry so separate columns or problems
+    /// separated by a blank gap are checked independently.
+    pub freeform_blocks: Option<Vec<usize>>,
 }
 
 /// How a scaffold batch's cell reads assemble into line states. Cell
@@ -414,6 +422,8 @@ struct ProofKey {
     /// wrong length would be served and then refused, leaving the
     /// question unmarked.
     count: usize,
+    freeform: bool,
+    freeform_blocks: Option<Vec<usize>>,
 }
 
 struct Entry {
@@ -494,6 +504,7 @@ impl Cache {
             groups.iter().map(|g| build(&strokes, g)).collect();
         let version = reader.version();
         let format = reader.format();
+        let freeform = note.questions.get(q).is_some_and(|qq| qq.auto);
         let (mut reads, mut proofs) = (0, 0);
         let (states, texts) = {
             let entry = self.entry((note.id, q));
@@ -501,13 +512,31 @@ impl Cache {
             let mut texts = Vec::new();
             let mut raw_alternatives: Vec<Vec<String>> = Vec::new();
             let mut min_probs: Vec<Option<f64>> = Vec::new();
-            for input in inputs.iter() {
-                let Ok(input) = input else { break };
-                let read = entry.read(input, reader, &mut reads);
-                let Some(text) = transcript(&read, format) else { break };
-                texts.push(text);
-                raw_alternatives.push(read.alternatives.clone());
-                min_probs.push(read.min_prob);
+            if freeform {
+                for input in inputs.iter() {
+                    let read = match input {
+                        Ok(input) => entry.read(input, reader, &mut reads),
+                        Err(_) => Read::unsure(),
+                    };
+                    if let Some(text) = transcript(&read, format) {
+                        texts.push(text);
+                        raw_alternatives.push(read.alternatives.clone());
+                        min_probs.push(read.min_prob);
+                    } else {
+                        texts.push(String::new());
+                        raw_alternatives.push(Vec::new());
+                        min_probs.push(None);
+                    }
+                }
+            } else {
+                for input in inputs.iter() {
+                    let Ok(input) = input else { break };
+                    let read = entry.read(input, reader, &mut reads);
+                    let Some(text) = transcript(&read, format) else { break };
+                    texts.push(text);
+                    raw_alternatives.push(read.alternatives.clone());
+                    min_probs.push(read.min_prob);
+                }
             }
             // An accepted printed premise is the previous line the ink is
             // judged against: exact text-layer text (never the handwriting
@@ -516,9 +545,12 @@ impl Cache {
             // stripped before the outcome is returned: the premise is print,
             // not student work. Untranslatable print simply never becomes
             // context, so the ink stays grey.
-            let premise = note
-                .premise_text(q)
-                .and_then(|t| canonical(TextFormat::Exact, t));
+            let premise = if freeform {
+                None
+            } else {
+                note.premise_text(q)
+                    .and_then(|t| canonical(TextFormat::Exact, t))
+            };
             let (full_texts, full_alts, full_probs, count) = match &premise {
                 Some(p) if !texts.is_empty() => {
                     let mut ft = vec![p.clone()];
@@ -526,8 +558,8 @@ impl Cache {
                     let mut fa: Vec<Vec<Option<String>>> = vec![Vec::new()];
                     fa.extend(
                         raw_alternatives
-                .iter()
-                .enumerate()
+                            .iter()
+                            .enumerate()
                             .map(|(i, raw)| translated_alternatives(raw, format, &texts[i])),
                     );
                     let mut fp = vec![Some(1.0)];
@@ -539,9 +571,13 @@ impl Cache {
                         .iter()
                         .enumerate()
                         .map(|(i, text)| {
-                            translated_alternatives(&raw_alternatives[i], format, text)
+                            if text.is_empty() {
+                                Vec::new()
+                            } else {
+                                translated_alternatives(&raw_alternatives[i], format, text)
+                            }
                         })
-                .collect();
+                        .collect();
                     (texts.clone(), fa, min_probs.clone(), groups.len())
                 }
             };
@@ -559,18 +595,39 @@ impl Cache {
                 }
                 _ => raw_alternatives.clone(),
             };
-            let key = proof_key(version, format, &full_texts, &full_raw, &full_probs, count);
+            let blocks = freeform.then(|| crate::lines::freeform_blocks(&groups));
+            let key = proof_key(
+                version,
+                format,
+                &full_texts,
+                &full_raw,
+                &full_probs,
+                count,
+                freeform,
+                blocks.clone(),
+            );
             let states = if let Some(states) = entry.proofs.get(&key) {
                 states.clone()
             } else {
                 proofs += 1;
-                let states = states_for_texts(
-                    &full_texts,
-                    &full_alts,
-                    &full_probs,
-                    count,
-                    &mut entry.steps,
-                );
+                let states = if freeform {
+                    states_for_freeform_blocks(
+                        &full_texts,
+                        &full_alts,
+                        &full_probs,
+                        blocks.as_deref(),
+                        &mut entry.steps,
+                    )
+                } else {
+                    states_for_texts(
+                        &full_texts,
+                        &full_alts,
+                        &full_probs,
+                        count,
+                        &mut entry.steps,
+                        false,
+                    )
+                };
                 entry.remember(key, &states);
                 states
             };
@@ -672,12 +729,18 @@ fn check_variant(
     states: &mut [LineState],
     greyed: &mut [bool],
     cache: &mut CheckCache,
+    freeform: bool,
 ) {
     let mut variant: Vec<&str> = texts.iter().map(String::as_str).collect();
     for &(at, text) in changes {
         variant[at] = text;
     }
-    for (line, state) in check_with_cache(&variant, cache).lines.iter().enumerate() {
+    let lines = if freeform {
+        crate::check::check_freeform_with_cache_and_deps(&variant, cache).0.lines
+    } else {
+        check_with_cache(&variant, cache).lines
+    };
+    for (line, state) in lines.iter().enumerate() {
         if verdict_of(state) != main[line] {
             greyed[line] = true;
         } else if matches!(state, LineState::Premise) {
@@ -692,6 +755,7 @@ fn states_for_texts(
     min_probs: &[Option<f64>],
     count: usize,
     cache: &mut CheckCache,
+    freeform: bool,
 ) -> Vec<LineState> {
     // The dependencies come from the main-reading derivation, taken now,
     // before any alternative reading greys a line: the lines a verdict
@@ -701,7 +765,11 @@ fn states_for_texts(
         (Vec::new(), Vec::new())
     } else {
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let derivation = check_with_cache_and_deps(&refs, cache);
+        let derivation = if freeform {
+            crate::check::check_freeform_with_cache_and_deps(&refs, cache)
+        } else {
+            check_with_cache_and_deps(&refs, cache)
+        };
         (derivation.0.lines, derivation.1)
     };
     if texts.len() < count {
@@ -735,7 +803,7 @@ fn states_for_texts(
                 break 'singles;
             }
             left -= 1;
-            check_variant(texts, &[(at, alt.as_deref().unwrap_or(""))], &main, &mut states, &mut greyed, cache);
+            check_variant(texts, &[(at, alt.as_deref().unwrap_or(""))], &main, &mut states, &mut greyed, cache, freeform);
         }
         at += 1;
     }
@@ -760,7 +828,7 @@ fn states_for_texts(
                     (at, first.as_deref().unwrap_or("")),
                     (at + 1, second.as_deref().unwrap_or("")),
                 ];
-                check_variant(texts, &changes, &main, &mut states, &mut greyed, cache);
+                check_variant(texts, &changes, &main, &mut states, &mut greyed, cache, freeform);
             }
         }
         at += 1;
@@ -934,6 +1002,31 @@ pub fn outcome_with_premise_cached(
     cache: &mut CheckCache,
     premise: Option<&str>,
 ) -> Outcome {
+    outcome_with_options_cached(reads, format, cache, premise, false)
+}
+
+/// Like [`outcome_with_premise_cached`], enabling independent closed
+/// arithmetic and polynomial checking when `freeform` is true (blank-note auto regions).
+pub fn outcome_with_options_cached(
+    reads: &[Read],
+    format: TextFormat,
+    cache: &mut CheckCache,
+    premise: Option<&str>,
+    freeform: bool,
+) -> Outcome {
+    outcome_with_options_and_blocks_cached(reads, format, cache, premise, freeform, None)
+}
+
+/// Checks reads with optional freeform spatial block ids so separate columns
+/// or vertically gapped problems on a blank page never share derivation state.
+pub fn outcome_with_options_and_blocks_cached(
+    reads: &[Read],
+    format: TextFormat,
+    cache: &mut CheckCache,
+    premise: Option<&str>,
+    freeform: bool,
+    freeform_blocks: Option<&[usize]>,
+) -> Outcome {
     let premise = premise
         .and_then(|t| canonical(TextFormat::Exact, t))
         .filter(|_| {
@@ -943,7 +1036,7 @@ pub fn outcome_with_premise_cached(
                 .is_some_and(|r| transcript(r, format).is_some())
         });
     let Some(premise) = premise else {
-        return outcome_inner(reads, format, cache);
+        return outcome_inner(reads, format, cache, freeform, freeform_blocks);
     };
     // Full path: premise (already canonical) first, then the ink reads.
     let mut texts = vec![premise];
@@ -959,14 +1052,23 @@ pub fn outcome_with_premise_cached(
         min_probs.push(read.min_prob);
     }
     let ink_texts: Vec<String> = texts[1..].to_vec();
-    let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len() + 1, cache);
+    let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len() + 1, cache, freeform);
     Outcome {
         states: strip_premise(states),
         texts: ink_texts,
     }
 }
 
-fn outcome_inner(reads: &[Read], format: TextFormat, cache: &mut CheckCache) -> Outcome {
+fn outcome_inner(
+    reads: &[Read],
+    format: TextFormat,
+    cache: &mut CheckCache,
+    freeform: bool,
+    freeform_blocks: Option<&[usize]>,
+) -> Outcome {
+    if freeform {
+        return outcome_freeform(reads, format, cache, freeform_blocks);
+    }
     let mut texts = Vec::new();
     let mut alternatives: Vec<Vec<Option<String>>> = Vec::new();
     let mut min_probs: Vec<Option<f64>> = Vec::new();
@@ -977,8 +1079,108 @@ fn outcome_inner(reads: &[Read], format: TextFormat, cache: &mut CheckCache) -> 
         texts.push(text);
         min_probs.push(read.min_prob);
     }
-    let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len(), cache);
+    let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len(), cache, false);
     Outcome { states, texts }
+}
+
+/// Checks a blank freeform page partitioned by spatial block ids (when given)
+/// and further split into contiguous readable segments separated by unreadable
+/// reads, so neither an unreadable line nor an independent column/problem
+/// blocks or corrupts another problem on the page.
+fn outcome_freeform(
+    reads: &[Read],
+    format: TextFormat,
+    cache: &mut CheckCache,
+    freeform_blocks: Option<&[usize]>,
+) -> Outcome {
+    let n = reads.len();
+    let mut texts = Vec::with_capacity(n);
+    let mut alternatives: Vec<Vec<Option<String>>> = Vec::with_capacity(n);
+    let mut min_probs = Vec::with_capacity(n);
+    for read in reads {
+        if let Some(text) = transcript(read, format) {
+            alternatives.push(translated_alternatives(&read.alternatives, format, &text));
+            texts.push(text);
+            min_probs.push(read.min_prob);
+        } else {
+            alternatives.push(Vec::new());
+            texts.push(String::new());
+            min_probs.push(None);
+        }
+    }
+    let states = states_for_freeform_blocks(&texts, &alternatives, &min_probs, freeform_blocks, cache);
+    Outcome { states, texts }
+}
+
+fn block_index_lists(len: usize, blocks: Option<&[usize]>) -> Vec<Vec<usize>> {
+    let Some(blocks) = blocks.filter(|b| b.len() == len) else {
+        return if len == 0 { Vec::new() } else { vec![(0..len).collect()] };
+    };
+    let mut order: Vec<usize> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (idx, &b) in blocks.iter().enumerate() {
+        if let Some(slot) = order.iter().position(|&id| id == b) {
+            groups[slot].push(idx);
+        } else {
+            order.push(b);
+            groups.push(vec![idx]);
+        }
+    }
+    groups
+}
+
+fn states_for_freeform_blocks(
+    texts: &[String],
+    alternatives: &[Vec<Option<String>>],
+    min_probs: &[Option<f64>],
+    blocks: Option<&[usize]>,
+    cache: &mut CheckCache,
+) -> Vec<LineState> {
+    let n = texts.len();
+    let mut states = vec![LineState::Unsupported(StepError::Unreadable); n];
+    for group in block_index_lists(n, blocks) {
+        let mut pos = 0;
+        while pos < group.len() {
+            let first_idx = group[pos];
+            if texts[first_idx].is_empty() {
+                pos += 1;
+                continue;
+            }
+            let mut seg_indices = vec![first_idx];
+            let mut seg_texts = vec![texts[first_idx].clone()];
+            let mut seg_alts = vec![alternatives[first_idx].clone()];
+            let mut seg_probs = vec![min_probs[first_idx]];
+            let mut end = pos + 1;
+            while end < group.len() {
+                let idx = group[end];
+                if texts[idx].is_empty() {
+                    break;
+                }
+                seg_indices.push(idx);
+                seg_texts.push(texts[idx].clone());
+                seg_alts.push(alternatives[idx].clone());
+                seg_probs.push(min_probs[idx]);
+                end += 1;
+            }
+            let seg_states =
+                states_for_texts(&seg_texts, &seg_alts, &seg_probs, seg_texts.len(), cache, true);
+            for (k, state) in seg_states.into_iter().enumerate() {
+                let orig = seg_indices[k];
+                states[orig] = match state {
+                    LineState::Carried {
+                        root,
+                        counterexample,
+                    } => LineState::Carried {
+                        root: seg_indices[root],
+                        counterexample,
+                    },
+                    other => other,
+                };
+            }
+            pos = end;
+        }
+    }
+    states
 }
 
 /// Drops the premise's own state (index 0) from a derivation made with
@@ -1009,16 +1211,20 @@ pub(crate) fn outcome_from_reads(reads: &[Read], format: TextFormat) -> Outcome 
     outcome_from_reads_cached(reads, format, &mut CheckCache::new())
 }
 
-/// The reader inputs for one question, one per grouped line. A question
-pub(crate) fn inputs(note: &Note, q: usize) -> Option<Vec<Option<Input>>> {
+pub(crate) type LineBatchInputs = (Vec<Option<Input>>, Option<Vec<usize>>);
+
+/// Returns a question's reader inputs and, for blank freeform (`auto`) pages,
+/// the spatial block id per grouped line.
+pub(crate) fn inputs_and_blocks(note: &Note, q: usize) -> Option<LineBatchInputs> {
     if let Some((cell_inputs, _)) = scaffold_batch(note, q) {
-        return Some(cell_inputs);
+        return Some((cell_inputs, None));
     }
     let (strokes, groups) = question_lines(note, q);
     if groups.is_empty() {
         return None;
     }
-    Some(groups.iter().map(|g| build(&strokes, g).ok()).collect())
+    let blocks = note.questions.get(q).is_some_and(|qq| qq.auto).then(|| crate::lines::freeform_blocks(&groups));
+    Some((groups.iter().map(|g| build(&strokes, g).ok()).collect(), blocks))
 }
 
 /// The per-cell reader inputs for a question's long-division scaffold,
@@ -1304,7 +1510,14 @@ pub fn outcome_from_batch_cached(
 ) -> Outcome {
     match &batch.scaffold {
         Some(scaffold) => scaffold_outcome(reads, format, scaffold),
-        None => outcome_with_premise_cached(reads, format, cache, batch.premise.as_deref()),
+        None => outcome_with_options_and_blocks_cached(
+            reads,
+            format,
+            cache,
+            batch.premise.as_deref(),
+            batch.freeform,
+            batch.freeform_blocks.as_deref(),
+        ),
     }
 }
 
@@ -1318,6 +1531,7 @@ fn question_lines(note: &Note, q: usize) -> (Vec<&Item>, Vec<Group>) {
     (strokes, rows.groups.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn proof_key(
     reader: u32,
     format: TextFormat,
@@ -1325,6 +1539,8 @@ fn proof_key(
     alternatives: &[Vec<String>],
     min_probs: &[Option<f64>],
     count: usize,
+    freeform: bool,
+    freeform_blocks: Option<Vec<usize>>,
 ) -> ProofKey {
     ProofKey {
         reader,
@@ -1338,6 +1554,8 @@ fn proof_key(
         alternatives: alternatives.to_vec(),
         min_probs: min_probs.iter().map(|p| p.map(f64::to_bits)).collect(),
         count,
+        freeform,
+        freeform_blocks,
     }
 }
 
@@ -1361,7 +1579,7 @@ mod tests {
 
     fn note() -> Note {
         let mut n = Note::blank(9, "reader", INK);
-        n.questions.push(Question { frame: rect(20.0, 20.0, 400.0, 300.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 400.0, 300.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         for i in 0..3 {
             add_line(&mut n, 0, 40.0 + i as f32 * 70.0);
         }
@@ -1669,7 +1887,7 @@ mod tests {
     #[test]
     fn a_changed_line_reuses_siblings_and_undo_restores_exact_states() {
         let mut n = note();
-        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         add_line(&mut n, 1, 60.0);
         let mut reader = fixture(&n, &[strong("2x+6=14"), strong("2x=8"), strong("x=4")]);
         assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
@@ -1739,7 +1957,7 @@ mod tests {
             &n,
             &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
         );
-        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         add_line(&mut n, 1, 60.0);
         assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
         let mut cache = Cache::new();
@@ -1794,23 +2012,25 @@ mod tests {
         let texts = vec!["2x+6=14".to_string(), "2x=8".to_string()];
         let none: Vec<Vec<String>> = vec![Vec::new(), Vec::new()];
         let probs: Vec<Option<f64>> = vec![None, None];
-        let key = proof_key(1, TextFormat::Exact, &texts, &none, &probs, 2);
-        assert_eq!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs, 2));
+        let key = proof_key(1, TextFormat::Exact, &texts, &none, &probs, 2, false, None);
+        assert_eq!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs, 2, false, None));
         // Any change to the texts, the alternatives, the reader, the
         // format, a declared strength or the line count is another key,
         // compared in full rather than by a bare hash.
         assert_ne!(
             key,
-            proof_key(1, TextFormat::Exact, &["2x+6=14".to_string(), "2x=9".to_string()], &none, &probs, 2)
+            proof_key(1, TextFormat::Exact, &["2x+6=14".to_string(), "2x=9".to_string()], &none, &probs, 2, false, None)
         );
         let with_alt = vec![Vec::new(), vec!["x=4".to_string()]];
-        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &with_alt, &probs, 2));
-        assert_ne!(key, proof_key(2, TextFormat::Exact, &texts, &none, &probs, 2));
-        assert_ne!(key, proof_key(1, TextFormat::Latex, &texts, &none, &probs, 2));
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &with_alt, &probs, 2, false, None));
+        assert_ne!(key, proof_key(2, TextFormat::Exact, &texts, &none, &probs, 2, false, None));
+        assert_ne!(key, proof_key(1, TextFormat::Latex, &texts, &none, &probs, 2, false, None));
         let strong: Vec<Option<f64>> = vec![Some(0.99), Some(0.99)];
-        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &strong, 2));
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &strong, 2, false, None));
         // A proof of the wrong length would be served and then refused.
-        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs, 3));
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs, 3, false, None));
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs, 2, true, None));
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs, 2, true, Some(vec![0, 1])));
         assert_eq!(key.checker, CHECKER_VERSION);
     }
 
@@ -1873,7 +2093,7 @@ mod tests {
         let texts = vec!["x=4".to_string(), "x=4".to_string()];
         let alternatives = vec![alts.clone(), alts];
         let mut cache = CheckCache::new();
-        let states = states_for_texts(&texts, &alternatives, &[None, None], 2, &mut cache);
+        let states = states_for_texts(&texts, &alternatives, &[None, None], 2, &mut cache, false);
         assert!(
             states.iter().all(|s| matches!(s, LineState::Unsupported(StepError::AmbiguousReading))),
             "{states:?}"
@@ -2423,6 +2643,7 @@ mod tests {
             formatted: false,
             premise: None,
             division: Some(scaffold),
+            auto: false,
         });
         let (_, divisor_rect) = scaffold.cells(frame)[0];
         // Draw a vertical bar whose middle is inside the divisor cell, with its

@@ -1278,6 +1278,8 @@ struct ReaderFlight {
     format: crate::reader::TextFormat,
     premise: Option<String>,
     scaffold: Option<crate::reader::ScaffoldBatch>,
+    freeform: bool,
+    freeform_blocks: Option<Vec<usize>>,
     deadline: f64,
 }
 
@@ -1658,9 +1660,13 @@ impl App {
             self.fade_in();
         }
         self.screen = Screen::Note(i);
+        if self.reader_active() && self.notes[i].adopt_blank_pages() {
+            self.ink_stale = true;
+            self.dirty = true;
+        }
         let n = &self.notes[i];
         self.solved = n.alive().filter(|&q| n.solved(q)).map(|q| (q, -10.0)).collect();
-        if self.reader_seen {
+        if self.reader_active() {
             self.read.reopen(n, self.now);
         }
         self.camera = self.rest();
@@ -2132,6 +2138,10 @@ impl App {
         };
         if let Some(i) = at {
             if i < self.notes.len() {
+                if self.notes[i].adopt_blank_pages() {
+                    self.ink_stale = true;
+                    self.dirty = true;
+                }
                 let n = &self.notes[i];
                 self.read.reopen(n, self.now);
             }
@@ -2362,17 +2372,18 @@ impl App {
                 self.requeue_reader_job(&job);
                 continue;
             }
-            let (lines, scaffold) = match crate::reader::scaffold_batch(note, job.question) {
-                Some((cell_inputs, scaffold)) => (cell_inputs, Some(scaffold)),
+            let (lines, scaffold, freeform_blocks) = match crate::reader::scaffold_batch(note, job.question) {
+                Some((cell_inputs, scaffold)) => (cell_inputs, Some(scaffold), None),
                 None => {
-                    let Some(lines) = crate::reader::inputs(note, job.question) else { continue };
-                    (lines, None)
+                    let Some((lines, blocks)) = crate::reader::inputs_and_blocks(note, job.question) else { continue };
+                    (lines, None, blocks)
                 }
             };
             let missing: Vec<bool> = lines.iter().map(|l| l.is_none()).collect();
             self.reader_serial = self.reader_serial.wrapping_add(1);
             let id = self.reader_serial;
             let premise = note.premise_text(job.question).map(str::to_owned);
+            let freeform = question.auto;
             self.reader_flight = Some(ReaderFlight {
                 id,
                 job: Some(job.clone()),
@@ -2380,9 +2391,11 @@ impl App {
                 format,
                 premise: premise.clone(),
                 scaffold: scaffold.clone(),
+                freeform,
+                freeform_blocks: freeform_blocks.clone(),
                 deadline: self.now + READER_FLIGHT_TIMEOUT_SECS,
             });
-            return Some(crate::reader::Batch { id, lines, premise, scaffold });
+            return Some(crate::reader::Batch { id, lines, premise, scaffold, freeform, freeform_blocks });
         }
     }
 
@@ -2414,11 +2427,13 @@ impl App {
         let Some(flight) = self.reader_flight.as_ref().filter(|flight| flight.id == id) else {
             return false;
         };
-        let (missing, format, premise, scaffold) = (
+        let (missing, format, premise, scaffold, freeform, freeform_blocks) = (
             flight.missing.clone(),
             flight.format,
             flight.premise.clone(),
             flight.scaffold.clone(),
+            flight.freeform,
+            flight.freeform_blocks.clone(),
         );
         if reads.len() != missing.len() {
             reads = vec![crate::reader::Read::unsure(); missing.len()];
@@ -2433,11 +2448,13 @@ impl App {
         // question goes through the derivation, with its accepted premise.
         let outcome = match scaffold {
             Some(scaffold) => crate::reader::scaffold_outcome(&reads, format, &scaffold),
-            None => crate::reader::outcome_with_premise_cached(
+            None => crate::reader::outcome_with_options_and_blocks_cached(
                 &reads,
                 format,
                 &mut crate::check::CheckCache::new(),
                 premise.as_deref(),
+                freeform,
+                freeform_blocks.as_deref(),
             ),
         };
         self.apply_checked_batch(id, outcome)
@@ -5400,10 +5417,10 @@ impl App {
             .map(String::as_str);
         let current = texts.and_then(|t| t.get(l)).map(String::as_str);
         let (mut message, answer, repair) = self.state_message_with_repair(&state, previous, current);
-        // A red handwritten line names what was read, so a misread can be
-        // spotted at once: the red came from this transcript, not the ink.
-        if matches!(state, LineState::Wrong { .. } | LineState::Carried { .. }) {
-            if let Some(current) = current {
+        // Name what was read on red lines and grey lines so a misread,
+        // starting equation, or unparsed line is clear on tap.
+        if matches!(state, LineState::Wrong { .. } | LineState::Carried { .. } | LineState::Premise | LineState::Unsupported(_)) {
+            if let Some(current) = current.filter(|t| !t.trim().is_empty()) {
                 message.push_str(&format!(" Read as {current}."));
             }
         }
@@ -7927,6 +7944,7 @@ mod tests {
             formatted: false,
             premise: None,
             division: None,
+            auto: false,
         });
         app.notes[i].items_mut().push(item);
         assert_eq!(app.notes[i].lines(0).len(), 1);
@@ -8021,7 +8039,7 @@ mod tests {
         let dir = folder("cache-bound");
         let mut app = App::load(1200.0, 750.0, 2.0, &dir);
         let mut note = Note::blank(91, "cache test", crate::theme::INK);
-        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         note.line_texts
             .insert(0, (0..MAX_TYPESET + 40).map(|n| format!("x+{n}")).collect());
         app.notes.push(note);
@@ -8056,7 +8074,7 @@ mod tests {
         let dir = folder("rename-rows");
         let mut app = App::load(1200.0, 750.0, 2.0, &dir);
         let mut note = Note::blank(92, "rows", crate::theme::INK);
-        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let mut ink = crate::model::Item::ink(
             vec![crate::model::Point { x: 30.0, y: 40.0, r: 1.5 }, crate::model::Point { x: 80.0, y: 45.0, r: 1.5 }],
             crate::model::Nib::Ball,
@@ -8151,6 +8169,7 @@ mod tests {
             formatted: false,
             premise: None,
             division: None,
+            auto: false,
         });
         let q = app.notes[i].questions.len() - 1;
         let texts = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -8232,6 +8251,7 @@ mod tests {
                 formatted: false,
                 premise: None,
                 division: None,
+                auto: false,
             });
             app.notes[i].clips.push(Clip { id: 1, seconds: 12 });
             app.notes[i].items_mut().push(Item::ink(
@@ -8356,6 +8376,7 @@ mod tests {
             formatted: false,
             premise: None,
             division: None,
+            auto: false,
         });
         app.focus = Some(0);
         app.focus_fade.go(1.0, t, 0.2);
@@ -8395,6 +8416,7 @@ mod tests {
             formatted: false,
             premise: None,
             division: None,
+            auto: false,
         });
         let domain_claim = "tan(x) * cot(x) = 1";
         let checked = crate::check::check(&[domain_claim]).lines;

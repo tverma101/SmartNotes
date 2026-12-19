@@ -418,6 +418,7 @@ impl App {
             return;
         }
         let div_kind = self.div_kind;
+        let reader_on = self.reader_active();
         let Some(n) = self.note_mut() else { return };
         let mut drag_note: Option<String> = None;
         let mut drag_question: Option<usize> = None;
@@ -429,6 +430,19 @@ impl App {
                 let mut s = Item { heard, ..Item::ink(points, nib, color) };
                 s.shift(0.0, -dy);
                 let (id, cramped) = n.add_drawn_ink(s, start);
+                if reader_on && tool == Tool::Pen && nib != Nib::Marker {
+                    let page = page_at(start[1]);
+                    let blank_page = !n.pages.get(page).is_some_and(|p| p.back.is_some());
+                    if blank_page && n.items()[id].question.is_none() && !n.has_manual_question_on(page) {
+                        let (q, created) = n.ensure_auto_region(page);
+                        if n.items()[id].question.is_none() {
+                            n.items_mut()[id].question = Some(q);
+                        }
+                        if created {
+                            drag_question = Some(q);
+                        }
+                    }
+                }
                 self.ink_changed();
                 if cramped {
                     self.say("No room in this question. Undo or move your ink.");
@@ -481,7 +495,11 @@ impl App {
                 let drag = crate::draw::rect(from[0].min(to[0]), from[1].min(to[1]), (from[0] - to[0]).abs(), (from[1] - to[1]).abs());
                 let host = n.alive().find(|&q| {
                     let f = n.questions[q].frame;
-                    f.x <= drag.x && f.y <= drag.y && drag.right() <= f.right() && drag.bottom() <= f.bottom()
+                    !n.questions[q].auto
+                        && f.x <= drag.x
+                        && f.y <= drag.y
+                        && drag.right() <= f.right()
+                        && drag.bottom() <= f.bottom()
                 });
                 match host {
                     Some(q) => {

@@ -95,11 +95,11 @@ pub(super) fn claim(line: &str) -> Step {
 }
 
 /// The exact order of two rationals, by their difference.
-fn order(a: Rational, b: Rational) -> Option<std::cmp::Ordering> {
+pub(super) fn order(a: Rational, b: Rational) -> Option<std::cmp::Ordering> {
     a.minus(b).map(|difference| difference.numer().cmp(&0))
 }
 
-fn holds(op: Op, order: std::cmp::Ordering) -> bool {
+pub(super) fn holds(op: Op, order: std::cmp::Ordering) -> bool {
     use std::cmp::Ordering;
     match op {
         Op::Eq => order == Ordering::Equal,

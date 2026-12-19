@@ -225,6 +225,12 @@ pub struct Question {
     /// record; a worksheet (script) question never carries one.
     #[serde(default)]
     pub division: Option<crate::scaffold::DivScaffold>,
+    /// Invisible freeform region created automatically on a blank note page
+    /// so handwritten math is read and checked without manual boxing.
+    /// Draws no box frame or number tab, and only displays marks once the
+    /// checker detects math.
+    #[serde(default)]
+    pub auto: bool,
 }
 
 /// One verified printed row on a page: exact text-layer text and its
@@ -423,9 +429,17 @@ impl Rows {
     /// Groups `ids` against `items`. Only the strokes named by `ids` are
     /// read, so a caller can fill `ids` in its own walk over the page.
     pub fn group(&mut self, items: &[Item]) {
+        self.group_with(items, false);
+    }
+
+    pub(crate) fn group_with(&mut self, items: &[Item], freeform: bool) {
         self.measure(items);
         let refs: Vec<&Item> = self.ids.iter().map(|&k| &items[k]).collect();
-        self.groups = crate::lines::group(&refs);
+        self.groups = if freeform {
+            crate::lines::group_freeform(&refs)
+        } else {
+            crate::lines::group(&refs)
+        };
         self.grouped = true;
     }
 }
@@ -721,7 +735,8 @@ impl Note {
         let mut cache = self.fill_rows();
         let Some(rows) = cache.rows.get_mut(q) else { return Arc::default() };
         if !rows.grouped() {
-            Arc::make_mut(rows).group(&self.items);
+            let freeform = self.questions.get(q).is_some_and(|qq| qq.auto);
+            Arc::make_mut(rows).group_with(&self.items, freeform);
         }
         Arc::clone(rows)
     }
@@ -1364,12 +1379,20 @@ impl Note {
         }
     }
 
-    /// Frames a question. Returns None if it would cover another one.
+    /// Frames a question. Returns None if it would cover another manual one.
+    /// Placing a manual box on a page retires any invisible freeform (`auto`)
+    /// region on that page so the user's explicit boxes govern checking there.
     pub fn frame(&mut self, r: Rect) -> Option<usize> {
-        if self.alive().any(|q| self.questions[q].frame.overlaps(&r)) {
+        if self.alive().any(|q| !self.questions[q].auto && self.questions[q].frame.overlaps(&r)) {
             return None;
         }
-        self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        let page = page_at(r.y);
+        for q in &mut self.questions {
+            if q.alive && q.auto && page_at(q.frame.y) == page {
+                q.alive = false;
+            }
+        }
+        self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let q = self.questions.len() - 1;
         self.adopt();
         self.cover();
@@ -1377,20 +1400,120 @@ impl Note {
         Some(q)
     }
 
+    /// True when `page` has a user-created (or worksheet) question box.
+    pub fn has_manual_question_on(&self, page: usize) -> bool {
+        self.alive().any(|q| !self.questions[q].auto && page_at(self.questions[q].frame.y) == page)
+    }
+
+    /// Returns the invisible freeform math region for blank `page`, creating
+    /// one covering the page interior when absent. Does not push an undo
+    /// entry so undoing the first stroke simply removes the stroke.
+    /// Returns `(question_index, created_new)`.
+    pub(crate) fn ensure_auto_region(&mut self, page: usize) -> (usize, bool) {
+        if let Some(q) = self.alive().find(|&q| self.questions[q].auto && page_at(self.questions[q].frame.y) == page) {
+            return (q, false);
+        }
+        let frame = rect(24.0, page as f32 * STRIDE + 24.0, PAGE_W - 48.0, PAGE_H - 48.0);
+        self.questions.push(Question {
+            frame,
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: true,
+        });
+        let q = self.questions.len() - 1;
+        self.adopt();
+        (q, true)
+    }
+
+    /// Creates invisible freeform math regions for blank pages that already
+    /// hold unassigned writing strokes and have no manual box, so ink drawn
+    /// before the reader finished starting (or in an older note) is checked
+    /// automatically. Does not push undo entries.
+    pub(crate) fn adopt_blank_pages(&mut self) -> bool {
+        let mut need: Vec<usize> = Vec::new();
+        let mut adopt_existing = false;
+        for s in self.items.iter() {
+            if !s.alive || !s.is_writing() || s.question.is_some() {
+                continue;
+            }
+            let [_, y] = s.middle();
+            let page = page_at(y);
+            if self.pages.get(page).is_some_and(|p| p.back.is_some()) || self.has_manual_question_on(page) {
+                continue;
+            }
+            if self.alive().any(|q| self.questions[q].auto && page_at(self.questions[q].frame.y) == page) {
+                adopt_existing = true;
+                continue;
+            }
+            if !need.contains(&page) {
+                need.push(page);
+            }
+        }
+        if need.is_empty() && !adopt_existing {
+            return false;
+        }
+        for page in &need {
+            let frame = rect(24.0, *page as f32 * STRIDE + 24.0, PAGE_W - 48.0, PAGE_H - 48.0);
+            self.questions.push(Question {
+                frame,
+                alive: true,
+                script: None,
+                completed: false,
+                formatted: false,
+                premise: None,
+                division: None,
+                auto: true,
+            });
+        }
+        self.adopt();
+        // Keep ink drawn slightly into a page margin with its page's auto region.
+        let mut auto_by_page: Vec<(usize, usize)> = self
+            .alive()
+            .filter(|&q| self.questions[q].auto)
+            .map(|q| (page_at(self.questions[q].frame.y), q))
+            .collect();
+        auto_by_page.sort_unstable();
+        if !auto_by_page.is_empty() {
+            let pages = &self.pages;
+            for s in self.items.edit(&mut self.rev).iter_mut() {
+                if !s.alive || !s.is_writing() || s.question.is_some() {
+                    continue;
+                }
+                let page = page_at(s.middle()[1]);
+                if pages.get(page).is_some_and(|p| p.back.is_some()) {
+                    continue;
+                }
+                if let Ok(idx) = auto_by_page.binary_search_by_key(&page, |&(p, _)| p) {
+                    s.question = Some(auto_by_page[idx].1);
+                }
+            }
+        }
+        true
+    }
+
     /// Boxes questions found on a page, in the page's own units, leaving out
-    /// any that would cover a box already there. Makes no undo step.
+    /// any that would cover a manual box already there. Makes no undo step.
     pub fn box_found(&mut self, page: usize, found: &[Rect]) -> usize {
         let top = page_rect(page).y;
         let mut made = 0;
         for r in found {
             let r = rect(r.x, r.y + top, r.w, r.h);
-            if self.alive().any(|q| self.questions[q].frame.overlaps(&r)) {
+            if self.alive().any(|q| !self.questions[q].auto && self.questions[q].frame.overlaps(&r)) {
                 continue;
             }
-            self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+            self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
             made += 1;
         }
         if made > 0 {
+            for q in &mut self.questions {
+                if q.alive && q.auto && page_at(q.frame.y) == page {
+                    q.alive = false;
+                }
+            }
             self.in_order();
         }
         made
@@ -1666,7 +1789,9 @@ impl Note {
 
     /// Works out again which question each stroke belongs to.
     pub fn adopt(&mut self) {
-        let frames: Vec<(usize, Rect)> = self.alive().map(|q| (q, self.questions[q].frame)).collect();
+        let mut frames: Vec<(usize, Rect, bool)> = self.alive().map(|q| (q, self.questions[q].frame, self.questions[q].auto)).collect();
+        // Manual/worksheet boxes always win over invisible freeform regions.
+        frames.sort_by_key(|&(_, _, auto)| auto);
         let pages = &self.pages;
         for s in self.items.edit(&mut self.rev).iter_mut() {
             let [x, y] = s.middle();
@@ -1677,10 +1802,11 @@ impl Note {
             let by_middle = || {
                 frames
                     .iter()
-                    .find(|(_, f)| {
+                    .find(|(_, f, auto)| {
                         f.has(x, y)
                             && !(has_first && !first_on_printed
                                 && pages.get(page_at(f.y)).is_some_and(|pg| pg.back.is_some()))
+                            && (!*auto || page_at(f.y) == page_at(y))
                     })
                     .map(|f| f.0)
             };
@@ -1690,7 +1816,7 @@ impl Note {
                 let (fx, fy, b) = (first.x, first.y, s.bounds);
                 let page = page_at(fy);
                 if pages.get(page).is_some_and(|p| p.back.is_some()) {
-                    frames.iter().find(|(_, f)| page_at(f.y) == page && contains_ink(*f, [fx, fy], b)).map(|f| f.0)
+                    frames.iter().find(|(_, f, auto)| !*auto && page_at(f.y) == page && contains_ink(*f, [fx, fy], b)).map(|f| f.0)
                 } else {
                     by_middle()
                 }
@@ -2161,7 +2287,7 @@ mod tests {
     #[test]
     fn changing_verdicts_bumps_the_page_copy_generation() {
         let mut n = Note::blank(1, "verdicts", crate::theme::INK);
-        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let mut item = Item::ink(vec![Point { x: 40.0, y: 80.0, r: 2.0 }, Point { x: 140.0, y: 80.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
         item.question = Some(0);
         n.items_mut().push(item);
@@ -2179,7 +2305,7 @@ mod tests {
     #[test]
     fn a_short_verdict_does_not_mark_a_box_green() {
         let mut n = Note::blank(2, "short verdict", crate::theme::INK);
-        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         for y in [80.0, 180.0] {
             let mut item = Item::ink(vec![Point { x: 40.0, y, r: 2.0 }, Point { x: 140.0, y, r: 2.0 }], Nib::Ball, crate::theme::INK);
             item.question = Some(0);
@@ -2194,7 +2320,7 @@ mod tests {
     #[test]
     fn a_domain_only_verdict_reports_the_yellow_state() {
         let mut n = Note::blank(3, "domain", crate::theme::INK);
-        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let mut item = Item::ink(vec![Point { x: 40.0, y: 80.0, r: 2.0 }, Point { x: 140.0, y: 80.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
         item.question = Some(0);
         n.items_mut().push(item);
@@ -2216,6 +2342,7 @@ mod tests {
                 formatted: false,
                 premise: None,
                 division: None,
+                auto: false,
             })
             .collect();
         let ink = |x: f32, nib: Nib| Item::ink(vec![Point { x, y: 10.0, r: 2.0 }, Point { x: x + 1.0, y: 12.0, r: 2.0 }], nib, crate::theme::INK);
@@ -2236,7 +2363,7 @@ mod tests {
     #[test]
     fn a_notes_rows_all_come_from_one_pass() {
         let mut n = Note::blank(1, "sheet", crate::theme::INK);
-        n.questions = (0..3).map(|k| Question { frame: crate::draw::rect(0.0, k as f32 * 400.0, 500.0, 300.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None }).collect();
+        n.questions = (0..3).map(|k| Question { frame: crate::draw::rect(0.0, k as f32 * 400.0, 500.0, 300.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false }).collect();
         let ink = |x: f32, y: f32| Item::ink(vec![Point { x, y, r: 2.0 }, Point { x: x + 1.0, y: y + 2.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
         // Strokes of three questions, interleaved, with one dead stroke and
         // one that answers no question.
@@ -2306,6 +2433,7 @@ mod tests {
             formatted: false,
             premise: None,
             division: None,
+            auto: false,
         });
         n.set_premise(0, 0).expect("set premise");
         assert!(matches!(n.done.last(), Some(Undo::Premise { .. })), "set_premise uses lightweight Undo::Premise");
