@@ -143,23 +143,27 @@ impl App {
     pub(crate) fn swatch(&mut self, r: Rect, c: Rgba, on: bool) {
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
         let round = |k: f32| rect(cx - k, cy - k, 2.0 * k, 2.0 * k);
+        // A cell narrower than the swatch shrinks it, so neighbours never
+        // overlap or steal each other's taps.
+        let fit = (r.w.min(r.h) / 38.0).min(1.0);
         let rim = self.rim(c);
         let l = &mut self.scene.ui;
         if on {
-            l.round(round(17.5), 17.5, 2.0, CARD, TEXT);
+            l.round(round(17.5 * fit), 17.5 * fit, 2.0, CARD, TEXT);
         }
-        let k = if on { 12.5 } else { 14.0 };
+        let k = if on { 12.5 } else { 14.0 } * fit;
         l.round(round(k), k, 1.0, c, rim);
     }
 
     /// Every colour at once.
     pub(crate) fn wheel(&mut self, r: Rect) {
-        let q = rect(r.x + r.w / 2.0 - 14.0, r.y + r.h / 2.0 - 14.0, 28.0, 28.0);
+        let fit = (r.w.min(r.h) / 28.0).min(1.0);
+        let q = rect(r.x + r.w / 2.0 - 14.0 * fit, r.y + r.h / 2.0 - 14.0 * fit, 28.0 * fit, 28.0 * fit);
         let l = &mut self.scene.ui;
         for (k, c) in [PINK, AMBER, COBALT, MINT].into_iter().enumerate() {
-            l.fill(rect(q.x + (k % 2) as f32 * 14.0, q.y + (k / 2) as f32 * 14.0, 14.0, 14.0), c);
+            l.fill(rect(q.x + (k % 2) as f32 * 14.0 * fit, q.y + (k / 2) as f32 * 14.0 * fit, 14.0 * fit, 14.0 * fit), c);
         }
-        l.crop(q, 14.0, CARD, TEXT, false);
+        l.crop(q, 14.0 * fit, CARD, TEXT, false);
     }
 
     /// The pen colours, then ones of your own.

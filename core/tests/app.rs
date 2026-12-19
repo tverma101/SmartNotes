@@ -13048,18 +13048,21 @@ fn a_notice_to_an_app_at_rest_stays_long_enough_to_read() {
 }
 
 #[test]
-fn a_narrow_dock_keeps_its_controls_on_screen() {
+fn a_narrow_strip_keeps_its_controls_on_screen() {
     // The settings strip is laid out for a tablet's width; a phone-narrow
     // window squeezes it rather than drawing controls past the screen.
+    // Words and Question are not checked: their right-hand controls share
+    // a Hit with ones to their left, so place() cannot single them out.
     for w in [320.0, 360.0, 400.0] {
         let mut d = Desk::of(App::new(w, 640.0, 2.0), |a| a.new_note());
+        // Half the widest each control gets: a narrow strip's are smaller.
         let inside = |d: &Desk, h: Hit, half: f32| {
             let [x, _] = d.find(h);
             assert!(x - half >= 0.0 && x + half <= w, "{h:?} at {x} is off a {w}-wide screen");
         };
         inside(&d, Hit::Menu(Menu::Pen), 19.0);
         d.press(Hit::Tool(Tool::Marker));
-        inside(&d, Hit::Marker(5), 18.5);
+        inside(&d, Hit::Marker(smartnotes::theme::MARKERS.len() as u8 - 1), 18.5);
         d.press(Hit::Tool(Tool::Shape));
         inside(&d, Hit::Menu(Menu::Pen), 23.0);
     }

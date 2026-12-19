@@ -20,7 +20,7 @@ const BACKS: f32 = 2.0 * 44.0;
 /// Room around a dividing line.
 const RULE: f32 = 17.0;
 const CELL: f32 = 54.0;
-/// How wide the settings are. The same for every tool, so nothing moves.
+/// How wide the settings are when there is room. The same for every tool, so nothing moves.
 const SET: f32 = 352.0;
 const ONE_ROW: f32 = 2.0 * PAD + BACKS + 2.0 * RULE + 7.0 * CELL + SET;
 /// How much of the tray shows when it's out of the way.
@@ -295,9 +295,9 @@ impl App {
                 // place; choosing it here is the only setup the scaffold
                 // needs, because its cells take their roles from where
                 // the user drags them.
-                // The settings strip is SET wide for every tool. The choice
-                // stays compact so a hint fits beside it, and on a worksheet
-                // "Find them all" keeps the right end.
+                // The settings strip is SET wide when there is room. The
+                // choice stays compact so a hint fits beside it, and on a
+                // worksheet "Find them all" keeps the right end.
                 let tail = if printed { 162.0 } else { 0.0 };
                 let kinds = rect(s.x + 8.0, cy - 21.0, 160.0, 42.0);
                 self.choices(kinds, &[
@@ -314,13 +314,17 @@ impl App {
                     l.text(&mut self.scene.text, Face::Regular, 15.0, start, cy + 5.0, SOFT, hint);
                 }
                 if printed {
-                    // Kept off the choices, and inside the strip, however narrow it is.
+                    // Kept off the choices, and inside the strip: it is
+                    // only drawn where it fits whole.
                     let x = (s.right() - 154.0).max(kinds.right() + 8.0);
-                    let r = rect(x, cy - 21.0, 150.0f32.min(s.right() - 4.0 - x).max(60.0), 42.0);
-                    let l = &mut self.scene.ui;
-                    l.round(r, 13.0, EDGE, CARD, TEXT);
-                    l.text_mid(&mut self.scene.text, Face::SemiBold, 15.0, r.x + r.w / 2.0, cy + 5.0, TEXT, "Find them all");
-                    self.hit(r, Hit::FindQuestions);
+                    let w = (s.right() - 4.0 - x).min(150.0);
+                    if w >= 60.0 {
+                        let r = rect(x, cy - 21.0, w, 42.0);
+                        let l = &mut self.scene.ui;
+                        l.round(r, 13.0, EDGE, CARD, TEXT);
+                        l.text_mid(&mut self.scene.text, Face::SemiBold, 15.0, r.x + r.w / 2.0, cy + 5.0, TEXT, "Find them all");
+                        self.hit(r, Hit::FindQuestions);
+                    }
                 }
             }
         }
