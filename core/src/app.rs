@@ -997,9 +997,10 @@ pub struct App {
     /// Each export gets its own file so overlapping saves cannot mix notes.
     exports: u64,
     pub(crate) hits: Vec<(Area, Hit)>,
-    /// The hit a tap last acted on. The same hit pressed again before the
-    /// next layout is spent, so one button cannot act twice from one frame.
-    last_tap: Option<Hit>,
+    /// The button (an index in `hits`) a tap last acted on. The same button
+    /// tapped again before the next layout is spent, so it cannot act twice
+    /// from one frame; another button with the same `Hit` still acts.
+    spent: Option<usize>,
     pub(crate) now: f64,
     pub(crate) camera: Camera,
     pub(crate) scroll_y: f32,
@@ -1062,7 +1063,9 @@ pub struct App {
     /// it, and a library of 2000 notes must not lower every name again on
     /// every frame.
     names: std::cell::RefCell<std::collections::HashMap<Id, (String, std::sync::Arc<str>)>>,
-    pub(crate) pressed: Option<(i32, Hit, f32, f32)>,
+    /// The pointer, the button under it, where it went down, and that
+    /// button's index in `hits`.
+    pub(crate) pressed: Option<(i32, Hit, f32, f32, usize)>,
     /// Path of a press inside an unjudged line, kept until it is clear
     /// whether the press is a tap or the start of a stroke.
     pressed_path: Vec<[f32; 2]>,
@@ -1349,7 +1352,7 @@ impl App {
             imports: Vec::new(),
             exports: 0,
             hits: Vec::new(),
-            last_tap: None,
+            spent: None,
             now: 0.0,
             camera: Camera { x: 0.0, y: 0.0, zoom: 1.0 },
             scroll_y: 0.0,
@@ -1576,6 +1579,7 @@ impl App {
         self.touches = Touches::default();
         self.pinch = None;
         self.hits.clear();
+        self.spent = None;
         self.ink_cache.clear();
         self.ink_cache_bytes = 0;
         self.ink_view = None;
@@ -2330,7 +2334,7 @@ impl App {
 
     fn lay_out(&mut self) {
         self.hits.clear();
-        self.last_tap = None;
+        self.spent = None;
         let d = self.scene.density;
         self.scene.ui.clear(d, true);
         self.scene.pictures.clear();
@@ -2377,7 +2381,7 @@ impl App {
 
     /// Shades whatever is under the finger.
     fn draw_press(&mut self) {
-        let Some((_, h, x, y)) = self.pressed else { return };
+        let Some((_, h, x, y, _)) = self.pressed else { return };
         // Notes in the grid pop out instead.
         if matches!(h, Hit::Chrome | Hit::Dismiss | Hit::Line(..) | Hit::Hue | Hit::Shade | Hit::Weight) || matches!(h, Hit::Card(_)) && self.shelf.view == View::Grid {
             return;
@@ -2469,9 +2473,9 @@ impl App {
                     (Kind::Button, Button::Select | Button::Highlight) => false,
                     _ => self.tool == Tool::Eraser,
                 };
-                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(q, l), _, _)) if id == p.id && (erasing || !self.line_judged(q, l)));
+                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(q, l), ..)) if id == p.id && (erasing || !self.line_judged(q, l)));
                 let on_print =
-                    matches!(self.pressed, Some((id, Hit::PrintLine(..), _, _)) if id == p.id);
+                    matches!(self.pressed, Some((id, Hit::PrintLine(..), ..)) if id == p.id);
                 let write = ink
                     && !self.reading
                     && (p.kind != Kind::Finger || self.shelf.kit.finger)
@@ -2479,8 +2483,8 @@ impl App {
                 if write {
                     self.pressed_path.push([p.x, p.y]);
                 }
-                if self.pressed.is_some_and(|(id, _, x, y)| id == p.id && far(x, y, 18.0)) {
-                    let at = self.pressed.map(|(_, _, x, y)| (x, y));
+                if self.pressed.is_some_and(|(id, _, x, y, _)| id == p.id && far(x, y, 18.0)) {
+                    let at = self.pressed.map(|(_, _, x, y, _)| (x, y));
                     self.pressed = None;
                     self.dirty = true;
                     if write {
@@ -2514,7 +2518,7 @@ impl App {
                 if finger && self.pinch.is_some() {
                     self.pressed = None;
                     self.touch_up(p);
-                } else if let Some((_, h, ..)) = self.pressed.filter(|h| h.0 == p.id) {
+                } else if let Some((_, h, _, _, k)) = self.pressed.filter(|h| h.0 == p.id) {
                     self.pressed = None;
                     if finger && self.touches.most > 1 && matches!(h, Hit::ExplainSend | Hit::ExplainCancel) {
                         // Consent controls require a single-finger tap.
@@ -2529,7 +2533,12 @@ impl App {
                         Hit::Weight => return self.shelf_changed(),
                         _ => {}
                     }
-                    self.tap(h);
+                    // This button already acted before the layout changed:
+                    // deliver its tap once, not again.
+                    if self.spent != Some(k) {
+                        self.spent = Some(k);
+                        self.tap(h);
+                    }
                 } else if self.live.as_ref().is_some_and(|l| l.0 == p.id) {
                     self.extend(p);
                     // Don't come back over what's being written.
@@ -2566,15 +2575,13 @@ impl App {
         self.fling = None;
         self.pressed_path.clear();
         self.dirty = true;
-        let hit = self.hits.iter().rev().find(|(a, _)| a.has(p.x, p.y)).map(|(_, h)| *h);
-        if hit.is_some() && hit == self.last_tap {
-            // Two taps on one button can be queued before the next frame.
-            // The layout has not changed, but the button has already acted.
-            return;
-        }
-        if let Some(h) = hit {
+        let hit = self.hits.iter().enumerate().rev().find(|(_, (a, _))| a.has(p.x, p.y)).map(|(k, (_, h))| (k, *h));
+        if let Some((k, h)) = hit {
             self.menu_at = [p.x, p.y];
-            self.pressed = Some((p.id, h, p.x, p.y));
+            // Two taps on one button can be queued before the next frame.
+            // The layout has not changed, but the button has already acted;
+            // the press still starts so a hold on it can open its menu.
+            self.pressed = Some((p.id, h, p.x, p.y, k));
             if matches!(h, Hit::Hue | Hit::Shade | Hit::Weight) {
                 return self.slide_on(h, p.x, p.y);
             }
@@ -2659,7 +2666,6 @@ impl App {
 
     pub fn tap(&mut self, h: Hit) {
         self.dirty = true;
-        self.last_tap = Some(h);
         if self.pad.is_some() {
             return self.tap_pad(h);
         }
@@ -6561,7 +6567,7 @@ impl App {
         // press — a button, a card, consent's Send — guards the gesture.
         let pressed_live = match self.pressed {
             None => None,
-            Some((_, Hit::LiveStep(q, l), _, _)) => Some((q, l)),
+            Some((_, Hit::LiveStep(q, l), ..)) => Some((q, l)),
             Some(_) => return None,
         };
         let Screen::Note(i) = self.screen else { return None };
@@ -7182,5 +7188,45 @@ mod tests {
         assert_eq!(app.exports_pending, 0, "a vanished worker must not strand the count");
         assert!(app.export_rx.is_none(), "the dead channel is dropped");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two buttons can share one `Hit` (Add page in the panel and at the
+    /// page end). Tapping both before the next layout must run both.
+    #[test]
+    fn two_buttons_with_one_hit_both_act() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        app.hits.clear();
+        app.hit(crate::draw::rect(10.0, 10.0, 100.0, 40.0), Hit::AddPage);
+        app.hit(crate::draw::rect(200.0, 10.0, 100.0, 40.0), Hit::AddPage);
+        let pages = app.note().unwrap().pages.len();
+        let mut t = app.now + 0.1;
+        for (x, y) in [(60.0, 30.0), (250.0, 30.0)] {
+            for phase in [Phase::Down, Phase::Up] {
+                t += 0.008;
+                app.pointer(&Pointer { id: 1, kind: Kind::Pen, phase, x, y, pressure: 0.5, time: t });
+            }
+        }
+        assert_eq!(app.note().unwrap().pages.len(), pages + 2, "each Add page button acts once");
+    }
+
+    /// A tap, then a hold on the same button before the next layout: the
+    /// tap is spent, but the hold is a new gesture and still opens its menu.
+    #[test]
+    fn a_hold_right_after_a_tap_still_opens_its_menu() {
+        fn press(app: &mut App, t: &mut f64, phase: Phase) {
+            *t += 0.008;
+            app.pointer(&Pointer { id: 1, kind: Kind::Pen, phase, x: 150.0, y: 120.0, pressure: 0.5, time: *t });
+        }
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        app.hits.clear();
+        app.hit(crate::draw::rect(100.0, 100.0, 120.0, 40.0), Hit::GoPage(1));
+        let mut t = app.now + 0.1;
+        press(&mut app, &mut t, Phase::Down);
+        press(&mut app, &mut t, Phase::Up);
+        press(&mut app, &mut t, Phase::Down);
+        app.frame(t + 0.6);
+        assert_eq!(app.menu, Some(Menu::Page(1)), "the hold opens the page menu");
     }
 }
