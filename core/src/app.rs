@@ -3595,7 +3595,17 @@ impl App {
         self.notes[i].arrange(&order);
         self.aid = Aid::default();
         self.selection = None;
+        // Every page move renumbers the questions it touched. Close the
+        // panels and hints pinned to a question number rather than leave
+        // one showing the question that now holds that number.
+        self.focus = None;
+        self.faded = None;
+        self.focus_fade = Ease::at(0.0);
+        self.hint = None;
+        self.word_hint = None;
+        self.live_tip = None;
         self.premise_pick = None;
+        self.hint_open = Ease::at(0.0);
         self.ink_changed();
         // Pages that went away take their room with them.
         self.clamp();

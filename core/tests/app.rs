@@ -2627,6 +2627,80 @@ fn a_hit_whose_target_is_gone_is_ignored() {
 }
 
 #[test]
+fn a_page_move_carries_its_check_marks() {
+    use smartnotes::reader::Fixture;
+    let mut d = Desk::with(|a| {
+        let mut n = smartnotes::model::Note::blank(902, "checked pages", smartnotes::theme::INK);
+        n.questions.push(smartnotes::model::Question {
+            frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+        });
+        n.pages.push(Default::default());
+        n.questions.push(smartnotes::model::Question {
+            frame: smartnotes::draw::rect(20.0, smartnotes::model::STRIDE + 20.0, 700.0, 500.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+        });
+        let mut ink = smartnotes::model::Item::ink(
+            vec![
+                smartnotes::model::Point { x: 40.0, y: smartnotes::model::STRIDE + 80.0, r: 2.0 },
+                smartnotes::model::Point { x: 240.0, y: smartnotes::model::STRIDE + 83.0, r: 2.0 },
+            ],
+            Nib::Ball,
+            smartnotes::theme::INK,
+        );
+        ink.question = Some(1);
+        n.items_mut().push(ink);
+        a.notes.push(n);
+        a.open(a.notes.len() - 1);
+    });
+    d.app.set_read_pause(0.1);
+    let c = d.app.scene.camera;
+    for page_y in [80.0f32, 180.0] {
+        let (x, y) = (c.x + c.zoom * 40.0, c.y + c.zoom * page_y);
+        d.path(Kind::Pen, &[[x, y], [x + 200.0, y - 3.0], [x + 400.0, y + 2.0]]);
+    }
+    d.wait(0.3);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8")]);
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.note().unwrap().line_states()[&0][1], LineState::Proven);
+
+    d.app.tap(Hit::Question(0));
+    assert_eq!(d.app.focus, Some(0));
+    d.app.tap(Hit::PageDown(0));
+    assert_eq!(d.app.focus, None, "a page move closes the old question's panel");
+    let n = d.app.note().unwrap();
+    assert!(!n.line_states().contains_key(&0), "the unread box has no verdicts");
+    assert_eq!(n.line_states()[&1], [LineState::Premise, LineState::Proven], "verdicts follow the ink");
+    assert_eq!(n.lines(1)[1].state, State::Right, "the mark is on its own line");
+
+    d.app.undo();
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states()[&0], [LineState::Premise, LineState::Proven], "undo puts the verdicts back");
+    assert!(!n.line_states().contains_key(&1));
+
+    d.app.redo();
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states()[&1], [LineState::Premise, LineState::Proven], "redo moves them again");
+    assert!(!n.line_states().contains_key(&0));
+
+    d.app.tap(Hit::PageCopy(1));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.pages.len(), 3);
+    assert_eq!(n.line_states()[&2], [LineState::Premise, LineState::Proven], "the copy gets the marks");
+}
+
+#[test]
 fn a_note_always_has_a_page() {
     let mut d = Desk::new();
     d.app.tap(Hit::PageGone(0));
