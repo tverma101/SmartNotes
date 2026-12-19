@@ -104,15 +104,23 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
                 // plain spacing does (`1\,000` reads as `1 000`).
                 if spacing_joins_digits(chars, at, &out) {
                     // A spaced digit run ending at a fraction slash is a
-                    // mixed number, not one joined number over the slash:
-                    // keep the spacing so the fraction stays a fraction.
-                    if fraction_follows(chars, spaces(chars, at + 2)) {
-                        out.push(' ');
-                        at = spaces(chars, at + 2);
-                        continue;
+                    // mixed number only when it is a clean proper fraction
+                    // (`2\,1/2`); thousands-grouped or ambiguous runs like
+                    // `1\,000/2` or `1\,200/3` refuse rather than flipping
+                    // between a mixed number and a divided integer.
+                    let after = spaces(chars, at + 2);
+                    match classify_fraction_after_gap(chars, after) {
+                        FractionGap::None => {
+                            at = after;
+                            continue;
+                        }
+                        FractionGap::Mixed => {
+                            out.push(' ');
+                            at = after;
+                            continue;
+                        }
+                        FractionGap::Ambiguous => return None,
                     }
-                    at = spaces(chars, at + 2);
-                    continue;
                 }
                 // An integer written straight against a fraction is a
                 // mixed number or a product; the glyphs do not say which,
@@ -138,8 +146,9 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
                     }
                     None => {}
                 }
-                if fraction && out.trim_end().ends_with(['/', '÷']) {
-                    // A stacked fraction used as a divisor is one operand.
+                if fraction && fraction_needs_parens(&out) {
+                    // A stacked fraction used as a divisor (including after a
+                    // unary sign such as `x / -\frac{2}{3}`) is one operand.
                     out.push('(');
                     out.push_str(piece.trim_end());
                     out.push(')');
@@ -253,29 +262,126 @@ fn integer_whole_before_frac(out: &str) -> bool {
     !(at > 0 && matches!(chars[at - 1], '_' | '^'))
 }
 
-/// Whether the digit run starting at `at` ends at a fraction slash: the
-/// run itself (digits, spaced digits, one decimal point), then `/`, `÷`,
-/// or `\div`, with spaces allowed around the slash. Spaced digits in
-/// that shape are a mixed number (`2 1/2` is two and a half), never the
-/// joined product (`21/2`), so joining them would change the meaning.
-fn fraction_follows(chars: &[char], mut at: usize) -> bool {
+/// Whether a stacked `\frac` needs outer parentheses because it is the
+/// divisor of `/` or `÷`, even across unary `+`/`-` signs (`x / -\frac{2}{3}`).
+fn fraction_needs_parens(out: &str) -> bool {
+    let mut trimmed = out.trim_end();
+    loop {
+        if let Some(rest) = trimmed
+            .strip_suffix('-')
+            .or_else(|| trimmed.strip_suffix('+'))
+            .or_else(|| trimmed.strip_suffix('−'))
+        {
+            trimmed = rest.trim_end();
+            continue;
+        }
+        break;
+    }
+    trimmed.ends_with(['/', '÷'])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FractionGap {
+    /// Not followed by a fraction slash: safe to join digits.
+    None,
+    /// Clean proper integer fraction (`1/2`, `3/4`, `11/12`): keep space as a mixed number.
+    Mixed,
+    /// Thousands-grouped or ambiguous spaced fraction (`1\,000/2`, `1\,200/3`, `1 5/2`): refuse.
+    Ambiguous,
+}
+
+/// Classifies a digit run after a gap (space or spacing command) to tell apart
+/// a plain number (`1 000 = 1000`), an unambiguous proper mixed fraction
+/// (`2 1/2`), and a thousands-spaced / improper / multi-gap fraction
+/// (`1\,000/2`, `1\,200/3`, `1 000 000/2`) which must refuse rather than guess.
+fn classify_fraction_after_gap(chars: &[char], start: usize) -> FractionGap {
+    let mut at = start;
+    let mut has_dot = false;
+    let mut inner_gap = false;
+    let mut num_start = start;
+    let mut num_end = start;
     loop {
         match chars.get(at) {
-            Some(c) if c.is_ascii_digit() => at += 1,
-            Some('.') if chars.get(at + 1).is_some_and(|c| c.is_ascii_digit()) => at += 1,
+            Some(c) if c.is_ascii_digit() => {
+                at += 1;
+                if !inner_gap && !has_dot {
+                    num_end = at;
+                }
+            }
+            Some('.') if chars.get(at + 1).is_some_and(|c| c.is_ascii_digit()) => {
+                has_dot = true;
+                at += 1;
+            }
             _ => {
                 let probe = spaces(chars, at);
                 if probe > at && chars.get(probe).is_some_and(|c| c.is_ascii_digit()) {
+                    inner_gap = true;
                     at = probe;
                     continue;
+                }
+                if chars.get(at) == Some(&'\\')
+                    && matches!(chars.get(at + 1), Some(',' | ';' | ':' | '!' | ' '))
+                {
+                    let probe = spaces(chars, at + 2);
+                    if chars.get(probe).is_some_and(|c| c.is_ascii_digit()) {
+                        inner_gap = true;
+                        at = probe;
+                        continue;
+                    }
                 }
                 break;
             }
         }
     }
-    let at = spaces(chars, at);
-    matches!(chars.get(at), Some('/' | '÷'))
-        || command_token(chars, at).is_some_and(|(name, _)| name == "div")
+    let slash_at = spaces(chars, at);
+    let after_slash = if matches!(chars.get(slash_at), Some('/' | '÷')) {
+        slash_at + 1
+    } else if let Some((name, after)) = command_token(chars, slash_at) {
+        if name == "div" {
+            after
+        } else {
+            return FractionGap::None;
+        }
+    } else {
+        return FractionGap::None;
+    };
+    // A slash follows the digit run. Only accept a clean proper integer
+    // fraction whose numerator has 1-2 digits, no leading zero, and is
+    // strictly smaller than its integer denominator; anything else (such as
+    // `1\,000/2` or `1\,200/3`) is ambiguous with a thousands-grouped integer.
+    if has_dot || inner_gap || num_end == num_start {
+        return FractionGap::Ambiguous;
+    }
+    if chars[num_start] == '0' || num_end - num_start >= 3 {
+        return FractionGap::Ambiguous;
+    }
+    let den_start = spaces(chars, after_slash);
+    let mut den_end = den_start;
+    while chars.get(den_end).is_some_and(|c| c.is_ascii_digit()) {
+        den_end += 1;
+    }
+    if den_end == den_start || chars[den_start] == '0' || chars.get(den_end) == Some(&'.') {
+        return FractionGap::Ambiguous;
+    }
+    let parse_u64 = |slice: &[char]| -> Option<u64> {
+        let mut v = 0u64;
+        for &c in slice {
+            v = v.checked_mul(10)?.checked_add((c as u8 - b'0') as u64)?;
+        }
+        Some(v)
+    };
+    let (Some(num), Some(den)) = (
+        parse_u64(&chars[num_start..num_end]),
+        parse_u64(&chars[den_start..den_end]),
+    ) else {
+        return FractionGap::Ambiguous;
+    };
+    let _ = &mut num_start;
+    if num > 0 && num < den {
+        FractionGap::Mixed
+    } else {
+        FractionGap::Ambiguous
+    }
 }
 
 /// Whether the single-character spacing command at `at` sits between two
@@ -484,23 +590,39 @@ fn paren_group(chars: &[char], open: usize) -> Option<(Vec<char>, usize)> {
 /// command would extend the argument in a way the glyphs do not bound,
 /// so those refuse; a relation, a binary operator, a closing bracket,
 /// or another function name ends it exactly.
-fn at_boundary(chars: &[char], at: usize) -> bool {
-    let at = spaces(chars, at);
+fn at_boundary(chars: &[char], mut at: usize) -> bool {
+    // Spacing commands (`\,`, `\;`, `\:`, `\!`, `\ `) are transparent, not
+    // argument boundaries: `\sin x\,^2` and `\sin 2\,x` stay refused just
+    // like `\sin x^2` and `\sin 2x`.
+    loop {
+        at = spaces(chars, at);
+        if chars.get(at) == Some(&'\\')
+            && matches!(chars.get(at + 1), Some(',' | ';' | ':' | '!' | ' '))
+        {
+            at += 2;
+            continue;
+        }
+        break;
+    }
     match chars.get(at) {
         None => true,
-        Some(&('=' | '<' | '>' | ')' | ']' | ',' | ';' | ':' | '+' | '-' | '*' | '/' | '%' | '!' | '}')) => {
+        // `/` is intentionally excluded: `\sin \pi/6` is ambiguous between
+        // `sin(pi/6)` and `sin(pi)/6` and must refuse instead of guessing.
+        Some(&('=' | '<' | '>' | ')' | ']' | ',' | ';' | ':' | '+' | '-' | '*' | '%' | '!' | '}')) => {
             true
         }
         Some('\\') => match command_token(chars, at) {
+            // `\left` and `\div` are intentionally excluded: `\sin 2\left(x\right)`
+            // and `\sin \pi \div 6` carry the same ambiguity as `\sin 2(x)` / `\sin \pi/6`.
             Some((name, _)) => matches!(
                 name.as_str(),
-                "cdot" | "times" | "div" | "pm" | "le" | "leq" | "ge" | "geq" | "ne"
+                "cdot" | "times" | "pm" | "le" | "leq" | "ge" | "geq" | "ne"
                     | "neq" | "approx" | "to" | "rightarrow" | "right" | "sin" | "cos"
                     | "tan" | "sec" | "csc" | "cot" | "ln" | "log" | "exp" | "arcsin"
-                    | "arccos" | "arctan" | "left"
+                    | "arccos" | "arctan"
             ),
-            // A spacing or punctuation command ends the argument too.
-            None => true,
+            // Only explicit punctuation/delimiter/row-break commands end an argument.
+            None => matches!(chars.get(at + 1), Some('%' | '}' | '\\')),
         },
         _ => false,
     }
@@ -706,6 +828,14 @@ fn integral_command(chars: &[char], end: usize, depth: usize) -> Option<(String,
     let (lower, upper, at) = script_pair(chars, end, depth)?;
     let mut out = "int".to_string();
     if let Some(lower) = &lower {
+        let lower = lower.trim();
+        // Integral lanes split `int_lo^hi body` on the first `^` and first
+        // whitespace: refuse any lower bound containing `^` or internal
+        // whitespace rather than letting them leak into the upper bound or
+        // integrand.
+        if lower.is_empty() || lower.contains('^') || lower.chars().any(char::is_whitespace) {
+            return None;
+        }
         out.push('_');
         if lower.contains('/') {
             out.push_str(&format!("({lower})"));
@@ -714,6 +844,10 @@ fn integral_command(chars: &[char], end: usize, depth: usize) -> Option<(String,
         }
     }
     if let Some(upper) = &upper {
+        let upper = upper.trim();
+        if upper.is_empty() || upper.chars().any(char::is_whitespace) {
+            return None;
+        }
         out.push('^');
         if upper.contains('/') {
             out.push_str(&format!("({upper})"));
@@ -1112,16 +1246,23 @@ fn join_digit_gaps(text: &str) -> Option<String> {
             at += 1;
             continue;
         }
-        let digit_gap = last.is_some_and(|prev| prev.is_ascii_digit()) && c.is_ascii_digit();
-        if digit_gap && fraction_follows(&chars, at) {
-            // A spaced digit run ending at a fraction slash is a mixed
-            // number, so keep the spacing (`2 1/2`, never `21/2`).
-            out.push_str(&pending);
-            pending.clear();
-            out.push(c);
-            last = Some(c);
-            at += 1;
-            continue;
+        let digit_gap =
+            !pending.is_empty() && last.is_some_and(|prev| prev.is_ascii_digit()) && c.is_ascii_digit();
+        if digit_gap {
+            match classify_fraction_after_gap(&chars, at) {
+                FractionGap::None => {}
+                FractionGap::Mixed => {
+                    // A spaced digit run ending at a proper fraction slash is a
+                    // mixed number, so keep the spacing (`2 1/2`, never `21/2`).
+                    out.push_str(&pending);
+                    pending.clear();
+                    out.push(c);
+                    last = Some(c);
+                    at += 1;
+                    continue;
+                }
+                FractionGap::Ambiguous => return None,
+            }
         }
         if !digit_gap {
             out.push_str(&pending);
@@ -2077,5 +2218,61 @@ mod tests {
             check_step("lim_{y->2}(3x+1)=7", "lim_{y->2}(3x+1)=7"),
             Step::Unsupported(_)
         ));
+    }
+
+    #[test]
+    fn audit_latex_soundness_regressions() {
+        // 1. Integral bounds with internal whitespace or `^` in the lower bound
+        // refuse instead of splitting wrong inside the integral lanes.
+        for bad_int in [
+            "\\int_{0}^{1 + 2} x\\,dx = 1",
+            "\\int_{0}^{1 + 2} x\\,dx = \\frac{9}{2}",
+            "\\int_{2^{1}}^{4} x\\,dx = -\\frac{3}{2}",
+            "\\int_{2^{1}}^{4} x\\,dx = 6",
+            "\\int_{0 + 1}^{4} x\\,dx = 7",
+        ] {
+            assert_eq!(line(bad_int), None, "must refuse ambiguous integral bound: {bad_int}");
+        }
+
+        // 2. Unary-signed stacked fraction as divisor keeps the whole fraction
+        // grouped as one denominator operand.
+        let neg_div = canon("y = x / -\\frac{2}{3}");
+        assert_eq!(check_step(&neg_div, "y = -3*x/2"), Step::Right, "{neg_div}");
+        assert!(matches!(check_step(&neg_div, "y = -x/6"), Step::Wrong { .. }), "{neg_div}");
+        let plus_div = canon("y = x \\div +\\frac{2}{3}");
+        assert_eq!(check_step(&plus_div, "y = 3*x/2"), Step::Right, "{plus_div}");
+        assert!(matches!(check_step(&plus_div, "y = x/6"), Step::Wrong { .. }), "{plus_div}");
+
+        // 3. Function argument boundaries refuse `/`, `\div`, `\left`, and
+        // spacing commands followed by extending tokens.
+        for bad_fn in [
+            "\\sin \\pi/6 = \\frac{1}{2}",
+            "\\sin \\pi/6 = 0",
+            "\\cos \\pi/3 = \\frac{1}{2}",
+            "\\sin \\pi \\div 6 = \\frac{1}{2}",
+            "\\sin x\\,^2 = 1",
+            "\\sin 2\\,x = 1",
+            "\\sin 2\\left(x\\right) = 1",
+        ] {
+            assert_eq!(line(bad_fn), None, "must refuse ambiguous function arg: {bad_fn}");
+        }
+
+        // 4. Thousands-spaced numbers before `/` refuse rather than parsing as
+        // mixed numbers (`1 + 0/2 = 1` or `1 + 200/3`).
+        for bad_thousands in [
+            "1\\,000/2 = 500",
+            "1\\,000/2 = 1",
+            "1\\,200/3 = 400",
+            "1\\,200/3 = \\frac{203}{3}",
+            "1 000/2 = 500",
+            "1 000 000/2 = 500000",
+            "1 5/2 = 7/2",
+        ] {
+            assert_eq!(line(bad_thousands), None, "must refuse ambiguous spaced fraction: {bad_thousands}");
+        }
+        // Unspaced integers and unambiguous proper mixed numbers still work.
+        assert_eq!(canon("1000/2=500"), "1000/2=500");
+        assert_eq!(canon("x=2 1/2"), "x=2 1/2");
+        assert_eq!(canon("x=2\\,1/2"), "x=2 1/2");
     }
 }

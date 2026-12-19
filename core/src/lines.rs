@@ -6,6 +6,8 @@
 
 use crate::draw::Rect;
 use crate::model::Item;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 /// Bumped when grouping or the fingerprint changes meaning.
 const VERSION: u64 = 3;
@@ -126,6 +128,10 @@ impl Part {
         Part { members, top: b.y, bottom: b.bottom(), left: b.x, right: b.right(), tallest, median }
     }
 
+    fn bounds(&self) -> Rect {
+        Rect { x: self.left, y: self.top, w: self.right - self.left, h: self.bottom - self.top }
+    }
+
     fn join(&mut self, strokes: &[&Item], other: Part) {
         let mut members = std::mem::take(&mut self.members);
         members.extend(other.members);
@@ -146,47 +152,140 @@ fn median_height(strokes: &[&Item], members: &[usize]) -> f32 {
     if n % 2 == 1 { hs[n / 2] } else { 0.5 * (hs[n / 2 - 1] + hs[n / 2]) }
 }
 
-/// Joins parts that sit close at their shared scale, closest pair first.
-/// Parts are visited top to bottom; past the vertical tolerance times the
-/// tallest remaining stroke no pair can qualify, as in the first pass.
-fn settle(strokes: &[&Item], parts: &mut Vec<Part>) {
-    loop {
-        parts.sort_by(|a, b| a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)));
-        let mut tallest_from = vec![0.0f32; parts.len() + 1];
-        for pos in (0..parts.len()).rev() {
-            tallest_from[pos] = tallest_from[pos + 1].max(parts[pos].tallest);
-        }
-        let mut best: Option<(f32, usize, usize)> = None;
-        'scan: for i in 0..parts.len() {
-            for j in i + 1..parts.len() {
-                let bound = parts[i].tallest.max(tallest_from[j]).max(SCALE_FLOOR);
-                if parts[j].top - parts[i].bottom > STACK_GY * bound {
-                    break;
-                }
-                let s = parts[i].scale_with(&parts[j]);
-                let mut cost: Option<f32> = None;
-                for &a in &parts[i].members {
-                    for &b in &parts[j].members {
-                        if let Some(c) = beside(strokes[a].bounds, strokes[b].bounds, s) {
-                            if cost.is_none_or(|p| c < p) {
-                                cost = Some(c);
-                            }
-                        }
-                    }
-                }
-                if let Some(c) = cost {
-                    if best.is_none_or(|(p, _, _)| c < p) {
-                        best = Some((c, i, j));
-                        if c == 0.0 {
-                            break 'scan;
-                        }
+/// One candidate merge between two active parts in [`settle`], ordered by
+/// lowest cost first, then `(top_a, left_a, top_b, left_b)` matching the
+/// top-to-bottom scan order.
+#[derive(Clone, Copy)]
+struct PairCand {
+    cost: f32,
+    key: (u32, u32, u32, u32),
+    a: usize,
+    b: usize,
+}
+
+impl PairCand {
+    fn ord_key(&self) -> (u32, (u32, u32, u32, u32), usize, usize) {
+        (f32_ord_key(self.cost), self.key, self.a, self.b)
+    }
+}
+
+impl PartialEq for PairCand {
+    fn eq(&self, other: &Self) -> bool {
+        self.ord_key() == other.ord_key()
+    }
+}
+
+impl Eq for PairCand {}
+
+impl PartialOrd for PairCand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PairCand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse order for BinaryHeap so the smallest (cost, key) pops first.
+        other.ord_key().cmp(&self.ord_key())
+    }
+}
+
+fn f32_ord_key(v: f32) -> u32 {
+    let bits = v.to_bits();
+    if bits & 0x8000_0000 != 0 {
+        !bits
+    } else {
+        bits ^ 0x8000_0000
+    }
+}
+
+fn pair_cost(strokes: &[&Item], pa: &Part, pb: &Part) -> Option<f32> {
+    let s = pa.scale_with(pb);
+    // Monotonic bounding-box pre-filter: every stroke pair has at least the
+    // parts' bounding-box gap, so if the part bboxes cannot qualify, no
+    // stroke pair inside them can either.
+    beside(pa.bounds(), pb.bounds(), s)?;
+    let mut cost: Option<f32> = None;
+    for &a in &pa.members {
+        for &b in &pb.members {
+            if let Some(c) = beside(strokes[a].bounds, strokes[b].bounds, s) {
+                if cost.is_none_or(|p| c < p) {
+                    cost = Some(c);
+                    if c == 0.0 {
+                        return Some(0.0);
                     }
                 }
             }
         }
-        let Some((_, i, j)) = best else { break };
-        let other = parts.remove(j);
-        parts[i].join(strokes, other);
+    }
+    cost
+}
+
+fn make_cand(strokes: &[&Item], parts: &[Option<Part>], i: usize, j: usize) -> Option<PairCand> {
+    let pa = parts[i].as_ref()?;
+    let pb = parts[j].as_ref()?;
+    let cost = pair_cost(strokes, pa, pb)?;
+    let (first, second) = match pa.top.total_cmp(&pb.top).then(pa.left.total_cmp(&pb.left)) {
+        Ordering::Greater => (j, i),
+        _ => (i, j),
+    };
+    let pf = parts[first].as_ref()?;
+    let ps = parts[second].as_ref()?;
+    Some(PairCand {
+        cost,
+        key: (f32_ord_key(pf.top), f32_ord_key(pf.left), f32_ord_key(ps.top), f32_ord_key(ps.left)),
+        a: first,
+        b: second,
+    })
+}
+
+/// Joins parts that sit close at their shared scale, closest pair first.
+/// Maintains a min-heap of qualifying pairs and only recomputes pairs
+/// touching a newly merged part, avoiding O(N^3) rescans while preserving
+/// exact closest-pair merge order.
+fn settle(strokes: &[&Item], parts: &mut Vec<Part>) {
+    if parts.len() < 2 {
+        return;
+    }
+    parts.sort_by(|a, b| a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)));
+    let mut slots: Vec<Option<Part>> = parts.drain(..).map(Some).collect();
+    let mut live: Vec<usize> = (0..slots.len()).collect();
+    let mut heap: BinaryHeap<PairCand> = BinaryHeap::new();
+    for pos_i in 0..live.len() {
+        let i = live[pos_i];
+        let pi = slots[i].as_ref().unwrap();
+        for &j in &live[pos_i + 1..] {
+            let pj = slots[j].as_ref().unwrap();
+            let bound = pi.tallest.max(pj.tallest).max(SCALE_FLOOR);
+            if pj.top - pi.bottom > STACK_GY * bound {
+                continue;
+            }
+            if let Some(cand) = make_cand(strokes, &slots, i, j) {
+                heap.push(cand);
+            }
+        }
+    }
+    while let Some(cand) = heap.pop() {
+        if slots[cand.a].is_none() || slots[cand.b].is_none() {
+            continue;
+        }
+        let mut merged = slots[cand.a].take().unwrap();
+        let other = slots[cand.b].take().unwrap();
+        merged.join(strokes, other);
+        let new_id = slots.len();
+        slots.push(Some(merged));
+        live.retain(|&id| id != cand.a && id != cand.b);
+        for &k in &live {
+            if let Some(next) = make_cand(strokes, &slots, new_id, k) {
+                heap.push(next);
+            }
+        }
+        live.push(new_id);
+    }
+    for id in live {
+        if let Some(part) = slots[id].take() {
+            parts.push(part);
+        }
     }
 }
 
@@ -218,8 +317,9 @@ fn beside(a: Rect, b: Rect, s: f32) -> Option<f32> {
 fn together(a: Rect, b: Rect) -> bool {
     // A flat bar keeps the height of the taller stroke, so it can still join
     // the letters on its row. Otherwise thin strokes must not collapse the
-    // proximity threshold.
-    let flat = a.w >= 3.0 * a.h || b.w >= 3.0 * b.h;
+    // proximity threshold. Require positive width so a zero-size tap dot
+    // (`w == 0, h == 0`) is never misclassified as a flat fraction bar.
+    let flat = (a.w > 0.0 && a.w >= 3.0 * a.h) || (b.w > 0.0 && b.w >= 3.0 * b.h);
     let h = if flat { a.h.max(b.h).max(8.0) } else { a.h.min(b.h).max(8.0) };
     let ox = a.right().min(b.right()) - a.x.max(b.x);
     let oy = a.bottom().min(b.bottom()) - a.y.max(b.y);
@@ -486,5 +586,42 @@ mod tests {
         assert_eq!(a, b);
         let moved = [stroke(24.0, 40.0, 80.0, 24.0)];
         assert_ne!(grouped(&moved)[0].fingerprint, a);
+    }
+
+    #[test]
+    fn a_single_point_tap_dot_is_not_treated_as_a_flat_fraction_bar() {
+        // Two well-separated lines (h=40) with a zero-width/zero-height tap dot
+        // centered 19px from each line (past the 0.45*40=18px dot-on-stem reach,
+        // yet inside the 0.5*40=20px flat-fraction-bar reach). With `flat`
+        // requiring `w > 0.0`, the tap dot cannot bridge the two lines.
+        let top_line = stroke(20.0, 10.0, 40.0, 40.0); // bottom = 50
+        let tap_dot = stroke(36.0, 69.0, 0.0, 0.0);    // 19px below top, 19px above bottom
+        let bot_line = stroke(20.0, 88.0, 40.0, 40.0); // top = 88
+        assert!(!together(top_line.bounds, tap_dot.bounds), "tap dot is not a flat bar");
+        assert!(!together(tap_dot.bounds, bot_line.bounds), "tap dot is not a flat bar");
+        let groups = grouped(&[top_line, tap_dot, bot_line]);
+        let line_of = |idx: usize| groups.iter().position(|g| g.strokes.contains(&idx)).unwrap();
+        assert_ne!(
+            line_of(0),
+            line_of(2),
+            "a zero-extent tap dot must not fuse two separate lines: {groups:?}"
+        );
+    }
+
+    #[test]
+    fn settle_groups_many_rows_cleanly() {
+        let mut items = Vec::new();
+        for row in 0..8 {
+            let y = 20.0 + row as f32 * 90.0;
+            for col in 0..10 {
+                let x = 20.0 + col as f32 * 30.0;
+                items.push(stroke(x, y, 22.0, 26.0));
+            }
+        }
+        let groups = grouped(&items);
+        assert_eq!(groups.len(), 8, "each row stays its own group");
+        for (row, g) in groups.iter().enumerate() {
+            assert_eq!(g.strokes.len(), 10, "row {row} has all 10 strokes");
+        }
     }
 }

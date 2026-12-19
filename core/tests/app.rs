@@ -9524,6 +9524,83 @@ fn a_refused_batch_retires_grey_and_the_next_question_still_pumps() {
 }
 
 #[test]
+fn a_wedged_reader_flight_expires_disable_clears_it_and_edits_cancel_sink() {
+    use smartnotes::reader::{Batch, BatchSink};
+    use std::cell::{Cell, RefCell};
+
+    struct CancelSink {
+        batches: RefCell<Vec<Batch>>,
+        cancels: Cell<usize>,
+    }
+    impl BatchSink for CancelSink {
+        fn send(&self, batch: Batch) -> bool {
+            self.batches.borrow_mut().push(batch);
+            true
+        }
+        fn cancel(&self) {
+            self.cancels.set(self.cancels.get() + 1);
+        }
+    }
+
+    // 1. A wedged batch that never replies times out after 90s, retiring the
+    // wedged question unsure (grey) and unblocking the next queued question
+    // without scheduling an idle wake.
+    let mut d = two_question_live_desk();
+    draw_line(&mut d, 200.0);
+    draw_line(&mut d, 480.0);
+    let first = d.app.take_reader_batch().expect("first settled question");
+    assert!(d.app.take_reader_batch().is_none(), "one batch in flight");
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "in-flight deadline schedules no idle wake");
+    d.wait(95.0);
+    assert_eq!(d.app.question_check(0), CheckState::Uncertain, "timed-out batch retires grey");
+    let second = d.app.take_reader_batch().expect("second question unblocks after timeout");
+    assert_ne!(second.id, first.id);
+    assert!(d.app.finish_reader_batch(
+        second.id,
+        vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
+    ));
+    assert_eq!(d.app.question_check(1), CheckState::Proven);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+
+    // 2. Editing ink while a batch is in flight notifies BatchSink::cancel() on
+    // the next pump_reader, and disabling + re-enabling clears a stuck flight
+    // immediately so the next batch can proceed.
+    let mut d = live_desk();
+    d.app.set_reader_installed(true);
+    draw_line(&mut d, 280.0);
+    let sink = CancelSink { batches: RefCell::new(Vec::new()), cancels: Cell::new(0) };
+    d.app.pump_reader(&sink);
+    assert_eq!(sink.batches.borrow().len(), 1);
+    assert_eq!(sink.cancels.get(), 0);
+    draw_line(&mut d, 350.0);
+    d.app.pump_reader(&sink);
+    assert!(sink.cancels.get() >= 1, "editing in-flight ink cancels the active sink");
+
+    let before_cancels = sink.cancels.get();
+    d.app.disable_reader();
+    d.app.enable_reader();
+    draw_line(&mut d, 410.0);
+    d.app.pump_reader(&sink);
+    assert!(sink.cancels.get() > before_cancels, "disable_reader cancels stuck in-flight batch");
+    let fresh = sink.batches.borrow_mut().pop().expect("fresh batch pumped after re-enable");
+    assert_eq!(fresh.lines.len(), 5);
+    assert!(d.app.finish_reader_batch(
+        fresh.id,
+        vec![
+            strong_read("2x+6=14"),
+            strong_read("2x=8"),
+            strong_read("x=4"),
+            strong_read("x=4"),
+            strong_read("x=4"),
+        ],
+    ));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn typed_stats_claims_use_the_box_data_list() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;

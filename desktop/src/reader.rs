@@ -84,7 +84,7 @@ mod imp {
     use crate::Event;
     use serde_json::{json, Value};
     use smartnotes::line_input::Input;
-    use smartnotes::reader::{outcome_from_batch_cached, transcript, Batch, Read};
+    use smartnotes::reader::{outcome_from_batch_cached, transcript, Batch, LineReadCache, LoadRetry, Read};
     use std::fs::{self, OpenOptions};
     use std::io::{self, BufRead, Read as _, Write};
     use std::os::unix::fs::DirBuilderExt;
@@ -92,18 +92,28 @@ mod imp {
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
-    use std::sync::Arc;
+    use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
     use winit::event_loop::EventLoopProxy;
 
     const CHUNK: usize = 32;
+    const MAX_FRAME: usize = 4096;
     const MAX_REPLY: u64 = 512 * 1024;
     static TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
 
+    #[derive(Default)]
+    struct WorkerSlot {
+        pending: Option<Batch>,
+        cancelled_through: u64,
+        last_sent: u64,
+        stopped: bool,
+    }
+
     pub(crate) struct Local {
-        requests: Option<SyncSender<Batch>>,
+        slot: Arc<(Mutex<WorkerSlot>, Condvar)>,
         stop: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
         thread: Option<thread::JoinHandle<()>>,
         format: TextFormat,
     }
@@ -130,14 +140,36 @@ mod imp {
         pub(crate) fn from_env(proxy: EventLoopProxy<Event>) -> Option<Self> {
             let (command, script, format) = config()?;
             let stop = Arc::new(AtomicBool::new(false));
-            let (requests, jobs) = sync_channel(1);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let slot = Arc::new((Mutex::new(WorkerSlot::default()), Condvar::new()));
             let supervisor_stop = stop.clone();
-            let thread = thread::Builder::new().name("smartnotes-reader".into()).spawn(move || supervise(command, script, format, jobs, proxy, supervisor_stop)).ok()?;
-            Some(Local { requests: Some(requests), stop, thread: Some(thread), format })
+            let supervisor_cancel = cancel.clone();
+            let supervisor_slot = slot.clone();
+            let thread = thread::Builder::new()
+                .name("smartnotes-reader".into())
+                .spawn(move || supervise(command, script, format, supervisor_slot, proxy, supervisor_stop, supervisor_cancel))
+                .ok()?;
+            Some(Local { slot, stop, cancel, thread: Some(thread), format })
         }
 
         pub(crate) fn send(&self, batch: Batch) -> bool {
-            self.requests.as_ref().is_some_and(|send| send.try_send(batch).is_ok())
+            let (lock, cv) = &*self.slot;
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if s.stopped {
+                return false;
+            }
+            s.last_sent = batch.id;
+            s.pending = Some(batch);
+            cv.notify_one();
+            true
+        }
+
+        pub(crate) fn cancel(&self) {
+            let (lock, cv) = &*self.slot;
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            s.cancelled_through = s.last_sent;
+            self.cancel.store(true, Ordering::Release);
+            cv.notify_one();
         }
     }
 
@@ -149,12 +181,22 @@ mod imp {
         fn send(&self, batch: Batch) -> bool {
             Local::send(self, batch)
         }
+
+        fn cancel(&self) {
+            Local::cancel(self);
+        }
     }
 
     impl Drop for Local {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            self.requests.take();
+            self.stop.store(true, Ordering::Release);
+            self.cancel.store(true, Ordering::Release);
+            {
+                let (lock, cv) = &*self.slot;
+                let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                s.stopped = true;
+                cv.notify_one();
+            }
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
@@ -167,7 +209,7 @@ mod imp {
     /// without the feature contain no ONNX reader code at all.
     #[cfg(feature = "onnx-reader")]
     pub(crate) struct OnnxLocal {
-        requests: Option<SyncSender<Batch>>,
+        slot: Arc<(Mutex<WorkerSlot>, Condvar)>,
         stop: Arc<AtomicBool>,
         cancel: Arc<AtomicBool>,
         thread: Option<thread::JoinHandle<()>>,
@@ -188,88 +230,161 @@ mod imp {
             };
             let stop = Arc::new(AtomicBool::new(false));
             let cancel = Arc::new(AtomicBool::new(false));
-            let (requests, jobs) = sync_channel::<Batch>(1);
+            let slot = Arc::new((Mutex::new(WorkerSlot::default()), Condvar::new()));
             let worker_stop = stop.clone();
             let worker_cancel = cancel.clone();
+            let worker_slot = slot.clone();
             let thread = thread::Builder::new().name("smartnotes-onnx".into()).spawn(move || {
                 let mut reader: Option<smartnotes::reader_onnx::OnnxReader<smartnotes_onnx_reader::Session>> = None;
-                let mut retry = smartnotes::reader::LoadRetry::new();
+                let mut retry = LoadRetry::new();
                 let mut cache = smartnotes::check::CheckCache::new();
+                let mut line_cache = LineReadCache::new();
                 let mut last_key: Option<(PathBuf, Option<PathBuf>, Option<PathBuf>)> = None;
-                while let Ok(batch) = jobs.recv() {
-                    if worker_stop.load(Ordering::Relaxed) {
+                let (lock, cv) = &*worker_slot;
+                loop {
+                    let (batch, pre_cancelled) = {
+                        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if s.stopped || worker_stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if let Some(batch) = s.pending.take() {
+                                let pre_cancelled = batch.id <= s.cancelled_through;
+                                worker_cancel.store(pre_cancelled, Ordering::Release);
+                                break (batch, pre_cancelled);
+                            }
+                            s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    if worker_stop.load(Ordering::Acquire) {
                         break;
                     }
-                    worker_cancel.store(false, Ordering::Relaxed);
-                    if reader.is_none() {
-                        // Re-read the environment per attempt: a failed
-                        // load retries on later batches with bounded
-                        // backoff, and a changed bundle retries at once.
-                        if let Some(dir) = std::env::var_os("SMARTNOTES_ONNX_BUNDLE").map(PathBuf::from) {
-                            let library = std::env::var_os("SMARTNOTES_ONNX_LIBRARY").map(PathBuf::from);
-                            let calibration = std::env::var_os("SMARTNOTES_ONNX_CALIBRATION").map(PathBuf::from);
-                            let key = (dir.clone(), library.clone(), calibration.clone());
-                            if last_key.as_ref() != Some(&key) {
-                                retry.reset();
-                                last_key = Some(key);
-                            }
-                            if retry.due(std::time::Instant::now()) {
-                                let started = std::time::Instant::now();
-                                let opened = smartnotes_onnx_reader::open_reader(&dir, library.as_deref()).and_then(|mut r| {
-                                    if let Some(path) = &calibration {
-                                        if smartnotes::reader_onnx::sha256_file_hex(path).as_deref() != Some(smartnotes::reader_onnx::CALIBRATION_SHA256) {
-                                            return Err("calibration digest mismatch".to_string());
+                    let batch_id = batch.id;
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if pre_cancelled {
+                            let unsure = vec![Read::unsure(); batch.lines.len()];
+                            return outcome_from_batch_cached(&batch, &unsure, TextFormat::Latex, &mut cache);
+                        }
+                        if reader.is_none() {
+                            // Re-read the environment per attempt: a failed
+                            // load retries on later batches with bounded
+                            // backoff, and a changed bundle retries at once.
+                            if let Some(dir) = std::env::var_os("SMARTNOTES_ONNX_BUNDLE").map(PathBuf::from) {
+                                let library = std::env::var_os("SMARTNOTES_ONNX_LIBRARY").map(PathBuf::from);
+                                let calibration = std::env::var_os("SMARTNOTES_ONNX_CALIBRATION").map(PathBuf::from);
+                                let key = (dir.clone(), library.clone(), calibration.clone());
+                                if last_key.as_ref() != Some(&key) {
+                                    retry.reset();
+                                    last_key = Some(key);
+                                }
+                                if retry.due(std::time::Instant::now()) {
+                                    let started = std::time::Instant::now();
+                                    let opened = smartnotes_onnx_reader::open_reader(&dir, library.as_deref()).and_then(|mut r| {
+                                        if let Some(path) = &calibration {
+                                            if smartnotes::reader_onnx::sha256_file_hex(path).as_deref() != Some(smartnotes::reader_onnx::CALIBRATION_SHA256) {
+                                                return Err("calibration digest mismatch".to_string());
+                                            }
+                                            let text = std::fs::read_to_string(path).map_err(|_| "calibration unreadable".to_string())?;
+                                            r.calibration = Some(smartnotes::reader_onnx::Calibration::parse(&text).ok_or("calibration malformed".to_string())?);
                                         }
-                                        let text = std::fs::read_to_string(path).map_err(|_| "calibration unreadable".to_string())?;
-                                        r.calibration = Some(smartnotes::reader_onnx::Calibration::parse(&text).ok_or("calibration malformed".to_string())?);
-                                    }
-                                    r.set_cancel(worker_cancel.clone());
-                                    Ok(r)
-                                });
-                                match opened {
-                                    Ok(r) => {
-                                        retry.succeeded();
-                                        eprintln!("[smartnotes-reader] bundle loaded in {} ms", started.elapsed().as_millis());
-                                        let _ = proxy.send_event(Event::ReaderNote(format!("v2.1 line reader ready ({})", &r.bundle.digest[..16])));
-                                        reader = Some(r);
-                                    }
-                                    Err(e) => {
-                                        retry.failed(std::time::Instant::now());
-                                        eprintln!("[smartnotes-reader] bundle load failed in {} ms: {e}", started.elapsed().as_millis());
-                                        let _ = proxy.send_event(Event::ReaderNote(format!("Line reader unavailable: {e}")));
+                                        r.set_cancel(worker_cancel.clone());
+                                        Ok(r)
+                                    });
+                                    match opened {
+                                        Ok(r) => {
+                                            retry.succeeded();
+                                            line_cache.set_key(&r.bundle.digest);
+                                            eprintln!("[smartnotes-reader] bundle loaded in {} ms", started.elapsed().as_millis());
+                                            let _ = proxy.send_event(Event::ReaderNote(format!("v2.1 line reader ready ({})", &r.bundle.digest[..16])));
+                                            reader = Some(r);
+                                        }
+                                        Err(e) => {
+                                            retry.failed(std::time::Instant::now());
+                                            eprintln!("[smartnotes-reader] bundle load failed in {} ms: {e}", started.elapsed().as_millis());
+                                            let _ = proxy.send_event(Event::ReaderNote(format!("Line reader unavailable: {e}")));
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    let reads: Vec<Read> = batch.lines.iter().map(|input| {
-                        if worker_cancel.load(Ordering::Relaxed) {
-                            return Read::unsure();
-                        }
-                        match (input, &mut reader) {
-                            (Some(input), Some(reader)) => {
-                                let started = std::time::Instant::now();
-                                let d = reader.read_detailed(input);
-                                eprintln!("[smartnotes-reader] text={:?} min_p={:?} calibrated={:?} why={:?} ms={}", d.text, d.min_prob, d.calibrated, d.why, started.elapsed().as_millis());
-                                d.read()
+                        let is_scaffold = batch.scaffold.is_some();
+                        let mut reads = vec![Read::unsure(); batch.lines.len()];
+                        for (idx, input) in batch.lines.iter().enumerate() {
+                            if worker_cancel.load(Ordering::Acquire) || worker_stop.load(Ordering::Acquire) {
+                                break;
                             }
-                            _ => Read::unsure(),
+                            let Some(input) = input else {
+                                if !is_scaffold {
+                                    break;
+                                }
+                                continue;
+                            };
+                            let read = if let Some(cached) = line_cache.get(input.fingerprint) {
+                                cached.clone()
+                            } else if let Some(active) = &mut reader {
+                                let started = std::time::Instant::now();
+                                let d = active.read_detailed(input);
+                                eprintln!("[smartnotes-reader] text={:?} min_p={:?} calibrated={:?} why={:?} ms={}", d.text, d.min_prob, d.calibrated, d.why, started.elapsed().as_millis());
+                                let read = d.read();
+                                if !matches!(
+                                    d.why,
+                                    Some(smartnotes::reader_onnx::Why::Cancelled | smartnotes::reader_onnx::Why::Session)
+                                ) && !worker_cancel.load(Ordering::Acquire)
+                                {
+                                    line_cache.insert(input.fingerprint, read.clone());
+                                }
+                                read
+                            } else {
+                                Read::unsure()
+                            };
+                            let stop_here = !is_scaffold && transcript(&read, TextFormat::Latex).is_none();
+                            reads[idx] = read;
+                            if stop_here {
+                                break;
+                            }
                         }
-                    }).collect();
-                    // Checking runs here, on the worker; the UI thread
-                    // only applies the outcome.
-                    let outcome = outcome_from_batch_cached(&batch, &reads, TextFormat::Latex, &mut cache);
-                    let _ = proxy.send_event(Event::InkChecked(batch.id, outcome));
+                        // Checking runs here, on the worker; the UI thread
+                        // only applies the outcome.
+                        outcome_from_batch_cached(&batch, &reads, TextFormat::Latex, &mut cache)
+                    }));
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let outcome = match outcome {
+                        Ok(outcome) => outcome,
+                        Err(_) => {
+                            eprintln!("[smartnotes-reader] worker panic on batch {batch_id}; recovering unsure");
+                            reader = None;
+                            line_cache.clear();
+                            cache = smartnotes::check::CheckCache::new();
+                            let unsure = vec![Read::unsure(); batch.lines.len()];
+                            outcome_from_batch_cached(&batch, &unsure, TextFormat::Latex, &mut cache)
+                        }
+                    };
+                    let _ = proxy.send_event(Event::InkChecked(batch_id, outcome));
                 }
             }).map_err(|e| e.to_string())?;
-            Ok((OnnxLocal { requests: Some(requests), stop, cancel, thread: Some(thread) }, note))
+            Ok((OnnxLocal { slot, stop, cancel, thread: Some(thread) }, note))
         }
 
         pub(crate) fn send(&self, batch: Batch) -> bool {
-            // New ink makes any in-flight decode stale; the worker
-            // polls this flag between decode steps and gives up.
-            self.cancel.store(true, Ordering::Relaxed);
-            self.requests.as_ref().is_some_and(|send| send.try_send(batch).is_ok())
+            let (lock, cv) = &*self.slot;
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if s.stopped {
+                return false;
+            }
+            s.last_sent = batch.id;
+            s.pending = Some(batch);
+            cv.notify_one();
+            true
+        }
+
+        pub(crate) fn cancel(&self) {
+            let (lock, cv) = &*self.slot;
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            s.cancelled_through = s.last_sent;
+            self.cancel.store(true, Ordering::Release);
+            cv.notify_one();
         }
     }
 
@@ -282,13 +397,25 @@ mod imp {
         fn send(&self, batch: Batch) -> bool {
             OnnxLocal::send(self, batch)
         }
+
+        fn cancel(&self) {
+            OnnxLocal::cancel(self);
+        }
     }
 
     #[cfg(feature = "onnx-reader")]
     impl Drop for OnnxLocal {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            self.requests.take();
+            // Cancel any in-flight decode as well as stopping the loop so
+            // window close does not block for a full ONNX inference.
+            self.stop.store(true, Ordering::Release);
+            self.cancel.store(true, Ordering::Release);
+            {
+                let (lock, cv) = &*self.slot;
+                let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                s.stopped = true;
+                cv.notify_one();
+            }
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
@@ -344,47 +471,126 @@ mod imp {
                 Reader::Onnx(l) => OnnxLocal::send(l, batch),
             }
         }
+
+        fn cancel(&self) {
+            match self {
+                Reader::External(l) => Local::cancel(l),
+                #[cfg(feature = "onnx-reader")]
+                Reader::Onnx(l) => OnnxLocal::cancel(l),
+            }
+        }
     }
 
-    fn supervise(command: PathBuf, script: Option<PathBuf>, format: TextFormat, jobs: Receiver<Batch>, proxy: EventLoopProxy<Event>, stop: Arc<AtomicBool>) {
-        let mut worker = None;
-        let mut transport_failed = false;
+    fn supervise(
+        command: PathBuf,
+        script: Option<PathBuf>,
+        format: TextFormat,
+        slot: Arc<(Mutex<WorkerSlot>, Condvar)>,
+        proxy: EventLoopProxy<Event>,
+        stop: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let mut worker: Option<Worker> = None;
+        let mut retry = LoadRetry::new();
         let mut cache = smartnotes::check::CheckCache::new();
-        while let Ok(batch) = jobs.recv() {
-            if stop.load(Ordering::Relaxed) {
+        let mut line_cache = LineReadCache::new();
+        let mut reported_error = false;
+        let (lock, cv) = &*slot;
+        loop {
+            let (batch, pre_cancelled) = {
+                let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if s.stopped || stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(batch) = s.pending.take() {
+                        let pre_cancelled = batch.id <= s.cancelled_through;
+                        cancel.store(pre_cancelled, Ordering::Release);
+                        break (batch, pre_cancelled);
+                    }
+                    s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            if stop.load(Ordering::Acquire) {
                 break;
             }
-            let mut reads = vec![Read::unsure(); batch.lines.len()];
-            if !transport_failed {
-                if worker.is_none() {
-                    match Worker::start(&command, script.as_deref(), format) {
-                        Ok(started) => worker = Some(started),
-                        Err(_) => transport_failed = true,
+            let batch_id = batch.id;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut reads = vec![Read::unsure(); batch.lines.len()];
+                if !pre_cancelled {
+                    if worker.is_none() && retry.due(Instant::now()) {
+                        match Worker::start(&command, script.as_deref(), format) {
+                            Ok(started) => {
+                                retry.succeeded();
+                                worker = Some(started);
+                                if reported_error {
+                                    reported_error = false;
+                                    let _ = proxy.send_event(Event::ReaderNote(String::new()));
+                                }
+                            }
+                            Err(e) => {
+                                retry.failed(Instant::now());
+                                reported_error = true;
+                                let _ = proxy.send_event(Event::ReaderNote(format!(
+                                    "Reader unavailable, retrying shortly: {e}"
+                                )));
+                            }
+                        }
                     }
-                }
-                if !transport_failed {
-                    let outcome = worker.as_mut().map(|active| active.read_batch(&batch, &stop));
-                    if let Some(outcome) = outcome {
-                        match outcome {
-                            Ok(found) => reads = found,
-                            Err(()) => {
-                                transport_failed = true;
+                    if let Some(active) = worker.as_mut() {
+                        match active.read_batch_cached(&batch, &stop, &cancel, Some(&mut line_cache)) {
+                            Ok(found) => {
+                                retry.succeeded();
+                                reads = found;
+                                if reported_error {
+                                    reported_error = false;
+                                    let _ = proxy.send_event(Event::ReaderNote(String::new()));
+                                }
+                            }
+                            Err(ReadErr::Cancelled) => {
+                                // Cancelled mid-batch: keep the child process alive if it wasn't broken?
+                                // The child might still send a late reply on stdout, so reset the child
+                                // cleanly without penalizing retry backoff.
                                 worker = None;
+                            }
+                            Err(ReadErr::Failed) => {
+                                retry.failed(Instant::now());
+                                worker = None;
+                                reported_error = true;
+                                let _ = proxy.send_event(Event::ReaderNote(
+                                    "Reader stopped responding; retrying shortly".to_string(),
+                                ));
                             }
                         }
                     }
                 }
-            }
-            if stop.load(Ordering::Relaxed) {
+                // Checking runs here, on the worker; the UI thread only
+                // applies the outcome.
+                outcome_from_batch_cached(&batch, &reads, format, &mut cache)
+            }));
+            if stop.load(Ordering::Acquire) {
                 break;
             }
-            // Checking runs here, on the worker; the UI thread only
-            // applies the outcome.
-            let outcome = outcome_from_batch_cached(&batch, &reads, format, &mut cache);
-            if proxy.send_event(Event::InkChecked(batch.id, outcome)).is_err() {
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    worker = None;
+                    line_cache.clear();
+                    cache = smartnotes::check::CheckCache::new();
+                    let unsure = vec![Read::unsure(); batch.lines.len()];
+                    outcome_from_batch_cached(&batch, &unsure, format, &mut cache)
+                }
+            };
+            if proxy.send_event(Event::InkChecked(batch_id, outcome)).is_err() {
                 return;
             }
         }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ReadErr {
+        Cancelled,
+        Failed,
     }
 
     pub(super) struct Worker {
@@ -417,73 +623,123 @@ mod imp {
             Ok(Worker { child, input: Some(input), replies, format })
         }
 
+        #[cfg(test)]
         pub(super) fn read_batch(&mut self, batch: &Batch, stop: &AtomicBool) -> Result<Vec<Read>, ()> {
+            let never = AtomicBool::new(false);
+            self.read_batch_cached(batch, stop, &never, None).map_err(|_| ())
+        }
+
+        fn read_batch_cached(
+            &mut self,
+            batch: &Batch,
+            stop: &AtomicBool,
+            cancel: &AtomicBool,
+            mut line_cache: Option<&mut LineReadCache>,
+        ) -> Result<Vec<Read>, ReadErr> {
             let mut reads = vec![Read::unsure(); batch.lines.len()];
-            for start in (0..batch.lines.len()).step_by(CHUNK) {
-                if stop.load(Ordering::Relaxed) {
-                    return Err(());
+            let is_scaffold = batch.scaffold.is_some();
+            // Fill any cached lines first and find the subset of lines that
+            // actually need the external worker. For non-scaffold batches,
+            // stop at the first missing or cached-unsure line because the
+            // checker stops there too.
+            let mut needed: Vec<usize> = Vec::new();
+            for (idx, line) in batch.lines.iter().enumerate() {
+                let Some(input) = line else {
+                    if !is_scaffold {
+                        break;
+                    }
+                    continue;
+                };
+                if let Some(cached) = line_cache.as_deref().and_then(|c| c.get(input.fingerprint)) {
+                    let stop_here = !is_scaffold && transcript(cached, self.format).is_none();
+                    reads[idx] = cached.clone();
+                    if stop_here {
+                        break;
+                    }
+                } else {
+                    needed.push(idx);
                 }
-                let end = (start + CHUNK).min(batch.lines.len());
-                let mut temp = TempDir::new().map_err(|_| ())?;
-                let mut jobs = Vec::new();
-                for (offset, line) in batch.lines[start..end].iter().enumerate() {
-                    let Some(input) = line else { continue };
-                    let path = temp.write_pgm(jobs.len(), input).map_err(|_| ())?;
-                    let path = path.to_str().ok_or(())?.to_owned();
-                    jobs.push((start + offset, path));
+            }
+            let mut pos = 0usize;
+            while pos < needed.len() {
+                if stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                    return Err(ReadErr::Cancelled);
+                }
+                let mut temp = TempDir::new().map_err(|_| ReadErr::Failed)?;
+                let mut jobs: Vec<(usize, u64, String)> = Vec::new();
+                // Pack up to CHUNK paths per JSON request while keeping the
+                // encoded frame within MAX_FRAME even when TMPDIR is long.
+                while pos < needed.len() && jobs.len() < CHUNK {
+                    let row = needed[pos];
+                    let input = batch.lines[row].as_ref().expect("needed row has input");
+                    let path = temp.write_pgm(jobs.len(), input).map_err(|_| ReadErr::Failed)?;
+                    let path = path.to_str().ok_or(ReadErr::Failed)?.to_owned();
+                    let mut paths: Vec<&str> = jobs.iter().map(|(_, _, p)| p.as_str()).collect();
+                    paths.push(path.as_str());
+                    let frame_len = json!({ "image_paths": paths }).to_string().len() + 1;
+                    if frame_len > MAX_FRAME {
+                        if jobs.is_empty() {
+                            return Err(ReadErr::Failed);
+                        }
+                        break;
+                    }
+                    jobs.push((row, input.fingerprint, path));
+                    pos += 1;
                 }
                 if jobs.is_empty() {
                     break;
                 }
-                let incomplete = jobs.len() < end - start;
-                let paths: Vec<String> = jobs.iter().map(|(_, path)| path.clone()).collect();
-                // Stringify once and refuse an oversized frame before writing,
-                // so a child waiting on a bounded request cannot force one.
+                let paths: Vec<&str> = jobs.iter().map(|(_, _, path)| path.as_str()).collect();
                 let mut frame = json!({ "image_paths": paths }).to_string().into_bytes();
-                if frame.len() + 1 > 4096 {
-                    return Err(());
+                if frame.len() + 1 > MAX_FRAME {
+                    return Err(ReadErr::Failed);
                 }
                 frame.push(b'\n');
                 {
-                    let input = self.input.as_mut().ok_or(())?;
-                    input.write_all(&frame).map_err(|_| ())?;
-                    input.flush().map_err(|_| ())?;
+                    let input = self.input.as_mut().ok_or(ReadErr::Failed)?;
+                    input.write_all(&frame).map_err(|_| ReadErr::Failed)?;
+                    input.flush().map_err(|_| ReadErr::Failed)?;
                 }
-                let reply = self.reply(stop)?;
+                let reply = self.reply(stop, cancel)?;
                 if reply.get("status").and_then(Value::as_str) != Some("ok") {
-                    return Err(());
+                    return Err(ReadErr::Failed);
                 }
-                let results = reply.get("results").and_then(Value::as_array).ok_or(())?;
+                let results = reply.get("results").and_then(Value::as_array).ok_or(ReadErr::Failed)?;
                 if results.len() != jobs.len() {
-                    return Err(());
+                    return Err(ReadErr::Failed);
                 }
-                let mut stop = false;
-                for ((row, _), result) in jobs.iter().zip(results) {
+                let mut stop_prefix = false;
+                for ((row, fp, _), result) in jobs.iter().zip(results) {
                     let read = decode_row(result);
-                    stop |= transcript(&read, self.format).is_none();
+                    if let Some(cache) = line_cache.as_deref_mut() {
+                        cache.insert(*fp, read.clone());
+                    }
+                    if !is_scaffold && transcript(&read, self.format).is_none() {
+                        stop_prefix = true;
+                    }
                     reads[*row] = read;
                 }
-                if stop || incomplete {
+                if stop_prefix {
                     break;
                 }
             }
             Ok(reads)
         }
 
-        fn reply(&self, stop: &AtomicBool) -> Result<Value, ()> {
+        fn reply(&self, stop: &AtomicBool, cancel: &AtomicBool) -> Result<Value, ReadErr> {
             let end = Instant::now() + Duration::from_secs(30);
             loop {
-                if stop.load(Ordering::Relaxed) {
-                    return Err(());
+                if stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                    return Err(ReadErr::Cancelled);
                 }
                 let left = end.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return Err(());
+                    return Err(ReadErr::Failed);
                 }
                 match self.replies.recv_timeout(left.min(Duration::from_millis(100))) {
                     Ok(reply) => return Ok(reply),
                     Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => return Err(()),
+                    Err(RecvTimeoutError::Disconnected) => return Err(ReadErr::Failed),
                 }
             }
         }
