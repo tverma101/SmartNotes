@@ -9618,13 +9618,10 @@ fn dice_poly(r: &mut Dice) -> String {
 fn point_value(side: &str, at: Rational) -> Option<Rational> {
     let e = parse(side).ok()?;
     let f = super::algebra::RationalFunction::from_expr(&e).ok()?;
+    if !super::algebra::defined_at(&f, at) {
+        return None;
+    }
     let d = f.denominator.evaluate(at)?;
-    if d.is_zero() {
-        return None;
-    }
-    if f.exclusions.iter().any(|p| p.evaluate(at).is_none_or(|v| v.is_zero())) {
-        return None;
-    }
     f.numerator.evaluate(at)?.over(d)
 }
 
@@ -9634,10 +9631,11 @@ fn point_sat(line: &str, at: Rational) -> bool {
     matches!((point_value(l, at), point_value(r, at)), (Some(a), Some(b)) if a == b)
 }
 
-/// Points to probe. Zero and both signs, whole and fractional.
+/// Points to probe. Zero and both signs, whole and fractional: extraneous
+/// roots of small polynomials are small rationals like these.
 fn probes() -> Vec<Rational> {
-    let mut v: Vec<Rational> = (-4..=4).map(Rational::from_int).collect();
-    for (n, d) in [(1, 2), (-1, 2), (1, 3), (5, 4)] {
+    let mut v: Vec<Rational> = (-8..=8).map(Rational::from_int).collect();
+    for (n, d) in [(1, 2), (-1, 2), (1, 3), (-1, 3), (2, 3), (-2, 3), (3, 2), (-3, 2), (4, 3), (-4, 3), (5, 4), (-5, 4)] {
         v.push(Rational::new(n, d).unwrap());
     }
     v
@@ -9699,4 +9697,7 @@ fn random_steps_agree_with_pointwise_truth() {
     // The oracle must actually have judged something, not just greyed.
     assert!(right > 100, "only {right} Right verdicts: right={right} wrong={wrong} other={other}");
     assert!(wrong > 100, "only {wrong} Wrong verdicts: right={right} wrong={wrong} other={other}");
+    // Most pairs, not just the easy lanes: greying all the traps would
+    // drop this below the bound. Today right=1108 wrong=570.
+    assert!(right + wrong > 1600, "too many grey verdicts: right={right} wrong={wrong} other={other}");
 }
