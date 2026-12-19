@@ -72,6 +72,9 @@ pub struct Layer {
     pub scale: f32,
     /// Land rectangles and text on whole pixels.
     pub snap: bool,
+    /// How many times centered text measured its own width, for tests.
+    #[cfg(test)]
+    pub(crate) measured: usize,
 }
 
 impl Layer {
@@ -201,7 +204,16 @@ impl Layer {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn text_mid(&mut self, t: &mut Text, face: Face, size: f32, cx: f32, y: f32, c: Rgba, s: &str) {
+        #[cfg(test)]
+        {
+            self.measured += 1;
+        }
         let w = t.width(face, size, s);
+        self.text_mid_at(t, face, size, cx, y, c, s, w);
+    }
+    /// Centered text whose width the caller already measured.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn text_mid_at(&mut self, t: &mut Text, face: Face, size: f32, cx: f32, y: f32, c: Rgba, s: &str, w: f32) {
         self.text(t, face, size, cx - w / 2.0, y, c, s);
     }
 }
@@ -589,5 +601,26 @@ mod tests {
         assert!(wider.len() > once.len(), "a wider room keeps more: {wider}");
         // A short name is returned as it is.
         assert_eq!(&*t.fit(Face::SemiBold, 15.0, "short", 200.0), "short");
+    }
+
+    #[test]
+    fn centered_text_at_a_known_width_does_not_measure_again() {
+        let mut t = Text::default();
+        for (name, room) in [("…", 60.0), ("A very long note name that cannot fit", 60.0), ("Note 0042", 90.0)] {
+            let s = t.fit(Face::SemiBold, 15.0, name, room);
+            let w = t.width(Face::SemiBold, 15.0, &s);
+            let card = w + 24.0;
+            let mut expected = Layer::default();
+            expected.text(&mut t, Face::SemiBold, 15.0, 100.0 - w / 2.0, 20.0, TEXT, &s);
+            assert!(!expected.shapes.is_empty(), "the text is drawn: {s}");
+            t.advances.borrow_mut().clear();
+            let mut given = Layer::default();
+            given.text_mid_at(&mut t, Face::SemiBold, 15.0, 100.0, 20.0, TEXT, &s, card - 24.0);
+            assert!(t.advances.borrow().is_empty(), "a known width is not measured again: {s}");
+            assert_eq!(given.shapes.len(), expected.shapes.len());
+            for (a, b) in expected.shapes.iter().zip(&given.shapes) {
+                assert!(a.a == b.a && a.b == b.b && a.kind == b.kind && a.fill == b.fill && a.edge == b.edge, "the same pixels: {s}");
+            }
+        }
     }
 }
