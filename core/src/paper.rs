@@ -841,6 +841,10 @@ impl App {
         } else {
             Vec::new()
         };
+        // The quiet cue on the focused question: one dot per proved step
+        // left. Cached by the note's revisions, so this does no checker
+        // work on a settled page and schedules no wake.
+        let steps = if self.focus == Some(q) { self.steps_left(q) } else { None };
         let n = &self.notes[id];
         if q >= n.questions.len() {
             return;
@@ -1008,6 +1012,17 @@ impl App {
         l.fill(tab, tone(mix(if printed { mix(black, PAPER, 0.25) } else { black }, good, close)));
         let size = if printed { 17.0_f32.min(tab.h * 0.65) } else { 20.0 };
         l.text_mid(&mut self.scene.text, Face::SemiBold, size, tab.x + tab.w / 2.0, y + tab.h / 2.0 + size * 0.35, if close > 0.5 { PAPER } else { paper }, &number);
+        // Steps left, beside the tab: neutral dots, never a verdict colour,
+        // and never a mark that the question is solved.
+        if let Some(left) = steps {
+            let c = tone(mix(edge, paper, 0.45));
+            let mut at = tab.right() + 10.0;
+            let cy = tab.y + tab.h / 2.0;
+            for _ in 0..left {
+                l.round(rect(at, cy - 2.5, 5.0, 5.0), 2.5, 0.0, c, c);
+                at += 9.0;
+            }
+        }
 
         // The visible way to grow this box by hand: a neutral grip just
         // below its bottom edge at the right margin, outside the writing

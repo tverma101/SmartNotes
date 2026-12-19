@@ -38,6 +38,7 @@ pub mod scaffold;
 pub mod settings;
 pub mod shapes;
 pub mod sketch;
+mod steps;
 pub mod store;
 mod system;
 pub mod theme;

@@ -600,7 +600,7 @@ fn contains_ink(f: Rect, start: [f32; 2], b: Rect) -> bool {
 }
 
 /// What a reader verdict means for the line it was made on.
-fn verdict(state: &LineState) -> State {
+pub(crate) fn verdict(state: &LineState) -> State {
     match state {
         LineState::Proven
         | LineState::Recovered
