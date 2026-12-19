@@ -98,9 +98,37 @@ pub fn id_taken(dir: &Path, id: Id) -> bool {
     note_file(dir, id).exists() || asset(dir, id).exists() || clip(dir, id).exists()
 }
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let fresh = path.with_extension("new");
-    fs::write(&fresh, bytes)?;
-    fs::rename(fresh, path)
+    use io::Write;
+    let mut name = path.as_os_str().to_owned();
+    name.push(".new");
+    let fresh = PathBuf::from(name);
+    let mut file = fs::File::create(&fresh)?;
+    file.write_all(bytes)?;
+    // The rename is atomic, but only a sync makes the bytes survive a power
+    // loss before the old file is replaced.
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&fresh, path)?;
+    if let Some(dir) = path.parent() {
+        // The rename itself is made durable too, where the platform allows.
+        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
+/// A crash between writing a file and renaming it into place leaves the
+/// complete version beside the old name. If the old name is gone, the new
+/// one is the file.
+fn recover_new(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".new")) else { continue };
+        let old = dir.join(stem);
+        if !old.exists() {
+            let _ = fs::rename(e.path(), old);
+        }
+    }
 }
 
 /// Moves a file that will not open out of the way. A second file with the
@@ -175,6 +203,7 @@ fn read_shelf(dir: &Path) -> (Option<Shelf>, bool) {
 
 pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>, bool)>> {
     fs::create_dir_all(dir)?;
+    recover_new(dir);
     let (shelf, mut complete) = read_shelf(dir);
     let mut notes = Vec::new();
     let mut highest = 0;
@@ -200,7 +229,15 @@ pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>, bool)>> {
         highest = highest.max(id.unwrap_or(0));
         if name.starts_with("note-") && name.ends_with(".bin") {
             match read_note(&path) {
-                Some(n) => notes.push(n),
+                Some(mut n) => {
+                    // The file name is where the note lives, so it is the
+                    // note's number: a copied file must not save over the
+                    // note it was copied from.
+                    if let Some(file_id) = id {
+                        n.id = file_id;
+                    }
+                    notes.push(n);
+                }
                 None => {
                     complete = false;
                     let _ = set_aside(&path);
@@ -1126,6 +1163,28 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_copied_note_file_keeps_its_own_number() {
+        let dir = temp_folder("store-copy");
+        save_note(&dir, &Note::blank(5, "one", crate::theme::INK)).unwrap();
+        fs::copy(dir.join("note-5.bin"), dir.join("note-9.bin")).unwrap();
+        let (_, notes, _) = load(&dir).unwrap().unwrap();
+        assert_eq!(notes.iter().map(|n| n.id).collect::<Vec<_>>(), [5, 9], "each file keeps its own number");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_note_left_as_new_is_recovered() {
+        let dir = temp_folder("store-new");
+        save_note(&dir, &Note::blank(5, "one", crate::theme::INK)).unwrap();
+        fs::rename(dir.join("note-5.bin"), dir.join("note-5.bin.new")).unwrap();
+        let (_, notes, _) = load(&dir).unwrap().unwrap();
+        assert_eq!(notes.len(), 1, "the .new is the note");
+        assert!(dir.join("note-5.bin").exists(), "and it is back under its own name");
+        assert!(!dir.join("note-5.bin.new").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
