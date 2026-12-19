@@ -1018,6 +1018,10 @@ pub struct App {
     pub(crate) hint: Option<(usize, usize)>,
     /// A checker-backed hint on a typed paragraph.
     pub(crate) word_hint: Option<WordHint>,
+    /// The dot cue's last answer: the question, the ink and verdict
+    /// revisions it was made for, and the steps left. Drawing reuses it
+    /// until one of them changes, so a settled question is never rechecked.
+    steps_cue: Option<(usize, u32, u32, Option<usize>)>,
     /// The read-only explanation shown for a live handwritten line.
     pub(crate) live_tip: Option<LiveTip>,
     /// A printed row the writer tapped, awaiting "use as premise": the
@@ -1368,6 +1372,7 @@ impl App {
             faded: None,
             hint: None,
             word_hint: None,
+            steps_cue: None,
             live_tip: None,
             premise_pick: None,
             reader_seen: false,
@@ -1556,6 +1561,7 @@ impl App {
         self.focus_fade = Ease::at(0.0);
         self.hint = None;
         self.word_hint = None;
+        self.steps_cue = None;
         self.live_tip = None;
         self.hint_open = Ease::at(0.0);
         self.player = None;
@@ -4122,6 +4128,48 @@ impl App {
             self.look_at(None);
         }
         self.refresh_word_hint();
+    }
+
+    /// How many proved steps the focused question has left, for the quiet
+    /// dot cue: None when there is no plan the checker proves end to end.
+    /// Cached by ink and verdict revision, so drawing a settled page does
+    /// no checker work and schedules no wake.
+    pub(crate) fn steps_left(&mut self, q: usize) -> Option<usize> {
+        let Screen::Note(i) = self.screen else { return None };
+        let (rev, states) = (self.notes[i].rev(), self.notes[i].states_rev());
+        if let Some((cq, cr, cs, left)) = self.steps_cue {
+            if cq == q && cr == rev && cs == states {
+                return left;
+            }
+        }
+        let left = self.plan_left(q);
+        self.steps_cue = Some((q, rev, states, left));
+        left
+    }
+
+    /// The plan behind the cue, or None. Only a question whose written lines
+    /// are all proved (its premise included) has one; the plan itself is
+    /// checked step by step in `crate::steps`.
+    fn plan_left(&self, q: usize) -> Option<usize> {
+        let Screen::Note(i) = self.screen else { return None };
+        let n = &self.notes[i];
+        if n.questions.get(q).is_none_or(|question| !question.alive) {
+            return None;
+        }
+        let states = n.line_states().get(&q)?;
+        let texts = n.line_texts.get(&q)?;
+        if texts.is_empty() || states.len() != texts.len() {
+            return None;
+        }
+        // Every written line must be proved; the premise is the given.
+        let proved = states
+            .iter()
+            .all(|state| matches!(state, LineState::Premise) || crate::model::verdict(state) == State::Right);
+        if !proved {
+            return None;
+        }
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        crate::steps::steps_left(&texts)
     }
 
     fn open_hint(&mut self, q: usize, l: usize) {
@@ -7208,6 +7256,64 @@ mod tests {
             }
         }
         assert_eq!(app.note().unwrap().pages.len(), pages + 2, "each Add page button acts once");
+    }
+
+    /// The dot cue counts the proved steps left, and says nothing when a
+    /// line is not proved or the answer is already written.
+    #[test]
+    fn the_steps_cue_counts_down_as_lines_are_proved() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        let Screen::Note(i) = app.screen else { panic!("a note is open") };
+        app.notes[i].questions.push(Question {
+            frame: crate::draw::rect(20.0, 20.0, 600.0, 400.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+        });
+        let q = app.notes[i].questions.len() - 1;
+        let texts = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise]));
+        // Settle the page first, then the cue must add no wake of its own.
+        let mut t = app.now;
+        for _ in 0..600 {
+            if app.wake().is_none() {
+                break;
+            }
+            t += 1.0 / 60.0;
+            app.frame(t);
+        }
+        assert_eq!(app.steps_left(q), Some(2), "isolate, then divide");
+        assert_eq!(app.wake(), None, "a settled cue schedules no wake");
+
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "2x = 8"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Proven]));
+        assert_eq!(app.steps_left(q), Some(1), "one step left");
+
+        // A valid continuation the checker has not proved is not planned
+        // over; a stale cache or a missing state guard would say Some(1).
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "2x = 8"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Unsupported(crate::math::StepError::NoContext)]));
+        assert_eq!(app.steps_left(q), None, "no cue over an unproved line");
+
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "2x = 8"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Proven]));
+        assert_eq!(app.steps_left(q), Some(1), "proved again, planned again");
+
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "2x = 8", "x = 4"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Proven, LineState::Proven]));
+        assert_eq!(app.steps_left(q), None, "the answer is written");
+
+        // A different but valid method replans, and writes no verdict.
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "x + 3 = 7"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Proven]));
+        let before = app.notes[i].line_states().get(&q).cloned();
+        assert_eq!(app.steps_left(q), Some(1), "divide first, one step left");
+        assert_eq!(app.notes[i].line_states().get(&q).cloned(), before, "the cue writes no verdict");
     }
 
     /// A tap, then a hold on the same button before the next layout: the

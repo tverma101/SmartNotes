@@ -10601,6 +10601,104 @@ fn desk_with_note(n: smartnotes::model::Note) -> Desk {
     })
 }
 
+/// The quiet cue is drawn on the focused question only, one neutral dot per
+/// proved step left, and none once the answer is written or no plan exists.
+#[test]
+fn the_focused_question_shows_one_dot_per_step_left() {
+    use smartnotes::model::{Note, Question};
+    let question = |frame| Question {
+        frame,
+        alive: true,
+        script: None,
+        completed: false,
+        formatted: false,
+        premise: None,
+        division: None,
+    };
+    let mut n = Note::blank(990, "dots", smartnotes::theme::INK);
+    n.questions.push(question(smartnotes::draw::rect(40.0, 120.0, 600.0, 300.0)));
+    n.questions.push(question(smartnotes::draw::rect(40.0, 520.0, 600.0, 300.0)));
+    n.line_texts.insert(0, vec!["2x + 6 = 14".into()]);
+    n.line_texts.insert(1, vec!["2x = 8".into()]);
+    n.set_line_states(0, vec![LineState::Premise]);
+    n.set_line_states(1, vec![LineState::Premise]);
+    let mut d = desk_with_note(n);
+    d.wait(1.0);
+    // The cue's dots are 5x5 rounds with a 2.5 radius; nothing else is.
+    let cue = |app: &App| -> Vec<([u8; 4], [u8; 4])> {
+        app.scene
+            .mid
+            .shapes
+            .iter()
+            .filter(|s| s.kind == 0 && s.a[2] == 5.0 && s.a[3] == 5.0 && s.b[0] == 2.5)
+            .map(|s| (s.fill, s.edge))
+            .collect()
+    };
+    assert!(cue(&d.app).is_empty(), "nothing on an unfocused question");
+
+    d.app.look_at(Some(1));
+    d.wait(1.0);
+    assert_eq!(cue(&d.app).len(), 1, "one step left on the second question");
+    d.app.look_at(Some(0));
+    d.wait(1.0);
+    let dots = cue(&d.app);
+    assert_eq!(dots.len(), 2, "isolate and divide are two steps");
+    assert!(
+        dots.iter().all(|(fill, edge)| fill == edge
+            && *fill != smartnotes::theme::OK
+            && *fill != smartnotes::theme::BAD),
+        "neutral, never a verdict colour: {dots:?}"
+    );
+    assert_eq!(d.app.wake(), None, "the cue settles");
+
+    let Screen::Note(open) = d.app.screen else { panic!("a note is open") };
+    d.app.notes[open].line_texts.insert(0, vec!["2x + 6 = 14".into(), "x = 4".into()]);
+    assert!(d.app.notes[open].set_line_states(0, vec![LineState::Premise, LineState::Proven]));
+    d.wait(0.5);
+    assert_eq!(cue(&d.app).len(), 0, "the answer is written, so no cue");
+
+    // Focused and proved, but no plan the checker proves: still nothing.
+    d.app.notes[open].line_texts.insert(0, vec!["x^2 - 2 = 0".into()]);
+    assert!(d.app.notes[open].set_line_states(0, vec![LineState::Premise]));
+    d.wait(0.5);
+    assert_eq!(cue(&d.app).len(), 0, "no proved plan, no cue");
+}
+
+/// A printed question's tab sits at the right margin; the cue must stay on
+/// the paper instead of running off its edge.
+#[test]
+fn the_steps_cue_stays_on_the_paper() {
+    use smartnotes::model::{Note, Question, PAGE_W};
+    let mut n = Note::blank(991, "printed dots", smartnotes::theme::INK);
+    n.pages[0].back = Some(1);
+    n.questions.push(Question {
+        frame: smartnotes::draw::rect(40.0, 120.0, PAGE_W - 64.0, 400.0),
+        alive: true,
+        script: None,
+        completed: false,
+        formatted: false,
+        premise: None,
+        division: None,
+    });
+    n.line_texts.insert(0, vec!["x^2 = 4".into()]);
+    n.set_line_states(0, vec![LineState::Premise]);
+    let mut d = desk_with_note(n);
+    d.app.look_at(Some(0));
+    d.wait(1.0);
+    let dots: Vec<_> = d
+        .app
+        .scene
+        .mid
+        .shapes
+        .iter()
+        .filter(|s| s.kind == 0 && s.a[2] == 5.0 && s.a[3] == 5.0 && s.b[0] == 2.5)
+        .collect();
+    assert_eq!(dots.len(), 3, "standard form, factors, roots");
+    for dot in dots {
+        assert!(dot.a[0] + dot.a[2] <= PAGE_W, "a dot ran off the paper: {:?}", dot.a);
+    }
+}
+
 #[test]
 fn typed_proportions_and_percent_claims_get_verdicts() {
     let mut d = Desk::new();
