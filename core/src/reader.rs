@@ -1661,6 +1661,7 @@ mod tests {
         let mut reads = reads;
         reads[0].alternatives.push("2".into());
         let moved = scaffold_outcome(&reads, TextFormat::Exact, &partial_batch());
+        assert_eq!(moved.states[0], LineState::LongDivision, "the divisor's own line did not move");
         assert_eq!(moved.states[1], LineState::Unsupported(StepError::AmbiguousReading), "{moved:?}");
     }
 
