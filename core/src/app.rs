@@ -997,6 +997,9 @@ pub struct App {
     /// Each export gets its own file so overlapping saves cannot mix notes.
     exports: u64,
     pub(crate) hits: Vec<(Area, Hit)>,
+    /// The hit a tap last acted on. The same hit pressed again before the
+    /// next layout is spent, so one button cannot act twice from one frame.
+    last_tap: Option<Hit>,
     pub(crate) now: f64,
     pub(crate) camera: Camera,
     pub(crate) scroll_y: f32,
@@ -1346,6 +1349,7 @@ impl App {
             imports: Vec::new(),
             exports: 0,
             hits: Vec::new(),
+            last_tap: None,
             now: 0.0,
             camera: Camera { x: 0.0, y: 0.0, zoom: 1.0 },
             scroll_y: 0.0,
@@ -1444,6 +1448,10 @@ impl App {
             }
         }
         app.shelf.kit.tidy();
+        // Saved pens feed the same size trays when they are picked.
+        for p in &mut app.shelf.prefs.pens {
+            p.size = p.size.min(SIZES.len() as u8 - 1);
+        }
         app.store = Some(dir.into());
         app.scene.assets = Some(dir.into());
         app.sweep();
@@ -2317,6 +2325,7 @@ impl App {
 
     fn lay_out(&mut self) {
         self.hits.clear();
+        self.last_tap = None;
         let d = self.scene.density;
         self.scene.ui.clear(d, true);
         self.scene.pictures.clear();
@@ -2553,6 +2562,11 @@ impl App {
         self.pressed_path.clear();
         self.dirty = true;
         let hit = self.hits.iter().rev().find(|(a, _)| a.has(p.x, p.y)).map(|(_, h)| *h);
+        if hit.is_some() && hit == self.last_tap {
+            // Two taps on one button can be queued before the next frame.
+            // The layout has not changed, but the button has already acted.
+            return;
+        }
         if let Some(h) = hit {
             self.menu_at = [p.x, p.y];
             self.pressed = Some((p.id, h, p.x, p.y));
@@ -2640,9 +2654,7 @@ impl App {
 
     pub fn tap(&mut self, h: Hit) {
         self.dirty = true;
-        // A hit belongs to the layout it was found in. A tap can change that
-        // layout, so another queued touch must not act on the same one again.
-        self.hits.clear();
+        self.last_tap = Some(h);
         if self.pad.is_some() {
             return self.tap_pad(h);
         }
@@ -4004,9 +4016,10 @@ impl App {
         // is closed rather than left pointing at an index that is gone.
         if let Some(Typing { field: Field::Words(k, _), .. }) = &self.typing {
             let k = *k;
-            let kept = self.note().is_some_and(|n| matches!(n.items().get(k).map(|i| &i.body), Some(Body::Words { .. })));
+            let kept = self.note().is_some_and(|n| matches!(n.items().get(k), Some(i) if i.alive && matches!(i.body, Body::Words { .. })));
             if !kept {
                 self.typing = None;
+                self.aid.equation = false;
                 self.asks.push(Ask::Keyboard(Keys::Off));
                 self.dirty = true;
             }

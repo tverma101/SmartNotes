@@ -2586,17 +2586,32 @@ fn the_wheel_over_the_page_still_moves_it() {
     assert!(d.app.scene.camera.y < before.y, "the page moved up");
 }
 
-/// A hit belongs to one frame's layout: once a tap has used it, another
-/// queued touch must not find it until the app has laid out again.
+/// Two complete taps can be queued before the next frame. Each reaches its
+/// own button, no tap becomes ink, and one button cannot act twice.
 #[test]
-fn a_tap_consumes_the_frame_its_hit_came_from() {
+fn queued_taps_reach_their_buttons_without_acting_twice() {
     let mut d = Desk::new();
     d.wait(1.0);
-    assert!(d.app.place(Hit::Tool(Tool::Pen)).is_some(), "the pen button is on screen");
-    d.app.tap(Hit::Tool(Tool::Pen));
-    assert!(d.app.place(Hit::Tool(Tool::Pen)).is_none(), "the layout is spent");
-    d.wait(0.05);
-    assert!(d.app.place(Hit::Tool(Tool::Pen)).is_some(), "and comes back with the next frame");
+    let pen = d.find(Hit::Tool(Tool::Pen));
+    let words = d.find(Hit::Tool(Tool::Words));
+    for at in [pen, words] {
+        d.send(1, Kind::Pen, Phase::Down, at[0], at[1]);
+        d.send(1, Kind::Pen, Phase::Up, at[0], at[1]);
+    }
+    assert_eq!(d.app.tool, Tool::Words, "the second tap reaches its button");
+    assert_eq!(d.ink(), 0, "no tap became ink");
+
+    let mut d = Desk::new();
+    d.wait(1.0);
+    d.app.tap(Hit::Panel);
+    d.wait(0.3);
+    let add = d.find(Hit::AddPage);
+    let pages = d.app.note().unwrap().pages.len();
+    for _ in 0..2 {
+        d.send(1, Kind::Pen, Phase::Down, add[0], add[1]);
+        d.send(1, Kind::Pen, Phase::Up, add[0], add[1]);
+    }
+    assert_eq!(d.app.note().unwrap().pages.len(), pages + 1, "one press of a button per layout");
 }
 
 /// A hit whose target has gone is ignored, not an index panic.
@@ -4980,6 +4995,7 @@ fn saved_pen_sizes_outside_the_trays_are_tidied_at_load() {
     shelf.kit.marker_size = 9;
     shelf.kit.rub_size = 9;
     shelf.kit.words = 9;
+    shelf.prefs.pens = vec![smartnotes::settings::Saved { nib: Nib::Ball, color: smartnotes::theme::INK, size: 9 }];
     smartnotes::store::save_shelf(&dir, &shelf).unwrap();
     let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
     let kit = d.app.shelf.kit;
@@ -4987,7 +5003,10 @@ fn saved_pen_sizes_outside_the_trays_are_tidied_at_load() {
     assert!((kit.marker_size as usize) < smartnotes::app::MARKER_SIZES.len());
     assert!((kit.rub_size as usize) < smartnotes::app::RUB_SIZES.len());
     assert!((kit.words as usize) < smartnotes::app::WORD_SIZES.len());
+    assert!((d.app.shelf.prefs.pens[0].size as usize) < smartnotes::app::SIZES.len(), "a saved pen is tidied too");
     // Every tool that reads a saved size can draw.
+    d.app.tap(Hit::UsePen(0));
+    d.drag(Kind::Pen, [400.0, 420.0], [500.0, 420.0]);
     d.app.tap(Hit::Tool(Tool::Pen));
     d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
     d.app.tap(Hit::Tool(Tool::Marker));
@@ -9694,6 +9713,34 @@ fn undo_while_typing_leaves_no_dangling_text_box() {
     d.write("x");
     d.app.key('\u{1b}');
     d.wait(1.0);
+}
+
+/// Undo closes a box whose item it took away, and leaves no equation flag
+/// behind for the next box.
+#[test]
+fn undo_while_typing_closes_the_box_it_emptied() {
+    let mut d = Desk::new();
+    d.app.tap(Hit::Tool(Tool::Words));
+    d.tap(300.0, 300.0);
+    d.write("abc");
+    d.app.key('\u{1b}');
+    d.tap(300.0, 300.0);
+    assert!(d.app.is_typing(), "the box is open again");
+    d.app.undo();
+    assert!(!d.app.is_typing(), "the box closed with its item");
+    d.write("x");
+
+    let mut d = Desk::new();
+    d.app.tap(Hit::AddPage);
+    d.app.tap(Hit::Equation);
+    assert!(d.app.is_typing(), "Graph opens an equation box");
+    d.app.undo();
+    assert!(!d.app.is_typing());
+    d.app.tap(Hit::Tool(Tool::Words));
+    d.tap(300.0, 500.0);
+    d.write("plain");
+    d.app.key('\n');
+    assert!(d.app.is_typing(), "a plain box keeps its newline instead of graphing");
 }
 
 // ---- online explanations of a proven-wrong step ----
