@@ -1351,15 +1351,14 @@ mod tests {
         fs::write(dir.join("note-5.bin.new"), &bytes).unwrap();
         // Nothing can be renamed in a read-only notes folder, so neither the
         // directory in the way nor the save can be moved.
-        let mut perms = fs::metadata(&dir).unwrap().permissions();
+        let original = fs::metadata(&dir).unwrap().permissions();
+        let mut perms = original.clone();
         perms.set_readonly(true);
         fs::set_permissions(&dir, perms).unwrap();
         let (_, notes, _) = load(&dir).unwrap().unwrap();
         assert!(notes.is_empty(), "nothing that cannot be placed is loaded");
         assert!(dir.join("note-5.bin.new").exists(), "the only copy that opens is kept");
-        let mut perms = fs::metadata(&dir).unwrap().permissions();
-        perms.set_readonly(false);
-        fs::set_permissions(&dir, perms).unwrap();
+        fs::set_permissions(&dir, original).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 
