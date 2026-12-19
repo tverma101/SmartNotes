@@ -319,13 +319,16 @@ pub struct Cache {
 
 /// A full proof-cache key: the reader and format that produced the texts,
 /// the checker version, the exact transcript texts themselves, the raw
-/// alternative transcripts aligned with them, and each line's declared
-/// minimum token probability (as bits, `None` apart). The alternatives
+/// alternative transcripts aligned with them, each line's declared
+/// minimum token probability (as bits, `None` apart), and the grouped
+/// line count the states are made for. The alternatives
 /// are part of the proof because a verdict depends on whether they
 /// agree, and the probabilities are part of it because a red verdict
 /// depends on whether every supporting read clears [`RED_MIN_PROB`], so the same
 /// main texts with different alternatives or strengths are different
-/// proofs. A hit compares every text, so a hash collision can never
+/// proofs. The count is part of it because a read that stops short pads
+/// the states to it: the same texts under another count are another
+/// proof. A hit compares every text, so a hash collision can never
 /// serve one line's proof for another. Entries already separate
 /// questions, so the question id needs no place in the key.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1659,6 +1662,21 @@ mod tests {
         let moved = scaffold_outcome(&reads, TextFormat::Exact, &partial_batch());
         assert_eq!(moved.states[1], LineState::Unsupported(StepError::AmbiguousReading), "{moved:?}");
     }
+
+    #[test]
+    fn a_regroup_does_not_reuse_a_proof_of_the_old_length() {
+        let mut n = note();
+        let mut reader = fixture(&n, &[Read::sure("x=1"), Read::sure("x=2"), Read::unsure()]);
+        let mut cache = Cache::new();
+        let first = cache.read_question_with_text(&n, 0, &mut reader);
+        assert_eq!(first.states.len(), 3, "three grouped lines, the third unreadable");
+        // Erasing the unreadable line leaves two grouped lines, but the
+        // reads of the first two are cached: only the line count differs.
+        n.items_mut()[2].alive = false;
+        let second = cache.read_question_with_text(&n, 0, &mut reader);
+        assert_eq!(second.states.len(), 2, "the proof is rebuilt for the new line count");
+    }
+
 
     #[test]
     fn a_flood_of_alternatives_is_bounded_and_greying() {
