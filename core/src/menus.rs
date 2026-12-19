@@ -654,6 +654,7 @@ impl App {
         // handwriting, so the list never disagrees with the box.
         let qs: Vec<(usize, usize, State, &str)> = n
             .alive()
+            .filter(|&q| !n.questions[q].auto)
             .map(|q| {
                 let (s, what) = if n.questions[q].script.is_some() {
                     let s = n.state(q);

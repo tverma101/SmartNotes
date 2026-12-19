@@ -168,6 +168,10 @@ RELEASE_KS_PASS=""
 RELEASE_KEY_PASS=""
 RELEASE_ALIAS=""
 if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
+    if [ "$IS_DEV" = "1" ]; then
+        echo "refusing release bundle with dev app id or dev icon" >&2
+        exit 1
+    fi
     # A Play bundle downloads the reader over https only.
     if [ "${SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP:-}" = "1" ]; then
         echo "refusing SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP=1 in a release bundle" >&2

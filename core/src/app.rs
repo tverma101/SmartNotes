@@ -293,8 +293,10 @@ struct TipDrag {
     line: usize,
     start_y: f32,
     start_reveal: Option<TipReveal>,
+    from_card: bool,
     moved: bool,
     advanced: bool,
+    closed: bool,
 }
 
 /// A read-only explanation of one live handwritten line.
@@ -2395,8 +2397,8 @@ impl App {
             let missing: Vec<bool> = lines.iter().map(|l| l.is_none()).collect();
             self.reader_serial = self.reader_serial.wrapping_add(1);
             let id = self.reader_serial;
-            let premise = note.premise_text(job.question).map(str::to_owned);
             let freeform = question.auto;
+            let premise = if freeform { None } else { note.premise_text(job.question).map(str::to_owned) };
             self.reader_flight = Some(ReaderFlight {
                 id,
                 job: Some(job.clone()),
@@ -2540,7 +2542,7 @@ impl App {
             || self.flip.is_some_and(|f| f.1.moving(t))
             || self.focus_fade.moving(t)
             || self.hint_open.moving(t)
-            || ((self.hint.is_some() || self.live_tip.is_some()) && self.hint_open.to == 0.0)
+            || ((self.hint.is_some() || self.word_hint.is_some() || self.live_tip.is_some()) && self.hint_open.to == 0.0)
             || self.aid.moving()
             || self.travel.is_some()
             || self.fling.is_some()
@@ -2712,15 +2714,10 @@ impl App {
                 // keep its path, so once it moves like a stroke it can begin
                 // where the pointer came down. A tap that stays put still
                 // opens the line's feedback.
-                let ink = matches!(self.tool, Tool::Pen | Tool::Marker | Tool::Eraser)
-                    || (self.tool == Tool::Shape && self.shelf.kit.shape == Shape::Any);
                 let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(..), ..)) if id == p.id);
                 let on_print =
                     matches!(self.pressed, Some((id, Hit::PrintLine(..), ..)) if id == p.id);
-                let write = ink
-                    && !self.reading
-                    && (p.kind != Kind::Finger || self.shelf.kit.finger)
-                    && (on_line || on_print);
+                let write = self.pointer_writes_ink(p.kind) && (on_line || on_print);
                 if write {
                     self.pressed_path.push([p.x, p.y]);
                 }
@@ -2734,6 +2731,12 @@ impl App {
                             start.x = x;
                             start.y = y;
                             self.begin(&start);
+                            if self.live.as_ref().is_some_and(|l| l.0 == p.id) {
+                                self.dock.low = self.under_dock(start.x, start.y);
+                                if self.dock.low {
+                                    self.dock.tuck.go(1.0, self.now, 0.16);
+                                }
+                            }
                             for [x, y] in std::mem::take(&mut self.pressed_path) {
                                 let mut pt = *p;
                                 pt.x = x;
@@ -2763,7 +2766,13 @@ impl App {
             }
             Phase::Up => {
                 self.held = None;
-                let dragged_tip = self.tip_drag.is_some_and(|td| td.id == p.id && td.moved);
+                let dragged_tip = self.tip_drag.is_some_and(|td| {
+                    td.id == p.id
+                        && (td.moved
+                            || (td.start_reveal.is_some()
+                                && td.from_card
+                                && self.pressed.is_none_or(|h| h.0 != p.id)))
+                });
                 if self.tip_drag.is_some_and(|td| td.id == p.id) {
                     self.tip_drag = None;
                 }
@@ -2845,6 +2854,22 @@ impl App {
         }
     }
 
+    /// True when a pointer of `kind` writes or erases ink on the page, matching
+    /// `App::begin`'s tool resolution (including stylus eraser/button overrides).
+    fn pointer_writes_ink(&self, kind: Kind) -> bool {
+        if self.reading || (kind == Kind::Finger && !self.shelf.kit.finger) {
+            return false;
+        }
+        let tool = match (kind, self.shelf.prefs.button) {
+            (Kind::Eraser, _) | (Kind::Button, crate::settings::Button::Erase) => Tool::Eraser,
+            (Kind::Button, crate::settings::Button::Select) => Tool::Lasso,
+            (Kind::Button, crate::settings::Button::Highlight) => Tool::Marker,
+            _ => self.tool,
+        };
+        matches!(tool, Tool::Pen | Tool::Marker | Tool::Eraser)
+            || (tool == Tool::Shape && self.shelf.kit.shape == Shape::Any)
+    }
+
     fn down(&mut self, p: &Pointer) {
         let finger = p.kind == Kind::Finger;
         // A palm resting beside the pen is not a gesture.
@@ -2872,13 +2897,7 @@ impl App {
                 // Only start a tip drag from the ink row itself when the
                 // pointer is not writing or erasing ink, so a pen/eraser
                 // stroke starting on a wrong line still writes or erases.
-                let on_ink_writing = matches!(h, Hit::LiveStep(..))
-                    && match p.kind {
-                        Kind::Pen | Kind::Eraser | Kind::Button => true,
-                        Kind::Finger => self.shelf.kit.finger,
-                        Kind::Mouse => matches!(self.tool, Tool::Pen | Tool::Marker | Tool::Eraser)
-                            || (self.tool == Tool::Shape && self.shelf.kit.shape == Shape::Any),
-                    };
+                let on_ink_writing = matches!(h, Hit::LiveStep(..)) && self.pointer_writes_ink(p.kind);
                 let is_wrong = !on_ink_writing
                     && self.note().is_some_and(|n| {
                         n.lines(q).get(l).is_some_and(|line| line.state == State::Wrong)
@@ -2895,8 +2914,10 @@ impl App {
                         line: l,
                         start_y: p.y,
                         start_reveal,
+                        from_card: matches!(h, Hit::LiveTipCard(..) | Hit::LiveTipGhost(..)),
                         moved: false,
                         advanced: false,
+                        closed: false,
                     });
                 }
             }
@@ -4227,7 +4248,7 @@ impl App {
         };
         // Still called what it was called when it was made.
         let fresh = { let n = &self.notes[i].name; n.starts_with("Untitled") || n.starts_with(&store::date(self.notes[i].made)) };
-        let blank = { let n = &self.notes[i]; n.live_items().next().is_none() && n.alive().next().is_none() && n.pages.iter().all(|p| p.back.is_none()) };
+        let blank = { let n = &self.notes[i]; n.live_items().next().is_none() && n.alive().all(|q| n.questions[q].auto) && n.pages.iter().all(|p| p.back.is_none()) };
         let order: Vec<Option<usize>> = (0..self.notes[i].pages.len()).map(Some).chain(vec![None; count as usize]).collect();
         if self.screen == Screen::Note(i) {
             self.stop_typing(true);
@@ -4731,14 +4752,18 @@ impl App {
         let Some(mut td) = self.tip_drag.filter(|td| td.id == p.id) else {
             return false;
         };
+        if td.closed {
+            return true;
+        }
         let dy = p.y - td.start_y;
         const DRAG_UP_CLOSE: f32 = -22.0;
         const DRAG_DOWN_EXPAND: f32 = 26.0;
         if dy <= DRAG_UP_CLOSE && td.start_reveal.is_some() {
             td.moved = true;
+            td.closed = true;
             self.pressed = None;
             self.held = None;
-            self.tip_drag = None;
+            self.tip_drag = Some(td);
             self.dismiss_live_tip(td.q, td.line);
             return true;
         }
@@ -4775,8 +4800,9 @@ impl App {
             return true;
         }
         // Consume vertical drag motion inside an open tip card/equation row so
-        // dragging up to close never scrolls the canvas underneath.
-        td.moved || (td.start_reveal.is_some() && self.pressed.is_some_and(|(_, h, ..)| matches!(h, Hit::LiveTipCard(..) | Hit::LiveTipGhost(..))))
+        // dragging up to close or down to expand never scrolls the canvas
+        // underneath even after `self.pressed` clears at 18px.
+        td.moved || (td.start_reveal.is_some() && td.from_card)
     }
 
     /// Adaptively opens the local wrong-step explanation for the newest
@@ -5051,6 +5077,43 @@ impl App {
         self.dirty = true;
     }
 
+    /// Previous checked line in the same derivation as line `l`. On an
+    /// invisible freeform (`auto`) page, stays within line `l`'s spatial block
+    /// so side-by-side problems never cross-contaminate feedback or repair hints.
+    fn previous_checked_line(n: &Note, q: usize, l: usize, include_extended: bool) -> Option<usize> {
+        let states = n.line_states().get(&q)?;
+        let blocks = n
+            .questions
+            .get(q)
+            .is_some_and(|qq| qq.auto)
+            .then(|| crate::lines::freeform_blocks(&n.rows(q).groups));
+        let target_block = blocks.as_ref().and_then(|b| b.get(l).copied());
+        (0..l).rev().find(|&j| {
+            if let (Some(b), Some(tb)) = (blocks.as_ref(), target_block) {
+                if b.get(j).copied() != Some(tb) {
+                    return false;
+                }
+            }
+            match states.get(j) {
+                Some(LineState::Premise | LineState::Proven | LineState::Recovered) => true,
+                Some(
+                    LineState::Given
+                    | LineState::Limit { .. }
+                    | LineState::Derivative { .. }
+                    | LineState::Trig { .. }
+                    | LineState::Unit
+                    | LineState::Application
+                    | LineState::Integral { .. }
+                    | LineState::Definite
+                    | LineState::Improper { .. }
+                    | LineState::Area
+                    | LineState::Series { .. },
+                ) => include_extended,
+                _ => false,
+            }
+        })
+    }
+
     /// The sendable context for one line: only a step the checker proved
     /// wrong, with the last checked step before it and the exact witness.
     fn explain_context_for(&self, i: usize, q: usize, l: usize) -> Option<ExplainContext> {
@@ -5063,35 +5126,10 @@ impl App {
         if current.trim().is_empty() {
             return None;
         }
-        let mut previous = None;
-        for j in (0..l).rev() {
-            let checked = matches!(
-                n.line_states().get(&q).and_then(|s| s.get(j)),
-                Some(
-                    LineState::Premise
-                        | LineState::Proven
-                        | LineState::Recovered
-                        | LineState::Given
-                        | LineState::Limit { .. }
-                        | LineState::Derivative { .. }
-                        | LineState::Trig { .. }
-                        | LineState::Unit
-                        | LineState::Application
-                        | LineState::Integral { .. }
-                        | LineState::Definite
-                        | LineState::Improper { .. }
-                        | LineState::Area
-                        | LineState::Series { .. }
-                )
-            );
-            if checked {
-                previous = texts
-                    .get(j)
-                    .cloned()
-                    .filter(|text| !text.trim().is_empty());
-                break;
-            }
-        }
+        let previous = Self::previous_checked_line(n, q, l, true)
+            .and_then(|j| texts.get(j))
+            .cloned()
+            .filter(|text| !text.trim().is_empty());
         let raw_witness = self.live_message(i, q, l).0;
         let read_suffix = format!(" Read as {current}.");
         let witness = raw_witness.strip_suffix(&read_suffix).unwrap_or(&raw_witness).to_string();
@@ -5411,14 +5449,7 @@ impl App {
             };
         };
         let texts = n.line_texts.get(&q);
-        let previous = (0..l)
-            .rev()
-            .find(|&k| {
-                matches!(
-                    n.line_states().get(&q).and_then(|s| s.get(k)),
-                    Some(LineState::Premise | LineState::Proven | LineState::Recovered)
-                )
-            })
+        let previous = Self::previous_checked_line(n, q, l, false)
             .and_then(|k| texts.and_then(|t| t.get(k)))
             .map(String::as_str);
         let current = texts.and_then(|t| t.get(l)).map(String::as_str);

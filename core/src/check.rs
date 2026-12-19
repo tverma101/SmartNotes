@@ -1152,16 +1152,34 @@ fn check_named_with_deps(
             crate::system::parse_line_any(lines[p]).is_ok_and(|s| s.vars().len() >= 2)
         });
         let freeform_standalone_ok = freeform && !premise_taken && !in_multi_var_system;
+        // Inside an active derivation, trivial reflexive equalities (`6=6`, `0=0`,
+        // `x=x`) drop constraints and must be checked against `last_proven` instead
+        // of getting a free standalone green.
+        let is_reflexive = line
+            .split_once('=')
+            .is_some_and(|(l, r)| {
+                !r.contains('=')
+                    && l.chars()
+                        .filter(|c| !c.is_whitespace())
+                        .eq(r.chars().filter(|c| !c.is_whitespace()))
+            });
         let active_contradiction = last_proven.and_then(|last| {
             let (s, d, v) = plain_polynomial_claim(lines[last])?;
             matches!(s, Step::Wrong { .. }).then_some((last, d, v))
         });
-        if freeform_standalone_ok {
+        let active_arith_contradiction = last_proven.filter(|&last| {
+            plain_arithmetic_claim(lines[last])
+                .is_some_and(|s| matches!(s, Step::Wrong { .. }))
+        });
+        if freeform_standalone_ok && !(last_proven.is_some() && is_reflexive) {
             if let Some(step) = plain_arithmetic_claim(line) {
-                let continues_contradiction = active_contradiction.is_some_and(|(last, _, _)| {
-                    matches!(step, Step::Wrong { .. })
-                        && matches!(cached_step(&mut cache, lines[last], line), Step::Right)
-                });
+                let continues_contradiction = active_contradiction
+                    .map(|(last, _, _)| last)
+                    .or(active_arith_contradiction)
+                    .is_some_and(|last| {
+                        matches!(step, Step::Wrong { .. })
+                            && matches!(cached_step(&mut cache, lines[last], line), Step::Right)
+                    });
                 if !continues_contradiction {
                     let state = match step {
                         Step::Right => LineState::Proven,

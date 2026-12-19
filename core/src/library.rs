@@ -325,7 +325,8 @@ impl App {
         // How far along a worksheet is. The writer's own marks, never a
         // checker verdict or a guess from ink.
         if n.worksheet() && !n.locked {
-            s = format!("{} of {} marked done  ·  {s}", n.completed_count(), n.alive().count());
+            let total = n.alive().filter(|&q| !n.questions[q].auto).count();
+            s = format!("{} of {} marked done  ·  {s}", n.completed_count(), total);
         } else if n.pages.len() > 1 {
             s += &format!("  ·  {} pages", n.pages.len());
         }

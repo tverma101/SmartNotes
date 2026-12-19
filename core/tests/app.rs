@@ -14775,3 +14775,150 @@ fn wrong_step_has_no_consent_card_and_drags_equation_then_answer_then_closes() {
     d.wait(0.4);
     assert_eq!(d.app.shown_live_tip(), None);
 }
+
+#[test]
+fn freeform_blocks_reflexive_tautologies_and_keeps_contradiction_chains() {
+    let mut cache = smartnotes::check::CheckCache::new();
+    for tautology in ["6=6", "0=0", "x=x"] {
+        let (states, _) =
+            smartnotes::check::check_freeform_with_cache_and_deps(&["2x+6=14", tautology], &mut cache);
+        assert_eq!(states.lines[0], LineState::Premise);
+        assert!(
+            matches!(states.lines[1], LineState::Wrong { .. }),
+            "reflexive tautology {tautology} after 2x+6=14 must be Wrong, got {:?}",
+            states.lines
+        );
+    }
+    let (contra, _) =
+        smartnotes::check::check_freeform_with_cache_and_deps(&["x+1=x", "1=0", "0=1"], &mut cache);
+    assert_eq!(contra.lines, vec![LineState::Premise, LineState::Proven, LineState::Proven]);
+}
+
+#[test]
+fn invisible_auto_region_stays_hidden_from_worksheet_header_and_helper_ui() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    // Write ink on a blank note to create an invisible auto freeform region.
+    let (a, b) = (screen(&d, 160.0, 140.0), screen(&d, 320.0, 180.0));
+    d.path(Kind::Pen, &[a, b]);
+    d.wait(0.2);
+
+    let n = d.app.note().unwrap();
+    assert_eq!(n.questions.len(), 1);
+    assert!(n.questions[0].auto);
+    assert!(!n.worksheet(), "blank note with auto region is not a worksheet");
+    assert_eq!(n.number(0), 0, "invisible auto region has no visible question number");
+    assert_eq!(
+        d.app.place(Hit::Question(0)),
+        None,
+        "header bar must not show a question chip for an invisible auto region"
+    );
+
+    // Spark menu must not list the invisible auto region as "Question 1".
+    d.press(Hit::Menu(Menu::Ai));
+    assert_eq!(d.app.place(Hit::Question(0)), None);
+    d.press(Hit::Menu(Menu::Ai));
+
+    // Adding a manual box on page 2 gives it visible number 1 (not 2).
+    if let Screen::Note(i) = d.app.screen {
+        let manual = d.app.notes[i]
+            .frame(smartnotes::draw::rect(80.0, smartnotes::model::STRIDE + 80.0, 400.0, 300.0))
+            .expect("manual box on page 2");
+        assert_eq!(d.app.notes[i].number(manual), 1);
+        assert!(d.app.notes[i].worksheet());
+    }
+}
+
+#[test]
+fn freeform_multi_block_feedback_stays_isolated_per_column() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    let draw_at = |d: &mut Desk, x: f32, y: f32, w: f32| {
+        let (a, b) = (screen(d, x, y), screen(d, x + w, y + 44.0));
+        d.path(Kind::Pen, &[a, b]);
+    };
+    draw_at(&mut d, 140.0, 140.0, 200.0); // idx 0: left  2x+6=14
+    draw_at(&mut d, 520.0, 140.0, 200.0); // idx 1: right 3x-1=8
+    draw_at(&mut d, 140.0, 220.0, 160.0); // idx 2: left  2x=8 (sits before idx 3 globally!)
+    draw_at(&mut d, 520.0, 220.0, 160.0); // idx 3: right 3x=10 (wrong vs right column's 3x-1=8)
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("four lines reach the reader");
+    assert_eq!(batch.freeform_blocks.as_deref(), Some(&[0, 1, 0, 1][..]));
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![
+            strong_read("2x+6=14"),
+            strong_read("3x-1=8"),
+            strong_read("2x=8"),
+            strong_read("3x=10"),
+        ],
+    ));
+    d.wait(0.4);
+    // The auto-opened feedback for right-column idx 3 must derive its repair
+    // from right-column idx 1 (`3x-1=8` -> `3x=9`), NOT left-column idx 2 (`2x=8`).
+    assert!(d.app.shown_live_tip().is_some());
+    assert_eq!(d.app.live_tip_answer(), Some("3x=9"));
+}
+
+#[test]
+fn tip_drag_up_dismiss_never_pans_or_flings_canvas() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=9")]);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.4);
+    assert!(d.app.shown_live_tip().is_some());
+
+    // Drag down on wrong step to reveal corrected equation, then settle camera.
+    let step = step_screen(&d, 1);
+    d.send(1, Kind::Finger, Phase::Down, step[0], step[1]);
+    d.send(1, Kind::Finger, Phase::Move, step[0], step[1] + 44.0);
+    d.send(1, Kind::Finger, Phase::Up, step[0], step[1] + 44.0);
+    d.wait(0.5);
+    let cam_before = d.app.scene.camera;
+
+    // Drag up past the close threshold (-22px) and keep moving up -100px across
+    // multiple events before lifting: must close the tip with zero pan or fling.
+    let ghost = d.find(Hit::LiveTipGhost(0, 1));
+    d.send(1, Kind::Finger, Phase::Down, ghost[0], ghost[1]);
+    d.send(1, Kind::Finger, Phase::Move, ghost[0], ghost[1] - 20.0);
+    d.send(1, Kind::Finger, Phase::Move, ghost[0], ghost[1] - 32.0);
+    d.send(1, Kind::Finger, Phase::Move, ghost[0], ghost[1] - 72.0);
+    d.send(1, Kind::Finger, Phase::Move, ghost[0], ghost[1] - 120.0);
+    d.send(1, Kind::Finger, Phase::Up, ghost[0], ghost[1] - 120.0);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_live_tip(), None);
+    let cam_after = d.app.scene.camera;
+    assert!(
+        (cam_after.x - cam_before.x).abs() < 0.5 && (cam_after.y - cam_before.y).abs() < 0.5,
+        "drag-up dismiss must not pan or fling canvas: before={cam_before:?} after={cam_after:?}"
+    );
+}
+
+#[test]
+fn hardware_stylus_eraser_on_checked_line_erases_even_under_lasso_tool() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=9")]);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.4);
+    let before = d.app.note().unwrap().live_items().count();
+    // Switch active tool to Lasso; hardware stylus eraser must still erase ink
+    // when starting directly on a checked Hit::LiveStep.
+    d.press(Hit::Tool(Tool::Lasso));
+    let step = step_screen(&d, 1);
+    d.send(1, Kind::Eraser, Phase::Down, step[0], step[1]);
+    d.send(1, Kind::Eraser, Phase::Move, step[0] + 40.0, step[1]);
+    d.send(1, Kind::Eraser, Phase::Move, step[0] - 40.0, step[1]);
+    d.send(1, Kind::Eraser, Phase::Up, step[0] - 40.0, step[1]);
+    d.wait(0.2);
+    let after = d.app.note().unwrap().live_items().count();
+    assert!(
+        after < before,
+        "hardware Kind::Eraser over Hit::LiveStep under Tool::Lasso must erase ink ({before} -> {after})"
+    );
+}

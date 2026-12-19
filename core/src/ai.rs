@@ -272,10 +272,7 @@ impl App {
         for (i, n) in self.notes.iter().enumerate().filter(|(_, n)| n.trashed.is_none() && !n.locked) {
             all.extend(
                 n.alive()
-                    .filter(|&q| {
-                        !n.questions[q].auto
-                            || matches!(n.state(q), State::Right | State::Wrong | State::DomainOnly)
-                    })
+                    .filter(|&q| !n.questions[q].auto)
                     .map(|q| (i, q, n.state(q))),
             );
         }

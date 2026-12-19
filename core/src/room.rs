@@ -38,7 +38,7 @@ const HANDLE_GAP: f32 = 4.0;
 /// box at all, so a stroke in that box is always its ink. "Add room"
 /// still works wherever no grip fits.
 pub fn grow_handle(note: &Note, q: usize) -> Option<Rect> {
-    let frame = note.questions.get(q).filter(|x| x.alive)?.frame;
+    let frame = note.questions.get(q).filter(|x| x.alive && !x.auto)?.frame;
     let page = page_at(frame.y);
     if !note.pages.get(page).is_some_and(|p| p.back.is_some()) {
         return None;
@@ -48,7 +48,9 @@ pub fn grow_handle(note: &Note, q: usize) -> Option<Rect> {
     if grip.x < pr.x || grip.right() > pr.right() || grip.bottom() > pr.bottom() {
         return None;
     }
-    let covered = note.alive().any(|o| o != q && note.questions[o].frame.overlaps(&grip));
+    let covered = note
+        .alive()
+        .any(|o| o != q && !note.questions[o].auto && note.questions[o].frame.overlaps(&grip));
     (!covered).then_some(grip)
 }
 
@@ -179,7 +181,9 @@ impl App {
     /// to leave the page as it was.
     pub(crate) fn lay_out_room(&mut self, i: usize, page: usize, b: &Bitmap, found: &[find::Found], occ: &[bool]) -> Option<Laid> {
         let n = &self.notes[i];
-        if n.live_items().any(|s| page_at(s.middle()[1]) == page) || n.alive().any(|q| page_at(n.questions[q].frame.y) == page) {
+        if n.live_items().any(|s| page_at(s.middle()[1]) == page)
+            || n.alive().any(|q| !n.questions[q].auto && page_at(n.questions[q].frame.y) == page)
+        {
             return None;
         }
         let dir = self.store_dir()?;
@@ -258,7 +262,7 @@ impl App {
         cached: Option<&find::StrictMask>,
     ) -> Result<(f32, Option<find::StrictMask>), &'static str> {
         let Screen::Note(i) = self.screen else { return Err("That space is taken by another question") };
-        let Some(f) = self.notes[i].questions.get(q).filter(|x| x.alive).map(|x| x.frame) else {
+        let Some(f) = self.notes[i].questions.get(q).filter(|x| x.alive && !x.auto).map(|x| x.frame) else {
             return Err("That space is taken by another question");
         };
         let page = page_at(f.y);
@@ -293,7 +297,7 @@ impl App {
             // likewise refuses when a clamped box would strand its ink.)
             let boundary = PAGE_H - extra;
             let torn = self.notes[i].alive().any(|o| {
-                if o == q {
+                if o == q || self.notes[i].questions[o].auto {
                     return false;
                 }
                 let g = self.notes[i].questions[o].frame;
@@ -313,7 +317,7 @@ impl App {
 
     pub(crate) fn add_room(&mut self, q: usize, want: f32) -> bool {
         let Screen::Note(i) = self.screen else { return false };
-        let Some(f) = self.notes[i].questions.get(q).filter(|x| x.alive).map(|x| x.frame) else { return false };
+        let Some(f) = self.notes[i].questions.get(q).filter(|x| x.alive && !x.auto).map(|x| x.frame) else { return false };
         let (extra, mask) = match self.room_check_with(q, want, None) {
             Ok(ok) => ok,
             Err(why) => {
@@ -398,11 +402,14 @@ impl App {
         let cam = self.scene.camera;
         // The touch slop around a grip never reaches into another box: a
         // stroke that starts inside a box is that box's ink.
-        let in_a_box = n.alive().any(|o| cam.to_screen(n.questions[o].frame).has(p.x, p.y));
+        let in_a_box = n
+            .alive()
+            .any(|o| !n.questions[o].auto && cam.to_screen(n.questions[o].frame).has(p.x, p.y));
         if in_a_box {
             return None;
         }
-        n.alive().find(|&q| grow_handle(n, q).is_some_and(|grip| cam.to_screen(grip).grow(4.0).has(p.x, p.y)))
+        n.alive()
+            .find(|&q| !n.questions[q].auto && grow_handle(n, q).is_some_and(|grip| cam.to_screen(grip).grow(4.0).has(p.x, p.y)))
     }
 }
 
@@ -524,7 +531,11 @@ impl App {
         let margin = 24.0 / cam.zoom.max(0.05);
         let (lo, hi) = (wa[1].min(wb[1]), wa[1].max(wb[1]));
         let mid_y = (wa[1] + wb[1]) / 2.0;
-        let questions: Vec<usize> = self.notes[i].alive().collect();
+        let questions: Vec<usize> = self
+            .notes[i]
+            .alive()
+            .filter(|&q| !self.notes[i].questions[q].auto)
+            .collect();
         let mut best: Option<(f32, usize)> = None;
         let mut masks: std::collections::HashMap<crate::model::Id, find::StrictMask> = std::collections::HashMap::new();
         for q in questions {

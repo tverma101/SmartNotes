@@ -362,15 +362,14 @@ fn run_onnx(
     }
 }
 
-/// One predetermined fixture line: the raster the generated ink builds
+/// One predetermined fixture line: the rasters the generated ink builds
+/// (raw and default-neatened, since pen replay through `App` neatens on lift)
 /// and the transcript it must read as.
 #[cfg(feature = "reader-fixture")]
 struct Template {
-    pixels: Vec<u8>,
+    /// `(pixels, stroke_bounds)` variants for this exact generated line.
+    variants: Vec<(Vec<u8>, String)>,
     read: Read,
-    /// Mapped-stroke bounds, for lane logs comparing replayed ink to the
-    /// template it should match.
-    bounds: String,
 }
 
 #[cfg(feature = "reader-fixture")]
@@ -426,21 +425,31 @@ const TEMPLATE_MARGIN: f64 = 0.05;
 fn template_read(templates: &[Template], input: &app::line_input::Input) -> Read {
     let (mut best, mut second) = (0usize, 0.0f64);
     let mut best_iou = 0.0f64;
+    let mut best_bounds = "";
     for (i, template) in templates.iter().enumerate() {
-        let iou = ink_iou(&input.pixels, &template.pixels);
+        let mut iou = 0.0f64;
+        let mut bounds = "";
+        for (pixels, b) in &template.variants {
+            let v = ink_iou(&input.pixels, pixels);
+            if v >= iou {
+                iou = v;
+                bounds = b.as_str();
+            }
+        }
         if iou > best_iou {
             second = best_iou;
             best_iou = iou;
             best = i;
+            best_bounds = bounds;
         } else if iou > second {
             second = iou;
         }
     }
     if best_iou >= TEMPLATE_MIN_IOU && best_iou - second >= TEMPLATE_MARGIN {
-        log_line(&format!("fixture match fp={:x} iou={:.3} text={:?} input[{}] template[{}]", input.fingerprint, best_iou, templates[best].read.text, stroke_bounds(&input.strokes), templates[best].bounds));
+        log_line(&format!("fixture match fp={:x} iou={:.3} text={:?} input[{}] template[{}]", input.fingerprint, best_iou, templates[best].read.text, stroke_bounds(&input.strokes), best_bounds));
         templates[best].read.clone()
     } else {
-        log_line(&format!("fixture no-match fp={:x} best_iou={:.3} second={:.3} input[{}] best_template[{}]", input.fingerprint, best_iou, second, stroke_bounds(&input.strokes), templates[best].bounds));
+        log_line(&format!("fixture no-match fp={:x} best_iou={:.3} second={:.3} input[{}] best_template[{}]", input.fingerprint, best_iou, second, stroke_bounds(&input.strokes), best_bounds));
         Read::unsure()
     }
 }
@@ -508,6 +517,11 @@ fn run(
 /// altered ink is never guessed.
 #[cfg(feature = "reader-fixture")]
 pub(crate) fn fixture_note() -> app::model::Note {
+    fixture_note_neatened(0)
+}
+
+#[cfg(feature = "reader-fixture")]
+fn fixture_note_neatened(level: u8) -> app::model::Note {
     use app::draw::rect;
     use app::hand::write;
     use app::model::{Item, Nib, Question};
@@ -520,6 +534,7 @@ pub(crate) fn fixture_note() -> app::model::Note {
         let y = 100.0 + row as f32 * 100.0;
         for (_, strokes) in write(text, 40.0, y, 48.0, 7 + row as u32) {
             for points in strokes.into_iter().filter(|p| !p.is_empty()) {
+                let points = app::neaten::neaten(&points, level);
                 let mut item = Item::ink(points, Nib::Ball, INK);
                 item.question = Some(0);
                 note.items_mut().push(item);
@@ -534,15 +549,24 @@ fn templates() -> Vec<Template> {
     use app::line_input::build;
     use app::lines::group;
 
-    let note = fixture_note();
-    let strokes: Vec<&app::model::Item> = note.in_question(0).collect();
     let texts = ["2x+6=14", "2x=8", "x=4"];
-    group(&strokes)
+    let raw = fixture_note_neatened(0);
+    let neat = fixture_note_neatened(app::neaten::DEFAULT);
+    let raw_strokes: Vec<&app::model::Item> = raw.in_question(0).collect();
+    let neat_strokes: Vec<&app::model::Item> = neat.in_question(0).collect();
+    let raw_groups = group(&raw_strokes);
+    let neat_groups = group(&neat_strokes);
+    texts
         .iter()
-        .zip(texts.iter())
-        .map(|(line, text)| {
-            let input = build(&strokes, line).expect("fixture line input");
-            Template { pixels: input.pixels, read: Read::sure(*text), bounds: stroke_bounds(&input.strokes) }
+        .enumerate()
+        .map(|(i, text)| {
+            let a = build(&raw_strokes, &raw_groups[i]).expect("fixture line input");
+            let b = build(&neat_strokes, &neat_groups[i]).expect("neatened fixture line input");
+            let variants = vec![
+                (a.pixels, stroke_bounds(&a.strokes)),
+                (b.pixels, stroke_bounds(&b.strokes)),
+            ];
+            Template { variants, read: Read::sure(*text) }
         })
         .collect()
 }

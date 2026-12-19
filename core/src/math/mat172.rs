@@ -795,21 +795,19 @@ fn trailing_paren_open(s: &str) -> Option<usize> {
     None
 }
 
-/// Evaluates `text` to `(value_squared, is_nonneg)` for exact lengths like `sqrt(13)`.
+/// Evaluates `text` to `(value_squared, is_positive)` for exact lengths like `sqrt(13)`.
 fn parse_length_sq(text: &str) -> Result<(Algebraic, bool), StepError> {
     if let Ok(v) = parse_alg(text) {
         let sq = v.mul(v).ok_or(StepError::Overflow)?;
-        let pos = alg_pos(v) == Some(true);
+        let pos = alg_pos(v).ok_or(StepError::Overflow)?;
         return Ok((sq, pos));
     }
     let norm = normalize_text(text);
     let expr = parse(&norm).map_err(|_| StepError::TrigForm)?;
     if let Expr::Sqrt(inner) = expr {
         let v = eval_alg(&inner)?;
-        if alg_pos(v) != Some(true) {
-            return Ok((v, false));
-        }
-        return Ok((v, true));
+        let pos = alg_pos(v).ok_or(StepError::Overflow)?;
+        return Ok((v, pos));
     }
     Err(StepError::UnsupportedTrig)
 }
@@ -849,26 +847,9 @@ fn format_complex(re: Algebraic, im: Algebraic) -> String {
     }
 }
 
-/// Checks `r >= 0` for exact `Algebraic` in `Q(sqrt(2), sqrt(3))` when we know `r`
-/// is nonnegative (used for modulus in `polar form of`).
+/// Checks `r >= 0` for exact `Algebraic` in `Q(sqrt(2), sqrt(3))`.
 fn alg_nonneg(val: Algebraic) -> Option<bool> {
-    if let Some(r) = val.rational() {
-        return Some(r.numer() >= 0);
-    }
-    // Check sign of a + b*sqrt(2) + c*sqrt(3) + d*sqrt(6) by testing whether
-    // -val is strictly negative via bounded rational interval isn't needed for
-    // simple single-radical moduli like sqrt(2), 2*sqrt(3), sqrt(6).
-    let raw = val.display();
-    if let Some(stripped) = raw.strip_prefix('-') {
-        if !stripped.contains('+') && !stripped.contains('-') {
-            return Some(false);
-        }
-        None
-    } else if !raw.contains('-') {
-        Some(true)
-    } else {
-        None
-    }
+    val.sign().map(|ord| ord != Ordering::Less)
 }
 
 /// `polar form of a + bi = r cis(theta)`
@@ -964,10 +945,18 @@ fn find_kv<'a>(map: &'a [(String, String)], key: &str) -> Option<&'a str> {
 }
 
 fn alg_pos(val: Algebraic) -> Option<bool> {
-    if val.is_zero() {
-        return Some(false);
+    val.sign().map(|ord| ord == Ordering::Greater)
+}
+
+fn has_duplicate_keys(map: &[(String, String)]) -> bool {
+    for i in 0..map.len() {
+        for j in (i + 1)..map.len() {
+            if map[i].0 == map[j].0 {
+                return true;
+            }
+        }
     }
-    alg_nonneg(val)
+    false
 }
 
 fn angle_in_triangle(turns: Rational) -> bool {
@@ -978,19 +967,52 @@ fn angle_in_triangle(turns: Rational) -> bool {
 fn check_law_of_sines(s: &str) -> Result<MethodCheck, StepError> {
     let rest = strip_ci_prefix(s, "law of sines").ok_or(StepError::TrigForm)?;
     let (givens_s, claim_s) = split_arrow(rest).ok_or(StepError::TrigForm)?;
-    let mut map = parse_kv_map(givens_s)?;
+    let givens = parse_kv_map(givens_s)?;
     let claim_kv = parse_kv_map(claim_s)?;
-    map.extend(claim_kv);
+    if has_duplicate_keys(&givens) || has_duplicate_keys(&claim_kv) {
+        return Err(StepError::TrigForm);
+    }
+    let valid_key = |k: &str| matches!(k, "a" | "b" | "c" | "A" | "B" | "C");
+    if !givens.iter().all(|(k, _)| valid_key(k)) || !claim_kv.iter().all(|(k, _)| valid_key(k)) {
+        return Err(StepError::TrigForm);
+    }
+    // If a claimed key was already given, both values must agree.
+    for (ck, cv) in &claim_kv {
+        if let Some(gv) = find_kv(&givens, ck) {
+            if matches!(ck.as_str(), "a" | "b" | "c") {
+                let a = parse_alg(gv)?;
+                let b = parse_alg(cv)?;
+                if a != b {
+                    return Ok(wrong(format!("{ck} = {}", a.display()), format!("{ck} = {}", b.display())));
+                }
+            } else {
+                let (ta, _) = parse_angle_turns(gv)?;
+                let (tb, _) = parse_angle_turns(cv)?;
+                if ta != tb {
+                    return Ok(wrong(
+                        format!("{ck} = {}", TrigAngle { turns: ta, unit: AngleUnit::Radians }.display()),
+                        format!("{ck} = {}", TrigAngle { turns: tb, unit: AngleUnit::Radians }.display()),
+                    ));
+                }
+            }
+        }
+    }
+    let mut map = givens;
+    for (ck, cv) in &claim_kv {
+        if find_kv(&map, ck).is_none() {
+            map.push((ck.clone(), cv.clone()));
+        }
+    }
 
     let pairs = [("a", "A"), ("b", "B"), ("c", "C")];
-    let mut complete: Vec<(&str, Algebraic, Rational)> = Vec::new();
+    let mut complete: Vec<(&str, &str, Algebraic, Rational)> = Vec::new();
     let mut angles_sum = Rational::ZERO;
     let mut angle_count = 0usize;
     for &(side_k, ang_k) in &pairs {
         let side = find_kv(&map, side_k).map(parse_alg).transpose()?;
         let ang = find_kv(&map, ang_k).map(parse_angle_turns).transpose()?;
         if let Some(sv) = side {
-            if alg_pos(sv) != Some(true) {
+            if !alg_pos(sv).ok_or(StepError::Overflow)? {
                 return Ok(wrong("positive side length", format!("{side_k} = {}", sv.display())));
             }
         }
@@ -1005,8 +1027,18 @@ fn check_law_of_sines(s: &str) -> Result<MethodCheck, StepError> {
             angle_count += 1;
         }
         if let (Some(sv), Some((t, _))) = (side, ang) {
-            complete.push((side_k, sv, t));
+            complete.push((side_k, ang_k, sv, t));
         }
+    }
+    if angle_count == 2 && angles_sum.numer() >= angles_sum.denom() {
+        return Ok(wrong(
+            "angles summing to less than pi",
+            TrigAngle {
+                turns: angles_sum,
+                unit: AngleUnit::Radians,
+            }
+            .display(),
+        ));
     }
     if angle_count == 3 && angles_sum != Rational::ONE {
         return Ok(wrong(
@@ -1021,10 +1053,19 @@ fn check_law_of_sines(s: &str) -> Result<MethodCheck, StepError> {
     if complete.len() < 2 {
         return Err(StepError::UnsupportedTrig);
     }
+    // Every key in the claim must be checked by a complete law-of-sines pair
+    // (or by the 3-angle sum when all three angles are present).
+    for (ck, _) in &claim_kv {
+        let in_pair = complete.iter().any(|(sk, ak, _, _)| *sk == ck || *ak == ck);
+        let in_three_angles = angle_count == 3 && matches!(ck.as_str(), "A" | "B" | "C");
+        if !in_pair && !in_three_angles {
+            return Err(StepError::UnsupportedTrig);
+        }
+    }
     for i in 0..complete.len() {
         for j in (i + 1)..complete.len() {
-            let (s1, v1, t1) = complete[i];
-            let (s2, v2, t2) = complete[j];
+            let (s1, _, v1, t1) = complete[i];
+            let (s2, _, v2, t2) = complete[j];
             let (sin1, _) = special_sin_cos(t1).ok_or(StepError::UnsupportedTrig)?;
             let (sin2, _) = special_sin_cos(t2).ok_or(StepError::UnsupportedTrig)?;
             let lhs = v1.mul(sin2).ok_or(StepError::Overflow)?;
@@ -1046,9 +1087,50 @@ fn check_law_of_sines(s: &str) -> Result<MethodCheck, StepError> {
 fn check_law_of_cosines(s: &str) -> Result<MethodCheck, StepError> {
     let rest = strip_ci_prefix(s, "law of cosines").ok_or(StepError::TrigForm)?;
     let (givens_s, claim_s) = split_arrow(rest).ok_or(StepError::TrigForm)?;
-    let mut map = parse_kv_map(givens_s)?;
+    let givens = parse_kv_map(givens_s)?;
     let claim_kv = parse_kv_map(claim_s)?;
-    map.extend(claim_kv);
+    if has_duplicate_keys(&givens) || has_duplicate_keys(&claim_kv) {
+        return Err(StepError::TrigForm);
+    }
+    let valid_key = |k: &str| {
+        matches!(
+            k,
+            "a" | "b" | "c" | "A" | "B" | "C" | "cos(A)" | "cos(B)" | "cos(C)"
+        )
+    };
+    if !givens.iter().all(|(k, _)| valid_key(k)) || !claim_kv.iter().all(|(k, _)| valid_key(k)) {
+        return Err(StepError::TrigForm);
+    }
+    // If a claimed key was already given, both values must agree.
+    for (ck, cv) in &claim_kv {
+        if let Some(gv) = find_kv(&givens, ck) {
+            if matches!(ck.as_str(), "a" | "b" | "c") {
+                let (ga, g_pos) = parse_length_sq(gv)?;
+                let (ca, c_pos) = parse_length_sq(cv)?;
+                if !g_pos || !c_pos || ga != ca {
+                    return Ok(wrong(format!("{ck} = {gv}"), format!("{ck} = {cv}")));
+                }
+            } else if matches!(ck.as_str(), "A" | "B" | "C") {
+                let (ta, _) = parse_angle_turns(gv)?;
+                let (tb, _) = parse_angle_turns(cv)?;
+                if ta != tb {
+                    return Ok(wrong(format!("{ck} = {gv}"), format!("{ck} = {cv}")));
+                }
+            } else {
+                let a = parse_alg(gv)?;
+                let b = parse_alg(cv)?;
+                if a != b {
+                    return Ok(wrong(format!("{ck} = {}", a.display()), format!("{ck} = {}", b.display())));
+                }
+            }
+        }
+    }
+    let mut map = givens;
+    for (ck, cv) in &claim_kv {
+        if find_kv(&map, ck).is_none() {
+            map.push((ck.clone(), cv.clone()));
+        }
+    }
 
     let triples = [
         ("a", "b", "c", "C"),
@@ -1077,23 +1159,24 @@ fn check_law_of_cosines(s: &str) -> Result<MethodCheck, StepError> {
             .or_else(|| ab_sq.rational().and_then(Algebraic::sqrt_rational));
 
         if let Some(cos_s) = find_kv(&map, &cos_key) {
+            if !claim_kv
+                .iter()
+                .all(|(ck, _)| ck == k1 || ck == k2 || ck == ko || ck == &cos_key)
+            {
+                return Err(StepError::UnsupportedTrig);
+            }
             let ab = ab_opt.ok_or(StepError::UnsupportedTrig)?;
             let rhs_num = a_sq.add(b_sq).and_then(|xy| xy.sub(c_sq_claimed)).ok_or(StepError::Overflow)?;
             let denom = two.mul(ab).ok_or(StepError::Overflow)?;
             let cos_actual = rhs_num.div(denom).ok_or(StepError::Overflow)?;
             let cos_claimed = parse_alg(cos_s)?;
-            // Strict triangle inequality when all three sides are rational.
-            if let (Some(ar), Some(br), Some(cr)) = (
-                parse_alg(s1).ok().and_then(|v| v.rational()),
-                parse_alg(s2).ok().and_then(|v| v.rational()),
-                parse_alg(so).ok().and_then(|v| v.rational()),
-            ) {
-                let ok_tri = ar.plus(br).is_some_and(|x| compare(x, cr).ok() == Some(Ordering::Greater))
-                    && ar.plus(cr).is_some_and(|x| compare(x, br).ok() == Some(Ordering::Greater))
-                    && br.plus(cr).is_some_and(|x| compare(x, ar).ok() == Some(Ordering::Greater));
-                if !ok_tri {
-                    return Ok(wrong("valid triangle sides", claim_s.trim()));
-                }
+            // Exact strict triangle inequality for all algebraic positive sides:
+            // -1 < cos(angle) < 1  <=>  1 - cos(angle)^2 > 0.
+            let one_minus_sq = Algebraic::ONE
+                .sub(cos_actual.mul(cos_actual).ok_or(StepError::Overflow)?)
+                .ok_or(StepError::Overflow)?;
+            if !alg_pos(one_minus_sq).ok_or(StepError::Overflow)? {
+                return Ok(wrong("valid triangle sides", claim_s.trim()));
             }
             return if cos_actual == cos_claimed {
                 Ok(MethodCheck::Right)
@@ -1106,6 +1189,12 @@ fn check_law_of_cosines(s: &str) -> Result<MethodCheck, StepError> {
         }
 
         if let Some(ang_s) = find_kv(&map, ka) {
+            if !claim_kv
+                .iter()
+                .all(|(ck, _)| ck == k1 || ck == k2 || ck == ko || ck == ka)
+            {
+                return Err(StepError::UnsupportedTrig);
+            }
             let ab = ab_opt.ok_or(StepError::UnsupportedTrig)?;
             let (t, _) = parse_angle_turns(ang_s)?;
             if !angle_in_triangle(t) {
@@ -1148,7 +1237,7 @@ fn check_triangle_area(s: &str) -> Result<MethodCheck, StepError> {
         {
             let a = parse_alg(s1)?;
             let b = parse_alg(s2)?;
-            if alg_pos(a) != Some(true) || alg_pos(b) != Some(true) {
+            if !alg_pos(a).ok_or(StepError::Overflow)? || !alg_pos(b).ok_or(StepError::Overflow)? {
                 return Ok(wrong("positive side lengths", claim_s.trim()));
             }
             let (t, _) = parse_angle_turns(ang_s)?;
@@ -1281,7 +1370,7 @@ fn check_unit_vector(s: &str) -> Result<MethodCheck, StepError> {
             }
         }
     }
-    let same_dir = alg_pos(uv) == Some(true);
+    let same_dir = alg_pos(uv).ok_or(StepError::Overflow)?;
     if w_sq == Algebraic::ONE && parallel && same_dir {
         Ok(MethodCheck::Right)
     } else {
@@ -1424,9 +1513,9 @@ fn check_angle_between(s: &str) -> Result<MethodCheck, StepError> {
         .and_then(|x| x.mul(cos_t))
         .and_then(|x| x.mul(cos_t))
         .ok_or(StepError::Overflow)?;
-    let sign_match = (uv.is_zero() && cos_t.is_zero())
-        || (alg_pos(uv) == Some(true) && alg_pos(cos_t) == Some(true))
-        || (alg_pos(uv) == Some(false) && !uv.is_zero() && alg_pos(cos_t) == Some(false) && !cos_t.is_zero());
+    let s_uv = uv.sign().ok_or(StepError::Overflow)?;
+    let s_cos = cos_t.sign().ok_or(StepError::Overflow)?;
+    let sign_match = s_uv == s_cos;
     if sign_match && lhs_sq == rhs_sq {
         Ok(MethodCheck::Right)
     } else {
@@ -1581,7 +1670,10 @@ struct P2Parser<'a> {
     pos: usize,
     v1: u8,
     v2: u8,
+    depth: usize,
 }
+
+const MAX_P2_DEPTH: usize = 64;
 
 impl<'a> P2Parser<'a> {
     fn new(text: &'a str, v1: char, v2: char) -> Self {
@@ -1590,6 +1682,7 @@ impl<'a> P2Parser<'a> {
             pos: 0,
             v1: v1 as u8,
             v2: v2 as u8,
+            depth: 0,
         }
     }
 
@@ -1652,7 +1745,11 @@ impl<'a> P2Parser<'a> {
     }
 
     fn parse_factor(&mut self) -> Result<Poly2, StepError> {
-        match self.peek() {
+        if self.depth >= MAX_P2_DEPTH {
+            return Err(StepError::Overflow);
+        }
+        self.depth += 1;
+        let res = match self.peek() {
             Some(b'-') => {
                 self.pos += 1;
                 self.parse_factor()?.neg()
@@ -1662,7 +1759,9 @@ impl<'a> P2Parser<'a> {
                 self.parse_factor()
             }
             _ => self.parse_power(),
-        }
+        };
+        self.depth -= 1;
+        res
     }
 
     fn parse_power(&mut self) -> Result<Poly2, StepError> {
@@ -1672,6 +1771,9 @@ impl<'a> P2Parser<'a> {
             let exp = self.parse_uint()?;
             if exp > MAX_DEG {
                 return Err(StepError::Overflow);
+            }
+            if exp == 0 && base.is_zero() {
+                return Err(StepError::Undefined);
             }
             base.pow(exp)
         } else {
@@ -1695,8 +1797,14 @@ impl<'a> P2Parser<'a> {
     fn parse_atom(&mut self) -> Result<Poly2, StepError> {
         match self.peek() {
             Some(b'(') => {
+                if self.depth >= MAX_P2_DEPTH {
+                    return Err(StepError::Overflow);
+                }
+                self.depth += 1;
                 self.pos += 1;
-                let inner = self.parse_expr()?;
+                let inner = self.parse_expr();
+                self.depth -= 1;
+                let inner = inner?;
                 if self.peek() != Some(b')') {
                     return Err(StepError::TrigForm);
                 }
@@ -2028,11 +2136,83 @@ fn vanishes_mod_quad(p: &Poly2, c0: Rational, c1: Rational) -> Result<bool, Step
     Ok(even.is_zero() && odd.is_zero())
 }
 
+/// True when `a` and `b` are nonzero and equal up to a nonzero rational scalar multiple.
+fn is_nonzero_multiple(a: &Poly2, b: &Poly2) -> Option<bool> {
+    if a.is_zero() || b.is_zero() || a.terms.len() != b.terms.len() {
+        return Some(false);
+    }
+    let (&k0, &ca0) = a.terms.iter().next()?;
+    let Some(&cb0) = b.terms.get(&k0) else {
+        return Some(false);
+    };
+    let ratio = ca0.over(cb0)?;
+    for (&k, &cb) in &b.terms {
+        let expected = cb.times(ratio)?;
+        if a.terms.get(&k) != Some(&expected) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Checks whether `target(x, y) = 0` has the exact same curve as the irreducible
+/// `canonical(x, y) = 0` (i.e. `target = c * canonical^k` for `k >= 1`), rejecting
+/// extraneous branches like `x * canonical = 0` or `x^2 - y^2 = 0` for `y = x`.
+fn verify_equivalent_locus(target: &Poly2, canonical: &Poly2, target_s: &str) -> Result<MethodCheck, StepError> {
+    let cdeg = canonical.total_degree();
+    let tdeg = target.total_degree();
+    if cdeg > 0 && tdeg >= cdeg && tdeg.is_multiple_of(cdeg) {
+        let mut power = canonical.clone();
+        let mut deg = cdeg;
+        while deg <= tdeg && deg <= MAX_DEG {
+            if deg == tdeg && is_nonzero_multiple(target, &power).ok_or(StepError::Overflow)? {
+                return Ok(MethodCheck::Right);
+            }
+            if deg + cdeg > tdeg {
+                break;
+            }
+            power = power.mul(canonical)?;
+            deg += cdeg;
+        }
+    }
+    // Look for an explicit extraneous rational point where target == 0 but canonical != 0.
+    for x in -4i128..=4 {
+        let xr = Rational::from_int(x);
+        for y in -4i128..=4 {
+            let yr = Rational::from_int(y);
+            if let (Some(tv), Some(cv)) = (target.eval(xr, yr), canonical.eval(xr, yr)) {
+                if tv.is_zero() && !cv.is_zero() {
+                    return Ok(wrong(
+                        "only points on the given parametric curve",
+                        format!("{} includes extraneous point ({x}, {y})", target_s.trim()),
+                    ));
+                }
+            }
+        }
+    }
+    Err(StepError::UnsupportedTrig)
+}
+
+/// Extracts `(a, b)` when `p(t)` is a degree-1 univariate polynomial `a*t + b` (`a != 0`).
+fn linear_in_t(p: &Poly2) -> Option<(Rational, Rational)> {
+    if p.total_degree() != 1 || p.terms.keys().any(|&(_, dy)| dy != 0) {
+        return None;
+    }
+    let a = p.coeff(1, 0);
+    if a.is_zero() {
+        return None;
+    }
+    Some((a, p.coeff(0, 0)))
+}
+
 /// `parametric x = t + 1, y = t^2 -> y = (x - 1)^2`
 fn check_parametric(s: &str) -> Result<MethodCheck, StepError> {
     let rest = strip_ci_prefix(s, "parametric").ok_or(StepError::TrigForm)?;
     let (params_s, target_s) = split_arrow(rest).ok_or(StepError::TrigForm)?;
     let map = parse_kv_map(params_s)?;
+    if map.len() != 2 || has_duplicate_keys(&map) {
+        return Err(StepError::TrigForm);
+    }
     let x_rhs = find_kv(&map, "x").ok_or(StepError::TrigForm)?;
     let y_rhs = find_kv(&map, "y").ok_or(StepError::TrigForm)?;
     let target = parse_eq_poly2(target_s)?;
@@ -2066,38 +2246,68 @@ fn check_parametric(s: &str) -> Result<MethodCheck, StepError> {
         } else {
             vanishes_mod_quad(&sub, Rational::ONE, c1)?
         };
-        if reduced {
-            return Ok(MethodCheck::Right);
+        if !reduced {
+            return Ok(wrong(
+                "an equivalent Cartesian equation for the given parametric curve",
+                target_s.trim(),
+            ));
         }
-        return Ok(wrong(
-            "an equivalent Cartesian equation for the given parametric curve",
-            target_s.trim(),
-        ));
+        // Build the exact irreducible Cartesian conic Q(x, y) = 0 so extraneous
+        // branches like x * (x^2 + y^2 - 1) = 0 are never marked green.
+        let inv_a = Rational::ONE.over(a).ok_or(StepError::Overflow)?;
+        let inv_b = Rational::ONE.over(b).ok_or(StepError::Overflow)?;
+        let u_expr = Poly2::var_x().sub(&Poly2::constant(x0))?.scale(inv_a)?;
+        let v_expr = Poly2::var_y().sub(&Poly2::constant(y0))?.scale(inv_b)?;
+        let u_sq = u_expr.pow(2)?;
+        let v_sq = v_expr.pow(2)?;
+        let canonical = if swap {
+            // v^2 - c1*u^2 - 1 = 0
+            v_sq.sub(&u_sq.scale(c1)?)?.sub(&Poly2::constant(Rational::ONE))?
+        } else {
+            // u^2 - c1*v^2 - 1 = 0
+            u_sq.sub(&v_sq.scale(c1)?)?.sub(&Poly2::constant(Rational::ONE))?
+        };
+        return verify_equivalent_locus(&target, &canonical, target_s);
     }
 
     // 2. Polynomial parametric elimination: x(t), y(t) in Q[t].
     let px = parse_poly2(x_rhs, 't', '\0')?;
     let py = parse_poly2(y_rhs, 't', '\0')?;
     let sub = target.substitute(&px, &py)?;
-    if sub.is_zero() {
-        return Ok(MethodCheck::Right);
-    }
-    for t in -3i128..=3 {
-        let tr = Rational::from_int(t);
-        if let (Some(xv), Some(yv), Some(val)) = (
-            px.eval(tr, Rational::ZERO),
-            py.eval(tr, Rational::ZERO),
-            sub.eval(tr, Rational::ZERO),
-        ) {
-            if !val.is_zero() {
-                return Ok(wrong(
-                    format!("0 at t={t} ({}, {})", rational_text(xv), rational_text(yv)),
-                    rational_text(val),
-                ));
+    if !sub.is_zero() {
+        for t in -3i128..=3 {
+            let tr = Rational::from_int(t);
+            if let (Some(xv), Some(yv), Some(val)) = (
+                px.eval(tr, Rational::ZERO),
+                py.eval(tr, Rational::ZERO),
+                sub.eval(tr, Rational::ZERO),
+            ) {
+                if !val.is_zero() {
+                    return Ok(wrong(
+                        format!("0 at t={t} ({}, {})", rational_text(xv), rational_text(yv)),
+                        rational_text(val),
+                    ));
+                }
             }
         }
+        return Ok(wrong("0 identically in t", target_s.trim()));
     }
-    Ok(wrong("0 identically in t", target_s.trim()))
+    // Necessity holds (target vanishes identically on the curve). Prove
+    // sufficiency (no extraneous branches) via the exact irreducible implicit
+    // curve whenever x(t) or y(t) is linear; otherwise fail closed grey.
+    if let Some((a, b)) = linear_in_t(&px) {
+        let inv_a = Rational::ONE.over(a).ok_or(StepError::Overflow)?;
+        let t_of_x = Poly2::var_x().sub(&Poly2::constant(b))?.scale(inv_a)?;
+        let canonical = Poly2::var_y().sub(&py.substitute(&t_of_x, &Poly2::zero())?)?;
+        return verify_equivalent_locus(&target, &canonical, target_s);
+    }
+    if let Some((a, b)) = linear_in_t(&py) {
+        let inv_a = Rational::ONE.over(a).ok_or(StepError::Overflow)?;
+        let t_of_y = Poly2::var_y().sub(&Poly2::constant(b))?.scale(inv_a)?;
+        let canonical = Poly2::var_x().sub(&px.substitute(&t_of_y, &Poly2::zero())?)?;
+        return verify_equivalent_locus(&target, &canonical, target_s);
+    }
+    Err(StepError::UnsupportedTrig)
 }
 
 #[cfg(test)]
@@ -2224,12 +2434,38 @@ mod tests {
             "demoivre (2*cis(17 deg))^3 = 8",
             "law of cosines a=3, b=4, C=17 deg -> c=5",
             "angle between [1, 2] and [3, 4] = 17 deg",
+            "law of sines a=4, A=pi/6, b=8, B=pi/2 -> c=999",
+            "conic x^2 + y^2 = 1 -> x^2 + y^2 = 0^0",
         ] {
             assert!(
-                matches!(claim(line), Err(StepError::UnsupportedTrig | StepError::TrigForm)),
+                matches!(
+                    claim(line),
+                    Err(StepError::UnsupportedTrig | StepError::TrigForm | StepError::Undefined)
+                ),
                 "expected Err for {line}, got {:?}",
                 claim(line).err()
             );
         }
+    }
+
+    #[test]
+    fn exact_algebraic_signs_and_soundness_regressions() {
+        // Multi-term positive algebraic values must never turn false-red.
+        ok("law of cosines a=1, b=2, C=pi/6 -> c=sqrt(5 - 2*sqrt(3))");
+        ok("law of sines a=sqrt(3)-1, A=pi/6, B=pi/2 -> b=2*(sqrt(3)-1)");
+        ok("unit([sqrt(3) - sqrt(2), 0]) = [1, 0]");
+        ok("angle between [1, 0] and [sqrt(3) - sqrt(2), 0] = 0");
+        // Impossible triangles and conflicting claim keys must be rejected.
+        bad("law of sines a=4, A=2*pi/3, B=pi/2 -> b=8/sqrt(3)");
+        bad("law of sines a=4, A=pi/6, b=8, B=pi/2 -> b=999");
+        bad("law of cosines a=3, b=4, c=sqrt(13), C=pi/3 -> c=999");
+        bad("law of cosines a=1, b=sqrt(2), c=10 -> cos(C) = -97/(2*sqrt(2))");
+        // Extraneous branches on parametric curves must never be marked green.
+        bad("parametric x = t, y = t -> x^2 = y^2");
+        bad("parametric x = t + 1, y = t^2 -> x * (y - (x - 1)^2) = 0");
+        bad("parametric x = cos(t), y = sin(t) -> x * (x^2 + y^2 - 1) = 0");
+        // Deeply nested parentheses fail cleanly with Overflow (never stack overflow).
+        let deep = format!("conic {}x{} = 0 -> x = 0", "(".repeat(200), ")".repeat(200));
+        assert!(matches!(claim(&deep), Err(StepError::Overflow)));
     }
 }

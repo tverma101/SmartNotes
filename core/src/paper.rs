@@ -1474,7 +1474,9 @@ impl App {
         let ghost_h = ghost_lay.as_ref().map_or(0.0, |lay| (lay.ascent + lay.descent) * em + 10.0);
         let answer_h = answer_lay.as_ref().map_or(0.0, |lay| (lay.ascent + lay.descent) * em + 10.0);
         let cue_h = if cue.is_some() { 24.0 } else { 0.0 };
-        let math_h = wrong_h + ghost_h + answer_h;
+        let ghost_gap = if ghost_lay.is_some() { 6.0 } else { 0.0 };
+        let answer_gap = if answer_lay.is_some() { 4.0 } else { 0.0 };
+        let math_h = wrong_h + ghost_gap + ghost_h + answer_gap + answer_h;
         let tip_h = 8.0 + math_h + 14.0 + lines.len() as f32 * 23.0 + cue_h + 6.0;
         let card_rect = rect(x - 8.0, y + 2.0, w + 16.0, tip_h);
         // Seamless on-paper layout: no opaque box fill, no hairline divider,
@@ -1539,7 +1541,7 @@ impl App {
                 },
             );
             ghost_hit = Some(self.camera.to_screen(row_rect));
-            yy += ghost_h;
+            yy += 6.0 + ghost_h;
         }
         // Level 3: proved final answer (shown after dragging the corrected equation).
         if let Some(ref al) = answer_lay {
@@ -1567,7 +1569,7 @@ impl App {
                     color: alpha(ink, k),
                 },
             );
-            yy += answer_h;
+            yy += 4.0 + answer_h;
         }
         if let Some(cue_text) = cue {
             yy += 6.0;
@@ -1760,7 +1762,7 @@ impl App {
             let mut l = Layer::default();
             l.clear(1.0, false);
             let pt = |x: f32, y: f32| [x * k, (y - top) * k];
-            for k in n.alive() {
+            for k in n.alive().filter(|&k| !n.questions[k].auto) {
                 let q = n.questions[k].frame;
                 let c = pt(q.x, q.y);
                 let d = pt(q.right(), q.bottom());

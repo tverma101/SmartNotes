@@ -278,6 +278,8 @@ pub fn plain_polynomial_claim(input: &str) -> Option<(Step, Rational, char)> {
     let right = RationalFunction::from_expr(&right_expr).ok()?;
     if left.denominator.degree().unwrap_or(0) != 0
         || right.denominator.degree().unwrap_or(0) != 0
+        || !left.exclusions.is_empty()
+        || !right.exclusions.is_empty()
     {
         return None;
     }
@@ -341,4 +343,23 @@ fn single_variable_as_x(input: &str) -> Option<(char, String)> {
         .map(|c| if c == var { 'x' } else { c })
         .collect();
     Some((var, rewritten))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_polynomial_claim_rejects_domain_exclusions() {
+        for expr in ["x^0 = 1", "1/(1/x) = x", "(1/x)^(-1) = x", "(1/x)^0 = 1"] {
+            assert!(
+                plain_polynomial_claim(expr).is_none(),
+                "domain-excluded identity must not return standalone green: {expr}"
+            );
+        }
+        assert!(matches!(
+            plain_polynomial_claim("3(x+2)=3x+6"),
+            Some((Step::Right, _, 'x'))
+        ));
+    }
 }

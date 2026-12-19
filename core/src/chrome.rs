@@ -50,7 +50,11 @@ impl App {
         let note = &self.notes[id];
         let name = note.name.clone();
         let reader = self.reader_seen;
-        let qs: Vec<(usize, bool)> = note.alive().map(|q| (q, note.questions[q].completed)).collect();
+        let qs: Vec<(usize, bool)> = note
+            .alive()
+            .filter(|&q| !note.questions[q].auto)
+            .map(|q| (q, note.questions[q].completed))
+            .collect();
         // Written in, per question, in one pass over the items.
         let mut answered = vec![false; note.questions.len()];
         for (q, _) in note.writing() {
@@ -169,7 +173,7 @@ impl App {
         let Some(q) = self.focus else { return };
         let note = &self.notes[id];
         let Some(question) = note.questions.get(q) else { return };
-        let all: Vec<usize> = note.alive().collect();
+        let all: Vec<usize> = note.alive().filter(|&o| !note.questions[o].auto).collect();
         let Some(k) = all.iter().position(|&o| o == q) else { return };
         let rows = note.row(q);
         let check = check_state(note, q, rows.as_deref(), self.reader_seen);

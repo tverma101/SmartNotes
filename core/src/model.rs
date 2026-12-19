@@ -700,9 +700,9 @@ impl Note {
         value
     }
 
-    /// 1-based number shown on the tab.
+    /// 1-based number shown on the tab (ignoring invisible freeform regions).
     pub fn number(&self, q: usize) -> usize {
-        self.alive().position(|i| i == q).map_or(0, |n| n + 1)
+        self.alive().filter(|&i| !self.questions[i].auto).position(|i| i == q).map_or(0, |n| n + 1)
     }
     pub fn at(&self, x: f32, y: f32) -> Option<usize> {
         self.alive().find(|&q| self.questions[q].frame.has(x, y))
@@ -1112,14 +1112,18 @@ impl Note {
         let right = f.right().max(b.right() + 12.0).min(page.right());
         let limit = self
             .alive()
-            .filter(|&other| other != q)
+            .filter(|&other| other != q && !self.questions[other].auto)
             .map(|other| self.questions[other].frame)
             .filter(|g| g.y >= f.bottom() && g.x < right && left < g.right())
             .map(|g| g.y - 8.0)
             .fold(page.bottom(), f32::min);
         let bottom = f.bottom().max(b.bottom() + ROOM).min(limit).max(required.bottom());
         let preferred = rect(left, f.y, right - left, bottom - f.y);
-        let fits = |candidate: &Rect| self.alive().filter(|&other| other != q).all(|other| !candidate.overlaps(&self.questions[other].frame));
+        let fits = |candidate: &Rect| {
+            self.alive()
+                .filter(|&other| other != q && !self.questions[other].auto)
+                .all(|other| !candidate.overlaps(&self.questions[other].frame))
+        };
         if fits(&preferred) {
             return Some(preferred);
         }
@@ -1350,6 +1354,9 @@ impl Note {
     /// On a printed page the print can't move, so a frame only grows into
     /// free space and pushes nothing.
     fn make_room(&mut self, q: usize, bottom: f32) {
+        if self.questions[q].auto {
+            return;
+        }
         let f = self.questions[q].frame;
         if f.bottom() >= bottom {
             return;
@@ -1357,7 +1364,12 @@ impl Note {
         let page = page_at(f.y);
         if self.pages.get(page).is_some_and(|p| p.back.is_some()) {
             let wide = |g: &Rect| g.x < f.right() && f.x < g.right();
-            let next = self.alive().map(|o| self.questions[o].frame).filter(|g| g.y >= f.bottom() && wide(g)).map(|g| g.y - 8.0);
+            let next = self
+                .alive()
+                .filter(|&o| !self.questions[o].auto)
+                .map(|o| self.questions[o].frame)
+                .filter(|g| g.y >= f.bottom() && wide(g))
+                .map(|g| g.y - 8.0);
             let end = next.fold(page_rect(page).bottom() - 12.0, f32::min);
             self.questions[q].frame.h = (bottom.min(end) - f.y).max(f.h);
             return;
@@ -1365,7 +1377,10 @@ impl Note {
         let f = &mut self.questions[q].frame;
         f.h = bottom - f.y;
         let f = *f;
-        let below: Vec<usize> = self.alive().filter(|&o| o != q && self.questions[o].frame.y > f.y).collect();
+        let below: Vec<usize> = self
+            .alive()
+            .filter(|&o| o != q && !self.questions[o].auto && self.questions[o].frame.y > f.y)
+            .collect();
         for o in below {
             let g = self.questions[o].frame;
             let dy = f.bottom() + GAP - g.y;
@@ -1570,19 +1585,24 @@ impl Note {
     }
 
     pub fn completed_count(&self) -> usize {
-        self.alive().filter(|&q| self.questions[q].completed).count()
+        self.alive().filter(|&q| !self.questions[q].auto && self.questions[q].completed).count()
     }
 
-    /// A real worksheet: at least one box, none of them a scripted demo.
+    /// A real worksheet: at least one manual box, none of them a scripted demo.
     pub fn worksheet(&self) -> bool {
-        self.alive().next().is_some() && self.alive().all(|q| self.questions[q].script.is_none())
+        let mut manual = self.alive().filter(|&q| !self.questions[q].auto);
+        manual.next().is_some()
+            && self
+                .alive()
+                .filter(|&q| !self.questions[q].auto)
+                .all(|q| self.questions[q].script.is_none())
     }
 
     /// Sets the writer's own completion mark. Real worksheets only: a scripted
     /// demo question is not something the writer answered.
     pub fn set_completed(&mut self, q: usize, done: bool) -> bool {
         let Some(question) = self.questions.get_mut(q) else { return false };
-        if !question.alive || question.script.is_some() || question.completed == done {
+        if !question.alive || question.auto || question.script.is_some() || question.completed == done {
             return false;
         }
         question.completed = done;

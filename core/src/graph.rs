@@ -479,7 +479,11 @@ impl App {
     fn free_spot(&self, n: &Note, by: Rect, w: f32, h: f32) -> Rect {
         let page = page_at(by.y);
         let taken: Vec<Rect> = n.live_items().filter(|i| !matches!(i.body, Body::Link { .. })).map(|i| self.written(i)).collect();
-        let frames: Vec<Rect> = n.alive().map(|q| n.questions[q].frame).collect();
+        let frames: Vec<Rect> = n
+            .alive()
+            .filter(|&q| !n.questions[q].auto)
+            .map(|q| n.questions[q].frame)
+            .collect();
         let free = |r: &Rect| {
             let room = page_rect(page_at(r.y)).grow(-16.0);
             let on = r.x >= room.x && r.right() <= room.right() && r.y >= room.y && r.bottom() <= room.bottom();

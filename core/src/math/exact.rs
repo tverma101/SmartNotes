@@ -555,6 +555,58 @@ impl Algebraic {
         self.c.iter().all(|value| value.is_zero())
     }
 
+    /// Exact sign of `a + b*sqrt(2) + c*sqrt(3) + d*sqrt(6)` in `Q(sqrt(2), sqrt(3))`,
+    /// using zero-float exact rational squaring. Returns `None` only on rational overflow.
+    pub(super) fn sign(self) -> Option<Ordering> {
+        /// Exact sign of `a + b*sqrt(2)` in `Q(sqrt(2))`.
+        fn sign_q_sqrt2(a: Rational, b: Rational) -> Option<Ordering> {
+            let sa = a.numer().cmp(&0);
+            let sb = b.numer().cmp(&0);
+            match (sa, sb) {
+                (Ordering::Equal, Ordering::Equal) => Some(Ordering::Equal),
+                (Ordering::Greater | Ordering::Equal, Ordering::Greater | Ordering::Equal) => {
+                    Some(Ordering::Greater)
+                }
+                (Ordering::Less | Ordering::Equal, Ordering::Less | Ordering::Equal) => {
+                    Some(Ordering::Less)
+                }
+                _ => {
+                    // Opposite signs: compare a^2 vs 2*b^2 (never equal since b != 0 and sqrt(2) is irrational).
+                    let two = Rational::from_int(2);
+                    let diff = a.times(a)?.minus(two.times(b.times(b)?)?)?;
+                    Some(if diff.numer() > 0 { sa } else { sb })
+                }
+            }
+        }
+        let (a, b, c, d) = (self.c[0], self.c[1], self.c[2], self.c[3]);
+        let su = sign_q_sqrt2(a, b)?;
+        let sv = sign_q_sqrt2(c, d)?;
+        match (su, sv) {
+            (Ordering::Equal, Ordering::Equal) => Some(Ordering::Equal),
+            (Ordering::Greater | Ordering::Equal, Ordering::Greater | Ordering::Equal) => {
+                Some(Ordering::Greater)
+            }
+            (Ordering::Less | Ordering::Equal, Ordering::Less | Ordering::Equal) => {
+                Some(Ordering::Less)
+            }
+            _ => {
+                // Opposite signs for u + v*sqrt(3) with u = a + b*sqrt(2), v = c + d*sqrt(2):
+                // compare u^2 vs 3*v^2 inside Q(sqrt(2)) (never equal since v != 0 and sqrt(3) not in Q(sqrt(2))).
+                let two = Rational::from_int(2);
+                let three = Rational::from_int(3);
+                let six = Rational::from_int(6);
+                let u2_0 = a.times(a)?.plus(two.times(b.times(b)?)?)?;
+                let u2_1 = two.times(a.times(b)?)?;
+                let three_v2_0 = three.times(c.times(c)?)?.plus(six.times(d.times(d)?)?)?;
+                let three_v2_1 = six.times(c.times(d)?)?;
+                let delta_0 = u2_0.minus(three_v2_0)?;
+                let delta_1 = u2_1.minus(three_v2_1)?;
+                let sd = sign_q_sqrt2(delta_0, delta_1)?;
+                Some(if sd == Ordering::Greater { su } else { sv })
+            }
+        }
+    }
+
     pub(super) fn add(self, o: Self) -> Option<Self> {
         let mut c = [Rational::ZERO; 4];
         for (i, slot) in c.iter_mut().enumerate() {
@@ -1216,5 +1268,34 @@ pub(super) fn eval_constant(expr: &Expr) -> Result<Algebraic, StepError> {
         Expr::X | Expr::Exp(_, _) | Expr::Log { .. } | Expr::Pi | Expr::E | Expr::Angle(_, _) => {
             Err(StepError::UnsupportedTrig)
         }
+    }
+}
+
+#[cfg(test)]
+mod sign_tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    fn alg(c0: i128, c1: i128, c2: i128, c3: i128) -> Algebraic {
+        Algebraic {
+            c: [
+                Rational::from_int(c0),
+                Rational::from_int(c1),
+                Rational::from_int(c2),
+                Rational::from_int(c3),
+            ],
+        }
+    }
+
+    #[test]
+    fn algebraic_exact_sign_in_q_sqrt2_sqrt3() {
+        assert_eq!(alg(0, 0, 0, 0).sign(), Some(Ordering::Equal));
+        assert_eq!(alg(5, 0, -2, 0).sign(), Some(Ordering::Greater)); // 5 - 2*sqrt(3) > 0
+        assert_eq!(alg(0, -1, 1, 0).sign(), Some(Ordering::Greater)); // sqrt(3) - sqrt(2) > 0
+        assert_eq!(alg(0, 1, -1, 0).sign(), Some(Ordering::Less)); // sqrt(2) - sqrt(3) < 0
+        assert_eq!(alg(1, 1, 1, -1).sign(), Some(Ordering::Greater)); // 1 + sqrt(2) + sqrt(3) - sqrt(6) > 0
+        assert_eq!(alg(-1, -1, -1, 1).sign(), Some(Ordering::Less));
+        assert_eq!(alg(3, -2, 0, 0).sign(), Some(Ordering::Greater)); // 3 - 2*sqrt(2) > 0
+        assert_eq!(alg(0, -2, 0, 1).sign(), Some(Ordering::Less)); // sqrt(6) - 2*sqrt(2) < 0
     }
 }
