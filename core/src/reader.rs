@@ -14,7 +14,7 @@
 
 use crate::check::{check_with_cache, check_with_cache_and_deps, CheckCache, LineState};
 use crate::line_input::{build, Input};
-use crate::lines::{group, Group};
+use crate::lines::Group;
 use crate::math::{check_bracket, check_partial, parse_cell, CellVerdict, DivKind, StepError};
 use crate::model::{Id, Item, Note};
 use crate::transcript::{canonical, VERSION as TRANSCRIPT_VERSION};
@@ -306,6 +306,76 @@ pub trait BatchSink {
     }
 
     fn send(&self, batch: Batch) -> bool;
+
+    /// Marks any in-flight batch stale so the worker can abort its decode
+    /// early instead of finishing superseded ink.
+    fn cancel(&self) {}
+}
+
+/// Bounded per-line read cache shared by async shell workers so editing line K
+/// of a derivation or filling cell K of a scaffold reuses unchanged line reads
+/// instead of re-running O(K^2) neural inferences. Only completed reads (never
+/// cancelled or unloaded-session reads) should be inserted.
+pub struct LineReadCache {
+    key: String,
+    reads: HashMap<u64, Read>,
+    order: VecDeque<u64>,
+    capacity: usize,
+}
+
+impl Default for LineReadCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LineReadCache {
+    pub fn new() -> Self {
+        Self::with_capacity(MAX_READS)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        LineReadCache {
+            key: String::new(),
+            reads: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Switches the cache's reader/bundle identity, dropping stale reads if
+    /// the bundle or configuration changed.
+    pub fn set_key(&mut self, key: &str) {
+        if self.key != key {
+            self.key.clear();
+            self.key.push_str(key);
+            self.reads.clear();
+            self.order.clear();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.reads.clear();
+        self.order.clear();
+    }
+
+    pub fn get(&self, fingerprint: u64) -> Option<&Read> {
+        self.reads.get(&fingerprint)
+    }
+
+    pub fn insert(&mut self, fingerprint: u64, read: Read) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.reads.entry(fingerprint) {
+            e.insert(read);
+            return;
+        }
+        self.reads.insert(fingerprint, read);
+        self.order.push_back(fingerprint);
+        while self.reads.len() > self.capacity {
+            if let Some(old) = self.order.pop_front() {
+                self.reads.remove(&old);
+            }
+        }
+    }
 }
 
 /// Bounded in-memory results. Keys cover the exact ink, question, reader and
@@ -440,13 +510,15 @@ impl Cache {
                 min_probs.push(read.min_prob);
             }
             // An accepted printed premise is the previous line the ink is
-            // judged against: exact text-layer text, translated like a
-            // reader line in this reader's format, with no alternatives.
-            // It takes part only when at least one ink line was read, and
-            // its own state is stripped before the outcome is returned:
-            // the premise is print, not student work. Untranslatable
-            // print simply never becomes context, so the ink stays grey.
-            let premise = note.premise_text(q).and_then(|t| canonical(format, t));
+            // judged against: exact text-layer text (never the handwriting
+            // reader's LaTeX format), with no alternatives. It takes part only
+            // when at least one ink line was read, and its own state is
+            // stripped before the outcome is returned: the premise is print,
+            // not student work. Untranslatable print simply never becomes
+            // context, so the ink stays grey.
+            let premise = note
+                .premise_text(q)
+                .and_then(|t| canonical(TextFormat::Exact, t));
             let (full_texts, full_alts, full_probs, count) = match &premise {
                 Some(p) if !texts.is_empty() => {
                     let mut ft = vec![p.clone()];
@@ -850,9 +922,9 @@ pub fn outcome_from_reads_cached(
 }
 
 /// [`outcome_from_reads_cached`] with the question's accepted printed
-/// premise as the previous line. The premise is exact text-layer text:
-/// it is translated in the reader's format like any other line, carries
-/// probability 1.0 (it is read from the file, not recognised), and its
+/// premise as the previous line. The premise is exact PDF text-layer text
+/// (translated as [`TextFormat::Exact`], never the reader's LaTeX format),
+/// carries probability 1.0 (it is read from the file, not recognised), and its
 /// own state is stripped from the outcome. When no ink line was read, or
 /// the premise cannot be translated, it takes no part and the ink stays
 /// grey exactly as without one.
@@ -862,12 +934,14 @@ pub fn outcome_with_premise_cached(
     cache: &mut CheckCache,
     premise: Option<&str>,
 ) -> Outcome {
-    let premise = premise.and_then(|t| canonical(format, t)).filter(|_| {
-        reads
-            .iter()
-            .next()
-            .is_some_and(|r| transcript(r, format).is_some())
-    });
+    let premise = premise
+        .and_then(|t| canonical(TextFormat::Exact, t))
+        .filter(|_| {
+            reads
+                .iter()
+                .next()
+                .is_some_and(|r| transcript(r, format).is_some())
+        });
     let Some(premise) = premise else {
         return outcome_inner(reads, format, cache);
     };
@@ -984,12 +1058,24 @@ pub fn scaffold_batch(note: &Note, q: usize) -> Option<(Vec<Option<Input>>, Scaf
         touching.sort_unstable();
         touching.dedup();
         cell_lines.push(touching);
+        // Union the cell rect with the strokes assigned to it so any digit
+        // tail overhanging the cell edge still fits inside the raster instead
+        // of being clipped at the bitmap border.
+        let (mut left, mut right, mut top, mut bottom) =
+            (rect.x, rect.x + rect.w, rect.y, rect.y + rect.h);
+        for &i in &cell_strokes[c] {
+            let b = strokes[i].bounds;
+            left = left.min(b.x);
+            right = right.max(b.right());
+            top = top.min(b.y);
+            bottom = bottom.max(b.bottom());
+        }
         let group = Group {
             strokes: cell_strokes[c].clone(),
-            left: rect.x,
-            right: rect.x + rect.w,
-            top: rect.y,
-            bottom: rect.y + rect.h,
+            left,
+            right,
+            top,
+            bottom,
             fingerprint: 0,
         };
         cell_inputs.push(build(&strokes, &group).ok());
@@ -1006,8 +1092,8 @@ pub fn scaffold_batch(note: &Note, q: usize) -> Option<(Vec<Option<Input>>, Scaf
 /// cell is grey, else green when a touching cell is right; a line no
 /// cell touches (ink outside the scaffold) is grey. Red needs every
 /// inked cell's read at [`RED_MIN_PROB`] or better, and every cell's
-/// plausible alternatives must leave the whole record's verdicts
-/// unchanged, or the affected cells stay grey.
+/// single-cell and joint 2-cell plausible alternatives must leave the
+/// record's verdicts unchanged, or the affected cells stay grey.
 pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatch) -> Outcome {
     fn parsed_of(reads: &[Read], format: TextFormat) -> Vec<Option<(i64, String)>> {
         reads.iter().map(|r| transcript(r, format).and_then(|t| parse_cell(&t))).collect()
@@ -1028,35 +1114,128 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
             }
         }
     }
-    let texts_of = |reads: &[Read]| -> Vec<Option<String>> {
-        reads.iter().map(|r| transcript(r, format)).collect()
+    let min_cells = match batch.kind {
+        DivKind::Bracket => 3,
+        DivKind::Partial => 4,
     };
-    let transcripts = texts_of(reads);
+    if reads.len() < min_cells
+        || batch.cell_ink.len() < reads.len()
+        || batch.cell_lines.len() < reads.len()
+    {
+        return Outcome {
+            states: vec![LineState::Unsupported(StepError::LongDivisionForm); batch.lines],
+            texts: vec![String::new(); batch.lines],
+        };
+    }
+    let transcripts: Vec<Option<String>> = reads.iter().map(|r| transcript(r, format)).collect();
     let parsed = parsed_of(reads, format);
     let mut verdicts = judge(&parsed, batch.kind);
-    // Alternative readings: a single cell read another way may change
-    // the record (a divisor of 7 read as 1 changes every expectation),
-    // so any cell whose alternatives move any verdict stays grey.
-    let mut ambiguous = vec![false; reads.len()];
-    for (i, read) in reads.iter().enumerate() {
-        for alt in &read.alternatives {
-            let mut variant = parsed.clone();
-            variant[i] = canonical(format, alt).and_then(|t| parse_cell(&t));
+    if verdicts.len() < reads.len() {
+        verdicts.resize(reads.len(), CellVerdict::Grey);
+    }
+    // Parse and deduplicate each cell's alternatives once, dropping only those
+    // that parse identically to the main cell value.
+    let cell_alts: Vec<Vec<Option<(i64, String)>>> = reads
+        .iter()
+        .enumerate()
+        .map(|(i, read)| {
+            let mut alts = Vec::new();
+            for alt in &read.alternatives {
+                let p = canonical(format, alt).and_then(|t| parse_cell(&t));
+                if p != parsed[i] && !alts.contains(&p) {
+                    alts.push(p);
+                }
+            }
+            alts
+        })
+        .collect();
+    // Alternative readings: test every single-cell alternative and every joint
+    // 2-cell pair of alternatives (e.g. Divisor + Dividend) under a shared
+    // check budget. Any cell whose verdict moves in any checked variant stays
+    // grey; exhausting the budget fails closed by greying every cell.
+    const SCAFFOLD_VARIANT_CHECKS: usize = 8192;
+    let mut left = SCAFFOLD_VARIANT_CHECKS;
+    let mut exhausted = false;
+    let mut ambiguous = vec![false; verdicts.len()];
+    let mut variant = parsed.clone();
+    'singles: for i in 0..reads.len() {
+        if ambiguous.iter().all(|a| *a) {
+            break;
+        }
+        let saved = variant[i].clone();
+        for alt in &cell_alts[i] {
+            if ambiguous.iter().all(|a| *a) {
+                break;
+            }
+            if left == 0 {
+                exhausted = true;
+                break 'singles;
+            }
+            left -= 1;
+            variant[i] = alt.clone();
             let moved = judge(&variant, batch.kind);
-            // One cell read another way can move other cells' verdicts
-            // (a divisor of 7 read as 1 changes every expectation), so
-            // every cell it moves stays grey, not just this one.
             for (j, (a, b)) in moved.iter().zip(&verdicts).enumerate() {
                 if a != b {
                     ambiguous[j] = true;
                 }
             }
         }
+        variant[i] = saved;
+    }
+    'pairs: for i in 0..reads.len() {
+        if exhausted || ambiguous.iter().all(|a| *a) {
+            break;
+        }
+        if cell_alts[i].is_empty() {
+            continue;
+        }
+        let saved_i = variant[i].clone();
+        for j in (i + 1)..reads.len() {
+            if ambiguous.iter().all(|a| *a) {
+                break 'pairs;
+            }
+            if cell_alts[j].is_empty() {
+                continue;
+            }
+            let saved_j = variant[j].clone();
+            for alt_i in &cell_alts[i] {
+                variant[i] = alt_i.clone();
+                for alt_j in &cell_alts[j] {
+                    if ambiguous.iter().all(|a| *a) {
+                        variant[j] = saved_j;
+                        variant[i] = saved_i;
+                        break 'pairs;
+                    }
+                    if left == 0 {
+                        exhausted = true;
+                        variant[j] = saved_j;
+                        variant[i] = saved_i;
+                        break 'pairs;
+                    }
+                    left -= 1;
+                    variant[j] = alt_j.clone();
+                    let moved = judge(&variant, batch.kind);
+                    for (k, (a, b)) in moved.iter().zip(&verdicts).enumerate() {
+                        if a != b {
+                            ambiguous[k] = true;
+                        }
+                    }
+                }
+            }
+            variant[j] = saved_j;
+        }
+        variant[i] = saved_i;
+    }
+    if exhausted {
+        ambiguous.fill(true);
     }
     // Red's confidence bar, applied to the whole record: one weak cell
     // can change what every other cell should hold.
     let strong = reads.iter().zip(&batch.cell_ink).zip(&transcripts).all(|((r, ink), text)| {
-        !ink || text.is_none() || r.min_prob.is_some_and(|prob| prob >= RED_MIN_PROB)
+        !ink
+            || text.is_none()
+            || r.min_prob
+                .is_some_and(|prob| prob.is_finite() && (0.0..=1.0).contains(&prob) && prob >= RED_MIN_PROB)
     });
     let weak_red: Vec<bool> = verdicts
         .iter()
@@ -1068,13 +1247,15 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
         }
     }
     let grey_reason = |i: usize| -> StepError {
-        if ambiguous[i] {
+        if ambiguous.get(i).copied().unwrap_or(false) {
             StepError::AmbiguousReading
-        } else if weak_red[i] {
+        } else if weak_red.get(i).copied().unwrap_or(false) {
             StepError::WeakReading
-        } else if !batch.cell_ink[i] {
+        } else if !batch.cell_ink.get(i).copied().unwrap_or(false) {
             StepError::LongDivisionForm
-        } else if transcripts[i].is_none() || parsed[i].is_none() {
+        } else if transcripts.get(i).is_none_or(Option::is_none)
+            || parsed.get(i).is_none_or(Option::is_none)
+        {
             StepError::Unreadable
         } else {
             StepError::LongDivisionForm
@@ -1087,6 +1268,7 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
             .cell_lines
             .iter()
             .enumerate()
+            .take(verdicts.len())
             .filter(|(_, lines)| lines.contains(&l))
             .map(|(i, _)| i)
             .collect();
@@ -1095,7 +1277,7 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
         }
         texts[l] = touching
             .iter()
-            .filter_map(|&i| transcripts[i].clone())
+            .filter_map(|&i| transcripts.get(i).and_then(Clone::clone))
             .collect::<Vec<_>>()
             .join(" ");
         if let Some(i) = touching.iter().copied().find(|&i| matches!(verdicts[i], CellVerdict::Wrong(_))) {
@@ -1130,9 +1312,10 @@ fn question_lines(note: &Note, q: usize) -> (Vec<&Item>, Vec<Group>) {
     if note.questions.get(q).is_none_or(|q| !q.alive) {
         return (Vec::new(), Vec::new());
     }
-    let strokes: Vec<&Item> = note.in_question(q).collect();
-    let groups = group(&strokes);
-    (strokes, groups)
+    let rows = note.rows(q);
+    let items = note.items();
+    let strokes: Vec<&Item> = rows.ids.iter().map(|&k| &items[k]).collect();
+    (strokes, rows.groups.clone())
 }
 
 fn proof_key(
@@ -2112,5 +2295,171 @@ mod tests {
         let reads = [Read::sure_with_alternatives("1/2=0.5", vec!["1/2 = 0.5".into()])];
         let outcome = outcome_from_reads(&reads, TextFormat::Exact);
         assert_eq!(outcome.states, [LineState::Premise]);
+    }
+
+    #[test]
+    fn scaffold_joint_two_cell_alternatives_prevent_false_red_and_false_green() {
+        // Issue #296 False-Red repro: true student work 17 / 6 = 2 R 5, product 12,
+        // remainder 5, misread as 18 / 5 with single-cell alternatives 6 and 17.
+        // Neither single-cell variant changes cell 2's verdict, only the joint
+        // 2-cell variant (6, 17) does; cell 2 must stay grey, never red.
+        let batch = ScaffoldBatch {
+            kind: DivKind::Bracket,
+            lines: 4,
+            cell_lines: vec![vec![0], vec![0], vec![1], vec![2], vec![3]],
+            cell_ink: vec![true; 5],
+        };
+        let false_red = vec![
+            Read::sure_with_alternatives("5", vec!["6".into()]).with_min_prob(0.99),
+            Read::sure_with_alternatives("18", vec!["17".into()]).with_min_prob(0.99),
+            Read::sure("2").with_min_prob(0.99),
+            Read::sure("12").with_min_prob(0.99),
+            Read::sure("5").with_min_prob(0.99),
+        ];
+        let out = scaffold_outcome(&false_red, TextFormat::Latex, &batch);
+        assert_eq!(
+            out.states[1],
+            LineState::Unsupported(StepError::AmbiguousReading),
+            "joint 2-cell alt must grey quotient instead of false red: {:?}",
+            out.states
+        );
+
+        // Issue #296 False-Green repro: wrong quotient 3 under 17 / 6, where
+        // (5, 18), (6, 18), and (5, 17) all agree on quotient 3, but joint (6, 17)
+        // disagrees; cell 2 must stay grey, never green.
+        let false_green = vec![
+            Read::sure_with_alternatives("5", vec!["6".into()]).with_min_prob(0.99),
+            Read::sure_with_alternatives("18", vec!["17".into()]).with_min_prob(0.99),
+            Read::sure("3").with_min_prob(0.99),
+            Read::sure("15").with_min_prob(0.99),
+            Read::sure("3").with_min_prob(0.99),
+        ];
+        let out = scaffold_outcome(&false_green, TextFormat::Latex, &batch);
+        assert_eq!(
+            out.states[1],
+            LineState::Unsupported(StepError::AmbiguousReading),
+            "joint 2-cell alt must grey quotient instead of false green: {:?}",
+            out.states
+        );
+
+        // Non-finite or out-of-range min_prob constructed directly on Read never
+        // clears the red confidence bar, and short/mismatched batches fail closed
+        // without panicking.
+        let mut bogus = Read::sure("99");
+        bogus.min_prob = Some(f64::INFINITY);
+        let reads = vec![
+            Read::sure("5").with_min_prob(0.99),
+            Read::sure("18").with_min_prob(0.99),
+            bogus,
+            Read::sure("15").with_min_prob(0.99),
+            Read::sure("3").with_min_prob(0.99),
+        ];
+        let out = scaffold_outcome(&reads, TextFormat::Latex, &batch);
+        assert_eq!(out.states[1], LineState::Unsupported(StepError::WeakReading));
+
+        let short = scaffold_outcome(&[Read::sure("5")], TextFormat::Latex, &batch);
+        assert_eq!(short.states.len(), 4);
+        assert!(short
+            .states
+            .iter()
+            .all(|s| matches!(s, LineState::Unsupported(StepError::LongDivisionForm))));
+    }
+
+    #[test]
+    fn printed_pdf_premises_always_translate_as_exact_not_latex() {
+        let mut cache = CheckCache::new();
+        // Under Latex format, `join_digit_gaps` would silently merge `"3  2x = 8"`
+        // into `"32x = 8"`, falsely proving `x = 1/4` green and `x = 4` red.
+        let reads_wrong = [Read::sure("x = \\frac{1}{4}").with_min_prob(0.99)];
+        let out_wrong = outcome_with_premise_cached(
+            &reads_wrong,
+            TextFormat::Latex,
+            &mut cache,
+            Some("3  2x = 8"),
+        );
+        assert_ne!(out_wrong.states[0], LineState::Proven, "{:?}", out_wrong.states);
+
+        let reads_right = [Read::sure("x = 4").with_min_prob(0.99)];
+        let out_right = outcome_with_premise_cached(
+            &reads_right,
+            TextFormat::Latex,
+            &mut cache,
+            Some("3  2x = 8"),
+        );
+        assert!(
+            !matches!(out_right.states[0], LineState::Wrong { .. }),
+            "problem number must not merge into equation: {:?}",
+            out_right.states
+        );
+
+        // Plain-text PDF premises rejected by Latex translation (e.g. `2^(x+1) = 8`,
+        // `2^-1 = 1/2`) still supply exact context for Latex handwriting reads.
+        let reads_exp = [Read::sure("x = 2").with_min_prob(0.99)];
+        let out_exp = outcome_with_premise_cached(
+            &reads_exp,
+            TextFormat::Latex,
+            &mut cache,
+            Some("2^(x+1) = 8"),
+        );
+        assert_eq!(out_exp.states, [LineState::Proven]);
+    }
+
+    #[test]
+    fn scaffold_batch_unions_overhanging_stroke_bounds() {
+        use crate::draw::rect;
+        use crate::math::DivKind;
+        use crate::model::{Item, Nib, Point, Question};
+        use crate::scaffold::DivScaffold;
+        use crate::theme::INK;
+
+        let mut note = Note::blank(1, "div", INK);
+        let frame = rect(20.0, 20.0, 420.0, 420.0);
+        let scaffold = DivScaffold { kind: DivKind::Bracket, rel: rect(10.0, 10.0, 380.0, 380.0) };
+        note.questions.push(Question {
+            frame,
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: Some(scaffold),
+        });
+        let (_, divisor_rect) = scaffold.cells(frame)[0];
+        // Draw a vertical bar whose middle is inside the divisor cell, with its
+        // top overhanging above the cell edge.
+        let cx = divisor_rect.x + divisor_rect.w * 0.5;
+        let top_y = divisor_rect.y - 10.0;
+        let bot_y = divisor_rect.y + divisor_rect.h * 0.75;
+        let mut item = Item::ink(
+            vec![Point { x: cx, y: top_y, r: 2.0 }, Point { x: cx, y: bot_y, r: 2.0 }],
+            Nib::Ball,
+            INK,
+        );
+        item.question = Some(0);
+        note.items_mut().push(item);
+
+        let (inputs, _) = scaffold_batch(&note, 0).expect("scaffold batch");
+        let divisor = inputs[0].as_ref().expect("divisor raster");
+        let top_mapped = divisor.strokes[0].points[0][1];
+        assert!(
+            top_mapped >= 0.0 && top_mapped < crate::line_input::HEIGHT as f32,
+            "overhanging tip must map inside bitmap, got y={top_mapped}"
+        );
+    }
+
+    #[test]
+    fn line_read_cache_evicts_and_invalidates_on_key_change() {
+        let mut cache = LineReadCache::with_capacity(2);
+        cache.set_key("bundle-a");
+        cache.insert(1, Read::sure("x=1"));
+        cache.insert(2, Read::sure("x=2"));
+        assert_eq!(cache.get(1).and_then(|r| r.text.as_deref()), Some("x=1"));
+        cache.insert(3, Read::sure("x=3"));
+        assert!(cache.get(1).is_none(), "oldest fingerprint evicted");
+        assert_eq!(cache.get(2).and_then(|r| r.text.as_deref()), Some("x=2"));
+        assert_eq!(cache.get(3).and_then(|r| r.text.as_deref()), Some("x=3"));
+        cache.set_key("bundle-b");
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(3).is_none());
     }
 }

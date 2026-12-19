@@ -119,6 +119,7 @@ const EXPLAIN: i64 = 18;
 const EXPLAIN_SAVE: i64 = 19;
 const READER_DOWNLOAD: i64 = 20;
 const READER_CANCEL: i64 = 21;
+#[allow(dead_code)]
 const READER_ENABLED: i64 = 22;
 const READER_DELETE: i64 = 23;
 
@@ -162,9 +163,11 @@ fn pass_on(asks: Vec<Ask>) {
     let mut out = ASKS.lock().unwrap();
     // Closing one box to open another shouldn't drop the keyboard in between.
     let keyboard = asks.iter().rposition(|a| matches!(a, Ask::Keyboard(_)));
+    let reader_enabled = asks.iter().rposition(|a| matches!(a, Ask::ReaderEnabled(_)));
     for (i, ask) in asks.into_iter().enumerate() {
         let (what, id) = match ask {
             Ask::Keyboard(_) if keyboard != Some(i) => continue,
+            Ask::ReaderEnabled(_) if reader_enabled != Some(i) => continue,
             Ask::Keyboard(keys) => (
                 KEYBOARD,
                 match keys {
@@ -203,7 +206,15 @@ fn pass_on(asks: Vec<Ask>) {
             }
             Ask::ReaderDownload => (READER_DOWNLOAD, 0),
             Ask::ReaderDownloadCancel => (READER_CANCEL, 0),
-            Ask::ReaderEnabled(on) => (READER_ENABLED, on as u64),
+            // Apply the reader switch synchronously on the app thread instead
+            // of bouncing asynchronously through the Java UI thread so quick
+            // Disable -> Enable toggles cannot race behind a newly sent batch.
+            Ask::ReaderEnabled(on) => {
+                if let Some(reader) = READER.get() {
+                    reader.set_enabled(on);
+                }
+                continue;
+            }
             Ask::ReaderDelete => (READER_DELETE, 0),
         };
         out.push(what | (id as i64) << 8);

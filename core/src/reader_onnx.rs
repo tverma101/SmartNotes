@@ -963,13 +963,16 @@ impl<S: StepSession> OnnxReader<S> {
     }
 
     pub fn read_detailed(&mut self, input: &Input) -> Detailed {
-        let _ = self.bound(); // checked again at the gate; cheap and total
         if input.width == 0 || input.height == 0 || input.pixels.len() != input.width * input.height {
             return Detailed::refused(Why::BadInput);
         }
         if !preprocess_into(&input.pixels, input.width, input.height, &mut self.plane) {
             return Detailed::refused(Why::Blank);
         }
+        let bound = match self.bound() {
+            Err(why) => return Detailed::refused(why),
+            Ok(b) => b,
+        };
         self.pixels.clear();
         self.pixels.resize(3 * self.plane.len(), 0.0);
         let plen = self.plane.len();
@@ -982,7 +985,8 @@ impl<S: StepSession> OnnxReader<S> {
         if cross.len() != CROSS_LEN {
             return Detailed::refused(Why::Session);
         }
-        let mut out = decode(&mut self.session, &cross, self.cancel.as_deref(), &self.bundle.id_to_token);
+        let (mut out, snapshots) =
+            decode(&mut self.session, &cross, self.cancel.as_deref(), &self.bundle.id_to_token);
         if matches!(out.why, Some(Why::Session | Why::Cancelled)) {
             return out;
         }
@@ -1002,14 +1006,6 @@ impl<S: StepSession> OnnxReader<S> {
             }
             return out;
         }
-        out.alternatives = plausible_alternatives(&out, &self.bundle.id_to_token, &text);
-        let bound = match self.bound() {
-            Err(why) => {
-                out.why = Some(why);
-                return out;
-            }
-            Ok(b) => b,
-        };
         let first_span = spans.first().copied();
         for (span, prob) in spans {
             if prob < bound {
@@ -1023,12 +1019,36 @@ impl<S: StepSession> OnnxReader<S> {
                 _ => {}
             }
         }
-        // Refuse-only layout guard, last: it may only demote a line the
-        // confidence gate just accepted, never rescue or edit one.
+        // Refuse-only layout guard, before running continuation rollouts:
+        // a refused read never returns alternatives anyway, so skipping
+        // forced continuations on low-confidence/refused lines saves up to
+        // 3x decoder work per unreadable line.
         if out.why.is_none() && leading_minus_fraction_conflict(input, &text) {
             out.why = Some(Why::UnsupportedLeadingMinus);
             let (span, prob) = first_span.unwrap_or((Span { from: 0, to: 1 }, out.min_prob.unwrap_or(1.0)));
             out.uncertain.push(Uncertain { span, prob });
+        }
+        if out.why.is_none() {
+            if !snapshots.is_empty() {
+                match continuations(
+                    &mut self.session,
+                    &cross,
+                    self.cancel.as_deref(),
+                    &self.bundle.id_to_token,
+                    &out,
+                    &snapshots,
+                ) {
+                    Ok(conts) => out.continuations = conts,
+                    Err(why) => {
+                        // Cancellation or session failure during forced
+                        // continuations must fail closed rather than returning
+                        // a Sure read stripped of its safety alternatives.
+                        out.why = Some(why);
+                        return out;
+                    }
+                }
+            }
+            out.alternatives = plausible_alternatives(&out, &self.bundle.id_to_token, &text);
         }
         out
     }
@@ -1056,12 +1076,29 @@ impl<S: StepSession> LineReader for OnnxReader<S> {
 /// token other than the chosen one) and its softmax probability, aligned
 /// with the chosen ids; ties keep the first index, so the evidence is
 /// deterministic. `cancel`, when present, is polled before each step.
+/// A KV-cache snapshot saved only for the top [`MAX_CONTINUATION_SEEDS`]
+/// contested greedy steps, avoiding cloning the growing KV cache on every
+/// token step.
+struct SeedSnapshot {
+    rprob: f64,
+    pos: usize,
+    runner: i32,
+    present: Vec<f32>,
+}
+
+fn seed_cmp(a_prob: f64, a_pos: usize, b_prob: f64, b_pos: usize) -> std::cmp::Ordering {
+    b_prob
+        .partial_cmp(&a_prob)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then(a_pos.cmp(&b_pos))
+}
+
 fn decode<S: StepSession>(
     session: &mut S,
     cross: &[f32],
     cancel: Option<&std::sync::atomic::AtomicBool>,
     table: &[String],
-) -> Detailed {
+) -> (Detailed, Vec<SeedSnapshot>) {
     let mut out = Detailed {
         text: None,
         token_ids: Vec::new(),
@@ -1075,10 +1112,10 @@ fn decode<S: StepSession>(
         uncertain: Vec::new(),
         why: None,
     };
-    // The present state returned by each greedy step, kept so a forced
-    // runner-up token can be continued from exactly the state the greedy
-    // prefix had reached. Bounded by the token cap.
-    let mut presents: Vec<Vec<f32>> = Vec::new();
+    // Retain KV-cache snapshots only for the top MAX_CONTINUATION_SEEDS
+    // contested non-EOS positions, cutting memory from O(T^2) (~103 MiB at
+    // MAX_TOKENS) to at most 3 snapshots.
+    let mut snapshots: Vec<SeedSnapshot> = Vec::with_capacity(MAX_CONTINUATION_SEEDS + 1);
     let mut past = vec![0.0f32; SELF_LEN];
     let mut cur = BOS;
     let mut prev = -1i32;
@@ -1087,7 +1124,7 @@ fn decode<S: StepSession>(
     for pos in 0..MAX_TOKENS {
         if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
             out.why = Some(Why::Cancelled);
-            return out;
+            return (out, Vec::new());
         }
         let mask_len = pos + 2;
         let mut mask = vec![0.0f32; mask_len];
@@ -1096,15 +1133,14 @@ fn decode<S: StepSession>(
             Some(v) => v,
             None => {
                 out.why = Some(Why::Session);
-                return out;
+                return (out, Vec::new());
             }
         };
         if logits.len() != VOCAB || present.is_empty() || present.len() % SELF_LEN != 0 {
             out.why = Some(Why::Session);
-            return out;
+            return (out, Vec::new());
         }
         past = present;
-        presents.push(past.clone());
         let mut best = 0usize;
         for i in 1..VOCAB {
             if logits[i] > logits[best] {
@@ -1114,7 +1150,7 @@ fn decode<S: StepSession>(
         let peak = logits[best] as f64;
         if !peak.is_finite() {
             out.why = Some(Why::Session);
-            return out;
+            return (out, Vec::new());
         }
         let sum: f64 = logits.iter().map(|v| (*v as f64 - peak).exp()).sum();
         let prob = if sum > 0.0 && sum.is_finite() { (1.0 / sum).clamp(0.0, 1.0) } else { 0.0 };
@@ -1146,7 +1182,7 @@ fn decode<S: StepSession>(
             out.runner_ids.push(runner_id);
             out.runner_probs.push(runner_prob);
             out.why = Some(Why::UnknownToken);
-            return out;
+            return (out, Vec::new());
         }
         let id = best as i32;
         if id == prev {
@@ -1157,11 +1193,30 @@ fn decode<S: StepSession>(
                 out.probs.push(prob);
                 out.runner_ids.push(runner_id);
                 out.runner_probs.push(runner_prob);
-                return out;
+                return (out, Vec::new());
             }
         } else {
             prev = id;
             run = 1;
+        }
+        if runner_prob.is_finite()
+            && runner_prob >= CONTINUATION_RUNNER_MIN
+            && nameable_content(table, runner_id)
+        {
+            let qualifies = snapshots.len() < MAX_CONTINUATION_SEEDS
+                || snapshots.last().is_some_and(|worst| {
+                    seed_cmp(runner_prob, pos, worst.rprob, worst.pos) == std::cmp::Ordering::Less
+                });
+            if qualifies {
+                snapshots.push(SeedSnapshot {
+                    rprob: runner_prob,
+                    pos,
+                    runner: runner_id,
+                    present: past.clone(),
+                });
+                snapshots.sort_by(|a, b| seed_cmp(a.rprob, a.pos, b.rprob, b.pos));
+                snapshots.truncate(MAX_CONTINUATION_SEEDS);
+            }
         }
         out.token_ids.push(id);
         out.probs.push(prob);
@@ -1169,13 +1224,11 @@ fn decode<S: StepSession>(
         out.runner_probs.push(runner_prob);
         cur = best as i64;
     }
-    if reached_eos {
-        out.continuations = continuations(session, cross, cancel, table, &out, &presents);
-    }
     if !reached_eos {
         out.why = Some(Why::NoEos);
+        snapshots.clear();
     }
-    out
+    (out, snapshots)
 }
 
 /// Whether a token id names a content glyph an alternative may use: not
@@ -1197,35 +1250,21 @@ fn nameable_content(table: &[String], id: i32) -> bool {
 /// chosen one and the suffix is re-decoded greedily from the state the
 /// greedy prefix had reached, so a repeated glyph can change
 /// consistently instead of one occurrence at a time. A continuation that
-/// cancels, fails, degenerates or never stops offers no alternative. The
-/// greedy read itself is already complete when this runs and never
-/// depends on the outcome.
+/// degenerates or never stops offers no alternative; cancellation or a
+/// session failure propagates `Err(Why)` so the line fails closed instead
+/// of returning a `Sure` read missing its safety alternatives.
 fn continuations<S: StepSession>(
     session: &mut S,
     cross: &[f32],
     cancel: Option<&std::sync::atomic::AtomicBool>,
     table: &[String],
     greedy: &Detailed,
-    presents: &[Vec<f32>],
-) -> Vec<String> {
-    let mut seeds: Vec<(f64, usize, i32)> = Vec::new();
-    for pos in 0..greedy.token_ids.len() {
-        if greedy.token_ids[pos] == EOS as i32 {
-            continue;
-        }
-        let Some(&runner) = greedy.runner_ids.get(pos) else { continue };
-        let rprob = greedy.runner_probs.get(pos).copied().unwrap_or(0.0);
-        if !rprob.is_finite() || rprob < CONTINUATION_RUNNER_MIN || !nameable_content(table, runner) {
-            continue;
-        }
-        seeds.push((rprob, pos, runner));
-    }
-    seeds.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
-    seeds.truncate(MAX_CONTINUATION_SEEDS);
+    snapshots: &[SeedSnapshot],
+) -> Result<Vec<String>, Why> {
     let (main, _) = detokenize(&greedy.token_ids, &greedy.probs, table);
     let mut kept: Vec<String> = Vec::new();
-    for (_, pos, runner) in seeds {
-        let Some(ids) = continue_from(session, cross, cancel, greedy, presents, pos, runner) else { continue };
+    for seed in snapshots {
+        let Some(ids) = continue_from(session, cross, cancel, greedy, seed)? else { continue };
         let dummy = vec![1.0f64; ids.len()];
         let (text, _) = detokenize(&ids, &dummy, table);
         if text.trim().is_empty() || text == main || kept.contains(&text) {
@@ -1233,26 +1272,26 @@ fn continuations<S: StepSession>(
         }
         kept.push(text);
     }
-    kept
+    Ok(kept)
 }
 
-/// Re-decodes the suffix after forcing `runner` at `pos`: the prefix
+/// Re-decodes the suffix after forcing `seed.runner` at `seed.pos`: the prefix
 /// before `pos` and the decoder state at `pos` are the greedy ones, then
 /// each next token is the greedy choice for the forced prefix. Returns
-/// the full token sequence including the final stop, or `None` when the
-/// continuation cannot complete cleanly.
+/// `Ok(Some(ids))` on EOS, `Ok(None)` when the continuation degenerates or
+/// does not stop, and `Err(Why::Cancelled | Why::Session)` on abort/failure.
 fn continue_from<S: StepSession>(
     session: &mut S,
     cross: &[f32],
     cancel: Option<&std::sync::atomic::AtomicBool>,
     greedy: &Detailed,
-    presents: &[Vec<f32>],
-    pos: usize,
-    runner: i32,
-) -> Option<Vec<i32>> {
+    seed: &SeedSnapshot,
+) -> Result<Option<Vec<i32>>, Why> {
+    let pos = seed.pos;
+    let runner = seed.runner;
     let mut ids: Vec<i32> = greedy.token_ids[..pos].to_vec();
     ids.push(runner);
-    let mut past = presents.get(pos).cloned()?;
+    let mut past = seed.present.clone();
     let mut cur = runner as i64;
     let mut prev = runner;
     let mut run = 1usize;
@@ -1265,13 +1304,15 @@ fn continue_from<S: StepSession>(
     }
     for next_pos in (pos + 1)..MAX_TOKENS {
         if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-            return None;
+            return Err(Why::Cancelled);
         }
         let mut mask = vec![0.0f32; next_pos + 2];
         mask[0] = -1.0e9;
-        let (logits, present) = session.step(cur, next_pos as i64, &mask, &past, cross)?;
+        let Some((logits, present)) = session.step(cur, next_pos as i64, &mask, &past, cross) else {
+            return Err(Why::Session);
+        };
         if logits.len() != VOCAB || present.is_empty() || present.len() % SELF_LEN != 0 {
-            return None;
+            return Err(Why::Session);
         }
         past = present;
         let mut best = 0usize;
@@ -1281,20 +1322,20 @@ fn continue_from<S: StepSession>(
             }
         }
         if !(logits[best] as f64).is_finite() {
-            return None;
+            return Err(Why::Session);
         }
         if best as i64 == EOS {
             ids.push(EOS as i32);
-            return Some(ids);
+            return Ok(Some(ids));
         }
         if best as i64 == BOS || best as i64 == PAD || best as i64 == UNK {
-            return None;
+            return Ok(None);
         }
         let id = best as i32;
         if id == prev {
             run += 1;
             if run >= MAX_REPEAT {
-                return None;
+                return Ok(None);
             }
         } else {
             prev = id;
@@ -1303,7 +1344,7 @@ fn continue_from<S: StepSession>(
         ids.push(id);
         cur = best as i64;
     }
-    None
+    Ok(None)
 }
 
 /// Every emitted token counts toward the line confidence, including
@@ -2922,5 +2963,91 @@ mod tests {
         sparse_file(&dir.join(CONFIG_FILE), MAX_JSON_FILE_BYTES + 1);
         assert_eq!(Bundle::load(&dir).unwrap_err(), BundleError::Oversized(CONFIG_FILE));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn continuation_cancel_and_session_error_fail_closed_and_low_conf_skips_rollouts() {
+        struct CountingContFake {
+            steps: usize,
+            cancel_on_cont: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+            fail_on_cont: bool,
+            greedy_prob: f64,
+        }
+        impl StepSession for CountingContFake {
+            fn encode(&mut self, _pixels: &[f32]) -> Option<Vec<f32>> {
+                Some(vec![0.0; CROSS_LEN])
+            }
+            fn step(
+                &mut self,
+                token_id: i64,
+                step_pos: i64,
+                _mask: &[f32],
+                _past: &[f32],
+                _cross: &[f32],
+            ) -> Option<(Vec<f32>, Vec<f32>)> {
+                self.steps += 1;
+                if step_pos >= 2 && token_id == 25 {
+                    // We are inside the forced continuation after forcing runner-up '9' (id 25).
+                    if self.fail_on_cont {
+                        return None;
+                    }
+                    if let Some(flag) = &self.cancel_on_cont {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                let (id, p, runner, rprob) = match step_pos {
+                    0 => (18, 0.99, 19, 0.001),                    // '2'
+                    1 => (678, self.greedy_prob, 25, 0.08),        // 'x' vs '9'
+                    2 => (29, 0.99, 19, 0.001),                    // '='
+                    3 => (24, 0.99, 18, 0.001),                    // '8'
+                    _ => (2, 0.99, 18, 0.001),                     // EOS
+                };
+                Some((logits_rigged(id, p, runner, rprob), vec![0.0; SELF_LEN]))
+            }
+        }
+
+        // Cancellation during forced continuation fails closed with Why::Cancelled.
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut r = OnnxReader::new(
+            bundle(),
+            CountingContFake {
+                steps: 0,
+                cancel_on_cont: Some(flag.clone()),
+                fail_on_cont: false,
+                greedy_prob: 0.91,
+            },
+        );
+        r.set_cancel(flag);
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, Some(Why::Cancelled));
+        assert_eq!(d.read().confidence, Confidence::Unsure);
+
+        // Session failure during forced continuation fails closed with Why::Session.
+        let mut r = OnnxReader::new(
+            bundle(),
+            CountingContFake {
+                steps: 0,
+                cancel_on_cont: None,
+                fail_on_cont: true,
+                greedy_prob: 0.91,
+            },
+        );
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, Some(Why::Session));
+        assert_eq!(d.read().confidence, Confidence::Unsure);
+
+        // Low-confidence greedy read skips continuation rollouts completely (only 5 greedy steps).
+        let mut r = OnnxReader::new(
+            bundle(),
+            CountingContFake {
+                steps: 0,
+                cancel_on_cont: None,
+                fail_on_cont: true,
+                greedy_prob: 0.50,
+            },
+        );
+        let d = r.read_detailed(&ink_input());
+        assert_eq!(d.why, Some(Why::LowConfidence));
+        assert_eq!(r.session.steps, 5, "must skip continuations on low-confidence read");
     }
 }

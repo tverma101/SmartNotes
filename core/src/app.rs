@@ -1166,6 +1166,9 @@ pub struct App {
     read_cache: crate::reader::Cache,
     reader_queue: VecDeque<crate::read::Job>,
     reader_flight: Option<ReaderFlight>,
+    /// True after an in-flight batch is invalidated, cancelled or timed out;
+    /// drained into `BatchSink::cancel()` on the next `pump_reader`.
+    reader_cancel_pending: bool,
     reader_serial: u64,
     /// Online explaining: provider address, model and whether a key is
     /// stored. The key itself lives only in the shell's secure store.
@@ -1196,6 +1199,10 @@ enum ExportDone {
     Failed,
 }
 
+/// Maximum time a reader batch may remain in flight before core retires it
+/// unsure so a crashed or wedged shell worker cannot freeze checking forever.
+const READER_FLIGHT_TIMEOUT_SECS: f64 = 90.0;
+
 /// One batch handed to a shell transport, with the one notation its reader
 /// declared when it was taken. Every reply row is translated with it.
 struct ReaderFlight {
@@ -1204,6 +1211,8 @@ struct ReaderFlight {
     missing: Vec<bool>,
     format: crate::reader::TextFormat,
     premise: Option<String>,
+    scaffold: Option<crate::reader::ScaffoldBatch>,
+    deadline: f64,
 }
 
 fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<CheckState> {
@@ -1486,6 +1495,7 @@ impl App {
             read_cache: crate::reader::Cache::new(),
             reader_queue: VecDeque::new(),
             reader_flight: None,
+            reader_cancel_pending: false,
             reader_serial: 0,
             explainer: ExplainerSettings::default(),
             explain_endpoint: None,
@@ -1725,6 +1735,7 @@ impl App {
     pub fn frame(&mut self, now: f64) -> &mut Scene {
         self.now = now;
         self.expire_explain_flight();
+        self.expire_reader_flight();
         let note = match self.screen {
             Screen::Note(i) => Some(&self.notes[i]),
             _ => None,
@@ -1831,7 +1842,15 @@ impl App {
                 continue;
             }
             let stamp = crate::read::stamp(note, q);
-            let Some(job) = jobs.iter().find(|j| j.note == id && j.question == q && j.stamp == stamp).cloned() else { continue };
+            let Some(job) = jobs.iter().find(|j| j.note == id && j.question == q && j.stamp == stamp).cloned() else {
+                // If a job existed for this question with an older stamp (e.g.
+                // the premise changed while queued), requeue so the question
+                // is not stranded unread.
+                if let Some(stale) = jobs.iter().find(|j| j.note == id && j.question == q) {
+                    self.requeue_reader_job(stale);
+                }
+                continue;
+            };
             let outcome = self.read_cache.read_question_with_text(note, q, reader);
             let crate::reader::Outcome { states, texts } = outcome;
             if self.apply_read(&job, states) {
@@ -1888,6 +1907,7 @@ impl App {
             self.reader_queue.clear();
             if let Some(flight) = &mut self.reader_flight {
                 flight.job = None;
+                self.reader_cancel_pending = true;
             }
             return;
         }
@@ -1926,8 +1946,26 @@ impl App {
             if flight.job.as_ref().is_some_and(|job| redo.contains(&(job.note, job.question))) {
                 let job = flight.job.take().expect("the batch in flight");
                 self.read.retry_question(&job);
+                self.reader_cancel_pending = true;
             }
         }
+    }
+
+    /// Retires an unresponsive reader batch once its deadline passes so a
+    /// wedged or panicked worker cannot block checking for the rest of the
+    /// session.
+    fn expire_reader_flight(&mut self) {
+        let Some(id) = self
+            .reader_flight
+            .as_ref()
+            .filter(|f| self.now >= f.deadline)
+            .map(|f| f.id)
+        else {
+            return;
+        };
+        self.reader_cancel_pending = true;
+        let _ = self.finish_reader_batch(id, Vec::new());
+        self.dirty = true;
     }
 
     /// Records what the shell's reader is doing, for the AI page. Setting
@@ -1984,6 +2022,12 @@ impl App {
         }
         self.read_cache = crate::reader::Cache::new();
         self.invalidate_reader(false);
+        // Clear any stuck in-flight batch on disable/delete so re-enabling
+        // or re-downloading the reader starts cleanly without waiting on a
+        // reply that may never arrive.
+        if self.reader_flight.take().is_some() {
+            self.reader_cancel_pending = true;
+        }
         self.live_tip = None;
         self.dirty = true;
     }
@@ -2204,6 +2248,7 @@ impl App {
             }
             self.reader_queue.push_back(job);
         }
+        self.expire_reader_flight();
         if self.reader_flight.is_some() {
             return None;
         }
@@ -2243,6 +2288,8 @@ impl App {
                 missing,
                 format,
                 premise: premise.clone(),
+                scaffold: scaffold.clone(),
+                deadline: self.now + READER_FLIGHT_TIMEOUT_SECS,
             });
             return Some(crate::reader::Batch { id, lines, premise, scaffold });
         }
@@ -2252,6 +2299,9 @@ impl App {
     /// A refused batch is retired as unsure so the next one can be taken;
     /// the transport never chooses a verdict, only whether it can accept work.
     pub fn pump_reader(&mut self, sink: &dyn crate::reader::BatchSink) {
+        if std::mem::take(&mut self.reader_cancel_pending) {
+            sink.cancel();
+        }
         let format = sink.format();
         while let Some(batch) = self.take_reader_batch_in(format) {
             let id = batch.id;
@@ -2266,17 +2316,18 @@ impl App {
     /// on exactly the ink it was taken for, can mark lines, and core's
     /// checker decides every verdict from the transcripts. The checking
     /// itself runs here, on the caller's thread; a shell that has a reader
-    /// worker should run [`crate::reader::outcome_from_reads_cached`] there
+    /// worker should run [`crate::reader::outcome_from_batch_cached`] there
     /// instead and deliver the outcome with `apply_checked_batch`, so this
     /// thread never waits on the checker.
     pub fn finish_reader_batch(&mut self, id: u64, mut reads: Vec<crate::reader::Read>) -> bool {
         let Some(flight) = self.reader_flight.as_ref().filter(|flight| flight.id == id) else {
             return false;
         };
-        let (missing, format, premise) = (
+        let (missing, format, premise, scaffold) = (
             flight.missing.clone(),
             flight.format,
             flight.premise.clone(),
+            flight.scaffold.clone(),
         );
         if reads.len() != missing.len() {
             reads = vec![crate::reader::Read::unsure(); missing.len()];
@@ -2289,12 +2340,6 @@ impl App {
         }
         // A scaffold question is judged cell by cell (CHK-10); every other
         // question goes through the derivation, with its accepted premise.
-        let scaffold = self
-            .reader_flight
-            .as_ref()
-            .and_then(|flight| flight.job.as_ref())
-            .and_then(|job| self.note().and_then(|note| crate::reader::scaffold_batch(note, job.question)))
-            .map(|(_, scaffold)| scaffold);
         let outcome = match scaffold {
             Some(scaffold) => crate::reader::scaffold_outcome(&reads, format, &scaffold),
             None => crate::reader::outcome_with_premise_cached(
