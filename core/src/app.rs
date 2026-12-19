@@ -24,7 +24,7 @@ use crate::theme::*;
 use crate::tools::{Gap, Live, Selection};
 use crate::words;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 pub const HEAD: f32 = 64.0;
@@ -763,6 +763,68 @@ impl Ease {
     }
 }
 
+/// One tag's drawer count, referencing the first live note and tag index that
+/// carry its name so a frame never clones tag strings.
+pub(crate) struct TagCount {
+    pub(crate) note: usize,
+    pub(crate) tag: usize,
+    pub(crate) count: usize,
+}
+
+/// The counts on the library's drawer rows. Built in the walk that picks
+/// the page, so the drawer does not walk the notes a second time.
+#[derive(Default)]
+pub(crate) struct DrawerCounts {
+    pub(crate) all: usize,
+    pub(crate) starred: usize,
+    pub(crate) trashed: usize,
+    pub(crate) folders: HashMap<Id, usize>,
+    pub(crate) tags: Vec<TagCount>,
+}
+
+/// Accumulates `DrawerCounts` in one pass over `notes` without cloning tag names.
+#[derive(Default)]
+pub(crate) struct Tally<'a> {
+    all: usize,
+    starred: usize,
+    trashed: usize,
+    folders: HashMap<Id, usize>,
+    tags: BTreeMap<&'a str, TagCount>,
+}
+
+impl<'a> Tally<'a> {
+    pub(crate) fn add(&mut self, note: usize, n: &'a Note) {
+        if n.trashed.is_some() {
+            self.trashed += 1;
+            return;
+        }
+        self.all += 1;
+        self.starred += n.starred as usize;
+        if let Some(f) = n.folder {
+            *self.folders.entry(f).or_default() += 1;
+        }
+        for (tag, t) in n.tags.iter().enumerate() {
+            // A note that wears a tag twice still counts once for it.
+            if !n.tags[..tag].contains(t) {
+                self.tags
+                    .entry(t.as_str())
+                    .and_modify(|e| e.count += 1)
+                    .or_insert(TagCount { note, tag, count: 1 });
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> DrawerCounts {
+        DrawerCounts {
+            all: self.all,
+            starred: self.starred,
+            trashed: self.trashed,
+            folders: self.folders,
+            tags: self.tags.into_values().collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Field {
     NoteName(usize),
@@ -980,6 +1042,9 @@ pub struct App {
     /// The library's drawer, and how far out it is.
     pub(crate) drawer: bool,
     pub(crate) drawn: Ease,
+    /// Test-only count of notes visited while building the drawer counts.
+    #[cfg(test)]
+    pub(crate) scanned: std::cell::Cell<usize>,
     /// How far the screen has come into view.
     enter: Ease,
     /// How far an opening menu has dropped, and which one it is.
@@ -1346,6 +1411,8 @@ impl App {
             scene,
             drawer: w >= ROOMY,
             drawn: Ease::at((w >= ROOMY) as u8 as f32),
+            #[cfg(test)]
+            scanned: std::cell::Cell::new(0),
             enter: Ease::at(1.0),
             pop: Ease::at(1.0),
             popped: None,
@@ -3239,10 +3306,40 @@ impl App {
 
     /// The notes on screen, in order.
     pub fn shown(&self) -> Vec<usize> {
+        self.shown_and_counts(false).0
+    }
+
+    /// Picks the page's notes and, when the drawer is visible, tallies every
+    /// drawer count in the same pass over `self.notes`. Also reports whether
+    /// any live note still carries the active tag when `self.section == Section::Tag`.
+    pub(crate) fn shown_and_counts(&self, drawer: bool) -> (Vec<usize>, DrawerCounts, bool) {
         let searching = !self.search.trim().is_empty();
         // The needle is lowered once for the whole scan, not once per note.
         let needle = searching.then(|| self.search.trim().to_lowercase());
-        let mut v: Vec<usize> = (0..self.notes.len()).filter(|&i| self.matches_view(i, needle.as_deref())).collect();
+        let mut tally = Tally::default();
+        let mut tag_live = false;
+        let mut v = Vec::new();
+        for (i, n) in self.notes.iter().enumerate() {
+            if drawer {
+                tally.add(i, n);
+                #[cfg(test)]
+                self.scanned.set(self.scanned.get() + 1);
+            }
+            let here = match self.section {
+                Section::All => n.trashed.is_none(),
+                Section::Starred => n.trashed.is_none() && n.starred,
+                Section::Folder(f) => n.trashed.is_none() && n.folder.is_some_and(|o| self.inside(o, f)),
+                Section::Tag => {
+                    let wears = n.trashed.is_none() && self.tag.as_ref().is_some_and(|t| n.tags.contains(t));
+                    tag_live |= wears;
+                    wears
+                }
+                Section::Trash => n.trashed.is_some(),
+            };
+            if here && needle.as_deref().is_none_or(|w| n.mentions(w)) {
+                v.push(i);
+            }
+        }
         match self.shelf.sort {
             Sort::Name => v.sort_by_cached_key(|&i| self.sort_name(i)),
             Sort::Edited => v.sort_by_key(|&i| std::cmp::Reverse((self.notes[i].edited, self.notes[i].id))),
@@ -3254,7 +3351,7 @@ impl App {
         if self.shelf.prefs.stars_first {
             v.sort_by_key(|&i| !self.notes[i].starred);
         }
-        v
+        (v, tally.finish(), tag_live)
     }
 
     fn matches_view(&self, i: usize, needle: Option<&str>) -> bool {
