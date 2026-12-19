@@ -27,6 +27,7 @@ pub fn is_relation(input: &str) -> bool {
         || is_discrete_claim(input)
         || is_coord_claim(input)
         || is_complex_claim(input)
+        || is_mat172_claim(input)
     {
         return true;
     }
@@ -66,6 +67,7 @@ pub fn is_self_contained(input: &str) -> bool {
         || is_discrete_claim(input)
         || is_coord_claim(input)
         || is_complex_claim(input)
+        || is_mat172_claim(input)
         || is_method_claim(input)
         || is_division_claim(input)
         || is_matrix_claim(input)
@@ -114,6 +116,7 @@ pub fn is_equation(input: &str) -> bool {
         || is_stats_claim(input)
         || is_coord_claim(input)
         || is_complex_claim(input)
+        || is_mat172_claim(input)
         || crate::system::shaped(input)
     {
         return false;
@@ -529,6 +532,22 @@ fn check_step_plain(previous: &str, current: &str) -> Step {
             return Step::Unsupported(StepError::MixedForms);
         }
         return complex_claim(current);
+    }
+    // A Wake Tech MAT-172 self-contained claim is judged on its own and never
+    // compared with another lane's line.
+    let prev_mat172 = is_mat172_claim(previous);
+    let cur_mat172 = is_mat172_claim(current);
+    if prev_mat172 || cur_mat172 {
+        if !cur_mat172 {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match mat172_claim(current) {
+            Ok(MethodCheck::Right) => Step::Right,
+            Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
     }
     match check_relations(previous, current) {
         Ok(step) => step,

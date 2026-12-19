@@ -10,9 +10,9 @@ use crate::math::{
     integral_claim, is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution,
     is_derivative, is_discrete_claim, is_discrete_set_claim, is_division_claim, division_claim,
     is_constant_claim, is_improper_claim, is_integral_claim, is_method_claim, is_multivar_claim,
-    is_radical_claim,
+    is_radical_claim, plain_arithmetic_claim, plain_polynomial_claim,
     is_vector_claim, is_matrix_claim, coord_claim, is_coord_value_claim, complex_claim,
-    is_complex_claim, method_claim, multivar_claim, vector_claim, matrix_claim, DivisionCheck,
+    is_complex_claim, is_mat172_claim, mat172_claim, method_claim, multivar_claim, vector_claim, matrix_claim, DivisionCheck,
     MethodCheck,
     is_limit, is_one_sided_unit_line, is_percent_claim, is_series_claim, is_stats_claim,
     is_taylor_claim, is_trig_claim, is_unit_claim, percent_claim,
@@ -176,6 +176,7 @@ const COMPLEX: u32 = 1 << 23;
 const RADICAL: u32 = 1 << 24;
 const CONSTANT: u32 = 1 << 25;
 const PERCENT: u32 = 1 << 26;
+const MAT172: u32 = 1 << 27;
 fn line_flags(line: &str) -> u32 {
     let mut flags = 0;
     for (bit, found) in [
@@ -200,6 +201,7 @@ fn line_flags(line: &str) -> u32 {
         (BOUNDED, is_bounded_trig_equation(line)),
         (TRIG, is_trig_claim(line)),
         (COMPLEX, is_complex_claim(line)),
+        (MAT172, is_mat172_claim(line)),
         (RADICAL, is_radical_claim(line)),
         (CONSTANT, is_constant_claim(line)),
         (PERCENT, is_percent_claim(line)),
@@ -295,13 +297,13 @@ fn cached_line(
 /// for proof and keeps the written name in evidence; two names keep their
 /// written spelling exactly (see `math::unknown`).
 pub fn check(lines: &[&str]) -> Derivation {
-    check_inner_with_deps(lines, None, None).0
+    check_inner_with_deps(lines, None, None, false).0
 }
 
 /// Like [`check`], reusing results in `cache` for lines and steps already
 /// seen. The derivation is identical either way.
 pub fn check_with_cache(lines: &[&str], cache: &mut CheckCache) -> Derivation {
-    check_inner_with_deps(lines, Some(cache), None).0
+    check_inner_with_deps(lines, Some(cache), None, false).0
 }
 
 /// Like [`check`], plus for each line the exact set of other line indices
@@ -315,14 +317,14 @@ pub fn check_with_cache(lines: &[&str], cache: &mut CheckCache) -> Derivation {
 /// cannot drift from the verdicts; [`check`] discards them and reports
 /// exactly the derivation it always has.
 pub fn check_with_deps(lines: &[&str]) -> (Derivation, Vec<Option<Vec<usize>>>) {
-    check_inner_with_deps(lines, None, None)
+    check_inner_with_deps(lines, None, None, false)
 }
 
 /// Like [`check_with_cache`], for callers (such as typed text boxes) that have
 /// already run `QuantityScope` over the full box with all reserved names and
 /// must not re-discover scalar quantities from a filtered sub-slice.
 pub(crate) fn check_with_cache_no_quantities(lines: &[&str], cache: &mut CheckCache) -> Derivation {
-    check_inner_with_deps(lines, Some(cache), Some(QuantityScope::default())).0
+    check_inner_with_deps(lines, Some(cache), Some(QuantityScope::default()), false).0
 }
 
 /// Like [`check_with_deps`], reusing results in `cache`. The derivation
@@ -331,7 +333,18 @@ pub fn check_with_cache_and_deps(
     lines: &[&str],
     cache: &mut CheckCache,
 ) -> (Derivation, Vec<Option<Vec<usize>>>) {
-    check_inner_with_deps(lines, Some(cache), None)
+    check_inner_with_deps(lines, Some(cache), None, false)
+}
+
+/// Like [`check_with_cache_and_deps`], for blank freeform pages where
+/// standalone closed arithmetic relations (`6+2=6`, `3+2=6`, `4+4=8`) and
+/// single-variable polynomial identities/contradictions are checked
+/// independently as true/false claims.
+pub fn check_freeform_with_cache_and_deps(
+    lines: &[&str],
+    cache: &mut CheckCache,
+) -> (Derivation, Vec<Option<Vec<usize>>>) {
+    check_inner_with_deps(lines, Some(cache), None, true)
 }
 
 /// The quantity and trig scope for a box, with names owned by the other
@@ -351,9 +364,10 @@ fn check_inner_with_deps(
     lines: &[&str],
     cache: Option<&mut CheckCache>,
     quantities: Option<QuantityScope>,
+    freeform: bool,
 ) -> (Derivation, Vec<Option<Vec<usize>>>) {
     let Some(unknown) = crate::math::one_unknown(lines) else {
-        return check_named_with_deps(lines, cache, quantities);
+        return check_named_with_deps(lines, cache, quantities, freeform);
     };
     let quantities = quantities.unwrap_or_else(|| quantity_scope(lines));
     let written: Vec<String> = lines
@@ -371,7 +385,7 @@ fn check_inner_with_deps(
         })
         .collect();
     let named: Vec<&str> = written.iter().map(String::as_str).collect();
-    let (mut derivation, deps) = check_named_with_deps(&named, cache, Some(quantities));
+    let (mut derivation, deps) = check_named_with_deps(&named, cache, Some(quantities), freeform);
     for state in &mut derivation.lines {
         rename_evidence(state, unknown.written());
     }
@@ -382,9 +396,11 @@ fn check_named_with_deps(
     lines: &[&str],
     mut cache: Option<&mut CheckCache>,
     quantities: Option<QuantityScope>,
+    freeform: bool,
 ) -> (Derivation, Vec<Option<Vec<usize>>>) {
     let mut states = Vec::with_capacity(lines.len());
     let mut deps: Vec<Option<Vec<usize>>> = vec![None; lines.len()];
+    let mut arith_flags = vec![false; lines.len()];
     let mut last_proven: Option<usize> = None;
     let mut root: Option<usize> = None;
     let mut broken = false;
@@ -400,6 +416,11 @@ fn check_named_with_deps(
     // Premise lines of a consecutive-line system (CHK-51): linear equations
     // joined so far, judged as one context by the lines that follow them.
     let mut system_premises: Vec<usize> = Vec::new();
+    // Consecutive linear equations in general single-letter variables (e.g.
+    // `A + B = 0`, `A - B = 1` from partial fractions or physics).
+    let mut any_system_premises: Vec<usize> = Vec::new();
+    // Multi-step partial-fraction decomposition context (`1/(x^2-1) = A/(x-1)+B/(x+1)`).
+    let mut partial_ctx: Option<(usize, crate::math::PartialContext)> = None;
     // One explicit data list may serve every statistics claim in this
     // box or question, before or after the declaration line.
     let stats_scope = StatsScope::new(lines);
@@ -989,6 +1010,24 @@ fn check_named_with_deps(
             states.push(state);
             continue;
         }
+        // A Wake Tech MAT-172 self-contained claim is judged on its own and
+        // neither supplies nor breaks algebra context.
+        if flags & MAT172 != 0 {
+            bounded = None;
+            bounded_root = None;
+            let state = cached_line(&mut cache, line, |line| match mat172_claim(line) {
+                Ok(MethodCheck::Right) => LineState::Proven,
+                Ok(MethodCheck::Wrong { evidence }) => LineState::Wrong {
+                    counterexample: Counterexample::integral(evidence),
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
+            states.push(state);
+            continue;
+        }
         // A constant radical or exact constant claim, such as
         // `sqrt(2) = 1.414`, `ln(2) + ln(3) = ln(6)` or `pi*3^2 = 9pi`, is a
         // self-contained exercise too: it names no variable, so it is judged
@@ -1014,17 +1053,215 @@ fn check_named_with_deps(
         // a limit first does on the main checker. Transparent over-budget
         // context lines (grey Overflow above) count as context here too;
         // an over-budget set claim does not, as within budget.
+        // Multi-step partial-fraction decomposition: once a parametric setup
+        // line (`1/(x^2-1) = A/(x-1) + B/(x+1)`) starts the derivation, each
+        // subsequent line is checked exactly as:
+        //   1. An equivalent cleared-denominator / expanded identity in `x, A, B, ...`
+        //   2. A coefficient-matching or cover-up equation in `A, B, ...`
+        //   3. The final parameter-free rational identity matching the original LHS
+        if let Some((ctx_at, ref pctx)) = partial_ctx.clone() {
+            if let Some(mut next_ctx) = crate::math::parse_partial_context(line, Some(pctx.params())) {
+                match pctx.same_identity(&next_ctx) {
+                    Ok(true) => {
+                        states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
+                        next_ctx.preserve_origin(pctx);
+                        partial_ctx = Some((i, next_ctx));
+                        root = None;
+                        continue;
+                    }
+                    Ok(false) => {
+                        let counterexample = Counterexample::identity(crate::math::Rational::ZERO);
+                        if let Some(r) = root {
+                            deps[i] = Some(vec![ctx_at, r]);
+                            states.push(LineState::Carried { root: r, counterexample });
+                        } else {
+                            deps[i] = Some(vec![ctx_at]);
+                            states.push(LineState::Wrong { counterexample });
+                            root = Some(i);
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        states.push(LineState::Unsupported(e));
+                        partial_ctx = None;
+                        last_proven = None;
+                        root = None;
+                        broken = true;
+                        continue;
+                    }
+                }
+            }
+            if let Some(step) = pctx.check_param_line(line) {
+                match step {
+                    Step::Right => {
+                        states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
+                        root = None;
+                    }
+                    Step::Wrong { counterexample } => {
+                        if let Some(r) = root {
+                            deps[i] = Some(vec![ctx_at, r]);
+                            states.push(LineState::Carried { root: r, counterexample });
+                        } else {
+                            deps[i] = Some(vec![ctx_at]);
+                            states.push(LineState::Wrong { counterexample });
+                            root = Some(i);
+                        }
+                    }
+                    Step::Unsupported(e) => {
+                        states.push(LineState::Unsupported(e));
+                    }
+                }
+                continue;
+            }
+            if let Some(step) = pctx.check_final_line(line) {
+                match step {
+                    Step::Right => {
+                        states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
+                        partial_ctx = None;
+                        root = None;
+                    }
+                    Step::Wrong { counterexample } => {
+                        if let Some(r) = root {
+                            deps[i] = Some(vec![ctx_at, r]);
+                            states.push(LineState::Carried { root: r, counterexample });
+                        } else {
+                            deps[i] = Some(vec![ctx_at]);
+                            states.push(LineState::Wrong { counterexample });
+                            root = Some(i);
+                        }
+                    }
+                    Step::Unsupported(e) => {
+                        states.push(LineState::Unsupported(e));
+                    }
+                }
+                continue;
+            }
+            // Any unrelated line leaves the partial-fraction context cleanly.
+            partial_ctx = None;
+        }
+        // On blank freeform pages, check standalone plain numeric relations
+        // (`6+2=6`, `3+2=6`, `4+4=8`, `2+2=4`) and standalone polynomial
+        // identities/contradictions (`3(x+2)=3x+6`, `3(x+2)=3x+3`) independently
+        // without disturbing an active conditional algebra chain. Only inside
+        // an active contradiction derivation (e.g. `x+1=x` -> `0=1` or
+        // `3(x+2)=3x+3` -> `3x+6=3x+3` -> `6=3`) do equivalent false steps
+        // continue through the derivation checker.
+        let in_multi_var_system = system_premises.iter().any(|&p| {
+            crate::system::parse_line(lines[p]).is_ok_and(|s| s.vars().len() >= 2)
+        }) || any_system_premises.iter().any(|&p| {
+            crate::system::parse_line_any(lines[p]).is_ok_and(|s| s.vars().len() >= 2)
+        });
+        let freeform_standalone_ok = freeform && !premise_taken && !in_multi_var_system;
+        // Inside an active derivation, trivial reflexive equalities (`6=6`, `0=0`,
+        // `x=x`) drop constraints and must be checked against `last_proven` instead
+        // of getting a free standalone green.
+        let is_reflexive = line
+            .split_once('=')
+            .is_some_and(|(l, r)| {
+                !r.contains('=')
+                    && l.chars()
+                        .filter(|c| !c.is_whitespace())
+                        .eq(r.chars().filter(|c| !c.is_whitespace()))
+            });
+        let active_contradiction = last_proven.and_then(|last| {
+            let (s, d, v) = plain_polynomial_claim(lines[last])?;
+            matches!(s, Step::Wrong { .. }).then_some((last, d, v))
+        });
+        let active_arith_contradiction = last_proven.filter(|&last| {
+            plain_arithmetic_claim(lines[last])
+                .is_some_and(|s| matches!(s, Step::Wrong { .. }))
+        });
+        if freeform_standalone_ok && !(last_proven.is_some() && is_reflexive) {
+            if let Some(step) = plain_arithmetic_claim(line) {
+                let continues_contradiction = active_contradiction
+                    .map(|(last, _, _)| last)
+                    .or(active_arith_contradiction)
+                    .is_some_and(|last| {
+                        matches!(step, Step::Wrong { .. })
+                            && matches!(cached_step(&mut cache, lines[last], line), Step::Right)
+                    });
+                if !continues_contradiction {
+                    let state = match step {
+                        Step::Right => LineState::Proven,
+                        Step::Wrong { counterexample } => {
+                            deps[i] = Some(Vec::new());
+                            LineState::Wrong { counterexample }
+                        }
+                        Step::Unsupported(error) => LineState::Unsupported(error),
+                    };
+                    states.push(state);
+                    arith_flags[i] = true;
+                    continue;
+                }
+            }
+            if let Some((step, diff, var)) = plain_polynomial_claim(line) {
+                let continues_contradiction = active_contradiction.is_some_and(|(last, prev_diff, prev_var)| {
+                    let same = line
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .eq(lines[last].chars().filter(|c| !c.is_whitespace()));
+                    !same
+                        && var == prev_var
+                        && matches!(step, Step::Wrong { .. })
+                        && diff.numer().unsigned_abs() == prev_diff.numer().unsigned_abs()
+                        && diff.denom() == prev_diff.denom()
+                        && matches!(cached_step(&mut cache, lines[last], line), Step::Right)
+                });
+                let starts_contradiction_derivation = last_proven.is_none()
+                    && !broken
+                    && matches!(step, Step::Wrong { .. })
+                    && lines.get(i + 1).is_some_and(|next| {
+                        let same = next
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .eq(line.chars().filter(|c| !c.is_whitespace()));
+                        if same {
+                            return false;
+                        }
+                        let is_arith_false = plain_arithmetic_claim(next)
+                            .is_some_and(|s| matches!(s, Step::Wrong { .. }));
+                        let is_same_mismatch = plain_polynomial_claim(next).is_some_and(|(s, d, v)| {
+                            matches!(s, Step::Wrong { .. })
+                                && v == var
+                                && d.numer().unsigned_abs() == diff.numer().unsigned_abs()
+                                && d.denom() == diff.denom()
+                        });
+                        (is_arith_false || is_same_mismatch)
+                            && matches!(cached_step(&mut cache, line, next), Step::Right)
+                    });
+                if !continues_contradiction && !starts_contradiction_derivation {
+                    let state = match step {
+                        Step::Right => LineState::Proven,
+                        Step::Wrong { counterexample } => {
+                            deps[i] = Some(Vec::new());
+                            LineState::Wrong { counterexample }
+                        }
+                        Step::Unsupported(error) => LineState::Unsupported(error),
+                    };
+                    states.push(state);
+                    arith_flags[i] = true;
+                    continue;
+                }
+            }
+        }
         if last_proven.is_none()
             && !broken
             && !premise_taken
             && states.iter().enumerate().all(|(j, state)| {
                 quantities.owns(j)
+                    || arith_flags[j]
                     || matches!(
                         state,
                         LineState::Premise | LineState::Unsupported(StepError::Overflow)
                     )
             })
         {
+            if let Some(pctx) = crate::math::parse_partial_context(line, None) {
+                states.push(LineState::Premise);
+                last_proven = Some(i);
+                partial_ctx = Some((i, pctx));
+                continue;
+            }
             match cached_step(&mut cache, line, line) {
                 Step::Right => {
                     states.push(LineState::Premise);
@@ -1033,9 +1270,19 @@ fn check_named_with_deps(
                     // of a consecutive-line system; later lines decide.
                     if crate::system::context(&[line]).is_ok() {
                         system_premises = vec![i];
+                    } else if crate::system::context_any(&[line]).is_ok() {
+                        any_system_premises = vec![i];
                     }
                 }
                 Step::Unsupported(e) => {
+                    if let Ok(sys) = crate::system::context_any(&[line]) {
+                        if sys.vars().len() >= 2 {
+                            states.push(LineState::Premise);
+                            last_proven = Some(i);
+                            any_system_premises = vec![i];
+                            continue;
+                        }
+                    }
                     states.push(LineState::Unsupported(e));
                     broken = true;
                 }
@@ -1159,6 +1406,85 @@ fn check_named_with_deps(
         }
         // Any line the pairwise checker handles ends the system run.
         system_premises.clear();
+        // General-letter linear system (e.g. `A + B = 0`, `A - B = 1`, `A = 1/2`, `B = -1/2`).
+        if !any_system_premises.is_empty() {
+            let premise_lines: Vec<&str> =
+                any_system_premises.iter().map(|&at| lines[at]).collect();
+            let handled = (|| -> Option<()> {
+                let ctx = crate::system::context_any(&premise_lines).ok()?;
+                let line_system = crate::system::parse_line_any(line).ok()?;
+                let mut vars: Vec<char> = ctx.vars().to_vec();
+                for name in line_system.vars() {
+                    if !vars.contains(name) {
+                        vars.push(*name);
+                    }
+                }
+                if !(2..=3).contains(&vars.len()) {
+                    return None;
+                }
+                let new_variable =
+                    line_system.vars().iter().any(|name| !ctx.vars().contains(name));
+                if new_variable {
+                    if root.is_some() {
+                        return None;
+                    }
+                    let mut joined = premise_lines.clone();
+                    joined.push(line);
+                    if crate::system::context_any(&joined).ok()?.is_inconsistent() {
+                        return None;
+                    }
+                    any_system_premises.push(i);
+                    states.push(LineState::Premise);
+                    return Some(());
+                }
+                let line_over = crate::system::over_any(line, ctx.vars()).ok()?;
+                let witness = crate::system::entails(&ctx, &line_over).ok()?;
+                if witness.is_some()
+                    && root.is_none()
+                    && !ctx.is_inconsistent()
+                    && !ctx.is_determined()
+                {
+                    let mut joined = premise_lines.clone();
+                    joined.push(line);
+                    if !crate::system::context_any(&joined).ok()?.is_inconsistent() {
+                        any_system_premises.push(i);
+                        states.push(LineState::Premise);
+                        return Some(());
+                    }
+                }
+                match witness {
+                    None => {
+                        states.push(if root.is_some() {
+                            LineState::Recovered
+                        } else {
+                            LineState::Proven
+                        });
+                        root = None;
+                    }
+                    Some(witness) => {
+                        let counterexample = Counterexample::point(witness);
+                        if let Some(root_at) = root {
+                            let mut used = any_system_premises.clone();
+                            used.push(root_at);
+                            deps[i] = Some(used);
+                            states.push(LineState::Carried {
+                                root: root_at,
+                                counterexample,
+                            });
+                        } else {
+                            deps[i] = Some(any_system_premises.clone());
+                            states.push(LineState::Wrong { counterexample });
+                            root = Some(i);
+                        }
+                    }
+                }
+                Some(())
+            })();
+            if handled.is_some() {
+                continue;
+            }
+        }
+        any_system_premises.clear();
         match cached_step(&mut cache, lines[last], line) {
             Step::Right => {
                 states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
@@ -1240,9 +1566,82 @@ mod tests {
 
     #[test]
     fn a_correction_is_judged_against_the_last_proven_line() {
+        // A correction is judged against the last proven line.
         assert_eq!(
             check(&["2x+6=14", "2x=14", "2x=8", "x=4"]).lines,
             vec![LineState::Premise, wrong(7), LineState::Recovered, LineState::Proven]
+        );
+    }
+
+    #[test]
+    fn multi_step_partial_fractions_track_and_catch_wrong_steps() {
+        let deriv = check(&[
+            "1/(x^2 - 1) = A/(x - 1) + B/(x + 1)",
+            "1 = A(x + 1) + B(x - 1)",
+            "1 = (A + B)x + (A - B)",
+            "A + B = 0",
+            "A - B = 1",
+            "A = 1/2",
+            "B = -1/2",
+            "1/(x^2 - 1) = 1/(2(x - 1)) - 1/(2(x + 1))",
+        ]);
+        assert_eq!(
+            deriv.lines,
+            vec![
+                LineState::Premise,
+                LineState::Proven,
+                LineState::Proven,
+                LineState::Proven,
+                LineState::Proven,
+                LineState::Proven,
+                LineState::Proven,
+                LineState::Proven,
+            ]
+        );
+
+        let with_mistake = check(&[
+            "1/(x^2 - 1) = A/(x - 1) + B/(x + 1)",
+            "1 = A(x + 1) - B(x - 1)",
+            "1 = A(x + 1) + B(x - 1)",
+            "A = -1/2",
+            "A = 1/2",
+            "1/(x^2 - 1) = 1/(2(x - 1)) + 1/(2(x + 1))",
+        ]);
+        assert_eq!(with_mistake.lines[0], LineState::Premise);
+        assert!(matches!(with_mistake.lines[1], LineState::Wrong { .. }));
+        assert_eq!(with_mistake.lines[2], LineState::Recovered);
+        assert!(matches!(with_mistake.lines[3], LineState::Wrong { .. }));
+        assert_eq!(with_mistake.lines[4], LineState::Recovered);
+        assert!(matches!(with_mistake.lines[5], LineState::Wrong { .. }));
+
+        // General-letter linear system without setup line.
+        let sys = check(&["A + B = 0", "A - B = 1", "A = 1/2", "B = -1/2"]);
+        assert_eq!(
+            sys.lines,
+            vec![LineState::Premise, LineState::Premise, LineState::Proven, LineState::Proven]
+        );
+    }
+
+    #[test]
+    fn multi_step_polynomial_long_division_checks_steps_and_unicode_neq() {
+        let chain = check(&[
+            "(x^3 - 1)/(x - 1)",
+            "x^2 + (x^2 - 1)/(x - 1)",
+            "x^2 + x + (x - 1)/(x - 1)",
+        ]);
+        assert_eq!(chain.lines, vec![LineState::Premise, LineState::Proven, LineState::Proven]);
+
+        // Unicode `≠` in exclusion list works identically to ASCII `!=`.
+        let claim = check(&["quotient of x^3 - 1 by x - 1 is x^2 + x + 1 remainder 0 for x ≠ 1"]);
+        assert_eq!(claim.lines, vec![LineState::Proven]);
+
+        // Proved correction for a wrong polynomial division claim.
+        let fixed = crate::math::division_proved_correction(
+            "quotient of x^3 - 1 by x - 1 is x^2 + 3x + 1 remainder 0 for x != 1",
+        );
+        assert_eq!(
+            fixed.as_deref(),
+            Some("quotient of x^3 - 1 by x - 1 is x^2 + x + 1 remainder 0 for x != 1")
         );
     }
 

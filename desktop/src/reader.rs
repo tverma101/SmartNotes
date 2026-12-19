@@ -307,14 +307,14 @@ mod imp {
                                 }
                             }
                         }
-                        let is_scaffold = batch.scaffold.is_some();
+                        let read_all_lines = batch.scaffold.is_some() || batch.freeform;
                         let mut reads = vec![Read::unsure(); batch.lines.len()];
                         for (idx, input) in batch.lines.iter().enumerate() {
                             if worker_cancel.load(Ordering::Acquire) || worker_stop.load(Ordering::Acquire) {
                                 break;
                             }
                             let Some(input) = input else {
-                                if !is_scaffold {
+                                if !read_all_lines {
                                     break;
                                 }
                                 continue;
@@ -337,7 +337,7 @@ mod imp {
                             } else {
                                 Read::unsure()
                             };
-                            let stop_here = !is_scaffold && transcript(&read, TextFormat::Latex).is_none();
+                            let stop_here = !read_all_lines && transcript(&read, TextFormat::Latex).is_none();
                             reads[idx] = read;
                             if stop_here {
                                 break;
@@ -637,21 +637,21 @@ mod imp {
             mut line_cache: Option<&mut LineReadCache>,
         ) -> Result<Vec<Read>, ReadErr> {
             let mut reads = vec![Read::unsure(); batch.lines.len()];
-            let is_scaffold = batch.scaffold.is_some();
+            let read_all_lines = batch.scaffold.is_some() || batch.freeform;
             // Fill any cached lines first and find the subset of lines that
-            // actually need the external worker. For non-scaffold batches,
+            // actually need the external worker. For boxed non-scaffold batches,
             // stop at the first missing or cached-unsure line because the
-            // checker stops there too.
+            // checker stops there too; freeform pages and scaffolds read every line.
             let mut needed: Vec<usize> = Vec::new();
             for (idx, line) in batch.lines.iter().enumerate() {
                 let Some(input) = line else {
-                    if !is_scaffold {
+                    if !read_all_lines {
                         break;
                     }
                     continue;
                 };
                 if let Some(cached) = line_cache.as_deref().and_then(|c| c.get(input.fingerprint)) {
-                    let stop_here = !is_scaffold && transcript(cached, self.format).is_none();
+                    let stop_here = !read_all_lines && transcript(cached, self.format).is_none();
                     reads[idx] = cached.clone();
                     if stop_here {
                         break;
@@ -714,7 +714,7 @@ mod imp {
                     if let Some(cache) = line_cache.as_deref_mut() {
                         cache.insert(*fp, read.clone());
                     }
-                    if !is_scaffold && transcript(&read, self.format).is_none() {
+                    if !read_all_lines && transcript(&read, self.format).is_none() {
                         stop_prefix = true;
                     }
                     reads[*row] = read;
@@ -1046,7 +1046,7 @@ mod tests {
             strokes: Vec::new(),
             fingerprint: 1,
         };
-        let batch = Batch { id: 7, lines: vec![Some(input), None], premise: None, scaffold: None };
+        let batch = Batch { id: 7, lines: vec![Some(input), None], premise: None, scaffold: None, freeform: false, freeform_blocks: None };
         let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         let reads = worker.read_batch(&batch, &AtomicBool::new(false)).unwrap();
         assert_eq!(reads.len(), 2);
@@ -1094,7 +1094,7 @@ mod tests {
             strokes: Vec::new(),
             fingerprint: 1,
         };
-        let batch = Batch { id: 7, lines: vec![Some(input)], premise: None, scaffold: None };
+        let batch = Batch { id: 7, lines: vec![Some(input)], premise: None, scaffold: None, freeform: false, freeform_blocks: None };
         let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         assert_eq!(worker.read_batch(&batch, &AtomicBool::new(false)), Err(()));
     }
@@ -1114,7 +1114,7 @@ mod tests {
         app.new_note();
         let Screen::Note(i) = app.screen else { panic!("a note is open") };
         let n = &mut app.notes[i];
-        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let expected = ["2x+6=14", "x=4", "x=5", "4"];
         for (row, text) in expected.iter().enumerate() {
             let y = 100.0 + row as f32 * 100.0;

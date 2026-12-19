@@ -299,10 +299,12 @@ Set `SMARTNOTES_ONNX_BUNDLE` to a verified local bundle directory and
 the loader cannot find it, then:
 
 ```sh
-cargo run --release -p smartnotes-onnx-reader --bin calcqual -- /tmp/calcqual-report.json
+cargo run --release -p smartnotes-onnx-reader --bin calcqual -- /tmp/calcqual-report.json [NEATEN]
 ```
 
-Write the report outside the repository. The JSON report carries
+Pass an optional `NEATEN` level (`0` to `3`, default `0`) to neaten each
+generated stroke before reading, matching the Writing setting ("Neaten
+handwriting", Medium by default). Write the report outside the repository. The JSON report carries
 per-case raw and canonical text, reasons, probabilities, checker
 states, and latencies; the stdout summary prints the aggregates and
 the gate verdict. No network, credentials, device, or training data

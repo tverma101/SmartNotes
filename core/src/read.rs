@@ -322,7 +322,7 @@ mod tests {
 
     fn blank() -> Note {
         let mut n = Note::blank(7, "test", INK);
-        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         n.items_mut().push(stroke(40.0, 50.0));
         n
     }
@@ -414,7 +414,7 @@ mod tests {
     #[test]
     fn an_edit_emits_only_the_changed_question() {
         let mut n = blank();
-        n.questions.push(Question { frame: rect(20.0, 300.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: rect(20.0, 300.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let mut second = stroke(40.0, 350.0);
         second.question = Some(1);
         n.items_mut().push(second);
@@ -438,7 +438,7 @@ mod tests {
     fn opening_another_note_drops_old_jobs() {
         let mut a = blank();
         let mut b = Note::blank(8, "other", INK);
-        b.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        b.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let mut s = Scheduler::new();
         s.set_pause(0.1);
         s.frame(Some(&a), 0.0);

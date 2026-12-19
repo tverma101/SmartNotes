@@ -341,13 +341,13 @@ pub fn user_message(ctx: &ExplainContext) -> String {
     if let Some(previous) = &ctx.previous {
         let previous = cap_line(previous);
         if !previous.is_empty() {
-            out.push_str(&format!("Previous step (already checked): {previous}\n"));
+            out.push_str(&format!("Previous: {previous}\n"));
         }
     }
-    out.push_str(&format!("This step: {}\n", cap_line(&ctx.current)));
-    out.push_str(&format!("Exact witness: {}\n", cap_line(&ctx.witness)));
-    out.push_str(&format!("Kind: {}\n", ctx.lane));
-    out.push_str("Why does this step not follow? Explain in one short sentence.");
+    out.push_str(&format!("Step: {}\n", cap_line(&ctx.current)));
+    out.push_str(&format!("Issue: {}\n", cap_line(&ctx.witness)));
+    out.push_str(&format!("Topic: {}\n", ctx.lane));
+    out.push_str("Explain why in one short sentence.");
     out
 }
 
@@ -745,7 +745,7 @@ mod tests {
         let user = body["messages"][1]["content"].as_str().unwrap();
         assert!(user.contains(&"p".repeat(MAX_LINE_CHARS)));
         assert!(!user.contains(&"p".repeat(MAX_LINE_CHARS + 1)));
-        assert!(built.preview.starts_with("Previous step (already checked): ppp"));
+        assert!(built.preview.starts_with("Previous: ppp"));
         assert!(built.body.len() < 8192);
     }
 

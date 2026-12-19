@@ -42,7 +42,10 @@ fn exclusions(tail: Option<&str>) -> Result<Vec<Rational>, StepError> {
             .strip_prefix('x')
             .ok_or(StepError::DivisionForm)?
             .trim_start();
-        let rest = rest.strip_prefix("!=").ok_or(StepError::DivisionForm)?;
+        let rest = rest
+            .strip_prefix("!=")
+            .or_else(|| rest.strip_prefix('≠'))
+            .ok_or(StepError::DivisionForm)?;
         let expr = parse(rest.trim()).map_err(StepError::Parse)?;
         let value = Polynomial::from_expr(&expr).map_err(StepError::Canon)?;
         if value.degree().unwrap_or(0) > 0 {
@@ -141,4 +144,97 @@ pub fn claim(input: &str) -> Result<DivisionCheck, StepError> {
         }
     }
     Ok(DivisionCheck::Right)
+}
+
+/// Prints one polynomial in readable input syntax (`x^2 + 3x - 1`, `0`).
+fn format_poly(poly: &Polynomial) -> String {
+    let Some(deg) = poly.degree() else {
+        return "0".into();
+    };
+    let mut out = String::new();
+    for k in (0..=deg).rev() {
+        let c = poly.coeff(k);
+        if c.is_zero() {
+            continue;
+        }
+        let neg = c.numer() < 0;
+        let abs = Rational::new(c.numer().abs(), c.denom()).unwrap_or(c);
+        if out.is_empty() {
+            if neg {
+                out.push('-');
+            }
+        } else if neg {
+            out.push_str(" - ");
+        } else {
+            out.push_str(" + ");
+        }
+        let num_str = if abs.denom() == 1 {
+            abs.numer().to_string()
+        } else {
+            format!("({}/{})", abs.numer(), abs.denom())
+        };
+        if k == 0 {
+            out.push_str(&num_str);
+        } else {
+            if !(abs.numer() == 1 && abs.denom() == 1) {
+                out.push_str(&num_str);
+            }
+            out.push('x');
+            if k > 1 {
+                out.push('^');
+                out.push_str(&k.to_string());
+            }
+        }
+    }
+    if out.is_empty() { "0".into() } else { out }
+}
+
+/// The exact checker-proved corrected `quotient of P by D is Q remainder R`
+/// claim when `input` is wrong, computed by exact Euclidean polynomial division
+/// and verified again with [`claim`]. Returns `None` if `D` has irrational
+/// roots or the corrected claim is not proven `Right`.
+pub fn proved_correction(input: &str) -> Option<String> {
+    let text = input.trim();
+    let rest = text.strip_prefix("quotient of ")?;
+    let (dividend, rest) = rest.split_once(" by ")?;
+    let (divisor, _rest) = rest.split_once(" is ")?;
+    let p = polynomial(dividend).ok()?;
+    let d = polynomial(divisor).ok()?;
+    if d.is_zero() {
+        return None;
+    }
+    let (q, r) = p.div_rem(&d).ok()?;
+    let all_roots = rational_roots(&d).ok()?;
+    let mut roots: Vec<Rational> = Vec::new();
+    for root in all_roots {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    let reduced = d.squarefree().ok()?;
+    if reduced.real_roots().ok()? > roots.len() {
+        return None;
+    }
+    let mut fixed = format!(
+        "quotient of {} by {} is {} remainder {}",
+        dividend.trim(),
+        divisor.trim(),
+        format_poly(&q),
+        format_poly(&r)
+    );
+    if !roots.is_empty() {
+        fixed.push_str(" for ");
+        let parts: Vec<String> = roots
+            .iter()
+            .map(|root| {
+                if root.denom() == 1 {
+                    format!("x != {}", root.numer())
+                } else {
+                    format!("x != {}/{}", root.numer(), root.denom())
+                }
+            })
+            .collect();
+        fixed.push_str(&parts.join(" and "));
+    }
+    matches!(claim(&fixed), Ok(DivisionCheck::Right)).then_some(fixed)
 }

@@ -188,7 +188,7 @@ impl App {
         let h = 356.0;
         let r = rect(c.x, c.y, c.w, h);
         let how = match self.reader_download {
-            _ if self.reader_active() => "Box a question, then write or type your steps in it.",
+            _ if self.reader_active() => "Write math on any blank page, or box a question to check steps.",
             ReaderDownload::Disabled => "Box a question and type your steps. Reading handwriting is off.",
             _ => "Box a question and type your steps in it.",
         };
@@ -270,7 +270,11 @@ impl App {
     fn draw_questions(&mut self, c: &mut Column) {
         let mut all: Vec<(usize, usize, State)> = Vec::new();
         for (i, n) in self.notes.iter().enumerate().filter(|(_, n)| n.trashed.is_none() && !n.locked) {
-            all.extend(n.alive().map(|q| (i, q, n.state(q))));
+            all.extend(
+                n.alive()
+                    .filter(|&q| !n.questions[q].auto)
+                    .map(|q| (i, q, n.state(q))),
+            );
         }
         let count = |s: State| all.iter().filter(|q| q.2 == s).count();
         let (solved, wrong) = (count(State::Right), count(State::Wrong));

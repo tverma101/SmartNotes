@@ -208,3 +208,158 @@ pub fn is_constant_claim(input: &str) -> bool {
     }
     special
 }
+
+/// Checks a standalone closed rational arithmetic relation such as `6+2=6`,
+/// `3+2=6`, or `4+4=8`. Returns `None` when the line names a variable,
+/// contains a special constant (handled by `constants`/`radicals`), or is
+/// not a single numeric relation.
+pub fn plain_arithmetic_claim(input: &str) -> Option<Step> {
+    if input.trim().len() > MAX_LINE_BYTES {
+        return None;
+    }
+    let ops = relation_ops(input);
+    if ops.len() != 1 {
+        return None;
+    }
+    let parts = operands(input, &ops).ok()?;
+    let left = parse(parts[0]).ok()?;
+    let right = parse(parts[1]).ok()?;
+    if left.names_x() || right.names_x() || !constant_shape(&left) || !constant_shape(&right) {
+        return None;
+    }
+    if left.has_special()
+        || right.has_special()
+        || parts[0].contains("^(")
+        || parts[1].contains("^(")
+        || parts[0].contains("sqrt[")
+        || parts[1].contains("sqrt[")
+    {
+        return None;
+    }
+    let a = left.constant()?;
+    let b = right.constant()?;
+    let ord = super::constants::order(a, b)?;
+    if super::constants::holds(ops[0].2, ord) {
+        Some(Step::Right)
+    } else {
+        Some(Step::Wrong {
+            counterexample: Counterexample::numbers(a, b),
+        })
+    }
+}
+
+/// Checks a standalone single-variable polynomial equation (`3(x+2)=3x+6`,
+/// `3(x+2)=3x+3`, or using any single letter such as `y`, `t`, `a`) on a blank
+/// freeform page:
+/// - Identically true (`LHS - RHS == 0`): `Some((Step::Right, Rational::ZERO, var))`.
+/// - Contradiction (`LHS - RHS == c ≠ 0`): `Some((Step::Wrong { counterexample }, c, var))`.
+/// - Conditional equation (depends on the variable, e.g. `2x+6=14`), multi-variable
+///   equation, rational equation with the variable in a denominator, or
+///   non-polynomial: `None`.
+pub fn plain_polynomial_claim(input: &str) -> Option<(Step, Rational, char)> {
+    if input.trim().len() > MAX_LINE_BYTES {
+        return None;
+    }
+    let (var, normalized) = single_variable_as_x(input)?;
+    let ops = relation_ops(&normalized);
+    if ops.len() != 1 || ops[0].2 != Op::Eq {
+        return None;
+    }
+    let parts = operands(&normalized, &ops).ok()?;
+    let left_expr = parse(parts[0]).ok()?;
+    let right_expr = parse(parts[1]).ok()?;
+    if (!left_expr.names_x() && !right_expr.names_x())
+        || left_expr.has_special()
+        || right_expr.has_special()
+    {
+        return None;
+    }
+    let left = RationalFunction::from_expr(&left_expr).ok()?;
+    let right = RationalFunction::from_expr(&right_expr).ok()?;
+    if left.denominator.degree().unwrap_or(0) != 0
+        || right.denominator.degree().unwrap_or(0) != 0
+        || !left.exclusions.is_empty()
+        || !right.exclusions.is_empty()
+    {
+        return None;
+    }
+    let a = left.numerator.mul(&right.denominator).ok()?;
+    let b = right.numerator.mul(&left.denominator).ok()?;
+    let diff = a.sub(&b).ok()?;
+    match diff.degree() {
+        None => Some((Step::Right, Rational::ZERO, var)),
+        Some(0) => {
+            let l0 = left.numerator.evaluate(Rational::ZERO)?;
+            let ld = left.denominator.evaluate(Rational::ZERO)?;
+            let r0 = right.numerator.evaluate(Rational::ZERO)?;
+            let rd = right.denominator.evaluate(Rational::ZERO)?;
+            let c = l0.over(ld)?.minus(r0.over(rd)?)?;
+            let at = identity_point(&diff, &left, &right).ok()?;
+            let mut counterexample = Counterexample::identity(at);
+            if var != 'x' {
+                counterexample.rename_unknown(var);
+            }
+            Some((Step::Wrong { counterexample }, c, var))
+        }
+        Some(_) => None,
+    }
+}
+
+/// If `input` contains exactly one distinct ASCII variable letter (no
+/// multi-letter names/functions and no reserved constant letters `e`/`i`),
+/// returns that letter and a copy rewritten to `x`.
+fn single_variable_as_x(input: &str) -> Option<(char, String)> {
+    let bytes = input.as_bytes();
+    let mut var: Option<char> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if i - start > 1 {
+                return None;
+            }
+            let c = bytes[start] as char;
+            if matches!(c, 'e' | 'E' | 'i' | 'I') {
+                return None;
+            }
+            match var {
+                None => var = Some(c),
+                Some(prev) if prev == c => {}
+                Some(_) => return None,
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let var = var?;
+    if var == 'x' {
+        return Some((var, input.to_string()));
+    }
+    let rewritten: String = input
+        .chars()
+        .map(|c| if c == var { 'x' } else { c })
+        .collect();
+    Some((var, rewritten))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_polynomial_claim_rejects_domain_exclusions() {
+        for expr in ["x^0 = 1", "1/(1/x) = x", "(1/x)^(-1) = x", "(1/x)^0 = 1"] {
+            assert!(
+                plain_polynomial_claim(expr).is_none(),
+                "domain-excluded identity must not return standalone green: {expr}"
+            );
+        }
+        assert!(matches!(
+            plain_polynomial_claim("3(x+2)=3x+6"),
+            Some((Step::Right, _, 'x'))
+        ));
+    }
+}

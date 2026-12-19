@@ -427,7 +427,9 @@ impl App {
             if !self.notes[id].questions[q].alive {
                 continue;
             }
-            number += 1;
+            if !self.notes[id].questions[q].auto {
+                number += 1;
+            }
             let mut f = self.notes[id].questions[q].frame;
             let dy = gap.shift(Some(q), f.x, f.y);
             f.y += dy;
@@ -473,6 +475,7 @@ impl App {
             self.draw_word_hint(anchor);
         }
         self.draw_live_tip();
+        self.draw_step_pinch_preview(id);
         self.draw_premise_pick(&gap, paper);
         self.draw_aid(id, chrome);
         self.draw_chrome(id, chrome);
@@ -595,7 +598,7 @@ impl App {
         let l = &mut self.scene.over;
         l.fill(rect(x, y + 4.0, w, 1.0), alpha(LINE, k));
         for (i, row) in rows.iter().enumerate() {
-            l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(PLUM, k), row.trim_end());
+            l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(SOFT, k), row.trim_end());
         }
         let baseline = y + 40.0 + rows.len() as f32 * 27.0;
         let e = l.text(t, Face::Regular, 18.0, x, baseline, alpha(SOFT, k), "Ignore");
@@ -956,6 +959,119 @@ impl App {
             self.mark(State::DomainOnly),
         );
 
+        let auto = n.questions[q].auto;
+        if auto {
+            if !scripted {
+                let marks: Option<Vec<Option<Option<LiveMark>>>> = self.notes[id].line_states().get(&q).map(|states| {
+                    let has_math = states.iter().any(|s| !matches!(s, LineState::Unsupported(_)));
+                    let texts = self.notes[id].line_texts.get(&q);
+                    lines
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| {
+                            let state = states.get(i)?;
+                            let draw = match state {
+                                LineState::Proven
+                                | LineState::Recovered
+                                | LineState::Limit { .. }
+                                | LineState::Derivative { .. }
+                                | LineState::Trig { .. }
+                                | LineState::Unit
+                                | LineState::Application
+                                | LineState::Integral { .. }
+                                | LineState::Definite
+                                | LineState::Improper { .. }
+                                | LineState::Area
+                                | LineState::Series { .. }
+                                | LineState::Given
+                                | LineState::Probability
+                                | LineState::Stats
+                                | LineState::Discrete
+                                | LineState::LongDivision => Some(LiveMark::Check),
+                                LineState::TrigDomainOnly { .. } => Some(LiveMark::Diamond),
+                                LineState::Wrong { .. } => Some(LiveMark::Cross),
+                                LineState::Carried { .. } => Some(LiveMark::Link),
+                                LineState::Premise => None,
+                                LineState::Unsupported(err) => {
+                                    let reader_unsure = matches!(
+                                        err,
+                                        crate::math::StepError::Unreadable
+                                            | crate::math::StepError::AmbiguousReading
+                                            | crate::math::StepError::WeakReading
+                                            | crate::math::StepError::IsolatedWrong
+                                    );
+                                    let has_text = texts
+                                        .and_then(|t| t.get(i))
+                                        .is_some_and(|s| !s.trim().is_empty());
+                                    if has_math || reader_unsure || has_text {
+                                        None
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                            };
+                            Some(draw)
+                        })
+                        .collect()
+                });
+                match marks {
+                    Some(line_marks) => {
+                        for (i, (line, mark)) in lines.iter().zip(line_marks).enumerate() {
+                            let Some(draw) = mark else { continue };
+                            let right = wide.get(i).copied().unwrap_or(line.right);
+                            let dy = moved(i);
+                            let (mx, my) = (right + 18.0, (line.top + line.bottom) / 2.0 + dy);
+                            let c = tone(self.mark(line.state));
+                            if draw == Some(LiveMark::Cross) {
+                                if let Some((cur, span)) = self.cached_wrong_span(id, q, i) {
+                                    if let Some(mut wr) = ink_wrong_rect(&self.notes[id], q, i, &cur, span) {
+                                        wr.y += dy;
+                                        let pad_x = 4.0;
+                                        let pad_y = 3.0;
+                                        let hl = rect(wr.x - pad_x, wr.y - pad_y, wr.w + pad_x * 2.0, wr.h + pad_y * 2.0);
+                                        self.scene.over.round(hl, 5.0, 0.0, alpha(c, 0.14), alpha(c, 0.0));
+                                        self.scene.over.fill(rect(wr.x - 2.0, wr.bottom() + 2.5, wr.w + 4.0, 2.2), alpha(c, 0.85));
+                                    }
+                                }
+                            }
+                            match draw {
+                                Some(m) => self.live_marker(m, mx, my, c),
+                                None => self.scene.over.fill(rect(mx - 5.0, my - 1.0, 10.0, 2.0), c),
+                            }
+                        }
+                        if !self.reading {
+                            let c: Camera = self.camera;
+                            for (i, line) in lines.iter().enumerate() {
+                                let right = wide.get(i).copied().unwrap_or(line.right);
+                                let my = moved(i);
+                                let r = rect(line.left - 16.0, line.top + my - 4.0, (right - line.left) + 48.0, (line.bottom - line.top) + 8.0);
+                                self.hit(c.to_screen(r), Hit::LiveStep(q, i));
+                            }
+                        }
+                    }
+                    None if self.reader_seen => {
+                        for (i, line) in lines.iter().enumerate() {
+                            let c = tone(self.mark(line.state));
+                            let right = wide.get(i).copied().unwrap_or(line.right);
+                            let dy = moved(i);
+                            self.live_marker(LiveMark::Pending, right + 18.0, (line.top + line.bottom) / 2.0 + dy, c);
+                        }
+                        if !self.reading {
+                            let c: Camera = self.camera;
+                            for (i, line) in lines.iter().enumerate() {
+                                let right = wide.get(i).copied().unwrap_or(line.right);
+                                let my = moved(i);
+                                let r = rect(line.left - 16.0, line.top + my - 4.0, (right - line.left) + 48.0, (line.bottom - line.top) + 8.0);
+                                self.hit(c.to_screen(r), Hit::LiveStep(q, i));
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            return;
+        }
+
         let l = &mut self.scene.mid;
         let (x, y, r, b) = (f.x, f.y, f.right(), f.bottom());
         let side = 2.0;
@@ -1084,7 +1200,8 @@ impl App {
             for (i, line) in lines.iter().enumerate() {
                 // The same verdict `App::live_mark` reports, read from the
                 // states already fetched instead of regrouping per line.
-                let mark = match self.notes[id].line_states().get(&q).and_then(|s| s.get(i)) {
+                let state_opt = self.notes[id].line_states().get(&q).and_then(|s| s.get(i)).cloned();
+                let mark = match state_opt.as_ref() {
                     Some(state) => match state {
                         LineState::Proven
                         | LineState::Recovered
@@ -1113,7 +1230,22 @@ impl App {
                 let Some(mark) = mark else { continue };
                 let c = tone(self.mark(line.state));
                 let right = wide.get(i).copied().unwrap_or(line.right);
-                self.live_marker(mark, right + 18.0, (line.top + line.bottom) / 2.0 + moved(i), c);
+                let dy = moved(i);
+                // Highlight the exact wrong character directly on the
+                // handwritten ink line (not just the side mark).
+                if mark == LiveMark::Cross {
+                    if let Some((cur, span)) = self.cached_wrong_span(id, q, i) {
+                        if let Some(mut wr) = ink_wrong_rect(&self.notes[id], q, i, &cur, span) {
+                            wr.y += dy;
+                            let pad_x = 4.0;
+                            let pad_y = 3.0;
+                            let hl = rect(wr.x - pad_x, wr.y - pad_y, wr.w + pad_x * 2.0, wr.h + pad_y * 2.0);
+                            self.scene.over.round(hl, 5.0, 0.0, alpha(c, 0.14), alpha(c, 0.0));
+                            self.scene.over.fill(rect(wr.x - 2.0, wr.bottom() + 2.5, wr.w + 4.0, 2.2), alpha(c, 0.85));
+                        }
+                    }
+                }
+                self.live_marker(mark, right + 18.0, (line.top + line.bottom) / 2.0 + dy, c);
             }
         }
 
@@ -1228,17 +1360,45 @@ impl App {
         self.hit(r, hit);
     }
 
-    /// A small read-only explanation under a live handwritten line.
+    /// Live visual feedback while two fingers expand or close a checked step.
+    fn draw_step_pinch_preview(&mut self, id: usize) {
+        let Some((q, line_idx, progress, opening)) = self.step_pinch_preview() else { return };
+        let Some(note) = self.notes.get(id) else { return };
+        let Some(line) = note.lines(q).get(line_idx).copied() else { return };
+        let frame = note.questions[q].frame;
+        let paper = TINTS[note.tint as usize % TINTS.len()];
+        let x = line.left.max(frame.x + 16.0);
+        let w = (frame.right() - x - 24.0).clamp(120.0, 620.0);
+        let y = line.bottom + 8.0;
+        let ready = progress >= 1.0;
+        let base = if ready { seen(TEXT, paper) } else { seen(SOFT, paper) };
+        let c = if ready { alpha(base, 0.90) } else { alpha(base, 0.34 + 0.46 * progress) };
+        let bar_w = w * (0.25 + 0.75 * progress);
+        let l = &mut self.scene.over;
+        l.fill(rect(x, y, bar_w, if ready { 3.0 } else { 2.0 }), c);
+        let label = if opening {
+            if ready { "Release to expand step" } else { "Spread to expand step" }
+        } else if ready {
+            "Release to close"
+        } else {
+            "Pinch to close"
+        };
+        let t = &mut self.scene.text;
+        l.text(t, Face::SemiBold, 15.0, x, y + 20.0, c, label);
+    }
+
+    /// A small read-only explanation under a live handwritten line, with
+    /// wrong-glyph highlighting and optional ghost math correction row.
     fn draw_live_tip(&mut self) {
-        let Some(h) = self.live_tip.clone() else { return };
+        let Some(h) = self.live_tip.clone() else {
+            self.forget_tip_shown();
+            return;
+        };
         let k = self.hint_open.now(self.now);
         if k <= 0.0 {
+            self.forget_tip_shown();
             return;
         }
-        let text = match (&h.answer, self.shelf.prefs.answers) {
-            (Some(answer), true) => format!("{} Try {}.", h.message, answer),
-            _ => h.message.clone(),
-        };
         let x = h.x;
         let y = h.bottom + 6.0;
         let w = h.w.clamp(180.0, 620.0);
@@ -1256,14 +1416,185 @@ impl App {
         };
         let ink = seen(TEXT, paper);
         let muted = seen(SOFT, paper);
+        let wrong_color = self.mark(State::Wrong);
+        let right_color = self.mark(State::Right);
+
+        // Pre-compute typeset layouts for the read written line and ghost correction.
+        let wrong_lay = h.wrong_text.as_deref().and_then(|s| crate::mathtext::layout(s, &self.scene.text));
+        let show_equation = h.reveal >= crate::app::TipReveal::Equation;
+        let show_answer = h.reveal >= crate::app::TipReveal::Answer;
+        let ghost_lay = if show_equation {
+            h.ghost_text.as_deref().and_then(|s| crate::mathtext::layout(s, &self.scene.text))
+        } else {
+            None
+        };
+        let has_equation = h.ghost_text.is_some();
+        let has_distinct_answer = match (h.ghost_text.as_deref(), h.final_answer.as_deref()) {
+            (Some(eq), Some(ans)) => {
+                let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+                !ans.trim().is_empty() && norm(eq) != norm(ans)
+            }
+            (None, Some(ans)) => !ans.trim().is_empty(),
+            _ => false,
+        };
+        let answer_lay = if show_answer && has_distinct_answer {
+            h.final_answer
+                .as_deref()
+                .and_then(|s| crate::mathtext::layout(s, &self.scene.text))
+        } else {
+            None
+        };
+        // Omit the redundant "Read as ..." suffix when the read line is
+        // already rendered above with its wrong glyphs highlighted.
+        let shown_message = if wrong_lay.is_some() {
+            h.wrong_text
+                .as_deref()
+                .and_then(|cur| h.message.strip_suffix(&format!(" Read as {cur}.")))
+                .unwrap_or(&h.message)
+        } else {
+            &h.message
+        };
+        let text = match (&h.answer, show_equation, ghost_lay.is_some()) {
+            (Some(answer), true, false) => format!("{shown_message} Try {answer}."),
+            _ => shown_message.to_string(),
+        };
+        let cue = if !show_equation && has_equation {
+            Some("Drag down for corrected step")
+        } else if show_equation && !show_answer && has_distinct_answer {
+            Some("Drag equation for answer  ·  up to close")
+        } else if show_equation || show_answer {
+            Some("Drag up to close")
+        } else {
+            None
+        };
         let t = &mut self.scene.text;
-        let lines = t.wrap(Face::Regular, 21.0, &text, w);
-        let l = &mut self.scene.over;
-        l.fill(rect(x, y + 4.0, w, 1.0), alpha(LINE, k));
-        for (i, line) in lines.iter().enumerate() {
-            l.text(t, Face::Regular, 21.0, x, y + 40.0 + i as f32 * 27.0, alpha(PLUM, k), line.trim_end());
+        let lines = t.wrap(Face::Regular, 19.0, &text, w);
+        let em = 20.0;
+        let wrong_h = wrong_lay.as_ref().map_or(0.0, |lay| (lay.ascent + lay.descent) * em + 6.0);
+        let ghost_h = ghost_lay.as_ref().map_or(0.0, |lay| (lay.ascent + lay.descent) * em + 10.0);
+        let answer_h = answer_lay.as_ref().map_or(0.0, |lay| (lay.ascent + lay.descent) * em + 10.0);
+        let cue_h = if cue.is_some() { 24.0 } else { 0.0 };
+        let ghost_gap = if ghost_lay.is_some() { 6.0 } else { 0.0 };
+        let answer_gap = if answer_lay.is_some() { 4.0 } else { 0.0 };
+        let math_h = wrong_h + ghost_gap + ghost_h + answer_gap + answer_h;
+        let tip_h = 8.0 + math_h + 14.0 + lines.len() as f32 * 23.0 + cue_h + 6.0;
+        let card_rect = rect(x - 8.0, y + 2.0, w + 16.0, tip_h);
+        // Seamless on-paper layout: no opaque box fill, no hairline divider,
+        // and no tinted strip — let the dot-grid background show right through.
+        let card_screen = self.camera.to_screen(card_rect);
+        let mut yy = y + 8.0;
+        if let Some(ref wl) = wrong_lay {
+            let base = yy + wl.ascent * em + 2.0;
+            crate::mathtext::draw_wrong_row(
+                &mut self.scene.over,
+                &mut self.scene.text,
+                wl,
+                em,
+                x,
+                base,
+                crate::mathtext::SpanStyle {
+                    base: alpha(ink, k),
+                    highlight: h.wrong_span,
+                    color: alpha(wrong_color, k),
+                },
+            );
+            yy += wrong_h;
         }
-        let mut yy = y + 40.0 + lines.len() as f32 * 27.0;
+        let text_top = yy + 14.0;
+        for (i, line) in lines.iter().enumerate() {
+            self.scene.over.text(
+                &mut self.scene.text,
+                Face::Regular,
+                18.5,
+                x,
+                text_top + i as f32 * 23.0,
+                alpha(muted, k),
+                line.trim_end(),
+            );
+        }
+        let mut yy = text_top + lines.len() as f32 * 23.0;
+        // Level 2: proved corrected equation (draggable down to reveal the answer).
+        let mut ghost_hit: Option<Rect> = None;
+        if let Some(ref gl) = ghost_lay {
+            let row_top = yy + 6.0;
+            let row_rect = rect(x - 4.0, row_top, w + 8.0, ghost_h);
+            let ax = self.scene.over.text(
+                &mut self.scene.text,
+                Face::Regular,
+                18.0,
+                x,
+                row_top + gl.ascent * em + 4.0,
+                alpha(muted, k),
+                "→",
+            );
+            crate::mathtext::draw_ghost_row(
+                &mut self.scene.over,
+                &mut self.scene.text,
+                gl,
+                em,
+                ax + 8.0,
+                row_top + gl.ascent * em + 4.0,
+                crate::mathtext::SpanStyle {
+                    base: alpha(ink, k),
+                    highlight: h.ghost_changed,
+                    color: alpha(right_color, k),
+                },
+            );
+            ghost_hit = Some(self.camera.to_screen(row_rect));
+            yy += 6.0 + ghost_h;
+        }
+        // Level 3: proved final answer (shown after dragging the corrected equation).
+        if let Some(ref al) = answer_lay {
+            let row_top = yy + 4.0;
+            let base = row_top + al.ascent * em + 4.0;
+            let ax = self.scene.over.text(
+                &mut self.scene.text,
+                Face::Regular,
+                16.0,
+                x,
+                base,
+                alpha(muted, k),
+                "Answer: ",
+            );
+            crate::mathtext::draw_ghost_row(
+                &mut self.scene.over,
+                &mut self.scene.text,
+                al,
+                em,
+                ax + 2.0,
+                base,
+                crate::mathtext::SpanStyle {
+                    base: alpha(ink, k),
+                    highlight: None,
+                    color: alpha(ink, k),
+                },
+            );
+            yy += 4.0 + answer_h;
+        }
+        if let Some(cue_text) = cue {
+            yy += 6.0;
+            self.scene.over.text(
+                &mut self.scene.text,
+                Face::Regular,
+                13.5,
+                x,
+                yy + 14.0,
+                alpha(muted, 0.72 * k),
+                cue_text,
+            );
+            yy += 18.0;
+        }
+        // Register card drag target only for wrong steps (proven/grey tips stay
+        // transparent to two-finger pinch/zoom gestures).
+        let (hq, hline) = (h.q, h.line);
+        let explain = h.explain.clone();
+        if wrong_lay.is_some() {
+            self.hit(card_screen, Hit::LiveTipCard(hq, hline));
+        }
+        if let Some(gr) = ghost_hit {
+            self.hit(gr, Hit::LiveTipGhost(hq, hline));
+        }
+        let mut tip_bottom = yy.max(y + 2.0 + tip_h) + 8.0;
         if can_explain {
             // An underlined text button, like Ignore on a typed hint.
             let button = |app: &mut App, bx: f32, baseline: f32, label: &str, bold: bool, hit: Hit| {
@@ -1276,33 +1607,26 @@ impl App {
                 app.hit(r, hit);
                 end
             };
-            match &h.explain {
-                None => {
-                    yy += 4.0;
-                    button(self, x, yy + 18.0, "Explain online", false, Hit::ExplainOnline);
-                }
+            match &explain {
+                // No "Explain online" button or unsolicited consent card on
+                // wrong math steps — keep the tip clean and local.
+                None => {}
                 Some(ExplainUi::Consent { host, model, preview, .. }) => {
                     let t = &mut self.scene.text;
                     let l = &mut self.scene.over;
                     let rows: Vec<String> =
                         preview.split('\n').flat_map(|part| t.wrap(Face::Regular, 16.0, part, w)).collect();
-                    // The full destination (scheme, host, port and path),
-                    // wrapped like the payload, so the card names exactly
-                    // where Send will post.
-                    let dest = t.wrap(Face::SemiBold, 18.0, &format!("Send this to {host}?"), w);
-                    // The model line wraps too, so a long model name stays
-                    // on the card instead of running off it.
+                    let dest = t.wrap(Face::SemiBold, 18.0, &format!("Send to {host}?"), w);
                     let model_rows = t.wrap(Face::Regular, 16.0, &format!("Model: {model}"), w);
-                    // The preview can run past the lines below; clear the
-                    // ink under it so what will be sent stays readable.
                     let bottom = yy
                         + 14.0
                         + 21.0 * dest.len() as f32
                         + 21.0 * model_rows.len() as f32
                         + 21.0 * rows.len() as f32
                         + 16.0
-                        + 30.0
-                        + 8.0;
+                        + 34.0
+                        + 16.0;
+                    tip_bottom = tip_bottom.max(bottom);
                     l.fill(rect(x - 8.0, yy + 10.0, w + 16.0, bottom - yy - 10.0), alpha(paper, k));
                     yy += 14.0;
                     for line in &dest {
@@ -1318,13 +1642,14 @@ impl App {
                         l.text(t, Face::Regular, 16.0, x, yy, alpha(ink, k), line.trim_end());
                     }
                     yy += 16.0;
-                    l.text(t, Face::Regular, 15.0, x, yy, alpha(muted, k), "Only the step above is sent.");
+                    l.text(t, Face::Regular, 15.0, x, yy, alpha(muted, k), "Only the text above is sent.");
                     yy += 30.0;
                     let end = button(self, x, yy, "Send", true, Hit::ExplainSend);
                     button(self, end + 40.0, yy, "Cancel", false, Hit::ExplainCancel);
                 }
                 Some(ExplainUi::Waiting { host, .. }) => {
                     yy += 18.0;
+                    tip_bottom = tip_bottom.max(yy + 32.0);
                     let l = &mut self.scene.over;
                     let t = &mut self.scene.text;
                     l.text(t, Face::Regular, 18.0, x, yy + 22.0, alpha(muted, k), &format!("Asking {host}…"));
@@ -1334,11 +1659,10 @@ impl App {
                     let l = &mut self.scene.over;
                     let rows = t.wrap(Face::Regular, 18.0, text, w);
                     let bottom = yy + 16.0 + 28.0 + 24.0 * rows.len() as f32 + 8.0;
+                    tip_bottom = tip_bottom.max(bottom);
                     l.fill(rect(x - 8.0, yy + 12.0, w + 16.0, bottom - yy - 12.0), alpha(paper, k));
                     yy += 16.0;
-                    // The model's words, labelled as its own and kept apart
-                    // from the checker's witness above.
-                    l.text(t, Face::SemiBold, 17.0, x, yy + 22.0, alpha(ink, k), "From the explainer - may be wrong:");
+                    l.text(t, Face::SemiBold, 17.0, x, yy + 22.0, alpha(ink, k), "AI explanation (may be wrong):");
                     yy += 28.0;
                     for line in &rows {
                         yy += 24.0;
@@ -1347,11 +1671,23 @@ impl App {
                 }
                 Some(ExplainUi::Failed(error)) => {
                     yy += 18.0;
+                    tip_bottom = tip_bottom.max(yy + 32.0);
                     let l = &mut self.scene.over;
                     let t = &mut self.scene.text;
                     l.text(t, Face::Regular, 17.0, x, yy + 22.0, alpha(muted, k), &error.message());
                 }
             }
+        }
+        if self.hint_open.to > 0.0 {
+            let explain_stage = match &explain {
+                None => 0u8,
+                Some(ExplainUi::Consent { .. }) => 1,
+                Some(ExplainUi::Waiting { .. }) => 2,
+                Some(ExplainUi::Done(_)) => 3,
+                Some(ExplainUi::Failed(_)) => 4,
+            };
+            let stage = (explain_stage << 2) | (h.reveal as u8);
+            self.reveal_live_tip((hq, hline, stage), y, tip_bottom);
         }
     }
 
@@ -1401,7 +1737,7 @@ impl App {
         let w = f.right() - x - 24.0;
         l.fill(rect(x, y + 4.0, w, 1.0), alpha(LINE, k));
         l.fill(rect(x, y + gap.by - 8.0, w, 1.0), alpha(LINE, k));
-        let end = l.text(t, Face::Regular, 22.0, x, y + 53.0, alpha(PLUM, k), hint);
+        let end = l.text(t, Face::Regular, 22.0, x, y + 53.0, alpha(SOFT, k), hint);
         let ix = end + 28.0;
         let e = l.text(t, Face::Regular, 18.0, ix, y + 53.0, alpha(SOFT, k), "Ignore");
         l.fill(rect(ix, y + 57.0, e - ix, 1.0), alpha(SOFT, k));
@@ -1426,7 +1762,7 @@ impl App {
             let mut l = Layer::default();
             l.clear(1.0, false);
             let pt = |x: f32, y: f32| [x * k, (y - top) * k];
-            for k in n.alive() {
+            for k in n.alive().filter(|&k| !n.questions[k].auto) {
                 let q = n.questions[k].frame;
                 let c = pt(q.x, q.y);
                 let d = pt(q.right(), q.bottom());
@@ -1571,6 +1907,91 @@ impl App {
     }
 }
 
+/// Maps a character span `(start, end)` in a read transcript onto the world
+/// bounding box of the matching handwritten character(s) on `line_idx`.
+///
+/// Groups the line's ink strokes left-to-right into glyph clusters (merging
+/// horizontally overlapping strokes like `=`, `+`, `×`). When the cluster count
+/// matches the non-whitespace character count, returns the exact union rect of
+/// those handwritten strokes; otherwise falls back to proportional x-bounds
+/// across the line's ink width.
+fn ink_wrong_rect(note: &crate::model::Note, q: usize, line_idx: usize, text: &str, span: (usize, usize)) -> Option<Rect> {
+    let rows = note.rows(q);
+    let group = rows.groups.get(line_idx)?;
+    let (s, e) = span;
+    if s >= e {
+        return None;
+    }
+    let non_ws: Vec<usize> = text
+        .char_indices()
+        .enumerate()
+        .filter(|(_, (_, ch))| !ch.is_whitespace())
+        .map(|(idx, _)| idx)
+        .collect();
+    if non_ws.is_empty() {
+        return None;
+    }
+    let c_start = non_ws.iter().position(|&idx| idx >= s)?;
+    let c_end = non_ws
+        .iter()
+        .rposition(|&idx| idx < e)
+        .map_or(c_start + 1, |p| p + 1);
+    if c_start >= c_end {
+        return None;
+    }
+    let items = note.items();
+    let mut boxes: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for &si in &group.strokes {
+        let Some(&item_idx) = rows.ids.get(si) else { continue };
+        let Some(item) = items.get(item_idx) else { continue };
+        let Body::Ink { points: ref pts, .. } = item.body else { continue };
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for p in pts {
+            x0 = x0.min(p.x);
+            y0 = y0.min(p.y);
+            x1 = x1.max(p.x);
+            y1 = y1.max(p.y);
+        }
+        if x0.is_finite() && x1.is_finite() {
+            boxes.push((x0, y0, x1, y1));
+        }
+    }
+    if boxes.is_empty() {
+        return None;
+    }
+    boxes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let line_h = (group.bottom - group.top).max(12.0);
+    let merge_gap = 0.14 * line_h;
+    let mut clusters: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for b in boxes {
+        if let Some(last) = clusters.last_mut() {
+            if b.0 <= last.2 + merge_gap {
+                last.0 = last.0.min(b.0);
+                last.1 = last.1.min(b.1);
+                last.2 = last.2.max(b.2);
+                last.3 = last.3.max(b.3);
+                continue;
+            }
+        }
+        clusters.push(b);
+    }
+    if clusters.len() == non_ws.len() {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &(a, b, c, d) in &clusters[c_start..c_end] {
+            x0 = x0.min(a);
+            y0 = y0.min(b);
+            x1 = x1.max(c);
+            y1 = y1.max(d);
+        }
+        return Some(rect(x0, y0, (x1 - x0).max(6.0), (y1 - y0).max(8.0)));
+    }
+    let total = non_ws.len() as f32;
+    let line_w = (group.right - group.left).max(1.0);
+    let x0 = group.left + line_w * (c_start as f32 / total);
+    let x1 = group.left + line_w * (c_end as f32 / total);
+    Some(rect(x0, group.top, (x1 - x0).max(8.0), (group.bottom - group.top).max(10.0)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{live_stroke, ribbon, LiveKey, INK_LIMIT, MINI_LIMIT};
@@ -1647,7 +2068,7 @@ mod tests {
         // Forty boxes, one per screen-height, so only the first is drawn.
         for k in 0..40 {
             let y = 60.0 + k as f32 * 3000.0;
-            n.questions.push(Question { frame: crate::draw::rect(60.0, y, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+            n.questions.push(Question { frame: crate::draw::rect(60.0, y, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
             let mut item = Item::ink(vec![Point { x: 100.0, y: y + 60.0, r: 2.0 }, Point { x: 300.0, y: y + 70.0, r: 2.0 }], Nib::Ball, INK);
             item.question = Some(k);
             n.items_mut().push(item);
@@ -1670,7 +2091,7 @@ mod tests {
     #[test]
     fn a_solved_verdict_rebuilds_the_page_copy() {
         let mut n = Note::blank(984, "solved copy", INK);
-        n.questions.push(Question { frame: crate::draw::rect(60.0, 60.0, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: crate::draw::rect(60.0, 60.0, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let mut item = Item::ink(vec![Point { x: 100.0, y: 100.0, r: 2.0 }, Point { x: 300.0, y: 110.0, r: 2.0 }], Nib::Ball, INK);
         item.question = Some(0);
         n.items_mut().push(item);
@@ -1690,7 +2111,7 @@ mod tests {
     #[test]
     fn a_tint_change_rebuilds_the_page_copy() {
         let mut n = Note::blank(985, "tint copy", INK);
-        n.questions.push(Question { frame: crate::draw::rect(60.0, 60.0, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: crate::draw::rect(60.0, 60.0, 480.0, 560.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let mut item = Item::ink(vec![Point { x: 100.0, y: 100.0, r: 2.0 }, Point { x: 300.0, y: 110.0, r: 2.0 }], Nib::Ball, INK);
         item.question = Some(0);
         n.items_mut().push(item);

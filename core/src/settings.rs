@@ -57,6 +57,8 @@ pub struct Prefs {
     pub hide: bool,
     /// How much to smooth an unsteady hand.
     pub steady: u8,
+    /// How much to neaten each pen stroke as it lifts; 0 is off.
+    pub neaten: u8,
     /// Two fingers don't zoom.
     pub still: bool,
     /// Keep the screen on in a note.
@@ -98,8 +100,9 @@ impl Default for Prefs {
             button: Button::Erase,
             tidy: true,
             graphs: true,
-            hide: true,
+            hide: false,
             steady: 0,
+            neaten: crate::neaten::DEFAULT,
             still: false,
             awake: false,
             stars_first: false,
@@ -132,6 +135,7 @@ pub enum Set {
     Graphs,
     Hide,
     Steady(u8),
+    Neaten(u8),
     Still,
     Awake,
     StarsFirst,
@@ -250,6 +254,7 @@ impl App {
             Set::Dated(d) => p.dated = d,
             Set::Button(b) => p.button = b,
             Set::Steady(k) => p.steady = k,
+            Set::Neaten(k) => p.neaten = k,
             Set::Cards(k) => p.cards = k,
             Set::Keep(k) => p.keep = k,
             Set::Answers(a) => p.answers = a,
@@ -275,6 +280,9 @@ impl App {
             self.flip = Some((s, e));
         }
         self.shelf_changed();
+        if s == Set::Still {
+            self.say(if self.shelf.prefs.still { "Zoom locked" } else { "Zoom unlocked" });
+        }
     }
 
     pub(crate) fn tap_settings(&mut self, h: Hit) {
@@ -553,15 +561,17 @@ impl App {
 
     fn draw_writing(&mut self, c: &mut Column) {
         let p = &self.shelf.prefs;
-        let (button, steady) = (p.button, p.steady);
+        let (button, steady, neaten) = (p.button, p.steady, p.neaten);
         let b = |k: Button, name: &'static str| (name, Hit::Set(Set::Button(k)), button == k);
         let s = |k: u8, name: &'static str| (name, Hit::Set(Set::Steady(k)), steady == k);
+        let neat = (0..crate::neaten::NAMES.len() as u8).map(|k| (crate::neaten::NAMES[k as usize], Hit::Set(Set::Neaten(k)), neaten == k)).collect();
         self.group(
             c,
             "Pen",
             vec![
                 line("Pen button", "While you hold it down", End::Pick(vec![b(Button::Erase, "Erase"), b(Button::Select, "Select"), b(Button::Highlight, "Highlight"), b(Button::Nothing, "Nothing")])),
-                line("Steady my lines", "Smooths out a shaky hand", End::Pick(vec![s(0, "Off"), s(1, "Some"), s(2, "A lot")])),
+                line("Steady my lines", "The line trails the pen to even out a shaky hand", End::Pick(vec![s(0, "Off"), s(1, "Some"), s(2, "A lot")])),
+                line("Neaten handwriting", "Smooths each stroke as you lift the pen", End::Pick(neat)),
                 line("Tidy shapes", "Hold the pen still at the end of a line or shape", End::Switch(Set::Tidy)),
                 line("Tidy graphs", "Rough axes and curves straighten themselves out", End::Switch(Set::Graphs)),
                 line("Draw with a finger", "Two fingers still scroll", End::Switch(Set::Finger)),

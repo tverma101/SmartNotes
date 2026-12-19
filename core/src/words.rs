@@ -7,7 +7,7 @@ use crate::math::{
     is_discrete_set_claim, is_division_claim, is_equation, is_given_claim, is_identity,
     is_integral_claim, is_method_claim, is_multivar_claim, is_sequence_claim,
     is_two_var_identity, is_vector_claim, is_matrix_claim,
-    is_constant_claim, is_complex_claim, is_percent_claim, is_radical_claim,
+    is_constant_claim, is_complex_claim, is_mat172_claim, is_percent_claim, is_radical_claim,
     is_relation,
     is_series_claim,
     is_stats_claim,
@@ -151,7 +151,8 @@ fn relation(para: &str) -> bool {
             || is_coord_formula(line)
             || is_identity(line)
             || is_two_var_identity(line)
-            || is_division_claim(line))
+            || is_division_claim(line)
+            || crate::math::parse_partial_context(line, None).is_some())
 }
 
 /// Whether a paragraph is past the per-line input budget.
@@ -524,6 +525,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             || is_radical_claim(paras[group[0]])
             || is_constant_claim(paras[group[0]])
             || is_complex_claim(paras[group[0]])
+            || is_mat172_claim(paras[group[0]])
             || is_discrete_claim(paras[group[0]])
             || over_budget(paras[group[0]])
         {

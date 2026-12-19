@@ -136,6 +136,19 @@ env HOME="$COLD_HOME" USERPROFILE="$COLD_HOME" \
   ./scripts/cargo-fast test --workspace --locked
 ```
 
+## Dev and lane APKs
+
+Builds with a non-production `SMARTNOTES_APP_ID` (such as
+`com.tverma101.smartnotes.lane1`) automatically stay visually distinct from the
+real SmartNotes app:
+
+- The launcher label gets `Dev` in its name (`SmartNotes Dev L1` for `.lane1`,
+  or `SmartNotes Dev` for other non-production ids). Override it with
+  `SMARTNOTES_APP_LABEL`; lane ids reject labels that omit `Dev`.
+- The launcher icon swaps to the blue `DEV` variant under `android/dev-res/`
+  (overlaid onto a build-time copy so `android/res/` and production builds stay
+  unchanged). Pass `SMARTNOTES_DEV_ICON=1` to preview it on the ordinary id.
+
 ## One owner
 
 If `~/.cargo/config.toml` has `profile` settings, remove those blocks. The repository's `Cargo.toml` is the only profile owner; the wrapper supplies only the cache, target and job settings.

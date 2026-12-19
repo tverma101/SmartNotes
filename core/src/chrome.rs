@@ -50,7 +50,11 @@ impl App {
         let note = &self.notes[id];
         let name = note.name.clone();
         let reader = self.reader_seen;
-        let qs: Vec<(usize, bool)> = note.alive().map(|q| (q, note.questions[q].completed)).collect();
+        let qs: Vec<(usize, bool)> = note
+            .alive()
+            .filter(|&q| !note.questions[q].auto)
+            .map(|q| (q, note.questions[q].completed))
+            .collect();
         // Written in, per question, in one pass over the items.
         let mut answered = vec![false; note.questions.len()];
         for (q, _) in note.writing() {
@@ -90,6 +94,13 @@ impl App {
             }
             icon(l, glyph, b.x + 24.0, b.y + 24.0, 1.05, on_pick(on));
             spots.push((b, hit));
+        }
+        if self.shelf.prefs.still {
+            x -= 50.0;
+            let b = rect(x, y + 8.0, 48.0, 48.0);
+            l.chosen(b.grow(-3.0), 12.0);
+            icon(l, LOCK, b.x + 24.0, b.y + 24.0, 0.9, on_pick(true));
+            spots.push((b, Hit::Set(crate::settings::Set::Still)));
         }
 
         // The questions, as far as there's room.
@@ -162,7 +173,7 @@ impl App {
         let Some(q) = self.focus else { return };
         let note = &self.notes[id];
         let Some(question) = note.questions.get(q) else { return };
-        let all: Vec<usize> = note.alive().collect();
+        let all: Vec<usize> = note.alive().filter(|&o| !note.questions[o].auto).collect();
         let Some(k) = all.iter().position(|&o| o == q) else { return };
         let rows = note.row(q);
         let check = check_state(note, q, rows.as_deref(), self.reader_seen);
@@ -408,7 +419,7 @@ impl App {
         let t = &mut self.scene.text;
         let w = t.width(Face::Regular, 16.0, s) + 48.0;
         // Above anything else floating down there.
-        let up = if self.focus.is_some() || self.picked.is_some() || self.aid.said() { 72.0 } else { 0.0 };
+        let up = if self.focus.is_some() || self.picked.active || self.aid.said() { 72.0 } else { 0.0 };
         let r = rect((self.w - w) / 2.0, (floor - 64.0).min(self.h - 92.0) - up, w, 48.0);
         self.scene.ui.round(r, 14.0, 0.0, TEXT, TEXT);
         self.scene.ui.text_mid(t, Face::Regular, 16.0, self.w / 2.0, r.y + 30.0, CARD, s);

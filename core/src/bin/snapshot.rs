@@ -242,6 +242,52 @@ fn film(out: &Path) {
     f.tap(Hit::Home, 1.2);
 }
 
+/// The same shaky line three times: as drawn, then neatened at Medium and at
+/// Strong, each stroke going in with the pen as a hand would write it.
+fn neaten_rows(a: &mut App) {
+    a.new_note();
+    let mut t = 0.0;
+    for _ in 0..30 {
+        a.frame(t);
+        t += 1.0 / 60.0;
+    }
+    let c = a.scene.camera;
+    for (row, level) in [0u8, 2, 3].into_iter().enumerate() {
+        a.tap(Hit::Set(Set::Neaten(level)));
+        let base = 150.0 + row as f32 * 110.0;
+        for (si, (_, strokes)) in hand::write("x²+3x=10", 60.0, base, 56.0, 5).into_iter().enumerate() {
+            for (sj, stroke) in strokes.into_iter().enumerate() {
+                let n = stroke.len();
+                let screen: Vec<(f32, f32)> = (0..n)
+                    .map(|i| {
+                        // A steady tremor across the line of the stroke.
+                        let (p, q) = (stroke[i.saturating_sub(1)], stroke[(i + 1).min(n - 1)]);
+                        let (dx, dy) = (q.x - p.x, q.y - p.y);
+                        let l = dx.hypot(dy).max(1e-6);
+                        let k = i as f32 + (si * 7 + sj) as f32 * 13.7;
+                        let e = if i == 0 || i == n - 1 { 0.0 } else { 1.1 * ((k * 2.1).sin() * 0.6 + (k * 4.7 + 0.5).sin() * 0.4 + (k * 1.3 + 2.0).cos() * 0.4) };
+                        let (x, y) = (stroke[i].x - dy / l * e, stroke[i].y + dx / l * e);
+                        (c.x + c.zoom * x, c.y + c.zoom * y)
+                    })
+                    .collect();
+                let mut send = |phase, p: (f32, f32), t: &mut f64| {
+                    *t += 0.008;
+                    a.pointer(&Pointer { id: 1, kind: Kind::Pen, phase, x: p.0, y: p.1, pressure: 0.5, time: *t });
+                };
+                send(Phase::Down, screen[0], &mut t);
+                for &p in &screen[1..] {
+                    send(Phase::Move, p, &mut t);
+                }
+                send(Phase::Up, screen[n - 1], &mut t);
+            }
+        }
+    }
+    for _ in 0..30 {
+        t += 1.0 / 60.0;
+        a.frame(t);
+    }
+}
+
 /// Draws with the pen through these points, in screen units.
 /// A live wrong step with its tip open, built with the reader fixture:
 /// 2x+6=14, then 2x=8, then x=5, which the checker refutes.
@@ -252,7 +298,7 @@ fn wrong_line(a: &mut App) {
     // The same live note the app tests use: two ink lines and a typed line,
     // then fresh pen lines so the reader has work the pause can release.
     let mut n = Note::blank(901, "live", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
     for y in [80.0, 180.0] {
         let points = vec![
             Point { x: 40.0, y, r: 2.0 },
@@ -318,7 +364,9 @@ fn wrong_line(a: &mut App) {
         key_saved: true,
         key_from_environment: false,
     });
-    a.tap(Hit::LiveStep(0, 2));
+    if a.shown_live_tip().is_none() {
+        a.tap(Hit::LiveStep(0, 2));
+    }
 }
 
 /// Captures one explainer request so the scene can answer it by hand.
@@ -461,6 +509,7 @@ fn division_note() -> smartnotes::model::Note {
         formatted: false,
         premise: None,
         division: Some(scaffold),
+        auto: false,
     });
     let cells = division_cells();
     for (cell, text) in cells {
@@ -485,7 +534,7 @@ fn formatted_note() -> smartnotes::model::Note {
     use smartnotes::model::{Item, Nib, Question};
     use smartnotes::theme::INK;
     let mut n = smartnotes::model::Note::blank(990, "formatted", INK);
-    n.questions.push(Question { frame: rect(40.0, 60.0, 900.0, 560.0), alive: true, script: None, completed: false, formatted: true, premise: None, division: None });
+    n.questions.push(Question { frame: rect(40.0, 60.0, 900.0, 560.0), alive: true, script: None, completed: false, formatted: true, premise: None, division: None, auto: false });
     for (text, y) in [("12+3=15", 130.0), ("x=4", 220.0), ("y=2", 310.0), ("z=9", 400.0)] {
         for (_, strokes) in hand::write(text, 90.0, y, 34.0, 7) {
             for points in strokes {
@@ -1163,6 +1212,7 @@ fn main() {
             a.can = ALL;
             a.tap(Hit::Settings(Topic::Writing));
         }),
+        ("neaten", 2.0, neaten_rows),
         ("paper", 2.0, |a| a.tap(Hit::Settings(Topic::Notes))),
         ("lock", 2.0, |a| a.tap(Hit::Settings(Topic::Lock))),
         ("pin", 2.0, |a| {
