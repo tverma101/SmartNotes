@@ -127,22 +127,21 @@ fn recover_new(dir: &Path) {
     for e in entries.flatten() {
         let name = e.file_name();
         let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".new")) else { continue };
-        let old = dir.join(stem);
+        // The writer used to replace the extension ("note-5.new") and now
+        // appends to it ("note-5.bin.new"). Both are the same file.
+        let old = if Path::new(stem).extension().is_some() {
+            dir.join(stem)
+        } else if stem.starts_with("note-") {
+            dir.join(format!("{stem}.bin"))
+        } else if stem.starts_with("library") {
+            dir.join(format!("{stem}.json"))
+        } else {
+            dir.join(stem)
+        };
         if !old.exists() {
             let _ = fs::rename(e.path(), old);
         }
     }
-}
-
-/// Whether a library file that would not open was set aside here, so the
-/// shelf (and the PIN in it) is running on defaults.
-pub fn shelf_lost(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else { return false };
-    entries.flatten().any(|e| {
-        let name = e.file_name();
-        let name = name.to_string_lossy();
-        name.starts_with("library") && name.ends_with(".unreadable")
-    })
 }
 
 /// Moves a file that will not open out of the way. A second file with the
@@ -510,23 +509,33 @@ fn content(dir: &Path, n: &Note) -> Option<(u64, Vec<u8>)> {
 
 /// The destination folder for a backup folder, making it and the folders
 /// above it as needed and remembering every mapping in `folders`.
-fn bring_folder(shelf: &mut Shelf, folders: &mut Vec<(Id, Id)>, theirs: &Shelf, id: Id) -> Option<Id> {
+fn bring_folder(shelf: &mut Shelf, folders: &mut Vec<(Id, Id)>, theirs: &Shelf, id: Id, dir: &Path, visiting: &mut Vec<Id>) -> Option<Id> {
     if let Some(k) = folders.iter().find(|k| k.0 == id) {
         return Some(k.1);
     }
     let f = theirs.folders.iter().find(|o| o.id == id)?.clone();
-    if let Some(o) = shelf.folders.iter().find(|o| o.name == f.name) {
-        let id = o.id;
-        folders.push((f.id, id));
-        return Some(id);
+    // A damaged backup can have a folder inside itself.
+    if visiting.contains(&f.id) {
+        return None;
     }
-    let parent = f.parent.and_then(|p| bring_folder(shelf, folders, theirs, p));
-    shelf.next += 1;
-    let id = shelf.next;
+    visiting.push(f.id);
+    let parent = f.parent.and_then(|p| bring_folder(shelf, folders, theirs, p, dir, visiting));
+    visiting.pop();
+    let id = fresh_id(shelf, dir);
     let old = f.id;
     shelf.folders.push(Folder { id, parent, ..f });
     folders.push((old, id));
     Some(id)
+}
+
+/// The next number that names nothing in `dir` or the shelf.
+fn fresh_id(shelf: &mut Shelf, dir: &Path) -> Id {
+    loop {
+        shelf.next = shelf.next.saturating_add(1);
+        if !id_taken(dir, shelf.next) && !shelf.folders.iter().any(|f| f.id == shelf.next) {
+            return shelf.next;
+        }
+    }
 }
 
 /// Why a backup did not come back.
@@ -546,8 +555,10 @@ impl From<io::Error> for RestoreError {
 
 /// Brings notes from a backup unpacked in `from` into `dir`, beside the ones
 /// already there. Returns the ones that are new.
-pub fn restore(dir: &Path, from: &Path, shelf: &mut Shelf, have: &[Note]) -> Result<Vec<Note>, RestoreError> {
+pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) -> Result<Vec<Note>, RestoreError> {
     use crate::model::Body;
+    // Work on a copy: a restore that fails must leave the shelf as it was.
+    let mut shelf = shelf_out.clone();
     let (theirs, notes, _) = load(from)?.ok_or(RestoreError::NotBackup)?;
     // Compare content, not file numbers: a note restored once has new
     // picture and recording numbers, so a second restore of the same
@@ -573,15 +584,12 @@ pub fn restore(dir: &Path, from: &Path, shelf: &mut Shelf, have: &[Note]) -> Res
         if known {
             continue;
         }
-        let fresh = |shelf: &mut Shelf| {
-            shelf.next += 1;
-            shelf.next
-        };
+        let fresh = |shelf: &mut Shelf| fresh_id(shelf, dir);
         // Their numbers may mean something else here, so everything gets a new one.
         let mut swaps: Vec<(Id, Id)> = Vec::new();
         for old in pictures(&n) {
             if swaps.iter().all(|s| s.0 != old) {
-                let id = fresh(shelf);
+                let id = fresh(&mut shelf);
                 // A missing picture isn't worth losing the note over, but a
                 // copy that fails (a full disk) must not leave a note that
                 // points at nothing.
@@ -609,7 +617,7 @@ pub fn restore(dir: &Path, from: &Path, shelf: &mut Shelf, have: &[Note]) -> Res
             }
         }
         for k in 0..n.clips.len() {
-            let (old, id) = (n.clips[k].id, fresh(shelf));
+            let (old, id) = (n.clips[k].id, fresh(&mut shelf));
             if clip(from, old).exists() {
                 fs::copy(clip(from, old), clip(dir, id))?;
             }
@@ -619,11 +627,12 @@ pub fn restore(dir: &Path, from: &Path, shelf: &mut Shelf, have: &[Note]) -> Res
         // A note keeps its folder, with the folders above it. A folder the
         // backup does not name leaves the note in All notes rather than
         // guessing a destination folder that shares its number.
-        n.folder = n.folder.and_then(|f| bring_folder(shelf, &mut folders, &theirs, f));
-        n.id = fresh(shelf);
+        n.folder = n.folder.and_then(|f| bring_folder(&mut shelf, &mut folders, &theirs, f, dir, &mut Vec::new()));
+        n.id = fresh(&mut shelf);
         n.unsaved = true;
         made.push(n);
     }
+    *shelf_out = shelf;
     Ok(made)
 }
 
@@ -1222,6 +1231,92 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_note_left_as_new_by_the_old_writer_is_recovered() {
+        let dir = temp_folder("store-old-new");
+        save_note(&dir, &Note::blank(5, "one", crate::theme::INK)).unwrap();
+        save_shelf(&dir, &Shelf::default()).unwrap();
+        // The writer before this change replaced the extension.
+        fs::rename(dir.join("note-5.bin"), dir.join("note-5.new")).unwrap();
+        let (_, notes, _) = load(&dir).unwrap().unwrap();
+        assert_eq!(notes.len(), 1, "the old .new is still the note");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_cycle_in_a_backup_does_not_crash_the_restore() {
+        let (from, to) = (temp_folder("cycle-from"), temp_folder("cycle-to"));
+        let mut shelf = Shelf::default();
+        shelf.folders.push(Folder { id: 7, name: "Loop".into(), color: crate::theme::INK, parent: Some(7) });
+        let mut n = Note::blank(1, "sheet", crate::theme::INK);
+        n.folder = Some(7);
+        save_note(&from, &n).unwrap();
+        save_shelf(&from, &shelf).unwrap();
+        let mut into = Shelf::default();
+        let made = restore(&to, &from, &mut into, &[]).unwrap();
+        assert_eq!(made.len(), 1);
+        let f = into.folders.iter().find(|f| Some(f.id) == made[0].folder).expect("the folder came too");
+        assert_eq!(f.parent, None, "the cycle is cut, not followed");
+        fs::remove_dir_all(from).unwrap();
+        fs::remove_dir_all(to).unwrap();
+    }
+
+    #[test]
+    fn a_capped_next_does_not_hand_out_a_taken_id() {
+        let (from, to) = (temp_folder("cap-from"), temp_folder("cap-to"));
+        let keeper = Note::blank(MOST_IDS + 1, "keeper", crate::theme::INK);
+        save_note(&to, &keeper).unwrap();
+        save_note(&from, &Note::blank(1, "backup", crate::theme::INK)).unwrap();
+        let (mut shelf, _, _) = load(&to).unwrap().unwrap();
+        let made = restore(&to, &from, &mut shelf, &[]).unwrap();
+        assert_ne!(made[0].id, keeper.id, "the restored note must not take a file's number");
+        fs::remove_dir_all(from).unwrap();
+        fs::remove_dir_all(to).unwrap();
+    }
+
+    #[test]
+    fn a_restored_note_keeps_its_own_tree_over_a_same_named_folder() {
+        let (from, to) = (temp_folder("same-name-from"), temp_folder("same-name-to"));
+        let mut theirs = Shelf::default();
+        theirs.folders.push(Folder { id: 20, name: "Home".into(), color: crate::theme::INK, parent: None });
+        theirs.folders.push(Folder { id: 21, name: "Math".into(), color: crate::theme::INK, parent: Some(20) });
+        let mut n = Note::blank(1, "sheet", crate::theme::INK);
+        n.folder = Some(21);
+        save_note(&from, &n).unwrap();
+        save_shelf(&from, &theirs).unwrap();
+        let mut into = Shelf::default();
+        into.folders.push(Folder { id: 1, name: "School".into(), color: crate::theme::INK, parent: None });
+        into.folders.push(Folder { id: 2, name: "Math".into(), color: crate::theme::INK, parent: Some(1) });
+        let made = restore(&to, &from, &mut into, &[]).unwrap();
+        let f = into.folders.iter().find(|f| Some(f.id) == made[0].folder).expect("the note is filed");
+        let parent = into.folders.iter().find(|p| Some(p.id) == f.parent).expect("its parent");
+        assert_eq!(parent.name, "Home", "the note kept its own tree");
+        fs::remove_dir_all(from).unwrap();
+        fs::remove_dir_all(to).unwrap();
+    }
+
+    #[test]
+    fn a_failed_restore_leaves_the_shelf_alone() {
+        use crate::model::Body;
+        let (from, to) = (temp_folder("fail-from"), temp_folder("fail-to"));
+        let mut shelf = Shelf::default();
+        shelf.folders.push(Folder { id: 10, name: "Math".into(), color: crate::theme::INK, parent: None });
+        let mut good = Note::blank(1, "filed", crate::theme::INK);
+        good.folder = Some(10);
+        save_note(&from, &good).unwrap();
+        let mut bad = Note::blank(2, "bad pic", crate::theme::INK);
+        bad.items_mut().push(Item::new(Body::Picture(7), crate::draw::rect(0.0, 0.0, 10.0, 10.0)));
+        save_note(&from, &bad).unwrap();
+        fs::create_dir_all(asset(&from, 7)).unwrap();
+        save_shelf(&from, &shelf).unwrap();
+        let mut into = Shelf::default();
+        assert!(restore(&to, &from, &mut into, &[]).is_err());
+        assert!(into.folders.is_empty(), "a failed restore adds no folders");
+        assert_eq!(into.next, 0, "and hands out no numbers");
+        fs::remove_dir_all(from).unwrap();
+        fs::remove_dir_all(to).unwrap();
     }
 
     #[test]

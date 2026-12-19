@@ -1452,10 +1452,10 @@ impl App {
         for p in &mut app.shelf.prefs.pens {
             p.size = p.size.min(SIZES.len() as u8 - 1);
         }
-        // A library that would not open took its PIN with it. Locked notes
-        // still open (the writing is not lost), but not silently.
-        if store::shelf_lost(dir) && app.shelf.prefs.pin.is_none() && app.notes.iter().any(|n| n.locked) {
-            app.say("The PIN was lost with the library file; locked notes open.");
+        // Locked notes with no PIN (a lost or unreadable library) still open,
+        // since the writing must not be lost, but never silently.
+        if app.shelf.prefs.pin.is_none() && app.notes.iter().any(|n| n.locked) {
+            app.say("Locked notes have no PIN, so they open without asking.");
         }
         app.store = Some(dir.into());
         app.scene.assets = Some(dir.into());

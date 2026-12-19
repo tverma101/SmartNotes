@@ -4396,6 +4396,10 @@ fn a_lost_library_says_the_pin_is_gone() {
     let app = App::load(1200.0, 750.0, 2.0, &dir);
     assert!(app.notes.iter().any(|n| n.locked), "the locked note is still here");
     assert!(app.shown_toast().is_some_and(|t| t.contains("PIN")), "{:?}", app.shown_toast());
+    // The same when the library cannot be read at all, not just parsed.
+    std::fs::create_dir_all(dir.join("library.json")).unwrap();
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(app.shown_toast().is_some_and(|t| t.contains("PIN")), "{:?}", app.shown_toast());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -9676,11 +9680,12 @@ fn clean_copy_writes_a_typeset_pdf_and_refuses_unread_work() {
 
     read_four_lines(&mut d);
     d.app.tap(Hit::CleanCopy(0));
-    // The copy is made off the drawing path; frames pick it up when ready.
-    for _ in 0..100 {
-        if !exported(&dir).is_empty() {
-            break;
-        }
+    // The copy is made on a side thread; frames pick it up when ready. The
+    // worker needs real time to run, which frames alone do not give it, so
+    // wait on the clock too or a loaded machine fails this.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while exported(&dir).is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
         d.wait(0.05);
     }
     let pdfs = exported(&dir);
