@@ -100,11 +100,16 @@ fn note_file(dir: &Path, id: Id) -> PathBuf {
 pub fn id_taken(dir: &Path, id: Id) -> bool {
     note_file(dir, id).exists() || asset(dir, id).exists() || clip(dir, id).exists()
 }
-fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use io::Write;
+/// Where a write goes before its rename into place: the final name plus `.new`.
+fn fresh(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".new");
-    let fresh = PathBuf::from(name);
+    PathBuf::from(name)
+}
+
+fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use io::Write;
+    let fresh = fresh(path);
     let mut file = fs::File::create(&fresh)?;
     file.write_all(bytes)?;
     // The rename is atomic, but only a sync makes the bytes survive a power
@@ -138,7 +143,14 @@ fn recover_new(dir: &Path) {
         } else {
             dir.join(stem)
         };
-        if !old.exists() {
+        if old.exists() {
+            // The rename never happened, so the old file is the one that
+            // counts: the `.new` is an uncommitted write (a crash, or a full
+            // disk), not a newer version to keep. Left behind it would be
+            // renamed into place the day the note is deleted, bringing a
+            // deleted note back.
+            let _ = fs::remove_file(e.path());
+        } else {
             let _ = fs::rename(e.path(), old);
         }
     }
@@ -391,6 +403,9 @@ pub fn remove(dir: &Path, n: &Note, others: &[Note]) -> bool {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return false,
     }
+    // An uncommitted save of this note must go with it, or the next start
+    // would rename it into place and bring the deleted note back.
+    let _ = fs::remove_file(fresh(&note_file(dir, n.id)));
     for id in pictures(n).into_iter().filter(|i| !kept_pictures.contains(i)) {
         let _ = fs::remove_file(asset(dir, id));
     }
@@ -1242,6 +1257,34 @@ mod tests {
         fs::rename(dir.join("note-5.bin"), dir.join("note-5.new")).unwrap();
         let (_, notes, _) = load(&dir).unwrap().unwrap();
         assert_eq!(notes.len(), 1, "the old .new is still the note");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_uncommitted_new_beside_a_live_note_is_dropped() {
+        let dir = temp_folder("store-live-new");
+        save_note(&dir, &Note::blank(5, "one", crate::theme::INK)).unwrap();
+        save_shelf(&dir, &Shelf::default()).unwrap();
+        // A save that wrote and synced but never renamed (a crash, or a full
+        // disk) leaves the complete new version beside the old one.
+        fs::copy(dir.join("note-5.bin"), dir.join("note-5.bin.new")).unwrap();
+        let (_, notes, _) = load(&dir).unwrap().unwrap();
+        assert_eq!(notes.len(), 1, "the committed note is the one that counts");
+        assert!(!dir.join("note-5.bin.new").exists(), "the uncommitted copy is dropped, not kept");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_note_takes_its_uncommitted_save_with_it() {
+        let dir = temp_folder("store-delete-new");
+        let n = Note::blank(5, "one", crate::theme::INK);
+        save_note(&dir, &n).unwrap();
+        save_shelf(&dir, &Shelf::default()).unwrap();
+        fs::copy(dir.join("note-5.bin"), dir.join("note-5.bin.new")).unwrap();
+        assert!(remove(&dir, &n, &[]));
+        // The next start must not read the leftover as the deleted note.
+        let (_, notes, _) = load(&dir).unwrap().unwrap();
+        assert!(notes.is_empty(), "a deleted note came back from its .new");
         fs::remove_dir_all(dir).unwrap();
     }
 
