@@ -471,8 +471,8 @@ impl App {
         for (n, p) in tags {
             let picked = self.picked.as_ref().is_some_and(|k| k.contains(&n));
             let t = &mut self.scene.text;
-            let name = t.fit(Face::SemiBold, 15.0, &self.notes[n].name, u * 2.0);
-            let w = t.width(Face::SemiBold, 15.0, &name) + 24.0;
+            let (name, name_w) = t.fit_width(Face::SemiBold, 15.0, &self.notes[n].name, u * 2.0);
+            let w = name_w + 24.0;
             let b = rect(p[0] - w / 2.0, p[1] - 15.0, w, 30.0);
             let l = &mut self.scene.mid;
             l.round(b, 8.0, EDGE, if picked { PICK } else { CARD }, TEXT);
