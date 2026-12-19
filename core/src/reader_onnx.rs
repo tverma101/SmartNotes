@@ -1,4 +1,4 @@
-//! The v2.1 line reader bundle, behind the reader seam.
+//! The pinned line reader bundle, behind the reader seam.
 //!
 //! Core verifies a local bundle against compiled-in SHA-256 pins, turns the
 //! grouped line ink from `line_input` into the bundle's 512x256 tensor,
@@ -49,8 +49,9 @@ pub const ALT_RUNNER_MIN: f64 = 0.03;
 /// three seeds (the most plausible positions) are continued.
 pub const CONTINUATION_RUNNER_MIN: f64 = 0.04;
 const MAX_CONTINUATION_SEEDS: usize = 3;
-/// Platt calibration fitted for this bundle on held-out generated rows.
-/// It only reports a calibrated correctness probability; the gate below
+/// Platt calibration fitted on held-out generated rows for the previous
+/// bundle (same architecture and tokenizer); not refitted. It only
+/// reports a calibrated correctness probability; the gate below
 /// compares the raw minimum with the verified calibration bound, or with
 /// [`READABLE_BOUND`] when no calibration is supplied.
 pub const PLATT_SLOPE: f64 = 0.913646;
@@ -70,8 +71,8 @@ pub const SELF_LEN: usize = 8 * 16 * 24;
 /// so a foreign or altered bundle simply leaves every line grey.
 pub const PINNED: [(&str, &str); 4] = [
     ("config.json", "52579f0f77838a20f0b33c51993cb3019ab50333271c01d9bad59dd665a27213"),
-    ("decoder_step_int8.onnx", "b23d573fe128d8c3b664c3f73a8f795be505fe55a7c44bfb8c875719834bf204"),
-    ("encoder_int8.onnx", "97527f167b8197e0ec261f9c0c48de7dee58a5240e2178bc35934f0873652f46"),
+    ("decoder_step_int8.onnx", "29396d2ebd6b5c42fc03d04aef71cde1079c0ce6b425a8237b8a27200986c6df"),
+    ("encoder_int8.onnx", "a323e9f5ceeb68d4602cf11605a42a4abd31331dd6bcd7a23a12885513410aaf"),
     ("tokenizer.json", "3218172b62f33d8e13d115c31f3aaea7d1df9eaf660d073cf2244c8efb0d4669"),
 ];
 pub const ENCODER_FILE: &str = "encoder_int8.onnx";
@@ -2038,7 +2039,7 @@ mod tests {
 
     #[test]
     fn bundle_digest_is_the_pinned_one() {
-        assert_eq!(bundle_digest(), "3200bce7230ae56e4c7b5489ba5896258d71dc69ac46efd06914d6561f732e2f");
+        assert_eq!(bundle_digest(), "67e3920a0fa4fa4c4d7c87f397eb743e75a2cf0086a28d3759dfc9077d27e5c2");
     }
 
     #[test]
@@ -2215,7 +2216,7 @@ mod tests {
         let mut r = reader(vec![(18, 0.99), (2, 0.99)]);
         r.calibration = Some(Calibration { threshold: 0.9, recognizer: "checkpoint=sha256-0000000000000000".into() });
         assert_eq!(r.read_detailed(&ink_input()).why, Some(Why::UnverifiedCalibration));
-        let parsed = Calibration::parse("{\"doubtfulThreshold\":0.9,\"recognizer\":\"checkpoint=sha256-3200bce7230ae56e\"}").unwrap();
+        let parsed = Calibration::parse("{\"doubtfulThreshold\":0.9,\"recognizer\":\"checkpoint=sha256-67e3920a0fa4fa4c\"}").unwrap();
         assert!(parsed.verified_for(&bundle()));
         assert!((calibrated(0.9).unwrap() - 0.752).abs() < 0.01);
         assert!(calibrated(2.0).is_none());
