@@ -9454,10 +9454,17 @@ fn percent_of_and_percent_change_are_exact_claims() {
     assert!(is_percent_claim("percent change from 80 to 100 = 25%"));
     assert!(is_percent_claim("percentage change from 100 to 80 = -20%"));
     assert!(!is_percent_claim("50% = 1/2"));
-    assert!(!is_percent_claim("increase 80 by 25% = 100"));
+    assert!(is_percent_claim("increase 80 by 25% = 100"));
+    assert!(is_percent_claim("decrease 80 by 25% = 60"));
 
     assert_eq!(percent_claim("25% of 80 = 20"), Ok(Step::Right));
     assert_eq!(percent_claim("12.5% of 64 = 8"), Ok(Step::Right));
+    assert_eq!(percent_claim("increase 80 by 25% = 100"), Ok(Step::Right));
+    assert_eq!(percent_claim("decrease 80 by 25% = 60"), Ok(Step::Right));
+    assert!(matches!(
+        percent_claim("increase 80 by 25% = 90"),
+        Ok(Step::Wrong { .. })
+    ));
     assert_eq!(
         percent_claim("percent change from 80 to 100 = 25%"),
         Ok(Step::Right)
@@ -9488,10 +9495,10 @@ fn percent_of_and_percent_change_are_exact_claims() {
         check(&["25% of 80 = 25"]).lines[0],
         LineState::Wrong { .. }
     ));
-    assert!(matches!(
-        check(&["increase 80 by 25% = 100"]).lines[0],
-        LineState::Unsupported(_)
-    ));
+    assert_eq!(
+        check(&["increase 80 by 25% = 100"]).lines,
+        vec![LineState::Proven]
+    );
     assert_eq!(
         check(&["x = 1", "25% of 80 = 20", "2x = 2"]).lines,
         vec![LineState::Premise, LineState::Proven, LineState::Proven]
