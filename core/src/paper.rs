@@ -1016,7 +1016,14 @@ impl App {
         // and never a mark that the question is solved.
         if let Some(left) = steps {
             let c = tone(mix(edge, paper, 0.45));
-            let mut at = tab.right() + 10.0;
+            let span = left as f32 * 9.0 - 4.0;
+            // A printed question's tab sits at the right margin, so the dots
+            // run left of it when they would not fit on the paper otherwise.
+            let mut at = if span <= PAGE_W - 8.0 - (tab.right() + 10.0) {
+                tab.right() + 10.0
+            } else {
+                (tab.x - 8.0 - span).max(8.0)
+            };
             let cy = tab.y + tab.h / 2.0;
             for _ in 0..left {
                 l.round(rect(at, cy - 2.5, 5.0, 5.0), 2.5, 0.0, c, c);
