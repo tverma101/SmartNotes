@@ -584,7 +584,7 @@ impl App {
         c.y += 32.0;
         let h = self.papers_tall(c.w - 32.0) + 16.0;
         self.scene.ui.card(rect(c.x, c.y, c.w, h), 16.0);
-        self.papers(c.x + 16.0, c.y + 12.0, c.w - 32.0, template, tint, |t| Hit::Set(Set::Template(t)), |k| Hit::Set(Set::Tint(k)));
+        self.papers(c.x + 16.0, c.y + 12.0, c.w - 32.0, h - 16.0, template, tint, |t| Hit::Set(Set::Template(t)), |k| Hit::Set(Set::Tint(k)));
         c.y += h + 28.0;
         let pick = |on: bool, name: &'static str| (name, Hit::Set(Set::Dated(on)), dated == on);
         self.group(c, "", vec![line("Name", "", End::Pick(vec![pick(false, "Untitled"), pick(true, "Today's date")]))]);
@@ -597,30 +597,38 @@ impl App {
 
     /// Every kind of paper, and the colours it comes in.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn papers(&mut self, x: f32, y: f32, w: f32, template: Template, tint: u8, pick: impl Fn(Template) -> Hit, dye: impl Fn(u8) -> Hit) {
+    pub(crate) fn papers(&mut self, x: f32, y: f32, w: f32, h: f32, template: Template, tint: u8, pick: impl Fn(Template) -> Hit, dye: impl Fn(u8) -> Hit) {
         let cols = if w < 420.0 { 4 } else { 5 };
+        let rows = TEMPLATES.len().div_ceil(cols) as f32;
+        let natural = rows * 112.0 + 76.0;
+        let sy = (h / natural).clamp(0.25, 1.0);
+        let row_h = 112.0 * sy;
         let cell = w / cols as f32;
         let paper = TINTS[tint as usize % TINTS.len()];
         for (k, (t, name)) in TEMPLATES.into_iter().enumerate() {
             let on = t == template;
-            let c = rect(x + (k % cols) as f32 * cell, y + (k / cols) as f32 * 112.0, cell, 108.0).grow(-2.0);
+            let c = rect(x + (k % cols) as f32 * cell, y + (k / cols) as f32 * row_h, cell, (row_h - 4.0 * sy).max(8.0)).grow(-2.0);
+            let label = self.scene.text.fit(if on { Face::SemiBold } else { Face::Regular }, 14.0, name, (c.w - 4.0).max(12.0));
             let l = &mut self.scene.ui;
             if on {
                 l.chosen(c, 12.0);
             }
-            let r = rect(c.x + (c.w - 64.0) / 2.0, c.y + 7.0, 64.0, 68.0);
+            let pw = 64.0f32.min((c.w - 6.0).max(8.0));
+            let ph = (68.0 * sy).max(8.0);
+            let r = rect(c.x + (c.w - pw) / 2.0, c.y + 7.0 * sy, pw, ph);
             l.fill(r, paper);
             let k = if matches!(t, Template::Cornell | Template::Music | Template::Todo | Template::Columns) { 0.058 } else { 0.36 };
             rule(l, r, t, k, paper);
-            l.crop(r, 8.0, if on { PICK } else { CARD }, on_pick(on), false);
-            l.text_mid(&mut self.scene.text, if on { Face::SemiBold } else { Face::Regular }, 14.0, c.x + c.w / 2.0, c.y + 95.0, on_pick(on), name);
+            l.crop(r, (8.0 * sy).min(pw * 0.25), if on { PICK } else { CARD }, on_pick(on), false);
+            l.text_mid(&mut self.scene.text, if on { Face::SemiBold } else { Face::Regular }, 14.0, c.x + c.w / 2.0, c.y + 95.0 * sy, on_pick(on), &label);
             self.hit(c, pick(t));
         }
-        let y = y + TEMPLATES.len().div_ceil(cols) as f32 * 112.0;
-        self.scene.ui.fill(rect(x + 4.0, y + 6.0, w - 8.0, 1.0), LINE);
+        let y = y + rows * row_h;
+        self.scene.ui.fill(rect(x + 4.0, y + 6.0 * sy, w - 8.0, 1.0), LINE);
         let cell = (w / TINTS.len() as f32).min(64.0);
+        let sh = (56.0 * sy).max(16.0);
         for (k, paint) in TINTS.into_iter().enumerate() {
-            let r = rect(x + k as f32 * cell, y + 14.0, cell, 56.0);
+            let r = rect(x + k as f32 * cell, y + 14.0 * sy, cell, sh);
             self.swatch(r, paint, k == tint as usize);
             self.hit(r, dye(k as u8));
         }

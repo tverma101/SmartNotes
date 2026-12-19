@@ -107,6 +107,9 @@ pub struct Kit {
 impl Kit {
     /// Keeps values read from disk inside the trays they index.
     fn tidy(&mut self) {
+        if self.nib == Nib::Marker {
+            self.nib = Nib::Ball;
+        }
         self.sizes.iter_mut().for_each(|s| *s = (*s).min(SIZES.len() as u8 - 1));
         self.marker_size = self.marker_size.min(MARKER_SIZES.len() as u8 - 1);
         self.rub_size = self.rub_size.min(RUB_SIZES.len() as u8 - 1);
@@ -872,6 +875,7 @@ struct Touches {
 
 /// One finished stroke's tessellation, reused while its ink and colour hold.
 pub(crate) struct CachedInk {
+    pub(crate) note_rev: u32,
     pub(crate) points: Vec<crate::model::Point>,
     pub(crate) nib: Nib,
     pub(crate) color: Rgba,
@@ -1126,11 +1130,13 @@ pub struct App {
     pub(crate) ink_cache: HashMap<(Id, usize), CachedInk>,
     /// Bytes the ink cache retains; bounded in `draw_ink`, not just entries.
     pub(crate) ink_cache_bytes: usize,
-    /// Note and the exact grown view rect the scene ink was built for.
-    /// The layers hold that view's strokes in item order, so a camera
-    /// move that changes the view rebuilds them from the tessellation
-    /// cache instead of trusting a bounding box of past views.
-    pub(crate) ink_view: Option<(Id, Rect)>,
+    /// Note, grown view rect and pixel scale the scene ink was built for.
+    /// Panning inside the overscan rect reuses the built layers without a
+    /// rebuild or GPU upload; crossing an edge or changing zoom rebuilds.
+    pub(crate) ink_view: Option<(Id, Rect, f32)>,
+    /// Focus-fade value rendered in the last `draw_ink`, so the final settling
+    /// frame always redraws after `focus_fade.moving(now)` flips to false.
+    pub(crate) ink_faded: f32,
     /// Each note's name, lowered, kept per name. `Sort::Name` orders by
     /// it, and a library of 2000 notes must not lower every name again on
     /// every frame.
@@ -1472,6 +1478,7 @@ impl App {
             ink_cache: HashMap::new(),
             ink_cache_bytes: 0,
             ink_view: None,
+            ink_faded: 0.0,
             names: Default::default(),
             pressed: None,
             pressed_path: Vec::new(),
@@ -1631,6 +1638,8 @@ impl App {
     }
 
     fn leave(&mut self) {
+        self.cancel();
+        self.cancel_aid();
         if let Screen::Note(i) = self.screen {
             self.notes[i].forget_verdicts();
         }
@@ -1643,6 +1652,7 @@ impl App {
         self.word_hint = None;
         self.steps_cue = None;
         self.live_tip = None;
+        self.premise_pick = None;
         self.hint_open = Ease::at(0.0);
         self.player = None;
         self.live = None;
@@ -1662,6 +1672,8 @@ impl App {
         self.chrome_at = None;
         self.dock = Dock::new(self.tool);
         self.aid = Aid::default();
+        self.pressed = None;
+        self.held = None;
         self.touches = Touches::default();
         self.pinch = None;
         self.hits.clear();
@@ -1669,6 +1681,7 @@ impl App {
         self.ink_cache.clear();
         self.ink_cache_bytes = 0;
         self.ink_view = None;
+        self.ink_faded = 0.0;
         self.ink_stale = true;
         self.dirty = true;
         self.invalidate_reader(false);
@@ -1783,7 +1796,7 @@ impl App {
             let k = ((now - start) / 0.38).clamp(0.0, 1.0) as f32;
             let e = 1.0 - (1.0 - k).powi(3);
             let m = |a: f32, b: f32| a + (b - a) * e;
-            self.camera = Camera { x: m(from.x, to.x), y: m(from.y, to.y), zoom: m(from.zoom, to.zoom) };
+            self.camera = Camera { x: m(from.x, to.x), y: m(from.y, to.y), zoom: m(from.zoom, to.zoom).max(0.1) };
             if k >= 1.0 {
                 self.travel = None;
             }
@@ -1811,6 +1824,7 @@ impl App {
         }
         self.lay_out();
         if std::mem::take(&mut self.scene.text.spilled) {
+            self.ink_stale = true;
             self.lay_out();
         }
         &mut self.scene
@@ -2975,8 +2989,8 @@ impl App {
     fn tap_note(&mut self, h: Hit, menu: Option<Menu>) {
         let kit = &mut self.shelf.kit;
         match h {
-            Hit::Nib(n) => kit.nib = n,
-            Hit::Size(s) => kit.sizes[kit.nib as usize] = s,
+            Hit::Nib(n) if n != Nib::Marker => kit.nib = n,
+            Hit::Size(s) => kit.sizes[kit.nib as usize % 4] = s,
             Hit::Marker(m) => kit.marker = MARKERS[m as usize],
             Hit::MarkerSize(s) => kit.marker_size = s,
             Hit::Straight(on) => kit.straight = on,
@@ -2990,11 +3004,12 @@ impl App {
             Hit::Ink(c) => self.use_color(c),
             Hit::UsePen(k) => {
                 if let Some(p) = self.shelf.prefs.pens.get(k as usize) {
-                    (kit.nib, kit.color) = (p.nib, p.color);
+                    let nib = if p.nib == Nib::Marker { Nib::Ball } else { p.nib };
+                    (kit.nib, kit.color) = (nib, p.color);
                     if !App::is_quick(p.color) {
                         kit.extra = p.color;
                     }
-                    kit.sizes[p.nib as usize % 4] = p.size;
+                    kit.sizes[nib as usize % 4] = p.size.min(SIZES.len() as u8 - 1);
                     self.tool = Tool::Pen;
                 }
             }
@@ -3340,6 +3355,8 @@ impl App {
         if self.shelf.ignored.remove(&n.id).is_some() {
             self.shelf_changed();
         }
+        self.names.borrow_mut().remove(&n.id);
+        self.read.forget_note(n.id);
         self.picked = None;
     }
 
@@ -4173,23 +4190,37 @@ impl App {
 
     /// Undoes the last step, or redoes the next one.
     fn step(&mut self, forward: bool) {
+        self.cancel();
+        self.cancel_aid();
         self.selection = None;
-        self.aid.forget();
         // A completion mark is metadata, not ink: undoing it must not throw
         // away the checker's marks on every other line. The typeset choice
         // is the same kind of mark, and needs the ink redrawn either way.
-        let undo = self.note().and_then(|n| if forward { n.undone.last() } else { n.done.last() });
-        let mark = matches!(undo, Some(Undo::Completed(_) | Undo::Formatted(_)));
-        let frame = match undo { Some(Undo::Frame(q)) => Some(*q), _ => None };
+        let (mark, frame, touches_typing) = {
+            let undo = self.note().and_then(|n| if forward { n.undone.last() } else { n.done.last() });
+            let mark = matches!(undo, Some(Undo::Completed(_) | Undo::Formatted(_)));
+            let frame = match undo { Some(Undo::Frame(q)) => Some(*q), _ => None };
+            let touches_typing = match (&self.typing, undo) {
+                (Some(Typing { field: Field::Words(k, _), .. }), Some(u)) => match u {
+                    Undo::Flip(ids) => ids.contains(k),
+                    Undo::Swap(old) => old.iter().any(|(i, _)| i == k),
+                    Undo::All(_) => true,
+                    _ => false,
+                },
+                _ => false,
+            };
+            (mark, frame, touches_typing)
+        };
         let moved = self.note_mut().is_some_and(|n| if forward { n.redo() } else { n.undo() });
         if !moved {
             return;
         }
-        // An undo can take away the item a text box is editing, so the box
-        // is closed rather than left pointing at an index that is gone.
+        // An undo can take away or alter the item a text box is editing, so
+        // the box is closed rather than left holding stale `was`/text state.
         if let Some(Typing { field: Field::Words(k, _), .. }) = &self.typing {
             let k = *k;
-            let kept = self.note().is_some_and(|n| matches!(n.items().get(k), Some(i) if i.alive && matches!(i.body, Body::Words { .. })));
+            let kept = !touches_typing
+                && self.note().is_some_and(|n| matches!(n.items().get(k), Some(i) if i.alive && matches!(i.body, Body::Words { .. })));
             if !kept {
                 self.typing = None;
                 self.aid.equation = false;
@@ -4217,6 +4248,12 @@ impl App {
     /// The system back button. False means the app should close.
     pub fn back(&mut self) -> bool {
         self.dirty = true;
+        if self.live.is_some() {
+            self.cancel();
+            self.cancel_aid();
+            return true;
+        }
+        self.cancel_aid();
         if self.pad.take().is_some() || self.sure.take().is_some() {
         } else if self.typing.is_some() {
             self.stop_typing(false);
@@ -6450,8 +6487,8 @@ impl App {
         let Some(dir) = self.store.clone() else { return };
         let path = self.next_export(&dir);
         let name = format!("{} question {}", self.notes[i].name, self.notes[i].number(q));
-        let note = self.notes[i].clone();
-        let text = self.scene.text.clone();
+        let note = self.notes[i].for_clean_copy(q);
+        let text = crate::draw::Text::metrics_only();
         let tx = self.export_sender();
         self.exports_pending += 1;
         let made = std::thread::Builder::new().spawn(move || {
@@ -6625,7 +6662,7 @@ impl App {
     }
 
     pub fn zoom(&mut self, x: f32, y: f32, by: f32) {
-        if !by.is_finite() || self.note().is_none() || self.shelf.prefs.still {
+        if !by.is_finite() || by <= 0.0 || self.note().is_none() || self.shelf.prefs.still {
             return;
         }
         if self.zoom_plot_at(x, y, by) {
@@ -6869,7 +6906,7 @@ impl App {
                 continue;
             }
             for (l, line) in n.lines(q).iter().enumerate() {
-                if !matches!(line.state, State::Right | State::Wrong) || pressed_live.is_some_and(|p| p != (q, l)) {
+                if !matches!(line.state, State::Right | State::Wrong | State::DomainOnly) || pressed_live.is_some_and(|p| p != (q, l)) {
                     continue;
                 }
                 if !(lo < line.bottom && hi >= line.bottom) {
@@ -7122,6 +7159,9 @@ impl App {
     }
 
     fn clamp(&mut self) {
+        if !self.camera.zoom.is_finite() || self.camera.zoom < 0.1 {
+            self.camera.zoom = self.fit();
+        }
         let low = self.note().map_or(0.0, |n| n.bottom());
         let z = self.camera.zoom;
         let wide = PAGE_W * z;
@@ -7153,8 +7193,8 @@ impl App {
                 let f = n.questions[k].frame;
                 // The stepper and the tools sit below it.
                 let (head, foot) = (self.head(), self.foot() + 76.0);
-                let (w, h) = (self.w - 112.0, self.h - head - foot - 32.0);
-                let zoom = (w / f.w).min(h / f.h).min(self.fit() * 2.2);
+                let (w, h) = ((self.w - 112.0).max(1.0), (self.h - head - foot - 32.0).max(1.0));
+                let zoom = (w / f.w.max(1.0)).min(h / f.h.max(1.0)).min(self.fit() * 2.2).max(0.1);
                 Camera {
                     x: (self.w - f.w * zoom) / 2.0 - f.x * zoom,
                     y: head + (self.h - head - foot - f.h * zoom) / 2.0 - f.y * zoom,
@@ -7583,5 +7623,240 @@ mod tests {
         press(&mut app, &mut t, Phase::Down);
         app.frame(t + 0.6);
         assert_eq!(app.menu, Some(Menu::Page(1)), "the hold opens the page menu");
+    }
+
+    /// Narrow-window regression test (#292): every menu, palette, tool strip,
+    /// stepper, header, selection bar, and lock pad must keep all hit boxes
+    /// inside the viewport without overflowing off screen.
+    #[test]
+    fn narrow_windows_keep_all_menus_and_controls_in_bounds() {
+        use crate::model::{Clip, Point};
+        for (w, h) in [(280.0f32, 440.0f32), (260.0, 340.0), (320.0, 480.0)] {
+            let mut app = App::new(w, h, 2.0);
+            app.new_note();
+            let Screen::Note(i) = app.screen else { panic!("note open") };
+            app.notes[i].questions.push(Question {
+                frame: crate::draw::rect(40.0, 40.0, 400.0, 300.0),
+                alive: true,
+                script: None,
+                completed: false,
+                formatted: false,
+                premise: None,
+                division: None,
+            });
+            app.notes[i].clips.push(Clip { id: 1, seconds: 12 });
+            app.notes[i].items_mut().push(Item::ink(
+                vec![Point { x: 100.0, y: 100.0, r: 2.0 }, Point { x: 200.0, y: 120.0, r: 2.0 }],
+                Nib::Ball,
+                INK,
+            ));
+            let mut t = 1.0;
+            app.frame(t);
+
+            let check_hits = |app: &App, ctx: &str| {
+                for (area, hit) in &app.hits {
+                    if matches!(
+                        hit,
+                        Hit::Dismiss
+                            | Hit::AddPage
+                            | Hit::Question(_)
+                            | Hit::LiveStep(..)
+                            | Hit::Line(..)
+                            | Hit::PrintLine(..)
+                    ) {
+                        continue;
+                    }
+                    match area {
+                        Area::Box(r) => {
+                            assert!(
+                                r.x >= -0.5 && r.right() <= w + 0.5 && r.y >= -0.5 && r.bottom() <= h + 0.5,
+                                "{ctx} on {w}x{h}: {hit:?} box {r:?} overflows viewport"
+                            );
+                        }
+                        Area::Hex(pts) => {
+                            for p in pts {
+                                assert!(
+                                    p[0] >= -0.5 && p[0] <= w + 0.5 && p[1] >= -0.5 && p[1] <= h + 0.5,
+                                    "{ctx} on {w}x{h}: {hit:?} hex point {p:?} overflows viewport"
+                                );
+                            }
+                        }
+                    }
+                }
+            };
+
+            for tool in [Tool::Pen, Tool::Marker, Tool::Eraser, Tool::Lasso, Tool::Words, Tool::Shape] {
+                app.tool = tool;
+                app.menu = None;
+                app.focus = None;
+                app.selection = None;
+                t += 0.5;
+                app.frame(t);
+                check_hits(&app, &format!("tool {tool:?}"));
+            }
+            for menu in [
+                Menu::Pen,
+                Menu::Marker,
+                Menu::Eraser,
+                Menu::Lasso,
+                Menu::Shape,
+                Menu::Words,
+                Menu::Style,
+                Menu::Recolor,
+                Menu::Colors,
+                Menu::Clips,
+                Menu::More,
+                Menu::Insert,
+                Menu::Info(i),
+            ] {
+                app.menu = Some(menu);
+                app.pop.go(1.0, t, 0.12);
+                t += 0.5;
+                app.frame(t);
+                check_hits(&app, &format!("menu {menu:?}"));
+            }
+            // Focused question stepper at narrow width.
+            app.menu = None;
+            app.focus = Some(0);
+            t += 0.5;
+            app.frame(t);
+            check_hits(&app, "stepper");
+
+            // Selection action bar at narrow width.
+            app.focus = None;
+            app.selection = Some(crate::tools::Selection {
+                ids: vec![0],
+                bounds: crate::draw::rect(100.0, 100.0, 100.0, 20.0),
+            });
+            t += 0.5;
+            app.frame(t);
+            check_hits(&app, "selection");
+
+            // PIN lock pad at narrow width.
+            app.selection = None;
+            app.ask_pin(crate::lock::Goal::Set);
+            t += 0.5;
+            app.frame(t);
+            check_hits(&app, "lock pad");
+        }
+    }
+
+    #[test]
+    fn glyph_atlas_spill_and_focus_fade_settle_properly() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        let mut t = 0.0;
+        for _ in 0..120 {
+            t += 1.0 / 60.0;
+            app.frame(t);
+        }
+        let rev_before = app.scene.ink_rev;
+        app.scene.text.spilled = true;
+        app.dirty = true;
+        t += 1.0 / 60.0;
+        app.frame(t);
+        assert!(app.scene.ink_rev > rev_before, "glyph atlas spill must force scene.ink rebuild");
+
+        // Focus fade must execute its final settling frame so ink_faded reaches exact target.
+        let Screen::Note(i) = app.screen else { panic!("note open") };
+        app.notes[i].questions.push(Question {
+            frame: crate::draw::rect(40.0, 40.0, 500.0, 300.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+        });
+        app.focus = Some(0);
+        app.focus_fade.go(1.0, t, 0.2);
+        app.dirty = true;
+        // Jump straight past animation duration in a single frame.
+        t += 1.0;
+        app.frame(t);
+        assert!((app.ink_faded - 1.0).abs() < 1e-5, "ink_faded reached final target: {}", app.ink_faded);
+    }
+
+    #[test]
+    fn kit_sanitizes_marker_nib_and_clamps_sizes_and_destroy_prunes_state() {
+        use crate::model::{Point, PAGE_GAP, PAGE_H};
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.shelf.kit.nib = Nib::Marker;
+        app.shelf.kit.tidy();
+        assert_eq!(app.shelf.kit.nib, Nib::Ball);
+
+        app.new_note();
+        app.tap(Hit::Nib(Nib::Marker));
+        assert_eq!(app.shelf.kit.nib, Nib::Ball, "Hit::Nib(Marker) must be ignored");
+        app.tap(Hit::Size(9));
+        assert_eq!(app.shelf.kit.sizes[app.shelf.kit.nib as usize % 4], 9);
+        app.shelf.prefs.pens.push(crate::settings::Saved { nib: Nib::Marker, size: 99, color: INK });
+        let idx = (app.shelf.prefs.pens.len() - 1) as u8;
+        app.tap(Hit::UsePen(idx));
+        assert_eq!(app.shelf.kit.nib, Nib::Ball, "UsePen sanitizes Nib::Marker");
+        assert!((app.shelf.kit.sizes[Nib::Ball as usize] as usize) < SIZES.len(), "UsePen clamps size");
+
+        // Two-finger step pinch recognizes DomainOnly.
+        let Screen::Note(i) = app.screen else { panic!("note open") };
+        app.notes[i].questions.push(Question {
+            frame: crate::draw::rect(40.0, 40.0, 500.0, 300.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+        });
+        let domain_claim = "tan(x) * cot(x) = 1";
+        let checked = crate::check::check(&[domain_claim]).lines;
+        assert!(
+            matches!(checked.first(), Some(LineState::TrigDomainOnly { .. })),
+            "expected DomainOnly verdict, got {checked:?}"
+        );
+        app.notes[i].line_texts.insert(0, vec![domain_claim.into()]);
+        app.notes[i].set_line_states(0, checked);
+        app.notes[i].items_mut().push(Item::ink(
+            vec![Point { x: 100.0, y: 120.0, r: 2.0 }, Point { x: 300.0, y: 120.0, r: 2.0 }],
+            Nib::Ball,
+            INK,
+        ));
+        app.notes[i].items_mut()[0].question = Some(0);
+        let pa = app.camera.to_screen(crate::draw::rect(200.0, 110.0, 1.0, 1.0));
+        let pb = app.camera.to_screen(crate::draw::rect(200.0, 145.0, 1.0, 1.0));
+        assert!(
+            app.step_pinch_target([pa.x, pa.y], [pb.x, pb.y]).is_some(),
+            "DomainOnly lines must be pinchable"
+        );
+
+        // add_drawn_ink caps pages at MAX_PAGES and rejects non-finite coordinates.
+        let mut cap_note = Note::blank(503, "cap", INK);
+        cap_note.add_drawn_ink(Item::ink(vec![Point { x: 10.0, y: f32::NAN, r: 2.0 }], Nib::Ball, INK), [10.0, 0.0]);
+        assert_eq!(cap_note.pages.len(), 1);
+        let far_y = 1050.0 * (PAGE_H + PAGE_GAP);
+        cap_note.add_drawn_ink(Item::ink(vec![Point { x: 10.0, y: far_y, r: 2.0 }], Nib::Ball, INK), [10.0, far_y]);
+        assert!(cap_note.pages.len() <= 1001, "pages capped cleanly, got {}", cap_note.pages.len());
+
+        // Destroying a note prunes self.names.
+        let doomed_id = app.notes[i].id;
+        app.names.borrow_mut().insert(doomed_id, ("cached".into(), std::sync::Arc::from("cached")));
+        app.leave();
+        assert!(app.premise_pick.is_none() && app.pressed.is_none() && app.held.is_none());
+        app.destroy(i);
+        assert!(!app.names.borrow().contains_key(&doomed_id), "destroy prunes cached names");
+    }
+
+    #[test]
+    fn graph_zoom_rejects_invalid_scale_and_shifted_wave_autoscales() {
+        let b = crate::draw::rect(0.0, 0.0, 400.0, 300.0);
+        // Entirely negative small-amplitude wave (low < 0, high == 0): must zoom y-axis
+        // (tall < 0.5) instead of skipping autoscale when high == 0.
+        let mut g = crate::model::Graph::of("y = 0.2*sin(x) - 0.5", INK, b).expect("valid wave graph");
+        assert!(g.tall.is_finite() && g.tall < 0.5, "negative-only wave autoscales y-axis: tall={}", g.tall);
+        let before = (g.half, g.tall);
+        g.zoom(b, [200.0, 150.0], 0.0);
+        g.zoom(b, [200.0, 150.0], -2.0);
+        g.zoom(b, [200.0, 150.0], f32::NAN);
+        g.zoom(b, [200.0, 150.0], f32::INFINITY);
+        assert_eq!((g.half, g.tall), before, "non-positive/non-finite graph zoom is ignored");
     }
 }

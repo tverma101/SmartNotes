@@ -987,7 +987,7 @@ impl Note {
         let bottom = s.bounds.bottom();
         self.items.edit(&mut self.rev).push(s);
         self.cover();
-        while bottom > page_rect(self.pages.len()).y {
+        while bottom.is_finite() && self.pages.len() <= MAX_PAGES && bottom > page_rect(self.pages.len()).y {
             self.pages.push(Page::default());
         }
         if let (Some(question), Some(next)) = (question, resized) {
@@ -1144,12 +1144,14 @@ impl Note {
             }
             let mid = s.middle()[1];
             if page_at(mid) == page && mid >= cut {
-                let over = page_at(mid + extra).saturating_sub(page) as i64;
-                slots = slots.max(over);
+                let flows = mid - pr.y + extra >= PAGE_H;
+                if flows {
+                    slots = slots.max(1);
+                }
                 // Crossing onto the next page lands by the same offset as
                 // a flowed box, so loose ink stays over the print it sits
                 // on; staying moves by plain extra.
-                loose_dy[k] = if over == 0 { extra } else { extra + PAGE_GAP };
+                loose_dy[k] = if flows { extra + PAGE_GAP } else { extra };
             }
         }
         let inserted = (slots.max(0) as usize).max(if force_page { 1 } else { 0 });
@@ -1199,7 +1201,18 @@ impl Note {
             self.questions[q].frame.h += extra;
         }
         for (i, q) in self.questions.iter_mut().enumerate() {
+            let old_page = page_at(q.frame.y);
             q.frame.y += frame_dy[i];
+            if inserted > 0 && q.alive && old_page > page {
+                if let Some(p) = q.premise.as_mut() {
+                    if p.page == old_page {
+                        p.page += inserted;
+                        p.region.y += later;
+                        p.fingerprint =
+                            premise_hash(p.page, p.back, p.layer, p.region, &p.text);
+                    }
+                }
+            }
             if clamped[i] {
                 let max_bottom = page_rect(page_at(q.frame.y)).bottom() - 4.0;
                 if q.frame.bottom() > max_bottom {
@@ -1227,10 +1240,35 @@ impl Note {
     /// Enough pages for everything on them.
     fn cover(&mut self) {
         let items = self.live_items().map(|i| i.middle()[1]);
-        let low = self.alive().map(|q| self.questions[q].frame.bottom() - PAGE_GAP).chain(items).fold(0.0, f32::max);
+        let low = self
+            .alive()
+            .map(|q| self.questions[q].frame.bottom() - PAGE_GAP)
+            .chain(items)
+            .filter(|y| y.is_finite())
+            .fold(0.0, f32::max);
         while self.pages.len() <= page_at(low).min(MAX_PAGES) {
             self.pages.push(Page::default());
         }
+    }
+
+    /// Lightweight copy holding only what `export::clean_copy_question` reads
+    /// (the target question, its page background id, and its checked lines),
+    /// avoiding cloning items, undo history, or PDF text layers on the UI thread.
+    pub(crate) fn for_clean_copy(&self, q: usize) -> Note {
+        let mut copy = Note {
+            id: self.id,
+            name: self.name.clone(),
+            pages: self.pages.iter().map(|p| Page { back: p.back, starred: p.starred, text: None }).collect(),
+            questions: self.questions.clone(),
+            ..Note::default()
+        };
+        if let Some(states) = self.line_states.get(&q) {
+            copy.line_states.insert(q, states.clone());
+        }
+        if let Some(texts) = self.line_texts.get(&q) {
+            copy.line_texts.insert(q, texts.clone());
+        }
+        copy
     }
 
     /// Frames grow as you write towards the bottom, and push what is below.
@@ -1679,14 +1717,17 @@ impl Note {
         // The old question each new question was made from, in new order,
         // so its verdicts can follow its ink.
         let mut origin: Vec<usize> = Vec::new();
+        let mut moved_by_to: Vec<Vec<Option<usize>>> = Vec::with_capacity(order.len());
+        let mut question_moves: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); old.questions.len()];
         for (to, from) in order.iter().enumerate() {
+            let mut moved = vec![None; old.questions.len()];
             let Some(from) = *from else {
                 self.pages.push(Page::default());
+                moved_by_to.push(moved);
                 continue;
             };
             self.pages.push(old.pages[from].clone());
             let dy = (to as f32 - from as f32) * STRIDE;
-            let mut moved = vec![None; old.questions.len()];
             for (k, q) in old.questions.iter().enumerate().filter(|(_, q)| q.alive && page_at(q.frame.y) == from) {
                 let mut q = q.clone();
                 q.frame.y += dy;
@@ -1703,14 +1744,33 @@ impl Note {
                         q.premise = None;
                     }
                 }
-                moved[k] = Some(self.questions.len());
+                let new_q = self.questions.len();
+                moved[k] = Some(new_q);
+                question_moves[k].push((from, to, new_q));
                 origin.push(k);
                 self.questions.push(q);
             }
+            moved_by_to.push(moved);
+        }
+        for (to, from) in order.iter().enumerate() {
+            let Some(from) = *from else { continue };
+            let dy = (to as f32 - from as f32) * STRIDE;
+            let shift = to as isize - from as isize;
+            let moved = &moved_by_to[to];
             for i in old.items.iter().filter(|i| i.alive && page_at(i.middle()[1]) == from) {
                 let mut i = i.clone();
                 i.shift(0.0, dy);
-                i.question = i.question.and_then(|q| moved[q]);
+                i.question = i.question.and_then(|q| {
+                    moved[q].or_else(|| {
+                        // A stroke on a following page belonging to a cross-page
+                        // question stays attached when both pages moved together.
+                        question_moves
+                            .get(q)?
+                            .iter()
+                            .find(|&&(qf, qt, _)| qt as isize - qf as isize == shift)
+                            .map(|&(_, _, new_q)| new_q)
+                    })
+                });
                 self.items.edit(&mut self.rev).push(i);
             }
         }

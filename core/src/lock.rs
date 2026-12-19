@@ -178,9 +178,20 @@ impl App {
         self.scene.ui.fill(all, alpha(INK, 0.45));
         self.hit(all, Hit::Dismiss);
         const KEY: f32 = 76.0;
-        let w = 3.0 * KEY + 56.0 + 24.0;
-        let h = 112.0 + 4.0 * 68.0 + if forgot { 60.0 } else { 20.0 };
-        let b = rect(((self.w - w) / 2.0).round(), ((self.h - h) / 2.0).round(), w, h);
+        let full_w: f32 = 3.0 * KEY + 56.0 + 24.0;
+        let full_h: f32 = 112.0 + 4.0 * 68.0 + if forgot { 60.0 } else { 20.0 };
+        let w = full_w.min((self.w - 16.0).max(180.0));
+        let h = full_h.min((self.h - 16.0).max(240.0));
+        let sx = (w / full_w).min(1.0);
+        let sy = (h / full_h).min(1.0);
+        let pad_x = 28.0 * sx;
+        let gap_x = 12.0 * sx;
+        let key_w = ((w - 2.0 * pad_x - 2.0 * gap_x) / 3.0).max(20.0);
+        let top_h = 104.0 * sy;
+        let foot_h = (if forgot { 60.0 } else { 20.0 }) * sy;
+        let row_h = ((h - top_h - foot_h) / 4.0).max(24.0);
+        let key_h = (row_h - 10.0 * sy).max(20.0);
+        let b = rect(((self.w - w) / 2.0).max(8.0).round(), ((self.h - h) / 2.0).max(8.0).round(), w, h);
         let l = &mut self.scene.ui;
         l.raised(b, 20.0, CARD);
         self.hit(b, Hit::Chrome);
@@ -188,35 +199,38 @@ impl App {
         let t = &mut self.scene.text;
         let cx = b.x + w / 2.0;
         let (said, c) = if wrong.is_empty() { (title, TEXT) } else { (wrong, BAD) };
-        l.text_mid(t, Face::SemiBold, 19.0, cx, b.y + 44.0, c, said);
+        let said = t.fit(Face::SemiBold, 19.0, said, (w - 32.0).max(24.0));
+        l.text_mid(t, Face::SemiBold, 19.0, cx, b.y + 44.0 * sy, c, &said);
         for i in 0..LONG {
-            let r = rect(cx - 47.0 + i as f32 * 26.0, b.y + 66.0, 16.0, 16.0);
+            let r = rect(cx - 47.0 + i as f32 * 26.0, b.y + 66.0 * sy, 16.0, 16.0);
             let on = i < n;
             l.round(r, 8.0, EDGE, if on { PICK } else { CARD }, TEXT);
         }
         let keys = [Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7), Some(8), Some(9), None, Some(0), None];
         for (i, k) in keys.into_iter().enumerate() {
-            let r = rect(b.x + 28.0 + (i % 3) as f32 * (KEY + 12.0), b.y + 104.0 + (i / 3) as f32 * 68.0, KEY, 58.0);
+            let r = rect(b.x + pad_x + (i % 3) as f32 * (key_w + gap_x), b.y + top_h + (i / 3) as f32 * row_h, key_w, key_h);
             let l = &mut self.scene.ui;
             match k {
                 Some(d) => {
                     l.card(r, 14.0);
-                    l.text_mid(&mut self.scene.text, Face::SemiBold, 22.0, r.x + KEY / 2.0, r.y + 37.0, TEXT, &d.to_string());
+                    l.text_mid(&mut self.scene.text, Face::SemiBold, 22.0, r.x + key_w / 2.0, r.y + key_h * 0.64, TEXT, &d.to_string());
                     self.hit(r, Hit::Digit(d));
                 }
                 None if i == 11 => {
-                    icon(l, BACK, r.x + KEY / 2.0, r.y + 29.0, 1.0, TEXT);
+                    icon(l, BACK, r.x + key_w / 2.0, r.y + key_h / 2.0, 1.0, TEXT);
                     self.hit(r, Hit::DigitBack);
                 }
                 None => {
-                    l.text_mid(&mut self.scene.text, Face::Regular, 16.0, r.x + KEY / 2.0, r.y + 35.0, SOFT, "Cancel");
+                    let cancel = self.scene.text.fit(Face::Regular, 16.0, "Cancel", (key_w - 4.0).max(16.0));
+                    l.text_mid(&mut self.scene.text, Face::Regular, 16.0, r.x + key_w / 2.0, r.y + key_h * 0.6, SOFT, &cancel);
                     self.hit(r, Hit::Dismiss);
                 }
             }
         }
         if forgot {
-            let r = rect(b.x + 60.0, b.bottom() - 60.0, w - 120.0, 48.0);
-            self.scene.ui.text_mid(&mut self.scene.text, Face::Regular, 16.0, cx, r.y + 29.0, SOFT, "Forgot it?");
+            let fh = (48.0f32 * sy).max(24.0);
+            let r = rect(b.x + 24.0, b.bottom() - foot_h, (w - 48.0).max(40.0), fh);
+            self.scene.ui.text_mid(&mut self.scene.text, Face::Regular, 16.0, cx, r.y + fh * 0.6, SOFT, "Forgot it?");
             self.hit(r, Hit::Forgot);
         }
     }

@@ -131,10 +131,14 @@ impl App {
             end = end.min(b.x);
         }
 
-        let room = end - 64.0 - 20.0;
-        let name = t.fit(Face::SemiBold, 19.0, &name, room);
-        let end = l.text(t, Face::SemiBold, 19.0, 64.0, y + 39.0, TEXT, &name);
-        spots.push((rect(58.0, y + 8.0, end - 52.0, 48.0), Hit::Rename(id)));
+        let room = (end - 64.0 - 20.0).max(0.0);
+        if room >= 20.0 {
+            let name = t.fit(Face::SemiBold, 19.0, &name, room);
+            let text_end = l.text(t, Face::SemiBold, 19.0, 64.0, y + 39.0, TEXT, &name).min(end - 6.0);
+            if text_end > 58.0 {
+                spots.push((rect(58.0, y + 8.0, (text_end - 52.0).min(end - 64.0).max(1.0), 48.0), Hit::Rename(id)));
+            }
+        }
         if chrome > 0.5 {
             self.hit(rect(0.0, 0.0, w, high), Hit::Chrome);
             for (r, h) in spots {
@@ -171,32 +175,55 @@ impl App {
             CheckState::DomainOnly => self.mark(State::DomainOnly),
             _ => IDLE,
         };
-        let width = (if real { 766.0f32 } else { 480.0 }).min(self.w - 24.0);
-        let b = rect((self.w - width) / 2.0, self.floor() - 76.0 * chrome, width, 60.0);
+        let width = (if real { 766.0f32 } else { 480.0 }).min((self.w - 24.0).max(160.0));
+        let b = rect(((self.w - width) / 2.0).max(8.0), self.floor() - 76.0 * chrome, width, 60.0);
         self.hit(b, Hit::Chrome);
+        let show_done = real && width >= 440.0;
+        let show_room = real && width >= 550.0;
+        let show_format = real && width >= 762.0;
+        let action_left = if show_format {
+            b.right() - 574.0
+        } else if show_room {
+            b.right() - 356.0
+        } else if show_done {
+            b.right() - 250.0
+        } else {
+            b.right() - 144.0
+        };
+        let label_room = (action_left - (b.x + 40.0) - 8.0).max(0.0);
         let l = &mut self.scene.ui;
         l.raised(b, 16.0, CARD);
         l.round(rect(b.x + 20.0, b.y + 30.0, 11.0, 11.0), 3.0, 0.0, c, c);
-        l.text(&mut self.scene.text, Face::SemiBold, 16.0, b.x + 40.0, b.y + 24.0, TEXT, &format!("Question {} of {}", k + 1, all.len()));
-        l.text(&mut self.scene.text, Face::Regular, 13.5, b.x + 40.0, b.y + 45.0, SOFT, check.words());
+        if label_room >= 24.0 {
+            let heading = self.scene.text.fit(Face::SemiBold, 16.0, &format!("Question {} of {}", k + 1, all.len()), label_room);
+            let sub = self.scene.text.fit(Face::Regular, 13.5, check.words(), label_room);
+            l.text(&mut self.scene.text, Face::SemiBold, 16.0, b.x + 40.0, b.y + 24.0, TEXT, &heading);
+            l.text(&mut self.scene.text, Face::Regular, 13.5, b.x + 40.0, b.y + 45.0, SOFT, &sub);
+        }
         let step = |d: usize| all.get(k.wrapping_add(d)).copied();
         let (prev, next) = (step(usize::MAX), step(1));
         if real {
-            // Wide enough that the label clears the icon.
-            let room = rect(b.right() - 356.0, b.y + 11.0, 98.0, 38.0);
-            l.frame(room, 1.5, LINE, SOFT);
-            icon(l, MOVE, room.x + 16.0, room.y + 19.0, 0.55, SOFT);
-            l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, room.x + 58.0, room.y + 20.0, TEXT, "Add room");
-            let mark = rect(b.right() - 250.0, b.y + 11.0, 96.0, 38.0);
-            l.round(mark, 10.0, 0.0, if done { PICK } else { SOFT }, if done { PICK } else { SOFT });
-            if done {
-                icon(l, CHECK, mark.x + 18.0, mark.y + 19.0, 0.52, CARD);
+            let room = show_room.then(|| rect(b.right() - 356.0, b.y + 11.0, 98.0, 38.0));
+            let mark = show_done.then(|| rect(b.right() - 250.0, b.y + 11.0, 96.0, 38.0));
+            if let Some(room) = room {
+                // Wide enough that the label clears the icon.
+                l.frame(room, 1.5, LINE, SOFT);
+                icon(l, MOVE, room.x + 16.0, room.y + 19.0, 0.55, SOFT);
+                l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, room.x + 58.0, room.y + 20.0, TEXT, "Add room");
             }
-            l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, mark.x + if done { 56.0 } else { 48.0 }, mark.y + 20.0, if done { CARD } else { TEXT }, if done { "Done" } else { "Mark done" });
-            l.fill(rect(b.right() - 144.0, b.y + 16.0, 1.0, 28.0), LINE);
+            if let Some(mark) = mark {
+                l.round(mark, 10.0, 0.0, if done { PICK } else { SOFT }, if done { PICK } else { SOFT });
+                if done {
+                    icon(l, CHECK, mark.x + 18.0, mark.y + 19.0, 0.52, CARD);
+                }
+                l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, mark.x + if done { 56.0 } else { 48.0 }, mark.y + 20.0, if done { CARD } else { TEXT }, if done { "Done" } else { "Mark done" });
+            }
+            if show_done {
+                l.fill(rect(b.right() - 144.0, b.y + 16.0, 1.0, 28.0), LINE);
+            }
             // Typeset instead of ink, and a clean copy of this question,
             // left of the room button. Narrow bars leave them to the menu.
-            let format = (width >= 762.0).then(|| rect(b.right() - 574.0, b.y + 11.0, 88.0, 38.0));
+            let format = show_format.then(|| rect(b.right() - 574.0, b.y + 11.0, 88.0, 38.0));
             let copy = format.filter(|_| self.can.export).map(|_| rect(b.right() - 478.0, b.y + 11.0, 112.0, 38.0));
             if let Some(format) = format {
                 l.round(format, 10.0, 0.0, if shown_typeset { PICK } else { SOFT }, if shown_typeset { PICK } else { SOFT });
@@ -206,8 +233,12 @@ impl App {
                 l.round(copy, 10.0, 0.0, SOFT, SOFT);
                 l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, copy.x + 56.0, copy.y + 20.0, TEXT, "Clean copy");
             }
-            self.hit(room, Hit::QuestionRoom(q));
-            self.hit(mark, Hit::QuestionDone(q));
+            if let Some(room) = room {
+                self.hit(room, Hit::QuestionRoom(q));
+            }
+            if let Some(mark) = mark {
+                self.hit(mark, Hit::QuestionDone(q));
+            }
             if let Some(format) = format {
                 self.hit(format, Hit::Format(q));
             }
@@ -299,16 +330,20 @@ impl App {
         if let Some(k) = equation {
             tools.insert(0, (GRAPH, Hit::GraphIt(k)));
         }
-        let w = tools.len() as f32 * CELL + 12.0;
+        let count = tools.len().max(1) as f32;
+        let max_w = (self.w - 24.0).max(48.0);
+        let step = ((max_w - 12.0) / count).clamp(1.0, CELL);
+        let w = tools.len() as f32 * step + 12.0;
         let mut y = b.y - CELL - 18.0;
         if y < top + 8.0 {
             y = (b.bottom() + 20.0).min(floor - CELL - 16.0);
         }
         let bar = rect((b.x + b.w / 2.0 - w / 2.0).clamp(12.0, (self.w - w - 12.0).max(12.0)), y, w, CELL);
         l.raised(bar, 14.0, CARD);
+        let icon_scale = 0.9 * (step / CELL).min(1.0);
         for (i, (glyph, hit)) in tools.into_iter().enumerate() {
-            let c = rect(bar.x + 6.0 + i as f32 * CELL, bar.y, CELL, CELL);
-            icon(&mut self.scene.ui, glyph, c.x + CELL / 2.0, c.y + CELL / 2.0, 0.9, TEXT);
+            let c = rect(bar.x + 6.0 + i as f32 * step, bar.y, step, CELL);
+            icon(&mut self.scene.ui, glyph, c.x + step / 2.0, c.y + CELL / 2.0, icon_scale, TEXT);
             self.hit(c, hit);
         }
     }

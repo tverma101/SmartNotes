@@ -54,8 +54,11 @@ impl App {
 
     /// A menu that slides into place from `from` further down.
     fn popup_from(&mut self, x: f32, y: f32, w: f32, h: f32, from: f32) -> Rect {
-        let y = y.clamp(8.0, (self.h - h - 16.0).max(8.0)).round() + from * (1.0 - self.pop.now(self.now));
-        let r = rect(x.clamp(8.0, (self.w - w - 12.0).max(8.0)).round(), y, w, h);
+        let w = w.min((self.w - 16.0).max(1.0)).max(1.0);
+        let h = h.min((self.h - 24.0).max(1.0)).max(1.0);
+        let y = (y.clamp(8.0, (self.h - h - 16.0).max(8.0)).round() + from * (1.0 - self.pop.now(self.now)))
+            .clamp(8.0, (self.h - h - 8.0).max(8.0));
+        let r = rect(x.clamp(8.0, (self.w - w - 8.0).max(8.0)).round(), y, w, h);
         let l = &mut self.scene.ui;
         l.raised(r, 16.0, CARD);
         self.hit(r.grow(8.0), Hit::Chrome);
@@ -65,10 +68,12 @@ impl App {
     /// The box of a menu that opens from the `i`th tool.
     fn popup_at(&mut self, i: usize, h: f32) -> Rect {
         let (c, b) = (self.spot(i), self.dock_box());
-        let x = c.x + c.w / 2.0 - WIDE / 2.0;
+        let w = WIDE.min((self.w - 16.0).max(1.0)).max(1.0);
+        let h = h.min((self.h - 24.0).max(1.0)).max(1.0);
+        let x = c.x + c.w / 2.0 - w / 2.0;
         match self.floor() < self.h {
-            true => self.popup_from(x, b.y - 18.0 - h, WIDE, h, 12.0),
-            false => self.popup(x, b.bottom() + 10.0, WIDE, h),
+            true => self.popup_from(x, b.y - 18.0 - h, w, h, 12.0),
+            false => self.popup(x, b.bottom() + 10.0, w, h),
         }
     }
 
@@ -78,17 +83,22 @@ impl App {
 
     /// A menu of rows with `more` room under them.
     fn rows_and(&mut self, rows: Vec<Row>, x: f32, y: f32, more: f32) -> Rect {
-        let h = ((self.h - 40.0 - more) / rows.len() as f32).min(50.0);
+        let count = rows.len().max(1) as f32;
+        let h = (((self.h - 40.0 - more).max(24.0)) / count).clamp(24.0, 50.0);
         let wide = rows.iter().map(|r| self.scene.text.width(Face::Regular, 17.0, &r.label)).fold(120.0, f32::max);
-        let b = self.popup(x, y, wide + 116.0, rows.len() as f32 * h + 16.0 + more);
-        for (i, r) in rows.into_iter().enumerate() {
+        let max_w = (self.w - 16.0).max(120.0);
+        let b = self.popup(x, y, (wide + 116.0).min(max_w), rows.len() as f32 * h + 16.0 + more);
+        let max_rows = (((b.h - 16.0 - more).max(0.0)) / h).floor().max(1.0) as usize;
+        for (i, r) in rows.into_iter().take(max_rows).enumerate() {
             let c = rect(b.x + 6.0, b.y + 8.0 + i as f32 * h, b.w - 12.0, h);
+            let label_room = (c.w - 56.0 - if r.on { 36.0 } else { 12.0 }).max(16.0);
+            let label = self.scene.text.fit(Face::Regular, 17.0, &r.label, label_room);
             let l = &mut self.scene.ui;
             if r.on {
-                l.round(rect(c.x + 2.0, c.y + 2.0, c.w - 4.0, h - 4.0), 10.0, 0.0, PICK, PICK);
+                l.round(rect(c.x + 2.0, c.y + 2.0, c.w - 4.0, (h - 4.0).max(4.0)), 10.0, 0.0, PICK, PICK);
             }
             icon(l, r.icon, c.x + 28.0, c.y + h / 2.0, 0.9, r.color.unwrap_or(on_pick(r.on)));
-            l.text(&mut self.scene.text, Face::Regular, 17.0, c.x + 56.0, c.y + h / 2.0 + 6.0, on_pick(r.on), &r.label);
+            l.text(&mut self.scene.text, Face::Regular, 17.0, c.x + 56.0, c.y + h / 2.0 + 6.0, on_pick(r.on), &label);
             if r.on {
                 icon(l, CHECK, c.right() - 24.0, c.y + h / 2.0, 0.75, CARD);
             }
@@ -108,7 +118,8 @@ impl App {
                 l.chosen(c, 12.0);
             }
             let (face, ink) = if *on { (Face::SemiBold, CARD) } else { (Face::Regular, SOFT) };
-            l.text_mid(&mut self.scene.text, face, 15.0, c.x + w / 2.0, c.y + r.h / 2.0 + 5.0, ink, name);
+            let label = self.scene.text.fit(face, 15.0, name, (w - 8.0).max(12.0));
+            l.text_mid(&mut self.scene.text, face, 15.0, c.x + w / 2.0, c.y + r.h / 2.0 + 5.0, ink, &label);
             self.hit(c, *hit);
         }
     }
@@ -121,11 +132,13 @@ impl App {
             let c = rect(r.x + i as f32 * w, r.y, w, r.h);
             let (cx, cy) = (c.x + w / 2.0, c.y + r.h / 2.0);
             let l = &mut self.scene.ui;
+            let box_s = w.min(r.h).min(44.0);
             if i == on {
                 // Some of these colours would vanish on black.
-                l.round(rect(cx - 22.0, cy - 22.0, 44.0, 44.0), 12.0, EDGE, BASE, TEXT);
+                l.round(rect(cx - box_s / 2.0, cy - box_s / 2.0, box_s, box_s), (box_s * 0.27).min(12.0), EDGE, BASE, TEXT);
             }
-            l.round(rect(cx - s, cy - s, 2.0 * s, 2.0 * s), *s, 1.0, color, rim);
+            let rad = (*s).min(box_s * 0.42);
+            l.round(rect(cx - rad, cy - rad, 2.0 * rad, 2.0 * rad), rad, 1.0, color, rim);
             self.hit(c, hit(i as u8));
         }
     }
@@ -166,9 +179,12 @@ impl App {
         l.crop(q, 14.0 * fit, CARD, TEXT, false);
     }
 
-    /// The pen colours, then ones of your own.
-    fn palette(&mut self, x: f32, y: f32, on: Rgba) {
-        let at = |i: usize| rect(x + (i % 6) as f32 * 46.0, y + (i / 6) as f32 * 46.0, 46.0, 46.0);
+    /// The pen colours, then ones of your own, scaled to fit `area` on narrow
+    /// or short screens (46×46 per cell at full tablet width).
+    fn palette(&mut self, area: Rect, on: Rgba) {
+        let cw = (area.w / 6.0).clamp(1.0, 46.0);
+        let ch = (area.h / 4.0).clamp(1.0, 46.0);
+        let at = |i: usize| rect(area.x + (i % 6) as f32 * cw, area.y + (i / 6) as f32 * ch, cw, ch);
         for (i, c) in PALETTE.into_iter().enumerate() {
             self.swatch(at(i), c, c == on);
             self.hit(at(i), Hit::Color(i as u8));
@@ -180,7 +196,8 @@ impl App {
         }
         let l = &mut self.scene.ui;
         let b = at(22);
-        icon(l, DROPPER, b.x + 23.0, b.y + 23.0, 0.95, TEXT);
+        let drop_scale = 0.95 * (cw.min(ch) / 46.0).min(1.0);
+        icon(l, DROPPER, b.x + b.w / 2.0, b.y + b.h / 2.0, drop_scale, TEXT);
         let m = at(23);
         self.wheel(m);
         self.hit(b, Hit::Dropper);
@@ -213,66 +230,80 @@ impl App {
             Menu::Pen => self.draw_pens(),
             Menu::Marker => {
                 let b = self.popup_at(1, 198.0);
+                let sy = (b.h / 198.0).min(1.0);
+                let step = ((b.w - 32.0) / MARKERS.len() as f32).clamp(1.0, 46.0);
+                let sh = (46.0 * sy).min(step);
                 for (i, c) in MARKERS.into_iter().enumerate() {
-                    let r = rect(b.x + 16.0 + i as f32 * 46.0, b.y + 12.0, 46.0, 46.0);
+                    let r = rect(b.x + 16.0 + i as f32 * step, b.y + 12.0 * sy, step, sh.max(1.0));
                     self.swatch(r, c, kit.marker == c);
                     self.hit(r, Hit::Marker(i as u8));
                 }
-                self.divider(b, b.y + 68.0);
-                self.dots(rect(b.x + 16.0, b.y + 70.0, b.w - 32.0, 68.0), &[6.0, 10.0, 15.0], kit.marker_size as usize, kit.marker, Hit::MarkerSize);
-                self.divider(b, b.y + 140.0);
-                self.choices(rect(b.x + 16.0, b.y + 150.0, b.w - 32.0, 38.0), &[("Freehand", Hit::Straight(false), !kit.straight), ("Straight", Hit::Straight(true), kit.straight)]);
+                self.divider(b, b.y + 68.0 * sy);
+                self.dots(rect(b.x + 16.0, b.y + 70.0 * sy, b.w - 32.0, 68.0 * sy), &[6.0, 10.0, 15.0], kit.marker_size as usize, kit.marker, Hit::MarkerSize);
+                self.divider(b, b.y + 140.0 * sy);
+                self.choices(rect(b.x + 16.0, b.y + 150.0 * sy, b.w - 32.0, 38.0 * sy), &[("Freehand", Hit::Straight(false), !kit.straight), ("Straight", Hit::Straight(true), kit.straight)]);
             }
             Menu::Eraser => {
                 let b = self.popup_at(2, 246.0);
-                self.choices(rect(b.x + 16.0, b.y + 16.0, b.w - 32.0, 44.0), &[("Whole stroke", Hit::Rub(false), !kit.rub), ("Part of it", Hit::Rub(true), kit.rub)]);
-                self.dots(rect(b.x + 16.0, b.y + 68.0, b.w - 32.0, 72.0), &[5.0, 10.0, 17.0], kit.rub_size as usize, IDLE, Hit::RubSize);
-                self.divider(b, b.y + 144.0);
+                let sy = (b.h / 246.0).min(1.0);
+                self.choices(rect(b.x + 16.0, b.y + 16.0 * sy, b.w - 32.0, 44.0 * sy), &[("Whole stroke", Hit::Rub(false), !kit.rub), ("Part of it", Hit::Rub(true), kit.rub)]);
+                self.dots(rect(b.x + 16.0, b.y + 68.0 * sy, b.w - 32.0, 72.0 * sy), &[5.0, 10.0, 17.0], kit.rub_size as usize, IDLE, Hit::RubSize);
+                self.divider(b, b.y + 144.0 * sy);
+                let rh = 50.0 * sy;
                 for (i, (glyph, name, on, hit)) in [(HIGHLIGHT, "Highlighter only", kit.rub_marker, Hit::RubMarker), (TRASH, "Clear this page", false, Hit::ClearPage)].into_iter().enumerate() {
-                    let r = rect(b.x + 6.0, b.y + 145.0 + i as f32 * 50.0, b.w - 12.0, 50.0);
+                    let r = rect(b.x + 6.0, b.y + 145.0 * sy + i as f32 * rh, b.w - 12.0, rh);
+                    let label = self.scene.text.fit(Face::Regular, 17.0, name, (r.w - 80.0).max(16.0));
                     let l = &mut self.scene.ui;
                     if on {
                         l.round(r.grow(-2.0), 10.0, 0.0, PICK, PICK);
-                        icon(l, CHECK, r.right() - 24.0, r.y + 25.0, 0.75, CARD);
+                        icon(l, CHECK, r.right() - 24.0, r.y + rh / 2.0, 0.75, CARD);
                     }
-                    icon(l, glyph, r.x + 26.0, r.y + 25.0, 0.9, on_pick(on));
-                    l.text(&mut self.scene.text, Face::Regular, 17.0, r.x + 52.0, r.y + 31.0, on_pick(on), name);
+                    icon(l, glyph, r.x + 26.0, r.y + rh / 2.0, 0.9, on_pick(on));
+                    l.text(&mut self.scene.text, Face::Regular, 17.0, r.x + 52.0, r.y + rh / 2.0 + 6.0, on_pick(on), &label);
                     self.hit(r, hit);
                 }
             }
             Menu::Lasso => {
                 let b = self.popup_at(3, 76.0);
-                self.choices(rect(b.x + 16.0, b.y + 16.0, b.w - 32.0, 44.0), &[("Freehand", Hit::LassoBox(false), !kit.lasso_box), ("Box", Hit::LassoBox(true), kit.lasso_box)]);
+                let pad = (16.0f32).min(b.h * 0.2);
+                self.choices(rect(b.x + 16.0, b.y + pad, b.w - 32.0, (b.h - 2.0 * pad).max(16.0)), &[("Freehand", Hit::LassoBox(false), !kit.lasso_box), ("Box", Hit::LassoBox(true), kit.lasso_box)]);
             }
             Menu::Shape => {
                 let b = self.popup_at(4, 182.0);
+                let sy = (b.h / 182.0).min(1.0);
                 let all = [(Shape::Any, SCRIBBLE, "Any"), (Shape::Line, LINE_, "Line"), (Shape::Arrow, ARROW, "Arrow"), (Shape::Box, BOX, "Box"), (Shape::Ellipse, ROUND, "Circle"), (Shape::Triangle, TRIANGLE, "Triangle")];
                 let w = (b.w - 16.0) / 3.0;
+                let rh = 89.0 * sy;
                 for (i, (s, glyph, name)) in all.into_iter().enumerate() {
-                    let c = rect(b.x + 8.0 + (i % 3) as f32 * w, b.y + 2.0 + (i / 3) as f32 * 89.0, w, 89.0);
+                    let c = rect(b.x + 8.0 + (i % 3) as f32 * w, b.y + 2.0 * sy + (i / 3) as f32 * rh, w, rh);
                     let l = &mut self.scene.ui;
                     let on = kit.shape == s;
                     if on {
                         l.chosen(c.grow(-5.0), 12.0);
                     }
-                    icon(l, glyph, c.x + w / 2.0, c.y + 35.0, 1.3, on_pick(on));
-                    l.text_mid(&mut self.scene.text, Face::Regular, 15.0, c.x + w / 2.0, c.y + 73.0, on_pick(on), name);
+                    icon(l, glyph, c.x + w / 2.0, c.y + 35.0 * sy, 1.3 * sy.min(w / 96.0).min(1.0), on_pick(on));
+                    l.text_mid(&mut self.scene.text, Face::Regular, 15.0, c.x + w / 2.0, c.y + 73.0 * sy, on_pick(on), name);
                     self.hit(c, Hit::Shape(s));
                 }
             }
             Menu::Words => self.draw_styles(),
             Menu::Recolor => {
-                let b = self.popup(mx - WIDE / 2.0, my + 20.0, WIDE, COLORS + 24.0);
-                self.palette(b.x + 16.0, b.y + 12.0, [0; 4]);
+                let w = WIDE.min((self.w - 16.0).max(1.0));
+                let b = self.popup(mx - w / 2.0, my + 20.0, w, COLORS + 24.0);
+                let sy = (b.h / (COLORS + 24.0)).min(1.0);
+                self.palette(rect(b.x + 16.0, b.y + 12.0 * sy, b.w - 32.0, (b.h - 24.0 * sy).max(4.0)), [0; 4]);
             }
-            Menu::Colors => self.draw_mixer(mx - WIDE / 2.0, under.max((my - 330.0).min(self.floor() - 328.0))),
+            Menu::Colors => {
+                let w = WIDE.min((self.w - 16.0).max(1.0));
+                self.draw_mixer(mx - w / 2.0, under.max((my - 330.0).min(self.floor() - 328.0)));
+            }
             Menu::Style => {
                 let Screen::Note(i) = self.screen else { return };
                 let w = 460f32.min(self.w - 24.0);
                 let rows = if w < 452.0 { 3.0 } else { 2.0 };
                 let b = self.popup(self.w, under, w, rows * 112.0 + 92.0);
                 let (template, tint) = (self.notes[i].template, self.notes[i].tint);
-                self.papers(b.x + 16.0, b.y + 10.0, b.w - 32.0, template, tint, Hit::Template, Hit::Tint);
+                self.papers(b.x + 16.0, b.y + 10.0, b.w - 32.0, (b.h - 20.0).max(60.0), template, tint, Hit::Template, Hit::Tint);
             }
             Menu::Insert => {
                 let mut v = Vec::new();
@@ -343,21 +374,30 @@ impl App {
             Menu::Clips => {
                 let Screen::Note(i) = self.screen else { return };
                 let clips = self.notes[i].clips.clone();
-                let b = self.popup(self.w, under, 300.0, clips.len() as f32 * 52.0 + 16.0);
-                for (k, c) in clips.iter().enumerate() {
-                    let r = rect(b.x + 6.0, b.y + 8.0 + k as f32 * 52.0, b.w - 12.0, 52.0);
+                let count = clips.len().max(1) as f32;
+                let row_h = (((self.h - 40.0).max(28.0)) / count).clamp(28.0, 52.0);
+                let b = self.popup(self.w, under, 300.0, clips.len() as f32 * row_h + 16.0);
+                let max_rows = (((b.h - 16.0).max(0.0)) / row_h).floor().max(1.0) as usize;
+                for (k, c) in clips.iter().enumerate().take(max_rows) {
+                    let r = rect(b.x + 6.0, b.y + 8.0 + k as f32 * row_h, b.w - 12.0, row_h);
                     let on = self.playing.is_some_and(|p| p.0 == k);
+                    let dur = store::length(c.seconds);
+                    let dur_w = self.scene.text.width(Face::Regular, 16.0, &dur);
+                    let dur_x = (r.right() - 58.0 - dur_w).max(r.x + 120.0);
+                    let name = self.scene.text.fit(Face::Regular, 18.0, &format!("Recording {}", k + 1), (dur_x - (r.x + 54.0) - 8.0).max(24.0));
                     let l = &mut self.scene.ui;
                     if on {
                         l.chosen(r.grow(-2.0), 12.0);
                     }
-                    icon(l, if on { STOP } else { PLAY }, r.x + 28.0, r.y + 26.0, 0.85, on_pick(on));
+                    icon(l, if on { STOP } else { PLAY }, r.x + 28.0, r.y + row_h / 2.0, 0.85, on_pick(on));
                     let t = &mut self.scene.text;
-                    l.text(t, Face::Regular, 18.0, r.x + 54.0, r.y + 32.0, on_pick(on), &format!("Recording {}", k + 1));
-                    l.text(t, Face::Regular, 16.0, r.x + 172.0, r.y + 32.0, if on { CARD } else { SOFT }, &store::length(c.seconds));
-                    icon(l, TRASH, r.right() - 28.0, r.y + 26.0, 0.85, on_pick(on));
+                    l.text(t, Face::Regular, 18.0, r.x + 54.0, r.y + row_h / 2.0 + 6.0, on_pick(on), &name);
+                    if dur_x + dur_w <= r.right() - 48.0 {
+                        l.text(t, Face::Regular, 16.0, dur_x, r.y + row_h / 2.0 + 6.0, if on { CARD } else { SOFT }, &dur);
+                    }
+                    icon(l, TRASH, r.right() - 28.0, r.y + row_h / 2.0, 0.85, on_pick(on));
                     self.hit(r, Hit::Clip(k));
-                    self.hit(rect(r.right() - 56.0, r.y, 56.0, 52.0), Hit::DropClip(k));
+                    self.hit(rect(r.right() - 56.0, r.y, 56.0, row_h), Hit::DropClip(k));
                 }
             }
             Menu::Paste => {
@@ -472,35 +512,39 @@ impl App {
     /// Nibs, sizes, colours, and pens kept for later.
     fn draw_pens(&mut self) {
         let kit = self.shelf.kit;
-        let b = self.popup_at(place_of(self.tool), 250.0 + COLORS);
+        let full_h = 250.0 + COLORS;
+        let b = self.popup_at(place_of(self.tool), full_h);
+        let sy = (b.h / full_h).min(1.0);
         let nibs = [(Nib::Ball, "Ball"), (Nib::Fountain, "Fountain"), (Nib::Brush, "Brush"), (Nib::Pencil, "Pencil")];
         let w = (b.w - 16.0) / 4.0;
         for (i, (nib, name)) in nibs.into_iter().enumerate() {
-            let c = rect(b.x + 8.0 + i as f32 * w, b.y + 4.0, w, 92.0);
+            let c = rect(b.x + 8.0 + i as f32 * w, b.y + 4.0 * sy, w, 92.0 * sy);
+            let label = self.scene.text.fit(Face::Regular, 14.0, name, (w - 6.0).max(12.0));
             let l = &mut self.scene.ui;
             let on = kit.nib == nib;
             if on {
-                l.chosen(rect(c.x + 4.0, c.y + 4.0, w - 8.0, 82.0), 12.0);
+                l.chosen(rect(c.x + 4.0, c.y + 4.0 * sy, (w - 8.0).max(4.0), (82.0 * sy).max(8.0)), 12.0);
             }
-            sample(l, nib, 1.9, rect(c.x + 14.0, c.y + 10.0, w - 28.0, 50.0), on_pick(on));
-            l.text_mid(&mut self.scene.text, Face::Regular, 14.0, c.x + w / 2.0, c.y + 76.0, on_pick(on), name);
+            sample(l, nib, 1.9, rect(c.x + 14.0, c.y + 10.0 * sy, (w - 28.0).max(4.0), (50.0 * sy).max(4.0)), on_pick(on));
+            l.text_mid(&mut self.scene.text, Face::Regular, 14.0, c.x + w / 2.0, c.y + 76.0 * sy, on_pick(on), &label);
             self.hit(c, Hit::Nib(nib));
         }
-        self.divider(b, b.y + 94.0);
-        self.dots(rect(b.x + 16.0, b.y + 100.0, b.w - 32.0, 64.0), &SIZES.map(|s| s * 2.4 + 0.6), kit.sizes[kit.nib as usize % 4] as usize, kit.color, Hit::Size);
-        self.divider(b, b.y + 168.0);
-        self.palette(b.x + 16.0, b.y + 178.0, kit.color);
-        let y = b.y + 186.0 + COLORS;
+        self.divider(b, b.y + 94.0 * sy);
+        self.dots(rect(b.x + 16.0, b.y + 100.0 * sy, b.w - 32.0, 64.0 * sy), &SIZES.map(|s| s * 2.4 + 0.6), kit.sizes[kit.nib as usize % 4] as usize, kit.color, Hit::Size);
+        self.divider(b, b.y + 168.0 * sy);
+        self.palette(rect(b.x + 16.0, b.y + 178.0 * sy, b.w - 32.0, COLORS * sy), kit.color);
+        let y = b.y + (186.0 + COLORS) * sy;
         self.divider(b, y);
         let (pens, now) = (self.shelf.prefs.pens.clone(), self.pen_now());
         let w = (b.w - 32.0) / (MOST_PENS + 1) as f32;
-        let at = |i: usize| rect(b.x + 16.0 + i as f32 * w, y + 8.0, w, 48.0);
+        let row_h = 48.0 * sy;
+        let at = |i: usize| rect(b.x + 16.0 + i as f32 * w, y + 8.0 * sy, w, row_h);
         for (i, p) in pens.iter().enumerate() {
             let c = at(i).grow(-2.0);
             let l = &mut self.scene.ui;
             // On white, like the page they'll write on.
             l.round(c, 10.0, if *p == now { 2.5 } else { 1.0 }, PAPER, if *p == now { TEXT } else { IDLE });
-            sample(l, p.nib, SIZES[p.size as usize % 5], rect(c.x + 9.0, c.y, c.w - 18.0, c.h), p.color);
+            sample(l, p.nib, SIZES[p.size as usize % 5], rect(c.x + 9.0, c.y, (c.w - 18.0).max(2.0), c.h), p.color);
             self.hit(at(i), Hit::UsePen(i as u8));
         }
         let kept = pens.contains(&now);
@@ -510,8 +554,9 @@ impl App {
             self.hit(c, Hit::SavePen);
         }
         if pens.is_empty() {
-            self.scene.ui.text(&mut self.scene.text, Face::Regular, 16.0, b.x + 24.0, y + 38.0, SOFT, "Keep this pen for later");
-            self.hit(rect(b.x + 8.0, y + 4.0, b.w - 16.0, 56.0), Hit::SavePen);
+            let label = self.scene.text.fit(Face::Regular, 16.0, "Keep this pen for later", (b.w - 84.0).max(24.0));
+            self.scene.ui.text(&mut self.scene.text, Face::Regular, 16.0, b.x + 24.0, y + 38.0 * sy, SOFT, &label);
+            self.hit(rect(b.x + 8.0, y + 4.0 * sy, b.w - 16.0, 56.0 * sy), Hit::SavePen);
         }
     }
 
@@ -519,15 +564,17 @@ impl App {
     fn draw_styles(&mut self) {
         let kit = self.shelf.kit;
         let k = kit.look;
-        let b = self.popup_at(place_of(Tool::Words), 222.0 + COLORS);
+        let full_h = 222.0 + COLORS;
+        let b = self.popup_at(place_of(Tool::Words), full_h);
+        let sy = (b.h / full_h).min(1.0);
         let w = (b.w - 32.0) / 4.0;
         for (i, s) in [18.0, 22.0, 28.0, 36.0].into_iter().enumerate() {
-            let c = rect(b.x + 16.0 + i as f32 * w, b.y + 10.0, w, 56.0);
+            let c = rect(b.x + 16.0 + i as f32 * w, b.y + 10.0 * sy, w, 56.0 * sy);
             let ink = self.toggle(c, kit.words as usize == i, Hit::Words(i as u8));
-            self.scene.ui.text_mid(&mut self.scene.text, Face::Regular, s, c.x + w / 2.0, c.y + 28.0 + s * 0.35, ink, "A");
+            self.scene.ui.text_mid(&mut self.scene.text, Face::Regular, s * sy.max(0.7), c.x + w / 2.0, c.y + c.h / 2.0 + s * sy.max(0.7) * 0.35, ink, "A");
         }
         let w = (b.w - 32.0) / 7.0;
-        let at = |i: usize| rect(b.x + 16.0 + i as f32 * w, b.y + 70.0, w, 48.0);
+        let at = |i: usize| rect(b.x + 16.0 + i as f32 * w, b.y + 70.0 * sy, w, 48.0 * sy);
         let faces = [
             ("B", k.bold, Hit::Bold),
             ("U", k.under, Hit::Style(Look { under: !k.under, ..k })),
@@ -537,11 +584,11 @@ impl App {
         for (i, (s, on, hit)) in faces.into_iter().enumerate() {
             let c = at(i);
             let ink = self.toggle(c, on, hit);
-            let (cx, cy) = (c.x + w / 2.0, c.y + 24.0);
+            let (cx, cy) = (c.x + w / 2.0, c.y + c.h / 2.0);
             let l = &mut self.scene.ui;
             let ink = if s == "A" { INK } else { ink };
             if s == "A" {
-                l.round(rect(cx - 11.0, cy - 12.0, 22.0, 24.0), 4.0, 0.0, MARKERS[0], MARKERS[0]);
+                l.round(rect(cx - 11.0, cy - 12.0 * sy, 22.0, 24.0 * sy), 4.0, 0.0, MARKERS[0], MARKERS[0]);
             }
             l.text_mid(&mut self.scene.text, if s == "B" { Face::SemiBold } else { Face::Regular }, 21.0, cx, cy + 8.0, ink, s);
             match s {
@@ -553,24 +600,26 @@ impl App {
         for (i, (side, glyph)) in [(Side::Left, SIDE_L), (Side::Middle, SIDE_M), (Side::Right, SIDE_R)].into_iter().enumerate() {
             let c = at(4 + i);
             let ink = self.toggle(c, k.side == side, Hit::Style(Look { side, ..k }));
-            icon(&mut self.scene.ui, glyph, c.x + w / 2.0, c.y + 24.0, 0.85, ink);
+            icon(&mut self.scene.ui, glyph, c.x + w / 2.0, c.y + c.h / 2.0, 0.85, ink);
         }
         let list = |l: List, name: &'static str| (name, Hit::Style(Look { list: l, ..k }), k.list == l);
-        self.choices(rect(b.x + 16.0, b.y + 126.0, b.w - 32.0, 40.0), &[list(List::None, "Plain"), list(List::Dots, "Dots"), list(List::Numbers, "1 2 3"), list(List::Checks, "To-do")]);
-        self.divider(b, b.y + 178.0);
-        self.palette(b.x + 16.0, b.y + 186.0, kit.color);
-        self.scene.ui.text_mid(&mut self.scene.text, Face::Regular, 15.0, b.x + b.w / 2.0, b.bottom() - 18.0, SOFT, "Tap the page to type");
+        self.choices(rect(b.x + 16.0, b.y + 126.0 * sy, b.w - 32.0, 40.0 * sy), &[list(List::None, "Plain"), list(List::Dots, "Dots"), list(List::Numbers, "1 2 3"), list(List::Checks, "To-do")]);
+        self.divider(b, b.y + 178.0 * sy);
+        self.palette(rect(b.x + 16.0, b.y + 186.0 * sy, b.w - 32.0, COLORS * sy), kit.color);
+        self.scene.ui.text_mid(&mut self.scene.text, Face::Regular, 15.0, b.x + b.w / 2.0, b.bottom() - 18.0 * sy, SOFT, "Tap the page to type");
     }
 
     /// Any colour at all.
     fn draw_mixer(&mut self, x: f32, y: f32) {
         let b = self.popup(x, y, WIDE, 310.0);
+        let sy = (b.h / 310.0).min(1.0);
         let hsv = self.hsv;
-        let box_ = rect(b.x + 16.0, b.y + 16.0, b.w - 32.0, 180.0);
-        let bar = rect(b.x + 16.0, b.y + 208.0, b.w - 32.0, 32.0);
+        let box_ = rect(b.x + 16.0, b.y + 16.0 * sy, b.w - 32.0, 180.0 * sy);
+        let bar = rect(b.x + 16.0, b.y + 208.0 * sy, b.w - 32.0, 32.0 * sy);
         let l = &mut self.scene.ui;
-        const NX: usize = 46;
-        const NY: usize = 30;
+        const NX: usize = 24;
+        const NY: usize = 16;
+        const NH: usize = 48;
         let cell = |r: Rect, i: usize, j: usize, nx: usize, ny: usize| rect(r.x + r.w * i as f32 / nx as f32, r.y + r.h * j as f32 / ny as f32, r.w / nx as f32, r.h / ny as f32);
         for j in 0..NY {
             for i in 0..NX {
@@ -579,19 +628,19 @@ impl App {
             }
         }
         l.crop(box_, 12.0, CARD, TEXT, false);
-        for i in 0..92 {
-            l.fill(cell(bar, i, 0, 92, 1), from_hsv([i as f32 / 92.0, 1.0, 1.0]));
+        for i in 0..NH {
+            l.fill(cell(bar, i, 0, NH, 1), from_hsv([i as f32 / NH as f32, 1.0, 1.0]));
         }
         l.crop(bar, 12.0, CARD, TEXT, false);
         let now = from_hsv(hsv);
         let (kx, ky) = (box_.x + box_.w * hsv[1], box_.y + box_.h * (1.0 - hsv[2]));
         l.round(rect(kx - 12.0, ky - 12.0, 24.0, 24.0), 12.0, 4.0, now, INK);
         l.round(rect(kx - 10.5, ky - 10.5, 21.0, 21.0), 10.5, 2.5, now, PAPER);
-        let hx = (bar.x + bar.w * hsv[0]).clamp(bar.x + 8.0, bar.right() - 8.0);
+        let hx = (bar.x + bar.w * hsv[0]).clamp(bar.x + 8.0, (bar.right() - 8.0).max(bar.x + 8.0));
         l.round(rect(hx - 7.0, bar.y - 4.0, 14.0, bar.h + 8.0), 7.0, 2.0, PAPER, INK);
-        let r = rect(b.x + 16.0, b.y + 252.0, b.w - 32.0, 44.0);
+        let r = rect(b.x + 16.0, b.y + 252.0 * sy, b.w - 32.0, 44.0 * sy);
         l.round(r, 12.0, 1.0, PAPER, IDLE);
-        sample(l, self.shelf.kit.nib, 2.6, rect(r.x + 20.0, r.y, r.w - 40.0, r.h), now);
+        sample(l, self.shelf.kit.nib, 2.6, rect(r.x + 20.0, r.y, (r.w - 40.0).max(4.0), r.h), now);
         self.hit(box_, Hit::Shade);
         self.hit(bar.grow(6.0), Hit::Hue);
     }
@@ -642,16 +691,19 @@ impl App {
             v.push(("Tags", n.tags.join(", ")));
         }
         let name = n.name.clone();
-        let (w, h) = (360f32.min(self.w - 24.0), v.len() as f32 * 36.0 + 84.0);
+        let (w, h) = (360f32.min((self.w - 24.0).max(160.0)), v.len() as f32 * 36.0 + 84.0);
         let b = self.popup((self.w - w) / 2.0, (self.h - h) / 2.0, w, h);
         let l = &mut self.scene.ui;
         let t = &mut self.scene.text;
-        let name = t.fit(Face::SemiBold, 20.0, &name, w - 48.0);
+        let name = t.fit(Face::SemiBold, 20.0, &name, (b.w - 48.0).max(24.0));
         l.text(t, Face::SemiBold, 20.0, b.x + 24.0, b.y + 44.0, TEXT, &name);
         for (k, (name, what)) in v.into_iter().enumerate() {
             let y = b.y + 84.0 + k as f32 * 36.0;
+            if y > b.bottom() - 8.0 {
+                break;
+            }
             l.text(t, Face::Regular, 16.0, b.x + 24.0, y, SOFT, name);
-            let what = t.fit(Face::Regular, 16.0, &what, w - 170.0);
+            let what = t.fit(Face::Regular, 16.0, &what, (b.w - 170.0).max(32.0));
             let end = t.width(Face::Regular, 16.0, &what);
             l.text(t, Face::Regular, 16.0, b.right() - 24.0 - end, y, TEXT, &what);
         }

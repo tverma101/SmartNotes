@@ -928,7 +928,10 @@ impl Parser {
         }
         let save = self.at;
         let attempt = (|| -> Option<Node> {
-            self.at += 6;
+            self.at += 5;
+            if self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+                return None;
+            }
             self.space();
             let braced = self.eat('{');
             if self.bump()? != 'd' {
@@ -1406,15 +1409,22 @@ impl Parser {
             "sin" | "cos" | "tan" | "sec" | "csc" | "cot" | "ln" | "exp" | "log" | "asin" | "acos" | "atan" | "arcsin" | "arccos" | "arctan" => self.function(&name, Cls::Ord),
             "left" => {
                 self.space();
-                match self.bump()? {
+                if self.peek() == Some('\\') && self.peek_at(1) == Some('{') {
+                    self.at += 1;
+                }
+                match self.peek()? {
                     '(' => Some((self.delimited('(', ')')?, Cls::Ord)),
                     '[' => Some((self.delimited('[', ']')?, Cls::Ord)),
                     '|' => Some((self.delimited('|', '|')?, Cls::Ord)),
                     '{' => {
+                        self.bump();
                         let body = self.parse_seq(&['}'])?;
                         if self.starts("\\right") {
                             self.at += "\\right".chars().count();
                             self.space();
+                        }
+                        if self.peek() == Some('\\') && self.peek_at(1) == Some('}') {
+                            self.at += 1;
                         }
                         if !self.eat('}') {
                             return None;
@@ -2096,5 +2106,21 @@ mod tests {
         for s in ["{1,2}⊆{1,2,3}", "A∪B", "A∩B", "p∧q", "p∨q", "¬p", "17≡5 (mod 6)", "n∈O(n^2)"] {
             assert!(layout(s, &t).is_none(), "{s:?} must refuse");
         }
+    }
+
+    #[test]
+    fn left_delimiters_keep_their_first_character_and_frac_derivative_parses() {
+        assert_eq!(chars(&lay(r"\left|x-1\right|<2")), "|x−1|<2");
+        assert_eq!(chars(&lay(r"\left(2x+1\right)=5")), "(2x+1)=5");
+        assert_eq!(chars(&lay(r"\left[0,3\right]")), "[0,3]");
+        assert_eq!(chars(&lay(r"\left\{1,2\right\}")), "{1,2}");
+
+        let d = lay(r"\frac{d}{dx} sin(x)/x");
+        assert_eq!(d.rules.len(), 2, "both d/dx and sin(x)/x render as fraction bars");
+        let left_bar = if d.rules[0].x1 < d.rules[1].x1 { &d.rules[0] } else { &d.rules[1] };
+        let right_bar = if d.rules[0].x1 < d.rules[1].x1 { &d.rules[1] } else { &d.rules[0] };
+        assert!(left_bar.x2 < right_bar.x1, "d/dx sits strictly left of sin(x)/x");
+        let t = Text::default();
+        assert!(layout(r"\fraction{d}{dx}", &t).is_none(), "alphabetic continuation after \\frac must refuse");
     }
 }
