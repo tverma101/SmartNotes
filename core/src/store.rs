@@ -10,6 +10,9 @@ use std::{fs, io};
 
 const VERSION: u8 = 6;
 const SHELF: &str = "library.json";
+/// The highest number the app hands out. A corrupt or hand-made file name
+/// must not wrap the next id around.
+const MOST_IDS: Id = Id::MAX / 2;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -250,8 +253,8 @@ pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>, bool)>> {
     }
     notes.sort_by_key(|n| n.id);
     let mut shelf = shelf.unwrap_or_default();
-    highest = highest.max(notes.last().map_or(0, |n| n.id));
-    shelf.next = shelf.next.max(highest + 1);
+    highest = highest.max(notes.last().map_or(0, |n| n.id)).min(MOST_IDS - 1);
+    shelf.next = shelf.next.min(MOST_IDS).max(highest + 1);
     Ok(Some((shelf, notes, complete)))
 }
 
@@ -348,11 +351,17 @@ pub fn collect_orphans(dir: &Path, notes: &[Note]) {
         return;
     }
     let kept: HashSet<Id> = notes.iter().flat_map(pictures).collect();
+    let kept_clips: HashSet<Id> = notes.iter().flat_map(|n| n.clips.iter().map(|c| c.id)).collect();
     for e in entries {
         let name = e.file_name().to_string_lossy().into_owned();
-        let Some(id) = name.strip_prefix("asset-").and_then(|s| s.strip_suffix(".png")).and_then(|s| s.parse::<Id>().ok()) else { continue };
-        if id < crate::demo::BUILT_IN && !kept.contains(&id) {
-            let _ = fs::remove_file(e.path());
+        if let Some(id) = name.strip_prefix("asset-").and_then(|s| s.strip_suffix(".png")).and_then(|s| s.parse::<Id>().ok()) {
+            if id < crate::demo::BUILT_IN && !kept.contains(&id) {
+                let _ = fs::remove_file(e.path());
+            }
+        } else if let Some(id) = name.strip_prefix("clip-").and_then(|s| s.strip_suffix(".m4a")).and_then(|s| s.parse::<Id>().ok()) {
+            if !kept_clips.contains(&id) {
+                let _ = fs::remove_file(e.path());
+            }
         }
     }
 }
@@ -363,16 +372,19 @@ fn clip(dir: &Path, id: Id) -> PathBuf {
 
 /// Deletes a note and its pictures and recordings, keeping any another note uses.
 pub fn remove(dir: &Path, n: &Note, others: &[Note]) -> bool {
-    let kept: HashSet<Id> = others.iter().flat_map(pictures).chain(others.iter().flat_map(|o| o.clips.iter().map(|c| c.id))).collect();
+    // Pictures and recordings have separate number spaces, so a recording
+    // numbered 7 never keeps a picture numbered 7.
+    let kept_pictures: HashSet<Id> = others.iter().flat_map(pictures).collect();
+    let kept_clips: HashSet<Id> = others.iter().flat_map(|o| o.clips.iter().map(|c| c.id)).collect();
     match fs::remove_file(note_file(dir, n.id)) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return false,
     }
-    for id in pictures(n).into_iter().filter(|i| !kept.contains(i)) {
+    for id in pictures(n).into_iter().filter(|i| !kept_pictures.contains(i)) {
         let _ = fs::remove_file(asset(dir, id));
     }
-    for c in n.clips.iter().filter(|c| !kept.contains(&c.id)) {
+    for c in n.clips.iter().filter(|c| !kept_clips.contains(&c.id)) {
         let _ = fs::remove_file(clip(dir, c.id));
     }
     true
@@ -1163,6 +1175,40 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_huge_file_number_does_not_wrap_the_next_id() {
+        let dir = temp_folder("store-huge");
+        save_note(&dir, &Note::blank(1, "one", crate::theme::INK)).unwrap();
+        fs::write(dir.join(format!("asset-{}.png", Id::MAX)), b"x").unwrap();
+        let (shelf, _, _) = load(&dir).unwrap().unwrap();
+        assert!(shelf.next > 1 && shelf.next <= MOST_IDS, "next stays usable: {}", shelf.next);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_recording_is_collected_by_its_own_number_space() {
+        use crate::model::Body;
+        let dir = temp_folder("store-orphans");
+        // A stray recording no note names.
+        fs::write(dir.join("clip-99.m4a"), b"gone").unwrap();
+        collect_orphans(&dir, &[]);
+        assert!(!dir.join("clip-99.m4a").exists(), "an unreferenced recording is collected");
+
+        // A note with picture 7, and another with recording 7.
+        let mut a = Note::blank(1, "a", crate::theme::INK);
+        a.items_mut().push(Item::new(Body::Picture(7), crate::draw::rect(0.0, 0.0, 10.0, 10.0)));
+        let mut b = Note::blank(2, "b", crate::theme::INK);
+        b.clips.push(Clip { id: 7, seconds: 1 });
+        save_note(&dir, &a).unwrap();
+        save_note(&dir, &b).unwrap();
+        fs::write(dir.join("asset-7.png"), b"pic").unwrap();
+        fs::write(dir.join("clip-7.m4a"), b"clip").unwrap();
+        assert!(remove(&dir, &a, std::slice::from_ref(&b)));
+        assert!(!dir.join("asset-7.png").exists(), "a recording's number does not keep a picture");
+        assert!(dir.join("clip-7.m4a").exists(), "the recording another note uses stays");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
